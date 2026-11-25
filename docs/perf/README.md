@@ -20,6 +20,19 @@ cargo run --release --example metadata_memory         # retained heap footprint
 cargo run --release --example footer_stats            # corpus footer shape & field counts
 ```
 
+Column reads have their own corpus, written in memory when a benchmark starts
+(`bench-support/src/columns.rs`), and their own target:
+
+```sh
+cargo xtask bench --bench column --reference          # arrow-rs & the copy floor (column)
+cargo xtask bench --bench column --save column-base   # parkay column reads
+```
+
+## Measurement logs (current corpus)
+
+- [`data-page-encodings.md`](data-page-encodings.md) — What `Request::with_data_page_encodings` costs, why it is a request of its own, and the decoder's fast path.
+- [`column-read.md`](column-read.md) — Reading a column chunk: the cost sketch written before the code (page framing, decompression, levels, values), then the measurements of each piece as it is built. So far: required PLAIN uncompressed values, at the copy floor.
+
 ## Crate evaluations
 
 - [`dependencies.md`](dependencies.md) — Benchmark-backed hot-path crate choices (`zrip`, `snap`, `lz4_flex`, `simdutf8`, `foldhash`/`hashbrown`, `crc32fast`, plus `fearless_simd` if explicit SIMD is ever needed) so later phases don't repeat crate selection.

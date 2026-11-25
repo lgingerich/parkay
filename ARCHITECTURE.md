@@ -12,9 +12,12 @@ Module boundaries and repo-wide invariants.
 |---|---|---|
 | `src/limits.rs` | `pub` | Caller-configured bounds (`Limits`) with explicit defaults. |
 | `src/metadata/` | `pub` | Sans-I/O file opening and chunk-fact extraction. Top-level files hold no Thrift; see `src/metadata/mod.rs` and [`docs/subsystems/metadata.md`](docs/subsystems/metadata.md). |
+| `src/column/` | `pub` | Sans-I/O reading of one column chunk into caller-owned byte buffers in Arrow's physical layout. Holds all decode branching, and starts no threads. Imports `metadata` for the format's types and `page` for framing; see [`docs/subsystems/columns.md`](docs/subsystems/columns.md). |
+| `src/page/` | `pub(crate)` | Page framing: the `PageHeader` decoder (`page/wire/`, built on `thrift` as `metadata/wire/` is) and the checks of what a header claims. Its error types are re-exported from `column`. |
+| `tests/integration/` | dev-only | Tests through the public API alone, on files written by arrow-rs and compared with what arrow-rs reads back. |
 | `src/thrift/` | `pub(crate)` | Zero-alloc compact-protocol reader. Imports nothing else from `parkay`. Exposed (`#[doc(hidden)]`) via the unstable `internals` feature for benches/fuzz; error types re-exported from `metadata`. See [`docs/subsystems/thrift.md`](docs/subsystems/thrift.md). |
 | `xtask/` | dev-only | Rust task runner (`cargo xtask help`); see [`.claude/skills/benchmarking/SKILL.md`](.claude/skills/benchmarking/SKILL.md). |
-| `bench-support/` | dev-only | Benchmark corpus, fixture loaders, and arrow-rs Thrift reference copy. Exempt from `parkay`'s lint set. |
+| `bench-support/` | dev-only | Benchmark corpora (footers in `corpus.rs`, column files in `columns.rs`), fixture loaders, and arrow-rs Thrift reference copy. Exempt from `parkay`'s lint set. |
 | `fuzz/` | separate workspace | Nightly `cargo-fuzz` targets (`fuzz/fuzz_targets/`), run via `cargo xtask fuzz`. Builds optimized with `debug_assert!` and overflow checks on. |
 
 ## Pinned references

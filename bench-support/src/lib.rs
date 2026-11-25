@@ -3,6 +3,7 @@
 //! like-for-like comparison.
 
 pub mod arrow_thrift;
+pub mod columns;
 pub mod corpus;
 pub mod fixtures;
 

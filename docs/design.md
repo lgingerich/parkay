@@ -62,9 +62,10 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 
 ### Reader
 - **Metadata *(built)*:** Lazy footer directory, exact-size owned footer, reusable `Schema`, batched `Metadata::extract()` into caller-owned `ChunkFacts`, standalone Thrift compact reader ([`metadata.md`](subsystems/metadata.md), [`thrift.md`](subsystems/thrift.md)).
+- **Column reads *(in progress)*:** Page framing and a column reader that writes Arrow's physical layout into caller-owned byte buffers; required PLAIN uncompressed fixed-width columns are read so far ([`columns.md`](subsystems/columns.md)).
 - **Predicates & selection:** Closed single-column predicate set (compare, range, set, null) evaluated on dictionary codes once per dictionary and on runs once per run; multi-column expressions run in the caller (optionally via lockstep block-synchronous scan on small column groups). Filter columns emit a **bitmask** row selection; non-filter columns choose skip vs. decode-then-compact per page from density and run count.
 - **Output levels (one decode path):**
-  1. *Encoded blocks:* borrowed runs / bit-packed groups / plain slices (internal base layer; public exposure TBD).
+  1. *Encoded blocks:* borrowed runs / bit-packed groups / plain slices (internal base layer, not public in v1).
   2. *Dictionary-preserved:* narrowest codes (`u8`/`u16`/`u32`) + decoded dictionary. Decided once per chunk—all-dictionary chunks stay dictionary-preserved; mixed fallback chunks materialize so callers see one form per chunk.
   3. *Materialized:* caller buffers + validity bitmap (strings as contiguous bytes + offsets).
 - **Nulls, nested, strings, framing:** Flat nullable definition levels decode directly to a validity bitmap; nested columns use per-leaf ancestor thresholds (no record-assembly state machine) and handle records spanning pages when no offset index exists. Dictionary UTF-8 is validated once per chunk; plain string pages are validated in place. Hardware CRC page checksums are on by default; codec limits are passed explicitly; one page-framing module reserves the hook for future decryption.
@@ -83,7 +84,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 ## Safety & Correctness Guardrails
 
 - **Untrusted input:** Validate all offsets/lengths before use; check decompressed length against declared page size for every codec; validate dictionary indices once per block (max check); never require padding on borrowed slices.
-- **Limits:** One caller-supplied `Limits` value (currently 1 GiB footer, 128 schema depth; page-header, decompressed-page, and dictionary limits arrive with page framing).
+- **Limits:** One caller-supplied `Limits` value (1 GiB footer, 128 schema depth, and a decompressed page of at most the 2 GiB a page header can state; the format sets no page limit, so that default rejects nothing well-formed and a caller reading untrusted files lowers it. A page header and a dictionary need no limit of their own).
 - **Pruning statistics trust:** Silent row drops are worse than errors—only prune when guaranteed sound:
   - Honor `column_orders` (type-defined, IEEE 754 total order for floats, chronological only for `INT96`; ignore missing/undefined orders).
   - Under type-defined float order, ignore NaN bounds, account for `±0` hiding its opposite sign, and assume NaNs exist unless `nan_count` proves otherwise.
@@ -97,7 +98,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | Step | Milestone | Focus |
 |---|---|---|
 | **1** | **Foundation & metadata** *(done)* | Pinned spec, Thrift reader, lazy open/extract, diff fuzzing, bench harness |
-| **2** | **Page framing & first column slice** *(next)* | Headers, checksums, decompression + length checks, scalar flat nullable int & dict reads |
+| **2** | **Page framing & first column slice** *(in progress: [`columns.md`](subsystems/columns.md))* | Headers, checksums, decompression + length checks, scalar flat nullable int & dict reads |
 | **3** | **Fusion experiment** | Measure fused vs. composed block stages on the Step 2 slice |
 | **4** | **Full flat reader & local scanner** | Remaining flat types/encodings (incl. ALP), output levels, local positioned-read scanner |
 | **5** | **Pruning & selection-aware decode** | Page indexes, Bloom filters, bitmask selection, predicates on codes/runs |
@@ -133,6 +134,7 @@ When starting a step, check the matching tier in [`docs/github-performance-ideas
 | Idea | Condition to revisit |
 |---|---|
 | Variant & geospatial types · encryption | Out of scope for v1 / later format staging (page framing reserves encryption hook) |
+| 64-bit string offsets (Arrow `LargeUtf8`) | Likely added later as a second offset width in the same layout; the core writes 32-bit offsets first ([`columns.md`](subsystems/columns.md)) |
 | Object storage, async I/O, direct/completion I/O | Scanner additions after local files work |
 | Zero-copy page/value views | Requires retained page buffers (a second buffering model) |
 | Range-based row selections | Only if bitmask proves costly on very sparse selections |
@@ -147,10 +149,10 @@ When starting a step, check the matching tier in [`docs/github-performance-ideas
 
 ## Open Questions
 
-- **Scoped `unsafe` policy:** Confirm keeping crate-wide `deny(unsafe_code)` with scoped exceptions only if uninitialized scratch or measured unchecked indexing requires it.
-- **Engine integration timing:** Run a thin Arrow/DataFusion slice during Step 2 (to validate buffer/selection/string APIs early) or wait until Step 6?
-- **Encoded blocks:** Keep internal in v1 until a consumer exists, or expose publicly? Also define block extent when runs count stored non-nulls while validity counts rows (and for nested levels).
-- **Writer timing:** Keep at Step 8 (`arrow-rs` writes test fixtures) or build a minimal flat writer in Step 2?
+Settled on 2026-11-25 and no longer open: crate-wide `deny(unsafe_code)` stays; the Arrow and DataFusion integrations wait for Step 6, with a test in Step 2 that hands the core's output to Arrow without a copy; the writer stays at Step 8, with `arrow-rs` writing fixtures until then.
+
+- **Encoded blocks:** Define block extent when runs count stored non-nulls while validity counts rows (and for nested levels). (Decided 2026-11-25: they stay internal in v1.)
+- **Arrow buffer ownership:** Whether the Arrow adapter pools the buffers it hands to arrays or allocates per batch; settled at Step 6 with measurements. The core writes into caller-provided slices either way.
 - **Fusion extent:** Settled experimentally in Step 3.
 - **Compatibility profiles:** Which writer profiles exist and which is default.
 - **Full-table extraction (`open_all`):** Open-pass fusion vs. template-offset extraction.

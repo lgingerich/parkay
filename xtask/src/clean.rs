@@ -140,7 +140,7 @@ fn is_transient_root_file(name: &str) -> bool {
 fn clean_baseline(repo: &Path, name: &str, dry_run: bool, removed: &mut Vec<String>) {
     let criterion = repo.join("target/criterion");
     if name == REFERENCE {
-        let benches = [BenchTarget::Metadata, BenchTarget::Thrift];
+        let benches = BenchTarget::ALL;
         let dirs: Vec<PathBuf> = benches
             .into_iter()
             .flat_map(|bench| baseline_dirs(&criterion, Baselines::Reference(bench)))

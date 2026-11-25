@@ -22,7 +22,10 @@ internals = []
 thiserror = "2.0.21"
 
 [dev-dependencies]
+arrow-array = "60.2.0"
+arrow-buffer = "60.2.0"
 bench-support = { path = "bench-support" }
+bytes = "1.12.2"
 criterion = "0.8.2"
 parquet = { version = "60.2.0", default-features = false }
 proptest = "1.12.0"
@@ -34,6 +37,10 @@ required-features = ["internals"]
 
 [[bench]]
 name = "metadata"
+harness = false
+
+[[bench]]
+name = "column"
 harness = false
 
 [[example]]

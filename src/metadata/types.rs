@@ -304,6 +304,23 @@ impl Encoding {
             Self::Alp => 10,
         }
     }
+
+    /// The encoding for an `Encoding` value from `parquet.thrift`.
+    pub(crate) const fn from_code(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Plain,
+            2 => Self::PlainDictionary,
+            3 => Self::Rle,
+            4 => Self::BitPacked,
+            5 => Self::DeltaBinaryPacked,
+            6 => Self::DeltaLengthByteArray,
+            7 => Self::DeltaByteArray,
+            8 => Self::RleDictionary,
+            9 => Self::ByteStreamSplit,
+            10 => Self::Alp,
+            _ => return None,
+        })
+    }
 }
 
 /// The set of bits an [`Encodings`] may hold: one for each encoding the format defines.

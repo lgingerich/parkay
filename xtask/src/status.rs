@@ -32,6 +32,7 @@ pub(crate) fn status() {
     for (bench, label) in [
         (BenchTarget::Metadata, "ref meta:"),
         (BenchTarget::Thrift, "ref thrift:"),
+        (BenchTarget::Column, "ref column:"),
     ] {
         println!(
             "{label:<11} {}",

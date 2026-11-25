@@ -56,13 +56,19 @@ pub enum BenchTarget {
     Metadata,
     /// Thrift compact-protocol reader kernel benchmarks (`benches/thrift.rs`).
     Thrift,
+    /// Reading column chunks into caller buffers (`benches/column.rs`).
+    Column,
 }
 
 impl BenchTarget {
+    /// Every bench target.
+    pub const ALL: [Self; 3] = [Self::Metadata, Self::Thrift, Self::Column];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Metadata => "metadata",
             Self::Thrift => "thrift",
+            Self::Column => "column",
         }
     }
 
@@ -70,9 +76,21 @@ impl BenchTarget {
         matches!(self, Self::Thrift)
     }
 
+    /// The prefix this target's benchmark groups carry, which is how a saved benchmark
+    /// is told apart from another target's. `metadata` groups carry none.
+    const fn group_prefix(self) -> &'static str {
+        match self {
+            Self::Metadata => "",
+            Self::Thrift => "thrift_",
+            Self::Column => "column_",
+        }
+    }
+
     pub fn from_benchmark_name(name: &str) -> Self {
-        if name.starts_with("thrift_") {
+        if name.starts_with(Self::Thrift.group_prefix()) {
             Self::Thrift
+        } else if name.starts_with(Self::Column.group_prefix()) {
+            Self::Column
         } else {
             Self::Metadata
         }
@@ -83,6 +101,7 @@ impl BenchTarget {
         match self {
             Self::Metadata => "cargo xtask bench --reference",
             Self::Thrift => "cargo xtask bench --reference --bench thrift",
+            Self::Column => "cargo xtask bench --reference --bench column",
         }
     }
 }
@@ -552,7 +571,7 @@ pub fn baseline_dirs(criterion: &Path, selection: Baselines<'_>) -> Vec<PathBuf>
 
 /// Builds a Criterion regex from comma-separated `--entry` (group) and `--workload`
 /// names, matched whole. Under `thrift`, `--entry medium` matches both `medium` and
-/// `thrift_medium`.
+/// `thrift_medium`; under `column`, a name matches with or without `column_`.
 pub fn filter_regex(
     entries: Option<&str>,
     workloads: Option<&str>,
@@ -570,10 +589,10 @@ pub fn filter_regex(
         }
         Ok(format!("(?:{})", names.join("|")))
     };
-    let entry_prefix = if bench == BenchTarget::Thrift {
-        "(?:thrift_)?"
-    } else {
-        ""
+    let entry_prefix = match bench {
+        BenchTarget::Metadata => "",
+        BenchTarget::Thrift => "(?:thrift_)?",
+        BenchTarget::Column => "(?:column_)?",
     };
     match (entries, workloads) {
         (Some(entries), Some(workloads)) => Ok(Some(format!(
