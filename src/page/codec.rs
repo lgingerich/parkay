@@ -127,8 +127,9 @@ fn decompress_snappy(
 }
 
 fn decompress_lz4_block(input: &[u8], output: &mut [u8]) -> Option<usize> {
-    // `lzzzz::lz4::decompress` wraps `LZ4_decompress_safe` and casts slice lengths to
-    // `c_int` directly without checking.
+    // `lzzzz::lz4::decompress` wraps `LZ4_decompress_safe` (which validates all input
+    // and output bounds, including rejecting empty `input`) but casts slice lengths to
+    // `c_int` without checking `i32::MAX`.
     if i32::try_from(input.len()).is_err() || i32::try_from(output.len()).is_err() {
         return None;
     }
@@ -140,17 +141,13 @@ fn decompress_lz4_raw(
     output: &mut [u8],
     codec: CompressionCodec,
 ) -> Result<(), PageError> {
-    let failed = PageError::Decompression { codec };
-    if input.is_empty() {
-        return Err(failed);
-    }
     match decompress_lz4_block(input, output) {
         Some(written) if written == output.len() => Ok(()),
         Some(written) => Err(PageError::DecompressedSize {
             expected: u32::try_from(output.len()).unwrap_or(u32::MAX),
             found: written as u64,
         }),
-        None => Err(failed),
+        None => Err(PageError::Decompression { codec }),
     }
 }
 
@@ -207,10 +204,8 @@ fn try_decompress_hadoop(input: &[u8], output: &mut [u8]) -> Result<(), HadoopEr
             let Some(block) = take_hadoop_block(&mut src) else {
                 return Err(HadoopError::Malformed);
             };
-            if !block.is_empty() {
-                let Some(0) = decompress_lz4_block(block, &mut []) else {
-                    return Err(HadoopError::Malformed);
-                };
+            if !block.is_empty() && block != [0] {
+                return Err(HadoopError::Malformed);
             }
             continue;
         }

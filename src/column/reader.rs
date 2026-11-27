@@ -190,29 +190,24 @@ impl ColumnReader {
                     }
                 }
                 PageBody::Compressed { size } => {
-                    // `wanted` is the whole page only when none of it has been read or
-                    // skipped and the batch has room for all of it. The decompressed
-                    // page is then exactly the bytes the output wants, so it is
-                    // decompressed straight there.
-                    // Note: measured, not assumed. Against always going through the
-                    // scratch, this is 2% faster on values Snappy shrinks and 2.5 times
-                    // faster on values it cannot, where decompressing is nearly a copy
-                    // (`docs/perf/column-read.md`).
-                    let direct = wanted == self.page_value_count;
-                    if self
-                        .read_compressed(bytes, codecs, out, size, direct)?
-                        .is_none()
-                    {
+                    let Some(body) = bytes.from(self.position).get(..size as usize) else {
                         break Stopped::MissingBytes {
                             start: self.position,
                             end: self.position + u64::from(size),
                         };
-                    }
-                    if direct {
-                        let page_size = self.page_value_count as usize * value_size;
-                        out = &mut out[page_size..];
+                    };
+                    let page_size = self.page_value_count as usize * value_size;
+                    // `wanted` is the whole page only when none of it has been read or
+                    // skipped and the batch has room for all of it. The decompressed
+                    // page is then exactly the bytes the output wants, so it is
+                    // decompressed straight there (`docs/perf/column-read.md`).
+                    if wanted == self.page_value_count {
+                        let (dest, rest) = out.split_at_mut(page_size);
+                        self.decompress_page(codecs, body, Some(dest), page_size, size)?;
+                        out = rest;
                         wanted
                     } else {
+                        self.decompress_page(codecs, body, None, page_size, size)?;
                         continue;
                     }
                 }
@@ -236,22 +231,19 @@ impl ColumnReader {
         })
     }
 
-    /// Decompresses the current page's body straight into `out` (when `direct`) or into
-    /// `self.scratch`. Returns `None` if `bytes` does not hold all `size` bytes yet.
-    fn read_compressed(
+    /// Decompresses `body` straight into `direct_dest`, or into `self.scratch` when
+    /// `direct_dest` is `None`, then advances `self.position` past the compressed page.
+    fn decompress_page(
         &mut self,
-        bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
-        out: &mut [u8],
-        size: u32,
-        direct: bool,
-    ) -> Result<Option<()>, ReadError> {
-        let Some(body) = bytes.from(self.position).get(..size as usize) else {
-            return Ok(None);
-        };
-        let page_size = self.page_value_count as usize * self.value_size as usize;
-        let dest = if direct {
-            &mut out[..page_size]
+        body: &[u8],
+        direct_dest: Option<&mut [u8]>,
+        page_size: usize,
+        compressed_size: u32,
+    ) -> Result<(), ReadError> {
+        let direct = direct_dest.is_some();
+        let dest = if let Some(dest) = direct_dest {
+            dest
         } else {
             if self.scratch.len() < page_size {
                 self.scratch.resize(page_size, 0);
@@ -265,8 +257,8 @@ impl ColumnReader {
         if !direct {
             self.page_body = PageBody::Scratch;
         }
-        self.position += u64::from(size);
-        Ok(Some(()))
+        self.position += u64::from(compressed_size);
+        Ok(())
     }
 
     /// Passes over up to `row_count` rows without decoding them.
