@@ -120,6 +120,9 @@ fn decompress_snappy(
             found: found as u64,
         });
     }
+    // `snap::raw::Decoder::decompress` is pure Rust and bounds-checks both `input` and
+    // `output` internally (it has no unchecked mode or bounds-check flag), so no extra
+    // slice/length guard is needed here.
     match decoder.decompress(input, output) {
         Ok(written) if written == output.len() => Ok(()),
         Ok(_) | Err(_) => Err(failed),
@@ -127,9 +130,12 @@ fn decompress_snappy(
 }
 
 fn decompress_lz4_block(input: &[u8], output: &mut [u8]) -> Option<usize> {
-    // `lzzzz::lz4::decompress` wraps `LZ4_decompress_safe` (which validates all input
-    // and output bounds, including rejecting empty `input`) but casts slice lengths to
-    // `c_int` without checking `i32::MAX`.
+    // `lzzzz::lz4::decompress` calls C `LZ4_decompress_safe` (never the deprecated
+    // unchecked `LZ4_decompress_fast`; `lzzzz` exposes no unchecked decode mode).
+    // `LZ4_decompress_safe` bounds-checks both `input` and `output` and rejects
+    // `input.is_empty()`, so we do not duplicate those checks here. However, `lzzzz`
+    // casts slice lengths with `as c_int` without checking `i32::MAX`, so these two
+    // `i32::try_from` checks are our sole guard against length truncation.
     if i32::try_from(input.len()).is_err() || i32::try_from(output.len()).is_err() {
         return None;
     }
@@ -141,6 +147,7 @@ fn decompress_lz4_raw(
     output: &mut [u8],
     codec: CompressionCodec,
 ) -> Result<(), PageError> {
+    // No separate `input.is_empty()` check: `LZ4_decompress_safe` rejects `srcSize == 0`.
     match decompress_lz4_block(input, output) {
         Some(written) if written == output.len() => Ok(()),
         Some(written) => Err(PageError::DecompressedSize {
@@ -189,6 +196,8 @@ fn try_decompress_hadoop(input: &[u8], output: &mut [u8]) -> Result<(), HadoopEr
         };
         let chunk_uncompressed = u32::from_be_bytes(*uncompressed_bytes) as usize;
         src = after_chunk_size;
+        // Proves `written + chunk_uncompressed <= output.len()`, so every sub-block
+        // slice `&mut output[written..written + chunk_left]` below stays in bounds.
         if chunk_uncompressed > output.len() - written {
             if let Some((block_size_bytes, after_block_size)) = src.split_first_chunk::<4>()
                 && u32::from_be_bytes(*block_size_bytes) as usize == after_block_size.len()
@@ -277,9 +286,15 @@ fn decompress_zstd(
     let failed = PageError::Decompression {
         codec: CompressionCodec::Zstd,
     };
+    // `ZSTD_decompressDCtx` treats a 0-byte input as 0 frames and returns `Ok(0)`,
+    // which would accept an empty page with no Zstd frame.
     if input.is_empty() {
         return Err(failed);
     }
+    // `DCtx::decompress` calls C `ZSTD_decompressDCtx` with `usize`/`size_t` capacities:
+    // `libzstd` bounds-checks both `input` and `output` internally (no `i32::MAX`
+    // truncation hazard, and frame content checksums stay enabled by default), so no
+    // extra length/bounds guard is needed here.
     match decoder.decompress(output, input) {
         Ok(written) if written == output.len() => Ok(()),
         Ok(written) => Err(PageError::DecompressedSize {

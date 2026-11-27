@@ -44,6 +44,8 @@ pub(crate) struct Frame {
 ///
 /// Returns [`PageError::Checksum`] if the computed CRC-32 differs from `expected`.
 pub(crate) fn verify_checksum(body: &[u8], expected: u32) -> Result<(), PageError> {
+    // `crc32fast::hash` takes a plain byte slice and handles any length and alignment
+    // internally, so no caller-side length or alignment guard is needed.
     let found = crc32fast::hash(body);
     if found != expected {
         return Err(PageError::Checksum { expected, found });

@@ -148,6 +148,9 @@ impl ColumnReader {
         if needed > found {
             return Err(ReadError::OutputTooSmall { needed, found });
         }
+        // The check above proves `batch_start + batch_size <= output.values.len()` once
+        // for the whole call; every `out.split_at_mut` in the loop then advances `out`
+        // with a single bounds check instead of double-slicing (`out[..n]` + `out[n..]`).
         let batch_start = output.row_count as usize * value_size;
         let batch_size = row_count as usize * value_size;
         let mut out = &mut output.values[batch_start..batch_start + batch_size];
@@ -175,6 +178,10 @@ impl ColumnReader {
             let wanted = (row_count - rows).min(self.page_value_count_left);
             let count = match self.page_body {
                 PageBody::Stored => {
+                    // When `page_crc` is `None` (no header CRC, verification disabled, or
+                    // batches after the first on a page), `read_stored` performs the sole
+                    // slice check on `bytes`. When `Some`, the whole page is sliced once
+                    // for CRC before `read_stored` copies the requested slice.
                     if let Some(expected) = self.page_crc {
                         let page_size = self.page_value_count as usize * value_size;
                         let Some(body) = bytes.from(self.page_body_offset).get(..page_size) else {
@@ -198,6 +205,9 @@ impl ColumnReader {
                     copied
                 }
                 PageBody::Compressed { size } => {
+                    // Slice the compressed page once and pass that exact slice to both
+                    // CRC verification and the codec (`decompress_page`), which rely on
+                    // `crc32fast` and each codec for inner bounds checks.
                     let Some(body) = bytes.from(self.position).get(..size as usize) else {
                         break Stopped::MissingBytes {
                             start: self.position,
