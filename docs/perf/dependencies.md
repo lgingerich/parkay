@@ -11,7 +11,7 @@ Each crate is added to `Cargo.toml` only when the code that needs it is built. C
 | LZ4 | `lzzzz` (`liblz4`) | Paired 6-round benchmarks on `int32_lz4_raw` and `int32_lz4_raw_random` ([`column-read.md`](column-read.md)) beat `lz4_flex` default/pointer mode by 27.5–27.6% on compressible pages (~41–42% faster than `lz4_flex` `safe-decode`) and 21.8% on incompressible `read_wide` (50.09 GiB/s). Uses `LZ4_decompress_safe` (full bounds checking) with plain C compiled via `cc`, matching `zstd-sys`. |
 | UTF-8 validation | `simdutf8` | Level with the C++ library and several times faster than `std` in bulk. |
 | Dictionary hashing | `foldhash` with `hashbrown` | Fastest or level on real columns, and robust on adversarial integer patterns where simpler hashes collapsed. |
-| CRC-32 | `crc32fast` | Fastest at typical page sizes; runs at roughly memory-copy speed. |
+| CRC-32 | `crc32fast` | Zero runtime deps; quick paired 6-round benchmark on `int32_crc` ([`column-read.md`](column-read.md)) beat `crc-fast 1.10.0` by 16–17% end to end (110–121 GiB/s marginal CRC rate; 1.5–2.3% overhead on LZ4 raw, ~0% on Zstd). |
 | Explicit SIMD *(only if justified by profiles)* | `fearless_simd` | Chosen directly for safe dispatch, portable vectors, and safe intrinsics; verify exact operation coverage if/when explicit SIMD is needed. |
 
 Chosen without a comparison (off the hot path or rarely used): `xxhash-rust` for Bloom filters (algorithm fixed by the Parquet spec), `flate2` with `zlib-rs` for gzip, and `brotli`.

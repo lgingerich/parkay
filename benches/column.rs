@@ -11,10 +11,13 @@
 //! [`BATCH_ROW_COUNT`] rows into one reused buffer, as a scan does.
 //!
 //! Workloads, per corpus entry:
-//! - `read`: `ColumnReader::read`, chunk after chunk.
+//! - `read`: `ColumnReader::read`, chunk after chunk (default options: CRCs verified
+//!   when present).
 //! - `read_wide`: the same in batches of [`BATCH_ROW_COUNT_WIDE`] rows, which hold
 //!   several pages of the default size. A compressed page is then decompressed straight
 //!   into the batch; in `read` it goes through the reader's scratch first.
+//! - `read_no_crc`, `read_wide_no_crc`, on CRC-stamped entries: the same with
+//!   `ReadOptions::new().with_verify_checksums(false)`.
 //! - `skip`: `ColumnReader::skip` over every row. Only page headers are read, so this
 //!   is what finding the pages costs.
 //! - `arrow_read`, `arrow_read_wide`, `arrow_skip`: arrow-rs's column reader doing the
@@ -104,9 +107,15 @@ impl<'a> Case<'a> {
         let mut codecs = Codecs::new();
         let mut batch = case.batch(BATCH_ROW_COUNT);
         let mut decoded_bytes = Vec::with_capacity(decoded_size);
-        case.read(&mut reader, &mut codecs, &mut batch, |decoded| {
-            decoded_bytes.extend_from_slice(decoded);
-        });
+        case.read(
+            &mut reader,
+            &mut codecs,
+            &mut batch,
+            ReadOptions::new(),
+            |decoded| {
+                decoded_bytes.extend_from_slice(decoded);
+            },
+        );
         assert_eq!(decoded_bytes.len(), decoded_size);
         case.values = decoded_bytes;
         case
@@ -124,12 +133,13 @@ impl<'a> Case<'a> {
         reader: &mut ColumnReader,
         codecs: &mut Codecs,
         batch: &mut [u8],
+        options: ReadOptions,
         mut seen: impl FnMut(&[u8]),
     ) {
         let bytes = ChunkBytes::new(self.file, 0);
         let batch_row_count = u32::try_from(batch.len() / self.value_size).unwrap();
         for chunk in &self.chunks {
-            reader.begin(chunk, &Limits::new(), ReadOptions::new());
+            reader.begin(chunk, &Limits::new(), options);
             loop {
                 let mut output = ColumnOutput::new(batch);
                 let progress = reader
@@ -293,11 +303,31 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
             let mut codecs = Codecs::new();
             let mut batch = case.batch(batch_row_count);
             b.iter(|| {
-                case.read(&mut reader, &mut codecs, &mut batch, |decoded| {
-                    black_box(decoded);
-                });
+                case.read(
+                    &mut reader,
+                    &mut codecs,
+                    &mut batch,
+                    ReadOptions::new(),
+                    |decoded| {
+                        black_box(decoded);
+                    },
+                );
             });
         });
+        if fixture.has_crc {
+            let no_crc = ReadOptions::new().with_verify_checksums(false);
+            group.bench_function(format!("{workload}_no_crc"), |b| {
+                let case = case();
+                let mut reader = ColumnReader::new();
+                let mut codecs = Codecs::new();
+                let mut batch = case.batch(batch_row_count);
+                b.iter(|| {
+                    case.read(&mut reader, &mut codecs, &mut batch, no_crc, |decoded| {
+                        black_box(decoded);
+                    });
+                });
+            });
+        }
         group.bench_function(format!("arrow_{workload}"), |b| {
             let case = case();
             if case.value_size == 4 {

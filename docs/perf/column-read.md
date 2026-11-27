@@ -1,6 +1,6 @@
 # Reading a column chunk: sketch and measurements
 
-> **Status (2026-11-27):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required PLAIN values, uncompressed and compressed with Snappy, Zstd, and LZ4 raw. Everything else is still a hypothesis. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
+> **Status (2026-11-27):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required PLAIN values, uncompressed and compressed with Snappy, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums. Everything else is still a hypothesis. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
 
 Reading is sans-I/O, so network and storage cost is the caller's: the number of ranges it fetches. The core spends memory and CPU.
 
@@ -53,7 +53,7 @@ Relations, not absolute times, as for opening a file:
 
 ## Fixtures
 
-The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, and `int32_lz4_raw` and `int32_lz4_raw_random`. Planned, each written by arrow-rs outside the timed region: V1 and V2 pages; nulls at none, sparse, half, and dense; dictionaries that fill a power-of-two width and that do not, in cache and out of it; short and long strings.
+The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, and CRC-stamped `int32_crc`, `int32_lz4_raw_crc`, and `int32_zstd_crc`. Planned, each written by arrow-rs outside the timed region: V1 and V2 pages; nulls at none, sparse, half, and dense; dictionaries that fill a power-of-two width and that do not, in cache and out of it; short and long strings.
 
 ## Measurements
 
@@ -150,3 +150,35 @@ Initial measurement (`col-codecs1`) with pure-Rust `zrip` 0.8.25 put `int32_zstd
 | `int32_zstd_random` | `read_wide` | 2.936 ms ± 0.6% | 1.172 ms ± 0.5% | **-60.0% faster** | — | — |
 
 - **Switched Zstd to `zstd` (`libzstd`).** C `zstd` flips `int32_zstd` from 0.89x to **1.03x vs `arrow-rs`**, unlocks the 2.51x direct-to-output win on incompressible `int32_zstd_random/read_wide` (53.33 GiB/s), and lets every compressed codec share one slice-based `Codecs::decompress` path.
+
+### Page CRC-32 checksums (`crc32fast`) (2026-11-27)
+
+Run `crc-check1` confirmed zero regression on non-CRC files (`column_int32/read` 937.13 µs ± 0.2%, `column_int32_small_pages/read` 1.700 ms ± 0.3%, `column_int32_lz4_raw/read` 15.608 ms ± 0.2%).
+
+Run `crc-on-off` (0.0% `scan` CI across all three entries) measured full roundtrip reads on 64 MiB CRC-stamped fixtures (`int32_crc`, `int32_lz4_raw_crc`, `int32_zstd_crc`, 80 KiB default pages) with `ReadOptions::verify_checksums` on vs off:
+
+| Entry | Workload | CRC on (default) | CRC off (`_no_crc`) | Marginal CRC cost |
+|---|---|---|---|---|
+| `int32_crc` | `read` | 1.467 ms ± 0.4% (42.61 GiB/s) | 950.91 µs ± 0.1% (65.73 GiB/s) | +516 µs (+54.3%, ~121 GiB/s) |
+| `int32_crc` | `read_wide` | 1.507 ms ± 0.1% (41.46 GiB/s) | 938.99 µs ± 0.1% (66.56 GiB/s) | +568 µs (+60.5%, ~110 GiB/s) |
+| `int32_lz4_raw_crc` | `read` | 16.064 ms ± 0.6% (3.89 GiB/s) | 15.709 ms ± 0.1% (3.98 GiB/s) | +355 µs (+2.3%) |
+| `int32_lz4_raw_crc` | `read_wide` | 15.332 ms ± 0.1% (4.08 GiB/s) | 15.105 ms ± 0.1% (4.14 GiB/s) | +227 µs (+1.5%) |
+| `int32_zstd_crc` | `read` | 46.132 ms ± 0.2% (1.35 GiB/s) | 46.124 ms ± 0.2% (1.36 GiB/s) | +8 µs (+0.02%, noise) |
+| `int32_zstd_crc` | `read_wide` | 45.793 ms ± 0.1% (1.36 GiB/s) | 45.719 ms ± 0.1% (1.37 GiB/s) | +74 µs (+0.16%) |
+
+- **Compressed columns pay 0–2.3% for CRC verification.** Even next to LZ4 raw at 4.0 GiB/s, verifying per-page CRCs adds only 1.5–2.3% end to end; next to Zstd it is indistinguishable from noise.
+- **Uncompressed CRC-stamped columns stay above 41 GiB/s** (+516–568 µs over the 66 GiB/s copy floor — a marginal hash rate of ~110–121 GiB/s, because the CRC pass brings each 80 KiB page into cache ahead of the copy), and callers can turn it off per chunk via `ReadOptions::with_verify_checksums(false)`.
+- **Skipping never hashes page bodies:** `skip` took 34.67–37.49 µs across all three CRC-stamped entries.
+
+#### `crc32fast` 1.5.6 vs `crc-fast` 1.10.0 (quick paired 6-round run `crc32fast-vs-crc-fast`)
+
+Paired 6-round `--quick` comparison (`a` = `crc32fast 1.5.6`, `b` = `crc-fast 1.10.0` `Crc32IsoHdlc`, 0.0–0.1% `scan` control drift, `p <= 0.05` sign test):
+
+| Entry | Workload | `crc32fast` 1.5.6 (`.a`) | `crc-fast` 1.10.0 (`.b`) | Change |
+|---|---|---|---|---|
+| `int32_crc` | `read` | **1.533 ms ± 0.2%** (40.76 GiB/s) | 1.800 ms ± 1.3% (34.72 GiB/s) | +17.3% slower |
+| `int32_crc` | `read_wide` | **1.516 ms ± 0.2%** (41.23 GiB/s) | 1.759 ms ± 1.2% (35.52 GiB/s) | +16.1% slower |
+| `int32_lz4_raw_crc` | `read` | 16.939 ms ± 1.9% (3.69 GiB/s) | 16.487 ms ± 1.2% (3.79 GiB/s) | -2.6% faster |
+| `int32_lz4_raw_crc` | `read_wide` | 16.225 ms ± 2.2% (3.85 GiB/s) | 16.234 ms ± 1.7% (3.85 GiB/s) | +0.1% (`~`) |
+
+- **Kept `crc32fast 1.5.6`.** On uncompressed 80 KiB pages (`int32_crc`, where CRC dominates the difference), `crc32fast 1.5.6` is 16–17% faster end to end than `crc-fast 1.10.0` (~1.5x faster on the CRC pass itself) with zero transitive runtime dependencies (`crc-fast` pulls 5 extra crates).
