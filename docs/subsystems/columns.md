@@ -13,11 +13,13 @@ The phase is built in small increments. Each one is profiled and measured agains
 | Page-header decoder (`src/page/wire/`), for every page type | Built |
 | Page framing checks: sizes, value counts, a page inside its chunk, `Limits::page_size_max` | Built |
 | Reading and skipping required `INT32`, `INT64`, `FLOAT`, `DOUBLE`, PLAIN and uncompressed, version 1 and 2 pages | Built, at the copy floor |
+| Snappy, behind the one codec interface, with `Codecs`; a page that fits the batch decompressed straight into it; a skipped page never decompressed | Built, at the codec's floor |
+| Compile-time checks that the reader, `Codecs`, and the metadata can move between threads | Built |
 | Short input reported as the byte range still needed | Built |
 | Tests through the public API against arrow-rs (`tests/integration/`), with the output wrapped as an Arrow array without a copy | Built |
-| Benchmark target `column`, against arrow-rs and a copy floor | Built |
+| Benchmark target `column`, against arrow-rs, a copy floor, and a decompression floor | Built |
 | Checksum verification (the checksum is decoded, not checked) | Not built |
-| Codecs and `Codecs`; decompressing into the caller's buffer | Not built: the next increment |
+| Zstd, LZ4 raw, and LZ4 in the Hadoop framing | Not built |
 | Nullable columns: levels to validity | Not built |
 | Byte arrays | Not built |
 | Dictionaries and dictionary codes | Not built |
@@ -43,8 +45,10 @@ The core's read flow for one column chunk, as the code stands:
 let Opened::File { metadata, schema } = open(tail, file_size, &limits, None)? else { /* fetch more */ };
 metadata.extract(&request, &mut facts)?;
 
-// Once per column, reused across chunks and files.
+// Once per column, reused across chunks and files. Owns its scratch memory.
 let mut reader = ColumnReader::new();
+// Decompression state, shared by every column a caller reads one after another.
+let mut codecs = Codecs::new();
 
 // Once per column chunk.
 let chunk = Chunk::new(schema.column(index)?, facts.location(slot)?)?;
@@ -53,10 +57,11 @@ reader.begin(&chunk, &limits);
 
 // Until the chunk ends: decode up to `row_count` rows into the caller's buffers.
 let mut output = ColumnOutput::new(&mut values);
-let progress = reader.read(ChunkBytes::new(bytes, range.start), &mut output, row_count)?;
+let bytes = ChunkBytes::new(fetched, range.start);
+let progress = reader.read(bytes, &mut codecs, &mut output, row_count)?;
 ```
 
-The design adds three things to these calls as the pieces that need them are built: a `Codecs` value passed to `read` and `skip` (decompression state, shared by every column a caller reads one after another), options to `begin`, and the file's writer quirks to `Chunk::new`.
+The design adds two things to these calls as the pieces that need them are built: options to `begin`, and the file's writer quirks to `Chunk::new`.
 
 **No threading in this phase.** The core starts no threads and holds no locks, atomics, or shared state; every call runs to completion on the thread that made it, and the tests and benchmarks of this phase are single-threaded. `ColumnReader` and `Codecs` are plain owned values, so nothing here has to change when a scanner later runs columns on several threads, but no part of that design is taken on now. (`Codecs` is what `docs/design.md` calls the worker context.)
 
@@ -95,7 +100,7 @@ The core never owns its output: it writes into slices the caller provides. Wheth
 
 ## Public API
 
-Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `Chunk`, `ColumnReader` with `begin`, `read`, and `skip`, `ChunkBytes`, `ColumnOutput` holding values only, `Progress` with a row count and the reason a call stopped, and `Limits::page_size_max`.
+Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `Chunk`, `ColumnReader` with `begin`, `read`, and `skip`, `Codecs`, `ChunkBytes`, `ColumnOutput` holding values only, `Progress` with a row count and the reason a call stopped, and `Limits::page_size_max`.
 
 One behaviour is settled by the code and not stated below: `read` fails with `ReadError::OutputTooSmall`, and reads nothing, when the output cannot hold the rows already in it plus the rows asked for. It does not read fewer rows silently.
 
@@ -137,7 +142,7 @@ Behaviours worth stating:
 - **Checksums.** CRC-32 of the page bytes as stored, verified by default when the header carries one.
 - **V1 pages** are decompressed whole; the levels are length-prefixed inside. **V2 pages** store levels uncompressed in front of the values, so levels are read in place and only the values are decompressed, and only if `is_compressed` says so.
 - **Decompression.** One internal call per codec, with the codec's context in `Codecs`. The result must be exactly the size the header declared. Uncompressed pages are decoded from the caller's bytes in place.
-  - **Into the caller's buffer where the page is already the output.** A page of a required fixed-width PLAIN column decompresses to exactly the bytes the output wants. When a batch has room for the whole page, it is decompressed straight into the output and the copy out of scratch never happens. A page that does not fit what is left of the batch, or that needs decoding after decompression (levels, dictionary indices, byte arrays), goes through the reader's scratch.
+  - **Into the caller's buffer where the page is already the output.** A page of a required fixed-width PLAIN column decompresses to exactly the bytes the output wants. When a batch has room for the whole page, it is decompressed straight into the output and the copy out of scratch never happens. A page that does not fit what is left of the batch, or that needs decoding after decompression (levels, dictionary indices, byte arrays), goes through the reader's scratch. Measured against sending every page through the scratch, this saves up to 2% of a Snappy read on values that compress, where the copy it avoids is small beside the decompression, and makes the read 2.5 times faster on values that do not compress, where decompression is itself close to a copy ([`column-read.md`](../perf/column-read.md)). The second case is why the path is kept. A page of the writers' default 20,000 rows fits only a batch larger than that, so the common batch of 8,192 rows always takes the scratch.
   - `zrip` (zstd) decompresses in one call and reuses a context, but appends to a `Vec<u8>` rather than writing a slice. `snap` and `lz4_flex` write into an initialized slice. The scratch is therefore a `Vec<u8>` kept at its high-water size: zstd appends into its cleared capacity, the others write into its initialized prefix, and neither zero-fills in steady state.
   - This phase: uncompressed, Snappy, Zstd, LZ4 raw, and LZ4 in the older Hadoop framing. Gzip and Brotli come in Step 4; LZO is unsupported.
 - **Writer quirks**, identified once per file from `created_by`: parquet-mr before PARQUET-816 under-reported chunk length, so the chunk's range is padded by up to 100 bytes, never past the end of the file.

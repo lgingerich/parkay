@@ -764,7 +764,8 @@ pub enum Role {
     Parkay,
     /// Another reader doing the same work (`arrow_*`): saved once with `--reference`.
     Reference,
-    /// A hardware floor (`memcpy`): context, saved with the reference.
+    /// A floor no reader can beat (`memcpy`, or `decompress` for a codec's own speed):
+    /// context, saved with the reference.
     Floor,
     /// `scan`: a compute-bound floor that runs in every run as the control for drift.
     Control,
@@ -777,7 +778,7 @@ impl Role {
             Self::Reference
         } else if workload == CONTROL {
             Self::Control
-        } else if workload == "memcpy" {
+        } else if workload == "memcpy" || workload == "decompress" {
             Self::Floor
         } else {
             Self::Parkay

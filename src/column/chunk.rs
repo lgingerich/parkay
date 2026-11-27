@@ -3,7 +3,8 @@
 use std::ops::Range;
 
 use super::errors::{ChunkError, Unsupported};
-use crate::metadata::{CompressionCodec, Location, Node, PhysicalType};
+use crate::metadata::{Location, Node, PhysicalType};
+use crate::page::Codec;
 
 /// One column chunk to read: where its bytes are and what they hold.
 ///
@@ -15,6 +16,7 @@ pub struct Chunk {
     size: u64,
     value_count: u64,
     value_size: u32,
+    codec: Codec,
 }
 
 impl Chunk {
@@ -49,25 +51,23 @@ impl Chunk {
                 )));
             }
         };
-        let codec = location.codec();
-        match codec {
-            CompressionCodec::Uncompressed => {}
-            CompressionCodec::Snappy
-            | CompressionCodec::Gzip
-            | CompressionCodec::Lzo
-            | CompressionCodec::Brotli
-            | CompressionCodec::Lz4
-            | CompressionCodec::Zstd
-            | CompressionCodec::Lz4Raw => {
-                return Err(ChunkError::Unsupported(Unsupported::Codec(codec)));
-            }
-        }
+        let Some(codec) = Codec::of(location.codec()) else {
+            return Err(ChunkError::Unsupported(Unsupported::Codec(
+                location.codec(),
+            )));
+        };
         Ok(Self {
             start: location.start(),
             size: location.compressed_size(),
             value_count: location.value_count(),
             value_size,
+            codec,
         })
+    }
+
+    /// How the chunk's pages are compressed.
+    pub(super) const fn codec(&self) -> Codec {
+        self.codec
     }
 
     /// The chunk's bytes in the file: the range a caller fetches to read it.
@@ -90,5 +90,99 @@ impl Chunk {
     #[must_use]
     pub const fn value_size(&self) -> u32 {
         self.value_size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Limits;
+    use crate::metadata::{
+        ChunkFacts, ChunkSlot, Columns, CompressionCodec, Opened, Request, open,
+    };
+    use crate::thrift::ElementType;
+    use crate::thrift::test_support::{Value, encoded};
+
+    fn minimal_file_with_codec(codec_code: i32) -> Vec<u8> {
+        let root = Value::Struct(vec![
+            (4, Value::Binary(b"schema".to_vec())),
+            (5, Value::I32(1)),
+        ]);
+        let leaf = Value::Struct(vec![
+            (1, Value::I32(1)), // INT32
+            (3, Value::I32(0)), // REQUIRED
+            (4, Value::Binary(b"a".to_vec())),
+        ]);
+        let column_meta = Value::Struct(vec![
+            (1, Value::I32(1)),
+            (2, Value::List(ElementType::I32, vec![Value::I32(0)])),
+            (
+                3,
+                Value::List(ElementType::Binary, vec![Value::Binary(b"a".to_vec())]),
+            ),
+            (4, Value::I32(codec_code)),
+            (5, Value::I64(10)),
+            (6, Value::I64(40)),
+            (7, Value::I64(40)),
+            (9, Value::I64(4)),
+        ]);
+        let column_chunk = Value::Struct(vec![(2, Value::I64(0)), (3, column_meta)]);
+        let row_group = Value::Struct(vec![
+            (1, Value::List(ElementType::Struct, vec![column_chunk])),
+            (2, Value::I64(40)),
+            (3, Value::I64(10)),
+        ]);
+        let footer = encoded(&Value::Struct(vec![
+            (1, Value::I32(2)),
+            (2, Value::List(ElementType::Struct, vec![root, leaf])),
+            (3, Value::I64(10)),
+            (4, Value::List(ElementType::Struct, vec![row_group])),
+        ]));
+        let mut file = Vec::new();
+        file.extend_from_slice(b"PAR1");
+        file.extend_from_slice(&[0_u8; 40]);
+        file.extend_from_slice(&footer);
+        file.extend_from_slice(&u32::try_from(footer.len()).unwrap().to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    }
+
+    #[test]
+    fn unsupported_codecs_and_group_nodes_are_rejected() {
+        let cases = [
+            (2, CompressionCodec::Gzip),
+            (3, CompressionCodec::Lzo),
+            (4, CompressionCodec::Brotli),
+            (5, CompressionCodec::Lz4),
+            (6, CompressionCodec::Zstd),
+            (7, CompressionCodec::Lz4Raw),
+        ];
+        for (code, codec) in cases {
+            let file = minimal_file_with_codec(code);
+            let Opened::File { metadata, schema } =
+                open(&file, file.len() as u64, &Limits::new(), None).unwrap()
+            else {
+                panic!("the whole file was given");
+            };
+            let schema = schema.unwrap();
+            let mut facts = ChunkFacts::new();
+            let request = Request::new(Columns::All, 0..1).with_location();
+            metadata.extract(&request, &mut facts).unwrap();
+            let location = facts
+                .location(ChunkSlot {
+                    row_group: 0,
+                    column: 0,
+                })
+                .unwrap();
+            assert_eq!(
+                Chunk::new(schema.column(0).unwrap(), location),
+                Err(ChunkError::Unsupported(Unsupported::Codec(codec))),
+                "{codec:?}"
+            );
+            assert_eq!(
+                Chunk::new(schema.node(0).unwrap(), location),
+                Err(ChunkError::NotAColumn)
+            );
+        }
     }
 }

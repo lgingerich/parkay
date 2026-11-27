@@ -4,6 +4,7 @@ use std::fmt;
 
 use thiserror::Error;
 
+use crate::metadata::CompressionCodec;
 use crate::thrift::ThriftError;
 
 /// The page header structure an error concerns, named as in `parquet.thrift`.
@@ -117,6 +118,20 @@ pub enum PageError {
         compressed: u32,
         /// The size once decompressed.
         uncompressed: u32,
+    },
+    /// The page's bytes are not well-formed for the chunk's codec.
+    #[error("the page's bytes do not decompress as {codec:?}")]
+    Decompression {
+        /// The codec the chunk's pages are compressed with.
+        codec: CompressionCodec,
+    },
+    /// The page decompresses to another size than its header gives.
+    #[error("the page decompresses to {found} bytes, and its header gives {expected}")]
+    DecompressedSize {
+        /// The decompressed size the header gives.
+        expected: u32,
+        /// The size the compressed bytes state for themselves.
+        found: u64,
     },
     /// A version 2 page's levels, null count, or row count do not fit the page or the
     /// column.

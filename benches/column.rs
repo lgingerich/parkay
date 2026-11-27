@@ -12,14 +12,20 @@
 //!
 //! Workloads, per corpus entry:
 //! - `read`: `ColumnReader::read`, chunk after chunk.
+//! - `read_wide`: the same in batches of [`BATCH_ROW_COUNT_WIDE`] rows, which hold
+//!   several pages of the default size. A compressed page is then decompressed straight
+//!   into the batch; in `read` it goes through the reader's scratch first.
 //! - `skip`: `ColumnReader::skip` over every row. Only page headers are read, so this
 //!   is what finding the pages costs.
-//! - `arrow_read`, `arrow_skip`: arrow-rs's column reader doing the same, with its file
-//!   reader built outside the timed region. The reference; `cargo xtask bench` runs
-//!   them only with `--reference`.
+//! - `arrow_read`, `arrow_read_wide`, `arrow_skip`: arrow-rs's column reader doing the
+//!   same, with its file reader built outside the timed region. The reference;
+//!   `cargo xtask bench` runs them only with `--reference`.
 //! - `memcpy`: copy the decoded bytes, batch by batch, into the same reused buffer. The
 //!   floor: no reader can produce its output faster than it can be written. Saved with
 //!   `--reference`.
+//! - `decompress`, on compressed entries: decompress the same values, compressed in
+//!   blocks of a page each, into one reused buffer. The codec's own speed, which is the
+//!   floor for a compressed column. Saved with `--reference`.
 //! - `scan`: one compute-bound pass over the file. The run's control for CPU clock
 //!   drift.
 // Note: `--files DIR` adds nothing here yet. Reading arbitrary files needs the codecs,
@@ -33,12 +39,12 @@
 use std::hint::black_box;
 use std::sync::OnceLock;
 
-use bench_support::columns::{ColumnFixture, column_fixtures};
+use bench_support::columns::{ColumnFixture, PAGE_ROW_COUNT_DEFAULT, column_fixtures};
 use bench_support::{CONTROL_WORKLOAD, run_control};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
-use parkay::column::{Chunk, ChunkBytes, ColumnOutput, ColumnReader, Stopped};
+use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, Stopped};
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
 use parquet::data_type::{DataType, Int32Type, Int64Type};
@@ -47,6 +53,9 @@ use parquet::file::reader::{FileReader, SerializedFileReader};
 /// Rows per batch: the default of `DataFusion`, and small enough that the batch's buffer stays
 /// in a core's own cache.
 const BATCH_ROW_COUNT: u32 = 8192;
+
+/// Rows per batch of the `_wide` workloads: more than three pages of the default size.
+const BATCH_ROW_COUNT_WIDE: u32 = 65_536;
 
 /// One corpus entry, prepared for every workload.
 struct Case<'a> {
@@ -89,9 +98,11 @@ impl<'a> Case<'a> {
             values: Vec::new(),
             arrow: SerializedFileReader::new(Bytes::copy_from_slice(file)).unwrap(),
         };
-        let mut batch = case.batch();
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        let mut batch = case.batch(BATCH_ROW_COUNT);
         let mut decoded_bytes = Vec::with_capacity(decoded_size);
-        case.read(&mut batch, |decoded| {
+        case.read(&mut reader, &mut codecs, &mut batch, |decoded| {
             decoded_bytes.extend_from_slice(decoded);
         });
         assert_eq!(decoded_bytes.len(), decoded_size);
@@ -99,20 +110,29 @@ impl<'a> Case<'a> {
         case
     }
 
-    /// A buffer for one batch.
-    fn batch(&self) -> Vec<u8> {
-        vec![0; BATCH_ROW_COUNT as usize * self.value_size]
+    /// A buffer for one batch of `row_count` rows.
+    fn batch(&self, row_count: u32) -> Vec<u8> {
+        vec![0; row_count as usize * self.value_size]
     }
 
-    /// Reads every chunk in batches into `batch`, handing each batch's bytes to `seen`.
-    fn read(&self, batch: &mut [u8], mut seen: impl FnMut(&[u8])) {
+    /// Reads every chunk in batches that fill `batch`, handing each batch's bytes to
+    /// `seen`.
+    fn read(
+        &self,
+        reader: &mut ColumnReader,
+        codecs: &mut Codecs,
+        batch: &mut [u8],
+        mut seen: impl FnMut(&[u8]),
+    ) {
         let bytes = ChunkBytes::new(self.file, 0);
-        let mut reader = ColumnReader::new();
+        let batch_row_count = u32::try_from(batch.len() / self.value_size).unwrap();
         for chunk in &self.chunks {
             reader.begin(chunk, &Limits::new());
             loop {
                 let mut output = ColumnOutput::new(batch);
-                let progress = reader.read(bytes, &mut output, BATCH_ROW_COUNT).unwrap();
+                let progress = reader
+                    .read(bytes, codecs, &mut output, batch_row_count)
+                    .unwrap();
                 seen(&batch[..progress.row_count() as usize * self.value_size]);
                 match progress.stopped() {
                     Stopped::Done => {}
@@ -124,14 +144,13 @@ impl<'a> Case<'a> {
     }
 
     /// Skips every row of every chunk, and returns how many rows that was.
-    fn skip(&self) -> u64 {
+    fn skip(&self, reader: &mut ColumnReader, codecs: &mut Codecs) -> u64 {
         let bytes = ChunkBytes::new(self.file, 0);
-        let mut reader = ColumnReader::new();
         let mut row_count = 0;
         for chunk in &self.chunks {
             reader.begin(chunk, &Limits::new());
             loop {
-                let progress = reader.skip(bytes, u32::MAX).unwrap();
+                let progress = reader.skip(bytes, codecs, u32::MAX).unwrap();
                 row_count += u64::from(progress.row_count());
                 if progress.stopped() == Stopped::ChunkEnd {
                     break;
@@ -150,15 +169,15 @@ impl<'a> Case<'a> {
             .unwrap()
     }
 
-    /// Reads every chunk with arrow-rs in batches into `values`, which is emptied for
-    /// each batch and so allocates only for the first.
-    fn arrow_read<T: DataType>(&self, values: &mut Vec<T::T>) {
+    /// Reads every chunk with arrow-rs in batches of `batch_row_count` rows into
+    /// `values`, which is emptied for each batch and so allocates only for the first.
+    fn arrow_read<T: DataType>(&self, values: &mut Vec<T::T>, batch_row_count: u32) {
         for row_group in 0..self.chunks.len() {
             let mut column = get_typed_column_reader::<T>(self.arrow_column(row_group));
             loop {
                 values.clear();
                 let (records, _, _) = column
-                    .read_records(BATCH_ROW_COUNT as usize, None, None, values)
+                    .read_records(batch_row_count as usize, None, None, values)
                     .unwrap();
                 black_box(&*values);
                 if records == 0 {
@@ -188,28 +207,37 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
     let case = || prepared.get_or_init(|| Case::new(file(), fixture.values_size));
     let mut group = c.benchmark_group(format!("column_{}", fixture.name));
     group.throughput(Throughput::Bytes(fixture.values_size as u64));
-    group.bench_function("read", |b| {
-        let case = case();
-        let mut batch = case.batch();
-        b.iter(|| {
-            case.read(&mut batch, |decoded| {
-                black_box(decoded);
+    for (workload, batch_row_count) in [
+        ("read", BATCH_ROW_COUNT),
+        ("read_wide", BATCH_ROW_COUNT_WIDE),
+    ] {
+        group.bench_function(workload, |b| {
+            let case = case();
+            let mut reader = ColumnReader::new();
+            let mut codecs = Codecs::new();
+            let mut batch = case.batch(batch_row_count);
+            b.iter(|| {
+                case.read(&mut reader, &mut codecs, &mut batch, |decoded| {
+                    black_box(decoded);
+                });
             });
         });
-    });
+        group.bench_function(format!("arrow_{workload}"), |b| {
+            let case = case();
+            if case.value_size == 4 {
+                let mut values = Vec::new();
+                b.iter(|| case.arrow_read::<Int32Type>(&mut values, batch_row_count));
+            } else {
+                let mut values = Vec::new();
+                b.iter(|| case.arrow_read::<Int64Type>(&mut values, batch_row_count));
+            }
+        });
+    }
     group.bench_function("skip", |b| {
         let case = case();
-        b.iter(|| black_box(case.skip()));
-    });
-    group.bench_function("arrow_read", |b| {
-        let case = case();
-        if case.value_size == 4 {
-            let mut values = Vec::new();
-            b.iter(|| case.arrow_read::<Int32Type>(&mut values));
-        } else {
-            let mut values = Vec::new();
-            b.iter(|| case.arrow_read::<Int64Type>(&mut values));
-        }
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        b.iter(|| black_box(case.skip(&mut reader, &mut codecs)));
     });
     group.bench_function("arrow_skip", |b| {
         let case = case();
@@ -219,9 +247,31 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
             b.iter(|| black_box(case.arrow_skip::<Int64Type>()));
         }
     });
+    if fixture.snappy {
+        group.bench_function("decompress", |b| {
+            let case = case();
+            // The decoded values, compressed again a page at a time: the same bytes the
+            // file's pages hold, since arrow-rs compresses with the same crate.
+            let page_size = PAGE_ROW_COUNT_DEFAULT * case.value_size;
+            let mut encoder = snap::raw::Encoder::new();
+            let blocks: Vec<(Vec<u8>, usize)> = case
+                .values
+                .chunks(page_size)
+                .map(|page| (encoder.compress_vec(page).unwrap(), page.len()))
+                .collect();
+            let mut decoder = snap::raw::Decoder::new();
+            let mut page = vec![0; page_size];
+            b.iter(|| {
+                for (block, size) in black_box(&blocks) {
+                    decoder.decompress(block, &mut page[..*size]).unwrap();
+                    black_box(&page[..*size]);
+                }
+            });
+        });
+    }
     group.bench_function("memcpy", |b| {
         let case = case();
-        let mut batch = case.batch();
+        let mut batch = case.batch(BATCH_ROW_COUNT);
         b.iter(|| {
             for decoded in black_box(case.values.as_slice()).chunks(batch.len()) {
                 batch[..decoded.len()].copy_from_slice(decoded);

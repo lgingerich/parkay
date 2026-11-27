@@ -31,7 +31,7 @@ cargo xtask bench --bench column --save column-base   # parkay column reads
 ## Measurement logs (current corpus)
 
 - [`data-page-encodings.md`](data-page-encodings.md) — What `Request::with_data_page_encodings` costs, why it is a request of its own, and the decoder's fast path.
-- [`column-read.md`](column-read.md) — Reading a column chunk: the cost sketch written before the code (page framing, decompression, levels, values), then the measurements of each piece as it is built. So far: required PLAIN uncompressed values, at the copy floor.
+- [`column-read.md`](column-read.md) — Reading a column chunk: the cost sketch written before the code (page framing, decompression, levels, values), then the measurements of each piece as it is built. So far: required PLAIN values, uncompressed (at the copy floor) and Snappy-compressed (at the codec's floor).
 
 ## Crate evaluations
 

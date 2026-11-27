@@ -3,11 +3,12 @@
 //!
 //! A caller opens a file and extracts a chunk's [`Location`](crate::metadata::Location)
 //! with [`metadata`](crate::metadata), builds a [`Chunk`] from it, fetches the bytes of
-//! [`Chunk::byte_range`], and reads them with a [`ColumnReader`] into a
-//! [`ColumnOutput`]. Nothing here performs I/O or starts a thread.
+//! [`Chunk::byte_range`], and reads them with a [`ColumnReader`] and a [`Codecs`] into
+//! a [`ColumnOutput`]. Nothing here performs I/O or starts a thread.
 //!
 //! So far this reads required `INT32`, `INT64`, `FLOAT`, and `DOUBLE` columns stored
-//! PLAIN and uncompressed; everything else is reported as [`Unsupported`].
+//! PLAIN, uncompressed or Snappy-compressed; everything else is reported as
+//! [`Unsupported`].
 //!
 //! # How to read this module
 //!
@@ -28,6 +29,21 @@ pub use errors::{ChunkError, ReadError, Unsupported};
 pub use output::{ChunkBytes, ColumnOutput, Progress, Stopped};
 pub use reader::ColumnReader;
 
-// A read error can hold a page error, so the page error types are part of this module's
-// API even though page framing is not.
-pub use crate::page::{PageError, PageStructure};
+// A read takes the decompressors and can fail with a page error, so those types are
+// part of this module's API even though page framing is not.
+pub use crate::page::{Codecs, PageError, PageStructure};
+
+// Nothing a caller holds while reading shares state or is tied to a thread, so a
+// scanner can hand each column chunk to any thread without the core changing. These
+// fail to compile if a type stops being movable or shareable between threads.
+const _: () = {
+    const fn movable_and_shareable<T: Send + Sync>() {}
+    movable_and_shareable::<Chunk>();
+    movable_and_shareable::<ColumnReader>();
+    movable_and_shareable::<Codecs>();
+    movable_and_shareable::<Progress>();
+    movable_and_shareable::<crate::Limits>();
+    movable_and_shareable::<crate::metadata::Metadata>();
+    movable_and_shareable::<crate::metadata::Schema>();
+    movable_and_shareable::<crate::metadata::ChunkFacts>();
+};

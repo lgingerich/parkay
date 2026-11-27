@@ -62,7 +62,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 
 ### Reader
 - **Metadata *(built)*:** Lazy footer directory, exact-size owned footer, reusable `Schema`, batched `Metadata::extract()` into caller-owned `ChunkFacts`, standalone Thrift compact reader ([`metadata.md`](subsystems/metadata.md), [`thrift.md`](subsystems/thrift.md)).
-- **Column reads *(in progress)*:** Page framing and a column reader that writes Arrow's physical layout into caller-owned byte buffers; required PLAIN uncompressed fixed-width columns are read so far ([`columns.md`](subsystems/columns.md)).
+- **Column reads *(in progress)*:** Page framing and a column reader that writes Arrow's physical layout into caller-owned byte buffers; required PLAIN fixed-width columns, uncompressed or Snappy-compressed, are read so far ([`columns.md`](subsystems/columns.md)).
 - **Predicates & selection:** Closed single-column predicate set (compare, range, set, null) evaluated on dictionary codes once per dictionary and on runs once per run; multi-column expressions run in the caller (optionally via lockstep block-synchronous scan on small column groups). Filter columns emit a **bitmask** row selection; non-filter columns choose skip vs. decode-then-compact per page from density and run count.
 - **Output levels (one decode path):**
   1. *Encoded blocks:* borrowed runs / bit-packed groups / plain slices (internal base layer, not public in v1).

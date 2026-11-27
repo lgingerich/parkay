@@ -10,14 +10,18 @@
 //! - `header.rs`: what a page header says, as plain values.
 //! - `wire/`: the decoder from Thrift bytes to those values, built on `crate::thrift`
 //!   the way `metadata/wire/` is.
+//! - `codec.rs`: [`Codecs`], the one interface over the decompressors.
 //! - `errors.rs`: [`PageError`].
 //!
 //! The design is in `docs/subsystems/columns.md`.
 
+mod codec;
 mod errors;
 pub(crate) mod header;
 mod wire;
 
+pub(crate) use codec::Codec;
+pub use codec::Codecs;
 pub use errors::{PageError, PageStructure};
 
 use self::header::PageHeader;
