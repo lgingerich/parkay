@@ -10,8 +10,6 @@ pub(crate) struct PageHeader {
     /// Bytes the page takes once decompressed.
     pub(crate) uncompressed_size: u32,
     /// The CRC-32 of the page's bytes as stored, where the writer recorded one.
-    // Note: decoded and not yet verified. Verification arrives with `crc32fast`, on by
-    // default, as `docs/subsystems/columns.md` describes.
     pub(crate) crc: Option<u32>,
     /// What kind of page follows.
     pub(crate) kind: PageKind,

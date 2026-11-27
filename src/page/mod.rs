@@ -38,6 +38,19 @@ pub(crate) struct Frame {
     pub(crate) header_size: u32,
 }
 
+/// Checks a page's stored bytes against the IEEE CRC-32 checksum recorded in its header.
+///
+/// # Errors
+///
+/// Returns [`PageError::Checksum`] if the computed CRC-32 differs from `expected`.
+pub(crate) fn verify_checksum(body: &[u8], expected: u32) -> Result<(), PageError> {
+    let found = crc32fast::hash(body);
+    if found != expected {
+        return Err(PageError::Checksum { expected, found });
+    }
+    Ok(())
+}
+
 /// Finds the page whose header starts `input`.
 ///
 /// `input` is whatever the caller has of the column chunk from the header on, and

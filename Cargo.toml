@@ -19,6 +19,7 @@ members = ["bench-support", "xtask"]
 internals = []
 
 [dependencies]
+crc32fast = "1.5.6"
 lzzzz = "2.0.0"
 snap = "1.1.2"
 thiserror = "2.0.21"
@@ -30,7 +31,7 @@ arrow-buffer = "60.2.0"
 bench-support = { path = "bench-support" }
 bytes = "1.12.2"
 criterion = "0.8.2"
-parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4"] }
+parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "crc"] }
 proptest = "1.12.0"
 
 [[bench]]

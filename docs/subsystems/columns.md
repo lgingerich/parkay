@@ -14,15 +14,15 @@ The phase is built in small increments. Each one is profiled and measured agains
 | Page framing checks: sizes, value counts, a page inside its chunk, `Limits::page_size_max` | Built |
 | Reading and skipping required `INT32`, `INT64`, `FLOAT`, `DOUBLE`, PLAIN and uncompressed, version 1 and 2 pages | Built, at the copy floor |
 | Snappy (`snap`), Zstd (`zstd`), LZ4 raw (`lzzzz`), and LZ4 in the Hadoop framing (with legacy raw-block fallback), behind one slice-based codec interface, with `Codecs`; a page that fits the batch decompressed straight into it; a skipped page never decompressed | Built, measured at the codecs' floors |
-| Compile-time checks that the reader, `Codecs`, and the metadata can move between threads | Built |
+| Page CRC-32 checksum verification (`crc32fast`) with `ReadOptions` (on by default); skipped pages never hashed | Built |
+| Compile-time checks that the reader, `Codecs`, `ReadOptions`, and the metadata can move between threads | Built |
 | Short input reported as the byte range still needed | Built |
 | Tests through the public API against arrow-rs (`tests/integration/`), and the output wrapped as an Arrow array without a copy | Built |
 | Benchmark target `column`, against arrow-rs, a copy floor, and decompression floors | Built |
-| Checksum verification (the checksum is decoded, not checked) | Not built |
 | Nullable columns: levels to validity | Not built |
 | Byte arrays | Not built |
 | Dictionaries and dictionary codes | Not built |
-| `ColumnReader` options, `read_dictionary`, offsets and validity in `ColumnOutput` | Not built |
+| `read_dictionary`, UTF-8 and dictionary-code options in `ReadOptions`, offsets and validity in `ColumnOutput` | Not built |
 | Padding a chunk's range for old writers | Not built |
 | `src/kernel/` | Not created: the first kernel that is more than a copy creates it |
 | Fuzz targets for the page header and column reads | Not built |
@@ -52,7 +52,7 @@ let mut codecs = Codecs::new();
 // Once per column chunk.
 let chunk = Chunk::new(schema.column(index)?, facts.location(slot)?)?;
 let range = chunk.byte_range();          // the caller fetches these bytes however it likes
-reader.begin(&chunk, &limits);
+reader.begin(&chunk, &limits, ReadOptions::new());
 
 // Until the chunk ends: decode up to `row_count` rows into the caller's buffers.
 let mut output = ColumnOutput::new(&mut values);
@@ -60,7 +60,7 @@ let bytes = ChunkBytes::new(fetched, range.start);
 let progress = reader.read(bytes, &mut codecs, &mut output, row_count)?;
 ```
 
-The design adds two things to these calls as the pieces that need them are built: options to `begin`, and the file's writer quirks to `Chunk::new`.
+The design adds the file's writer quirks to `Chunk::new`, and further choices (UTF-8 validation, dictionary codes) to `ReadOptions`, as the pieces that need them are built.
 
 **No threading in this phase.** The core starts no threads and holds no locks, atomics, or shared state; every call runs to completion on the thread that made it, and the tests and benchmarks of this phase are single-threaded. `ColumnReader` and `Codecs` are plain owned values, so nothing here has to change when a scanner later runs columns on several threads, but no part of that design is taken on now. (`Codecs` is what `docs/design.md` calls the worker context.)
 
@@ -99,13 +99,13 @@ The core never owns its output: it writes into slices the caller provides. Wheth
 
 ## Public API
 
-Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `Chunk`, `ColumnReader` with `begin`, `read`, and `skip`, `Codecs`, `ChunkBytes`, `ColumnOutput` holding values only, `Progress` with a row count and the reason a call stopped, and `Limits::page_size_max`.
+Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `Chunk`, `ReadOptions` (with `verify_checksums`), `ColumnReader` with `begin`, `read`, and `skip`, `Codecs`, `ChunkBytes`, `ColumnOutput` holding values only, `Progress` with a row count and the reason a call stopped, and `Limits::page_size_max`.
 
 One behaviour is settled by the code and not stated below: `read` fails with `ReadError::OutputTooSmall`, and reads nothing, when the output cannot hold the rows already in it plus the rows asked for. It does not read fewer rows silently.
 
 - **`Chunk`** — what the reader needs to know about one column chunk, copied out of the schema and footer: physical type, definition level maximum, codec, value count, byte range, whether every data page is dictionary-encoded, and the writer quirks below. Building it fails with `Unsupported` for a nested column (repetition level above 0) or a type outside this phase.
 - **`ColumnReader`** — the decoding state and scratch for one column.
-  - `begin(&chunk, &limits, options)` starts a chunk. `options` carries what the caller chooses explicitly: whether checksums are verified (default on), whether string bytes are validated as UTF-8, and the output form (values or dictionary codes).
+  - `begin(&chunk, &limits, options)` starts a chunk. `options` (`ReadOptions`) carries what the caller chooses explicitly: whether checksums are verified (default on), whether string bytes are validated as UTF-8, and the output form (values or dictionary codes).
   - `read(bytes, &mut codecs, &mut output, row_count) -> Result<Progress, ReadError>` decodes up to `row_count` rows, crossing page boundaries as needed.
   - `skip(bytes, &mut codecs, row_count)` passes over rows without decoding them, and without decompressing a page that is skipped whole. Every decoder supports skipping from the start, because selection-aware reads (Step 5) depend on it.
   - `read_dictionary(bytes, &mut codecs, &mut output)` decodes the dictionary page into the caller's buffers when the caller asked for codes.
@@ -129,7 +129,7 @@ Behaviours worth stating:
 |---|---|---|
 | `src/page/` | `pub(crate)` | Page framing. `wire/` holds the `PageHeader` decoder, built on `thrift/` the way `metadata/wire/` is. Also: finding the next page in a chunk's bytes, checksum verification, the codec interface, and `errors.rs`. |
 | `src/kernel/` | `pub(crate)`, exposed through `internals` | Free functions over slices: bit-unpacking, the run-length/bit-packed hybrid, levels to validity, PLAIN decoding, dictionary gather, and expanding dense values into rows. |
-| `src/column/` | `pub` | `ColumnReader`, `Chunk`, `ColumnOutput`, `Codecs`, and their errors. Holds all branching; kernels hold none. |
+| `src/column/` | `pub` | `ColumnReader`, `Chunk`, `ReadOptions`, `ColumnOutput`, `Codecs`, and their errors. Holds all branching; kernels hold none. |
 
 - `src/thrift/` stays protocol-only. The page header needs nothing new from it.
 - `page/` and `column/` import the format's enums (`Encoding`, `CompressionCodec`, `PhysicalType`) from `metadata/`, where they stay. `Encoding::from_code` is `pub(crate)` so the page-header decoder can use it.

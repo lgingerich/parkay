@@ -8,11 +8,13 @@
 //!
 //! So far this reads required `INT32`, `INT64`, `FLOAT`, and `DOUBLE` columns stored
 //! PLAIN, uncompressed or compressed with Snappy, Zstd, LZ4 raw, or LZ4 in Hadoop
-//! framing; everything else is reported as [`Unsupported`].
+//! framing, with CRC-32 page checksum verification on by default; everything else is
+//! reported as [`Unsupported`].
 //!
 //! # How to read this module
 //!
 //! - `chunk.rs`: [`Chunk`], what is known about a chunk before reading it.
+//! - `options.rs`: [`ReadOptions`], explicit choices per chunk.
 //! - `output.rs`: [`ChunkBytes`], [`ColumnOutput`], and [`Progress`].
 //! - `reader.rs`: [`ColumnReader`], which holds all the branching.
 //! - `errors.rs`: the errors.
@@ -21,11 +23,13 @@
 
 mod chunk;
 mod errors;
+mod options;
 mod output;
 mod reader;
 
 pub use chunk::Chunk;
 pub use errors::{ChunkError, ReadError, Unsupported};
+pub use options::ReadOptions;
 pub use output::{ChunkBytes, ColumnOutput, Progress, Stopped};
 pub use reader::ColumnReader;
 
@@ -39,6 +43,7 @@ pub use crate::page::{Codecs, PageError, PageStructure};
 const _: () = {
     const fn movable_and_shareable<T: Send + Sync>() {}
     movable_and_shareable::<Chunk>();
+    movable_and_shareable::<ReadOptions>();
     movable_and_shareable::<ColumnReader>();
     movable_and_shareable::<Codecs>();
     movable_and_shareable::<Progress>();

@@ -2,11 +2,12 @@
 
 use super::chunk::Chunk;
 use super::errors::{ReadError, Unsupported};
+use super::options::ReadOptions;
 use super::output::{ChunkBytes, ColumnOutput, Progress, Stopped};
 use crate::limits::Limits;
 use crate::metadata::Encoding;
 use crate::page::header::PageKind;
-use crate::page::{Codec, Codecs, PageError, page_frame};
+use crate::page::{Codec, Codecs, PageError, page_frame, verify_checksum};
 
 /// The fewest bytes asked for when a page header is not in the bytes passed. Each
 /// further request for the same header doubles what was passed.
@@ -56,6 +57,9 @@ pub struct ColumnReader {
     chunk_end: u64,
     /// Offset in the file of the current page's header, for errors.
     page_offset: u64,
+    /// Offset in the file where the current page's body begins, kept so a CRC-32 can be
+    /// verified over the whole page even after a partial [`skip`](Self::skip).
+    page_body_offset: u64,
     /// Values of the chunk in pages not yet started.
     value_count_left: u64,
     /// Values in the current page.
@@ -64,10 +68,14 @@ pub struct ColumnReader {
     page_value_count_left: u32,
     /// Bytes one value takes, in a page and in the output.
     value_size: u32,
+    /// Unverified CRC-32 checksum of the current page, cleared once verified.
+    page_crc: Option<u32>,
     /// Where the current page's values are.
     page_body: PageBody,
     /// How the chunk's pages are compressed.
     codec: Codec,
+    /// Whether page CRC-32 checksums are verified when headers carry them.
+    verify_checksums: bool,
     /// The limit a page's decompressed size is checked against.
     limits: Limits,
     /// A decompressed page. Kept at its high-water length so pages after the first do
@@ -83,17 +91,20 @@ impl ColumnReader {
     }
 
     /// Starts reading `chunk`, dropping whatever was left of the chunk before it.
-    pub fn begin(&mut self, chunk: &Chunk, limits: &Limits) {
+    pub fn begin(&mut self, chunk: &Chunk, limits: &Limits, options: ReadOptions) {
         let range = chunk.byte_range();
         self.position = range.start;
         self.chunk_end = range.end;
         self.page_offset = range.start;
+        self.page_body_offset = range.start;
         self.value_count_left = chunk.value_count();
         self.page_value_count = 0;
         self.page_value_count_left = 0;
         self.value_size = chunk.value_size();
+        self.page_crc = None;
         self.page_body = PageBody::Stored;
         self.codec = chunk.codec();
+        self.verify_checksums = options.verify_checksums();
         self.limits = *limits;
     }
 
@@ -104,6 +115,10 @@ impl ColumnReader {
     /// call stops early, and says why, at the end of the chunk or when `bytes` does not
     /// hold what comes next; the rows it wrote stay written.
     ///
+    /// When [`ReadOptions::verify_checksums`] is enabled (the default) and a page header
+    /// carries a CRC-32 checksum, the page's stored bytes are verified once before any
+    /// row of that page is decoded or copied into `output`.
+    ///
     /// A compressed page that the rest of the batch has room for is decompressed
     /// straight into `output`. Any other is decompressed into the reader's scratch and
     /// copied out as it is asked for.
@@ -111,10 +126,10 @@ impl ColumnReader {
     /// # Errors
     ///
     /// Returns an error if `output` cannot hold the rows asked for, in which case
-    /// nothing is read, or if a page is malformed or uses something Parkay does not read
-    /// yet. After a page error the chunk cannot be read further. The rows `output`
-    /// counts are as they were before the call, and the bytes of the buffer past them
-    /// may have been written to.
+    /// nothing is read, or if a page is malformed, fails its checksum, or uses something
+    /// Parkay does not read yet. After a page error the chunk cannot be read further.
+    /// The rows `output` counts are as they were before the call, and the bytes of the
+    /// buffer past them may have been written to.
     pub fn read(
         &mut self,
         bytes: ChunkBytes<'_>,
@@ -160,34 +175,27 @@ impl ColumnReader {
             let wanted = (row_count - rows).min(self.page_value_count_left);
             let count = match self.page_body {
                 PageBody::Stored => {
-                    let input = bytes.from(self.position);
-                    let size = wanted as usize * value_size;
-                    // PLAIN fixed-width values are already in the output's layout. Check
-                    // for the whole slice first so normal reads avoid a runtime division.
-                    if let Some(src) = input.get(..size) {
-                        let (dest, rest) = out.split_at_mut(size);
-                        dest.copy_from_slice(src);
-                        out = rest;
-                        self.position += size as u64;
-                        wanted
-                    } else {
-                        let held = u32::try_from(input.len() / value_size).unwrap_or(u32::MAX);
-                        if held == 0 {
+                    if let Some(expected) = self.page_crc {
+                        let page_size = self.page_value_count as usize * value_size;
+                        let Some(body) = bytes.from(self.page_body_offset).get(..page_size) else {
                             break Stopped::MissingBytes {
-                                start: self.position,
-                                end: self.position
-                                    + u64::from(self.page_value_count_left)
-                                        * u64::from(self.value_size),
+                                start: self.page_body_offset,
+                                end: self.page_body_offset + page_size as u64,
                             };
-                        }
-                        debug_assert!(held < wanted);
-                        let partial_size = held as usize * value_size;
-                        let (dest, rest) = out.split_at_mut(partial_size);
-                        dest.copy_from_slice(&input[..partial_size]);
-                        out = rest;
-                        self.position += partial_size as u64;
-                        held
+                        };
+                        self.verify_page_crc(body, expected)?;
                     }
+                    let Some((copied, rest)) = self.read_stored(bytes, out, wanted, value_size)
+                    else {
+                        break Stopped::MissingBytes {
+                            start: self.position,
+                            end: self.position
+                                + u64::from(self.page_value_count_left)
+                                    * u64::from(self.value_size),
+                        };
+                    };
+                    out = rest;
+                    copied
                 }
                 PageBody::Compressed { size } => {
                     let Some(body) = bytes.from(self.position).get(..size as usize) else {
@@ -231,8 +239,49 @@ impl ColumnReader {
         })
     }
 
-    /// Decompresses `body` straight into `direct_dest`, or into `self.scratch` when
-    /// `direct_dest` is `None`, then advances `self.position` past the compressed page.
+    /// Copies up to `wanted` uncompressed PLAIN fixed-width values into `out`, advancing
+    /// `self.position` and returning the copied row count with the remaining tail of
+    /// `out`. Returns `None` when `bytes` does not hold even one value.
+    fn read_stored<'a>(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        out: &'a mut [u8],
+        wanted: u32,
+        value_size: usize,
+    ) -> Option<(u32, &'a mut [u8])> {
+        let input = bytes.from(self.position);
+        let size = wanted as usize * value_size;
+        // PLAIN fixed-width values are already in the output's layout. Check for the
+        // whole slice first so normal reads avoid a runtime division.
+        let (count, copy_size) = if input.len() >= size {
+            (wanted, size)
+        } else {
+            let held = u32::try_from(input.len() / value_size).unwrap_or(u32::MAX);
+            if held == 0 {
+                return None;
+            }
+            debug_assert!(held < wanted);
+            (held, held as usize * value_size)
+        };
+        let (dest, rest) = out.split_at_mut(copy_size);
+        dest.copy_from_slice(&input[..copy_size]);
+        self.position += copy_size as u64;
+        Some((count, rest))
+    }
+
+    /// Verifies `body` against `expected` and clears `self.page_crc`.
+    fn verify_page_crc(&mut self, body: &[u8], expected: u32) -> Result<(), ReadError> {
+        verify_checksum(body, expected).map_err(|source| ReadError::Page {
+            offset: self.page_offset,
+            source,
+        })?;
+        self.page_crc = None;
+        Ok(())
+    }
+
+    /// Verifies any pending CRC-32 on `body`, decompresses `body` straight into
+    /// `direct_dest` (or into `self.scratch` when `None`), and advances `self.position`
+    /// past the compressed page.
     fn decompress_page(
         &mut self,
         codecs: &mut Codecs,
@@ -241,6 +290,9 @@ impl ColumnReader {
         page_size: usize,
         compressed_size: u32,
     ) -> Result<(), ReadError> {
+        if let Some(expected) = self.page_crc {
+            self.verify_page_crc(body, expected)?;
+        }
         let direct = direct_dest.is_some();
         let dest = if let Some(dest) = direct_dest {
             dest
@@ -264,9 +316,9 @@ impl ColumnReader {
     /// Passes over up to `row_count` rows without decoding them.
     ///
     /// Only page headers are read, so `bytes` need not hold the values skipped, and a
-    /// compressed page that is skipped whole is never decompressed. The call stops
-    /// early, and says why, at the end of the chunk or when `bytes` does not hold the
-    /// next page header.
+    /// page that is skipped whole is neither checksummed nor decompressed. The call
+    /// stops early, and says why, at the end of the chunk or when `bytes` does not hold
+    /// the next page header.
     ///
     /// # Errors
     ///
@@ -404,12 +456,19 @@ impl ColumnReader {
         }
         self.page_offset = offset;
         self.position += u64::from(frame.header_size);
+        self.page_body_offset = self.position;
         self.value_count_left -= u64::from(value_count);
         self.page_value_count = value_count;
         self.page_value_count_left = value_count;
+        self.page_crc = if self.verify_checksums {
+            header.crc
+        } else {
+            None
+        };
         if value_count == 0 {
             // Nothing to read, and for a compressed page nothing to decompress.
             self.position += u64::from(header.compressed_size);
+            self.page_crc = None;
             return Ok(Paged::Skipped);
         }
         self.page_body = if compressed {
@@ -433,6 +492,7 @@ mod tests {
         uncompressed_size: i32,
         compressed_size: i32,
         is_compressed: bool,
+        crc: Option<u32>,
     ) -> Vec<u8> {
         let data_v2 = vec![
             (1, Value::I32(value_count)),
@@ -443,12 +503,16 @@ mod tests {
             (6, Value::I32(0)),
             (7, Value::Bool(is_compressed)),
         ];
-        encoded(&Value::Struct(vec![
+        let mut fields = vec![
             (1, Value::I32(3)), // DATA_PAGE_V2
             (2, Value::I32(uncompressed_size)),
             (3, Value::I32(compressed_size)),
-            (8, Value::Struct(data_v2)),
-        ]))
+        ];
+        if let Some(crc) = crc {
+            fields.push((4, Value::I32(crc.cast_signed())));
+        }
+        fields.push((8, Value::Struct(data_v2)));
+        encoded(&Value::Struct(fields))
     }
 
     fn reader_for_raw_chunk(chunk_len: usize, value_count: u64, codec: Codec) -> ColumnReader {
@@ -456,12 +520,15 @@ mod tests {
             position: 0,
             chunk_end: chunk_len as u64,
             page_offset: 0,
+            page_body_offset: 0,
             value_count_left: value_count,
             page_value_count: 0,
             page_value_count_left: 0,
             value_size: 4,
+            page_crc: None,
             page_body: PageBody::Stored,
             codec,
+            verify_checksums: true,
             limits: Limits::new(),
             scratch: Vec::new(),
         }
@@ -474,7 +541,7 @@ mod tests {
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect();
-        let mut chunk = v2_page_header(4, 16, 16, false);
+        let mut chunk = v2_page_header(4, 16, 16, false, None);
         chunk.extend_from_slice(&body);
 
         let mut reader = reader_for_raw_chunk(chunk.len(), 4, Codec::Snappy);
@@ -494,7 +561,7 @@ mod tests {
 
     #[test]
     fn v2_uncompressed_page_with_mismatched_sizes_in_snappy_chunk_is_rejected() {
-        let mut chunk = v2_page_header(4, 16, 12, false);
+        let mut chunk = v2_page_header(4, 16, 12, false, None);
         chunk.extend_from_slice(&[0_u8; 12]);
 
         let mut reader = reader_for_raw_chunk(chunk.len(), 4, Codec::Snappy);
@@ -517,9 +584,9 @@ mod tests {
     fn empty_compressed_page_is_skipped_without_decompressing() {
         // First page: 0 values, compressed_size = 1 (valid empty Snappy block or arbitrary
         // byte). Second page: 2 uncompressed values.
-        let mut chunk = v2_page_header(0, 0, 1, true);
+        let mut chunk = v2_page_header(0, 0, 1, true, None);
         chunk.push(0xFF);
-        chunk.extend_from_slice(&v2_page_header(2, 8, 8, false));
+        chunk.extend_from_slice(&v2_page_header(2, 8, 8, false, None));
         let expected: Vec<u8> = [7_i32, 9]
             .iter()
             .flat_map(|value| value.to_le_bytes())
@@ -556,5 +623,182 @@ mod tests {
                 found: 16,
             })
         );
+    }
+
+    #[test]
+    fn compressed_page_verifies_crc_before_decompressing_or_writing() {
+        let plain: Vec<u8> = [1_i32, 2, 3, 4]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let compressed = snap::raw::Encoder::new().compress_vec(&plain).unwrap();
+        let good_crc = crc32fast::hash(&compressed);
+        let bad_crc = good_crc ^ 1;
+        let compressed_len = i32::try_from(compressed.len()).unwrap();
+
+        // Valid CRC succeeds on both direct and scratch paths.
+        let mut good_chunk = v2_page_header(4, 16, compressed_len, true, Some(good_crc));
+        good_chunk.extend_from_slice(&compressed);
+        for batch_rows in [4_u32, 2] {
+            let mut reader = reader_for_raw_chunk(good_chunk.len(), 4, Codec::Snappy);
+            let mut codecs = Codecs::new();
+            let mut decoded = Vec::new();
+            loop {
+                let mut batch = vec![0_u8; batch_rows as usize * 4];
+                let mut output = ColumnOutput::new(&mut batch);
+                let progress = reader
+                    .read(
+                        ChunkBytes::new(&good_chunk, 0),
+                        &mut codecs,
+                        &mut output,
+                        batch_rows,
+                    )
+                    .unwrap();
+                decoded.extend_from_slice(&batch[..progress.row_count() as usize * 4]);
+                if progress.stopped() == Stopped::ChunkEnd {
+                    break;
+                }
+            }
+            assert_eq!(decoded, plain);
+        }
+
+        // Corrupt CRC fails with `PageError::Checksum` even on corrupt compressed bytes,
+        // and leaves the caller's output buffer untouched on the direct path.
+        let corrupt_body = vec![0xFF_u8; compressed.len()];
+        let corrupt_found = crc32fast::hash(&corrupt_body);
+        let mut bad_chunk = v2_page_header(4, 16, compressed_len, true, Some(bad_crc));
+        bad_chunk.extend_from_slice(&corrupt_body);
+        let mut reader = reader_for_raw_chunk(bad_chunk.len(), 4, Codec::Snappy);
+        let mut codecs = Codecs::new();
+        let mut batch = [0xAA_u8; 16];
+        let mut output = ColumnOutput::new(&mut batch);
+        assert_eq!(
+            reader.read(ChunkBytes::new(&bad_chunk, 0), &mut codecs, &mut output, 4),
+            Err(ReadError::Page {
+                offset: 0,
+                source: PageError::Checksum {
+                    expected: bad_crc,
+                    found: corrupt_found,
+                },
+            })
+        );
+        assert_eq!(batch, [0xAA_u8; 16]);
+    }
+
+    #[test]
+    fn stored_page_crc_requires_full_page_and_checks_after_partial_skip() {
+        let plain: Vec<u8> = [10_i32, 20, 30, 40]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let good_crc = crc32fast::hash(&plain);
+        let header = v2_page_header(4, 16, 16, false, Some(good_crc));
+        let body_start = header.len() as u64;
+        let mut chunk = header;
+        chunk.extend_from_slice(&plain);
+
+        // Passing only half the page body requests the full page before writing any row.
+        let mut reader = reader_for_raw_chunk(chunk.len(), 4, Codec::Uncompressed);
+        let mut codecs = Codecs::new();
+        let mut batch = [0xCC_u8; 8];
+        let mut output = ColumnOutput::new(&mut batch);
+        let short = &chunk[..header_plus(body_start, 8)];
+        let progress = reader
+            .read(ChunkBytes::new(short, 0), &mut codecs, &mut output, 2)
+            .unwrap();
+        assert_eq!(
+            (progress.row_count(), progress.stopped()),
+            (
+                0,
+                Stopped::MissingBytes {
+                    start: body_start,
+                    end: body_start + 16,
+                }
+            )
+        );
+        assert_eq!(batch, [0xCC_u8; 8]);
+
+        // Once the full page is given, reading in two batches verifies the CRC once and
+        // yields all values.
+        let mut output1 = ColumnOutput::new(&mut batch);
+        let p1 = reader
+            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output1, 2)
+            .unwrap();
+        assert_eq!((p1.row_count(), p1.stopped()), (2, Stopped::Done));
+        assert_eq!(&batch, &plain[..8]);
+        assert_eq!(reader.page_crc, None);
+
+        let mut batch2 = [0_u8; 8];
+        let mut output2 = ColumnOutput::new(&mut batch2);
+        let p2 = reader
+            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output2, 2)
+            .unwrap();
+        assert_eq!((p2.row_count(), p2.stopped()), (2, Stopped::Done));
+        assert_eq!(&batch2, &plain[8..]);
+
+        // Corrupting a byte in the skipped prefix is still caught when reading the tail.
+        let mut bad_prefix = chunk.clone();
+        bad_prefix[usize::try_from(body_start).unwrap()] ^= 0x01;
+        let expected_found = crc32fast::hash(&bad_prefix[usize::try_from(body_start).unwrap()..]);
+        let mut partial_reader = reader_for_raw_chunk(bad_prefix.len(), 4, Codec::Uncompressed);
+        let partial_skip = partial_reader
+            .skip(ChunkBytes::new(&bad_prefix, 0), &mut codecs, 2)
+            .unwrap();
+        assert_eq!(
+            (partial_skip.row_count(), partial_skip.stopped()),
+            (2, Stopped::Done)
+        );
+        let mut tail = [0xBB_u8; 8];
+        let mut tail_out = ColumnOutput::new(&mut tail);
+        assert_eq!(
+            partial_reader.read(
+                ChunkBytes::new(&bad_prefix, 0),
+                &mut codecs,
+                &mut tail_out,
+                2
+            ),
+            Err(ReadError::Page {
+                offset: 0,
+                source: PageError::Checksum {
+                    expected: good_crc,
+                    found: expected_found,
+                },
+            })
+        );
+        assert_eq!(tail, [0xBB_u8; 8]);
+
+        // Skipping the whole corrupt page succeeds without needing its body bytes.
+        let mut skip_reader = reader_for_raw_chunk(bad_prefix.len(), 4, Codec::Uncompressed);
+        let header_only = &bad_prefix[..usize::try_from(body_start).unwrap()];
+        let full_skip = skip_reader
+            .skip(ChunkBytes::new(header_only, 0), &mut codecs, 4)
+            .unwrap();
+        assert_eq!(
+            (full_skip.row_count(), full_skip.stopped()),
+            (4, Stopped::Done)
+        );
+
+        // Disabling checksum verification reads past the bad CRC.
+        let mut unchecked_reader = reader_for_raw_chunk(bad_prefix.len(), 4, Codec::Uncompressed);
+        unchecked_reader.verify_checksums = false;
+        let mut full = [0_u8; 16];
+        let mut full_out = ColumnOutput::new(&mut full);
+        let unchecked = unchecked_reader
+            .read(
+                ChunkBytes::new(&bad_prefix, 0),
+                &mut codecs,
+                &mut full_out,
+                4,
+            )
+            .unwrap();
+        assert_eq!(
+            (unchecked.row_count(), unchecked.stopped()),
+            (4, Stopped::Done)
+        );
+        assert_eq!(full, &bad_prefix[usize::try_from(body_start).unwrap()..]);
+    }
+
+    fn header_plus(header_len: u64, extra: usize) -> usize {
+        usize::try_from(header_len).unwrap() + extra
     }
 }

@@ -93,6 +93,14 @@ pub enum PageError {
         /// The limit that was exceeded.
         limit: u32,
     },
+    /// The page's CRC-32 checksum does not match the one in its header.
+    #[error("the page's checksum is {found:#010x}, and its header gives {expected:#010x}")]
+    Checksum {
+        /// The checksum the header gives.
+        expected: u32,
+        /// The checksum computed from the page's stored bytes.
+        found: u32,
+    },
     /// The page holds more values than its column chunk has left.
     #[error("a page of {found} values follows a column chunk with {left} left")]
     ValueCount {

@@ -46,7 +46,7 @@ use bench_support::{CONTROL_WORKLOAD, run_control};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
-use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, Stopped};
+use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped};
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
 use parquet::data_type::{DataType, Int32Type, Int64Type};
@@ -129,7 +129,7 @@ impl<'a> Case<'a> {
         let bytes = ChunkBytes::new(self.file, 0);
         let batch_row_count = u32::try_from(batch.len() / self.value_size).unwrap();
         for chunk in &self.chunks {
-            reader.begin(chunk, &Limits::new());
+            reader.begin(chunk, &Limits::new(), ReadOptions::new());
             loop {
                 let mut output = ColumnOutput::new(batch);
                 let progress = reader
@@ -150,7 +150,7 @@ impl<'a> Case<'a> {
         let bytes = ChunkBytes::new(self.file, 0);
         let mut row_count = 0;
         for chunk in &self.chunks {
-            reader.begin(chunk, &Limits::new());
+            reader.begin(chunk, &Limits::new(), ReadOptions::new());
             loop {
                 let progress = reader.skip(bytes, codecs, u32::MAX).unwrap();
                 row_count += u64::from(progress.row_count());
