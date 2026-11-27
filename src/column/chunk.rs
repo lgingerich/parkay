@@ -153,9 +153,6 @@ mod tests {
             (2, CompressionCodec::Gzip),
             (3, CompressionCodec::Lzo),
             (4, CompressionCodec::Brotli),
-            (5, CompressionCodec::Lz4),
-            (6, CompressionCodec::Zstd),
-            (7, CompressionCodec::Lz4Raw),
         ];
         for (code, codec) in cases {
             let file = minimal_file_with_codec(code);

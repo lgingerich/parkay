@@ -7,8 +7,8 @@
 //! a [`ColumnOutput`]. Nothing here performs I/O or starts a thread.
 //!
 //! So far this reads required `INT32`, `INT64`, `FLOAT`, and `DOUBLE` columns stored
-//! PLAIN, uncompressed or Snappy-compressed; everything else is reported as
-//! [`Unsupported`].
+//! PLAIN, uncompressed or compressed with Snappy, Zstd, LZ4 raw, or LZ4 in Hadoop
+//! framing; everything else is reported as [`Unsupported`].
 //!
 //! # How to read this module
 //!

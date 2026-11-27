@@ -70,8 +70,8 @@ pub struct ColumnReader {
     codec: Codec,
     /// The limit a page's decompressed size is checked against.
     limits: Limits,
-    /// A decompressed page. Kept at the size of the largest page so far, so that only a
-    /// larger page writes zeros to make room.
+    /// A decompressed page. Kept at its high-water length so pages after the first do
+    /// not reallocate or zero-fill.
     scratch: Vec<u8>,
 }
 
@@ -198,9 +198,9 @@ impl ColumnReader {
                     // scratch, this is 2% faster on values Snappy shrinks and 2.5 times
                     // faster on values it cannot, where decompressing is nearly a copy
                     // (`docs/perf/column-read.md`).
-                    let whole_page = wanted == self.page_value_count;
+                    let direct = wanted == self.page_value_count;
                     if self
-                        .read_compressed(bytes, codecs, out, size, whole_page)?
+                        .read_compressed(bytes, codecs, out, size, direct)?
                         .is_none()
                     {
                         break Stopped::MissingBytes {
@@ -208,7 +208,7 @@ impl ColumnReader {
                             end: self.position + u64::from(size),
                         };
                     }
-                    if whole_page {
+                    if direct {
                         let page_size = self.page_value_count as usize * value_size;
                         out = &mut out[page_size..];
                         wanted
@@ -236,21 +236,21 @@ impl ColumnReader {
         })
     }
 
-    /// Decompresses the current page's body straight into `out` (when `whole_page`) or
-    /// into `self.scratch`. Returns `None` if `bytes` does not hold all `size` bytes yet.
+    /// Decompresses the current page's body straight into `out` (when `direct`) or into
+    /// `self.scratch`. Returns `None` if `bytes` does not hold all `size` bytes yet.
     fn read_compressed(
         &mut self,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
         out: &mut [u8],
         size: u32,
-        whole_page: bool,
+        direct: bool,
     ) -> Result<Option<()>, ReadError> {
         let Some(body) = bytes.from(self.position).get(..size as usize) else {
             return Ok(None);
         };
         let page_size = self.page_value_count as usize * self.value_size as usize;
-        let target = if whole_page {
+        let dest = if direct {
             &mut out[..page_size]
         } else {
             if self.scratch.len() < page_size {
@@ -260,12 +260,12 @@ impl ColumnReader {
         };
         let offset = self.page_offset;
         codecs
-            .decompress(self.codec, body, target)
+            .decompress(self.codec, body, dest)
             .map_err(|source| ReadError::Page { offset, source })?;
-        self.position += u64::from(size);
-        if !whole_page {
+        if !direct {
             self.page_body = PageBody::Scratch;
         }
+        self.position += u64::from(size);
         Ok(Some(()))
     }
 

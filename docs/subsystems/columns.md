@@ -1,6 +1,6 @@
 # Column reads (`src/page/`, `src/kernel/`, `src/column/`)
 
-> **Status: in progress (2026-11-25).** This is the design note for Step 2 of the order of work in `docs/design.md`. Part of it is built and the rest is design; "Where this stands" below says which is which, and the sections after it describe the whole design. The cost sketch and the measurements are in [`docs/perf/column-read.md`](../perf/column-read.md).
+> **Status: in progress (2026-11-27).** This is the design note for Step 2 of the order of work in `docs/design.md`. Part of it is built and the rest is design; "Where this stands" below says which is which, and the sections after it describe the whole design. The cost sketch and the measurements are in [`docs/perf/column-read.md`](../perf/column-read.md).
 
 What this phase adds: given the bytes of one column chunk, the core splits them into pages, verifies and decompresses them, and decodes flat columns into buffers the caller owns. The one canonical read path is the point of the phase; the public API below is the thinnest surface that exposes it.
 
@@ -13,13 +13,12 @@ The phase is built in small increments. Each one is profiled and measured agains
 | Page-header decoder (`src/page/wire/`), for every page type | Built |
 | Page framing checks: sizes, value counts, a page inside its chunk, `Limits::page_size_max` | Built |
 | Reading and skipping required `INT32`, `INT64`, `FLOAT`, `DOUBLE`, PLAIN and uncompressed, version 1 and 2 pages | Built, at the copy floor |
-| Snappy, behind the one codec interface, with `Codecs`; a page that fits the batch decompressed straight into it; a skipped page never decompressed | Built, at the codec's floor |
+| Snappy (`snap`), Zstd (`zstd`), LZ4 raw (`lzzzz`), and LZ4 in the Hadoop framing (with legacy raw-block fallback), behind one slice-based codec interface, with `Codecs`; a page that fits the batch decompressed straight into it; a skipped page never decompressed | Built, measured at the codecs' floors |
 | Compile-time checks that the reader, `Codecs`, and the metadata can move between threads | Built |
 | Short input reported as the byte range still needed | Built |
-| Tests through the public API against arrow-rs (`tests/integration/`), with the output wrapped as an Arrow array without a copy | Built |
-| Benchmark target `column`, against arrow-rs, a copy floor, and a decompression floor | Built |
+| Tests through the public API against arrow-rs (`tests/integration/`), and the output wrapped as an Arrow array without a copy | Built |
+| Benchmark target `column`, against arrow-rs, a copy floor, and decompression floors | Built |
 | Checksum verification (the checksum is decoded, not checked) | Not built |
-| Zstd, LZ4 raw, and LZ4 in the Hadoop framing | Not built |
 | Nullable columns: levels to validity | Not built |
 | Byte arrays | Not built |
 | Dictionaries and dictionary codes | Not built |
@@ -141,10 +140,10 @@ Behaviours worth stating:
 - **Checks before use.** Sizes are non-negative, within `Limits`, and inside the chunk's range. A V2 page's level byte lengths fit inside the page. A page's value count does not exceed what the chunk has left.
 - **Checksums.** CRC-32 of the page bytes as stored, verified by default when the header carries one.
 - **V1 pages** are decompressed whole; the levels are length-prefixed inside. **V2 pages** store levels uncompressed in front of the values, so levels are read in place and only the values are decompressed, and only if `is_compressed` says so.
-- **Decompression.** One internal call per codec, with the codec's context in `Codecs`. The result must be exactly the size the header declared. Uncompressed pages are decoded from the caller's bytes in place.
-  - **Into the caller's buffer where the page is already the output.** A page of a required fixed-width PLAIN column decompresses to exactly the bytes the output wants. When a batch has room for the whole page, it is decompressed straight into the output and the copy out of scratch never happens. A page that does not fit what is left of the batch, or that needs decoding after decompression (levels, dictionary indices, byte arrays), goes through the reader's scratch. Measured against sending every page through the scratch, this saves up to 2% of a Snappy read on values that compress, where the copy it avoids is small beside the decompression, and makes the read 2.5 times faster on values that do not compress, where decompression is itself close to a copy ([`column-read.md`](../perf/column-read.md)). The second case is why the path is kept. A page of the writers' default 20,000 rows fits only a batch larger than that, so the common batch of 8,192 rows always takes the scratch.
-  - `zrip` (zstd) decompresses in one call and reuses a context, but appends to a `Vec<u8>` rather than writing a slice. `snap` and `lz4_flex` write into an initialized slice. The scratch is therefore a `Vec<u8>` kept at its high-water size: zstd appends into its cleared capacity, the others write into its initialized prefix, and neither zero-fills in steady state.
-  - This phase: uncompressed, Snappy, Zstd, LZ4 raw, and LZ4 in the older Hadoop framing. Gzip and Brotli come in Step 4; LZO is unsupported.
+- **Decompression.** One internal slice-based call per codec, with the codec's context in `Codecs`. The result must be exactly the size the header declared. Uncompressed pages are decoded from the caller's bytes in place.
+  - **Into the caller's buffer where the page is already the output.** A page of a required fixed-width PLAIN column decompresses to exactly the bytes the output wants. When a batch has room for the whole page, it is decompressed straight into the output and the copy out of scratch never happens. A page that does not fit what is left of the batch, or needs decoding after decompression (levels, dictionary indices, byte arrays), goes through the reader's scratch. Measured against sending every page through the scratch, this saves up to 2% on compressible pages and makes the read ~2.5 times faster on incompressible pages across Snappy, Zstd, and LZ4 raw, where decompression is itself close to a copy ([`column-read.md`](../perf/column-read.md)). The second case is why the path is kept. A page of the writers' default 20,000 rows fits only a batch larger than that, so the common batch of 8,192 rows always takes the scratch.
+  - `zstd` (via `zstd_safe::DCtx`, allocated lazily on first Zstd page), `snap`, and `lzzzz` (`LZ4_decompress_safe`) all decompress in one call into an initialized `&mut [u8]`. The reader's scratch is a `Vec<u8>` kept at its high-water length so pages after the first neither reallocate nor zero-fill.
+  - This phase: uncompressed, Snappy, Zstd, LZ4 raw, and LZ4 in the Hadoop framing (with raw-block fallback for legacy writers). Gzip and Brotli come in Step 4; LZO is unsupported.
 - **Writer quirks**, identified once per file from `created_by`: parquet-mr before PARQUET-816 under-reported chunk length, so the chunk's range is padded by up to 100 bytes, never past the end of the file.
 - **Encryption** has one reserved place between framing and decompression. Nothing is built.
 
@@ -180,10 +179,10 @@ Views into page bytes would avoid the copy too, and stay deferred as decided.
 - **Fuzzing.** New targets for the page header and for column reads compared with arrow-rs.
 - **Benchmarks** (`benches/column.rs`, fixtures in `bench-support/src/columns.rs`) touch every output byte, report decoded bytes per second, and compare against arrow-rs and the floors in the cost sketch. A fixture is added with each piece of the reader.
 
-## Decided (2026-11-25)
+## Decided (2026-11-25, updated 2026-11-27)
 
 - Output buffers are byte slices.
-- Dependencies: `crc32fast`, `zrip`, `snap`, `lz4_flex`, and `simdutf8`; as dev-dependencies, the C zstd crate (a reference for `zrip`) and `arrow-array` with `arrow-buffer` (for the test that wraps the core's output as Arrow arrays).
+- Dependencies: `crc32fast`, `zstd`, `snap`, `lzzzz`, and `simdutf8`; as dev-dependencies, `arrow-array` with `arrow-buffer` (for the test that wraps the core's output as Arrow arrays).
 - Crate-wide `deny(unsafe_code)` stays, and encoded blocks stay internal.
 - The older `PLAIN_DICTIONARY` encoding is in scope.
 - No threading in this phase.

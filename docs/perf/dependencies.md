@@ -6,9 +6,9 @@ Each crate is added to `Cargo.toml` only when the code that needs it is built. C
 
 | Need | Choice | Basis |
 |---|---|---|
-| Zstd | `zrip` | Faster than the C library on decode, roughly level on encode, and no `unsafe` in its own code. Because it is a young crate, keep the C library in differential tests as a reference. |
+| Zstd | `zstd` (`libzstd`) | Paired 6-round benchmarks on `int32_zstd` and `int32_zstd_random` ([`column-read.md`](column-read.md)) beat pure-Rust `zrip` 0.8.25 by 13–14% on compressible pages (1.03x vs arrow-rs instead of 0.89x) and 2.51x on incompressible `read_wide`, because `libzstd` decompresses directly into a caller `&mut [u8]` slice with a reused `DCtx`. |
 | Snappy | `snap` | The C++ library was moderately faster, but needs a vendored build and feeds untrusted input to C++. Note: `snap` has no `[MaybeUninit<u8>]` API (writes into a reused initialized slice). Revisit if profiles show Snappy decode matters. |
-| LZ4 | `lz4_flex` (safe mode) | Close to the C library, with no `unsafe`. |
+| LZ4 | `lzzzz` (`liblz4`) | Paired 6-round benchmarks on `int32_lz4_raw` and `int32_lz4_raw_random` ([`column-read.md`](column-read.md)) beat `lz4_flex` default/pointer mode by 27.5–27.6% on compressible pages (~41–42% faster than `lz4_flex` `safe-decode`) and 21.8% on incompressible `read_wide` (50.09 GiB/s). Uses `LZ4_decompress_safe` (full bounds checking) with plain C compiled via `cc`, matching `zstd-sys`. |
 | UTF-8 validation | `simdutf8` | Level with the C++ library and several times faster than `std` in bulk. |
 | Dictionary hashing | `foldhash` with `hashbrown` | Fastest or level on real columns, and robust on adversarial integer patterns where simpler hashes collapsed. |
 | CRC-32 | `crc32fast` | Fastest at typical page sizes; runs at roughly memory-copy speed. |

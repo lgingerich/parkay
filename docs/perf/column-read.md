@@ -1,6 +1,6 @@
 # Reading a column chunk: sketch and measurements
 
-> **Status (2026-11-25):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required PLAIN values, uncompressed and Snappy-compressed. Everything else is still a hypothesis. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
+> **Status (2026-11-27):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required PLAIN values, uncompressed and compressed with Snappy, Zstd, and LZ4 raw. Everything else is still a hypothesis. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
 
 Reading is sans-I/O, so network and storage cost is the caller's: the number of ranges it fetches. The core spends memory and CPU.
 
@@ -53,7 +53,7 @@ Relations, not absolute times, as for opening a file:
 
 ## Fixtures
 
-The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages`, required, PLAIN, and uncompressed, and `int32_snappy`, the same with Snappy. Planned, each written by arrow-rs outside the timed region: codecs (none, Snappy, Zstd, LZ4 raw); V1 and V2 pages; nulls at none, sparse, half, and dense; dictionaries that fill a power-of-two width and that do not, in cache and out of it; short and long strings.
+The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, and `int32_lz4_raw` and `int32_lz4_raw_random`. Planned, each written by arrow-rs outside the timed region: V1 and V2 pages; nulls at none, sparse, half, and dense; dictionaries that fill a power-of-two width and that do not, in cache and out of it; short and long strings.
 
 ## Measurements
 
@@ -115,3 +115,38 @@ The alternative is one path: every compressed page goes through the reader's scr
 - **On values Snappy cannot shrink, it is worth 2.5 times.** Decompression is then a copy at 53 GiB/s, and the scratch adds a second copy of the whole page. Columns of this kind are common: floats, hashes, identifiers, anything already compressed.
 - **The direct path is kept.** `read` is the same in both because a batch of 8,192 rows never has room for a page of 20,480, so it takes the scratch either way.
 - **Why the scratch path runs at ~21 GiB/s (profiled 2026-11-27):** A profile of `int32_snappy_random/read` puts **98.5%** in `_platform_memmove` and only **0.7%** in `ColumnReader`: 67.5% inside `snap`'s literal copy (`file -> scratch`) and 30.8% inside the scratch-to-output copy (`scratch -> batch`). `arrow-rs` hits the same ~20–23 GiB/s wall on this fixture, so it is not reader overhead. In `read_wide` (75% direct) and `decompress`, the destination buffer is never read back (`black_box(decoded)` is a compiler fence, not a load), so `_platform_memmove` streams cleanly into it; in `read` and `scratch-only`, `scratch` is read back into cache before the next page overwrites it, roughly doubling the cost of `snap`'s literal `memmove` alongside the second copy. Note that a real caller reading `batch` after `read_wide` will read those lines back too, so the real-world direct-path win on incompressible pages is closer to eliminating one full copy (~1.5–2x) than 2.5x.
+
+### Zstd (`zstd`) and LZ4 raw (`lzzzz`) (2026-11-27)
+
+#### LZ4 raw: `lz4_flex` (`safe-decode`) vs `lz4_flex` (default) vs `lzzzz` (C `liblz4`)
+
+Initial measurement (`col-codecs1`) with `lz4_flex` in `safe-decode` mode put `int32_lz4_raw/read` at 27.382 ms (97.2% in `lz4_flex::block::decompress_safe`, 0.2% in `ColumnReader`), with `skip` at 30.09 µs (vs 107.63 µs in `arrow-rs`), and no regression on uncompressed or Snappy entries (`int32/read` 956.74 µs, `int64/read` 925.26 µs, `int32_small_pages/read` 1.720 ms, `int32_snappy/read` 33.759 ms, `int32_snappy_random/read_wide` 1.167 ms). Cargo feature unification had also pulled `safe-decode` onto `arrow-rs` in that reference build (29.690 ms); standalone `parquet`/`arrow-rs` runs `lz4_flex`'s default pointer-based decoder.
+
+Four clean 6-round paired A/B runs (0.0% `scan` control drift, `p <= 0.05` sign test) compared all three candidates end to end through `ColumnReader::read`:
+1. `lz4-safe-vs-unsafe-runs` & `lz4-safe-vs-unsafe-rand`: `lz4_flex` `safe-decode` vs `lz4_flex` default/pointer mode.
+2. `lz4-unsafe-vs-c-runs` & `lz4-unsafe-vs-c-rand`: `lz4_flex` default/pointer mode vs `lzzzz` 2.0.0 (`LZ4_decompress_safe`).
+
+| Entry | Workload | `lz4_flex` safe | `lz4_flex` default (vs safe) | `lzzzz` C `liblz4` (vs default) |
+|---|---|---|---|---|
+| `int32_lz4_raw` | `read` | 27.374 ms (2.28 GiB/s) | 21.500 / 22.249 ms (**-21.4%**) | **16.211 ms** (3.86 GiB/s, **-27.5%**) |
+| `int32_lz4_raw` | `read_wide` | 26.933 ms (2.32 GiB/s) | 20.764 / 21.594 ms (**-22.5%**) | **15.629 ms** (4.00 GiB/s, **-27.6%**) |
+| `int32_lz4_raw_random` | `read` | 3.286 ms (19.02 GiB/s) | **2.653 / 2.655 ms** (**-19.3%**) | 3.215 ms (19.44 GiB/s, +21.2%) |
+| `int32_lz4_raw_random` | `read_wide` | 1.253 ms (49.90 GiB/s) | 1.633 / 1.593 ms (+30.9%) | **1.248 ms** (50.09 GiB/s, **-21.8%**) |
+
+*(The two numbers shown for `lz4_flex` default are its paired medians in the first and second A/B pairs respectively; each percentage is the exact paired median delta from its own run.)*
+
+- **Switched LZ4 to `lzzzz` (`liblz4`).** On compressible LZ4 pages (`int32_lz4_raw`), C `liblz4` (`LZ4_decompress_safe`, fully bounds-checked) is 27.5–27.6% faster than `lz4_flex` default (~41–42% faster than `safe-decode`), hitting 4.00 GiB/s on `read_wide` and ~1.4x faster than standalone `arrow-rs`. On incompressible `read_wide`, it matches the 50.09 GiB/s memory-bandwidth ceiling (~2.45x vs `arrow-rs`).
+- **Why `lz4_flex` default flips between the two incompressible workloads:** its 16-byte manual copy loop keeps `scratch` warm in L1/L2 for the immediate re-read on 8,192-row `read`, whereas `_platform_memmove` (used by both `safe-decode` and `liblz4`) uses streaming stores that saturate DRAM on direct-path `read_wide` (50 GiB/s) but evict `scratch` on `read`.
+
+#### Zstd: `zrip` 0.8.25 vs C `zstd` (paired 6-round runs `zrip-vs-zstd-runs`, `zrip-vs-zstd-rand`)
+
+Initial measurement (`col-codecs1`) with pure-Rust `zrip` 0.8.25 put `int32_zstd/read` at 54.411 ms (+0.8% over `zrip`'s own 53.990 ms floor, 0.2% in Parkay), trailing `arrow-rs`'s C `libzstd` (48.660 ms) at **0.89x**, and `zrip` lacked a direct `&mut [u8]` slice API. Paired 6-round A/B runs (`a` = `zrip` 0.8.25, `b` = C `zstd` via `zstd_safe::DCtx`, 0.0% `scan` control drift, `p <= 0.05` sign test):
+
+| Entry | Workload | `zrip` (`.a`) | C `zstd` (`.b`) | Change | `arrow-rs` | vs `arrow-rs` |
+|---|---|---|---|---|---|---|
+| `int32_zstd` | `read` | 54.585 ms ± 0.6% | 47.396 ms ± 0.1% | **-13.2% faster** | 48.660 ms | **1.03x** |
+| `int32_zstd` | `read_wide` | 54.566 ms ± 0.6% | 46.961 ms ± 0.1% | **-14.0% faster** | 48.183 ms | **1.03x** |
+| `int32_zstd_random` | `read` | 2.961 ms ± 1.2% | 2.974 ms ± 0.2% | +0.5% slower | — | — |
+| `int32_zstd_random` | `read_wide` | 2.936 ms ± 0.6% | 1.172 ms ± 0.5% | **-60.0% faster** | — | — |
+
+- **Switched Zstd to `zstd` (`libzstd`).** C `zstd` flips `int32_zstd` from 0.89x to **1.03x vs `arrow-rs`**, unlocks the 2.51x direct-to-output win on incompressible `int32_zstd_random/read_wide` (53.33 GiB/s), and lets every compressed codec share one slice-based `Codecs::decompress` path.

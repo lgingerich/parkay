@@ -28,8 +28,8 @@
 //!   floor for a compressed column. Saved with `--reference`.
 //! - `scan`: one compute-bound pass over the file. The run's control for CPU clock
 //!   drift.
-// Note: `--files DIR` adds nothing here yet. Reading arbitrary files needs the codecs,
-// nulls, and encodings this reader does not have.
+// Note: `--files DIR` adds nothing here yet. Reading arbitrary files needs the
+// nulls and encodings this reader does not have.
 
 #![expect(
     clippy::unwrap_used,
@@ -39,7 +39,9 @@
 use std::hint::black_box;
 use std::sync::OnceLock;
 
-use bench_support::columns::{ColumnFixture, PAGE_ROW_COUNT_DEFAULT, column_fixtures};
+use bench_support::columns::{
+    ColumnFixture, FixtureCodec, PAGE_ROW_COUNT_DEFAULT, column_fixtures,
+};
 use bench_support::{CONTROL_WORKLOAD, run_control};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
@@ -198,6 +200,80 @@ impl<'a> Case<'a> {
     }
 }
 
+fn bench_decompress<'a>(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    case: impl Fn() -> &'a Case<'a>,
+    codec: FixtureCodec,
+) {
+    match codec {
+        FixtureCodec::Uncompressed => {}
+        FixtureCodec::Snappy => {
+            group.bench_function("decompress", |b| {
+                let case = case();
+                let page_size = PAGE_ROW_COUNT_DEFAULT * case.value_size;
+                let mut encoder = snap::raw::Encoder::new();
+                let blocks: Vec<(Vec<u8>, usize)> = case
+                    .values
+                    .chunks(page_size)
+                    .map(|page| (encoder.compress_vec(page).unwrap(), page.len()))
+                    .collect();
+                let mut decoder = snap::raw::Decoder::new();
+                let mut page = vec![0; page_size];
+                b.iter(|| {
+                    for (block, size) in black_box(&blocks) {
+                        decoder.decompress(block, &mut page[..*size]).unwrap();
+                        black_box(&page[..*size]);
+                    }
+                });
+            });
+        }
+        FixtureCodec::Zstd => {
+            group.bench_function("decompress", |b| {
+                let case = case();
+                let page_size = PAGE_ROW_COUNT_DEFAULT * case.value_size;
+                let blocks: Vec<(Vec<u8>, usize)> = case
+                    .values
+                    .chunks(page_size)
+                    .map(|page| (zstd::bulk::compress(page, 1).unwrap(), page.len()))
+                    .collect();
+                let mut decoder = zstd::zstd_safe::DCtx::create();
+                let mut page = vec![0; page_size];
+                b.iter(|| {
+                    for (block, size) in black_box(&blocks) {
+                        decoder.decompress(&mut page[..*size], block).unwrap();
+                        black_box(&page[..*size]);
+                    }
+                });
+            });
+        }
+        FixtureCodec::Lz4Raw => {
+            group.bench_function("decompress", |b| {
+                let case = case();
+                let page_size = PAGE_ROW_COUNT_DEFAULT * case.value_size;
+                let blocks: Vec<(Vec<u8>, usize)> = case
+                    .values
+                    .chunks(page_size)
+                    .map(|page| {
+                        let mut buf = vec![0; lzzzz::lz4::max_compressed_size(page.len())];
+                        let written =
+                            lzzzz::lz4::compress(page, &mut buf, lzzzz::lz4::ACC_LEVEL_DEFAULT)
+                                .unwrap();
+                        buf.truncate(written);
+                        (buf, page.len())
+                    })
+                    .collect();
+                let mut page = vec![0; page_size];
+                b.iter(|| {
+                    for (block, size) in black_box(&blocks) {
+                        lzzzz::lz4::decompress(block, &mut page[..*size]).unwrap();
+                        black_box(&page[..*size]);
+                    }
+                });
+            });
+        }
+    }
+}
+
 fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
     // Written and prepared on the first benchmark that runs, so `--list` and filtered
     // runs build only the entries they touch.
@@ -247,27 +323,8 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
             b.iter(|| black_box(case.arrow_skip::<Int64Type>()));
         }
     });
-    if fixture.snappy {
-        group.bench_function("decompress", |b| {
-            let case = case();
-            // The decoded values, compressed again a page at a time: the same bytes the
-            // file's pages hold, since arrow-rs compresses with the same crate.
-            let page_size = PAGE_ROW_COUNT_DEFAULT * case.value_size;
-            let mut encoder = snap::raw::Encoder::new();
-            let blocks: Vec<(Vec<u8>, usize)> = case
-                .values
-                .chunks(page_size)
-                .map(|page| (encoder.compress_vec(page).unwrap(), page.len()))
-                .collect();
-            let mut decoder = snap::raw::Decoder::new();
-            let mut page = vec![0; page_size];
-            b.iter(|| {
-                for (block, size) in black_box(&blocks) {
-                    decoder.decompress(block, &mut page[..*size]).unwrap();
-                    black_box(&page[..*size]);
-                }
-            });
-        });
+    if fixture.codec != FixtureCodec::Uncompressed {
+        bench_decompress(&mut group, case, fixture.codec);
     }
     group.bench_function("memcpy", |b| {
         let case = case();

@@ -3,12 +3,12 @@
 //!
 //! Each entry is one file with one column, shaped to bring out one cost of reading a
 //! column chunk. Entries are added as the reader learns to read more: so far every one
-//! is a required fixed-width column stored PLAIN, uncompressed or Snappy-compressed,
-//! which is what `parkay::column` reads.
+//! is a required fixed-width column stored PLAIN, uncompressed or compressed with Snappy,
+//! Zstd, or LZ4 raw, which is what `parkay::column` reads.
 
 use std::sync::Arc;
 
-use parquet::basic::{Compression, Encoding};
+use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::data_type::{DataType, Int32Type, Int64Type};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder};
 use parquet::file::writer::SerializedFileWriter;
@@ -26,6 +26,20 @@ const ROW_GROUP_COUNT: usize = 4;
 /// page of 4- or 8-byte values holds 20,480 rows: 80 KiB or 160 KiB.
 pub const PAGE_ROW_COUNT_DEFAULT: usize = 20_480;
 
+/// Which codec a fixture's pages are compressed with, used to run the matching
+/// decompression floor in `benches/column.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixtureCodec {
+    /// Uncompressed pages.
+    Uncompressed,
+    /// Snappy raw blocks.
+    Snappy,
+    /// Zstandard frames (level 1, arrow-rs's default).
+    Zstd,
+    /// LZ4 raw blocks.
+    Lz4Raw,
+}
+
 /// One entry of the corpus: a file holding one column, written when asked for.
 #[derive(Debug, Clone, Copy)]
 pub struct ColumnFixture {
@@ -33,8 +47,8 @@ pub struct ColumnFixture {
     pub name: &'static str,
     /// Bytes of decoded values in the file: what a read of every chunk writes.
     pub values_size: usize,
-    /// Whether the entry's pages are Snappy-compressed.
-    pub snappy: bool,
+    /// The codec the entry's pages are compressed with.
+    pub codec: FixtureCodec,
     write: fn() -> Vec<u8>,
 }
 
@@ -64,25 +78,31 @@ impl ColumnFixture {
 /// - `int32_snappy_random`: the values of `int32`, which Snappy cannot shrink and so
 ///   stores as they are. Decompression is then close to a copy, which is where a copy
 ///   the reader adds weighs most.
+/// - `int32_zstd`: the same repeating values, Zstd-compressed (level 1).
+/// - `int32_zstd_random`: the values of `int32`, Zstd-compressed (level 1), bringing out
+///   incompressible Zstd raw-block pages and the direct-to-output path.
+/// - `int32_lz4_raw`: the same repeating values, LZ4 raw-compressed.
+/// - `int32_lz4_raw_random`: the values of `int32`, LZ4 raw-compressed, bringing out the
+///   direct-to-output path on incompressible LZ4 blocks.
 #[must_use]
 pub fn column_fixtures() -> Vec<ColumnFixture> {
     vec![
         ColumnFixture {
             name: "int32",
             values_size: VALUES_SIZE,
-            snappy: false,
+            codec: FixtureCodec::Uncompressed,
             write: || write::<Int32Type>("required int32 a", &int32_values(), properties()),
         },
         ColumnFixture {
             name: "int64",
             values_size: VALUES_SIZE,
-            snappy: false,
+            codec: FixtureCodec::Uncompressed,
             write: || write::<Int64Type>("required int64 a", &int64_values(), properties()),
         },
         ColumnFixture {
             name: "int32_small_pages",
             values_size: VALUES_SIZE,
-            snappy: false,
+            codec: FixtureCodec::Uncompressed,
             write: || {
                 let properties = properties()
                     .set_write_batch_size(1024)
@@ -93,7 +113,7 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
         ColumnFixture {
             name: "int32_snappy",
             values_size: VALUES_SIZE,
-            snappy: true,
+            codec: FixtureCodec::Snappy,
             write: || {
                 let properties = properties().set_compression(Compression::SNAPPY);
                 write::<Int32Type>("required int32 a", &int32_run_values(), properties)
@@ -102,9 +122,47 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
         ColumnFixture {
             name: "int32_snappy_random",
             values_size: VALUES_SIZE,
-            snappy: true,
+            codec: FixtureCodec::Snappy,
             write: || {
                 let properties = properties().set_compression(Compression::SNAPPY);
+                write::<Int32Type>("required int32 a", &int32_values(), properties)
+            },
+        },
+        ColumnFixture {
+            name: "int32_zstd",
+            values_size: VALUES_SIZE,
+            codec: FixtureCodec::Zstd,
+            write: || {
+                let properties =
+                    properties().set_compression(Compression::ZSTD(ZstdLevel::default()));
+                write::<Int32Type>("required int32 a", &int32_run_values(), properties)
+            },
+        },
+        ColumnFixture {
+            name: "int32_zstd_random",
+            values_size: VALUES_SIZE,
+            codec: FixtureCodec::Zstd,
+            write: || {
+                let properties =
+                    properties().set_compression(Compression::ZSTD(ZstdLevel::default()));
+                write::<Int32Type>("required int32 a", &int32_values(), properties)
+            },
+        },
+        ColumnFixture {
+            name: "int32_lz4_raw",
+            values_size: VALUES_SIZE,
+            codec: FixtureCodec::Lz4Raw,
+            write: || {
+                let properties = properties().set_compression(Compression::LZ4_RAW);
+                write::<Int32Type>("required int32 a", &int32_run_values(), properties)
+            },
+        },
+        ColumnFixture {
+            name: "int32_lz4_raw_random",
+            values_size: VALUES_SIZE,
+            codec: FixtureCodec::Lz4Raw,
+            write: || {
+                let properties = properties().set_compression(Compression::LZ4_RAW);
                 write::<Int32Type>("required int32 a", &int32_values(), properties)
             },
         },

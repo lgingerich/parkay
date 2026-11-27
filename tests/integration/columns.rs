@@ -14,7 +14,7 @@ use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, CompressionCodec, Metadata, Opened, PhysicalType, Request,
     Schema, open,
 };
-use parquet::basic::{Compression, Encoding};
+use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::column::reader::get_typed_column_reader;
 use parquet::data_type::{AsBytes, DataType, DoubleType, FloatType, Int32Type, Int64Type};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
@@ -28,7 +28,15 @@ use proptest::prelude::*;
 // ---------------------------------------------------------------------------
 
 /// The codecs a chunk is read with.
-const CODECS: [Compression; 2] = [Compression::UNCOMPRESSED, Compression::SNAPPY];
+fn codecs() -> [Compression; 5] {
+    [
+        Compression::UNCOMPRESSED,
+        Compression::SNAPPY,
+        Compression::ZSTD(ZstdLevel::default()),
+        Compression::LZ4_RAW,
+        Compression::LZ4,
+    ]
+}
 
 /// Properties for a file of small PLAIN pages, 320 rows each, compressed with
 /// `compression`.
@@ -215,7 +223,7 @@ fn assert_round_trip<T: DataType>(
         assert_eq!(chunk.value_count(), written.len() as u64);
         // Batches smaller than a page, of exactly a page, of several pages, and of more
         // than the chunk: a compressed page goes through the reader's scratch in the
-        // first and straight into the batch in the others.
+        // first and straight into the batch in the others (for slice-writing codecs).
         for batch_row_count in [1, 7, 300, 320, 1000, 100_000] {
             assert_eq!(
                 read_chunk(&file, &chunk, batch_row_count).unwrap(),
@@ -228,7 +236,7 @@ fn assert_round_trip<T: DataType>(
 
 #[test]
 fn required_fixed_width_columns_match_arrow_rs() {
-    for compression in CODECS {
+    for compression in codecs() {
         for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
             let properties = || properties(compression).set_writer_version(version);
             let int32 = [
@@ -258,7 +266,7 @@ fn required_fixed_width_columns_match_arrow_rs() {
 
 #[test]
 fn output_is_an_arrow_array_without_a_copy() {
-    for compression in CODECS {
+    for compression in codecs() {
         let values = int32_run_values(1000, 8);
         let written = std::slice::from_ref(&values);
         let file = write_file::<Int32Type>("required int32 a", written, properties(compression));
@@ -291,7 +299,7 @@ fn output_is_an_arrow_array_without_a_copy() {
 
 #[test]
 fn one_batch_is_filled_from_several_chunks() {
-    for compression in CODECS {
+    for compression in codecs() {
         let row_groups = [
             int32_values(450, 9),
             int32_run_values(50, 10),
@@ -324,8 +332,42 @@ fn one_batch_is_filled_from_several_chunks() {
 }
 
 #[test]
+fn one_reader_and_codecs_are_reused_across_different_codecs() {
+    let values = int32_run_values(1000, 19);
+    let written = std::slice::from_ref(&values);
+    let expected = le_bytes(&values);
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    let mut batch = vec![0_u8; 100 * 4];
+    for compression in [
+        Compression::UNCOMPRESSED,
+        Compression::ZSTD(ZstdLevel::default()),
+        Compression::SNAPPY,
+        Compression::LZ4_RAW,
+        Compression::LZ4,
+        Compression::ZSTD(ZstdLevel::default()),
+    ] {
+        let file = write_file::<Int32Type>("required int32 a", written, properties(compression));
+        let chunk = chunk_of(&open_file(&file), 0).unwrap();
+        reader.begin(&chunk, &Limits::new());
+        let mut decoded = Vec::new();
+        loop {
+            let mut output = ColumnOutput::new(&mut batch);
+            let progress = reader
+                .read(ChunkBytes::new(&file, 0), &mut codecs, &mut output, 100)
+                .unwrap();
+            decoded.extend_from_slice(&batch[..progress.row_count() as usize * 4]);
+            if progress.stopped() == Stopped::ChunkEnd {
+                break;
+            }
+        }
+        assert_eq!(decoded, expected, "{compression:?}");
+    }
+}
+
+#[test]
 fn a_chunk_is_read_from_the_bytes_each_call_asks_for() {
-    for compression in CODECS {
+    for compression in codecs() {
         // Values a codec cannot shrink, so that a compressed page is still larger than
         // the bytes one request for a page header brings.
         let values = int32_values(2000, 12);
@@ -373,7 +415,7 @@ fn a_chunk_is_read_from_the_bytes_each_call_asks_for() {
 
 #[test]
 fn skipped_rows_are_left_out() {
-    for compression in CODECS {
+    for compression in codecs() {
         let values = int32_run_values(2000, 13);
         let written = std::slice::from_ref(&values);
         let file = write_file::<Int32Type>("required int32 a", written, properties(compression));
@@ -429,8 +471,10 @@ fn skipped_rows_are_left_out() {
 
 #[test]
 fn skipping_needs_only_the_page_headers() {
-    for compression in CODECS {
-        let values = int32_run_values(2000, 14);
+    for compression in codecs() {
+        // Incompressible values so every compressed page body is ~1,280 bytes and bytes
+        // 40..200 of the chunk always stay strictly inside the first page's body.
+        let values = int32_values(2000, 14);
         let written = std::slice::from_ref(&values);
         let mut file =
             write_file::<Int32Type>("required int32 a", written, properties(compression));
@@ -439,7 +483,7 @@ fn skipping_needs_only_the_page_headers() {
         let mut reader = ColumnReader::new();
         let mut codecs = Codecs::new();
         // Find where each page's own bytes are by skipping page by page, then overwrite
-        // them all. A skip that touched or decompressed a page would now fail or differ.
+        // the first page's body. A skip that touched or decompressed a page would fail.
         reader.begin(&chunk, &Limits::new());
         let headers = {
             let bytes = ChunkBytes::new(&file, 0);
@@ -563,27 +607,35 @@ fn what_is_not_read_yet_is_reported_as_unsupported() {
 fn a_page_that_does_not_decompress_is_an_error() {
     let values = int32_run_values(320, 17);
     let written = std::slice::from_ref(&values);
-    let mut file =
-        write_file::<Int32Type>("required int32 a", written, properties(Compression::SNAPPY));
-    let chunk = chunk_of(&open_file(&file), 0).unwrap();
-    let range = chunk.byte_range();
-    // The last bytes of the one page's compressed body: copies that now reach back
-    // further than anything decompressed so far.
-    let end = usize::try_from(range.end).unwrap();
-    for byte in &mut file[end - 8..end] {
-        *byte = 0xFF;
-    }
-    for batch_row_count in [100, 320] {
-        assert_eq!(
-            read_chunk(&file, &chunk, batch_row_count),
-            Err(ReadError::Page {
-                offset: range.start,
-                source: PageError::Decompression {
-                    codec: CompressionCodec::Snappy
-                }
-            }),
-            "in batches of {batch_row_count}"
-        );
+    let cases = [
+        (Compression::SNAPPY, CompressionCodec::Snappy),
+        (
+            Compression::ZSTD(ZstdLevel::default()),
+            CompressionCodec::Zstd,
+        ),
+        (Compression::LZ4_RAW, CompressionCodec::Lz4Raw),
+        (Compression::LZ4, CompressionCodec::Lz4),
+    ];
+    for (compression, codec) in cases {
+        let mut file =
+            write_file::<Int32Type>("required int32 a", written, properties(compression));
+        let chunk = chunk_of(&open_file(&file), 0).unwrap();
+        let range = chunk.byte_range();
+        let end = usize::try_from(range.end).unwrap();
+        // Damage the tail of the single page's compressed body.
+        for byte in &mut file[end - 8..end] {
+            *byte = 0xFF;
+        }
+        for batch_row_count in [100, 320] {
+            assert_eq!(
+                read_chunk(&file, &chunk, batch_row_count),
+                Err(ReadError::Page {
+                    offset: range.start,
+                    source: PageError::Decompression { codec }
+                }),
+                "{codec:?} in batches of {batch_row_count}"
+            );
+        }
     }
 }
 
@@ -629,10 +681,10 @@ proptest! {
     fn a_damaged_chunk_never_panics(
         changes in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
         batch_row_count in 1_u32..700,
-        snappy in any::<bool>(),
+        codec_index in 0_usize..5,
         version_2 in any::<bool>(),
     ) {
-        let compression = if snappy { Compression::SNAPPY } else { Compression::UNCOMPRESSED };
+        let compression = codecs()[codec_index];
         let version = if version_2 { WriterVersion::PARQUET_2_0 } else { WriterVersion::PARQUET_1_0 };
         let mut file = write_file::<Int32Type>(
             "required int32 a",

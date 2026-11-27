@@ -15,7 +15,7 @@ Parkay is a ground-up, full-featured Rust Parquet reader and writer built to app
 +-----------------------------------------------------------+
 ```
 
-> **Other docs:** current codebase map & invariants in [`ARCHITECTURE.md`](../ARCHITECTURE.md) · built subsystem rationales in [`docs/subsystems/`](subsystems/) · benchmarks & crate evaluations in [`docs/perf/`](perf/) · coding rules in [`AGENTS.md`](../AGENTS.md).
+> **Other docs:** current codebase map & invariants in [`ARCHITECTURE.md`](../ARCHITECTURE.md) · subsystem rationales in [`docs/subsystems/`](subsystems/) · benchmarks & crate evaluations in [`docs/perf/`](perf/) · coding rules in [`AGENTS.md`](../AGENTS.md).
 > Everything below is design intent; performance expectations are hypotheses until benchmarked in `docs/perf/`.
 
 ---
@@ -62,7 +62,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 
 ### Reader
 - **Metadata *(built)*:** Lazy footer directory, exact-size owned footer, reusable `Schema`, batched `Metadata::extract()` into caller-owned `ChunkFacts`, standalone Thrift compact reader ([`metadata.md`](subsystems/metadata.md), [`thrift.md`](subsystems/thrift.md)).
-- **Column reads *(in progress)*:** Page framing and a column reader that writes Arrow's physical layout into caller-owned byte buffers; required PLAIN fixed-width columns, uncompressed or Snappy-compressed, are read so far ([`columns.md`](subsystems/columns.md)).
+- **Column reads *(in progress)*:** Page framing and a column reader that writes Arrow's physical layout into caller-owned byte buffers; required PLAIN fixed-width columns, uncompressed or compressed with Snappy, Zstd, LZ4 raw, or LZ4 Hadoop, are read so far ([`columns.md`](subsystems/columns.md)).
 - **Predicates & selection:** Closed single-column predicate set (compare, range, set, null) evaluated on dictionary codes once per dictionary and on runs once per run; multi-column expressions run in the caller (optionally via lockstep block-synchronous scan on small column groups). Filter columns emit a **bitmask** row selection; non-filter columns choose skip vs. decode-then-compact per page from density and run count.
 - **Output levels (one decode path):**
   1. *Encoded blocks:* borrowed runs / bit-packed groups / plain slices (internal base layer, not public in v1).
