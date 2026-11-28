@@ -117,7 +117,13 @@ fn read_encoding(
 /// Returns the header and the number of bytes it takes, which is where the page's own
 /// bytes begin. A header that `input` ends inside fails with the Thrift error for an
 /// unexpected end of input; the caller decides whether more bytes exist.
-pub(crate) fn page_header_decode(input: &[u8]) -> Result<(PageHeader, u32), PageError> {
+///
+/// # Errors
+///
+/// Returns a [`PageError`] if the input is not a valid Thrift `PageHeader`, repeats or
+/// omits a required field, holds a negative size/count or unrecognized enum value, or
+/// lacks the type-specific header for its page type.
+pub fn page_header_decode(input: &[u8]) -> Result<(PageHeader, u32), PageError> {
     const STRUCTURE: PageStructure = PageStructure::PageHeader;
     let mut reader = CompactReader::new(input, 0);
     let mut seen = Seen::new(STRUCTURE);

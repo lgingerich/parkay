@@ -23,19 +23,25 @@ mod wire;
 pub(crate) use codec::Codec;
 pub use codec::Codecs;
 pub use errors::{PageError, PageStructure};
+#[cfg(feature = "internals")]
+pub use header::{DataPage, DataPageV2, DictionaryPage, PageHeader, PageKind};
+#[cfg(feature = "internals")]
+pub use wire::page_header::page_header_decode;
 
+#[cfg(not(feature = "internals"))]
 use self::header::PageHeader;
+#[cfg(not(feature = "internals"))]
 use self::wire::page_header::page_header_decode;
 use crate::limits::Limits;
 use crate::thrift::ThriftError;
 
 /// A page found at the start of some bytes: its header, and where its own bytes begin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Frame {
+pub struct Frame {
     /// The page's header.
-    pub(crate) header: PageHeader,
+    pub header: PageHeader,
     /// Bytes the header takes. The page's own bytes follow.
-    pub(crate) header_size: u32,
+    pub header_size: u32,
 }
 
 /// Checks a page's stored bytes against the IEEE CRC-32 checksum recorded in its header.
@@ -65,7 +71,7 @@ pub(crate) fn verify_checksum(body: &[u8], expected: u32) -> Result<(), PageErro
 /// Returns an error if the header is malformed, if the chunk ends inside it, or if the
 /// page it describes runs past the end of the chunk or exceeds
 /// [`Limits::page_size_max`].
-pub(crate) fn page_frame(
+pub fn page_frame(
     input: &[u8],
     chunk_size_left: u64,
     limits: &Limits,

@@ -1,6 +1,6 @@
 # Column reads (`src/page/`, `src/kernel/`, `src/column/`)
 
-> **Status: in progress (2026-11-28).** This is the design note for Step 2 of the order of work in `docs/design.md`. Part of it is built and the rest is design; "Where this stands" below says which is which, and the sections after it describe the whole design. The cost sketch and the measurements are in [`docs/perf/column-read.md`](../perf/column-read.md).
+> **Status: complete (2026-11-28).** Step 2 of the order of work in `docs/design.md` is built, benchmarked, and differentially fuzzed against `arrow-rs`. The cost sketch and all measurements are in [`docs/perf/column-read.md`](../perf/column-read.md).
 
 What this phase adds: given the bytes of one column chunk, the core splits them into pages, verifies and decompresses them, and decodes flat columns into buffers the caller owns. The one canonical read path is the point of the phase; the public API below is the thinnest surface that exposes it.
 
@@ -24,7 +24,7 @@ The phase is built in small increments. Each one is profiled and measured agains
 | Dictionaries and dictionary codes (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, general RLE bit widths `0..=32`, `read_dictionary`, dictionary-code option in `ReadOptions`, fixed 32-byte short-string dictionary slots) | Built, measured vs arrow-rs (up to 6.8x materialized, 79 GiB/s codes) |
 | Padding a chunk's range for old writers (PARQUET-816) | Built (`WriterQuirks::from_metadata`) |
 | `src/kernel/` (1-bit & `0..=32`-bit RLE/bit-packed decoders, Arrow validity bitmap fills/shifted copies, `spread_values<const W: usize>`, PLAIN `BYTE_ARRAY` decode/skip/UTF-8 validation, power-of-two dictionary gather & short-string slots, narrow dictionary codes) | Built |
-| Fuzz targets for the page header and column reads | Not built |
+| Fuzz targets for the page header and column reads | Built (`page_header_arrow_diff`, `column_read_arrow_diff` in `fuzz/fuzz_targets/`, seeded by `examples/fuzz_corpus.rs`) |
 
 ## Who calls this, and with what
 
@@ -125,7 +125,7 @@ Behaviours worth stating:
 
 | Path | Visibility | Contents |
 |---|---|---|
-| `src/page/` | `pub(crate)` | Page framing. `wire/` holds the `PageHeader` decoder, built on `thrift/` the way `metadata/wire/` is. Also: finding the next page in a chunk's bytes, checksum verification, the codec interface, and `errors.rs`. |
+| `src/page/` | `pub(crate)`, exposed through `internals` | Page framing. `wire/` holds the `PageHeader` decoder, built on `thrift/` the way `metadata/wire/` is. Also: finding the next page in a chunk's bytes, checksum verification, the codec interface, and `errors.rs`. |
 | `src/kernel/` | `pub(crate)`, exposed through `internals` | Free functions over slices: bit-unpacking, the run-length/bit-packed hybrid, levels to validity, PLAIN fixed-width and `BYTE_ARRAY` decoding/skipping/UTF-8 validation, dictionary gather, and expanding dense values into rows. |
 | `src/column/` | `pub` | `ColumnReader`, `Chunk`, `ReadOptions`, `ColumnOutput`, `Codecs`, and their errors. Holds all branching; kernels hold none. |
 

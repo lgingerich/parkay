@@ -62,7 +62,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 
 ### Reader
 - **Metadata *(built)*:** Lazy footer directory, exact-size owned footer, reusable `Schema`, batched `Metadata::extract()` into caller-owned `ChunkFacts`, standalone Thrift compact reader ([`metadata.md`](subsystems/metadata.md), [`thrift.md`](subsystems/thrift.md)).
-- **Column reads *(in progress)*:** Page framing and a column reader that writes Arrow's physical layout into caller-owned byte buffers; required PLAIN fixed-width columns, uncompressed or compressed with Snappy, Zstd, LZ4 raw, or LZ4 Hadoop, are read so far ([`columns.md`](subsystems/columns.md)).
+- **Column reads *(Step 2 built)*:** Page framing (with PARQUET-816 chunk-range padding and CRC-32 checksums) and a sans-I/O column reader writing Arrow's physical layout into caller-owned byte buffers for required and nullable flat `INT32`, `INT64`, `FLOAT`, `DOUBLE`, and `BYTE_ARRAY` columns encoded with `PLAIN`, `RLE_DICTIONARY`, or `PLAIN_DICTIONARY` (materialized or narrow dictionary codes), uncompressed or compressed with Snappy, Zstd, LZ4 raw, or LZ4 Hadoop, with optional `simdutf8` validation ([`columns.md`](subsystems/columns.md)).
 - **Predicates & selection:** Closed single-column predicate set (compare, range, set, null) evaluated on dictionary codes once per dictionary and on runs once per run; multi-column expressions run in the caller (optionally via lockstep block-synchronous scan on small column groups). Filter columns emit a **bitmask** row selection; non-filter columns choose skip vs. decode-then-compact per page from density and run count.
 - **Output levels (one decode path):**
   1. *Encoded blocks:* borrowed runs / bit-packed groups / plain slices (internal base layer, not public in v1).
@@ -98,7 +98,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | Step | Milestone | Focus |
 |---|---|---|
 | **1** | **Foundation & metadata** *(done)* | Pinned spec, Thrift reader, lazy open/extract, diff fuzzing, bench harness |
-| **2** | **Page framing & first column slice** *(in progress: [`columns.md`](subsystems/columns.md))* | Headers, checksums, decompression + length checks, scalar flat nullable int & dict reads |
+| **2** | **Page framing & first column slice** *(done: [`columns.md`](subsystems/columns.md))* | Headers, checksums, decompression + length checks, scalar flat nullable int & dict reads |
 | **3** | **Fusion experiment** | Measure fused vs. composed block stages on the Step 2 slice |
 | **4** | **Full flat reader & local scanner** | Remaining flat types/encodings (incl. ALP), output levels, local positioned-read scanner |
 | **5** | **Pruning & selection-aware decode** | Page indexes, Bloom filters, bitmask selection, predicates on codes/runs |

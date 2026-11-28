@@ -12,10 +12,11 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+bytes = "1.12.2"
 libfuzzer-sys = "0.4.13"
 parkay = { path = "..", features = ["internals"] }
-# The baseline the metadata targets compare against, as in `bench-support`.
-parquet = { version = "60.2.0", default-features = false }
+# The baseline the differential targets compare against, as in `bench-support` and tests.
+parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "crc"] }
 
 [[bin]]
 name = "thrift_skip"
@@ -69,6 +70,20 @@ bench = false
 [[bin]]
 name = "metadata_structured"
 path = "fuzz_targets/metadata_structured.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "page_header_arrow_diff"
+path = "fuzz_targets/page_header_arrow_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "column_read_arrow_diff"
+path = "fuzz_targets/column_read_arrow_diff.rs"
 test = false
 doc = false
 bench = false

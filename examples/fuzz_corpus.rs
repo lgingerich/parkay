@@ -1,6 +1,8 @@
 //! Writes seed corpora for the fuzz targets: real footers from parquet-testing (up to
 //! 64 KiB each), small synthetic footers, non-struct Thrift values for the Thrift
-//! targets, and compact byte-stream seeds for structure-aware (`*_structured`) targets.
+//! targets, real page-header slices for `page_header_*` targets, full `.parquet` files
+//! for `column_read_*` targets, and compact byte-stream seeds for structure-aware
+//! (`*_structured`) targets.
 //!
 //! Run through `cargo xtask fuzz`, or directly with
 //! `cargo run --example fuzz_corpus -- TARGET...`.
@@ -15,6 +17,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use bench_support::{corpus, fixtures};
+use parkay::Limits;
+use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
 
 /// Seeds larger than this slow the fuzzer down more than they help.
 const MAX_SEED: usize = 64 * 1024;
@@ -91,6 +95,79 @@ fn structured_seeds() -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Reads all `.parquet` files in `testdata/parquet-testing/{data,bad_data}` up to
+/// `max_bytes`, sorted by path for deterministic seed numbering.
+fn parquet_testing_files(root: &Path, max_bytes: usize) -> Vec<Vec<u8>> {
+    let mut paths = Vec::new();
+    for sub in [
+        "testdata/parquet-testing/data",
+        "testdata/parquet-testing/bad_data",
+    ] {
+        let dir = root.join(sub);
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "parquet") {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    let mut files = Vec::new();
+    for path in paths {
+        if let Ok(bytes) = fs::read(&path)
+            && bytes.len() <= max_bytes
+        {
+            files.push(bytes);
+        }
+    }
+    files
+}
+
+/// Extracts real page-header slices (up to 512 bytes starting at each chunk's first page
+/// and data page) from `parquet-testing` files.
+fn page_header_seeds(root: &Path) -> Vec<Vec<u8>> {
+    let limits = Limits::new();
+    let mut out = Vec::new();
+    for file in parquet_testing_files(root, 256 * 1024) {
+        let Ok(Opened::File { metadata, .. }) = open(&file, file.len() as u64, &limits, None)
+        else {
+            continue;
+        };
+        let rg_count = metadata.row_group_count().min(2);
+        let col_count = metadata.column_count().min(8);
+        if rg_count == 0 || col_count == 0 {
+            continue;
+        }
+        let cols: Vec<u32> = (0..col_count).collect();
+        let mut facts = ChunkFacts::new();
+        let req = Request::new(Columns::Indices(&cols), 0..rg_count).with_location();
+        if metadata.extract(&req, &mut facts).is_err() {
+            continue;
+        }
+        for rg in 0..rg_count {
+            for col in 0..col_count {
+                let Some(loc) = facts.location(ChunkSlot {
+                    row_group: rg,
+                    column: col,
+                }) else {
+                    continue;
+                };
+                for offset in [loc.start(), loc.data_page_offset()] {
+                    if let Ok(start) = usize::try_from(offset)
+                        && start < file.len()
+                    {
+                        let end = (start + 512).min(file.len());
+                        out.push(file[start..end].to_vec());
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn valid_target_name(root: &Path, target: &str) -> bool {
     !target.is_empty()
         && !target.contains(['/', '\\'])
@@ -116,18 +193,16 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut seeds = fixtures::parquet_testing(&root.join("testdata"));
-    // Row groups whose chunks differ only in offsets, row groups of random data, and
-    // row groups whose column chunks change shape, for the template-comparison pass.
+    let mut footer_seeds = fixtures::parquet_testing(&root.join("testdata"));
     for file in [
         corpus::uniform_file(4, 3),
         corpus::uniform_file(3, 20),
         corpus::varied_file(6, 12),
         corpus::alternating_file(4, 6),
     ] {
-        seeds.push(fixtures::footer(&file).unwrap().to_vec());
+        footer_seeds.push(fixtures::footer(&file).unwrap().to_vec());
     }
-    seeds.retain(|footer| footer.len() <= MAX_SEED);
+    footer_seeds.retain(|footer| footer.len() <= MAX_SEED);
 
     for target in &targets {
         let dir = root.join("fuzz/corpus").join(target);
@@ -140,12 +215,28 @@ fn main() -> ExitCode {
             println!("{target}: {} seeds in {}", synth.len(), dir.display());
             continue;
         }
-        for (i, footer) in seeds.iter().enumerate() {
+        if target.starts_with("page_header_") {
+            let headers = page_header_seeds(root);
+            for (i, bytes) in headers.iter().enumerate() {
+                fs::write(dir.join(format!("page-header-{i:03}")), bytes).unwrap();
+            }
+            println!("{target}: {} seeds in {}", headers.len(), dir.display());
+            continue;
+        }
+        if target.starts_with("column_read_") {
+            let files = parquet_testing_files(root, MAX_SEED);
+            for (i, bytes) in files.iter().enumerate() {
+                fs::write(dir.join(format!("file-{i:03}")), bytes).unwrap();
+            }
+            println!("{target}: {} seeds in {}", files.len(), dir.display());
+            continue;
+        }
+        for (i, footer) in footer_seeds.iter().enumerate() {
             let mut seed = vec![STRUCT_SELECTOR];
             seed.extend_from_slice(footer);
             fs::write(dir.join(format!("footer-{i:03}")), seed).unwrap();
         }
-        let mut count = seeds.len();
+        let mut count = footer_seeds.len();
         if target.starts_with("thrift_") {
             for (name, selector, bytes) in THRIFT_EXTRA_SEEDS {
                 let mut seed = vec![*selector];

@@ -1,0 +1,847 @@
+//! End-to-end column reads through Parkay's public API against arrow-rs:
+//! - Never panics on arbitrary bytes.
+//! - Verifies internal consistency between materialized `read`, `skip`, and
+//!   `read_dictionary` + dictionary-codes `read`.
+//! - When both Parkay and arrow-rs decode a supported flat column chunk, verifies exact
+//!   row-by-row validity and raw-byte value equality.
+
+#![no_main]
+
+mod common;
+
+use bytes::Bytes;
+use libfuzzer_sys::fuzz_target;
+use parkay::Limits;
+use parkay::column::{
+    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
+    WriterQuirks,
+};
+use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, PhysicalType, Request, open};
+use parkay::page::page_header_decode;
+use parkay::thrift::{CompactReader, ElementType};
+use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
+use parquet::data_type::{
+    AsBytes, ByteArrayType, DataType, DoubleType, FloatType, Int32Type, Int64Type,
+};
+use parquet::file::reader::{FileReader, SerializedFileReader};
+
+/// Maximum input file size fuzzed.
+const MAX_INPUT_BYTES: usize = 256 * 1024;
+/// Maximum row groups inspected per fuzzed file.
+const MAX_ROW_GROUPS: u32 = 8;
+/// Maximum leaf columns inspected per fuzzed file.
+const MAX_COLUMNS: u32 = 8;
+/// Maximum rows decoded in full per chunk (larger chunks still get a bounded smoke read).
+const MAX_ROWS_COMPARE: u64 = 65_536;
+/// Maximum materialized byte buffer size per chunk (prevents OOM on crafted dictionaries).
+const MAX_BYTES_OUT: usize = 4 * 1024 * 1024;
+/// Batch size chosen to cross page boundaries and exercise multi-batch accumulation.
+const BATCH_ROWS: u32 = 257;
+
+#[derive(Debug)]
+struct DecodedColumn {
+    row_count: usize,
+    null_count: usize,
+    validity: Vec<bool>,
+    values: DecodedValues,
+}
+
+#[derive(Debug)]
+enum DecodedValues {
+    Fixed { width: usize, bytes: Vec<u8> },
+    ByteArray { values: Vec<u8>, offsets: Vec<i32> },
+}
+
+enum ReadOutcome {
+    Ok(DecodedColumn),
+    SkippedBudget,
+    Err,
+}
+
+fn read_bit(bitmap: &[u8], index: usize) -> bool {
+    (bitmap[index / 8] >> (index % 8)) & 1 != 0
+}
+
+fn append_validity(dst: &mut Vec<bool>, bitmap: &[u8], rows: usize, expected_nulls: usize) {
+    let mut nulls = 0usize;
+    for i in 0..rows {
+        let valid = read_bit(bitmap, i);
+        dst.push(valid);
+        nulls += usize::from(!valid);
+    }
+    assert_eq!(nulls, expected_nulls, "validity bitmap null_count mismatch");
+}
+
+fn parkay_read_fixed(
+    bytes: ChunkBytes<'_>,
+    chunk: &Chunk,
+    limits: &Limits,
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+) -> ReadOutcome {
+    let width = chunk.value_size().expect("fixed chunk has value_size") as usize;
+    let nullable = chunk.definition_level_max() > 0;
+    let total_rows = usize::try_from(chunk.value_count()).unwrap_or(usize::MAX);
+    if total_rows.saturating_mul(width) > MAX_BYTES_OUT {
+        return ReadOutcome::SkippedBudget;
+    }
+
+    reader.begin(chunk, limits, ReadOptions::new());
+    let mut batch = vec![0xDE_u8; BATCH_ROWS as usize * width];
+    let mut validity_buf = vec![
+        0xAA_u8;
+        if nullable {
+            (BATCH_ROWS as usize).div_ceil(8)
+        } else {
+            0
+        }
+    ];
+    let mut out_bytes = Vec::with_capacity(total_rows * width);
+    let mut out_validity = Vec::with_capacity(total_rows);
+    let mut out_nulls = 0usize;
+
+    loop {
+        let mut output = if nullable {
+            ColumnOutput::new(&mut batch).with_validity(&mut validity_buf)
+        } else {
+            ColumnOutput::new(&mut batch)
+        };
+        let Ok(progress) = reader.read(bytes, codecs, &mut output, BATCH_ROWS) else {
+            return ReadOutcome::Err;
+        };
+        let rows = progress.row_count() as usize;
+        let nulls = progress.null_count() as usize;
+        assert_eq!(output.row_count(), progress.row_count());
+        assert_eq!(output.null_count(), progress.null_count());
+        out_bytes.extend_from_slice(&batch[..rows * width]);
+        if nullable {
+            append_validity(&mut out_validity, &validity_buf, rows, nulls);
+        } else {
+            assert_eq!(nulls, 0);
+            out_validity.resize(out_validity.len() + rows, true);
+        }
+        out_nulls += nulls;
+        match progress.stopped() {
+            Stopped::Done => {}
+            Stopped::ChunkEnd => {
+                assert_eq!(out_validity.len(), total_rows);
+                return ReadOutcome::Ok(DecodedColumn {
+                    row_count: out_validity.len(),
+                    null_count: out_nulls,
+                    validity: out_validity,
+                    values: DecodedValues::Fixed {
+                        width,
+                        bytes: out_bytes,
+                    },
+                });
+            }
+            Stopped::MissingBytes { .. } | Stopped::OutputFull { .. } => {
+                return ReadOutcome::Err;
+            }
+        }
+    }
+}
+
+fn parkay_read_byte_array(
+    bytes: ChunkBytes<'_>,
+    chunk: &Chunk,
+    limits: &Limits,
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+) -> ReadOutcome {
+    let nullable = chunk.definition_level_max() > 0;
+    let total_rows = usize::try_from(chunk.value_count()).unwrap_or(usize::MAX);
+    reader.begin(chunk, limits, ReadOptions::new());
+
+    let mut values_buf = vec![0xDE_u8; 1024];
+    let mut offsets_buf = vec![0xAA_u8; (BATCH_ROWS as usize + 1) * 4];
+    let mut validity_buf = vec![
+        0xAA_u8;
+        if nullable {
+            (BATCH_ROWS as usize).div_ceil(8)
+        } else {
+            0
+        }
+    ];
+
+    let mut out_values = Vec::new();
+    let mut out_offsets = Vec::with_capacity(total_rows + 1);
+    out_offsets.push(0_i32);
+    let mut out_validity = Vec::with_capacity(total_rows);
+    let mut out_nulls = 0usize;
+
+    loop {
+        let mut output = ColumnOutput::new(&mut values_buf).with_offsets(&mut offsets_buf);
+        if nullable {
+            output = output.with_validity(&mut validity_buf);
+        }
+        let Ok(progress) = reader.read(bytes, codecs, &mut output, BATCH_ROWS) else {
+            return ReadOutcome::Err;
+        };
+        let rows = progress.row_count() as usize;
+        let nulls = progress.null_count() as usize;
+        let Ok(written_bytes) = usize::try_from(output.values_size()) else {
+            return ReadOutcome::SkippedBudget;
+        };
+        assert_eq!(output.row_count(), progress.row_count());
+        assert_eq!(output.null_count(), progress.null_count());
+
+        if rows > 0 {
+            let Some(base) = i32::try_from(out_values.len()).ok() else {
+                return ReadOutcome::SkippedBudget;
+            };
+            if out_values.len().saturating_add(written_bytes) > MAX_BYTES_OUT {
+                return ReadOutcome::SkippedBudget;
+            }
+            out_values.extend_from_slice(&values_buf[..written_bytes]);
+            let mut prev = 0_i32;
+            for r in 0..rows {
+                let start = i32::from_le_bytes(offsets_buf[r * 4..(r + 1) * 4].try_into().unwrap());
+                let end =
+                    i32::from_le_bytes(offsets_buf[(r + 1) * 4..(r + 2) * 4].try_into().unwrap());
+                assert!(start == prev && end >= start);
+                prev = end;
+                out_offsets.push(base + end);
+            }
+            assert_eq!(usize::try_from(prev).unwrap(), written_bytes);
+            if nullable {
+                append_validity(&mut out_validity, &validity_buf, rows, nulls);
+            } else {
+                assert_eq!(nulls, 0);
+                out_validity.resize(out_validity.len() + rows, true);
+            }
+            out_nulls += nulls;
+        }
+
+        match progress.stopped() {
+            Stopped::Done => {}
+            Stopped::ChunkEnd => {
+                assert_eq!(out_validity.len(), total_rows);
+                return ReadOutcome::Ok(DecodedColumn {
+                    row_count: out_validity.len(),
+                    null_count: out_nulls,
+                    validity: out_validity,
+                    values: DecodedValues::ByteArray {
+                        values: out_values,
+                        offsets: out_offsets,
+                    },
+                });
+            }
+            Stopped::OutputFull { needed } => {
+                if rows == 0 {
+                    let next_len = (needed as usize).max(values_buf.len().saturating_mul(2));
+                    if next_len > MAX_BYTES_OUT {
+                        return ReadOutcome::SkippedBudget;
+                    }
+                    values_buf.resize(next_len, 0);
+                }
+            }
+            Stopped::MissingBytes { .. } => return ReadOutcome::Err,
+        }
+    }
+}
+
+fn parkay_read_materialized(
+    bytes: ChunkBytes<'_>,
+    chunk: &Chunk,
+    limits: &Limits,
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+) -> ReadOutcome {
+    if chunk.value_size().is_some() {
+        parkay_read_fixed(bytes, chunk, limits, reader, codecs)
+    } else {
+        parkay_read_byte_array(bytes, chunk, limits, reader, codecs)
+    }
+}
+
+fn parkay_skip_all(
+    bytes: ChunkBytes<'_>,
+    chunk: &Chunk,
+    limits: &Limits,
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+) -> Option<u64> {
+    reader.begin(chunk, limits, ReadOptions::new());
+    let mut skipped = 0_u64;
+    loop {
+        let progress = reader.skip(bytes, codecs, BATCH_ROWS).ok()?;
+        skipped += u64::from(progress.row_count());
+        match progress.stopped() {
+            Stopped::Done => {}
+            Stopped::ChunkEnd => return Some(skipped),
+            Stopped::MissingBytes { .. } | Stopped::OutputFull { .. } => return None,
+        }
+    }
+}
+
+fn decode_code(buf: &[u8], row: usize, code_size: usize) -> usize {
+    match code_size {
+        1 => usize::from(buf[row]),
+        2 => usize::from(u16::from_le_bytes(
+            buf[row * 2..(row + 1) * 2].try_into().unwrap(),
+        )),
+        4 => usize::try_from(u32::from_le_bytes(
+            buf[row * 4..(row + 1) * 4].try_into().unwrap(),
+        ))
+        .unwrap(),
+        _ => unreachable!(),
+    }
+}
+
+fn read_dictionary_buffer(
+    bytes: ChunkBytes<'_>,
+    chunk: &Chunk,
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+) -> Option<(Vec<u8>, Vec<i32>, usize)> {
+    let mut dict_values = vec![0_u8; 4096];
+    let mut dict_offsets = Vec::new();
+    let dict_count = loop {
+        let mut dict_out = if chunk.value_size().is_some() {
+            ColumnOutput::new(&mut dict_values)
+        } else {
+            if dict_offsets.is_empty() {
+                dict_offsets.resize(4096 * 4, 0);
+            }
+            ColumnOutput::new(&mut dict_values).with_offsets(&mut dict_offsets)
+        };
+        let progress = match reader.read_dictionary(bytes, codecs, &mut dict_out) {
+            Ok(p) => p,
+            Err(ReadError::OutputTooSmall { needed, .. }) => {
+                let needed = usize::try_from(needed).ok()?;
+                if needed > MAX_BYTES_OUT {
+                    return None;
+                }
+                dict_values.resize(needed, 0);
+                continue;
+            }
+            Err(ReadError::OffsetsTooSmall { needed, .. }) => {
+                let needed = usize::try_from(needed).ok()?;
+                if needed > MAX_BYTES_OUT {
+                    return None;
+                }
+                dict_offsets.resize(needed, 0);
+                continue;
+            }
+            Err(_) => return None,
+        };
+        match progress.stopped() {
+            Stopped::Done | Stopped::ChunkEnd => {
+                let used_bytes = usize::try_from(dict_out.values_size()).ok()?;
+                dict_values.truncate(used_bytes);
+                break progress.row_count() as usize;
+            }
+            Stopped::OutputFull { needed } => {
+                let next_len = (needed as usize).max(dict_values.len().saturating_mul(2));
+                if next_len > MAX_BYTES_OUT {
+                    return None;
+                }
+                dict_values.resize(next_len, 0);
+            }
+            Stopped::MissingBytes { .. } => return None,
+        }
+    };
+    let parsed_offsets = if chunk.value_size().is_none() {
+        (0..=dict_count)
+            .map(|i| i32::from_le_bytes(dict_offsets[i * 4..(i + 1) * 4].try_into().unwrap()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some((dict_values, parsed_offsets, dict_count))
+}
+
+fn parkay_read_dictionary_codes(
+    bytes: ChunkBytes<'_>,
+    chunk: &Chunk,
+    limits: &Limits,
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+) -> Option<DecodedColumn> {
+    reader.begin(
+        chunk,
+        limits,
+        ReadOptions::new().with_dictionary_codes(true),
+    );
+    if !reader.is_dictionary_codes() {
+        return None;
+    }
+    let (dict_values, dict_offsets, dict_count) =
+        read_dictionary_buffer(bytes, chunk, reader, codecs)?;
+    let code_size = reader.dictionary_code_size()? as usize;
+    let nullable = chunk.definition_level_max() > 0;
+
+    let mut codes_buf = vec![0_u8; BATCH_ROWS as usize * code_size];
+    let mut validity_buf = vec![
+        0_u8;
+        if nullable {
+            (BATCH_ROWS as usize).div_ceil(8)
+        } else {
+            0
+        }
+    ];
+    let mut out_validity = Vec::new();
+    let mut out_nulls = 0usize;
+    let mut out_fixed = Vec::new();
+    let mut out_ba_values = Vec::new();
+    let mut out_ba_offsets = vec![0_i32];
+
+    loop {
+        let mut output = if nullable {
+            ColumnOutput::new(&mut codes_buf).with_validity(&mut validity_buf)
+        } else {
+            ColumnOutput::new(&mut codes_buf)
+        };
+        let progress = reader.read(bytes, codecs, &mut output, BATCH_ROWS).ok()?;
+        let rows = progress.row_count() as usize;
+        let nulls = progress.null_count() as usize;
+        let row_start = out_validity.len();
+        if nullable {
+            append_validity(&mut out_validity, &validity_buf, rows, nulls);
+        } else {
+            out_validity.resize(row_start + rows, true);
+        }
+        out_nulls += nulls;
+
+        for r in 0..rows {
+            let valid = out_validity[row_start + r];
+            if let Some(width) = chunk.value_size() {
+                let w = width as usize;
+                if valid {
+                    let idx = decode_code(&codes_buf, r, code_size);
+                    assert!(idx < dict_count);
+                    out_fixed.extend_from_slice(&dict_values[idx * w..(idx + 1) * w]);
+                } else {
+                    out_fixed.resize(out_fixed.len() + w, 0);
+                }
+            } else {
+                if valid {
+                    let idx = decode_code(&codes_buf, r, code_size);
+                    assert!(idx < dict_count);
+                    let s = usize::try_from(dict_offsets[idx]).ok()?;
+                    let e = usize::try_from(dict_offsets[idx + 1]).ok()?;
+                    if out_ba_values.len().saturating_add(e - s) > MAX_BYTES_OUT {
+                        return None;
+                    }
+                    out_ba_values.extend_from_slice(&dict_values[s..e]);
+                }
+                let next_off = i32::try_from(out_ba_values.len()).ok()?;
+                out_ba_offsets.push(next_off);
+            }
+        }
+
+        match progress.stopped() {
+            Stopped::Done => {}
+            Stopped::ChunkEnd => {
+                let values = if let Some(width) = chunk.value_size() {
+                    DecodedValues::Fixed {
+                        width: width as usize,
+                        bytes: out_fixed,
+                    }
+                } else {
+                    DecodedValues::ByteArray {
+                        values: out_ba_values,
+                        offsets: out_ba_offsets,
+                    }
+                };
+                return Some(DecodedColumn {
+                    row_count: out_validity.len(),
+                    null_count: out_nulls,
+                    validity: out_validity,
+                    values,
+                });
+            }
+            Stopped::MissingBytes { .. } | Stopped::OutputFull { .. } => return None,
+        }
+    }
+}
+
+fn arrow_read_fixed<T: DataType>(
+    reader: ArrowColumnReader,
+    nullable: bool,
+    width: usize,
+    expected_rows: usize,
+) -> Option<DecodedColumn> {
+    let mut typed = get_typed_column_reader::<T>(reader);
+    let mut vals = Vec::new();
+    let mut def_levels = Vec::new();
+    let mut out_bytes = Vec::with_capacity(expected_rows * width);
+    let mut out_validity = Vec::with_capacity(expected_rows);
+    let mut out_nulls = 0usize;
+    let mut empty_pages = 0usize;
+
+    while out_validity.len() < expected_rows {
+        vals.clear();
+        def_levels.clear();
+        let remaining = expected_rows - out_validity.len();
+        let batch = remaining.min(256);
+        let (records, values_read, levels_read) = if nullable {
+            typed
+                .read_records(batch, Some(&mut def_levels), None, &mut vals)
+                .ok()?
+        } else {
+            typed.read_records(batch, None, None, &mut vals).ok()?
+        };
+        if records == 0 && levels_read == 0 {
+            // arrow-rs's `has_next()` returns `false` after reading a 0-value data page;
+            // retry a bounded number of times so it advances to subsequent non-empty pages.
+            empty_pages += 1;
+            if empty_pages > 64 {
+                break;
+            }
+            continue;
+        }
+        empty_pages = 0;
+        if nullable {
+            let mut v_idx = 0usize;
+            for &dl in &def_levels[..levels_read] {
+                if dl == 1 {
+                    let raw = vals.get(v_idx)?.as_bytes();
+                    out_bytes.extend_from_slice(raw);
+                    out_validity.push(true);
+                    v_idx += 1;
+                } else {
+                    out_bytes.resize(out_bytes.len() + width, 0);
+                    out_validity.push(false);
+                    out_nulls += 1;
+                }
+            }
+            if v_idx != values_read {
+                return None;
+            }
+        } else {
+            for val in &vals[..values_read] {
+                out_bytes.extend_from_slice(val.as_bytes());
+                out_validity.push(true);
+            }
+        }
+    }
+
+    Some(DecodedColumn {
+        row_count: out_validity.len(),
+        null_count: out_nulls,
+        validity: out_validity,
+        values: DecodedValues::Fixed {
+            width,
+            bytes: out_bytes,
+        },
+    })
+}
+
+fn arrow_read_byte_array(
+    reader: ArrowColumnReader,
+    nullable: bool,
+    expected_rows: usize,
+) -> Option<DecodedColumn> {
+    let mut typed = get_typed_column_reader::<ByteArrayType>(reader);
+    let mut vals = Vec::new();
+    let mut def_levels = Vec::new();
+    let mut out_values = Vec::new();
+    let mut out_offsets = Vec::with_capacity(expected_rows + 1);
+    out_offsets.push(0_i32);
+    let mut out_validity = Vec::with_capacity(expected_rows);
+    let mut out_nulls = 0usize;
+    let mut empty_pages = 0usize;
+
+    while out_validity.len() < expected_rows {
+        vals.clear();
+        def_levels.clear();
+        let remaining = expected_rows - out_validity.len();
+        let batch = remaining.min(256);
+        let (records, values_read, levels_read) = if nullable {
+            typed
+                .read_records(batch, Some(&mut def_levels), None, &mut vals)
+                .ok()?
+        } else {
+            typed.read_records(batch, None, None, &mut vals).ok()?
+        };
+        if records == 0 && levels_read == 0 {
+            // arrow-rs's `has_next()` returns `false` after reading a 0-value data page;
+            // retry a bounded number of times so it advances to subsequent non-empty pages.
+            empty_pages += 1;
+            if empty_pages > 64 {
+                break;
+            }
+            continue;
+        }
+        empty_pages = 0;
+        if nullable {
+            let mut v_idx = 0usize;
+            for &dl in &def_levels[..levels_read] {
+                if dl == 1 {
+                    let s = vals.get(v_idx)?.data();
+                    if out_values.len().saturating_add(s.len()) > MAX_BYTES_OUT {
+                        return None;
+                    }
+                    out_values.extend_from_slice(s);
+                    out_validity.push(true);
+                    v_idx += 1;
+                } else {
+                    out_validity.push(false);
+                    out_nulls += 1;
+                }
+                out_offsets.push(i32::try_from(out_values.len()).ok()?);
+            }
+            if v_idx != values_read {
+                return None;
+            }
+        } else {
+            for val in &vals[..values_read] {
+                let s = val.data();
+                if out_values.len().saturating_add(s.len()) > MAX_BYTES_OUT {
+                    return None;
+                }
+                out_values.extend_from_slice(s);
+                out_offsets.push(i32::try_from(out_values.len()).ok()?);
+                out_validity.push(true);
+            }
+        }
+    }
+
+    Some(DecodedColumn {
+        row_count: out_validity.len(),
+        null_count: out_nulls,
+        validity: out_validity,
+        values: DecodedValues::ByteArray {
+            values: out_values,
+            offsets: out_offsets,
+        },
+    })
+}
+
+fn arrow_read_column(
+    arrow: &SerializedFileReader<Bytes>,
+    rg: usize,
+    col: usize,
+    chunk: &Chunk,
+) -> Option<DecodedColumn> {
+    let rg_reader = arrow.get_row_group(rg).ok()?;
+    let col_reader = rg_reader.get_column_reader(col).ok()?;
+    let nullable = chunk.definition_level_max() > 0;
+    let rows = usize::try_from(chunk.value_count()).ok()?;
+    match chunk.physical_type() {
+        PhysicalType::Int32 => arrow_read_fixed::<Int32Type>(col_reader, nullable, 4, rows),
+        PhysicalType::Int64 => arrow_read_fixed::<Int64Type>(col_reader, nullable, 8, rows),
+        PhysicalType::Float => arrow_read_fixed::<FloatType>(col_reader, nullable, 4, rows),
+        PhysicalType::Double => arrow_read_fixed::<DoubleType>(col_reader, nullable, 8, rows),
+        PhysicalType::ByteArray => arrow_read_byte_array(col_reader, nullable, rows),
+        _ => None,
+    }
+}
+
+fn assert_columns_equal(lhs: &DecodedColumn, rhs: &DecodedColumn, label: &str) {
+    assert_eq!(lhs.row_count, rhs.row_count, "{label}: row_count");
+    assert_eq!(lhs.null_count, rhs.null_count, "{label}: null_count");
+    assert_eq!(lhs.validity, rhs.validity, "{label}: validity");
+    match (&lhs.values, &rhs.values) {
+        (
+            DecodedValues::Fixed {
+                width: lw,
+                bytes: lb,
+            },
+            DecodedValues::Fixed {
+                width: rw,
+                bytes: rb,
+            },
+        ) => {
+            assert_eq!(lw, rw, "{label}: width");
+            let w = *lw;
+            for (row, &valid) in lhs.validity.iter().enumerate() {
+                if valid {
+                    assert_eq!(
+                        &lb[row * w..(row + 1) * w],
+                        &rb[row * w..(row + 1) * w],
+                        "{label}: fixed value at row {row}"
+                    );
+                }
+            }
+        }
+        (
+            DecodedValues::ByteArray {
+                values: lv,
+                offsets: lo,
+            },
+            DecodedValues::ByteArray {
+                values: rv,
+                offsets: ro,
+            },
+        ) => {
+            assert_eq!(lo.len(), lhs.row_count + 1);
+            assert_eq!(ro.len(), rhs.row_count + 1);
+            for (row, &valid) in lhs.validity.iter().enumerate() {
+                let ls = usize::try_from(lo[row]).unwrap();
+                let le = usize::try_from(lo[row + 1]).unwrap();
+                let rs = usize::try_from(ro[row]).unwrap();
+                let re = usize::try_from(ro[row + 1]).unwrap();
+                if valid {
+                    assert_eq!(&lv[ls..le], &rv[rs..re], "{label}: byte_array at row {row}");
+                } else {
+                    assert_eq!(ls, le, "{label}: lhs null offset not repeated at row {row}");
+                    assert_eq!(rs, re, "{label}: rhs null offset not repeated at row {row}");
+                }
+            }
+        }
+        _ => panic!("{label}: value kind mismatch"),
+    }
+}
+
+fn smoke_huge_chunk(
+    bytes: ChunkBytes<'_>,
+    chunk: &Chunk,
+    limits: &Limits,
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+) {
+    reader.begin(chunk, limits, ReadOptions::new());
+    let _ = reader.skip(bytes, codecs, 64);
+}
+
+/// Whether every page header in `fetched` satisfies the Thrift rules arrow-rs assumes
+/// (ascending field ids, schema wire types, no bool lists/maps). arrow-rs ignores wire
+/// types on known fields and can lose sync on mutated headers where Parkay skips them.
+fn chunk_pages_arrow_comparable(fetched: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < fetched.len() {
+        let slice = &fetched[pos..];
+        let Ok((header, header_size)) = page_header_decode(slice) else {
+            break;
+        };
+        if !common::arrow_comparable(slice, ElementType::Struct)
+            || !common::fields_ascend(slice, ElementType::Struct)
+            || !common::shapes::fields_typed(slice, common::shapes::PAGE_HEADER)
+            || common::walk(&mut CompactReader::new(slice, 0), ElementType::Struct, 0).is_none()
+        {
+            return false;
+        }
+        let step = (header_size as usize).saturating_add(header.compressed_size as usize);
+        if step == 0 || pos.saturating_add(step) > fetched.len() {
+            break;
+        }
+        pos += step;
+    }
+    true
+}
+
+fuzz_target!(|data: &[u8]| {
+    if data.len() > MAX_INPUT_BYTES {
+        return;
+    }
+    let limits = Limits::new()
+        .with_footer_size_max(64 * 1024)
+        .with_page_size_max(1024 * 1024);
+
+    let Ok(Opened::File {
+        metadata,
+        schema: Some(schema),
+    }) = open(data, data.len() as u64, &limits, None)
+    else {
+        return;
+    };
+    let quirks = WriterQuirks::from_metadata(&metadata).unwrap_or_else(|_| WriterQuirks::none());
+    let rg_count = metadata.row_group_count().min(MAX_ROW_GROUPS);
+    let col_count = metadata.column_count().min(MAX_COLUMNS);
+    if rg_count == 0 || col_count == 0 {
+        return;
+    }
+
+    let col_indices: Vec<u32> = (0..col_count).collect();
+    let mut facts = ChunkFacts::new();
+    let request = Request::new(Columns::Indices(&col_indices), 0..rg_count)
+        .with_location()
+        .with_data_page_encodings();
+    if metadata.extract(&request, &mut facts).is_err() {
+        return;
+    }
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    let mut decoded_chunks: Vec<(usize, usize, Chunk, DecodedColumn)> = Vec::new();
+
+    for rg in 0..rg_count {
+        for col in 0..col_count {
+            let Some(node) = schema.column(col) else {
+                continue;
+            };
+            let Some(loc) = facts.location(ChunkSlot {
+                row_group: rg,
+                column: col,
+            }) else {
+                continue;
+            };
+            let Ok(chunk) = Chunk::new(node, loc, quirks) else {
+                continue;
+            };
+            let range = chunk.byte_range();
+            let (Ok(start), Ok(end)) = (usize::try_from(range.start), usize::try_from(range.end))
+            else {
+                continue;
+            };
+            let Some(fetched) = data.get(start..end) else {
+                continue;
+            };
+            let bytes = ChunkBytes::new(fetched, range.start);
+
+            if chunk.value_count() > MAX_ROWS_COMPARE {
+                smoke_huge_chunk(bytes, &chunk, &limits, &mut reader, &mut codecs);
+                continue;
+            }
+
+            let mat = parkay_read_materialized(bytes, &chunk, &limits, &mut reader, &mut codecs);
+            let skip_res = parkay_skip_all(bytes, &chunk, &limits, &mut reader, &mut codecs);
+
+            if let ReadOutcome::Ok(decoded) = mat {
+                assert_eq!(
+                    skip_res,
+                    Some(chunk.value_count()),
+                    "skip must succeed with full value_count whenever read succeeded"
+                );
+                if chunk.is_dictionary_encoded()
+                    && let Some(from_codes) = parkay_read_dictionary_codes(
+                        bytes,
+                        &chunk,
+                        &limits,
+                        &mut reader,
+                        &mut codecs,
+                    )
+                {
+                    assert_columns_equal(&decoded, &from_codes, "materialized vs dictionary_codes");
+                }
+                decoded_chunks.push((rg as usize, col as usize, chunk, decoded));
+            }
+        }
+    }
+
+    if decoded_chunks.is_empty() {
+        return;
+    }
+    let footer_start = usize::try_from(metadata.footer_offset()).unwrap_or(data.len());
+    let Some(footer_bytes) = data.get(footer_start..data.len().saturating_sub(8)) else {
+        return;
+    };
+    if !common::arrow_comparable(footer_bytes, ElementType::Struct)
+        || !common::fields_ascend(footer_bytes, ElementType::Struct)
+        || !common::shapes::fields_typed(footer_bytes, common::shapes::FILE_META_DATA)
+    {
+        return;
+    }
+    let Ok(arrow) = SerializedFileReader::new(Bytes::copy_from_slice(data)) else {
+        return;
+    };
+    for (rg, col, chunk, parkay_col) in &decoded_chunks {
+        let range = chunk.byte_range();
+        let (Ok(start), Ok(end)) = (usize::try_from(range.start), usize::try_from(range.end))
+        else {
+            continue;
+        };
+        let Some(fetched) = data.get(start..end) else {
+            continue;
+        };
+        if !chunk_pages_arrow_comparable(fetched) {
+            continue;
+        }
+        if let Some(arrow_col) = arrow_read_column(&arrow, *rg, *col, chunk) {
+            assert_columns_equal(parkay_col, &arrow_col, "parkay vs arrow-rs");
+        }
+    }
+});

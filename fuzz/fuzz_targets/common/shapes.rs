@@ -136,6 +136,30 @@ pub const FILE_META_DATA: Shape = Struct(&[
     (7, List(&Struct(&[(1, EMPTY), (2, EMPTY), (3, EMPTY)]))),
 ]);
 
+const DATA_PAGE_HEADER: Shape = Struct(&[(1, I32), (2, I32), (3, I32), (4, I32), (5, STATISTICS)]);
+const DICTIONARY_PAGE_HEADER: Shape = Struct(&[(1, I32), (2, I32), (3, Bool)]);
+const DATA_PAGE_HEADER_V2: Shape = Struct(&[
+    (1, I32),
+    (2, I32),
+    (3, I32),
+    (4, I32),
+    (5, I32),
+    (6, I32),
+    (7, Bool),
+    (8, STATISTICS),
+]);
+/// `PageHeader` in `format/parquet.thrift`.
+pub const PAGE_HEADER: Shape = Struct(&[
+    (1, I32),
+    (2, I32),
+    (3, I32),
+    (4, I32),
+    (5, DATA_PAGE_HEADER),
+    (6, EMPTY),
+    (7, DICTIONARY_PAGE_HEADER),
+    (8, DATA_PAGE_HEADER_V2),
+]);
+
 impl Shape {
     /// The element type a list of this shape declares.
     const fn element_type(self) -> ElementType {
