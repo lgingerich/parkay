@@ -1,6 +1,6 @@
 # Reading a column chunk: sketch and measurements
 
-> **Status (2026-11-27):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required PLAIN values, uncompressed and compressed with Snappy, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums. Everything else is still a hypothesis. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
+> **Status (2026-11-27):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required and nullable flat fixed-width PLAIN values (V1 and V2), uncompressed and compressed with Snappy, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums. Everything else is still a hypothesis. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
 
 Reading is sans-I/O, so network and storage cost is the caller's: the number of ranges it fetches. The core spends memory and CPU.
 
@@ -53,7 +53,7 @@ Relations, not absolute times, as for opening a file:
 
 ## Fixtures
 
-The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, and CRC-stamped `int32_crc`, `int32_lz4_raw_crc`, and `int32_zstd_crc`. Planned, each written by arrow-rs outside the timed region: V1 and V2 pages; nulls at none, sparse, half, and dense; dictionaries that fill a power-of-two width and that do not, in cache and out of it; short and long strings.
+The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, CRC-stamped `int32_crc`, `int32_lz4_raw_crc`, and `int32_zstd_crc`; and nullable flat fixed-width `int32_nullable_none`, `int32_nullable_sparse`, `int32_nullable_half`, `int32_nullable_dense`, `int64_nullable_half`, `int32_nullable_v2_half`, and `int32_nullable_v2_lz4_raw`. Planned, each written by arrow-rs outside the timed region: dictionaries that fill a power-of-two width and that do not, in cache and out of it; short and long strings.
 
 ## Measurements
 
@@ -182,3 +182,35 @@ Paired 6-round `--quick` comparison (`a` = `crc32fast 1.5.6`, `b` = `crc-fast 1.
 | `int32_lz4_raw_crc` | `read_wide` | 16.225 ms ± 2.2% (3.85 GiB/s) | 16.234 ms ± 1.7% (3.85 GiB/s) | +0.1% (`~`) |
 
 - **Kept `crc32fast 1.5.6`.** On uncompressed 80 KiB pages (`int32_crc`, where CRC dominates the difference), `crc32fast 1.5.6` is 16–17% faster end to end than `crc-fast 1.10.0` (~1.5x faster on the CRC pass itself) with zero transitive runtime dependencies (`crc-fast` pulls 5 extra crates).
+
+### Nullable flat fixed-width columns (`src/kernel/`) (2026-11-27)
+
+Added 7 nullable 64 MiB fixtures covering 0% (`none`), ~1% (`sparse`), ~50% (`half`), and ~90% (`dense`) random nulls, `W = 4` (`int32`) and `W = 8` (`int64`), V1 and V2 data pages, and V2 LZ4 raw compression. Note that `arrow_read` / `arrow_read_wide` use `parquet`'s low-level `get_typed_column_reader::read_records`, which outputs dense values plus `Vec<i16>` definition levels without spreading values into Arrow row slots or packing a validity bitmap, whereas Parkay produces Arrow-ready spread values, validity bitmap, and `null_count`.
+
+- **Zero regression on required columns (full AC run `nullable-final`):** `column_int32/read` 945.81 µs ± 0.0% (66.08 GiB/s, 1.90x vs `arrow-rs`), `column_int32/read_wide` 938.15 µs ± 0.1% (66.62 GiB/s, 1.56x), `column_int64/read` 928.02 µs ± 0.0% (67.35 GiB/s, 1.60x), `column_int32_lz4_raw/read_wide` 16.009 ms ± 0.0% (3.90 GiB/s, 1.53x).
+- **Whole-page skipping on nullable chunks never decodes levels or decompresses values (`nullable-final`):** V1 `skip` takes 31.87–32.91 µs (`int32`, 3.12–3.23x vs `arrow-rs`) and 16.38 µs (`int64`, 3.13x), matching required columns; V2 `skip` takes 43.10–43.20 µs (vs 124.21–125.97 µs in `arrow-rs`, 2.88–2.92x faster).
+
+#### Initial kernels (`nullable-v1`, full) vs optimized kernels (`nullable-final`, full)
+
+Profiles of `nullable-v1` exposed three bottlenecks: (1) un-inlined `spread_byte` with mispredicting `0x00`/`0xFF` branches (75.5% of `half`, 46.3% of `dense`, 30.7% of `sparse`), (2) per-run `memset` calls inside `fill_bits` on 1–12 byte repeated runs in `dense` (19.5%) and `sparse` (24.6%), and (3) per-byte `ldrb` + GPR↔NEON popcount latency in `spread_values`. Replacing those with a 64-bit register `BitWriter` accumulator in `BitRleDecoder::decode_validity`, an out-of-line (`#[inline(never)]`) 1 KiB packed 8-lane LUT (`SPREAD_PACKED`) with paired stores in `spread_branchless`, and an out-of-line `trailing_zeros` scatter loop (`spread_sparse_valid`) for dense nulls (`valid_count * 4 <= row_count`) cut end-to-end times by 1.3–2.4x in full AC-powered run `nullable-final` (beating `arrow-rs` on every workload):
+
+| Entry | Workload | `nullable-v1` (full) | `nullable-final` (full) | Change | `arrow-rs` | vs `arrow-rs` |
+|---|---|---|---|---|---|---|
+| `int32_nullable_none` | `read` | 971.96 µs ± 0.0% (64.30 GiB/s) | 978.92 µs ± 0.1% (63.85 GiB/s) | +0.7% | 2.811 ms | **2.87x** |
+| `int32_nullable_none` | `read_wide` | 969.89 µs ± 0.1% (64.44 GiB/s) | 975.72 µs ± 0.1% (64.06 GiB/s) | +0.6% | 2.751 ms | **2.82x** |
+| `int32_nullable_sparse` | `read` | 6.614 ms ± 0.0% (9.45 GiB/s) | 5.132 ms ± 0.1% (12.18 GiB/s) | **-22.4%** | 7.605 ms | **1.48x** |
+| `int32_nullable_sparse` | `read_wide` | 7.015 ms ± 0.0% (8.91 GiB/s) | 5.107 ms ± 0.3% (12.24 GiB/s) | **-27.2%** | 7.307 ms | **1.43x** |
+| `int32_nullable_half` | `read` | 6.928 ms ± 0.2% (9.02 GiB/s) | 4.089 ms ± 0.1% (15.29 GiB/s) | **-41.0%** | 4.445 ms | **1.09x** |
+| `int32_nullable_half` | `read_wide` | 9.502 ms ± 0.2% (6.58 GiB/s) | 4.018 ms ± 0.0% (15.56 GiB/s) | **-57.7%** | 4.044 ms | **1.01x** |
+| `int32_nullable_dense` | `read` | 20.839 ms ± 0.1% (3.00 GiB/s) | 9.018 ms ± 0.0% (6.93 GiB/s) | **-56.7%** | 16.422 ms | **1.82x** |
+| `int32_nullable_dense` | `read_wide` | 21.820 ms ± 2.1% (2.86 GiB/s) | 8.972 ms ± 0.1% (6.97 GiB/s) | **-58.9%** | 16.685 ms | **1.86x** |
+| `int64_nullable_half` | `read` | 3.632 ms ± 0.1% (17.21 GiB/s) | 2.046 ms ± 0.1% (30.55 GiB/s) | **-43.7%** | 2.589 ms | **1.27x** |
+| `int64_nullable_half` | `read_wide` | 3.844 ms ± 0.1% (16.26 GiB/s) | 2.002 ms ± 0.1% (31.21 GiB/s) | **-47.9%** | 2.329 ms | **1.16x** |
+| `int32_nullable_v2_half` | `read` | 6.948 ms ± 0.0% (9.00 GiB/s) | 4.122 ms ± 0.1% (15.16 GiB/s) | **-40.7%** | 4.413 ms | **1.07x** |
+| `int32_nullable_v2_half` | `read_wide` | 9.526 ms ± 0.1% (6.56 GiB/s) | 3.968 ms ± 0.1% (15.75 GiB/s) | **-58.3%** | 4.067 ms | **1.03x** |
+| `int32_nullable_v2_lz4_raw` | `read` | 18.606 ms ± 0.0% (3.36 GiB/s) | 15.681 ms ± 0.0% (3.99 GiB/s) | **-15.7%** | 20.030 ms | **1.28x** |
+| `int32_nullable_v2_lz4_raw` | `read_wide` | 20.942 ms ± 0.1% (2.98 GiB/s) | 15.613 ms ± 0.0% (4.00 GiB/s) | **-25.4%** | 19.451 ms | **1.25x** |
+
+- **All-valid nullable pages sit at the copy floor:** `int32_nullable_none` reads at **63.85–64.06 GiB/s** (within ~3.5% of required `int32` at 66.08–66.62 GiB/s, **2.82–2.87x faster** than `arrow-rs`), because `BitRleDecoder::classify` detects the single repeated-`1` run and takes the direct copy + `fill_bits` path.
+- **Mixed 50% nulls run at ~1.0 cycle/row in pure safe scalar Rust:** `int32_nullable_half` reaches **15.29–15.56 GiB/s**, `int32_nullable_v2_half` reaches **15.16–15.75 GiB/s**, and `int64_nullable_half` reaches **30.55–31.21 GiB/s** (~0.24 ns/row), beating `arrow-rs`'s unspread `read_records` on both `read` and `read_wide`. Outlining `spread_branchless` and `spread_sparse_valid` (`#[inline(never)]`) with paired stores (`*dst_8 = [v0..v7]`) hoisted `SPREAD_PACKED`'s `adrp`/`add` out of the inner loop and fused 8 `str w` into 4 `stp w, w`, cutting `half`/`int64_half` by an extra 2–3% (`nullable-opt2` -> `nullable-final`) and flipping `half/read_wide` above `arrow-rs`.
+- **V1 and V2 uncompressed nullable read at identical speed** (4.089 ms vs 4.122 ms on `read`, 4.018 ms vs 3.968 ms on `read_wide`).

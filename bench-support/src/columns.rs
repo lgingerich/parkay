@@ -2,17 +2,19 @@
 //! memory when a benchmark starts.
 //!
 //! Each entry is one file with one column, shaped to bring out one cost of reading a
-//! column chunk. Entries are added as the reader learns to read more: so far every one
-//! is a required fixed-width column stored PLAIN, uncompressed or compressed with Snappy,
-//! Zstd, or LZ4 raw, with or without per-page CRC-32 checksums, which is what
-//! `parkay::column` reads.
+//! column chunk. Entries are added as the reader learns to read more: required and
+//! nullable flat fixed-width columns stored PLAIN, V1 and V2 data pages, uncompressed or
+//! compressed with Snappy, Zstd, or LZ4 raw, with or without per-page CRC-32 checksums,
+//! which is what `parkay::column` reads.
 
 use std::sync::Arc;
 
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::data_type::{DataType, Int32Type, Int64Type};
 use parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder};
+use parquet::file::properties::{
+    EnabledStatistics, WriterProperties, WriterPropertiesBuilder, WriterVersion,
+};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 
@@ -69,6 +71,21 @@ impl ColumnFixture {
     }
 }
 
+fn fixture(
+    name: &'static str,
+    codec: FixtureCodec,
+    has_crc: bool,
+    write: fn() -> Vec<u8>,
+) -> ColumnFixture {
+    ColumnFixture {
+        name,
+        values_size: VALUES_SIZE,
+        codec,
+        has_crc,
+        write,
+    }
+}
+
 /// The corpus of the column-read benchmarks.
 ///
 /// - `int32`: 4-byte values in pages of the writer's default size
@@ -94,139 +111,210 @@ impl ColumnFixture {
 ///   CRC cost beside the fastest codec.
 /// - `int32_zstd_crc`: `int32_zstd` with valid per-page CRC-32 checksums. Measures CRC
 ///   cost beside a heavier codec.
+/// - `int32_nullable_none`: optional 4-byte values, V1 uncompressed, 0% nulls. Exercises
+///   the all-valid fast path (single RLE run, copy + validity fill).
+/// - `int32_nullable_sparse`: optional 4-byte values, V1 uncompressed, ~1% nulls.
+/// - `int32_nullable_half`: optional 4-byte values, V1 uncompressed, ~50% random nulls.
+///   Worst case for bit-packed definition levels and dense-to-row value spreading.
+/// - `int32_nullable_dense`: optional 4-byte values, V1 uncompressed, ~90% nulls.
+/// - `int64_nullable_half`: optional 8-byte values, V1 uncompressed, ~50% random nulls.
+/// - `int32_nullable_v2_half`: optional 4-byte values, V2 uncompressed, ~50% random nulls.
+/// - `int32_nullable_v2_lz4_raw`: optional 4-byte repeating values, V2 LZ4 raw, ~50%
+///   random nulls (uncompressed V2 definition levels + LZ4-compressed dense values).
 #[must_use]
 pub fn column_fixtures() -> Vec<ColumnFixture> {
     vec![
-        ColumnFixture {
-            name: "int32",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Uncompressed,
-            has_crc: false,
-            write: || write::<Int32Type>("required int32 a", &int32_values(), properties()),
-        },
-        ColumnFixture {
-            name: "int64",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Uncompressed,
-            has_crc: false,
-            write: || write::<Int64Type>("required int64 a", &int64_values(), properties()),
-        },
-        ColumnFixture {
-            name: "int32_small_pages",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Uncompressed,
-            has_crc: false,
-            write: || {
+        fixture("int32", FixtureCodec::Uncompressed, false, || {
+            write::<Int32Type>("required int32 a", &int32_values(), None, properties())
+        }),
+        fixture("int64", FixtureCodec::Uncompressed, false, || {
+            write::<Int64Type>("required int64 a", &int64_values(), None, properties())
+        }),
+        fixture(
+            "int32_small_pages",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
                 let properties = properties()
                     .set_write_batch_size(1024)
                     .set_data_page_row_count_limit(1024);
-                write::<Int32Type>("required int32 a", &int32_values(), properties)
+                write::<Int32Type>("required int32 a", &int32_values(), None, properties)
             },
-        },
-        ColumnFixture {
-            name: "int32_snappy",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Snappy,
-            has_crc: false,
-            write: || {
-                let properties = properties().set_compression(Compression::SNAPPY);
-                write::<Int32Type>("required int32 a", &int32_run_values(), properties)
-            },
-        },
-        ColumnFixture {
-            name: "int32_snappy_random",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Snappy,
-            has_crc: false,
-            write: || {
-                let properties = properties().set_compression(Compression::SNAPPY);
-                write::<Int32Type>("required int32 a", &int32_values(), properties)
-            },
-        },
-        ColumnFixture {
-            name: "int32_zstd",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Zstd,
-            has_crc: false,
-            write: || {
-                let properties =
-                    properties().set_compression(Compression::ZSTD(ZstdLevel::default()));
-                write::<Int32Type>("required int32 a", &int32_run_values(), properties)
-            },
-        },
-        ColumnFixture {
-            name: "int32_zstd_random",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Zstd,
-            has_crc: false,
-            write: || {
-                let properties =
-                    properties().set_compression(Compression::ZSTD(ZstdLevel::default()));
-                write::<Int32Type>("required int32 a", &int32_values(), properties)
-            },
-        },
-        ColumnFixture {
-            name: "int32_lz4_raw",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Lz4Raw,
-            has_crc: false,
-            write: || {
-                let properties = properties().set_compression(Compression::LZ4_RAW);
-                write::<Int32Type>("required int32 a", &int32_run_values(), properties)
-            },
-        },
-        ColumnFixture {
-            name: "int32_lz4_raw_random",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Lz4Raw,
-            has_crc: false,
-            write: || {
-                let properties = properties().set_compression(Compression::LZ4_RAW);
-                write::<Int32Type>("required int32 a", &int32_values(), properties)
-            },
-        },
+        ),
+        fixture("int32_snappy", FixtureCodec::Snappy, false, || {
+            let properties = properties().set_compression(Compression::SNAPPY);
+            write::<Int32Type>("required int32 a", &int32_run_values(), None, properties)
+        }),
+        fixture("int32_snappy_random", FixtureCodec::Snappy, false, || {
+            let properties = properties().set_compression(Compression::SNAPPY);
+            write::<Int32Type>("required int32 a", &int32_values(), None, properties)
+        }),
+        fixture("int32_zstd", FixtureCodec::Zstd, false, || {
+            let properties = properties().set_compression(Compression::ZSTD(ZstdLevel::default()));
+            write::<Int32Type>("required int32 a", &int32_run_values(), None, properties)
+        }),
+        fixture("int32_zstd_random", FixtureCodec::Zstd, false, || {
+            let properties = properties().set_compression(Compression::ZSTD(ZstdLevel::default()));
+            write::<Int32Type>("required int32 a", &int32_values(), None, properties)
+        }),
+        fixture("int32_lz4_raw", FixtureCodec::Lz4Raw, false, || {
+            let properties = properties().set_compression(Compression::LZ4_RAW);
+            write::<Int32Type>("required int32 a", &int32_run_values(), None, properties)
+        }),
+        fixture("int32_lz4_raw_random", FixtureCodec::Lz4Raw, false, || {
+            let properties = properties().set_compression(Compression::LZ4_RAW);
+            write::<Int32Type>("required int32 a", &int32_values(), None, properties)
+        }),
     ]
     .into_iter()
     .chain(crc_column_fixtures())
+    .chain(nullable_column_fixtures())
     .collect()
 }
 
 fn crc_column_fixtures() -> [ColumnFixture; 3] {
     [
-        ColumnFixture {
-            name: "int32_crc",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Uncompressed,
-            has_crc: true,
-            write: || {
-                let raw = write::<Int32Type>("required int32 a", &int32_values(), properties());
-                stamp_page_crcs(&raw)
-            },
-        },
-        ColumnFixture {
-            name: "int32_lz4_raw_crc",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Lz4Raw,
-            has_crc: true,
-            write: || {
-                let properties = properties().set_compression(Compression::LZ4_RAW);
-                let raw = write::<Int32Type>("required int32 a", &int32_run_values(), properties);
-                stamp_page_crcs(&raw)
-            },
-        },
-        ColumnFixture {
-            name: "int32_zstd_crc",
-            values_size: VALUES_SIZE,
-            codec: FixtureCodec::Zstd,
-            has_crc: true,
-            write: || {
-                let properties =
-                    properties().set_compression(Compression::ZSTD(ZstdLevel::default()));
-                let raw = write::<Int32Type>("required int32 a", &int32_run_values(), properties);
-                stamp_page_crcs(&raw)
-            },
-        },
+        fixture("int32_crc", FixtureCodec::Uncompressed, true, || {
+            let raw = write::<Int32Type>("required int32 a", &int32_values(), None, properties());
+            stamp_page_crcs(&raw)
+        }),
+        fixture("int32_lz4_raw_crc", FixtureCodec::Lz4Raw, true, || {
+            let properties = properties().set_compression(Compression::LZ4_RAW);
+            let raw = write::<Int32Type>("required int32 a", &int32_run_values(), None, properties);
+            stamp_page_crcs(&raw)
+        }),
+        fixture("int32_zstd_crc", FixtureCodec::Zstd, true, || {
+            let properties = properties().set_compression(Compression::ZSTD(ZstdLevel::default()));
+            let raw = write::<Int32Type>("required int32 a", &int32_run_values(), None, properties);
+            stamp_page_crcs(&raw)
+        }),
     ]
+}
+
+fn nullable_column_fixtures() -> [ColumnFixture; 7] {
+    [
+        fixture(
+            "int32_nullable_none",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = null_mask(VALUES_SIZE / 4, 0);
+                write::<Int32Type>(
+                    "optional int32 a",
+                    &int32_values(),
+                    Some(&def),
+                    properties(),
+                )
+            },
+        ),
+        fixture(
+            "int32_nullable_sparse",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = null_mask(VALUES_SIZE / 4, 1);
+                write::<Int32Type>(
+                    "optional int32 a",
+                    &int32_values(),
+                    Some(&def),
+                    properties(),
+                )
+            },
+        ),
+        fixture(
+            "int32_nullable_half",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = null_mask(VALUES_SIZE / 4, 50);
+                write::<Int32Type>(
+                    "optional int32 a",
+                    &int32_values(),
+                    Some(&def),
+                    properties(),
+                )
+            },
+        ),
+        fixture(
+            "int32_nullable_dense",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = null_mask(VALUES_SIZE / 4, 90);
+                write::<Int32Type>(
+                    "optional int32 a",
+                    &int32_values(),
+                    Some(&def),
+                    properties(),
+                )
+            },
+        ),
+        fixture(
+            "int64_nullable_half",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = null_mask(VALUES_SIZE / 8, 50);
+                write::<Int64Type>(
+                    "optional int64 a",
+                    &int64_values(),
+                    Some(&def),
+                    properties(),
+                )
+            },
+        ),
+        fixture(
+            "int32_nullable_v2_half",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = null_mask(VALUES_SIZE / 4, 50);
+                let props = properties().set_writer_version(WriterVersion::PARQUET_2_0);
+                write::<Int32Type>("optional int32 a", &int32_values(), Some(&def), props)
+            },
+        ),
+        fixture(
+            "int32_nullable_v2_lz4_raw",
+            FixtureCodec::Lz4Raw,
+            false,
+            || {
+                let def = null_mask(VALUES_SIZE / 4, 50);
+                let props = properties()
+                    .set_writer_version(WriterVersion::PARQUET_2_0)
+                    .set_compression(Compression::LZ4_RAW);
+                write::<Int32Type>("optional int32 a", &int32_run_values(), Some(&def), props)
+            },
+        ),
+    ]
+}
+
+/// Repeatable LCG output sequence seeded with `seed`.
+fn lcg_sequence(count: usize, seed: u64) -> impl Iterator<Item = u64> {
+    let mut state = seed;
+    (0..count).map(move |_| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state ^ (state >> 29)
+    })
+}
+
+/// Repeatable definition levels (`0` = null, `1` = valid) with approximately
+/// `null_percent` percent nulls.
+fn null_mask(count: usize, null_percent: u8) -> Vec<i16> {
+    if null_percent == 0 {
+        return vec![1; count];
+    }
+    if null_percent >= 100 {
+        return vec![0; count];
+    }
+    let threshold = (u32::from(null_percent) * 65_536) / 100;
+    lcg_sequence(count, 0xD1B5_4A32_D192_ED03_u64)
+        .map(|word| {
+            let sample = u32::from((word & 0xFFFF) as u16);
+            i16::from(sample >= threshold)
+        })
+        .collect()
 }
 
 /// Values from a set of 64, each repeated between one and eight times: the kind of
@@ -258,13 +346,7 @@ fn int64_values() -> Vec<i64> {
 
 /// A repeatable sequence of values that do not compress or repeat.
 fn sequence(count: usize) -> impl Iterator<Item = [u8; 8]> {
-    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    (0..count).map(move |_| {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (state ^ (state >> 29)).to_le_bytes()
-    })
+    lcg_sequence(count, 0x9E37_79B9_7F4A_7C15_u64).map(u64::to_le_bytes)
 }
 
 /// PLAIN, uncompressed, and without statistics, which no workload here reads.
@@ -276,8 +358,10 @@ fn properties() -> WriterPropertiesBuilder {
         .set_statistics_enabled(EnabledStatistics::None)
 }
 
-/// Writes `values` as one column declared as `column`, split evenly over
-/// [`ROW_GROUP_COUNT`] row groups.
+/// Writes one column declared as `column`, split evenly over [`ROW_GROUP_COUNT`] row
+/// groups. When `def_levels` is `Some`, each row group takes its slice of definition
+/// levels (`0` = null, `1` = valid) and draws the matching count of dense values from
+/// `values`.
 #[expect(
     clippy::expect_used,
     reason = "benchmark setup should panic on a fixture that cannot be written"
@@ -285,6 +369,7 @@ fn properties() -> WriterPropertiesBuilder {
 fn write<T: DataType>(
     column: &str,
     values: &[T::T],
+    def_levels: Option<&[i16]>,
     properties: WriterPropertiesBuilder,
 ) -> Vec<u8> {
     let schema = Arc::new(
@@ -294,7 +379,20 @@ fn write<T: DataType>(
     let mut file = Vec::new();
     let mut writer = SerializedFileWriter::new(&mut file, schema, Arc::new(properties.build()))
         .expect("the writer accepts the schema");
-    for row_group_values in values.chunks(values.len().div_ceil(ROW_GROUP_COUNT)) {
+    let row_count = def_levels.map_or(values.len(), <[i16]>::len);
+    let row_group_rows = row_count.div_ceil(ROW_GROUP_COUNT);
+    let mut value_offset = 0_usize;
+    let mut row_offset = 0_usize;
+    while row_offset < row_count {
+        let row_end = (row_offset + row_group_rows).min(row_count);
+        let rg_defs = def_levels.map(|levels| &levels[row_offset..row_end]);
+        let rg_value_count = rg_defs.map_or(row_end - row_offset, |levels| {
+            levels.iter().filter(|&&d| d == 1).count()
+        });
+        let rg_values = &values[value_offset..value_offset + rg_value_count];
+        value_offset += rg_value_count;
+        row_offset = row_end;
+
         let mut row_group = writer.next_row_group().expect("a row group starts");
         let mut column_writer = row_group
             .next_column()
@@ -302,7 +400,7 @@ fn write<T: DataType>(
             .expect("the schema has one column");
         column_writer
             .typed::<T>()
-            .write_batch(row_group_values, None, None)
+            .write_batch(rg_values, rg_defs, None)
             .expect("the values are written");
         column_writer.close().expect("the column closes");
         row_group.close().expect("the row group closes");

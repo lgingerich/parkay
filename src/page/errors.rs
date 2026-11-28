@@ -141,9 +141,9 @@ pub enum PageError {
         /// The size the compressed bytes state for themselves.
         found: u64,
     },
-    /// A version 2 page's levels, null count, or row count do not fit the page or the
-    /// column.
-    #[error("a version 2 data page's levels or counts do not fit the page")]
+    /// A data page's level byte lengths, null count, or row count do not fit the page or
+    /// the column.
+    #[error("a data page's levels or counts do not fit the page")]
     LevelsInvalid,
 }
 

@@ -4,6 +4,7 @@ use std::fmt;
 
 use thiserror::Error;
 
+use crate::kernel::RleError;
 use crate::metadata::{CompressionCodec, Encoding, PhysicalType};
 use crate::page::PageError;
 
@@ -11,15 +12,13 @@ use crate::page::PageError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unsupported {
-    /// A column inside a repeated field.
+    /// A column inside a repeated or nested optional group.
     Nested,
-    /// A column that can hold nulls.
-    Nullable,
     /// A physical type.
     PhysicalType(PhysicalType),
     /// A compression codec.
     Codec(CompressionCodec),
-    /// An encoding of a page's values.
+    /// An encoding of a page's values or levels.
     Encoding(Encoding),
     /// A dictionary page.
     DictionaryPage,
@@ -28,8 +27,7 @@ pub enum Unsupported {
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Nested => f.write_str("a column inside a repeated field"),
-            Self::Nullable => f.write_str("a column that can hold nulls"),
+            Self::Nested => f.write_str("a nested column"),
             Self::PhysicalType(physical_type) => write!(f, "the physical type {physical_type:?}"),
             Self::Codec(codec) => write!(f, "the codec {codec:?}"),
             Self::Encoding(encoding) => write!(f, "the encoding {encoding:?}"),
@@ -62,6 +60,14 @@ pub enum ReadError {
         /// What is wrong with the page.
         source: PageError,
     },
+    /// A page's RLE/bit-packed hybrid levels stream is malformed.
+    #[error("the page at byte {offset} of the file: {source}")]
+    Rle {
+        /// Offset in the file of the page's header.
+        offset: u64,
+        /// What is wrong with the levels stream.
+        source: RleError,
+    },
     /// A page uses something Parkay does not read yet.
     #[error("the page at byte {offset} of the file uses {feature}, which is not supported")]
     Unsupported {
@@ -84,4 +90,53 @@ pub enum ReadError {
         /// Bytes the buffer holds.
         found: u64,
     },
+    /// The column is nullable and no validity buffer was passed in
+    /// [`ColumnOutput`](super::ColumnOutput).
+    #[error("a nullable column requires a validity buffer")]
+    ValidityMissing,
+    /// The output's validity buffer cannot hold the rows asked for.
+    #[error("the validity buffer holds {found} bytes, and the rows asked for need {needed}")]
+    ValidityTooSmall {
+        /// Bytes the validity buffer must hold for the rows already in it and the rows
+        /// asked for.
+        needed: u64,
+        /// Bytes the validity buffer holds.
+        found: u64,
+    },
 }
+
+/// Internal error from decoding or preparing a data page, before attaching the page's
+/// file offset to form a [`ReadError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageDecodeError {
+    /// Page framing, decompression, or value-size mismatch.
+    Page(PageError),
+    /// Malformed RLE/bit-packed hybrid definition levels.
+    Rle(RleError),
+}
+
+impl From<PageError> for PageDecodeError {
+    fn from(error: PageError) -> Self {
+        Self::Page(error)
+    }
+}
+
+impl From<RleError> for PageDecodeError {
+    fn from(error: RleError) -> Self {
+        Self::Rle(error)
+    }
+}
+
+impl PageDecodeError {
+    /// Attaches the page's file `offset` to turn this internal error into a public
+    /// [`ReadError`].
+    pub(super) const fn into_read_error(self, offset: u64) -> ReadError {
+        match self {
+            Self::Page(source) => ReadError::Page { offset, source },
+            Self::Rle(source) => ReadError::Rle { offset, source },
+        }
+    }
+}
+
+// Returned along page decode paths; keep it no larger than `PageError`.
+const _: () = assert!(size_of::<PageDecodeError>() <= 24);

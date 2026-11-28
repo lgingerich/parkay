@@ -27,6 +27,16 @@ pub use limits::{
 // and benchmarks (separate crates) can reach them. Not a stable API.
 #[cfg(feature = "internals")]
 #[doc(hidden)]
+pub mod kernel;
+#[cfg(not(feature = "internals"))]
+#[expect(
+    unreachable_pub,
+    reason = "items are public only under the `internals` feature"
+)]
+mod kernel;
+
+#[cfg(feature = "internals")]
+#[doc(hidden)]
 pub mod thrift;
 #[cfg(not(feature = "internals"))]
 #[expect(

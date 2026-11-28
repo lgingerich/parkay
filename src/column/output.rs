@@ -33,22 +33,43 @@ impl<'a> ChunkBytes<'a> {
 /// The caller's buffers for one batch of one column.
 ///
 /// The buffers follow Arrow's physical layout and are plain bytes. Fixed-width values
-/// are packed back to back, little-endian. Each read appends after the rows already
-/// written, so one batch can be filled from several pages, calls, or column chunks.
+/// are packed back to back, little-endian (a null row's value bytes are unspecified).
+/// Validity, when provided via [`with_validity`](Self::with_validity), is one bit per
+/// row, least significant bit first (`1` = present, `0` = null). Each read appends after
+/// the rows already written, so one batch can be filled from several pages, calls, or
+/// column chunks.
 #[derive(Debug)]
 pub struct ColumnOutput<'a> {
     pub(super) values: &'a mut [u8],
+    pub(super) validity: Option<&'a mut [u8]>,
     pub(super) row_count: u32,
+    pub(super) null_count: u32,
 }
 
 impl<'a> ColumnOutput<'a> {
-    /// An empty batch that writes values into `values`.
+    /// An empty batch that writes values into `values`, with no validity buffer.
+    ///
+    /// For a nullable column, attach a validity buffer with
+    /// [`with_validity`](Self::with_validity).
     #[must_use]
     pub const fn new(values: &'a mut [u8]) -> Self {
         Self {
             values,
+            validity: None,
             row_count: 0,
+            null_count: 0,
         }
+    }
+
+    /// Attaches a validity bitmap buffer (one bit per row, LSB-first, `1` = present).
+    ///
+    /// Validity is always written whenever a validity buffer is passed, including when a
+    /// page or required column has zero nulls. Check [`null_count`](Self::null_count) or
+    /// [`Progress::null_count`] to drop an all-valid bitmap.
+    #[must_use]
+    pub const fn with_validity(mut self, validity: &'a mut [u8]) -> Self {
+        self.validity = Some(validity);
+        self
     }
 
     /// The number of rows written so far.
@@ -56,12 +77,19 @@ impl<'a> ColumnOutput<'a> {
     pub const fn row_count(&self) -> u32 {
         self.row_count
     }
+
+    /// The number of null rows written so far.
+    #[must_use]
+    pub const fn null_count(&self) -> u32 {
+        self.null_count
+    }
 }
 
 /// How far one call got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
     pub(super) row_count: u32,
+    pub(super) null_count: u32,
     pub(super) stopped: Stopped,
 }
 
@@ -70,6 +98,13 @@ impl Progress {
     #[must_use]
     pub const fn row_count(&self) -> u32 {
         self.row_count
+    }
+
+    /// The number of null rows the call read. Always `0` for required columns and for
+    /// [`ColumnReader::skip`](super::ColumnReader::skip).
+    #[must_use]
+    pub const fn null_count(&self) -> u32 {
+        self.null_count
     }
 
     /// Why the call returned.

@@ -1,5 +1,6 @@
-//! Reading column chunks: from the bytes of each chunk of a column to values in a
-//! buffer the caller owns, beside arrow-rs doing the same and beside a plain copy.
+//! Reading column chunks: from the bytes of each chunk of a column to values (and, for
+//! nullable columns, an Arrow validity bitmap and null count) in buffers the caller owns,
+//! beside arrow-rs doing the same and beside a plain copy.
 //!
 //! Run with `cargo xtask bench --bench column`. The corpus is described in
 //! `bench-support/src/columns.rs`; groups are named `column_ENTRY`. Throughput is in
@@ -21,18 +22,21 @@
 //! - `skip`: `ColumnReader::skip` over every row. Only page headers are read, so this
 //!   is what finding the pages costs.
 //! - `arrow_read`, `arrow_read_wide`, `arrow_skip`: arrow-rs's column reader doing the
-//!   same, with its file reader built outside the timed region. The reference;
-//!   `cargo xtask bench` runs them only with `--reference`.
+//!   same, with its file reader built outside the timed region. For nullable columns,
+//!   arrow-rs's low-level `read_records` decodes dense values and `Vec<i16>` definition
+//!   levels without spreading into Arrow slots or packing a validity bitmap. The
+//!   reference; `cargo xtask bench` runs them only with `--reference`.
 //! - `memcpy`: copy the decoded bytes, batch by batch, into the same reused buffer. The
 //!   floor: no reader can produce its output faster than it can be written. Saved with
 //!   `--reference`.
-//! - `decompress`, on compressed entries: decompress the same values, compressed in
-//!   blocks of a page each, into one reused buffer. The codec's own speed, which is the
-//!   floor for a compressed column. Saved with `--reference`.
+//! - `decompress`, on compressed entries: decompress the stored per-page payloads,
+//!   compressed in blocks matching each actual Parquet page, into one reused buffer. The
+//!   codec's own speed, which is the floor for a compressed column. Saved with
+//!   `--reference`.
 //! - `scan`: one compute-bound pass over the file. The run's control for CPU clock
 //!   drift.
 // Note: `--files DIR` adds nothing here yet. Reading arbitrary files needs the
-// nulls and encodings this reader does not have.
+// encodings this reader does not have yet.
 
 #![expect(
     clippy::unwrap_used,
@@ -42,15 +46,14 @@
 use std::hint::black_box;
 use std::sync::OnceLock;
 
-use bench_support::columns::{
-    ColumnFixture, FixtureCodec, PAGE_ROW_COUNT_DEFAULT, column_fixtures,
-};
+use bench_support::columns::{ColumnFixture, FixtureCodec, column_fixtures};
 use bench_support::{CONTROL_WORKLOAD, run_control};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped};
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
+use parquet::column::page::Page;
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
 use parquet::data_type::{DataType, Int32Type, Int64Type};
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -62,6 +65,14 @@ const BATCH_ROW_COUNT: u32 = 8192;
 /// Rows per batch of the `_wide` workloads: more than three pages of the default size.
 const BATCH_ROW_COUNT_WIDE: u32 = 65_536;
 
+/// Non-uncompressed codec for the `decompress` floor benchmark.
+#[derive(Clone, Copy)]
+enum CompressedCodec {
+    Snappy,
+    Zstd,
+    Lz4Raw,
+}
+
 /// One corpus entry, prepared for every workload.
 struct Case<'a> {
     /// The whole file.
@@ -70,6 +81,8 @@ struct Case<'a> {
     chunks: Vec<Chunk>,
     /// Bytes one value takes.
     value_size: usize,
+    /// Whether the column is nullable (`definition_level_max == 1`).
+    is_nullable: bool,
     /// The decoded bytes of every chunk, back to back: what `memcpy` copies.
     values: Vec<u8>,
     arrow: SerializedFileReader<Bytes>,
@@ -96,56 +109,130 @@ impl<'a> Case<'a> {
             })
             .collect();
         let value_size = chunks[0].value_size() as usize;
+        let is_nullable = chunks[0].definition_level_max() > 0;
         let mut case = Self {
             file,
             chunks,
             value_size,
+            is_nullable,
             values: Vec::new(),
             arrow: SerializedFileReader::new(Bytes::copy_from_slice(file)).unwrap(),
         };
         let mut reader = ColumnReader::new();
         let mut codecs = Codecs::new();
         let mut batch = case.batch(BATCH_ROW_COUNT);
+        let mut validity = case.validity(BATCH_ROW_COUNT);
         let mut decoded_bytes = Vec::with_capacity(decoded_size);
         case.read(
             &mut reader,
             &mut codecs,
             &mut batch,
+            &mut validity,
             ReadOptions::new(),
-            |decoded| {
-                decoded_bytes.extend_from_slice(decoded);
-            },
+            |decoded, _, _| decoded_bytes.extend_from_slice(decoded),
         );
         assert_eq!(decoded_bytes.len(), decoded_size);
         case.values = decoded_bytes;
         case
     }
 
-    /// A buffer for one batch of `row_count` rows.
+    /// A value buffer for one batch of `row_count` rows.
     fn batch(&self, row_count: u32) -> Vec<u8> {
         vec![0; row_count as usize * self.value_size]
     }
 
-    /// Reads every chunk in batches that fill `batch`, handing each batch's bytes to
-    /// `seen`.
+    /// A validity bitmap buffer for one batch of `row_count` rows (empty for required
+    /// columns).
+    fn validity(&self, row_count: u32) -> Vec<u8> {
+        if self.is_nullable {
+            vec![0; (row_count as usize).div_ceil(8)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Uncompressed payload of every data page across all row groups: the exact per-page
+    /// byte slices that the codec compresses in the file (dense values for V1 required
+    /// and V2 data pages; levels + dense values for V1 nullable data pages).
+    fn page_payloads(&self) -> Vec<Vec<u8>> {
+        let mut payloads = Vec::new();
+        for row_group in 0..self.chunks.len() {
+            let mut pages = self
+                .arrow
+                .get_row_group(row_group)
+                .unwrap()
+                .get_column_page_reader(0)
+                .unwrap();
+            while let Some(page) = pages.get_next_page().unwrap() {
+                let payload = match page {
+                    Page::DataPage {
+                        buf, num_values, ..
+                    } => {
+                        if !self.is_nullable {
+                            assert_eq!(buf.len(), num_values as usize * self.value_size);
+                        }
+                        buf.as_ref().to_vec()
+                    }
+                    Page::DataPageV2 {
+                        buf,
+                        num_values,
+                        num_nulls,
+                        rep_levels_byte_len,
+                        def_levels_byte_len,
+                        ..
+                    } => {
+                        let start = (rep_levels_byte_len + def_levels_byte_len) as usize;
+                        let dense = &buf.as_ref()[start..];
+                        assert_eq!(
+                            dense.len(),
+                            (num_values - num_nulls) as usize * self.value_size
+                        );
+                        dense.to_vec()
+                    }
+                    Page::DictionaryPage { .. } => panic!("unexpected dictionary page"),
+                };
+                payloads.push(payload);
+            }
+        }
+        assert_ne!(payloads.len(), 0);
+        payloads
+    }
+
+    /// Reads every chunk in batches that fill `batch` (and `validity` when nullable),
+    /// handing each batch's values, validity slice, and null count to `seen`.
     fn read(
         &self,
         reader: &mut ColumnReader,
         codecs: &mut Codecs,
         batch: &mut [u8],
+        validity: &mut [u8],
         options: ReadOptions,
-        mut seen: impl FnMut(&[u8]),
+        mut seen: impl FnMut(&[u8], &[u8], u32),
     ) {
         let bytes = ChunkBytes::new(self.file, 0);
         let batch_row_count = u32::try_from(batch.len() / self.value_size).unwrap();
         for chunk in &self.chunks {
             reader.begin(chunk, &Limits::new(), options);
             loop {
-                let mut output = ColumnOutput::new(batch);
+                let mut output = if self.is_nullable {
+                    ColumnOutput::new(batch).with_validity(validity)
+                } else {
+                    ColumnOutput::new(batch)
+                };
                 let progress = reader
                     .read(bytes, codecs, &mut output, batch_row_count)
                     .unwrap();
-                seen(&batch[..progress.row_count() as usize * self.value_size]);
+                let rows = progress.row_count() as usize;
+                let valid_len = if self.is_nullable {
+                    rows.div_ceil(8)
+                } else {
+                    0
+                };
+                seen(
+                    &batch[..rows * self.value_size],
+                    &validity[..valid_len],
+                    progress.null_count(),
+                );
                 match progress.stopped() {
                     Stopped::Done => {}
                     Stopped::ChunkEnd => break,
@@ -182,18 +269,35 @@ impl<'a> Case<'a> {
     }
 
     /// Reads every chunk with arrow-rs in batches of `batch_row_count` rows into
-    /// `values`, which is emptied for each batch and so allocates only for the first.
-    fn arrow_read<T: DataType>(&self, values: &mut Vec<T::T>, batch_row_count: u32) {
+    /// `values` (and `def_levels` when nullable), which are emptied for each batch and
+    /// so allocate only for the first.
+    fn arrow_read<T: DataType>(
+        &self,
+        values: &mut Vec<T::T>,
+        def_levels: &mut Vec<i16>,
+        batch_row_count: u32,
+    ) {
         for row_group in 0..self.chunks.len() {
             let mut column = get_typed_column_reader::<T>(self.arrow_column(row_group));
             loop {
                 values.clear();
-                let (records, _, _) = column
-                    .read_records(batch_row_count as usize, None, None, values)
-                    .unwrap();
-                black_box(&*values);
-                if records == 0 {
-                    break;
+                if self.is_nullable {
+                    def_levels.clear();
+                    let (records, _, _) = column
+                        .read_records(batch_row_count as usize, Some(def_levels), None, values)
+                        .unwrap();
+                    black_box((&*values, &*def_levels));
+                    if records == 0 {
+                        break;
+                    }
+                } else {
+                    let (records, _, _) = column
+                        .read_records(batch_row_count as usize, None, None, values)
+                        .unwrap();
+                    black_box(&*values);
+                    if records == 0 {
+                        break;
+                    }
                 }
             }
         }
@@ -210,78 +314,75 @@ impl<'a> Case<'a> {
     }
 }
 
+fn compress_blocks(
+    payloads: &[Vec<u8>],
+    mut compress: impl FnMut(&[u8]) -> Vec<u8>,
+) -> Vec<(Vec<u8>, usize)> {
+    payloads
+        .iter()
+        .map(|page| (compress(page), page.len()))
+        .collect()
+}
+
+fn bench_decompress_loop(
+    b: &mut criterion::Bencher<'_>,
+    blocks: &[(Vec<u8>, usize)],
+    page: &mut [u8],
+    mut decompress: impl FnMut(&[u8], &mut [u8]),
+) {
+    b.iter(|| {
+        for (block, size) in black_box(blocks) {
+            decompress(block, &mut page[..*size]);
+            black_box(&page[..*size]);
+        }
+    });
+}
+
 fn bench_decompress<'a>(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
     case: impl Fn() -> &'a Case<'a>,
     codec: FixtureCodec,
 ) {
-    match codec {
-        FixtureCodec::Uncompressed => {}
-        FixtureCodec::Snappy => {
-            group.bench_function("decompress", |b| {
-                let case = case();
-                let page_size = PAGE_ROW_COUNT_DEFAULT * case.value_size;
+    let codec = match codec {
+        FixtureCodec::Uncompressed => return,
+        FixtureCodec::Snappy => CompressedCodec::Snappy,
+        FixtureCodec::Zstd => CompressedCodec::Zstd,
+        FixtureCodec::Lz4Raw => CompressedCodec::Lz4Raw,
+    };
+    group.bench_function("decompress", |b| {
+        let payloads = case().page_payloads();
+        let max_page_size = payloads.iter().map(Vec::len).max().unwrap_or(0);
+        let mut page = vec![0_u8; max_page_size];
+        match codec {
+            CompressedCodec::Snappy => {
                 let mut encoder = snap::raw::Encoder::new();
-                let blocks: Vec<(Vec<u8>, usize)> = case
-                    .values
-                    .chunks(page_size)
-                    .map(|page| (encoder.compress_vec(page).unwrap(), page.len()))
-                    .collect();
+                let blocks = compress_blocks(&payloads, |p| encoder.compress_vec(p).unwrap());
                 let mut decoder = snap::raw::Decoder::new();
-                let mut page = vec![0; page_size];
-                b.iter(|| {
-                    for (block, size) in black_box(&blocks) {
-                        decoder.decompress(block, &mut page[..*size]).unwrap();
-                        black_box(&page[..*size]);
-                    }
+                bench_decompress_loop(b, &blocks, &mut page, |block, out| {
+                    decoder.decompress(block, out).unwrap();
                 });
-            });
-        }
-        FixtureCodec::Zstd => {
-            group.bench_function("decompress", |b| {
-                let case = case();
-                let page_size = PAGE_ROW_COUNT_DEFAULT * case.value_size;
-                let blocks: Vec<(Vec<u8>, usize)> = case
-                    .values
-                    .chunks(page_size)
-                    .map(|page| (zstd::bulk::compress(page, 1).unwrap(), page.len()))
-                    .collect();
+            }
+            CompressedCodec::Zstd => {
+                let blocks = compress_blocks(&payloads, |p| zstd::bulk::compress(p, 1).unwrap());
                 let mut decoder = zstd::zstd_safe::DCtx::create();
-                let mut page = vec![0; page_size];
-                b.iter(|| {
-                    for (block, size) in black_box(&blocks) {
-                        decoder.decompress(&mut page[..*size], block).unwrap();
-                        black_box(&page[..*size]);
-                    }
+                bench_decompress_loop(b, &blocks, &mut page, |block, out| {
+                    decoder.decompress(out, block).unwrap();
                 });
-            });
-        }
-        FixtureCodec::Lz4Raw => {
-            group.bench_function("decompress", |b| {
-                let case = case();
-                let page_size = PAGE_ROW_COUNT_DEFAULT * case.value_size;
-                let blocks: Vec<(Vec<u8>, usize)> = case
-                    .values
-                    .chunks(page_size)
-                    .map(|page| {
-                        let mut buf = vec![0; lzzzz::lz4::max_compressed_size(page.len())];
-                        let written =
-                            lzzzz::lz4::compress(page, &mut buf, lzzzz::lz4::ACC_LEVEL_DEFAULT)
-                                .unwrap();
-                        buf.truncate(written);
-                        (buf, page.len())
-                    })
-                    .collect();
-                let mut page = vec![0; page_size];
-                b.iter(|| {
-                    for (block, size) in black_box(&blocks) {
-                        lzzzz::lz4::decompress(block, &mut page[..*size]).unwrap();
-                        black_box(&page[..*size]);
-                    }
+            }
+            CompressedCodec::Lz4Raw => {
+                let blocks = compress_blocks(&payloads, |p| {
+                    let mut buf = vec![0; lzzzz::lz4::max_compressed_size(p.len())];
+                    let written =
+                        lzzzz::lz4::compress(p, &mut buf, lzzzz::lz4::ACC_LEVEL_DEFAULT).unwrap();
+                    buf.truncate(written);
+                    buf
                 });
-            });
+                bench_decompress_loop(b, &blocks, &mut page, |block, out| {
+                    lzzzz::lz4::decompress(block, out).unwrap();
+                });
+            }
         }
-    }
+    });
 }
 
 fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
@@ -302,14 +403,16 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
             let mut reader = ColumnReader::new();
             let mut codecs = Codecs::new();
             let mut batch = case.batch(batch_row_count);
+            let mut validity = case.validity(batch_row_count);
             b.iter(|| {
                 case.read(
                     &mut reader,
                     &mut codecs,
                     &mut batch,
+                    &mut validity,
                     ReadOptions::new(),
-                    |decoded| {
-                        black_box(decoded);
+                    |decoded, valid_bits, null_count| {
+                        black_box((decoded, valid_bits, null_count));
                     },
                 );
             });
@@ -321,21 +424,34 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
                 let mut reader = ColumnReader::new();
                 let mut codecs = Codecs::new();
                 let mut batch = case.batch(batch_row_count);
+                let mut validity = case.validity(batch_row_count);
                 b.iter(|| {
-                    case.read(&mut reader, &mut codecs, &mut batch, no_crc, |decoded| {
-                        black_box(decoded);
-                    });
+                    case.read(
+                        &mut reader,
+                        &mut codecs,
+                        &mut batch,
+                        &mut validity,
+                        no_crc,
+                        |decoded, valid_bits, null_count| {
+                            black_box((decoded, valid_bits, null_count));
+                        },
+                    );
                 });
             });
         }
         group.bench_function(format!("arrow_{workload}"), |b| {
             let case = case();
+            let mut def_levels = Vec::new();
             if case.value_size == 4 {
                 let mut values = Vec::new();
-                b.iter(|| case.arrow_read::<Int32Type>(&mut values, batch_row_count));
+                b.iter(|| {
+                    case.arrow_read::<Int32Type>(&mut values, &mut def_levels, batch_row_count);
+                });
             } else {
                 let mut values = Vec::new();
-                b.iter(|| case.arrow_read::<Int64Type>(&mut values, batch_row_count));
+                b.iter(|| {
+                    case.arrow_read::<Int64Type>(&mut values, &mut def_levels, batch_row_count);
+                });
             }
         });
     }
@@ -353,9 +469,7 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
             b.iter(|| black_box(case.arrow_skip::<Int64Type>()));
         }
     });
-    if fixture.codec != FixtureCodec::Uncompressed {
-        bench_decompress(&mut group, case, fixture.codec);
-    }
+    bench_decompress(&mut group, case, fixture.codec);
     group.bench_function("memcpy", |b| {
         let case = case();
         let mut batch = case.batch(BATCH_ROW_COUNT);

@@ -6,6 +6,36 @@ use super::errors::{ChunkError, Unsupported};
 use crate::metadata::{Location, Node, PhysicalType};
 use crate::page::Codec;
 
+/// Fixed byte width of one PLAIN value for the physical types Parkay reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ValueWidth {
+    /// 4-byte fixed width (`INT32`, `FLOAT`).
+    Four = 4,
+    /// 8-byte fixed width (`INT64`, `DOUBLE`).
+    Eight = 8,
+}
+
+impl ValueWidth {
+    /// Width in bytes as a `u32`.
+    pub(super) const fn bytes(self) -> u32 {
+        self as u32
+    }
+
+    /// Width in bytes as a `usize`, for slice indexing.
+    pub(super) const fn bytes_usize(self) -> usize {
+        self as usize
+    }
+
+    /// Number of dense values in `byte_size` bytes.
+    ///
+    /// Callers must have already validated that `byte_size` is a multiple of
+    /// [`bytes`](Self::bytes).
+    pub(super) const fn values_in(self, byte_size: u32) -> u32 {
+        debug_assert!(byte_size.is_multiple_of(self.bytes()));
+        byte_size / self.bytes()
+    }
+}
+
 /// One column chunk to read: where its bytes are and what they hold.
 ///
 /// Built from the column's schema node and the chunk's [`Location`], and holding copies
@@ -15,7 +45,8 @@ pub struct Chunk {
     start: u64,
     size: u64,
     value_count: u64,
-    value_size: u32,
+    value_width: ValueWidth,
+    nullable: bool,
     codec: Codec,
 }
 
@@ -33,15 +64,12 @@ impl Chunk {
         let Some(physical_type) = column.physical_type() else {
             return Err(ChunkError::NotAColumn);
         };
-        if column.repetition_level_max() > 0 {
+        if column.repetition_level_max() > 0 || column.definition_level_max() > 1 {
             return Err(ChunkError::Unsupported(Unsupported::Nested));
         }
-        if column.definition_level_max() > 0 {
-            return Err(ChunkError::Unsupported(Unsupported::Nullable));
-        }
-        let value_size = match physical_type {
-            PhysicalType::Int32 | PhysicalType::Float => 4,
-            PhysicalType::Int64 | PhysicalType::Double => 8,
+        let value_width = match physical_type {
+            PhysicalType::Int32 | PhysicalType::Float => ValueWidth::Four,
+            PhysicalType::Int64 | PhysicalType::Double => ValueWidth::Eight,
             PhysicalType::Boolean
             | PhysicalType::Int96
             | PhysicalType::ByteArray
@@ -60,7 +88,8 @@ impl Chunk {
             start: location.start(),
             size: location.compressed_size(),
             value_count: location.value_count(),
-            value_size,
+            value_width,
+            nullable: column.definition_level_max() > 0,
             codec,
         })
     }
@@ -68,6 +97,16 @@ impl Chunk {
     /// How the chunk's pages are compressed.
     pub(super) const fn codec(&self) -> Codec {
         self.codec
+    }
+
+    /// Fixed byte width of one value in this chunk.
+    pub(super) const fn value_width(&self) -> ValueWidth {
+        self.value_width
+    }
+
+    /// Whether this chunk is optional (`definition_level_max == 1`).
+    pub(super) const fn nullable(&self) -> bool {
+        self.nullable
     }
 
     /// The chunk's bytes in the file: the range a caller fetches to read it.
@@ -89,7 +128,14 @@ impl Chunk {
     /// The bytes one value takes in the output.
     #[must_use]
     pub const fn value_size(&self) -> u32 {
-        self.value_size
+        self.value_width.bytes()
+    }
+
+    /// The column's maximum definition level: `0` for a required flat column, `1` for an
+    /// optional (nullable) flat column.
+    #[must_use]
+    pub const fn definition_level_max(&self) -> u8 {
+        if self.nullable { 1 } else { 0 }
     }
 }
 

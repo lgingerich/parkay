@@ -19,12 +19,12 @@ The phase is built in small increments. Each one is profiled and measured agains
 | Short input reported as the byte range still needed | Built |
 | Tests through the public API against arrow-rs (`tests/integration/`), and the output wrapped as an Arrow array without a copy | Built |
 | Benchmark target `column`, against arrow-rs, a copy floor, and decompression floors | Built |
-| Nullable columns: levels to validity | Not built |
+| Nullable flat fixed-width columns (`INT32`, `INT64`, `FLOAT`, `DOUBLE`, PLAIN, V1 & V2, all codecs, skipping): 1-bit RLE/bit-packed levels to Arrow validity bitmap, dense-to-row spreading, validity + null count in `ColumnOutput` / `Progress` | Built, measured against arrow-rs |
 | Byte arrays | Not built |
 | Dictionaries and dictionary codes | Not built |
-| `read_dictionary`, UTF-8 and dictionary-code options in `ReadOptions`, offsets and validity in `ColumnOutput` | Not built |
+| `read_dictionary`, UTF-8 and dictionary-code options in `ReadOptions`, offsets in `ColumnOutput` | Not built |
 | Padding a chunk's range for old writers | Not built |
-| `src/kernel/` | Not created: the first kernel that is more than a copy creates it |
+| `src/kernel/` (1-bit RLE/bit-packed decoder, Arrow validity bitmap fills/shifted copies, `spread_values<const W: usize>`) | Built |
 | Fuzz targets for the page header and column reads | Not built |
 
 ## Who calls this, and with what
@@ -99,7 +99,7 @@ The core never owns its output: it writes into slices the caller provides. Wheth
 
 ## Public API
 
-Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `Chunk`, `ReadOptions` (with `verify_checksums`), `ColumnReader` with `begin`, `read`, and `skip`, `Codecs`, `ChunkBytes`, `ColumnOutput` holding values only, `Progress` with a row count and the reason a call stopped, and `Limits::page_size_max`.
+Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `Chunk` (including `definition_level_max`), `ReadOptions` (with `verify_checksums`), `ColumnReader` with `begin`, `read`, and `skip`, `Codecs`, `ChunkBytes`, `ColumnOutput` (values + optional validity + row count + null count), `Progress` (row count + null count + stopped reason), and `Limits::page_size_max`.
 
 One behaviour is settled by the code and not stated below: `read` fails with `ReadError::OutputTooSmall`, and reads nothing, when the output cannot hold the rows already in it plus the rows asked for. It does not read fewer rows silently.
 

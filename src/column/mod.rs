@@ -6,25 +6,32 @@
 //! [`Chunk::byte_range`], and reads them with a [`ColumnReader`] and a [`Codecs`] into
 //! a [`ColumnOutput`]. Nothing here performs I/O or starts a thread.
 //!
-//! So far this reads required `INT32`, `INT64`, `FLOAT`, and `DOUBLE` columns stored
-//! PLAIN, uncompressed or compressed with Snappy, Zstd, LZ4 raw, or LZ4 in Hadoop
-//! framing, with CRC-32 page checksum verification on by default; everything else is
-//! reported as [`Unsupported`].
+//! So far this reads required and nullable flat `INT32`, `INT64`, `FLOAT`, and `DOUBLE`
+//! columns stored PLAIN (with RLE definition levels), uncompressed or compressed with
+//! Snappy, Zstd, LZ4 raw, or LZ4 in Hadoop framing, with CRC-32 page checksum
+//! verification on by default; everything else is reported as [`Unsupported`].
 //!
 //! # How to read this module
 //!
 //! - `chunk.rs`: [`Chunk`], what is known about a chunk before reading it.
 //! - `options.rs`: [`ReadOptions`], explicit choices per chunk.
 //! - `output.rs`: [`ChunkBytes`], [`ColumnOutput`], and [`Progress`].
-//! - `reader.rs`: [`ColumnReader`], which holds all the branching.
+//! - `reader.rs`: [`ColumnReader`], chunk-level orchestration across pages.
+//! - `framing.rs`: data-page header validation, V1 body framing, and level
+//!   classification.
+//! - `page.rs`: active page lifecycle, preparation, row decoding, and intra-page
+//!   skipping.
 //! - `errors.rs`: the errors.
 //!
-//! Page framing is in `crate::page`. The design is in `docs/subsystems/columns.md`.
+//! Page framing is in `crate::page`, and decoding kernels are in `crate::kernel`. The
+//! design is in `docs/subsystems/columns.md`.
 
 mod chunk;
 mod errors;
+mod framing;
 mod options;
 mod output;
+mod page;
 mod reader;
 
 pub use chunk::Chunk;
@@ -33,8 +40,9 @@ pub use options::ReadOptions;
 pub use output::{ChunkBytes, ColumnOutput, Progress, Stopped};
 pub use reader::ColumnReader;
 
-// A read takes the decompressors and can fail with a page error, so those types are
-// part of this module's API even though page framing is not.
+// A read takes the decompressors and can fail with a page or RLE error, so those types
+// are part of this module's API even though page framing and kernels are not.
+pub use crate::kernel::RleError;
 pub use crate::page::{Codecs, PageError, PageStructure};
 
 // Nothing a caller holds while reading shares state or is tied to a thread, so a
@@ -47,6 +55,7 @@ const _: () = {
     movable_and_shareable::<ColumnReader>();
     movable_and_shareable::<Codecs>();
     movable_and_shareable::<Progress>();
+    movable_and_shareable::<RleError>();
     movable_and_shareable::<crate::Limits>();
     movable_and_shareable::<crate::metadata::Metadata>();
     movable_and_shareable::<crate::metadata::Schema>();
