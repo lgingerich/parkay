@@ -17,14 +17,20 @@ use crate::kernel::{
 };
 use crate::page::{Codec, Codecs, PageError, verify_checksum};
 
-/// Reusable reader-owned storage for the current chunk's dictionary page in materialized
-/// mode.
+/// Reusable reader-owned storage for the current chunk's dictionary page: the decoded
+/// entries in materialized mode, and the decompressed page body in dictionary-codes mode.
 ///
 /// Both fixed-width values and `BYTE_ARRAY` entry tables are padded up to a power-of-two
 /// entry count so gather kernels index via `index & (capacity - 1)` without per-element
 /// bounds checks after block-level validation.
 #[derive(Debug, Default)]
 pub(super) struct DictionaryBuffer {
+    /// The decompressed body of a compressed `BYTE_ARRAY` dictionary page in
+    /// dictionary-codes mode, which `read_dictionary` decodes from across
+    /// `Stopped::OutputFull` calls. It cannot live in `ColumnReader::scratch`: a partial
+    /// `skip` before or between those calls decompresses a data page there. Kept at its
+    /// high-water length.
+    page_body: Vec<u8>,
     /// Number of entries in the loaded dictionary.
     entry_count: u32,
     /// For fixed-width columns: power-of-two `entry_count * W` bytes.
@@ -63,6 +69,31 @@ impl DictionaryBuffer {
         } else {
             Some((&self.short_slots, &self.short_lens))
         }
+    }
+
+    /// Decompresses a dictionary page body into [`page_body`](Self::page_body), growing it
+    /// only past its high-water length.
+    pub(super) fn decompress_page_body(
+        &mut self,
+        compressed_body: &[u8],
+        uncompressed_size: u32,
+        codec: Codec,
+        codecs: &mut Codecs,
+    ) -> Result<(), PageError> {
+        let size = uncompressed_size as usize;
+        if self.page_body.len() < size {
+            self.page_body.resize(size, 0);
+        }
+        if size > 0 || !compressed_body.is_empty() {
+            codecs.decompress(codec, compressed_body, &mut self.page_body[..size])?;
+        }
+        Ok(())
+    }
+
+    /// The first `uncompressed_size` bytes of the page body last decompressed by
+    /// [`decompress_page_body`](Self::decompress_page_body).
+    pub(super) fn page_body(&self, uncompressed_size: u32) -> &[u8] {
+        &self.page_body[..uncompressed_size as usize]
     }
 
     /// Loads `entry_count` fixed-width values of `width` bytes from `src`, rounding up to
@@ -239,6 +270,9 @@ impl PendingDictionary {
                 }
             }
             ValueKind::ByteArray => {
+                // Note: decompressing into `DictionaryBuffer::page_body` here as codes mode
+                // does would retire `ActivePage::restore_scratch` and its callers' checks,
+                // at the cost of keeping a dictionary-page-sized buffer per reader.
                 let raw = if self.compressed {
                     let size = self.uncompressed_size as usize;
                     if context.scratch.len() < size {
@@ -281,7 +315,7 @@ pub(super) enum DictionaryState {
     Reading {
         pending: PendingDictionary,
         /// `true` once the dictionary body was CRC-verified and (if compressed)
-        /// decompressed into `ColumnReader::scratch`.
+        /// decompressed into [`DictionaryBuffer::page_body`].
         prepared: bool,
         /// Dictionary entries already emitted.
         rows_read: u32,

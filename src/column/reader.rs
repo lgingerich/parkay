@@ -66,7 +66,8 @@ pub struct ColumnReader {
     /// A decompressed page. Kept at its high-water length so pages after the first do
     /// not reallocate or zero-fill.
     scratch: Vec<u8>,
-    /// Reusable dictionary storage for materialized dictionary chunks.
+    /// Reusable dictionary storage: decoded entries for materialized dictionary chunks,
+    /// and the decompressed dictionary page body in dictionary-codes mode.
     dictionary: DictionaryBuffer,
 }
 
@@ -286,8 +287,8 @@ impl ColumnReader {
     }
 
     /// Verifies and (if compressed) decompresses a `BYTE_ARRAY` dictionary body once into
-    /// `self.scratch`, updating `self.dict_state` so `OutputFull` retries skip repeating
-    /// CRC or decompression.
+    /// the dictionary's own page buffer, updating `self.dict_state` so `OutputFull` retries
+    /// skip repeating CRC or decompression.
     fn prepare_dictionary_byte_array(
         &mut self,
         bytes: ChunkBytes<'_>,
@@ -312,18 +313,12 @@ impl ColumnReader {
             return Ok(Some(pending.missing_bytes()));
         };
         if pending.compressed {
-            let size = pending.uncompressed_size as usize;
-            if self.scratch.len() < size {
-                self.scratch.resize(size, 0);
-            }
-            if size > 0 || !body.is_empty() {
-                codecs
-                    .decompress(self.codec, body, &mut self.scratch[..size])
-                    .map_err(|source| ReadError::Page {
-                        offset: pending.offset,
-                        source,
-                    })?;
-            }
+            self.dictionary
+                .decompress_page_body(body, pending.uncompressed_size, self.codec, codecs)
+                .map_err(|source| ReadError::Page {
+                    offset: pending.offset,
+                    source,
+                })?;
         }
         self.dict_state = DictionaryState::Reading {
             pending,
@@ -376,7 +371,7 @@ impl ColumnReader {
             });
         }
         let dict_buf = if pending.compressed {
-            &self.scratch[..pending.uncompressed_size as usize]
+            self.dictionary.page_body(pending.uncompressed_size)
         } else {
             &bytes.from(pending.body_offset)[..pending.stored_size as usize]
         };

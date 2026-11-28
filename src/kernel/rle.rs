@@ -357,7 +357,8 @@ pub struct RleDecoder {
     group_buf: [u32; 8],
     /// Next unread lane in `group_buf` (`0..=group_len`).
     group_pos: u8,
-    /// Valid lanes in `group_buf` (`0` or `8`).
+    /// Valid lanes in `group_buf` (`0` or `8`, or fewer than 8 for a truncated final
+    /// group).
     group_len: u8,
 }
 
@@ -446,30 +447,55 @@ impl RleDecoder {
         Ok(())
     }
 
-    /// Validates that `input` has enough bytes for `group_count` bit-packed groups at
-    /// `self.pos`, returning `(byte_slice, byte_len)`.
+    /// The bytes at `self.pos` of the bit-packed groups holding the next `value_count`
+    /// values, with their length.
+    ///
+    /// Some writers end a page's final group at the byte holding its last value instead
+    /// of padding the group to `bit_width` bytes, and arrow-rs reads them. So the span is
+    /// cut short at the end of `input` as long as every requested value's bits are there.
     fn bit_packed_bytes<'a>(
         &self,
         input: &'a [u8],
-        group_count: u32,
+        value_count: u32,
     ) -> Result<(&'a [u8], u32), RleError> {
-        let byte_len_u64 = u64::from(group_count) * u64::from(self.bit_width);
-        let Ok(byte_len_u32) = u32::try_from(byte_len_u64) else {
+        let bit_width = u64::from(self.bit_width);
+        let group_size = u64::from(value_count.div_ceil(8)) * bit_width;
+        let needed_size = (u64::from(value_count) * bit_width).div_ceil(8);
+        let Some(available) = input.get(self.pos as usize..) else {
             return Err(RleError::UnexpectedEof);
         };
-        let Ok(start) = usize::try_from(self.pos) else {
+        let size = group_size.min(available.len() as u64);
+        if size < needed_size {
             return Err(RleError::UnexpectedEof);
+        }
+        let Ok(size_u32) = u32::try_from(size) else {
+            return Err(RleError::HeaderOverflow);
         };
-        let Ok(byte_len) = usize::try_from(byte_len_u64) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        let Some(end) = start.checked_add(byte_len) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        let Some(slice) = input.get(start..end) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        Ok((slice, byte_len_u32))
+        Ok((&available[..size_u32 as usize], size_u32))
+    }
+
+    /// Unpacks the bit-packed group in `packed` into `self.group_buf`, marking `consumed`
+    /// of its values as already taken.
+    ///
+    /// `packed` is shorter than `bit_width` bytes only for a truncated final group (see
+    /// [`bit_packed_bytes`](Self::bit_packed_bytes)). Then it is zero-padded to unpack, and
+    /// only the values its bytes fully hold are kept, so asking for more is an error
+    /// rather than a padding zero.
+    fn unpack_tail_group(&mut self, packed: &[u8], consumed: u8) {
+        let group_size = usize::from(self.bit_width);
+        if packed.len() == group_size {
+            unpack_groups_u32(packed, &mut self.group_buf, self.bit_width);
+            self.group_len = 8;
+        } else {
+            debug_assert!(packed.len() < group_size);
+            let mut padded = [0_u8; 32];
+            padded[..packed.len()].copy_from_slice(packed);
+            unpack_groups_u32(&padded[..group_size], &mut self.group_buf, self.bit_width);
+            // `packed.len() < group_size` makes this less than 8.
+            self.group_len = u8::try_from(packed.len() * 8 / group_size).unwrap_or(0);
+        }
+        debug_assert!(consumed <= self.group_len);
+        self.group_pos = consumed;
     }
 
     /// Decodes the next chunk of up to `max_count` values (`max_count > 0`) from `input`,
@@ -544,7 +570,9 @@ impl RleDecoder {
                 let total_groups = u32::try_from(full_groups + usize::from(tail > 0))
                     .ok()
                     .ok_or(RleError::HeaderOverflow)?;
-                let (packed, byte_len) = self.bit_packed_bytes(input, total_groups)?;
+                // `take <= run_remaining`, a `u32`.
+                let take_u32 = u32::try_from(take).ok().ok_or(RleError::HeaderOverflow)?;
+                let (packed, byte_len) = self.bit_packed_bytes(input, take_u32)?;
                 let full_values = full_groups * 8;
                 let full_bytes = full_groups * usize::from(self.bit_width);
                 if full_groups > 0 {
@@ -555,10 +583,9 @@ impl RleDecoder {
                     );
                 }
                 if tail > 0 {
-                    unpack_groups_u32(&packed[full_bytes..], &mut self.group_buf, self.bit_width);
+                    // `tail < 8`.
+                    self.unpack_tail_group(&packed[full_bytes..], u8::try_from(tail).unwrap_or(0));
                     buf[full_values..full_values + tail].copy_from_slice(&self.group_buf[..tail]);
-                    self.group_pos = u8::try_from(tail).unwrap_or(0);
-                    self.group_len = 8;
                 }
                 self.pos = self
                     .pos
@@ -635,16 +662,14 @@ impl RleDecoder {
                     let full_groups = take / 8;
                     let tail = take % 8;
                     let total_groups = full_groups + u32::from(tail > 0);
-                    let (packed, byte_len) = self.bit_packed_bytes(input, total_groups)?;
+                    let (packed, byte_len) = self.bit_packed_bytes(input, take)?;
                     if tail > 0 {
                         let tail_start = full_groups as usize * usize::from(self.bit_width);
-                        unpack_groups_u32(
+                        // `tail < 8`.
+                        self.unpack_tail_group(
                             &packed[tail_start..],
-                            &mut self.group_buf,
-                            self.bit_width,
+                            u8::try_from(tail).unwrap_or(0),
                         );
-                        self.group_pos = u8::try_from(tail).unwrap_or(0);
-                        self.group_len = 8;
                     }
                     self.pos = self
                         .pos
@@ -991,6 +1016,95 @@ mod tests {
             }
         }
         (encoded, expected)
+    }
+
+    /// Packs `values` LSB-first at `bit_width` bits each into the fewest whole bytes, the
+    /// way a writer that does not pad its final bit-packed group stores them.
+    fn pack_unpadded(values: &[u32], bit_width: u8) -> Vec<u8> {
+        let bit_count = values.len() * usize::from(bit_width);
+        let mut packed = vec![0_u8; bit_count.div_ceil(8)];
+        for (index, &value) in values.iter().enumerate() {
+            for bit in 0..usize::from(bit_width) {
+                if (value >> bit) & 1 == 1 {
+                    let position = index * usize::from(bit_width) + bit;
+                    packed[position / 8] |= 1 << (position % 8);
+                }
+            }
+        }
+        packed
+    }
+
+    #[test]
+    fn general_rle_accepts_truncated_final_bit_packed_group() {
+        // arrow-rs reads writers that end a page's final bit-packed group at the last
+        // value's byte instead of padding the group; the decoder must too.
+        for bit_width in 1_u8..=32 {
+            let max_value = u32::MAX >> (32 - u32::from(bit_width));
+            let values: Vec<u32> = (0_u32..20)
+                .map(|i| i.wrapping_mul(0x9E37_79B9) & max_value)
+                .collect();
+            let packed = pack_unpadded(&values, bit_width);
+            // Values whose bits the stored bytes fully hold: the 20 written plus any the
+            // final byte's padding bits happen to cover.
+            let backed_count = (packed.len() * 8 / usize::from(bit_width)).min(24);
+            let mut encoded = vec![(3_u8 << 1) | 1];
+            encoded.extend_from_slice(&packed);
+            let max_exclusive = u32::MAX;
+
+            let new_decoder = || RleDecoder::new(bit_width).unwrap();
+
+            let mut whole = new_decoder();
+            let mut whole_values = vec![0_u32; 20];
+            whole
+                .decode_u32(&encoded, &mut whole_values, max_exclusive)
+                .unwrap();
+            assert_eq!(whole_values, values, "bit_width {bit_width}");
+
+            // Batches that end inside the truncated group, then resume from it.
+            let mut batched = new_decoder();
+            let mut batched_values = vec![0_u32; 20];
+            batched
+                .decode_u32(&encoded, &mut batched_values[..17], max_exclusive)
+                .unwrap();
+            batched
+                .decode_u32(&encoded, &mut batched_values[17..], max_exclusive)
+                .unwrap();
+            assert_eq!(batched_values, values, "bit_width {bit_width}");
+
+            new_decoder().skip(&encoded, 20).unwrap();
+            let mut skipped = new_decoder();
+            skipped.skip(&encoded, 18).unwrap();
+            let mut tail = [0_u32; 2];
+            skipped
+                .decode_u32(&encoded, &mut tail, max_exclusive)
+                .unwrap();
+            assert_eq!(tail, values[18..], "bit_width {bit_width}");
+
+            // A value the stored bytes do not hold is still an error, not a padded zero,
+            // whether asked for in one call or after draining the truncated group.
+            let mut drained = new_decoder();
+            let mut backed = vec![0_u32; backed_count];
+            drained
+                .decode_u32(&encoded, &mut backed, max_exclusive)
+                .unwrap();
+            assert_eq!(backed[..20], values, "bit_width {bit_width}");
+            assert_eq!(
+                drained.decode_u32(&encoded, &mut [0_u32; 1], max_exclusive),
+                Err(RleError::UnexpectedEof),
+                "bit_width {bit_width}"
+            );
+            let mut too_many = vec![0_u32; backed_count + 1];
+            assert_eq!(
+                new_decoder().decode_u32(&encoded, &mut too_many, max_exclusive),
+                Err(RleError::UnexpectedEof),
+                "bit_width {bit_width}"
+            );
+            assert_eq!(
+                new_decoder().skip(&encoded, u32::try_from(backed_count + 1).unwrap()),
+                Err(RleError::UnexpectedEof),
+                "bit_width {bit_width}"
+            );
+        }
     }
 
     #[test]

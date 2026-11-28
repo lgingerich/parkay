@@ -1008,3 +1008,137 @@ fn binary_array_zero_copy_from_dictionary_codes_works() {
     assert_eq!(bin.value(0), &[0_u8, 1, 2, 0xFF]);
     assert_eq!(bin.value(1), &[0xFE, 0xFD]);
 }
+
+/// Reads dictionary codes for a required chunk until it ends, mapping each code back to
+/// its entry in `dictionary_entries`.
+fn read_required_codes_to_end(
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+    file: &[u8],
+    dictionary_entries: &[Vec<u8>],
+) -> Vec<Vec<u8>> {
+    let code_size = reader.dictionary_code_size().unwrap() as usize;
+    let batch_rows = 97_u32;
+    let mut code_buffer = vec![0_u8; batch_rows as usize * code_size];
+    let mut rows = Vec::new();
+    loop {
+        let mut out = ColumnOutput::new(&mut code_buffer);
+        let progress = reader
+            .read(ChunkBytes::new(file, 0), codecs, &mut out, batch_rows)
+            .unwrap();
+        let written = &code_buffer[..progress.row_count() as usize * code_size];
+        for code_bytes in written.chunks_exact(code_size) {
+            let index = match code_size {
+                1 => usize::from(code_bytes[0]),
+                2 => usize::from(u16::from_le_bytes(code_bytes.try_into().unwrap())),
+                _ => usize::try_from(u32::from_le_bytes(code_bytes.try_into().unwrap())).unwrap(),
+            };
+            rows.push(dictionary_entries[index].clone());
+        }
+        match progress.stopped() {
+            Stopped::Done => {}
+            Stopped::ChunkEnd => return rows,
+            other => panic!("unexpected stop in read: {other:?}"),
+        }
+    }
+}
+
+/// Regression: in dictionary-codes mode a compressed `BYTE_ARRAY` dictionary was
+/// decompressed into the same scratch buffer a partial `skip` decompresses a data page
+/// into, so either call could overwrite the other's bytes and later calls decoded the
+/// wrong page (wrong codes with no error, or garbage dictionary entries).
+#[test]
+fn dictionary_codes_skip_around_read_dictionary_keeps_both_pages() {
+    let skip_count = 10_u32;
+    for (distinct, version) in [
+        (200, WriterVersion::PARQUET_1_0),
+        (2_000, WriterVersion::PARQUET_1_0),
+        (2_000, WriterVersion::PARQUET_2_0),
+        (20_000, WriterVersion::PARQUET_1_0),
+    ] {
+        let rows = dict_strings(30_000, distinct, 7);
+        let file = write_file(
+            "required binary a",
+            std::slice::from_ref(&rows),
+            dict_properties(Compression::SNAPPY, version),
+        );
+        let chunk = chunk_of(&open_file(&file), 0).unwrap();
+        assert!(chunk.is_dictionary_encoded());
+        let expected = arrow_byte_arrays_at(&file, 0, 0);
+        let expected_after_skip = &expected[skip_count as usize..];
+        let options = ReadOptions::new().with_dictionary_codes(true);
+        let mut codecs = Codecs::new();
+
+        // A partial skip decompresses the first data page, then the dictionary loads.
+        {
+            let mut reader = ColumnReader::new();
+            reader.begin(&chunk, &Limits::new(), options);
+            let skipped = reader
+                .skip(ChunkBytes::new(&file, 0), &mut codecs, skip_count)
+                .unwrap();
+            assert_eq!(skipped.row_count(), skip_count);
+            let entries =
+                decode_dictionary_entries(&mut reader, &mut codecs, &file, &chunk, 1 << 22)
+                    .unwrap();
+            let got = read_required_codes_to_end(&mut reader, &mut codecs, &file, &entries);
+            assert_eq!(got, expected_after_skip, "skip first, distinct {distinct}");
+        }
+
+        // The dictionary stops partway on a full values buffer, a partial skip runs, and
+        // the dictionary resumes.
+        let mut reader = ColumnReader::new();
+        reader.begin(&chunk, &Limits::new(), options);
+        let mut dictionary_values = vec![0_u8; 64];
+        let mut dictionary_offsets = vec![0_u8; 4];
+        let mut entries = Vec::new();
+        let mut skipped = false;
+        loop {
+            let mut out =
+                ColumnOutput::new(&mut dictionary_values).with_offsets(&mut dictionary_offsets);
+            match reader.read_dictionary(ChunkBytes::new(&file, 0), &mut codecs, &mut out) {
+                Ok(progress) => {
+                    let row_count = progress.row_count() as usize;
+                    let used = usize::try_from(out.values_size()).unwrap();
+                    entries.extend(unpack_byte_array_rows(
+                        &dictionary_values[..used],
+                        &dictionary_offsets,
+                        row_count,
+                    ));
+                    match progress.stopped() {
+                        Stopped::Done => break,
+                        Stopped::OutputFull { needed } => {
+                            if !skipped && row_count > 0 {
+                                let skip_progress = reader
+                                    .skip(ChunkBytes::new(&file, 0), &mut codecs, skip_count)
+                                    .unwrap();
+                                assert_eq!(skip_progress.row_count(), skip_count);
+                                skipped = true;
+                            }
+                            if row_count == 0 {
+                                dictionary_values.resize(needed as usize, 0);
+                            }
+                        }
+                        other => panic!("unexpected stop in read_dictionary: {other:?}"),
+                    }
+                }
+                Err(ReadError::OffsetsTooSmall { needed, .. }) => {
+                    dictionary_offsets.resize(usize::try_from(needed).unwrap(), 0);
+                }
+                Err(err) => panic!("read_dictionary failed, distinct {distinct}: {err}"),
+            }
+        }
+        assert!(
+            skipped,
+            "dictionary never stopped partway, distinct {distinct}"
+        );
+        assert_eq!(
+            entries.len(),
+            reader.dictionary_value_count().unwrap() as usize
+        );
+        let got = read_required_codes_to_end(&mut reader, &mut codecs, &file, &entries);
+        assert_eq!(
+            got, expected_after_skip,
+            "skip between, distinct {distinct}"
+        );
+    }
+}
