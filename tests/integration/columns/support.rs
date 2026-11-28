@@ -8,7 +8,7 @@ use bytes::Bytes;
 use parkay::Limits;
 use parkay::column::{
     Chunk, ChunkBytes, ChunkError, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions,
-    Stopped, WriterQuirks,
+    Stopped,
 };
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Metadata, Opened, Request, Schema, open};
 use parquet::basic::{Compression, Encoding, ZstdLevel};
@@ -392,11 +392,9 @@ pub(super) fn chunk_at(
         .with_data_page_encodings();
     file.metadata.extract(&request, &mut facts).unwrap();
     let slot = ChunkSlot { row_group, column };
-    let quirks = WriterQuirks::from_metadata(&file.metadata).unwrap();
     Chunk::new(
         file.schema.column(column).unwrap(),
         facts.location(slot).unwrap(),
-        quirks,
     )
 }
 

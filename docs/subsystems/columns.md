@@ -22,7 +22,6 @@ The phase is built in small increments. Each one is profiled and measured agains
 | Nullable flat fixed-width columns (`INT32`, `INT64`, `FLOAT`, `DOUBLE`, PLAIN, V1 & V2, all codecs, skipping): 1-bit RLE/bit-packed levels to Arrow validity bitmap, dense-to-row spreading, validity + null count in `ColumnOutput` / `Progress` | Built, measured against arrow-rs |
 | PLAIN `BYTE_ARRAY` columns (required & nullable, V1 & V2, all codecs, skipping): 32-bit offsets in `ColumnOutput`, `Stopped::OutputFull { needed }`, UTF-8 validation (`simdutf8`) in `ReadOptions`, zero-copy Arrow `StringArray` / `BinaryArray` handoff | Built, measured 1.4–19.8x vs arrow-rs |
 | Dictionaries and dictionary codes (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, general RLE bit widths `0..=32`, `read_dictionary`, dictionary-code option in `ReadOptions`, fixed 32-byte short-string dictionary slots) | Built, measured vs arrow-rs (up to 6.8x materialized, 79 GiB/s codes) |
-| Padding a chunk's range for old writers (PARQUET-816) | Built (`WriterQuirks::from_metadata`) |
 | `src/kernel/` (1-bit & `0..=32`-bit RLE/bit-packed decoders, Arrow validity bitmap fills/shifted copies, `spread_values<const W: usize>`, PLAIN `BYTE_ARRAY` decode/skip/UTF-8 validation, power-of-two dictionary gather & short-string slots, narrow dictionary codes) | Built |
 | Fuzz targets for the page header and column reads | Built (`page_header_arrow_diff`, `column_read_arrow_diff` in `fuzz/fuzz_targets/`, seeded by `examples/fuzz_corpus.rs`) |
 
@@ -41,7 +40,6 @@ The core's read flow for one column chunk, as the code stands:
 ```rust
 // Once per file.
 let Opened::File { metadata, schema } = open(tail, file_size, &limits, None)? else { /* fetch more */ };
-let quirks = WriterQuirks::from_metadata(&metadata)?;
 metadata.extract(&request, &mut facts)?;
 
 // Once per column, reused across chunks and files. Owns its scratch memory.
@@ -50,7 +48,7 @@ let mut reader = ColumnReader::new();
 let mut codecs = Codecs::new();
 
 // Once per column chunk.
-let chunk = Chunk::new(schema.column(index)?, facts.location(slot)?, quirks)?;
+let chunk = Chunk::new(schema.column(index)?, facts.location(slot)?)?;
 let range = chunk.byte_range();          // the caller fetches these bytes however it likes
 reader.begin(&chunk, &limits, ReadOptions::new());
 
@@ -97,11 +95,11 @@ The core never owns its output: it writes into slices the caller provides. Wheth
 
 ## Public API
 
-Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `WriterQuirks`, `Chunk` (including `definition_level_max`, `BYTE_ARRAY`, and `is_dictionary_encoded`), `ReadOptions` (with `verify_checksums`, `validate_utf8`, and `dictionary_codes`), `ColumnReader` with `begin`, `read`, `skip`, `read_dictionary`, `is_dictionary_codes`, `dictionary_code_size`, and `dictionary_value_count`, `Codecs`, `ChunkBytes`, `ColumnOutput` (values + optional offsets + optional validity + row count + null count + `values_size`), `Progress` (row count + null count + stopped reason including `Stopped::OutputFull { needed }`), and `Limits::page_size_max`.
+Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `Chunk` (including `definition_level_max`, `BYTE_ARRAY`, and `is_dictionary_encoded`), `ReadOptions` (with `verify_checksums`, `validate_utf8`, and `dictionary_codes`), `ColumnReader` with `begin`, `read`, `skip`, `read_dictionary`, `is_dictionary_codes`, `dictionary_code_size`, and `dictionary_value_count`, `Codecs`, `ChunkBytes`, `ColumnOutput` (values + optional offsets + optional validity + row count + null count + `values_size`), `Progress` (row count + null count + stopped reason including `Stopped::OutputFull { needed }`), and `Limits::page_size_max`.
 
 One behaviour is settled by the code and not stated below: `read` fails with `ReadError::OutputTooSmall` (or `ReadError::OffsetsTooSmall` / `ReadError::ValidityTooSmall`), and reads nothing, when the fixed-sized output buffers cannot hold the rows already in them plus the rows asked for. It does not read fewer rows silently. For variable-width `BYTE_ARRAY` values, `output.values` may be smaller than the strings in `row_count`: `read` writes as many whole rows as fit and stops with `Stopped::OutputFull { needed }`, letting the caller either flush the batch or grow `output.values` and continue.
 
-- **`Chunk`** — what the reader needs to know about one column chunk, copied out of the schema and footer: physical type, definition level maximum, codec, value count, byte range, whether every data page is dictionary-encoded, and the writer quirks below. Building it fails with `Unsupported` for a nested column (repetition level above 0) or a type outside this phase.
+- **`Chunk`** — what the reader needs to know about one column chunk, copied out of the schema and footer: physical type, definition level maximum, codec, value count, byte range, and whether every data page is dictionary-encoded. Building it fails with `Unsupported` for a nested column (repetition level above 0) or a type outside this phase.
 - **`ColumnReader`** — the decoding state and scratch for one column.
   - `begin(&chunk, &limits, options)` starts a chunk. `options` (`ReadOptions`) carries what the caller chooses explicitly: whether checksums are verified (default on), whether string bytes are validated as UTF-8, and the output form (values or dictionary codes).
   - `read(bytes, &mut codecs, &mut output, row_count) -> Result<Progress, ReadError>` decodes up to `row_count` rows, crossing page boundaries as needed.
@@ -142,7 +140,6 @@ Behaviours worth stating:
   - **Into the caller's buffer where the page is already the output.** A page of a required fixed-width PLAIN column decompresses to exactly the bytes the output wants. When a batch has room for the whole page, it is decompressed straight into the output and the copy out of scratch never happens. A page that does not fit what is left of the batch, or needs decoding after decompression (levels, dictionary indices, byte arrays), goes through the reader's scratch. Measured against sending every page through the scratch, this saves up to 2% on compressible pages and makes the read ~2.5 times faster on incompressible pages across Snappy, Zstd, and LZ4 raw, where decompression is itself close to a copy ([`column-read.md`](../perf/column-read.md)). The second case is why the path is kept. A page of the writers' default 20,000 rows fits only a batch larger than that, so the common batch of 8,192 rows always takes the scratch.
   - `zstd` (via `zstd_safe::DCtx`, allocated lazily on first Zstd page), `snap`, and `lzzzz` (`LZ4_decompress_safe`) all decompress in one call into an initialized `&mut [u8]`. The reader's scratch is a `Vec<u8>` kept at its high-water length so pages after the first neither reallocate nor zero-fill.
   - This phase: uncompressed, Snappy, Zstd, LZ4 raw, and LZ4 in the Hadoop framing (with raw-block fallback for legacy writers). Gzip and Brotli come in Step 4; LZO is unsupported.
-- **Writer quirks**, identified once per file from `created_by`: parquet-mr before PARQUET-816 under-reported chunk length, so the chunk's range is padded by up to 100 bytes, never past the end of the file.
 - **Encryption** has one reserved place between framing and decompression. Nothing is built.
 
 ## Decoding

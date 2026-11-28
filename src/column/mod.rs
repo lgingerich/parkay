@@ -1,9 +1,8 @@
 //! Reading column chunks: from the bytes of one chunk to values in buffers the caller
 //! owns.
 //!
-//! A caller opens a file, identifies file-level [`WriterQuirks`] from its metadata,
-//! extracts a chunk's [`Location`](crate::metadata::Location) with
-//! [`metadata`](crate::metadata), builds a [`Chunk`] from them, fetches the bytes of
+//! A caller opens a file and extracts a chunk's [`Location`](crate::metadata::Location)
+//! with [`metadata`](crate::metadata), builds a [`Chunk`] from it, fetches the bytes of
 //! [`Chunk::byte_range`], and reads them with a [`ColumnReader`] and a [`Codecs`] into
 //! a [`ColumnOutput`]. Nothing here performs I/O or starts a thread.
 //!
@@ -17,8 +16,6 @@
 //!
 //! # How to read this module
 //!
-//! - `quirks.rs`: [`WriterQuirks`], file-level workarounds derived from `created_by`
-//!   (PARQUET-816 chunk-range padding).
 //! - `chunk.rs`: [`Chunk`], what is known about a chunk before reading it.
 //! - `options.rs`: [`ReadOptions`], explicit choices per chunk.
 //! - `output.rs`: [`ChunkBytes`], [`ColumnOutput`], and [`Progress`].
@@ -40,14 +37,12 @@ mod framing;
 mod options;
 mod output;
 mod page;
-mod quirks;
 mod reader;
 
 pub use chunk::Chunk;
 pub use errors::{ChunkError, ReadError, Unsupported};
 pub use options::ReadOptions;
 pub use output::{ChunkBytes, ColumnOutput, Progress, Stopped};
-pub use quirks::WriterQuirks;
 pub use reader::ColumnReader;
 
 // A read takes the decompressors and can fail with a page or RLE error, so those types
@@ -60,7 +55,6 @@ pub use crate::page::{Codecs, PageError, PageStructure};
 // fail to compile if a type stops being movable or shareable between threads.
 const _: () = {
     const fn movable_and_shareable<T: Send + Sync>() {}
-    movable_and_shareable::<WriterQuirks>();
     movable_and_shareable::<Chunk>();
     movable_and_shareable::<ReadOptions>();
     movable_and_shareable::<ColumnReader>();

@@ -3,7 +3,6 @@
 use std::ops::Range;
 
 use super::errors::{ChunkError, Unsupported};
-use super::quirks::WriterQuirks;
 use crate::metadata::{Encodings, Location, Node, PhysicalType};
 use crate::page::Codec;
 
@@ -82,8 +81,8 @@ pub(super) enum ValueKind {
 
 /// One column chunk to read: where its bytes are and what they hold.
 ///
-/// Built from the column's schema node, the chunk's [`Location`], and the file's
-/// [`WriterQuirks`], holding copies of what it needs so it borrows none of them.
+/// Built from the column's schema node and the chunk's [`Location`], and holding copies
+/// of what it needs from both, so it borrows neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chunk {
     start: u64,
@@ -97,21 +96,16 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    /// Describes the chunk at `location` of the column `column`, applying `quirks` from
-    /// the file's metadata.
+    /// Describes the chunk at `location` of the column `column`.
     ///
-    /// `location` and `quirks` must come from the same file as `column`; with any other,
-    /// reading fails or returns unrelated values.
+    /// `location` must have been extracted for `column` from the file being read; with
+    /// any other, reading fails or returns unrelated values.
     ///
     /// # Errors
     ///
     /// Returns an error if `column` is a group, or if the column or the chunk uses
     /// something Parkay does not read yet.
-    pub fn new(
-        column: Node<'_>,
-        location: &Location,
-        quirks: WriterQuirks,
-    ) -> Result<Self, ChunkError> {
+    pub fn new(column: Node<'_>, location: &Location) -> Result<Self, ChunkError> {
         let Some(physical_type) = column.physical_type() else {
             return Err(ChunkError::NotAColumn);
         };
@@ -136,12 +130,9 @@ impl Chunk {
         let all_dictionary = location
             .data_page_encodings()
             .is_some_and(Encodings::is_all_dictionary);
-        let start = location.start();
-        // Extraction checked that `start + compressed_size <= file_size`, so this cannot wrap.
-        let end = quirks.pad_chunk_end(start + location.compressed_size());
         Ok(Self {
-            start,
-            size: end - start,
+            start: location.start(),
+            size: location.compressed_size(),
             value_count: location.value_count(),
             physical_type,
             value_kind,
@@ -167,12 +158,9 @@ impl Chunk {
     }
 
     /// The chunk's bytes in the file: the range a caller fetches to read it.
-    ///
-    /// For files written by `parquet-mr` before `1.10.0` (PARQUET-816), the end of the
-    /// range includes up to 100 bytes of padding, clamped to the start of the file's
-    /// footer.
     #[must_use]
     pub const fn byte_range(&self) -> Range<u64> {
+        // Extraction checked that the chunk ends inside the file, so this cannot wrap.
         self.start..self.start + self.size
     }
 
@@ -230,12 +218,7 @@ mod tests {
     use crate::thrift::ElementType;
     use crate::thrift::test_support::{Value, encoded};
 
-    fn minimal_file(
-        codec_code: i32,
-        data_section_len: usize,
-        declared_compressed_size: i64,
-        created_by: Option<&[u8]>,
-    ) -> Vec<u8> {
+    fn minimal_file_with_codec(codec_code: i32) -> Vec<u8> {
         let root = Value::Struct(vec![
             (4, Value::Binary(b"schema".to_vec())),
             (5, Value::I32(1)),
@@ -255,7 +238,7 @@ mod tests {
             (4, Value::I32(codec_code)),
             (5, Value::I64(10)),
             (6, Value::I64(40)),
-            (7, Value::I64(declared_compressed_size)),
+            (7, Value::I64(40)),
             (9, Value::I64(4)),
         ]);
         let column_chunk = Value::Struct(vec![(2, Value::I64(0)), (3, column_meta)]);
@@ -264,19 +247,15 @@ mod tests {
             (2, Value::I64(40)),
             (3, Value::I64(10)),
         ]);
-        let mut footer_fields = vec![
+        let footer = encoded(&Value::Struct(vec![
             (1, Value::I32(2)),
             (2, Value::List(ElementType::Struct, vec![root, leaf])),
             (3, Value::I64(10)),
             (4, Value::List(ElementType::Struct, vec![row_group])),
-        ];
-        if let Some(created_by) = created_by {
-            footer_fields.push((6, Value::Binary(created_by.to_vec())));
-        }
-        let footer = encoded(&Value::Struct(footer_fields));
+        ]));
         let mut file = Vec::new();
         file.extend_from_slice(b"PAR1");
-        file.resize(4 + data_section_len, 0);
+        file.extend_from_slice(&[0_u8; 40]);
         file.extend_from_slice(&footer);
         file.extend_from_slice(&u32::try_from(footer.len()).unwrap().to_le_bytes());
         file.extend_from_slice(b"PAR1");
@@ -291,14 +270,13 @@ mod tests {
             (4, CompressionCodec::Brotli),
         ];
         for (code, codec) in cases {
-            let file = minimal_file(code, 40, 40, None);
+            let file = minimal_file_with_codec(code);
             let Opened::File { metadata, schema } =
                 open(&file, file.len() as u64, &Limits::new(), None).unwrap()
             else {
                 panic!("the whole file was given");
             };
             let schema = schema.unwrap();
-            let quirks = WriterQuirks::from_metadata(&metadata).unwrap();
             let mut facts = ChunkFacts::new();
             let request = Request::new(Columns::All, 0..1).with_location();
             metadata.extract(&request, &mut facts).unwrap();
@@ -309,80 +287,14 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(
-                Chunk::new(schema.column(0).unwrap(), location, quirks),
+                Chunk::new(schema.column(0).unwrap(), location),
                 Err(ChunkError::Unsupported(Unsupported::Codec(codec))),
                 "{codec:?}"
             );
             assert_eq!(
-                Chunk::new(schema.node(0).unwrap(), location, quirks),
+                Chunk::new(schema.node(0).unwrap(), location),
                 Err(ChunkError::NotAColumn)
             );
         }
-    }
-
-    fn open_single_chunk_ranges(
-        data_section_len: usize,
-        declared_size: i64,
-        created_by: Option<&[u8]>,
-    ) -> (u64, u64, Range<u64>, Range<u64>) {
-        let file = minimal_file(0, data_section_len, declared_size, created_by);
-        let Opened::File { metadata, schema } =
-            open(&file, file.len() as u64, &Limits::new(), None).unwrap()
-        else {
-            panic!("the whole file was given");
-        };
-        let schema = schema.unwrap();
-        let quirks = WriterQuirks::from_metadata(&metadata).unwrap();
-        let mut facts = ChunkFacts::new();
-        metadata
-            .extract(
-                &Request::new(Columns::All, 0..1).with_location(),
-                &mut facts,
-            )
-            .unwrap();
-        let loc = facts
-            .location(ChunkSlot {
-                row_group: 0,
-                column: 0,
-            })
-            .unwrap();
-        let padded = Chunk::new(schema.column(0).unwrap(), loc, quirks)
-            .unwrap()
-            .byte_range();
-        let unpadded = Chunk::new(schema.column(0).unwrap(), loc, WriterQuirks::none())
-            .unwrap()
-            .byte_range();
-        (
-            quirks.chunk_range_padding(),
-            metadata.footer_offset(),
-            padded,
-            unpadded,
-        )
-    }
-
-    #[test]
-    fn parquet_816_pads_byte_range_and_clamps_to_footer_offset() {
-        // Enough space before footer for the full 100-byte pad.
-        let (pad, _, padded, unpadded) = open_single_chunk_ranges(
-            200,
-            40,
-            Some(b"parquet-mr version 1.8.1 (build 4aba4dae7bb0d4edbcf7923ae1339f28fd3f7fcf)"),
-        );
-        assert_eq!(pad, 100);
-        assert_eq!(padded, 4..144);
-        assert_eq!(unpadded, 4..44);
-
-        // Fewer than 100 bytes before the footer: clamped to `footer_offset`.
-        let (tight_pad, footer_offset, tight_range, _) =
-            open_single_chunk_ranges(72, 40, Some(b"parquet-mr version 1.9.0 (build abc)"));
-        assert_eq!(tight_pad, 100);
-        assert_eq!(tight_range, 4..footer_offset);
-        assert_eq!(tight_range, 4..76);
-
-        // Fixed writer (`1.10.0`): no padding.
-        let (fixed_pad, _, fixed_range, _) =
-            open_single_chunk_ranges(200, 40, Some(b"parquet-mr version 1.10.0 (build abc)"));
-        assert_eq!(fixed_pad, 0);
-        assert_eq!(fixed_range, 4..44);
     }
 }

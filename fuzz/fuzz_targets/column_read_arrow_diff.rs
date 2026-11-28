@@ -14,7 +14,6 @@ use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
 use parkay::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
-    WriterQuirks,
 };
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, PhysicalType, Request, open};
 use parkay::page::page_header_decode;
@@ -738,7 +737,6 @@ fuzz_target!(|data: &[u8]| {
     else {
         return;
     };
-    let quirks = WriterQuirks::from_metadata(&metadata).unwrap_or_else(|_| WriterQuirks::none());
     let rg_count = metadata.row_group_count().min(MAX_ROW_GROUPS);
     let col_count = metadata.column_count().min(MAX_COLUMNS);
     if rg_count == 0 || col_count == 0 {
@@ -769,7 +767,7 @@ fuzz_target!(|data: &[u8]| {
             }) else {
                 continue;
             };
-            let Ok(chunk) = Chunk::new(node, loc, quirks) else {
+            let Ok(chunk) = Chunk::new(node, loc) else {
                 continue;
             };
             let range = chunk.byte_range();
