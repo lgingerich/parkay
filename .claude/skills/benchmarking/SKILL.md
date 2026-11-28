@@ -27,6 +27,7 @@ Never toggle variants by editing source mid-run or copying files to `/tmp`.
 ## Reading results, profiles, and codegen
 
 - `cargo xtask report A B [--changed]` prints provenance and per-group `scan` (compute-bound) control drift. For paired `--against` rounds (`NAME.a` vs `NAME.b`), `faster`/`slower` requires the median paired `b/a` change to exceed the group's `scan` drift and pass an exact two-sided sign test at `p <= 0.05` (at least 6 rounds); `~` is noise; `?` means too few paired rounds or an unpaired comparison without a `scan` control. Heed `QUICK`, `NOISY`, `SLEPT`, same-tree, and harness-mismatch warnings.
+- `faster` in `report` proves the change is real, not that it clears the complexity bar in `AGENTS.md` ("Performance vs. Complexity").
 - When logging numbers in `docs/perf/`, copy them from `report` output and name the baselines; do not retype or round by hand.
 - Profile instead of adding micro-benchmarks: `cargo xtask profile --entry NAME --workload NAME --breakdown [--save A | --diff A]` (add `--bench thrift` for Thrift kernels, `--bench column` for column reads).
 - Check codegen with `cargo xtask asm [SYMBOL] --save before`, edit, then `--diff before` (still confirm with a benchmark before claiming a speedup).
