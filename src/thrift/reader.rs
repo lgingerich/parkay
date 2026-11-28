@@ -85,10 +85,12 @@ impl<'a> CompactReader<'a> {
     /// so a caller that decodes one structure out of a larger buffer passes the whole
     /// buffer and the structure's position, not a slice.
     ///
-    /// `position` must not exceed the length of `input`.
+    /// # Panics
+    ///
+    /// Panics if `position > input.len()`.
     #[must_use]
     pub const fn new(input: &'a [u8], position: usize) -> Self {
-        debug_assert!(position <= input.len());
+        assert!(position <= input.len());
         Self { input, position }
     }
 

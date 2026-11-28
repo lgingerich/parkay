@@ -19,9 +19,8 @@
 //!   [`ListHeader`](types::ListHeader)) and compact-protocol type-code constants.
 //! - `reader.rs`: [`FieldCursor`] and [`CompactReader`]'s value-reading methods.
 //! - `varint.rs`: unsigned LEB128 varint, zigzag decoding, and container-size decoding.
-//! - `marks.rs`: [`Marks`] and the windowed marker abstractions used when skipping.
-//! - `skip/`: fast windowed skipping (`skip/mod.rs`) and cold error replay / fallbacks
-//!   (`skip/cold.rs`).
+//! - `marks.rs`: [`Marks`] and the marker trait used when skipping.
+//! - `skip.rs`: canonical recursive value skipping (both plain and marking).
 //! - `errors.rs`: [`ThriftError`] and [`VarintTarget`].
 //!
 //! Reference: the Thrift compact protocol specification,
