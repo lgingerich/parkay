@@ -59,6 +59,7 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
 use parkay::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
+    WriterQuirks,
 };
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, PhysicalType, Request, open};
 use parquet::column::page::Page;
@@ -131,13 +132,19 @@ impl<'a> Case<'a> {
             .with_location()
             .with_data_page_encodings();
         metadata.extract(&request, &mut facts).unwrap();
+        let quirks = WriterQuirks::from_metadata(&metadata).unwrap();
         let chunks: Vec<Chunk> = (0..metadata.row_group_count())
             .map(|row_group| {
                 let slot = ChunkSlot {
                     row_group,
                     column: 0,
                 };
-                Chunk::new(schema.column(0).unwrap(), facts.location(slot).unwrap()).unwrap()
+                Chunk::new(
+                    schema.column(0).unwrap(),
+                    facts.location(slot).unwrap(),
+                    quirks,
+                )
+                .unwrap()
             })
             .collect();
         let physical_type = chunks[0].physical_type();

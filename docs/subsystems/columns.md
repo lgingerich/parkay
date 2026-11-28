@@ -22,7 +22,7 @@ The phase is built in small increments. Each one is profiled and measured agains
 | Nullable flat fixed-width columns (`INT32`, `INT64`, `FLOAT`, `DOUBLE`, PLAIN, V1 & V2, all codecs, skipping): 1-bit RLE/bit-packed levels to Arrow validity bitmap, dense-to-row spreading, validity + null count in `ColumnOutput` / `Progress` | Built, measured against arrow-rs |
 | PLAIN `BYTE_ARRAY` columns (required & nullable, V1 & V2, all codecs, skipping): 32-bit offsets in `ColumnOutput`, `Stopped::OutputFull { needed }`, UTF-8 validation (`simdutf8`) in `ReadOptions`, zero-copy Arrow `StringArray` / `BinaryArray` handoff | Built, measured 1.4–19.8x vs arrow-rs |
 | Dictionaries and dictionary codes (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, general RLE bit widths `0..=32`, `read_dictionary`, dictionary-code option in `ReadOptions`, fixed 32-byte short-string dictionary slots) | Built, measured vs arrow-rs (up to 6.8x materialized, 79 GiB/s codes) |
-| Padding a chunk's range for old writers (PARQUET-816) | Not built |
+| Padding a chunk's range for old writers (PARQUET-816) | Built (`WriterQuirks::from_metadata`) |
 | `src/kernel/` (1-bit & `0..=32`-bit RLE/bit-packed decoders, Arrow validity bitmap fills/shifted copies, `spread_values<const W: usize>`, PLAIN `BYTE_ARRAY` decode/skip/UTF-8 validation, power-of-two dictionary gather & short-string slots, narrow dictionary codes) | Built |
 | Fuzz targets for the page header and column reads | Not built |
 
@@ -41,6 +41,7 @@ The core's read flow for one column chunk, as the code stands:
 ```rust
 // Once per file.
 let Opened::File { metadata, schema } = open(tail, file_size, &limits, None)? else { /* fetch more */ };
+let quirks = WriterQuirks::from_metadata(&metadata)?;
 metadata.extract(&request, &mut facts)?;
 
 // Once per column, reused across chunks and files. Owns its scratch memory.
@@ -49,7 +50,7 @@ let mut reader = ColumnReader::new();
 let mut codecs = Codecs::new();
 
 // Once per column chunk.
-let chunk = Chunk::new(schema.column(index)?, facts.location(slot)?)?;
+let chunk = Chunk::new(schema.column(index)?, facts.location(slot)?, quirks)?;
 let range = chunk.byte_range();          // the caller fetches these bytes however it likes
 reader.begin(&chunk, &limits, ReadOptions::new());
 
@@ -58,8 +59,6 @@ let mut output = ColumnOutput::new(&mut values);
 let bytes = ChunkBytes::new(fetched, range.start);
 let progress = reader.read(bytes, &mut codecs, &mut output, row_count)?;
 ```
-
-The design adds the file's writer quirks to `Chunk::new` as that piece is built.
 
 **No threading in this phase.** The core starts no threads and holds no locks, atomics, or shared state; every call runs to completion on the thread that made it, and the tests and benchmarks of this phase are single-threaded. `ColumnReader` and `Codecs` are plain owned values, so nothing here has to change when a scanner later runs columns on several threads, but no part of that design is taken on now. (`Codecs` is what `docs/design.md` calls the worker context.)
 
@@ -98,7 +97,7 @@ The core never owns its output: it writes into slices the caller provides. Wheth
 
 ## Public API
 
-Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `Chunk` (including `definition_level_max`, `BYTE_ARRAY`, and `is_dictionary_encoded`), `ReadOptions` (with `verify_checksums`, `validate_utf8`, and `dictionary_codes`), `ColumnReader` with `begin`, `read`, `skip`, `read_dictionary`, `is_dictionary_codes`, `dictionary_code_size`, and `dictionary_value_count`, `Codecs`, `ChunkBytes`, `ColumnOutput` (values + optional offsets + optional validity + row count + null count + `values_size`), `Progress` (row count + null count + stopped reason including `Stopped::OutputFull { needed }`), and `Limits::page_size_max`.
+Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `WriterQuirks`, `Chunk` (including `definition_level_max`, `BYTE_ARRAY`, and `is_dictionary_encoded`), `ReadOptions` (with `verify_checksums`, `validate_utf8`, and `dictionary_codes`), `ColumnReader` with `begin`, `read`, `skip`, `read_dictionary`, `is_dictionary_codes`, `dictionary_code_size`, and `dictionary_value_count`, `Codecs`, `ChunkBytes`, `ColumnOutput` (values + optional offsets + optional validity + row count + null count + `values_size`), `Progress` (row count + null count + stopped reason including `Stopped::OutputFull { needed }`), and `Limits::page_size_max`.
 
 One behaviour is settled by the code and not stated below: `read` fails with `ReadError::OutputTooSmall` (or `ReadError::OffsetsTooSmall` / `ReadError::ValidityTooSmall`), and reads nothing, when the fixed-sized output buffers cannot hold the rows already in them plus the rows asked for. It does not read fewer rows silently. For variable-width `BYTE_ARRAY` values, `output.values` may be smaller than the strings in `row_count`: `read` writes as many whole rows as fit and stops with `Stopped::OutputFull { needed }`, letting the caller either flush the batch or grow `output.values` and continue.
 
