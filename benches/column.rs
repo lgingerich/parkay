@@ -14,7 +14,7 @@
 //!
 //! Workloads, per corpus entry:
 //! - `read`: `ColumnReader::read`, chunk after chunk (default options: CRCs verified
-//!   when present, UTF-8 validation off).
+//!   when present, UTF-8 validation off, dictionaries materialized).
 //! - `read_wide`: the same in batches of [`BATCH_ROW_COUNT_WIDE`] rows, which hold
 //!   several pages of the default size. A compressed page is then decompressed straight
 //!   into the batch; in `read` it goes through the reader's scratch first.
@@ -22,6 +22,8 @@
 //!   `ReadOptions::new().with_verify_checksums(false)`.
 //! - `read_utf8`, `read_wide_utf8`, on UTF-8 `BYTE_ARRAY` entries: the same with
 //!   `ReadOptions::new().with_validate_utf8(true)`.
+//! - `read_codes`, `read_wide_codes`, on dictionary entries: `read_dictionary` once per
+//!   chunk + `read` with `ReadOptions::new().with_dictionary_codes(true)`.
 //! - `skip`: `ColumnReader::skip` over every row. Only page headers are read, so this
 //!   is what finding the pages costs.
 //! - `arrow_read`, `arrow_read_wide`, `arrow_skip`: arrow-rs's column reader doing the
@@ -55,7 +57,9 @@ use bench_support::{CONTROL_WORKLOAD, run_control};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
-use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped};
+use parkay::column::{
+    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
+};
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, PhysicalType, Request, open};
 use parquet::column::page::Page;
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
@@ -82,6 +86,15 @@ struct BatchBuffers {
     row_count: u32,
     values: Vec<u8>,
     offsets: Vec<u8>,
+    validity: Vec<u8>,
+}
+
+/// Reusable caller buffers for dictionary-codes mode (dictionary values/offsets + code batch).
+struct DictCodeBuffers {
+    row_count: u32,
+    dict_values: Vec<u8>,
+    dict_offsets: Vec<u8>,
+    codes: Vec<u8>,
     validity: Vec<u8>,
 }
 
@@ -114,7 +127,9 @@ impl<'a> Case<'a> {
         };
         let schema = schema.unwrap();
         let mut facts = ChunkFacts::new();
-        let request = Request::new(Columns::All, 0..metadata.row_group_count()).with_location();
+        let request = Request::new(Columns::All, 0..metadata.row_group_count())
+            .with_location()
+            .with_data_page_encodings();
         metadata.extract(&request, &mut facts).unwrap();
         let chunks: Vec<Chunk> = (0..metadata.row_group_count())
             .map(|row_group| {
@@ -183,9 +198,29 @@ impl<'a> Case<'a> {
         }
     }
 
-    /// Uncompressed payload of every data page across all row groups: the exact per-page
-    /// byte slices that the codec compresses in the file (dense values for V1 required
-    /// and V2 data pages; levels + dense values for V1 nullable data pages).
+    /// Pre-sized reusable buffers for dictionary-codes mode.
+    fn dict_code_buffers(&self, row_count: u32) -> DictCodeBuffers {
+        let rows = row_count as usize;
+        let validity_len = if self.is_nullable {
+            rows.div_ceil(8)
+        } else {
+            0
+        };
+        DictCodeBuffers {
+            row_count,
+            dict_values: vec![0; 512 << 10],
+            dict_offsets: if self.value_size.is_none() {
+                vec![0; (65_536 + 1) * 4]
+            } else {
+                Vec::new()
+            },
+            codes: vec![0; rows * 4],
+            validity: vec![0; validity_len],
+        }
+    }
+
+    /// Uncompressed payload of every page across all row groups: the exact per-page
+    /// byte slices that the codec compresses in the file.
     fn page_payloads(&self) -> Vec<Vec<u8>> {
         let mut payloads = Vec::new();
         for row_group in 0..self.chunks.len() {
@@ -197,32 +232,18 @@ impl<'a> Case<'a> {
                 .unwrap();
             while let Some(page) = pages.get_next_page().unwrap() {
                 let payload = match page {
-                    Page::DataPage {
-                        buf, num_values, ..
-                    } => {
-                        if !self.is_nullable
-                            && let Some(value_size) = self.value_size
-                        {
-                            assert_eq!(buf.len(), num_values as usize * value_size);
-                        }
+                    Page::DataPage { buf, .. } | Page::DictionaryPage { buf, .. } => {
                         buf.as_ref().to_vec()
                     }
                     Page::DataPageV2 {
                         buf,
-                        num_values,
-                        num_nulls,
                         rep_levels_byte_len,
                         def_levels_byte_len,
                         ..
                     } => {
                         let start = (rep_levels_byte_len + def_levels_byte_len) as usize;
-                        let dense = &buf.as_ref()[start..];
-                        if let Some(value_size) = self.value_size {
-                            assert_eq!(dense.len(), (num_values - num_nulls) as usize * value_size);
-                        }
-                        dense.to_vec()
+                        buf.as_ref()[start..].to_vec()
                     }
-                    Page::DictionaryPage { .. } => panic!("unexpected dictionary page"),
                 };
                 payloads.push(payload);
             }
@@ -284,6 +305,82 @@ impl<'a> Case<'a> {
                     }
                     Stopped::ChunkEnd => break,
                     Stopped::MissingBytes { .. } => panic!("the whole file was given"),
+                }
+            }
+        }
+    }
+
+    /// Reads every dictionary chunk in dictionary-codes mode: decodes the dictionary page
+    /// once per chunk, then reads narrow integer codes in batches.
+    fn read_codes(
+        &self,
+        reader: &mut ColumnReader,
+        codecs: &mut Codecs,
+        buffers: &mut DictCodeBuffers,
+        options: ReadOptions,
+    ) {
+        let bytes = ChunkBytes::new(self.file, 0);
+        let batch_row_count = buffers.row_count;
+        let opts = options.with_dictionary_codes(true);
+        for chunk in &self.chunks {
+            assert!(chunk.is_dictionary_encoded());
+            reader.begin(chunk, &Limits::new(), opts);
+            loop {
+                let mut dict_out = ColumnOutput::new(&mut buffers.dict_values);
+                if self.value_size.is_none() {
+                    dict_out = dict_out.with_offsets(&mut buffers.dict_offsets);
+                }
+                match reader.read_dictionary(bytes, codecs, &mut dict_out) {
+                    Ok(progress) => {
+                        let vals_len = usize::try_from(dict_out.values_size()).unwrap();
+                        black_box((&buffers.dict_values[..vals_len], progress.row_count()));
+                        match progress.stopped() {
+                            Stopped::Done => break,
+                            Stopped::OutputFull { needed } => {
+                                let needed = needed as usize;
+                                if buffers.dict_values.len() < needed {
+                                    buffers.dict_values.resize(needed, 0);
+                                }
+                            }
+                            other => panic!("unexpected dictionary stop: {other:?}"),
+                        }
+                    }
+                    Err(ReadError::OutputTooSmall { needed, .. }) => {
+                        buffers
+                            .dict_values
+                            .resize(usize::try_from(needed).unwrap(), 0);
+                    }
+                    Err(ReadError::OffsetsTooSmall { needed, .. }) => {
+                        buffers
+                            .dict_offsets
+                            .resize(usize::try_from(needed).unwrap(), 0);
+                    }
+                    Err(err) => panic!("read_dictionary failed: {err:?}"),
+                }
+            }
+            loop {
+                let mut out = ColumnOutput::new(&mut buffers.codes);
+                if self.is_nullable {
+                    out = out.with_validity(&mut buffers.validity);
+                }
+                let progress = reader
+                    .read(bytes, codecs, &mut out, batch_row_count)
+                    .unwrap();
+                let codes_len = usize::try_from(out.values_size()).unwrap();
+                let valid_len = if self.is_nullable {
+                    (progress.row_count() as usize).div_ceil(8)
+                } else {
+                    0
+                };
+                black_box((
+                    &buffers.codes[..codes_len],
+                    &buffers.validity[..valid_len],
+                    progress.null_count(),
+                ));
+                match progress.stopped() {
+                    Stopped::Done => {}
+                    Stopped::ChunkEnd => break,
+                    other => panic!("unexpected read_codes stop: {other:?}"),
                 }
             }
         }
@@ -451,6 +548,24 @@ fn bench_read_variant<'a>(
     });
 }
 
+fn bench_codes_variant<'a>(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    name: impl Into<String>,
+    case: impl Fn() -> &'a Case<'a>,
+    batch_row_count: u32,
+    options: ReadOptions,
+) {
+    group.bench_function(name, |b| {
+        let case = case();
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        let mut buffers = case.dict_code_buffers(batch_row_count);
+        b.iter(|| {
+            case.read_codes(&mut reader, &mut codecs, &mut buffers, options);
+        });
+    });
+}
+
 fn bench_arrow_read<T: DataType>(
     b: &mut criterion::Bencher<'_>,
     case: &Case<'_>,
@@ -499,6 +614,15 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
                 case,
                 batch_row_count,
                 utf8,
+            );
+        }
+        if fixture.bench_dict_codes {
+            bench_codes_variant(
+                &mut group,
+                format!("{workload}_codes"),
+                case,
+                batch_row_count,
+                ReadOptions::new(),
             );
         }
         group.bench_function(format!("arrow_{workload}"), |b| {

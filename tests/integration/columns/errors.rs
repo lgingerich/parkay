@@ -136,15 +136,15 @@ fn what_is_not_read_yet_is_reported_as_unsupported() {
         chunk_error(&booleans),
         ChunkError::Unsupported(Unsupported::PhysicalType(PhysicalType::Boolean))
     );
-    // A dictionary is found only when its page is reached.
-    let dictionary = plain().set_dictionary_enabled(true);
-    let dictionary = write_file("required int32 a", &values, dictionary);
-    let chunk = chunk_of(&open_file(&dictionary), 0).unwrap();
+    // An unsupported page encoding (DELTA_BINARY_PACKED) is found when its page is reached.
+    let delta = plain().set_encoding(parquet::basic::Encoding::DELTA_BINARY_PACKED);
+    let delta = write_file("required int32 a", &values, delta);
+    let chunk = chunk_of(&open_file(&delta), 0).unwrap();
     assert_eq!(
-        read_chunk(&dictionary, &chunk, 10),
+        read_chunk(&delta, &chunk, 10),
         Err(ReadError::Unsupported {
             offset: chunk.byte_range().start,
-            feature: Unsupported::DictionaryPage
+            feature: Unsupported::Encoding(parkay::metadata::Encoding::DeltaBinaryPacked),
         })
     );
 }

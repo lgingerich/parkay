@@ -1,6 +1,6 @@
 # Reading a column chunk: sketch and measurements
 
-> **Status (2026-11-28):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required and nullable flat fixed-width and `BYTE_ARRAY` PLAIN values (V1 and V2), uncompressed and compressed with Snappy, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums and UTF-8 validation. Dictionaries and dictionary codes are still hypotheses. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
+> **Status (2026-11-28):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required and nullable flat fixed-width and `BYTE_ARRAY` columns, both PLAIN and dictionary-encoded (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, materialized values and narrow dictionary codes), V1 and V2, uncompressed and compressed with Snappy, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums and UTF-8 validation. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
 
 Reading is sans-I/O, so network and storage cost is the caller's: the number of ranges it fetches. The core spends memory and CPU.
 
@@ -53,7 +53,7 @@ Relations, not absolute times, as for opening a file:
 
 ## Fixtures
 
-The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, CRC-stamped `int32_crc`, `int32_lz4_raw_crc`, and `int32_zstd_crc`; nullable flat fixed-width `int32_nullable_none`, `int32_nullable_sparse`, `int32_nullable_half`, `int32_nullable_dense`, `int64_nullable_half`, `int32_nullable_v2_half`, and `int32_nullable_v2_lz4_raw`; and PLAIN `BYTE_ARRAY` `byte_array_short`, `byte_array_const`, `byte_array_long`, `byte_array_utf8`, `byte_array_nullable_half`, and `byte_array_short_lz4_raw`. Planned, each written by arrow-rs outside the timed region: dictionaries that fill a power-of-two width and that do not, in cache and out of it.
+The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, CRC-stamped `int32_crc`, `int32_lz4_raw_crc`, and `int32_zstd_crc`; nullable flat fixed-width `int32_nullable_none`, `int32_nullable_sparse`, `int32_nullable_half`, `int32_nullable_dense`, `int64_nullable_half`, `int32_nullable_v2_half`, and `int32_nullable_v2_lz4_raw`; PLAIN `BYTE_ARRAY` `byte_array_short`, `byte_array_const`, `byte_array_long`, `byte_array_utf8`, `byte_array_nullable_half`, and `byte_array_short_lz4_raw`; and dictionary-encoded `int32_dict_pow2`, `int32_dict_nonpow2`, `int32_dict_large`, `int32_dict_nullable_half`, `byte_array_dict_short`, `byte_array_dict_short_lz4_raw`, and `byte_array_dict_nullable_half`.
 
 ## Measurements
 
@@ -274,3 +274,60 @@ Each hypothesis from `docs/subsystems/columns.md` ("Short strings") was implemen
 | `byte_array_short_lz4_raw` | `skip` | 12.95 µs ± 0.1% | **13.48 µs ± 0.2%** | +4.1% | 42.356 µs | **3.14x** |
 
 - **Zero regression on fixed-width columns (full run `ba-fw-check`):** `column_int32/read` 960.80 µs ± 0.0% (65.05 GiB/s, 1.82x vs `arrow-rs`), `column_int32/read_wide` 940.94 µs ± 0.0% (66.42 GiB/s, 1.57x), `column_int32_lz4_raw/read` 16.687 ms ± 0.1% (3.75 GiB/s, 1.49x), `column_int32_lz4_raw/read_wide` 15.998 ms ± 0.0% (3.91 GiB/s, 1.51x), `column_int32_nullable_half/read` 3.484 ms ± 0.0% (17.94 GiB/s), `column_int32_nullable_half/read_wide` 3.384 ms ± 0.0% (18.47 GiB/s).
+
+### Dictionaries and dictionary codes (`src/kernel/{bitpack,rle,dictionary}.rs`, `src/column/dictionary.rs`) (2026-11-28)
+
+Added 7 dictionary-encoded 64 MiB (decoded value bytes) fixtures written by `arrow-rs`: `int32_dict_pow2` (256 entries, 8-bit indices, power-of-two width — zero index validation), `int32_dict_nonpow2` (200 entries, 8-bit indices — per-block max validation), `int32_dict_large` (65,536 entries, 16-bit indices, 256 KiB dictionary out of L1 cache), `int32_dict_nullable_half` (256 entries, ~50% random nulls), `byte_array_dict_short` (256 short strings 4..=16 bytes), `byte_array_dict_short_lz4_raw` (same with LZ4 raw compression), and `byte_array_dict_nullable_half` (256 short strings, ~50% random nulls). Each entry benchmarks both materialized reads (`read`, `read_wide`, `read_utf8`) and narrow dictionary codes (`read_codes`, `read_wide_codes`: `read_dictionary` once + `u8`/`u16` code pages).
+
+- **Zero regression on PLAIN columns (full run `dict-base`):** `column_int32/read` 942.50 µs ± 0.7% (66.31 GiB/s, 1.85x vs `arrow-rs`), `column_int32/read_wide` 943.86 µs ± 0.2% (66.22 GiB/s, 1.56x), `column_byte_array_short/read` 9.650 ms ± 0.0% (6.48 GiB/s).
+
+#### Testing Hypothesis 3 & nullable dictionary optimizations
+
+1. **Hypothesis 3 — fixed 32-byte short-string dictionary slots (`dict-h3-read` vs `dict-base`, full 6-round paired A/B, KEPT):** A profile of `byte_array_dict_short/read` (`dict-base`) put **93.0%** of runtime in `decode_dict_byte_arrays_dense` (`gather_byte_arrays`), dominated by the `[start, len]` indirection into `dict_values` plus per-value copy branches. When every entry in a `BYTE_ARRAY` dictionary fits in 32 bytes (and `entry_count <= 65_536`), `DictionaryBuffer` stores power-of-two `short_slots: Vec<[u8; 32]>` + `short_lens: Vec<u8>` so `gather_byte_arrays_short_slots` issues a direct 32-byte load and 32-byte store with zero indirection (`p <= 0.05` sign test, 0.0% `scan` control drift):
+   - `byte_array_dict_short/read`: 8.177 ms ± 0.4% (7.64 GiB/s) -> **5.831 ms ± 0.5%** (10.72 GiB/s, **-28.6% faster**)
+   - `byte_array_dict_nullable_half/read`: 12.160 ms ± 0.3% (5.14 GiB/s) -> **9.806 ms ± 0.2%** (6.37 GiB/s, **-19.4% faster**)
+2. **Nullable dictionary code spread fusion + branchless tail staging (`dict-fused-spread` vs `dict-h3-snap`, 6-round paired `--quick`):** A profile of `int32_dict_nullable_half/read` put 40.9% in `spread_branchless::<4>`, 18.6% in `gather_fixed::<4>`, and 13.1% in `_platform_memset`/`_platform_memmove` from re-zeroing `index_buf` on every 512-row block plus per-bit tail mispredicts in `spread_tail_bits`.
+   - **Fused `spread_codes_u8/u16/u32` (KEPT):** eliminated the staging buffer and separate write pass, cutting `int32_dict_nullable_half/read_codes` by **-12.2%** (7.458 ms -> **6.544 ms**).
+   - **Fused `spread_gather_fixed` (REJECTED):** regressed `int32_dict_nullable_half/read` by **+2.8%** (7.902 ms -> 8.118 ms) because branchless 8-lane LUT lookup loaded dictionary entries for the 50% null lanes too.
+   - **Hoisted `index_buf` + branchless 15-element tail staging in `spread_branchless` (KEPT):** keeping dense gather for `FixedGather` while hoisting `index_buf` once per batch and staging the final `< 8` valid elements of each 512-row block through `SPREAD_PACKED` cut `int32_dict_nullable_half/read` from 7.813 ms -> **7.181 ms** (-8.1%), `int32_dict_nullable_half/read_codes` from 7.199 ms -> **5.973 ms** (-17.0%), and `byte_array_dict_nullable_half/read_codes` from 5.935 ms -> **5.011 ms** (-15.6%) in full run `dict-final`.
+
+#### Final measurements (`dict-final`, full) vs `arrow-rs` and floors
+
+| Entry | Workload | `dict-base` (full) | `dict-final` (full) | `arrow-rs` | vs `arrow-rs` |
+|---|---|---|---|---|---|
+| `int32_dict_pow2` | `read` | 3.680 ms ± 0.0% (16.98 GiB/s) | **3.676 ms ± 0.1%** (17.00 GiB/s) | 5.202 ms | **1.42x** |
+| `int32_dict_pow2` | `read_wide` | 3.985 ms ± 0.1% (15.68 GiB/s) | **3.994 ms ± 0.0%** (15.65 GiB/s) | 5.398 ms | **1.35x** |
+| `int32_dict_pow2` | `read_codes` | 1.781 ms ± 0.1% (35.10 GiB/s) | **1.787 ms ± 0.2%** (34.98 GiB/s) | — | — |
+| `int32_dict_pow2` | `skip` | 44.51 µs ± 0.1% | **45.15 µs ± 0.8%** | 129.09 µs | **2.86x** |
+| `int32_dict_nonpow2` | `read` | 4.153 ms ± 0.0% (15.05 GiB/s) | **4.184 ms ± 0.0%** (14.94 GiB/s) | 5.220 ms | **1.25x** |
+| `int32_dict_nonpow2` | `read_wide` | 4.483 ms ± 0.1% (13.94 GiB/s) | **4.509 ms ± 0.0%** (13.86 GiB/s) | 5.422 ms | **1.20x** |
+| `int32_dict_nonpow2` | `read_codes` | 2.004 ms ± 0.1% (31.19 GiB/s) | **2.009 ms ± 0.1%** (31.12 GiB/s) | — | — |
+| `int32_dict_nonpow2` | `skip` | 44.51 µs ± 0.2% | **45.92 µs ± 0.4%** | 131.13 µs | **2.86x** |
+| `int32_dict_large` | `read` | 9.696 ms ± 0.1% (6.45 GiB/s) | **10.004 ms ± 0.1%** (6.25 GiB/s) | 11.116 ms | **1.11x** |
+| `int32_dict_large` | `read_wide` | 9.776 ms ± 0.2% (6.39 GiB/s) | **10.089 ms ± 0.4%** (6.19 GiB/s) | 10.225 ms | **1.01x** |
+| `int32_dict_large` | `read_codes` | 2.553 ms ± 0.2% (24.48 GiB/s) | **2.552 ms ± 0.1%** (24.49 GiB/s) | — | — |
+| `int32_dict_large` | `skip` | 45.55 µs ± 0.5% | **46.06 µs ± 0.2%** | 128.99 µs | **2.80x** |
+| `int32_dict_nullable_half` | `read` | 7.813 ms ± 0.1% (8.00 GiB/s) | **7.181 ms ± 0.0%** (8.70 GiB/s) | 6.136 ms* | **0.85x*** |
+| `int32_dict_nullable_half` | `read_wide` | 8.090 ms ± 0.1% (7.73 GiB/s) | **7.419 ms ± 0.1%** (8.42 GiB/s) | 6.043 ms* | **0.81x*** |
+| `int32_dict_nullable_half` | `read_codes` | 7.199 ms ± 0.1% (8.68 GiB/s) | **5.973 ms ± 0.0%** (10.46 GiB/s) | — | — |
+| `int32_dict_nullable_half` | `skip` | 46.10 µs ± 0.1% | **46.11 µs ± 0.2%** | 138.21 µs | **3.00x** |
+| `byte_array_dict_short` | `read` | 8.194 ms ± 0.0% (7.63 GiB/s) | **5.858 ms ± 0.0%** (10.67 GiB/s) | 38.209 ms | **6.52x** |
+| `byte_array_dict_short` | `read_utf8` | 8.194 ms ± 0.0% (7.63 GiB/s) | **5.850 ms ± 0.1%** (10.68 GiB/s) | — | — |
+| `byte_array_dict_short` | `read_wide` | 8.348 ms ± 0.0% (7.49 GiB/s) | **5.966 ms ± 0.0%** (10.48 GiB/s) | 40.341 ms | **6.76x** |
+| `byte_array_dict_short` | `read_codes` | 790.64 µs ± 0.1% (79.05 GiB/s) | **792.79 µs ± 0.1%** (78.84 GiB/s) | — | — |
+| `byte_array_dict_short` | `skip` | 17.98 µs ± 0.3% | **18.38 µs ± 0.1%** | 52.11 µs | **2.83x** |
+| `byte_array_dict_short_lz4_raw` | `read` | 8.204 ms ± 0.1% (7.62 GiB/s) | **5.852 ms ± 0.0%** (10.68 GiB/s) | 38.333 ms | **6.55x** |
+| `byte_array_dict_short_lz4_raw` | `read_wide` | 8.348 ms ± 0.1% (7.49 GiB/s) | **5.961 ms ± 0.0%** (10.48 GiB/s) | 40.500 ms | **6.79x** |
+| `byte_array_dict_short_lz4_raw` | `read_codes` | 794.31 µs ± 0.1% (78.68 GiB/s) | **794.98 µs ± 0.1%** (78.62 GiB/s) | — | — |
+| `byte_array_dict_short_lz4_raw` | `skip` | 18.09 µs ± 0.2% | **18.40 µs ± 0.1%** | 52.12 µs | **2.83x** |
+| `byte_array_dict_nullable_half` | `read` | 12.148 ms ± 0.0% (5.14 GiB/s) | **9.796 ms ± 0.0%** (6.38 GiB/s) | 39.310 ms | **4.01x** |
+| `byte_array_dict_nullable_half` | `read_wide` | 12.485 ms ± 0.0% (5.01 GiB/s) | **10.146 ms ± 0.0%** (6.16 GiB/s) | 43.037 ms | **4.24x** |
+| `byte_array_dict_nullable_half` | `read_codes` | 5.935 ms ± 0.0% (10.53 GiB/s) | **5.011 ms ± 0.0%** (12.47 GiB/s) | — | — |
+| `byte_array_dict_nullable_half` | `skip` | 36.38 µs ± 0.4% | **36.55 µs ± 0.2%** | 110.06 µs | **3.01x** |
+
+*\*Note on `int32_dict_nullable_half`: `arrow_read` uses `parquet`'s low-level `read_records`, which writes only the ~8.3M dense non-null values (32 MiB) plus `Vec<i16>` definition levels without spreading into Arrow row slots or building a validity bitmap; Parkay spreads all 16.7M rows (64 MiB), packs the validity bitmap, and counts nulls (~3.5 ms of the 7.181 ms is the spread + validity pass itself, and `read_codes` at 5.973 ms is faster than `arrow_read`).*
+
+- **Power-of-two skipping of index validation is measurable:** `int32_dict_pow2/read` (256 entries, 8-bit indices) runs at **3.676 ms** vs `int32_dict_nonpow2/read` (200 entries, per-block max validation) at **4.184 ms** (~0.51 ms for checking the block maximum across 16.7M indices).
+- **UTF-8 validation on dictionary strings is free per row:** `byte_array_dict_short/read_utf8` (5.850 ms) is identical to `read` (5.858 ms), because UTF-8 is validated once when the 256-entry dictionary page is loaded.
+- **Dictionary codes eliminate cache-miss and string-copy bottlenecks:** skipping materialization cuts `int32_dict_large` by **3.92x** (10.004 ms -> **2.552 ms**, 24.49 GiB/s) and cuts `byte_array_dict_short` by **7.39x** (5.858 ms -> **792.79 µs**, **78.84 GiB/s**, **48x faster** than `arrow-rs` materialized).
+- **Skipping never loads the dictionary or decompresses data pages:** `skip` across all 7 dictionary fixtures runs **2.80x–3.01x faster** than `arrow-rs` (18.38–46.11 µs).

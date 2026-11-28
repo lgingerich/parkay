@@ -387,7 +387,9 @@ pub(super) fn chunk_at(
     column: u32,
 ) -> Result<Chunk, ChunkError> {
     let mut facts = ChunkFacts::new();
-    let request = Request::new(Columns::All, 0..file.metadata.row_group_count()).with_location();
+    let request = Request::new(Columns::All, 0..file.metadata.row_group_count())
+        .with_location()
+        .with_data_page_encodings();
     file.metadata.extract(&request, &mut facts).unwrap();
     let slot = ChunkSlot { row_group, column };
     Chunk::new(

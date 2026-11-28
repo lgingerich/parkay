@@ -6,11 +6,13 @@
 //! [`Chunk::byte_range`], and reads them with a [`ColumnReader`] and a [`Codecs`] into
 //! a [`ColumnOutput`]. Nothing here performs I/O or starts a thread.
 //!
-//! So far this reads required and nullable flat `INT32`, `INT64`, `FLOAT`, `DOUBLE`, and
-//! `BYTE_ARRAY` columns stored PLAIN (with RLE definition levels), uncompressed or
-//! compressed with Snappy, Zstd, LZ4 raw, or LZ4 in Hadoop framing, with CRC-32 page
-//! checksum verification on by default and optional UTF-8 validation (`simdutf8`);
-//! everything else is reported as [`Unsupported`].
+//! Reads required and nullable flat `INT32`, `INT64`, `FLOAT`, `DOUBLE`, and `BYTE_ARRAY`
+//! columns encoded with `PLAIN`, `RLE_DICTIONARY`, or `PLAIN_DICTIONARY` (with RLE
+//! definition levels), uncompressed or compressed with Snappy, Zstd, LZ4 raw, or LZ4 in
+//! Hadoop framing, with CRC-32 page checksum verification on by default, optional UTF-8
+//! validation (`simdutf8`), and optional zero-materialization dictionary-codes output
+//! (`ReadOptions::with_dictionary_codes`); everything else is reported as
+//! [`Unsupported`].
 //!
 //! # How to read this module
 //!
@@ -18,8 +20,9 @@
 //! - `options.rs`: [`ReadOptions`], explicit choices per chunk.
 //! - `output.rs`: [`ChunkBytes`], [`ColumnOutput`], and [`Progress`].
 //! - `reader.rs`: [`ColumnReader`], chunk-level orchestration across pages.
-//! - `framing.rs`: data-page header validation, V1 body framing, and level
-//!   classification.
+//! - `framing.rs`: page-header validation, V1 body framing, and level classification.
+//! - `dictionary.rs`: reader-owned power-of-two dictionary storage and dictionary
+//!   data-page decoding (fixed-width, `BYTE_ARRAY`, and narrow codes).
 //! - `page.rs`: active page lifecycle, preparation, row decoding, and intra-page
 //!   skipping.
 //! - `errors.rs`: the errors.
@@ -28,6 +31,7 @@
 //! design is in `docs/subsystems/columns.md`.
 
 mod chunk;
+mod dictionary;
 mod errors;
 mod framing;
 mod options;

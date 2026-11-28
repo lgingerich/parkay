@@ -145,6 +145,16 @@ pub enum PageError {
     /// the column.
     #[error("a data page's levels or counts do not fit the page")]
     LevelsInvalid,
+    /// A dictionary-encoded data page (or `read_dictionary`) appeared without a preceding
+    /// dictionary page.
+    #[error("a dictionary-encoded data page appeared without a dictionary page")]
+    DictionaryMissing,
+    /// A dictionary page appeared after a dictionary or data page in the same chunk.
+    #[error("a dictionary page appeared after another page in the column chunk")]
+    UnexpectedDictionary,
+    /// A plain data page appeared in a chunk being read as dictionary codes.
+    #[error("a plain data page appeared in a chunk read as dictionary codes")]
+    DictionaryFallback,
 }
 
 // Returned once per page. Keep it from growing unnoticed.

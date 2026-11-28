@@ -3,9 +3,10 @@
 //!
 //! Each entry is one file with one column, shaped to bring out one cost of reading a
 //! column chunk. Entries are added as the reader learns to read more: required and
-//! nullable flat fixed-width and `BYTE_ARRAY` columns stored PLAIN, V1 and V2 data
-//! pages, uncompressed or compressed with Snappy, Zstd, or LZ4 raw, with or without
-//! per-page CRC-32 checksums, which is what `parkay::column` reads.
+//! nullable flat fixed-width and `BYTE_ARRAY` columns stored PLAIN or dictionary-encoded
+//! (`RLE_DICTIONARY`), V1 and V2 data pages, uncompressed or compressed with Snappy,
+//! Zstd, or LZ4 raw, with or without per-page CRC-32 checksums, which is what
+//! `parkay::column` reads.
 
 use std::sync::Arc;
 
@@ -57,6 +58,8 @@ pub struct ColumnFixture {
     pub has_crc: bool,
     /// Whether to also benchmark UTF-8 validation (`read_utf8`) on this entry.
     pub bench_utf8: bool,
+    /// Whether to also benchmark dictionary-codes mode (`read_codes`) on this entry.
+    pub bench_dict_codes: bool,
     write: fn() -> Vec<u8>,
 }
 
@@ -85,6 +88,7 @@ fn fixture(
         codec,
         has_crc,
         bench_utf8: false,
+        bench_dict_codes: false,
         write,
     }
 }
@@ -102,6 +106,24 @@ fn byte_array_fixture(
         codec,
         has_crc: false,
         bench_utf8,
+        bench_dict_codes: false,
+        write,
+    }
+}
+
+fn dict_fixture(
+    name: &'static str,
+    codec: FixtureCodec,
+    bench_utf8: bool,
+    write: fn() -> Vec<u8>,
+) -> ColumnFixture {
+    ColumnFixture {
+        name,
+        values_size: VALUES_SIZE,
+        codec,
+        has_crc: false,
+        bench_utf8,
+        bench_dict_codes: true,
         write,
     }
 }
@@ -153,6 +175,20 @@ fn byte_array_fixture(
 ///   bytes), V1 uncompressed, ~50% random nulls.
 /// - `byte_array_short_lz4_raw`: required short ASCII strings drawn from a repeating pool
 ///   (4..=16 bytes), PLAIN LZ4 raw. Tests compressed byte-array decoding.
+/// - `int32_dict_pow2`: required 4-byte dictionary-encoded values with 256 distinct
+///   entries (`bit_width == 8`, fills power-of-two width, L1-resident, `u8` codes).
+/// - `int32_dict_nonpow2`: required 4-byte dictionary-encoded values with 200 distinct
+///   entries (`bit_width == 8`, non-power-of-two -> block-level bounds validation).
+/// - `int32_dict_large`: required 4-byte dictionary-encoded values with 65,000 distinct
+///   entries (`bit_width == 16`, 260 KiB dictionary exceeding L1D, `u16` codes).
+/// - `int32_dict_nullable_half`: optional 4-byte dictionary-encoded values with 256
+///   distinct entries, ~50% random nulls.
+/// - `byte_array_dict_short`: required short ASCII strings (4..=16 bytes, 200 distinct
+///   entries, all `<= 32` bytes), dictionary-encoded uncompressed. Exercises materialized
+///   string gather, once-per-dictionary UTF-8 validation, and `u8` dictionary codes.
+/// - `byte_array_dict_short_lz4_raw`: the same short-string dictionary, LZ4 raw.
+/// - `byte_array_dict_nullable_half`: optional short ASCII strings (4..=16 bytes, 200
+///   distinct entries), dictionary-encoded uncompressed, ~50% random nulls.
 #[must_use]
 pub fn column_fixtures() -> Vec<ColumnFixture> {
     vec![
@@ -202,6 +238,7 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     .chain(crc_column_fixtures())
     .chain(nullable_column_fixtures())
     .chain(byte_array_column_fixtures())
+    .chain(dictionary_column_fixtures())
     .collect()
 }
 
@@ -394,6 +431,147 @@ fn byte_array_column_fixtures() -> [ColumnFixture; 6] {
             },
         ),
     ]
+}
+
+fn dictionary_column_fixtures() -> [ColumnFixture; 7] {
+    [
+        dict_fixture("int32_dict_pow2", FixtureCodec::Uncompressed, false, || {
+            let values = int32_dict_values(VALUES_SIZE / 4, 256);
+            write::<Int32Type>("required int32 a", &values, None, dict_properties())
+        }),
+        dict_fixture(
+            "int32_dict_nonpow2",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let values = int32_dict_values(VALUES_SIZE / 4, 200);
+                write::<Int32Type>("required int32 a", &values, None, dict_properties())
+            },
+        ),
+        dict_fixture(
+            "int32_dict_large",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let values = int32_dict_values(VALUES_SIZE / 4, 65_000);
+                write::<Int32Type>("required int32 a", &values, None, dict_properties())
+            },
+        ),
+        dict_fixture(
+            "int32_dict_nullable_half",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = null_mask(VALUES_SIZE / 4, 50);
+                let values = int32_dict_values(VALUES_SIZE / 4, 256);
+                write::<Int32Type>("optional int32 a", &values, Some(&def), dict_properties())
+            },
+        ),
+        dict_fixture(
+            "byte_array_dict_short",
+            FixtureCodec::Uncompressed,
+            true,
+            || {
+                let values = dict_short_ascii_byte_arrays(VALUES_SIZE, 200);
+                write::<ByteArrayType>("required binary a (UTF8)", &values, None, dict_properties())
+            },
+        ),
+        dict_fixture(
+            "byte_array_dict_short_lz4_raw",
+            FixtureCodec::Lz4Raw,
+            false,
+            || {
+                let values = dict_short_ascii_byte_arrays(VALUES_SIZE, 200);
+                let props = dict_properties().set_compression(Compression::LZ4_RAW);
+                write::<ByteArrayType>("required binary a (UTF8)", &values, None, props)
+            },
+        ),
+        dict_fixture(
+            "byte_array_dict_nullable_half",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let values = dict_short_ascii_byte_arrays(VALUES_SIZE, 200);
+                let def = null_mask_with_valid_count(values.len(), 50);
+                write::<ByteArrayType>(
+                    "optional binary a (UTF8)",
+                    &values,
+                    Some(&def),
+                    dict_properties(),
+                )
+            },
+        ),
+    ]
+}
+
+/// Repeatable `int32` values drawn from exactly `distinct` dictionary entries.
+fn int32_dict_values(count: usize, distinct: usize) -> Vec<i32> {
+    let palette: Vec<i32> = sequence(distinct)
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let per_rg = count.div_ceil(ROW_GROUP_COUNT);
+    let mut state = 0x7F4A_7C15_9E37_79B9_u64;
+    (0..count)
+        .map(|i| {
+            let rg_pos = i % per_rg;
+            let idx = if rg_pos < distinct {
+                rg_pos
+            } else {
+                usize::try_from(next_lcg(&mut state) % (distinct as u64)).unwrap_or(0)
+            };
+            palette[idx]
+        })
+        .collect()
+}
+
+/// Repeatable short ASCII strings (4..=16 bytes) drawn from `distinct` dictionary entries,
+/// totaling exactly `total_bytes` of decoded string data.
+fn dict_short_ascii_byte_arrays(total_bytes: usize, distinct: usize) -> Vec<ByteArray> {
+    let pool: Vec<ByteArray> = ascii_byte_arrays(4, 16, distinct * 20)
+        .into_iter()
+        .take(distinct)
+        .collect();
+    assert_eq!(pool.len(), distinct);
+    let mut out = Vec::with_capacity(total_bytes / 10 + 1);
+    let mut state = 0xBF58_476D_1CE4_E5B9_u64;
+    let mut pos = 0_usize;
+    let mut idx_seed = 0_usize;
+    while pos < total_bytes {
+        let rem = total_bytes - pos;
+        let pick = if idx_seed < distinct {
+            let p = &pool[idx_seed];
+            idx_seed += 1;
+            p
+        } else {
+            &pool[usize::try_from(next_lcg(&mut state) % (distinct as u64)).unwrap_or(0)]
+        };
+        if pick.len() <= rem {
+            out.push(pick.clone());
+            pos += pick.len();
+        } else {
+            // Find an existing entry of length `<= rem` or pad with a 1-byte slice so total
+            // decoded bytes is exact without creating a long outlier string.
+            let short = pool
+                .iter()
+                .find(|s| s.len() == rem)
+                .cloned()
+                .unwrap_or_else(|| pick.slice(0, rem));
+            out.push(short);
+            pos = total_bytes;
+        }
+    }
+    out
+}
+
+/// Dictionary-encoded (`RLE_DICTIONARY`), V2, uncompressed, with a generous dictionary
+/// page cap so every row group stays 100% dictionary-encoded.
+fn dict_properties() -> WriterPropertiesBuilder {
+    WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_dictionary_enabled(true)
+        .set_dictionary_page_size_limit(4 << 20)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_statistics_enabled(EnabledStatistics::None)
 }
 
 /// Advances a 64-bit LCG state and returns the mixed output word.

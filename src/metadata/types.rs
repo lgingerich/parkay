@@ -336,6 +336,15 @@ impl Encodings {
     pub const fn contains(self, encoding: Encoding) -> bool {
         self.0 & (1 << encoding.code()) != 0
     }
+
+    /// Whether the set is non-empty and contains only dictionary data-page encodings
+    /// ([`Encoding::RleDictionary`] and/or [`Encoding::PlainDictionary`]).
+    #[must_use]
+    pub const fn is_all_dictionary(self) -> bool {
+        const DICT_MASK: u16 =
+            (1 << Encoding::RleDictionary.code()) | (1 << Encoding::PlainDictionary.code());
+        self.0 != 0 && (self.0 & !DICT_MASK) == 0
+    }
 }
 
 /// How the minimum and maximum of a column's statistics are ordered.

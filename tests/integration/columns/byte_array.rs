@@ -815,7 +815,7 @@ fn parquet_testing_plain_byte_array_columns_match_arrow_rs() {
                         matched = true;
                     }
                     Err(ReadError::Unsupported {
-                        feature: Unsupported::DictionaryPage | Unsupported::Encoding(_),
+                        feature: Unsupported::Encoding(_),
                         ..
                     }) => break,
                     Err(other) => panic!("{name}: col {col} unexpected error {other:?}"),

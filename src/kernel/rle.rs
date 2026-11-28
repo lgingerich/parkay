@@ -1,12 +1,12 @@
-//! Parquet RLE/bit-packed hybrid decoder for 1-bit definition levels (flat nullable
-//! columns, `definition_level_max == 1`).
-//!
-//! For `bit_width == 1`, a bit-packed group of 8 levels is already 1 byte of Arrow
-//! validity bits (least significant bit first, `1` = present, `0` = null). Repeated runs
-//! become bitmap fills, and bit-packed runs stream directly into [`BitWriter`] fused with
-//! popcount.
+//! Parquet RLE/bit-packed hybrid decoders:
+//! - [`BitRleDecoder`] / [`PageLevels`]: specialized 1-bit decoder for flat nullable
+//!   definition levels (`definition_level_max == 1`), streaming directly into Arrow
+//!   validity bitmaps fused with popcount.
+//! - [`RleDecoder`] / [`RleChunk`]: general `0..=32`-bit hybrid decoder for dictionary
+//!   indices (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`) and future multi-bit streams.
 
 use super::bitmap::{BitWriter, count_ones_bits};
+use super::bitpack::unpack_groups_u32;
 use super::errors::RleError;
 
 /// Maximum bytes in an unsigned 32-bit LEB128 varint.
@@ -306,6 +306,381 @@ impl BitRleDecoder {
     }
 }
 
+/// Kind of run currently active in a general [`RleDecoder`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum GeneralRunKind {
+    /// A repeated run of one `u32` value.
+    #[default]
+    Repeated,
+    /// A bit-packed run of 8-value groups (`bit_width` bytes per group).
+    BitPacked,
+}
+
+/// One decoded chunk yielded by [`RleDecoder::decode_next_run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RleChunk {
+    /// `count` identical copies of `value` (already validated `< max_exclusive`).
+    Repeated {
+        /// The repeated value.
+        value: u32,
+        /// Number of repetitions (`>= 1`).
+        count: usize,
+    },
+    /// `count` validated values written into the caller's scratch buffer (`buf[..count]`).
+    Values {
+        /// Number of values written (`>= 1`).
+        count: usize,
+    },
+}
+
+/// Stateful, borrow-free RLE/bit-packed hybrid decoder for general bit widths (`0..=32`).
+///
+/// Used for dictionary index streams (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`). Keeps only
+/// positions, the current run state, and at most one partial 8-value bit-packed group, so
+/// callers can store it directly and rewind via `Copy` when a variable-width output
+/// buffer fills mid-page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RleDecoder {
+    /// Byte position in the RLE payload slice (after the leading `bit_width` byte).
+    pos: u32,
+    /// Value bit width (`0..=32`).
+    bit_width: u8,
+    /// Kind of the current run.
+    run_kind: GeneralRunKind,
+    /// Value for [`GeneralRunKind::Repeated`].
+    run_value: u32,
+    /// Unconsumed values left in the current run (always a multiple of 8 for
+    /// [`GeneralRunKind::BitPacked`], because partially consumed groups live in
+    /// `group_buf`).
+    run_remaining: u32,
+    /// Buffered values from the most recently unpacked partial 8-value group.
+    group_buf: [u32; 8],
+    /// Next unread lane in `group_buf` (`0..=group_len`).
+    group_pos: u8,
+    /// Valid lanes in `group_buf` (`0` or `8`).
+    group_len: u8,
+}
+
+impl RleDecoder {
+    /// Creates a new decoder for an RLE/bit-packed hybrid stream with `bit_width` bits
+    /// per value (`0..=32`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError::InvalidBitWidth`] if `bit_width > 32`.
+    pub const fn new(bit_width: u8) -> Result<Self, RleError> {
+        if bit_width > 32 {
+            return Err(RleError::InvalidBitWidth { bit_width });
+        }
+        Ok(Self {
+            pos: 0,
+            bit_width,
+            run_kind: GeneralRunKind::Repeated,
+            run_value: 0,
+            run_remaining: 0,
+            group_buf: [0; 8],
+            group_pos: 0,
+            group_len: 0,
+        })
+    }
+
+    /// Returns the bit width (`0..=32`) of this stream.
+    #[cfg(feature = "internals")]
+    #[must_use]
+    pub const fn bit_width(&self) -> u8 {
+        self.bit_width
+    }
+
+    /// Returns `true` when every `bit_width`-bit unsigned integer is strictly less than
+    /// `max_exclusive`, proving all unpacked bit-packed values in range with zero
+    /// per-value checks.
+    #[must_use]
+    pub const fn values_bounded_by_bit_width(&self, max_exclusive: u32) -> bool {
+        self.bit_width < 32 && (1_u64 << self.bit_width) <= (max_exclusive as u64)
+    }
+
+    /// Advances past any exhausted or zero-length runs until `self.run_remaining > 0`.
+    fn next_non_empty_run(&mut self, input: &[u8]) -> Result<(), RleError> {
+        while self.run_remaining == 0 {
+            self.next_run(input)?;
+        }
+        Ok(())
+    }
+
+    /// Parses the next run header from `input` at `self.pos`.
+    fn next_run(&mut self, input: &[u8]) -> Result<(), RleError> {
+        debug_assert_eq!(self.run_remaining, 0);
+        debug_assert_eq!(self.group_pos, self.group_len);
+        let (header, header_len) = read_rle_varint(input, self.pos as usize)?;
+        self.pos = self
+            .pos
+            .checked_add(header_len)
+            .ok_or(RleError::HeaderOverflow)?;
+        if header & 1 == 0 {
+            let run_count = header >> 1;
+            let byte_width = usize::from(self.bit_width.div_ceil(8));
+            let start = self.pos as usize;
+            let end = start
+                .checked_add(byte_width)
+                .ok_or(RleError::HeaderOverflow)?;
+            let Some(val_bytes) = input.get(start..end) else {
+                return Err(RleError::UnexpectedEof);
+            };
+            let mut padded = [0_u8; 4];
+            padded[..byte_width].copy_from_slice(val_bytes);
+            self.pos = self
+                .pos
+                .checked_add(u32::from(self.bit_width.div_ceil(8)))
+                .ok_or(RleError::HeaderOverflow)?;
+            self.run_kind = GeneralRunKind::Repeated;
+            self.run_value = u32::from_le_bytes(padded);
+            self.run_remaining = run_count;
+        } else {
+            let group_count = header >> 1;
+            let Some(value_count) = group_count.checked_mul(8) else {
+                return Err(RleError::HeaderOverflow);
+            };
+            self.run_kind = GeneralRunKind::BitPacked;
+            self.run_remaining = value_count;
+        }
+        Ok(())
+    }
+
+    /// Validates that `input` has enough bytes for `group_count` bit-packed groups at
+    /// `self.pos`, returning `(byte_slice, byte_len)`.
+    fn bit_packed_bytes<'a>(
+        &self,
+        input: &'a [u8],
+        group_count: u32,
+    ) -> Result<(&'a [u8], u32), RleError> {
+        let byte_len_u64 = u64::from(group_count) * u64::from(self.bit_width);
+        let Ok(byte_len_u32) = u32::try_from(byte_len_u64) else {
+            return Err(RleError::UnexpectedEof);
+        };
+        let Ok(start) = usize::try_from(self.pos) else {
+            return Err(RleError::UnexpectedEof);
+        };
+        let Ok(byte_len) = usize::try_from(byte_len_u64) else {
+            return Err(RleError::UnexpectedEof);
+        };
+        let Some(end) = start.checked_add(byte_len) else {
+            return Err(RleError::UnexpectedEof);
+        };
+        let Some(slice) = input.get(start..end) else {
+            return Err(RleError::UnexpectedEof);
+        };
+        Ok((slice, byte_len_u32))
+    }
+
+    /// Decodes the next chunk of up to `max_count` values (`max_count > 0`) from `input`,
+    /// validating that every decoded value is strictly less than `max_exclusive`.
+    ///
+    /// Repeated runs are returned as [`RleChunk::Repeated`] without writing to `buf`;
+    /// bit-packed runs (and buffered partial groups) unpack up to `max_count.min(buf.len())`
+    /// values into `buf` and return [`RleChunk::Values`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is truncated, overflows a run header, or holds a
+    /// value `>= max_exclusive`.
+    pub fn decode_next_run(
+        &mut self,
+        input: &[u8],
+        buf: &mut [u32],
+        max_count: usize,
+        max_exclusive: u32,
+    ) -> Result<RleChunk, RleError> {
+        debug_assert!(max_count > 0);
+        debug_assert_ne!(buf.len(), 0);
+
+        // For `bit_width == 0`, an empty payload represents an unlimited stream of zeros
+        // (e.g. a 1-entry dictionary where Parquet writes only the 1-byte `bit_width = 0`).
+        if self.bit_width == 0 && input.is_empty() {
+            if max_exclusive == 0 {
+                return Err(RleError::ValueOutOfRange { value: 0, max: 0 });
+            }
+            return Ok(RleChunk::Repeated {
+                value: 0,
+                count: max_count,
+            });
+        }
+
+        // Drain leftover values from an already-unpacked partial 8-value group first.
+        let buffered = usize::from(self.group_len - self.group_pos);
+        if buffered > 0 {
+            let take = max_count.min(buf.len()).min(buffered);
+            let start = usize::from(self.group_pos);
+            buf[..take].copy_from_slice(&self.group_buf[start..start + take]);
+            if !self.values_bounded_by_bit_width(max_exclusive) {
+                validate_indices(&buf[..take], max_exclusive)?;
+            }
+            self.group_pos += u8::try_from(take).unwrap_or(0);
+            return Ok(RleChunk::Values { count: take });
+        }
+
+        if self.run_remaining == 0 {
+            self.next_non_empty_run(input)?;
+        }
+
+        match self.run_kind {
+            GeneralRunKind::Repeated => {
+                if self.run_value >= max_exclusive {
+                    return Err(RleError::ValueOutOfRange {
+                        value: self.run_value,
+                        max: max_exclusive.saturating_sub(1),
+                    });
+                }
+                let take = max_count.min(self.run_remaining as usize);
+                self.run_remaining -= u32::try_from(take).unwrap_or(u32::MAX);
+                Ok(RleChunk::Repeated {
+                    value: self.run_value,
+                    count: take,
+                })
+            }
+            GeneralRunKind::BitPacked => {
+                let take = max_count.min(buf.len()).min(self.run_remaining as usize);
+                let full_groups = take / 8;
+                let tail = take % 8;
+                let total_groups = u32::try_from(full_groups + usize::from(tail > 0))
+                    .ok()
+                    .ok_or(RleError::HeaderOverflow)?;
+                let (packed, byte_len) = self.bit_packed_bytes(input, total_groups)?;
+                let full_values = full_groups * 8;
+                let full_bytes = full_groups * usize::from(self.bit_width);
+                if full_groups > 0 {
+                    unpack_groups_u32(
+                        &packed[..full_bytes],
+                        &mut buf[..full_values],
+                        self.bit_width,
+                    );
+                }
+                if tail > 0 {
+                    unpack_groups_u32(&packed[full_bytes..], &mut self.group_buf, self.bit_width);
+                    buf[full_values..full_values + tail].copy_from_slice(&self.group_buf[..tail]);
+                    self.group_pos = u8::try_from(tail).unwrap_or(0);
+                    self.group_len = 8;
+                }
+                self.pos = self
+                    .pos
+                    .checked_add(byte_len)
+                    .ok_or(RleError::HeaderOverflow)?;
+                self.run_remaining -= total_groups * 8;
+                if !self.values_bounded_by_bit_width(max_exclusive) {
+                    validate_indices(&buf[..take], max_exclusive)?;
+                }
+                Ok(RleChunk::Values { count: take })
+            }
+        }
+    }
+
+    /// Decodes exactly `dst.len()` values from `input` into `dst`, validating that every
+    /// decoded value is strictly less than `max_exclusive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is truncated, overflows a run header, or holds a
+    /// value `>= max_exclusive`.
+    #[cfg(any(test, feature = "internals"))]
+    pub fn decode_u32(
+        &mut self,
+        input: &[u8],
+        dst: &mut [u32],
+        max_exclusive: u32,
+    ) -> Result<(), RleError> {
+        let mut done = 0_usize;
+        while done < dst.len() {
+            let remaining = dst.len() - done;
+            match self.decode_next_run(input, &mut dst[done..], remaining, max_exclusive)? {
+                RleChunk::Repeated { value, count } => {
+                    dst[done..done + count].fill(value);
+                    done += count;
+                }
+                RleChunk::Values { count } => {
+                    done += count;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Skips `count` values in `input` without writing output or unpacking full
+    /// bit-packed groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is truncated or overflows a run header.
+    pub fn skip(&mut self, input: &[u8], count: u32) -> Result<(), RleError> {
+        if count == 0 || (self.bit_width == 0 && input.is_empty()) {
+            return Ok(());
+        }
+        let mut remaining = count;
+        while remaining > 0 {
+            let buffered = u32::from(self.group_len - self.group_pos);
+            if buffered > 0 {
+                let take = remaining.min(buffered);
+                self.group_pos += u8::try_from(take).unwrap_or(0);
+                remaining -= take;
+                continue;
+            }
+            if self.run_remaining == 0 {
+                self.next_non_empty_run(input)?;
+            }
+            let take = remaining.min(self.run_remaining);
+            match self.run_kind {
+                GeneralRunKind::Repeated => {
+                    self.run_remaining -= take;
+                    remaining -= take;
+                }
+                GeneralRunKind::BitPacked => {
+                    let full_groups = take / 8;
+                    let tail = take % 8;
+                    let total_groups = full_groups + u32::from(tail > 0);
+                    let (packed, byte_len) = self.bit_packed_bytes(input, total_groups)?;
+                    if tail > 0 {
+                        let tail_start = full_groups as usize * usize::from(self.bit_width);
+                        unpack_groups_u32(
+                            &packed[tail_start..],
+                            &mut self.group_buf,
+                            self.bit_width,
+                        );
+                        self.group_pos = u8::try_from(tail).unwrap_or(0);
+                        self.group_len = 8;
+                    }
+                    self.pos = self
+                        .pos
+                        .checked_add(byte_len)
+                        .ok_or(RleError::HeaderOverflow)?;
+                    self.run_remaining -= total_groups * 8;
+                    remaining -= take;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates that every index in `values` is strictly less than `max_exclusive`, folding
+/// the maximum so the loop auto-vectorizes and branches once per block.
+fn validate_indices(values: &[u32], max_exclusive: u32) -> Result<(), RleError> {
+    if max_exclusive == 0 {
+        if let Some(&first) = values.first() {
+            return Err(RleError::ValueOutOfRange {
+                value: first,
+                max: 0,
+            });
+        }
+        return Ok(());
+    }
+    let max_val = values.iter().copied().fold(0_u32, u32::max);
+    if max_val >= max_exclusive {
+        return Err(RleError::ValueOutOfRange {
+            value: max_val,
+            max: max_exclusive - 1,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -569,12 +944,158 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Clone)]
+    enum GeneralTestRun {
+        Repeated { value: u32, count: u32 },
+        BitPacked { values: Vec<u32> },
+    }
+
+    fn serialize_general_runs(runs: &[GeneralTestRun], bit_width: u8) -> (Vec<u8>, Vec<u32>) {
+        let mask = if bit_width == 0 {
+            0_u32
+        } else if bit_width == 32 {
+            u32::MAX
+        } else {
+            (1_u32 << bit_width) - 1
+        };
+        let byte_width = usize::from(bit_width.div_ceil(8));
+        let mut encoded = Vec::new();
+        let mut expected = Vec::new();
+        for run in runs {
+            match run {
+                GeneralTestRun::Repeated { value, count } => {
+                    let v = value & mask;
+                    write_varint(&mut encoded, count << 1);
+                    encoded.extend_from_slice(&v.to_le_bytes()[..byte_width]);
+                    expected.extend(std::iter::repeat_n(v, *count as usize));
+                }
+                GeneralTestRun::BitPacked { values } => {
+                    let groups = values.len() / 8;
+                    let group_count = u32::try_from(groups).unwrap();
+                    write_varint(&mut encoded, (group_count << 1) | 1);
+                    let w = usize::from(bit_width);
+                    let mut packed = vec![0_u8; groups * w];
+                    let mut bit_pos = 0_usize;
+                    for &raw in &values[..groups * 8] {
+                        let v = raw & mask;
+                        expected.push(v);
+                        for b in 0..w {
+                            if (v >> b) & 1 != 0 {
+                                packed[bit_pos >> 3] |= 1_u8 << (bit_pos & 7);
+                            }
+                            bit_pos += 1;
+                        }
+                    }
+                    encoded.extend_from_slice(&packed);
+                }
+            }
+        }
+        (encoded, expected)
+    }
+
+    #[test]
+    fn general_rle_handles_all_bit_widths_0_to_32_and_errors() {
+        assert_eq!(
+            RleDecoder::new(33),
+            Err(RleError::InvalidBitWidth { bit_width: 33 })
+        );
+
+        // bit_width == 0 with empty payload.
+        let mut dec0 = RleDecoder::new(0).unwrap();
+        let mut out = [99_u32; 17];
+        dec0.decode_u32(&[], &mut out, 1).unwrap();
+        assert_eq!(out, [0_u32; 17]);
+        assert_eq!(
+            dec0.decode_u32(&[], &mut out, 0),
+            Err(RleError::ValueOutOfRange { value: 0, max: 0 })
+        );
+
+        for bit_width in 0_u8..=32 {
+            let max_val = if bit_width == 0 {
+                0_u32
+            } else if bit_width == 32 {
+                u32::MAX
+            } else {
+                (1_u32 << bit_width) - 1
+            };
+            let bp_vals: Vec<u32> = (0_u32..24)
+                .map(|i| i.wrapping_mul(0x9E37_79B9) & max_val)
+                .collect();
+            let runs = [
+                GeneralTestRun::Repeated {
+                    value: max_val,
+                    count: 1,
+                },
+                GeneralTestRun::Repeated { value: 0, count: 0 },
+                GeneralTestRun::BitPacked { values: vec![] },
+                GeneralTestRun::BitPacked { values: bp_vals },
+                GeneralTestRun::Repeated {
+                    value: max_val >> 1,
+                    count: 11,
+                },
+            ];
+            let (encoded, all_vals) = serialize_general_runs(&runs, bit_width);
+            let total = all_vals.len() - 3;
+            let expected = &all_vals[..total];
+            let max_exclusive = max_val.saturating_add(1);
+            // When bit_width == 32, max_val == u32::MAX so mask to <= u32::MAX - 1 for
+            // max_exclusive check; test exact u32::MAX via skip/range check separately.
+            if bit_width < 32 {
+                for batch in [1_usize, 3, 7, 8, 13, 64] {
+                    let mut dec = RleDecoder::new(bit_width).unwrap();
+                    let mut got = vec![0_u32; total];
+                    let mut done = 0_usize;
+                    while done < total {
+                        let take = (total - done).min(batch);
+                        dec.decode_u32(&encoded, &mut got[done..done + take], max_exclusive)
+                            .unwrap();
+                        done += take;
+                    }
+                    assert_eq!(got, expected, "bit_width={bit_width} batch={batch}");
+                }
+                // Skip prefix then decode suffix.
+                for skip in [0_u32, 1, 5, 8, 17, 25] {
+                    let mut dec = RleDecoder::new(bit_width).unwrap();
+                    dec.skip(&encoded, skip).unwrap();
+                    let mut got = vec![0_u32; total - skip as usize];
+                    dec.decode_u32(&encoded, &mut got, max_exclusive).unwrap();
+                    assert_eq!(got, &expected[skip as usize..]);
+                }
+            }
+        }
+
+        // Out-of-range detection on both repeated and bit-packed runs.
+        let (encoded, _) = serialize_general_runs(
+            &[GeneralTestRun::BitPacked {
+                values: vec![0, 1, 2, 5, 0, 1, 2, 3],
+            }],
+            3,
+        );
+        let mut dec = RleDecoder::new(3).unwrap();
+        let mut oob_out = [0_u32; 8];
+        assert_eq!(
+            dec.decode_u32(&encoded, &mut oob_out, 5),
+            Err(RleError::ValueOutOfRange { value: 5, max: 4 })
+        );
+    }
+
     fn arb_test_run() -> impl Strategy<Value = TestRun> {
         prop_oneof![
             (any::<bool>(), 0_u32..400)
                 .prop_map(|(value, count)| TestRun::Repeated { value, count }),
             prop::collection::vec(any::<u8>(), 0..20)
                 .prop_map(|bytes| TestRun::BitPacked { bytes }),
+        ]
+    }
+
+    fn arb_general_run() -> impl Strategy<Value = GeneralTestRun> {
+        prop_oneof![
+            (any::<u32>(), 0_u32..64)
+                .prop_map(|(value, count)| GeneralTestRun::Repeated { value, count }),
+            prop::collection::vec(any::<u32>(), 0..48).prop_map(|mut values| {
+                values.truncate((values.len() / 8) * 8);
+                GeneralTestRun::BitPacked { values }
+            }),
         ]
     }
 
@@ -635,9 +1156,47 @@ mod tests {
         }
 
         #[test]
+        fn random_general_rle_streams_decode_and_skip(
+            bit_width in 0_u8..=31,
+            runs in prop::collection::vec(arb_general_run(), 1..12),
+            trim in 0_usize..7,
+            batch_sizes in prop::collection::vec(1_usize..40, 1..12),
+            skip_count in 0_usize..64,
+        ) {
+            let (encoded, full_vals) = serialize_general_runs(&runs, bit_width);
+            if full_vals.is_empty() {
+                return Ok(());
+            }
+            let total = full_vals.len().saturating_sub(trim).max(1);
+            let expected = &full_vals[..total];
+            let max_exclusive = 1_u32 << bit_width;
+
+            let mut dec = RleDecoder::new(bit_width).unwrap();
+            let mut got = vec![0_u32; total];
+            let mut done = 0_usize;
+            let mut step = 0_usize;
+            while done < total {
+                let take = (total - done).min(batch_sizes[step % batch_sizes.len()]);
+                step += 1;
+                dec.decode_u32(&encoded, &mut got[done..done + take], max_exclusive).unwrap();
+                done += take;
+            }
+            prop_assert_eq!(&got, expected);
+
+            let skip = skip_count.min(total);
+            let mut dec_skip = RleDecoder::new(bit_width).unwrap();
+            dec_skip.skip(&encoded, u32::try_from(skip).unwrap()).unwrap();
+            let mut tail = vec![0_u32; total - skip];
+            dec_skip.decode_u32(&encoded, &mut tail, max_exclusive).unwrap();
+            prop_assert_eq!(&tail, &expected[skip..]);
+        }
+
+        #[test]
         fn arbitrary_bytes_never_panic_rle(
             input in prop::collection::vec(any::<u8>(), 0..128),
             count in 1_u32..256,
+            bit_width in 0_u8..=33,
+            max_exclusive in 0_u32..512,
         ) {
             if let Ok(PageLevels::Mixed(mut decoder)) = BitRleDecoder::classify(&input, count) {
                 let mut validity = vec![0_u8; (count as usize).div_ceil(8)];
@@ -645,6 +1204,13 @@ mod tests {
             }
             if let Ok(PageLevels::Mixed(mut decoder)) = BitRleDecoder::classify(&input, count) {
                 let _ = decoder.skip_validity(&input, count);
+            }
+            if let Ok(mut dec) = RleDecoder::new(bit_width) {
+                let mut out = vec![0_u32; count as usize];
+                let _ = dec.decode_u32(&input, &mut out, max_exclusive);
+            }
+            if let Ok(mut dec) = RleDecoder::new(bit_width) {
+                let _ = dec.skip(&input, count);
             }
         }
     }

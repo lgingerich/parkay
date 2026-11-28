@@ -12,6 +12,12 @@ pub enum RleError {
     /// A run header varint exceeded 32 bits, or a bit-packed run's value count overflowed.
     #[error("an RLE/bit-packed run header overflows 32 bits")]
     HeaderOverflow,
+    /// A stream declared a bit width greater than 32.
+    #[error("RLE/bit-packed bit width {bit_width} exceeds 32")]
+    InvalidBitWidth {
+        /// The invalid bit width declared by the stream.
+        bit_width: u8,
+    },
     /// A decoded value exceeded the maximum allowed by the column or stream.
     #[error("decoded RLE value {value} exceeds maximum {max}")]
     ValueOutOfRange {

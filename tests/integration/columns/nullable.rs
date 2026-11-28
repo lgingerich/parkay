@@ -363,7 +363,7 @@ fn parquet_testing_nullable_files_match_arrow_rs() {
                         matched = true;
                     }
                     Err(ReadError::Unsupported {
-                        feature: Unsupported::DictionaryPage | Unsupported::Encoding(_),
+                        feature: Unsupported::Encoding(_),
                         ..
                     }) => break,
                     Err(other) => panic!("{name}: col {col} unexpected error {other:?}"),

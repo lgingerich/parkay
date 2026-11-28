@@ -6,17 +6,19 @@
 pub struct ReadOptions {
     verify_checksums: bool,
     validate_utf8: bool,
+    dictionary_codes: bool,
 }
 
 impl ReadOptions {
     /// The default options: page CRC-32 checksums are verified whenever a page header
-    /// carries one, and `BYTE_ARRAY` values are read as raw bytes without UTF-8
-    /// validation.
+    /// carries one, `BYTE_ARRAY` values are read as raw bytes without UTF-8 validation,
+    /// and dictionary-encoded pages are materialized into values.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             verify_checksums: true,
             validate_utf8: false,
+            dictionary_codes: false,
         }
     }
 
@@ -40,8 +42,9 @@ impl ReadOptions {
     ///
     /// Off by default (raw binary). Turn this on when reading `UTF8` / `STRING` columns
     /// so every decoded non-null value is checked with `simdutf8` and invalid UTF-8 fails
-    /// with [`ReadError::InvalidUtf8`](super::ReadError::InvalidUtf8). Ignored for
-    /// fixed-width columns.
+    /// with [`ReadError::InvalidUtf8`](super::ReadError::InvalidUtf8). For dictionary
+    /// chunks, validation runs once on the dictionary page rather than per output row.
+    /// Ignored for fixed-width columns.
     #[must_use]
     pub const fn with_validate_utf8(mut self, validate_utf8: bool) -> Self {
         self.validate_utf8 = validate_utf8;
@@ -52,6 +55,30 @@ impl ReadOptions {
     #[must_use]
     pub const fn validate_utf8(&self) -> bool {
         self.validate_utf8
+    }
+
+    /// Requests compact dictionary codes instead of materialized values when the chunk's
+    /// footer `encoding_stats` prove every data page is dictionary-encoded
+    /// ([`Chunk::is_dictionary_encoded`](super::Chunk::is_dictionary_encoded)).
+    ///
+    /// Off by default. When enabled and the chunk is all-dictionary-encoded,
+    /// [`ColumnReader::is_dictionary_codes`](super::ColumnReader::is_dictionary_codes)
+    /// returns `true`: the caller decodes the dictionary page once via
+    /// [`ColumnReader::read_dictionary`](super::ColumnReader::read_dictionary), then
+    /// reads narrow unsigned integer codes (`u8`, `u16`, or `u32`, reported by
+    /// [`ColumnReader::dictionary_code_size`](super::ColumnReader::dictionary_code_size))
+    /// from [`ColumnReader::read`](super::ColumnReader::read). If the chunk is not
+    /// proven all-dictionary-encoded, the reader falls back to materialized values.
+    #[must_use]
+    pub const fn with_dictionary_codes(mut self, dictionary_codes: bool) -> Self {
+        self.dictionary_codes = dictionary_codes;
+        self
+    }
+
+    /// Whether dictionary codes were requested.
+    #[must_use]
+    pub const fn dictionary_codes(&self) -> bool {
+        self.dictionary_codes
     }
 }
 

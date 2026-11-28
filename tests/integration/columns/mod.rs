@@ -2,6 +2,7 @@
 
 mod byte_array;
 mod checksums;
+mod dictionary;
 mod errors;
 mod nullable;
 mod required;

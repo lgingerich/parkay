@@ -20,8 +20,6 @@ pub enum Unsupported {
     Codec(CompressionCodec),
     /// An encoding of a page's values or levels.
     Encoding(Encoding),
-    /// A dictionary page.
-    DictionaryPage,
 }
 
 impl fmt::Display for Unsupported {
@@ -31,7 +29,6 @@ impl fmt::Display for Unsupported {
             Self::PhysicalType(physical_type) => write!(f, "the physical type {physical_type:?}"),
             Self::Codec(codec) => write!(f, "the codec {codec:?}"),
             Self::Encoding(encoding) => write!(f, "the encoding {encoding:?}"),
-            Self::DictionaryPage => f.write_str("a dictionary page"),
         }
     }
 }
@@ -60,12 +57,12 @@ pub enum ReadError {
         /// What is wrong with the page.
         source: PageError,
     },
-    /// A page's RLE/bit-packed hybrid levels stream is malformed.
+    /// A page's RLE/bit-packed hybrid levels or dictionary-indices stream is malformed.
     #[error("the page at byte {offset} of the file: {source}")]
     Rle {
         /// Offset in the file of the page's header.
         offset: u64,
-        /// What is wrong with the levels stream.
+        /// What is wrong with the RLE stream.
         source: RleError,
     },
     /// A `BYTE_ARRAY` page contains invalid UTF-8 when
@@ -123,6 +120,15 @@ pub enum ReadError {
         /// Bytes the validity buffer holds.
         found: u64,
     },
+    /// [`ColumnReader::read_dictionary`](super::ColumnReader::read_dictionary) was called
+    /// on a chunk that is not being read as dictionary codes.
+    #[error("dictionary codes are not active for this column chunk")]
+    DictionaryCodesNotActive,
+    /// [`ColumnReader::read`](super::ColumnReader::read) was called in dictionary-codes
+    /// mode before [`ColumnReader::read_dictionary`](super::ColumnReader::read_dictionary)
+    /// finished reading the dictionary page.
+    #[error("the chunk's dictionary must be read with read_dictionary before reading codes")]
+    DictionaryNotRead,
 }
 
 /// Internal error from decoding or preparing a data page, before attaching the page's
@@ -131,7 +137,7 @@ pub enum ReadError {
 pub(super) enum PageDecodeError {
     /// Page framing, decompression, or value-size mismatch.
     Page(PageError),
-    /// Malformed RLE/bit-packed hybrid definition levels.
+    /// Malformed RLE/bit-packed hybrid definition levels or dictionary indices.
     Rle(RleError),
     /// Invalid UTF-8 in a decoded `BYTE_ARRAY` value.
     InvalidUtf8,

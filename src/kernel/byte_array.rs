@@ -77,7 +77,10 @@ fn assert_decode_bounds(dst_values: &[u8], dst_offsets: &[u8], base_offset: u32,
 
 /// Parses one PLAIN `BYTE_ARRAY` value header at `pos` in `src`, returning
 /// `(len_u32, data_start, data_end)`.
-fn next_plain_value(src: &[u8], pos: usize) -> Result<(u32, usize, usize), ByteArrayTruncated> {
+pub(super) fn next_plain_value(
+    src: &[u8],
+    pos: usize,
+) -> Result<(u32, usize, usize), ByteArrayTruncated> {
     let Some(len_bytes) = src.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
         return Err(ByteArrayTruncated);
     };
@@ -95,7 +98,13 @@ fn next_plain_value(src: &[u8], pos: usize) -> Result<(u32, usize, usize), ByteA
 /// Copies `len` bytes from `src[data_start..]` to `dst[dst_pos..]`, using a branch-free
 /// 32-byte fixed block when `len <= FIXED_COPY_LEN` and both slices have 32 bytes of
 /// slack.
-fn copy_plain_value(src: &[u8], data_start: usize, dst: &mut [u8], dst_pos: usize, len: usize) {
+pub(super) fn copy_plain_value(
+    src: &[u8],
+    data_start: usize,
+    dst: &mut [u8],
+    dst_pos: usize,
+    len: usize,
+) {
     if len <= FIXED_COPY_LEN
         && let (Some(src_block), Some(dst_block)) = (
             src.get(data_start..)
@@ -451,7 +460,7 @@ fn spread_offsets_scalar(
 /// Sweeping left-to-right never overwrites an unread dense offset because at row `dst`,
 /// `dst - consumed_valid == nulls_seen <= total_nulls == row_count - valid_count`, so
 /// `dst <= (row_count - valid_count) + consumed_valid == src`.
-fn spread_offsets_in_place(
+pub fn spread_offsets_in_place(
     offsets: &mut [u8],
     validity: ValidityWindow<'_>,
     base_offset: u32,

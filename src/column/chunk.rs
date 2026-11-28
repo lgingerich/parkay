@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::errors::{ChunkError, Unsupported};
-use crate::metadata::{Location, Node, PhysicalType};
+use crate::metadata::{Encodings, Location, Node, PhysicalType};
 use crate::page::Codec;
 
 /// Fixed byte width of one PLAIN value for fixed-width physical types Parkay reads.
@@ -36,6 +36,40 @@ impl ValueWidth {
     }
 }
 
+/// Narrow unsigned integer width for dictionary codes (`u8`, `u16`, or `u32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CodeWidth {
+    /// 1-byte unsigned code (`u8`), for dictionaries with at most 256 entries.
+    One = 1,
+    /// 2-byte little-endian unsigned code (`u16`), for dictionaries with up to 65,536 entries.
+    Two = 2,
+    /// 4-byte little-endian unsigned code (`u32`), for larger dictionaries.
+    Four = 4,
+}
+
+impl CodeWidth {
+    /// Narrowest code width that represents every index `0..dict_len`.
+    pub(super) const fn for_dict_len(dict_len: u32) -> Self {
+        if dict_len <= 256 {
+            Self::One
+        } else if dict_len <= 65_536 {
+            Self::Two
+        } else {
+            Self::Four
+        }
+    }
+
+    /// Width in bytes as a `u32`.
+    pub(super) const fn bytes(self) -> u32 {
+        self as u32
+    }
+
+    /// Width in bytes as a `usize`, for slice indexing.
+    pub(super) const fn bytes_usize(self) -> usize {
+        self as usize
+    }
+}
+
 /// Physical value layout of a supported column chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ValueKind {
@@ -57,6 +91,7 @@ pub struct Chunk {
     physical_type: PhysicalType,
     value_kind: ValueKind,
     nullable: bool,
+    all_dictionary: bool,
     codec: Codec,
 }
 
@@ -92,6 +127,9 @@ impl Chunk {
                 location.codec(),
             )));
         };
+        let all_dictionary = location
+            .data_page_encodings()
+            .is_some_and(Encodings::is_all_dictionary);
         Ok(Self {
             start: location.start(),
             size: location.compressed_size(),
@@ -99,6 +137,7 @@ impl Chunk {
             physical_type,
             value_kind,
             nullable: column.definition_level_max() > 0,
+            all_dictionary,
             codec,
         })
     }
@@ -155,6 +194,20 @@ impl Chunk {
     #[must_use]
     pub const fn definition_level_max(&self) -> u8 {
         if self.nullable { 1 } else { 0 }
+    }
+
+    /// Whether the footer's `encoding_stats` prove every data page in this chunk is
+    /// dictionary-encoded.
+    ///
+    /// When `true`, enabling [`ReadOptions::with_dictionary_codes`](super::ReadOptions::with_dictionary_codes)
+    /// lets the caller decode the dictionary once with
+    /// [`ColumnReader::read_dictionary`](super::ColumnReader::read_dictionary) and read
+    /// compact integer codes from [`ColumnReader::read`](super::ColumnReader::read).
+    /// Requires extracting the chunk's [`Location`] with
+    /// [`Request::with_data_page_encodings`](crate::metadata::Request::with_data_page_encodings).
+    #[must_use]
+    pub const fn is_dictionary_encoded(&self) -> bool {
+        self.all_dictionary
     }
 }
 
