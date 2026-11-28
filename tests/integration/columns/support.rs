@@ -15,7 +15,8 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::column::reader::get_typed_column_reader;
 use parquet::column::writer::ColumnWriterImpl;
 use parquet::data_type::{
-    AsBytes, BoolType, DataType, DoubleType, FloatType, Int32Type, Int64Type,
+    AsBytes, BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FloatType, Int32Type,
+    Int64Type,
 };
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder};
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -38,7 +39,7 @@ pub(super) fn codecs() -> [Compression; 5] {
 pub(super) fn properties(compression: Compression) -> WriterPropertiesBuilder {
     WriterProperties::builder()
         .set_dictionary_enabled(false)
-        // Without this the version 2 writer delta-encodes integers.
+        // Without this the version 2 writer delta-encodes integers and byte arrays.
         .set_encoding(Encoding::PLAIN)
         .set_compression(compression)
         .set_write_batch_size(64)
@@ -49,7 +50,7 @@ pub(super) fn properties(compression: Compression) -> WriterPropertiesBuilder {
 // Writing files and reading reference values with arrow-rs
 // ---------------------------------------------------------------------------
 
-/// Maps a Rust primitive type to its `parquet` [`DataType`] marker.
+/// Maps a Rust primitive or byte-array type to its `parquet` [`DataType`] marker.
 pub(super) trait ParquetScalar: Sized + Clone {
     type Data: DataType<T = Self>;
 }
@@ -72,6 +73,10 @@ impl ParquetScalar for f64 {
 
 impl ParquetScalar for bool {
     type Data = BoolType;
+}
+
+impl ParquetScalar for ByteArray {
+    type Data = ByteArrayType;
 }
 
 /// One row group's rows, either required (`Vec<T>`) or nullable (`Vec<Option<T>>`).
@@ -166,6 +171,13 @@ where
         .collect()
 }
 
+/// What arrow-rs reads from required `BYTE_ARRAY` column `column` of `row_group`, as
+/// individual byte vectors.
+pub(super) fn arrow_byte_arrays_at(file: &[u8], row_group: usize, column: usize) -> Vec<Vec<u8>> {
+    let (values, _) = arrow_read_raw::<ByteArrayType>(file, row_group, column, false);
+    values.into_iter().map(|v| v.data().to_vec()).collect()
+}
+
 /// What arrow-rs reads from nullable flat column `column` of `row_group`: one
 /// `Option<Vec<u8>>` per row.
 pub(super) fn arrow_nullable_at<T: DataType>(
@@ -235,13 +247,7 @@ pub(super) fn with_nulls<T>(values: Vec<T>, null_percent: u8, seed: u64) -> Vec<
     values
         .into_iter()
         .zip(sequence(usize::MAX, seed))
-        .map(|(v, r)| {
-            if (r % 100) < u64::from(null_percent) {
-                None
-            } else {
-                Some(v)
-            }
-        })
+        .map(|(v, r)| ((r % 100) >= u64::from(null_percent)).then_some(v))
         .collect()
 }
 
@@ -280,6 +286,11 @@ pub(super) fn bit_at(bytes: &[u8], index: usize) -> bool {
     (bytes[index >> 3] >> (index & 7)) & 1 != 0
 }
 
+fn read_offset(offsets: &[u8], idx: usize) -> usize {
+    let raw = i32::from_le_bytes(offsets[idx * 4..(idx + 1) * 4].try_into().unwrap());
+    usize::try_from(raw).unwrap()
+}
+
 /// Unpacks `(batch, validity)` for `rows` fixed-width values into `Option<Vec<u8>>` per
 /// row, returning `(rows_out, null_count)`.
 pub(super) fn unpack_nullable_rows(
@@ -296,6 +307,38 @@ pub(super) fn unpack_nullable_rows(
                 batch[row * value_size..(row + 1) * value_size].to_vec(),
             ));
         } else {
+            out.push(None);
+            nulls += 1;
+        }
+    }
+    (out, nulls)
+}
+
+/// Unpacks `(values, offsets)` for `rows` required `BYTE_ARRAY` values into `Vec<Vec<u8>>`.
+pub(super) fn unpack_byte_array_rows(values: &[u8], offsets: &[u8], rows: usize) -> Vec<Vec<u8>> {
+    assert_eq!(read_offset(offsets, 0), 0);
+    (0..rows)
+        .map(|row| values[read_offset(offsets, row)..read_offset(offsets, row + 1)].to_vec())
+        .collect()
+}
+
+/// Unpacks `(values, offsets, validity)` for `rows` nullable `BYTE_ARRAY` values into
+/// `Option<Vec<u8>>` per row, returning `(rows_out, null_count)`.
+pub(super) fn unpack_nullable_byte_array_rows(
+    values: &[u8],
+    offsets: &[u8],
+    validity: &[u8],
+    rows: usize,
+) -> (Vec<Option<Vec<u8>>>, u32) {
+    assert_eq!(read_offset(offsets, 0), 0);
+    let mut out = Vec::with_capacity(rows);
+    let mut nulls = 0_u32;
+    for row in 0..rows {
+        let (start, end) = (read_offset(offsets, row), read_offset(offsets, row + 1));
+        if bit_at(validity, row) {
+            out.push(Some(values[start..end].to_vec()));
+        } else {
+            assert_eq!(start, end, "null row {row} must repeat previous offset");
             out.push(None);
             nulls += 1;
         }
@@ -358,7 +401,7 @@ pub(super) fn chunk_of(file: &OpenedFile, row_group: u32) -> Result<Chunk, Chunk
     chunk_at(file, row_group, 0)
 }
 
-/// Shared batch-reading driver for required and nullable chunks.
+/// Shared batch-reading driver for required and nullable fixed-width chunks.
 fn drive_chunk_read(
     file: &[u8],
     chunk: &Chunk,
@@ -367,7 +410,7 @@ fn drive_chunk_read(
     nullable: bool,
     mut on_batch: impl FnMut(&[u8], &[u8], u32, u32),
 ) -> Result<(), ReadError> {
-    let value_size = chunk.value_size() as usize;
+    let value_size = chunk.value_size().unwrap() as usize;
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
     reader.begin(chunk, &Limits::new(), options);
@@ -395,6 +438,10 @@ fn drive_chunk_read(
         )?;
         assert_eq!(output.row_count(), progress.row_count());
         assert_eq!(output.null_count(), progress.null_count());
+        assert_eq!(
+            output.values_size(),
+            u64::from(progress.row_count()) * value_size as u64
+        );
         if !nullable {
             assert_eq!(progress.null_count(), 0);
         }
@@ -409,12 +456,13 @@ fn drive_chunk_read(
             Stopped::Done => {}
             Stopped::ChunkEnd => return Ok(()),
             Stopped::MissingBytes { .. } => panic!("the whole file was given"),
+            Stopped::OutputFull { .. } => panic!("fixed-width read never returns OutputFull"),
         }
     }
 }
 
-/// Reads a whole required chunk in batches of `batch_row_count` rows with explicit
-/// `options`, passing the whole file as the chunk's bytes.
+/// Reads a whole required fixed-width chunk in batches of `batch_row_count` rows with
+/// explicit `options`, passing the whole file as the chunk's bytes.
 pub(super) fn read_chunk_with_options(
     file: &[u8],
     chunk: &Chunk,
@@ -428,15 +476,13 @@ pub(super) fn read_chunk_with_options(
         batch_row_count,
         options,
         false,
-        |batch, _, _, _| {
-            values.extend_from_slice(batch);
-        },
+        |batch, _, _, _| values.extend_from_slice(batch),
     )?;
     Ok(values)
 }
 
-/// Reads a whole required chunk in batches of `batch_row_count` rows with default
-/// options, passing the whole file as the chunk's bytes.
+/// Reads a whole required fixed-width chunk in batches of `batch_row_count` rows with
+/// default options, passing the whole file as the chunk's bytes.
 pub(super) fn read_chunk(
     file: &[u8],
     chunk: &Chunk,
@@ -445,14 +491,15 @@ pub(super) fn read_chunk(
     read_chunk_with_options(file, chunk, batch_row_count, ReadOptions::new())
 }
 
-/// Reads a whole nullable chunk in batches of `batch_row_count` rows, returning one
-/// `Option<Vec<u8>>` per row and the summed `null_count` reported by `Progress`.
+/// Reads a whole nullable fixed-width chunk in batches of `batch_row_count` rows,
+/// returning one `Option<Vec<u8>>` per row and the summed `null_count` reported by
+/// `Progress`.
 pub(super) fn read_nullable_chunk(
     file: &[u8],
     chunk: &Chunk,
     batch_row_count: u32,
 ) -> Result<(Vec<Option<Vec<u8>>>, u32), ReadError> {
-    let value_size = chunk.value_size() as usize;
+    let value_size = chunk.value_size().unwrap() as usize;
     let mut decoded = Vec::new();
     let mut total_nulls = 0_u32;
     drive_chunk_read(
@@ -464,6 +511,121 @@ pub(super) fn read_nullable_chunk(
         |batch, validity, rows, reported_nulls| {
             let (batch_rows, batch_nulls) =
                 unpack_nullable_rows(batch, validity, rows as usize, value_size);
+            assert_eq!(batch_nulls, reported_nulls);
+            decoded.extend(batch_rows);
+            total_nulls += batch_nulls;
+        },
+    )?;
+    Ok((decoded, total_nulls))
+}
+
+/// Shared batch-reading driver for required and nullable `BYTE_ARRAY` chunks.
+fn drive_byte_array_read(
+    file: &[u8],
+    chunk: &Chunk,
+    batch_row_count: u32,
+    values_capacity: usize,
+    options: ReadOptions,
+    nullable: bool,
+    mut on_batch: impl FnMut(&[u8], &[u8], &[u8], usize, u32),
+) -> Result<(), ReadError> {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(chunk, &Limits::new(), options);
+    let mut values = vec![0xDE_u8; values_capacity];
+    let mut offsets = vec![0xAA_u8; (batch_row_count as usize + 1) * 4];
+    let mut validity = vec![
+        0x55_u8;
+        if nullable {
+            (batch_row_count as usize).div_ceil(8)
+        } else {
+            0
+        }
+    ];
+    loop {
+        let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
+        if nullable {
+            output = output.with_validity(&mut validity);
+        }
+        let progress = reader.read(
+            ChunkBytes::new(file, 0),
+            &mut codecs,
+            &mut output,
+            batch_row_count,
+        )?;
+        assert_eq!(output.row_count(), progress.row_count());
+        assert_eq!(output.null_count(), progress.null_count());
+        if !nullable {
+            assert_eq!(progress.null_count(), 0);
+        }
+        let rows = progress.row_count() as usize;
+        let bytes_written = usize::try_from(output.values_size()).unwrap();
+        on_batch(
+            &values[..bytes_written],
+            &offsets,
+            &validity,
+            rows,
+            progress.null_count(),
+        );
+        match progress.stopped() {
+            Stopped::Done => {}
+            Stopped::ChunkEnd => return Ok(()),
+            Stopped::MissingBytes { .. } => panic!("the whole file was given"),
+            Stopped::OutputFull { needed } => {
+                if rows == 0 {
+                    values.resize(needed as usize, 0);
+                }
+            }
+        }
+    }
+}
+
+/// Reads a whole required `BYTE_ARRAY` chunk in batches of up to `batch_row_count` rows
+/// and starting `values_capacity` bytes (growing only when a single value exceeds the
+/// buffer).
+pub(super) fn read_byte_array_chunk(
+    file: &[u8],
+    chunk: &Chunk,
+    batch_row_count: u32,
+    values_capacity: usize,
+    options: ReadOptions,
+) -> Result<Vec<Vec<u8>>, ReadError> {
+    let mut decoded = Vec::new();
+    drive_byte_array_read(
+        file,
+        chunk,
+        batch_row_count,
+        values_capacity,
+        options,
+        false,
+        |values, offsets, _, rows, _| {
+            decoded.extend(unpack_byte_array_rows(values, offsets, rows));
+        },
+    )?;
+    Ok(decoded)
+}
+
+/// Reads a whole nullable `BYTE_ARRAY` chunk in batches of up to `batch_row_count` rows
+/// and starting `values_capacity` bytes.
+pub(super) fn read_nullable_byte_array_chunk(
+    file: &[u8],
+    chunk: &Chunk,
+    batch_row_count: u32,
+    values_capacity: usize,
+    options: ReadOptions,
+) -> Result<(Vec<Option<Vec<u8>>>, u32), ReadError> {
+    let mut decoded = Vec::new();
+    let mut total_nulls = 0_u32;
+    drive_byte_array_read(
+        file,
+        chunk,
+        batch_row_count,
+        values_capacity,
+        options,
+        true,
+        |values, offsets, validity, rows, reported_nulls| {
+            let (batch_rows, batch_nulls) =
+                unpack_nullable_byte_array_rows(values, offsets, validity, rows);
             assert_eq!(batch_nulls, reported_nulls);
             decoded.extend(batch_rows);
             total_nulls += batch_nulls;
@@ -502,6 +664,7 @@ fn drive_incremental_read(
             Stopped::Done if output.row_count() == total_rows => break,
             Stopped::Done => {}
             Stopped::ChunkEnd => break,
+            Stopped::OutputFull { .. } => panic!("incremental test sized values buffer generously"),
             Stopped::MissingBytes { start, end } => {
                 assert!(start < end, "a request asks for at least a byte");
                 assert!(start >= range.start && end <= range.end, "inside the chunk");
@@ -518,8 +681,8 @@ fn drive_incremental_read(
     Ok(fetch_count)
 }
 
-/// Reads a whole required chunk by starting with an empty slice and fetching only the
-/// exact byte range each [`Stopped::MissingBytes`] asks for.
+/// Reads a whole required fixed-width chunk by starting with an empty slice and fetching
+/// only the exact byte range each [`Stopped::MissingBytes`] asks for.
 pub(super) fn read_chunk_incrementally(
     file: &[u8],
     chunk: &Chunk,
@@ -527,21 +690,21 @@ pub(super) fn read_chunk_incrementally(
     options: ReadOptions,
 ) -> Result<(Vec<u8>, usize), ReadError> {
     let total_rows = usize::try_from(chunk.value_count()).unwrap();
-    let mut batch = vec![0_u8; total_rows * chunk.value_size() as usize];
+    let mut batch = vec![0_u8; total_rows * chunk.value_size().unwrap() as usize];
     let mut output = ColumnOutput::new(&mut batch);
     let fetch_count = drive_incremental_read(file, chunk, &mut output, batch_row_count, options)?;
     Ok((batch, fetch_count))
 }
 
-/// Reads a whole nullable chunk incrementally by fetching only the byte ranges requested
-/// by [`Stopped::MissingBytes`].
+/// Reads a whole nullable fixed-width chunk incrementally by fetching only the byte
+/// ranges requested by [`Stopped::MissingBytes`].
 pub(super) fn read_nullable_chunk_incrementally(
     file: &[u8],
     chunk: &Chunk,
     batch_row_count: u32,
     options: ReadOptions,
 ) -> Result<(Vec<Option<Vec<u8>>>, u32, usize), ReadError> {
-    let value_size = chunk.value_size() as usize;
+    let value_size = chunk.value_size().unwrap() as usize;
     let total_rows = usize::try_from(chunk.value_count()).unwrap();
     let mut batch = vec![0xDE_u8; total_rows * value_size];
     let mut validity = vec![0x55_u8; total_rows.div_ceil(8)];
@@ -551,6 +714,46 @@ pub(super) fn read_nullable_chunk_incrementally(
     let (decoded, unpacked_nulls) = unpack_nullable_rows(&batch, &validity, total_rows, value_size);
     assert_eq!(unpacked_nulls, null_count);
     Ok((decoded, null_count, fetch_count))
+}
+
+/// Reads a whole required or nullable `BYTE_ARRAY` chunk incrementally by fetching only
+/// the byte ranges requested by [`Stopped::MissingBytes`].
+pub(super) fn read_byte_array_chunk_incrementally(
+    file: &[u8],
+    chunk: &Chunk,
+    batch_row_count: u32,
+    values_capacity: usize,
+    options: ReadOptions,
+) -> Result<(Vec<Option<Vec<u8>>>, u32, usize), ReadError> {
+    let total_rows = usize::try_from(chunk.value_count()).unwrap();
+    let nullable = chunk.definition_level_max() > 0;
+    let mut values = vec![0xDE_u8; values_capacity];
+    let mut offsets = vec![0xAA_u8; (total_rows + 1) * 4];
+    let mut validity = vec![0x55_u8; if nullable { total_rows.div_ceil(8) } else { 0 }];
+    let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
+    if nullable {
+        output = output.with_validity(&mut validity);
+    }
+    let fetch_count = drive_incremental_read(file, chunk, &mut output, batch_row_count, options)?;
+    let bytes_written = usize::try_from(output.values_size()).unwrap();
+    let null_count = output.null_count();
+    if nullable {
+        let (decoded, unpacked_nulls) = unpack_nullable_byte_array_rows(
+            &values[..bytes_written],
+            &offsets,
+            &validity,
+            total_rows,
+        );
+        assert_eq!(unpacked_nulls, null_count);
+        Ok((decoded, null_count, fetch_count))
+    } else {
+        assert_eq!(null_count, 0);
+        let decoded = unpack_byte_array_rows(&values[..bytes_written], &offsets, total_rows)
+            .into_iter()
+            .map(Some)
+            .collect();
+        Ok((decoded, 0, fetch_count))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -574,6 +777,22 @@ impl<T: ParquetScalar + AsBytes> RoundTripRows for Vec<T> {
     }
 
     fn assert_matches(&self, file: &[u8], chunk: &Chunk, column: &str, row_group: usize) {
+        if chunk.value_size().is_none() {
+            let expected: Vec<Vec<u8>> = self.iter().map(|v| v.as_bytes().to_vec()).collect();
+            assert_eq!(
+                arrow_byte_arrays_at(file, row_group, 0),
+                expected,
+                "{column}: arrow-rs"
+            );
+            for batch in [1, 7, 300, 320, 1000, 100_000] {
+                assert_eq!(
+                    read_byte_array_chunk(file, chunk, batch, 1 << 20, ReadOptions::new()).unwrap(),
+                    expected,
+                    "{column}: row group {row_group} in batches of {batch}"
+                );
+            }
+            return;
+        }
         let expected: Vec<u8> = self
             .iter()
             .flat_map(|value| value.as_bytes().to_vec())
@@ -586,11 +805,11 @@ impl<T: ParquetScalar + AsBytes> RoundTripRows for Vec<T> {
         // Batches smaller than a page, of exactly a page, of several pages, and of more
         // than the chunk: a compressed page goes through the reader's scratch in the
         // first and straight into the batch in the others (for slice-writing codecs).
-        for batch_row_count in [1, 7, 300, 320, 1000, 100_000] {
+        for batch in [1, 7, 300, 320, 1000, 100_000] {
             assert_eq!(
-                read_chunk(file, chunk, batch_row_count).unwrap(),
+                read_chunk(file, chunk, batch).unwrap(),
                 expected,
-                "{column}: row group {row_group} in batches of {batch_row_count}"
+                "{column}: row group {row_group} in batches of {batch}"
             );
         }
     }
@@ -614,15 +833,20 @@ impl<T: ParquetScalar + AsBytes> RoundTripRows for Vec<Option<T>> {
             expected,
             "{column}: arrow-rs row group {row_group}"
         );
-        for batch_row_count in [1, 7, 13, 300, 320, 1000, 100_000] {
-            let (got, nulls) = read_nullable_chunk(file, chunk, batch_row_count).unwrap();
+        for batch in [1, 7, 13, 300, 320, 1000, 100_000] {
+            let (got, nulls) = if chunk.value_size().is_none() {
+                read_nullable_byte_array_chunk(file, chunk, batch, 1 << 20, ReadOptions::new())
+                    .unwrap()
+            } else {
+                read_nullable_chunk(file, chunk, batch).unwrap()
+            };
             assert_eq!(
                 nulls, expected_nulls,
-                "{column}: row group {row_group} null count (batch {batch_row_count})"
+                "{column}: row group {row_group} null count (batch {batch})"
             );
             assert_eq!(
                 got, expected,
-                "{column}: row group {row_group} values (batch {batch_row_count})"
+                "{column}: row group {row_group} values (batch {batch})"
             );
         }
     }

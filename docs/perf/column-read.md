@@ -1,6 +1,6 @@
 # Reading a column chunk: sketch and measurements
 
-> **Status (2026-11-27):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required and nullable flat fixed-width PLAIN values (V1 and V2), uncompressed and compressed with Snappy, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums. Everything else is still a hypothesis. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
+> **Status (2026-11-28):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required and nullable flat fixed-width and `BYTE_ARRAY` PLAIN values (V1 and V2), uncompressed and compressed with Snappy, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums and UTF-8 validation. Dictionaries and dictionary codes are still hypotheses. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
 
 Reading is sans-I/O, so network and storage cost is the caller's: the number of ranges it fetches. The core spends memory and CPU.
 
@@ -53,7 +53,7 @@ Relations, not absolute times, as for opening a file:
 
 ## Fixtures
 
-The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, CRC-stamped `int32_crc`, `int32_lz4_raw_crc`, and `int32_zstd_crc`; and nullable flat fixed-width `int32_nullable_none`, `int32_nullable_sparse`, `int32_nullable_half`, `int32_nullable_dense`, `int64_nullable_half`, `int32_nullable_v2_half`, and `int32_nullable_v2_lz4_raw`. Planned, each written by arrow-rs outside the timed region: dictionaries that fill a power-of-two width and that do not, in cache and out of it; short and long strings.
+The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, CRC-stamped `int32_crc`, `int32_lz4_raw_crc`, and `int32_zstd_crc`; nullable flat fixed-width `int32_nullable_none`, `int32_nullable_sparse`, `int32_nullable_half`, `int32_nullable_dense`, `int64_nullable_half`, `int32_nullable_v2_half`, and `int32_nullable_v2_lz4_raw`; and PLAIN `BYTE_ARRAY` `byte_array_short`, `byte_array_const`, `byte_array_long`, `byte_array_utf8`, `byte_array_nullable_half`, and `byte_array_short_lz4_raw`. Planned, each written by arrow-rs outside the timed region: dictionaries that fill a power-of-two width and that do not, in cache and out of it.
 
 ## Measurements
 
@@ -214,3 +214,63 @@ Profiles of `nullable-v1` exposed three bottlenecks: (1) un-inlined `spread_byte
 - **All-valid nullable pages sit at the copy floor:** `int32_nullable_none` reads at **63.85–64.06 GiB/s** (within ~3.5% of required `int32` at 66.08–66.62 GiB/s, **2.82–2.87x faster** than `arrow-rs`), because `BitRleDecoder::classify` detects the single repeated-`1` run and takes the direct copy + `fill_bits` path.
 - **Mixed 50% nulls run at ~1.0 cycle/row in pure safe scalar Rust:** `int32_nullable_half` reaches **15.29–15.56 GiB/s**, `int32_nullable_v2_half` reaches **15.16–15.75 GiB/s**, and `int64_nullable_half` reaches **30.55–31.21 GiB/s** (~0.24 ns/row), beating `arrow-rs`'s unspread `read_records` on both `read` and `read_wide`. Outlining `spread_branchless` and `spread_sparse_valid` (`#[inline(never)]`) with paired stores (`*dst_8 = [v0..v7]`) hoisted `SPREAD_PACKED`'s `adrp`/`add` out of the inner loop and fused 8 `str w` into 4 `stp w, w`, cutting `half`/`int64_half` by an extra 2–3% (`nullable-opt2` -> `nullable-final`) and flipping `half/read_wide` above `arrow-rs`.
 - **V1 and V2 uncompressed nullable read at identical speed** (4.089 ms vs 4.122 ms on `read`, 4.018 ms vs 3.968 ms on `read_wide`).
+
+### PLAIN `BYTE_ARRAY` columns (`src/kernel/byte_array.rs`) (2026-11-28)
+
+Added 6 PLAIN `BYTE_ARRAY` 64 MiB (decoded string bytes) fixtures: `byte_array_short` (4..=16 byte variable-length ASCII), `byte_array_const` (fixed 10-byte ASCII identifiers), `byte_array_long` (256..=1024 byte ASCII), `byte_array_utf8` (8..=24 byte multi-byte UTF-8), `byte_array_nullable_half` (4..=16 byte ASCII, ~50% random nulls), and `byte_array_short_lz4_raw` (4..=16 byte repeating pool, LZ4 raw). `read_utf8` enables `ReadOptions::with_validate_utf8(true)` (`simdutf8`).
+
+- **Baseline profiles (`ba-base`, pure per-value `copy_from_slice` walk):**
+  - `byte_array_short/read` (48.770 ms, 1.28 GiB/s): **87.8%** in `_platform_memmove` + `DYLD-STUB$$memcpy`, 11.8% in `decode_plain_byte_arrays`. Every short string paid a function call to `memmove` and internal length-dispatch mispredicts.
+  - `byte_array_const/read` (13.981 ms, 4.47 GiB/s): **74.8%** in `_platform_memmove` + `memcpy` stub (predictable length, but still a `memmove` call per value), 24.7% in `decode_plain_byte_arrays`.
+  - `byte_array_nullable_half/read` (77.092 ms, 830 MiB/s — behind `arrow-rs` at 64.736 ms): **54.7%** in `_platform_memmove`/`memcpy`, **35.9%** in per-bit branching `spread_offsets_in_place`, 7.5% in `decode_plain_byte_arrays`.
+  - `byte_array_short/read_utf8` (52.550 ms): **81.3%** `memmove`, 10.7% decode, **6.3%** per-offset boundary check in `validate_utf8_byte_arrays`, only **1.2%** in `simdutf8` NEON.
+  - `byte_array_short_lz4_raw/read_wide` (54.612 ms): **50.1%** `memmove`, **37.7%** `LZ4_decompress_safe` (floor 22.202 ms), 11.5% decode.
+
+#### Testing the short-string hypotheses (6-round paired A/B runs)
+
+Each hypothesis from `docs/subsystems/columns.md` ("Short strings") was implemented and paired against the previous snapshot (`p <= 0.05` sign test, `scan` control drift <= 1.0%):
+
+1. **Hypothesis 2 — 32-byte fixed-block copy (`ba-h2-q` vs `byte-array-baseline`, KEPT):** for `len <= 32` with `>= 32` bytes remaining in both `src` and `dst_values`, copy a `[u8; 32]` block (2x128-bit load/store) and advance by `len`.
+   - `byte_array_short/read`: 50.053 ms -> **9.664 ms** (**-80.7%**, 6.47 GiB/s)
+   - `byte_array_utf8/read`: 32.729 ms -> **6.178 ms** (**-81.1%**, 10.12 GiB/s)
+   - `byte_array_const/read`: 14.339 ms -> **8.211 ms** (**-42.7%**, 7.61 GiB/s)
+   - `byte_array_long/read`: 2.928 ms -> 2.906 ms (`~`)
+2. **Hypothesis 1a — constant-length guess-and-verify (`ba-h1a-q` vs `ba-h2`, KEPT):** when the first three values share a length `len0` in `1..=32`, verify 8 length prefixes in parallel with XOR+OR and copy 8 blocks (`decode_const_len_blocks::<16>` / `::<32>`), falling back cleanly on any mismatch.
+   - `byte_array_const/read`: 8.215 ms -> **3.194 ms** (**-61.1%**, 19.57 GiB/s)
+   - `short` (-0.1% `~`), `utf8` (-0.1% `~`), `long` (0.0% `~`).
+3. **Profile-driven LUT offset spread + ASCII fast path in UTF-8 (`ba-lut-utf8-q` vs `ba-h1a`, KEPT):** replaced per-bit branching in `spread_offsets_in_place` with a branchless 1 KiB packed 8-lane LUT (`SPREAD_OFFSET_LUT`), added `values.is_ascii()` fast path before `simdutf8` + branchless boundary accumulation in `validate_utf8_byte_arrays`.
+   - `byte_array_nullable_half/read`: 39.766 ms -> **13.796 ms** (**-65.3%**, 4.53 GiB/s)
+   - `byte_array_short/read_utf8`: 14.107 ms -> **10.380 ms** (**-26.4%**, 6.02 GiB/s; marginal ASCII UTF-8 cost dropped to +0.72 ms ≈ 87 GiB/s)
+   - `byte_array_utf8/read_utf8`: 14.005 ms -> **13.547 ms** (**-3.2%**, 4.61 GiB/s)
+4. **Hypothesis 1b — zero-byte prefix scan (`ba-h1b-q` vs `ba-lut-utf8`, REJECTED):** 64-byte SWAR scan for `[len, 0, 0, 0]` prefixes + parallel verification + 32-byte fixed-block copy.
+   - `byte_array_short/read`: 9.660 ms -> 31.122 ms (**+222.3% slower**)
+   - `byte_array_utf8/read`: 6.176 ms -> 25.167 ms (**+307.5% slower**)
+   - `byte_array_long/read`: 2.916 ms -> 3.000 ms (**+2.7% slower**)
+   - *Why:* H2 already hits ~5.8 cycles/string with zero mispredicts (L1D load-to-use floor). Scalar SWAR zero-masking, serial `trailing_zeros` bit extraction, and straddling-tail re-scans cost ~18–24 cycles/string.
+5. **Hypothesis 4 — direct-to-output decompression + in-place compaction (`ba-h4` vs `ba-lut-utf8`, full 6-round, REJECTED):** decompress compressed all-valid `BYTE_ARRAY` pages straight into `output.values` and strip length prefixes in place via `split_at_mut` 32-byte fixed-block copies.
+   - `byte_array_short_lz4_raw/read`: 30.244 ms ± 2.3% -> 30.344 ms ± 2.1% (+0.2% `~`)
+   - `byte_array_short_lz4_raw/read_wide`: 30.393 ms ± 1.8% -> 30.320 ms ± 1.8% (+0.2% `~`, 0 faster / 0 slower)
+   - *Why:* unlike fixed-width columns (where direct decompression eliminates the decode copy entirely), `BYTE_ARRAY` still requires a full compacting pass to strip 4-byte length prefixes and write 32-bit offsets, and the ~280 KiB reused `scratch` buffer is already L2-resident.
+
+#### Baseline (`ba-base`, full) vs final (`ba-final`, full) vs `arrow-rs`
+
+| Entry | Workload | `ba-base` (full) | `ba-final` (full) | Change | `arrow-rs` | vs `arrow-rs` |
+|---|---|---|---|---|---|---|
+| `byte_array_short` | `read` | 48.770 ms ± 0.1% (1.28 GiB/s) | **9.660 ms ± 0.0%** (6.47 GiB/s) | **-80.2%** | 59.516 ms | **6.16x** |
+| `byte_array_short` | `read_utf8` | 52.550 ms ± 0.0% (1.19 GiB/s) | **10.380 ms ± 0.0%** (6.02 GiB/s) | **-80.2%** | — | — |
+| `byte_array_short` | `skip` | 13.13 µs ± 0.2% | **13.67 µs ± 0.1%** | +4.1% | 43.216 µs | **3.16x** |
+| `byte_array_const` | `read` | 13.981 ms ± 0.1% (4.47 GiB/s) | **3.182 ms ± 0.0%** (19.64 GiB/s) | **-77.2%** | 62.926 ms | **19.78x** |
+| `byte_array_const` | `skip` | 13.12 µs ± 0.5% | **13.92 µs ± 0.1%** | +6.1% | 43.410 µs | **3.12x** |
+| `byte_array_long` | `read` | 2.780 ms ± 0.0% (22.48 GiB/s) | **2.938 ms ± 0.0%** (21.28 GiB/s) | +5.7% | 4.092 ms | **1.39x** |
+| `byte_array_long` | `read_utf8` | 3.817 ms ± 0.1% (16.37 GiB/s) | **3.559 ms ± 0.1%** (17.56 GiB/s) | **-6.8%** | — | — |
+| `byte_array_long` | `skip` | 2.60 µs ± 0.2% | **2.67 µs ± 0.1%** | +2.7% | 8.573 µs | **3.21x** |
+| `byte_array_utf8` | `read` | 31.677 ms ± 0.1% (1.97 GiB/s) | **6.164 ms ± 0.0%** (10.14 GiB/s) | **-80.5%** | 38.915 ms | **6.31x** |
+| `byte_array_utf8` | `read_utf8` | 38.843 ms ± 0.1% (1.61 GiB/s) | **12.907 ms ± 0.0%** (4.84 GiB/s) | **-66.8%** | — | — |
+| `byte_array_utf8` | `skip` | 8.42 µs ± 0.3% | **8.72 µs ± 0.2%** | +3.6% | 27.196 µs | **3.12x** |
+| `byte_array_nullable_half` | `read` | 77.092 ms ± 0.1% (830 MiB/s) | **13.799 ms ± 0.0%** (4.53 GiB/s) | **-82.1%** | 64.736 ms | **4.69x** |
+| `byte_array_nullable_half` | `skip` | 26.54 µs ± 0.2% | **27.96 µs ± 0.3%** | +5.4% | 86.303 µs | **3.09x** |
+| `byte_array_short_lz4_raw` | `read` | 54.776 ms ± 0.0% (1.14 GiB/s) | **31.810 ms ± 0.0%** (1.96 GiB/s) | **-41.9%** | 94.604 ms | **2.97x** |
+| `byte_array_short_lz4_raw` | `read_wide` | 54.612 ms ± 0.1% (1.14 GiB/s) | **31.717 ms ± 0.1%** (1.97 GiB/s) | **-41.9%** | 96.360 ms | **3.04x** |
+| `byte_array_short_lz4_raw` | `skip` | 12.95 µs ± 0.1% | **13.48 µs ± 0.2%** | +4.1% | 42.356 µs | **3.14x** |
+
+- **Zero regression on fixed-width columns (full run `ba-fw-check`):** `column_int32/read` 960.80 µs ± 0.0% (65.05 GiB/s, 1.82x vs `arrow-rs`), `column_int32/read_wide` 940.94 µs ± 0.0% (66.42 GiB/s, 1.57x), `column_int32_lz4_raw/read` 16.687 ms ± 0.1% (3.75 GiB/s, 1.49x), `column_int32_lz4_raw/read_wide` 15.998 ms ± 0.0% (3.91 GiB/s, 1.51x), `column_int32_nullable_half/read` 3.484 ms ± 0.0% (17.94 GiB/s), `column_int32_nullable_half/read_wide` 3.384 ms ± 0.0% (18.47 GiB/s).

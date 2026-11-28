@@ -1,6 +1,6 @@
 # Column reads (`src/page/`, `src/kernel/`, `src/column/`)
 
-> **Status: in progress (2026-11-27).** This is the design note for Step 2 of the order of work in `docs/design.md`. Part of it is built and the rest is design; "Where this stands" below says which is which, and the sections after it describe the whole design. The cost sketch and the measurements are in [`docs/perf/column-read.md`](../perf/column-read.md).
+> **Status: in progress (2026-11-28).** This is the design note for Step 2 of the order of work in `docs/design.md`. Part of it is built and the rest is design; "Where this stands" below says which is which, and the sections after it describe the whole design. The cost sketch and the measurements are in [`docs/perf/column-read.md`](../perf/column-read.md).
 
 What this phase adds: given the bytes of one column chunk, the core splits them into pages, verifies and decompresses them, and decodes flat columns into buffers the caller owns. The one canonical read path is the point of the phase; the public API below is the thinnest surface that exposes it.
 
@@ -20,11 +20,10 @@ The phase is built in small increments. Each one is profiled and measured agains
 | Tests through the public API against arrow-rs (`tests/integration/`), and the output wrapped as an Arrow array without a copy | Built |
 | Benchmark target `column`, against arrow-rs, a copy floor, and decompression floors | Built |
 | Nullable flat fixed-width columns (`INT32`, `INT64`, `FLOAT`, `DOUBLE`, PLAIN, V1 & V2, all codecs, skipping): 1-bit RLE/bit-packed levels to Arrow validity bitmap, dense-to-row spreading, validity + null count in `ColumnOutput` / `Progress` | Built, measured against arrow-rs |
-| Byte arrays | Not built |
-| Dictionaries and dictionary codes | Not built |
-| `read_dictionary`, UTF-8 and dictionary-code options in `ReadOptions`, offsets in `ColumnOutput` | Not built |
-| Padding a chunk's range for old writers | Not built |
-| `src/kernel/` (1-bit RLE/bit-packed decoder, Arrow validity bitmap fills/shifted copies, `spread_values<const W: usize>`) | Built |
+| PLAIN `BYTE_ARRAY` columns (required & nullable, V1 & V2, all codecs, skipping): 32-bit offsets in `ColumnOutput`, `Stopped::OutputFull { needed }`, UTF-8 validation (`simdutf8`) in `ReadOptions`, zero-copy Arrow `StringArray` / `BinaryArray` handoff | Built, measured 1.4–19.8x vs arrow-rs |
+| Dictionaries and dictionary codes (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, general RLE bit widths `0..=32`, `read_dictionary`, dictionary-code option in `ReadOptions`) | Not built |
+| Padding a chunk's range for old writers (PARQUET-816) | Not built |
+| `src/kernel/` (1-bit RLE/bit-packed decoder, Arrow validity bitmap fills/shifted copies, `spread_values<const W: usize>`, PLAIN `BYTE_ARRAY` decode/skip/UTF-8 validation) | Built |
 | Fuzz targets for the page header and column reads | Not built |
 
 ## Who calls this, and with what
@@ -60,7 +59,7 @@ let bytes = ChunkBytes::new(fetched, range.start);
 let progress = reader.read(bytes, &mut codecs, &mut output, row_count)?;
 ```
 
-The design adds the file's writer quirks to `Chunk::new`, and further choices (UTF-8 validation, dictionary codes) to `ReadOptions`, as the pieces that need them are built.
+The design adds the file's writer quirks to `Chunk::new`, and dictionary-code selection to `ReadOptions`, as those pieces are built.
 
 **No threading in this phase.** The core starts no threads and holds no locks, atomics, or shared state; every call runs to completion on the thread that made it, and the tests and benchmarks of this phase are single-threaded. `ColumnReader` and `Codecs` are plain owned values, so nothing here has to change when a scanner later runs columns on several threads, but no part of that design is taken on now. (`Codecs` is what `docs/design.md` calls the worker context.)
 
@@ -99,9 +98,9 @@ The core never owns its output: it writes into slices the caller provides. Wheth
 
 ## Public API
 
-Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `Chunk` (including `definition_level_max`), `ReadOptions` (with `verify_checksums`), `ColumnReader` with `begin`, `read`, and `skip`, `Codecs`, `ChunkBytes`, `ColumnOutput` (values + optional validity + row count + null count), `Progress` (row count + null count + stopped reason), and `Limits::page_size_max`.
+Private fields and `pub fn` accessors throughout, as in `metadata`. This is the whole designed surface; "Where this stands" says how much of it exists. What exists today: `Chunk` (including `definition_level_max` and `BYTE_ARRAY`), `ReadOptions` (with `verify_checksums` and `validate_utf8`), `ColumnReader` with `begin`, `read`, and `skip`, `Codecs`, `ChunkBytes`, `ColumnOutput` (values + optional offsets + optional validity + row count + null count + `values_size`), `Progress` (row count + null count + stopped reason including `Stopped::OutputFull { needed }`), and `Limits::page_size_max`.
 
-One behaviour is settled by the code and not stated below: `read` fails with `ReadError::OutputTooSmall`, and reads nothing, when the output cannot hold the rows already in it plus the rows asked for. It does not read fewer rows silently.
+One behaviour is settled by the code and not stated below: `read` fails with `ReadError::OutputTooSmall` (or `ReadError::OffsetsTooSmall` / `ReadError::ValidityTooSmall`), and reads nothing, when the fixed-sized output buffers cannot hold the rows already in them plus the rows asked for. It does not read fewer rows silently. For variable-width `BYTE_ARRAY` values, `output.values` may be smaller than the strings in `row_count`: `read` writes as many whole rows as fit and stops with `Stopped::OutputFull { needed }`, letting the caller either flush the batch or grow `output.values` and continue.
 
 - **`Chunk`** — what the reader needs to know about one column chunk, copied out of the schema and footer: physical type, definition level maximum, codec, value count, byte range, whether every data page is dictionary-encoded, and the writer quirks below. Building it fails with `Unsupported` for a nested column (repetition level above 0) or a type outside this phase.
 - **`ColumnReader`** — the decoding state and scratch for one column.
@@ -110,8 +109,8 @@ One behaviour is settled by the code and not stated below: `read` fails with `Re
   - `skip(bytes, &mut codecs, row_count)` passes over rows without decoding them, and without decompressing a page that is skipped whole. Every decoder supports skipping from the start, because selection-aware reads (Step 5) depend on it.
   - `read_dictionary(bytes, &mut codecs, &mut output)` decodes the dictionary page into the caller's buffers when the caller asked for codes.
 - **`ChunkBytes<'a>`** — a slice of the file plus the file offset it starts at.
-- **`ColumnOutput<'a>`** — the caller's buffers for one batch: values, optional offsets, optional validity, and the number of rows already written. Each call appends after those rows, so one batch can be filled from several pages, several calls, or several column chunks. A required column passes no validity buffer.
-- **`Progress`** — rows written, how many were null, and why the call stopped: the rows asked for were written, the chunk ended, more input bytes are needed (with the range), or the values buffer is full (with the size the current page needs).
+- **`ColumnOutput<'a>`** — the caller's buffers for one batch: values, optional offsets, optional validity, and the counts already written (`row_count`, `null_count`, `values_size`). Each call appends after those rows, so one batch can be filled from several pages, several calls, or several column chunks. A required column passes no validity buffer.
+- **`Progress`** — rows written, how many were null, and why the call stopped: the rows asked for were written, the chunk ended, more input bytes are needed (with the range), or the values buffer is full (`Stopped::OutputFull { needed }`, reporting the bytes needed for the next string or remaining page).
 - **`Codecs`** — the decompressors' reusable state.
 - **`Limits`** gains `page_size_max`: the decompressed size of one page, checked before the reader's scratch is grown to hold it. A dictionary is a page, so it needs no limit of its own.
   - The Parquet format sets no limit on a page or its header. The only bound is the wire type: both page sizes are signed 32-bit integers. The default is therefore that maximum, which rejects nothing a well-formed file can hold; a caller reading untrusted files lowers it. If the limit proves to have no use it is removed.
@@ -120,7 +119,7 @@ One behaviour is settled by the code and not stated below: `read` fails with `Re
 Behaviours worth stating:
 
 - **Validity is always written when a validity buffer is passed.** `Progress` reports the null count, so a caller can drop a bitmap that is all ones. Writing bits only after the first null saves at most one bit per row of output and complicates batches filled over several calls; revisit only on a measurement.
-- **String output is sized before it is written, without a pass.** A PLAIN page of byte arrays holds a 4-byte length in front of each value and nothing else, so its string bytes total the size of its values section minus four times its count of non-null values. Both are known before any value is read. A values buffer that is too small is reported before anything is written, never partway through a page.
+- **Variable-width `BYTE_ARRAY` stops cleanly on `Stopped::OutputFull`.** When `output.values` does not have room for the next string (or would push 32-bit offsets past `i32::MAX`), `read` stops before consuming that row, keeps all rows already decoded in `output` (rewinding nullable definition levels to the exact row), and returns `Stopped::OutputFull { needed }` with an upper bound for the remaining page bytes (at least the next string's length). When the remaining page's upper bound fits in `output.values` (`src.len() - 4 * valid_count <= dst_values.len()`), nullable decoding decodes dense values directly and spreads offsets in place using a branchless LUT.
 - **Dictionary codes are offered per chunk, never per page.** Codes are available only when the footer's `encoding_stats` show every data page is dictionary-encoded; otherwise the caller gets values. If a chunk that claimed this turns out to hold a plain page, the read fails: an error, not wrong data. A caller that wants codes asks `Metadata::extract` for them with `Request::with_data_page_encodings` and reads `Location::data_page_encodings`.
 
 ## Module layout
@@ -128,7 +127,7 @@ Behaviours worth stating:
 | Path | Visibility | Contents |
 |---|---|---|
 | `src/page/` | `pub(crate)` | Page framing. `wire/` holds the `PageHeader` decoder, built on `thrift/` the way `metadata/wire/` is. Also: finding the next page in a chunk's bytes, checksum verification, the codec interface, and `errors.rs`. |
-| `src/kernel/` | `pub(crate)`, exposed through `internals` | Free functions over slices: bit-unpacking, the run-length/bit-packed hybrid, levels to validity, PLAIN decoding, dictionary gather, and expanding dense values into rows. |
+| `src/kernel/` | `pub(crate)`, exposed through `internals` | Free functions over slices: bit-unpacking, the run-length/bit-packed hybrid, levels to validity, PLAIN fixed-width and `BYTE_ARRAY` decoding/skipping/UTF-8 validation, dictionary gather, and expanding dense values into rows. |
 | `src/column/` | `pub` | `ColumnReader`, `Chunk`, `ReadOptions`, `ColumnOutput`, `Codecs`, and their errors. Holds all branching; kernels hold none. |
 
 - `src/thrift/` stays protocol-only. The page header needs nothing new from it.
@@ -153,21 +152,20 @@ Behaviours worth stating:
 - **Hybrid decoder.** Plain state: the current run (repeated value or bit-packed groups) and what is left of it. A repeated run is filled or skipped in one step. Bit-unpacking is one function per bit width, chosen once per run; the last partial group is copied to the stack first, so borrowed input never needs padding.
 - **Definition levels (maximum 1).** A bit-packed group is already validity bits: it is copied with a shift and counted with a popcount. A repeated run is a fill. A page whose levels are one repeated run of 1 is known to have no nulls from its first run header. The footer's `null_count` is never used to skip levels.
 - **PLAIN fixed-width.** A copy. For a nullable column, dense values are spread into their rows by the validity bits.
-- **PLAIN byte arrays.** Offsets are written and the bytes copied with their length prefixes removed. How this is done is the open design question of the phase; see "Short strings" below.
+- **PLAIN byte arrays.** Decoded into Arrow 32-bit offsets and contiguous string bytes (`src/kernel/byte_array.rs`), using 32-byte fixed-block copies for short strings, an 8-wide constant-length guess-and-verify fast path, a branchless 1 KiB LUT for nullable offset spreading, and ASCII-fast-pathed `simdutf8` + continuation-byte boundary validation; see "Short strings" below for the measured verdicts.
 - **Dictionaries.** A dictionary page is a PLAIN page of required values and uses the same decoder. When values are wanted, it is decoded into reader-owned storage rounded up to a power of two, so `index & (capacity - 1)` is in range by construction and safe Rust drops the bounds check. Indices are still validated: not at all when the bit width alone proves them in range, otherwise once per block by their maximum.
 - **Scalar code only.** Kernels are written as clean fixed-block loops and checked with `cargo xtask asm`. Explicit SIMD waits for a profile that asks for it.
 
 ## Short strings
 
-A PLAIN page of byte arrays is a chain: each value's position is known only after the length before it has been read. Walked one value at a time, that costs a load and an add per value however the loop is written, which bounds short strings far below copy speed. These are the designs that go around the chain instead of through it. Each is a hypothesis; none is adopted until it is measured against the plain walk on real columns.
+A PLAIN page of byte arrays is a chain: each value's position is known only after the length before it has been read. Walked one value at a time, that costs a load and an add per value however the loop is written, which bounds short strings far below copy speed. Each design below was measured against the plain walk on the 64 MiB corpus (full results in [`docs/perf/column-read.md`](../perf/column-read.md)):
 
-1. **Guess the offsets, then verify them.** A set of guessed value positions is the true parse exactly when the first is at the start of the page, each one satisfies `next = position + 4 + length(position)`, and the last ends at the end of the page. Every one of those checks is independent of the others, so the processor runs them side by side with no chain. The walk is replaced by a guess that is cheap and a proof that is parallel, which is what chunk templates did to the Thrift walk in the footer. Sources of guesses:
-   - **Constant length.** Identifiers, dates, codes, and hashes are the same length throughout. Guess that every value is as long as the first; the positions are then an arithmetic sequence.
-   - **Scanning for the prefixes.** A length below 256 is one byte followed by three zero bytes, and valid UTF-8 text holds no zero bytes unless it holds NUL characters. A data-parallel scan for runs of three zeros therefore finds the length prefixes of a page of short strings at scan speed. Empty strings and embedded NULs produce guesses that fail the proof for their span, and that span falls back to the walk.
-   - A failed proof costs the time of the guess and nothing else: the walk then runs as it would have.
-2. **Copy without a branch per value.** Once positions are known, moving a short string with a copy sized to its length costs a mispredicted branch or a call per value. Copying a fixed block that covers the longest short string and advancing by the true length does not. The output cursor then advances by an add per value, and the offsets are a running sum of the lengths. This needs a few bytes of slack at the end of the output, which is reader-side detail handled at the last values of a page, not a requirement on the caller's input.
-3. **Dictionary entries in fixed slots.** When a dictionary's strings are short, store each entry in a fixed-size slot beside its length. Materializing a row is then a fixed-size load at an index the page already gives, with no chain on the input at all. Most short strings in real files are dictionary-encoded, so this is the common case, not the plain page.
-4. **Decompress into the output and compact in place.** For a compressed page the string bytes can be decompressed straight into the caller's values buffer and the length prefixes squeezed out by moving each value left, which never overwrites bytes not yet read. The page is then written once and read once in the same cache lines, with no separate scratch.
+1. **Guess the offsets, then verify them.**
+   - **Constant length (KEPT).** When the first three values share a length in `1..=32`, verify 8 length prefixes in parallel (`XOR | OR`) and copy 8 blocks (`decode_const_len_blocks::<16>` / `::<32>`), falling back on any mismatch. Cut `byte_array_const/read` by **-61.1%** on top of fixed-block copy (8.215 ms -> **3.182 ms**, **19.64 GiB/s**, **19.8x vs `arrow-rs`**) with zero regression on variable-length strings.
+   - **Scanning for `[len, 0, 0, 0]` prefixes (REJECTED).** A 64-byte SWAR zero-byte scan + parallel boundary proof + 32-byte copy regressed `byte_array_short/read` by **+222.3%** (9.660 ms -> 31.122 ms) and `byte_array_utf8/read` by **+307.5%** (6.176 ms -> 25.167 ms). Once fixed-block copy eliminates `memmove`, the plain walk already sits at ~5.8 cycles/string (L1D load-to-use floor), far below the ~18–24 cycles/string cost of scalar SWAR masking and serial bit extraction.
+2. **Copy without a branch per value (KEPT).** Copying a fixed 32-byte block (`[u8; 32]`) for `len <= 32` when 32 bytes remain in `src` and `dst_values` (falling back to exact `copy_from_slice` on the final tail) eliminated the 88% `memmove` bottleneck: **-80.7%** on `byte_array_short/read` (50.053 ms -> **9.660 ms**, 6.47 GiB/s), **-81.1%** on `byte_array_utf8/read` (32.729 ms -> **6.164 ms**, 10.14 GiB/s), and **-42.7%** on `byte_array_const/read`.
+3. **Dictionary entries in fixed slots (still open for dictionaries).** When a dictionary's strings are short, store each entry in a fixed-size slot beside its length. Materializing a row is then a fixed-size load at an index the page already gives, with no chain on the input at all. Most short strings in real files are dictionary-encoded, so this is the common case, not the plain page.
+4. **Decompress into the output and compact in place (REJECTED).** Measured in a full 6-round paired run (`ba-h4`) on `byte_array_short_lz4_raw/read_wide`: 30.393 ms vs 30.320 ms (+0.2% `~`, 0 faster / 0 slower). Unlike fixed-width columns (where direct decompression eliminates the decode pass altogether), `BYTE_ARRAY` still has to read every length prefix and shift every string byte, and the reused `scratch` buffer (~280 KiB/page) is already L2-resident.
 5. **Not doing the work.** Dictionary codes skip materialization altogether, and the `DELTA_LENGTH_BYTE_ARRAY` encoding (Step 4) stores lengths apart from bytes, so a page is one copy and one running sum. Parkay's writer should prefer it for strings it does not dictionary-encode; for files Parkay writes, the chain does not exist.
 
 Views into page bytes would avoid the copy too, and stay deferred as decided.
@@ -179,7 +177,7 @@ Views into page bytes would avoid the copy too, and stay deferred as decided.
 - **Fuzzing.** New targets for the page header and for column reads compared with arrow-rs.
 - **Benchmarks** (`benches/column.rs`, fixtures in `bench-support/src/columns.rs`) touch every output byte, report decoded bytes per second, and compare against arrow-rs and the floors in the cost sketch. A fixture is added with each piece of the reader.
 
-## Decided (2026-11-25, updated 2026-11-27)
+## Decided (2026-11-25, updated 2026-11-28)
 
 - Output buffers are byte slices.
 - Dependencies: `crc32fast`, `zstd`, `snap`, `lzzzz`, and `simdutf8`; as dev-dependencies, `arrow-array` with `arrow-buffer` (for the test that wraps the core's output as Arrow arrays).
@@ -188,3 +186,4 @@ Views into page bytes would avoid the copy too, and stay deferred as decided.
 - No threading in this phase.
 - `Request::with_data_page_encodings` stays a request of its own ([`docs/perf/data-page-encodings.md`](../perf/data-page-encodings.md)).
 - The cost of finding a page, about 40 ns, is left as it is until a profile of a realistic file shows it ([`docs/perf/column-read.md`](../perf/column-read.md)).
+- Short-string PLAIN decoding keeps 32-byte fixed-block copies (H2) and 8-wide constant-length guess-and-verify (H1a), and rejects SWAR zero-byte prefix scanning (H1b) and direct-to-output in-place compaction (H4) based on paired benchmarks ([`docs/perf/column-read.md`](../perf/column-read.md)).

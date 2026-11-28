@@ -1,7 +1,7 @@
 //! Data-page header validation, V1 nullable body framing, and definition-level
 //! classification.
 
-use super::chunk::ValueWidth;
+use super::chunk::ValueKind;
 use super::errors::{PageDecodeError, ReadError, Unsupported};
 use crate::kernel::{BitRleDecoder, PageLevels};
 use crate::metadata::Encoding;
@@ -135,7 +135,7 @@ pub(super) fn parse_data_page(
 pub(super) fn validate_page_header_sizes(
     header: &PageHeader,
     parsed: &ParsedPage,
-    value_width: ValueWidth,
+    value_kind: ValueKind,
     value_count_left: u64,
 ) -> Result<(), PageError> {
     if !parsed.compressed && header.compressed_size != header.uncompressed_size {
@@ -152,25 +152,50 @@ pub(super) fn validate_page_header_sizes(
     }
     match parsed.format {
         PageFormat::Required => {
-            // The decompressed page is the values and nothing else.
-            let expected = u64::from(parsed.value_count) * u64::from(value_width.bytes());
-            if expected != u64::from(header.uncompressed_size) {
-                return Err(PageError::ValuesSize {
-                    values: parsed.value_count,
-                    expected,
-                    found: header.uncompressed_size,
-                });
-            }
+            validate_all_valid_values_size(parsed.value_count, value_kind, header.uncompressed_size)
         }
         PageFormat::V1Nullable => {
             // V1 nullable page begins with a 4-byte definition-levels length prefix.
             if parsed.value_count > 0 && header.uncompressed_size < 4 {
                 return Err(PageError::LevelsInvalid);
             }
+            Ok(())
         }
         PageFormat::V2Nullable { def_levels_size } => {
             let values_bytes = header.uncompressed_size - def_levels_size;
-            validate_nullable_values_bounds(parsed.value_count, value_width, values_bytes)?;
+            validate_nullable_values_bounds(parsed.value_count, value_kind, values_bytes)
+        }
+    }
+}
+
+/// Checks `values_bytes` for a required or all-valid page of `value_count` rows.
+const fn validate_all_valid_values_size(
+    value_count: u32,
+    value_kind: ValueKind,
+    values_bytes: u32,
+) -> Result<(), PageError> {
+    match value_kind {
+        ValueKind::Fixed(value_width) => {
+            let expected = value_count as u64 * value_width.bytes() as u64;
+            if expected != values_bytes as u64 {
+                return Err(PageError::ValuesSize {
+                    values: value_count,
+                    expected,
+                    found: values_bytes,
+                });
+            }
+        }
+        ValueKind::ByteArray => {
+            // Every PLAIN BYTE_ARRAY value has a 4-byte length prefix; an empty page
+            // must have 0 bytes.
+            let min_size = value_count as u64 * 4;
+            if (value_count == 0 && values_bytes != 0) || (values_bytes as u64) < min_size {
+                return Err(PageError::ValuesSize {
+                    values: value_count,
+                    expected: min_size,
+                    found: values_bytes,
+                });
+            }
         }
     }
     Ok(())
@@ -199,27 +224,39 @@ pub(super) fn frame_v1_nullable_body(body: &[u8]) -> Result<PageLayout, PageErro
     })
 }
 
-/// Checks that `values_bytes` is a multiple of `value_width` and does not exceed
-/// `value_count * value_width`.
+/// Checks that `values_bytes` is compatible with `value_count` and `value_kind`.
 pub(super) fn validate_nullable_values_bounds(
     value_count: u32,
-    value_width: ValueWidth,
+    value_kind: ValueKind,
     values_bytes: u32,
 ) -> Result<(), PageError> {
-    let width = value_width.bytes();
-    let max_size = u64::from(value_count) * u64::from(width);
-    if !values_bytes.is_multiple_of(width) || u64::from(values_bytes) > max_size {
-        return Err(PageError::ValuesSize {
-            values: value_count,
-            expected: max_size,
-            found: values_bytes,
-        });
+    match value_kind {
+        ValueKind::Fixed(value_width) => {
+            let width = value_width.bytes();
+            let max_size = u64::from(value_count) * u64::from(width);
+            if !values_bytes.is_multiple_of(width) || u64::from(values_bytes) > max_size {
+                return Err(PageError::ValuesSize {
+                    values: value_count,
+                    expected: max_size,
+                    found: values_bytes,
+                });
+            }
+        }
+        ValueKind::ByteArray => {
+            if value_count == 0 && values_bytes != 0 {
+                return Err(PageError::ValuesSize {
+                    values: 0,
+                    expected: 0,
+                    found: values_bytes,
+                });
+            }
+        }
     }
     Ok(())
 }
 
-/// Classifies `levels_slice` and checks exact `values_bytes` equality for uniform
-/// (`AllValid` / `AllNull`) pages.
+/// Classifies `levels_slice` and checks `values_bytes` for uniform (`AllValid` /
+/// `AllNull`) pages.
 ///
 /// Callers must have already checked `values_bytes` via
 /// [`validate_nullable_values_bounds`] (done during header validation for V2 pages and
@@ -228,22 +265,12 @@ pub(super) fn classify_and_validate_levels(
     levels_slice: &[u8],
     values_bytes: u32,
     value_count: u32,
-    value_width: ValueWidth,
+    value_kind: ValueKind,
 ) -> Result<PageLevels, PageDecodeError> {
-    let width = value_width.bytes();
-    debug_assert!(values_bytes.is_multiple_of(width));
-    debug_assert!(u64::from(values_bytes) <= u64::from(value_count) * u64::from(width));
     let levels = BitRleDecoder::classify(levels_slice, value_count)?;
     match levels {
         PageLevels::AllValid => {
-            let expected = u64::from(value_count) * u64::from(width);
-            if u64::from(values_bytes) != expected {
-                return Err(PageDecodeError::Page(PageError::ValuesSize {
-                    values: value_count,
-                    expected,
-                    found: values_bytes,
-                }));
-            }
+            validate_all_valid_values_size(value_count, value_kind, values_bytes)?;
         }
         PageLevels::AllNull => {
             if values_bytes != 0 {

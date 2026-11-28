@@ -5,15 +5,18 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadOptions {
     verify_checksums: bool,
+    validate_utf8: bool,
 }
 
 impl ReadOptions {
     /// The default options: page CRC-32 checksums are verified whenever a page header
-    /// carries one.
+    /// carries one, and `BYTE_ARRAY` values are read as raw bytes without UTF-8
+    /// validation.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             verify_checksums: true,
+            validate_utf8: false,
         }
     }
 
@@ -31,6 +34,24 @@ impl ReadOptions {
     #[must_use]
     pub const fn verify_checksums(&self) -> bool {
         self.verify_checksums
+    }
+
+    /// Sets whether decoded `BYTE_ARRAY` values are validated as UTF-8.
+    ///
+    /// Off by default (raw binary). Turn this on when reading `UTF8` / `STRING` columns
+    /// so every decoded non-null value is checked with `simdutf8` and invalid UTF-8 fails
+    /// with [`ReadError::InvalidUtf8`](super::ReadError::InvalidUtf8). Ignored for
+    /// fixed-width columns.
+    #[must_use]
+    pub const fn with_validate_utf8(mut self, validate_utf8: bool) -> Self {
+        self.validate_utf8 = validate_utf8;
+        self
+    }
+
+    /// Whether decoded `BYTE_ARRAY` values are validated as UTF-8.
+    #[must_use]
+    pub const fn validate_utf8(&self) -> bool {
+        self.validate_utf8
     }
 }
 

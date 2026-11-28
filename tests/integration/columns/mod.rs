@@ -1,5 +1,6 @@
 //! Reading column chunks through Parkay's public API.
 
+mod byte_array;
 mod checksums;
 mod errors;
 mod nullable;

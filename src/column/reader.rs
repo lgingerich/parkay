@@ -1,11 +1,13 @@
 //! [`ColumnReader`]: decoding one column chunk into the caller's buffers.
 
-use super::chunk::{Chunk, ValueWidth};
+use super::chunk::{Chunk, ValueKind, ValueWidth};
 use super::errors::ReadError;
 use super::framing::{PageFormat, parse_data_page, validate_page_header_sizes};
 use super::options::ReadOptions;
 use super::output::{ChunkBytes, ColumnOutput, Progress, Stopped};
-use super::page::{ActivePage, PendingPage, PrepareContext, Prepared, ReadyPage, RowTarget};
+use super::page::{
+    ActivePage, ByteArrayTarget, PendingPage, PrepareContext, Prepared, ReadyPage, RowTarget,
+};
 use crate::kernel::fill_bits;
 use crate::limits::Limits;
 use crate::page::{Codec, Codecs, page_frame};
@@ -32,15 +34,17 @@ pub struct ColumnReader {
     chunk_end: u64,
     /// Values of the chunk in pages not yet started.
     value_count_left: u64,
-    /// Fixed byte width of one value in the current chunk, or `None` before
+    /// Physical value layout of the current chunk, or `None` before
     /// [`begin`](Self::begin) is called.
-    value_width: Option<ValueWidth>,
+    value_kind: Option<ValueKind>,
     /// Whether the current chunk is optional (`definition_level_max == 1`).
     nullable: bool,
     /// How the chunk's pages are compressed.
     codec: Codec,
     /// Whether page CRC-32 checksums are verified when headers carry them.
     verify_checksums: bool,
+    /// Whether decoded `BYTE_ARRAY` values are validated as UTF-8.
+    validate_utf8: bool,
     /// The limit a page's decompressed size is checked against.
     limits: Limits,
     /// Current non-empty data page being read or skipped, if any.
@@ -63,10 +67,11 @@ impl ColumnReader {
         self.position = range.start;
         self.chunk_end = range.end;
         self.value_count_left = chunk.value_count();
-        self.value_width = Some(chunk.value_width());
+        self.value_kind = Some(chunk.value_kind());
         self.nullable = chunk.nullable();
         self.codec = chunk.codec();
         self.verify_checksums = options.verify_checksums();
+        self.validate_utf8 = options.validate_utf8();
         self.limits = *limits;
         self.page = None;
     }
@@ -75,26 +80,29 @@ impl ColumnReader {
     /// crossing from page to page as needed.
     ///
     /// `bytes` must hold the same bytes of the file on every call for one chunk. The
-    /// call stops early, and says why, at the end of the chunk or when `bytes` does not
-    /// hold what comes next; the rows it wrote stay written.
+    /// call stops early, and says why, at the end of the chunk, when `bytes` does not
+    /// hold what comes next, or (for variable-width `BYTE_ARRAY` columns) when `output`'s
+    /// values buffer does not have room for the next string; the rows it wrote stay
+    /// written.
     ///
     /// When [`ReadOptions::verify_checksums`] is enabled (the default) and a page header
     /// carries a CRC-32 checksum, the page's stored bytes are verified once before any
     /// row of that page is decoded or copied into `output`.
     ///
-    /// A compressed page that the rest of the batch has room for and needs no post-decode
-    /// spreading (a required page, or an all-valid version 2 nullable page) is
-    /// decompressed straight into `output`. Any other is decompressed into the reader's
-    /// scratch and decoded out as it is asked for.
+    /// A compressed fixed-width page that the rest of the batch has room for and needs no
+    /// post-decode spreading (a required page, or an all-valid version 2 nullable page)
+    /// is decompressed straight into `output`. Any other is decompressed into the
+    /// reader's scratch and decoded out as it is asked for.
     ///
     /// # Errors
     ///
-    /// Returns an error if `output` lacks a validity buffer for a nullable column, if its
-    /// values or validity buffer cannot hold the rows asked for (in which case nothing is
-    /// read), or if a page is malformed, fails its checksum, or uses something Parkay
-    /// does not read yet. After a page error the chunk cannot be read further. The rows
-    /// `output` counts are as they were before the call, and the bytes of the buffers
-    /// past them may have been written to.
+    /// Returns an error if `output` lacks an offsets buffer for a `BYTE_ARRAY` column or
+    /// a validity buffer for a nullable column, if its buffers cannot hold the rows asked
+    /// for (in which case nothing is read), if a `BYTE_ARRAY` value contains invalid
+    /// UTF-8 when [`ReadOptions::validate_utf8`] is enabled, or if a page is malformed,
+    /// fails its checksum, or uses something Parkay does not read yet. After a page error
+    /// the chunk cannot be read further. The rows `output` counts are as they were before
+    /// the call, and the bytes of the buffers past them may have been written to.
     pub fn read(
         &mut self,
         bytes: ChunkBytes<'_>,
@@ -102,32 +110,75 @@ impl ColumnReader {
         output: &mut ColumnOutput<'_>,
         row_count: u32,
     ) -> Result<Progress, ReadError> {
-        let Some(value_width) = self.value_width else {
+        let Some(value_kind) = self.value_kind else {
             return Ok(empty_reader_progress(row_count));
         };
         let total_rows = u64::from(output.row_count) + u64::from(row_count);
         let mut validity = output.validity.as_deref_mut();
-        if validity.is_none() && self.nullable {
-            return Err(ReadError::ValidityMissing);
-        }
-        let out = slice_values_batch(output.values, output.row_count, row_count, value_width)?;
-        if let Some(validity) = validity.as_deref() {
-            check_validity_len(validity, total_rows)?;
-        }
-        // A required column's pages are all valid, so its validity (when the caller
-        // asks for one) is filled once for the whole batch after the pages are read.
-        // `read_pages` has this one call site so it inlines here (measured: `int32`).
-        let target = RowTarget {
-            values: out,
-            validity: if self.nullable {
-                validity.as_deref_mut()
-            } else {
-                None
-            },
-            bit_offset: output.row_count as usize,
-            row_count,
+        let (rows, nulls, bytes_written, stopped) = match value_kind {
+            ValueKind::Fixed(value_width) => {
+                if validity.is_none() && self.nullable {
+                    return Err(ReadError::ValidityMissing);
+                }
+                let out =
+                    slice_values_batch(output.values, output.row_count, row_count, value_width)?;
+                if let Some(validity) = validity.as_deref() {
+                    check_validity_len(validity, total_rows)?;
+                }
+                // A required column's pages are all valid, so its validity (when the
+                // caller asks for one) is filled once for the whole batch after the pages
+                // are read. `read_fixed_pages` has this one call site so it inlines here
+                // (measured: `int32`).
+                let target = RowTarget {
+                    values: out,
+                    validity: if self.nullable {
+                        validity.as_deref_mut()
+                    } else {
+                        None
+                    },
+                    bit_offset: output.row_count as usize,
+                    row_count,
+                };
+                let (rows, nulls, stopped) =
+                    self.read_fixed_pages(bytes, codecs, value_width, target)?;
+                (
+                    rows,
+                    nulls,
+                    u64::from(rows) * u64::from(value_width.bytes()),
+                    stopped,
+                )
+            }
+            ValueKind::ByteArray => {
+                let Some(offsets) = output.offsets.as_deref_mut() else {
+                    return Err(ReadError::OffsetsMissing);
+                };
+                if validity.is_none() && self.nullable {
+                    return Err(ReadError::ValidityMissing);
+                }
+                let out_offsets = slice_offsets_batch(offsets, output.row_count, row_count)?;
+                if let Some(validity) = validity.as_deref() {
+                    check_validity_len(validity, total_rows)?;
+                }
+                let (out_values, base_offset) =
+                    slice_byte_array_values(output.values, output.values_size);
+                let target = ByteArrayTarget {
+                    values: out_values,
+                    offsets: out_offsets,
+                    validity: if self.nullable {
+                        validity.as_deref_mut()
+                    } else {
+                        None
+                    },
+                    bit_offset: output.row_count as usize,
+                    base_offset,
+                    row_count,
+                    validate_utf8: self.validate_utf8,
+                };
+                let (rows, nulls, written, stopped) =
+                    self.read_byte_array_pages(bytes, codecs, target)?;
+                (rows, nulls, written as u64, stopped)
+            }
         };
-        let (rows, nulls, stopped) = self.read_pages(bytes, codecs, value_width, target)?;
         if !self.nullable
             && let Some(validity) = validity
         {
@@ -135,6 +186,7 @@ impl ColumnReader {
         }
         output.row_count += rows;
         output.null_count += nulls;
+        output.values_size += bytes_written;
         Ok(Progress {
             row_count: rows,
             null_count: nulls,
@@ -144,7 +196,7 @@ impl ColumnReader {
 
     /// Unified page-reading loop for required (`target.validity == None`) and nullable
     /// (`target.validity == Some`) PLAIN fixed-width columns.
-    fn read_pages(
+    fn read_fixed_pages(
         &mut self,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
@@ -169,7 +221,7 @@ impl ColumnReader {
             // batch cost about 1% of `int32` reads.
             let Some(page) = &mut self.page else {
                 // Started pages are taken from `self.page` on the next pass.
-                if let Some(stop) = self.next_page(bytes, value_width)? {
+                if let Some(stop) = self.next_page(bytes, ValueKind::Fixed(value_width))? {
                     break stop;
                 }
                 continue;
@@ -188,15 +240,19 @@ impl ColumnReader {
                     row_count: page.value_count,
                 });
                 let mut context = PrepareContext {
-                    value_width,
+                    value_kind: ValueKind::Fixed(value_width),
                     codec: self.codec,
                     codecs,
                     scratch: &mut self.scratch,
                 };
-                match page
-                    .pending
-                    .prepare_for_read(bytes, *page, &mut context, direct)?
-                {
+                match page.pending.prepare_for_read(
+                    bytes,
+                    page.offset,
+                    page.value_count,
+                    page.value_count_left,
+                    &mut context,
+                    direct,
+                )? {
                     Prepared::Ready(ready) => page.ready.insert(ready),
                     Prepared::Written => {
                         out = &mut out[row_bytes..];
@@ -219,7 +275,7 @@ impl ColumnReader {
                 row_count: wanted,
             };
             let valid = ready
-                .decode_rows(buf, page_target, value_width, page.value_count, is_page_end)
+                .decode_fixed_rows(buf, page_target, value_width, page.value_count, is_page_end)
                 .map_err(|err| err.into_read_error(page.offset))?;
             out = rest;
             rows += wanted;
@@ -233,14 +289,93 @@ impl ColumnReader {
         Ok((rows, nulls, stopped))
     }
 
+    /// Page-reading loop for required and nullable PLAIN `BYTE_ARRAY` columns.
+    fn read_byte_array_pages(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        codecs: &mut Codecs,
+        mut target: ByteArrayTarget<'_>,
+    ) -> Result<(u32, u32, usize, Stopped), ReadError> {
+        let mut rows = 0_u32;
+        let mut nulls = 0_u32;
+        let mut bytes_written = 0_usize;
+
+        let stopped = loop {
+            if rows == target.row_count {
+                break Stopped::Done;
+            }
+            let Some(page) = &mut self.page else {
+                if let Some(stop) = self.next_page(bytes, ValueKind::ByteArray)? {
+                    break stop;
+                }
+                continue;
+            };
+            let page_offset = page.offset;
+            let page_value_count = page.value_count;
+            let page_value_count_left = page.value_count_left;
+            let wanted = (target.row_count - rows).min(page_value_count_left);
+            let dst_bit_offset = target.bit_offset + rows as usize;
+            let is_page_end = wanted == page_value_count_left;
+            let mut context = PrepareContext {
+                value_kind: ValueKind::ByteArray,
+                codec: self.codec,
+                codecs,
+                scratch: &mut self.scratch,
+            };
+            let ready = match page.ensure_ready(bytes, &mut context)? {
+                Ok(ready) => ready,
+                Err(stop) => break stop,
+            };
+            let buf = match ready.buffer(bytes, &self.scratch) {
+                Ok(buf) => buf,
+                Err(stop) => break stop,
+            };
+            let (dest_offsets, rest_offsets) = target.offsets.split_at_mut(wanted as usize * 4);
+            let page_target = ByteArrayTarget {
+                values: &mut *target.values,
+                offsets: dest_offsets,
+                validity: target.validity.as_deref_mut(),
+                bit_offset: dst_bit_offset,
+                base_offset: target.base_offset,
+                row_count: wanted,
+                validate_utf8: target.validate_utf8,
+            };
+            let step = ready
+                .decode_byte_array_rows(
+                    buf,
+                    page_target,
+                    page_value_count,
+                    page_value_count_left,
+                    is_page_end,
+                )
+                .map_err(|err| err.into_read_error(page_offset))?;
+            rows += step.rows;
+            nulls += step.rows - step.valid;
+            bytes_written += step.bytes_written;
+            target.base_offset += u32::try_from(step.bytes_written).unwrap_or(0);
+            if let Some(needed) = step.output_full_needed {
+                page.value_count_left -= step.rows;
+                break Stopped::OutputFull { needed };
+            }
+            target.values = &mut target.values[step.bytes_written..];
+            target.offsets = rest_offsets;
+            if is_page_end {
+                self.page = None;
+            } else {
+                page.value_count_left -= step.rows;
+            }
+        };
+        Ok((rows, nulls, bytes_written, stopped))
+    }
+
     /// Passes over up to `row_count` rows without decoding them.
     ///
     /// A page that is skipped whole (or skipped to its end) is neither checksummed nor
     /// decompressed, so `bytes` need only hold its header. Skipping *partway* into a
-    /// nullable page decodes its definition levels so the dense values cursor lands at
-    /// the right value, which requires that page's stored bytes and decompresses it if
-    /// compressed. The call stops early, and says why, at the end of the chunk or when
-    /// `bytes` does not hold what comes next.
+    /// nullable page or a `BYTE_ARRAY` page decodes its definition levels and/or length
+    /// prefixes so the values cursor lands at the right value, which requires that page's
+    /// stored bytes and decompresses it if compressed. The call stops early, and says
+    /// why, at the end of the chunk or when `bytes` does not hold what comes next.
     ///
     /// # Errors
     ///
@@ -253,7 +388,7 @@ impl ColumnReader {
         codecs: &mut Codecs,
         row_count: u32,
     ) -> Result<Progress, ReadError> {
-        let Some(value_width) = self.value_width else {
+        let Some(value_kind) = self.value_kind else {
             return Ok(empty_reader_progress(row_count));
         };
         let mut rows = 0_u32;
@@ -263,7 +398,7 @@ impl ColumnReader {
                 break Stopped::Done;
             }
             let Some(page) = &mut self.page else {
-                if let Some(stop) = self.next_page(bytes, value_width)? {
+                if let Some(stop) = self.next_page(bytes, value_kind)? {
                     break stop;
                 }
                 continue;
@@ -277,34 +412,32 @@ impl ColumnReader {
                 rows += count;
                 continue;
             }
-            let ready = if let Some(ready) = &mut page.ready {
-                ready
-            } else {
-                let pending = page.pending;
-                if pending.format == PageFormat::Required {
-                    // Partial skip on a pending required page defers CRC verification and
-                    // decompression until a subsequent `read` touches the page.
-                    page.value_count_left -= count;
-                    rows += count;
-                    continue;
-                }
-                let Some(body) = pending.fetch_and_verify(bytes, page.offset)? else {
-                    break pending.missing_bytes();
-                };
-                let mut context = PrepareContext {
-                    value_width,
-                    codec: self.codec,
-                    codecs,
-                    scratch: &mut self.scratch,
-                };
-                let ready = pending
-                    .prepare_ready(body, *page, &mut context)
-                    .map_err(|err| err.into_read_error(page.offset))?;
-                page.ready.insert(ready)
+            if page.ready.is_none()
+                && matches!(value_kind, ValueKind::Fixed(_))
+                && page.pending.format == PageFormat::Required
+            {
+                // Partial skip on a pending fixed-width required page defers CRC
+                // verification and decompression until a subsequent `read` touches the
+                // page.
+                page.value_count_left -= count;
+                rows += count;
+                continue;
+            }
+            let page_offset = page.offset;
+            let page_value_count = page.value_count;
+            let mut context = PrepareContext {
+                value_kind,
+                codec: self.codec,
+                codecs,
+                scratch: &mut self.scratch,
+            };
+            let ready = match page.ensure_ready(bytes, &mut context)? {
+                Ok(ready) => ready,
+                Err(stop) => break stop,
             };
             if let Some(stop) = ready
-                .skip_rows(bytes, &self.scratch, count, value_width, page.value_count)
-                .map_err(|err| err.into_read_error(page.offset))?
+                .skip_rows(bytes, &self.scratch, count, value_kind, page_value_count)
+                .map_err(|err| err.into_read_error(page_offset))?
             {
                 break stop;
             }
@@ -327,7 +460,7 @@ impl ColumnReader {
     fn next_page(
         &mut self,
         bytes: ChunkBytes<'_>,
-        value_width: ValueWidth,
+        value_kind: ValueKind,
     ) -> Result<Option<Stopped>, ReadError> {
         // Bounded: each step returns, starts a page, or consumes a header (advancing
         // `self.position`).
@@ -335,7 +468,7 @@ impl ColumnReader {
             if self.value_count_left == 0 {
                 return Ok(Some(Stopped::ChunkEnd));
             }
-            if let Some(stop) = self.page_begin(bytes, value_width)? {
+            if let Some(stop) = self.page_begin(bytes, value_kind)? {
                 return Ok(Some(stop));
             }
         }
@@ -350,7 +483,7 @@ impl ColumnReader {
     fn page_begin(
         &mut self,
         bytes: ChunkBytes<'_>,
-        value_width: ValueWidth,
+        value_kind: ValueKind,
     ) -> Result<Option<Stopped>, ReadError> {
         debug_assert!(self.page.is_none());
         debug_assert!(self.position <= self.chunk_end);
@@ -380,7 +513,7 @@ impl ColumnReader {
             self.position = next_page_offset;
             return Ok(None);
         };
-        validate_page_header_sizes(&header, &parsed, value_width, self.value_count_left)
+        validate_page_header_sizes(&header, &parsed, value_kind, self.value_count_left)
             .map_err(page_error)?;
 
         self.position = next_page_offset;
@@ -400,9 +533,7 @@ impl ColumnReader {
         // pending-to-ready transition on every page of the plainest chunks (measured:
         // `int32_small_pages`).
         let ready = (crc.is_none() && !parsed.compressed && parsed.format == PageFormat::Required)
-            .then(|| {
-                ReadyPage::stored_required(body_offset, header.compressed_size, parsed.value_count)
-            });
+            .then(|| ReadyPage::stored_required(body_offset, header.compressed_size));
         self.page = Some(ActivePage {
             offset,
             value_count: parsed.value_count,
@@ -454,6 +585,46 @@ fn slice_values_batch(
     let batch_start = initial_row_count as usize * stride;
     let batch_size = row_count as usize * stride;
     Ok(&mut values[batch_start..batch_start + batch_size])
+}
+
+/// Slices the appendable tail of `values` starting at `values_size`, capped so 32-bit
+/// Arrow offsets never exceed `i32::MAX`, and returns `(append_slice, base_offset)`.
+fn slice_byte_array_values(values: &mut [u8], values_size: u64) -> (&mut [u8], u32) {
+    let max_append = (i32::MAX as u64).saturating_sub(values_size);
+    let values_len = values.len() as u64;
+    let (start, room) = if values_size < values_len {
+        let start = usize::try_from(values_size).unwrap_or(values.len());
+        let room = usize::try_from((values_len - values_size).min(max_append)).unwrap_or(0);
+        (start, room)
+    } else {
+        (values.len(), 0)
+    };
+    let base_offset = u32::try_from(values_size).unwrap_or(i32::MAX.cast_unsigned());
+    (&mut values[start..start + room], base_offset)
+}
+
+/// Validates that `offsets` can hold `(initial_row_count + row_count + 1) * 4` bytes
+/// (capped at `u32::MAX` total rows), initializes the leading `0` offset when
+/// `initial_row_count == 0`, and returns the mutable slice for the `row_count` ending
+/// offsets of this call.
+fn slice_offsets_batch(
+    offsets: &mut [u8],
+    initial_row_count: u32,
+    row_count: u32,
+) -> Result<&mut [u8], ReadError> {
+    let total_rows = u64::from(initial_row_count) + u64::from(row_count);
+    let needed = (total_rows + 1) * 4;
+    let max_offsets_bytes = (u64::from(u32::MAX) + 1) * 4;
+    let found = (offsets.len() as u64).min(max_offsets_bytes);
+    if needed > found {
+        return Err(ReadError::OffsetsTooSmall { needed, found });
+    }
+    if initial_row_count == 0 {
+        offsets[..4].copy_from_slice(&0_i32.to_le_bytes());
+    }
+    let batch_start = (initial_row_count as usize + 1) * 4;
+    let batch_size = row_count as usize * 4;
+    Ok(&mut offsets[batch_start..batch_start + batch_size])
 }
 
 /// Validates that `validity` has enough bits for `total_rows`.
@@ -526,10 +697,11 @@ mod tests {
             position: 0,
             chunk_end: chunk_len as u64,
             value_count_left: value_count,
-            value_width: Some(ValueWidth::Four),
+            value_kind: Some(ValueKind::Fixed(ValueWidth::Four)),
             nullable: false,
             codec,
             verify_checksums: true,
+            validate_utf8: false,
             limits: Limits::new(),
             page: None,
             scratch: Vec::new(),
@@ -620,9 +792,11 @@ mod tests {
         let mut batch = [0_u8; 16];
         let mut output = ColumnOutput {
             values: &mut batch,
+            offsets: None,
             validity: None,
             row_count: u32::MAX - 1,
             null_count: 0,
+            values_size: 0,
         };
         assert_eq!(
             reader.read(ChunkBytes::new(&[], 0), &mut codecs, &mut output, 2),
@@ -940,6 +1114,68 @@ mod tests {
             (4, Stopped::Done)
         );
         assert_eq!(full, &bad_prefix[usize::try_from(body_start).unwrap()..]);
+    }
+
+    #[test]
+    fn byte_array_trailing_bytes_in_page_are_rejected() {
+        // Two empty strings (8 bytes) in a page declaring 12 bytes of values.
+        let body = [0_u8; 12];
+        let mut chunk = v2_page_header(2, 12, 12, false, None);
+        chunk.extend_from_slice(&body);
+
+        let mut reader = reader_for_raw_chunk(chunk.len(), 2, Codec::Uncompressed);
+        reader.value_kind = Some(ValueKind::ByteArray);
+        let mut codecs = Codecs::new();
+        let mut values = [0_u8; 16];
+        let mut offsets = [0_u8; 12];
+        let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
+        assert_eq!(
+            reader.read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 2),
+            Err(ReadError::Page {
+                offset: 0,
+                source: PageError::ValuesSize {
+                    values: 2,
+                    expected: 8,
+                    found: 12,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn byte_array_32_bit_offset_cap_triggers_output_full() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&4_u32.to_le_bytes());
+        body.extend_from_slice(b"abcd");
+        let mut chunk = v2_page_header(1, 8, 8, false, None);
+        chunk.extend_from_slice(&body);
+
+        let mut reader = reader_for_raw_chunk(chunk.len(), 1, Codec::Uncompressed);
+        reader.value_kind = Some(ValueKind::ByteArray);
+        let mut codecs = Codecs::new();
+        // Simulate a batch already at `i32::MAX - 2` value bytes: only 2 bytes of 32-bit
+        // offset headroom remain, so a 4-byte string must trigger `Stopped::OutputFull`.
+        let mut values = [0_u8; 16];
+        let mut offsets = [0_u8; 12];
+        let mut output = ColumnOutput {
+            values: &mut values,
+            offsets: Some(&mut offsets),
+            validity: None,
+            row_count: 1,
+            null_count: 0,
+            values_size: (i32::MAX as u64) - 2,
+        };
+        let progress = reader
+            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 1)
+            .unwrap();
+        assert_eq!(
+            progress,
+            Progress {
+                row_count: 0,
+                null_count: 0,
+                stopped: Stopped::OutputFull { needed: 4 },
+            }
+        );
     }
 
     fn header_plus(header_len: u64, extra: usize) -> usize {

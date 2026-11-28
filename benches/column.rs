@@ -1,6 +1,7 @@
 //! Reading column chunks: from the bytes of each chunk of a column to values (and, for
-//! nullable columns, an Arrow validity bitmap and null count) in buffers the caller owns,
-//! beside arrow-rs doing the same and beside a plain copy.
+//! variable-width columns, 32-bit Arrow offsets; for nullable columns, an Arrow validity
+//! bitmap and null count) in buffers the caller owns, beside arrow-rs doing the same and
+//! beside a plain copy.
 //!
 //! Run with `cargo xtask bench --bench column`. The corpus is described in
 //! `bench-support/src/columns.rs`; groups are named `column_ENTRY`. Throughput is in
@@ -13,19 +14,22 @@
 //!
 //! Workloads, per corpus entry:
 //! - `read`: `ColumnReader::read`, chunk after chunk (default options: CRCs verified
-//!   when present).
+//!   when present, UTF-8 validation off).
 //! - `read_wide`: the same in batches of [`BATCH_ROW_COUNT_WIDE`] rows, which hold
 //!   several pages of the default size. A compressed page is then decompressed straight
 //!   into the batch; in `read` it goes through the reader's scratch first.
 //! - `read_no_crc`, `read_wide_no_crc`, on CRC-stamped entries: the same with
 //!   `ReadOptions::new().with_verify_checksums(false)`.
+//! - `read_utf8`, `read_wide_utf8`, on UTF-8 `BYTE_ARRAY` entries: the same with
+//!   `ReadOptions::new().with_validate_utf8(true)`.
 //! - `skip`: `ColumnReader::skip` over every row. Only page headers are read, so this
 //!   is what finding the pages costs.
 //! - `arrow_read`, `arrow_read_wide`, `arrow_skip`: arrow-rs's column reader doing the
 //!   same, with its file reader built outside the timed region. For nullable columns,
 //!   arrow-rs's low-level `read_records` decodes dense values and `Vec<i16>` definition
-//!   levels without spreading into Arrow slots or packing a validity bitmap. The
-//!   reference; `cargo xtask bench` runs them only with `--reference`.
+//!   levels without spreading into Arrow slots or packing a validity bitmap. For
+//!   `BYTE_ARRAY`, it fills `Vec<ByteArray>` without packing contiguous values + offsets.
+//!   The reference; `cargo xtask bench` runs them only with `--reference`.
 //! - `memcpy`: copy the decoded bytes, batch by batch, into the same reused buffer. The
 //!   floor: no reader can produce its output faster than it can be written. Saved with
 //!   `--reference`.
@@ -52,10 +56,10 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped};
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
+use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, PhysicalType, Request, open};
 use parquet::column::page::Page;
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
-use parquet::data_type::{DataType, Int32Type, Int64Type};
+use parquet::data_type::{ByteArrayType, DataType, Int32Type, Int64Type};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
 /// Rows per batch: the default of `DataFusion`, and small enough that the batch's buffer stays
@@ -73,14 +77,27 @@ enum CompressedCodec {
     Lz4Raw,
 }
 
+/// Reusable caller buffers for one batch of `batch_row_count` rows.
+struct BatchBuffers {
+    row_count: u32,
+    values: Vec<u8>,
+    offsets: Vec<u8>,
+    validity: Vec<u8>,
+}
+
 /// One corpus entry, prepared for every workload.
 struct Case<'a> {
     /// The whole file.
     file: &'a [u8],
     /// The one column's chunk in every row group.
     chunks: Vec<Chunk>,
-    /// Bytes one value takes.
-    value_size: usize,
+    /// Physical type of the column.
+    physical_type: PhysicalType,
+    /// Bytes one value takes for fixed-width columns; `None` for `BYTE_ARRAY`.
+    value_size: Option<usize>,
+    /// Generous bytes-per-row budget for `BYTE_ARRAY` value buffers so normal batches do
+    /// not churn `OutputFull`.
+    byte_array_bytes_per_row: usize,
     /// Whether the column is nullable (`definition_level_max == 1`).
     is_nullable: bool,
     /// The decoded bytes of every chunk, back to back: what `memcpy` copies.
@@ -108,46 +125,61 @@ impl<'a> Case<'a> {
                 Chunk::new(schema.column(0).unwrap(), facts.location(slot).unwrap()).unwrap()
             })
             .collect();
-        let value_size = chunks[0].value_size() as usize;
+        let physical_type = chunks[0].physical_type();
+        let value_size = chunks[0].value_size().map(|size| size as usize);
         let is_nullable = chunks[0].definition_level_max() > 0;
+        let total_rows: u64 = chunks.iter().map(Chunk::value_count).sum();
+        let avg_bytes_per_row =
+            usize::try_from((decoded_size as u64).div_ceil(total_rows.max(1))).unwrap();
+        let byte_array_bytes_per_row = (avg_bytes_per_row + 8).saturating_mul(3);
         let mut case = Self {
             file,
             chunks,
+            physical_type,
             value_size,
+            byte_array_bytes_per_row,
             is_nullable,
             values: Vec::new(),
             arrow: SerializedFileReader::new(Bytes::copy_from_slice(file)).unwrap(),
         };
         let mut reader = ColumnReader::new();
         let mut codecs = Codecs::new();
-        let mut batch = case.batch(BATCH_ROW_COUNT);
-        let mut validity = case.validity(BATCH_ROW_COUNT);
+        let mut buffers = case.buffers(BATCH_ROW_COUNT);
         let mut decoded_bytes = Vec::with_capacity(decoded_size);
         case.read(
             &mut reader,
             &mut codecs,
-            &mut batch,
-            &mut validity,
+            &mut buffers,
             ReadOptions::new(),
-            |decoded, _, _| decoded_bytes.extend_from_slice(decoded),
+            |decoded, _, _, _| decoded_bytes.extend_from_slice(decoded),
         );
         assert_eq!(decoded_bytes.len(), decoded_size);
         case.values = decoded_bytes;
         case
     }
 
-    /// A value buffer for one batch of `row_count` rows.
-    fn batch(&self, row_count: u32) -> Vec<u8> {
-        vec![0; row_count as usize * self.value_size]
-    }
-
-    /// A validity bitmap buffer for one batch of `row_count` rows (empty for required
-    /// columns).
-    fn validity(&self, row_count: u32) -> Vec<u8> {
-        if self.is_nullable {
-            vec![0; (row_count as usize).div_ceil(8)]
+    /// Reusable buffers for one batch of `row_count` rows.
+    fn buffers(&self, row_count: u32) -> BatchBuffers {
+        let rows = row_count as usize;
+        let values_len = match self.value_size {
+            Some(size) => rows * size,
+            None => (rows * self.byte_array_bytes_per_row).max(256 << 10),
+        };
+        let offsets_len = if self.value_size.is_none() {
+            (rows + 1) * 4
         } else {
-            Vec::new()
+            0
+        };
+        let validity_len = if self.is_nullable {
+            rows.div_ceil(8)
+        } else {
+            0
+        };
+        BatchBuffers {
+            row_count,
+            values: vec![0; values_len],
+            offsets: vec![0; offsets_len],
+            validity: vec![0; validity_len],
         }
     }
 
@@ -168,8 +200,10 @@ impl<'a> Case<'a> {
                     Page::DataPage {
                         buf, num_values, ..
                     } => {
-                        if !self.is_nullable {
-                            assert_eq!(buf.len(), num_values as usize * self.value_size);
+                        if !self.is_nullable
+                            && let Some(value_size) = self.value_size
+                        {
+                            assert_eq!(buf.len(), num_values as usize * value_size);
                         }
                         buf.as_ref().to_vec()
                     }
@@ -183,10 +217,9 @@ impl<'a> Case<'a> {
                     } => {
                         let start = (rep_levels_byte_len + def_levels_byte_len) as usize;
                         let dense = &buf.as_ref()[start..];
-                        assert_eq!(
-                            dense.len(),
-                            (num_values - num_nulls) as usize * self.value_size
-                        );
+                        if let Some(value_size) = self.value_size {
+                            assert_eq!(dense.len(), (num_values - num_nulls) as usize * value_size);
+                        }
                         dense.to_vec()
                     }
                     Page::DictionaryPage { .. } => panic!("unexpected dictionary page"),
@@ -198,43 +231,57 @@ impl<'a> Case<'a> {
         payloads
     }
 
-    /// Reads every chunk in batches that fill `batch` (and `validity` when nullable),
-    /// handing each batch's values, validity slice, and null count to `seen`.
+    /// Reads every chunk in batches into `buffers`, handing each batch's values, offsets
+    /// (for `BYTE_ARRAY`), validity slice, and null count to `seen`.
     fn read(
         &self,
         reader: &mut ColumnReader,
         codecs: &mut Codecs,
-        batch: &mut [u8],
-        validity: &mut [u8],
+        buffers: &mut BatchBuffers,
         options: ReadOptions,
-        mut seen: impl FnMut(&[u8], &[u8], u32),
+        mut seen: impl FnMut(&[u8], &[u8], &[u8], u32),
     ) {
         let bytes = ChunkBytes::new(self.file, 0);
-        let batch_row_count = u32::try_from(batch.len() / self.value_size).unwrap();
+        let batch_row_count = buffers.row_count;
         for chunk in &self.chunks {
             reader.begin(chunk, &Limits::new(), options);
             loop {
-                let mut output = if self.is_nullable {
-                    ColumnOutput::new(batch).with_validity(validity)
-                } else {
-                    ColumnOutput::new(batch)
-                };
+                let mut output = ColumnOutput::new(&mut buffers.values);
+                if self.value_size.is_none() {
+                    output = output.with_offsets(&mut buffers.offsets);
+                }
+                if self.is_nullable {
+                    output = output.with_validity(&mut buffers.validity);
+                }
                 let progress = reader
                     .read(bytes, codecs, &mut output, batch_row_count)
                     .unwrap();
                 let rows = progress.row_count() as usize;
+                let values_len = usize::try_from(output.values_size()).unwrap();
+                let offsets_len = if self.value_size.is_none() && rows > 0 {
+                    (rows + 1) * 4
+                } else {
+                    0
+                };
                 let valid_len = if self.is_nullable {
                     rows.div_ceil(8)
                 } else {
                     0
                 };
                 seen(
-                    &batch[..rows * self.value_size],
-                    &validity[..valid_len],
+                    &buffers.values[..values_len],
+                    &buffers.offsets[..offsets_len],
+                    &buffers.validity[..valid_len],
                     progress.null_count(),
                 );
                 match progress.stopped() {
                     Stopped::Done => {}
+                    Stopped::OutputFull { needed } => {
+                        let needed = needed as usize;
+                        if buffers.values.len() < needed {
+                            buffers.values.resize(needed, 0);
+                        }
+                    }
                     Stopped::ChunkEnd => break,
                     Stopped::MissingBytes { .. } => panic!("the whole file was given"),
                 }
@@ -281,23 +328,16 @@ impl<'a> Case<'a> {
             let mut column = get_typed_column_reader::<T>(self.arrow_column(row_group));
             loop {
                 values.clear();
-                if self.is_nullable {
+                let defs = self.is_nullable.then(|| {
                     def_levels.clear();
-                    let (records, _, _) = column
-                        .read_records(batch_row_count as usize, Some(def_levels), None, values)
-                        .unwrap();
-                    black_box((&*values, &*def_levels));
-                    if records == 0 {
-                        break;
-                    }
-                } else {
-                    let (records, _, _) = column
-                        .read_records(batch_row_count as usize, None, None, values)
-                        .unwrap();
-                    black_box(&*values);
-                    if records == 0 {
-                        break;
-                    }
+                    &mut *def_levels
+                });
+                let (records, _, _) = column
+                    .read_records(batch_row_count as usize, defs, None, values)
+                    .unwrap();
+                black_box((&*values, &*def_levels));
+                if records == 0 {
+                    break;
                 }
             }
         }
@@ -385,6 +425,42 @@ fn bench_decompress<'a>(
     });
 }
 
+fn bench_read_variant<'a>(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    name: impl Into<String>,
+    case: impl Fn() -> &'a Case<'a>,
+    batch_row_count: u32,
+    options: ReadOptions,
+) {
+    group.bench_function(name, |b| {
+        let case = case();
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        let mut buffers = case.buffers(batch_row_count);
+        b.iter(|| {
+            case.read(
+                &mut reader,
+                &mut codecs,
+                &mut buffers,
+                options,
+                |decoded, offsets, valid_bits, null_count| {
+                    black_box((decoded, offsets, valid_bits, null_count));
+                },
+            );
+        });
+    });
+}
+
+fn bench_arrow_read<T: DataType>(
+    b: &mut criterion::Bencher<'_>,
+    case: &Case<'_>,
+    batch_row_count: u32,
+) {
+    let mut values = Vec::new();
+    let mut def_levels = Vec::new();
+    b.iter(|| case.arrow_read::<T>(&mut values, &mut def_levels, batch_row_count));
+}
+
 fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
     // Written and prepared on the first benchmark that runs, so `--list` and filtered
     // runs build only the entries they touch.
@@ -398,60 +474,42 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
         ("read", BATCH_ROW_COUNT),
         ("read_wide", BATCH_ROW_COUNT_WIDE),
     ] {
-        group.bench_function(workload, |b| {
-            let case = case();
-            let mut reader = ColumnReader::new();
-            let mut codecs = Codecs::new();
-            let mut batch = case.batch(batch_row_count);
-            let mut validity = case.validity(batch_row_count);
-            b.iter(|| {
-                case.read(
-                    &mut reader,
-                    &mut codecs,
-                    &mut batch,
-                    &mut validity,
-                    ReadOptions::new(),
-                    |decoded, valid_bits, null_count| {
-                        black_box((decoded, valid_bits, null_count));
-                    },
-                );
-            });
-        });
+        bench_read_variant(
+            &mut group,
+            workload,
+            case,
+            batch_row_count,
+            ReadOptions::new(),
+        );
         if fixture.has_crc {
             let no_crc = ReadOptions::new().with_verify_checksums(false);
-            group.bench_function(format!("{workload}_no_crc"), |b| {
-                let case = case();
-                let mut reader = ColumnReader::new();
-                let mut codecs = Codecs::new();
-                let mut batch = case.batch(batch_row_count);
-                let mut validity = case.validity(batch_row_count);
-                b.iter(|| {
-                    case.read(
-                        &mut reader,
-                        &mut codecs,
-                        &mut batch,
-                        &mut validity,
-                        no_crc,
-                        |decoded, valid_bits, null_count| {
-                            black_box((decoded, valid_bits, null_count));
-                        },
-                    );
-                });
-            });
+            bench_read_variant(
+                &mut group,
+                format!("{workload}_no_crc"),
+                case,
+                batch_row_count,
+                no_crc,
+            );
+        }
+        if fixture.bench_utf8 {
+            let utf8 = ReadOptions::new().with_validate_utf8(true);
+            bench_read_variant(
+                &mut group,
+                format!("{workload}_utf8"),
+                case,
+                batch_row_count,
+                utf8,
+            );
         }
         group.bench_function(format!("arrow_{workload}"), |b| {
             let case = case();
-            let mut def_levels = Vec::new();
-            if case.value_size == 4 {
-                let mut values = Vec::new();
-                b.iter(|| {
-                    case.arrow_read::<Int32Type>(&mut values, &mut def_levels, batch_row_count);
-                });
-            } else {
-                let mut values = Vec::new();
-                b.iter(|| {
-                    case.arrow_read::<Int64Type>(&mut values, &mut def_levels, batch_row_count);
-                });
+            match case.physical_type {
+                PhysicalType::Int32 => bench_arrow_read::<Int32Type>(b, case, batch_row_count),
+                PhysicalType::Int64 => bench_arrow_read::<Int64Type>(b, case, batch_row_count),
+                PhysicalType::ByteArray => {
+                    bench_arrow_read::<ByteArrayType>(b, case, batch_row_count);
+                }
+                other => panic!("unexpected benchmark physical type {other:?}"),
             }
         });
     }
@@ -463,16 +521,17 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
     });
     group.bench_function("arrow_skip", |b| {
         let case = case();
-        if case.value_size == 4 {
-            b.iter(|| black_box(case.arrow_skip::<Int32Type>()));
-        } else {
-            b.iter(|| black_box(case.arrow_skip::<Int64Type>()));
+        match case.physical_type {
+            PhysicalType::Int32 => b.iter(|| black_box(case.arrow_skip::<Int32Type>())),
+            PhysicalType::Int64 => b.iter(|| black_box(case.arrow_skip::<Int64Type>())),
+            PhysicalType::ByteArray => b.iter(|| black_box(case.arrow_skip::<ByteArrayType>())),
+            other => panic!("unexpected benchmark physical type {other:?}"),
         }
     });
     bench_decompress(&mut group, case, fixture.codec);
     group.bench_function("memcpy", |b| {
         let case = case();
-        let mut batch = case.batch(BATCH_ROW_COUNT);
+        let mut batch = case.buffers(BATCH_ROW_COUNT).values;
         b.iter(|| {
             for decoded in black_box(case.values.as_slice()).chunks(batch.len()) {
                 batch[..decoded.len()].copy_from_slice(decoded);

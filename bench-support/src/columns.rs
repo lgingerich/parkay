@@ -3,14 +3,14 @@
 //!
 //! Each entry is one file with one column, shaped to bring out one cost of reading a
 //! column chunk. Entries are added as the reader learns to read more: required and
-//! nullable flat fixed-width columns stored PLAIN, V1 and V2 data pages, uncompressed or
-//! compressed with Snappy, Zstd, or LZ4 raw, with or without per-page CRC-32 checksums,
-//! which is what `parkay::column` reads.
+//! nullable flat fixed-width and `BYTE_ARRAY` columns stored PLAIN, V1 and V2 data
+//! pages, uncompressed or compressed with Snappy, Zstd, or LZ4 raw, with or without
+//! per-page CRC-32 checksums, which is what `parkay::column` reads.
 
 use std::sync::Arc;
 
 use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::data_type::{DataType, Int32Type, Int64Type};
+use parquet::data_type::{ByteArray, ByteArrayType, DataType, Int32Type, Int64Type};
 use parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
 use parquet::file::properties::{
     EnabledStatistics, WriterProperties, WriterPropertiesBuilder, WriterVersion,
@@ -55,6 +55,8 @@ pub struct ColumnFixture {
     pub codec: FixtureCodec,
     /// Whether every data page header carries a valid IEEE CRC-32 checksum.
     pub has_crc: bool,
+    /// Whether to also benchmark UTF-8 validation (`read_utf8`) on this entry.
+    pub bench_utf8: bool,
     write: fn() -> Vec<u8>,
 }
 
@@ -82,6 +84,24 @@ fn fixture(
         values_size: VALUES_SIZE,
         codec,
         has_crc,
+        bench_utf8: false,
+        write,
+    }
+}
+
+fn byte_array_fixture(
+    name: &'static str,
+    values_size: usize,
+    codec: FixtureCodec,
+    bench_utf8: bool,
+    write: fn() -> Vec<u8>,
+) -> ColumnFixture {
+    ColumnFixture {
+        name,
+        values_size,
+        codec,
+        has_crc: false,
+        bench_utf8,
         write,
     }
 }
@@ -121,6 +141,18 @@ fn fixture(
 /// - `int32_nullable_v2_half`: optional 4-byte values, V2 uncompressed, ~50% random nulls.
 /// - `int32_nullable_v2_lz4_raw`: optional 4-byte repeating values, V2 LZ4 raw, ~50%
 ///   random nulls (uncompressed V2 definition levels + LZ4-compressed dense values).
+/// - `byte_array_short`: required variable-length short ASCII strings (4..=16 bytes,
+///   mean 10), PLAIN uncompressed. Exercises the lengths-chain walk and UTF-8 validation.
+/// - `byte_array_const`: required constant-length 10-byte ASCII strings (ISO-date style),
+///   PLAIN uncompressed. Exercises constant-length guess-and-verify.
+/// - `byte_array_long`: required longer ASCII strings (64..=256 bytes, mean 160), PLAIN
+///   uncompressed. Tests the copy floor and UTF-8 validation on longer strings.
+/// - `byte_array_utf8`: required multi-byte UTF-8 strings (8..=24 bytes, mixed 1–4 byte
+///   code points), PLAIN uncompressed. Exercises non-ASCII `simdutf8` + boundary check.
+/// - `byte_array_nullable_half`: optional variable-length short ASCII strings (4..=16
+///   bytes), V1 uncompressed, ~50% random nulls.
+/// - `byte_array_short_lz4_raw`: required short ASCII strings drawn from a repeating pool
+///   (4..=16 bytes), PLAIN LZ4 raw. Tests compressed byte-array decoding.
 #[must_use]
 pub fn column_fixtures() -> Vec<ColumnFixture> {
     vec![
@@ -169,6 +201,7 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     .into_iter()
     .chain(crc_column_fixtures())
     .chain(nullable_column_fixtures())
+    .chain(byte_array_column_fixtures())
     .collect()
 }
 
@@ -288,15 +321,93 @@ fn nullable_column_fixtures() -> [ColumnFixture; 7] {
     ]
 }
 
+const CONST_STRING_LEN: usize = 10;
+const CONST_VALUES_SIZE: usize = (VALUES_SIZE / CONST_STRING_LEN) * CONST_STRING_LEN;
+
+fn byte_array_column_fixtures() -> [ColumnFixture; 6] {
+    [
+        byte_array_fixture(
+            "byte_array_short",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            true,
+            || {
+                let values = ascii_byte_arrays(4, 16, VALUES_SIZE);
+                write::<ByteArrayType>("required binary a (UTF8)", &values, None, properties())
+            },
+        ),
+        byte_array_fixture(
+            "byte_array_const",
+            CONST_VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let values = const_ascii_byte_arrays(CONST_STRING_LEN, CONST_VALUES_SIZE);
+                write::<ByteArrayType>("required binary a (UTF8)", &values, None, properties())
+            },
+        ),
+        byte_array_fixture(
+            "byte_array_long",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            true,
+            || {
+                let values = ascii_byte_arrays(64, 256, VALUES_SIZE);
+                write::<ByteArrayType>("required binary a (UTF8)", &values, None, properties())
+            },
+        ),
+        byte_array_fixture(
+            "byte_array_utf8",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            true,
+            || {
+                let values = multibyte_utf8_byte_arrays(VALUES_SIZE);
+                write::<ByteArrayType>("required binary a (UTF8)", &values, None, properties())
+            },
+        ),
+        byte_array_fixture(
+            "byte_array_nullable_half",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let values = ascii_byte_arrays(4, 16, VALUES_SIZE);
+                let def = null_mask_with_valid_count(values.len(), 50);
+                write::<ByteArrayType>(
+                    "optional binary a (UTF8)",
+                    &values,
+                    Some(&def),
+                    properties(),
+                )
+            },
+        ),
+        byte_array_fixture(
+            "byte_array_short_lz4_raw",
+            VALUES_SIZE,
+            FixtureCodec::Lz4Raw,
+            false,
+            || {
+                let values = pooled_short_ascii_byte_arrays(VALUES_SIZE);
+                let props = properties().set_compression(Compression::LZ4_RAW);
+                write::<ByteArrayType>("required binary a (UTF8)", &values, None, props)
+            },
+        ),
+    ]
+}
+
+/// Advances a 64-bit LCG state and returns the mixed output word.
+fn next_lcg(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *state ^ (*state >> 29)
+}
+
 /// Repeatable LCG output sequence seeded with `seed`.
 fn lcg_sequence(count: usize, seed: u64) -> impl Iterator<Item = u64> {
     let mut state = seed;
-    (0..count).map(move |_| {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        state ^ (state >> 29)
-    })
+    (0..count).map(move |_| next_lcg(&mut state))
 }
 
 /// Repeatable definition levels (`0` = null, `1` = valid) with approximately
@@ -310,11 +421,155 @@ fn null_mask(count: usize, null_percent: u8) -> Vec<i16> {
     }
     let threshold = (u32::from(null_percent) * 65_536) / 100;
     lcg_sequence(count, 0xD1B5_4A32_D192_ED03_u64)
-        .map(|word| {
-            let sample = u32::from((word & 0xFFFF) as u16);
-            i16::from(sample >= threshold)
-        })
+        .map(|word| i16::from(u32::from((word & 0xFFFF) as u16) >= threshold))
         .collect()
+}
+
+/// Repeatable definition levels (`0` = null, `1` = valid) with approximately
+/// `null_percent` percent nulls and **exactly** `valid_count` ones, so every dense value
+/// in a pre-sized `BYTE_ARRAY` slice is consumed cleanly.
+fn null_mask_with_valid_count(valid_count: usize, null_percent: u8) -> Vec<i16> {
+    let threshold = (u32::from(null_percent) * 65_536) / 100;
+    let mut def = Vec::with_capacity(valid_count.saturating_mul(2));
+    let mut state = 0xD1B5_4A32_D192_ED03_u64;
+    let mut valid_seen = 0_usize;
+    while valid_seen < valid_count {
+        let is_valid = u32::from((next_lcg(&mut state) & 0xFFFF) as u16) >= threshold;
+        def.push(i16::from(is_valid));
+        valid_seen += usize::from(is_valid);
+    }
+    def
+}
+
+/// Repeatable printable ASCII byte arrays whose lengths vary uniformly across
+/// `min_len..=max_len`, totaling exactly `total_bytes` of string data.
+fn ascii_byte_arrays(min_len: usize, max_len: usize, total_bytes: usize) -> Vec<ByteArray> {
+    const ALPHABET: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+    let span = (max_len - min_len + 1) as u64;
+    let mean = usize::midpoint(min_len, max_len);
+    let mut backing = vec![0_u8; total_bytes];
+    let mut state = 0x517C_C1B7_2722_0A95_u64;
+    for chunk in backing.chunks_mut(8) {
+        let mut w = next_lcg(&mut state);
+        for slot in chunk {
+            *slot = ALPHABET[usize::from((w & 63) as u8)];
+            w >>= 6;
+        }
+    }
+    let backing = ByteArray::from(backing);
+    let mut out = Vec::with_capacity(total_bytes / mean.max(1) + 1);
+    let mut len_state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut pos = 0_usize;
+    while pos < total_bytes {
+        let want = min_len + usize::try_from(next_lcg(&mut len_state) % span).unwrap_or(0);
+        let len = want.min(total_bytes - pos);
+        out.push(backing.slice(pos, len));
+        pos += len;
+    }
+    out
+}
+
+/// Repeatable constant-length `len`-byte ASCII strings (ISO-date style `YYYY-MM-DD`),
+/// totaling `total_bytes` (must be a multiple of `len`).
+fn const_ascii_byte_arrays(len: usize, total_bytes: usize) -> Vec<ByteArray> {
+    assert_eq!(total_bytes % len, 0);
+    let count = total_bytes / len;
+    let mut backing = Vec::with_capacity(total_bytes);
+    let mut state = 0xA076_1D64_78BD_642F_u64;
+    for _ in 0..count {
+        let word = next_lcg(&mut state);
+        let year = 2000 + (word % 30) as u32;
+        let month = 1 + ((word >> 8) % 12) as u32;
+        let day = 1 + ((word >> 16) % 28) as u32;
+        let date = [
+            b'0' + ((year / 1000) % 10) as u8,
+            b'0' + ((year / 100) % 10) as u8,
+            b'0' + ((year / 10) % 10) as u8,
+            b'0' + (year % 10) as u8,
+            b'-',
+            b'0' + ((month / 10) % 10) as u8,
+            b'0' + (month % 10) as u8,
+            b'-',
+            b'0' + ((day / 10) % 10) as u8,
+            b'0' + (day % 10) as u8,
+        ];
+        backing.extend_from_slice(&date[..len]);
+    }
+    let backing = ByteArray::from(backing);
+    (0..count).map(|i| backing.slice(i * len, len)).collect()
+}
+
+/// Repeatable multi-byte UTF-8 strings (mixed 1-, 2-, 3-, and 4-byte code points)
+/// totaling exactly `total_bytes` of valid UTF-8 string data.
+fn multibyte_utf8_byte_arrays(total_bytes: usize) -> Vec<ByteArray> {
+    // 16 distinct valid UTF-8 strings (8..=24 bytes) mixing ASCII, Latin, Greek, CJK, and emoji.
+    const POOL: [&str; 16] = [
+        "café_résumé",
+        "München_2026",
+        "Ελλάδα_αβγ",
+        "東京タワー_01",
+        "日本語テキスト",
+        "rust🦀parkay",
+        "naïve_façade",
+        "Привет_мир!",
+        "한국어_문자열",
+        "crème_brûlée",
+        "🚀fast_read⚡",
+        "São_Paulo_BR",
+        "Zürich_CH_80",
+        "αβγδεζηθ",
+        "データ分析処理",
+        "über_straße!",
+    ];
+    let pool_bytes: Vec<ByteArray> = POOL.iter().map(|&s| ByteArray::from(s)).collect();
+    let mut out = Vec::with_capacity(total_bytes / 14 + 1);
+    let mut state = 0x2545_F491_4F6C_DD1D_u64;
+    let mut pos = 0_usize;
+    while pos < total_bytes {
+        let word = next_lcg(&mut state);
+        let rem = total_bytes - pos;
+        let pick = &pool_bytes[usize::from((word & 15) as u8)];
+        if pick.len() <= rem {
+            out.push(pick.clone());
+            pos += pick.len();
+        } else {
+            // Pad the final string with ASCII 'a' so total_bytes is exact and valid UTF-8.
+            out.push(ByteArray::from(vec![b'a'; rem]));
+            pos = total_bytes;
+        }
+    }
+    out
+}
+
+/// Repeatable short ASCII strings (4..=16 bytes) drawn from a 64-entry pool with short
+/// runs, so LZ4 achieves realistic compression on a PLAIN byte-array column.
+fn pooled_short_ascii_byte_arrays(total_bytes: usize) -> Vec<ByteArray> {
+    let pool: Vec<ByteArray> = ascii_byte_arrays(4, 16, 4096)
+        .into_iter()
+        .take(64)
+        .collect();
+    let mut out = Vec::with_capacity(total_bytes / 10 + 1);
+    let mut state = 0x94D0_49BB_1331_11EB_u64;
+    let mut pos = 0_usize;
+    while pos < total_bytes {
+        let word = next_lcg(&mut state);
+        let pick = &pool[usize::from((word & 63) as u8)];
+        let run = usize::from(((word >> 8) & 3) as u8) + 1;
+        for _ in 0..run {
+            let rem = total_bytes - pos;
+            if rem == 0 {
+                break;
+            }
+            if pick.len() <= rem {
+                out.push(pick.clone());
+                pos += pick.len();
+            } else {
+                out.push(pick.slice(0, rem));
+                pos = total_bytes;
+            }
+        }
+    }
+    out
 }
 
 /// Values from a set of 64, each repeated between one and eight times: the kind of

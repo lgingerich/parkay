@@ -6,7 +6,7 @@ use super::errors::{ChunkError, Unsupported};
 use crate::metadata::{Location, Node, PhysicalType};
 use crate::page::Codec;
 
-/// Fixed byte width of one PLAIN value for the physical types Parkay reads.
+/// Fixed byte width of one PLAIN value for fixed-width physical types Parkay reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ValueWidth {
     /// 4-byte fixed width (`INT32`, `FLOAT`).
@@ -36,6 +36,15 @@ impl ValueWidth {
     }
 }
 
+/// Physical value layout of a supported column chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ValueKind {
+    /// Fixed-width little-endian values (`INT32`, `FLOAT`, `INT64`, `DOUBLE`).
+    Fixed(ValueWidth),
+    /// Variable-width byte arrays (`BYTE_ARRAY`, 4-byte length prefix per PLAIN value).
+    ByteArray,
+}
+
 /// One column chunk to read: where its bytes are and what they hold.
 ///
 /// Built from the column's schema node and the chunk's [`Location`], and holding copies
@@ -45,7 +54,8 @@ pub struct Chunk {
     start: u64,
     size: u64,
     value_count: u64,
-    value_width: ValueWidth,
+    physical_type: PhysicalType,
+    value_kind: ValueKind,
     nullable: bool,
     codec: Codec,
 }
@@ -67,13 +77,11 @@ impl Chunk {
         if column.repetition_level_max() > 0 || column.definition_level_max() > 1 {
             return Err(ChunkError::Unsupported(Unsupported::Nested));
         }
-        let value_width = match physical_type {
-            PhysicalType::Int32 | PhysicalType::Float => ValueWidth::Four,
-            PhysicalType::Int64 | PhysicalType::Double => ValueWidth::Eight,
-            PhysicalType::Boolean
-            | PhysicalType::Int96
-            | PhysicalType::ByteArray
-            | PhysicalType::FixedLenByteArray => {
+        let value_kind = match physical_type {
+            PhysicalType::Int32 | PhysicalType::Float => ValueKind::Fixed(ValueWidth::Four),
+            PhysicalType::Int64 | PhysicalType::Double => ValueKind::Fixed(ValueWidth::Eight),
+            PhysicalType::ByteArray => ValueKind::ByteArray,
+            PhysicalType::Boolean | PhysicalType::Int96 | PhysicalType::FixedLenByteArray => {
                 return Err(ChunkError::Unsupported(Unsupported::PhysicalType(
                     physical_type,
                 )));
@@ -88,7 +96,8 @@ impl Chunk {
             start: location.start(),
             size: location.compressed_size(),
             value_count: location.value_count(),
-            value_width,
+            physical_type,
+            value_kind,
             nullable: column.definition_level_max() > 0,
             codec,
         })
@@ -99,9 +108,9 @@ impl Chunk {
         self.codec
     }
 
-    /// Fixed byte width of one value in this chunk.
-    pub(super) const fn value_width(&self) -> ValueWidth {
-        self.value_width
+    /// Physical layout of values in this chunk.
+    pub(super) const fn value_kind(&self) -> ValueKind {
+        self.value_kind
     }
 
     /// Whether this chunk is optional (`definition_level_max == 1`).
@@ -125,10 +134,20 @@ impl Chunk {
         self.value_count
     }
 
-    /// The bytes one value takes in the output.
+    /// The column's Parquet physical type.
     #[must_use]
-    pub const fn value_size(&self) -> u32 {
-        self.value_width.bytes()
+    pub const fn physical_type(&self) -> PhysicalType {
+        self.physical_type
+    }
+
+    /// The bytes one value takes in the output for fixed-width columns, or `None` for
+    /// variable-width (`BYTE_ARRAY`) columns.
+    #[must_use]
+    pub const fn value_size(&self) -> Option<u32> {
+        match self.value_kind {
+            ValueKind::Fixed(width) => Some(width.bytes()),
+            ValueKind::ByteArray => None,
+        }
     }
 
     /// The column's maximum definition level: `0` for a required flat column, `1` for an

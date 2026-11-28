@@ -68,6 +68,13 @@ pub enum ReadError {
         /// What is wrong with the levels stream.
         source: RleError,
     },
+    /// A `BYTE_ARRAY` page contains invalid UTF-8 when
+    /// [`ReadOptions::validate_utf8`](super::ReadOptions::validate_utf8) is enabled.
+    #[error("the page at byte {offset} of the file contains invalid UTF-8")]
+    InvalidUtf8 {
+        /// Offset in the file of the page's header.
+        offset: u64,
+    },
     /// A page uses something Parkay does not read yet.
     #[error("the page at byte {offset} of the file uses {feature}, which is not supported")]
     Unsupported {
@@ -88,6 +95,19 @@ pub enum ReadError {
         /// Bytes the buffer must hold for the rows already in it and the rows asked for.
         needed: u64,
         /// Bytes the buffer holds.
+        found: u64,
+    },
+    /// The column is variable-width (`BYTE_ARRAY`) and no offsets buffer was passed in
+    /// [`ColumnOutput`](super::ColumnOutput).
+    #[error("a variable-width column requires an offsets buffer")]
+    OffsetsMissing,
+    /// The output's offsets buffer cannot hold the rows asked for.
+    #[error("the offsets buffer holds {found} bytes, and the rows asked for need {needed}")]
+    OffsetsTooSmall {
+        /// Bytes the offsets buffer must hold for the rows already in it and the rows
+        /// asked for (`(rows + 1) * 4`).
+        needed: u64,
+        /// Bytes the offsets buffer holds.
         found: u64,
     },
     /// The column is nullable and no validity buffer was passed in
@@ -113,6 +133,8 @@ pub(super) enum PageDecodeError {
     Page(PageError),
     /// Malformed RLE/bit-packed hybrid definition levels.
     Rle(RleError),
+    /// Invalid UTF-8 in a decoded `BYTE_ARRAY` value.
+    InvalidUtf8,
 }
 
 impl From<PageError> for PageDecodeError {
@@ -134,6 +156,7 @@ impl PageDecodeError {
         match self {
             Self::Page(source) => ReadError::Page { offset, source },
             Self::Rle(source) => ReadError::Rle { offset, source },
+            Self::InvalidUtf8 => ReadError::InvalidUtf8 { offset },
         }
     }
 }

@@ -3,14 +3,18 @@
 
 use std::ops::Range;
 
-use super::chunk::ValueWidth;
+use super::chunk::{ValueKind, ValueWidth};
 use super::errors::{PageDecodeError, ReadError};
 use super::framing::{
     PageFormat, PageLayout, classify_and_validate_levels, frame_v1_nullable_body,
     validate_nullable_values_bounds,
 };
 use super::output::{ChunkBytes, Stopped};
-use crate::kernel::{PageLevels, fill_bits, spread_values};
+use crate::kernel::{
+    ByteArrayDecoded, ByteArrayTruncated, PageLevels, ValidityWindow, decode_plain_byte_arrays,
+    decode_plain_byte_arrays_nullable, fill_bits, fill_offsets, skip_plain_byte_arrays,
+    spread_values, validate_utf8_byte_arrays,
+};
 use crate::page::{Codec, Codecs, PageError, verify_checksum};
 
 /// Where a prepared page's decoded buffer lives.
@@ -45,18 +49,38 @@ impl PageStorage {
 /// Chunk-level format parameters and reusable decompression resources needed to prepare
 /// a pending page.
 pub(super) struct PrepareContext<'a> {
-    pub(super) value_width: ValueWidth,
+    pub(super) value_kind: ValueKind,
     pub(super) codec: Codec,
     pub(super) codecs: &'a mut Codecs,
     pub(super) scratch: &'a mut Vec<u8>,
 }
 
-/// Caller's output slice and optional validity bitmap for one decode step.
+/// Caller's output slice and optional validity bitmap for one fixed-width decode step.
 pub(super) struct RowTarget<'a> {
     pub(super) values: &'a mut [u8],
     pub(super) validity: Option<&'a mut [u8]>,
     pub(super) bit_offset: usize,
     pub(super) row_count: u32,
+}
+
+/// Caller's output buffers for one `BYTE_ARRAY` decode step.
+pub(super) struct ByteArrayTarget<'a> {
+    pub(super) values: &'a mut [u8],
+    pub(super) offsets: &'a mut [u8],
+    pub(super) validity: Option<&'a mut [u8]>,
+    pub(super) bit_offset: usize,
+    pub(super) base_offset: u32,
+    pub(super) row_count: u32,
+    pub(super) validate_utf8: bool,
+}
+
+/// Result of decoding a slice of rows from a `BYTE_ARRAY` page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ByteArrayStep {
+    pub(super) rows: u32,
+    pub(super) valid: u32,
+    pub(super) bytes_written: usize,
+    pub(super) output_full_needed: Option<u32>,
 }
 
 /// Outcome of [`PendingPage::prepare_for_read`].
@@ -89,7 +113,7 @@ pub(super) struct PendingPage {
 
 impl PendingPage {
     /// The [`Stopped::MissingBytes`] range needed to prepare this page.
-    pub(super) fn missing_bytes(self) -> Stopped {
+    fn missing_bytes(self) -> Stopped {
         Stopped::MissingBytes {
             start: self.body_offset,
             end: self.body_offset + u64::from(self.stored_size),
@@ -98,7 +122,7 @@ impl PendingPage {
 
     /// Slices the stored page body from `bytes` and verifies its CRC-32 checksum if
     /// present. Returns `Ok(None)` when `bytes` does not hold the full page body.
-    pub(super) fn fetch_and_verify(
+    fn fetch_and_verify(
         self,
         bytes: ChunkBytes<'_>,
         offset: u64,
@@ -122,24 +146,31 @@ impl PendingPage {
     fn unpack<'a>(
         self,
         body: &'a [u8],
-        page: ActivePage,
+        value_count: u32,
+        value_count_left: u32,
         context: &mut PrepareContext<'_>,
     ) -> Result<Unpacked<'a>, PageDecodeError> {
         match self.format {
-            PageFormat::Required => Ok(Unpacked::Values(unpack_required(body, self, page))),
+            PageFormat::Required => Ok(Unpacked::Values(unpack_required(
+                body,
+                self,
+                value_count,
+                value_count_left,
+                context.value_kind,
+            ))),
             PageFormat::V2Nullable { def_levels_size } => {
-                debug_assert_eq!(page.value_count_left, page.value_count);
+                debug_assert_eq!(value_count_left, value_count);
                 Ok(Unpacked::Values(unpack_v2_nullable(
                     body,
                     self.uncompressed_size,
                     def_levels_size,
-                    page.value_count,
-                    context.value_width,
+                    value_count,
+                    context.value_kind,
                 )?))
             }
             PageFormat::V1Nullable => {
-                debug_assert_eq!(page.value_count_left, page.value_count);
-                prepare_v1_nullable(body, self, page.value_count, context).map(Unpacked::Ready)
+                debug_assert_eq!(value_count_left, value_count);
+                prepare_v1_nullable(body, self, value_count, context).map(Unpacked::Ready)
             }
         }
     }
@@ -147,8 +178,9 @@ impl PendingPage {
     /// Fetches, verifies, and prepares this pending page for reading.
     ///
     /// When `direct` is `Some` and the page is a compressed required or V2 all-valid
-    /// page, decompresses straight into `direct` and returns [`Prepared::Written`].
-    /// Otherwise prepares the page into `ChunkBytes` or `context.scratch`.
+    /// fixed-width page, decompresses straight into `direct` and returns
+    /// [`Prepared::Written`]. Otherwise prepares the page into `ChunkBytes` or
+    /// `context.scratch`.
     ///
     /// Kept out of line: it runs once per page, and inlining it into the per-batch
     /// read loop spills that loop's state to the stack (measured: `int32_small_pages`).
@@ -156,26 +188,29 @@ impl PendingPage {
     pub(super) fn prepare_for_read(
         self,
         bytes: ChunkBytes<'_>,
-        page: ActivePage,
+        offset: u64,
+        value_count: u32,
+        value_count_left: u32,
         context: &mut PrepareContext<'_>,
         direct: Option<RowTarget<'_>>,
     ) -> Result<Prepared, ReadError> {
-        let Some(body) = self.fetch_and_verify(bytes, page.offset)? else {
+        let Some(body) = self.fetch_and_verify(bytes, offset)? else {
             return Ok(Prepared::Missing(self.missing_bytes()));
         };
-        self.prepare_body_for_read(body, page, context, direct)
-            .map_err(|err| err.into_read_error(page.offset))
+        self.prepare_body_for_read(body, value_count, value_count_left, context, direct)
+            .map_err(|err| err.into_read_error(offset))
     }
 
     /// [`Self::prepare_for_read`] after the body is fetched and verified.
     fn prepare_body_for_read(
         self,
         body: &[u8],
-        page: ActivePage,
+        value_count: u32,
+        value_count_left: u32,
         context: &mut PrepareContext<'_>,
         direct: Option<RowTarget<'_>>,
     ) -> Result<Prepared, PageDecodeError> {
-        let unpacked = match self.unpack(body, page, context)? {
+        let unpacked = match self.unpack(body, value_count, value_count_left, context)? {
             Unpacked::Ready(ready) => return Ok(Prepared::Ready(ready)),
             Unpacked::Values(unpacked) => unpacked,
         };
@@ -196,20 +231,6 @@ impl PendingPage {
             &unpacked, self, context,
         )?))
     }
-
-    /// Prepares a verified pending page into a [`ReadyPage`] without taking the
-    /// direct-to-output fast path.
-    pub(super) fn prepare_ready(
-        self,
-        body: &[u8],
-        page: ActivePage,
-        context: &mut PrepareContext<'_>,
-    ) -> Result<ReadyPage, PageDecodeError> {
-        match self.unpack(body, page, context)? {
-            Unpacked::Ready(ready) => Ok(ready),
-            Unpacked::Values(unpacked) => Ok(finalize_unpacked(&unpacked, self, context)?),
-        }
-    }
 }
 
 /// A data page whose CRC has been verified, levels classified, and bytes made ready to
@@ -219,21 +240,15 @@ pub(super) struct ReadyPage {
     storage: PageStorage,
     layout: PageLayout,
     levels: PageLevels,
-    /// Total dense values in `layout.values_start..layout.values_end`
-    /// (`layout.values_bytes() / value_width.bytes()`).
-    dense_values_total: u32,
-    /// Dense values already consumed from `layout.values_start..layout.values_end`.
-    dense_values_consumed: u32,
+    /// For fixed-width columns: dense values already consumed.
+    /// For `BYTE_ARRAY` columns: bytes already consumed from the values section.
+    values_cursor: u32,
 }
 
 impl ReadyPage {
     /// A required, uncompressed page with no checksum to verify: its stored body is
     /// already the PLAIN values, so it is ready without touching its bytes.
-    pub(super) const fn stored_required(
-        body_offset: u64,
-        stored_size: u32,
-        value_count: u32,
-    ) -> Self {
+    pub(super) const fn stored_required(body_offset: u64, stored_size: u32) -> Self {
         Self {
             storage: PageStorage::Bytes {
                 offset: body_offset,
@@ -245,8 +260,7 @@ impl ReadyPage {
                 values_end: stored_size,
             },
             levels: PageLevels::AllValid,
-            dense_values_total: value_count,
-            dense_values_consumed: 0,
+            values_cursor: 0,
         }
     }
 
@@ -261,20 +275,21 @@ impl ReadyPage {
         self.storage.buffer(bytes, scratch)
     }
 
-    /// Validates and advances `self.dense_values_consumed` by `valid` values, returning
-    /// the byte range `from..to` consumed from the dense values section.
-    fn advance_values(
+    /// Validates and advances `self.values_cursor` by `valid` fixed-width values,
+    /// returning the byte range `from..to` consumed from the dense values section.
+    fn advance_fixed_values(
         &mut self,
         valid: u32,
         value_width: ValueWidth,
         page_value_count: u32,
         is_page_end: bool,
     ) -> Result<Range<usize>, PageError> {
-        debug_assert!(self.dense_values_consumed <= self.dense_values_total);
-        let dense_left = self.dense_values_total - self.dense_values_consumed;
+        let values_total = value_width.values_in(self.layout.values_bytes());
+        debug_assert!(self.values_cursor <= values_total);
+        let dense_left = values_total - self.values_cursor;
         if valid > dense_left || (is_page_end && valid != dense_left) {
-            let expected = (u64::from(self.dense_values_consumed) + u64::from(valid))
-                * u64::from(value_width.bytes());
+            let expected =
+                (u64::from(self.values_cursor) + u64::from(valid)) * u64::from(value_width.bytes());
             return Err(PageError::ValuesSize {
                 values: page_value_count,
                 expected,
@@ -282,15 +297,15 @@ impl ReadyPage {
             });
         }
         let width = value_width.bytes_usize();
-        let from = self.dense_values_consumed as usize * width;
-        self.dense_values_consumed += valid;
-        let to = self.dense_values_consumed as usize * width;
+        let from = self.values_cursor as usize * width;
+        self.values_cursor += valid;
+        let to = self.values_cursor as usize * width;
         Ok(from..to)
     }
 
-    /// Decodes `target.row_count` rows from `buf` into `target`, advancing `self` and
-    /// returning the number of valid (non-null) rows decoded.
-    pub(super) fn decode_rows(
+    /// Decodes `target.row_count` fixed-width rows from `buf` into `target`, advancing
+    /// `self` and returning the number of valid (non-null) rows decoded.
+    pub(super) fn decode_fixed_rows(
         &mut self,
         buf: &[u8],
         target: RowTarget<'_>,
@@ -305,7 +320,7 @@ impl ReadyPage {
                     fill_bits(validity, target.bit_offset, target.row_count as usize, true);
                 }
                 let row_bytes = target.values.len();
-                let from = self.dense_values_consumed as usize * value_width.bytes_usize();
+                let from = self.values_cursor as usize * value_width.bytes_usize();
                 debug_assert_eq!(
                     row_bytes,
                     target.row_count as usize * value_width.bytes_usize()
@@ -314,7 +329,7 @@ impl ReadyPage {
                 target
                     .values
                     .copy_from_slice(&values[from..from + row_bytes]);
-                self.dense_values_consumed += target.row_count;
+                self.values_cursor += target.row_count;
                 Ok(target.row_count)
             }
             PageLevels::AllNull => {
@@ -339,7 +354,7 @@ impl ReadyPage {
                     target.row_count,
                 )?;
                 let dense_range =
-                    self.advance_values(valid, value_width, page_value_count, is_page_end)?;
+                    self.advance_fixed_values(valid, value_width, page_value_count, is_page_end)?;
                 let dense = &values[dense_range];
                 match value_width {
                     ValueWidth::Four => spread_values::<4>(
@@ -364,34 +379,204 @@ impl ReadyPage {
         }
     }
 
+    /// Decodes up to `target.row_count` `BYTE_ARRAY` rows from `buf` into `target`.
+    pub(super) fn decode_byte_array_rows(
+        &mut self,
+        buf: &[u8],
+        mut target: ByteArrayTarget<'_>,
+        page_value_count: u32,
+        page_value_count_left: u32,
+        is_page_end: bool,
+    ) -> Result<ByteArrayStep, PageDecodeError> {
+        if matches!(self.levels, PageLevels::AllNull) {
+            fill_offsets(target.offsets, target.base_offset);
+            if let Some(validity) = target.validity {
+                fill_bits(
+                    validity,
+                    target.bit_offset,
+                    target.row_count as usize,
+                    false,
+                );
+            }
+            return Ok(ByteArrayStep {
+                rows: target.row_count,
+                valid: 0,
+                bytes_written: 0,
+                output_full_needed: None,
+            });
+        }
+
+        let (levels, values) = self.layout.slices(buf);
+        let remaining_src = &values[self.values_cursor as usize..];
+        let values_bytes = self.layout.values_bytes();
+        let (batch, remaining_valid_hint) = match &mut self.levels {
+            PageLevels::AllValid => {
+                let batch = decode_plain_byte_arrays(
+                    remaining_src,
+                    target.values,
+                    target.offsets,
+                    target.base_offset,
+                    target.row_count,
+                )
+                .map_err(|ByteArrayTruncated| {
+                    truncated_byte_array_error(page_value_count, values_bytes)
+                })?;
+                if let Some(validity) = target.validity.as_deref_mut() {
+                    fill_bits(validity, target.bit_offset, batch.rows as usize, true);
+                }
+                (batch, page_value_count_left - batch.rows)
+            }
+            PageLevels::Mixed(decoder) => {
+                let Some(validity) = target.validity.as_deref_mut() else {
+                    unreachable!("mixed definition levels require a validity buffer");
+                };
+                let saved_decoder = *decoder;
+                let present_count = decoder.decode_validity(
+                    levels,
+                    validity,
+                    target.bit_offset,
+                    target.row_count,
+                )?;
+                let batch = decode_plain_byte_arrays_nullable(
+                    remaining_src,
+                    ValidityWindow {
+                        bytes: validity,
+                        bit_offset: target.bit_offset,
+                        valid_count: present_count,
+                    },
+                    target.values,
+                    target.offsets,
+                    target.base_offset,
+                    target.row_count,
+                )
+                .map_err(|ByteArrayTruncated| {
+                    truncated_byte_array_error(page_value_count, values_bytes)
+                })?;
+                if batch.next_value_size.is_some() {
+                    // Rewind the level decoder to the exact row where `values` filled up
+                    // so the next `read` call resumes cleanly at that row.
+                    *decoder = saved_decoder;
+                    if batch.rows > 0 {
+                        let rewound_valid = decoder.skip_validity(levels, batch.rows)?;
+                        debug_assert_eq!(rewound_valid, batch.valid);
+                    }
+                }
+                (batch, present_count - batch.valid)
+            }
+            PageLevels::AllNull => unreachable!("handled above"),
+        };
+
+        self.finish_byte_array_step(
+            batch,
+            &target,
+            values_bytes,
+            page_value_count,
+            remaining_valid_hint,
+            is_page_end,
+        )
+    }
+
+    /// Validates trailing page bytes and UTF-8 for a decoded `BYTE_ARRAY` step, updates
+    /// `self.values_cursor`, and computes `output_full_needed`.
+    fn finish_byte_array_step(
+        &mut self,
+        batch: ByteArrayDecoded,
+        target: &ByteArrayTarget<'_>,
+        values_bytes: u32,
+        page_value_count: u32,
+        remaining_valid_hint: u32,
+        is_page_end: bool,
+    ) -> Result<ByteArrayStep, PageDecodeError> {
+        let consumed =
+            u32::try_from(batch.src_consumed).unwrap_or(values_bytes - self.values_cursor);
+        let new_cursor = self.values_cursor + consumed;
+        if is_page_end && batch.rows == target.row_count && new_cursor != values_bytes {
+            return Err(PageDecodeError::Page(PageError::ValuesSize {
+                values: page_value_count,
+                expected: u64::from(new_cursor),
+                found: values_bytes,
+            }));
+        }
+        if target.validate_utf8
+            && !validate_utf8_byte_arrays(
+                &target.values[..batch.dst_written],
+                &target.offsets[..batch.rows as usize * 4],
+                target.base_offset,
+            )
+        {
+            return Err(PageDecodeError::InvalidUtf8);
+        }
+        self.values_cursor = new_cursor;
+        let output_full_needed = batch.next_value_size.map(|next_len| {
+            (values_bytes - new_cursor)
+                .saturating_sub(remaining_valid_hint.saturating_mul(4))
+                .max(next_len)
+        });
+        Ok(ByteArrayStep {
+            rows: batch.rows,
+            valid: batch.valid,
+            bytes_written: batch.dst_written,
+            output_full_needed,
+        })
+    }
+
     /// Skips `count` rows within this page (never reaching the end of the page),
-    /// advancing the level decoder and dense values cursor.
+    /// advancing the level decoder and values cursor.
     ///
-    /// Returns `Ok(Some(stop))` when a mixed-level page stored in `ChunkBytes` is
-    /// missing its bytes from `bytes`.
+    /// Returns `Ok(Some(stop))` when a page stored in `ChunkBytes` is missing its bytes
+    /// from `bytes`.
     pub(super) fn skip_rows(
         &mut self,
         bytes: ChunkBytes<'_>,
         scratch: &[u8],
         count: u32,
-        value_width: ValueWidth,
+        value_kind: ValueKind,
         page_value_count: u32,
     ) -> Result<Option<Stopped>, PageDecodeError> {
+        if matches!(self.levels, PageLevels::AllNull) {
+            return Ok(None);
+        }
+        if let ValueKind::Fixed(value_width) = value_kind
+            && matches!(self.levels, PageLevels::AllValid)
+        {
+            self.advance_fixed_values(count, value_width, page_value_count, false)?;
+            return Ok(None);
+        }
+        let buf = match self.storage.buffer(bytes, scratch) {
+            Ok(buf) => buf,
+            Err(stop) => return Ok(Some(stop)),
+        };
+        let (levels, values) = self.layout.slices(buf);
         let valid = match &mut self.levels {
             PageLevels::AllValid => count,
             PageLevels::AllNull => 0,
-            PageLevels::Mixed(decoder) => {
-                let buf = match self.storage.buffer(bytes, scratch) {
-                    Ok(buf) => buf,
-                    Err(stop) => return Ok(Some(stop)),
-                };
-                let (levels, _) = self.layout.slices(buf);
-                decoder.skip_validity(levels, count)?
-            }
+            PageLevels::Mixed(decoder) => decoder.skip_validity(levels, count)?,
         };
-        self.advance_values(valid, value_width, page_value_count, false)?;
+        match value_kind {
+            ValueKind::Fixed(value_width) => {
+                self.advance_fixed_values(valid, value_width, page_value_count, false)?;
+            }
+            ValueKind::ByteArray => {
+                let values_bytes = self.layout.values_bytes();
+                let skipped = skip_plain_byte_arrays(&values[self.values_cursor as usize..], valid)
+                    .map_err(|ByteArrayTruncated| {
+                        truncated_byte_array_error(page_value_count, values_bytes)
+                    })?;
+                let consumed = u32::try_from(skipped).unwrap_or(values_bytes - self.values_cursor);
+                self.values_cursor += consumed;
+            }
+        }
         Ok(None)
     }
+}
+
+/// Builds the page error for a truncated PLAIN `BYTE_ARRAY` values section.
+const fn truncated_byte_array_error(page_value_count: u32, values_bytes: u32) -> PageDecodeError {
+    PageDecodeError::Page(PageError::ValuesSize {
+        values: page_value_count,
+        expected: values_bytes as u64 + 1,
+        found: values_bytes,
+    })
 }
 
 /// A non-empty data page currently being read or skipped.
@@ -415,6 +600,37 @@ pub(super) struct ActivePage {
     pub(super) ready: Option<ReadyPage>,
 }
 
+impl ActivePage {
+    /// Ensures this page is prepared (fetching, checksumming, and decompressing into
+    /// `context.scratch` if needed, without taking the direct-to-output path) and returns
+    /// a mutable reference to its [`ReadyPage`], or `Ok(Err(stop))` when bytes are
+    /// missing.
+    pub(super) fn ensure_ready(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        context: &mut PrepareContext<'_>,
+    ) -> Result<Result<&mut ReadyPage, Stopped>, ReadError> {
+        if self.ready.is_none() {
+            match self.pending.prepare_for_read(
+                bytes,
+                self.offset,
+                self.value_count,
+                self.value_count_left,
+                context,
+                None,
+            )? {
+                Prepared::Ready(ready) => self.ready = Some(ready),
+                Prepared::Missing(stop) => return Ok(Err(stop)),
+                Prepared::Written => unreachable!("direct path not requested"),
+            }
+        }
+        let Some(ready) = &mut self.ready else {
+            unreachable!("ready was populated above");
+        };
+        Ok(Ok(ready))
+    }
+}
+
 /// Result of unpacking a [`PendingPage`].
 enum Unpacked<'a> {
     /// Required or V2 nullable page whose values section has not yet been decompressed.
@@ -430,9 +646,8 @@ struct UnpackedValues<'a> {
     def_levels_size: u32,
     raw_values: &'a [u8],
     values_bytes: u32,
-    dense_values_total: u32,
     levels: PageLevels,
-    dense_values_consumed: u32,
+    values_cursor: u32,
 }
 
 /// Ensures `scratch` is at least `size` bytes long and returns `&mut scratch[..size]`.
@@ -443,21 +658,29 @@ fn ensure_scratch(scratch: &mut Vec<u8>, size: usize) -> &mut [u8] {
     &mut scratch[..size]
 }
 
-/// Unpacks a verified required page body, accounting for any rows already skipped while
-/// pending.
+/// Unpacks a verified required page body, accounting for any fixed-width rows already
+/// skipped while pending.
 const fn unpack_required(
     body: &[u8],
     pending: PendingPage,
-    page: ActivePage,
+    value_count: u32,
+    value_count_left: u32,
+    value_kind: ValueKind,
 ) -> UnpackedValues<'_> {
+    let values_cursor = match value_kind {
+        ValueKind::Fixed(_) => value_count - value_count_left,
+        ValueKind::ByteArray => {
+            debug_assert!(value_count_left == value_count);
+            0
+        }
+    };
     UnpackedValues {
         def_levels: &[],
         def_levels_size: 0,
         raw_values: body,
         values_bytes: pending.uncompressed_size,
-        dense_values_total: page.value_count,
         levels: PageLevels::AllValid,
-        dense_values_consumed: page.value_count - page.value_count_left,
+        values_cursor,
     }
 }
 
@@ -468,19 +691,18 @@ fn unpack_v2_nullable(
     uncompressed_size: u32,
     def_levels_size: u32,
     value_count: u32,
-    value_width: ValueWidth,
+    value_kind: ValueKind,
 ) -> Result<UnpackedValues<'_>, PageDecodeError> {
     let (def_levels, raw_values) = body.split_at(def_levels_size as usize);
     let values_bytes = uncompressed_size - def_levels_size;
-    let levels = classify_and_validate_levels(def_levels, values_bytes, value_count, value_width)?;
+    let levels = classify_and_validate_levels(def_levels, values_bytes, value_count, value_kind)?;
     Ok(UnpackedValues {
         def_levels,
         def_levels_size,
         raw_values,
         values_bytes,
-        dense_values_total: value_width.values_in(values_bytes),
         levels,
-        dense_values_consumed: 0,
+        values_cursor: 0,
     })
 }
 
@@ -492,10 +714,6 @@ fn finalize_unpacked(
     context: &mut PrepareContext<'_>,
 ) -> Result<ReadyPage, PageError> {
     debug_assert_eq!(unpacked.def_levels.len(), unpacked.def_levels_size as usize);
-    debug_assert_eq!(
-        unpacked.dense_values_total,
-        context.value_width.values_in(unpacked.values_bytes)
-    );
     if !pending.compressed {
         return Ok(ReadyPage {
             storage: PageStorage::Bytes {
@@ -508,8 +726,7 @@ fn finalize_unpacked(
                 values_end: pending.stored_size,
             },
             levels: unpacked.levels,
-            dense_values_total: unpacked.dense_values_total,
-            dense_values_consumed: unpacked.dense_values_consumed,
+            values_cursor: unpacked.values_cursor,
         });
     }
     let layout = match unpacked.levels {
@@ -539,8 +756,7 @@ fn finalize_unpacked(
         storage: PageStorage::Scratch,
         layout,
         levels: unpacked.levels,
-        dense_values_total: unpacked.dense_values_total,
-        dense_values_consumed: unpacked.dense_values_consumed,
+        values_cursor: unpacked.values_cursor,
     })
 }
 
@@ -570,15 +786,14 @@ fn prepare_v1_nullable(
     };
     let layout = frame_v1_nullable_body(decompressed)?;
     let values_bytes = layout.values_bytes();
-    validate_nullable_values_bounds(value_count, context.value_width, values_bytes)?;
+    validate_nullable_values_bounds(value_count, context.value_kind, values_bytes)?;
     let (levels_slice, _) = layout.slices(decompressed);
     let levels =
-        classify_and_validate_levels(levels_slice, values_bytes, value_count, context.value_width)?;
+        classify_and_validate_levels(levels_slice, values_bytes, value_count, context.value_kind)?;
     Ok(ReadyPage {
         storage,
         layout,
         levels,
-        dense_values_total: context.value_width.values_in(values_bytes),
-        dense_values_consumed: 0,
+        values_cursor: 0,
     })
 }

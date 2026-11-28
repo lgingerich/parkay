@@ -6,10 +6,11 @@
 //! [`Chunk::byte_range`], and reads them with a [`ColumnReader`] and a [`Codecs`] into
 //! a [`ColumnOutput`]. Nothing here performs I/O or starts a thread.
 //!
-//! So far this reads required and nullable flat `INT32`, `INT64`, `FLOAT`, and `DOUBLE`
-//! columns stored PLAIN (with RLE definition levels), uncompressed or compressed with
-//! Snappy, Zstd, LZ4 raw, or LZ4 in Hadoop framing, with CRC-32 page checksum
-//! verification on by default; everything else is reported as [`Unsupported`].
+//! So far this reads required and nullable flat `INT32`, `INT64`, `FLOAT`, `DOUBLE`, and
+//! `BYTE_ARRAY` columns stored PLAIN (with RLE definition levels), uncompressed or
+//! compressed with Snappy, Zstd, LZ4 raw, or LZ4 in Hadoop framing, with CRC-32 page
+//! checksum verification on by default and optional UTF-8 validation (`simdutf8`);
+//! everything else is reported as [`Unsupported`].
 //!
 //! # How to read this module
 //!

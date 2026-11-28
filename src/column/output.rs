@@ -32,33 +32,55 @@ impl<'a> ChunkBytes<'a> {
 
 /// The caller's buffers for one batch of one column.
 ///
-/// The buffers follow Arrow's physical layout and are plain bytes. Fixed-width values
-/// are packed back to back, little-endian (a null row's value bytes are unspecified).
-/// Validity, when provided via [`with_validity`](Self::with_validity), is one bit per
-/// row, least significant bit first (`1` = present, `0` = null). Each read appends after
-/// the rows already written, so one batch can be filled from several pages, calls, or
-/// column chunks.
+/// The buffers follow Arrow's physical layout and are plain bytes:
+/// - Fixed-width values are packed back to back, little-endian (a null row's value bytes
+///   are unspecified).
+/// - Variable-width (`BYTE_ARRAY`) values pack every string's bytes back to back into
+///   `values` alongside `rows + 1` 32-bit little-endian signed offsets attached via
+///   [`with_offsets`](Self::with_offsets). A null row repeats the previous offset. One
+///   batch holds at most `i32::MAX` bytes of string data.
+/// - Validity, when provided via [`with_validity`](Self::with_validity), is one bit per
+///   row, least significant bit first (`1` = present, `0` = null).
+///
+/// Each read appends after the rows already written, so one batch can be filled from
+/// several pages, calls, or column chunks.
 #[derive(Debug)]
 pub struct ColumnOutput<'a> {
     pub(super) values: &'a mut [u8],
+    pub(super) offsets: Option<&'a mut [u8]>,
     pub(super) validity: Option<&'a mut [u8]>,
     pub(super) row_count: u32,
     pub(super) null_count: u32,
+    pub(super) values_size: u64,
 }
 
 impl<'a> ColumnOutput<'a> {
-    /// An empty batch that writes values into `values`, with no validity buffer.
+    /// An empty batch that writes values into `values`, with no offsets or validity
+    /// buffer.
     ///
-    /// For a nullable column, attach a validity buffer with
-    /// [`with_validity`](Self::with_validity).
+    /// For a variable-width (`BYTE_ARRAY`) column, attach a 32-bit offsets buffer with
+    /// [`with_offsets`](Self::with_offsets). For a nullable column, attach a validity
+    /// buffer with [`with_validity`](Self::with_validity).
     #[must_use]
     pub const fn new(values: &'a mut [u8]) -> Self {
         Self {
             values,
+            offsets: None,
             validity: None,
             row_count: 0,
             null_count: 0,
+            values_size: 0,
         }
+    }
+
+    /// Attaches a 32-bit little-endian offsets buffer (`(rows + 1) * 4` bytes) for a
+    /// variable-width (`BYTE_ARRAY`) column.
+    ///
+    /// Ignored for fixed-width columns.
+    #[must_use]
+    pub const fn with_offsets(mut self, offsets: &'a mut [u8]) -> Self {
+        self.offsets = Some(offsets);
+        self
     }
 
     /// Attaches a validity bitmap buffer (one bit per row, LSB-first, `1` = present).
@@ -82,6 +104,12 @@ impl<'a> ColumnOutput<'a> {
     #[must_use]
     pub const fn null_count(&self) -> u32 {
         self.null_count
+    }
+
+    /// Total bytes written into the `values` buffer so far.
+    #[must_use]
+    pub const fn values_size(&self) -> u64 {
+        self.values_size
     }
 }
 
@@ -129,5 +157,16 @@ pub enum Stopped {
         start: u64,
         /// Offset in the file of the byte after the last one needed.
         end: u64,
+    },
+    /// The variable-width `values` buffer has no room for the next string bytes (or
+    /// appending them would exceed the 32-bit offset limit of `i32::MAX` bytes).
+    ///
+    /// Any rows already written in this call are kept. Flush the batch into a fresh
+    /// buffer—or grow the `values` buffer if [`ColumnOutput::values_size`] plus `needed`
+    /// stays within `i32::MAX`—and call again.
+    OutputFull {
+        /// Value bytes needed for the unread rows remaining in the current page (always
+        /// at least the next value's byte length, and at most `i32::MAX`).
+        needed: u32,
     },
 }
