@@ -11,7 +11,6 @@ use std::ops::Range;
 use super::errors::ExtractError;
 use super::file::Metadata;
 use super::types::{Location, Statistics};
-use super::utils::footer_u32;
 use super::wire::column_chunk::{Chunk, column_chunk_decode};
 
 /// Which leaf columns a [`Request`] covers.
@@ -274,33 +273,20 @@ impl Metadata {
         for row_group in row_groups {
             let first = row_group as usize * file_columns;
             let positions = &self.chunk_positions[first..first + file_columns];
-            match request.columns {
-                Columns::All => {
-                    for (column, &position) in positions.iter().enumerate() {
-                        self.extract_chunk(
-                            row_group,
-                            footer_u32(column),
-                            position,
-                            request.data_page_encodings,
-                            facts,
-                            index,
-                        )?;
-                        index += 1;
-                    }
-                }
-                Columns::Indices(indices) => {
-                    for &column in indices {
-                        self.extract_chunk(
-                            row_group,
-                            column,
-                            positions[column as usize],
-                            request.data_page_encodings,
-                            facts,
-                            index,
-                        )?;
-                        index += 1;
-                    }
-                }
+            for request_column in 0..column_count {
+                let column = match request.columns {
+                    Columns::All => request_column,
+                    Columns::Indices(indices) => indices[request_column as usize],
+                };
+                self.extract_chunk(
+                    row_group,
+                    column,
+                    positions[column as usize],
+                    request.data_page_encodings,
+                    facts,
+                    index,
+                )?;
+                index += 1;
             }
         }
         facts.complete(row_group_count, column_count);

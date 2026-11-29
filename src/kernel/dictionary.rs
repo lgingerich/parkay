@@ -5,7 +5,7 @@
 //! every access in bounds to the compiler and drops per-element bounds checks in safe
 //! Rust.
 
-use super::byte_array::{ByteArrayTruncated, copy_plain_value, next_plain_value};
+use super::byte_array::copy_plain_value;
 use super::spread::spread_mapped;
 
 /// Trailing zero padding appended to `BYTE_ARRAY` dictionary value buffers so 32-byte
@@ -286,101 +286,6 @@ pub fn gather_byte_arrays_short_slots(
     }
 }
 
-/// Error returned when decoding a PLAIN `BYTE_ARRAY` dictionary page into reader storage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ByteArrayDictError {
-    /// The dictionary page bytes were truncated or had trailing unconsumed bytes.
-    TruncatedOrTrailing {
-        /// Bytes consumed or needed.
-        expected: u64,
-    },
-    /// One or more dictionary entries contained invalid UTF-8 when validation was requested.
-    InvalidUtf8,
-}
-
-/// Decodes `entry_count` PLAIN `BYTE_ARRAY` entries from `src` into reusable reader
-/// storage (`values` with [`DICT_VALUE_PAD`] trailing zero bytes, and `entries` rounded
-/// up to a power-of-two capacity with `[start, len]` pairs), returning the maximum entry
-/// byte length seen.
-///
-/// When `validate_utf8` is `true`, validates every dictionary entry as UTF-8 once here so
-/// materialized dictionary data pages pay zero per-row UTF-8 cost.
-///
-/// # Errors
-///
-/// Returns [`ByteArrayDictError::TruncatedOrTrailing`] if `src` is truncated or leaves
-/// trailing bytes after `entry_count` values, or [`ByteArrayDictError::InvalidUtf8`] if
-/// `validate_utf8` is enabled and any entry is not valid UTF-8.
-pub fn decode_byte_array_dict(
-    src: &[u8],
-    entry_count: u32,
-    validate_utf8: bool,
-    values: &mut Vec<u8>,
-    entries: &mut Vec<[u32; 2]>,
-) -> Result<u32, ByteArrayDictError> {
-    let count = entry_count as usize;
-    let capacity = count.max(1).next_power_of_two();
-    let max_value_bytes = src.len().saturating_sub(count * 4);
-
-    values.clear();
-    values.reserve(max_value_bytes + DICT_VALUE_PAD);
-    entries.clear();
-    entries.reserve(capacity);
-
-    let mut src_pos = 0_usize;
-    let mut dst_pos = 0_u32;
-    let mut max_len = 0_u32;
-    for _ in 0..count {
-        let (len_u32, data_start, data_end) =
-            next_plain_value(src, src_pos).map_err(|ByteArrayTruncated| {
-                ByteArrayDictError::TruncatedOrTrailing {
-                    expected: src.len() as u64 + 1,
-                }
-            })?;
-        values.extend_from_slice(&src[data_start..data_end]);
-        entries.push([dst_pos, len_u32]);
-        max_len = max_len.max(len_u32);
-        dst_pos += len_u32;
-        src_pos = data_end;
-    }
-
-    if src_pos != src.len() {
-        return Err(ByteArrayDictError::TruncatedOrTrailing {
-            expected: src_pos as u64,
-        });
-    }
-
-    if validate_utf8 && !validate_dict_utf8(values, entries) {
-        return Err(ByteArrayDictError::InvalidUtf8);
-    }
-
-    // Pad `values` so 32-byte fixed-block copies for short strings always stay in bounds,
-    // and pad `entries` to power-of-two capacity so `& (capacity - 1)` is always valid.
-    values.resize(values.len() + DICT_VALUE_PAD, 0);
-    entries.resize(capacity, [0, 0]);
-    Ok(max_len)
-}
-
-/// Validates that every string in `values` indexed by `[start, len]` pairs in `entries`
-/// is valid UTF-8, reusing the ASCII fast path and `simdutf8`.
-fn validate_dict_utf8(values: &[u8], entries: &[[u32; 2]]) -> bool {
-    if values.is_empty() || values.is_ascii() {
-        return true;
-    }
-    if simdutf8::basic::from_utf8(values).is_err() {
-        return false;
-    }
-    // Concatenate-valid UTF-8 is valid per entry iff no entry begins on a continuation
-    // byte (`0x80..=0xBF`).
-    let mut bad = 0_u8;
-    for &[start, len] in entries {
-        if len > 0 {
-            bad |= u8::from((values[start as usize] & 0xC0) == 0x80);
-        }
-    }
-    bad == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,17 +322,15 @@ mod tests {
     }
 
     #[test]
-    fn byte_array_dict_decode_gather_and_output_full() {
-        let mut raw = Vec::new();
-        for s in ["", "alpha", "hello world!", "café"] {
-            raw.extend_from_slice(&u32::try_from(s.len()).unwrap().to_le_bytes());
-            raw.extend_from_slice(s.as_bytes());
-        }
+    fn byte_array_dict_gather_and_output_full() {
         let mut values = Vec::new();
         let mut entries = Vec::new();
-        let max_len = decode_byte_array_dict(&raw, 4, true, &mut values, &mut entries).unwrap();
-        assert_eq!(entries.len(), 4);
-        assert_eq!(max_len, 12);
+        for s in ["", "alpha", "hello world!", "café"] {
+            let start = u32::try_from(values.len()).unwrap();
+            entries.push([start, u32::try_from(s.len()).unwrap()]);
+            values.extend_from_slice(s.as_bytes());
+        }
+        values.resize(values.len() + DICT_VALUE_PAD, 0);
 
         let indices = [1_u32, 0, 3, 2];
         let mut dst_values = vec![0_u8; 64];
@@ -521,23 +424,5 @@ mod tests {
         assert_eq!(partial.count, 3);
         assert_eq!(partial.dst_written, 10);
         assert_eq!(partial.next_value_size, Some(12));
-    }
-
-    #[test]
-    fn byte_array_dict_rejects_split_utf8_across_entries() {
-        // Two-byte UTF-8 "é" (0xC3 0xA9) split across two dictionary entries.
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&1_u32.to_le_bytes());
-        raw.push(0xC3);
-        raw.extend_from_slice(&1_u32.to_le_bytes());
-        raw.push(0xA9);
-        let mut values = Vec::new();
-        let mut entries = Vec::new();
-        assert_eq!(
-            decode_byte_array_dict(&raw, 2, true, &mut values, &mut entries),
-            Err(ByteArrayDictError::InvalidUtf8)
-        );
-        // Raw binary (validate_utf8 = false) succeeds.
-        decode_byte_array_dict(&raw, 2, false, &mut values, &mut entries).unwrap();
     }
 }

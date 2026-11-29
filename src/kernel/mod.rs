@@ -37,13 +37,10 @@ pub use byte_array::{
     ByteArrayTruncated, ValidityWindow, decode_plain_byte_arrays, fill_offsets,
     skip_plain_byte_arrays, spread_offsets_in_place, validate_utf8_byte_arrays,
 };
-#[cfg(feature = "internals")]
-pub use dictionary::DICT_VALUE_PAD;
 pub use dictionary::{
-    ByteArrayDictError, ByteArrayGatherResult, INDEX_BLOCK_LEN, SHORT_DICT_MAX_ENTRIES,
-    SHORT_DICT_SLOT_SIZE, decode_byte_array_dict, fill_codes, fill_fixed, gather_byte_arrays,
-    gather_byte_arrays_repeated, gather_byte_arrays_short_slots, gather_fixed, spread_codes,
-    write_codes,
+    ByteArrayGatherResult, DICT_VALUE_PAD, INDEX_BLOCK_LEN, SHORT_DICT_MAX_ENTRIES,
+    SHORT_DICT_SLOT_SIZE, fill_codes, fill_fixed, gather_byte_arrays, gather_byte_arrays_repeated,
+    gather_byte_arrays_short_slots, gather_fixed, spread_codes, write_codes,
 };
 pub use errors::RleError;
 pub use rle::{BitRleDecoder, PageLevels, RleChunk, RleDecoder};

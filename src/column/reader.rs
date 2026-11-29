@@ -297,7 +297,7 @@ impl ColumnReader {
             // found, is loaded before any page is prepared: a dictionary-encoded page
             // needs it, and loading may use the scratch a prepared page would occupy.
             if let DictionaryState::Pending(page) = self.dict_state {
-                if let Some(stop) = self.load_dictionary(&page, bytes, codecs, shape)? {
+                if let Some(stop) = self.load_dictionary(page, bytes, codecs, shape)? {
                     break stop;
                 }
                 continue;
@@ -404,7 +404,7 @@ impl ColumnReader {
     #[inline(never)]
     fn load_dictionary(
         &mut self,
-        page: &ActivePage,
+        page: ActivePage,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
         shape: ChunkShape,
@@ -414,9 +414,8 @@ impl ColumnReader {
             codecs,
             scratch: &mut self.scratch,
         };
-        let stop = self
-            .dictionary
-            .load(page, bytes, self.options.validate_utf8(), &mut context)?;
+        let decode = values_decode(shape.value_kind, self.options);
+        let stop = self.dictionary.load(page, bytes, decode, &mut context)?;
         if stop.is_none() {
             self.dict_state = DictionaryState::Ready {
                 entry_count: page.value_count(),

@@ -45,10 +45,7 @@ pub struct ByteArrayDecoded {
 
 /// Parses one PLAIN `BYTE_ARRAY` value header at `pos` in `src`, returning
 /// `(len_u32, data_start, data_end)`.
-pub(super) fn next_plain_value(
-    src: &[u8],
-    pos: usize,
-) -> Result<(u32, usize, usize), ByteArrayTruncated> {
+fn next_plain_value(src: &[u8], pos: usize) -> Result<(u32, usize, usize), ByteArrayTruncated> {
     let Some(len_bytes) = src.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
         return Err(ByteArrayTruncated);
     };

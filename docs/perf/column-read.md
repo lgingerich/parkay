@@ -449,3 +449,10 @@ Paired 6-round run `cleanup` (snapshot `cleanup-base` against the change), 11 en
 | `int32_nullable_half` | `read_wide` | 3.414 ms | 3.427 ms | +0.4% slower |
 
 The slowest results are nullable dictionary codes, at about 1%, which is likely the block loop now counting validity bits in steps that the removed early returns handled whole. That was judged worth the simpler code. The `skip` case is under the 2% that the README says a skip change needs before it is believed.
+
+## One read path for loading the dictionary (2026-11-29)
+
+- **`DictionaryBuffer::load` reads the dictionary page through `ActivePage::read`**, as `read_dictionary` and data pages do. A fixed-width dictionary is read straight into the dictionary's storage, decompressing into it when compressed. A `BYTE_ARRAY` dictionary is read as PLAIN strings and offsets, then turned into the `[start, len]` entries and short slots once per chunk. This deleted `load_body`, `load_fixed`, `load_byte_array`, and the second PLAIN decoder `decode_byte_array_dict`, with its error type and its own UTF-8 check. The cost is one reusable offsets buffer in `DictionaryBuffer`. The gather kernels are unchanged.
+- `ActivePage::new` builds its stored-values page with `ReadyPage::plain`, which `ReadyPage::new` also uses, and `Metadata::extract` has one loop over the requested columns instead of one for each `Columns` variant.
+
+Net 165 lines removed. Paired 6-round run `dictload` (snapshot `dictload-base` against the change) on 6 entries, measured with `--allow-noisy` (a browser helper at 53% of a core), so it shows only that nothing moved much: 0 faster, 0 slower, 10 `~`, every change within ±1.5% (`int32_small_pages/read` -1.5%, `byte_array_dict_short/read` +0.1%, `int32_dict_pow2/read` -0.4%).

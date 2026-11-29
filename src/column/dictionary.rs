@@ -1,20 +1,16 @@
 //! Reader-owned dictionary storage, lazy dictionary loading, and dictionary data-page
 //! decoding for fixed-width values, `BYTE_ARRAY` strings, and narrow dictionary codes.
 
-use super::chunk::{CodeWidth, ValueKind, ValueWidth};
+use super::chunk::{CodeWidth, ValueWidth};
 use super::errors::{PageDecodeError, ReadError};
 use super::output::{ChunkBytes, Stopped};
-use super::page::{
-    ActivePage, DenseByteArrays, PendingPage, PrepareContext, RowValidity, decompress_section,
-    ensure_scratch,
-};
+use super::page::{ActivePage, Decode, DenseByteArrays, PrepareContext, RowValidity, Target};
 use crate::kernel::{
-    ByteArrayDictError, ByteArrayGatherResult, INDEX_BLOCK_LEN, RleChunk, RleDecoder,
-    SHORT_DICT_MAX_ENTRIES, SHORT_DICT_SLOT_SIZE, count_ones_bits, decode_byte_array_dict,
-    fill_codes, fill_fixed, gather_byte_arrays, gather_byte_arrays_repeated,
-    gather_byte_arrays_short_slots, gather_fixed, spread_codes, spread_values, write_codes,
+    ByteArrayGatherResult, DICT_VALUE_PAD, INDEX_BLOCK_LEN, RleChunk, RleDecoder,
+    SHORT_DICT_MAX_ENTRIES, SHORT_DICT_SLOT_SIZE, count_ones_bits, fill_codes, fill_fixed,
+    gather_byte_arrays, gather_byte_arrays_repeated, gather_byte_arrays_short_slots, gather_fixed,
+    spread_codes, spread_values, write_codes,
 };
-use crate::page::PageError;
 
 /// Reusable reader-owned storage for the current chunk's decoded dictionary entries,
 /// for materialized reads.
@@ -39,132 +35,100 @@ pub(super) struct DictionaryBuffer {
     short_slots: Vec<[u8; SHORT_DICT_SLOT_SIZE]>,
     /// Lengths matching `short_slots` (same power-of-two length).
     short_lens: Vec<u8>,
+    /// For `BYTE_ARRAY` columns: the strings' ending offsets as a PLAIN read writes them,
+    /// kept to reuse its allocation from chunk to chunk.
+    offsets: Vec<u8>,
 }
 
 impl DictionaryBuffer {
-    /// Decodes the dictionary page `page` into this storage.
+    /// Reads the dictionary page `page` into this storage, as the required PLAIN page it
+    /// is, through the same [`ActivePage::read`] as a data page.
     ///
-    /// Returns `Ok(Some(stop))` if `bytes` does not hold the page's body. Fixed-width
-    /// compressed dictionaries decompress straight into the storage; compressed
-    /// `BYTE_ARRAY` dictionaries pass through `context.scratch`, which no page is using:
-    /// a page is prepared only by a read, and a read loads the dictionary first.
+    /// Returns `Ok(Some(stop))` if `bytes` does not hold the page's body. The storage
+    /// holds every entry, so the read never stops for room. A compressed page decompresses
+    /// through `context.scratch`, which no page is using: a page is prepared only by a
+    /// read, and a read loads the dictionary first.
     pub(super) fn load(
         &mut self,
-        page: &ActivePage,
+        mut page: ActivePage,
         bytes: ChunkBytes<'_>,
-        validate_utf8: bool,
+        decode: Decode,
         context: &mut PrepareContext<'_>,
     ) -> Result<Option<Stopped>, ReadError> {
-        let pending = page.pending();
-        let Some(body) = pending.body.fetch_and_verify(bytes)? else {
-            return Ok(Some(pending.body.missing_bytes()));
+        let entry_count = page.value_count();
+        let capacity = (entry_count as usize).max(1).next_power_of_two();
+        self.entry_count = 0;
+        self.short_slots.clear();
+        self.short_lens.clear();
+        self.values.clear();
+        self.offsets.clear();
+        let values_size = if let Some(row_size) = decode.row_size() {
+            // Fixed-width entries are padded with zeros to the power-of-two capacity.
+            self.values.resize(capacity * row_size as usize, 0);
+            entry_count as usize * row_size as usize
+        } else {
+            // A dictionary's strings take no more than the page's decompressed bytes.
+            self.values
+                .resize(page.pending().uncompressed_size as usize, 0);
+            self.offsets.resize(entry_count as usize * 4, 0);
+            self.values.len()
         };
-        self.load_body(pending, body, page.value_count(), validate_utf8, context)
-            .map_err(|err| err.into_read_error(pending.body.page_offset))?;
+        let bytes_written = if entry_count > 0 {
+            let target = Target {
+                values: &mut self.values[..values_size],
+                offsets: &mut self.offsets,
+                validity: None,
+                bit_offset: 0,
+                base_offset: 0,
+                row_count: entry_count,
+            };
+            // A PLAIN page looks nothing up, so it is handed an empty dictionary.
+            let step = match page.read(bytes, context, decode, target, &Self::default())? {
+                Ok(step) => step,
+                Err(stop) => return Ok(Some(stop)),
+            };
+            debug_assert_eq!(step.rows, entry_count);
+            debug_assert!(step.output_full_needed.is_none());
+            step.bytes_written
+        } else {
+            0
+        };
+        if decode.row_size().is_none() {
+            self.byte_array_entries_build(bytes_written, capacity);
+        }
+        self.entry_count = entry_count;
         Ok(None)
     }
 
-    /// [`Self::load`] after the body is fetched and verified.
-    fn load_body(
-        &mut self,
-        pending: PendingPage,
-        body: &[u8],
-        entry_count: u32,
-        validate_utf8: bool,
-        context: &mut PrepareContext<'_>,
-    ) -> Result<(), PageDecodeError> {
-        match context.value_kind {
-            ValueKind::Fixed(width) => {
-                self.load_fixed(pending, body, entry_count, width, context)?;
-                Ok(())
-            }
-            ValueKind::ByteArray => {
-                let src: &[u8] = if let Some(codec) = pending.codec {
-                    let scratch =
-                        ensure_scratch(context.scratch, pending.uncompressed_size as usize);
-                    decompress_section(context.codecs, codec, body, scratch)?;
-                    scratch
-                } else {
-                    body
-                };
-                self.load_byte_array(src, entry_count, validate_utf8)
-            }
+    /// Turns the ending offsets of the dictionary's strings, read into `self.offsets`, into
+    /// `[start, len]` entries padded to `capacity`, pads the strings, and builds the short
+    /// slots when every string fits one.
+    fn byte_array_entries_build(&mut self, bytes_written: usize, capacity: usize) {
+        // Pad `values` so 32-byte block copies of short strings stay in bounds.
+        self.values.truncate(bytes_written);
+        self.values.resize(bytes_written + DICT_VALUE_PAD, 0);
+        self.entries.clear();
+        self.entries.reserve(capacity);
+        let mut start = 0_u32;
+        let mut len_max = 0_u32;
+        for end in self.offsets.as_chunks::<4>().0 {
+            let end = u32::from_le_bytes(*end);
+            self.entries.push([start, end - start]);
+            len_max = len_max.max(end - start);
+            start = end;
         }
-    }
-
-    /// Loads `entry_count` fixed-width values of `width` bytes from a dictionary page's
-    /// stored `body`, decompressing straight into the dictionary when it is compressed,
-    /// and padding with zeros up to a power-of-two entry count.
-    fn load_fixed(
-        &mut self,
-        pending: PendingPage,
-        body: &[u8],
-        entry_count: u32,
-        width: ValueWidth,
-        context: &mut PrepareContext<'_>,
-    ) -> Result<(), PageError> {
-        let used_size = entry_count as usize * width.bytes_usize();
-        let padded_size = (entry_count as usize).max(1).next_power_of_two() * width.bytes_usize();
-        self.values.clear();
-        self.values.resize(padded_size, 0);
-        if let Some(codec) = pending.codec {
-            decompress_section(context.codecs, codec, body, &mut self.values[..used_size])?;
-        } else {
-            // The header's sizes were checked against the entry count.
-            debug_assert_eq!(body.len(), used_size);
-            self.values[..used_size].copy_from_slice(body);
-        }
-        self.short_slots.clear();
-        self.short_lens.clear();
-        self.entry_count = entry_count;
-        Ok(())
-    }
-
-    /// Decodes `entry_count` PLAIN `BYTE_ARRAY` values from `src` into reusable storage,
-    /// validating UTF-8 once for the whole dictionary when `validate_utf8` is enabled.
-    fn load_byte_array(
-        &mut self,
-        src: &[u8],
-        entry_count: u32,
-        validate_utf8: bool,
-    ) -> Result<(), PageDecodeError> {
-        let max_len = decode_byte_array_dict(
-            src,
-            entry_count,
-            validate_utf8,
-            &mut self.values,
-            &mut self.entries,
-        )
-        .map_err(|err| match err {
-            ByteArrayDictError::TruncatedOrTrailing { expected } => {
-                PageDecodeError::Page(PageError::ValuesSize {
-                    values: entry_count,
-                    expected,
-                    found: u32::try_from(src.len()).unwrap_or(u32::MAX),
-                })
-            }
-            ByteArrayDictError::InvalidUtf8 => PageDecodeError::InvalidUtf8,
-        })?;
-        self.short_slots.clear();
-        self.short_lens.clear();
-        if (max_len as usize) <= SHORT_DICT_SLOT_SIZE
-            && (entry_count as usize) <= SHORT_DICT_MAX_ENTRIES
-        {
-            let capacity = self.entries.len();
+        let entry_count = self.entries.len();
+        self.entries.resize(capacity, [0, 0]);
+        if (len_max as usize) <= SHORT_DICT_SLOT_SIZE && entry_count <= SHORT_DICT_MAX_ENTRIES {
             self.short_slots
                 .resize(capacity, [0_u8; SHORT_DICT_SLOT_SIZE]);
             self.short_lens.resize(capacity, 0);
-            for (i, &[start_u32, len_u32]) in
-                self.entries[..entry_count as usize].iter().enumerate()
-            {
-                let start = start_u32 as usize;
-                let len = len_u32 as usize;
-                self.short_slots[i][..len].copy_from_slice(&self.values[start..start + len]);
-                self.short_lens[i] = u8::try_from(len_u32).unwrap_or(0);
+            for (index, &[entry_start, len]) in self.entries[..entry_count].iter().enumerate() {
+                let range = entry_start as usize..(entry_start + len) as usize;
+                self.short_slots[index][..range.len()].copy_from_slice(&self.values[range]);
+                self.short_lens[index] = u8::try_from(len).unwrap_or(0);
             }
         }
-        self.entry_count = entry_count;
-        Ok(())
     }
 
     /// Gathers the strings at validated `indices` into `dst_values` and `dst_offsets`,

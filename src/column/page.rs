@@ -399,6 +399,16 @@ struct ReadyPage {
 }
 
 impl ReadyPage {
+    /// A ready PLAIN page, none of it read yet.
+    const fn plain(in_scratch: bool, layout: PageLayout, levels: PageLevels) -> Self {
+        Self {
+            in_scratch,
+            layout,
+            levels,
+            values: ValuesState::Plain { cursor: 0 },
+        }
+    }
+
     /// A ready page over `buf`, its decompressed body.
     ///
     /// The values of a dictionary-encoded page begin with one byte, the bit width of its
@@ -411,7 +421,7 @@ impl ReadyPage {
         buf: &[u8],
     ) -> Result<Self, PageDecodeError> {
         let values = match encoding {
-            PageEncoding::Plain => ValuesState::Plain { cursor: 0 },
+            PageEncoding::Plain => return Ok(Self::plain(in_scratch, layout, levels)),
             PageEncoding::Dictionary => {
                 let bit_width = match (levels, layout.slices(buf).1.first()) {
                     // A page of nothing but nulls reads no index, and may or may not store
@@ -785,16 +795,12 @@ impl ActivePage {
             && pending.codec.is_none()
             && pending.body.crc.is_none();
         let ready = if is_stored_values {
-            Some(ReadyPage {
-                in_scratch: false,
-                layout: PageLayout {
-                    levels_start: 0,
-                    values_start: 0,
-                    values_end: pending.body.size,
-                },
-                levels: PageLevels::AllValid,
-                values: ValuesState::Plain { cursor: 0 },
-            })
+            let layout = PageLayout {
+                levels_start: 0,
+                values_start: 0,
+                values_end: pending.body.size,
+            };
+            Some(ReadyPage::plain(false, layout, PageLevels::AllValid))
         } else {
             None
         };
