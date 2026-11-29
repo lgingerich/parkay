@@ -1,12 +1,13 @@
 //! [`Metadata`]: what is kept of one file after it is opened, and the accessors that
 //! read it.
 
-use super::errors::{FooterError, Structure};
+use super::errors::FooterError;
 use super::types::{ColumnOrder, KeyValue};
-use super::utils::{footer_u32, invalid_value, read_str};
-use super::wire::file_metadata::{Footer, RowGroup, column_order_decode};
+use super::utils::footer_u32;
+use super::wire::file_metadata::{
+    Footer, RowGroup, StructList, column_order_decode, created_by_decode,
+};
 use super::wire::key_value::key_value_decode;
-use crate::thrift::{CompactReader, ElementType};
 
 /// The metadata of one file: its footer, kept as bytes, and a directory of where each
 /// column chunk's metadata is in them.
@@ -103,8 +104,7 @@ impl Metadata {
         let Some(position) = self.created_by else {
             return Ok(None);
         };
-        let mut reader = CompactReader::new(&self.footer, position as usize);
-        read_str(&mut reader, Structure::FileMetaData, 6).map(Some)
+        created_by_decode(&self.footer, position).map(Some)
     }
 
     /// How the minimum and maximum of each column's statistics are ordered, one for
@@ -119,21 +119,14 @@ impl Metadata {
         let Some(position) = self.column_orders else {
             return Ok(None);
         };
-        let mut reader = CompactReader::new(&self.footer, position as usize);
-        let header = reader.read_list_header()?;
-        if header.size() > 0 && header.element_type() != ElementType::Struct {
-            return Err(invalid_value(Structure::FileMetaData, 7, position));
-        }
-        if header.size() != self.column_count {
+        let list = StructList::open(&self.footer, position, 7)?;
+        if list.remaining() != self.column_count {
             return Err(FooterError::ColumnOrderCount {
-                found: header.size(),
+                found: list.remaining(),
                 expected: self.column_count,
             });
         }
-        Ok(Some(ColumnOrders {
-            reader,
-            remaining: header.size(),
-        }))
+        Ok(Some(ColumnOrders { list }))
     }
 
     /// The file's key-value pairs, decoded as they are read.
@@ -180,25 +173,18 @@ impl Metadata {
 /// reported here, by the item that reaches it, and ends the iteration.
 #[derive(Debug, Clone)]
 pub struct ColumnOrders<'a> {
-    reader: CompactReader<'a>,
-    /// Orders not yet read. Zero once one has failed to decode.
-    remaining: u32,
+    list: StructList<'a>,
 }
 
 impl Iterator for ColumnOrders<'_> {
     type Item = Result<ColumnOrder, FooterError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.remaining = self.remaining.checked_sub(1)?;
-        let column_order = column_order_decode(&mut self.reader);
-        if column_order.is_err() {
-            self.remaining = 0;
-        }
-        Some(column_order)
+        self.list.decode_next(column_order_decode)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(self.remaining as usize))
+        (0, Some(self.list.remaining() as usize))
     }
 }
 
@@ -208,9 +194,8 @@ impl Iterator for ColumnOrders<'_> {
 /// header or pair is reported here, by the item that reaches it, and ends the iteration.
 #[derive(Debug, Clone)]
 pub struct KeyValues<'a> {
-    reader: CompactReader<'a>,
-    /// Pairs not yet read. Zero once a pair has failed to decode.
-    remaining: u32,
+    /// The pairs. `None` if the file has none, or their list header is malformed.
+    list: Option<StructList<'a>>,
     /// Error from the list header (e.g. a non-empty list of non-structs), yielded once
     /// on the first `next()`.
     header_error: Option<FooterError>,
@@ -218,26 +203,13 @@ pub struct KeyValues<'a> {
 
 impl<'a> KeyValues<'a> {
     fn new(footer: &'a [u8], position: Option<u32>) -> Self {
-        let mut pairs = Self {
-            reader: CompactReader::new(footer, position.map_or(0, |position| position as usize)),
-            remaining: 0,
-            header_error: None,
-        };
-        if let Some(position) = position {
-            match pairs.reader.read_list_header() {
-                Ok(header) if header.size() == 0 => {}
-                Ok(header) if header.element_type() == ElementType::Struct => {
-                    pairs.remaining = header.size();
-                }
-                Ok(_) => {
-                    pairs.header_error = Some(invalid_value(Structure::FileMetaData, 5, position));
-                }
-                Err(error) => {
-                    pairs.header_error = Some(FooterError::from(error));
-                }
-            }
-        }
-        pairs
+        let (list, header_error) =
+            match position.map(|position| StructList::open(footer, position, 5)) {
+                Some(Ok(list)) => (Some(list), None),
+                Some(Err(error)) => (None, Some(error)),
+                None => (None, None),
+            };
+        Self { list, header_error }
     }
 }
 
@@ -248,19 +220,14 @@ impl<'a> Iterator for KeyValues<'a> {
         if let Some(error) = self.header_error.take() {
             return Some(Err(error));
         }
-        self.remaining = self.remaining.checked_sub(1)?;
-        let pair = key_value_decode(&mut self.reader);
-        if pair.is_err() {
-            self.remaining = 0;
-        }
-        Some(pair)
+        self.list.as_mut()?.decode_next(key_value_decode)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         let upper = if self.header_error.is_some() {
             1
         } else {
-            self.remaining as usize
+            self.list.as_ref().map_or(0, StructList::remaining) as usize
         };
         (0, Some(upper))
     }
@@ -269,6 +236,8 @@ impl<'a> Iterator for KeyValues<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::errors::Structure;
+    use crate::thrift::ElementType;
     use crate::thrift::test_support::{Value, encoded};
 
     #[test]

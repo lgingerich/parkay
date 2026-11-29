@@ -118,11 +118,7 @@ pub(super) fn footer_u32(value: usize) -> u32 {
 
 /// Reads an `i64` field that holds a count, a size, or an offset, none of which can be
 /// negative.
-// Note: inlined because extraction reads up to eight of these per column chunk, and out
-// of line each returned its result through memory. A plain `#[inline]` was not taken.
-// Measured 2% faster on `open_all` for `wide` and `many_row_groups`; the varint decode
-// it calls stays out of line, and is most of what remains.
-#[inline(always)]
+#[inline]
 pub(super) fn read_u64(
     reader: &mut CompactReader<'_>,
     structure: Structure,

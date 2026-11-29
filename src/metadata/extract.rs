@@ -8,9 +8,10 @@
 
 use std::ops::Range;
 
-use super::errors::{ExtractError, FooterError};
+use super::errors::ExtractError;
 use super::file::Metadata;
 use super::types::{Location, Statistics};
+use super::utils::footer_u32;
 use super::wire::column_chunk::{Chunk, column_chunk_decode};
 
 /// Which leaf columns a [`Request`] covers.
@@ -213,34 +214,6 @@ impl ChunkFacts {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn chunk_error_all(
-    row_group_start: u32,
-    column_count: u32,
-    index: usize,
-    source: FooterError,
-) -> ExtractError {
-    let columns = column_count as usize;
-    let row_group_offset = u32::try_from(index / columns).unwrap_or(u32::MAX);
-    let column = u32::try_from(index % columns).unwrap_or(u32::MAX);
-    ExtractError::ColumnChunk {
-        row_group: row_group_start.saturating_add(row_group_offset),
-        column,
-        source,
-    }
-}
-
-#[cold]
-#[inline(never)]
-const fn chunk_error(row_group: u32, column: u32, source: FooterError) -> ExtractError {
-    ExtractError::ColumnChunk {
-        row_group,
-        column,
-        source,
-    }
-}
-
 impl Metadata {
     /// Extracts the facts `request` names into `facts`.
     ///
@@ -259,12 +232,12 @@ impl Metadata {
     ) -> Result<(), ExtractError> {
         facts.clear();
         let row_groups = request.row_group_start..request.row_group_end;
-        let row_group_count = self.row_group_count();
-        if row_groups.start > row_groups.end || row_groups.end > row_group_count {
+        let file_row_groups = self.row_group_count();
+        if row_groups.start > row_groups.end || row_groups.end > file_row_groups {
             return Err(ExtractError::RowGroups {
                 start: row_groups.start,
                 end: row_groups.end,
-                count: row_group_count,
+                count: file_row_groups,
             });
         }
         let column_count = match request.columns {
@@ -285,48 +258,6 @@ impl Metadata {
                 column_count
             }
         };
-        let columns = request.columns;
-        // `with_data_page_encodings` also asks for the location, so the encodings are
-        // never wanted without it.
-        debug_assert!(request.location || !request.data_page_encodings);
-        match (
-            request.location,
-            request.statistics,
-            request.data_page_encodings,
-        ) {
-            (true, true, true) => {
-                self.extract_mode::<true, true, true>(row_groups, columns, column_count, facts)
-            }
-            (true, true, false) => {
-                self.extract_mode::<true, true, false>(row_groups, columns, column_count, facts)
-            }
-            (true, false, true) => {
-                self.extract_mode::<true, false, true>(row_groups, columns, column_count, facts)
-            }
-            (true, false, false) => {
-                self.extract_mode::<true, false, false>(row_groups, columns, column_count, facts)
-            }
-            (false, true, _) => {
-                self.extract_mode::<false, true, false>(row_groups, columns, column_count, facts)
-            }
-            (false, false, _) => {
-                self.extract_mode::<false, false, false>(row_groups, columns, column_count, facts)
-            }
-        }
-    }
-
-    /// Decodes the requested chunks, specialized by which fact groups are wanted.
-    fn extract_mode<
-        const WANT_LOCATION: bool,
-        const WANT_STATISTICS: bool,
-        const WANT_DATA_PAGE_ENCODINGS: bool,
-    >(
-        &self,
-        row_groups: Range<u32>,
-        columns: Columns<'_>,
-        column_count: u32,
-        facts: &mut ChunkFacts,
-    ) -> Result<(), ExtractError> {
         let row_group_count = row_groups.end - row_groups.start;
         let chunk_count = (row_group_count as usize)
             .checked_mul(column_count as usize)
@@ -334,144 +265,73 @@ impl Metadata {
                 column: u32::MAX,
                 count: self.column_count,
             })?;
-        facts.prepare(chunk_count, WANT_LOCATION, WANT_STATISTICS);
-        match columns {
-            Columns::All => {
-                self.extract_all_mode::<WANT_LOCATION, WANT_STATISTICS, WANT_DATA_PAGE_ENCODINGS>(
-                    row_groups.start,
-                    chunk_count,
-                    facts,
-                )?;
-            }
-            Columns::Indices(indices) => {
-                self.extract_indices_mode::<WANT_LOCATION, WANT_STATISTICS, WANT_DATA_PAGE_ENCODINGS>(
-                    row_groups,
-                    indices,
-                    chunk_count,
-                    facts,
-                )?;
+        // `with_data_page_encodings` also asks for the location, so the encodings are
+        // never wanted without it.
+        debug_assert!(request.location || !request.data_page_encodings);
+        facts.prepare(chunk_count, request.location, request.statistics);
+        let file_columns = self.column_count as usize;
+        let mut index = 0;
+        for row_group in row_groups {
+            let first = row_group as usize * file_columns;
+            let positions = &self.chunk_positions[first..first + file_columns];
+            match request.columns {
+                Columns::All => {
+                    for (column, &position) in positions.iter().enumerate() {
+                        self.extract_chunk(
+                            row_group,
+                            footer_u32(column),
+                            position,
+                            request.data_page_encodings,
+                            facts,
+                            index,
+                        )?;
+                        index += 1;
+                    }
+                }
+                Columns::Indices(indices) => {
+                    for &column in indices {
+                        self.extract_chunk(
+                            row_group,
+                            column,
+                            positions[column as usize],
+                            request.data_page_encodings,
+                            facts,
+                            index,
+                        )?;
+                        index += 1;
+                    }
+                }
             }
         }
         facts.complete(row_group_count, column_count);
         Ok(())
     }
 
-    /// Decodes a contiguous run of all-columns chunks without per-chunk closure calls or
-    /// bounds checks on `facts`.
-    #[inline(never)]
-    fn extract_all_mode<
-        const WANT_LOCATION: bool,
-        const WANT_STATISTICS: bool,
-        const WANT_DATA_PAGE_ENCODINGS: bool,
-    >(
+    fn extract_chunk(
         &self,
-        row_group_start: u32,
-        chunk_count: usize,
+        row_group: u32,
+        column: u32,
+        position: u32,
+        want_data_page_encodings: bool,
         facts: &mut ChunkFacts,
+        index: usize,
     ) -> Result<(), ExtractError> {
-        let first_chunk = row_group_start as usize * self.column_count as usize;
-        let positions = &self.chunk_positions[first_chunk..first_chunk + chunk_count];
-        let locations = if WANT_LOCATION {
-            &mut facts.locations[..chunk_count]
-        } else {
-            &mut []
+        let chunk = Chunk {
+            footer: &self.footer,
+            position,
+            file_size: self.file_size,
         };
-        let statistics = if WANT_STATISTICS {
-            &mut facts.statistics[..chunk_count]
-        } else {
-            &mut []
-        };
-        let mut location_unused = Location::EMPTY;
-        let mut statistics_unused = Statistics::EMPTY;
-        for (index, &position) in positions.iter().enumerate() {
-            let location = if WANT_LOCATION {
-                &mut locations[index]
-            } else {
-                &mut location_unused
-            };
-            let stats = if WANT_STATISTICS {
-                &mut statistics[index]
-            } else {
-                &mut statistics_unused
-            };
-            let chunk = Chunk {
-                footer: &self.footer,
-                position,
-                file_size: self.file_size,
-            };
-            if let Err(source) =
-                column_chunk_decode::<WANT_LOCATION, WANT_STATISTICS, WANT_DATA_PAGE_ENCODINGS>(
-                    chunk, location, stats,
-                )
-            {
-                return Err(chunk_error_all(
-                    row_group_start,
-                    self.column_count,
-                    index,
-                    source,
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Decodes selected column indices across `row_groups`.
-    #[inline(never)]
-    fn extract_indices_mode<
-        const WANT_LOCATION: bool,
-        const WANT_STATISTICS: bool,
-        const WANT_DATA_PAGE_ENCODINGS: bool,
-    >(
-        &self,
-        row_groups: Range<u32>,
-        indices: &[u32],
-        chunk_count: usize,
-        facts: &mut ChunkFacts,
-    ) -> Result<(), ExtractError> {
-        let file_columns = self.column_count as usize;
-        let locations = if WANT_LOCATION {
-            &mut facts.locations[..chunk_count]
-        } else {
-            &mut []
-        };
-        let statistics = if WANT_STATISTICS {
-            &mut facts.statistics[..chunk_count]
-        } else {
-            &mut []
-        };
-        let mut location_unused = Location::EMPTY;
-        let mut statistics_unused = Statistics::EMPTY;
-        let mut index = 0;
-        for row_group in row_groups {
-            let first = row_group as usize * file_columns;
-            let positions = &self.chunk_positions[first..first + file_columns];
-            for &column in indices {
-                let location = if WANT_LOCATION {
-                    &mut locations[index]
-                } else {
-                    &mut location_unused
-                };
-                let stats = if WANT_STATISTICS {
-                    &mut statistics[index]
-                } else {
-                    &mut statistics_unused
-                };
-                let chunk = Chunk {
-                    footer: &self.footer,
-                    position: positions[column as usize],
-                    file_size: self.file_size,
-                };
-                index += 1;
-                if let Err(source) =
-                    column_chunk_decode::<WANT_LOCATION, WANT_STATISTICS, WANT_DATA_PAGE_ENCODINGS>(
-                        chunk, location, stats,
-                    )
-                {
-                    return Err(chunk_error(row_group, column, source));
-                }
-            }
-        }
-        Ok(())
+        column_chunk_decode(
+            chunk,
+            facts.locations.get_mut(index),
+            facts.statistics.get_mut(index),
+            want_data_page_encodings,
+        )
+        .map_err(|source| ExtractError::ColumnChunk {
+            row_group,
+            column,
+            source,
+        })
     }
 }
 

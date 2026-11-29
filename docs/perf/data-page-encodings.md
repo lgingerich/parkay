@@ -42,4 +42,6 @@ Writers emit the three fields of an entry in order, as one-byte values except fo
 
 `es-cost` and `es-cost2` are separate runs, not paired rounds. The control drifted by at most 0.2% between them.
 
+**Removed on 2026-11-28.** The shape-matching helper put a Parquet layout in `thrift/` and needed a second decoder kept in step with it, so the field-by-field decoder is the only one again. `open_encodings` is 8% to 40% slower than the "after" column for it and the rest of that cleanup together; the paired numbers are in [`open.md`](open.md).
+
 What remains is passing over the statistics, which runs in the general Thrift skipper at the rate `docs/perf/thrift-skip.md` describes.

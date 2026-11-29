@@ -11,7 +11,7 @@ use crate::metadata::errors::{FooterError, Structure, Unsupported};
 use crate::metadata::schema::Schema;
 use crate::metadata::template::{Templates, chunks_parse};
 use crate::metadata::types::ColumnOrder;
-use crate::metadata::utils::{Seen, invalid_value, missing_field, offset, read_u64};
+use crate::metadata::utils::{Seen, invalid_value, missing_field, offset, read_str, read_u64};
 use crate::thrift::{CompactReader, ElementType, Field, FieldCursor, FieldType};
 
 /// What the footer says about one row group as a whole.
@@ -377,6 +377,65 @@ pub(in crate::metadata) fn column_order_decode(
         return Err(invalid_value(Structure::ColumnOrder, 1, union_offset));
     }
     Ok(column_order)
+}
+
+/// Reads the writer's name, the string field of the `FileMetaData` whose value starts
+/// at `position` in `footer`.
+pub(in crate::metadata) fn created_by_decode(
+    footer: &[u8],
+    position: u32,
+) -> Result<&str, FooterError> {
+    let mut reader = CompactReader::new(footer, position as usize);
+    read_str(&mut reader, Structure::FileMetaData, 6)
+}
+
+/// A list of structures the pass went over without decoding, read one element at a
+/// time. The accessors one level up are built on this, so that they hold no Thrift.
+#[derive(Debug, Clone)]
+pub(in crate::metadata) struct StructList<'a> {
+    reader: CompactReader<'a>,
+    /// Elements not yet read. Zero once one has failed to decode.
+    remaining: u32,
+}
+
+impl<'a> StructList<'a> {
+    /// The list that starts at `position` in `footer` and is the value of `field` of
+    /// the `FileMetaData`.
+    pub(in crate::metadata) fn open(
+        footer: &'a [u8],
+        position: u32,
+        field: u8,
+    ) -> Result<Self, FooterError> {
+        let mut reader = CompactReader::new(footer, position as usize);
+        let header = reader.read_list_header()?;
+        // An empty list may state any element type: some writers leave it zero.
+        if header.size() > 0 && header.element_type() != ElementType::Struct {
+            return Err(invalid_value(Structure::FileMetaData, field, position));
+        }
+        Ok(Self {
+            reader,
+            remaining: header.size(),
+        })
+    }
+
+    /// Elements not yet read.
+    pub(in crate::metadata) const fn remaining(&self) -> u32 {
+        self.remaining
+    }
+
+    /// Decodes the next element with `decode`. `None` once every element has been
+    /// read, or after one has failed to decode: what follows it cannot be found.
+    pub(in crate::metadata) fn decode_next<T>(
+        &mut self,
+        decode: fn(&mut CompactReader<'a>) -> Result<T, FooterError>,
+    ) -> Option<Result<T, FooterError>> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        let element = decode(&mut self.reader);
+        if element.is_err() {
+            self.remaining = 0;
+        }
+        Some(element)
+    }
 }
 
 #[cfg(test)]

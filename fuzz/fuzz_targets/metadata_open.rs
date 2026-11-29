@@ -10,7 +10,7 @@
 //! - raw trailer framing (`MissingBytes` two-step retry, limit errors, invalid trailers);
 //! - everything can be read: the schema, all metadata/node accessors, key-value pairs,
 //!   column orders, and every column chunk;
-//! - all four `extract_mode` combinations (`location`/`statistics` on/off), partial
+//! - all four `extract` request combinations (`location`/`statistics` on/off), partial
 //!   row-group ranges, duplicate/reordered column indices, reused `ChunkFacts`, and
 //!   out-of-bounds `ExtractError` validation;
 //! - opening again with the file's own schema supplied, or with a different schema
@@ -111,7 +111,7 @@ fn exercise_framing(selector: u8, footer: &[u8], tail: &[u8], file_size: u64) {
     }
 }
 
-/// Exercises all four `extract_mode` combinations, partial row-group ranges,
+/// Exercises all four `extract` request combinations, partial row-group ranges,
 /// duplicate/reversed column indices, `ChunkFacts` reuse, and out-of-bounds errors.
 fn exercise_extract_modes(metadata: &Metadata, all: &ChunkFacts) {
     let rg_count = metadata.row_group_count();

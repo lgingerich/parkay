@@ -4,9 +4,7 @@
 use super::statistics::statistics_decode;
 use crate::metadata::errors::{FooterError, Structure, Unsupported};
 use crate::metadata::types::{CompressionCodec, ENCODINGS_ALL, Encodings, Location, Statistics};
-use crate::metadata::utils::{
-    Seen, invalid_value, missing_field, offset, read_enum, read_u32, read_u64,
-};
+use crate::metadata::utils::{Seen, invalid_value, offset, read_enum, read_u32, read_u64};
 use crate::thrift::{CompactReader, ElementType, FieldCursor, FieldType};
 
 /// Encodings, codec, value count, both sizes, and the data page offset.
@@ -34,31 +32,23 @@ pub(in crate::metadata) struct Chunk<'a> {
 }
 
 /// Decodes the requested fields of one `ColumnChunk`, writing directly into `location`
-/// and `statistics`.
+/// and `statistics` when present.
 ///
-/// Specialized on `WANT_LOCATION`, `WANT_STATISTICS`, and `WANT_DATA_PAGE_ENCODINGS` so
-/// unrequested groups compile out and only the fields asked for are decoded. Decoding
-/// stops as soon as every wanted field is in hand, so what follows in the chunk is not
-/// read and not checked. The data page encodings are written into `location`, so they
-/// are wanted only together with it.
-#[inline(always)]
-pub(in crate::metadata) fn column_chunk_decode<
-    const WANT_LOCATION: bool,
-    const WANT_STATISTICS: bool,
-    const WANT_DATA_PAGE_ENCODINGS: bool,
->(
+/// Decoding stops as soon as every wanted field is in hand, so what follows in the chunk
+/// is not read and not checked. `want_data_page_encodings` writes into `location`, so it
+/// is set only when `location` is `Some`.
+pub(in crate::metadata) fn column_chunk_decode(
     chunk: Chunk<'_>,
-    location: &mut Location,
-    statistics: &mut Statistics,
+    mut location: Option<&mut Location>,
+    mut statistics: Option<&mut Statistics>,
+    want_data_page_encodings: bool,
 ) -> Result<(), FooterError> {
     const STRUCTURE: Structure = Structure::ColumnChunk;
-    const {
-        assert!(WANT_LOCATION || !WANT_DATA_PAGE_ENCODINGS);
-    }
-    if WANT_LOCATION {
+    debug_assert!(location.is_some() || !want_data_page_encodings);
+    if let Some(location) = location.as_deref_mut() {
         *location = Location::EMPTY;
     }
-    if WANT_STATISTICS {
+    if let Some(statistics) = statistics.as_deref_mut() {
         *statistics = Statistics::EMPTY;
     }
     let mut reader = CompactReader::new(chunk.footer, chunk.position as usize);
@@ -71,10 +61,11 @@ pub(in crate::metadata) fn column_chunk_decode<
             }
             (3, FieldType::Struct) => {
                 seen.mark(STRUCTURE, 3, &reader)?;
-                if column_metadata_decode::<WANT_LOCATION, WANT_STATISTICS, WANT_DATA_PAGE_ENCODINGS>(
+                if column_metadata_decode(
                     &mut reader,
-                    location,
-                    statistics,
+                    location.as_deref_mut(),
+                    statistics.as_deref_mut(),
+                    want_data_page_encodings,
                 )? {
                     break;
                 }
@@ -87,7 +78,7 @@ pub(in crate::metadata) fn column_chunk_decode<
         }
     }
     seen.require(STRUCTURE, 3)?;
-    if WANT_LOCATION {
+    if let Some(location) = location {
         location_check(location, chunk)?;
     }
     Ok(())
@@ -97,74 +88,66 @@ pub(in crate::metadata) fn column_chunk_decode<
 ///
 /// Returns whether every wanted field was found before the end of the structure, in
 /// which case the reader is left part of the way through it.
-#[inline(always)]
-fn column_metadata_decode<
-    const WANT_LOCATION: bool,
-    const WANT_STATISTICS: bool,
-    const WANT_DATA_PAGE_ENCODINGS: bool,
->(
+fn column_metadata_decode(
     reader: &mut CompactReader<'_>,
-    location: &mut Location,
-    statistics: &mut Statistics,
+    mut location: Option<&mut Location>,
+    mut statistics: Option<&mut Statistics>,
+    want_data_page_encodings: bool,
 ) -> Result<bool, FooterError> {
     const STRUCTURE: Structure = Structure::ColumnMetaData;
-    let wanted_fields = const {
-        (if WANT_LOCATION { LOCATION_FIELDS } else { 0 })
-            | (if WANT_STATISTICS {
-                STATISTICS_FIELDS
-            } else {
-                0
-            })
-            | (if WANT_DATA_PAGE_ENCODINGS {
-                DATA_PAGE_ENCODINGS_FIELDS
-            } else {
-                0
-            })
-    };
+    let wanted_fields = (if location.is_some() {
+        LOCATION_FIELDS
+    } else {
+        0
+    }) | (if statistics.is_some() {
+        STATISTICS_FIELDS
+    } else {
+        0
+    }) | (if want_data_page_encodings {
+        DATA_PAGE_ENCODINGS_FIELDS
+    } else {
+        0
+    });
     let mut seen = Seen::new();
     let mut cursor = FieldCursor::default();
     while let Some(field) = cursor.next(reader)? {
         match (field.id(), field.field_type()) {
-            (2, FieldType::List) if WANT_LOCATION => {
+            (2, FieldType::List) if let Some(location) = location.as_deref_mut() => {
                 seen.mark(STRUCTURE, 2, reader)?;
                 location.encodings = encodings_decode(reader)?;
             }
-            // `path_in_schema` is present in every column chunk; skip a binary list
-            // directly instead of calling the general nested skipper.
-            (3, FieldType::List) => {
-                skip_binary_list(reader)?;
-                continue;
-            }
-            (4, FieldType::I32) if WANT_LOCATION => {
+            (4, FieldType::I32) if let Some(location) = location.as_deref_mut() => {
                 seen.mark(STRUCTURE, 4, reader)?;
                 location.codec = read_enum(reader, STRUCTURE, 4, CompressionCodec::from_code)?;
             }
-            (5, FieldType::I64) if WANT_LOCATION => {
+            (5, FieldType::I64) if let Some(location) = location.as_deref_mut() => {
                 seen.mark(STRUCTURE, 5, reader)?;
                 location.value_count = read_u64(reader, STRUCTURE, 5)?;
             }
-            (6, FieldType::I64) if WANT_LOCATION => {
+            (6, FieldType::I64) if let Some(location) = location.as_deref_mut() => {
                 seen.mark(STRUCTURE, 6, reader)?;
                 location.uncompressed_size = read_u64(reader, STRUCTURE, 6)?;
             }
-            (7, FieldType::I64) if WANT_LOCATION => {
+            (7, FieldType::I64) if let Some(location) = location.as_deref_mut() => {
                 seen.mark(STRUCTURE, 7, reader)?;
                 location.compressed_size = read_u64(reader, STRUCTURE, 7)?;
             }
-            (9, FieldType::I64) if WANT_LOCATION => {
+            (9, FieldType::I64) if let Some(location) = location.as_deref_mut() => {
                 seen.mark(STRUCTURE, 9, reader)?;
                 location.data_page_offset = read_u64(reader, STRUCTURE, 9)?;
             }
-            (11, FieldType::I64) if WANT_LOCATION => {
+            (11, FieldType::I64) if let Some(location) = location.as_deref_mut() => {
                 seen.mark(STRUCTURE, 11, reader)?;
                 location.dictionary_page_offset = read_u64(reader, STRUCTURE, 11)?;
                 location.has_dictionary_page_offset = true;
             }
-            (12, FieldType::Struct) if WANT_STATISTICS => {
+            (12, FieldType::Struct) if let Some(statistics) = statistics.as_deref_mut() => {
                 seen.mark(STRUCTURE, 12, reader)?;
                 statistics_decode(reader, statistics)?;
             }
-            (13, FieldType::List) if WANT_DATA_PAGE_ENCODINGS => {
+            (13, FieldType::List)
+                if want_data_page_encodings && let Some(location) = location.as_deref_mut() =>
+            {
                 seen.mark(STRUCTURE, 13, reader)?;
                 location.data_page_encodings = data_page_encodings_decode(reader)?;
                 location.has_data_page_encodings = true;
@@ -178,44 +161,12 @@ fn column_metadata_decode<
             return Ok(true);
         }
     }
-    if WANT_LOCATION && !seen.contains_all(LOCATION_REQUIRED) {
-        return Err(missing_location_field(seen));
+    if location.is_some() && !seen.contains_all(LOCATION_REQUIRED) {
+        for field in [2, 4, 5, 6, 7, 9] {
+            seen.require(STRUCTURE, field)?;
+        }
     }
     Ok(false)
-}
-
-#[inline]
-fn skip_binary_list(reader: &mut CompactReader<'_>) -> Result<(), FooterError> {
-    if reader.try_skip_short_binary_list() {
-        return Ok(());
-    }
-    skip_binary_list_slow(reader)
-}
-
-#[cold]
-#[inline(never)]
-fn skip_binary_list_slow(reader: &mut CompactReader<'_>) -> Result<(), FooterError> {
-    let header = reader.read_list_header()?;
-    if header.element_type() == ElementType::Binary {
-        for _ in 0..header.size() {
-            reader.read_binary()?;
-        }
-    } else {
-        for _ in 0..header.size() {
-            reader.skip(header.element_type())?;
-        }
-    }
-    Ok(())
-}
-
-#[cold]
-fn missing_location_field(seen: Seen) -> FooterError {
-    for field in [2, 4, 5, 6, 7, 9] {
-        if !seen.contains(field) {
-            return missing_field(Structure::ColumnMetaData, field);
-        }
-    }
-    unreachable!("missing_location_field called only when a required field is absent")
 }
 
 #[cold]
@@ -224,38 +175,22 @@ const fn unsupported(feature: Unsupported, offset: u32) -> FooterError {
 }
 
 /// Decodes a list of `Encoding` into a set.
-#[inline]
 fn encodings_decode(reader: &mut CompactReader<'_>) -> Result<Encodings, FooterError> {
-    if let Some(encodings) = reader.try_fold_short_i32_list(0_u16, |acc, code| {
-        let bit = 1_u16.checked_shl(code.cast_unsigned()).unwrap_or(0);
-        (bit & ENCODINGS_ALL != 0).then_some(acc | bit)
-    }) {
-        return Ok(Encodings(encodings));
-    }
-    encodings_decode_slow(reader)
-}
-
-/// Slow path for [`encodings_decode`] handling long lists, empty `0x00` lists,
-/// padded multi-byte encoding varints, and error reporting.
-#[cold]
-#[inline(never)]
-fn encodings_decode_slow(reader: &mut CompactReader<'_>) -> Result<Encodings, FooterError> {
-    let mut local = reader.clone();
-    let list_offset = offset(&local);
-    let header = local.read_list_header()?;
+    let list_offset = offset(reader);
+    let header = reader.read_list_header()?;
     if header.size() > 0 && header.element_type() != ElementType::I32 {
         return Err(invalid_value(Structure::ColumnMetaData, 2, list_offset));
     }
     let mut encodings = 0_u16;
+    // Bounded: the reader checked that `size` elements fit in the input that is left.
     for _ in 0..header.size() {
-        let code = local.read_i32()?.cast_unsigned();
+        let code = reader.read_i32()?.cast_unsigned();
         let bit = 1_u16.checked_shl(code).unwrap_or(0);
         if bit & ENCODINGS_ALL == 0 {
             return Err(invalid_value(Structure::ColumnMetaData, 2, list_offset));
         }
         encodings |= bit;
     }
-    *reader = local;
     Ok(Encodings(encodings))
 }
 
@@ -263,36 +198,7 @@ fn encodings_decode_slow(reader: &mut CompactReader<'_>) -> Result<Encodings, Fo
 ///
 /// An entry counts whatever number of pages it gives, zero included, as in arrow-rs.
 /// Entries for dictionary and index pages are checked and left out.
-#[inline]
 fn data_page_encodings_decode(reader: &mut CompactReader<'_>) -> Result<Encodings, FooterError> {
-    let folded = reader.try_fold_short_i32_triple_list(0_u16, |acc, [page_type, code, count]| {
-        if count < 0 || !(0..=PAGE_TYPE_MAX).contains(&page_type) {
-            return None;
-        }
-        let bit = 1_u16.checked_shl(code.cast_unsigned()).unwrap_or(0) & ENCODINGS_ALL;
-        if bit == 0 {
-            return None;
-        }
-        if page_type == PAGE_TYPE_DATA || page_type == PAGE_TYPE_DATA_V2 {
-            Some(acc | bit)
-        } else {
-            Some(acc)
-        }
-    });
-    if let Some(encodings) = folded {
-        return Ok(Encodings(encodings));
-    }
-    data_page_encodings_decode_slow(reader)
-}
-
-/// Slow path for [`data_page_encodings_decode`] handling long lists, entries whose
-/// fields are not the three expected ones in order, large page counts, and error
-/// reporting.
-#[cold]
-#[inline(never)]
-fn data_page_encodings_decode_slow(
-    reader: &mut CompactReader<'_>,
-) -> Result<Encodings, FooterError> {
     let list_offset = offset(reader);
     let header = reader.read_list_header()?;
     if header.size() > 0 && header.element_type() != ElementType::Struct {
@@ -362,59 +268,4 @@ fn location_check(location: &Location, chunk: Chunk<'_>) -> Result<(), FooterErr
         return Err(invalid_value(Structure::ColumnMetaData, 7, chunk.position));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use proptest::prelude::*;
-
-    use super::*;
-    use crate::thrift::test_support::{Value, encoded};
-
-    /// One `PageEncodingStats` with fields 1 to 3 in order, as writers emit it.
-    fn entry((page_type, encoding, count): (i32, i32, i32)) -> Value {
-        Value::Struct(vec![
-            (1, Value::I32(page_type)),
-            (2, Value::I32(encoding)),
-            (3, Value::I32(count)),
-        ])
-    }
-
-    proptest! {
-        /// The fast path and the slow path decode the same set, stop at the same byte,
-        /// and reject the same lists.
-        #[test]
-        fn encoding_stats_fast_path_agrees_with_the_slow_path(
-            entries in prop::collection::vec(
-                (-1_i32..6, -1_i32..13, prop_oneof![-1_i32..70, 8_000_i32..8_400, any::<i32>()]),
-                0..20,
-            ),
-            trailing in prop::collection::vec(any::<u8>(), 0..4),
-        ) {
-            let list = Value::List(ElementType::Struct, entries.into_iter().map(entry).collect());
-            let mut bytes = encoded(&list);
-            bytes.extend(trailing);
-            let mut fast = CompactReader::new(&bytes, 0);
-            let mut slow = CompactReader::new(&bytes, 0);
-            let fast_result = data_page_encodings_decode(&mut fast);
-            let slow_result = data_page_encodings_decode_slow(&mut slow);
-            prop_assert_eq!(&fast_result, &slow_result);
-            if fast_result.is_ok() {
-                prop_assert_eq!(fast.position(), slow.position());
-            }
-        }
-
-        /// Arbitrary bytes never panic, and the two paths still agree.
-        #[test]
-        fn encoding_stats_of_arbitrary_bytes_agree(bytes in prop::collection::vec(any::<u8>(), 0..40)) {
-            let mut fast = CompactReader::new(&bytes, 0);
-            let mut slow = CompactReader::new(&bytes, 0);
-            let fast_result = data_page_encodings_decode(&mut fast);
-            let slow_result = data_page_encodings_decode_slow(&mut slow);
-            prop_assert_eq!(&fast_result, &slow_result);
-            if fast_result.is_ok() {
-                prop_assert_eq!(fast.position(), slow.position());
-            }
-        }
-    }
 }

@@ -5,7 +5,7 @@
 //! bursts, and extra unknown/long-delta fields) to directly stress:
 //! - chunk template matching, the alternate template slot, variable-stretch tracking, and
 //!   miss eviction (`src/metadata/template/`);
-//! - all four `extract_mode` specializations and `ChunkFacts` reuse;
+//! - all four `extract` request combinations and `ChunkFacts` reuse;
 //! - shared-schema fast path and mismatch fallback;
 //! - differential agreement with `arrow-rs` 60.1's `ParquetMetaDataReader`.
 

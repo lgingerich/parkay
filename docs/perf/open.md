@@ -303,3 +303,70 @@ those runs.
 
 Not measured: the external footer set (`PARKAY_BENCH_DIR`), which was not on the
 machine. Every number here is from the six built-in fixtures.
+
+## Simplifying extraction and the wire decoders (2026-11-28)
+
+One canonical extraction path replaced the specialized ones, following "Performance vs.
+Complexity" in `AGENTS.md`. M3 Max, release build. Numbers are copied from
+`cargo xtask report`; baselines are named so the tables can be printed again.
+
+What was removed (384 lines net across `src/metadata/` and `src/thrift/reader.rs`):
+
+- The three Parquet-shaped helpers in `src/thrift/reader.rs`
+  (`try_fold_short_i32_list`, `try_fold_short_i32_triple_list`,
+  `try_skip_short_binary_list`) and the fast/slow decoder pairs in
+  `wire/column_chunk.rs` that they forced, with the proptests that kept each pair in
+  agreement. `thrift/` holds no Parquet layout again.
+- The `const`-generic `extract_mode` fan-out (six instantiations of two loops, each
+  with `#[inline(always)]` copies of the chunk decoders). `Metadata::extract` is one
+  loop, and `column_chunk_decode` takes `Option<&mut Location>` and
+  `Option<&mut Statistics>`.
+- The production `unreachable!()` in `missing_location_field`, the `skip_unknown`
+  wrapper, and the `#[inline(always)]` on `read_u64`.
+- Thrift in `metadata/file.rs`: the lazy accessors go through `wire::StructList`.
+
+What it cost, as a paired run of the tree before against the tree after, six rounds,
+whole corpus (baseline `metadata-tier1`, against snapshot `pre-metadata-simplify`):
+
+| Entry | `open` | `open_narrow` | `open_locations` | `open_all` | `open_encodings` |
+|---|---|---|---|---|---|
+| `small` | ~ | +2.5% | +7.4% | +6.0% | +14.3% |
+| `legacy` | ~ | +3.1% | +4.8% | +4.0% | +8.2% |
+| `nested` | ~ | +8.3% | +16.0% | +14.9% | +27.8% |
+| `medium` | ~ | +1.6% | +20.7% | +14.5% | +31.5% |
+| `wide` | ~ | +0.7% | +21.4% | +18.8% | +36.0% |
+| `many_row_groups` | +1.8% | +7.5% | +25.0% | +19.4% | +39.7% |
+| `many_files` | -1.0% | +1.7% | +14.0% | +14.9% | +28.7% |
+| `very_wide` | ~ | ~ | +7.8% | +9.9% | +18.1% |
+
+Opening is unchanged. Extracting every chunk is 8% to 25% slower for locations and
+18% to 40% slower with data page encodings: `many_row_groups/open_all` went from
+2.713 ms to 3.238 ms, and `many_row_groups/open_encodings` from 2.989 ms to 4.170 ms.
+The audit before the change predicted 0% to 5% outside `open_encodings`; that was
+wrong. A profile of `many_row_groups/open_locations` after the change has 56.9% in
+`extract_chunk` (the decoders, inlined) and about 7% in the general skipper passing
+over `path_in_schema`, which the removed binary-list helper used to step over.
+
+Extraction is control plane: `open_all` on the largest fixture is 17.3 ms for a 12 MB
+footer, and every `open_all` is still 1.5 to 2.4 times faster than arrow-rs. The
+candidates above (extraction guided by templates, extracting while opening) are the
+structural ways to win this back.
+
+### Template simplifications tried and not kept
+
+The template subsystem stayed as it was. A profile of `many_row_groups/open` has
+80.6% in `Run::pass`, so its inlined helpers are the hot loop of opening, and both
+simplifications of them failed the bar. Paired against snapshot `metadata-tier1`, six
+rounds, `open` only:
+
+| Entry | Plain varint scan and the reader's `read_binary` (`template-ends`) | That, and `agrees` as `agreeing_size() == len` (`template-hot`) |
+|---|---|---|
+| `many_row_groups` | +15.9% | +61.3% |
+| `wide` | +5.9% | +29.4% |
+| `medium` | +2.6% | +25.7% |
+| `many_files` | ~ | +10.9% |
+
+The first saves about 25 lines and the second about 90. The parked alternate slot was
+not measured: every flat fixture has one column kind in eight that is all null in odd
+row groups, and without the slot those columns stop matching after three misses and
+are parsed, so the estimate is most of a doubling of `many_row_groups/open`.

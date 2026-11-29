@@ -6,7 +6,6 @@ use crate::metadata::utils::{Seen, footer_u32, read_u64};
 use crate::thrift::{CompactReader, FieldCursor, FieldType};
 
 /// Decodes a `Statistics`.
-#[inline(always)]
 pub(in crate::metadata) fn statistics_decode(
     reader: &mut CompactReader<'_>,
     statistics: &mut Statistics,
@@ -63,7 +62,7 @@ pub(in crate::metadata) fn statistics_decode(
                 statistics.nan_count = read_u64(reader, STRUCTURE, 9)?;
                 flags |= Statistics::HAS_NAN_COUNT;
             }
-            (_, field_type) => skip_unknown(reader, field_type)?,
+            (_, field_type) => reader.skip_field(field_type)?,
         }
     }
     if flags & (Statistics::HAS_MIN | Statistics::HAS_MAX) == 0 {
@@ -77,14 +76,6 @@ pub(in crate::metadata) fn statistics_decode(
         }
     }
     statistics.flags = flags;
-    Ok(())
-}
-
-/// Skips an unrecognized `Statistics` field out of line so the hot loop stays compact.
-#[cold]
-#[inline(never)]
-fn skip_unknown(reader: &mut CompactReader<'_>, field_type: FieldType) -> Result<(), FooterError> {
-    reader.skip_field(field_type)?;
     Ok(())
 }
 
