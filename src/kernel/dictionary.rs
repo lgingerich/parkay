@@ -43,16 +43,7 @@ pub fn gather_fixed<const W: usize>(dict: &[u8], indices: &[u32], dst: &mut [u8]
     let (dst_chunks, dst_tail) = dst_vals.as_chunks_mut::<8>();
 
     for (idxs, out) in idx_chunks.iter().zip(dst_chunks.iter_mut()) {
-        *out = [
-            dict_vals[(idxs[0] as usize) & mask],
-            dict_vals[(idxs[1] as usize) & mask],
-            dict_vals[(idxs[2] as usize) & mask],
-            dict_vals[(idxs[3] as usize) & mask],
-            dict_vals[(idxs[4] as usize) & mask],
-            dict_vals[(idxs[5] as usize) & mask],
-            dict_vals[(idxs[6] as usize) & mask],
-            dict_vals[(idxs[7] as usize) & mask],
-        ];
+        *out = std::array::from_fn(|lane| dict_vals[(idxs[lane] as usize) & mask]);
     }
     for (&idx, out) in idx_tail.iter().zip(dst_tail.iter_mut()) {
         *out = dict_vals[(idx as usize) & mask];
@@ -292,63 +283,6 @@ pub fn gather_byte_arrays_short_slots(
         count: indices.len(),
         dst_written: dst_pos,
         next_value_size: None,
-    }
-}
-
-/// Repeats a single short-slot `BYTE_ARRAY` dictionary entry up to `count` times into
-/// `dst_values` and `dst_offsets`, stopping cleanly if `dst_values` fills up.
-///
-/// # Panics
-///
-/// Panics if `short_slots.len()` is not a power of two, `short_slots.len() != short_lens.len()`,
-/// or `dst_offsets.len() != count * 4`.
-pub fn gather_byte_arrays_short_slots_repeated(
-    short_slots: &[[u8; SHORT_DICT_SLOT_SIZE]],
-    short_lens: &[u8],
-    index: u32,
-    count: usize,
-    dst_values: &mut [u8],
-    dst_offsets: &mut [u8],
-    base_offset: u32,
-) -> ByteArrayGatherResult {
-    assert!(short_slots.len().is_power_of_two());
-    assert_eq!(short_slots.len(), short_lens.len());
-    assert_eq!(dst_offsets.len(), count * 4);
-
-    let slot_idx = (index as usize) & (short_slots.len() - 1);
-    let len_u8 = short_lens[slot_idx];
-    let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
-    if len_u8 == 0 {
-        offset_chunks.fill(base_offset.to_le_bytes());
-        return ByteArrayGatherResult {
-            count,
-            dst_written: 0,
-            next_value_size: None,
-        };
-    }
-
-    let slot = short_slots[slot_idx];
-    let len_u32 = u32::from(len_u8);
-    let len = usize::from(len_u8);
-    let fit = (dst_values.len() / len).min(count);
-    let mut dst_pos = 0_usize;
-    let mut cur_offset = base_offset;
-
-    for off_slot in &mut offset_chunks[..fit] {
-        if let Some(dst_slot) = dst_values.get_mut(dst_pos..dst_pos + SHORT_DICT_SLOT_SIZE) {
-            dst_slot.copy_from_slice(&slot);
-        } else {
-            dst_values[dst_pos..dst_pos + len].copy_from_slice(&slot[..len]);
-        }
-        dst_pos += len;
-        cur_offset += len_u32;
-        *off_slot = cur_offset.to_le_bytes();
-    }
-
-    ByteArrayGatherResult {
-        count: fit,
-        dst_written: dst_pos,
-        next_value_size: (fit < count).then_some(len_u32),
     }
 }
 
@@ -616,22 +550,6 @@ mod tests {
         assert_eq!(partial.count, 3);
         assert_eq!(partial.dst_written, 10);
         assert_eq!(partial.next_value_size, Some(12));
-
-        let mut rep_values = vec![0_u8; 12];
-        let mut rep_offsets = vec![0_u8; 4 * 4];
-        let rep = gather_byte_arrays_short_slots_repeated(
-            &slots,
-            &lens,
-            1,
-            4,
-            &mut rep_values,
-            &mut rep_offsets,
-            0,
-        );
-        assert_eq!(rep.count, 2);
-        assert_eq!(rep.dst_written, 10);
-        assert_eq!(rep.next_value_size, Some(5));
-        assert_eq!(&rep_values[..10], b"alphaalpha");
     }
 
     #[test]

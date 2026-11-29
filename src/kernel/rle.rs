@@ -20,20 +20,9 @@ const VARINT_LEN_MAX: usize = 5;
 /// Returns [`RleError::UnexpectedEof`] if the varint is truncated, or
 /// [`RleError::HeaderOverflow`] if it exceeds 32 bits.
 fn read_rle_varint(input: &[u8], start: usize) -> Result<(u32, u32), RleError> {
-    let Some(&first) = input.get(start) else {
-        return Err(RleError::UnexpectedEof);
-    };
-    if first < 0x80 {
-        return Ok((u32::from(first), 1));
-    }
-    read_rle_varint_multi(input, start, first)
-}
-
-/// Multi-byte continuation of [`read_rle_varint`] when the leading byte has bit 7 set.
-fn read_rle_varint_multi(input: &[u8], start: usize, first: u8) -> Result<(u32, u32), RleError> {
-    let mut value = u32::from(first & 0x7F);
-    let mut shift = 7_u32;
-    for index in 1..VARINT_LEN_MAX {
+    let mut value = 0_u32;
+    let mut shift = 0_u32;
+    for index in 0..VARINT_LEN_MAX {
         let Some(&byte) = input.get(start + index) else {
             return Err(RleError::UnexpectedEof);
         };
@@ -43,16 +32,58 @@ fn read_rle_varint_multi(input: &[u8], start: usize, first: u8) -> Result<(u32, 
             if byte >= 0x10 {
                 return Err(RleError::HeaderOverflow);
             }
-            value |= u32::from(byte) << shift;
-            return Ok((value, 5));
+            return Ok((value | (u32::from(byte) << shift), 5));
         }
         value |= u32::from(byte & 0x7F) << shift;
-        if (byte & 0x80) == 0 {
+        if byte < 0x80 {
             return Ok((value, u32::try_from(index + 1).unwrap_or(5)));
         }
         shift += 7;
     }
     Err(RleError::HeaderOverflow)
+}
+
+/// Decoded Parquet RLE/bit-packed run header.
+enum RunHeader {
+    /// `count` repetitions of `value`.
+    Repeated { value: u32, count: u32 },
+    /// Bit-packed run of `count` values (a multiple of 8).
+    BitPacked { count: u32 },
+}
+
+/// Parses the next run header (and repeated value bytes, if any) starting at `*pos`,
+/// advancing `*pos` past the header and repeated value.
+#[inline]
+fn read_run_header(input: &[u8], pos: &mut u32, bit_width: u8) -> Result<RunHeader, RleError> {
+    let (header, header_len) = read_rle_varint(input, *pos as usize)?;
+    *pos = pos
+        .checked_add(header_len)
+        .ok_or(RleError::HeaderOverflow)?;
+    if header & 1 == 0 {
+        let count = header >> 1;
+        let byte_width = bit_width.div_ceil(8);
+        let start = *pos as usize;
+        let end = start
+            .checked_add(usize::from(byte_width))
+            .ok_or(RleError::HeaderOverflow)?;
+        let Some(val_bytes) = input.get(start..end) else {
+            return Err(RleError::UnexpectedEof);
+        };
+        let mut padded = [0_u8; 4];
+        padded[..usize::from(byte_width)].copy_from_slice(val_bytes);
+        *pos = pos
+            .checked_add(u32::from(byte_width))
+            .ok_or(RleError::HeaderOverflow)?;
+        Ok(RunHeader::Repeated {
+            value: u32::from_le_bytes(padded),
+            count,
+        })
+    } else {
+        let count = (header >> 1)
+            .checked_mul(8)
+            .ok_or(RleError::HeaderOverflow)?;
+        Ok(RunHeader::BitPacked { count })
+    }
 }
 
 /// The kind of run currently active in a [`BitRleDecoder`].
@@ -141,46 +172,34 @@ impl BitRleDecoder {
     fn next_run(&mut self, input: &[u8]) -> Result<(), RleError> {
         debug_assert_eq!(self.run_remaining, 0);
         debug_assert_eq!(self.bit_offset, 0);
-        let (header, header_len) = read_rle_varint(input, self.pos as usize)?;
-        self.pos = self
-            .pos
-            .checked_add(header_len)
-            .ok_or(RleError::HeaderOverflow)?;
-        if header & 1 == 0 {
-            let run_count = header >> 1;
-            let Some(&value) = input.get(self.pos as usize) else {
-                return Err(RleError::UnexpectedEof);
-            };
-            self.pos = self.pos.checked_add(1).ok_or(RleError::HeaderOverflow)?;
-            self.run_kind = match value {
-                0 => RunKind::RepeatedFalse,
-                1 => RunKind::RepeatedTrue,
-                other => {
-                    return Err(RleError::ValueOutOfRange {
-                        value: u32::from(other),
-                        max: 1,
-                    });
-                }
-            };
-            self.run_remaining = run_count;
-            self.bit_offset = 0;
-        } else {
-            let group_count = header >> 1;
-            let Some(value_count) = group_count.checked_mul(8) else {
-                return Err(RleError::HeaderOverflow);
-            };
-            self.run_kind = RunKind::BitPacked;
-            self.run_remaining = value_count;
-            self.bit_offset = 0;
+        match read_run_header(input, &mut self.pos, 1)? {
+            RunHeader::Repeated { value, count } => {
+                self.run_kind = match value {
+                    0 => RunKind::RepeatedFalse,
+                    1 => RunKind::RepeatedTrue,
+                    other => {
+                        return Err(RleError::ValueOutOfRange {
+                            value: other,
+                            max: 1,
+                        });
+                    }
+                };
+                self.run_remaining = count;
+            }
+            RunHeader::BitPacked { count } => {
+                self.run_kind = RunKind::BitPacked;
+                self.run_remaining = count;
+            }
         }
+        self.bit_offset = 0;
         Ok(())
     }
 
     /// Validates that `input` holds `take` bits starting at `(self.pos, self.bit_offset)`
     /// and returns `input[self.pos..]`, which covers those bits.
     ///
-    /// The rest of `input` is returned, not just the bytes holding the span, so
-    /// [`BitWriter::push_bits`] can load a short span as one 8-byte word.
+    /// Returning the rest of `input` (not just the span's exact bytes) lets
+    /// [`BitWriter::push_bits`] load a short span as one 8-byte word.
     ///
     /// Uses `u64` and checked arithmetic so untrusted large run lengths cannot overflow
     /// `usize` on 32-bit targets before the bounds check against `input.len()`.
@@ -198,13 +217,12 @@ impl BitRleDecoder {
         if end_byte > input.len() {
             return Err(RleError::UnexpectedEof);
         }
-        let span = &input[start_byte..];
         // Ensure `usize::from(self.bit_offset) + take as usize` cannot overflow `usize`
         // inside `BitWriter::push_bits` or `count_ones_bits` on 32-bit targets.
         if usize::try_from(bit_len).is_err() {
             return Err(RleError::HeaderOverflow);
         }
-        Ok(span)
+        Ok(&input[start_byte..])
     }
 
     /// Advances `(self.pos, self.bit_offset)` by `take` bits inside a bit-packed run.
@@ -217,6 +235,53 @@ impl BitRleDecoder {
         self.pos = byte_advance;
         self.bit_offset = u8::try_from(bit_advance & 7).unwrap_or(0);
         Ok(())
+    }
+
+    /// Walks `count` definition levels across runs, writing them into `writer` when
+    /// `Some` and returning the number of valid (`1`) rows encountered.
+    #[inline(always)]
+    fn walk_runs(
+        &mut self,
+        input: &[u8],
+        count: u32,
+        mut writer: Option<&mut BitWriter<'_>>,
+    ) -> Result<u32, RleError> {
+        let mut done = 0_u32;
+        let mut valid = 0_u32;
+        // Bounded: every iteration advances `done` by >= 1 up to `count`, and
+        // `next_non_empty_run` consumes >= 1 byte per run header.
+        while done < count {
+            if self.run_remaining == 0 {
+                self.next_non_empty_run(input)?;
+            }
+            let take = (count - done).min(self.run_remaining);
+            match self.run_kind {
+                RunKind::RepeatedFalse => {
+                    if let Some(w) = writer.as_deref_mut() {
+                        w.push_repeated(false, take);
+                    }
+                }
+                RunKind::RepeatedTrue => {
+                    if let Some(w) = writer.as_deref_mut() {
+                        w.push_repeated(true, take);
+                    }
+                    valid += take;
+                }
+                RunKind::BitPacked => {
+                    let span = self.bit_packed_span(input, take)?;
+                    let bit_offset = usize::from(self.bit_offset);
+                    valid += if let Some(w) = writer.as_deref_mut() {
+                        w.push_bits(span, bit_offset, take as usize)
+                    } else {
+                        count_ones_bits(span, bit_offset, take as usize)
+                    };
+                    self.advance_bit_cursor(take)?;
+                }
+            }
+            self.run_remaining -= take;
+            done += take;
+        }
+        Ok(valid)
     }
 
     /// Decodes `count` definition levels from `input` straight into `validity` starting
@@ -239,34 +304,7 @@ impl BitRleDecoder {
         assert!((dst_bit_offset + count as usize).div_ceil(8) <= validity.len());
 
         let mut writer = BitWriter::new(validity, dst_bit_offset);
-        let mut done = 0_u32;
-        let mut valid = 0_u32;
-        // Bounded: every iteration advances `done` by >= 1 up to `count`, and
-        // `next_non_empty_run` consumes >= 1 byte per run header.
-        while done < count {
-            // Checked here as well as inside the call so a run that continues from the
-            // previous batch costs no call.
-            if self.run_remaining == 0 {
-                self.next_non_empty_run(input)?;
-            }
-            let take = (count - done).min(self.run_remaining);
-            match self.run_kind {
-                RunKind::RepeatedFalse => {
-                    writer.push_repeated(false, take);
-                }
-                RunKind::RepeatedTrue => {
-                    writer.push_repeated(true, take);
-                    valid += take;
-                }
-                RunKind::BitPacked => {
-                    let span = self.bit_packed_span(input, take)?;
-                    valid += writer.push_bits(span, usize::from(self.bit_offset), take as usize);
-                    self.advance_bit_cursor(take)?;
-                }
-            }
-            self.run_remaining -= take;
-            done += take;
-        }
+        let valid = self.walk_runs(input, count, Some(&mut writer))?;
         writer.finish();
         Ok(valid)
     }
@@ -280,29 +318,7 @@ impl BitRleDecoder {
     /// Returns [`RleError`] if `input` is truncated, overflows a run header, or holds a
     /// repeated definition level above `1`.
     pub fn skip_validity(&mut self, input: &[u8], count: u32) -> Result<u32, RleError> {
-        let mut done = 0_u32;
-        let mut valid = 0_u32;
-        // Bounded as in `decode_validity`.
-        while done < count {
-            if self.run_remaining == 0 {
-                self.next_non_empty_run(input)?;
-            }
-            let take = (count - done).min(self.run_remaining);
-            match self.run_kind {
-                RunKind::RepeatedFalse => {}
-                RunKind::RepeatedTrue => {
-                    valid += take;
-                }
-                RunKind::BitPacked => {
-                    let span = self.bit_packed_span(input, take)?;
-                    valid += count_ones_bits(span, usize::from(self.bit_offset), take as usize);
-                    self.advance_bit_cursor(take)?;
-                }
-            }
-            self.run_remaining -= take;
-            done += take;
-        }
-        Ok(valid)
+        self.walk_runs(input, count, None)
     }
 }
 
@@ -412,37 +428,16 @@ impl RleDecoder {
     fn next_run(&mut self, input: &[u8]) -> Result<(), RleError> {
         debug_assert_eq!(self.run_remaining, 0);
         debug_assert_eq!(self.group_pos, self.group_len);
-        let (header, header_len) = read_rle_varint(input, self.pos as usize)?;
-        self.pos = self
-            .pos
-            .checked_add(header_len)
-            .ok_or(RleError::HeaderOverflow)?;
-        if header & 1 == 0 {
-            let run_count = header >> 1;
-            let byte_width = usize::from(self.bit_width.div_ceil(8));
-            let start = self.pos as usize;
-            let end = start
-                .checked_add(byte_width)
-                .ok_or(RleError::HeaderOverflow)?;
-            let Some(val_bytes) = input.get(start..end) else {
-                return Err(RleError::UnexpectedEof);
-            };
-            let mut padded = [0_u8; 4];
-            padded[..byte_width].copy_from_slice(val_bytes);
-            self.pos = self
-                .pos
-                .checked_add(u32::from(self.bit_width.div_ceil(8)))
-                .ok_or(RleError::HeaderOverflow)?;
-            self.run_kind = GeneralRunKind::Repeated;
-            self.run_value = u32::from_le_bytes(padded);
-            self.run_remaining = run_count;
-        } else {
-            let group_count = header >> 1;
-            let Some(value_count) = group_count.checked_mul(8) else {
-                return Err(RleError::HeaderOverflow);
-            };
-            self.run_kind = GeneralRunKind::BitPacked;
-            self.run_remaining = value_count;
+        match read_run_header(input, &mut self.pos, self.bit_width)? {
+            RunHeader::Repeated { value, count } => {
+                self.run_kind = GeneralRunKind::Repeated;
+                self.run_value = value;
+                self.run_remaining = count;
+            }
+            RunHeader::BitPacked { count } => {
+                self.run_kind = GeneralRunKind::BitPacked;
+                self.run_remaining = count;
+            }
         }
         Ok(())
     }
@@ -496,6 +491,46 @@ impl RleDecoder {
         }
         debug_assert!(consumed <= self.group_len);
         self.group_pos = consumed;
+    }
+
+    /// Advances the current bit-packed run by `take` values (`<= self.run_remaining`),
+    /// unpacking into `dst` when `Some` and buffering any unread tail values of the final
+    /// partial 8-value group in `self.group_buf`.
+    fn step_bit_packed(
+        &mut self,
+        input: &[u8],
+        take: u32,
+        dst: Option<&mut [u32]>,
+    ) -> Result<(), RleError> {
+        let full_groups = take / 8;
+        let tail = take % 8;
+        let total_groups = full_groups + u32::from(tail > 0);
+        let (packed, byte_len) = self.bit_packed_bytes(input, take)?;
+        let full_values = full_groups as usize * 8;
+        let full_bytes = full_groups as usize * usize::from(self.bit_width);
+        if let Some(buf) = dst {
+            if full_groups > 0 {
+                unpack_groups_u32(
+                    &packed[..full_bytes],
+                    &mut buf[..full_values],
+                    self.bit_width,
+                );
+            }
+            if tail > 0 {
+                // `tail < 8`.
+                self.unpack_tail_group(&packed[full_bytes..], u8::try_from(tail).unwrap_or(0));
+                buf[full_values..full_values + tail as usize]
+                    .copy_from_slice(&self.group_buf[..tail as usize]);
+            }
+        } else if tail > 0 {
+            self.unpack_tail_group(&packed[full_bytes..], u8::try_from(tail).unwrap_or(0));
+        }
+        self.pos = self
+            .pos
+            .checked_add(byte_len)
+            .ok_or(RleError::HeaderOverflow)?;
+        self.run_remaining -= total_groups * 8;
+        Ok(())
     }
 
     /// Decodes the next chunk of up to `max_count` values (`max_count > 0`) from `input`,
@@ -565,33 +600,9 @@ impl RleDecoder {
             }
             GeneralRunKind::BitPacked => {
                 let take = max_count.min(buf.len()).min(self.run_remaining as usize);
-                let full_groups = take / 8;
-                let tail = take % 8;
-                let total_groups = u32::try_from(full_groups + usize::from(tail > 0))
-                    .ok()
-                    .ok_or(RleError::HeaderOverflow)?;
                 // `take <= run_remaining`, a `u32`.
                 let take_u32 = u32::try_from(take).ok().ok_or(RleError::HeaderOverflow)?;
-                let (packed, byte_len) = self.bit_packed_bytes(input, take_u32)?;
-                let full_values = full_groups * 8;
-                let full_bytes = full_groups * usize::from(self.bit_width);
-                if full_groups > 0 {
-                    unpack_groups_u32(
-                        &packed[..full_bytes],
-                        &mut buf[..full_values],
-                        self.bit_width,
-                    );
-                }
-                if tail > 0 {
-                    // `tail < 8`.
-                    self.unpack_tail_group(&packed[full_bytes..], u8::try_from(tail).unwrap_or(0));
-                    buf[full_values..full_values + tail].copy_from_slice(&self.group_buf[..tail]);
-                }
-                self.pos = self
-                    .pos
-                    .checked_add(byte_len)
-                    .ok_or(RleError::HeaderOverflow)?;
-                self.run_remaining -= total_groups * 8;
+                self.step_bit_packed(input, take_u32, Some(&mut buf[..take]))?;
                 if !self.values_bounded_by_bit_width(max_exclusive) {
                     validate_indices(&buf[..take], max_exclusive)?;
                 }
@@ -656,29 +667,12 @@ impl RleDecoder {
             match self.run_kind {
                 GeneralRunKind::Repeated => {
                     self.run_remaining -= take;
-                    remaining -= take;
                 }
                 GeneralRunKind::BitPacked => {
-                    let full_groups = take / 8;
-                    let tail = take % 8;
-                    let total_groups = full_groups + u32::from(tail > 0);
-                    let (packed, byte_len) = self.bit_packed_bytes(input, take)?;
-                    if tail > 0 {
-                        let tail_start = full_groups as usize * usize::from(self.bit_width);
-                        // `tail < 8`.
-                        self.unpack_tail_group(
-                            &packed[tail_start..],
-                            u8::try_from(tail).unwrap_or(0),
-                        );
-                    }
-                    self.pos = self
-                        .pos
-                        .checked_add(byte_len)
-                        .ok_or(RleError::HeaderOverflow)?;
-                    self.run_remaining -= total_groups * 8;
-                    remaining -= take;
+                    self.step_bit_packed(input, take, None)?;
                 }
             }
+            remaining -= take;
         }
         Ok(())
     }

@@ -193,15 +193,14 @@ fn spread_byte_window<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
     map: &F,
 ) -> usize {
     let packed = SPREAD_PACKED[usize::from(byte)];
-    let v0 = map(window[0]);
-    let v1 = map(window[(packed & 7) as usize]);
-    let v2 = map(window[((packed >> 3) & 7) as usize]);
-    let v3 = map(window[((packed >> 6) & 7) as usize]);
-    let v4 = map(window[((packed >> 9) & 7) as usize]);
-    let v5 = map(window[((packed >> 12) & 7) as usize]);
-    let v6 = map(window[((packed >> 15) & 7) as usize]);
-    let v7 = map(window[((packed >> 18) & 7) as usize]);
-    *dst_8 = [v0, v1, v2, v3, v4, v5, v6, v7];
+    *dst_8 = std::array::from_fn(|lane| {
+        let idx = if lane == 0 {
+            0
+        } else {
+            ((packed >> ((lane - 1) * 3)) & 7) as usize
+        };
+        map(window[idx])
+    });
     (packed >> 21) as usize
 }
 

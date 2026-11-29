@@ -378,3 +378,34 @@ Added 7 dictionary-encoded 64 MiB (decoded value bytes) fixtures written by `arr
 - **`int32_small_pages` pays 4.4% to 4.9%**, about 6 ns for each of its 16,384 pages. The fixture is twenty times denser in pages than writers produce.
 - **Kept: a required PLAIN page with nothing to verify or decompress starts ready** (`ActivePage::new`, about 20 lines). Without it `int32_small_pages/read` was +16.6% and `int32/read` +3.5% (`col-simplify-a`, measured before it was restored); with it, +4.9% and +2.4% (`col-simplify-b`).
 - **Not measured:** `#[inline]` on the per-step page call, tried against the residual cost above. Its run was stopped, so it is not in the tree.
+
+### Simplifying `src/kernel/` (2026-11-28)
+
+`src/kernel/` was simplified for the "Performance vs. Complexity" rules in `AGENTS.md`, pairing every code-vs-performance choice against `48fc45df37`.
+
+**What changed.** `src/kernel/` went from 4,015 to 3,885 lines including tests (-130 lines, plus -15 lines in `src/column/dictionary.rs`), and the last `unreachable!` in `src/kernel/` (`bitpack.rs`) is gone.
+
+- `rle.rs`: merged `read_rle_varint` and `read_rle_varint_multi` into one function; extracted shared `#[inline] read_run_header` used by both `BitRleDecoder::next_run` and `RleDecoder::next_run`; deduplicated `BitRleDecoder::{decode_validity, skip_validity}` via `#[inline(always)] walk_runs(..., Option<&mut BitWriter<'_>>)` and `RleDecoder::{decode_next_run, skip}` via `step_bit_packed(..., Option<&mut [u32]>)`.
+- `dictionary.rs` & `src/column/dictionary.rs`: deleted `gather_byte_arrays_short_slots_repeated` (keeping `gather_byte_arrays_short_slots`, which saves 19–29%); condensed `gather_fixed`'s 8-wide chunk body to `std::array::from_fn`.
+- `byte_array.rs` & `spread.rs`: condensed `decode_const_len_blocks`'s 8x manually unrolled verify/copy/offset blocks into compact `for lane in 0..8` loops + `std::array::from_fn`, and condensed 8-lane LUT unpacks in `spread_offsets` and `spread_byte_window` to `std::array::from_fn`.
+- `bitmap.rs` & `bitpack.rs`: simplified `BitWriter::push_bits`'s 8-byte load to `first_chunk::<8>()`, and removed `unreachable!` from `unpack_groups_u32` (keeping the `1..=32` `const W` dispatch).
+
+**Measured.** Paired 6-round `--quick` runs against `48fc45df37` on the final tree `c9428b9c57` (`p <= 0.05` sign test, `scan` drift up to 0.2%): `kernel-simplify-v3-null`, `kernel-simplify-v3-ba`, and `kernel-simplify-v3-dict`. These are `QUICK` runs: they were not repeated at full length.
+
+| Entry | Workload | Before | After | Change |
+|---|---|---|---|---|
+| `int32_nullable_dense` | `read` | 7.906 ms | 7.839 ms | -0.8% faster |
+| `int32_nullable_half` | `read` | 3.523 ms | 3.522 ms | -0.1% `~` |
+| `int32_nullable_sparse` | `read` | 5.333 ms | 5.348 ms | +0.1% `~` |
+| `byte_array_const` | `read` | 3.201 ms | 3.138 ms | -1.9% faster |
+| `byte_array_nullable_half` | `read` | 13.708 ms | 13.713 ms | +0.1% `~` |
+| `byte_array_short` | `read` | 9.676 ms | 9.675 ms | -0.0% `~` |
+| `byte_array_dict_short` | `read` | 5.884 ms | 5.850 ms | -0.6% `~` |
+| `int32_dict_nullable_half` | `read` | 7.203 ms | 7.136 ms | -0.9% faster |
+| `int32_dict_pow2` | `read` | 3.548 ms | 3.537 ms | -0.3% `~` |
+
+- **Zero regressions across all 9 kernel-exercising workloads**, with small wins on `byte_array_const/read` (-1.9%), `int32_dict_nullable_half/read` (-0.9%), and `int32_nullable_dense/read` (-0.8%).
+- **Kept after exploratory paired runs proved their rent:**
+  - `BitWriter::push_bits` 64-bit fast path + out-of-line `push_bits_streaming` + register-preserving `BitWriter` copy: deleting the fast path regressed `int32_nullable_dense/read` by +53.5% and `int32_nullable_sparse/read` by +12.8% (`kernel-simplify-null`); keeping the fast path without the struct copy still forced `acc`/`acc_bits`/`dst_byte` onto the stack (confirmed via `cargo xtask asm decode_validity`) and regressed `dense` by +15.4% and `sparse` by +8.8% (`kernel-simplify-v2-null`, alongside an uninlined closure and `read_run_header`).
+  - `decode_const_len_blocks::<16>` alongside `::<32>`: collapsing both to `COPY_W = 32` regressed `byte_array_const/read` by +31.2% (`3.202 ms -> 4.201 ms`, `kernel-simplify-ba`), while keeping the `16`/`32` split with a compact `0..8` loop ran -1.9% faster.
+  - 8-wide `as_chunks::<8>()` in `gather_fixed`: replacing it with a 1-by-1 `zip` regressed `int32_dict_pow2/read` by +79.9% (`3.547 ms -> 6.377 ms`) and `int32_dict_nullable_half/read` by +18.9% (`kernel-simplify-dict`), while condensing the 8-wide body to `std::array::from_fn` matched `HEAD`.

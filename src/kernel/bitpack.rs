@@ -12,12 +12,7 @@
 /// Panics if `bit_width > 32`, `dst.len()` is not a multiple of 8, or `src` holds fewer
 /// than `(dst.len() / 8) * usize::from(bit_width)` bytes.
 pub fn unpack_groups_u32(src: &[u8], dst: &mut [u32], bit_width: u8) {
-    assert!(bit_width <= 32);
     assert!(dst.len().is_multiple_of(8));
-    let groups = dst.len() / 8;
-    let needed = groups * usize::from(bit_width);
-    assert!(src.len() >= needed);
-    let src = &src[..needed];
 
     match bit_width {
         0 => dst.fill(0),
@@ -53,7 +48,7 @@ pub fn unpack_groups_u32(src: &[u8], dst: &mut [u32], bit_width: u8) {
         30 => unpack_groups_w::<30>(src, dst),
         31 => unpack_groups_w::<31>(src, dst),
         32 => unpack_groups_w::<32>(src, dst),
-        _ => unreachable!("bit_width <= 32 asserted above"),
+        other => panic!("bit_width {other} exceeds 32"),
     }
 }
 
@@ -104,10 +99,12 @@ const fn extract_lane<const W: usize>(words: &[u64; 4], i: usize) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-/// Tight per-width loop unpacking `src` (length `groups * W`) into `dst` (length
-/// `groups * 8`).
+/// Tight per-width loop unpacking `src` (at least `(dst.len() / 8) * W` bytes) into
+/// `dst`.
 fn unpack_groups_w<const W: usize>(src: &[u8], dst: &mut [u32]) {
-    let (src_chunks, _) = src.as_chunks::<W>();
+    let needed = (dst.len() / 8) * W;
+    assert!(src.len() >= needed);
+    let (src_chunks, _) = src[..needed].as_chunks::<W>();
     let (dst_chunks, _) = dst.as_chunks_mut::<8>();
     for (in_group, out_group) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
         *out_group = unpack_group_w::<W>(in_group);

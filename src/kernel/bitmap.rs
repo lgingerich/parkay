@@ -142,9 +142,9 @@ impl<'a> BitWriter<'a> {
     /// Streams `bit_count` bits from `src[src_bit_offset..]` into the writer and returns
     /// the number of set (`1`) bits written.
     ///
-    /// A span that fits in one 8-byte load from `src` (the common case for the short
+    /// A span that fits in one 8-byte load from `src` (the common case for short
     /// bit-packed runs between repeated runs) is pushed as a single word; longer spans,
-    /// and spans within 8 bytes of the end of `src`, take the streaming path.
+    /// and spans within 8 bytes of the end of `src`, take the out-of-line streaming path.
     ///
     /// Inlined so the writer stays in registers in the caller's run loop.
     #[inline]
@@ -157,11 +157,9 @@ impl<'a> BitWriter<'a> {
         let src_byte = src_bit_offset >> 3;
         let src_sub = src_bit_offset & 7;
         if src_sub + bit_count <= 64
-            && let Some(word) = src.get(src_byte..src_byte + 8)
+            && let Some(word) = src.get(src_byte..).and_then(<[u8]>::first_chunk::<8>)
         {
-            let mut bytes = [0_u8; 8];
-            bytes.copy_from_slice(word);
-            let shifted = u64::from_le_bytes(bytes) >> src_sub;
+            let shifted = u64::from_le_bytes(*word) >> src_sub;
             let bits = shifted & (u64::MAX >> (64 - bit_count));
             // `bit_count <= 64` from the branch condition.
             self.push_word(bits, u32::try_from(bit_count).unwrap_or(64));
@@ -177,15 +175,14 @@ impl<'a> BitWriter<'a> {
             acc_bits: self.acc_bits,
         };
         let ones = streaming.push_bits_streaming(src, src_bit_offset, bit_count);
-        let (dst_byte, acc, acc_bits) = (streaming.dst_byte, streaming.acc, streaming.acc_bits);
-        self.dst_byte = dst_byte;
-        self.acc = acc;
-        self.acc_bits = acc_bits;
+        self.dst_byte = streaming.dst_byte;
+        self.acc = streaming.acc;
+        self.acc_bits = streaming.acc_bits;
         ones
     }
 
-    /// The general path of [`Self::push_bits`]: aligns `src` to a byte, streams whole
-    /// words and bytes, then the trailing bits.
+    /// General path of [`Self::push_bits`]: aligns `src` to a byte, streams whole words
+    /// and bytes, then the trailing bits.
     ///
     /// Kept out of line so [`Self::push_bits`] stays small enough to inline.
     #[inline(never)]
@@ -244,7 +241,7 @@ impl<'a> BitWriter<'a> {
     }
 }
 
-/// Counts the number of set (`1`) bits in `bytes`.
+/// Counts the number of set (`1`) bits in `bytes` using 8-byte chunks.
 #[must_use]
 fn count_ones_bytes(bytes: &[u8]) -> u32 {
     let (chunks, remainder) = bytes.as_chunks::<8>();

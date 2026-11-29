@@ -44,8 +44,8 @@ pub use dictionary::DICT_VALUE_PAD;
 pub use dictionary::{
     ByteArrayDictError, ByteArrayGatherResult, INDEX_BLOCK_LEN, SHORT_DICT_MAX_ENTRIES,
     SHORT_DICT_SLOT_SIZE, decode_byte_array_dict, fill_codes, fill_fixed, gather_byte_arrays,
-    gather_byte_arrays_repeated, gather_byte_arrays_short_slots,
-    gather_byte_arrays_short_slots_repeated, gather_fixed, spread_codes, write_codes,
+    gather_byte_arrays_repeated, gather_byte_arrays_short_slots, gather_fixed, spread_codes,
+    write_codes,
 };
 pub use errors::RleError;
 pub use rle::{BitRleDecoder, PageLevels, RleChunk, RleDecoder};

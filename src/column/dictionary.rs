@@ -11,9 +11,8 @@ use crate::kernel::{
     ByteArrayDictError, ByteArrayGatherResult, INDEX_BLOCK_LEN, RleChunk, RleDecoder,
     SHORT_DICT_MAX_ENTRIES, SHORT_DICT_SLOT_SIZE, ValidityWindow, count_ones_bits,
     decode_byte_array_dict, fill_codes, fill_fixed, gather_byte_arrays,
-    gather_byte_arrays_repeated, gather_byte_arrays_short_slots,
-    gather_byte_arrays_short_slots_repeated, gather_fixed, spread_codes, spread_values,
-    write_codes,
+    gather_byte_arrays_repeated, gather_byte_arrays_short_slots, gather_fixed, spread_codes,
+    spread_values, write_codes,
 };
 use crate::page::{Codec, Codecs, PageError};
 
@@ -181,8 +180,7 @@ impl DictionaryBuffer {
         }
     }
 
-    /// Repeats the string at validated `index` once per entry of `dst_offsets`, from the
-    /// short slots when the dictionary has them.
+    /// Repeats the string at validated `index` once per entry of `dst_offsets`.
     fn gather_byte_arrays_repeated(
         &self,
         index: u32,
@@ -190,28 +188,15 @@ impl DictionaryBuffer {
         dst_offsets: &mut [u8],
         base_offset: u32,
     ) -> ByteArrayGatherResult {
-        let count = dst_offsets.len() / 4;
-        if self.short_slots.is_empty() {
-            gather_byte_arrays_repeated(
-                &self.values,
-                &self.entries,
-                index,
-                count,
-                dst_values,
-                dst_offsets,
-                base_offset,
-            )
-        } else {
-            gather_byte_arrays_short_slots_repeated(
-                &self.short_slots,
-                &self.short_lens,
-                index,
-                count,
-                dst_values,
-                dst_offsets,
-                base_offset,
-            )
-        }
+        gather_byte_arrays_repeated(
+            &self.values,
+            &self.entries,
+            index,
+            dst_offsets.len() / 4,
+            dst_values,
+            dst_offsets,
+            base_offset,
+        )
     }
 }
 

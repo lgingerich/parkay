@@ -200,19 +200,9 @@ pub fn decode_plain_byte_arrays(
     })
 }
 
-/// Reads an unaligned little-endian `u32` at `offset` within `slice`.
-fn read_u32_le(slice: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        slice[offset],
-        slice[offset + 1],
-        slice[offset + 2],
-        slice[offset + 3],
-    ])
-}
-
-/// Verifies and decodes blocks of 8 constant-length (`len0 <= COPY_W`) PLAIN byte arrays
-/// in parallel, returning the number of rows decoded (a multiple of 8). Stops cleanly on
-/// the first length mismatch or when the remaining tail lacks `COPY_W` bytes of slack.
+/// Verifies and decodes blocks of 8 constant-length (`1..=COPY_W`) PLAIN byte arrays in
+/// parallel, returning the number of rows decoded (a multiple of 8). Stops cleanly on the
+/// first length mismatch or when the remaining tail lacks `COPY_W` bytes of slack.
 fn decode_const_len_blocks<const COPY_W: usize>(
     src: &[u8],
     dst_values: &mut [u8],
@@ -220,13 +210,11 @@ fn decode_const_len_blocks<const COPY_W: usize>(
     base_offset: u32,
     len0: usize,
 ) -> usize {
-    debug_assert!(len0 > 0 && len0 <= COPY_W);
+    debug_assert!((1..=COPY_W).contains(&len0));
     let Ok(len0_u32) = u32::try_from(len0) else {
         return 0;
     };
     let stride = 4 + len0;
-    let block_src = 8 * stride;
-    let block_dst = 8 * len0;
     let src_need = 7 * stride + 4 + COPY_W;
     let dst_need = 7 * len0 + COPY_W;
 
@@ -240,44 +228,33 @@ fn decode_const_len_blocks<const COPY_W: usize>(
         && dst_values.len() - dst_pos >= dst_need
     {
         let s = &src[src_pos..src_pos + src_need];
-        // Verify all 8 length prefixes in parallel (no serial dependency chain).
-        let diff = (read_u32_le(s, 0) ^ len0_u32)
-            | (read_u32_le(s, stride) ^ len0_u32)
-            | (read_u32_le(s, 2 * stride) ^ len0_u32)
-            | (read_u32_le(s, 3 * stride) ^ len0_u32)
-            | (read_u32_le(s, 4 * stride) ^ len0_u32)
-            | (read_u32_le(s, 5 * stride) ^ len0_u32)
-            | (read_u32_le(s, 6 * stride) ^ len0_u32)
-            | (read_u32_le(s, 7 * stride) ^ len0_u32);
+        // Verify all 8 length prefixes without a serial dependency chain.
+        let mut diff = 0_u32;
+        for lane in 0..8 {
+            let mut raw = [0_u8; 4];
+            raw.copy_from_slice(&s[lane * stride..lane * stride + 4]);
+            diff |= u32::from_le_bytes(raw) ^ len0_u32;
+        }
         if diff != 0 {
             break;
         }
 
         let d = &mut dst_values[dst_pos..dst_pos + dst_need];
-        d[..COPY_W].copy_from_slice(&s[4..4 + COPY_W]);
-        d[len0..len0 + COPY_W].copy_from_slice(&s[stride + 4..stride + 4 + COPY_W]);
-        d[2 * len0..2 * len0 + COPY_W].copy_from_slice(&s[2 * stride + 4..2 * stride + 4 + COPY_W]);
-        d[3 * len0..3 * len0 + COPY_W].copy_from_slice(&s[3 * stride + 4..3 * stride + 4 + COPY_W]);
-        d[4 * len0..4 * len0 + COPY_W].copy_from_slice(&s[4 * stride + 4..4 * stride + 4 + COPY_W]);
-        d[5 * len0..5 * len0 + COPY_W].copy_from_slice(&s[5 * stride + 4..5 * stride + 4 + COPY_W]);
-        d[6 * len0..6 * len0 + COPY_W].copy_from_slice(&s[6 * stride + 4..6 * stride + 4 + COPY_W]);
-        d[7 * len0..7 * len0 + COPY_W].copy_from_slice(&s[7 * stride + 4..7 * stride + 4 + COPY_W]);
+        for lane in 0..8 {
+            let src_off = lane * stride + 4;
+            let dst_off = lane * len0;
+            d[dst_off..dst_off + COPY_W].copy_from_slice(&s[src_off..src_off + COPY_W]);
+        }
 
-        let out_offsets = [
-            (cur + len0_u32).to_le_bytes(),
-            (cur + 2 * len0_u32).to_le_bytes(),
-            (cur + 3 * len0_u32).to_le_bytes(),
-            (cur + 4 * len0_u32).to_le_bytes(),
-            (cur + 5 * len0_u32).to_le_bytes(),
-            (cur + 6 * len0_u32).to_le_bytes(),
-            (cur + 7 * len0_u32).to_le_bytes(),
-            (cur + 8 * len0_u32).to_le_bytes(),
-        ];
+        let out_offsets: [[u8; 4]; 8] = std::array::from_fn(|lane| {
+            let n = u32::try_from(lane + 1).unwrap_or(0);
+            (cur + n * len0_u32).to_le_bytes()
+        });
         offset_chunks[rows_done..rows_done + 8].copy_from_slice(&out_offsets);
 
         cur += 8 * len0_u32;
-        src_pos += block_src;
-        dst_pos += block_dst;
+        src_pos += 8 * stride;
+        dst_pos += 8 * len0;
         rows_done += 8;
     }
 
@@ -432,16 +409,8 @@ fn spread_offsets(
             window[0] = cur;
             window[1..9].copy_from_slice(&slots[src_idx..src_idx + 8]);
             let packed = SPREAD_OFFSET_LUT[usize::from(byte)];
-            let out: [[u8; 4]; 8] = [
-                window[(packed & 0xF) as usize],
-                window[((packed >> 4) & 0xF) as usize],
-                window[((packed >> 8) & 0xF) as usize],
-                window[((packed >> 12) & 0xF) as usize],
-                window[((packed >> 16) & 0xF) as usize],
-                window[((packed >> 20) & 0xF) as usize],
-                window[((packed >> 24) & 0xF) as usize],
-                window[((packed >> 28) & 0xF) as usize],
-            ];
+            let out: [[u8; 4]; 8] =
+                std::array::from_fn(|lane| window[((packed >> (lane * 4)) & 0xF) as usize]);
             slots[dst_idx..dst_idx + 8].copy_from_slice(&out);
             src_idx += (packed >> 28) as usize;
             cur = out[7];
