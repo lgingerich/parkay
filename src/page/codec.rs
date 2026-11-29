@@ -6,12 +6,9 @@ use std::fmt;
 use super::errors::PageError;
 use crate::metadata::CompressionCodec;
 
-/// The codecs a page can be decompressed with.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The codecs a page can be decompressed with. A page stored as it is has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Codec {
-    /// The page's bytes are its values: nothing to decompress.
-    #[default]
-    Uncompressed,
     /// Snappy, as a raw block.
     Snappy,
     /// LZ4 in the older Hadoop framing (with raw-block fallback for legacy writers).
@@ -23,16 +20,16 @@ pub(crate) enum Codec {
 }
 
 impl Codec {
-    /// The codec for a chunk's [`CompressionCodec`], or `None` for one that is not read
-    /// yet.
-    pub(crate) const fn of(codec: CompressionCodec) -> Option<Self> {
+    /// The codec for a chunk's [`CompressionCodec`]: `Ok(None)` for pages stored as they
+    /// are, or `Err` with a codec that is not read yet.
+    pub(crate) const fn of(codec: CompressionCodec) -> Result<Option<Self>, CompressionCodec> {
         match codec {
-            CompressionCodec::Uncompressed => Some(Self::Uncompressed),
-            CompressionCodec::Snappy => Some(Self::Snappy),
-            CompressionCodec::Lz4 => Some(Self::Lz4),
-            CompressionCodec::Zstd => Some(Self::Zstd),
-            CompressionCodec::Lz4Raw => Some(Self::Lz4Raw),
-            CompressionCodec::Gzip | CompressionCodec::Lzo | CompressionCodec::Brotli => None,
+            CompressionCodec::Uncompressed => Ok(None),
+            CompressionCodec::Snappy => Ok(Some(Self::Snappy)),
+            CompressionCodec::Lz4 => Ok(Some(Self::Lz4)),
+            CompressionCodec::Zstd => Ok(Some(Self::Zstd)),
+            CompressionCodec::Lz4Raw => Ok(Some(Self::Lz4Raw)),
+            CompressionCodec::Gzip | CompressionCodec::Lzo | CompressionCodec::Brotli => Err(codec),
         }
     }
 }
@@ -85,12 +82,6 @@ impl Codecs {
             Codec::Zstd => {
                 let decoder = self.zstd.get_or_insert_with(zstd::zstd_safe::DCtx::create);
                 decompress_zstd(decoder, input, output)
-            }
-            Codec::Uncompressed => {
-                debug_assert!(false, "an uncompressed page is read in place");
-                Err(PageError::Decompression {
-                    codec: CompressionCodec::Uncompressed,
-                })
             }
         }
     }

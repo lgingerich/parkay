@@ -337,36 +337,26 @@ pub fn fill_bits(dst: &mut [u8], dst_bit_offset: usize, bit_count: usize, value:
     }
 }
 
-/// Copies `bit_count` bits from `src[src_bit_offset..]` to `dst[dst_bit_offset..]` and
-/// returns the number of set (`1`) bits copied.
-///
-/// # Panics
-///
-/// Panics if `src` or `dst` does not hold the bytes required for their bit ranges.
-#[cfg(any(test, feature = "internals"))]
-#[must_use]
-pub fn copy_bits_and_count_ones(
-    src: &[u8],
-    src_bit_offset: usize,
-    dst: &mut [u8],
-    dst_bit_offset: usize,
-    bit_count: usize,
-) -> u32 {
-    if bit_count == 0 {
-        return 0;
-    }
-    assert!((src_bit_offset + bit_count).div_ceil(8) <= src.len());
-    assert!((dst_bit_offset + bit_count).div_ceil(8) <= dst.len());
-
-    let mut writer = BitWriter::new(dst, dst_bit_offset);
-    let ones = writer.push_bits(src, src_bit_offset, bit_count);
-    writer.finish();
-    ones
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Copies `bit_count` bits through one [`BitWriter`], returning the ones copied.
+    fn copy_bits_and_count_ones(
+        src: &[u8],
+        src_bit_offset: usize,
+        dst: &mut [u8],
+        dst_bit_offset: usize,
+        bit_count: usize,
+    ) -> u32 {
+        if bit_count == 0 {
+            return 0;
+        }
+        let mut writer = BitWriter::new(dst, dst_bit_offset);
+        let ones = writer.push_bits(src, src_bit_offset, bit_count);
+        writer.finish();
+        ones
+    }
 
     fn bit_at(bytes: &[u8], bit_index: usize) -> bool {
         (bytes[bit_index >> 3] >> (bit_index & 7)) & 1 != 0

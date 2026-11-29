@@ -10,28 +10,7 @@
 /// branch-free 2x128-bit load/store pair instead of calling `memmove`).
 const FIXED_COPY_LEN: usize = 32;
 
-/// Packed 8-lane LUT for branchless offset spreading.
-///
-/// For each 8-bit validity byte `b`, nibble `lane` (`(packed >> (lane * 4)) & 0xF`) holds
-/// the inclusive prefix popcount of bits `0..=lane` in `b` (a value in `0..=8`). Nibble 7
-/// (`packed >> 28`) equals `b.count_ones()`.
-const SPREAD_OFFSET_LUT: [u32; 256] = {
-    let mut table = [0_u32; 256];
-    let mut byte = 0_u32;
-    while byte < 256 {
-        let mut packed = 0_u32;
-        let mut count = 0_u32;
-        let mut lane = 0_u32;
-        while lane < 8 {
-            count += (byte >> lane) & 1;
-            packed |= count << (lane * 4);
-            lane += 1;
-        }
-        table[byte as usize] = packed;
-        byte += 1;
-    }
-    table
-};
+use super::spread::{SPREAD_PACKED, valid_below, valid_in_byte};
 
 /// The PLAIN `BYTE_ARRAY` input ended inside a 4-byte length prefix or before a value
 /// held as many bytes as its length prefix declared.
@@ -397,9 +376,9 @@ fn spread_offsets(
     let tail_bits = remaining & 7;
     let byte_start = (bit_offset + dst_idx) >> 3;
 
-    // 16-entry scratch window: `(packed >> shift) & 0xF` is guaranteed `< 16`, so every
-    // lane lookup is branch-free and bounds-check-free while staging `slots[src_idx..+8]`
-    // before writing `slots[dst_idx..+8]` (safe even when source and dest overlap).
+    // 16-entry scratch window: a lane's index is at most `7 + 1`, so every lookup is
+    // branch-free and bounds-check-free while staging `slots[src_idx..+8]` before
+    // writing `slots[dst_idx..+8]` (safe even when source and dest overlap).
     let mut window = [[0_u8; 4]; 16];
     for &byte in &validity[byte_start..byte_start + full_bytes] {
         if dst_idx == src_idx {
@@ -408,11 +387,15 @@ fn spread_offsets(
         if src_idx + 8 <= row_count {
             window[0] = cur;
             window[1..9].copy_from_slice(&slots[src_idx..src_idx + 8]);
-            let packed = SPREAD_OFFSET_LUT[usize::from(byte)];
-            let out: [[u8; 4]; 8] =
-                std::array::from_fn(|lane| window[((packed >> (lane * 4)) & 0xF) as usize]);
+            let packed = SPREAD_PACKED[usize::from(byte)];
+            // A row takes the offset of the last valid row up to and including it: the
+            // offset before the byte (`window[0]`) when there is none.
+            let out: [[u8; 4]; 8] = std::array::from_fn(|lane| {
+                let valid_through = valid_below(packed, lane) + ((u32::from(byte) >> lane) & 1);
+                window[valid_through as usize]
+            });
             slots[dst_idx..dst_idx + 8].copy_from_slice(&out);
-            src_idx += (packed >> 28) as usize;
+            src_idx += valid_in_byte(packed) as usize;
             cur = out[7];
             dst_idx += 8;
         } else if spread_offsets_scalar(slots, &mut src_idx, &mut dst_idx, &mut cur, byte, 8) {

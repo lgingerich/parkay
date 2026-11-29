@@ -401,13 +401,6 @@ impl RleDecoder {
         })
     }
 
-    /// Returns the bit width (`0..=32`) of this stream.
-    #[cfg(feature = "internals")]
-    #[must_use]
-    pub const fn bit_width(&self) -> u8 {
-        self.bit_width
-    }
-
     /// Returns `true` when every `bit_width`-bit unsigned integer is strictly less than
     /// `max_exclusive`, proving all unpacked bit-packed values in range with zero
     /// per-value checks.
@@ -611,36 +604,6 @@ impl RleDecoder {
         }
     }
 
-    /// Decodes exactly `dst.len()` values from `input` into `dst`, validating that every
-    /// decoded value is strictly less than `max_exclusive`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RleError`] if `input` is truncated, overflows a run header, or holds a
-    /// value `>= max_exclusive`.
-    #[cfg(any(test, feature = "internals"))]
-    pub fn decode_u32(
-        &mut self,
-        input: &[u8],
-        dst: &mut [u32],
-        max_exclusive: u32,
-    ) -> Result<(), RleError> {
-        let mut done = 0_usize;
-        while done < dst.len() {
-            let remaining = dst.len() - done;
-            match self.decode_next_run(input, &mut dst[done..], remaining, max_exclusive)? {
-                RleChunk::Repeated { value, count } => {
-                    dst[done..done + count].fill(value);
-                    done += count;
-                }
-                RleChunk::Values { count } => {
-                    done += count;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Skips `count` values in `input` without writing output or unpacking full
     /// bit-packed groups.
     ///
@@ -706,6 +669,32 @@ mod tests {
 
     use super::*;
     use crate::kernel::bitmap::fill_bits;
+
+    impl RleDecoder {
+        /// Decodes exactly `dst.len()` values from `input` into `dst`, each checked to be
+        /// below `max_exclusive`.
+        fn decode_u32(
+            &mut self,
+            input: &[u8],
+            dst: &mut [u32],
+            max_exclusive: u32,
+        ) -> Result<(), RleError> {
+            let mut done = 0_usize;
+            while done < dst.len() {
+                let remaining = dst.len() - done;
+                match self.decode_next_run(input, &mut dst[done..], remaining, max_exclusive)? {
+                    RleChunk::Repeated { value, count } => {
+                        dst[done..done + count].fill(value);
+                        done += count;
+                    }
+                    RleChunk::Values { count } => {
+                        done += count;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
 
     /// Test-only run description for generating arbitrary legal 1-bit RLE/bit-packed
     /// streams, including streams arrow-rs never writes (runs of length 1, zero-length

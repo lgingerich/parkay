@@ -6,10 +6,25 @@ use crate::page::header::{DataPage, DataPageV2, DictionaryPage, PageHeader, Page
 use crate::thrift::{CompactReader, FieldCursor, FieldType};
 
 /// The `PageType` values of `parquet.thrift`.
-const PAGE_TYPE_DATA: i32 = 0;
-const PAGE_TYPE_INDEX: i32 = 1;
-const PAGE_TYPE_DICTIONARY: i32 = 2;
-const PAGE_TYPE_DATA_V2: i32 = 3;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageType {
+    Data,
+    Index,
+    Dictionary,
+    DataV2,
+}
+
+impl PageType {
+    const fn from_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Data),
+            1 => Some(Self::Index),
+            2 => Some(Self::Dictionary),
+            3 => Some(Self::DataV2),
+            _ => None,
+        }
+    }
+}
 
 /// The highest field id [`Seen`] can record. Every page header structure has fewer
 /// fields than this.
@@ -128,7 +143,8 @@ pub fn page_header_decode(input: &[u8]) -> Result<(PageHeader, u32), PageError> 
     let mut reader = CompactReader::new(input, 0);
     let mut seen = Seen::new(STRUCTURE);
     let mut cursor = FieldCursor::default();
-    let mut page_type = 0_i32;
+    // Field 1 is required, so this placeholder is never what decides the page's kind.
+    let mut page_type = PageType::Data;
     let mut uncompressed_size = 0_u32;
     let mut compressed_size = 0_u32;
     let mut crc = None;
@@ -140,14 +156,14 @@ pub fn page_header_decode(input: &[u8]) -> Result<(PageHeader, u32), PageError> 
             (1, FieldType::I32) => {
                 seen.mark(1, &reader)?;
                 let value_offset = offset(&reader);
-                page_type = reader.read_i32()?;
-                if !(PAGE_TYPE_DATA..=PAGE_TYPE_DATA_V2).contains(&page_type) {
+                let Some(decoded) = PageType::from_code(reader.read_i32()?) else {
                     return Err(PageError::InvalidValue {
                         structure: STRUCTURE,
                         field: 1,
                         offset: value_offset,
                     });
-                }
+                };
+                page_type = decoded;
             }
             (2, FieldType::I32) => {
                 seen.mark(2, &reader)?;
@@ -179,17 +195,16 @@ pub fn page_header_decode(input: &[u8]) -> Result<(PageHeader, u32), PageError> 
     }
     seen.require(&[1, 2, 3])?;
     let kind = match page_type {
-        PAGE_TYPE_DATA => data
+        PageType::Data => data
             .map(PageKind::Data)
             .ok_or(PageStructure::DataPageHeader),
-        PAGE_TYPE_DATA_V2 => data_v2
+        PageType::DataV2 => data_v2
             .map(PageKind::DataV2)
             .ok_or(PageStructure::DataPageHeaderV2),
-        PAGE_TYPE_DICTIONARY => dictionary
+        PageType::Dictionary => dictionary
             .map(PageKind::Dictionary)
             .ok_or(PageStructure::DictionaryPageHeader),
-        PAGE_TYPE_INDEX => Ok(PageKind::Index),
-        _ => unreachable!("the page type was checked when it was read"),
+        PageType::Index => Ok(PageKind::Index),
     };
     let kind = kind.map_err(|structure| PageError::MissingTypeHeader { structure })?;
     let header = PageHeader {

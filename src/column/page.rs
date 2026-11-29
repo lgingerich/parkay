@@ -9,8 +9,7 @@ use super::dictionary::{
 };
 use super::errors::{PageDecodeError, ReadError};
 use super::framing::{
-    PageEncoding, PageFormat, PageLayout, classify_and_validate_levels, frame_v1_nullable_body,
-    validate_nullable_values_bounds,
+    PageEncoding, PageFormat, PageLayout, classify_levels, frame_v1_nullable_body,
 };
 use super::output::{ChunkBytes, Stopped};
 use crate::kernel::{
@@ -70,7 +69,6 @@ impl StoredBody {
 /// What a chunk's pages share, and the reader's reusable buffers for preparing one.
 pub(super) struct PrepareContext<'a> {
     pub(super) value_kind: ValueKind,
-    pub(super) codec: Codec,
     pub(super) codecs: &'a mut Codecs,
     pub(super) scratch: &'a mut Vec<u8>,
 }
@@ -247,8 +245,9 @@ pub(super) struct PendingPage {
     pub(super) body: StoredBody,
     /// Uncompressed byte length of the page body (`header.uncompressed_size`).
     pub(super) uncompressed_size: u32,
-    /// Whether the page body (or V2 values section) is compressed.
-    pub(super) compressed: bool,
+    /// How the page body (or V2 values section) is compressed, or `None` when it is
+    /// stored as it is.
+    pub(super) codec: Option<Codec>,
     /// Values encoding (`Plain` or `Dictionary`).
     pub(super) encoding: PageEncoding,
     /// On-disk body layout.
@@ -306,7 +305,7 @@ impl PendingPage {
             }
             PageFormat::Required => (0, PageLevels::AllValid),
             PageFormat::V2Nullable { def_levels_size } => {
-                let levels = classify_and_validate_levels(
+                let levels = classify_levels(
                     &body[..def_levels_size as usize],
                     self.uncompressed_size - def_levels_size,
                     value_count,
@@ -321,15 +320,15 @@ impl PendingPage {
             values_start: levels_size,
             values_end: self.uncompressed_size,
         };
-        if !self.compressed {
+        let Some(codec) = self.codec else {
             return ReadyPage::new(false, layout, levels, self.encoding, body).map(Prepared::Ready);
-        }
+        };
         let (stored_levels, stored_values) = body.split_at(levels_size as usize);
         if let Some(target) = direct
             && self.encoding == PageEncoding::Plain
             && matches!(levels, PageLevels::AllValid)
         {
-            decompress_section(context.codecs, context.codec, stored_values, target.values)?;
+            decompress_section(context.codecs, codec, stored_values, target.values)?;
             if let Some(validity) = target.validity.as_deref_mut() {
                 fill_bits(validity, target.bit_offset, target.row_count as usize, true);
             }
@@ -338,7 +337,7 @@ impl PendingPage {
         let scratch = ensure_scratch(context.scratch, self.uncompressed_size as usize);
         let (scratch_levels, scratch_values) = scratch.split_at_mut(levels_size as usize);
         scratch_levels.copy_from_slice(stored_levels);
-        decompress_section(context.codecs, context.codec, stored_values, scratch_values)?;
+        decompress_section(context.codecs, codec, stored_values, scratch_values)?;
         ReadyPage::new(true, layout, levels, self.encoding, scratch).map(Prepared::Ready)
     }
 
@@ -350,29 +349,23 @@ impl PendingPage {
         value_count: u32,
         context: &mut PrepareContext<'_>,
     ) -> Result<Prepared, PageDecodeError> {
-        let buf: &[u8] = if self.compressed {
+        let buf: &[u8] = if let Some(codec) = self.codec {
             let scratch = ensure_scratch(context.scratch, self.uncompressed_size as usize);
-            decompress_section(context.codecs, context.codec, body, scratch)?;
+            decompress_section(context.codecs, codec, body, scratch)?;
             scratch
         } else {
             body
         };
         let layout = frame_v1_nullable_body(buf)?;
-        let values_size = layout.values_bytes();
-        validate_nullable_values_bounds(
-            value_count,
-            context.value_kind,
-            self.encoding,
-            values_size,
-        )?;
-        let levels = classify_and_validate_levels(
+        let levels = classify_levels(
             layout.slices(buf).0,
-            values_size,
+            layout.values_bytes(),
             value_count,
             context.value_kind,
             self.encoding,
         )?;
-        ReadyPage::new(self.compressed, layout, levels, self.encoding, buf).map(Prepared::Ready)
+        let in_scratch = self.codec.is_some();
+        ReadyPage::new(in_scratch, layout, levels, self.encoding, buf).map(Prepared::Ready)
     }
 }
 
@@ -782,14 +775,14 @@ pub(super) struct ActivePage {
 }
 
 impl ActivePage {
-    /// A page of `value_count` rows (`> 0`), none read yet.
+    /// A page of `value_count` rows, none read yet. Only a dictionary page may have none.
     pub(super) const fn new(value_count: u32, pending: PendingPage) -> Self {
         // A required PLAIN page with nothing to verify or decompress is its values as
         // stored, so it starts ready without a call to prepare it (measured at 12–17% of
         // `int32_small_pages` reads; `docs/perf/column-read.md`).
         let is_stored_values = matches!(pending.format, PageFormat::Required)
             && matches!(pending.encoding, PageEncoding::Plain)
-            && !pending.compressed
+            && pending.codec.is_none()
             && pending.body.crc.is_none();
         let ready = if is_stored_values {
             Some(ReadyPage {
@@ -812,6 +805,16 @@ impl ActivePage {
             pending,
             ready,
         }
+    }
+
+    /// Rows in the page.
+    pub(super) const fn value_count(&self) -> u32 {
+        self.value_count
+    }
+
+    /// What the page header says about the body.
+    pub(super) const fn pending(&self) -> PendingPage {
+        self.pending
     }
 
     /// Rows not yet read or skipped.

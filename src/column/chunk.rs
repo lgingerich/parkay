@@ -78,7 +78,7 @@ pub struct Chunk {
     value_kind: ValueKind,
     nullable: bool,
     all_dictionary: bool,
-    codec: Codec,
+    codec: Option<Codec>,
 }
 
 impl Chunk {
@@ -108,11 +108,8 @@ impl Chunk {
                 )));
             }
         };
-        let Some(codec) = Codec::of(location.codec()) else {
-            return Err(ChunkError::Unsupported(Unsupported::Codec(
-                location.codec(),
-            )));
-        };
+        let codec = Codec::of(location.codec())
+            .map_err(|codec| ChunkError::Unsupported(Unsupported::Codec(codec)))?;
         let all_dictionary = location
             .data_page_encodings()
             .is_some_and(Encodings::is_all_dictionary);
@@ -128,8 +125,8 @@ impl Chunk {
         })
     }
 
-    /// How the chunk's pages are compressed.
-    pub(super) const fn codec(&self) -> Codec {
+    /// How the chunk's pages are compressed, or `None` when they are stored as they are.
+    pub(super) const fn codec(&self) -> Option<Codec> {
         self.codec
     }
 

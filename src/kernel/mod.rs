@@ -28,8 +28,6 @@ mod errors;
 mod rle;
 mod spread;
 
-#[cfg(feature = "internals")]
-pub use bitmap::copy_bits_and_count_ones;
 pub use bitmap::{count_ones_bits, fill_bits};
 #[cfg(feature = "internals")]
 pub use bitpack::unpack_groups_u32;

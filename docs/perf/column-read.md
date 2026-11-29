@@ -423,3 +423,29 @@ A full column run was about 156 parkay cases, 21 minutes a process, so a 6-round
 Kept on purpose: `read_wide` on every entry (the batch size changes results on uncompressed entries too, such as `int32_small_pages` and the nullable ones), the three `*_random` entries (each codec stores incompressible pages its own way), and the `_no_crc` workloads (the paired CRC on/off comparison).
 
 The corpus changed, so the saved `reference` is stale and snapshots taken before this change cannot be paired with the tree after it.
+
+## One read path for the dictionary page, and smaller cleanups (2026-11-29)
+
+A cleanup by the "Performance vs. Complexity" rules in `AGENTS.md`, 357 lines removed net from `src/` (`git diff --stat`: 581 added, 938 deleted, in-file tests included):
+
+- **`read_dictionary` reads the dictionary page as the required PLAIN page it is.** It had its own fixed-width and `BYTE_ARRAY` decoders, a resume cursor (`DictionaryState::Reading`), a second buffer for a decompressed body (`DictionaryBuffer::page_body`), and its own `OutputFull` hint. The dictionary page is now an `ActivePage` held in `DictionaryState::Pending` and read by `ActivePage::read`, like a data page. `DictionaryState` has three states, not five. A fixed-width dictionary now also decompresses straight into the caller's buffer.
+- **`ParsedPage` and `ParsedDictionaryPage` are gone.** `parse_page_header` builds the `PendingPage` and checks the header's sizes. The four values-size validators are one, `check_values_size`, and the size checks of a nullable page all run when it is prepared. Before this, a V2 page had some checked at its header, so a V2 page that was only skipped now reports those errors the way a V1 page always did: not at all.
+- **`Option<Codec>` instead of `Codec::Uncompressed` and a `compressed` flag.** This removed the `debug_assert!(false)` arm in `Codecs::decompress`. The `unreachable!` in `page_header_decode` became a `PageType` enum.
+- **Dictionary index loops:** `decode_nullable` and its two early returns were folded into one block loop in `decode_dict_emit`. The repeated-run shortcut for a block is kept, because nullable low-cardinality columns hit it and no corpus entry measures them.
+- **One spread table:** the offset spread reads `SPREAD_PACKED` (inclusive rank = rank below + the row's bit), and `SPREAD_OFFSET_LUT` is gone.
+- **Removed dead `internals` API:** `copy_bits_and_count_ones` and `RleDecoder::bit_width` are deleted, and `RleDecoder::decode_u32` moved into the tests.
+
+Paired 6-round run `cleanup` (snapshot `cleanup-base` against the change), 11 entries chosen to cover each changed path, `scan` drift up to 0.1%. Report: 9 faster, 7 slower, 17 `~`, all within ±1.2%:
+
+| Entry | Workload | Before | After | Change |
+|---|---|---|---|---|
+| `int32` | `read` | 1.004 ms | 995.39 µs | -0.8% faster |
+| `int32_small_pages` | `read_wide` | 2.361 ms | 2.332 ms | -1.1% faster |
+| `int32_dict_pow2` | `read` | 3.540 ms | 3.555 ms | +0.4% slower |
+| `int32_dict_nullable_half` | `read_codes` | 6.056 ms | 6.124 ms | +1.2% slower |
+| `byte_array_dict_nullable_half` | `read_codes` | 5.070 ms | 5.128 ms | +1.1% slower |
+| `byte_array_dict_short` | `skip` | 18.51 µs | 18.70 µs | +1.2% slower |
+| `byte_array_nullable_half` | `read_wide` | 14.066 ms | 14.113 ms | +0.3% slower |
+| `int32_nullable_half` | `read_wide` | 3.414 ms | 3.427 ms | +0.4% slower |
+
+The slowest results are nullable dictionary codes, at about 1%, which is likely the block loop now counting validity bits in steps that the removed early returns handled whole. That was judged worth the simpler code. The `skip` case is under the 2% that the README says a skip change needs before it is believed.

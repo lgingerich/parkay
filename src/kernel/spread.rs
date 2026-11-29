@@ -12,7 +12,7 @@
 /// - bits `(i - 1) * 3 .. i * 3` for `i in 1..=7`: number of `1` bits strictly below
 ///   bit `i` in `mask` (always in `0..=7`; lane 0's offset is always `0`).
 /// - bits `21..25`: total popcount `mask.count_ones()` (`0..=8`).
-const SPREAD_PACKED: [u32; 256] = {
+pub(super) const SPREAD_PACKED: [u32; 256] = {
     let mut table = [0_u32; 256];
     let mut mask = 0_usize;
     while mask < 256 {
@@ -34,6 +34,23 @@ const SPREAD_PACKED: [u32; 256] = {
     }
     table
 };
+
+/// The valid rows below row `lane` (`0..8`) of the validity byte whose [`SPREAD_PACKED`]
+/// entry is `packed`.
+#[inline(always)]
+pub(super) const fn valid_below(packed: u32, lane: usize) -> u32 {
+    if lane == 0 {
+        0
+    } else {
+        (packed >> ((lane - 1) * 3)) & 7
+    }
+}
+
+/// The valid rows of the validity byte whose [`SPREAD_PACKED`] entry is `packed`.
+#[inline(always)]
+pub(super) const fn valid_in_byte(packed: u32) -> u32 {
+    packed >> 21
+}
 
 /// Spreads `valid_count` dense `W`-byte values from `src` into `row_count` output rows in
 /// `dst`, placing values at the positions where `validity[bit_offset + r]` is `1`.
@@ -193,15 +210,8 @@ fn spread_byte_window<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
     map: &F,
 ) -> usize {
     let packed = SPREAD_PACKED[usize::from(byte)];
-    *dst_8 = std::array::from_fn(|lane| {
-        let idx = if lane == 0 {
-            0
-        } else {
-            ((packed >> ((lane - 1) * 3)) & 7) as usize
-        };
-        map(window[idx])
-    });
-    (packed >> 21) as usize
+    *dst_8 = std::array::from_fn(|lane| map(window[valid_below(packed, lane) as usize]));
+    valid_in_byte(packed) as usize
 }
 
 /// Branchless packed-LUT spread over byte-aligned `validity_bytes` into `dst`.

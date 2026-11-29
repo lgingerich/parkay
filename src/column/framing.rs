@@ -2,6 +2,7 @@
 
 use super::chunk::ValueKind;
 use super::errors::{PageDecodeError, ReadError, Unsupported};
+use super::page::{PendingPage, StoredBody};
 use crate::kernel::{BitRleDecoder, PageLevels};
 use crate::metadata::Encoding;
 use crate::page::header::{PageHeader, PageKind};
@@ -20,7 +21,8 @@ pub(super) enum PageEncoding {
 /// How a data page's body is laid out on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageFormat {
-    /// Required column (`definition_level_max == 0`): body is values only.
+    /// Required column (`definition_level_max == 0`), or a dictionary page: the body is
+    /// values only.
     Required,
     /// Nullable V1 data page: decompressed body starts with a 4-byte little-endian
     /// definition-levels length prefix, followed by RLE levels and dense values.
@@ -31,33 +33,29 @@ pub(super) enum PageFormat {
     V2Nullable { def_levels_size: u32 },
 }
 
-/// Validated metadata unpacked from a data page header.
-pub(super) struct ParsedPage {
-    pub(super) value_count: u32,
-    pub(super) encoding: PageEncoding,
-    pub(super) compressed: bool,
-    pub(super) format: PageFormat,
+/// What every page of a chunk shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChunkShape {
+    pub(super) value_kind: ValueKind,
+    /// Whether the chunk is optional (`definition_level_max == 1`).
+    pub(super) nullable: bool,
+    /// How the chunk's pages are compressed, or `None` when they are stored as they are.
+    pub(super) codec: Option<Codec>,
 }
 
-/// Validated metadata unpacked from a dictionary page header.
-pub(super) struct ParsedDictionaryPage {
-    pub(super) value_count: u32,
-    pub(super) compressed: bool,
-}
-
-/// Classified page header returned by [`parse_page_header`].
+/// A page header, checked against the chunk it is in.
 pub(super) enum ParsedHeader {
     /// An index page (skipped).
     Index,
-    /// A dictionary page.
-    Dictionary(ParsedDictionaryPage),
-    /// A version 1 or version 2 data page.
-    Data(ParsedPage),
+    /// A dictionary page of `value_count` entries: a required PLAIN page.
+    Dictionary { value_count: u32, page: PendingPage },
+    /// A version 1 or version 2 data page of `value_count` rows.
+    Data { value_count: u32, page: PendingPage },
 }
 
 /// Byte offsets of the definition levels (`levels_start..values_start`) and values
-/// (`values_start..values_end`) inside a prepared page buffer (either the file bytes at
-/// `PageStorage::Bytes`, or `ColumnReader::scratch`).
+/// (`values_start..values_end`) inside a prepared page buffer (either the file bytes or
+/// `ColumnReader::scratch`).
 ///
 /// For dictionary data pages with non-null values, `values_start` points to the byte
 /// immediately after the 1-byte `bit_width` prefix, so `slices(buf).1` is the RLE
@@ -84,47 +82,50 @@ impl PageLayout {
     }
 }
 
-/// Validates a page header's kind, encoding, and level fields.
+/// Checks a page header's kind, encoding, levels, and sizes against `shape`, and
+/// describes the page whose stored body is `body`.
 pub(super) fn parse_page_header(
     header: &PageHeader,
-    nullable: bool,
-    codec: Codec,
-    offset: u64,
+    body: StoredBody,
+    shape: ChunkShape,
 ) -> Result<ParsedHeader, ReadError> {
+    let offset = body.page_offset;
     let page_error = |source| ReadError::Page { offset, source };
     let unsupported = |feature| ReadError::Unsupported { offset, feature };
-    let (value_count, raw_encoding, compressed, format) = match header.kind {
+    let (value_count, raw_encoding, codec, format) = match header.kind {
         PageKind::Index => return Ok(ParsedHeader::Index),
-        PageKind::Dictionary(page) => {
-            match page.encoding {
-                Encoding::Plain | Encoding::PlainDictionary => {}
-                other => return Err(unsupported(Unsupported::Encoding(other))),
-            }
-            return Ok(ParsedHeader::Dictionary(ParsedDictionaryPage {
-                value_count: page.value_count,
-                compressed: codec != Codec::Uncompressed,
-            }));
-        }
+        PageKind::Dictionary(page) => match page.encoding {
+            Encoding::Plain | Encoding::PlainDictionary => (
+                page.value_count,
+                Encoding::Plain,
+                shape.codec,
+                PageFormat::Required,
+            ),
+            other => return Err(unsupported(Unsupported::Encoding(other))),
+        },
         PageKind::Data(page) => {
-            if nullable && page.value_count > 0 && page.definition_level_encoding != Encoding::Rle {
+            if !shape.nullable {
+                (
+                    page.value_count,
+                    page.encoding,
+                    shape.codec,
+                    PageFormat::Required,
+                )
+            } else if page.value_count > 0 && page.definition_level_encoding != Encoding::Rle {
                 return Err(unsupported(Unsupported::Encoding(
                     page.definition_level_encoding,
                 )));
-            }
-            let format = if nullable {
-                PageFormat::V1Nullable
             } else {
-                PageFormat::Required
-            };
-            (
-                page.value_count,
-                page.encoding,
-                codec != Codec::Uncompressed,
-                format,
-            )
+                (
+                    page.value_count,
+                    page.encoding,
+                    shape.codec,
+                    PageFormat::V1Nullable,
+                )
+            }
         }
         PageKind::DataV2(page) => {
-            let format = if nullable {
+            let format = if shape.nullable {
                 if page.repetition_levels_size != 0
                     || page.row_count != page.value_count
                     || page.null_count > page.value_count
@@ -145,8 +146,12 @@ pub(super) fn parse_page_header(
                 PageFormat::Required
             };
             // A version 2 page says for itself whether its values are compressed.
-            let compressed = codec != Codec::Uncompressed && page.is_compressed;
-            (page.value_count, page.encoding, compressed, format)
+            let codec = if page.is_compressed {
+                shape.codec
+            } else {
+                None
+            };
+            (page.value_count, page.encoding, codec, format)
         }
     };
     let encoding = match raw_encoding {
@@ -160,125 +165,46 @@ pub(super) fn parse_page_header(
         | Encoding::ByteStreamSplit
         | Encoding::Alp => return Err(unsupported(Unsupported::Encoding(raw_encoding))),
     };
-    Ok(ParsedHeader::Data(ParsedPage {
-        value_count,
+    let page = PendingPage {
+        body,
+        uncompressed_size: header.uncompressed_size,
+        codec,
         encoding,
-        compressed,
         format,
-    }))
+    };
+    validate_header_sizes(header, value_count, &page, shape.value_kind).map_err(page_error)?;
+    Ok(if matches!(header.kind, PageKind::Dictionary(_)) {
+        ParsedHeader::Dictionary { value_count, page }
+    } else {
+        ParsedHeader::Data { value_count, page }
+    })
 }
 
-/// Validates a dictionary page's compressed/uncompressed sizes against its entry count
-/// and physical type.
-pub(super) const fn validate_dictionary_header_sizes(
+/// Checks what a header alone tells of a page's sizes: they agree when the page is
+/// stored as it is, and a required page's values fill it exactly. A nullable page's
+/// values are checked once its levels are known ([`classify_levels`]).
+fn validate_header_sizes(
     header: &PageHeader,
-    parsed: &ParsedDictionaryPage,
+    value_count: u32,
+    page: &PendingPage,
     value_kind: ValueKind,
 ) -> Result<(), PageError> {
-    if !parsed.compressed && header.compressed_size != header.uncompressed_size {
+    if page.codec.is_none() && header.compressed_size != header.uncompressed_size {
         return Err(PageError::SizesDiffer {
             compressed: header.compressed_size,
             uncompressed: header.uncompressed_size,
         });
     }
-    validate_all_valid_values_size(
-        parsed.value_count,
-        value_kind,
-        PageEncoding::Plain,
-        header.uncompressed_size,
-    )
-}
-
-/// Validates a data page's compressed/uncompressed sizes and value counts against chunk
-/// bounds.
-pub(super) fn validate_page_header_sizes(
-    header: &PageHeader,
-    parsed: &ParsedPage,
-    value_kind: ValueKind,
-    value_count_left: u64,
-) -> Result<(), PageError> {
-    if !parsed.compressed && header.compressed_size != header.uncompressed_size {
-        return Err(PageError::SizesDiffer {
-            compressed: header.compressed_size,
-            uncompressed: header.uncompressed_size,
-        });
-    }
-    if u64::from(parsed.value_count) > value_count_left {
-        return Err(PageError::ValueCount {
-            found: parsed.value_count,
-            left: value_count_left,
-        });
-    }
-    match parsed.format {
-        PageFormat::Required => validate_all_valid_values_size(
-            parsed.value_count,
+    match page.format {
+        PageFormat::Required => check_values_size(
+            &PageLevels::AllValid,
+            value_count,
             value_kind,
-            parsed.encoding,
+            page.encoding,
             header.uncompressed_size,
         ),
-        PageFormat::V1Nullable => {
-            // V1 nullable page begins with a 4-byte definition-levels length prefix.
-            if parsed.value_count > 0 && header.uncompressed_size < 4 {
-                return Err(PageError::LevelsInvalid);
-            }
-            Ok(())
-        }
-        PageFormat::V2Nullable { def_levels_size } => {
-            let values_bytes = header.uncompressed_size - def_levels_size;
-            validate_nullable_values_bounds(
-                parsed.value_count,
-                value_kind,
-                parsed.encoding,
-                values_bytes,
-            )
-        }
+        PageFormat::V1Nullable | PageFormat::V2Nullable { .. } => Ok(()),
     }
-}
-
-/// Checks `values_bytes` for a required or all-valid page of `value_count` rows.
-const fn validate_all_valid_values_size(
-    value_count: u32,
-    value_kind: ValueKind,
-    encoding: PageEncoding,
-    values_bytes: u32,
-) -> Result<(), PageError> {
-    match encoding {
-        PageEncoding::Plain => match value_kind {
-            ValueKind::Fixed(value_width) => {
-                let expected = value_count as u64 * value_width.bytes() as u64;
-                if expected != values_bytes as u64 {
-                    return Err(PageError::ValuesSize {
-                        values: value_count,
-                        expected,
-                        found: values_bytes,
-                    });
-                }
-            }
-            ValueKind::ByteArray => {
-                // Every PLAIN BYTE_ARRAY value has a 4-byte length prefix; an empty page
-                // must have 0 bytes.
-                let min_size = value_count as u64 * 4;
-                if (value_count == 0 && values_bytes != 0) || (values_bytes as u64) < min_size {
-                    return Err(PageError::ValuesSize {
-                        values: value_count,
-                        expected: min_size,
-                        found: values_bytes,
-                    });
-                }
-            }
-        },
-        PageEncoding::Dictionary => {
-            // Non-empty dictionary data pages start with a 1-byte `bit_width` prefix.
-            if value_count > 0 && values_bytes == 0 {
-                return Err(PageError::ValuesSize {
-                    values: value_count,
-                    expected: 1,
-                    found: 0,
-                });
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Parses the 4-byte little-endian definition-levels length prefix at the front of a
@@ -304,72 +230,74 @@ pub(super) fn frame_v1_nullable_body(body: &[u8]) -> Result<PageLayout, PageErro
     })
 }
 
-/// Checks that `values_bytes` is compatible with `value_count`, `value_kind`, and
-/// `encoding`.
-pub(super) fn validate_nullable_values_bounds(
-    value_count: u32,
-    value_kind: ValueKind,
-    encoding: PageEncoding,
-    values_bytes: u32,
-) -> Result<(), PageError> {
-    if encoding == PageEncoding::Dictionary {
-        return Ok(());
-    }
-    match value_kind {
-        ValueKind::Fixed(value_width) => {
-            let width = value_width.bytes();
-            let max_size = u64::from(value_count) * u64::from(width);
-            if !values_bytes.is_multiple_of(width) || u64::from(values_bytes) > max_size {
-                return Err(PageError::ValuesSize {
-                    values: value_count,
-                    expected: max_size,
-                    found: values_bytes,
-                });
-            }
-        }
-        ValueKind::ByteArray => {
-            if value_count == 0 && values_bytes != 0 {
-                return Err(PageError::ValuesSize {
-                    values: 0,
-                    expected: 0,
-                    found: values_bytes,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Classifies `levels_slice` and checks `values_bytes` for uniform (`AllValid` /
-/// `AllNull`) pages.
-///
-/// Callers must have already checked `values_bytes` via
-/// [`validate_nullable_values_bounds`] (done during header validation for V2 pages and
-/// after [`frame_v1_nullable_body`] for V1 pages).
-pub(super) fn classify_and_validate_levels(
-    levels_slice: &[u8],
-    values_bytes: u32,
+/// Classifies a nullable page's definition levels and checks its `values_size` bytes of
+/// values against them.
+pub(super) fn classify_levels(
+    levels: &[u8],
+    values_size: u32,
     value_count: u32,
     value_kind: ValueKind,
     encoding: PageEncoding,
 ) -> Result<PageLevels, PageDecodeError> {
-    let levels = BitRleDecoder::classify(levels_slice, value_count)?;
-    match levels {
-        PageLevels::AllValid => {
-            validate_all_valid_values_size(value_count, value_kind, encoding, values_bytes)?;
+    let levels = BitRleDecoder::classify(levels, value_count)?;
+    check_values_size(&levels, value_count, value_kind, encoding, values_size)?;
+    Ok(levels)
+}
+
+/// Checks that `values_size` bytes can hold the values of a page of `value_count` rows
+/// with `levels`.
+///
+/// Every row of an all-valid page has a value, so its PLAIN fixed-width values fill it
+/// exactly and its byte arrays take at least their length prefixes. An all-null PLAIN
+/// page has no values. A page that mixes the two holds no more fixed-width values than
+/// rows, and its exact size is checked as its rows are decoded. A dictionary-encoded page
+/// with a value to look up holds at least its indices' bit width.
+fn check_values_size(
+    levels: &PageLevels,
+    value_count: u32,
+    value_kind: ValueKind,
+    encoding: PageEncoding,
+    values_size: u32,
+) -> Result<(), PageError> {
+    let values_size_error = |values, expected| PageError::ValuesSize {
+        values,
+        expected,
+        found: values_size,
+    };
+    let is_all_valid = matches!(levels, PageLevels::AllValid);
+    if encoding == PageEncoding::Dictionary {
+        if is_all_valid && value_count > 0 && values_size == 0 {
+            return Err(values_size_error(value_count, 1));
         }
-        PageLevels::AllNull => {
-            // PLAIN all-null pages carry 0 value bytes; dictionary all-null pages may
-            // carry either 0 bytes or a 1-byte `bit_width` (e.g. `[0]`).
-            if encoding == PageEncoding::Plain && values_bytes != 0 {
-                return Err(PageDecodeError::Page(PageError::ValuesSize {
-                    values: 0,
-                    expected: 0,
-                    found: values_bytes,
-                }));
+        return Ok(());
+    }
+    match (levels, value_kind) {
+        (PageLevels::AllNull, _) => {
+            if values_size != 0 {
+                return Err(values_size_error(0, 0));
             }
         }
-        PageLevels::Mixed(_) => {}
+        (PageLevels::AllValid, ValueKind::Fixed(value_width)) => {
+            let expected = u64::from(value_count) * u64::from(value_width.bytes());
+            if u64::from(values_size) != expected {
+                return Err(values_size_error(value_count, expected));
+            }
+        }
+        (PageLevels::Mixed(_), ValueKind::Fixed(value_width)) => {
+            let width = value_width.bytes();
+            let size_max = u64::from(value_count) * u64::from(width);
+            if !values_size.is_multiple_of(width) || u64::from(values_size) > size_max {
+                return Err(values_size_error(value_count, size_max));
+            }
+        }
+        (PageLevels::AllValid | PageLevels::Mixed(_), ValueKind::ByteArray) => {
+            // Every value has a 4-byte length prefix, and a page of no values no bytes.
+            let size_min = u64::from(value_count) * 4;
+            let is_short = is_all_valid && u64::from(values_size) < size_min;
+            if is_short || (value_count == 0 && values_size != 0) {
+                return Err(values_size_error(value_count, size_min));
+            }
+        }
     }
-    Ok(levels)
+    Ok(())
 }
