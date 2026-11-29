@@ -83,11 +83,6 @@ impl Template {
         self.misses >= Self::MISSES_MIN && self.misses > self.hits
     }
 
-    /// Whether no chunk of the column has been compared with a template yet.
-    const fn is_untried(&self) -> bool {
-        self.hits == 0 && self.misses == 0
-    }
-
     /// The stretches of the template whose lengths vary, in order.
     fn variables(&self) -> &[Variable] {
         self.variables
@@ -130,72 +125,14 @@ impl Template {
     }
 }
 
-/// Credit for building templates, in bytes of column chunk.
-///
-/// Building a template costs more than parsing its chunk, and is wasted if no later
-/// chunk matches it. So templates are paid for. The pass is granted credit for a part
-/// of the footer, which only a column's first template may spend. A chunk that matches
-/// earns its length, which any template may spend. Whatever a footer holds, then, its
-/// templates cost at most the grant beyond what they have saved, and a footer in which
-/// nothing ever matches costs one template for each column at most.
-#[derive(Debug)]
-struct Budget {
-    /// Bytes of chunk that may still be made into a column's first template.
-    granted: i64,
-    /// Bytes of chunk that matches have earned and templates have not yet spent.
-    earned: i64,
-}
-
-impl Budget {
-    /// The credit granted is the footer's remaining length divided by this: enough for
-    /// a template for every column even in a two-row-group file. Because the grant may
-    /// only pay for a column's first template, files with many row groups still spend
-    /// at most one row group's worth of grant when nothing matches.
-    const CREDIT_DIVISOR: usize = 2;
-
-    /// The budget for a list of row groups that takes up at most `footer_size_left`
-    /// bytes.
-    fn new(footer_size_left: usize) -> Self {
-        let granted = footer_size_left / Self::CREDIT_DIVISOR;
-        Self {
-            granted: i64::try_from(granted).unwrap_or(i64::MAX),
-            earned: 0,
-        }
-    }
-
-    /// Records that a chunk of `size` bytes matched its template.
-    const fn earn(&mut self, size: i64) {
-        self.earned = self.earned.saturating_add(size);
-    }
-
-    /// Whether a template can be paid for. `is_first` says the column has had none
-    /// before; only such a template may spend the grant.
-    const fn can_pay(&self, is_first: bool) -> bool {
-        if is_first {
-            self.granted > 0 || self.earned > 0
-        } else {
-            // The column has had a template before. Only what matches have earned
-            // pays for another.
-            self.earned > 0
-        }
-    }
-
-    /// Pays `cost` bytes for a template.
-    const fn pay(&mut self, is_first: bool, cost: i64) {
-        if is_first && self.granted > 0 {
-            self.granted = self.granted.saturating_sub(cost);
-        } else {
-            self.earned = self.earned.saturating_sub(cost);
-        }
-    }
-
-    /// Whether matches have earned anything that is not yet spent.
-    const fn has_earned(&self) -> bool {
-        self.earned > 0
-    }
-}
-
 /// The templates of one pass over a footer.
+///
+/// Building a template costs a little more than parsing its chunk (`docs/perf/open.md`)
+/// and is wasted if no later chunk matches it. What bounds that waste is per column: a
+/// column whose chunks keep differing from their templates stops getting new ones after
+/// [`Template::MISSES_MIN`] misses, so a footer in which nothing ever matches costs at
+/// most that many templates for each column, and the mask stays below the footer's
+/// length.
 #[derive(Debug)]
 pub(super) struct Templates {
     /// One for each column, in order. Filled as the first row group is passed over.
@@ -205,11 +142,8 @@ pub(super) struct Templates {
     alternates: Vec<Template>,
     /// The marks of every template built, one after another.
     marks: Marks,
-    /// What building templates may still cost.
-    budget: Budget,
-    /// The most bytes of mask to keep. Bounded by `footer_size_left` so mask memory
-    /// stays proportional to the footer while leaving room for templates paid by
-    /// earned credit after the initial grant is spent.
+    /// The most bytes of mask to keep: the footer's remaining length, so mask memory
+    /// stays proportional to the footer.
     mask_size_max: usize,
     /// The most columns to keep a template for.
     column_count_max: usize,
@@ -266,7 +200,6 @@ impl Templates {
             columns: Vec::new(),
             alternates: Vec::new(),
             marks: Marks::new(),
-            budget: Budget::new(footer_size_left),
             mask_size_max: footer_size_left,
             column_count_max: footer_size_left / Self::COLUMNS_SIZE_DIVISOR / size_of::<Template>(),
             live_count: 0,
@@ -305,11 +238,11 @@ impl Templates {
     /// Whether the templates have nothing more to do: no column has one, and none can
     /// get one.
     ///
-    /// After the first row group every column has been offered a template. One that
-    /// did not get it then gets one later only from what matches earn, and without a
-    /// template nothing matches.
+    /// After the first row group every column has been offered a template. A column
+    /// without one now was refused by a bound that never loosens: too many misses, or
+    /// a full mask.
     pub(super) const fn is_idle(&self) -> bool {
-        self.row_groups_begun > 1 && self.live_count == 0 && !self.budget.has_earned()
+        self.row_groups_begun > 1 && self.live_count == 0
     }
 
     /// Returns where the chunk of `column` that starts at `start` ends.
@@ -362,8 +295,6 @@ impl Templates {
                 }
                 .pass(position);
                 debug_assert!(run.end >= position);
-                let size = i64::try_from(run.end - position).unwrap_or(i64::MAX);
-                self.budget.earn(size);
                 position = run.end;
                 located += run.chunk_count;
                 if run.chunk_count > 0 {
@@ -449,7 +380,6 @@ impl Templates {
         };
         debug_assert_eq!(skip_end(footer, start).ok(), Some(stepped.end));
         self.columns[index].hits = self.columns[index].hits.saturating_add(1);
-        self.budget.earn(i64::from(self.columns[index].size));
         #[cfg(test)]
         {
             self.stepped_count += 1;
@@ -487,6 +417,8 @@ impl Templates {
         // comparison; when it already tracks varying lengths (such as string bounds or
         // fluctuating counts), keeping those avoids discarding learned state on every
         // fluctuation.
+        // Note: always remembering the lengths instead was measured 20% slower on
+        // `many_row_groups/open` (`docs/perf/open.md`, baseline `tpl-drift`).
         let has_drifted = stepped.integer_grew
             && self.columns[index].variable_count == 0
             && self.row_groups_left >= Self::DRIFT_ROW_GROUPS_LEFT_MIN;
@@ -513,10 +445,7 @@ impl Templates {
             return false;
         }
         // A binary takes at least a byte of footer and four bytes here.
-        if self.marks.binaries().len() >= self.mask_size_max / size_of::<u32>() {
-            return false;
-        }
-        self.budget.can_pay(template.is_untried())
+        self.marks.binaries().len() < self.mask_size_max / size_of::<u32>()
     }
 
     /// Parses the chunk of column `index` that starts at `start`, makes it the
@@ -540,9 +469,7 @@ impl Templates {
         let end = reader.position();
         let size = end - start;
         debug_assert_eq!(self.marks.mask().len(), mask_start + size);
-        let cost = i64::try_from(size).unwrap_or(i64::MAX);
         let template = &mut self.columns[index];
-        self.budget.pay(template.is_untried(), cost);
         if template.size == 0 {
             self.live_count += 1;
         }

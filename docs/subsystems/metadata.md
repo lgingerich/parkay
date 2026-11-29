@@ -41,7 +41,7 @@ Shape invariants: no self-references (offsets/lengths into the retained footer; 
 Across row groups, a column's chunks usually share identical Thrift structure with different values. Templates skip matching chunks without re-parsing them while guaranteeing exact equivalence with full parsing (soundness argument in `src/metadata/template/compare.rs`):
 
 - **Masked comparison:** `CompactReader::skip_marking` records every bit that parsing inspects (headers, sizes, varint continuation bits—never binary payloads). A later chunk matching its column's template under that mask follows identical parse steps and ends at the same offset. Up to eight varying integer/binary lengths are learned and stepped over without falling back, and a parked alternate slot preserves a column's previous template so columns alternating between two shapes (e.g., all-null vs. non-null row groups) match without reparsing.
-- **Bounded worst-case cost and memory:** A credit budget grants one initial template per column and funds replacements only from prior match savings, so non-matching footers degrade by ~0%. Templates are transient working memory bounded to roughly the footer's size and are cross-checked against full parsing in debug, test, and fuzz builds.
+- **Bounded worst-case cost and memory:** A column stops getting new templates once its misses reach three and outnumber its hits, so a footer in which nothing matches costs at most three templates per column (then plain parsing), and a column that alternates between two shapes keeps both. Templates are transient working memory bounded to roughly the footer's size and are cross-checked against full parsing in debug, test, and fuzz builds.
 
 ## Extraction and wire decoders
 

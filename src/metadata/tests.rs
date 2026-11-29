@@ -2075,7 +2075,7 @@ fn parsed_end(bytes: &[u8], start: usize) -> Result<usize, FooterError> {
 }
 
 /// Passes over the chunks of one column, one from each of as many row groups, with
-/// credit to spare, and checks that each is found to end where it does.
+/// room to spare, and checks that each is found to end where it does.
 fn passed_over(chunks: &[Value]) -> Templates {
     let (bytes, bounds) = laid_out(chunks);
     let mut templates = Templates::new(1 << 20, u32::try_from(chunks.len()).unwrap());
@@ -2223,104 +2223,45 @@ fn passed_over_in_pairs(chunks: &[Value]) -> Templates {
 }
 
 #[test]
-fn a_column_that_never_matches_gets_no_second_template_and_is_parsed_from_then_on() {
-    // One column alone, with other fields in every row group. Its first template is
-    // paid for by the grant; nothing ever matches, so nothing pays for another.
-    let chunks: Vec<Value> = (0..8)
-        .map(|index| {
-            if index % 2 == 0 {
-                chunk_bounded(100, b"aa")
-            } else {
-                chunk_with_dictionary(100)
-            }
-        })
-        .collect();
-    let passed = passed_over(&chunks);
-    assert_eq!(passed.hit_count(0), 0);
-    assert_eq!(passed.miss_count(0), 1);
-    assert!(!passed.has_template(0));
-
-    // Located a row group at a time, as opening a file does, the same chunks leave
-    // nothing to compare with after the second, so the rest are parsed.
+fn a_column_that_never_matches_stops_getting_templates_and_is_parsed_from_then_on() {
+    // One column alone, cycling through three shapes, so that neither its template nor
+    // the alternate one matches. Each of its first three misses builds a template; the
+    // third is one too many, and the rest of its chunks are parsed.
+    let shapes = [
+        chunk_bounded(100, b"aa"),
+        chunk_with_dictionary(100),
+        chunk(column_metadata(100, 50)),
+    ];
+    let chunks: Vec<Value> = shapes.iter().cycle().take(8).cloned().collect();
     let (bytes, bounds) = laid_out(&chunks);
     let mut templates = Templates::new(1 << 20, 8);
+    // Located a row group at a time, as opening a file does.
     for (row_group, bound) in bounds.windows(2).enumerate() {
         let mut chunk_positions = [u32::MAX];
         let end = templates.chunks_locate(&bytes, bound[0], &mut chunk_positions);
         assert_eq!(end, Ok(bound[1]));
         assert_eq!(chunk_positions, [u32::try_from(bound[0]).unwrap()]);
-        assert_eq!(templates.is_idle(), row_group >= 1);
+        assert_eq!(templates.is_idle(), row_group >= 3);
     }
-    assert_eq!(templates.miss_count(0), 1);
+    assert_eq!(templates.hit_count(0), 0);
+    assert_eq!(templates.miss_count(0), 3);
+    assert!(!templates.has_template(0));
 }
 
-/// Ten row groups of two columns. The first column's chunks are alike, and its matches
-/// pay for templates. The second column's chunks cycle through `shapes`, one shape for
-/// each row group.
-fn passed_over_with_changing_column(shapes: &[Value]) -> Templates {
+#[test]
+fn a_column_that_alternates_between_two_shapes_matches_both() {
+    // Ten row groups of two columns: the first column's chunks are alike, and the
+    // second's alternate between two shapes.
+    let shapes = [chunk_bounded(100, b"aa"), chunk_with_dictionary(100)];
     let chunks: Vec<Value> = (0..10)
         .zip(shapes.iter().cycle())
         .flat_map(|(row_group, changing)| [chunk_bounded(100 + row_group, b"aa"), changing.clone()])
         .collect();
     let templates = passed_over_in_pairs(&chunks);
     assert_eq!(templates.hit_count(0), 9);
-    templates
-}
-
-#[test]
-fn a_column_that_alternates_between_two_shapes_matches_both() {
-    let shapes = [chunk_bounded(100, b"aa"), chunk_with_dictionary(100)];
-    let templates = passed_over_with_changing_column(&shapes);
     // The second shape missed once and was built; from then on each matches.
     assert_eq!(templates.hit_count(1), 8);
     assert_eq!(templates.miss_count(1), 1);
-}
-
-#[test]
-fn a_column_that_keeps_changing_stops_being_compared() {
-    let shapes = [
-        chunk_bounded(100, b"aa"),
-        chunk_with_dictionary(100),
-        chunk(column_metadata(100, 50)),
-    ];
-    let templates = passed_over_with_changing_column(&shapes);
-    // Three chunks were compared and differed. After that none was compared.
-    assert_eq!(templates.hit_count(1), 0);
-    assert_eq!(templates.miss_count(1), 3);
-    assert!(!templates.has_template(1));
-}
-
-#[test]
-fn templates_cost_no_more_than_their_credit() {
-    // Two columns in four row groups. Giving the templates a remaining footer budget of
-    // two chunks grants one chunk of initial credit (half), which the first template
-    // uses up.
-    let chunks: Vec<Value> = (0..8)
-        .map(|index| chunk_bounded(100 + index, &[b'a'; 60]))
-        .collect();
-    let (bytes, bounds) = laid_out(&chunks);
-    let mut templates = Templates::new(bounds[1] * 2, 4);
-    let row_group = |passing: &mut Templates, first: usize| {
-        passing.row_group_begin();
-        for column in 0..2 {
-            let start = bounds[first + column];
-            let end = bounds[first + column + 1];
-            let column = u32::try_from(column).unwrap();
-            assert_eq!(passing.chunk_end(column, &bytes, start), Ok(end));
-        }
-    };
-    row_group(&mut templates, 0);
-    assert!(templates.has_template(0));
-    assert!(!templates.has_template(1));
-    // The first column's chunk matches, and what that saves pays for the second
-    // column's template.
-    row_group(&mut templates, 2);
-    assert_eq!(templates.hit_count(0), 1);
-    assert!(templates.has_template(1));
-    row_group(&mut templates, 4);
-    row_group(&mut templates, 6);
-    assert_eq!(templates.hit_count(0), 3);
-    assert_eq!(templates.hit_count(1), 2);
 }
 
 #[test]
@@ -2466,14 +2407,17 @@ fn written_files_of_many_row_groups_match_arrow_rs_and_are_passed_over_by_compar
     assert_eq!(varied.hits, varied.later_chunks);
     assert_eq!(varied.misses, 0);
     assert!(varied.stepped * 10 <= varied.later_chunks);
-    // Chunks with other fields in every row group never match. Each column gets one
-    // template, is compared with it once, and is then left alone, however many row
-    // groups follow.
+    // Chunks that hold values in even row groups and only nulls in odd ones. Each
+    // column misses once, in the second row group, and builds a second template; from
+    // then on each chunk matches one of the two.
     let alternating =
         written_file_matches_arrow_rs("alternating", &corpus::alternating_file(10, 100));
-    assert_eq!(alternating.hits, 0);
     assert_eq!(alternating.misses, 10);
-    assert_eq!(alternating.stepped, 0);
+    assert_eq!(
+        alternating.hits + alternating.misses,
+        alternating.later_chunks
+    );
+    assert!(alternating.stepped * 10 <= alternating.later_chunks);
 }
 
 // ---------------------------------------------------------------------------

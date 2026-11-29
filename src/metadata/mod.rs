@@ -30,7 +30,7 @@
 //! `wire/` is the decoders: functions from the footer's bytes to values, one file for
 //! each structure of `format/parquet.thrift`. `template/` is one optimization of the
 //! pass, and can be read last or not at all: `compare.rs` is the comparison, which has
-//! no state, and `mod.rs` is everything that has: the templates, what they may cost,
+//! no state, and `mod.rs` is everything that has: the templates, when they are built,
 //! and the loops.
 //!
 //! The design is in `docs/subsystems/metadata.md`.

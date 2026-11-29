@@ -370,3 +370,48 @@ The first saves about 25 lines and the second about 90. The parked alternate slo
 not measured: every flat fixture has one column kind in eight that is all null in odd
 row groups, and without the slot those columns stop matching after three misses and
 are parsed, so the estimate is most of a doubling of `many_row_groups/open`.
+
+## Pruning the template control state (2026-11-29)
+
+Two pieces of template bookkeeping were measured on their own, `open` only, six paired
+rounds over the corpus plus three files from `bench-support` added with `--files`:
+`corpus::alternating_file(300, 60)`, `corpus::alternating_file(3000, 4)`, and
+`corpus::varied_file(300, 60)`. Numbers are from `cargo xtask report`.
+
+**Kept removed: the credit budget** (`Budget`, about 70 lines). It let only a column's
+first template spend an up-front grant, and paid for any later template from what
+matches had earned. The per-column rule (stop after three misses that outnumber hits)
+and the mask bounds already cap the waste. Baseline `tpl-budget` (snapshot
+`template-base` against the change):
+
+| Entry | Before | After | Change |
+|---|---|---|---|
+| `alternating_300x60` | 1.582 ms | 371.07 µs | -76.5% |
+| `alternating_3000x4` | 1.275 ms | 1.144 ms | -10.2% |
+| `medium` | 119.56 µs | 116.87 µs | -2.2% |
+| `nested` | 7.95 µs | 7.90 µs | -0.9% |
+| `wide` | 426.69 µs | 425.04 µs | -0.3% |
+
+The other six entries were `~`. The budget was in the way more than it protected: in a
+file where every column alternates between values and all nulls, no column earned
+anything, so no column could build its second shape and the alternate slot never
+filled. Without the budget each column misses once and then matches every chunk.
+
+What the budget guarded and this run does not measure: a column that never matches
+any of its earlier shapes (three or more shapes in turn) now builds three templates
+before it is parsed for good, where the budget allowed one. Marking costs about 1.2
+times a plain skip, so the extra cost is about two fifths of one chunk's parse per
+column, spread over the whole file. No corpus entry has such columns.
+
+**Kept as it was: replacing a template once an integer has grown.** Always remembering
+the grown integer as a varying length instead (about 20 lines) cost too much. Baseline
+`tpl-drift` (snapshot `template-no-budget` against the change):
+
+| Entry | Before | After | Change |
+|---|---|---|---|
+| `many_row_groups` | 585.07 µs | 705.13 µs | +20.4% |
+| `varied_300x60` | 296.61 µs | 321.64 µs | +8.3% |
+| `alternating_300x60` | 373.41 µs | 342.83 µs | -7.4% |
+
+File offsets keep growing, and a template that steps over a varying length in every
+later chunk compares in pieces where a replaced one compares whole.
