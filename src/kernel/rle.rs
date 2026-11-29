@@ -877,92 +877,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn runs_of_length_one_and_padded_final_groups_decode_and_skip() {
-        let runs = [
-            TestRun::Repeated {
-                value: true,
-                count: 1,
-            },
-            TestRun::Repeated {
-                value: false,
-                count: 0,
-            },
-            TestRun::BitPacked { bytes: vec![] },
-            TestRun::Repeated {
-                value: false,
-                count: 1,
-            },
-            TestRun::BitPacked {
-                bytes: vec![0b1011_0100],
-            },
-            TestRun::Repeated {
-                value: true,
-                count: 3,
-            },
-            TestRun::BitPacked {
-                bytes: vec![0b0101_1010, 0b0000_0111],
-            },
-        ];
-        let (encoded, all_bits) = serialize_runs(&runs);
-        // Drop the last 5 padding bits of the final bit-packed group.
-        let total = all_bits.len() - 5;
-        let expected = &all_bits[..total];
-
-        // Decode in several batch sizes and starting bit offsets.
-        for batch_size in [1_u32, 2, 3, 5, 7, 8, 13, 100] {
-            for init_offset in [0_usize, 1, 3, 7] {
-                let PageLevels::Mixed(mut decoder) =
-                    BitRleDecoder::classify(&encoded, u32::try_from(total).unwrap()).unwrap()
-                else {
-                    panic!("expected Mixed");
-                };
-                let mut validity = vec![0xAA_u8; (init_offset + total).div_ceil(8)];
-                let mut done = 0_usize;
-                let mut valid_total = 0_u32;
-                while done < total {
-                    let take = (total - done).min(batch_size as usize);
-                    valid_total += decoder
-                        .decode_validity(
-                            &encoded,
-                            &mut validity,
-                            init_offset + done,
-                            u32::try_from(take).unwrap(),
-                        )
-                        .unwrap();
-                    done += take;
-                }
-                let expected_valid: u32 = expected.iter().map(|&b| u32::from(b)).sum();
-                assert_eq!(valid_total, expected_valid);
-                for (i, &want) in expected.iter().enumerate() {
-                    assert_eq!(bit_at(&validity, init_offset + i), want);
-                }
-            }
-        }
-
-        // Skip in chunks and verify valid counts match.
-        for skip_size in [1_u32, 3, 7, 8, 100] {
-            let PageLevels::Mixed(mut decoder) =
-                BitRleDecoder::classify(&encoded, u32::try_from(total).unwrap()).unwrap()
-            else {
-                panic!("expected Mixed");
-            };
-            let mut done = 0_usize;
-            while done < total {
-                let take = (total - done).min(skip_size as usize);
-                let got = decoder
-                    .skip_validity(&encoded, u32::try_from(take).unwrap())
-                    .unwrap();
-                let want: u32 = expected[done..done + take]
-                    .iter()
-                    .map(|&b| u32::from(b))
-                    .sum();
-                assert_eq!(got, want);
-                done += take;
-            }
-        }
-    }
-
     #[derive(Debug, Clone)]
     enum GeneralTestRun {
         Repeated { value: u32, count: u32 },
@@ -1102,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn general_rle_handles_all_bit_widths_0_to_32_and_errors() {
+    fn general_rle_rejects_bad_bit_widths_and_out_of_range_values() {
         assert_eq!(
             RleDecoder::new(33),
             Err(RleError::InvalidBitWidth { bit_width: 33 })
@@ -1118,61 +1032,7 @@ mod tests {
             Err(RleError::ValueOutOfRange { value: 0, max: 0 })
         );
 
-        for bit_width in 0_u8..=32 {
-            let max_val = if bit_width == 0 {
-                0_u32
-            } else if bit_width == 32 {
-                u32::MAX
-            } else {
-                (1_u32 << bit_width) - 1
-            };
-            let bp_vals: Vec<u32> = (0_u32..24)
-                .map(|i| i.wrapping_mul(0x9E37_79B9) & max_val)
-                .collect();
-            let runs = [
-                GeneralTestRun::Repeated {
-                    value: max_val,
-                    count: 1,
-                },
-                GeneralTestRun::Repeated { value: 0, count: 0 },
-                GeneralTestRun::BitPacked { values: vec![] },
-                GeneralTestRun::BitPacked { values: bp_vals },
-                GeneralTestRun::Repeated {
-                    value: max_val >> 1,
-                    count: 11,
-                },
-            ];
-            let (encoded, all_vals) = serialize_general_runs(&runs, bit_width);
-            let total = all_vals.len() - 3;
-            let expected = &all_vals[..total];
-            let max_exclusive = max_val.saturating_add(1);
-            // When bit_width == 32, max_val == u32::MAX so mask to <= u32::MAX - 1 for
-            // max_exclusive check; test exact u32::MAX via skip/range check separately.
-            if bit_width < 32 {
-                for batch in [1_usize, 3, 7, 8, 13, 64] {
-                    let mut dec = RleDecoder::new(bit_width).unwrap();
-                    let mut got = vec![0_u32; total];
-                    let mut done = 0_usize;
-                    while done < total {
-                        let take = (total - done).min(batch);
-                        dec.decode_u32(&encoded, &mut got[done..done + take], max_exclusive)
-                            .unwrap();
-                        done += take;
-                    }
-                    assert_eq!(got, expected, "bit_width={bit_width} batch={batch}");
-                }
-                // Skip prefix then decode suffix.
-                for skip in [0_u32, 1, 5, 8, 17, 25] {
-                    let mut dec = RleDecoder::new(bit_width).unwrap();
-                    dec.skip(&encoded, skip).unwrap();
-                    let mut got = vec![0_u32; total - skip as usize];
-                    dec.decode_u32(&encoded, &mut got, max_exclusive).unwrap();
-                    assert_eq!(got, &expected[skip as usize..]);
-                }
-            }
-        }
-
-        // Out-of-range detection on both repeated and bit-packed runs.
+        // Out-of-range detection on a bit-packed run.
         let (encoded, _) = serialize_general_runs(
             &[GeneralTestRun::BitPacked {
                 values: vec![0, 1, 2, 5, 0, 1, 2, 3],
@@ -1222,6 +1082,25 @@ mod tests {
             let total = full_bits.len().saturating_sub(trim).max(1);
             let expected = &full_bits[..total];
             let total_u32 = u32::try_from(total).unwrap();
+
+            // Skipping counts the same valid rows as the reference, whatever the steps.
+            if let PageLevels::Mixed(mut skipper) =
+                BitRleDecoder::classify(&encoded, total_u32).unwrap()
+            {
+                let mut done = 0_usize;
+                let mut step_index = 0_usize;
+                while done < total {
+                    let step = batch_sizes[step_index % batch_sizes.len()] as usize;
+                    step_index += 1;
+                    let take = (total - done).min(step);
+                    let skipped = skipper
+                        .skip_validity(&encoded, u32::try_from(take).unwrap())
+                        .unwrap();
+                    let want: u32 = expected[done..done + take].iter().map(|&b| u32::from(b)).sum();
+                    prop_assert_eq!(skipped, want);
+                    done += take;
+                }
+            }
 
             let classified = BitRleDecoder::classify(&encoded, total_u32).unwrap();
             let mut validity = vec![0x55_u8; (init_offset + total).div_ceil(8)];

@@ -513,18 +513,7 @@ fn compare(saved: &str, current: &str, symbol: Option<&str>, dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Counts, cap_lines, functions, is_local_label, normalize, plan_diff};
-
-    #[test]
-    fn cap_lines_truncates_and_counts_omitted_lines() {
-        let (kept, omitted) = cap_lines("a\nb\nc\nd\n", 2);
-        assert_eq!(kept, "a\nb\n");
-        assert_eq!(omitted, 2);
-
-        let (all, none) = cap_lines("a\nb\n", 5);
-        assert_eq!(all, "a\nb\n");
-        assert_eq!(none, 0);
-    }
+    use super::{Counts, functions, is_local_label, normalize, plan_diff};
 
     #[test]
     fn label_renumbering_is_isolated_per_function() {

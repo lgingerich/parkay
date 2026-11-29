@@ -1,124 +1,84 @@
-//! Required (non-nullable) flat fixed-width column chunk tests.
+//! Required (non-nullable) flat fixed-width column chunk tests, and skipping a whole
+//! page of any kind of column.
 
-use arrow_array::{Array, Int32Array};
-use arrow_buffer::{MutableBuffer, ScalarBuffer};
 use parkay::Limits;
 use parkay::column::{ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterVersion;
 
+use super::byte_array::raw_binary_values;
 use super::support::{
-    assert_round_trip, chunk_of, codecs, int32_run_values, int32_values, le_bytes, low_half,
-    open_file, properties, read_chunk_incrementally, sequence, write_file,
+    WriteRows, assert_nullable_i32_rows, assert_round_trip, chunk_of, configs, int32_run_values,
+    int32_values, le_bytes, open_file, properties, read_chunk_incrementally, sequence,
+    unpack_byte_array_rows, with_nulls, write_file,
 };
 
 #[test]
-fn required_fixed_width_columns_match_arrow_rs() {
-    for compression in codecs() {
-        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-            let properties = || properties(compression).set_writer_version(version);
-            let int32 = [
-                int32_values(2500, 1),
-                int32_values(1, 2),
-                vec![],
-                int32_run_values(2501, 3),
-            ];
-            assert_round_trip("required int32 a", &int32, properties());
-            let int64 = [
-                sequence(2500, 4).map(u64::cast_signed).collect::<Vec<_>>(),
-                int32_run_values(999, 5)
-                    .into_iter()
-                    .map(i64::from)
-                    .collect(),
-            ];
-            assert_round_trip("required int64 a", &int64, properties());
-            let float = [sequence(999, 6)
-                .map(|value| f32::from_bits(low_half(value)))
-                .collect::<Vec<_>>()];
-            assert_round_trip("required float a", &float, properties());
-            let double = [sequence(999, 7).map(f64::from_bits).collect::<Vec<_>>()];
-            assert_round_trip("required double a", &double, properties());
-        }
-    }
-}
-
-#[test]
-fn output_is_an_arrow_array_without_a_copy() {
-    for compression in codecs() {
-        let values = int32_run_values(1000, 8);
-        let written = std::slice::from_ref(&values);
-        let file = write_file("required int32 a", written, properties(compression));
-        let chunk = chunk_of(&open_file(&file), 0).unwrap();
-        // What an Arrow adapter does: Arrow allocates the buffer, Parkay fills it as
-        // bytes, and the same allocation becomes the array.
-        let mut buffer = MutableBuffer::from_len_zeroed(values.len() * size_of::<i32>());
-        let allocation = buffer.as_ptr();
-        let mut reader = ColumnReader::new();
-        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
-        let mut output = ColumnOutput::new(buffer.as_slice_mut());
-        let progress = reader
-            .read(
-                ChunkBytes::new(&file, 0),
-                &mut Codecs::new(),
-                &mut output,
-                1000,
-            )
-            .unwrap();
-        assert_eq!(
-            (
-                progress.row_count(),
-                progress.null_count(),
-                progress.stopped()
-            ),
-            (1000, 0, Stopped::Done)
-        );
-        let array = Int32Array::new(ScalarBuffer::new(buffer.into(), 0, values.len()), None);
-        assert_eq!(array, Int32Array::from(values));
-        assert_eq!(array.values().inner().as_ptr(), allocation);
-        assert_eq!(array.null_count(), 0);
+fn required_fixed_width_columns_round_trip() {
+    // FLOAT and DOUBLE are read as the 4- and 8-byte values INT32 and INT64 are, so the
+    // two integer types cover both widths.
+    for (compression, version) in configs() {
+        let properties = || properties(compression).set_writer_version(version);
+        let int32 = [
+            int32_values(2500, 1),
+            int32_values(1, 2),
+            vec![],
+            int32_run_values(2501, 3),
+        ];
+        assert_round_trip("required int32 a", &int32, properties());
+        let int64 = [
+            sequence(2500, 4).map(u64::cast_signed).collect::<Vec<_>>(),
+            int32_run_values(999, 5)
+                .into_iter()
+                .map(i64::from)
+                .collect(),
+        ];
+        assert_round_trip("required int64 a", &int64, properties());
     }
 }
 
 #[test]
 fn one_batch_is_filled_from_several_chunks() {
-    for compression in codecs() {
-        let row_groups = [
-            int32_values(450, 9),
-            int32_run_values(50, 10),
-            int32_run_values(700, 11),
-        ];
-        let file = write_file("required int32 a", &row_groups, properties(compression));
-        let opened = open_file(&file);
-        let mut batch = vec![0_u8; 1200 * 4];
-        // Also pass a validity buffer on a required column: every bit must be written `1`.
-        let mut validity = vec![0_u8; 1200_usize.div_ceil(8)];
-        let mut output = ColumnOutput::new(&mut batch).with_validity(&mut validity);
-        let mut reader = ColumnReader::new();
-        let mut codecs = Codecs::new();
-        for row_group in 0..3 {
-            reader.begin(
-                &chunk_of(&opened, row_group).unwrap(),
-                &Limits::new(),
-                ReadOptions::new(),
-            );
-            // Ask for every row the batch still has room for.
-            let room = 1200 - output.row_count();
-            let progress = reader
-                .read(ChunkBytes::new(&file, 0), &mut codecs, &mut output, room)
-                .unwrap();
-            let expected = if output.row_count() == 1200 {
-                Stopped::Done
-            } else {
-                Stopped::ChunkEnd
-            };
-            assert_eq!(progress.stopped(), expected);
-            assert_eq!(progress.null_count(), 0);
-        }
-        assert_eq!(output.row_count(), 1200);
-        assert_eq!(output.null_count(), 0);
-        assert_eq!(batch, le_bytes(&row_groups.concat()));
-        assert!(validity.iter().all(|&b| b == 0xFF));
+    let row_groups = [
+        int32_values(450, 9),
+        int32_run_values(50, 10),
+        int32_run_values(700, 11),
+    ];
+    let file = write_file(
+        "required int32 a",
+        &row_groups,
+        properties(Compression::SNAPPY),
+    );
+    let opened = open_file(&file);
+    let mut batch = vec![0_u8; 1200 * 4];
+    // Also pass a validity buffer on a required column: every bit must be written `1`.
+    let mut validity = vec![0_u8; 1200_usize.div_ceil(8)];
+    let mut output = ColumnOutput::new(&mut batch).with_validity(&mut validity);
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    for row_group in 0..3 {
+        reader.begin(
+            &chunk_of(&opened, row_group).unwrap(),
+            &Limits::new(),
+            ReadOptions::new(),
+        );
+        // Ask for every row the batch still has room for.
+        let room = 1200 - output.row_count();
+        let progress = reader
+            .read(ChunkBytes::new(&file, 0), &mut codecs, &mut output, room)
+            .unwrap();
+        let expected = if output.row_count() == 1200 {
+            Stopped::Done
+        } else {
+            Stopped::ChunkEnd
+        };
+        assert_eq!(progress.stopped(), expected);
+        assert_eq!(progress.null_count(), 0);
     }
+    assert_eq!(output.row_count(), 1200);
+    assert_eq!(output.null_count(), 0);
+    assert_eq!(batch, le_bytes(&row_groups.concat()));
+    assert!(validity.iter().all(|&b| b == 0xFF));
 }
 
 #[test]
@@ -157,12 +117,16 @@ fn one_reader_and_codecs_are_reused_across_different_codecs() {
 
 #[test]
 fn a_chunk_is_read_from_the_bytes_each_call_asks_for() {
-    for compression in codecs() {
+    for (compression, version) in configs().into_iter().take(2) {
         // Values a codec cannot shrink, so that a compressed page is still larger than
         // the bytes one request for a page header brings.
         let values = int32_values(2000, 12);
         let written = std::slice::from_ref(&values);
-        let file = write_file("required int32 a", written, properties(compression));
+        let file = write_file(
+            "required int32 a",
+            written,
+            properties(compression).set_writer_version(version),
+        );
         let chunk = chunk_of(&open_file(&file), 0).unwrap();
         let (batch, fetch_count) =
             read_chunk_incrementally(&file, &chunk, 500, ReadOptions::new()).unwrap();
@@ -173,10 +137,14 @@ fn a_chunk_is_read_from_the_bytes_each_call_asks_for() {
 
 #[test]
 fn skipped_rows_are_left_out() {
-    for compression in codecs() {
+    for (compression, version) in configs().into_iter().take(2) {
         let values = int32_run_values(2000, 13);
         let written = std::slice::from_ref(&values);
-        let file = write_file("required int32 a", written, properties(compression));
+        let file = write_file(
+            "required int32 a",
+            written,
+            properties(compression).set_writer_version(version),
+        );
         let chunk = chunk_of(&open_file(&file), 0).unwrap();
         let bytes = ChunkBytes::new(&file, 0);
         let mut codecs = Codecs::new();
@@ -227,51 +195,108 @@ fn skipped_rows_are_left_out() {
     }
 }
 
+/// Writes `rows` as one chunk of compressed pages, overwrites the body of the first page
+/// in a copy, and returns the damaged and the intact file. Bytes 40..200 of the chunk
+/// lie inside that body: a page header is about 25 bytes, and the values cannot be
+/// shrunk, so a compressed page of 320 rows is far longer than 200 bytes.
+fn with_first_page_body_damaged<R: WriteRows>(
+    column: &str,
+    rows: &R,
+    version: WriterVersion,
+) -> (Vec<u8>, Vec<u8>) {
+    let intact = write_file(
+        column,
+        std::slice::from_ref(rows),
+        properties(Compression::SNAPPY).set_writer_version(version),
+    );
+    let range = chunk_of(&open_file(&intact), 0).unwrap().byte_range();
+    let (start, end) = (
+        usize::try_from(range.start).unwrap(),
+        usize::try_from(range.end).unwrap(),
+    );
+    assert!(end - start > 200);
+    let mut damaged = intact.clone();
+    damaged[start + 40..start + 200].fill(0xFF);
+    (damaged, intact)
+}
+
+/// Skipping a whole page reads its header and nothing else: a skip that touched or
+/// decompressed the damaged body would fail. The pages after it read as written.
 #[test]
-fn skipping_needs_only_the_page_headers() {
-    for compression in codecs() {
-        // Incompressible values so every compressed page body is ~1,280 bytes and bytes
-        // 40..200 of the chunk always stay strictly inside the first page's body.
-        let values = int32_values(2000, 14);
-        let written = std::slice::from_ref(&values);
-        let mut file = write_file("required int32 a", written, properties(compression));
-        let chunk = chunk_of(&open_file(&file), 0).unwrap();
-        let range = chunk.byte_range();
+fn skipping_a_whole_page_needs_only_its_header() {
+    let mut codecs = Codecs::new();
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
         let mut reader = ColumnReader::new();
-        let mut codecs = Codecs::new();
-        // Find where each page's own bytes are by skipping page by page, then overwrite
-        // the first page's body. A skip that touched or decompressed a page would fail.
-        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
-        let headers = {
-            let bytes = ChunkBytes::new(&file, 0);
-            let mut total = 0;
-            while reader.skip(bytes, 320).unwrap().row_count() > 0 {
-                total += 1;
+
+        {
+            let values = int32_values(2000, 14);
+            let (damaged, intact) =
+                with_first_page_body_damaged("required int32 a", &values, version);
+            let chunk = chunk_of(&open_file(&intact), 0).unwrap();
+            // Skipping page by page finds every page.
+            reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+            let mut page_count = 0;
+            while reader
+                .skip(ChunkBytes::new(&damaged, 0), 320)
+                .unwrap()
+                .row_count()
+                > 0
+            {
+                page_count += 1;
             }
-            total
-        };
-        assert_eq!(headers, 7);
-        let (start, end) = (
-            usize::try_from(range.start).unwrap(),
-            usize::try_from(range.end).unwrap(),
-        );
-        let intact = file.clone();
-        // Keep the first 40 bytes of the chunk, which hold the first header, and damage
-        // the body that follows it.
-        for byte in &mut file[start + 40..start + 200] {
-            *byte = 0xFF;
+            assert_eq!(page_count, 7);
+            reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+            let skipped = reader.skip(ChunkBytes::new(&damaged, 0), 320).unwrap();
+            assert_eq!(skipped.row_count(), 320);
+            let mut batch = vec![0_u8; 1680 * 4];
+            let mut output = ColumnOutput::new(&mut batch);
+            let progress = reader
+                .read(ChunkBytes::new(&intact, 0), &mut codecs, &mut output, 1680)
+                .unwrap();
+            assert_eq!(progress.row_count(), 1680);
+            assert_eq!(batch, le_bytes(&values[320..]));
         }
-        assert!(end - start > 200);
-        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
-        let skipped = reader.skip(ChunkBytes::new(&file, 0), 320).unwrap();
-        assert_eq!(skipped.row_count(), 320);
-        // The rest of the chunk is intact and reads as written.
-        let mut batch = vec![0_u8; 1680 * 4];
-        let mut output = ColumnOutput::new(&mut batch);
-        let progress = reader
-            .read(ChunkBytes::new(&intact, 0), &mut codecs, &mut output, 1680)
-            .unwrap();
-        assert_eq!(progress.row_count(), 1680);
-        assert_eq!(batch, le_bytes(&values[320..]));
+        {
+            let rows = with_nulls(int32_values(2000, 340), 25, 440);
+            let (damaged, intact) =
+                with_first_page_body_damaged("optional int32 a", &rows, version);
+            let chunk = chunk_of(&open_file(&intact), 0).unwrap();
+            reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+            let skipped = reader.skip(ChunkBytes::new(&damaged, 0), 320).unwrap();
+            assert_eq!(skipped.row_count(), 320);
+            let mut batch = vec![0_u8; 1680 * 4];
+            let mut validity = vec![0_u8; 1680_usize.div_ceil(8)];
+            let mut output = ColumnOutput::new(&mut batch).with_validity(&mut validity);
+            let progress = reader
+                .read(ChunkBytes::new(&intact, 0), &mut codecs, &mut output, 1680)
+                .unwrap();
+            assert_eq!(progress.row_count(), 1680);
+            assert_nullable_i32_rows(&batch, &validity, &rows[320..]);
+        }
+        {
+            let strings = raw_binary_values(1500, 561);
+            let (damaged, intact) =
+                with_first_page_body_damaged("required binary a", &strings, version);
+            let chunk = chunk_of(&open_file(&intact), 0).unwrap();
+            reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+            let skipped = reader.skip(ChunkBytes::new(&damaged, 0), 320).unwrap();
+            assert_eq!(skipped.row_count(), 320);
+            let mut values = vec![0_u8; 1 << 18];
+            let mut offsets = vec![0_u8; 1181 * 4];
+            let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
+            let progress = reader
+                .read(ChunkBytes::new(&intact, 0), &mut codecs, &mut output, 1180)
+                .unwrap();
+            assert_eq!(
+                (progress.row_count(), progress.stopped()),
+                (1180, Stopped::Done)
+            );
+            let written = usize::try_from(output.values_size()).unwrap();
+            let expected: Vec<Vec<u8>> = strings[320..].iter().map(|b| b.data().to_vec()).collect();
+            assert_eq!(
+                unpack_byte_array_rows(&values[..written], &offsets, 1180),
+                expected
+            );
+        }
     }
 }

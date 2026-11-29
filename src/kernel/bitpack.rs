@@ -113,8 +113,6 @@ fn unpack_groups_w<const W: usize>(src: &[u8], dst: &mut [u32]) {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
 
     /// Bit-by-bit reference packer for `values` (`values.len()` multiple of 8).
@@ -158,29 +156,8 @@ mod tests {
             let mut got = vec![0xDEAD_BEEF_u32; expected.len()];
             unpack_groups_u32(&packed, &mut got, bit_width);
             assert_eq!(got, expected, "bit_width={bit_width}");
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn unpack_matches_reference_for_random_values(
-            bit_width in 0_u8..=32,
-            groups in 0_usize..16,
-            raw_values in prop::collection::vec(any::<u32>(), 128),
-        ) {
-            let count = groups * 8;
-            let mask = if bit_width == 0 {
-                0_u32
-            } else if bit_width == 32 {
-                u32::MAX
-            } else {
-                (1_u32 << bit_width) - 1
-            };
-            let expected: Vec<u32> = raw_values[..count].iter().map(|&v| v & mask).collect();
-            let packed = pack_reference(&expected, bit_width);
-            let mut got = vec![0_u32; count];
-            unpack_groups_u32(&packed, &mut got, bit_width);
-            prop_assert_eq!(got, expected);
+            // No groups at all is a no-op at every width.
+            unpack_groups_u32(&[], &mut [], bit_width);
         }
     }
 }

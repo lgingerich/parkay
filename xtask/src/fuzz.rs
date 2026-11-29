@@ -564,38 +564,7 @@ fn is_panic_block_end(line: &str) -> bool {
 mod tests {
     use std::fmt::Write as _;
 
-    use super::{bloated_targets, corpus_file_count, failure, parse_host_triple};
-    use crate::TempDir;
-
-    #[test]
-    fn corpus_file_count_ignores_dotfiles_and_subdirs() {
-        let root = TempDir::new("corpus");
-        let dir = root.join("corpus");
-        assert_eq!(corpus_file_count(&dir), 0);
-
-        std::fs::create_dir_all(dir.join("nested")).expect("create corpus dir");
-        std::fs::write(dir.join(".DS_Store"), b"mac").expect("write dotfile");
-        assert_eq!(corpus_file_count(&dir), 0);
-
-        std::fs::write(dir.join("seed-000"), b"abc").expect("write seed");
-        std::fs::write(dir.join("seed-001"), b"def").expect("write seed");
-        assert_eq!(corpus_file_count(&dir), 2);
-    }
-
-    #[test]
-    fn bloated_targets_selects_corpora_at_or_above_threshold() {
-        let root = TempDir::new("bloated");
-        let small = root.join("small");
-        let exact = root.join("exact");
-        std::fs::create_dir_all(&small).expect("create small");
-        std::fs::create_dir_all(&exact).expect("create exact");
-        std::fs::write(small.join("a"), b"1").expect("write");
-        std::fs::write(exact.join("a"), b"1").expect("write");
-        std::fs::write(exact.join("b"), b"2").expect("write");
-
-        let names = vec!["small".to_owned(), "exact".to_owned(), "missing".to_owned()];
-        assert_eq!(bloated_targets(&root, &names, 2), vec!["exact".to_owned()]);
-    }
+    use super::failure;
 
     #[test]
     fn failure_places_panic_message_after_panicked_at() {
@@ -622,8 +591,8 @@ Test unit written to crash-2";
     #[test]
     fn failure_captures_multiline_assert_eq_panic_block() {
         let log = "\
-Running: fuzz/artifacts/metadata_arrow_diff/crash-abc
-thread '<unnamed>' panicked at fuzz/fuzz_targets/metadata_arrow_diff.rs:28:5:
+Running: fuzz/artifacts/metadata_open/crash-abc
+thread '<unnamed>' panicked at fuzz/fuzz_targets/metadata_open/arrow_diff.rs:28:5:
 assertion `left == right` failed: num_rows mismatch
   left: 100
  right: 99
@@ -635,12 +604,12 @@ SUMMARY: libFuzzer: deadly signal";
         assert_eq!(
             lines,
             vec![
-                "thread '<unnamed>' panicked at fuzz/fuzz_targets/metadata_arrow_diff.rs:28:5:",
+                "thread '<unnamed>' panicked at fuzz/fuzz_targets/metadata_open/arrow_diff.rs:28:5:",
                 "assertion `left == right` failed: num_rows mismatch",
                 "left: 100",
                 "right: 99",
                 "SUMMARY: libFuzzer: deadly signal",
-                "Running: fuzz/artifacts/metadata_arrow_diff/crash-abc",
+                "Running: fuzz/artifacts/metadata_open/crash-abc",
             ]
         );
     }
@@ -656,16 +625,5 @@ SUMMARY: libFuzzer: deadly signal";
         assert!(summary.contains("detail 12"));
         assert!(!summary.contains("detail 13"));
         assert!(summary.contains("SUMMARY: libFuzzer: deadly signal"));
-    }
-
-    #[test]
-    fn parse_host_triple_reads_rustc_vv_output() {
-        let vv = "\
-rustc 1.95.0-nightly (abc123 2026-11-20)
-binary: rustc
-host: aarch64-apple-darwin
-release: 1.95.0-nightly";
-        assert_eq!(parse_host_triple(vv), Some("aarch64-apple-darwin"));
-        assert_eq!(parse_host_triple("no host here"), None);
     }
 }

@@ -25,7 +25,7 @@
 //! - `read_codes`, `read_wide_codes`, on dictionary entries: `read_dictionary` once per
 //!   chunk + `read` with `ReadOptions::new().with_dictionary_codes(true)`.
 //! - `skip`: `ColumnReader::skip` over every row. Only page headers are read, so this
-//!   is what finding the pages costs.
+//!   is what finding the pages costs. Run on the entries of [`SKIP_ENTRIES`] only.
 //! - `arrow_read`, `arrow_read_wide`, `arrow_skip`: arrow-rs's column reader doing the
 //!   same, with its file reader built outside the timed region. For nullable columns,
 //!   arrow-rs's low-level `read_records` decodes dense values and `Vec<i16>` definition
@@ -72,6 +72,21 @@ const BATCH_ROW_COUNT: u32 = 8192;
 
 /// Rows per batch of the `_wide` workloads: more than three pages of the default size.
 const BATCH_ROW_COUNT_WIDE: u32 = 65_536;
+
+/// The entries `skip` and `arrow_skip` run on. A skip reads page headers and nothing
+/// else, so what it costs depends on how many pages there are and which kind of header
+/// they carry, not on the values. One entry stands for each kind: pages of the default
+/// size, small pages, compressed pages (which a skip must not decompress), V1 and V2
+/// pages with levels, variable-width values, and a chunk that starts with a dictionary.
+const SKIP_ENTRIES: [&str; 7] = [
+    "int32",
+    "int32_small_pages",
+    "int32_lz4_raw",
+    "int32_nullable_half",
+    "int32_nullable_v2_lz4_raw",
+    "byte_array_short",
+    "byte_array_dict_short",
+];
 
 /// Non-uncompressed codec for the `decompress` floor benchmark.
 #[derive(Clone, Copy)]
@@ -637,20 +652,24 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
             }
         });
     }
-    group.bench_function("skip", |b| {
-        let case = case();
-        let mut reader = ColumnReader::new();
-        b.iter(|| black_box(case.skip(&mut reader)));
-    });
-    group.bench_function("arrow_skip", |b| {
-        let case = case();
-        match case.physical_type {
-            PhysicalType::Int32 => b.iter(|| black_box(case.arrow_skip::<Int32Type>())),
-            PhysicalType::Int64 => b.iter(|| black_box(case.arrow_skip::<Int64Type>())),
-            PhysicalType::ByteArray => b.iter(|| black_box(case.arrow_skip::<ByteArrayType>())),
-            other => panic!("unexpected benchmark physical type {other:?}"),
-        }
-    });
+    if SKIP_ENTRIES.contains(&fixture.name) {
+        group.bench_function("skip", |b| {
+            let case = case();
+            let mut reader = ColumnReader::new();
+            b.iter(|| black_box(case.skip(&mut reader)));
+        });
+        group.bench_function("arrow_skip", |b| {
+            let case = case();
+            match case.physical_type {
+                PhysicalType::Int32 => b.iter(|| black_box(case.arrow_skip::<Int32Type>())),
+                PhysicalType::Int64 => b.iter(|| black_box(case.arrow_skip::<Int64Type>())),
+                PhysicalType::ByteArray => {
+                    b.iter(|| black_box(case.arrow_skip::<ByteArrayType>()));
+                }
+                other => panic!("unexpected benchmark physical type {other:?}"),
+            }
+        });
+    }
     bench_decompress(&mut group, case, fixture.codec);
     group.bench_function("memcpy", |b| {
         let case = case();
@@ -670,7 +689,14 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
 }
 
 fn benches(c: &mut Criterion) {
-    for fixture in &column_fixtures() {
+    let fixtures = column_fixtures();
+    for name in SKIP_ENTRIES {
+        assert!(
+            fixtures.iter().any(|fixture| fixture.name == name),
+            "`{name}` in SKIP_ENTRIES is not a corpus entry"
+        );
+    }
+    for fixture in &fixtures {
         bench_entry(c, fixture);
     }
 }

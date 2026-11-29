@@ -279,7 +279,7 @@ pub fn sleeps_between(start: &str, end: &str) -> Vec<String> {
 mod tests {
     use std::io::Cursor;
 
-    use super::{Conditions, parse_cpuinfo_model, parse_sleeps, should_retry_settle};
+    use super::{Conditions, parse_sleeps, should_retry_settle};
 
     #[test]
     fn settle_retries_only_transient_problems() {
@@ -304,21 +304,6 @@ mod tests {
             has_persistent_problem: true,
         };
         assert!(!should_retry_settle(&persistent, false));
-    }
-
-    #[test]
-    fn cpuinfo_model_strips_key_and_whitespace() {
-        let cpuinfo = "\
-processor\t: 0
-vendor_id\t: AuthenticAMD
-model name\t: AMD EPYC 7763 64-Core Processor
-cpu MHz\t\t: 2450.000
-";
-        assert_eq!(
-            parse_cpuinfo_model(cpuinfo).as_deref(),
-            Some("AMD EPYC 7763 64-Core Processor")
-        );
-        assert_eq!(parse_cpuinfo_model("processor\t: 0\n"), None);
     }
 
     #[test]

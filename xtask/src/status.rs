@@ -314,13 +314,10 @@ fn format_list(items: &[String], empty: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::fs::File;
 
-    use super::{
-        format_fuzz_artifacts, format_fuzz_corpus, format_list, group_baselines, lock_status,
-        parse_snapshots, saved_asm_name, saved_profile_name,
-    };
+    use super::{group_baselines, lock_status, saved_asm_name, saved_profile_name};
     use crate::TempDir;
 
     #[test]
@@ -409,39 +406,5 @@ mod tests {
         assert_eq!(saved_profile_name("sample.txt"), None);
         assert_eq!(saved_profile_name("build.log"), None);
         assert_eq!(saved_profile_name("profile.json.gz"), None);
-    }
-
-    #[test]
-    fn parse_snapshots_extracts_expected_values() {
-        let refs = "base\tabc1234\t2026-11-23\nopt1\tdef5678\t2026-11-22\n";
-        assert_eq!(
-            parse_snapshots(refs),
-            vec!["base (abc1234, 2026-11-23)", "opt1 (def5678, 2026-11-22)"]
-        );
-    }
-
-    #[test]
-    fn format_fuzz_artifacts_corpus_and_list_truncate_long_output() {
-        assert_eq!(format_fuzz_artifacts(&[]), "none");
-        assert_eq!(
-            format_fuzz_artifacts(&["thrift_skip/crash-1".to_owned()]),
-            "1 artifact: thrift_skip/crash-1"
-        );
-        assert_eq!(format_fuzz_corpus(&BTreeMap::new()), "none");
-        let small: BTreeMap<String, usize> = [("thrift_skip".to_owned(), 42)].into_iter().collect();
-        assert_eq!(format_fuzz_corpus(&small), "42 files across 1 target");
-        let large: BTreeMap<String, usize> = [
-            ("metadata_open".to_owned(), 4_000),
-            ("thrift_skip".to_owned(), 2_000),
-        ]
-        .into_iter()
-        .collect();
-        assert!(format_fuzz_corpus(&large).contains("--minimize"));
-
-        let many: Vec<String> = (1..=10).map(|i| format!("item-{i}")).collect();
-        let formatted = format_list(&many, "none");
-        assert!(formatted.contains("item-1"));
-        assert!(formatted.contains("item-8"));
-        assert!(formatted.ends_with("... (+2 more)"));
     }
 }

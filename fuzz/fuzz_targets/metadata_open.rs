@@ -1,5 +1,6 @@
-//! Opening a file from arbitrary footer bytes: nothing may panic, and what opens must
-//! be consistent with itself.
+//! Opening a file from arbitrary footer bytes: nothing may panic, what opens must be
+//! consistent with itself, and it must say what arrow-rs reads from the same footer
+//! (see `arrow_diff`).
 //!
 //! The input is a selector byte and then a footer. The eight bytes that end a file are
 //! added here, so mutations need not keep a length and a magic consistent. The selector
@@ -18,6 +19,8 @@
 
 #![no_main]
 
+#[path = "metadata_open/arrow_diff.rs"]
+mod arrow_diff;
 mod common;
 
 use std::sync::OnceLock;
@@ -222,6 +225,12 @@ fuzz_target!(|data: &[u8]| {
     let Some(tail) = common::footer_tail(footer) else {
         return;
     };
+    check_open(selector, footer, &tail);
+    arrow_diff::check(footer, &tail);
+});
+
+/// Opens the footer as the selector says to and checks what opens against itself.
+fn check_open(selector: u8, footer: &[u8], tail: &[u8]) {
     let file_size = match selector % 3 {
         // Real seeds begin with selector 0, so map it to a large file size that lets
         // `extract()` pass `location_check` without mutating byte 0 first.
@@ -230,10 +239,10 @@ fuzz_target!(|data: &[u8]| {
         _ => tail.len() as u64,
     };
 
-    exercise_framing(selector, footer, &tail, file_size);
+    exercise_framing(selector, footer, tail, file_size);
 
     let limits = Limits::new();
-    let Ok(Opened::File { metadata, schema }) = open(&tail, file_size, &limits, None) else {
+    let Ok(Opened::File { metadata, schema }) = open(tail, file_size, &limits, None) else {
         return;
     };
     let schema = schema.expect("no schema was supplied, so one was decoded");
@@ -255,37 +264,17 @@ fuzz_target!(|data: &[u8]| {
         None
     );
 
-    for index in 0..schema.node_count() {
-        let node = schema.node(index).expect("the index is within the tree");
-        assert_eq!(node.index(), index);
-        drop((
-            node.name(),
-            node.path(),
-            node.parent(),
-            node.child_count(),
-            node.physical_type(),
-            node.type_length(),
-            node.repetition(),
-            node.logical_type(),
-            node.field_id(),
-            node.definition_level_max(),
-            node.repetition_level_max(),
-        ));
-    }
-    for col in 0..schema.column_count() {
-        let leaf = schema.column(col).expect("leaf column exists");
-        assert!(leaf.physical_type().is_some());
-    }
+    read_schema(&schema);
 
     // Tight limits on an already-valid footer must reject cleanly when below its size/depth.
     if let Ok(footer_len) = u32::try_from(footer.len())
         && footer_len > 0
     {
         let too_small = Limits::new().with_footer_size_max(footer_len - 1);
-        assert!(open(&tail, file_size, &too_small, None).is_err());
+        assert!(open(tail, file_size, &too_small, None).is_err());
     }
     let shallow = Limits::new().with_schema_depth_max(1);
-    let _ = open(&tail, file_size, &shallow, None);
+    let _ = open(tail, file_size, &shallow, None);
 
     // Reading every pair must not panic; a malformed pair is an error, not a crash.
     let kv_first: Vec<_> = metadata
@@ -294,12 +283,9 @@ fuzz_target!(|data: &[u8]| {
         .collect();
     assert!(kv_first.len() <= footer.len());
     // The same for the writer's name and the column orders, which are decoded on request.
-    let created_by = metadata.created_by();
-    let orders_first = metadata
-        .column_orders()
-        .map(|opt| opt.map(Iterator::collect::<Vec<_>>));
-    if let Ok(Some(ref column_orders)) = orders_first {
-        assert!(column_orders.len() <= footer.len());
+    let _ = metadata.created_by();
+    if let Ok(Some(column_orders)) = metadata.column_orders() {
+        assert!(column_orders.count() <= footer.len());
     }
 
     exercise_extract_errors(&metadata);
@@ -330,11 +316,72 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
+    let opened = OpenedFile {
+        tail,
+        file_size,
+        metadata: &metadata,
+        schema: &schema,
+    };
+    check_reopen(&opened, &all, &all_result);
+}
+
+/// A file that opened, and the bytes and size it opened from.
+struct OpenedFile<'a> {
+    tail: &'a [u8],
+    file_size: u64,
+    metadata: &'a Metadata,
+    schema: &'a Schema,
+}
+
+/// Reads every accessor of every node and leaf column of the schema.
+fn read_schema(schema: &Schema) {
+    for index in 0..schema.node_count() {
+        let node = schema.node(index).expect("the index is within the tree");
+        assert_eq!(node.index(), index);
+        drop((
+            node.name(),
+            node.path(),
+            node.parent(),
+            node.child_count(),
+            node.physical_type(),
+            node.type_length(),
+            node.repetition(),
+            node.logical_type(),
+            node.field_id(),
+            node.definition_level_max(),
+            node.repetition_level_max(),
+        ));
+    }
+    for col in 0..schema.column_count() {
+        let leaf = schema.column(col).expect("leaf column exists");
+        assert!(leaf.physical_type().is_some());
+    }
+}
+
+/// Opens the file again with its own schema supplied, and with a different one: the
+/// metadata must come out the same as `opened`'s, whose every fact is `all`.
+fn check_reopen(opened: &OpenedFile<'_>, all: &ChunkFacts, all_result: &Result<(), ExtractError>) {
+    let OpenedFile {
+        tail,
+        file_size,
+        metadata,
+        schema,
+    } = *opened;
+    let limits = Limits::new();
+    let kv_first: Vec<_> = metadata
+        .key_value_metadata()
+        .map(|entry| entry.map(|pair| (pair.key(), pair.value())))
+        .collect();
+    let created_by = metadata.created_by();
+    let orders_first = metadata
+        .column_orders()
+        .map(|opt| opt.map(Iterator::collect::<Vec<_>>));
+
     // The file's own schema, supplied: recognized by its bytes or decoded again, the
     // metadata must come out the same.
     let Ok(Opened::File {
         metadata: again, ..
-    }) = open(&tail, file_size, &limits, Some(&schema))
+    }) = open(tail, file_size, &limits, Some(schema))
     else {
         panic!("a file that opens must open again with its own schema");
     };
@@ -354,11 +401,11 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(orders_again, orders_first);
     let mut all_again = ChunkFacts::new();
     assert_eq!(
-        again.extract(&everything(&again), &mut all_again),
+        &again.extract(&everything(&again), &mut all_again),
         all_result
     );
     if all_result.is_ok() {
-        assert_same_facts(&all, &all_again);
+        assert_same_facts(all, &all_again);
     }
 
     // A different schema supplied: must fall back to decoding the file's own schema (or
@@ -366,7 +413,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(Opened::File {
         metadata: with_other,
         ..
-    }) = open(&tail, file_size, &limits, Some(other_schema()))
+    }) = open(tail, file_size, &limits, Some(other_schema()))
     else {
         panic!("a file that opens must open again with a different schema supplied");
     };
@@ -374,4 +421,4 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(with_other.row_count(), metadata.row_count());
     assert_eq!(with_other.column_count(), metadata.column_count());
     assert_eq!(with_other.row_group_count(), metadata.row_group_count());
-});
+}

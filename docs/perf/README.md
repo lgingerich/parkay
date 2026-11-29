@@ -28,6 +28,23 @@ cargo xtask bench --bench column --reference          # arrow-rs & the copy floo
 cargo xtask bench --bench column --save column-base   # parkay column reads
 ```
 
+## Time per case in paired rounds (2026-11-29)
+
+`--against` rounds warm up for 1 s and measure for 3 s per case, not Criterion's default 3 s and 5 s. A paired verdict comes from the median `b/a` over the rounds and a sign test, so precision within one round buys little, and the shorter times halve a run.
+
+Checked by pairing one tree against itself over 6 rounds at each setting (`--bench column`, entries `int32`, `int32_lz4_raw`, `int32_nullable_half`, `byte_array_short`, `int32_dict_pow2`, workloads `read` and `skip`; runs `aa-full` and `aa-quick`). Any difference is noise.
+
+| | 3 s + 5 s (`aa-full`) | 1 s + 3 s (`aa-quick`) |
+|---|---|---|
+| Time per process (14 cases) | 144.1–148.2 s | 71.2–72.6 s |
+| Verdicts | 0 faster, 0 slower, 9 `~` | 0 faster, 0 slower, 9 `~` |
+| Largest `read` change | +0.3% (`int32_lz4_raw`) | -0.2% (`int32_lz4_raw`) |
+| Largest `skip` change | -0.2% | +1.0% (`int32_nullable_half`) |
+| `read` round half-range | 0.1%–2.4% | 0.1%–0.7% |
+| `skip` round half-range | 0.5%–0.8% | 0.5%–1.9% |
+
+Reads of milliseconds are as steady at the shorter times. Skips of tens of microseconds spread a little more (up to ±1.9% against ±0.8%), still with no false verdict; a claimed skip change under about 2% deserves more rounds (`--rounds`).
+
 ## Measurement logs (current corpus)
 
 - [`data-page-encodings.md`](data-page-encodings.md) — What `Request::with_data_page_encodings` costs, why it is a request of its own, and the decoder's fast path.

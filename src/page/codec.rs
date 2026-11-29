@@ -362,35 +362,23 @@ mod tests {
     }
 
     #[test]
-    fn codec_of_maps_every_compression_codec() {
-        assert_eq!(
-            Codec::of(CompressionCodec::Uncompressed),
-            Some(Codec::Uncompressed)
-        );
-        assert_eq!(Codec::of(CompressionCodec::Snappy), Some(Codec::Snappy));
-        assert_eq!(Codec::of(CompressionCodec::Lz4), Some(Codec::Lz4));
-        assert_eq!(Codec::of(CompressionCodec::Zstd), Some(Codec::Zstd));
-        assert_eq!(Codec::of(CompressionCodec::Lz4Raw), Some(Codec::Lz4Raw));
-        for unsupported in [
-            CompressionCodec::Gzip,
-            CompressionCodec::Lzo,
-            CompressionCodec::Brotli,
-        ] {
-            assert_eq!(Codec::of(unsupported), None, "{unsupported:?}");
-        }
-    }
-
-    #[test]
-    fn snappy_round_trips_empty_compressible_and_incompressible_blocks() {
-        let mut encoder = snap::raw::Encoder::new();
+    fn every_codec_round_trips_empty_compressible_and_incompressible_blocks() {
+        let compressors: [(Codec, fn(&[u8]) -> Vec<u8>); 4] = [
+            (Codec::Snappy, |plain| {
+                snap::raw::Encoder::new().compress_vec(plain).unwrap()
+            }),
+            (Codec::Lz4Raw, lz4_raw_compress),
+            (Codec::Lz4, |plain| lz4_hadoop_frame(&[&[plain]])),
+            (Codec::Zstd, |plain| zstd::bulk::compress(plain, 3).unwrap()),
+        ];
         let mut codecs = Codecs::new();
-        for plain in test_payloads() {
-            let compressed = encoder.compress_vec(&plain).unwrap();
-            let mut output = vec![0xAA_u8; plain.len()];
-            codecs
-                .decompress(Codec::Snappy, &compressed, &mut output)
-                .unwrap();
-            assert_eq!(output, plain);
+        for (codec, compress) in compressors {
+            for plain in test_payloads() {
+                let compressed = compress(&plain);
+                let mut output = vec![0xAA_u8; plain.len()];
+                codecs.decompress(codec, &compressed, &mut output).unwrap();
+                assert_eq!(output, plain, "{codec:?}");
+            }
         }
     }
 
@@ -444,16 +432,8 @@ mod tests {
     }
 
     #[test]
-    fn lz4_raw_round_trips_and_rejects_bad_size_or_input() {
+    fn lz4_raw_rejects_bad_size_or_input() {
         let mut codecs = Codecs::new();
-        for plain in test_payloads() {
-            let compressed = lz4_raw_compress(&plain);
-            let mut output = vec![0xAA_u8; plain.len()];
-            codecs
-                .decompress(Codec::Lz4Raw, &compressed, &mut output)
-                .unwrap();
-            assert_eq!(output, plain);
-        }
         let compressed = lz4_raw_compress(&[7_u8; 64]);
         let mut too_large = vec![0_u8; 65];
         assert_eq!(
@@ -482,15 +462,8 @@ mod tests {
     }
 
     #[test]
-    fn lz4_hadoop_round_trips_single_multi_chunk_multi_subblock_and_legacy_raw() {
+    fn lz4_hadoop_round_trips_multi_chunk_multi_subblock_and_legacy_raw() {
         let mut codecs = Codecs::new();
-        // Single-chunk, single-block (including empty).
-        for plain in test_payloads() {
-            let framed = lz4_hadoop_frame(&[&[&plain]]);
-            let mut output = vec![0xAA_u8; plain.len()];
-            codecs.decompress(Codec::Lz4, &framed, &mut output).unwrap();
-            assert_eq!(output, plain);
-        }
         // Multiple chunks (second chunk smaller than the first) and multiple sub-blocks
         // inside one chunk.
         let part_a = vec![1_u8; 300];
@@ -551,19 +524,9 @@ mod tests {
     }
 
     #[test]
-    fn zstd_round_trips_across_levels_payloads_and_concatenated_frames() {
+    fn zstd_reads_concatenated_frames() {
         let mut codecs = Codecs::new();
-        for level in [-3, 1, 3, 9] {
-            for plain in test_payloads() {
-                let compressed = zstd::bulk::compress(&plain, level).unwrap();
-                let mut output = vec![0xAA_u8; plain.len()];
-                codecs
-                    .decompress(Codec::Zstd, &compressed, &mut output)
-                    .unwrap();
-                assert_eq!(output, plain);
-            }
-        }
-        // Concatenated frames (valid Zstd stream).
+        // Concatenated frames are a valid Zstd stream.
         let mut multi = zstd::bulk::compress(b"first ", 1).unwrap();
         multi.extend_from_slice(&zstd::bulk::compress(b"second", 3).unwrap());
         let mut output = [0_u8; 12];

@@ -20,8 +20,10 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 
 /// Bytes of decoded values in every entry: enough that a read does not fit in a core's
-/// own caches, as a scan of a real column does not.
-const VALUES_SIZE: usize = 64 << 20;
+/// own caches, as a scan of a real column does not. A smoke-test build keeps every
+/// entry's shape (several pages in each row group, and more rows than the largest
+/// dictionary has entries) at 1 MiB, so writing all the entries takes about a second.
+const VALUES_SIZE: usize = if crate::SMOKE { 1 << 20 } else { 64 << 20 };
 
 /// Row groups in every entry.
 const ROW_GROUP_COUNT: usize = 4;
@@ -133,7 +135,6 @@ fn dict_fixture(
 /// - `int32`: 4-byte values in pages of the writer's default size
 ///   ([`PAGE_ROW_COUNT_DEFAULT`] rows, 80 KiB). The plainest read there is: a copy, with
 ///   a page header now and then.
-/// - `int64`: the same with 8-byte values, so pages of 160 KiB.
 /// - `int32_small_pages`: 4-byte values in pages of 1,024 rows, so a page header every
 ///   4 KiB. Brings out what finding and checking a page costs.
 /// - `int32_snappy`: 4-byte values that repeat in short runs, Snappy-compressed, in
@@ -151,8 +152,6 @@ fn dict_fixture(
 ///   header. Measures CRC cost against the memory-copy floor.
 /// - `int32_lz4_raw_crc`: `int32_lz4_raw` with valid per-page CRC-32 checksums. Measures
 ///   CRC cost beside the fastest codec.
-/// - `int32_zstd_crc`: `int32_zstd` with valid per-page CRC-32 checksums. Measures CRC
-///   cost beside a heavier codec.
 /// - `int32_nullable_none`: optional 4-byte values, V1 uncompressed, 0% nulls. Exercises
 ///   the all-valid fast path (single RLE run, copy + validity fill).
 /// - `int32_nullable_sparse`: optional 4-byte values, V1 uncompressed, ~1% nulls.
@@ -160,7 +159,8 @@ fn dict_fixture(
 ///   Worst case for bit-packed definition levels and dense-to-row value spreading.
 /// - `int32_nullable_dense`: optional 4-byte values, V1 uncompressed, ~90% nulls.
 /// - `int64_nullable_half`: optional 8-byte values, V1 uncompressed, ~50% random nulls.
-/// - `int32_nullable_v2_half`: optional 4-byte values, V2 uncompressed, ~50% random nulls.
+///   The one entry of 8-byte values: a required column of them is a copy, as `int32` is,
+///   but spreading values over nulls is built once per width.
 /// - `int32_nullable_v2_lz4_raw`: optional 4-byte repeating values, V2 LZ4 raw, ~50%
 ///   random nulls (uncompressed V2 definition levels + LZ4-compressed dense values).
 /// - `byte_array_short`: required variable-length short ASCII strings (4..=16 bytes,
@@ -186,7 +186,6 @@ fn dict_fixture(
 /// - `byte_array_dict_short`: required short ASCII strings (4..=16 bytes, 200 distinct
 ///   entries, all `<= 32` bytes), dictionary-encoded uncompressed. Exercises materialized
 ///   string gather, once-per-dictionary UTF-8 validation, and `u8` dictionary codes.
-/// - `byte_array_dict_short_lz4_raw`: the same short-string dictionary, LZ4 raw.
 /// - `byte_array_dict_nullable_half`: optional short ASCII strings (4..=16 bytes, 200
 ///   distinct entries), dictionary-encoded uncompressed, ~50% random nulls.
 #[must_use]
@@ -194,9 +193,6 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     vec![
         fixture("int32", FixtureCodec::Uncompressed, false, || {
             write::<Int32Type>("required int32 a", &int32_values(), None, properties())
-        }),
-        fixture("int64", FixtureCodec::Uncompressed, false, || {
-            write::<Int64Type>("required int64 a", &int64_values(), None, properties())
         }),
         fixture(
             "int32_small_pages",
@@ -242,7 +238,7 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     .collect()
 }
 
-fn crc_column_fixtures() -> [ColumnFixture; 3] {
+fn crc_column_fixtures() -> [ColumnFixture; 2] {
     [
         fixture("int32_crc", FixtureCodec::Uncompressed, true, || {
             let raw = write::<Int32Type>("required int32 a", &int32_values(), None, properties());
@@ -253,15 +249,10 @@ fn crc_column_fixtures() -> [ColumnFixture; 3] {
             let raw = write::<Int32Type>("required int32 a", &int32_run_values(), None, properties);
             stamp_page_crcs(&raw)
         }),
-        fixture("int32_zstd_crc", FixtureCodec::Zstd, true, || {
-            let properties = properties().set_compression(Compression::ZSTD(ZstdLevel::default()));
-            let raw = write::<Int32Type>("required int32 a", &int32_run_values(), None, properties);
-            stamp_page_crcs(&raw)
-        }),
     ]
 }
 
-fn nullable_column_fixtures() -> [ColumnFixture; 7] {
+fn nullable_column_fixtures() -> [ColumnFixture; 6] {
     [
         fixture(
             "int32_nullable_none",
@@ -331,16 +322,6 @@ fn nullable_column_fixtures() -> [ColumnFixture; 7] {
                     Some(&def),
                     properties(),
                 )
-            },
-        ),
-        fixture(
-            "int32_nullable_v2_half",
-            FixtureCodec::Uncompressed,
-            false,
-            || {
-                let def = null_mask(VALUES_SIZE / 4, 50);
-                let props = properties().set_writer_version(WriterVersion::PARQUET_2_0);
-                write::<Int32Type>("optional int32 a", &int32_values(), Some(&def), props)
             },
         ),
         fixture(
@@ -433,7 +414,7 @@ fn byte_array_column_fixtures() -> [ColumnFixture; 6] {
     ]
 }
 
-fn dictionary_column_fixtures() -> [ColumnFixture; 7] {
+fn dictionary_column_fixtures() -> [ColumnFixture; 6] {
     [
         dict_fixture("int32_dict_pow2", FixtureCodec::Uncompressed, false, || {
             let values = int32_dict_values(VALUES_SIZE / 4, 256);
@@ -474,16 +455,6 @@ fn dictionary_column_fixtures() -> [ColumnFixture; 7] {
             || {
                 let values = dict_short_ascii_byte_arrays(VALUES_SIZE, 200);
                 write::<ByteArrayType>("required binary a (UTF8)", &values, None, dict_properties())
-            },
-        ),
-        dict_fixture(
-            "byte_array_dict_short_lz4_raw",
-            FixtureCodec::Lz4Raw,
-            false,
-            || {
-                let values = dict_short_ascii_byte_arrays(VALUES_SIZE, 200);
-                let props = dict_properties().set_compression(Compression::LZ4_RAW);
-                write::<ByteArrayType>("required binary a (UTF8)", &values, None, props)
             },
         ),
         dict_fixture(

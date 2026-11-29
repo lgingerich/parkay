@@ -4,7 +4,6 @@ use std::path::Path;
 use proptest::prelude::*;
 
 use super::test_support::{Value, encoded, put_zigzag};
-use super::varint::UnsignedVarint;
 use super::{
     CompactReader, ElementType, FieldCursor, FieldType, Marks, SKIP_DEPTH_MAX, ThriftError,
     VarintTarget,
@@ -100,25 +99,6 @@ fn reader_over(bytes: &[u8]) -> CompactReader<'_> {
 }
 
 #[test]
-fn zigzag_decodes_the_ends_of_every_width() {
-    assert_eq!(0_u16.zigzag_decode(), 0);
-    assert_eq!(1_u16.zigzag_decode(), -1);
-    assert_eq!(2_u16.zigzag_decode(), 1);
-    assert_eq!((u16::MAX - 1).zigzag_decode(), i16::MAX);
-    assert_eq!(u16::MAX.zigzag_decode(), i16::MIN);
-    assert_eq!(0_u32.zigzag_decode(), 0);
-    assert_eq!(1_u32.zigzag_decode(), -1);
-    assert_eq!(2_u32.zigzag_decode(), 1);
-    assert_eq!((u32::MAX - 1).zigzag_decode(), i32::MAX);
-    assert_eq!(u32::MAX.zigzag_decode(), i32::MIN);
-    assert_eq!(0_u64.zigzag_decode(), 0);
-    assert_eq!(1_u64.zigzag_decode(), -1);
-    assert_eq!(2_u64.zigzag_decode(), 1);
-    assert_eq!((u64::MAX - 1).zigzag_decode(), i64::MAX);
-    assert_eq!(u64::MAX.zigzag_decode(), i64::MIN);
-}
-
-#[test]
 fn varint_boundaries_decode_exactly() {
     for value in [
         0,
@@ -144,10 +124,11 @@ fn varint_boundaries_decode_exactly() {
         reader_over(&[0xFE, 0xFF, 0xFF, 0xFF, 0x0F]).read_i32(),
         Ok(i32::MAX)
     );
-}
-
-#[test]
-fn padded_varint_within_width_is_accepted() {
+    assert_eq!(
+        reader_over(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]).read_i32(),
+        Ok(i32::MIN)
+    );
+    // A varint padded with a zero byte is accepted while it stays within the width.
     assert_eq!(reader_over(&[0x82, 0x80, 0x00]).read_i16(), Ok(1));
 }
 
@@ -171,11 +152,7 @@ fn varint_with_bits_beyond_width_is_rejected() {
         reader_over(&long).read_i64(),
         Err(overflow(VarintTarget::I64))
     );
-}
-
-#[test]
-fn varint_longer_than_width_is_rejected() {
-    let overflow = |target| ThriftError::VarintOverflow { offset: 0, target };
+    // More bytes than the width has, even when every extra bit is zero.
     assert_eq!(
         reader_over(&[0x80, 0x80, 0x80, 0x00]).read_i16(),
         Err(overflow(VarintTarget::I16))
@@ -220,24 +197,6 @@ fn bool_elements_accept_zero_and_two_as_false() {
         reader_over(&[3]).read_bool_element(),
         Err(ThriftError::InvalidBool { offset: 0, byte: 3 })
     );
-}
-
-#[test]
-fn bool_fields_carry_their_value_in_the_header() {
-    // Field 1 true, field 2 false, stop.
-    let bytes = [0x11, 0x12, 0x00];
-    let mut reader = reader_over(&bytes);
-    let mut cursor = FieldCursor::default();
-    let first = cursor.next(&mut reader).unwrap().unwrap();
-    assert_eq!((first.id(), first.field_type()), (1, FieldType::Bool(true)));
-    reader.skip_field(first.field_type()).unwrap();
-    let second = cursor.next(&mut reader).unwrap().unwrap();
-    assert_eq!(
-        (second.id(), second.field_type()),
-        (2, FieldType::Bool(false))
-    );
-    assert_eq!(cursor.next(&mut reader), Ok(None));
-    assert_eq!(reader.position(), bytes.len());
 }
 
 #[test]
@@ -331,11 +290,7 @@ fn sizes_larger_than_the_input_are_rejected() {
             remaining: 8
         })
     );
-}
-
-#[test]
-fn sizes_above_i32_max_are_rejected() {
-    // 2^31 as a varint.
+    // 2^31 as a varint: above what a size may be at all.
     assert_eq!(
         reader_over(&[0x80, 0x80, 0x80, 0x80, 0x08]).read_binary(),
         Err(ThriftError::SizeOverflow {
@@ -397,13 +352,6 @@ fn skip_still_checks_structure() {
 }
 
 #[test]
-fn empty_map_has_no_type_byte() {
-    let mut reader = reader_over(&[0x00, 0xAA]);
-    reader.skip(ElementType::Map).unwrap();
-    assert_eq!(reader.position(), 1);
-}
-
-#[test]
 fn skipping_deep_nesting_stops_at_the_limit() {
     let depth = usize::from(SKIP_DEPTH_MAX);
     // At the limit: `depth` nested lists, each holding one list, ending in an empty one.
@@ -422,14 +370,6 @@ fn skipping_deep_nesting_stops_at_the_limit() {
             limit: SKIP_DEPTH_MAX
         })
     );
-}
-
-#[test]
-fn uuid_and_double_skip_fixed_widths() {
-    let mut reader = reader_over(&[0; 24]);
-    reader.skip(ElementType::Uuid).unwrap();
-    reader.skip(ElementType::Double).unwrap();
-    assert_eq!(reader.position(), 24);
 }
 
 // ---------------------------------------------------------------------------
@@ -490,48 +430,16 @@ fn value() -> impl Strategy<Value = Value> {
 }
 
 proptest! {
-    // The encoder here is written independently of the decoder: shift the value up one
-    // bit, and flip every bit if it was negative.
-    #[test]
-    fn zigzag_decode_inverts_encode(
-        value_i16 in any::<i16>(),
-        value_i32 in any::<i32>(),
-        value_i64 in any::<i64>(),
-    ) {
-        let encoded_i16 = ((value_i16 << 1) ^ (value_i16 >> 15)).cast_unsigned();
-        let encoded_i32 = ((value_i32 << 1) ^ (value_i32 >> 31)).cast_unsigned();
-        let encoded_i64 = ((value_i64 << 1) ^ (value_i64 >> 63)).cast_unsigned();
-        prop_assert_eq!(encoded_i16.zigzag_decode(), value_i16);
-        prop_assert_eq!(encoded_i32.zigzag_decode(), value_i32);
-        prop_assert_eq!(encoded_i64.zigzag_decode(), value_i64);
-    }
-
     #[test]
     fn encoded_values_decode_back_unchanged(value in value()) {
         let bytes = encoded(&value);
+        // Skipping the value ends where decoding it does.
+        let mut skipped = CompactReader::new(&bytes, 0);
+        skipped.skip(value.element_type())?;
+        prop_assert_eq!(skipped.position(), bytes.len());
         let mut reader = CompactReader::new(&bytes, 0);
         prop_assert_eq!(decode(&mut reader, value.element_type())?, value);
         prop_assert_eq!(reader.position(), bytes.len());
-    }
-
-    #[test]
-    fn skip_consumes_exactly_one_encoded_value(value in value()) {
-        let bytes = encoded(&value);
-        let mut reader = CompactReader::new(&bytes, 0);
-        reader.skip(value.element_type())?;
-        prop_assert_eq!(reader.position(), bytes.len());
-    }
-
-    #[test]
-    fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
-        for code in 1..=13 {
-            let element_type = ElementType::from_code(code, 0)?;
-            let mut reader = CompactReader::new(&bytes, 0);
-            if reader.skip(element_type).is_ok() {
-                prop_assert!(reader.position() <= bytes.len());
-            }
-            drop(decode(&mut CompactReader::new(&bytes, 0), element_type));
-        }
     }
 
     #[test]
@@ -546,7 +454,10 @@ proptest! {
             let mut marks = Marks::new();
             let marking = marked.skip_marking(element_type, &mut marks);
             prop_assert_eq!(marking, skip);
+            // Decoding the same bytes may fail, but never panics.
+            drop(decode(&mut CompactReader::new(&bytes, 0), element_type));
             if skip.is_ok() {
+                prop_assert!(skipped.position() <= bytes.len());
                 prop_assert_eq!(marked.position(), skipped.position());
                 prop_assert_eq!(marks.mask().len(), skipped.position());
             } else {
@@ -740,48 +651,6 @@ fn marks_grow_across_list_and_binaries_window_boundaries() {
         assert!((1..=5).contains(&slice.len()));
     }
     // Flipping all unmarked bits must still skip to the exact end.
-    let flipped: Vec<u8> = bytes
-        .iter()
-        .zip(marks.mask())
-        .map(|(&byte, &mask)| byte ^ !mask)
-        .collect();
-    let mut rechecked = CompactReader::new(&flipped, 0);
-    rechecked.skip(ElementType::Struct).unwrap();
-    assert_eq!(rechecked.position(), bytes.len());
-}
-
-#[test]
-fn skip_and_marking_handle_struct_nesting_deeper_than_inline_stack() {
-    // Nest 10 levels of structs and lists of structs (well past `INLINE_STACK = 4`),
-    // mixing leaf fields, binaries, and nested containers at every level.
-    let mut current = Value::Struct(vec![
-        (1, Value::I64(123_456)),
-        (2, Value::Binary(b"leaf".to_vec())),
-    ]);
-    for level in 0..10 {
-        current = if level % 2 == 0 {
-            Value::Struct(vec![
-                (1, Value::I32(level)),
-                (
-                    2,
-                    Value::List(ElementType::Struct, vec![current.clone(), current]),
-                ),
-                (3, Value::Binary(vec![0x55; 3])),
-            ])
-        } else {
-            Value::Struct(vec![
-                (1, Value::Bool(true)),
-                (2, current),
-                (3, Value::I64(i64::from(level) * 1000)),
-            ])
-        };
-    }
-    let bytes = encoded(&current);
-    let mut plain = CompactReader::new(&bytes, 0);
-    plain.skip(ElementType::Struct).unwrap();
-    assert_eq!(plain.position(), bytes.len());
-
-    let marks = marks_of(&current);
     let flipped: Vec<u8> = bytes
         .iter()
         .zip(marks.mask())

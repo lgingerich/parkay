@@ -1,21 +1,21 @@
 //! Per-page CRC-32 checksum verification and skip interaction tests.
 
-use bytes::Bytes;
 use parkay::Limits;
 use parkay::column::{
     ChunkBytes, Codecs, ColumnOutput, ColumnReader, PageError, ReadError, ReadOptions, Stopped,
 };
-use parquet::column::reader::get_typed_column_reader;
 use parquet::data_type::Int32Type;
-use parquet::file::reader::{FileReader, SerializedFileReader};
 
 use super::support::{
     arrow_values_at, chunk_at, open_file, parquet_testing_file, read_chunk,
     read_chunk_incrementally, read_chunk_with_options,
 };
 
+/// Reading these files whole is part of
+/// `parquet_testing_all_supported_columns_match_arrow_rs`. Here a page's checksum is
+/// verified when the page arrives in the pieces the reader asks for.
 #[test]
-fn valid_page_checksums_match_arrow_rs() {
+fn valid_page_checksums_verify_when_read_incrementally() {
     for name in [
         "datapage_v1-uncompressed-checksum.parquet",
         "datapage_v1-snappy-compressed-checksum.parquet",
@@ -25,17 +25,10 @@ fn valid_page_checksums_match_arrow_rs() {
         for column in 0..2 {
             let expected = arrow_values_at::<Int32Type>(&file, 0, column as usize);
             let chunk = chunk_at(&opened, 0, column).unwrap();
-            for batch_row_count in [1, 100, 1024, 100_000] {
-                assert_eq!(
-                    read_chunk(&file, &chunk, batch_row_count).unwrap(),
-                    expected,
-                    "{name}: column {column} in batches of {batch_row_count}"
-                );
-            }
             let (incremental, fetch_count) =
                 read_chunk_incrementally(&file, &chunk, 500, ReadOptions::new()).unwrap();
             assert!(fetch_count > 0, "{name}: column {column}");
-            assert_eq!(incremental, expected, "{name}: column {column} incremental");
+            assert_eq!(incremental, expected, "{name}: column {column}");
         }
     }
 }
@@ -49,30 +42,6 @@ fn corrupt_page_checksums_are_rejected_unless_disabled() {
     let col_b = chunk_at(&opened, 0, 1).unwrap();
     assert_eq!(col_a.value_count(), u64::from(PAGE_ROWS) * 2);
     assert_eq!(col_b.value_count(), u64::from(PAGE_ROWS) * 2);
-
-    // Confirm arrow-rs (with its `crc` feature enabled) also rejects both columns.
-    let arrow = SerializedFileReader::new(Bytes::copy_from_slice(&file)).unwrap();
-    for column in 0..2 {
-        let reader = arrow
-            .get_row_group(0)
-            .unwrap()
-            .get_column_reader(column)
-            .unwrap();
-        let mut typed = get_typed_column_reader::<Int32Type>(reader);
-        let mut values = Vec::new();
-        let mut saw_error = false;
-        loop {
-            match typed.read_records(1024, None, None, &mut values) {
-                Ok((0, _, _)) => break,
-                Ok(_) => {}
-                Err(_) => {
-                    saw_error = true;
-                    break;
-                }
-            }
-        }
-        assert!(saw_error, "arrow-rs should reject corrupt column {column}");
-    }
 
     // Column `a` has a corrupt byte in page 0 and a valid page 1; column `b` has a valid
     // page 0 and a corrupt byte in page 1.

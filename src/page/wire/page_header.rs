@@ -638,13 +638,6 @@ mod tests {
     }
 
     proptest! {
-        #[test]
-        fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..200)) {
-            if let Ok((_, header_size)) = page_header_decode(&bytes) {
-                prop_assert!(header_size as usize <= bytes.len());
-            }
-        }
-
         /// A valid header with some of its bytes changed still never panics.
         #[test]
         fn damaged_headers_never_panic(

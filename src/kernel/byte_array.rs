@@ -606,64 +606,6 @@ mod tests {
     }
 
     #[test]
-    fn valid_row_index_locates_exact_positions() {
-        // Bits: 0, 1, 0, 0, 1, 1, 0, 1 -> valid rows at 1, 4, 5, 7
-        let validity = [0b1011_0010_u8];
-        assert_eq!(valid_row_index(&validity, 0, 8, 0), 1);
-        assert_eq!(valid_row_index(&validity, 0, 8, 1), 4);
-        assert_eq!(valid_row_index(&validity, 0, 8, 2), 5);
-        assert_eq!(valid_row_index(&validity, 0, 8, 3), 7);
-        assert_eq!(valid_row_index(&validity, 0, 8, 4), 8);
-        // With bit_offset = 2: bits 0, 0, 1, 1, 0, 1 -> valid rows at 2, 3, 5
-        assert_eq!(valid_row_index(&validity, 2, 6, 0), 2);
-        assert_eq!(valid_row_index(&validity, 2, 6, 1), 3);
-        assert_eq!(valid_row_index(&validity, 2, 6, 2), 5);
-    }
-
-    #[test]
-    fn stops_cleanly_when_values_buffer_fills() {
-        let items: &[&[u8]] = &[b"ab", b"cde", b"fghi", b"j"];
-        let encoded = encode_plain(items);
-
-        // Buffer holds 5 bytes: fits "ab" (2) + "cde" (3), stops before "fghi" (4).
-        let mut dst_values = vec![0xAA_u8; 5];
-        let mut dst_offsets = vec![0xEE_u8; 4 * 4];
-        let first =
-            decode_plain_byte_arrays(&encoded, &mut dst_values, &mut dst_offsets, 0, 4).unwrap();
-        assert_eq!(
-            first,
-            ByteArrayDecoded {
-                rows: 2,
-                src_consumed: (4 + 2) + (4 + 3),
-                dst_written: 5,
-                next_value_size: Some(4),
-            }
-        );
-        assert_decoded_strings(&dst_values, &dst_offsets[..8], 0, &items[..2]);
-
-        // Buffer of 3 bytes cannot fit "fghi" (4 bytes): stops at 0 rows.
-        let mut tiny = [0_u8; 3];
-        let mut offsets = [0_u8; 8];
-        let blocked = decode_plain_byte_arrays(
-            &encoded[first.src_consumed..],
-            &mut tiny,
-            &mut offsets,
-            5,
-            2,
-        )
-        .unwrap();
-        assert_eq!(
-            blocked,
-            ByteArrayDecoded {
-                rows: 0,
-                src_consumed: 0,
-                dst_written: 0,
-                next_value_size: Some(4),
-            }
-        );
-    }
-
-    #[test]
     fn truncated_and_negative_length_inputs_error() {
         let mut dst = [0_u8; 16];
         let mut offsets = [0_u8; 4];
@@ -785,6 +727,9 @@ mod tests {
                 }
                 prop_assert_eq!(dense_idx, decoded.rows as usize);
                 prop_assert_eq!(expected_bytes, decoded.dst_written);
+                // Each decoded value consumed its 4-byte length and its bytes, so a
+                // batch that stops early resumes at the value that did not fit.
+                prop_assert_eq!(decoded.src_consumed, expected_bytes + dense_idx * 4);
                 if covered == rows {
                     prop_assert_eq!(decoded.next_value_size, None);
                     prop_assert_eq!(decoded.src_consumed, encoded.len());

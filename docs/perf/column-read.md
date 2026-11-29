@@ -53,7 +53,7 @@ Relations, not absolute times, as for opening a file:
 
 ## Fixtures
 
-The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32`, `int64`, and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, CRC-stamped `int32_crc`, `int32_lz4_raw_crc`, and `int32_zstd_crc`; nullable flat fixed-width `int32_nullable_none`, `int32_nullable_sparse`, `int32_nullable_half`, `int32_nullable_dense`, `int64_nullable_half`, `int32_nullable_v2_half`, and `int32_nullable_v2_lz4_raw`; PLAIN `BYTE_ARRAY` `byte_array_short`, `byte_array_const`, `byte_array_long`, `byte_array_utf8`, `byte_array_nullable_half`, and `byte_array_short_lz4_raw`; and dictionary-encoded `int32_dict_pow2`, `int32_dict_nonpow2`, `int32_dict_large`, `int32_dict_nullable_half`, `byte_array_dict_short`, `byte_array_dict_short_lz4_raw`, and `byte_array_dict_nullable_half`.
+The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32` and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, CRC-stamped `int32_crc` and `int32_lz4_raw_crc`; nullable flat fixed-width `int32_nullable_none`, `int32_nullable_sparse`, `int32_nullable_half`, `int32_nullable_dense`, `int64_nullable_half`, and `int32_nullable_v2_lz4_raw`; PLAIN `BYTE_ARRAY` `byte_array_short`, `byte_array_const`, `byte_array_long`, `byte_array_utf8`, `byte_array_nullable_half`, and `byte_array_short_lz4_raw`; and dictionary-encoded `int32_dict_pow2`, `int32_dict_nonpow2`, `int32_dict_large`, `int32_dict_nullable_half`, `byte_array_dict_short`, and `byte_array_dict_nullable_half`. Four entries measured below were later removed as duplicates (see "Corpus pruned" at the end).
 
 ## Measurements
 
@@ -409,3 +409,17 @@ Added 7 dictionary-encoded 64 MiB (decoded value bytes) fixtures written by `arr
   - `BitWriter::push_bits` 64-bit fast path + out-of-line `push_bits_streaming` + register-preserving `BitWriter` copy: deleting the fast path regressed `int32_nullable_dense/read` by +53.5% and `int32_nullable_sparse/read` by +12.8% (`kernel-simplify-null`); keeping the fast path without the struct copy still forced `acc`/`acc_bits`/`dst_byte` onto the stack (confirmed via `cargo xtask asm decode_validity`) and regressed `dense` by +15.4% and `sparse` by +8.8% (`kernel-simplify-v2-null`, alongside an uninlined closure and `read_run_header`).
   - `decode_const_len_blocks::<16>` alongside `::<32>`: collapsing both to `COPY_W = 32` regressed `byte_array_const/read` by +31.2% (`3.202 ms -> 4.201 ms`, `kernel-simplify-ba`), while keeping the `16`/`32` split with a compact `0..8` loop ran -1.9% faster.
   - 8-wide `as_chunks::<8>()` in `gather_fixed`: replacing it with a 1-by-1 `zip` regressed `int32_dict_pow2/read` by +79.9% (`3.547 ms -> 6.377 ms`) and `int32_dict_nullable_half/read` by +18.9% (`kernel-simplify-dict`), while condensing the 8-wide body to `std::array::from_fn` matched `HEAD`.
+
+## Corpus pruned (2026-11-29)
+
+A full column run was about 156 parkay cases, 21 minutes a process, so a 6-round `--against` run over the whole corpus took about 4 hours. Four entries and most `skip` cases repeated a measurement another entry already makes, and were removed. No reader code changed.
+
+- **`int64` removed.** A required fixed-width read is a copy whatever the width: `int64/read` sat 1.6% above `memcpy` and `int32/read` 7.1%, both inside the floor's own 12% run-to-run spread. `int64_nullable_half` stays as the one 8-byte entry, because spreading values over nulls is built once per width.
+- **`int32_nullable_v2_half` removed.** V1 and V2 uncompressed nullable pages read at the same speed (4.089 ms against 4.122 ms above). `int32_nullable_v2_lz4_raw` keeps V2's uncompressed levels in the corpus.
+- **`byte_array_dict_short_lz4_raw` removed.** Its numbers matched `byte_array_dict_short` to within 0.1% on every workload (5.852 ms against 5.858 ms on `read`): dictionary codes are a small share of the bytes, so the codec does not show.
+- **`int32_zstd_crc` removed.** The CRC's cost beside a codec is already shown by `int32_lz4_raw_crc`, and beside Zstd it was noise (+0.02%).
+- **`skip` and `arrow_skip` run on 7 entries, not all.** A skip reads only page headers, so it measures page count and header kind. `SKIP_ENTRIES` in `benches/column.rs` keeps one entry of each kind.
+
+Kept on purpose: `read_wide` on every entry (the batch size changes results on uncompressed entries too, such as `int32_small_pages` and the nullable ones), the three `*_random` entries (each codec stores incompressible pages its own way), and the `_no_crc` workloads (the paired CRC on/off comparison).
+
+The corpus changed, so the saved `reference` is stale and snapshots taken before this change cannot be paired with the tree after it.

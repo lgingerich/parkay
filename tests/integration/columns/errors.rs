@@ -1,18 +1,22 @@
 //! Error paths, unsupported features, and damaged-chunk property tests.
 
+use std::sync::LazyLock;
+
 use parkay::Limits;
 use parkay::column::{
-    Chunk, ChunkBytes, ChunkError, Codecs, ColumnOutput, ColumnReader, PageError, ReadError,
-    ReadOptions, Stopped, Unsupported,
+    ChunkBytes, ChunkError, Codecs, ColumnOutput, ColumnReader, PageError, ReadError, ReadOptions,
+    Stopped, Unsupported,
 };
 use parkay::metadata::{CompressionCodec, PhysicalType};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterVersion;
 use proptest::prelude::*;
 
+use super::byte_array::variable_utf8_values;
 use super::support::{
-    chunk_of, codecs, int32_run_values, int32_values, le_bytes, open_file, properties, read_chunk,
-    read_nullable_chunk, with_nulls, write_file,
+    chunk_of, codecs, int32_run_values, int32_values, le_bytes, open_file, properties,
+    read_byte_array_chunk, read_chunk, read_nullable_byte_array_chunk, read_nullable_chunk,
+    with_nulls, write_file,
 };
 
 #[test]
@@ -217,64 +221,115 @@ fn a_page_whose_decompressed_size_disagrees_with_its_header_is_an_error() {
     }
 }
 
-fn damage_chunk(file: &mut [u8], chunk: &Chunk, changes: Vec<(prop::sample::Index, u8)>) {
-    let range = chunk.byte_range();
-    let (start, end) = (
-        usize::try_from(range.start).unwrap(),
-        usize::try_from(range.end).unwrap(),
-    );
-    for (index, byte) in changes {
-        file[start + index.index(end - start)] = byte;
-    }
+/// A kind of PLAIN column the damaged-chunk test reads.
+#[derive(Debug, Clone, Copy)]
+enum DamagedColumn {
+    RequiredInt32,
+    NullableInt32,
+    RequiredByteArray,
+    NullableByteArray,
 }
+
+/// The files the damaged-chunk test damages: every kind of column, compressed with every
+/// codec, in pages of both versions. They are written once, since a test case differs
+/// from another only in the bytes it changes.
+static DAMAGED_FILES: LazyLock<Vec<(DamagedColumn, Vec<u8>)>> = LazyLock::new(|| {
+    let mut files = Vec::new();
+    for compression in codecs() {
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            let properties = || properties(compression).set_writer_version(version);
+            files.push((
+                DamagedColumn::RequiredInt32,
+                write_file(
+                    "required int32 a",
+                    &[int32_run_values(1000, 18)],
+                    properties(),
+                ),
+            ));
+            files.push((
+                DamagedColumn::NullableInt32,
+                write_file(
+                    "optional int32 a",
+                    &[with_nulls(int32_run_values(1000, 360), 40, 460)],
+                    properties(),
+                ),
+            ));
+            files.push((
+                DamagedColumn::RequiredByteArray,
+                write_file(
+                    "required binary a",
+                    &[variable_utf8_values(1000, 581)],
+                    properties(),
+                ),
+            ));
+            files.push((
+                DamagedColumn::NullableByteArray,
+                write_file(
+                    "optional binary a",
+                    &[with_nulls(variable_utf8_values(1000, 580), 40, 680)],
+                    properties(),
+                ),
+            ));
+        }
+    }
+    files
+});
 
 proptest! {
     /// A chunk with some of its bytes changed is read to the same values, read to other
-    /// values, or reported as an error. It never panics and never reads more rows than
-    /// the chunk has.
+    /// values, or reported as an error. It never panics and never reads more rows or
+    /// nulls than the chunk has.
     #[test]
     fn a_damaged_chunk_never_panics(
         changes in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
         batch_row_count in 1_u32..700,
-        codec_index in 0_usize..5,
-        version_2 in any::<bool>(),
+        values_capacity in 1_usize..4096,
+        file in any::<prop::sample::Index>(),
+        validate_utf8 in any::<bool>(),
     ) {
-        let compression = codecs()[codec_index];
-        let version = if version_2 { WriterVersion::PARQUET_2_0 } else { WriterVersion::PARQUET_1_0 };
-        let mut file = write_file(
-            "required int32 a",
-            &[int32_run_values(1000, 18)],
-            properties(compression).set_writer_version(version),
-        );
+        let (column, file) = file.get(&DAMAGED_FILES);
+        let mut file = file.clone();
         let chunk = chunk_of(&open_file(&file), 0).unwrap();
-        damage_chunk(&mut file, &chunk, changes);
-        if let Ok(values) = read_chunk(&file, &chunk, batch_row_count) {
-            prop_assert_eq!(values.len(), 4000);
+        let range = chunk.byte_range();
+        let (start, end) = (
+            usize::try_from(range.start).unwrap(),
+            usize::try_from(range.end).unwrap(),
+        );
+        for (index, byte) in changes {
+            file[start + index.index(end - start)] = byte;
         }
-    }
-
-    /// A damaged nullable chunk never panics and never reads more rows or nulls than the
-    /// chunk holds.
-    #[test]
-    fn a_damaged_nullable_chunk_never_panics(
-        changes in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
-        batch_row_count in 1_u32..700,
-        codec_index in 0_usize..5,
-        version_2 in any::<bool>(),
-    ) {
-        let compression = codecs()[codec_index];
-        let version = if version_2 { WriterVersion::PARQUET_2_0 } else { WriterVersion::PARQUET_1_0 };
-        let rows = with_nulls(int32_run_values(1000, 360), 40, 460);
-        let mut file = write_file(
-            "optional int32 a",
-            &[rows],
-            properties(compression).set_writer_version(version),
-        );
-        let chunk = chunk_of(&open_file(&file), 0).unwrap();
-        damage_chunk(&mut file, &chunk, changes);
-        if let Ok((values, nulls)) = read_nullable_chunk(&file, &chunk, batch_row_count) {
-            prop_assert_eq!(values.len(), 1000);
-            prop_assert!(nulls <= 1000);
+        let options = ReadOptions::new().with_validate_utf8(validate_utf8);
+        match column {
+            DamagedColumn::RequiredInt32 => {
+                if let Ok(values) = read_chunk(&file, &chunk, batch_row_count) {
+                    prop_assert_eq!(values.len(), 4000);
+                }
+            }
+            DamagedColumn::NullableInt32 => {
+                if let Ok((rows, nulls)) = read_nullable_chunk(&file, &chunk, batch_row_count) {
+                    prop_assert_eq!(rows.len(), 1000);
+                    prop_assert!(nulls <= 1000);
+                }
+            }
+            DamagedColumn::RequiredByteArray => {
+                if let Ok(rows) =
+                    read_byte_array_chunk(&file, &chunk, batch_row_count, values_capacity, options)
+                {
+                    prop_assert_eq!(rows.len(), 1000);
+                }
+            }
+            DamagedColumn::NullableByteArray => {
+                if let Ok((rows, nulls)) = read_nullable_byte_array_chunk(
+                    &file,
+                    &chunk,
+                    batch_row_count,
+                    values_capacity,
+                    options,
+                ) {
+                    prop_assert_eq!(rows.len(), 1000);
+                    prop_assert!(nulls <= 1000);
+                }
+            }
         }
     }
 }

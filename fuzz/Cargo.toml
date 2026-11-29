@@ -19,22 +19,8 @@ parkay = { path = "..", features = ["internals"] }
 parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "crc"] }
 
 [[bin]]
-name = "thrift_skip"
-path = "fuzz_targets/thrift_skip.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "thrift_consistency"
 path = "fuzz_targets/thrift_consistency.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "thrift_arrow_diff"
-path = "fuzz_targets/thrift_arrow_diff.rs"
 test = false
 doc = false
 bench = false
@@ -56,13 +42,6 @@ bench = false
 [[bin]]
 name = "metadata_open"
 path = "fuzz_targets/metadata_open.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "metadata_arrow_diff"
-path = "fuzz_targets/metadata_arrow_diff.rs"
 test = false
 doc = false
 bench = false

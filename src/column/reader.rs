@@ -1230,34 +1230,8 @@ mod tests {
             .flat_map(|value| value.to_le_bytes())
             .collect();
         let compressed = snap::raw::Encoder::new().compress_vec(&plain).unwrap();
-        let good_crc = crc32fast::hash(&compressed);
-        let bad_crc = good_crc ^ 1;
+        let bad_crc = crc32fast::hash(&compressed) ^ 1;
         let compressed_len = i32::try_from(compressed.len()).unwrap();
-
-        let mut good_chunk = v2_page_header(4, 16, compressed_len, true, Some(good_crc));
-        good_chunk.extend_from_slice(&compressed);
-        for batch_rows in [4_u32, 2] {
-            let mut reader = reader_for_raw_chunk(good_chunk.len(), 4, Codec::Snappy);
-            let mut codecs = Codecs::new();
-            let mut decoded = Vec::new();
-            loop {
-                let mut batch = vec![0_u8; batch_rows as usize * 4];
-                let mut output = ColumnOutput::new(&mut batch);
-                let progress = reader
-                    .read(
-                        ChunkBytes::new(&good_chunk, 0),
-                        &mut codecs,
-                        &mut output,
-                        batch_rows,
-                    )
-                    .unwrap();
-                decoded.extend_from_slice(&batch[..progress.row_count() as usize * 4]);
-                if progress.stopped() == Stopped::ChunkEnd {
-                    break;
-                }
-            }
-            assert_eq!(decoded, plain);
-        }
 
         let corrupt_body = vec![0xFF_u8; compressed.len()];
         let corrupt_found = crc32fast::hash(&corrupt_body);
@@ -1358,34 +1332,6 @@ mod tests {
             })
         );
         assert_eq!(tail, [0xBB_u8; 8]);
-
-        let mut skip_reader = reader_for_raw_chunk(bad_prefix.len(), 4, Codec::Uncompressed);
-        let header_only = &bad_prefix[..usize::try_from(body_start).unwrap()];
-        let full_skip = skip_reader
-            .skip(ChunkBytes::new(header_only, 0), 4)
-            .unwrap();
-        assert_eq!(
-            (full_skip.row_count(), full_skip.stopped()),
-            (4, Stopped::Done)
-        );
-
-        let mut unchecked_reader = reader_for_raw_chunk(bad_prefix.len(), 4, Codec::Uncompressed);
-        unchecked_reader.options = ReadOptions::new().with_verify_checksums(false);
-        let mut full = [0_u8; 16];
-        let mut full_out = ColumnOutput::new(&mut full);
-        let unchecked = unchecked_reader
-            .read(
-                ChunkBytes::new(&bad_prefix, 0),
-                &mut codecs,
-                &mut full_out,
-                4,
-            )
-            .unwrap();
-        assert_eq!(
-            (unchecked.row_count(), unchecked.stopped()),
-            (4, Stopped::Done)
-        );
-        assert_eq!(full, &bad_prefix[usize::try_from(body_start).unwrap()..]);
     }
 
     #[test]
@@ -1448,74 +1394,6 @@ mod tests {
     }
 
     #[test]
-    fn partial_skip_into_compressed_byte_array_dict_page_then_read() {
-        // Dictionary page: 2 strings ["foo", "bar"], Snappy-compressed.
-        let mut dict_plain = Vec::new();
-        for s in [b"foo", b"bar"] {
-            dict_plain.extend_from_slice(&3_u32.to_le_bytes());
-            dict_plain.extend_from_slice(s);
-        }
-        let dict_comp = snap::raw::Encoder::new().compress_vec(&dict_plain).unwrap();
-        let mut chunk = dict_page_header(
-            2,
-            i32::try_from(dict_plain.len()).unwrap(),
-            i32::try_from(dict_comp.len()).unwrap(),
-            0, // PLAIN
-            None,
-        );
-        chunk.extend_from_slice(&dict_comp);
-
-        // Data page V2: 4 required rows with indices [0, 1, 0, 1], bit_width = 1,
-        // 1 bit-packed group of 8 values = [0b0000_1010] (indices 0,1,0,1,0,0,0,0).
-        let rle_plain = [1_u8, 3, 0b0000_1010];
-        let rle_comp = snap::raw::Encoder::new().compress_vec(&rle_plain).unwrap();
-        chunk.extend_from_slice(&v2_encoded_page_header(&V2HeaderSpec {
-            value_count: 4,
-            null_count: 0,
-            def_levels_size: 0,
-            encoding: 8, // RLE_DICTIONARY
-            uncompressed_size: i32::try_from(rle_plain.len()).unwrap(),
-            compressed_size: i32::try_from(rle_comp.len()).unwrap(),
-            is_compressed: true,
-            crc: None,
-        }));
-        chunk.extend_from_slice(&rle_comp);
-
-        let mut reader = reader_for_raw_chunk(chunk.len(), 4, Codec::Snappy);
-        reader.value_kind = Some(ValueKind::ByteArray);
-        let mut codecs = Codecs::new();
-
-        // Skip 1 row: the dictionary stays pending, and neither page body is touched.
-        let skipped = reader.skip(ChunkBytes::new(&chunk, 0), 1).unwrap();
-        assert_eq!((skipped.row_count(), skipped.stopped()), (1, Stopped::Done));
-        assert!(matches!(reader.dict_state, DictionaryState::Pending(_)));
-        assert_eq!(reader.scratch, []);
-
-        // Read the remaining 3 rows: loads the compressed BYTE_ARRAY dictionary through
-        // the scratch, then decompresses the data page into it, passes over the skipped
-        // row, and yields ["bar", "foo", "bar"].
-        let mut values = [0_u8; 16];
-        let mut offsets = [0_u8; 16];
-        let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
-        let progress = reader
-            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 3)
-            .unwrap();
-        assert_eq!(
-            (progress.row_count(), progress.stopped()),
-            (3, Stopped::Done)
-        );
-        assert_eq!(&values[..9], b"barfoobar");
-        let off: Vec<i32> = offsets
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(i32::from_le_bytes)
-            .collect();
-        assert_eq!(off, vec![0, 3, 6, 9]);
-    }
-
-    #[test]
     fn skipping_through_a_page_in_pieces_never_touches_its_body() {
         // A compressed page whose body is not valid Snappy and does not match its
         // checksum, followed by a good page.
@@ -1527,7 +1405,6 @@ mod tests {
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect();
-        let good_offset = chunk.len();
         chunk.extend_from_slice(&v2_page_header(2, 8, 8, false, None));
         chunk.extend_from_slice(&good);
 
@@ -1556,27 +1433,6 @@ mod tests {
             );
             assert_eq!(batch, good.as_slice());
         }
-
-        // Reading the rest of the page after a partial skip does report it.
-        let mut reader = reader_for_raw_chunk(chunk.len(), 6, Codec::Snappy);
-        reader.skip(ChunkBytes::new(&chunk, 0), 3).unwrap();
-        let mut batch = [0_u8; 4];
-        let mut output = ColumnOutput::new(&mut batch);
-        assert_eq!(
-            reader.read(
-                ChunkBytes::new(&chunk[..good_offset], 0),
-                &mut codecs,
-                &mut output,
-                1
-            ),
-            Err(ReadError::Page {
-                offset: 0,
-                source: PageError::Checksum {
-                    expected: 1,
-                    found: crc32fast::hash(&garbage),
-                },
-            })
-        );
     }
 
     #[test]

@@ -45,6 +45,7 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::{ColumnPath, Type};
 
+use crate::SMOKE;
 use crate::fixtures::{Contents, Fixture, footer, page_index_range};
 
 /// Cache format version tag included in the cache key hash. Bump whenever the on-disk
@@ -62,13 +63,6 @@ const LEGACY: [&str; 6] = [
     "nested_maps.snappy.parquet",
     "nested_lists.snappy.parquet",
 ];
-
-/// An unoptimized build is a smoke test, not a measurement: `cargo xtask check` runs
-/// every benchmark once as a test, in a debug build, one process each. There the corpus
-/// keeps every entry's shape at a fraction of its size, so each process loads it in
-/// milliseconds instead of seconds, and a fresh checkout does not generate the full
-/// corpus over a hundred times at once. Benchmarks build optimized and use full sizes.
-const SMOKE: bool = cfg!(debug_assertions);
 
 /// `full` in a benchmark build, `smoke` in a smoke-test build.
 const fn size(full: u64, smoke: u64) -> u64 {

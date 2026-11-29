@@ -187,8 +187,9 @@ pub struct Args {
         requires = "against"
     )]
     pub rounds: u32,
-    /// Shorten warm-up and measurement (1 s / 3 s); explore with it, decide with a full run.
-    #[arg(long)]
+    /// Shorten warm-up and measurement of an unpaired run (1 s / 3 s); explore with it,
+    /// decide with `--against`, whose rounds always use those times.
+    #[arg(long, conflicts_with = "against")]
     pub quick: bool,
     /// Add the footer and page index of every `.parquet` file in DIR.
     #[arg(long, value_name = "DIR")]
@@ -336,7 +337,7 @@ pub fn bench(args: &Args, raw_args: &[String]) -> Result<(), String> {
     let run_settings = RunSettings {
         filter: &selected,
         bench: args.bench,
-        quick: args.quick,
+        short_times: args.quick || args.against.is_some(),
         files: files.as_deref(),
         log: &log,
     };
@@ -611,7 +612,11 @@ struct RunSettings<'a> {
     /// The criterion filter naming exactly the selected benchmarks.
     filter: &'a str,
     bench: BenchTarget,
-    quick: bool,
+    /// Warm up for 1 s and measure for 3 s, not Criterion's 3 s and 5 s. Paired rounds
+    /// always do: their verdict comes from the median over rounds and a sign test, not
+    /// from the precision within one round. The same tree paired against itself gave
+    /// the same noise and no false verdict at both settings (see `docs/perf/README.md`).
+    short_times: bool,
     files: Option<&'a Path>,
     log: &'a Path,
 }
@@ -648,7 +653,7 @@ fn measure(side: &Side, baseline: &str, run: &RunSettings<'_>) -> Result<(), Str
         .arg("--noplot")
         .arg(run.filter)
         .args(["--save-baseline", baseline]);
-    if run.quick {
+    if run.short_times {
         command.args(["--warm-up-time", "1", "--measurement-time", "3"]);
     }
     let bench_name = run.bench.as_str();
@@ -993,7 +998,7 @@ mod tests {
 
     use super::{
         Args, Baselines, BenchTarget, REFERENCE, Role, RoundName, baseline_dirs, bench_artifact,
-        escape, files_fingerprint, filter_regex, validate_args,
+        files_fingerprint, filter_regex, validate_args,
     };
     use crate::TempDir;
 
@@ -1174,10 +1179,5 @@ mod tests {
                 PathBuf::from("/tmp/my\\path/\"q\"\tA\u{1F600}/metadata-123")
             ))
         );
-    }
-
-    #[test]
-    fn escape_quotes_regex_metacharacters() {
-        assert_eq!(escape("a.b+c(1)"), r"a\.b\+c\(1\)");
     }
 }

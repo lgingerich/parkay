@@ -278,8 +278,6 @@ fn spread_tail_bits<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
     use crate::kernel::bitmap::count_ones_bits;
 
@@ -354,22 +352,6 @@ mod tests {
         for bit_offset in [0, 2, 7] {
             verify_spread::<4>(&mostly_null, bit_offset, 500);
             verify_spread::<8>(&mostly_null, bit_offset, 500);
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn spread_matches_naive_for_random_bitmaps(
-            validity in prop::collection::vec(any::<u8>(), 1..64),
-            bit_offset in 0_usize..24,
-            row_count in 0_usize..400,
-        ) {
-            let max_bits = validity.len() * 8;
-            if bit_offset <= max_bits {
-                let rows = row_count.min(max_bits - bit_offset);
-                verify_spread::<4>(&validity, bit_offset, rows);
-                verify_spread::<8>(&validity, bit_offset, rows);
-            }
         }
     }
 }

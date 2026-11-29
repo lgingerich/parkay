@@ -477,7 +477,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(again.row_group_count(), metadata.row_group_count());
 
     // Differential check against arrow-rs on well-typed ascending footers (same preconditions
-    // as `metadata_arrow_diff`, since `maybe_corrupt` can alter wire types that arrow-rs
+    // as `metadata_open`'s `arrow_diff`, since `maybe_corrupt` can alter wire types that arrow-rs
     // ignores while parkay skips them as unknown).
     if full_res.is_ok()
         && common::fields_ascend(&footer, ElementType::Struct)

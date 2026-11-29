@@ -26,7 +26,7 @@ Parquet uses Thrift compact protocol for file footers, page indexes, and page he
 ## Legacy compatibility and fuzzing
 
 - **Ecosystem quirks accepted:** Both compact bool element type codes (`1` and `2`) are accepted, and `0` is accepted alongside `2` for `false` in bool lists (emitted by older Parquet writers).
-- **Differential contracts:** Fuzzed for panic freedom (`thrift_skip`), agreement between `read_*` and `skip` (`thrift_consistency`), agreement between `skip` and `skip_marking` under arbitrary mutation of unmarked bits and variable lengths (`thrift_marking`), and byte-offset agreement with `arrow-rs`'s `skip` (`thrift_arrow_diff`, excluding bool list elements and maps where `arrow-rs` 60.1 does not consume bool list bytes).
+- **Differential contracts:** Fuzzed for panic freedom, agreement between `read_*` and `skip`, and byte-offset agreement with `arrow-rs`'s `skip` (all in `thrift_consistency`; the `arrow-rs` comparison excludes bool list elements and maps, where `arrow-rs` 60.1 does not consume bool list bytes), and for agreement between `skip` and `skip_marking` under arbitrary mutation of unmarked bits and variable lengths (`thrift_marking`).
 
 ## Deferred
 

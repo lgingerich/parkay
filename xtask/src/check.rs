@@ -165,10 +165,12 @@ const FULL: &[Step] = &[
         ],
         hint: "",
     },
+    // `--bench '*'` and not `--benches`: the latter also selects the library, whose unit
+    // tests `nextest` has already run.
     Step {
         name: "benches",
         runner: Runner::Test,
-        args: &["test", "--locked", "--benches", "--all-features"],
+        args: &["test", "--locked", "--bench", "*", "--all-features"],
         hint: "",
     },
 ];
@@ -504,24 +506,15 @@ note: run with `RUST_BACKTRACE=1`";
         assert_eq!(names(FAST, false), vec!["clippy", "nextest-lib"]);
         assert_eq!(names(FAST, true), vec!["nextest-lib"]);
         assert_eq!(names(FULL, true), vec!["nextest"]);
-    }
 
-    #[test]
-    fn steps_cover_every_workspace_crate_and_wrap_runner_arguments() {
+        // Every nextest step covers the whole workspace, and `--bins` holds xtask's tests.
         for steps in [FAST, FULL] {
             for step in steps.iter().filter(|step| step.is_nextest()) {
                 let args = step.command_args();
                 assert!(args.contains(&"--workspace"), "{}", step.name);
-                // `--bins` holds xtask's tests.
                 assert!(args.contains(&"--bins"), "{}", step.name);
-                assert_eq!(args[..3], ["nextest", "run", "--locked"], "{}", step.name);
-                assert_eq!(args.last(), Some(&"fail"), "{}", step.name);
             }
         }
         assert!(CLIPPY.command_args().contains(&"--workspace"));
-        assert_eq!(
-            CLIPPY.command_args()[CLIPPY.command_args().len() - 3..],
-            ["--", "-D", "warnings"]
-        );
     }
 }

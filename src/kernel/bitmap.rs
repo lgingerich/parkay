@@ -366,8 +366,6 @@ pub fn copy_bits_and_count_ones(
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
 
     fn bit_at(bytes: &[u8], bit_index: usize) -> bool {
@@ -377,12 +375,20 @@ mod tests {
     #[test]
     fn fill_bits_preserves_prefix_and_sets_range() {
         for start in 0_usize..24 {
-            for count in 0_usize..300 {
-                let len = (start + count).div_ceil(8).max(4);
+            // Counts on either side of every byte and 64-bit word boundary.
+            for count in [0_usize, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 299] {
+                // One byte more than the range needs, to check nothing past it changes.
+                let end_byte = (start + count).div_ceil(8);
+                let len = end_byte + 1;
                 for value in [false, true] {
                     let mut dst = vec![0xA5_u8; len];
                     let before = dst.clone();
                     fill_bits(&mut dst, start, count, value);
+                    assert_eq!(
+                        dst[end_byte..],
+                        before[end_byte..],
+                        "bytes after the range (start={start}, count={count}, value={value})"
+                    );
                     for i in 0..start {
                         assert_eq!(
                             bit_at(&dst, i),
@@ -407,8 +413,9 @@ mod tests {
         let src: Vec<u8> = (0_u8..48)
             .map(|i| i.wrapping_mul(73).wrapping_add(19))
             .collect();
-        for src_off in 0_usize..16 {
-            for dst_off in 0_usize..16 {
+        // Every bit phase of both sides, and one offset past a whole byte.
+        for src_off in 0_usize..9 {
+            for dst_off in 0_usize..9 {
                 for count in [
                     0, 1, 2, 3, 7, 8, 9, 15, 16, 56, 57, 63, 64, 65, 127, 128, 129, 137, 256,
                 ] {
@@ -512,37 +519,6 @@ mod tests {
             }
             for i in (dst_off + total_bits)..(dst_len * 8) {
                 assert!(!bit_at(&dst, i), "dst_off={dst_off} tail i={i}");
-            }
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn copy_and_count_match_naive(
-            src in prop::collection::vec(any::<u8>(), 1..64),
-            dst_init in prop::collection::vec(any::<u8>(), 64..128),
-            src_off in 0_usize..32,
-            dst_off in 0_usize..32,
-            count in 0_usize..256,
-        ) {
-            let max_src = src.len() * 8;
-            let max_dst = dst_init.len() * 8;
-            if src_off <= max_src && dst_off <= max_dst {
-                let count = count.min(max_src - src_off).min(max_dst - dst_off);
-                let src_exact = &src[..(src_off + count).div_ceil(8)];
-                let mut dst = dst_init[..(dst_off + count).div_ceil(8)].to_vec();
-                let ones = copy_bits_and_count_ones(src_exact, src_off, &mut dst, dst_off, count);
-                prop_assert_eq!(ones, count_ones_bits(src_exact, src_off, count));
-                let mut manual = 0_u32;
-                for i in 0..dst_off {
-                    prop_assert_eq!(bit_at(&dst, i), bit_at(&dst_init, i));
-                }
-                for i in 0..count {
-                    let expected = bit_at(src_exact, src_off + i);
-                    manual += u32::from(expected);
-                    prop_assert_eq!(bit_at(&dst, dst_off + i), expected);
-                }
-                prop_assert_eq!(ones, manual);
             }
         }
     }

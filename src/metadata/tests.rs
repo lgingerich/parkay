@@ -190,33 +190,33 @@ fn everything(metadata: &Metadata) -> Request<'static> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn tail_shorter_than_the_trailer_asks_for_the_last_eight_bytes() {
+fn tail_that_is_too_short_asks_for_exactly_the_missing_bytes() {
     let tail = tail_of(&footer_bytes(simple_fields()));
-    for supplied in [0, 1, 7] {
-        let short = &tail[tail.len() - supplied..];
-        let Opened::MissingBytes { start, end } =
-            open(short, FILE_SIZE, &Limits::new(), None).unwrap()
-        else {
-            panic!("a tail of {supplied} bytes cannot hold the trailer");
-        };
-        assert_eq!(start, FILE_SIZE - 8);
-        assert_eq!(end, FILE_SIZE - supplied as u64);
-    }
-}
-
-#[test]
-fn tail_without_the_whole_footer_asks_for_exactly_the_missing_bytes() {
-    let footer = footer_bytes(simple_fields());
-    let tail = tail_of(&footer);
-    for supplied in [8, 9, tail.len() - 1] {
+    // Without the whole trailer the footer's size is unknown, so only the trailer is
+    // asked for. With it, the whole footer is.
+    let trailer_start = FILE_SIZE - 8;
+    let footer_start = FILE_SIZE - tail.len() as u64;
+    let cases = [
+        (0, trailer_start),
+        (1, trailer_start),
+        (7, trailer_start),
+        (8, footer_start),
+        (9, footer_start),
+        (tail.len() - 1, footer_start),
+    ];
+    for (supplied, expected_start) in cases {
         let short = &tail[tail.len() - supplied..];
         let Opened::MissingBytes { start, end } =
             open(short, FILE_SIZE, &Limits::new(), None).unwrap()
         else {
             panic!("a tail of {supplied} bytes does not hold the footer");
         };
-        assert_eq!(start, FILE_SIZE - tail.len() as u64);
-        assert_eq!(end, FILE_SIZE - supplied as u64);
+        assert_eq!(start, expected_start, "{supplied} bytes supplied");
+        assert_eq!(
+            end,
+            FILE_SIZE - supplied as u64,
+            "{supplied} bytes supplied"
+        );
     }
 }
 
@@ -309,7 +309,7 @@ fn empty_footer_is_a_thrift_error_at_the_footer_offset() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn file_level_facts_are_read() {
+fn file_level_facts_are_read_and_the_optional_ones_may_be_absent() {
     let mut fields = simple_fields();
     fields.push((
         7,
@@ -342,36 +342,29 @@ fn file_level_facts_are_read() {
     let column_orders: Vec<_> = metadata.column_orders().unwrap().unwrap().collect();
     let expected = [Ok(ColumnOrder::TypeDefined), Ok(ColumnOrder::Ieee754Total)];
     assert_eq!(column_orders, expected);
-}
 
-#[test]
-fn key_value_pairs_are_read_in_order() {
-    let mut fields = simple_fields();
-    fields.insert(
-        4,
-        (
-            5,
-            structs(vec![
-                Value::Struct(vec![(1, text("k1")), (2, text("v1"))]),
-                Value::Struct(vec![(1, text("k2"))]),
-            ]),
-        ),
-    );
-    let (metadata, _) = opened(fields);
-    let pairs: Vec<_> = metadata
-        .key_value_metadata()
-        .map(|pair| pair.unwrap())
-        .map(|pair| (pair.key(), pair.value()))
-        .collect();
-    assert_eq!(pairs, [("k1", Some("v1")), ("k2", None)]);
-}
+    // The other order this reader knows, and one it does not.
+    let mut other_orders = simple_fields();
+    other_orders.push((
+        7,
+        structs(vec![
+            Value::Struct(vec![(9, Value::Struct(vec![]))]),
+            Value::Struct(vec![(3, Value::Struct(vec![]))]),
+        ]),
+    ));
+    let (reordered, _) = opened(other_orders);
+    let found: Vec<_> = reordered.column_orders().unwrap().unwrap().collect();
+    let other_expected = [
+        Ok(ColumnOrder::Unrecognized),
+        Ok(ColumnOrder::Int96Timestamp),
+    ];
+    assert_eq!(found, other_expected);
 
-#[test]
-fn a_file_without_optional_facts_has_none() {
-    let (metadata, _) = opened(without_field(simple_fields(), 6));
-    assert_eq!(metadata.created_by(), Ok(None));
-    assert!(metadata.column_orders().unwrap().is_none());
-    assert_eq!(metadata.key_value_metadata().count(), 0);
+    // A file without the optional facts has none.
+    let (bare, _) = opened(without_field(simple_fields(), 6));
+    assert_eq!(bare.created_by(), Ok(None));
+    assert!(bare.column_orders().unwrap().is_none());
+    assert_eq!(bare.key_value_metadata().count(), 0);
 }
 
 #[test]
@@ -525,25 +518,6 @@ fn a_writer_name_that_is_not_utf8_is_reported_when_it_is_read() {
 }
 
 #[test]
-fn an_order_this_reader_does_not_know_is_unrecognized() {
-    let mut fields = simple_fields();
-    fields.push((
-        7,
-        structs(vec![
-            Value::Struct(vec![(9, Value::Struct(vec![]))]),
-            Value::Struct(vec![(3, Value::Struct(vec![]))]),
-        ]),
-    ));
-    let (metadata, _) = opened(fields);
-    let column_orders: Vec<_> = metadata.column_orders().unwrap().unwrap().collect();
-    let expected = [
-        Ok(ColumnOrder::Unrecognized),
-        Ok(ColumnOrder::Int96Timestamp),
-    ];
-    assert_eq!(column_orders, expected);
-}
-
-#[test]
 fn negative_counts_are_invalid() {
     assert!(matches!(
         footer_error(with_field(simple_fields(), 3, Value::I64(-1))),
@@ -596,30 +570,35 @@ fn a_row_group_needs_its_required_fields() {
 }
 
 #[test]
-fn a_malformed_key_value_pair_is_reported_when_it_is_read() {
+fn key_value_pairs_are_read_in_order_up_to_a_malformed_one() {
     let mut fields = simple_fields();
     fields.insert(
         4,
         (
             5,
             structs(vec![
-                Value::Struct(vec![(1, text("good"))]),
+                Value::Struct(vec![(1, text("k1")), (2, text("v1"))]),
+                Value::Struct(vec![(1, text("k2"))]),
                 Value::Struct(vec![(2, text("a value with no key"))]),
                 Value::Struct(vec![(1, text("never reached"))]),
             ]),
         ),
     );
+    // Opening does not look at the pairs. Reading them does, and stops at the bad one.
     let (metadata, _) = opened(fields);
-    let pairs: Vec<_> = metadata.key_value_metadata().collect();
-    assert_eq!(pairs.len(), 2);
-    assert_eq!(pairs[0].unwrap().key(), "good");
-    assert_eq!(
-        pairs[1],
+    let pairs: Vec<_> = metadata
+        .key_value_metadata()
+        .map(|pair| pair.map(|pair| (pair.key(), pair.value())))
+        .collect();
+    let expected = [
+        Ok(("k1", Some("v1"))),
+        Ok(("k2", None)),
         Err(FooterError::MissingField {
             structure: Structure::KeyValue,
-            field: 1
-        })
-    );
+            field: 1,
+        }),
+    ];
+    assert_eq!(pairs, expected);
 }
 
 // ---------------------------------------------------------------------------
@@ -660,7 +639,7 @@ fn nested_schema() -> Schema {
 }
 
 #[test]
-fn a_nested_schema_has_a_root_and_leaf_columns() {
+fn a_nested_schema_has_a_root_and_leaf_columns_with_levels() {
     let schema = nested_schema();
     assert_eq!((schema.node_count(), schema.column_count()), (6, 3));
     assert!(schema.node(6).is_none());
@@ -687,11 +666,7 @@ fn a_nested_schema_has_a_root_and_leaf_columns() {
     ];
     assert_eq!(columns, expected);
     assert_eq!(schema.column(1).unwrap().parent().unwrap().name(), "list");
-}
 
-#[test]
-fn a_nested_schema_has_levels() {
-    let schema = nested_schema();
     let levels: Vec<_> = (0..3)
         .map(|column| schema.column(column).unwrap())
         .map(|column| {
@@ -702,12 +677,12 @@ fn a_nested_schema_has_levels() {
             )
         })
         .collect();
-    let expected = [
+    let expected_levels = [
         (Repetition::Required, 0, 0),
         (Repetition::Optional, 3, 1),
         (Repetition::Repeated, 1, 1),
     ];
-    assert_eq!(levels, expected);
+    assert_eq!(levels, expected_levels);
 }
 
 #[test]
@@ -1150,14 +1125,8 @@ fn locations_are_extracted_for_every_chunk() {
     let encodings = [Encoding::Plain, Encoding::Rle, Encoding::RleDictionary]
         .map(|encoding| location.encodings().contains(encoding));
     assert_eq!(encodings, [true, true, false]);
-}
 
-#[test]
-fn facts_outside_the_request_are_absent() {
-    let (metadata, _) = opened(simple_fields());
-    let mut facts = ChunkFacts::new();
-    let request = Request::new(Columns::All, 0..2).with_location();
-    metadata.extract(&request, &mut facts).unwrap();
+    // Facts outside the request are absent.
     assert!(facts.location(slot(2, 0)).is_none());
     assert!(facts.location(slot(0, 2)).is_none());
     assert!(
@@ -1196,7 +1165,7 @@ fn statistics_are_extracted_with_their_bounds_in_the_footer() {
 }
 
 #[test]
-fn the_older_bounds_are_used_when_there_are_no_newer_ones() {
+fn the_older_bounds_are_used_only_when_there_are_no_newer_ones() {
     let old_only = statistics_fields()
         .into_iter()
         .filter(|(id, _)| matches!(id, 1 | 2))
@@ -1207,18 +1176,15 @@ fn the_older_bounds_are_used_when_there_are_no_newer_ones() {
     assert_eq!(statistics.max(&metadata), Some(&[9, 9][..]));
     assert_eq!(statistics.null_count(), None);
     assert_eq!(statistics.min_is_exact(), None);
-}
 
-#[test]
-fn the_older_bounds_are_not_used_beside_a_newer_one() {
     let one_newer = statistics_fields()
         .into_iter()
         .filter(|(id, _)| matches!(id, 1 | 2 | 5))
         .collect();
-    let (metadata, statistics) = statistics_of(one_newer);
-    assert!(!statistics.bounds_are_deprecated());
-    assert_eq!(statistics.min(&metadata), None);
-    assert_eq!(statistics.max(&metadata), Some(&[7, 0, 0, 0][..]));
+    let (newer_metadata, newer) = statistics_of(one_newer);
+    assert!(!newer.bounds_are_deprecated());
+    assert_eq!(newer.min(&newer_metadata), None);
+    assert_eq!(newer.max(&newer_metadata), Some(&[7, 0, 0, 0][..]));
 }
 
 #[test]
@@ -1292,19 +1258,26 @@ fn only_the_requested_columns_and_row_groups_are_extracted() {
 }
 
 #[test]
-fn a_request_outside_the_file_is_an_error() {
+fn a_request_outside_the_file_is_an_error_and_leaves_no_facts() {
     let (metadata, _) = opened(simple_fields());
     let mut facts = ChunkFacts::new();
+    // Each bad request follows a good one, whose facts must not outlive the error.
+    let mut rejected = |request: &Request<'_>| {
+        let good = Request::new(Columns::All, 0..2).with_location();
+        metadata.extract(&good, &mut facts).unwrap();
+        assert!(facts.location(slot(0, 0)).is_some());
+        let error = metadata.extract(request, &mut facts).unwrap_err();
+        assert_eq!((facts.row_group_count(), facts.column_count()), (0, 0));
+        assert!(facts.location(slot(0, 0)).is_none());
+        error
+    };
     assert_eq!(
-        metadata.extract(
-            &Request::new(Columns::All, 1..3).with_location(),
-            &mut facts
-        ),
-        Err(ExtractError::RowGroups {
+        rejected(&Request::new(Columns::All, 1..3).with_location()),
+        ExtractError::RowGroups {
             start: 1,
             end: 3,
             count: 2
-        })
+        }
     );
     #[expect(
         clippy::reversed_empty_ranges,
@@ -1312,18 +1285,15 @@ fn a_request_outside_the_file_is_an_error() {
     )]
     let backwards = Request::new(Columns::All, 2..1).with_location();
     assert!(matches!(
-        metadata.extract(&backwards, &mut facts),
-        Err(ExtractError::RowGroups { .. })
+        rejected(&backwards),
+        ExtractError::RowGroups { .. }
     ));
     assert_eq!(
-        metadata.extract(
-            &Request::new(Columns::Indices(&[0, 2]), 0..1).with_location(),
-            &mut facts
-        ),
-        Err(ExtractError::Column {
+        rejected(&Request::new(Columns::Indices(&[0, 2]), 0..1).with_location()),
+        ExtractError::Column {
             column: 2,
             count: 2
-        })
+        }
     );
 }
 
@@ -1481,6 +1451,18 @@ fn data_page_encodings_leave_out_other_pages() {
     entries.resize(20, page_encoding_stats(2, 2, 1));
     let long = one_chunk(with_encoding_stats(entries));
     assert_eq!(data_page_encodings_of(&long), Some([true, false, false]));
+    // An entry with its fields out of order and a field of a later format.
+    let entry = Value::Struct(vec![
+        (3, Value::I32(1)),
+        (2, Value::I32(8)),
+        (1, Value::I32(3)),
+        (9, text("a field of a later format")),
+    ]);
+    let reordered = one_chunk(with_encoding_stats(vec![entry]));
+    assert_eq!(
+        data_page_encodings_of(&reordered),
+        Some([false, false, true])
+    );
 }
 
 #[test]
@@ -1578,21 +1560,6 @@ fn malformed_encoding_stats_fail_only_the_requests_that_read_them() {
             ..
         }
     ));
-}
-
-#[test]
-fn unknown_and_reordered_fields_of_encoding_stats_are_handled() {
-    let entry = Value::Struct(vec![
-        (3, Value::I32(1)),
-        (2, Value::I32(8)),
-        (1, Value::I32(3)),
-        (9, text("a field of a later format")),
-    ]);
-    let metadata = one_chunk(with_encoding_stats(vec![entry]));
-    assert_eq!(
-        data_page_encodings_of(&metadata),
-        Some([false, false, true])
-    );
 }
 
 #[test]
@@ -1947,8 +1914,51 @@ fn footer_of(file: &[u8]) -> Option<&[u8]> {
     rest.get(rest.len().checked_sub(size as usize)?..)
 }
 
+/// Opens `file` again with the schema its first opening decoded, and checks that the
+/// schema is recognized and everything else comes out the same.
+fn assert_opens_the_same_with_its_schema_supplied(
+    name: &str,
+    file: &[u8],
+    metadata: &Metadata,
+    schema: &Schema,
+) {
+    let Opened::File {
+        metadata: again,
+        schema: decoded,
+    } = open(file, file.len() as u64, &Limits::new(), Some(schema)).unwrap()
+    else {
+        panic!("{name}: the whole file was supplied");
+    };
+    // Every real writer puts the version and then the schema first, so the schema is
+    // always recognized.
+    assert!(decoded.is_none(), "{name}: schema decoded again");
+    assert_eq!(again.version(), metadata.version(), "{name}");
+    assert_eq!(again.row_count(), metadata.row_count(), "{name}");
+    assert_eq!(again.column_count(), metadata.column_count(), "{name}");
+    assert_eq!(
+        again.row_group_count(),
+        metadata.row_group_count(),
+        "{name}"
+    );
+    assert_eq!(again.created_by(), metadata.created_by(), "{name}");
+    let (mut first, mut second) = (ChunkFacts::new(), ChunkFacts::new());
+    let ours = metadata.extract(&everything(metadata), &mut first);
+    assert_eq!(
+        again.extract(&everything(&again), &mut second),
+        ours,
+        "{name}"
+    );
+    for row_group in 0..first.row_group_count() {
+        for column in 0..first.column_count() {
+            let slot = slot(row_group, column);
+            assert_eq!(first.location(slot), second.location(slot), "{name}");
+            assert_eq!(first.statistics(slot), second.statistics(slot), "{name}");
+        }
+    }
+}
+
 #[test]
-fn every_parquet_testing_file_matches_arrow_rs() {
+fn every_parquet_testing_file_matches_arrow_rs_with_and_without_its_schema_supplied() {
     let mut compared = 0;
     let mut rejected_by_us = Vec::new();
     for (name, file) in parquet_testing_files() {
@@ -1956,9 +1966,11 @@ fn every_parquet_testing_file_matches_arrow_rs() {
         let ours = open(&file, file_size, &Limits::new(), None);
         let theirs = footer_of(&file).map(ParquetMetaDataReader::decode_metadata);
         let Some(Ok(arrow)) = theirs else {
-            // A file arrow-rs cannot read: we must only not panic, here or in extraction.
-            if let Ok(Opened::File { metadata, .. }) = ours {
-                let _ = metadata.extract(&everything(&metadata), &mut ChunkFacts::new());
+            // A file arrow-rs cannot read: we must only not panic, here or in extraction,
+            // and must open it the same both ways.
+            if let Ok(Opened::File { metadata, schema }) = ours {
+                let schema = schema.unwrap();
+                assert_opens_the_same_with_its_schema_supplied(&name, &file, &metadata, &schema);
             }
             continue;
         };
@@ -1998,6 +2010,7 @@ fn every_parquet_testing_file_matches_arrow_rs() {
         );
         assert_schema_matches(&name, &schema, &arrow);
         assert_chunks_match(&name, &metadata, &schema, &arrow);
+        assert_opens_the_same_with_its_schema_supplied(&name, &file, &metadata, &schema);
         compared += 1;
     }
     // Files arrow-rs reads and we do not: only the ones with encrypted columns, which
@@ -2009,81 +2022,6 @@ fn every_parquet_testing_file_matches_arrow_rs() {
         );
     }
     assert!(compared > 50, "compared {compared} files");
-}
-
-#[test]
-fn written_files_of_many_row_groups_match_arrow_rs() {
-    // The files of parquet-testing have few row groups. These have enough for column
-    // chunks to be passed over by comparing them with earlier ones: chunks that differ
-    // only in their offsets, chunks of random data, and chunks that change shape in
-    // every row group.
-    let files = [
-        ("uniform", corpus::uniform_file(12, 9)),
-        ("varied", corpus::varied_file(18, 14)),
-        ("alternating", corpus::alternating_file(6, 9)),
-    ];
-    for (name, file) in files {
-        let arrow = ParquetMetaDataReader::decode_metadata(footer_of(&file).unwrap()).unwrap();
-        let file_size = file.len() as u64;
-        let Opened::File { metadata, schema } =
-            open(&file, file_size, &Limits::new(), None).unwrap()
-        else {
-            panic!("{name}: the whole file was supplied");
-        };
-        let schema = schema.unwrap();
-        assert_eq!(
-            metadata.row_group_count() as usize,
-            arrow.num_row_groups(),
-            "{name}: row groups"
-        );
-        assert_schema_matches(name, &schema, &arrow);
-        assert_chunks_match(name, &metadata, &schema, &arrow);
-    }
-}
-
-#[test]
-fn every_parquet_testing_file_opens_the_same_with_its_own_schema_supplied() {
-    for (name, file) in parquet_testing_files() {
-        let file_size = file.len() as u64;
-        let Ok(Opened::File { metadata, schema }) = open(&file, file_size, &Limits::new(), None)
-        else {
-            continue;
-        };
-        let schema = schema.unwrap();
-        let Opened::File {
-            metadata: again,
-            schema: decoded,
-        } = open(&file, file_size, &Limits::new(), Some(&schema)).unwrap()
-        else {
-            panic!("{name}: the whole file was supplied");
-        };
-        // Every real writer puts the version and then the schema first, so the schema is
-        // always recognized.
-        assert!(decoded.is_none(), "{name}: schema decoded again");
-        assert_eq!(again.version(), metadata.version(), "{name}");
-        assert_eq!(again.row_count(), metadata.row_count(), "{name}");
-        assert_eq!(again.column_count(), metadata.column_count(), "{name}");
-        assert_eq!(
-            again.row_group_count(),
-            metadata.row_group_count(),
-            "{name}"
-        );
-        assert_eq!(again.created_by(), metadata.created_by(), "{name}");
-        let (mut first, mut second) = (ChunkFacts::new(), ChunkFacts::new());
-        let ours = metadata.extract(&everything(&metadata), &mut first);
-        assert_eq!(
-            again.extract(&everything(&again), &mut second),
-            ours,
-            "{name}"
-        );
-        for row_group in 0..first.row_group_count() {
-            for column in 0..first.column_count() {
-                let slot = slot(row_group, column);
-                assert_eq!(first.location(slot), second.location(slot), "{name}");
-                assert_eq!(first.statistics(slot), second.statistics(slot), "{name}");
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2149,22 +2087,19 @@ fn passed_over(chunks: &[Value]) -> Templates {
 }
 
 #[test]
-fn chunks_that_differ_only_in_values_are_passed_over_by_comparing() {
-    let chunks = [
+fn chunks_that_differ_only_in_values_and_their_lengths_are_passed_over_by_comparing() {
+    let same_lengths = [
         chunk_bounded(100, b"aa"),
         chunk_bounded(150, b"zz"),
         chunk_bounded(200, b"mm"),
         chunk_bounded(250, b"qq"),
     ];
-    let templates = passed_over(&chunks);
-    assert_eq!(templates.hit_count(0), 3);
-    assert_eq!(templates.miss_count(0), 0);
-    assert_eq!(templates.variable_count(0), 0);
-}
+    let alike = passed_over(&same_lengths);
+    assert_eq!(alike.hit_count(0), 3);
+    assert_eq!(alike.miss_count(0), 0);
+    assert_eq!(alike.variable_count(0), 0);
 
-#[test]
-fn integers_and_binaries_of_other_lengths_still_match() {
-    let chunks = [
+    let other_lengths = [
         chunk_bounded(100, b"aa"),
         // A longer offset and longer bounds.
         chunk_bounded(1_000_000, b"a bound much longer than the first"),
@@ -2173,7 +2108,7 @@ fn integers_and_binaries_of_other_lengths_still_match() {
         // The longest offset there is, and bounds whose lengths take two bytes.
         chunk_bounded(i64::MAX, &[0xFF; 300]),
     ];
-    let templates = passed_over(&chunks);
+    let templates = passed_over(&other_lengths);
     assert_eq!(templates.hit_count(0), 3);
     assert_eq!(templates.miss_count(0), 0);
     // The template has learned that the offset and the two bounds vary in length.
@@ -2288,7 +2223,7 @@ fn passed_over_in_pairs(chunks: &[Value]) -> Templates {
 }
 
 #[test]
-fn a_column_that_never_matches_gets_no_second_template_unless_matches_pay_for_it() {
+fn a_column_that_never_matches_gets_no_second_template_and_is_parsed_from_then_on() {
     // One column alone, with other fields in every row group. Its first template is
     // paid for by the grant; nothing ever matches, so nothing pays for another.
     let chunks: Vec<Value> = (0..8)
@@ -2300,10 +2235,23 @@ fn a_column_that_never_matches_gets_no_second_template_unless_matches_pay_for_it
             }
         })
         .collect();
-    let templates = passed_over(&chunks);
-    assert_eq!(templates.hit_count(0), 0);
+    let passed = passed_over(&chunks);
+    assert_eq!(passed.hit_count(0), 0);
+    assert_eq!(passed.miss_count(0), 1);
+    assert!(!passed.has_template(0));
+
+    // Located a row group at a time, as opening a file does, the same chunks leave
+    // nothing to compare with after the second, so the rest are parsed.
+    let (bytes, bounds) = laid_out(&chunks);
+    let mut templates = Templates::new(1 << 20, 8);
+    for (row_group, bound) in bounds.windows(2).enumerate() {
+        let mut chunk_positions = [u32::MAX];
+        let end = templates.chunks_locate(&bytes, bound[0], &mut chunk_positions);
+        assert_eq!(end, Ok(bound[1]));
+        assert_eq!(chunk_positions, [u32::try_from(bound[0]).unwrap()]);
+        assert_eq!(templates.is_idle(), row_group >= 1);
+    }
     assert_eq!(templates.miss_count(0), 1);
-    assert!(!templates.has_template(0));
 }
 
 /// Ten row groups of two columns. The first column's chunks are alike, and its matches
@@ -2388,32 +2336,6 @@ fn the_last_row_group_gets_no_template() {
     assert_eq!(templates.miss_count(0), 1);
     // Nothing comes after the last chunk to be compared with it.
     assert!(!templates.has_template(0));
-}
-
-#[test]
-fn a_footer_in_which_nothing_matches_is_parsed_from_then_on() {
-    // One column whose chunk has other fields in every row group.
-    let chunks: Vec<Value> = (0..6)
-        .map(|index| {
-            if index % 2 == 0 {
-                chunk_bounded(100, b"aa")
-            } else {
-                chunk_with_dictionary(100)
-            }
-        })
-        .collect();
-    let (bytes, bounds) = laid_out(&chunks);
-    let mut templates = Templates::new(1 << 20, 6);
-    for (row_group, bound) in bounds.windows(2).enumerate() {
-        let mut chunk_positions = [u32::MAX];
-        let end = templates.chunks_locate(&bytes, bound[0], &mut chunk_positions);
-        assert_eq!(end, Ok(bound[1]));
-        assert_eq!(chunk_positions, [u32::try_from(bound[0]).unwrap()]);
-        // The second chunk did not match the first, and no match has paid for another
-        // template: there is nothing left to compare with.
-        assert_eq!(templates.is_idle(), row_group >= 1);
-    }
-    assert_eq!(templates.miss_count(0), 1);
 }
 
 #[test]
@@ -2507,25 +2429,48 @@ fn passed(file: &[u8]) -> Passed {
     panic!("the footer has no row groups");
 }
 
+/// Checks a written file against arrow-rs, and returns how its chunks are passed over.
+fn written_file_matches_arrow_rs(name: &str, file: &[u8]) -> Passed {
+    let arrow = ParquetMetaDataReader::decode_metadata(footer_of(file).unwrap()).unwrap();
+    let Opened::File { metadata, schema } =
+        open(file, file.len() as u64, &Limits::new(), None).unwrap()
+    else {
+        panic!("{name}: the whole file was supplied");
+    };
+    let schema = schema.unwrap();
+    assert_eq!(
+        metadata.row_group_count() as usize,
+        arrow.num_row_groups(),
+        "{name}: row groups"
+    );
+    assert_schema_matches(name, &schema, &arrow);
+    assert_chunks_match(name, &metadata, &schema, &arrow);
+    passed(file)
+}
+
 #[test]
-fn written_row_groups_are_passed_over_by_comparing() {
+fn written_files_of_many_row_groups_match_arrow_rs_and_are_passed_over_by_comparing() {
+    // The files of parquet-testing have few row groups. These have enough for column
+    // chunks to be passed over by comparing them with earlier ones.
+    //
     // Row groups that differ only in their file offsets, as arrow-rs writes them. An
     // offset grows by a byte now and then, which the templates learn to step over.
-    let alike = passed(&corpus::uniform_file(20, 40));
+    let alike = written_file_matches_arrow_rs("uniform", &corpus::uniform_file(20, 40));
     assert_eq!(alike.hits, alike.later_chunks);
     assert_eq!(alike.misses, 0);
     assert!(alike.stepped * 10 <= alike.later_chunks);
     // Random values, strings of random lengths, and random nulls change the lengths of
     // integers and of bounds from one row group to the next, and nothing else. The
     // templates learn which, so few chunks need comparing twice.
-    let varied = passed(&corpus::varied_file(30, 40));
+    let varied = written_file_matches_arrow_rs("varied", &corpus::varied_file(30, 40));
     assert_eq!(varied.hits, varied.later_chunks);
     assert_eq!(varied.misses, 0);
     assert!(varied.stepped * 10 <= varied.later_chunks);
     // Chunks with other fields in every row group never match. Each column gets one
     // template, is compared with it once, and is then left alone, however many row
     // groups follow.
-    let alternating = passed(&corpus::alternating_file(10, 100));
+    let alternating =
+        written_file_matches_arrow_rs("alternating", &corpus::alternating_file(10, 100));
     assert_eq!(alternating.hits, 0);
     assert_eq!(alternating.misses, 10);
     assert_eq!(alternating.stepped, 0);
@@ -2750,36 +2695,6 @@ proptest! {
     }
 
     #[test]
-    fn arbitrary_tails_never_panic(
-        tail in prop::collection::vec(any::<u8>(), 0..300),
-        extra in 0_u64..1000,
-    ) {
-        let file_size = tail.len() as u64 + extra;
-        if let Ok(Opened::File { metadata, .. }) = open(&tail, file_size, &Limits::new(), None) {
-            let _ = metadata.extract(&everything(&metadata), &mut ChunkFacts::new());
-            for pair in metadata.key_value_metadata() {
-                let _ = pair;
-            }
-        }
-    }
-
-    #[test]
-    fn arbitrary_footers_never_panic(footer in prop::collection::vec(any::<u8>(), 0..300)) {
-        if let Ok(Opened::File { metadata, schema }) = open_footer(&footer) {
-            let _ = metadata.extract(&everything(&metadata), &mut ChunkFacts::new());
-            for pair in metadata.key_value_metadata() {
-                let _ = pair;
-            }
-            if let Some(schema) = schema {
-                for index in 0..schema.node_count() {
-                    let node = schema.node(index).unwrap();
-                    drop((node.name(), node.path(), node.logical_type()));
-                }
-            }
-        }
-    }
-
-    #[test]
     fn a_damaged_real_footer_never_panics(
         position in any::<prop::sample::Index>(),
         byte in any::<u8>(),
@@ -2790,8 +2705,17 @@ proptest! {
         let mut damaged = footer.clone();
         damaged[position.index(footer.len())] = byte;
         for candidate in [&damaged[..], &footer[..cut.index(footer.len())]] {
-            if let Ok(Opened::File { metadata, .. }) = open_footer(candidate) {
+            if let Ok(Opened::File { metadata, schema }) = open_footer(candidate) {
                 let _ = metadata.extract(&everything(&metadata), &mut ChunkFacts::new());
+                for pair in metadata.key_value_metadata() {
+                    let _ = pair;
+                }
+                if let Some(schema) = schema {
+                    for index in 0..schema.node_count() {
+                        let node = schema.node(index).unwrap();
+                        drop((node.name(), node.path(), node.logical_type()));
+                    }
+                }
             }
         }
     }

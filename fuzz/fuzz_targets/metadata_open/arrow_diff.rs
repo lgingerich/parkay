@@ -1,8 +1,8 @@
 //! parkay's footer decoding against arrow-rs 60.1's: when both accept a footer, they
 //! must agree on what it says.
 //!
-//! The input is a selector byte, which is ignored so the seeds are shared with the
-//! other targets, and then a footer.
+//! The footer is opened here on its own, as part of a file of the largest size there
+//! is, so that the comparison does not depend on the file size the selector picked.
 //!
 //! The two readers are compared only where their rules are the same:
 //! - Only footers whose field ids ascend in every structure are compared. parkay
@@ -17,15 +17,10 @@
 //!   its width inside a chunk; arrow-rs decodes the chunk and loses its place. See
 //!   `common::walk`.
 
-#![no_main]
-
-mod common;
-
-use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
 use parkay::metadata::{
-    ChunkFacts, ChunkSlot, ColumnOrder, Columns, CompressionCodec, Encoding, LogicalType, Metadata,
-    Opened, PhysicalType, Repetition, Request, Statistics, TimeUnit, open,
+    ChunkFacts, ChunkSlot, ColumnOrder, Columns, CompressionCodec, Encoding, Location, LogicalType,
+    Metadata, Opened, PhysicalType, Repetition, Request, Schema, Statistics, TimeUnit, open,
 };
 use parkay::thrift::{CompactReader, ElementType};
 use parquet::basic::{
@@ -33,9 +28,13 @@ use parquet::basic::{
     Encoding as ArrowEncoding, LogicalType as ArrowLogicalType, Repetition as ArrowRepetition,
     TimeUnit as ArrowTimeUnit, Type as ArrowType,
 };
-use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::metadata::{
+    ColumnChunkMetaData, FileMetaData, ParquetMetaData, ParquetMetaDataReader,
+};
 use parquet::file::statistics::Statistics as ArrowStatistics;
 use parquet::schema::types::Type as ArrowSchemaType;
+
+use crate::common;
 
 fn arrow_type(physical_type: PhysicalType) -> ArrowType {
     match physical_type {
@@ -355,16 +354,72 @@ fn assert_statistics_eq(
     }
 }
 
-fuzz_target!(|data: &[u8]| {
-    let Some((_, footer)) = data.split_first() else {
-        return;
-    };
-    let Some(tail) = common::footer_tail(footer) else {
-        return;
-    };
+fn assert_location_eq(ours: &Location, theirs: &ColumnChunkMetaData, slot: ChunkSlot) {
+    let ChunkSlot { row_group, column } = slot;
+    let ours_values = [
+        ours.value_count(),
+        ours.compressed_size(),
+        ours.uncompressed_size(),
+        ours.data_page_offset(),
+    ]
+    .map(|value| i64::try_from(value).ok());
+    let theirs_values = [
+        theirs.num_values(),
+        theirs.compressed_size(),
+        theirs.uncompressed_size(),
+        theirs.data_page_offset(),
+    ]
+    .map(Some);
+    assert_eq!(
+        ours_values, theirs_values,
+        "row group {row_group}, column {column}"
+    );
+    assert_eq!(
+        ours.dictionary_page_offset()
+            .map(|offset| i64::try_from(offset).ok()),
+        theirs.dictionary_page_offset().map(Some),
+        "row group {row_group}, column {column} dictionary_page_offset"
+    );
+    assert_eq!(
+        arrow_codec(ours.codec()),
+        theirs.compression_codec(),
+        "row group {row_group}, column {column} codec"
+    );
+    for (our_encoding, their_encoding) in ENCODINGS {
+        assert_eq!(
+            ours.encodings().contains(our_encoding),
+            theirs.encodings_mask().is_set(their_encoding),
+            "row group {row_group}, column {column} encoding {our_encoding:?}"
+        );
+    }
+}
+
+/// arrow-rs keeps the encoding statistics as the set of data page encodings.
+fn assert_page_encodings_eq(ours: &Location, theirs: &ColumnChunkMetaData, slot: ChunkSlot) {
+    let ChunkSlot { row_group, column } = slot;
+    let ours = ours.data_page_encodings();
+    let theirs = theirs.page_encoding_stats_mask();
+    assert_eq!(
+        ours.is_some(),
+        theirs.is_some(),
+        "row group {row_group}, column {column} has data page encodings"
+    );
+    if let (Some(ours), Some(theirs)) = (ours, theirs) {
+        for (our_encoding, their_encoding) in ENCODINGS {
+            assert_eq!(
+                ours.contains(our_encoding),
+                theirs.is_set(their_encoding),
+                "row group {row_group}, column {column} data page encoding {our_encoding:?}"
+            );
+        }
+    }
+}
+
+/// Compares what parkay and arrow-rs read from `footer`, whose file ends with `tail`.
+pub fn check(footer: &[u8], tail: &[u8]) {
     // Cover the full non-negative `i64` offset + size range without tripping file-size checks.
     let file_size = u64::MAX;
-    let Ok(Opened::File { metadata, schema }) = open(&tail, file_size, &Limits::new(), None) else {
+    let Ok(Opened::File { metadata, schema }) = open(tail, file_size, &Limits::new(), None) else {
         return;
     };
     if !common::fields_ascend(footer, ElementType::Struct)
@@ -377,9 +432,14 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let schema = schema.expect("no schema was supplied, so one was decoded");
-    let arrow_file = arrow.file_metadata();
+    check_file(&metadata, &schema, &arrow);
+    check_schema(&schema, arrow.file_metadata());
+    check_chunks(&metadata, &schema, &arrow);
+}
 
-    // File-level metadata.
+/// File-level metadata: counts, the writer's name, key-value pairs, and column orders.
+fn check_file(metadata: &Metadata, schema: &Schema, arrow: &ParquetMetaData) {
+    let arrow_file = arrow.file_metadata();
     assert_eq!(metadata.version(), arrow_file.version());
     assert_eq!(
         i64::try_from(metadata.row_count()).ok(),
@@ -419,7 +479,10 @@ fuzz_target!(|data: &[u8]| {
         });
         assert_eq!(ours_orders, theirs_orders);
     }
+}
 
+/// The schema: every node of the tree, then every leaf column.
+fn check_schema(schema: &Schema, arrow_file: &FileMetaData) {
     // Full schema tree (all nodes in depth-first pre-order).
     let mut arrow_nodes = Vec::new();
     collect_schema_nodes(arrow_file.schema(), &mut arrow_nodes);
@@ -472,8 +535,10 @@ fuzz_target!(|data: &[u8]| {
             theirs.max_rep_level()
         );
     }
+}
 
-    // Row groups and column chunks.
+/// Row groups and column chunks.
+fn check_chunks(metadata: &Metadata, schema: &Schema, arrow: &ParquetMetaData) {
     // Extract location and statistics separately so a rejected field in one (e.g., negative
     // distinct_count in statistics) does not skip checking the other.
     let mut locations = ChunkFacts::new();
@@ -516,64 +581,13 @@ fuzz_target!(|data: &[u8]| {
                 let ours = locations
                     .location(slot)
                     .expect("every chunk location was extracted");
-                let ours_values = [
-                    ours.value_count(),
-                    ours.compressed_size(),
-                    ours.uncompressed_size(),
-                    ours.data_page_offset(),
-                ]
-                .map(|value| i64::try_from(value).ok());
-                let theirs_values = [
-                    theirs.num_values(),
-                    theirs.compressed_size(),
-                    theirs.uncompressed_size(),
-                    theirs.data_page_offset(),
-                ]
-                .map(Some);
-                assert_eq!(
-                    ours_values, theirs_values,
-                    "row group {row_group}, column {column}"
-                );
-                assert_eq!(
-                    ours.dictionary_page_offset()
-                        .map(|offset| i64::try_from(offset).ok()),
-                    theirs.dictionary_page_offset().map(Some),
-                    "row group {row_group}, column {column} dictionary_page_offset"
-                );
-                assert_eq!(
-                    arrow_codec(ours.codec()),
-                    theirs.compression_codec(),
-                    "row group {row_group}, column {column} codec"
-                );
-                for (our_encoding, their_encoding) in ENCODINGS {
-                    assert_eq!(
-                        ours.encodings().contains(our_encoding),
-                        theirs.encodings_mask().is_set(their_encoding),
-                        "row group {row_group}, column {column} encoding {our_encoding:?}"
-                    );
-                }
+                assert_location_eq(ours, theirs, slot);
             }
             if has_page_encodings {
-                // arrow-rs keeps the encoding statistics as the set of data page encodings.
                 let ours = page_encodings
                     .location(slot)
-                    .expect("every chunk location was extracted")
-                    .data_page_encodings();
-                let theirs = theirs.page_encoding_stats_mask();
-                assert_eq!(
-                    ours.is_some(),
-                    theirs.is_some(),
-                    "row group {row_group}, column {column} has data page encodings"
-                );
-                if let (Some(ours), Some(theirs)) = (ours, theirs) {
-                    for (our_encoding, their_encoding) in ENCODINGS {
-                        assert_eq!(
-                            ours.contains(our_encoding),
-                            theirs.is_set(their_encoding),
-                            "row group {row_group}, column {column} data page encoding {our_encoding:?}"
-                        );
-                    }
-                }
+                    .expect("every chunk location was extracted");
+                assert_page_encodings_eq(ours, theirs, slot);
             }
             if has_statistics {
                 let ours = statistics
@@ -586,7 +600,7 @@ fuzz_target!(|data: &[u8]| {
                     .expect("a leaf has a physical type");
                 assert_statistics_eq(
                     ours,
-                    &metadata,
+                    metadata,
                     theirs.statistics(),
                     physical_type,
                     row_group,
@@ -595,4 +609,4 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
-});
+}

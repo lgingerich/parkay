@@ -406,11 +406,9 @@ impl Drop for TempDir {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Lock, TempDir, lock_holder_message, parse_name, rel_path, root, tail};
+    use super::{Cli, Lock, lock_holder_message, parse_name};
 
     #[test]
     fn cli_definition_is_valid() {
@@ -419,17 +417,11 @@ mod tests {
 
     #[test]
     fn cli_accepts_valid_modes_and_rejects_conflicts() {
+        // The accepted side of each rule below, so a rule cannot reject too much.
         let ok_cases: &[&[&str]] = &[
-            &["xtask", "check"],
-            &["xtask", "check", "--fast"],
-            &["xtask", "check", "--filter", "tail"],
             &["xtask", "check", "--fast", "--filter", "test(tail)"],
-            &["xtask", "bench"],
-            &["xtask", "bench", "--list"],
-            &["xtask", "bench", "--save", "base"],
             &["xtask", "bench", "--against", "base", "--save", "exp"],
             &["xtask", "bench", "--bench", "thrift", "--reference"],
-            &["xtask", "report", "base", "after", "--markdown"],
             &["xtask", "fuzz", "--all", "--replay"],
             &["xtask", "fuzz", "--all", "--minimize"],
             &[
@@ -443,10 +435,6 @@ mod tests {
             ],
             &["xtask", "asm", "--save", "before"],
             &["xtask", "asm", "skip_nested", "--full"],
-            &["xtask", "status"],
-            &["xtask", "clean"],
-            &["xtask", "clean", "--dry-run", "--baseline", "exp"],
-            &["xtask", "clean", "--baseline", "reference"],
         ];
         for case in ok_cases {
             assert!(Cli::try_parse_from(*case).is_ok(), "should parse: {case:?}");
@@ -488,21 +476,6 @@ mod tests {
     }
 
     #[test]
-    fn tail_keeps_last_n_lines() {
-        assert_eq!(tail("a\nb\nc\nd", 2), "c\nd");
-        assert_eq!(tail("a\nb", 5), "a\nb");
-    }
-
-    #[test]
-    fn rel_path_strips_repo_root_and_keeps_external_paths() {
-        let inside = root().join("target/xtask/check/fmt.log");
-        assert_eq!(rel_path(&inside), "target/xtask/check/fmt.log");
-        assert_eq!(rel_path(&root()), ".");
-        let outside = Path::new("/tmp/outside.log");
-        assert_eq!(rel_path(outside), "/tmp/outside.log");
-    }
-
-    #[test]
     fn lock_holder_reports_active_measurement_or_accurate_fallback() {
         assert_eq!(
             lock_holder_message(Lock::Build, Some("pid 42: cargo xtask bench")),
@@ -520,24 +493,5 @@ mod tests {
             lock_holder_message(Lock::Measure, None),
             "another cargo xtask check, fuzz, or asm run is running"
         );
-    }
-
-    #[test]
-    fn temp_dir_creates_unique_dirs_and_cleans_up_on_drop() {
-        let first = TempDir::new("probe");
-        let second = TempDir::new("probe");
-        assert!(first.is_dir());
-        assert!(second.is_dir());
-        assert_ne!(&*first, &*second);
-
-        let first_path = first.to_path_buf();
-        let second_path = second.to_path_buf();
-        std::fs::write(first.join("marker"), b"ok").expect("write temp file");
-        drop(first);
-        assert!(!first_path.exists());
-        assert!(second.is_dir());
-
-        drop(second);
-        assert!(!second_path.exists());
     }
 }

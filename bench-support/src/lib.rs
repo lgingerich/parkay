@@ -13,6 +13,13 @@ use std::path::Path;
 use fixtures::Fixture;
 pub use fixtures::footer_tail;
 
+/// An unoptimized build is a smoke test, not a measurement: `cargo xtask check` runs
+/// every benchmark once as a test, in a debug build. There the corpora keep every
+/// entry's shape at a fraction of its size, so a smoke test takes milliseconds instead
+/// of seconds. Every measuring profile (`bench`, `release`, `release-profiling`) builds
+/// without debug assertions and so uses full sizes.
+pub(crate) const SMOKE: bool = cfg!(debug_assertions);
+
 /// Name of the compute-bound control benchmark registered in every group.
 /// `xtask` uses this workload's drift to judge whether changes in the group are noise.
 pub const CONTROL_WORKLOAD: &str = "scan";

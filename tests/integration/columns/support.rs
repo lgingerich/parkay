@@ -15,10 +15,9 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::column::reader::get_typed_column_reader;
 use parquet::column::writer::ColumnWriterImpl;
 use parquet::data_type::{
-    AsBytes, BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FloatType, Int32Type,
-    Int64Type,
+    AsBytes, BoolType, ByteArray, ByteArrayType, DataType, DoubleType, Int32Type, Int64Type,
 };
-use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder};
+use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
@@ -33,6 +32,31 @@ pub(super) fn codecs() -> [Compression; 5] {
         Compression::LZ4,
     ]
 }
+
+/// The codec and page version pairs most tests write their files with. The reader treats
+/// every codec alike outside the one call that decompresses a page, and each codec has
+/// tests of its own (`one_reader_and_codecs_are_reused_across_different_codecs`,
+/// `a_page_that_does_not_decompress_is_an_error`, the `parquet-testing` files), so
+/// crossing every codec with both versions would only repeat the same paths. A test
+/// that does not depend on the codec at all takes the first two pairs: uncompressed
+/// version 1 pages and compressed version 2 pages.
+pub(super) fn configs() -> [(Compression, WriterVersion); 4] {
+    [
+        (Compression::UNCOMPRESSED, WriterVersion::PARQUET_1_0),
+        (Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+        (
+            Compression::ZSTD(ZstdLevel::default()),
+            WriterVersion::PARQUET_1_0,
+        ),
+        (Compression::LZ4_RAW, WriterVersion::PARQUET_2_0),
+    ]
+}
+
+/// Batch sizes for reading a chunk of 320-row pages: smaller than a page, exactly a
+/// page, several pages and part of another, and more than the chunk. A compressed page
+/// goes through the reader's scratch in the first and straight into the batch when the
+/// batch has room for all of it.
+const ROUND_TRIP_BATCH_ROW_COUNTS: [u32; 4] = [7, 320, 1000, 100_000];
 
 /// Properties for a file of small PLAIN pages, 320 rows each, compressed with
 /// `compression`.
@@ -61,10 +85,6 @@ impl ParquetScalar for i32 {
 
 impl ParquetScalar for i64 {
     type Data = Int64Type;
-}
-
-impl ParquetScalar for f32 {
-    type Data = FloatType;
 }
 
 impl ParquetScalar for f64 {
@@ -223,7 +243,7 @@ pub(super) fn sequence(count: usize, seed: u64) -> impl Iterator<Item = u64> {
 }
 
 /// The low half of a value of [`sequence`].
-pub(super) fn low_half(value: u64) -> u32 {
+fn low_half(value: u64) -> u32 {
     u32::try_from(value & u64::from(u32::MAX)).unwrap()
 }
 
@@ -293,7 +313,7 @@ fn read_offset(offsets: &[u8], idx: usize) -> usize {
 
 /// Unpacks `(batch, validity)` for `rows` fixed-width values into `Option<Vec<u8>>` per
 /// row, returning `(rows_out, null_count)`.
-pub(super) fn unpack_nullable_rows(
+fn unpack_nullable_rows(
     batch: &[u8],
     validity: &[u8],
     rows: usize,
@@ -781,12 +801,7 @@ impl<T: ParquetScalar + AsBytes> RoundTripRows for Vec<T> {
     fn assert_matches(&self, file: &[u8], chunk: &Chunk, column: &str, row_group: usize) {
         if chunk.value_size().is_none() {
             let expected: Vec<Vec<u8>> = self.iter().map(|v| v.as_bytes().to_vec()).collect();
-            assert_eq!(
-                arrow_byte_arrays_at(file, row_group, 0),
-                expected,
-                "{column}: arrow-rs"
-            );
-            for batch in [1, 7, 300, 320, 1000, 100_000] {
+            for batch in ROUND_TRIP_BATCH_ROW_COUNTS {
                 assert_eq!(
                     read_byte_array_chunk(file, chunk, batch, 1 << 20, ReadOptions::new()).unwrap(),
                     expected,
@@ -799,15 +814,7 @@ impl<T: ParquetScalar + AsBytes> RoundTripRows for Vec<T> {
             .iter()
             .flat_map(|value| value.as_bytes().to_vec())
             .collect();
-        assert_eq!(
-            arrow_values_at::<T::Data>(file, row_group, 0),
-            expected,
-            "{column}: arrow-rs"
-        );
-        // Batches smaller than a page, of exactly a page, of several pages, and of more
-        // than the chunk: a compressed page goes through the reader's scratch in the
-        // first and straight into the batch in the others (for slice-writing codecs).
-        for batch in [1, 7, 300, 320, 1000, 100_000] {
+        for batch in ROUND_TRIP_BATCH_ROW_COUNTS {
             assert_eq!(
                 read_chunk(file, chunk, batch).unwrap(),
                 expected,
@@ -830,12 +837,7 @@ impl<T: ParquetScalar + AsBytes> RoundTripRows for Vec<Option<T>> {
             .map(|opt| opt.as_ref().map(|value| value.as_bytes().to_vec()))
             .collect();
         let expected_nulls = u32::try_from(self.iter().filter(|v| v.is_none()).count()).unwrap();
-        assert_eq!(
-            arrow_nullable_at::<T::Data>(file, row_group, 0),
-            expected,
-            "{column}: arrow-rs row group {row_group}"
-        );
-        for batch in [1, 7, 13, 300, 320, 1000, 100_000] {
+        for batch in ROUND_TRIP_BATCH_ROW_COUNTS {
             let (got, nulls) = if chunk.value_size().is_none() {
                 read_nullable_byte_array_chunk(file, chunk, batch, 1 << 20, ReadOptions::new())
                     .unwrap()
@@ -855,7 +857,7 @@ impl<T: ParquetScalar + AsBytes> RoundTripRows for Vec<Option<T>> {
 }
 
 /// Writes `row_groups` (required or nullable), reads every chunk back with Parkay in
-/// batches of several sizes, and compares with both the written values and arrow-rs.
+/// batches of several sizes, and compares with the written values.
 pub(super) fn assert_round_trip<R: RoundTripRows>(
     column: &str,
     row_groups: &[R],

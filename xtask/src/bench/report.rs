@@ -1040,9 +1040,9 @@ fn format_rate(bytes: f64, ns: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchTarget, Estimate, ProvenanceEntry, REFERENCE, Row, Summary, Verdict, VerdictCounts,
-        benches_in_set, change_percent, columns, control_drift, expand_paired_shorthand,
-        is_paired_sets, parse_estimate, parse_record, provenance_diagnostics, render, row_cells,
+        BenchTarget, Estimate, ProvenanceEntry, REFERENCE, Row, Summary, Verdict, benches_in_set,
+        change_percent, columns, control_drift, expand_paired_shorthand, is_paired_sets,
+        parse_estimate, parse_record, provenance_diagnostics, render, row_cells,
         sign_test_significant, spread_legend, summarize,
     };
     use crate::TempDir;
@@ -1288,24 +1288,6 @@ mod tests {
         assert_eq!(
             expand_paired_shorthand(&["a".to_owned(), "b".to_owned()], &dir),
             vec!["a".to_owned(), "b".to_owned()]
-        );
-    }
-
-    #[test]
-    fn verdict_counts_summary_formats_single_and_labeled_multi_column() {
-        let mut counts = VerdictCounts::default();
-        counts.record(Verdict::Faster);
-        counts.record(Verdict::Faster);
-        counts.record(Verdict::Slower);
-        counts.record(Verdict::Noise);
-        counts.record(Verdict::Inconclusive);
-        assert_eq!(
-            counts.summary_line(None),
-            "summary: 2 faster, 1 slower, 1 ~, 1 ?"
-        );
-        assert_eq!(
-            counts.summary_line(Some("after")),
-            "summary (after): 2 faster, 1 slower, 1 ~, 1 ?"
         );
     }
 

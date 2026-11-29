@@ -4,12 +4,12 @@
 //! dictionary fallback, incremental `MissingBytes`, skipping, `parquet-testing` parity,
 //! and corrupt-chunk fuzzing.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow_array::types::{UInt8Type, UInt16Type, UInt32Type};
 use arrow_array::{
-    Array, ArrayAccessor, BinaryArray, DictionaryArray, Int32Array, PrimitiveArray, StringArray,
-    UInt8Array, UInt16Array, UInt32Array,
+    Array, ArrayAccessor, DictionaryArray, Int32Array, PrimitiveArray, StringArray, UInt8Array,
+    UInt16Array, UInt32Array,
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use parkay::Limits;
@@ -25,7 +25,7 @@ use proptest::prelude::*;
 
 use super::support::{
     arrow_byte_arrays_at, arrow_nullable_at, arrow_values_at, bit_at, chunk_at, chunk_of, codecs,
-    open_file, read_byte_array_chunk, read_chunk, read_nullable_byte_array_chunk,
+    configs, open_file, read_byte_array_chunk, read_chunk, read_nullable_byte_array_chunk,
     read_nullable_chunk, sequence, unpack_byte_array_rows, with_nulls, with_run_nulls, write_file,
 };
 
@@ -215,21 +215,11 @@ fn read_as_dictionary_codes(
 }
 
 #[test]
-fn dictionary_fixed_width_all_types_versions_codecs_and_nullability() {
+fn dictionary_fixed_width_versions_codecs_and_nullability() {
+    // A dictionary of 4-byte values and one of 8-byte values: INT64 and FLOAT are gathered
+    // as DOUBLE and INT32 are.
     let i32_req = dict_i32_values(750, 17, 101);
     let i32_opt = with_run_nulls(dict_i32_values(750, 29, 102), 103);
-    let i64_opt: Vec<Option<i64>> = with_nulls(
-        dict_i32_values(700, 13, 104)
-            .into_iter()
-            .map(|v| i64::from(v) * 1_000_000_007)
-            .collect(),
-        30,
-        105,
-    );
-    let f32_req: Vec<f32> = dict_i32_values(700, 7, 106)
-        .into_iter()
-        .map(|v| f32::from(i16::try_from(v.rem_euclid(10_000)).unwrap()) * 0.25)
-        .collect();
     let f64_opt: Vec<Option<f64>> = with_nulls(
         dict_i32_values(800, 400, 107)
             .into_iter()
@@ -239,69 +229,49 @@ fn dictionary_fixed_width_all_types_versions_codecs_and_nullability() {
         108,
     );
 
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-        for compression in codecs() {
-            {
-                let props = dict_properties(compression, version);
-                let file = write_file("required int32 a", std::slice::from_ref(&i32_req), props);
-                let chunk = chunk_of(&open_file(&file), 0).unwrap();
-                assert!(chunk.is_dictionary_encoded());
-                let expected = arrow_values_at::<Int32Type>(&file, 0, 0);
-                for batch in [1, 13, 513, 1000] {
-                    assert_eq!(read_chunk(&file, &chunk, batch).unwrap(), expected);
-                }
-                let (code_rows, code_size, nulls) =
-                    read_as_dictionary_codes(&file, &chunk, 67, 64, ReadOptions::new()).unwrap();
-                assert_eq!((code_size, nulls), (1, 0));
-                let flat: Vec<u8> = code_rows.into_iter().flat_map(Option::unwrap).collect();
-                assert_eq!(flat, expected);
+    for (compression, version) in configs() {
+        {
+            let props = dict_properties(compression, version);
+            let file = write_file("required int32 a", std::slice::from_ref(&i32_req), props);
+            let chunk = chunk_of(&open_file(&file), 0).unwrap();
+            assert!(chunk.is_dictionary_encoded());
+            let expected = arrow_values_at::<Int32Type>(&file, 0, 0);
+            for batch in [1, 13, 513, 1000] {
+                assert_eq!(read_chunk(&file, &chunk, batch).unwrap(), expected);
             }
-            {
-                let props = dict_properties(compression, version);
-                let file = write_file("optional int32 a", std::slice::from_ref(&i32_opt), props);
-                let chunk = chunk_of(&open_file(&file), 0).unwrap();
-                let expected = arrow_nullable_at::<Int32Type>(&file, 0, 0);
-                for batch in [1, 19, 513] {
-                    assert_eq!(
-                        read_nullable_chunk(&file, &chunk, batch).unwrap().0,
-                        expected
-                    );
-                }
-                let (code_rows, code_size, _) =
-                    read_as_dictionary_codes(&file, &chunk, 43, 64, ReadOptions::new()).unwrap();
-                assert_eq!(code_size, 1);
-                assert_eq!(code_rows, expected);
-            }
-            {
-                let props = dict_properties(compression, version);
-                let file = write_file("optional int64 a", std::slice::from_ref(&i64_opt), props);
-                let chunk = chunk_of(&open_file(&file), 0).unwrap();
+            let (code_rows, code_size, nulls) =
+                read_as_dictionary_codes(&file, &chunk, 67, 64, ReadOptions::new()).unwrap();
+            assert_eq!((code_size, nulls), (1, 0));
+            let flat: Vec<u8> = code_rows.into_iter().flat_map(Option::unwrap).collect();
+            assert_eq!(flat, expected);
+        }
+        {
+            let props = dict_properties(compression, version);
+            let file = write_file("optional int32 a", std::slice::from_ref(&i32_opt), props);
+            let chunk = chunk_of(&open_file(&file), 0).unwrap();
+            let expected = arrow_nullable_at::<Int32Type>(&file, 0, 0);
+            for batch in [1, 19, 513] {
                 assert_eq!(
-                    read_nullable_chunk(&file, &chunk, 127).unwrap().0,
-                    arrow_nullable_at::<Int64Type>(&file, 0, 0)
+                    read_nullable_chunk(&file, &chunk, batch).unwrap().0,
+                    expected
                 );
             }
-            {
-                let props = dict_properties(compression, version);
-                let file = write_file("required float a", std::slice::from_ref(&f32_req), props);
-                let chunk = chunk_of(&open_file(&file), 0).unwrap();
-                assert_eq!(
-                    read_chunk(&file, &chunk, 127).unwrap(),
-                    arrow_values_at::<FloatType>(&file, 0, 0)
-                );
-            }
-            {
-                // 300+ distinct entries -> 2-byte (`u16`) dictionary codes.
-                let props = dict_properties(compression, version);
-                let file = write_file("optional double a", std::slice::from_ref(&f64_opt), props);
-                let chunk = chunk_of(&open_file(&file), 0).unwrap();
-                let expected = arrow_nullable_at::<DoubleType>(&file, 0, 0);
-                assert_eq!(read_nullable_chunk(&file, &chunk, 127).unwrap().0, expected);
-                let (code_rows, code_size, _) =
-                    read_as_dictionary_codes(&file, &chunk, 111, 64, ReadOptions::new()).unwrap();
-                assert_eq!(code_size, 2);
-                assert_eq!(code_rows, expected);
-            }
+            let (code_rows, code_size, _) =
+                read_as_dictionary_codes(&file, &chunk, 43, 64, ReadOptions::new()).unwrap();
+            assert_eq!(code_size, 1);
+            assert_eq!(code_rows, expected);
+        }
+        {
+            // 300+ distinct entries -> 2-byte (`u16`) dictionary codes.
+            let props = dict_properties(compression, version);
+            let file = write_file("optional double a", std::slice::from_ref(&f64_opt), props);
+            let chunk = chunk_of(&open_file(&file), 0).unwrap();
+            let expected = arrow_nullable_at::<DoubleType>(&file, 0, 0);
+            assert_eq!(read_nullable_chunk(&file, &chunk, 127).unwrap().0, expected);
+            let (code_rows, code_size, _) =
+                read_as_dictionary_codes(&file, &chunk, 111, 64, ReadOptions::new()).unwrap();
+            assert_eq!(code_size, 2);
+            assert_eq!(code_rows, expected);
         }
     }
 }
@@ -371,69 +341,67 @@ fn dictionary_byte_array_materialized_codes_output_full_and_utf8() {
     let req_rows = dict_strings(750, 35, 201);
     let opt_rows = with_run_nulls(dict_strings(750, 45, 202), 203);
 
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-        for compression in codecs() {
-            {
-                let file = write_file(
-                    "required binary a",
-                    std::slice::from_ref(&req_rows),
-                    dict_properties(compression, version),
-                );
-                let chunk = chunk_of(&open_file(&file), 0).unwrap();
-                let expected = arrow_byte_arrays_at(&file, 0, 0);
-                for (batch, cap) in [(1, 1), (17, 24), (200, 64), (1000, 65536)] {
-                    let got = read_byte_array_chunk(
-                        &file,
-                        &chunk,
-                        batch,
-                        cap,
-                        ReadOptions::new().with_validate_utf8(true),
-                    )
-                    .unwrap();
-                    assert_eq!(got, expected);
-                }
-                let (code_rows, code_size, nulls) = read_as_dictionary_codes(
+    for (compression, version) in configs() {
+        {
+            let file = write_file(
+                "required binary a",
+                std::slice::from_ref(&req_rows),
+                dict_properties(compression, version),
+            );
+            let chunk = chunk_of(&open_file(&file), 0).unwrap();
+            let expected = arrow_byte_arrays_at(&file, 0, 0);
+            for (batch, cap) in [(1, 1), (17, 24), (200, 64), (1000, 65536)] {
+                let got = read_byte_array_chunk(
                     &file,
                     &chunk,
-                    89,
-                    24,
+                    batch,
+                    cap,
                     ReadOptions::new().with_validate_utf8(true),
                 )
                 .unwrap();
-                assert_eq!((code_size, nulls), (1, 0));
-                let flat: Vec<Vec<u8>> = code_rows.into_iter().map(Option::unwrap).collect();
-                assert_eq!(flat, expected);
+                assert_eq!(got, expected);
             }
-            {
-                let file = write_file(
-                    "optional binary a",
-                    std::slice::from_ref(&opt_rows),
-                    dict_properties(compression, version),
-                );
-                let chunk = chunk_of(&open_file(&file), 0).unwrap();
-                let expected = arrow_nullable_at::<ByteArrayType>(&file, 0, 0);
-                for (batch, cap) in [(1, 1), (23, 20), (150, 48), (1000, 65536)] {
-                    let (got, _) = read_nullable_byte_array_chunk(
-                        &file,
-                        &chunk,
-                        batch,
-                        cap,
-                        ReadOptions::new().with_validate_utf8(true),
-                    )
-                    .unwrap();
-                    assert_eq!(got, expected);
-                }
-                let (code_rows, code_size, _) = read_as_dictionary_codes(
+            let (code_rows, code_size, nulls) = read_as_dictionary_codes(
+                &file,
+                &chunk,
+                89,
+                24,
+                ReadOptions::new().with_validate_utf8(true),
+            )
+            .unwrap();
+            assert_eq!((code_size, nulls), (1, 0));
+            let flat: Vec<Vec<u8>> = code_rows.into_iter().map(Option::unwrap).collect();
+            assert_eq!(flat, expected);
+        }
+        {
+            let file = write_file(
+                "optional binary a",
+                std::slice::from_ref(&opt_rows),
+                dict_properties(compression, version),
+            );
+            let chunk = chunk_of(&open_file(&file), 0).unwrap();
+            let expected = arrow_nullable_at::<ByteArrayType>(&file, 0, 0);
+            for (batch, cap) in [(1, 1), (23, 20), (150, 48), (1000, 65536)] {
+                let (got, _) = read_nullable_byte_array_chunk(
                     &file,
                     &chunk,
-                    73,
-                    20,
+                    batch,
+                    cap,
                     ReadOptions::new().with_validate_utf8(true),
                 )
                 .unwrap();
-                assert_eq!(code_size, 1);
-                assert_eq!(code_rows, expected);
+                assert_eq!(got, expected);
             }
+            let (code_rows, code_size, _) = read_as_dictionary_codes(
+                &file,
+                &chunk,
+                73,
+                20,
+                ReadOptions::new().with_validate_utf8(true),
+            )
+            .unwrap();
+            assert_eq!(code_size, 1);
+            assert_eq!(code_rows, expected);
         }
     }
 }
@@ -456,6 +424,18 @@ fn dictionary_byte_array_invalid_utf8_rejected_on_load() {
     assert_eq!(
         read_byte_array_chunk(&file, &chunk, 10, 64, ReadOptions::new()).unwrap(),
         vec![b"valid".to_vec(), vec![0xFF, 0xFE], b"valid".to_vec()]
+    );
+    // So does dictionary-codes mode: the entries are binary values an adapter hands on
+    // as they are.
+    let (code_rows, _, _) =
+        read_as_dictionary_codes(&file, &chunk, 10, 64, ReadOptions::new()).unwrap();
+    assert_eq!(
+        code_rows,
+        vec![
+            Some(b"valid".to_vec()),
+            Some(vec![0xFF, 0xFE]),
+            Some(b"valid".to_vec())
+        ]
     );
     assert!(matches!(
         read_byte_array_chunk(
@@ -920,28 +900,53 @@ fn parquet_testing_all_supported_columns_match_arrow_rs() {
     );
 }
 
+/// The files the damaged-chunk test damages: required and nullable INT32 and
+/// `BYTE_ARRAY` columns, compressed with every codec, in pages of both versions. They
+/// are written once, since a test case differs from another only in the bytes it
+/// changes.
+static DAMAGED_FILES: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+    let mut files = Vec::new();
+    for compression in codecs() {
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            let props = || dict_properties(compression, version);
+            files.push(write_file(
+                "required int32 a",
+                &[dict_i32_values(600, 19, 501)],
+                props(),
+            ));
+            files.push(write_file(
+                "optional int32 a",
+                &[with_nulls(dict_i32_values(600, 19, 502), 30, 503)],
+                props(),
+            ));
+            files.push(write_file(
+                "required binary a",
+                &[dict_strings(600, 19, 504)],
+                props(),
+            ));
+            files.push(write_file(
+                "optional binary a",
+                &[with_nulls(dict_strings(600, 19, 505), 30, 506)],
+                props(),
+            ));
+        }
+    }
+    files
+});
+
 proptest! {
     #[test]
     fn a_damaged_dictionary_chunk_never_panics(
         changes in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
         batch_row_count in 1_u32..400,
         values_cap in 1_usize..2048,
-        codec_index in 0_usize..5,
-        version_2 in any::<bool>(),
-        nullable in any::<bool>(),
-        is_byte_array in any::<bool>(),
+        file in any::<prop::sample::Index>(),
         use_codes in any::<bool>(),
     ) {
-        let compression = codecs()[codec_index];
-        let version = if version_2 { WriterVersion::PARQUET_2_0 } else { WriterVersion::PARQUET_1_0 };
-        let props = dict_properties(compression, version);
-        let mut file = match (is_byte_array, nullable) {
-            (false, false) => write_file("required int32 a", &[dict_i32_values(600, 19, 501)], props),
-            (false, true) => write_file("optional int32 a", &[with_nulls(dict_i32_values(600, 19, 502), 30, 503)], props),
-            (true, false) => write_file("required binary a", &[dict_strings(600, 19, 504)], props),
-            (true, true) => write_file("optional binary a", &[with_nulls(dict_strings(600, 19, 505), 30, 506)], props),
-        };
+        let mut file = file.get(&DAMAGED_FILES).clone();
         let chunk = chunk_of(&open_file(&file), 0).unwrap();
+        let is_byte_array = chunk.physical_type() == PhysicalType::ByteArray;
+        let nullable = chunk.definition_level_max() > 0;
         let range = chunk.byte_range();
         let (start, end) = (
             usize::try_from(range.start).unwrap(),
@@ -966,45 +971,6 @@ proptest! {
             drop(read_chunk(&file, &chunk, batch_row_count));
         }
     }
-}
-
-#[test]
-fn binary_array_zero_copy_from_dictionary_codes_works() {
-    let rows = vec![
-        ByteArray::from(vec![0_u8, 1, 2, 0xFF]),
-        ByteArray::from(vec![0xFE, 0xFD]),
-        ByteArray::from(vec![0_u8, 1, 2, 0xFF]),
-    ];
-    let file = write_file(
-        "required binary a",
-        std::slice::from_ref(&rows),
-        dict_properties(Compression::UNCOMPRESSED, WriterVersion::PARQUET_2_0),
-    );
-    let chunk = chunk_of(&open_file(&file), 0).unwrap();
-    let mut reader = ColumnReader::new();
-    let mut codecs = Codecs::new();
-    reader.begin(
-        &chunk,
-        &Limits::new(),
-        ReadOptions::new().with_dictionary_codes(true),
-    );
-    let mut d_vals = vec![0_u8; 64];
-    let mut d_offs = vec![0_u8; 3 * 4];
-    let mut d_out = ColumnOutput::new(&mut d_vals).with_offsets(&mut d_offs);
-    let dp = reader
-        .read_dictionary(ChunkBytes::new(&file, 0), &mut codecs, &mut d_out)
-        .unwrap();
-    assert_eq!((dp.row_count(), dp.stopped()), (2, Stopped::Done));
-    let d_len = usize::try_from(d_out.values_size()).unwrap();
-    d_vals.truncate(d_len);
-    let bin = BinaryArray::try_new(
-        OffsetBuffer::new(ScalarBuffer::<i32>::from(Buffer::from_vec(d_offs))),
-        Buffer::from_vec(d_vals),
-        None,
-    )
-    .unwrap();
-    assert_eq!(bin.value(0), &[0_u8, 1, 2, 0xFF]);
-    assert_eq!(bin.value(1), &[0xFE, 0xFD]);
 }
 
 /// Reads dictionary codes for a required chunk until it ends, mapping each code back to

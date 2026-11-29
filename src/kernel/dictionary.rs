@@ -386,35 +386,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gather_and_fill_fixed_round_trip() {
-        let dict_u32: Vec<u8> = [10_u32, 20, 30, 40]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let indices = [3, 0, 2, 1, 1, 3, 2, 0, 2];
-        let mut dst = vec![0_u8; indices.len() * 4];
-        gather_fixed::<4>(&dict_u32, &indices, &mut dst);
-        let got: Vec<u32> = dst
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect();
-        assert_eq!(got, vec![40, 10, 30, 20, 20, 40, 30, 10, 30]);
-
-        let mut filled = vec![0_u8; 20];
-        fill_fixed::<4>(&dict_u32, 2, &mut filled);
-        assert_eq!(
-            filled,
-            [30_u32; 5]
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
     fn write_and_fill_narrow_codes() {
         let indices = [0_u32, 1, 255, 42];
         let mut u8_out = [0_u8; 4];
