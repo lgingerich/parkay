@@ -555,7 +555,7 @@ fn byte_array_skip_required_nullable_and_whole_page_without_body() {
                     .with_offsets(&mut offsets)
                     .with_validity(&mut validity);
 
-                let s1 = reader.skip(bytes, &mut codecs, skip_first).unwrap();
+                let s1 = reader.skip(bytes, skip_first).unwrap();
                 assert_eq!((s1.row_count(), s1.null_count()), (skip_first, 0));
                 assert_eq!(
                     reader
@@ -564,7 +564,7 @@ fn byte_array_skip_required_nullable_and_whole_page_without_body() {
                         .row_count(),
                     read
                 );
-                let s2 = reader.skip(bytes, &mut codecs, skip_second).unwrap();
+                let s2 = reader.skip(bytes, skip_second).unwrap();
                 assert_eq!((s2.row_count(), s2.null_count()), (skip_second, 0));
                 let rest = 1500 - skip_first - read - skip_second;
                 let r2 = reader
@@ -604,7 +604,7 @@ fn byte_array_skip_required_nullable_and_whole_page_without_body() {
             reader.begin(&req_chunk, &Limits::new(), ReadOptions::new());
             assert_eq!(
                 reader
-                    .skip(ChunkBytes::new(&req_file, 0), &mut codecs, 320)
+                    .skip(ChunkBytes::new(&req_file, 0), 320)
                     .unwrap()
                     .row_count(),
                 320
@@ -692,7 +692,7 @@ fn utf8_validation_rejects_invalid_and_split_sequences_when_enabled() {
     );
     assert_eq!(
         reader
-            .skip(ChunkBytes::new(&file, 0), &mut codecs, 320)
+            .skip(ChunkBytes::new(&file, 0), 320)
             .unwrap()
             .row_count(),
         320

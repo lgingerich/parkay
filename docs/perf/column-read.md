@@ -331,3 +331,50 @@ Added 7 dictionary-encoded 64 MiB (decoded value bytes) fixtures written by `arr
 - **UTF-8 validation on dictionary strings is free per row:** `byte_array_dict_short/read_utf8` (5.850 ms) is identical to `read` (5.858 ms), because UTF-8 is validated once when the 256-entry dictionary page is loaded.
 - **Dictionary codes eliminate cache-miss and string-copy bottlenecks:** skipping materialization cuts `int32_dict_large` by **3.92x** (10.004 ms -> **2.552 ms**, 24.49 GiB/s) and cuts `byte_array_dict_short` by **7.39x** (5.858 ms -> **792.79 µs**, **78.84 GiB/s**, **48x faster** than `arrow-rs` materialized).
 - **Skipping never loads the dictionary or decompresses data pages:** `skip` across all 7 dictionary fixtures runs **2.80x–3.01x faster** than `arrow-rs` (18.38–46.11 µs).
+
+### Simplifying `src/column/` to one path per step (2026-11-28)
+
+`src/column/` was rewritten for the "Performance vs. Complexity" rules in `AGENTS.md`, as `src/thrift/` was in `e627960`. This entry records what the simplification cost and bought.
+
+**What changed.** `reader.rs`, `page.rs`, and `dictionary.rs` went from 4,182 to 3,226 lines including tests. Every `unreachable!` in `src/column/` (13) and the one in `src/kernel/dictionary.rs` are gone.
+
+- One page loop in `read` for fixed-width values, dictionary codes, and byte arrays (three before), one way for a page to become ready, and one place where levels become validity bits (five before).
+- `skip` only counts rows. A page is prepared by the `read` that needs it, which then passes over the rows skipped. This removed the skip-side prepare path, the special case for required PLAIN pages, and re-decompressing a page whose scratch a late dictionary load had taken.
+- A dictionary page is always recorded first and loaded in one place, before a read prepares a page, so the flag that said whether to defer it is gone.
+- A nullable batch of byte arrays, PLAIN or dictionary, decodes its dense values and spreads their offsets in place. The row-by-row PLAIN decoder that ran only when the values buffer might fill is deleted: `spread_offsets_in_place` now stops at the row that did not fit.
+- The `u8`/`u16`/`u32` code kernels (nine functions) are three functions over `const W`.
+
+**Measured.** Paired 6-round `--quick` runs against `e627960` (`p <= 0.05` sign test, `scan` drift up to 0.4%): `col-simplify-a` (strings, dictionaries, `int32`), `col-simplify-b` (fixed-width, nullable, codecs), and `col-simplify-d` (two string entries, on the final tree). These are `QUICK` runs: they were not repeated at full length.
+
+| Entry | Workload | Before | After | Change |
+|---|---|---|---|---|
+| `int32_dict_pow2` | `read_codes` | 1.820 ms | 1.415 ms | -22.2% faster |
+| `int32_dict_pow2` | `read_wide_codes` | 1.785 ms | 1.371 ms | -23.2% faster |
+| `int32_dict_large` | `read_codes` | 2.562 ms | 1.983 ms | -22.6% faster |
+| `int32_dict_nonpow2` | `read_codes` | 2.013 ms | 1.835 ms | -8.9% faster |
+| `byte_array_dict_short` | `read_codes` | 795.04 µs | 721.72 µs | -9.3% faster |
+| `int32_dict_nullable_half` | `read_codes` | 6.023 ms | 6.100 ms | +1.2% slower |
+| `int32_dict_pow2` | `read` | 3.680 ms | 3.542 ms | -3.8% faster |
+| `byte_array_dict_short` | `read` | 5.886 ms | 5.863 ms | -0.2% `~` |
+| `byte_array_short` | `read` | 9.664 ms | 9.677 ms | +0.1% `~` |
+| `byte_array_const` | `read` | 3.203 ms | 3.211 ms | +0.2% `~` |
+| `byte_array_nullable_half` | `read` | 13.746 ms | 13.712 ms | -0.2% `~` |
+| `int32_nullable_half` | `read` | 3.526 ms | 3.523 ms | +0.1% `~` |
+| `int32_nullable_dense` | `read` | 8.092 ms | 7.935 ms | -2.0% faster |
+| `int32_lz4_raw` | `read` | 16.468 ms | 16.649 ms | +0.9% `~` |
+| `int32_zstd` | `read` | 47.471 ms | 47.419 ms | -0.1% `~` |
+| `int32_snappy_random` | `read_wide` | 1.194 ms | 1.204 ms | +0.8% slower |
+| `int32` | `read` | 969.09 µs | 992.18 µs | +2.4% slower |
+| `int32` | `read_wide` | 947.36 µs | 961.98 µs | +1.5% slower |
+| `int64` | `read` | 939.63 µs | 948.11 µs | +1.0% slower |
+| `int32_nullable_none` | `read` | 1.005 ms | 1.025 ms | +2.1% slower |
+| `int32_small_pages` | `read` | 1.983 ms | 2.075 ms | +4.9% slower |
+| `int32_small_pages` | `read_wide` | 2.253 ms | 2.347 ms | +4.4% slower |
+
+- **Dictionary codes are 9% to 23% faster.** The one code kernel over `const W` compiles to tighter loops than the three hand-written ones did. Nullable codes are about 1% slower. The size of the gain depends on the build it is compared with: in `col-simplify-d` the same commit's `byte_array_dict_short/read_codes` measured 1.262 ms, not 795.04 µs, against 719.92 µs after (-42.9%). The time after is stable across runs (719.92–721.72 µs); the time before is not, which was not looked into.
+- **`skip` lost its `codecs` parameter after these runs**, since it never decompresses. That edit touches `benches/column.rs`, so it could not be paired against `e627960` and is not measured.
+- **Strings, materialized dictionaries, nullable columns, and compressed columns are unchanged**, within 1%.
+- **Reads that are nothing but a copy pay 1% to 2.4%.** `int32`, `int64`, and `int32_nullable_none` run at 62–66 GiB/s, where a page step is a few hundred nanoseconds of `memmove`; the shared step adds about 8 ns to each. A profile of `int32/read` puts 92.8% in `_platform_memmove` and 6.2% in the reader. This is accepted as the cost of one loop: it is a control-plane cost on the one workload with no data-plane work, and any codec hides it.
+- **`int32_small_pages` pays 4.4% to 4.9%**, about 6 ns for each of its 16,384 pages. The fixture is twenty times denser in pages than writers produce.
+- **Kept: a required PLAIN page with nothing to verify or decompress starts ready** (`ActivePage::new`, about 20 lines). Without it `int32_small_pages/read` was +16.6% and `int32/read` +3.5% (`col-simplify-a`, measured before it was restored); with it, +4.9% and +2.4% (`col-simplify-b`).
+- **Not measured:** `#[inline]` on the per-step page call, tried against the residual cost above. Its run was stopped, so it is not in the tree.

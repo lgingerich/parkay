@@ -122,6 +122,15 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// The progress of a call that stopped before reading or skipping any row.
+    pub(super) const fn stopped_at(stopped: Stopped) -> Self {
+        Self {
+            row_count: 0,
+            null_count: 0,
+            stopped,
+        }
+    }
+
     /// The number of rows the call read or skipped.
     #[must_use]
     pub const fn row_count(&self) -> u32 {

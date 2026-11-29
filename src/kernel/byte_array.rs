@@ -38,7 +38,7 @@ const SPREAD_OFFSET_LUT: [u32; 256] = {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteArrayTruncated;
 
-/// Validity bitmap window for one nullable byte-array decode call.
+/// The validity bits of the rows of one batch, after their levels were decoded.
 #[derive(Debug, Clone, Copy)]
 pub struct ValidityWindow<'a> {
     /// Arrow LSB-first validity bitmap bytes (`1` = valid, `0` = null).
@@ -49,13 +49,11 @@ pub struct ValidityWindow<'a> {
     pub valid_count: u32,
 }
 
-/// Outcome of decoding PLAIN `BYTE_ARRAY` rows into caller buffers.
+/// Outcome of decoding PLAIN `BYTE_ARRAY` values into caller buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteArrayDecoded {
-    /// Total rows written into `dst_offsets` (valid plus null).
+    /// Values written into `dst_offsets`.
     pub rows: u32,
-    /// Number of non-null values consumed from `src`.
-    pub valid: u32,
     /// Bytes consumed from `src` (4-byte length prefixes plus string bytes).
     pub src_consumed: usize,
     /// String bytes written into `dst_values`.
@@ -64,15 +62,6 @@ pub struct ByteArrayDecoded {
     /// that value's byte length (`> dst_values.len() - dst_written`). `None` when every
     /// requested row was decoded.
     pub next_value_size: Option<u32>,
-}
-
-/// Asserts caller-supplied output buffer and 32-bit offset bounds shared by required and
-/// nullable byte-array decode kernels.
-fn assert_decode_bounds(dst_values: &[u8], dst_offsets: &[u8], base_offset: u32, row_count: u32) {
-    let max_offset = i32::MAX.cast_unsigned();
-    assert_eq!(dst_offsets.len(), row_count as usize * 4);
-    assert!(base_offset <= max_offset);
-    assert!(dst_values.len() <= (max_offset - base_offset) as usize);
 }
 
 /// Parses one PLAIN `BYTE_ARRAY` value header at `pos` in `src`, returning
@@ -119,9 +108,12 @@ pub(super) fn copy_plain_value(
     dst[dst_pos..dst_pos + len].copy_from_slice(&src[data_start..data_start + len]);
 }
 
-/// Decodes up to `row_count` required (all-valid) PLAIN `BYTE_ARRAY` values from `src`
-/// into `dst_values` and `dst_offsets` (`row_count * 4` bytes, writing each row's ending
+/// Decodes up to `row_count` PLAIN `BYTE_ARRAY` values, stored back to back in `src`,
+/// into `dst_values` and `dst_offsets` (`row_count * 4` bytes, writing each value's ending
 /// 32-bit LE offset starting from `base_offset`).
+///
+/// These are the dense values of a batch. For a batch with nulls the caller passes the
+/// tail of its offsets and then spreads them with [`spread_offsets_in_place`].
 ///
 /// Stops before consuming the value that would overflow `dst_values` and reports its
 /// length in [`ByteArrayDecoded::next_value_size`].
@@ -141,7 +133,10 @@ pub fn decode_plain_byte_arrays(
     base_offset: u32,
     row_count: u32,
 ) -> Result<ByteArrayDecoded, ByteArrayTruncated> {
-    assert_decode_bounds(dst_values, dst_offsets, base_offset, row_count);
+    let offset_max = i32::MAX.cast_unsigned();
+    assert_eq!(dst_offsets.len(), row_count as usize * 4);
+    assert!(base_offset <= offset_max);
+    assert!(dst_values.len() <= (offset_max - base_offset) as usize);
 
     let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
     let mut row_start = 0_usize;
@@ -183,10 +178,8 @@ pub fn decode_plain_byte_arrays(
         let (len_u32, data_start, data_end) = next_plain_value(src, src_pos)?;
         let len = len_u32 as usize;
         if len > dst_values.len() - dst_pos {
-            let rows = u32::try_from(row_start + rel_idx).unwrap_or(row_count);
             return Ok(ByteArrayDecoded {
-                rows,
-                valid: rows,
+                rows: u32::try_from(row_start + rel_idx).unwrap_or(row_count),
                 src_consumed: src_pos,
                 dst_written: dst_pos,
                 next_value_size: Some(len_u32),
@@ -201,7 +194,6 @@ pub fn decode_plain_byte_arrays(
 
     Ok(ByteArrayDecoded {
         rows: row_count,
-        valid: row_count,
         src_consumed: src_pos,
         dst_written: dst_pos,
         next_value_size: None,
@@ -292,140 +284,6 @@ fn decode_const_len_blocks<const COPY_W: usize>(
     rows_done
 }
 
-/// Decodes up to `row_count` nullable PLAIN `BYTE_ARRAY` rows guided by `validity`,
-/// writing string bytes into `dst_values` and ending 32-bit LE offsets into
-/// `dst_offsets`.
-///
-/// When `dst_values` is guaranteed to hold every remaining string byte in `src`, decodes
-/// the `validity.valid_count` dense strings via [`decode_plain_byte_arrays`] into the
-/// tail of `dst_offsets` and spreads the offsets in place. Otherwise walks row-by-row so
-/// decoding stops cleanly at the exact row that fills `dst_values`.
-///
-/// # Errors
-///
-/// Returns [`ByteArrayTruncated`] if `src` ends inside a length prefix or value body.
-///
-/// # Panics
-///
-/// Panics if slice lengths do not match `row_count` and `validity`, or if
-/// `u64::from(base_offset) + dst_values.len() as u64 > i32::MAX as u64`.
-pub fn decode_plain_byte_arrays_nullable(
-    src: &[u8],
-    validity: ValidityWindow<'_>,
-    dst_values: &mut [u8],
-    dst_offsets: &mut [u8],
-    base_offset: u32,
-    row_count: u32,
-) -> Result<ByteArrayDecoded, ByteArrayTruncated> {
-    assert_decode_bounds(dst_values, dst_offsets, base_offset, row_count);
-    assert!(validity.valid_count <= row_count);
-    assert!((validity.bit_offset + row_count as usize).div_ceil(8) <= validity.bytes.len());
-
-    if validity.valid_count == row_count {
-        return decode_plain_byte_arrays(src, dst_values, dst_offsets, base_offset, row_count);
-    }
-    if validity.valid_count == 0 {
-        fill_offsets(dst_offsets, base_offset);
-        return Ok(ByteArrayDecoded {
-            rows: row_count,
-            valid: 0,
-            src_consumed: 0,
-            dst_written: 0,
-            next_value_size: None,
-        });
-    }
-
-    // Every valid value carries a 4-byte length prefix in `src`, so the string bytes of
-    // `valid_count` values can never exceed `src.len() - 4 * valid_count`. When that
-    // upper bound fits in `dst_values`, decode dense values at full speed into the tail
-    // of `dst_offsets` and spread offsets in place with zero extra scratch.
-    let min_prefix_bytes = validity.valid_count as usize * 4;
-    if src.len() >= min_prefix_bytes && src.len() - min_prefix_bytes <= dst_values.len() {
-        let tail_start = (row_count - validity.valid_count) as usize * 4;
-        let dense = decode_plain_byte_arrays(
-            src,
-            dst_values,
-            &mut dst_offsets[tail_start..],
-            base_offset,
-            validity.valid_count,
-        )?;
-        if dense.next_value_size.is_some() {
-            // A malformed prefix claimed more bytes than `dst_values.len()`, which is
-            // already `>= src.len() - 4 * valid_count`, proving the remaining
-            // `valid_count - dense.valid` values cannot fit in `src`.
-            return Err(ByteArrayTruncated);
-        }
-        debug_assert_eq!(dense.rows, validity.valid_count);
-        spread_offsets_in_place(dst_offsets, validity, base_offset, row_count as usize);
-        return Ok(ByteArrayDecoded {
-            rows: row_count,
-            valid: validity.valid_count,
-            src_consumed: dense.src_consumed,
-            dst_written: dense.dst_written,
-            next_value_size: None,
-        });
-    }
-
-    decode_plain_byte_arrays_nullable_bounded(
-        src,
-        validity,
-        dst_values,
-        dst_offsets,
-        base_offset,
-        row_count,
-    )
-}
-
-/// Row-by-row nullable PLAIN `BYTE_ARRAY` decode used only when `dst_values` may fill up
-/// partway through the batch.
-fn decode_plain_byte_arrays_nullable_bounded(
-    src: &[u8],
-    validity: ValidityWindow<'_>,
-    dst_values: &mut [u8],
-    dst_offsets: &mut [u8],
-    base_offset: u32,
-    row_count: u32,
-) -> Result<ByteArrayDecoded, ByteArrayTruncated> {
-    let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
-    let mut src_pos = 0_usize;
-    let mut dst_pos = 0_usize;
-    let mut cur_offset = base_offset;
-    let mut valid = 0_u32;
-
-    for (row_idx, offset_slot) in offset_chunks.iter_mut().enumerate() {
-        let bit = validity.bit_offset + row_idx;
-        if (validity.bytes[bit >> 3] >> (bit & 7)) & 1 != 0 {
-            let (len_u32, data_start, data_end) = next_plain_value(src, src_pos)?;
-            let len = len_u32 as usize;
-            if len > dst_values.len() - dst_pos {
-                let rows = u32::try_from(row_idx).unwrap_or(row_count);
-                return Ok(ByteArrayDecoded {
-                    rows,
-                    valid,
-                    src_consumed: src_pos,
-                    dst_written: dst_pos,
-                    next_value_size: Some(len_u32),
-                });
-            }
-            copy_plain_value(src, data_start, dst_values, dst_pos, len);
-            src_pos = data_end;
-            dst_pos += len;
-            cur_offset += len_u32;
-            valid += 1;
-        }
-        *offset_slot = cur_offset.to_le_bytes();
-    }
-
-    debug_assert_eq!(valid, validity.valid_count);
-    Ok(ByteArrayDecoded {
-        rows: row_count,
-        valid,
-        src_consumed: src_pos,
-        dst_written: dst_pos,
-        next_value_size: None,
-    })
-}
-
 /// Spreads `count` (`1..=8`) offset slots from the lowest bits of `byte`, returning `true`
 /// when `dst_idx` catches up to `src_idx` (meaning all remaining rows are valid and
 /// already sit in place).
@@ -452,31 +310,106 @@ fn spread_offsets_scalar(
     *dst_idx == *src_idx
 }
 
-/// Spreads `validity.valid_count` dense 32-bit LE ending offsets stored in
-/// `offsets[(row_count - valid_count) * 4..]` across all `row_count` entries of
-/// `offsets`, repeating the previous offset (starting from `base_offset`) at each null
-/// row.
+/// Spreads the dense 32-bit LE ending offsets of a batch's valid rows, held at the tail
+/// of `offsets`, across the batch's rows, repeating the previous offset (starting from
+/// `base_offset`) at each null row. Returns the number of rows the offsets now cover.
+///
+/// `offsets` holds one entry per row of the batch, and `validity.valid_count` is the
+/// batch's valid rows. `dense_count` of them were decoded, into
+/// `offsets[(row_count - valid_count) * 4..]`. When that is all of them, every row is
+/// covered. When the values buffer filled first, the rows covered are those before the
+/// first valid row left undecoded, so a caller can stop there and resume at that row.
+///
+/// # Panics
+///
+/// Panics if `offsets.len()` is not a multiple of 4, if `validity` does not hold a bit for
+/// every row, or if `dense_count > validity.valid_count` or `validity.valid_count` exceeds
+/// the row count.
+pub fn spread_offsets_in_place(
+    offsets: &mut [u8],
+    validity: ValidityWindow<'_>,
+    dense_count: u32,
+    base_offset: u32,
+) -> u32 {
+    assert!(offsets.len().is_multiple_of(4));
+    let (slots, _) = offsets.as_chunks_mut::<4>();
+    let row_count = slots.len();
+    let valid_count = validity.valid_count as usize;
+    let dense_count = dense_count as usize;
+    assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
+    assert!(valid_count <= row_count);
+    assert!(dense_count <= valid_count);
+
+    let dense_start = row_count - valid_count;
+    let covered = if dense_count == valid_count {
+        row_count
+    } else {
+        valid_row_index(validity.bytes, validity.bit_offset, row_count, dense_count)
+    };
+    if dense_count == 0 {
+        slots[..covered].fill(base_offset.to_le_bytes());
+    } else {
+        if covered < row_count {
+            // The dense offsets move to the tail of the rows they cover.
+            slots.copy_within(
+                dense_start..dense_start + dense_count,
+                covered - dense_count,
+            );
+        }
+        spread_offsets(
+            &mut slots[..covered],
+            validity.bytes,
+            validity.bit_offset,
+            dense_count,
+            base_offset,
+        );
+    }
+    u32::try_from(covered).unwrap_or(u32::MAX)
+}
+
+/// The row index of the valid bit numbered `valid_index` (from 0) among the `row_count`
+/// bits of `validity` starting at `bit_offset`, or `row_count` if there are not that many.
+fn valid_row_index(
+    validity: &[u8],
+    bit_offset: usize,
+    row_count: usize,
+    valid_index: usize,
+) -> usize {
+    let mut seen = 0_usize;
+    for row in 0..row_count {
+        let bit = bit_offset + row;
+        if (validity[bit >> 3] >> (bit & 7)) & 1 != 0 {
+            if seen == valid_index {
+                return row;
+            }
+            seen += 1;
+        }
+    }
+    row_count
+}
+
+/// Spreads the `valid_count` dense offsets at the tail of `slots` across all of `slots`.
 ///
 /// Sweeping left-to-right never overwrites an unread dense offset because at row `dst`,
 /// `dst - consumed_valid == nulls_seen <= total_nulls == row_count - valid_count`, so
 /// `dst <= (row_count - valid_count) + consumed_valid == src`.
-pub fn spread_offsets_in_place(
-    offsets: &mut [u8],
-    validity: ValidityWindow<'_>,
+fn spread_offsets(
+    slots: &mut [[u8; 4]],
+    validity: &[u8],
+    bit_offset: usize,
+    valid_count: usize,
     base_offset: u32,
-    row_count: usize,
 ) {
-    let (slots, _) = offsets.as_chunks_mut::<4>();
-    debug_assert_eq!(slots.len(), row_count);
-    let mut src_idx = row_count - validity.valid_count as usize;
+    let row_count = slots.len();
+    let mut src_idx = row_count - valid_count;
     let mut dst_idx = 0_usize;
     let mut cur = base_offset.to_le_bytes();
 
     // Align `validity` to a byte boundary with at most 7 scalar rows.
-    let sub = validity.bit_offset & 7;
+    let sub = bit_offset & 7;
     if sub != 0 {
         let prefix = (8 - sub).min(row_count);
-        let byte = validity.bytes[validity.bit_offset >> 3] >> sub;
+        let byte = validity[bit_offset >> 3] >> sub;
         if spread_offsets_scalar(slots, &mut src_idx, &mut dst_idx, &mut cur, byte, prefix) {
             return;
         }
@@ -485,13 +418,13 @@ pub fn spread_offsets_in_place(
     let remaining = row_count - dst_idx;
     let full_bytes = remaining >> 3;
     let tail_bits = remaining & 7;
-    let byte_start = (validity.bit_offset + dst_idx) >> 3;
+    let byte_start = (bit_offset + dst_idx) >> 3;
 
     // 16-entry scratch window: `(packed >> shift) & 0xF` is guaranteed `< 16`, so every
     // lane lookup is branch-free and bounds-check-free while staging `slots[src_idx..+8]`
     // before writing `slots[dst_idx..+8]` (safe even when source and dest overlap).
     let mut window = [[0_u8; 4]; 16];
-    for &byte in &validity.bytes[byte_start..byte_start + full_bytes] {
+    for &byte in &validity[byte_start..byte_start + full_bytes] {
         if dst_idx == src_idx {
             return;
         }
@@ -519,7 +452,7 @@ pub fn spread_offsets_in_place(
     }
 
     if tail_bits != 0 {
-        let byte = validity.bytes[byte_start + full_bytes];
+        let byte = validity[byte_start + full_bytes];
         if spread_offsets_scalar(slots, &mut src_idx, &mut dst_idx, &mut cur, byte, tail_bits) {
             return;
         }
@@ -644,7 +577,6 @@ mod tests {
             decoded,
             ByteArrayDecoded {
                 rows: 5,
-                valid: 5,
                 src_consumed: encoded.len(),
                 dst_written: total_bytes,
                 next_value_size: None,
@@ -705,27 +637,18 @@ mod tests {
     }
 
     #[test]
-    fn nullable_fast_path_rejects_corrupt_oversized_length_without_panicking() {
-        let mut src = vec![0_u8; 20];
-        src[0..4].copy_from_slice(&14_u32.to_le_bytes());
-        let validity = [0b0000_0111_u8];
-        let mut dst_values = [0_u8; 10];
-        let mut dst_offsets = [0_u8; 16];
-        assert_eq!(
-            decode_plain_byte_arrays_nullable(
-                &src,
-                ValidityWindow {
-                    bytes: &validity,
-                    bit_offset: 0,
-                    valid_count: 3,
-                },
-                &mut dst_values,
-                &mut dst_offsets,
-                0,
-                4,
-            ),
-            Err(ByteArrayTruncated)
-        );
+    fn valid_row_index_locates_exact_positions() {
+        // Bits: 0, 1, 0, 0, 1, 1, 0, 1 -> valid rows at 1, 4, 5, 7
+        let validity = [0b1011_0010_u8];
+        assert_eq!(valid_row_index(&validity, 0, 8, 0), 1);
+        assert_eq!(valid_row_index(&validity, 0, 8, 1), 4);
+        assert_eq!(valid_row_index(&validity, 0, 8, 2), 5);
+        assert_eq!(valid_row_index(&validity, 0, 8, 3), 7);
+        assert_eq!(valid_row_index(&validity, 0, 8, 4), 8);
+        // With bit_offset = 2: bits 0, 0, 1, 1, 0, 1 -> valid rows at 2, 3, 5
+        assert_eq!(valid_row_index(&validity, 2, 6, 0), 2);
+        assert_eq!(valid_row_index(&validity, 2, 6, 1), 3);
+        assert_eq!(valid_row_index(&validity, 2, 6, 2), 5);
     }
 
     #[test]
@@ -742,7 +665,6 @@ mod tests {
             first,
             ByteArrayDecoded {
                 rows: 2,
-                valid: 2,
                 src_consumed: (4 + 2) + (4 + 3),
                 dst_written: 5,
                 next_value_size: Some(4),
@@ -765,7 +687,6 @@ mod tests {
             blocked,
             ByteArrayDecoded {
                 rows: 0,
-                valid: 0,
                 src_consumed: 0,
                 dst_written: 0,
                 next_value_size: Some(4),
@@ -831,7 +752,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn nullable_decode_matches_reference_fast_and_bounded(
+        fn dense_decode_and_offset_spread_match_reference(
             validity in prop::collection::vec(any::<u8>(), 1..32),
             bit_offset in 0_usize..16,
             row_count in 0_usize..160,
@@ -851,28 +772,35 @@ mod tests {
             let encoded = encode_plain(&dense_strings);
             let total_bytes: usize = dense_strings.iter().map(|s| s.len()).sum();
 
-            // Test both generous (fast-path) and constrained (bounded-path) capacities.
+            // Values buffers with room to spare, with exactly enough room, and (often)
+            // filling partway through the batch.
             for cap in [total_bytes + 64, total_bytes, cap_limit] {
                 let mut dst_values = vec![0xDE_u8; cap];
                 let mut dst_offsets = vec![0xAA_u8; rows * 4];
-                let decoded = decode_plain_byte_arrays_nullable(
+                let valid_count_u32 = u32::try_from(valid_count).unwrap();
+                let decoded = decode_plain_byte_arrays(
                     &encoded,
+                    &mut dst_values,
+                    &mut dst_offsets[(rows - valid_count) * 4..],
+                    base_offset,
+                    valid_count_u32,
+                )
+                .unwrap();
+                let covered = spread_offsets_in_place(
+                    &mut dst_offsets,
                     ValidityWindow {
                         bytes: &validity,
                         bit_offset,
-                        valid_count: u32::try_from(valid_count).unwrap(),
+                        valid_count: valid_count_u32,
                     },
-                    &mut dst_values,
-                    &mut dst_offsets,
+                    decoded.rows,
                     base_offset,
-                    u32::try_from(rows).unwrap(),
-                )
-                .unwrap();
+                ) as usize;
 
-                let offsets = read_offsets(&dst_offsets[..decoded.rows as usize * 4], base_offset);
+                let offsets = read_offsets(&dst_offsets[..covered * 4], base_offset);
                 let mut dense_idx = 0_usize;
                 let mut expected_bytes = 0_usize;
-                for row in 0..decoded.rows as usize {
+                for row in 0..covered {
                     let bit = bit_offset + row;
                     let is_valid = (validity[bit >> 3] >> (bit & 7)) & 1 != 0;
                     let start = (offsets[row] - base_offset) as usize;
@@ -886,9 +814,9 @@ mod tests {
                         prop_assert_eq!(start, end);
                     }
                 }
-                prop_assert_eq!(dense_idx, decoded.valid as usize);
+                prop_assert_eq!(dense_idx, decoded.rows as usize);
                 prop_assert_eq!(expected_bytes, decoded.dst_written);
-                if decoded.rows as usize == rows {
+                if covered == rows {
                     prop_assert_eq!(decoded.next_value_size, None);
                     prop_assert_eq!(decoded.src_consumed, encoded.len());
                 } else {

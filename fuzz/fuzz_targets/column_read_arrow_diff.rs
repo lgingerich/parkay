@@ -259,12 +259,11 @@ fn parkay_skip_all(
     chunk: &Chunk,
     limits: &Limits,
     reader: &mut ColumnReader,
-    codecs: &mut Codecs,
 ) -> Option<u64> {
     reader.begin(chunk, limits, ReadOptions::new());
     let mut skipped = 0_u64;
     loop {
-        let progress = reader.skip(bytes, codecs, BATCH_ROWS).ok()?;
+        let progress = reader.skip(bytes, BATCH_ROWS).ok()?;
         skipped += u64::from(progress.row_count());
         match progress.stopped() {
             Stopped::Done => {}
@@ -690,10 +689,9 @@ fn smoke_huge_chunk(
     chunk: &Chunk,
     limits: &Limits,
     reader: &mut ColumnReader,
-    codecs: &mut Codecs,
 ) {
     reader.begin(chunk, limits, ReadOptions::new());
-    let _ = reader.skip(bytes, codecs, 64);
+    let _ = reader.skip(bytes, 64);
 }
 
 /// Whether every page header in `fetched` satisfies the Thrift rules arrow-rs assumes
@@ -781,12 +779,12 @@ fuzz_target!(|data: &[u8]| {
             let bytes = ChunkBytes::new(fetched, range.start);
 
             if chunk.value_count() > MAX_ROWS_COMPARE {
-                smoke_huge_chunk(bytes, &chunk, &limits, &mut reader, &mut codecs);
+                smoke_huge_chunk(bytes, &chunk, &limits, &mut reader);
                 continue;
             }
 
             let mat = parkay_read_materialized(bytes, &chunk, &limits, &mut reader, &mut codecs);
-            let skip_res = parkay_skip_all(bytes, &chunk, &limits, &mut reader, &mut codecs);
+            let skip_res = parkay_skip_all(bytes, &chunk, &limits, &mut reader);
 
             if let ReadOutcome::Ok(decoded) = mat {
                 assert_eq!(

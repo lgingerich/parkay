@@ -106,7 +106,7 @@ fn a_reader_with_no_chunk_begun_is_at_the_end_of_one() {
         (0, Stopped::Done)
     );
     assert_eq!(
-        reader.skip(nothing, &mut codecs, 4).unwrap().stopped(),
+        reader.skip(nothing, 4).unwrap().stopped(),
         Stopped::ChunkEnd
     );
 }

@@ -25,15 +25,6 @@ impl ValueWidth {
     pub(super) const fn bytes_usize(self) -> usize {
         self as usize
     }
-
-    /// Number of dense values in `byte_size` bytes.
-    ///
-    /// Callers must have already validated that `byte_size` is a multiple of
-    /// [`bytes`](Self::bytes).
-    pub(super) const fn values_in(self, byte_size: u32) -> u32 {
-        debug_assert!(byte_size.is_multiple_of(self.bytes()));
-        byte_size / self.bytes()
-    }
 }
 
 /// Narrow unsigned integer width for dictionary codes (`u8`, `u16`, or `u32`).
@@ -62,11 +53,6 @@ impl CodeWidth {
     /// Width in bytes as a `u32`.
     pub(super) const fn bytes(self) -> u32 {
         self as u32
-    }
-
-    /// Width in bytes as a `usize`, for slice indexing.
-    pub(super) const fn bytes_usize(self) -> usize {
-        self as usize
     }
 }
 

@@ -733,9 +733,7 @@ fn dictionary_incremental_missing_bytes_and_skipping() {
         let plan = [37_u32, 200, 15, 290, 50, 108];
         for (step_idx, &count) in plan.iter().enumerate() {
             if step_idx % 2 == 0 {
-                let p = reader
-                    .skip(ChunkBytes::new(&file, 0), &mut codecs, count)
-                    .unwrap();
+                let p = reader.skip(ChunkBytes::new(&file, 0), count).unwrap();
                 assert_eq!(p.row_count(), count);
             } else {
                 let mut vals = vec![0_u8; 32 * 1024];
@@ -770,7 +768,7 @@ fn dictionary_incremental_missing_bytes_and_skipping() {
     let mut skip_reader = ColumnReader::new();
     skip_reader.begin(&chunk, &Limits::new(), ReadOptions::new());
     let skipped = skip_reader
-        .skip(ChunkBytes::new(&damaged_dict, 0), &mut codecs, 700)
+        .skip(ChunkBytes::new(&damaged_dict, 0), 700)
         .unwrap();
     assert_eq!(
         (skipped.row_count(), skipped.stopped()),
@@ -1073,9 +1071,7 @@ fn dictionary_codes_skip_around_read_dictionary_keeps_both_pages() {
         {
             let mut reader = ColumnReader::new();
             reader.begin(&chunk, &Limits::new(), options);
-            let skipped = reader
-                .skip(ChunkBytes::new(&file, 0), &mut codecs, skip_count)
-                .unwrap();
+            let skipped = reader.skip(ChunkBytes::new(&file, 0), skip_count).unwrap();
             assert_eq!(skipped.row_count(), skip_count);
             let entries =
                 decode_dictionary_entries(&mut reader, &mut codecs, &file, &chunk, 1 << 22)
@@ -1108,9 +1104,8 @@ fn dictionary_codes_skip_around_read_dictionary_keeps_both_pages() {
                         Stopped::Done => break,
                         Stopped::OutputFull { needed } => {
                             if !skipped && row_count > 0 {
-                                let skip_progress = reader
-                                    .skip(ChunkBytes::new(&file, 0), &mut codecs, skip_count)
-                                    .unwrap();
+                                let skip_progress =
+                                    reader.skip(ChunkBytes::new(&file, 0), skip_count).unwrap();
                                 assert_eq!(skip_progress.row_count(), skip_count);
                                 skipped = true;
                             }

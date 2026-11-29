@@ -387,13 +387,13 @@ impl<'a> Case<'a> {
     }
 
     /// Skips every row of every chunk, and returns how many rows that was.
-    fn skip(&self, reader: &mut ColumnReader, codecs: &mut Codecs) -> u64 {
+    fn skip(&self, reader: &mut ColumnReader) -> u64 {
         let bytes = ChunkBytes::new(self.file, 0);
         let mut row_count = 0;
         for chunk in &self.chunks {
             reader.begin(chunk, &Limits::new(), ReadOptions::new());
             loop {
-                let progress = reader.skip(bytes, codecs, u32::MAX).unwrap();
+                let progress = reader.skip(bytes, u32::MAX).unwrap();
                 row_count += u64::from(progress.row_count());
                 if progress.stopped() == Stopped::ChunkEnd {
                     break;
@@ -640,8 +640,7 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
     group.bench_function("skip", |b| {
         let case = case();
         let mut reader = ColumnReader::new();
-        let mut codecs = Codecs::new();
-        b.iter(|| black_box(case.skip(&mut reader, &mut codecs)));
+        b.iter(|| black_box(case.skip(&mut reader)));
     });
     group.bench_function("arrow_skip", |b| {
         let case = case();

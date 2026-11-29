@@ -33,20 +33,19 @@ pub use bitmap::copy_bits_and_count_ones;
 pub use bitmap::{count_ones_bits, fill_bits};
 #[cfg(feature = "internals")]
 pub use bitpack::unpack_groups_u32;
+#[cfg(feature = "internals")]
+pub use byte_array::ByteArrayDecoded;
 pub use byte_array::{
-    ByteArrayDecoded, ByteArrayTruncated, ValidityWindow, decode_plain_byte_arrays,
-    decode_plain_byte_arrays_nullable, fill_offsets, skip_plain_byte_arrays,
-    spread_offsets_in_place, validate_utf8_byte_arrays,
+    ByteArrayTruncated, ValidityWindow, decode_plain_byte_arrays, fill_offsets,
+    skip_plain_byte_arrays, spread_offsets_in_place, validate_utf8_byte_arrays,
 };
 #[cfg(feature = "internals")]
 pub use dictionary::DICT_VALUE_PAD;
 pub use dictionary::{
     ByteArrayDictError, ByteArrayGatherResult, INDEX_BLOCK_LEN, SHORT_DICT_MAX_ENTRIES,
-    SHORT_DICT_SLOT_SIZE, decode_byte_array_dict, fill_codes_u8, fill_codes_u16, fill_codes_u32,
-    fill_fixed, find_nth_valid_row, gather_byte_arrays, gather_byte_arrays_repeated,
-    gather_byte_arrays_short_slots, gather_byte_arrays_short_slots_repeated, gather_fixed,
-    spread_codes_u8, spread_codes_u16, spread_codes_u32, write_codes_u8, write_codes_u16,
-    write_codes_u32,
+    SHORT_DICT_SLOT_SIZE, decode_byte_array_dict, fill_codes, fill_fixed, gather_byte_arrays,
+    gather_byte_arrays_repeated, gather_byte_arrays_short_slots,
+    gather_byte_arrays_short_slots_repeated, gather_fixed, spread_codes, write_codes,
 };
 pub use errors::RleError;
 pub use rle::{BitRleDecoder, PageLevels, RleChunk, RleDecoder};

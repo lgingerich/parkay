@@ -1,22 +1,22 @@
 //! [`ColumnReader`]: decoding one column chunk into the caller's buffers.
 
-use super::chunk::{Chunk, CodeWidth, ValueKind, ValueWidth};
+use super::chunk::{Chunk, CodeWidth, ValueKind};
 use super::dictionary::{DictionaryBuffer, DictionaryState, PendingDictionary};
 use super::errors::ReadError;
 use super::framing::{
-    PageEncoding, PageFormat, ParsedDictionaryPage, ParsedHeader, parse_page_header,
-    validate_dictionary_header_sizes, validate_page_header_sizes,
+    PageEncoding, ParsedHeader, parse_page_header, validate_dictionary_header_sizes,
+    validate_page_header_sizes,
 };
 use super::options::ReadOptions;
 use super::output::{ChunkBytes, ColumnOutput, Progress, Stopped};
 use super::page::{
-    ActivePage, ByteArrayTarget, PendingPage, PrepareContext, Prepared, ReadyPage, RowTarget,
+    ActivePage, Decode, PendingPage, PrepareContext, StoredBody, Target, decompress_section,
 };
 use crate::kernel::{
     ByteArrayTruncated, decode_plain_byte_arrays, fill_bits, validate_utf8_byte_arrays,
 };
 use crate::limits::Limits;
-use crate::page::{Codec, Codecs, Frame, PageError, page_frame};
+use crate::page::{Codec, Codecs, PageError, page_frame};
 
 /// The fewest bytes asked for when a page header is not in the bytes passed. Each
 /// further request for the same header doubles what was passed.
@@ -69,6 +69,24 @@ pub struct ColumnReader {
     /// Reusable dictionary storage: decoded entries for materialized dictionary chunks,
     /// and the decompressed dictionary page body in dictionary-codes mode.
     dictionary: DictionaryBuffer,
+}
+
+/// How far `read_dictionary` has got through a `BYTE_ARRAY` dictionary page.
+#[derive(Debug, Clone, Copy, Default)]
+struct DictionaryCursor {
+    /// Dictionary entries already read out.
+    rows_read: u32,
+    /// Bytes of the page's PLAIN values already consumed.
+    values_cursor: u32,
+}
+
+/// What one `read` call got through.
+struct Batch {
+    rows: u32,
+    nulls: u32,
+    /// Bytes written into the values buffer.
+    values_size: usize,
+    stopped: Stopped,
 }
 
 impl ColumnReader {
@@ -148,125 +166,80 @@ impl ColumnReader {
         codecs: &mut Codecs,
         output: &mut ColumnOutput<'_>,
     ) -> Result<Progress, ReadError> {
-        if !self.dictionary_codes {
-            return Err(ReadError::DictionaryCodesNotActive);
-        }
         let Some(value_kind) = self.value_kind else {
             return Err(ReadError::DictionaryCodesNotActive);
         };
-        if matches!(self.dict_state, DictionaryState::CodesReady { .. }) {
-            return Ok(Progress {
-                row_count: 0,
-                null_count: 0,
-                stopped: Stopped::ChunkEnd,
-            });
+        if !self.dictionary_codes {
+            return Err(ReadError::DictionaryCodesNotActive);
         }
-        if matches!(self.dict_state, DictionaryState::None)
-            && let Some(stop) = self.parse_dictionary_header(bytes, value_kind)?
-        {
-            return Ok(Progress {
-                row_count: 0,
-                null_count: 0,
-                stopped: stop,
-            });
-        }
-        match value_kind {
-            ValueKind::Fixed(width) => self.read_dictionary_fixed(bytes, codecs, output, width),
-            ValueKind::ByteArray => self.read_dictionary_byte_array(bytes, codecs, output),
-        }
-    }
-
-    /// Parses the leading dictionary page header for [`read_dictionary`](Self::read_dictionary),
-    /// transitioning `self.dict_state` to [`DictionaryState::Pending`].
-    fn parse_dictionary_header(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        value_kind: ValueKind,
-    ) -> Result<Option<Stopped>, ReadError> {
-        loop {
-            let offset = self.position;
-            let page_error = |source| ReadError::Page { offset, source };
-            let chunk_size_left = self.chunk_end - self.position;
-            if chunk_size_left == 0 {
-                return Err(page_error(PageError::DictionaryMissing));
+        // Bounded: every pass consumes a page header or leaves. A data page ahead of the
+        // dictionary is an error in a chunk read as codes, so only index pages are passed.
+        while matches!(self.dict_state, DictionaryState::None) {
+            if self.position == self.chunk_end {
+                return Err(ReadError::Page {
+                    offset: self.position,
+                    source: PageError::DictionaryMissing,
+                });
             }
-            let input = bytes.from(self.position);
-            let Some(frame) =
-                page_frame(input, chunk_size_left, &self.limits).map_err(page_error)?
-            else {
-                let fetch_size = HEADER_FETCH_SIZE_MIN.max((input.len() as u64).saturating_mul(2));
-                return Ok(Some(Stopped::MissingBytes {
-                    start: self.position,
-                    end: self.position + fetch_size.min(chunk_size_left),
-                }));
-            };
-            let header = frame.header;
-            let body_offset = offset + u64::from(frame.header_size);
-            let next_page_offset = body_offset + u64::from(header.compressed_size);
-            match parse_page_header(&header, self.nullable, self.codec, offset)? {
-                ParsedHeader::Index => {
-                    self.position = next_page_offset;
-                }
-                ParsedHeader::Data(_) => {
-                    return Err(page_error(PageError::DictionaryMissing));
-                }
-                ParsedHeader::Dictionary(parsed) => {
-                    validate_dictionary_header_sizes(&header, &parsed, value_kind)
-                        .map_err(page_error)?;
-                    let crc = if self.options.verify_checksums() {
-                        header.crc
-                    } else {
-                        None
-                    };
-                    self.position = next_page_offset;
-                    self.dict_state = DictionaryState::Pending(PendingDictionary {
-                        offset,
-                        body_offset,
-                        stored_size: header.compressed_size,
-                        uncompressed_size: header.uncompressed_size,
-                        value_count: parsed.value_count,
-                        crc,
-                        compressed: parsed.compressed,
-                    });
-                    return Ok(None);
-                }
+            if let Some(stop) = self.page_begin(bytes, value_kind)? {
+                return Ok(Progress::stopped_at(stop));
+            }
+        }
+        match (self.dict_state, value_kind) {
+            (DictionaryState::Pending(pending), ValueKind::Fixed(value_width)) => {
+                self.read_dictionary_fixed(bytes, codecs, output, pending, value_width.bytes())
+            }
+            (DictionaryState::Pending(pending), ValueKind::ByteArray) => {
+                self.read_dictionary_byte_array(bytes, codecs, output, pending, None)
+            }
+            (
+                DictionaryState::Reading {
+                    pending,
+                    rows_read,
+                    values_cursor,
+                },
+                _,
+            ) => {
+                let resumed = DictionaryCursor {
+                    rows_read,
+                    values_cursor,
+                };
+                self.read_dictionary_byte_array(bytes, codecs, output, pending, Some(resumed))
+            }
+            (DictionaryState::CodesReady { .. }, _) => Ok(Progress::stopped_at(Stopped::ChunkEnd)),
+            // A chunk read as codes never materializes its dictionary.
+            (DictionaryState::None | DictionaryState::Loaded, _) => {
+                Err(ReadError::DictionaryCodesNotActive)
             }
         }
     }
 
-    /// Decodes a fixed-width dictionary page directly into `output` in one shot.
+    /// Decodes a fixed-width dictionary page of `value_size`-byte values directly into
+    /// `output` in one shot.
     fn read_dictionary_fixed(
         &mut self,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
         output: &mut ColumnOutput<'_>,
-        width: ValueWidth,
+        pending: PendingDictionary,
+        value_size: u32,
     ) -> Result<Progress, ReadError> {
-        let DictionaryState::Pending(pending) = self.dict_state else {
-            unreachable!("fixed-width dictionary only enters Pending before CodesReady");
-        };
         let count = pending.value_count;
-        let out = slice_values_batch_stride(output.values, output.row_count, count, width.bytes())?;
+        let out = slice_values_batch_stride(output.values, output.row_count, count, value_size)?;
         let total_rows = u64::from(output.row_count) + u64::from(count);
         if let Some(validity) = output.validity.as_deref() {
             check_validity_len(validity, total_rows)?;
         }
-        let Some(body) = pending.fetch_and_verify(bytes)? else {
-            return Ok(Progress {
-                row_count: 0,
-                null_count: 0,
-                stopped: pending.missing_bytes(),
-            });
+        let Some(body) = pending.body.fetch_and_verify(bytes)? else {
+            return Ok(Progress::stopped_at(pending.body.missing_bytes()));
         };
         if pending.compressed {
-            if !out.is_empty() || !body.is_empty() {
-                codecs
-                    .decompress(self.codec, body, out)
-                    .map_err(|source| ReadError::Page {
-                        offset: pending.offset,
-                        source,
-                    })?;
-            }
+            decompress_section(codecs, self.codec, body, out).map_err(|source| {
+                ReadError::Page {
+                    offset: pending.body.page_offset,
+                    source,
+                }
+            })?;
         } else {
             out.copy_from_slice(body);
         }
@@ -274,7 +247,7 @@ impl ColumnReader {
             fill_bits(validity, output.row_count as usize, count as usize, true);
         }
         output.row_count += count;
-        output.values_size += u64::from(count) * u64::from(width.bytes());
+        output.values_size += u64::from(count) * u64::from(value_size);
         self.dict_state = DictionaryState::CodesReady {
             entry_count: count,
             code_width: CodeWidth::for_dict_len(count),
@@ -286,143 +259,113 @@ impl ColumnReader {
         })
     }
 
-    /// Verifies and (if compressed) decompresses a `BYTE_ARRAY` dictionary body once into
-    /// the dictionary's own page buffer, updating `self.dict_state` so `OutputFull` retries
-    /// skip repeating CRC or decompression.
-    fn prepare_dictionary_byte_array(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        pending: PendingDictionary,
-        prepared: bool,
-        rows_read: u32,
-        values_cursor: u32,
-    ) -> Result<Option<Stopped>, ReadError> {
-        if prepared {
-            if !pending.compressed
-                && bytes
-                    .from(pending.body_offset)
-                    .get(..pending.stored_size as usize)
-                    .is_none()
-            {
-                return Ok(Some(pending.missing_bytes()));
-            }
-            return Ok(None);
-        }
-        let Some(body) = pending.fetch_and_verify(bytes)? else {
-            return Ok(Some(pending.missing_bytes()));
-        };
-        if pending.compressed {
-            self.dictionary
-                .decompress_page_body(body, pending.uncompressed_size, self.codec, codecs)
-                .map_err(|source| ReadError::Page {
-                    offset: pending.offset,
-                    source,
-                })?;
-        }
-        self.dict_state = DictionaryState::Reading {
-            pending,
-            prepared: true,
-            rows_read,
-            values_cursor,
-        };
-        Ok(None)
-    }
-
-    /// Streams a `BYTE_ARRAY` dictionary page into `output`, supporting `OutputFull`
-    /// resumption without re-verifying CRC or re-decompressing.
+    /// Reads a `BYTE_ARRAY` dictionary page out into `output`, as far as its values buffer
+    /// has room.
+    ///
+    /// The body is verified, and decompressed into the dictionary's own buffer, on the
+    /// first call alone: a call `resumed` after [`Stopped::OutputFull`] finds it there.
     fn read_dictionary_byte_array(
         &mut self,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
         output: &mut ColumnOutput<'_>,
+        pending: PendingDictionary,
+        resumed: Option<DictionaryCursor>,
     ) -> Result<Progress, ReadError> {
-        let (pending, prepared, rows_read, values_cursor) = match self.dict_state {
-            DictionaryState::Pending(pending) => (pending, false, 0, 0),
-            DictionaryState::Reading {
-                pending,
-                prepared,
-                rows_read,
-                values_cursor,
-            } => (pending, prepared, rows_read, values_cursor),
-            _ => unreachable!("handled in read_dictionary"),
-        };
-        let rows_remaining = pending.value_count - rows_read;
+        let cursor = resumed.unwrap_or_default();
+        let rows_left = pending.value_count - cursor.rows_read;
         let Some(offsets) = output.offsets.as_deref_mut() else {
             return Err(ReadError::OffsetsMissing);
         };
-        let out_offsets = slice_offsets_batch(offsets, output.row_count, rows_remaining)?;
-        let total_rows = u64::from(output.row_count) + u64::from(rows_remaining);
+        let out_offsets = slice_offsets_batch(offsets, output.row_count, rows_left)?;
+        let total_rows = u64::from(output.row_count) + u64::from(rows_left);
         if let Some(validity) = output.validity.as_deref() {
             check_validity_len(validity, total_rows)?;
         }
-        if let Some(stop) = self.prepare_dictionary_byte_array(
-            bytes,
-            codecs,
-            pending,
-            prepared,
-            rows_read,
-            values_cursor,
-        )? {
-            return Ok(Progress {
-                row_count: 0,
-                null_count: 0,
-                stopped: stop,
-            });
+        if resumed.is_none() {
+            let Some(body) = pending.body.fetch_and_verify(bytes)? else {
+                return Ok(Progress::stopped_at(pending.body.missing_bytes()));
+            };
+            if pending.compressed {
+                self.dictionary
+                    .decompress_page_body(body, pending.uncompressed_size, self.codec, codecs)
+                    .map_err(|source| ReadError::Page {
+                        offset: pending.body.page_offset,
+                        source,
+                    })?;
+            }
+            self.dict_state = DictionaryState::Reading {
+                pending,
+                rows_read: 0,
+                values_cursor: 0,
+            };
         }
-        let dict_buf = if pending.compressed {
+        let values = if pending.compressed {
             self.dictionary.page_body(pending.uncompressed_size)
         } else {
-            &bytes.from(pending.body_offset)[..pending.stored_size as usize]
+            let Some(body) = pending.body.fetch(bytes) else {
+                return Ok(Progress::stopped_at(pending.body.missing_bytes()));
+            };
+            body
         };
         let (out_values, base_offset) = slice_byte_array_values(output.values, output.values_size);
-        let batch = decode_plain_byte_arrays(
-            &dict_buf[values_cursor as usize..],
+        let decoded = decode_plain_byte_arrays(
+            &values[cursor.values_cursor as usize..],
             out_values,
             out_offsets,
             base_offset,
-            rows_remaining,
+            rows_left,
         )
         .map_err(|ByteArrayTruncated| {
             dict_values_size_error(pending, u64::from(pending.uncompressed_size) + 1)
         })?;
-        let consumed =
-            u32::try_from(batch.src_consumed).unwrap_or(pending.uncompressed_size - values_cursor);
-        let new_cursor = values_cursor + consumed;
-        let new_rows_read = rows_read + batch.rows;
-        if new_rows_read == pending.value_count && new_cursor != pending.uncompressed_size {
-            return Err(dict_values_size_error(pending, u64::from(new_cursor)));
+        let values_left = pending.uncompressed_size - cursor.values_cursor;
+        let values_cursor =
+            cursor.values_cursor + u32::try_from(decoded.src_consumed).unwrap_or(values_left);
+        let rows_read = cursor.rows_read + decoded.rows;
+        if rows_read == pending.value_count && values_cursor != pending.uncompressed_size {
+            return Err(dict_values_size_error(pending, u64::from(values_cursor)));
         }
         if self.options.validate_utf8()
             && !validate_utf8_byte_arrays(
-                &out_values[..batch.dst_written],
-                &out_offsets[..batch.rows as usize * 4],
+                &out_values[..decoded.dst_written],
+                &out_offsets[..decoded.rows as usize * 4],
                 base_offset,
             )
         {
             return Err(ReadError::InvalidUtf8 {
-                offset: pending.offset,
+                offset: pending.body.page_offset,
             });
         }
         if let Some(validity) = output.validity.as_deref_mut() {
             fill_bits(
                 validity,
                 output.row_count as usize,
-                batch.rows as usize,
+                decoded.rows as usize,
                 true,
             );
         }
-        output.row_count += batch.rows;
-        output.values_size += batch.dst_written as u64;
-        let stopped = finish_dict_byte_array_step(
-            &mut self.dict_state,
-            pending,
-            new_rows_read,
-            new_cursor,
-            batch.next_value_size,
-        );
+        output.row_count += decoded.rows;
+        output.values_size += decoded.dst_written as u64;
+        let stopped = if let Some(next_value_size) = decoded.next_value_size {
+            self.dict_state = DictionaryState::Reading {
+                pending,
+                rows_read,
+                values_cursor,
+            };
+            let needed = (pending.uncompressed_size - values_cursor)
+                .saturating_sub((pending.value_count - rows_read).saturating_mul(4))
+                .max(next_value_size);
+            Stopped::OutputFull { needed }
+        } else {
+            self.dict_state = DictionaryState::CodesReady {
+                entry_count: pending.value_count,
+                code_width: CodeWidth::for_dict_len(pending.value_count),
+            };
+            Stopped::Done
+        };
         Ok(Progress {
-            row_count: batch.rows,
+            row_count: decoded.rows,
             null_count: 0,
             stopped,
         })
@@ -460,508 +403,172 @@ impl ColumnReader {
         let Some(value_kind) = self.value_kind else {
             return Ok(empty_reader_progress(row_count));
         };
-        let (rows, nulls, bytes_written, stopped) = if self.dictionary_codes {
-            self.read_codes_batch(bytes, codecs, output, value_kind, row_count)?
-        } else {
-            match value_kind {
-                ValueKind::Fixed(value_width) => {
-                    self.read_fixed_batch(bytes, codecs, output, value_width, row_count)?
-                }
-                ValueKind::ByteArray => {
-                    self.read_byte_array_batch(bytes, codecs, output, row_count)?
+        let decode = match (self.dictionary_codes, value_kind) {
+            (true, _) => {
+                let DictionaryState::CodesReady {
+                    entry_count,
+                    code_width,
+                } = self.dict_state
+                else {
+                    return Err(ReadError::DictionaryNotRead);
+                };
+                Decode::Codes {
+                    dictionary_value_count: entry_count,
+                    code_width,
                 }
             }
+            (false, ValueKind::Fixed(value_width)) => Decode::Fixed(value_width),
+            (false, ValueKind::ByteArray) => Decode::ByteArray {
+                validate_utf8: self.options.validate_utf8(),
+            },
         };
+        let target = batch_target(output, decode, self.nullable, row_count)?;
+        let batch = self.read_pages(bytes, codecs, value_kind, decode, target)?;
         if !self.nullable
             && let Some(validity) = output.validity.as_deref_mut()
         {
-            fill_bits(validity, output.row_count as usize, rows as usize, true);
+            fill_bits(
+                validity,
+                output.row_count as usize,
+                batch.rows as usize,
+                true,
+            );
         }
-        output.row_count += rows;
-        output.null_count += nulls;
-        output.values_size += bytes_written;
+        output.row_count += batch.rows;
+        output.null_count += batch.nulls;
+        output.values_size += batch.values_size as u64;
         Ok(Progress {
-            row_count: rows,
-            null_count: nulls,
-            stopped,
+            row_count: batch.rows,
+            null_count: batch.nulls,
+            stopped: batch.stopped,
         })
     }
 
-    /// Validates `output` for a dictionary-codes batch and reads narrow codes.
-    fn read_codes_batch(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        output: &mut ColumnOutput<'_>,
-        value_kind: ValueKind,
-        row_count: u32,
-    ) -> Result<(u32, u32, u64, Stopped), ReadError> {
-        let DictionaryState::CodesReady {
-            entry_count,
-            code_width,
-        } = self.dict_state
-        else {
-            return Err(ReadError::DictionaryNotRead);
-        };
-        let target = prepare_row_target(output, self.nullable, row_count, code_width.bytes())?;
-        let (rows, nulls, stopped) =
-            self.read_code_pages(bytes, codecs, value_kind, entry_count, code_width, target)?;
-        Ok((
-            rows,
-            nulls,
-            u64::from(rows) * u64::from(code_width.bytes()),
-            stopped,
-        ))
-    }
-
-    /// Validates `output` for a fixed-width batch and reads materialized values.
-    fn read_fixed_batch(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        output: &mut ColumnOutput<'_>,
-        value_width: ValueWidth,
-        row_count: u32,
-    ) -> Result<(u32, u32, u64, Stopped), ReadError> {
-        let target = prepare_row_target(output, self.nullable, row_count, value_width.bytes())?;
-        let (rows, nulls, stopped) = self.read_fixed_pages(bytes, codecs, value_width, target)?;
-        Ok((
-            rows,
-            nulls,
-            u64::from(rows) * u64::from(value_width.bytes()),
-            stopped,
-        ))
-    }
-
-    /// Validates `output` for a `BYTE_ARRAY` batch and reads materialized strings.
-    fn read_byte_array_batch(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        output: &mut ColumnOutput<'_>,
-        row_count: u32,
-    ) -> Result<(u32, u32, u64, Stopped), ReadError> {
-        let Some(offsets) = output.offsets.as_deref_mut() else {
-            return Err(ReadError::OffsetsMissing);
-        };
-        let validity = output.validity.as_deref_mut();
-        if validity.is_none() && self.nullable {
-            return Err(ReadError::ValidityMissing);
-        }
-        let out_offsets = slice_offsets_batch(offsets, output.row_count, row_count)?;
-        let total_rows = u64::from(output.row_count) + u64::from(row_count);
-        if let Some(validity) = validity.as_deref() {
-            check_validity_len(validity, total_rows)?;
-        }
-        let (out_values, base_offset) = slice_byte_array_values(output.values, output.values_size);
-        let target = ByteArrayTarget {
-            values: out_values,
-            offsets: out_offsets,
-            validity: if self.nullable { validity } else { None },
-            bit_offset: output.row_count as usize,
-            base_offset,
-            row_count,
-            validate_utf8: self.options.validate_utf8(),
-        };
-        let (rows, nulls, written, stopped) = self.read_byte_array_pages(bytes, codecs, target)?;
-        Ok((rows, nulls, written as u64, stopped))
-    }
-
-    /// Loads a deferred [`DictionaryState::Pending`] dictionary (from an earlier `skip`)
-    /// into `self.dictionary` before decoding a dictionary-encoded data page.
-    ///
-    /// Restores `self.scratch` if the active page had already been decompressed into it
-    /// during a partial skip and loading a compressed `BYTE_ARRAY` dictionary reused
-    /// `self.scratch`.
-    #[inline(never)]
-    fn ensure_materialized_dictionary(
+    /// The one page loop of `read`, for every value kind and encoding: it finds pages and
+    /// hands each the part of `target` its rows go to. What differs between kinds is in
+    /// `decode`, which the page branches on once per step.
+    fn read_pages(
         &mut self,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
         value_kind: ValueKind,
-    ) -> Result<Option<Stopped>, ReadError> {
-        let DictionaryState::Pending(pending) = self.dict_state else {
-            return Ok(None);
-        };
-        let needs_scratch_restore = pending.compressed
-            && value_kind == ValueKind::ByteArray
-            && self
-                .page
-                .is_some_and(|p| p.ready.is_some_and(|r| r.uses_scratch()));
-        if needs_scratch_restore && let Some(page) = self.page {
-            // Verify the active page's compressed bytes are still available before
-            // overwriting `self.scratch` with the dictionary decompression.
-            if bytes
-                .from(page.pending.body_offset)
-                .get(..page.pending.stored_size as usize)
-                .is_none()
-            {
-                return Ok(Some(page.pending.missing_bytes()));
-            }
-        }
-        let mut context = PrepareContext {
-            value_kind,
-            codec: self.codec,
-            codecs,
-            scratch: &mut self.scratch,
-        };
-        if let Some(stop) = pending.load_into_buffer(
-            bytes,
-            self.options.validate_utf8(),
-            &mut context,
-            &mut self.dictionary,
-        )? {
-            return Ok(Some(stop));
-        }
-        self.dict_state = DictionaryState::Loaded;
-        if needs_scratch_restore && let Some(page) = self.page {
-            page.restore_scratch(bytes, self.codec, codecs, &mut self.scratch)?;
-        }
-        Ok(None)
-    }
-
-    /// Unified page-reading loop for required (`target.validity == None`) and nullable
-    /// (`target.validity == Some`) fixed-width columns (PLAIN and materialized
-    /// dictionary).
-    fn read_fixed_pages(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        value_width: ValueWidth,
-        target: RowTarget<'_>,
-    ) -> Result<(u32, u32, Stopped), ReadError> {
-        let RowTarget {
-            values: mut out,
+        decode: Decode,
+        target: Target<'_>,
+    ) -> Result<Batch, ReadError> {
+        let Target {
+            mut values,
+            mut offsets,
             mut validity,
             bit_offset,
+            mut base_offset,
             row_count,
         } = target;
-        let value_kind = ValueKind::Fixed(value_width);
         let mut rows = 0_u32;
         let mut nulls = 0_u32;
-        // Bounded: every pass reads at least one row, starts a page (after which the next
-        // pass reads from it), or leaves the loop.
+        let mut values_size = 0_usize;
+        // Bounded: every pass reads at least one row, loads the dictionary or starts a
+        // page (after which the next pass reads from it), or leaves the loop.
         let stopped = loop {
             if rows == row_count {
                 break Stopped::Done;
             }
-            if self
-                .page
-                .is_some_and(|p| p.pending.encoding == PageEncoding::Dictionary)
-                && matches!(self.dict_state, DictionaryState::Pending(_))
-                && let Some(stop) =
-                    self.ensure_materialized_dictionary(bytes, codecs, value_kind)?
-            {
-                break stop;
+            // A dictionary page that a skip passed, or that the pass before this one
+            // found, is loaded before any page is prepared: a dictionary-encoded page
+            // needs it, and loading may use the scratch a prepared page would occupy.
+            if let DictionaryState::Pending(pending) = self.dict_state {
+                if let Some(stop) = self.load_dictionary(pending, bytes, codecs, value_kind)? {
+                    break stop;
+                }
+                continue;
             }
             // The page is used in place: copying it out of `self.page` and back each
             // batch cost about 1% of `int32` reads.
             let Some(page) = &mut self.page else {
-                if let Some(stop) = self.next_page(bytes, codecs, value_kind, false)? {
+                if let Some(stop) = self.next_page(bytes, value_kind)? {
                     break stop;
                 }
                 continue;
             };
-            let wanted = (row_count - rows).min(page.value_count_left);
-            let dst_bit_offset = bit_offset + rows as usize;
-            let is_page_end = wanted == page.value_count_left;
-            let row_bytes = wanted as usize * value_width.bytes_usize();
-            let ready = if let Some(ready) = &mut page.ready {
-                ready
-            } else {
-                let direct = (wanted == page.value_count
-                    && page.pending.encoding == PageEncoding::Plain)
-                    .then(|| RowTarget {
-                        values: &mut out[..row_bytes],
-                        validity: validity.as_deref_mut(),
-                        bit_offset: dst_bit_offset,
-                        row_count: page.value_count,
-                    });
-                let mut context = PrepareContext {
-                    value_kind,
-                    codec: self.codec,
-                    codecs,
-                    scratch: &mut self.scratch,
-                };
-                match page.pending.prepare_for_read(
-                    bytes,
-                    page.offset,
-                    page.value_count,
-                    page.value_count_left,
-                    &mut context,
-                    direct,
-                )? {
-                    Prepared::Ready(ready) => page.ready.insert(ready),
-                    Prepared::Written => {
-                        out = &mut out[row_bytes..];
-                        rows += page.value_count;
-                        self.page = None;
-                        continue;
-                    }
-                    Prepared::Missing(stop) => break stop,
-                }
+            let wanted = (row_count - rows).min(page.rows_left());
+            let (step_values_size, step_offsets_size) = match decode.row_size() {
+                Some(row_size) => (wanted as usize * row_size as usize, 0),
+                None => (values.len(), wanted as usize * 4),
             };
-            let buf = match ready.buffer(bytes, &self.scratch) {
-                Ok(buf) => buf,
-                Err(stop) => break stop,
-            };
-            let (dest, rest) = out.split_at_mut(row_bytes);
-            let page_target = RowTarget {
-                values: dest,
-                validity: validity.as_deref_mut(),
-                bit_offset: dst_bit_offset,
-                row_count: wanted,
-            };
-            let valid = ready
-                .decode_fixed_rows(
-                    buf,
-                    page_target,
-                    value_width,
-                    &self.dictionary,
-                    page.value_count,
-                    is_page_end,
-                )
-                .map_err(|err| err.into_read_error(page.offset))?;
-            out = rest;
-            rows += wanted;
-            nulls += wanted - valid;
-            if is_page_end {
-                self.page = None;
-            } else {
-                page.value_count_left -= wanted;
-            }
-        };
-        Ok((rows, nulls, stopped))
-    }
-
-    /// Page-reading loop for dictionary-codes mode (`u8`, `u16`, or `u32` codes).
-    fn read_code_pages(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        value_kind: ValueKind,
-        dict_len: u32,
-        code_width: CodeWidth,
-        target: RowTarget<'_>,
-    ) -> Result<(u32, u32, Stopped), ReadError> {
-        let RowTarget {
-            values: mut out,
-            mut validity,
-            bit_offset,
-            row_count,
-        } = target;
-        let mut rows = 0_u32;
-        let mut nulls = 0_u32;
-        let stopped = loop {
-            if rows == row_count {
-                break Stopped::Done;
-            }
-            let Some(page) = &mut self.page else {
-                if let Some(stop) = self.next_page(bytes, codecs, value_kind, false)? {
-                    break stop;
-                }
-                continue;
-            };
-            let page_offset = page.offset;
-            let wanted = (row_count - rows).min(page.value_count_left);
-            let dst_bit_offset = bit_offset + rows as usize;
-            let is_page_end = wanted == page.value_count_left;
-            let row_bytes = wanted as usize * code_width.bytes_usize();
             let mut context = PrepareContext {
                 value_kind,
                 codec: self.codec,
                 codecs,
                 scratch: &mut self.scratch,
             };
-            let ready = match page.ensure_ready(bytes, &mut context)? {
-                Ok(ready) => ready,
-                Err(stop) => break stop,
-            };
-            let buf = match ready.buffer(bytes, &self.scratch) {
-                Ok(buf) => buf,
-                Err(stop) => break stop,
-            };
-            let (dest, rest) = out.split_at_mut(row_bytes);
-            let page_target = RowTarget {
-                values: dest,
+            let step_target = Target {
+                values: &mut values[..step_values_size],
+                offsets: &mut offsets[..step_offsets_size],
                 validity: validity.as_deref_mut(),
-                bit_offset: dst_bit_offset,
+                bit_offset: bit_offset + rows as usize,
+                base_offset,
                 row_count: wanted,
             };
-            let valid = ready
-                .decode_code_rows(buf, page_target, dict_len, code_width)
-                .map_err(|err| err.into_read_error(page_offset))?;
-            out = rest;
-            rows += wanted;
-            nulls += wanted - valid;
-            if is_page_end {
+            let step =
+                match page.read(bytes, &mut context, decode, step_target, &self.dictionary)? {
+                    Ok(step) => step,
+                    Err(stop) => break stop,
+                };
+            if page.rows_left() == 0 {
                 self.page = None;
-            } else {
-                page.value_count_left -= wanted;
             }
-        };
-        Ok((rows, nulls, stopped))
-    }
-
-    /// Page-reading loop for required and nullable `BYTE_ARRAY` columns (PLAIN and
-    /// materialized dictionary).
-    fn read_byte_array_pages(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        mut target: ByteArrayTarget<'_>,
-    ) -> Result<(u32, u32, usize, Stopped), ReadError> {
-        let mut rows = 0_u32;
-        let mut nulls = 0_u32;
-        let mut bytes_written = 0_usize;
-
-        let stopped = loop {
-            if rows == target.row_count {
-                break Stopped::Done;
-            }
-            if self
-                .page
-                .is_some_and(|p| p.pending.encoding == PageEncoding::Dictionary)
-                && matches!(self.dict_state, DictionaryState::Pending(_))
-                && let Some(stop) =
-                    self.ensure_materialized_dictionary(bytes, codecs, ValueKind::ByteArray)?
-            {
-                break stop;
-            }
-            let Some(page) = &mut self.page else {
-                if let Some(stop) = self.next_page(bytes, codecs, ValueKind::ByteArray, false)? {
-                    break stop;
-                }
-                continue;
-            };
-            let page_offset = page.offset;
-            let page_value_count = page.value_count;
-            let page_value_count_left = page.value_count_left;
-            let wanted = (target.row_count - rows).min(page_value_count_left);
-            let dst_bit_offset = target.bit_offset + rows as usize;
-            let is_page_end = wanted == page_value_count_left;
-            let mut context = PrepareContext {
-                value_kind: ValueKind::ByteArray,
-                codec: self.codec,
-                codecs,
-                scratch: &mut self.scratch,
-            };
-            let ready = match page.ensure_ready(bytes, &mut context)? {
-                Ok(ready) => ready,
-                Err(stop) => break stop,
-            };
-            let buf = match ready.buffer(bytes, &self.scratch) {
-                Ok(buf) => buf,
-                Err(stop) => break stop,
-            };
-            let (dest_offsets, rest_offsets) = target.offsets.split_at_mut(wanted as usize * 4);
-            let page_target = ByteArrayTarget {
-                values: &mut *target.values,
-                offsets: dest_offsets,
-                validity: target.validity.as_deref_mut(),
-                bit_offset: dst_bit_offset,
-                base_offset: target.base_offset,
-                row_count: wanted,
-                validate_utf8: target.validate_utf8,
-            };
-            let step = ready
-                .decode_byte_array_rows(
-                    buf,
-                    page_target,
-                    &self.dictionary,
-                    page_value_count,
-                    page_value_count_left,
-                    is_page_end,
-                )
-                .map_err(|err| err.into_read_error(page_offset))?;
             rows += step.rows;
             nulls += step.rows - step.valid;
-            bytes_written += step.bytes_written;
-            target.base_offset += u32::try_from(step.bytes_written).unwrap_or(0);
+            values_size += step.bytes_written;
+            base_offset += u32::try_from(step.bytes_written).unwrap_or(0);
             if let Some(needed) = step.output_full_needed {
-                page.value_count_left -= step.rows;
                 break Stopped::OutputFull { needed };
             }
-            target.values = &mut target.values[step.bytes_written..];
-            target.offsets = rest_offsets;
-            if is_page_end {
-                self.page = None;
-            } else {
-                page.value_count_left -= step.rows;
-            }
+            values = &mut std::mem::take(&mut values)[step.bytes_written..];
+            offsets = &mut std::mem::take(&mut offsets)[step_offsets_size..];
         };
-        Ok((rows, nulls, bytes_written, stopped))
+        Ok(Batch {
+            rows,
+            nulls,
+            values_size,
+            stopped,
+        })
     }
 
     /// Passes over up to `row_count` rows without decoding them.
     ///
-    /// A page that is skipped whole (or skipped to its end) is neither checksummed nor
-    /// decompressed, so `bytes` need only hold its header; a dictionary page passed over
-    /// during `skip` is likewise deferred without touching its body until a later `read`
-    /// needs it. Skipping *partway* into a nullable, `BYTE_ARRAY`, or dictionary data page
-    /// prepares that page and advances its decoders so the next `read` lands at the right
-    /// row.
+    /// A skip reads page headers and nothing else: no page body is fetched, checksummed,
+    /// or decompressed, and the dictionary page is passed over, so `bytes` need only hold
+    /// the headers. Rows skipped partway into a page are counted, and the page's decoders
+    /// catch up when a later `read` needs that page. A page that is malformed past its
+    /// header, or fails its checksum, is therefore reported by that `read`, and never if
+    /// the rest of the page is skipped too.
     ///
     /// # Errors
     ///
-    /// Returns an error if a page is malformed, fails its checksum on a partial skip, or
-    /// uses something Parkay does not read yet. After a page error the chunk cannot be
-    /// read further.
-    pub fn skip(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        row_count: u32,
-    ) -> Result<Progress, ReadError> {
+    /// Returns an error if a page header is malformed or uses something Parkay does not
+    /// read yet. After a page error the chunk cannot be read further.
+    pub fn skip(&mut self, bytes: ChunkBytes<'_>, row_count: u32) -> Result<Progress, ReadError> {
         let Some(value_kind) = self.value_kind else {
             return Ok(empty_reader_progress(row_count));
         };
         let mut rows = 0_u32;
-        // Bounded as in `read`.
+        // Bounded: every pass skips at least one row, starts a page, or leaves the loop.
         let stopped = loop {
             if rows == row_count {
                 break Stopped::Done;
             }
             let Some(page) = &mut self.page else {
-                if let Some(stop) = self.next_page(bytes, codecs, value_kind, true)? {
+                if let Some(stop) = self.next_page(bytes, value_kind)? {
                     break stop;
                 }
                 continue;
             };
-            let count = (row_count - rows).min(page.value_count_left);
-            if count == page.value_count_left {
+            let count = (row_count - rows).min(page.rows_left());
+            if count == page.rows_left() {
                 self.page = None;
-                rows += count;
-                continue;
+            } else {
+                page.skip(count);
             }
-            if page.ready.is_none()
-                && page.pending.encoding == PageEncoding::Plain
-                && matches!(value_kind, ValueKind::Fixed(_))
-                && page.pending.format == PageFormat::Required
-            {
-                page.value_count_left -= count;
-                rows += count;
-                continue;
-            }
-            let page_offset = page.offset;
-            let page_value_count = page.value_count;
-            let mut context = PrepareContext {
-                value_kind,
-                codec: self.codec,
-                codecs,
-                scratch: &mut self.scratch,
-            };
-            let ready = match page.ensure_ready(bytes, &mut context)? {
-                Ok(ready) => ready,
-                Err(stop) => break stop,
-            };
-            if let Some(stop) = ready
-                .skip_rows(bytes, &self.scratch, count, value_kind, page_value_count)
-                .map_err(|err| err.into_read_error(page_offset))?
-            {
-                break stop;
-            }
-            page.value_count_left -= count;
             rows += count;
         };
         Ok(Progress {
@@ -969,6 +576,35 @@ impl ColumnReader {
             null_count: 0,
             stopped,
         })
+    }
+
+    /// Loads the chunk's dictionary page for materialized reads.
+    ///
+    /// Kept out of line: it runs once per chunk, inside the per-batch loop of `read`.
+    #[inline(never)]
+    fn load_dictionary(
+        &mut self,
+        pending: PendingDictionary,
+        bytes: ChunkBytes<'_>,
+        codecs: &mut Codecs,
+        value_kind: ValueKind,
+    ) -> Result<Option<Stopped>, ReadError> {
+        let mut context = PrepareContext {
+            value_kind,
+            codec: self.codec,
+            codecs,
+            scratch: &mut self.scratch,
+        };
+        let stop = pending.load(
+            bytes,
+            self.options.validate_utf8(),
+            &mut context,
+            &mut self.dictionary,
+        )?;
+        if stop.is_none() {
+            self.dict_state = DictionaryState::Loaded;
+        }
+        Ok(stop)
     }
 
     /// Starts the next non-empty data page into `self.page`, passing over empty, index,
@@ -980,95 +616,29 @@ impl ColumnReader {
     fn next_page(
         &mut self,
         bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
         value_kind: ValueKind,
-        allow_defer_dict: bool,
     ) -> Result<Option<Stopped>, ReadError> {
+        // Bounded: every pass consumes a page header or leaves.
         while self.page.is_none() {
-            if !allow_defer_dict
-                && !self.dictionary_codes
-                && matches!(self.dict_state, DictionaryState::Pending(_))
-                && let Some(stop) =
-                    self.ensure_materialized_dictionary(bytes, codecs, value_kind)?
-            {
-                return Ok(Some(stop));
-            }
             if self.value_count_left == 0 {
                 return Ok(Some(Stopped::ChunkEnd));
             }
-            if let Some(stop) = self.page_begin(bytes, codecs, value_kind, allow_defer_dict)? {
+            if let Some(stop) = self.page_begin(bytes, value_kind)? {
                 return Ok(Some(stop));
             }
         }
         Ok(None)
     }
 
-    /// Validates and records (and eagerly loads unless `allow_defer_dict`) a dictionary
-    /// page encountered during [`page_begin`](Self::page_begin).
-    fn begin_dictionary_page(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        frame: &Frame,
-        dict_parsed: &ParsedDictionaryPage,
-        value_kind: ValueKind,
-        allow_defer_dict: bool,
-    ) -> Result<Option<Stopped>, ReadError> {
-        let offset = self.position;
-        let header = &frame.header;
-        let body_offset = offset + u64::from(frame.header_size);
-        let page_error = |source| ReadError::Page { offset, source };
-        if !matches!(self.dict_state, DictionaryState::None) || self.seen_data_page {
-            return Err(page_error(PageError::UnexpectedDictionary));
-        }
-        validate_dictionary_header_sizes(header, dict_parsed, value_kind).map_err(page_error)?;
-        let crc = if self.options.verify_checksums() {
-            header.crc
-        } else {
-            None
-        };
-        let pending = PendingDictionary {
-            offset,
-            body_offset,
-            stored_size: header.compressed_size,
-            uncompressed_size: header.uncompressed_size,
-            value_count: dict_parsed.value_count,
-            crc,
-            compressed: dict_parsed.compressed,
-        };
-        self.dict_state = DictionaryState::Pending(pending);
-        self.position = body_offset + u64::from(header.compressed_size);
-        if allow_defer_dict {
-            return Ok(None);
-        }
-        let mut context = PrepareContext {
-            value_kind,
-            codec: self.codec,
-            codecs,
-            scratch: &mut self.scratch,
-        };
-        if let Some(stop) = pending.load_into_buffer(
-            bytes,
-            self.options.validate_utf8(),
-            &mut context,
-            &mut self.dictionary,
-        )? {
-            return Ok(Some(stop));
-        }
-        self.dict_state = DictionaryState::Loaded;
-        Ok(None)
-    }
-
-    /// Decodes the header at `self.position` and starts its page in `self.page`, or
-    /// handles a dictionary/index/empty page.
+    /// Decodes the header at `self.position` and moves past its page: a non-empty data
+    /// page becomes `self.page`, a dictionary page is recorded as pending, and index and
+    /// empty pages are passed over. No page body is touched.
     ///
     /// Leaves `self.position` unchanged when header bytes are missing.
     fn page_begin(
         &mut self,
         bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
         value_kind: ValueKind,
-        allow_defer_dict: bool,
     ) -> Result<Option<Stopped>, ReadError> {
         debug_assert!(self.page.is_none());
         debug_assert!(self.position <= self.chunk_end);
@@ -1090,103 +660,112 @@ impl ColumnReader {
             }));
         };
         let header = frame.header;
-        let body_offset = offset + u64::from(frame.header_size);
-        let next_page_offset = body_offset + u64::from(header.compressed_size);
+        let body = StoredBody {
+            page_offset: offset,
+            offset: offset + u64::from(frame.header_size),
+            size: header.compressed_size,
+            crc: if self.options.verify_checksums() {
+                header.crc
+            } else {
+                None
+            },
+        };
+        let next_page_offset = body.offset + u64::from(body.size);
         debug_assert!(next_page_offset <= self.chunk_end);
 
-        let parsed = match parse_page_header(&header, self.nullable, self.codec, offset)? {
-            ParsedHeader::Index => {
-                self.position = next_page_offset;
-                return Ok(None);
+        match parse_page_header(&header, self.nullable, self.codec, offset)? {
+            ParsedHeader::Index => {}
+            ParsedHeader::Dictionary(parsed) => {
+                if !matches!(self.dict_state, DictionaryState::None) || self.seen_data_page {
+                    return Err(page_error(PageError::UnexpectedDictionary));
+                }
+                validate_dictionary_header_sizes(&header, &parsed, value_kind)
+                    .map_err(page_error)?;
+                self.dict_state = DictionaryState::Pending(PendingDictionary {
+                    body,
+                    uncompressed_size: header.uncompressed_size,
+                    value_count: parsed.value_count,
+                    compressed: parsed.compressed,
+                });
             }
-            ParsedHeader::Dictionary(dict_parsed) => {
-                return self.begin_dictionary_page(
-                    bytes,
-                    codecs,
-                    &frame,
-                    &dict_parsed,
-                    value_kind,
-                    allow_defer_dict,
-                );
+            ParsedHeader::Data(parsed) => {
+                let needs_dictionary =
+                    self.dictionary_codes || parsed.encoding == PageEncoding::Dictionary;
+                if needs_dictionary && matches!(self.dict_state, DictionaryState::None) {
+                    return Err(page_error(PageError::DictionaryMissing));
+                }
+                if self.dictionary_codes && parsed.encoding == PageEncoding::Plain {
+                    return Err(page_error(PageError::DictionaryFallback));
+                }
+                validate_page_header_sizes(&header, &parsed, value_kind, self.value_count_left)
+                    .map_err(page_error)?;
+                self.seen_data_page = true;
+                self.value_count_left -= u64::from(parsed.value_count);
+                if parsed.value_count > 0 {
+                    self.page = Some(ActivePage::new(
+                        parsed.value_count,
+                        PendingPage {
+                            body,
+                            uncompressed_size: header.uncompressed_size,
+                            compressed: parsed.compressed,
+                            encoding: parsed.encoding,
+                            format: parsed.format,
+                        },
+                    ));
+                }
             }
-            ParsedHeader::Data(parsed) => parsed,
-        };
-
-        if self.dictionary_codes && parsed.encoding == PageEncoding::Plain {
-            return Err(page_error(PageError::DictionaryFallback));
         }
-        if parsed.encoding == PageEncoding::Dictionary
-            && matches!(self.dict_state, DictionaryState::None)
-        {
-            return Err(page_error(PageError::DictionaryMissing));
-        }
-        validate_page_header_sizes(&header, &parsed, value_kind, self.value_count_left)
-            .map_err(page_error)?;
-
-        self.seen_data_page = true;
         self.position = next_page_offset;
-        self.value_count_left -= u64::from(parsed.value_count);
-
-        if parsed.value_count == 0 {
-            return Ok(None);
-        }
-
-        let crc = if self.options.verify_checksums() {
-            header.crc
-        } else {
-            None
-        };
-        // A PLAIN required page with nothing to verify or decompress starts ready, saving
-        // the pending-to-ready transition on every page of the plainest chunks (measured:
-        // `int32_small_pages`).
-        let ready = (parsed.encoding == PageEncoding::Plain
-            && crc.is_none()
-            && !parsed.compressed
-            && parsed.format == PageFormat::Required)
-            .then(|| ReadyPage::stored_required(body_offset, header.compressed_size));
-        self.page = Some(ActivePage {
-            offset,
-            value_count: parsed.value_count,
-            value_count_left: parsed.value_count,
-            pending: PendingPage {
-                body_offset,
-                stored_size: header.compressed_size,
-                uncompressed_size: header.uncompressed_size,
-                crc,
-                compressed: parsed.compressed,
-                encoding: parsed.encoding,
-                format: parsed.format,
-            },
-            ready,
-        });
         Ok(None)
     }
 }
 
-/// Validates `output` buffers for a fixed-stride (`1`, `2`, `4`, or `8` bytes/row) batch
-/// and returns its [`RowTarget`].
-fn prepare_row_target<'a>(
+/// Checks that `output` can take `row_count` more rows of what `decode` writes, and
+/// returns the part of its buffers those rows go to.
+fn batch_target<'a>(
     output: &'a mut ColumnOutput<'_>,
+    decode: Decode,
     nullable: bool,
     row_count: u32,
-    stride: u32,
-) -> Result<RowTarget<'a>, ReadError> {
-    if output.validity.is_none() && nullable {
+) -> Result<Target<'a>, ReadError> {
+    if nullable && output.validity.is_none() {
         return Err(ReadError::ValidityMissing);
     }
-    let values = slice_values_batch_stride(output.values, output.row_count, row_count, stride)?;
+    let (values, offsets, base_offset): (&mut [u8], &mut [u8], u32) =
+        match (decode.row_size(), output.offsets.as_deref_mut()) {
+            (Some(row_size), _) => {
+                let values = slice_values_batch_stride(
+                    output.values,
+                    output.row_count,
+                    row_count,
+                    row_size,
+                )?;
+                (values, &mut [], 0)
+            }
+            (None, Some(offsets)) => {
+                let offsets = slice_offsets_batch(offsets, output.row_count, row_count)?;
+                let (values, base_offset) =
+                    slice_byte_array_values(output.values, output.values_size);
+                (values, offsets, base_offset)
+            }
+            (None, None) => return Err(ReadError::OffsetsMissing),
+        };
     let total_rows = u64::from(output.row_count) + u64::from(row_count);
     if let Some(validity) = output.validity.as_deref() {
         check_validity_len(validity, total_rows)?;
     }
-    Ok(RowTarget {
+    Ok(Target {
         values,
+        offsets,
+        // A required column's validity, if the caller passed one, is filled once by
+        // `read`, not page by page.
         validity: if nullable {
             output.validity.as_deref_mut()
         } else {
             None
         },
         bit_offset: output.row_count as usize,
+        base_offset,
         row_count,
     })
 }
@@ -1194,7 +773,7 @@ fn prepare_row_target<'a>(
 /// Builds a [`PageError::ValuesSize`] error attributed to `pending`'s header offset.
 const fn dict_values_size_error(pending: PendingDictionary, expected: u64) -> ReadError {
     ReadError::Page {
-        offset: pending.offset,
+        offset: pending.body.page_offset,
         source: PageError::ValuesSize {
             values: pending.value_count,
             expected,
@@ -1203,46 +782,13 @@ const fn dict_values_size_error(pending: PendingDictionary, expected: u64) -> Re
     }
 }
 
-/// Updates `dict_state` after a `BYTE_ARRAY` dictionary decode step and returns its
-/// stopping reason.
-fn finish_dict_byte_array_step(
-    dict_state: &mut DictionaryState,
-    pending: PendingDictionary,
-    new_rows_read: u32,
-    new_cursor: u32,
-    next_value_size: Option<u32>,
-) -> Stopped {
-    if let Some(next_len) = next_value_size {
-        *dict_state = DictionaryState::Reading {
-            pending,
-            prepared: true,
-            rows_read: new_rows_read,
-            values_cursor: new_cursor,
-        };
-        let needed = (pending.uncompressed_size - new_cursor)
-            .saturating_sub((pending.value_count - new_rows_read).saturating_mul(4))
-            .max(next_len);
-        Stopped::OutputFull { needed }
-    } else {
-        *dict_state = DictionaryState::CodesReady {
-            entry_count: pending.value_count,
-            code_width: CodeWidth::for_dict_len(pending.value_count),
-        };
-        Stopped::Done
-    }
-}
-
 /// Progress returned by `read` or `skip` before [`ColumnReader::begin`] has been called.
 const fn empty_reader_progress(row_count: u32) -> Progress {
-    Progress {
-        row_count: 0,
-        null_count: 0,
-        stopped: if row_count == 0 {
-            Stopped::Done
-        } else {
-            Stopped::ChunkEnd
-        },
-    }
+    Progress::stopped_at(if row_count == 0 {
+        Stopped::Done
+    } else {
+        Stopped::ChunkEnd
+    })
 }
 
 /// Validates that `values` can hold `initial_row_count + row_count` elements of byte
@@ -1320,6 +866,7 @@ const fn check_validity_len(validity: &[u8], total_rows: u64) -> Result<(), Read
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::column::chunk::ValueWidth;
     use crate::kernel::RleError;
     use crate::thrift::test_support::{Value, encoded};
 
@@ -1650,11 +1197,25 @@ mod tests {
             })
         );
 
+        // A skip partway into the page does not touch its levels. The read after it finds
+        // them malformed while catching up on the skipped rows.
         let mut skip_reader = reader_for_raw_chunk(mixed_truncated.len(), 4, Codec::Uncompressed);
         skip_reader.nullable = true;
         let mut codecs = Codecs::new();
+        let skipped = skip_reader
+            .skip(ChunkBytes::new(&mixed_truncated, 0), 3)
+            .unwrap();
+        assert_eq!((skipped.row_count(), skipped.stopped()), (3, Stopped::Done));
+        let mut batch = [0_u8; 4];
+        let mut validity = [0_u8; 1];
+        let mut output = ColumnOutput::new(&mut batch).with_validity(&mut validity);
         assert_eq!(
-            skip_reader.skip(ChunkBytes::new(&mixed_truncated, 0), &mut codecs, 3),
+            skip_reader.read(
+                ChunkBytes::new(&mixed_truncated, 0),
+                &mut codecs,
+                &mut output,
+                1
+            ),
             Err(ReadError::Rle {
                 offset: 0,
                 source: RleError::UnexpectedEof,
@@ -1757,7 +1318,7 @@ mod tests {
             .unwrap();
         assert_eq!((p1.row_count(), p1.stopped()), (2, Stopped::Done));
         assert_eq!(&batch, &plain[..8]);
-        assert!(reader.page.is_some_and(|page| page.ready.is_some()));
+        assert!(reader.page.is_some_and(|page| page.rows_left() == 2));
 
         let mut batch2 = [0_u8; 8];
         let mut output2 = ColumnOutput::new(&mut batch2);
@@ -1773,7 +1334,7 @@ mod tests {
         let expected_found = crc32fast::hash(&bad_prefix[usize::try_from(body_start).unwrap()..]);
         let mut partial_reader = reader_for_raw_chunk(bad_prefix.len(), 4, Codec::Uncompressed);
         let partial_skip = partial_reader
-            .skip(ChunkBytes::new(&bad_prefix, 0), &mut codecs, 2)
+            .skip(ChunkBytes::new(&bad_prefix, 0), 2)
             .unwrap();
         assert_eq!(
             (partial_skip.row_count(), partial_skip.stopped()),
@@ -1801,7 +1362,7 @@ mod tests {
         let mut skip_reader = reader_for_raw_chunk(bad_prefix.len(), 4, Codec::Uncompressed);
         let header_only = &bad_prefix[..usize::try_from(body_start).unwrap()];
         let full_skip = skip_reader
-            .skip(ChunkBytes::new(header_only, 0), &mut codecs, 4)
+            .skip(ChunkBytes::new(header_only, 0), 4)
             .unwrap();
         assert_eq!(
             (full_skip.row_count(), full_skip.stopped()),
@@ -1887,7 +1448,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_skip_into_compressed_byte_array_dict_page_restores_scratch_on_read() {
+    fn partial_skip_into_compressed_byte_array_dict_page_then_read() {
         // Dictionary page: 2 strings ["foo", "bar"], Snappy-compressed.
         let mut dict_plain = Vec::new();
         for s in [b"foo", b"bar"] {
@@ -1924,16 +1485,15 @@ mod tests {
         reader.value_kind = Some(ValueKind::ByteArray);
         let mut codecs = Codecs::new();
 
-        // Skip 1 row: defers dictionary into Pending, decompresses data page into scratch,
-        // and advances RLE decoder by 1.
-        let skipped = reader
-            .skip(ChunkBytes::new(&chunk, 0), &mut codecs, 1)
-            .unwrap();
+        // Skip 1 row: the dictionary stays pending, and neither page body is touched.
+        let skipped = reader.skip(ChunkBytes::new(&chunk, 0), 1).unwrap();
         assert_eq!((skipped.row_count(), skipped.stopped()), (1, Stopped::Done));
         assert!(matches!(reader.dict_state, DictionaryState::Pending(_)));
+        assert_eq!(reader.scratch, []);
 
-        // Read remaining 3 rows: loads compressed BYTE_ARRAY dict (using scratch),
-        // restores data page in scratch, and yields ["bar", "foo", "bar"].
+        // Read the remaining 3 rows: loads the compressed BYTE_ARRAY dictionary through
+        // the scratch, then decompresses the data page into it, passes over the skipped
+        // row, and yields ["bar", "foo", "bar"].
         let mut values = [0_u8; 16];
         let mut offsets = [0_u8; 16];
         let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
@@ -1953,6 +1513,70 @@ mod tests {
             .map(i32::from_le_bytes)
             .collect();
         assert_eq!(off, vec![0, 3, 6, 9]);
+    }
+
+    #[test]
+    fn skipping_through_a_page_in_pieces_never_touches_its_body() {
+        // A compressed page whose body is not valid Snappy and does not match its
+        // checksum, followed by a good page.
+        let garbage = [0xFF_u8; 6];
+        let mut chunk = v2_page_header(4, 16, 6, true, Some(1));
+        let header_size = chunk.len();
+        chunk.extend_from_slice(&garbage);
+        let good: Vec<u8> = [5_i32, 6]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let good_offset = chunk.len();
+        chunk.extend_from_slice(&v2_page_header(2, 8, 8, false, None));
+        chunk.extend_from_slice(&good);
+
+        let mut codecs = Codecs::new();
+        for pieces in [&[4_u32][..], &[1, 3], &[1, 1, 2], &[3, 1]] {
+            let mut reader = reader_for_raw_chunk(chunk.len(), 6, Codec::Snappy);
+            for &count in pieces {
+                // Only the header of the page being skipped is passed.
+                let skipped = reader
+                    .skip(ChunkBytes::new(&chunk[..header_size], 0), count)
+                    .unwrap();
+                assert_eq!(
+                    (skipped.row_count(), skipped.stopped()),
+                    (count, Stopped::Done)
+                );
+            }
+            assert_eq!(reader.scratch, []);
+            let mut batch = [0_u8; 8];
+            let mut output = ColumnOutput::new(&mut batch);
+            let progress = reader
+                .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 2)
+                .unwrap();
+            assert_eq!(
+                (progress.row_count(), progress.stopped()),
+                (2, Stopped::Done)
+            );
+            assert_eq!(batch, good.as_slice());
+        }
+
+        // Reading the rest of the page after a partial skip does report it.
+        let mut reader = reader_for_raw_chunk(chunk.len(), 6, Codec::Snappy);
+        reader.skip(ChunkBytes::new(&chunk, 0), 3).unwrap();
+        let mut batch = [0_u8; 4];
+        let mut output = ColumnOutput::new(&mut batch);
+        assert_eq!(
+            reader.read(
+                ChunkBytes::new(&chunk[..good_offset], 0),
+                &mut codecs,
+                &mut output,
+                1
+            ),
+            Err(ReadError::Page {
+                offset: 0,
+                source: PageError::Checksum {
+                    expected: 1,
+                    found: crc32fast::hash(&garbage),
+                },
+            })
+        );
     }
 
     #[test]

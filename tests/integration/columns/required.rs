@@ -194,11 +194,11 @@ fn skipped_rows_are_left_out() {
             reader.begin(&chunk, &Limits::new(), ReadOptions::new());
             let mut batch = vec![0_u8; 2000 * 4];
             let mut output = ColumnOutput::new(&mut batch);
-            let skipped_first = reader.skip(bytes, &mut codecs, skip_first).unwrap();
+            let skipped_first = reader.skip(bytes, skip_first).unwrap();
             assert_eq!(skipped_first.row_count(), skip_first);
             let first = reader.read(bytes, &mut codecs, &mut output, read).unwrap();
             assert_eq!(first.row_count(), read);
-            let skipped_second = reader.skip(bytes, &mut codecs, skip_second).unwrap();
+            let skipped_second = reader.skip(bytes, skip_second).unwrap();
             assert_eq!(skipped_second.row_count(), skip_second);
             let rest = 2000 - skip_first - read - skip_second;
             let last = reader
@@ -219,7 +219,7 @@ fn skipped_rows_are_left_out() {
         // Skipping past the end stops at the end.
         let mut reader = ColumnReader::new();
         reader.begin(&chunk, &Limits::new(), ReadOptions::new());
-        let progress = reader.skip(bytes, &mut codecs, 5000).unwrap();
+        let progress = reader.skip(bytes, 5000).unwrap();
         assert_eq!(
             (progress.row_count(), progress.stopped()),
             (2000, Stopped::ChunkEnd)
@@ -245,7 +245,7 @@ fn skipping_needs_only_the_page_headers() {
         let headers = {
             let bytes = ChunkBytes::new(&file, 0);
             let mut total = 0;
-            while reader.skip(bytes, &mut codecs, 320).unwrap().row_count() > 0 {
+            while reader.skip(bytes, 320).unwrap().row_count() > 0 {
                 total += 1;
             }
             total
@@ -263,9 +263,7 @@ fn skipping_needs_only_the_page_headers() {
         }
         assert!(end - start > 200);
         reader.begin(&chunk, &Limits::new(), ReadOptions::new());
-        let skipped = reader
-            .skip(ChunkBytes::new(&file, 0), &mut codecs, 320)
-            .unwrap();
+        let skipped = reader.skip(ChunkBytes::new(&file, 0), 320).unwrap();
         assert_eq!(skipped.row_count(), 320);
         // The rest of the chunk is intact and reads as written.
         let mut batch = vec![0_u8; 1680 * 4];

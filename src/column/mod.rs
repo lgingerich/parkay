@@ -23,8 +23,8 @@
 //! - `framing.rs`: page-header validation, V1 body framing, and level classification.
 //! - `dictionary.rs`: reader-owned power-of-two dictionary storage and dictionary
 //!   data-page decoding (fixed-width, `BYTE_ARRAY`, and narrow codes).
-//! - `page.rs`: active page lifecycle, preparation, row decoding, and intra-page
-//!   skipping.
+//! - `page.rs`: one data page: preparing it once, the one place levels become validity,
+//!   decoding its rows, and passing over rows a skip counted.
 //! - `errors.rs`: the errors.
 //!
 //! Page framing is in `crate::page`, and decoding kernels are in `crate::kernel`. The

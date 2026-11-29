@@ -76,131 +76,61 @@ pub fn fill_fixed<const W: usize>(dict: &[u8], index: u32, dst: &mut [u8]) {
     dst_vals.fill(value);
 }
 
-/// Writes validated `indices` (`< 256`) as 1-byte unsigned codes into `dst`.
+/// The low `W` bytes (`1`, `2`, or `4`) of a validated dictionary index: its `W`-byte
+/// little-endian unsigned code.
+#[inline]
+fn code_bytes<const W: usize>(index: u32) -> [u8; W] {
+    const { assert!(W <= 4) };
+    let bytes = index.to_le_bytes();
+    std::array::from_fn(|lane| bytes[lane])
+}
+
+/// Writes validated `indices` (`< 256^W`) as `W`-byte little-endian unsigned codes into
+/// `dst`.
 ///
 /// # Panics
 ///
-/// Panics if `dst.len() != indices.len()`.
-pub fn write_codes_u8(indices: &[u32], dst: &mut [u8]) {
-    assert_eq!(dst.len(), indices.len());
-    for (&idx, out) in indices.iter().zip(dst.iter_mut()) {
-        *out = idx.to_le_bytes()[0];
+/// Panics if `dst.len() != indices.len() * W`.
+pub fn write_codes<const W: usize>(indices: &[u32], dst: &mut [u8]) {
+    assert_eq!(dst.len(), indices.len() * W);
+    let (dst_chunks, _) = dst.as_chunks_mut::<W>();
+    for (&index, out) in indices.iter().zip(dst_chunks.iter_mut()) {
+        *out = code_bytes(index);
     }
 }
 
-/// Writes validated `indices` (`< 65536`) as 2-byte little-endian unsigned codes into `dst`.
-///
-/// # Panics
-///
-/// Panics if `dst.len() != indices.len() * 2`.
-pub fn write_codes_u16(indices: &[u32], dst: &mut [u8]) {
-    assert_eq!(dst.len(), indices.len() * 2);
-    let (dst_chunks, _) = dst.as_chunks_mut::<2>();
-    for (&idx, out) in indices.iter().zip(dst_chunks.iter_mut()) {
-        let b = idx.to_le_bytes();
-        *out = [b[0], b[1]];
-    }
-}
-
-/// Writes validated `indices` as 4-byte little-endian unsigned codes into `dst`.
-///
-/// # Panics
-///
-/// Panics if `dst.len() != indices.len() * 4`.
-pub fn write_codes_u32(indices: &[u32], dst: &mut [u8]) {
-    assert_eq!(dst.len(), indices.len() * 4);
-    let (dst_chunks, _) = dst.as_chunks_mut::<4>();
-    for (&idx, out) in indices.iter().zip(dst_chunks.iter_mut()) {
-        *out = idx.to_le_bytes();
-    }
-}
-
-/// Fused narrow `u8` code write + spread into `row_count` rows of `dst` according to
+/// Fused `W`-byte code write + spread into `row_count` rows of `dst` according to
 /// `validity`.
 ///
 /// # Panics
 ///
 /// Panics if slice lengths do not match `row_count`, `indices.len()`, and `bit_offset`.
-pub fn spread_codes_u8(
+pub fn spread_codes<const W: usize>(
     indices: &[u32],
     validity: &[u8],
     bit_offset: usize,
     dst: &mut [u8],
     row_count: usize,
 ) {
-    spread_mapped::<1, u32, _>(indices, validity, bit_offset, dst, row_count, |idx| {
-        [idx.to_le_bytes()[0]]
-    });
-}
-
-/// Fused narrow `u16` code write + spread into `row_count` rows of `dst` according to
-/// `validity`.
-///
-/// # Panics
-///
-/// Panics if slice lengths do not match `row_count`, `indices.len()`, and `bit_offset`.
-pub fn spread_codes_u16(
-    indices: &[u32],
-    validity: &[u8],
-    bit_offset: usize,
-    dst: &mut [u8],
-    row_count: usize,
-) {
-    spread_mapped::<2, u32, _>(indices, validity, bit_offset, dst, row_count, |idx| {
-        let b = idx.to_le_bytes();
-        [b[0], b[1]]
-    });
-}
-
-/// Fused narrow `u32` code write + spread into `row_count` rows of `dst` according to
-/// `validity`.
-///
-/// # Panics
-///
-/// Panics if slice lengths do not match `row_count`, `indices.len()`, and `bit_offset`.
-pub fn spread_codes_u32(
-    indices: &[u32],
-    validity: &[u8],
-    bit_offset: usize,
-    dst: &mut [u8],
-    row_count: usize,
-) {
-    spread_mapped::<4, u32, _>(
+    spread_mapped::<W, u32, _>(
         indices,
         validity,
         bit_offset,
         dst,
         row_count,
-        u32::to_le_bytes,
+        code_bytes::<W>,
     );
 }
 
-/// Fills `dst` with 1-byte unsigned codes equal to `value`.
-pub fn fill_codes_u8(value: u32, dst: &mut [u8]) {
-    dst.fill(value.to_le_bytes()[0]);
-}
-
-/// Fills `dst` with 2-byte little-endian unsigned codes equal to `value`.
+/// Fills `dst` with `W`-byte little-endian unsigned codes equal to `value`.
 ///
 /// # Panics
 ///
-/// Panics if `dst.len()` is not a multiple of 2.
-pub fn fill_codes_u16(value: u32, dst: &mut [u8]) {
-    let (dst_chunks, rem) = dst.as_chunks_mut::<2>();
+/// Panics if `dst.len()` is not a multiple of `W`.
+pub fn fill_codes<const W: usize>(value: u32, dst: &mut [u8]) {
+    let (dst_chunks, rem) = dst.as_chunks_mut::<W>();
     assert_eq!(rem.len(), 0);
-    let b = value.to_le_bytes();
-    dst_chunks.fill([b[0], b[1]]);
-}
-
-/// Fills `dst` with 4-byte little-endian unsigned codes equal to `value`.
-///
-/// # Panics
-///
-/// Panics if `dst.len()` is not a multiple of 4.
-pub fn fill_codes_u32(value: u32, dst: &mut [u8]) {
-    let (dst_chunks, rem) = dst.as_chunks_mut::<4>();
-    assert_eq!(rem.len(), 0);
-    dst_chunks.fill(value.to_le_bytes());
+    dst_chunks.fill(code_bytes(value));
 }
 
 /// Outcome of gathering `BYTE_ARRAY` values from a dictionary into caller buffers.
@@ -422,38 +352,6 @@ pub fn gather_byte_arrays_short_slots_repeated(
     }
 }
 
-/// Returns the row index (`0..row_count`) of the `target_valid`-th (`0`-indexed) valid
-/// (`1`) bit in `validity` starting at `bit_offset`.
-///
-/// Used when a nullable `BYTE_ARRAY` dictionary batch runs out of room in `dst_values`
-/// after `target_valid` non-null strings so all preceding valid and null rows stay
-/// written and the reader stops cleanly right at the overflowing valid row.
-///
-/// # Panics
-///
-/// Panics if `validity` does not hold `bit_offset + row_count` bits or has fewer than
-/// `target_valid + 1` set bits in that window.
-#[must_use]
-pub fn find_nth_valid_row(
-    validity: &[u8],
-    bit_offset: usize,
-    row_count: usize,
-    target_valid: usize,
-) -> usize {
-    assert!((bit_offset + row_count).div_ceil(8) <= validity.len());
-    let mut seen = 0_usize;
-    for row in 0..row_count {
-        let bit = bit_offset + row;
-        if (validity[bit >> 3] >> (bit & 7)) & 1 != 0 {
-            if seen == target_valid {
-                return row;
-            }
-            seen += 1;
-        }
-    }
-    unreachable!("target_valid < valid_count in caller");
-}
-
 /// Error returned when decoding a PLAIN `BYTE_ARRAY` dictionary page into reader storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteArrayDictError {
@@ -586,16 +484,26 @@ mod tests {
     fn write_and_fill_narrow_codes() {
         let indices = [0_u32, 1, 255, 42];
         let mut u8_out = [0_u8; 4];
-        write_codes_u8(&indices, &mut u8_out);
+        write_codes::<1>(&indices, &mut u8_out);
         assert_eq!(u8_out, [0, 1, 255, 42]);
+        fill_codes::<1>(200, &mut u8_out);
+        assert_eq!(u8_out, [200; 4]);
 
         let indices16 = [0_u32, 300, 65535];
         let mut u16_out = [0_u8; 6];
-        write_codes_u16(&indices16, &mut u16_out);
+        write_codes::<2>(&indices16, &mut u16_out);
         assert_eq!(u16_out, [0, 0, 0x2C, 0x01, 0xFF, 0xFF]);
+        fill_codes::<2>(300, &mut u16_out);
+        assert_eq!(u16_out, [0x2C, 0x01, 0x2C, 0x01, 0x2C, 0x01]);
+
+        // Two codes spread over rows 1 and 3 of four.
+        let mut spread_out = [0xAA_u8; 8];
+        spread_codes::<2>(&[300, 7], &[0b1010], 0, &mut spread_out, 4);
+        assert_eq!(spread_out[2..4], [0x2C, 0x01]);
+        assert_eq!(spread_out[6..8], [7, 0]);
 
         let mut u32_out = [0_u8; 8];
-        write_codes_u32(&[100_000, 7], &mut u32_out);
+        write_codes::<4>(&[100_000, 7], &mut u32_out);
         assert_eq!(
             u32::from_le_bytes(u32_out[0..4].try_into().unwrap()),
             100_000
@@ -742,19 +650,5 @@ mod tests {
         );
         // Raw binary (validate_utf8 = false) succeeds.
         decode_byte_array_dict(&raw, 2, false, &mut values, &mut entries).unwrap();
-    }
-
-    #[test]
-    fn find_nth_valid_row_locates_exact_positions() {
-        // Bits: 0, 1, 0, 0, 1, 1, 0, 1 -> valid rows at 1, 4, 5, 7
-        let validity = [0b1011_0010_u8];
-        assert_eq!(find_nth_valid_row(&validity, 0, 8, 0), 1);
-        assert_eq!(find_nth_valid_row(&validity, 0, 8, 1), 4);
-        assert_eq!(find_nth_valid_row(&validity, 0, 8, 2), 5);
-        assert_eq!(find_nth_valid_row(&validity, 0, 8, 3), 7);
-        // With bit_offset = 2: bits 0, 0, 1, 1, 0, 1 -> valid rows at 2, 3, 5
-        assert_eq!(find_nth_valid_row(&validity, 2, 6, 0), 2);
-        assert_eq!(find_nth_valid_row(&validity, 2, 6, 1), 3);
-        assert_eq!(find_nth_valid_row(&validity, 2, 6, 2), 5);
     }
 }

@@ -141,6 +141,8 @@ pub(super) enum PageDecodeError {
     Rle(RleError),
     /// Invalid UTF-8 in a decoded `BYTE_ARRAY` value.
     InvalidUtf8,
+    /// A page has nulls and the output has no validity buffer for them.
+    ValidityMissing,
 }
 
 impl From<PageError> for PageDecodeError {
@@ -163,6 +165,7 @@ impl PageDecodeError {
             Self::Page(source) => ReadError::Page { offset, source },
             Self::Rle(source) => ReadError::Rle { offset, source },
             Self::InvalidUtf8 => ReadError::InvalidUtf8 { offset },
+            Self::ValidityMissing => ReadError::ValidityMissing,
         }
     }
 }
