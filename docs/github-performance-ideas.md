@@ -33,13 +33,13 @@ are pinned to commit and file (not line number) in [References](#references).
 - [How this list is ranked](#how-this-list-is-ranked)
 - [Tier 1. Page framing and the first column reads (step 2)](#tier-1-page-framing-and-the-first-column-reads-step-2)
 - [Tier 2. Interface decisions](#tier-2-interface-decisions)
-- [Tier 3. The remaining flat encodings and codecs (step 4)](#tier-3-the-remaining-flat-encodings-and-codecs-step-4)
-- [Tier 4. Strings and dictionary output (step 4; views deferred to step 9)](#tier-4-strings-and-dictionary-output-step-4-views-deferred-to-step-9)
-- [Tier 5. The reference scanner: I/O, prefetch, and scheduling (step 4)](#tier-5-the-reference-scanner-io-prefetch-and-scheduling-step-4)
+- [Tier 3. The remaining flat encodings and codecs (step 3)](#tier-3-the-remaining-flat-encodings-and-codecs-step-3)
+- [Tier 4. Strings and dictionary output (steps 3c and 7a; views deferred to step 12)](#tier-4-strings-and-dictionary-output-steps-3c-and-7a-views-deferred-to-step-12)
+- [Tier 5. The reference scanner: I/O, prefetch, and scheduling (step 7b)](#tier-5-the-reference-scanner-io-prefetch-and-scheduling-step-7b)
 - [Tier 6. Selection-aware decoding and pruning (step 5)](#tier-6-selection-aware-decoding-and-pruning-step-5)
-- [Tier 7. Nested data (step 7)](#tier-7-nested-data-step-7)
+- [Tier 7. Nested data (step 4)](#tier-7-nested-data-step-4)
 - [Tier 8. Metadata still to build](#tier-8-metadata-still-to-build)
-- [Tier 9. Writer (step 8)](#tier-9-writer-step-8)
+- [Tier 9. Writer (step 11)](#tier-9-writer-step-11)
 - [Low value, negative results, and patterns to avoid](#low-value-negative-results-and-patterns-to-avoid)
 - [References](#references)
 
@@ -403,7 +403,7 @@ columns, first in scalar code and then with SIMD.
   Decoder and reader benchmarks are separate (152 and 137 cases).
   ([doris/benchmark/README.md][doris-bench-readme], [doris#65921][doris-65921])
 
-  *Assessment.* The fusion experiment (step 3) needs exactly this: composed
+  *Assessment.* The fusion experiment (step 9) needs exactly this: composed
   and fused kernels in one binary, checked equal, and measured both where
   fusion should help and where it should not.
 
@@ -547,7 +547,7 @@ with validity attached in rows: one of the two definitions
 
 ---
 
-## Tier 3. The remaining flat encodings and codecs (step 4)
+## Tier 3. The remaining flat encodings and codecs (step 3)
 
 ### 3.1 Encodings
 
@@ -652,7 +652,7 @@ with validity attached in rows: one of the two definitions
 
 ---
 
-## Tier 4. Strings and dictionary output (step 4; views deferred to step 9)
+## Tier 4. Strings and dictionary output (steps 3c and 7a; views deferred to step 12)
 
 - **Keep dictionaries through to the engine.** In design (dictionary-preserved
   output). DataFusion ClickBench Q33 13.3 s to 2.5 s; Polars 1.2–3.4x.
@@ -666,7 +666,7 @@ with validity attached in rows: one of the two definitions
   ([polars/binview/mod.rs][polars-binview], [polars#30632][polars-30632])
 
   *Assessment.* Views are deferred by decision until a benchmark asks for
-  them (step 9). When they come, the 16-byte cut replaces a copy of varying
+  them (step 12). When they come, the 16-byte cut replaces a copy of varying
   length with one load and a mask per short string. The three-quarters rule is
   Polars's answer to the waste of retaining page buffers.
 
@@ -678,7 +678,7 @@ with validity attached in rows: one of the two definitions
 
 ---
 
-## Tier 5. The reference scanner: I/O, prefetch, and scheduling (step 4)
+## Tier 5. The reference scanner: I/O, prefetch, and scheduling (step 7b)
 
 All of this is scanner policy. The core's part, already in design, is to
 report every range it can determine and to accept more bytes than it asked
@@ -951,7 +951,7 @@ for.
 
 ---
 
-## Tier 7. Nested data (step 7)
+## Tier 7. Nested data (step 4)
 
 - **Bulk-decode runs of valid, non-empty list rows**; keep the per-value path
   for nulls and empties. Polars 1.3–3.6x. Its code writes a run's offsets into
@@ -1011,7 +1011,7 @@ and for the deferred skip work.
 
 ---
 
-## Tier 9. Writer (step 8)
+## Tier 9. Writer (step 11)
 
 - **Dictionary hash table**: keep fixed-width values inline in the entry (1.16x),
   store hashes so growth never rehashes, inline small strings, key short strings

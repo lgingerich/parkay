@@ -198,16 +198,16 @@ Each of these is already planned in `docs/design.md`; this proposal adds no new 
 
 | Need | Today | Planned in |
 |---|---|---|
-| Dictionary-encoded columns | Dictionary pages are rejected as unsupported | Step 2 |
-| Predicates that write a selection | Not built | Step 5 |
-| Reading a column under a selection | `skip` and `read` by row count | Step 5 |
-| Page index and Bloom filter decoding | Not built | Step 5 |
-| Passing over pages that were never fetched | A reader walks every page header in the chunk | Step 5, with the page index |
+| Dictionary-encoded columns | Built: materialized values or narrow dictionary codes | Step 2 (done) |
+| Predicates that write a selection | Not built | Step 5b |
+| Reading a column under a selection | `skip` and `read` by row count | Step 5b |
+| Page index and Bloom filter decoding | Not built | Step 5a |
+| Passing over pages that were never fetched | A reader walks every page header in the chunk | Step 5a, with the page index |
 | Counters for the planner | `Progress` reports rows and bytes | Add rows in and rows surviving per predicate; the driver adds times |
 
 ## Remote storage (later)
 
-On object storage a request costs a noticeable wait, so three things change. None is designed in detail here; they are scanner additions at Step 9.
+On object storage a request costs a noticeable wait, so three things change. None is designed in detail here; they are scanner additions at Step 12.
 
 - **Merging reads** uses the same rule with measured numbers: the break-even gap is latency × bandwidth of the storage in use.
 - **Read-ahead:** bytes for coming row groups are requested early, as far as the memory budget allows.
@@ -228,16 +228,16 @@ On object storage a request costs a noticeable wait, so three things change. Non
 
 ## Order of work
 
-Each stage ends with a report, and a later stage is built only if the report shows the gap it closes. This fits inside Steps 4, 5, 6, and 9 of `docs/design.md`.
+Each stage ends with a report, and a later stage is built only if the report shows the gap it closes. This fits inside Steps 5, 7b, 10, and 12 of `docs/design.md`.
 
 | Stage | Adds | Built |
 |---|---|---|
 | 0 | Layout corpus, sweep, report, measured on existing engines | First; it decides how much of the rest is needed |
-| 1 | Planner interface and plain driver: row group tasks, one queue, projection, footer pruning, positioned reads | Always; this is the Step 4 scanner |
+| 1 | Planner interface and plain driver: row group tasks, one queue, projection, footer pruning, positioned reads | Always; this is the Step 7b scanner |
 | 2 | Predicates before projected columns, page index rule, both try-and-keep decisions | With Step 5 |
 | 3 | Column chunk tasks | If the few-row-group fixtures show idle workers |
-| 4 | Host-engine driver over the same planner (DataFusion) | With Step 6 |
-| 5 | Remote storage | With Step 9 |
+| 4 | Host-engine driver over the same planner (DataFusion) | With Step 10 |
+| 5 | Remote storage | With Step 12 |
 
 ## Decided against in this proposal
 
@@ -269,7 +269,7 @@ The first three were checked when this was written. The rest are cited from memo
 
 | Source | What it bears on |
 |---|---|
-| Li, Lu, Chandramouli, "Selection Pushdown in Column Stores using Bit Manipulation Instructions", SIGMOD 2023 | Selecting values from Parquet's encoded data; Step 5 of `docs/design.md` |
+| Li, Lu, Chandramouli, "Selection Pushdown in Column Stores using Bit Manipulation Instructions", SIGMOD 2023 | Selecting values from Parquet's encoded data; Step 5b of `docs/design.md` |
 | Durner, Leis, Neumann, "Exploiting Cloud Object Storage for High-Performance Analytics", VLDB 2023 | Request sizing and concurrency on object storage |
 | Zimmerer et al., "Pruning in Snowflake: Working Smarter, Not Harder", SIGMOD 2025 | How selective real queries are; pruning for limits |
 | Leis et al., "Morsel-Driven Parallelism", SIGMOD 2014 | Handing out small units of work at run time |
