@@ -2,6 +2,7 @@
 //! asm/profile saves, fuzz artifacts/corpora, and any active measurement or build lock.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::File;
 use std::path::Path;
 use std::process::Command;
@@ -9,8 +10,8 @@ use std::process::Command;
 use crate::asm::saved_asm_name;
 use crate::bench::git::{Tree, working_tree};
 use crate::bench::{
-    Baselines, BenchTarget, Freshness, RoundName, baseline_dirs, criterion_bench_dirs,
-    reference_status,
+    BenchTarget, Now, References, RoundName, SUMMARY_GROUPS_MAX, cached_fingerprints,
+    criterion_bench_dirs,
 };
 use crate::fuzz::{target_artifacts, visible_entries};
 use crate::profile::saved_profile_name;
@@ -34,10 +35,7 @@ pub(crate) fn status() {
         (BenchTarget::Thrift, "ref thrift:"),
         (BenchTarget::Column, "ref column:"),
     ] {
-        println!(
-            "{label:<11} {}",
-            reference_line(&repo, bench, tree.as_ref())
-        );
+        println!("{label:<11} {}", reference_line(bench, tree.as_ref()));
     }
     let baselines = saved_baselines(&repo);
     println!("baselines:  {}", format_list(&baselines, "none"));
@@ -92,38 +90,61 @@ fn probe_lock(lock_path: &Path) -> LockState {
     }
 }
 
-/// Describes `bench`'s saved reference and its freshness, as `cargo xtask report` judges it.
-fn reference_line(repo: &Path, bench: BenchTarget, tree: Option<&Tree>) -> String {
+/// Describes `bench`'s saved reference result by result, as `cargo xtask report` judges
+/// it: how many are current, which entries hold stale or missing ones, and the command
+/// that refreshes just those.
+fn reference_line(bench: BenchTarget, tree: Option<&Tree>) -> String {
     let command = bench.reference_command();
-    let Some((fields, freshness)) = reference_status(bench, tree) else {
-        let criterion = repo.join("target/criterion");
-        return if baseline_dirs(&criterion, Baselines::Reference(bench)).is_empty() {
-            format!("missing (run `{command}`)")
-        } else {
-            format!("present (no record; refresh: {command})")
-        };
+    let Some(tree) = tree else {
+        return "unknown (the working tree could not be hashed)".to_owned();
     };
-    let started = fields.get("started").map_or("unknown time", String::as_str);
+    let now = match Now::of(tree, bench, cached_fingerprints(tree, bench)) {
+        Ok(now) => now,
+        Err(message) => return format!("unknown ({message})"),
+    };
+    let references = References::load(bench, now);
+    let tracked = references.tracked();
+    if tracked.is_empty() {
+        return format!("missing (run `{command}`)");
+    }
+    let summary = references.summary(tracked.iter().copied());
+    let mut line = summary.describe(SUMMARY_GROUPS_MAX);
+    let mut started: Vec<&str> = Vec::new();
     let mut notes = Vec::new();
-    if fields.get("problems").is_some_and(|p| p != "none") {
-        notes.push("noisy");
+    for entry in tracked.iter().filter_map(|name| references.entry(name)) {
+        started.push(&entry.started);
+        if entry.problems != "none" && !notes.contains(&"noisy") {
+            notes.push("noisy");
+        }
+        if entry.slept != "no" && !notes.contains(&"slept") {
+            notes.push("slept");
+        }
     }
-    if fields.get("slept").is_some_and(|s| s != "no") {
-        notes.push("slept");
+    started.sort_unstable();
+    if let (Some(first), Some(last)) = (started.first(), started.last()) {
+        if first == last {
+            let _ = write!(line, "; saved {first}");
+        } else {
+            let _ = write!(line, "; saved {first} to {last}");
+        }
     }
-    let suffix = if notes.is_empty() {
-        String::new()
+    if !notes.is_empty() {
+        let _ = write!(line, " ({})", notes.join(", "));
+    }
+    if !references.is_listed() {
+        let _ = write!(
+            line,
+            "; missing ones unknown until a `bench --bench {bench}` run"
+        );
+    }
+    if summary.has_current() {
+        if let Some(refresh) = summary.refresh_command(bench) {
+            let _ = write!(line, "; refresh: {refresh}");
+        }
     } else {
-        format!(", {}", notes.join(", "))
-    };
-    match freshness {
-        Freshness::Current => format!("current (saved {started}{suffix})"),
-        Freshness::Stale => format!(
-            "stale (machine, toolchain, Cargo.toml, Cargo.lock, or harness changed), saved \
-             {started}{suffix} (refresh: {command})"
-        ),
-        Freshness::Unverifiable => format!("present (unverifiable) (saved {started}{suffix})"),
+        let _ = write!(line, "; refresh: {command}");
     }
+    line
 }
 
 /// Scans `target/criterion/<group>/<bench>/<baseline>/estimates.json` and groups paired

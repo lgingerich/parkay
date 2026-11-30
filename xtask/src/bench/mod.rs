@@ -6,30 +6,38 @@
 //! directly, so cargo's build lock is free while it measures. `--against` compares two
 //! versions of the code in alternating rounds on the same machine, because drift
 //! between runs minutes apart is as large as many of the changes being judged.
+//!
+//! When the two sides' harnesses differ only in a fixture generator, `--against` compares
+//! the entries whose inputs are proven identical on both sides and leaves out the rest
+//! (see `harness.rs`). The arrow-rs reference is saved and judged result by result (see
+//! `reference.rs`).
 
 pub(crate) mod git;
+mod harness;
 pub(crate) mod machine;
+mod reference;
 mod report;
 
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
 
-use crate::{
-    Lock, cargo, lock, output, output_checked, parse_name, rel_path, run_logged, tail, xtask_dir,
-};
+use crate::{Lock, cargo, lock, output_checked, parse_name, rel_path, run_logged, tail, xtask_dir};
 
 pub use git::{SnapshotArgs, snapshot};
-pub use report::{Freshness, ReportArgs, reference_status, report};
+pub use harness::cached_fingerprints;
+pub use reference::{Now, References};
+pub use report::{ReportArgs, report};
 
 use git::{Tree, export, git as run_git, resolve, working_tree};
-use machine::{
-    KeepAwake, conditions, local_time, machine as machine_id, refuse_if_noisy, settle,
-    sleeps_between,
+use harness::{
+    Comparison, Fingerprints, HarnessDifference, differing_harness_paths, harness_key,
+    save_benchmark_list,
 };
-use report::{Record, table};
+use machine::{KeepAwake, conditions, local_time, refuse_if_noisy, settle, sleeps_between};
+use reference::RunFacts;
+use report::{Record, problems_note, slept_note, table};
 
 /// Default alternating rounds for `--against`: 6 rounds is the minimum for a two-sided
 /// paired sign test to reach `p <= 0.05` (`2 / 2^6 = 0.031`).
@@ -45,8 +53,10 @@ pub const REFERENCE: &str = "reference";
 /// The compute-bound control workload run in every group to detect CPU clock drift.
 pub const CONTROL: &str = "scan";
 
-/// Submodule path holding external testdata fixtures, hashed when present.
-const TESTDATA_PATH: &str = "testdata/parquet-testing";
+/// The group of benchmark `name` (`GROUP/WORKLOAD`).
+pub fn group_of(name: &str) -> &str {
+    name.rsplit_once('/').map_or("", |(group, _)| group)
+}
 
 /// Which Criterion bench target to build and run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
@@ -78,7 +88,7 @@ impl BenchTarget {
 
     /// The prefix this target's benchmark groups carry, which is how a saved benchmark
     /// is told apart from another target's. `metadata` groups carry none.
-    const fn group_prefix(self) -> &'static str {
+    pub const fn group_prefix(self) -> &'static str {
         match self {
             Self::Metadata => "",
             Self::Thrift => "thrift_",
@@ -171,7 +181,10 @@ pub struct Args {
     )]
     pub save: Option<String>,
     /// Measure REF (commit, branch, or `snapshot` name) against the working tree in
-    /// alternating rounds. Needs `--save NAME`.
+    /// alternating rounds. Needs `--save NAME`. If the sides' fixture generators differ
+    /// (`bench-support/src/columns.rs` under `--bench column`), compares only the entries
+    /// whose fixtures are identical on both sides and lists the rest; any other harness
+    /// difference refuses.
     #[arg(
         long,
         value_name = "REF",
@@ -197,8 +210,11 @@ pub struct Args {
     /// Measure even when machine hygiene checks report problems (recorded in provenance).
     #[arg(long)]
     pub allow_noisy: bool,
-    /// Run only arrow-rs and floor benchmarks and save as `reference`.
-    #[arg(long)]
+    /// Run only arrow-rs and floor benchmarks and save them as `reference`. With
+    /// `--entry`/`--workload`, refreshes just those results; each saved result is judged
+    /// current or stale on its own. Not with `--files`: a reference is judged against the
+    /// built-in corpus, and those files change outside the checkout.
+    #[arg(long, conflicts_with = "files")]
     pub reference: bool,
     /// List the exact benchmarks that would run and exit without measuring.
     #[arg(
@@ -213,13 +229,6 @@ fn validate_args(args: &Args) -> Result<(), String> {
         return Err(format!(
             "`{REFERENCE}` is reserved for `--reference`; choose another --save NAME"
         ));
-    }
-    if args.reference && (args.entry.is_some() || args.workload.is_some() || args.files.is_some()) {
-        return Err(
-            "`--reference` must run the full built-in suite and cannot be combined with \
-             `--entry`, `--workload`, or `--files`, so reference freshness is never falsified"
-                .into(),
-        );
     }
     Ok(())
 }
@@ -288,8 +297,18 @@ fn list_benchmarks(
         package: crate::root(),
         binary,
     };
-    let (_, chosen) = select(&side, bench, filter, files, reference)?;
-    for name in chosen {
+    let selection = select(&side, filter, files, reference)?;
+    selection.require_measurable(filter, reference)?;
+    save_benchmark_list(
+        bench,
+        &harness_key(&side.tree, bench, files)?,
+        &selection.everything,
+    );
+    // Listing stays quick: the reference is judged with fingerprints a bench run cached.
+    let now = Now::of(&side.tree, bench, cached_fingerprints(&side.tree, bench))?;
+    let references = References::load(bench, now);
+    print_selection_note(&selection, &selection.chosen, &references, reference);
+    for name in &selection.chosen {
         println!("{name}");
     }
     Ok(())
@@ -315,27 +334,42 @@ pub fn bench(args: &Args, raw_args: &[String]) -> Result<(), String> {
     let name = name.as_str();
     let log = fresh_log(name)?;
 
-    // Refuse early, before a build that can take minutes, if the machine is unusable.
+    // Refuse early, before a build that can take minutes, if the sides cannot be compared
+    // or the machine is unusable.
+    let Trees {
+        working,
+        against,
+        difference,
+    } = resolve_trees(args)?;
     refuse_if_noisy(&conditions(), args.allow_noisy)?;
 
-    let sides = build_sides(args, &log)?;
-    let active_side = &sides[sides.len() - 1];
-    let (selected, _) = select(
-        active_side,
-        args.bench,
-        filter.as_deref(),
-        files.as_deref(),
-        args.reference,
-    )?;
+    let sides = build_sides(working, against, args.bench, &log)?;
+    let run_base = RunSettingsBase {
+        bench: args.bench,
+        filter: filter.as_deref(),
+        files: files.as_deref(),
+        log: &log,
+    };
+    let Plan {
+        selection,
+        comparison,
+        mut references,
+        harness_key: hkey,
+    } = plan(&sides, &difference, args.reference, &run_base)?;
+    let chosen = comparison
+        .as_ref()
+        .map_or(&selection.chosen, |comparison| &comparison.compared);
+    print_selection_note(&selection, chosen, &references, args.reference);
 
     let measured = settle(args.allow_noisy)?;
-    clear_previous_run(args, name)?;
+    clear_previous_run(args, name, chosen, &mut references)?;
 
     let started_at = SystemTime::now();
     let started = local_time();
     let _awake = KeepAwake::start();
+    let criterion_filter = criterion_filter(chosen);
     let run_settings = RunSettings {
-        filter: &selected,
+        filter: &criterion_filter,
         bench: args.bench,
         short_times: args.quick || args.against.is_some(),
         files: files.as_deref(),
@@ -350,11 +384,6 @@ pub fn bench(args: &Args, raw_args: &[String]) -> Result<(), String> {
     let finished = local_time();
     let slept = sleeps_between(&started, &finished);
 
-    let hkey = harness_key(&active_side.tree, args.bench, files.as_deref())?;
-    let rkey = args
-        .reference
-        .then(|| reference_key_from_harness(&hkey, &sides[0].tree))
-        .transpose()?;
     let record_path = Record {
         name,
         bench: args.bench,
@@ -369,10 +398,20 @@ pub fn bench(args: &Args, raw_args: &[String]) -> Result<(), String> {
         slept: &slept,
         log: &log,
         harness_key: hkey,
-        reference_key: rkey,
+        comparison: comparison.as_ref(),
     }
     .write()?;
     println!("recorded: {}", rel_path(&record_path));
+    if args.reference {
+        let problems = problems_note(&measured.problems);
+        let slept_note = slept_note(&slept);
+        let run = RunFacts {
+            started: &started,
+            problems: &problems,
+            slept: &slept_note,
+        };
+        references.record(chosen, &run)?;
+    }
 
     check_slept(&slept)?;
     let sets = result_sets(args, name);
@@ -381,17 +420,32 @@ pub fn bench(args: &Args, raw_args: &[String]) -> Result<(), String> {
 }
 
 /// Removes what an earlier run saved under `name`. The provenance record goes first, so
-/// a failed or interrupted run cannot leave an old record beside partial results.
-fn clear_previous_run(args: &Args, name: &str) -> Result<(), String> {
+/// a failed or interrupted run cannot leave an old record beside partial results. A
+/// reference run replaces only the results it is about to measure (`chosen`), or all of
+/// them when unfiltered, and forgets their records before removing them.
+fn clear_previous_run(
+    args: &Args,
+    name: &str,
+    chosen: &[String],
+    references: &mut References,
+) -> Result<(), String> {
+    let criterion = crate::root().join("target/criterion");
+    let filtered = args.entry.is_some() || args.workload.is_some();
+    if args.reference {
+        references.forget(filtered.then_some(chosen))?;
+    }
     drop(std::fs::remove_file(
         xtask_dir("runs")?.join(format!("{name}.txt")),
     ));
-    let stale = if args.reference {
-        Baselines::Reference(args.bench)
-    } else {
-        Baselines::Named(name)
+    let stale = match (args.reference, filtered) {
+        (true, true) => chosen
+            .iter()
+            .map(|benchmark| criterion.join(benchmark).join(REFERENCE))
+            .collect(),
+        (true, false) => baseline_dirs(&criterion, Baselines::Reference(args.bench)),
+        (false, _) => baseline_dirs(&criterion, Baselines::Named(name)),
     };
-    for dir in baseline_dirs(&crate::root().join("target/criterion"), stale) {
+    for dir in stale {
         drop(std::fs::remove_dir_all(dir));
     }
     Ok(())
@@ -415,16 +469,33 @@ fn fresh_log(name: &str) -> Result<PathBuf, String> {
     Ok(log)
 }
 
-fn build_sides(args: &Args, log: &Path) -> Result<Vec<Side>, String> {
+/// The trees a run measures: the working tree (side `b`), and for `--against`, side `a`.
+struct Trees {
+    working: Tree,
+    against: Option<Tree>,
+    /// How the two sides' harnesses differ.
+    difference: HarnessDifference,
+}
+
+/// Resolves the trees a run measures, and refuses a paired run whose harnesses differ
+/// so that no entry could be compared, before anything is built or measured.
+fn resolve_trees(args: &Args) -> Result<Trees, String> {
     let working = working_tree()?;
-    let against_tree = if let Some(reference) = args.against.as_deref() {
+    let mut difference = HarnessDifference::Identical;
+    let against = if let Some(reference) = args.against.as_deref() {
         let commit = resolve(reference)?;
         let tree = Tree {
             hash: run_git(&["rev-parse", &format!("{commit}^{{tree}}")])?,
             commit,
             dirty: false,
         };
-        check_same_harness(&tree, &working, args.bench)?;
+        difference = HarnessDifference::of(
+            &differing_harness_paths(&tree, &working, args.bench)?,
+            args.bench,
+        );
+        if let Some(refusal) = difference.refusal(args.bench) {
+            return Err(refusal);
+        }
         if tree.hash != working.hash && same_codegen_inputs(&tree, &working) {
             println!(
                 "warning: side a and side b have different trees, but `src/`, `Cargo.toml`, and \
@@ -436,15 +507,29 @@ fn build_sides(args: &Args, log: &Path) -> Result<Vec<Side>, String> {
     } else {
         None
     };
+    Ok(Trees {
+        working,
+        against,
+        difference,
+    })
+}
 
+/// Builds the bench binary of the `working` tree and of `against`, if any, returned as
+/// side `a` (if any), then `b`.
+fn build_sides(
+    working: Tree,
+    against: Option<Tree>,
+    bench: BenchTarget,
+    log: &Path,
+) -> Result<Vec<Side>, String> {
     println!("building benchmarks (log: {})", rel_path(log));
     let side_b = Side {
         label: "b",
         tree: working,
         package: crate::root(),
-        binary: build_bench(&crate::root(), None, None, args.bench, log)?,
+        binary: build_bench(&crate::root(), None, None, bench, log)?,
     };
-    let Some(tree_a) = against_tree else {
+    let Some(tree_a) = against else {
         return Ok(vec![side_b]);
     };
 
@@ -452,7 +537,7 @@ fn build_sides(args: &Args, log: &Path) -> Result<Vec<Side>, String> {
     // Build side `a` in its own target directory so Cargo cannot collide with side `b`'s
     // executable path or reuse side `b`'s artifact.
     let target_a = xtask_dir("against-target")?;
-    let binary_a = build_bench(&package_a, Some(&target_a), None, args.bench, log)?;
+    let binary_a = build_bench(&package_a, Some(&target_a), None, bench, log)?;
     if binary_a == side_b.binary {
         return Err(format!(
             "internal error: both --against sides resolved to the same binary ({})",
@@ -478,41 +563,107 @@ fn same_codegen_inputs(a: &Tree, b: &Tree) -> bool {
     })
 }
 
-/// Required git tree paths that define the benchmark harness and locked corpus generator.
-fn harness_required_paths(bench: BenchTarget) -> [String; 3] {
-    [
-        "Cargo.lock".to_owned(),
-        "bench-support".to_owned(),
-        format!("benches/{bench}.rs"),
-    ]
+/// What a measuring run settles before it measures.
+struct Plan {
+    /// What the working tree (side `b`) lists and chooses.
+    selection: Selection,
+    /// For a paired run across differing fixture generators, what it compares.
+    comparison: Option<Comparison>,
+    /// The saved reference, judged against the working tree.
+    references: References,
+    /// The working tree's harness key.
+    harness_key: String,
 }
 
-/// Refuses `--against` when the two sides differ in the benchmark harness, locked
-/// dependencies (`Cargo.lock`), corpus generator, or testdata submodule, because
-/// comparing different inputs or workloads is invalid.
-fn check_same_harness(a: &Tree, b: &Tree, bench: BenchTarget) -> Result<(), String> {
-    let required = harness_required_paths(bench);
-    let mut differing = Vec::new();
-    for path in required
-        .iter()
-        .map(String::as_str)
-        .chain(std::iter::once(TESTDATA_PATH))
-    {
-        let rev_a = run_git(&["rev-parse", &format!("{}:{path}", a.hash)]).ok();
-        let rev_b = run_git(&["rev-parse", &format!("{}:{path}", b.hash)]).ok();
-        if rev_a != rev_b {
-            differing.push(path);
+/// Selects the benchmarks of the last of `sides` (the working tree), fingerprints its
+/// fixtures, loads the saved reference, and, when the sides' fixture generators differ,
+/// classifies the entries the run can compare.
+fn plan(
+    sides: &[Side],
+    difference: &HarnessDifference,
+    reference: bool,
+    run: &RunSettingsBase<'_>,
+) -> Result<Plan, String> {
+    let active_side = &sides[sides.len() - 1];
+    let selection = select(active_side, run.filter, run.files, reference)?;
+    selection.require_measurable(run.filter, reference)?;
+    let harness_key = harness_key(&active_side.tree, run.bench, run.files)?;
+    save_benchmark_list(run.bench, &harness_key, &selection.everything);
+    let fingerprints = side_fingerprints(active_side, run.bench, run.log);
+    let comparison = match difference {
+        HarnessDifference::Fixtures { generator } => Some(compare_shared_entries(
+            &sides[0],
+            &selection,
+            fingerprints.as_ref(),
+            generator,
+            run,
+        )?),
+        HarnessDifference::Identical | HarnessDifference::Shared { .. } => None,
+    };
+    let now = Now::of(&active_side.tree, run.bench, fingerprints)?;
+    Ok(Plan {
+        selection,
+        comparison,
+        references: References::load(run.bench, now),
+        harness_key,
+    })
+}
+
+/// What every bench binary run of one invocation shares, for listing and probing side `a`.
+struct RunSettingsBase<'a> {
+    bench: BenchTarget,
+    filter: Option<&'a str>,
+    files: Option<&'a Path>,
+    log: &'a Path,
+}
+
+/// The fingerprints of `side`'s fixtures, or `None` (with a warning) when the probe
+/// fails: then results are keyed by the whole harness and no entry is comparable.
+fn side_fingerprints(side: &Side, bench: BenchTarget, log: &Path) -> Option<Fingerprints> {
+    match harness::fingerprints(&side.package, &side.tree, bench, log) {
+        Ok(fingerprints) => fingerprints,
+        Err(message) => {
+            println!("warning: side {}: {message}", side.label);
+            None
         }
     }
-    if differing.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "--against sides differ in {}; cannot compare results across different harnesses \
-             or corpora",
-            differing.join(", ")
-        ))
+}
+
+/// Classifies the benchmarks selected on both sides of a paired run whose fixture
+/// generators differ, prints what is compared and what is left out and why, and refuses
+/// when nothing is comparable.
+fn compare_shared_entries(
+    side_a: &Side,
+    selection_b: &Selection,
+    fingerprints_b: Option<&Fingerprints>,
+    generator: &'static str,
+    run: &RunSettingsBase<'_>,
+) -> Result<Comparison, String> {
+    let selection_a = select(side_a, run.filter, run.files, false)?;
+    let fingerprints_a = side_fingerprints(side_a, run.bench, run.log).unwrap_or_default();
+    let comparison = Comparison::classify(
+        generator,
+        &selection_a.chosen,
+        &selection_b.chosen,
+        &fingerprints_a,
+        fingerprints_b.unwrap_or(&Fingerprints::new()),
+    );
+    println!("{}", comparison.statement());
+    for line in comparison.summary_lines() {
+        println!("  {line}");
     }
+    if comparison
+        .compared
+        .iter()
+        .all(|name| Role::of(name) == Role::Control)
+    {
+        return Err(
+            "no entry is comparable between the sides (see the reasons above); \
+             nothing was measured"
+                .into(),
+        );
+    }
+    Ok(comparison)
 }
 
 fn result_sets(args: &Args, name: &str) -> Vec<String> {
@@ -791,84 +942,110 @@ impl Role {
     }
 }
 
-/// The criterion filter naming exactly the benchmarks to run (and the chosen list):
-/// those matching `filter` in the roles the run is for, plus the control for every
-/// selected group.
+/// The benchmarks one side lists for a run.
+struct Selection {
+    /// Every benchmark matching the filter, in every role.
+    matched: Vec<String>,
+    /// The ones to run: those matching the filter in the roles the run is for, plus the
+    /// control of every selected group.
+    chosen: Vec<String>,
+    /// Every benchmark the side has.
+    everything: Vec<String>,
+}
+
+impl Selection {
+    /// Refuses a run that would measure nothing but controls.
+    fn require_measurable(&self, filter: Option<&str>, reference: bool) -> Result<(), String> {
+        if self
+            .chosen
+            .iter()
+            .all(|name| Role::of(name) == Role::Control)
+        {
+            return Err(format!(
+                "no {} benchmark matches {}",
+                if reference { "reference" } else { "parkay" },
+                filter.map_or_else(|| "the corpus".to_owned(), |f| format!("`{f}`"))
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Lists `side`'s benchmarks and chooses those a run with `filter` measures.
 fn select(
     side: &Side,
-    bench: BenchTarget,
     filter: Option<&str>,
     files: Option<&Path>,
     reference: bool,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<Selection, String> {
     let list = |pattern| benchmark_names(&side.package, &side.binary, files, pattern);
-    let all = list(filter)?;
-    let mut chosen: Vec<&str> = all
+    let matched = list(filter)?;
+    let everything = list(None)?;
+    let mut chosen: Vec<String> = matched
         .iter()
-        .map(String::as_str)
         .filter(|name| match Role::of(name) {
             Role::Parkay => !reference,
             Role::Reference | Role::Floor => reference,
             Role::Control => true,
         })
+        .cloned()
         .collect();
     // Every group measured gets its control, even when the filter names workloads only.
-    let everything = list(None)?;
     for name in &everything {
-        let group = name.rsplit_once('/').map_or("", |(group, _)| group);
-        let in_chosen = chosen.iter().any(|c| c.starts_with(&format!("{group}/")));
-        if Role::of(name) == Role::Control && in_chosen && !chosen.contains(&name.as_str()) {
-            chosen.push(name);
+        let in_chosen = chosen.iter().any(|c| group_of(c) == group_of(name));
+        if Role::of(name) == Role::Control && in_chosen && !chosen.contains(name) {
+            chosen.push(name.clone());
         }
     }
-    if chosen.iter().all(|name| Role::of(name) == Role::Control) {
-        return Err(format!(
-            "no {} benchmark matches {}",
-            if reference { "reference" } else { "parkay" },
-            filter.map_or_else(|| "the corpus".to_owned(), |f| format!("`{f}`"))
-        ));
-    }
-    print_selection_note(&all, &chosen, bench, reference);
-    let names: Vec<String> = chosen.iter().map(|name| escape(name)).collect();
-    let chosen_owned: Vec<String> = chosen.into_iter().map(str::to_owned).collect();
-    Ok((format!("^(?:{})$", names.join("|")), chosen_owned))
+    Ok(Selection {
+        matched,
+        chosen,
+        everything,
+    })
 }
 
-fn print_selection_note(all: &[String], chosen: &[&str], bench: BenchTarget, reference: bool) {
-    let skipped: Vec<&str> = all
+/// The Criterion filter naming exactly `names`.
+fn criterion_filter(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|name| escape(name)).collect();
+    format!("^(?:{})$", names.join("|"))
+}
+
+/// Says how many benchmarks run and, for a parkay run, whether the arrow-rs and floor
+/// results shown beside them come from a current saved reference, result by result.
+fn print_selection_note(
+    selection: &Selection,
+    chosen: &[String],
+    references: &References,
+    reference: bool,
+) {
+    let skipped: Vec<&str> = selection
+        .matched
         .iter()
         .map(String::as_str)
-        .filter(|name| !chosen.contains(name))
+        .filter(|name| matches!(Role::of(name), Role::Reference | Role::Floor))
+        .filter(|name| !chosen.iter().any(|chosen| chosen == name))
         .collect();
-    // A skipped benchmark is covered only if its reference was saved.
-    let criterion = crate::root().join("target/criterion");
-    let missing = skipped
-        .iter()
-        .filter(|name| {
-            !criterion
-                .join(name)
-                .join(REFERENCE)
-                .join("estimates.json")
-                .is_file()
-        })
-        .count();
+    let summary = references.summary(skipped.iter().copied());
     let note = if skipped.is_empty() || reference {
         String::new()
-    } else if missing == 0 {
+    } else if let Some(command) = summary.refresh_command(references.bench()) {
         format!(
-            " ({} arrow-rs and floor benchmarks come from the saved reference)",
-            skipped.len()
+            " (skipping {} arrow-rs and floor benchmarks; saved reference: {}; refresh: \
+             `{command}`)",
+            skipped.len(),
+            summary.describe(SUMMARY_GROUPS_MAX)
         )
     } else {
         format!(
-            " (skipping {} arrow-rs and floor benchmarks; {missing} have no saved reference: \
-             run `{}`)",
-            skipped.len(),
-            bench.reference_command()
+            " ({} arrow-rs and floor benchmarks come from the current saved reference)",
+            skipped.len()
         )
     };
     println!("running {} benchmarks{note}", chosen.len());
 }
+
+/// Groups named per freshness in a one-line reference summary before the rest are counted.
+pub const SUMMARY_GROUPS_MAX: usize = 8;
 
 /// `name` with regex metacharacters escaped.
 fn escape(name: &str) -> String {
@@ -880,87 +1057,6 @@ fn escape(name: &str) -> String {
         escaped.push(c);
     }
     escaped
-}
-
-type FileEntryFingerprint = (String, u64, Option<(u64, u32)>);
-
-/// Sorted `(filename, len, mtime)` fingerprint for all regular `.parquet` files in `--files DIR`.
-fn files_fingerprint(files: Option<&Path>) -> Result<Option<Vec<FileEntryFingerprint>>, String> {
-    let Some(dir) = files else {
-        return Ok(None);
-    };
-    let read_dir = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", rel_path(dir)))?;
-    let mut entries = Vec::new();
-    for entry in read_dir {
-        let entry = entry.map_err(|e| format!("{}: {e}", rel_path(dir)))?;
-        let path = entry.path();
-        if path.is_file() && path.extension().is_some_and(|ext| ext == "parquet") {
-            let meta = entry
-                .metadata()
-                .map_err(|e| format!("{}: {e}", rel_path(&path)))?;
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map(|d| (d.as_secs(), d.subsec_nanos()));
-            entries.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                meta.len(),
-                modified,
-            ));
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(Some(entries))
-}
-
-/// Hash of the benchmark harness, locked dependencies (`Cargo.lock`), corpus generator,
-/// testdata submodule, and optional `--files` directory for `bench`. Two runs with
-/// different harness keys did not measure the same workload or inputs.
-pub fn harness_key(
-    tree: &Tree,
-    bench: BenchTarget,
-    files: Option<&Path>,
-) -> Result<String, String> {
-    let mut parts = vec![bench.as_str().to_owned()];
-    for path in harness_required_paths(bench) {
-        parts.push(run_git(&["rev-parse", &format!("{}:{path}", tree.hash)])?);
-    }
-    if let Ok(testdata) = run_git(&["rev-parse", &format!("{}:{TESTDATA_PATH}", tree.hash)]) {
-        parts.push(testdata);
-    }
-    let extra_files = files_fingerprint(files)?;
-    let mut hasher = std::hash::DefaultHasher::new();
-    parts.as_slice().hash(&mut hasher);
-    extra_files.as_deref().hash(&mut hasher);
-    Ok(format!("{:016x}", hasher.finish()))
-}
-
-/// Derives the arrow-rs reference key from an already-computed [`harness_key`], adding
-/// the machine, the toolchain, and `Cargo.toml`.
-///
-/// Simplification: all of `Cargo.toml` is hashed, though only its bench and release
-/// profiles and the `parquet` dependency change the reference build, so a lint or
-/// metadata edit also marks the reference stale. Parse those sections out if
-/// re-measuring after such edits costs too much.
-fn reference_key_from_harness(harness: &str, tree: &Tree) -> Result<String, String> {
-    let rustc = output(Command::new("rustc").arg("-vV")).unwrap_or_default();
-    let cargo_toml = run_git(&["rev-parse", &format!("{}:Cargo.toml", tree.hash)])?;
-    let mut hasher = std::hash::DefaultHasher::new();
-    (harness, machine_id(), rustc, cargo_toml).hash(&mut hasher);
-    Ok(format!("{:016x}", hasher.finish()))
-}
-
-/// What the arrow-rs reference depends on: the harness key (bench, `Cargo.lock`,
-/// `bench-support`, bench file, testdata, `--files`), the machine, the toolchain, and
-/// `Cargo.toml`. A reference saved under another key measured something else.
-pub fn reference_key(
-    tree: &Tree,
-    bench: BenchTarget,
-    files: Option<&Path>,
-) -> Result<String, String> {
-    let harness = harness_key(tree, bench, files)?;
-    reference_key_from_harness(&harness, tree)
 }
 
 /// A bench target's name and binary from one line of cargo's JSON messages.
@@ -998,7 +1094,7 @@ mod tests {
 
     use super::{
         Args, Baselines, BenchTarget, REFERENCE, Role, RoundName, baseline_dirs, bench_artifact,
-        files_fingerprint, filter_regex, validate_args,
+        criterion_filter, filter_regex, group_of, validate_args,
     };
     use crate::TempDir;
 
@@ -1019,20 +1115,31 @@ mod tests {
     }
 
     #[test]
-    fn reference_rejects_entry_or_workload_subsets() {
+    fn reference_accepts_entry_and_workload_subsets() {
         let mut with_entry = base_args();
         with_entry.reference = true;
         with_entry.entry = Some("medium".into());
-        assert!(validate_args(&with_entry).is_err());
+        assert_eq!(validate_args(&with_entry).err(), None);
 
         let mut with_workload = base_args();
         with_workload.reference = true;
         with_workload.workload = Some("open".into());
-        assert!(validate_args(&with_workload).is_err());
+        assert_eq!(validate_args(&with_workload).err(), None);
 
-        let mut full_ref = base_args();
-        full_ref.reference = true;
-        assert_eq!(validate_args(&full_ref).err(), None);
+        let mut saved_as_reference = base_args();
+        saved_as_reference.save = Some(REFERENCE.into());
+        assert!(validate_args(&saved_as_reference).is_err());
+    }
+
+    #[test]
+    fn criterion_filter_names_exactly_the_chosen_benchmarks() {
+        let chosen = vec!["column_int32/read".to_owned(), "column_a.b/scan".to_owned()];
+        assert_eq!(
+            criterion_filter(&chosen),
+            r"^(?:column_int32/read|column_a\.b/scan)$"
+        );
+        assert_eq!(group_of("column_int32/read"), "column_int32");
+        assert_eq!(group_of("ungrouped"), "");
     }
 
     #[test]
@@ -1104,41 +1211,6 @@ mod tests {
             )),
             vec![meta_bench.join(REFERENCE), stale_meta_bench.join(REFERENCE)]
         );
-    }
-
-    #[test]
-    fn files_fingerprint_tracks_sorted_parquet_files_and_skips_dirs() {
-        let dir = TempDir::new("bench-files");
-        assert_eq!(
-            std::fs::write(dir.join("b.parquet"), b"1234")
-                .err()
-                .map(|e| e.to_string()),
-            None
-        );
-        assert_eq!(
-            std::fs::write(dir.join("a.parquet"), b"12")
-                .err()
-                .map(|e| e.to_string()),
-            None
-        );
-        assert_eq!(
-            std::fs::create_dir(dir.join("spark_table.parquet"))
-                .err()
-                .map(|e| e.to_string()),
-            None
-        );
-        assert_eq!(
-            std::fs::write(dir.join("ignore.txt"), b"zzz")
-                .err()
-                .map(|e| e.to_string()),
-            None
-        );
-        let Ok(Some(fp)) = files_fingerprint(Some(&dir)) else {
-            panic!("expected fingerprint for temp dir");
-        };
-        let names: Vec<(&str, u64)> = fp.iter().map(|(n, len, _)| (n.as_str(), *len)).collect();
-        assert_eq!(names, vec![("a.parquet", 2), ("b.parquet", 4)]);
-        assert_eq!(files_fingerprint(None), Ok(None));
     }
 
     #[test]

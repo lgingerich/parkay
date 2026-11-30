@@ -96,8 +96,18 @@ fn collect_and_clean_transient(repo: &Path, dry_run: bool, removed: &mut Vec<Str
     if !xtask.is_dir() {
         return;
     }
-    // Whole transient directories: logs and `--against` build/export caches.
-    for sub in ["check", "bench", "fuzz", "against", "against-target"] {
+    // Whole transient directories: logs, `--against` build/export caches, and the fixture
+    // probe with what it and bench listings cached (the next bench run remakes them).
+    for sub in [
+        "check",
+        "bench",
+        "fuzz",
+        "against",
+        "against-target",
+        "harness",
+        "probe",
+        "probe-target",
+    ] {
         remove_path(&xtask.join(sub), dry_run, removed);
     }
     // Stale temporary git index files at `target/xtask/tree*.index*`.
@@ -154,6 +164,11 @@ fn clean_baseline(repo: &Path, name: &str, dry_run: bool, removed: &mut Vec<Stri
         for bench in benches {
             remove_path(
                 &repo.join(format!("target/xtask/runs/{REFERENCE}-{bench}.txt")),
+                dry_run,
+                removed,
+            );
+            remove_path(
+                &repo.join(format!("target/xtask/runs/{REFERENCE}-{bench}.entries")),
                 dry_run,
                 removed,
             );

@@ -422,6 +422,15 @@ mod tests {
             &["xtask", "check", "--fast", "--filter", "test(tail)"],
             &["xtask", "bench", "--against", "base", "--save", "exp"],
             &["xtask", "bench", "--bench", "thrift", "--reference"],
+            &[
+                "xtask",
+                "bench",
+                "--bench",
+                "column",
+                "--reference",
+                "--entry",
+                "int32",
+            ],
             &["xtask", "fuzz", "--all", "--replay"],
             &["xtask", "fuzz", "--all", "--minimize"],
             &[
@@ -443,6 +452,7 @@ mod tests {
             &["xtask", "bench", "--rounds", "4"],
             &["xtask", "bench", "--against", "base"],
             &["xtask", "bench", "--reference", "--save", "x"],
+            &["xtask", "bench", "--reference", "--files", "dir"],
             &["xtask", "bench", "--list", "--save", "x"],
             &["xtask", "bench", "--baseline", "x"],
             &["xtask", "bench", "--kernels"],

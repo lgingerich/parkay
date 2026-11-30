@@ -7,10 +7,13 @@ use std::time::{Duration, SystemTime};
 
 use crate::{rel_path, xtask_dir};
 
-use super::git::{Tree, short, working_tree};
+use super::git::{short, working_tree};
+use super::harness::{Comparison, cached_fingerprints};
 use super::machine::{Conditions, machine};
+use super::reference::{Freshness, Now, References};
 use super::{
-    BenchTarget, CONTROL, REFERENCE, Role, RoundName, Side, criterion_bench_dirs, reference_key,
+    BenchTarget, CONTROL, REFERENCE, Role, RoundName, SUMMARY_GROUPS_MAX, Side,
+    criterion_bench_dirs,
 };
 
 /// Minimum paired rounds for a two-sided binomial sign test to reach `p <= 0.05`
@@ -45,7 +48,26 @@ pub struct Record<'a> {
     pub slept: &'a [String],
     pub log: &'a Path,
     pub harness_key: String,
-    pub reference_key: Option<String>,
+    /// For a paired run across differing harnesses, what it compared and left out.
+    pub comparison: Option<&'a Comparison>,
+}
+
+/// A run's machine problems, or `none`.
+pub fn problems_note(problems: &[String]) -> String {
+    if problems.is_empty() {
+        "none".to_owned()
+    } else {
+        problems.join("; ")
+    }
+}
+
+/// When the machine slept during a run, or `no`.
+pub fn slept_note(slept: &[String]) -> String {
+    if slept.is_empty() {
+        "no".to_owned()
+    } else {
+        slept.join(", ")
+    }
 }
 
 impl Record<'_> {
@@ -77,25 +99,22 @@ impl Record<'_> {
         let _ = writeln!(text, "quick: {}", self.quick);
         let _ = writeln!(text, "machine_id: {}", machine());
         let _ = writeln!(text, "harness_key: {}", self.harness_key);
-        if let Some(key) = &self.reference_key {
-            let _ = writeln!(text, "reference_key: {key}");
+        if let Some(comparison) = self.comparison {
+            let _ = writeln!(text, "comparison: {}", comparison.statement());
+            for line in comparison.summary_lines() {
+                let _ = writeln!(text, "comparison_detail: {line}");
+            }
         }
         for note in &self.conditions.notes {
             let _ = writeln!(text, "machine: {note}");
         }
-        let problems = if self.conditions.problems.is_empty() {
-            "none".to_owned()
-        } else {
-            self.conditions.problems.join("; ")
-        };
-        let slept = if self.slept.is_empty() {
-            "no".to_owned()
-        } else {
-            self.slept.join(", ")
-        };
-        let _ = writeln!(text, "problems: {problems}");
+        let _ = writeln!(
+            text,
+            "problems: {}",
+            problems_note(&self.conditions.problems)
+        );
         let _ = writeln!(text, "allow_noisy: {}", self.allow_noisy);
-        let _ = writeln!(text, "slept: {slept}");
+        let _ = writeln!(text, "slept: {}", slept_note(self.slept));
         let _ = writeln!(text, "log: {}", rel_path(self.log));
         let path = xtask_dir("runs")?.join(format!("{}.txt", self.name));
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", rel_path(&path)))?;
@@ -443,15 +462,86 @@ fn members(dir: &Path, set: &str) -> Vec<(Option<u32>, String)> {
         .collect()
 }
 
+/// The arrow-rs result shown beside a parkay benchmark `W`: `arrow_W` in its group.
+#[derive(Clone, Copy)]
+enum ReferenceCell {
+    Saved {
+        estimate: Estimate,
+        freshness: Freshness,
+    },
+    /// The current harness has `arrow_W`, but no reference result for it is saved.
+    Missing,
+}
+
 /// A benchmark's row: its name and one summary per set.
 struct Row {
     name: String,
     sets: Vec<Option<Summary>>,
-    /// For a parkay benchmark `W`, the saved reference `arrow_W` in the same group.
-    reference: Option<Estimate>,
+    reference: Option<ReferenceCell>,
+    /// For a row of the `reference` set whose saved result is not current, why.
+    stale_reference: Option<Freshness>,
 }
 
-fn rows(sets: &[String], since: Option<SystemTime>) -> Result<Vec<Row>, String> {
+impl Row {
+    /// The name as the table shows it.
+    fn label(&self) -> String {
+        match self.stale_reference {
+            Some(freshness) => format!("{} [{}]", self.name, freshness.label()),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// The name of the arrow-rs counterpart of parkay benchmark `name`.
+fn reference_name(name: &str) -> String {
+    match name.rsplit_once('/') {
+        Some((group, workload)) => format!("{group}/arrow_{workload}"),
+        None => format!("arrow_{name}"),
+    }
+}
+
+/// The saved reference of each bench target in a table, loaded once each and judged
+/// against the working tree.
+struct ReferenceViews {
+    tree: Option<super::git::Tree>,
+    loaded: BTreeMap<BenchTarget, Option<References>>,
+}
+
+impl ReferenceViews {
+    fn new() -> Self {
+        Self {
+            tree: working_tree().ok(),
+            loaded: BTreeMap::new(),
+        }
+    }
+
+    /// `bench`'s saved reference, or `None` when the working tree cannot be hashed.
+    fn get(&mut self, bench: BenchTarget) -> Option<&References> {
+        let tree = self.tree.as_ref();
+        self.loaded
+            .entry(bench)
+            .or_insert_with(|| {
+                let tree = tree?;
+                let now = Now::of(tree, bench, cached_fingerprints(tree, bench)).ok()?;
+                Some(References::load(bench, now))
+            })
+            .as_ref()
+    }
+
+    /// The freshness of saved reference result `name`; never current when unknown.
+    fn freshness(&mut self, name: &str) -> Freshness {
+        self.get(BenchTarget::from_benchmark_name(name))
+            .map_or(Freshness::Unverified, |references| {
+                references.freshness(name)
+            })
+    }
+}
+
+fn rows(
+    sets: &[String],
+    since: Option<SystemTime>,
+    views: &mut ReferenceViews,
+) -> Result<Vec<Row>, String> {
     let criterion = crate::root().join("target/criterion");
     if !criterion.is_dir() {
         return Err(format!(
@@ -480,17 +570,36 @@ fn rows(sets: &[String], since: Option<SystemTime>) -> Result<Vec<Row>, String> 
             continue;
         }
         let name = format!("{group_name}/{workload}");
-        let reference = (Role::of(&name) == Role::Parkay)
-            .then(|| {
-                dir.parent().and_then(|group_dir| {
-                    saved(&group_dir.join(format!("arrow_{workload}")), REFERENCE)
-                })
-            })
-            .flatten();
+        let reference = if Role::of(&name) == Role::Parkay {
+            let counterpart = reference_name(&name);
+            match saved(&criterion.join(&counterpart), REFERENCE) {
+                Some(estimate) => Some(ReferenceCell::Saved {
+                    estimate,
+                    freshness: views.freshness(&counterpart),
+                }),
+                None => views
+                    .get(BenchTarget::from_benchmark_name(&name))
+                    .filter(|references| references.lists(&counterpart))
+                    .map(|_| ReferenceCell::Missing),
+            }
+        } else {
+            None
+        };
+        // A row of the reference set itself says when its result is not current.
+        let in_reference = sets
+            .iter()
+            .zip(&summaries)
+            .any(|(set, summary)| set == REFERENCE && summary.is_some());
+        let stale_reference = if in_reference {
+            Some(views.freshness(&name)).filter(|freshness| *freshness != Freshness::Current)
+        } else {
+            None
+        };
         rows.push(Row {
             name,
             sets: summaries,
             reference,
+            stale_reference,
         });
     }
     rows.sort_by(|x, y| x.name.cmp(&y.name));
@@ -576,7 +685,8 @@ pub fn table(
     changed_only: bool,
     markdown: bool,
 ) -> Result<(), String> {
-    let rows = rows(sets, since)?;
+    let mut views = ReferenceViews::new();
+    let rows = rows(sets, since, &mut views)?;
     if rows.is_empty() {
         return Err(format!("no saved results for {}", sets.join(", ")));
     }
@@ -585,11 +695,11 @@ pub fn table(
     print_control_lines(sets, &drift, spread_legend(&rows));
     let has_reference = rows.iter().any(|row| row.reference.is_some());
     if has_reference {
-        print_reference_status(&rows);
+        print_reference_status(&rows, &mut views);
     }
     let width = rows
         .iter()
-        .map(|row| row.name.len())
+        .map(|row| row.label().len())
         .max()
         .unwrap_or(9)
         .max(9);
@@ -768,9 +878,9 @@ fn row_cells(
     markdown: bool,
 ) -> (Vec<String>, Vec<Option<Verdict>>) {
     let name = if markdown {
-        format!("`{}`", row.name)
+        format!("`{}`", row.label())
     } else {
-        row.name.clone()
+        row.label()
     };
     let mut cells = vec![name];
     let mut verdicts = Vec::with_capacity(sets.len().saturating_sub(1));
@@ -797,11 +907,24 @@ fn row_cells(
     if has_reference {
         let last = row.sets.last().and_then(Option::as_ref);
         let (time, speedup) = match (&row.reference, last) {
-            (Some(reference), Some(last)) if last.median > 0.0 => (
-                format_time(reference.median),
-                format!("{:.2}x", reference.median / last.median),
-            ),
-            (Some(reference), Some(_)) => (format_time(reference.median), "-".to_owned()),
+            (
+                Some(ReferenceCell::Saved {
+                    estimate,
+                    freshness,
+                }),
+                Some(last),
+            ) => {
+                // A speedup over a result that is not current would mislead.
+                let speedup = if *freshness != Freshness::Current {
+                    freshness.label().to_owned()
+                } else if last.median > 0.0 {
+                    format!("{:.2}x", estimate.median / last.median)
+                } else {
+                    "-".to_owned()
+                };
+                (format_time(estimate.median), speedup)
+            }
+            (Some(ReferenceCell::Missing), _) => ("missing".to_owned(), String::new()),
             _ => ("-".to_owned(), String::new()),
         };
         cells.extend([time, speedup]);
@@ -809,65 +932,39 @@ fn row_cells(
     (cells, verdicts)
 }
 
-/// Says when the arrow-rs reference beside the table was saved, and whether it still
-/// measures what this checkout would: same machine, toolchain, locked dependencies,
-/// and harness.
-fn print_reference_status(rows: &[Row]) {
-    let mut benches: Vec<BenchTarget> = rows
-        .iter()
-        .filter(|row| row.reference.is_some())
-        .map(|row| BenchTarget::from_benchmark_name(&row.name))
-        .collect();
-    benches.sort_unstable();
-    benches.dedup();
-    let tree = working_tree().ok();
-    for bench in benches {
-        let status = reference_status(bench, tree.as_ref());
-        let started = status
-            .as_ref()
-            .and_then(|(record, _)| record.get("started"))
-            .map_or("an unrecorded time", String::as_str);
-        let command = bench.reference_command();
-        match status.as_ref().map(|(_, freshness)| *freshness) {
-            Some(Freshness::Current) => {
-                println!("reference ({bench}): arrow-rs saved {started}, current");
-            }
-            Some(Freshness::Stale) => println!(
-                "reference ({bench}): STALE (saved {started}; the machine, toolchain, \
-                 Cargo.toml, Cargo.lock, or harness changed). Refresh: {command}"
+/// Says, per bench target, whether each arrow-rs result beside the table still measures
+/// what this checkout would (same machine, toolchain, `Cargo.toml`, and entry input),
+/// naming the entries whose results are stale or missing.
+fn print_reference_status(rows: &[Row], views: &mut ReferenceViews) {
+    let mut by_bench: BTreeMap<BenchTarget, Vec<String>> = BTreeMap::new();
+    for row in rows.iter().filter(|row| row.reference.is_some()) {
+        by_bench
+            .entry(BenchTarget::from_benchmark_name(&row.name))
+            .or_default()
+            .push(reference_name(&row.name));
+    }
+    for (bench, names) in by_bench {
+        let Some(references) = views.get(bench) else {
+            println!(
+                "reference ({bench}): freshness unknown (the working tree could not be hashed)"
+            );
+            continue;
+        };
+        let summary = references.summary(names.iter().map(String::as_str));
+        let latest = provenance(&format!("{REFERENCE}-{bench}"))
+            .and_then(|record| record.get("started").cloned())
+            .unwrap_or_else(|| "at an unrecorded time".to_owned());
+        match summary.refresh_command(bench) {
+            None => println!(
+                "reference ({bench}): every arrow-rs result here is current (latest save {latest})"
             ),
-            Some(Freshness::Unverifiable) | None => println!(
-                "reference ({bench}): no record of how it was measured. Refresh: {command}"
+            Some(command) => println!(
+                "reference ({bench}): arrow-rs results here: {} (latest save {latest}). \
+                 Refresh: {command}",
+                summary.describe(SUMMARY_GROUPS_MAX)
             ),
         }
     }
-}
-
-/// Whether a saved arrow-rs reference still measures what this checkout would.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Freshness {
-    Current,
-    /// The machine, toolchain, `Cargo.toml`, `Cargo.lock`, or harness changed since it
-    /// was saved.
-    Stale,
-    /// The record has no reference key, or the working tree's cannot be computed.
-    Unverifiable,
-}
-
-/// The run record of `bench`'s saved arrow-rs reference, and its [`Freshness`] against
-/// `tree`. `None` when no record was kept.
-pub fn reference_status(
-    bench: BenchTarget,
-    tree: Option<&Tree>,
-) -> Option<(BTreeMap<String, String>, Freshness)> {
-    let record = provenance(&format!("{REFERENCE}-{bench}"))?;
-    let current = tree.and_then(|tree| reference_key(tree, bench, None).ok());
-    let freshness = match (record.get("reference_key"), current) {
-        (Some(saved), Some(current)) if *saved == current => Freshness::Current,
-        (Some(_), Some(_)) => Freshness::Stale,
-        _ => Freshness::Unverifiable,
-    };
-    Some((record, freshness))
 }
 
 /// Percentage change from `base` to `other`. For paired `--against` rounds, takes the
@@ -950,6 +1047,7 @@ fn provenance_diagnostics(entries: &[ProvenanceEntry]) -> Vec<String> {
 /// warnings for comparisons that cannot show what they seem to.
 fn print_provenance(sets: &[String], rows: &[Row]) {
     let mut entries: Vec<ProvenanceEntry> = Vec::new();
+    let mut comparisons: Vec<String> = Vec::new();
     for (set_index, set) in sets.iter().enumerate() {
         let benches = benches_in_set(rows, set_index);
         let lookup_names: Vec<(String, String, Option<BenchTarget>)> = if set == REFERENCE {
@@ -999,6 +1097,17 @@ fn print_provenance(sets: &[String], rows: &[Row]) {
             if let Some(rounds) = keys.get("rounds") {
                 let _ = write!(line, ", {rounds} rounds");
             }
+            if let Some(comparison) = keys.get("comparison") {
+                line.push_str(", SHARED ENTRIES ONLY across differing harnesses");
+                let base = RoundName::parse(set).map_or(set.as_str(), |round| round.base);
+                let note = format!(
+                    "note: {base}: {comparison}; {}",
+                    keys.get("comparison_detail").map_or("", String::as_str)
+                );
+                if !comparisons.contains(&note) {
+                    comparisons.push(note);
+                }
+            }
             if get("quick") == "true" {
                 line.push_str(", QUICK (explore with it; decide with a full run)");
             }
@@ -1012,7 +1121,10 @@ fn print_provenance(sets: &[String], rows: &[Row]) {
             println!("{line}");
         }
     }
-    for message in provenance_diagnostics(&entries) {
+    for message in comparisons
+        .into_iter()
+        .chain(provenance_diagnostics(&entries))
+    {
         println!("{message}");
     }
 }
@@ -1040,10 +1152,10 @@ fn format_rate(bytes: f64, ns: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchTarget, Estimate, ProvenanceEntry, REFERENCE, Row, Summary, Verdict, benches_in_set,
-        change_percent, columns, control_drift, expand_paired_shorthand, is_paired_sets,
-        parse_estimate, parse_record, provenance_diagnostics, render, row_cells,
-        sign_test_significant, spread_legend, summarize,
+        BenchTarget, Estimate, Freshness, ProvenanceEntry, REFERENCE, ReferenceCell, Row, Summary,
+        Verdict, benches_in_set, change_percent, columns, control_drift, expand_paired_shorthand,
+        is_paired_sets, parse_estimate, parse_record, provenance_diagnostics, reference_name,
+        render, row_cells, sign_test_significant, spread_legend, summarize,
     };
     use crate::TempDir;
 
@@ -1196,12 +1308,8 @@ mod tests {
         let row = Row {
             name: "tiny/open".to_owned(),
             sets: vec![Some(zero), Some(nonzero)],
-            reference: Some(Estimate {
-                median: 100.0,
-                lower: 99.0,
-                upper: 101.0,
-                bytes: None,
-            }),
+            reference: Some(saved_reference(100.0, Freshness::Current)),
+            stale_reference: None,
         };
         let sets = vec!["a".to_owned(), "b".to_owned()];
         let drift = control_drift(&[], &sets);
@@ -1227,16 +1335,68 @@ mod tests {
                     rounds: Vec::new(),
                 }),
             ],
-            reference: Some(Estimate {
-                median: 100.0,
-                lower: 99.0,
-                upper: 101.0,
-                bytes: None,
-            }),
+            reference: Some(saved_reference(100.0, Freshness::Current)),
+            stale_reference: None,
         };
         let (line2, _) = format_row(&row_zero_last);
         assert!(!line2.contains("NaN"), "unexpected NaN in: {line2}");
         assert!(!line2.contains("inf"), "unexpected inf in: {line2}");
+    }
+
+    fn saved_reference(median: f64, freshness: Freshness) -> ReferenceCell {
+        ReferenceCell::Saved {
+            estimate: Estimate {
+                median,
+                lower: median * 0.99,
+                upper: median * 1.01,
+                bytes: None,
+            },
+            freshness,
+        }
+    }
+
+    #[test]
+    fn reference_cells_never_show_a_speedup_over_a_result_that_is_not_current() {
+        let sets = vec!["a".to_owned()];
+        let drift = control_drift(&[], &sets);
+        let cells_for = |reference: ReferenceCell| {
+            let row = Row {
+                name: "column_int32/read".to_owned(),
+                sets: vec![Some(single(50.0, 49.0, 51.0))],
+                reference: Some(reference),
+                stale_reference: None,
+            };
+            let (cells, _) = row_cells(&row, &sets, &drift, true, false);
+            cells[cells.len() - 2..].to_vec()
+        };
+        assert_eq!(
+            cells_for(saved_reference(100.0, Freshness::Current)),
+            vec!["100.0 ns".to_owned(), "2.00x".to_owned()]
+        );
+        assert_eq!(
+            cells_for(saved_reference(100.0, Freshness::Stale)),
+            vec!["100.0 ns".to_owned(), "STALE".to_owned()]
+        );
+        assert_eq!(
+            cells_for(saved_reference(100.0, Freshness::Unverified)),
+            vec!["100.0 ns".to_owned(), "unverified".to_owned()]
+        );
+        assert_eq!(
+            cells_for(ReferenceCell::Missing),
+            vec!["missing".to_owned(), String::new()]
+        );
+        assert_eq!(
+            reference_name("column_int32/read"),
+            "column_int32/arrow_read"
+        );
+
+        let stale_row = Row {
+            name: "column_int32/arrow_read".to_owned(),
+            sets: vec![Some(single(50.0, 49.0, 51.0))],
+            reference: None,
+            stale_reference: Some(Freshness::Stale),
+        };
+        assert_eq!(stale_row.label(), "column_int32/arrow_read [STALE]");
     }
 
     #[test]
@@ -1300,12 +1460,8 @@ mod tests {
                 Some(single(800.0, 790.0, 810.0)),
                 None,
             ],
-            reference: Some(Estimate {
-                median: 4000.0,
-                lower: 3990.0,
-                upper: 4010.0,
-                bytes: None,
-            }),
+            reference: Some(saved_reference(4000.0, Freshness::Current)),
+            stale_reference: None,
         };
         let scan = Row {
             name: "medium/scan".to_owned(),
@@ -1315,6 +1471,7 @@ mod tests {
                 None,
             ],
             reference: None,
+            stale_reference: None,
         };
         let sets = vec!["base".to_owned(), "after".to_owned(), "missing".to_owned()];
         let drift = control_drift(&[scan], &sets);
@@ -1349,6 +1506,7 @@ mod tests {
                     None,
                 ],
                 reference: None,
+                stale_reference: None,
             },
             Row {
                 name: "wide/scan".to_owned(),
@@ -1358,6 +1516,7 @@ mod tests {
                     None,
                 ],
                 reference: None,
+                stale_reference: None,
             },
         ];
         let sets = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
@@ -1384,11 +1543,13 @@ mod tests {
                 name: "medium/arrow_open".to_owned(),
                 sets: vec![Some(single(100.0, 99.0, 101.0))],
                 reference: None,
+                stale_reference: None,
             },
             Row {
                 name: "thrift_medium/arrow_skip".to_owned(),
                 sets: vec![Some(single(50.0, 49.0, 51.0))],
                 reference: None,
+                stale_reference: None,
             },
         ];
         assert_eq!(
