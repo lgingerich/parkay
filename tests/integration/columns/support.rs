@@ -11,7 +11,7 @@ use parkay::column::{
     Stopped,
 };
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Metadata, Opened, Request, Schema, open};
-use parquet::basic::{Compression, Encoding, ZstdLevel};
+use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::column::reader::get_typed_column_reader;
 use parquet::column::writer::ColumnWriterImpl;
 use parquet::data_type::{
@@ -23,10 +23,12 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 
 /// The codecs a chunk is read with.
-pub(super) fn codecs() -> [Compression; 5] {
+pub(super) fn codecs() -> [Compression; 7] {
     [
         Compression::UNCOMPRESSED,
         Compression::SNAPPY,
+        Compression::GZIP(GzipLevel::default()),
+        Compression::BROTLI(BrotliLevel::default()),
         Compression::ZSTD(ZstdLevel::default()),
         Compression::LZ4_RAW,
         Compression::LZ4,

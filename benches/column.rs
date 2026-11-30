@@ -92,6 +92,7 @@ const SKIP_ENTRIES: [&str; 7] = [
 #[derive(Clone, Copy)]
 enum CompressedCodec {
     Snappy,
+    Gzip,
     Zstd,
     Lz4Raw,
 }
@@ -496,8 +497,11 @@ fn bench_decompress<'a>(
     codec: FixtureCodec,
 ) {
     let codec = match codec {
-        FixtureCodec::Uncompressed => return,
+        // Note: Brotli has no floor: compressing the pages for one takes a Brotli
+        // compressor, which Parkay does not depend on.
+        FixtureCodec::Uncompressed | FixtureCodec::Brotli => return,
         FixtureCodec::Snappy => CompressedCodec::Snappy,
+        FixtureCodec::Gzip => CompressedCodec::Gzip,
         FixtureCodec::Zstd => CompressedCodec::Zstd,
         FixtureCodec::Lz4Raw => CompressedCodec::Lz4Raw,
     };
@@ -512,6 +516,20 @@ fn bench_decompress<'a>(
                 let mut decoder = snap::raw::Decoder::new();
                 bench_decompress_loop(b, &blocks, &mut page, |block, out| {
                     decoder.decompress(block, out).unwrap();
+                });
+            }
+            CompressedCodec::Gzip => {
+                let mut compressor =
+                    libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+                let blocks = compress_blocks(&payloads, |p| {
+                    let mut buf = vec![0; compressor.gzip_compress_bound(p.len())];
+                    let written = compressor.gzip_compress(p, &mut buf).unwrap();
+                    buf.truncate(written);
+                    buf
+                });
+                let mut decoder = libdeflater::Decompressor::new();
+                bench_decompress_loop(b, &blocks, &mut page, |block, out| {
+                    decoder.gzip_decompress(block, out).unwrap();
                 });
             }
             CompressedCodec::Zstd => {

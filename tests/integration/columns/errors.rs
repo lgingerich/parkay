@@ -8,7 +8,7 @@ use parkay::column::{
     Stopped, Unsupported,
 };
 use parkay::metadata::{CompressionCodec, PhysicalType};
-use parquet::basic::{Compression, ZstdLevel};
+use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::file::properties::WriterVersion;
 use proptest::prelude::*;
 
@@ -165,6 +165,14 @@ fn a_page_that_does_not_decompress_is_an_error() {
         ),
         (Compression::LZ4_RAW, CompressionCodec::Lz4Raw),
         (Compression::LZ4, CompressionCodec::Lz4),
+        (
+            Compression::GZIP(GzipLevel::default()),
+            CompressionCodec::Gzip,
+        ),
+        (
+            Compression::BROTLI(BrotliLevel::default()),
+            CompressionCodec::Brotli,
+        ),
     ];
     for (compression, codec) in cases {
         let mut file = write_file("required int32 a", written, properties(compression));

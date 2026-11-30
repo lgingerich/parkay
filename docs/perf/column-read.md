@@ -456,3 +456,65 @@ The slowest results are nullable dictionary codes, at about 1%, which is likely 
 - `ActivePage::new` builds its stored-values page with `ReadyPage::plain`, which `ReadyPage::new` also uses, and `Metadata::extract` has one loop over the requested columns instead of one for each `Columns` variant.
 
 Net 165 lines removed. Paired 6-round run `dictload` (snapshot `dictload-base` against the change) on 6 entries, measured with `--allow-noisy` (a browser helper at 53% of a core), so it shows only that nothing moved much: 0 faster, 0 slower, 10 `~`, every change within ±1.5% (`int32_small_pages/read` -1.5%, `byte_array_dict_short/read` +0.1%, `int32_dict_pow2/read` -0.4%).
+
+## Gzip (`libdeflater`) and Brotli (`brotli-decompressor`) (2026-11-29)
+
+Six fixtures: `int32_gzip`, `int32_gzip_random`, `byte_array_short_gzip`, and the same three for Brotli (gzip level 6, Brotli quality 1, the writers' defaults). Every run below is a paired 6-round run against snapshot `codec-base`, which reads gzip with `zlib-rs` 0.6.9 (raw DEFLATE, with the member headers and trailers read by Parkay) and Brotli with `brotli-decompressor` 6.4.0 allocating a fresh decoder state for each page. All candidates sat in one `Cargo.lock` and were chosen by a constant in `src/page/codec.rs`, which the paired tool requires. `scan` control drift was at most 0.5% in the candidate runs and 1.6% in `br-pool`.
+
+### Gzip candidates
+
+| Entry | Workload | `zlib-rs` (`.a`) | `zlib-ng` 2 through `flate2` (`gz-zlibng.b`) | `libdeflater` 1.26.1 (`gz-libdeflate.b`) |
+|---|---|---|---|---|
+| `int32_gzip` | `read` | 33.493 ms | 38.891 ms, +16.0% slower | 19.264 ms, **-42.5% faster** |
+| `int32_gzip` | `read_wide` | 32.771 ms | 38.360 ms, +17.2% slower | 18.721 ms, **-42.9% faster** |
+| `byte_array_short_gzip` | `read` | 39.065 ms | 39.023 ms, `~` | 23.967 ms, **-38.7% faster** |
+| `byte_array_short_gzip` | `read_wide` | 39.046 ms | 39.088 ms, `~` | 24.266 ms, **-37.9% faster** |
+| `int32_gzip_random` | `read` | 3.143 ms | 2.912 ms, -7.5% faster | 3.195 ms, +1.6% slower |
+| `int32_gzip_random` | `read_wide` | 2.592 ms | 2.155 ms, -16.8% faster | 2.275 ms, -12.2% faster |
+
+*(The `.a` column is from `gz-libdeflate`; each percentage is the paired change of its own run.)*
+
+- **Chose `libdeflater` (C libdeflate).** About 40% faster than `zlib-rs` wherever DEFLATE has work to do, which is where the time is. `zlib-ng` is slower than `zlib-rs` on compressible pages, wins only on stored blocks, and needs `cmake` to build; libdeflate builds with `cc`, as `zstd-sys` and `lzzzz` do.
+- **Cost: finding the end of a member.** `libdeflater`'s safe API returns the bytes written but not the bytes read, and a gzip page may hold several members (`concatenated_gzip_members.parquet` in parquet-testing does). A page of one member, which nearly all are, is one call plus a comparison of the input's last 4 bytes with the size. Otherwise the next member is found by searching for the trailer of the one just decompressed (`skip_gzip_member`, ~15 lines, safe Rust). libdeflate's `_ex` call returns the size directly, but only through `unsafe`. This replaced ~100 lines of header and trailer parsing that `zlib-rs` needed. The optional header checksum is no longer verified.
+- The final code (`codec-final`) measures as the candidate did: `int32_gzip/read` 33.223 ms to 19.311 ms (-42.2%), `byte_array_short_gzip/read` 39.185 ms to 24.039 ms (-38.6%), `int32_gzip_random/read_wide` 2.594 ms to 2.265 ms (-12.7%).
+
+### Brotli candidates
+
+| Entry | Workload | `brotli-decompressor` allocating (`.a`) | `brotlic` 0.8.4, C (`br-brotlic.b`) | `unsafe` feature (`br-unsafe.b`) | Pooled buffers, final (`br-pool.b`) |
+|---|---|---|---|---|---|
+| `int32_brotli` | `read` | 84.638 ms | 89.396 ms, +5.6% slower | 82.942 ms, `~` | 81.972 ms, **-3.1% faster** |
+| `int32_brotli` | `read_wide` | 83.418 ms | 87.368 ms, +4.6% slower | 82.391 ms, `~` | 80.624 ms, **-3.4% faster** |
+| `byte_array_short_brotli` | `read` | 74.098 ms | 80.691 ms, +8.9% slower | 76.262 ms, +4.4% slower | 72.456 ms, **-2.3% faster** |
+| `byte_array_short_brotli` | `read_wide` | 74.140 ms | 80.725 ms, +9.3% slower | 76.060 ms, +3.7% slower | 72.451 ms, **-2.3% faster** |
+| `int32_brotli_random` | `read` | 6.969 ms | 4.307 ms, -39.2% faster | 6.995 ms, `~` | 3.099 ms, **-55.5% faster** |
+| `int32_brotli_random` | `read_wide` | 6.317 ms | 3.338 ms, -47.8% faster | 6.322 ms, `~` | 2.907 ms, **-54.0% faster** |
+
+*(The `.a` column is from `br-pool`; each percentage is the paired change of its own run.)*
+
+- **Kept pure-Rust `brotli-decompressor`.** Google's C decoder (`brotlic`) is 5–9% slower on compressible pages. Its win on incompressible pages is not faster decoding: it is the per-page allocation the Rust decoder's default allocator pays, and the `unsafe` feature (unchecked indexing) buys nothing.
+- **Reused the decoder's buffers** (`BrotliAllocator`, ~50 lines in `src/page/codec.rs`): an implementation of the crate's `Allocator` trait that lends the buffers of earlier pages and takes them back when the decoder state is dropped. This is the whole incompressible-page win (-54% to -55%) and 2–3% on compressible pages, and it makes steady-state Brotli reads allocation-free.
+  - The crate's own `brotli_decode_prealloc` got -37% (`br-scratch`: `int32_brotli_random/read` 7.129 ms to 4.432 ms) but panics when its fixed pool runs out, which untrusted input could reach.
+  - A first version that zero-filled each buffer it lent got only -17.3% on `int32_brotli_random/read` and was 7.2% slower on `read_wide` (`codec-final`). The decoder is a port of C code written for `malloc`, so only what a buffer grows by is filled.
+- No `decompress` floor for Brotli: it would take a Brotli compressor, which Parkay does not depend on.
+
+### Against `arrow-rs` and the floor
+
+`arrow-rs` 60.2.0 reads gzip with `flate2` (`zlib-rs` backend, `MultiGzDecoder`) and Brotli with the `brotli` crate, whose decoder is `brotli-decompressor`; both go through `Read` adapters into a `Vec`. Reference saved after the final code (`reference`, unpaired, so compare loosely; Parkay's numbers are `codec-final.b` for gzip and `br-pool.b` for Brotli):
+
+| Entry | Workload | Parkay | `arrow-rs` | Ratio | `decompress` floor |
+|---|---|---|---|---|---|
+| `int32_gzip` | `read` | 19.311 ms | 51.053 ms | 2.64x | 21.755 ms |
+| `int32_gzip` | `read_wide` | 19.073 ms | 50.511 ms | 2.65x | |
+| `byte_array_short_gzip` | `read` | 24.039 ms | 107.224 ms | 4.46x | 17.595 ms |
+| `byte_array_short_gzip` | `read_wide` | 24.117 ms | 109.022 ms | 4.52x | |
+| `int32_gzip_random` | `read` | 3.195 ms | 16.828 ms | 5.27x | 2.586 ms |
+| `int32_gzip_random` | `read_wide` | 2.265 ms | 16.440 ms | 7.26x | |
+| `int32_brotli` | `read` | 81.972 ms | 86.010 ms | 1.05x | |
+| `int32_brotli` | `read_wide` | 80.624 ms | 85.630 ms | 1.06x | |
+| `byte_array_short_brotli` | `read` | 72.456 ms | 127.104 ms | 1.75x | |
+| `byte_array_short_brotli` | `read_wide` | 72.451 ms | 128.871 ms | 1.78x | |
+| `int32_brotli_random` | `read` | 3.099 ms | 8.025 ms | 2.59x | |
+| `int32_brotli_random` | `read_wide` | 2.907 ms | 7.827 ms | 2.69x | |
+
+- The gzip floor recompresses the pages with libdeflate, so its stream is not the one in the file (which `arrow-rs` wrote with `zlib-rs`): on `int32_gzip` the floor's stream takes longer to inflate than the file's, and the read comes out under it. Read it as the order of magnitude, not as a bound.
+- Compressible Brotli stays near `arrow-rs` on `INT32` because both spend the time in the same decoder.

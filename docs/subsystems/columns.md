@@ -31,7 +31,7 @@ Three kinds of downstream user exist. Only the first is built now. The other two
 |---|---|---|---|
 | Engine or runtime integrator | Full control of I/O, threads, and memory | The sans-I/O core: `open`, `Metadata::extract`, `ColumnReader` | This phase |
 | Arrow or DataFusion user | `RecordBatch`es | The Arrow adapter, a thin wrapper that owns buffers and wraps them as arrays | Step 6 (a test-only version in this phase proves the handoff) |
-| Application developer | "Read this file" | The reference scanner over local files | Step 4 |
+| Application developer | "Read this file" | The reference scanner over local files | Step 7b |
 
 The core's read flow for one column chunk, as the code stands:
 
@@ -76,8 +76,8 @@ The core writes Arrow's physical layout, defined by the Arrow columnar specifica
 | Dictionary codes | One code per row in the narrowest of 8, 16, or 32 bits that holds the dictionary, plus the dictionary itself in the fixed-width or string layout above. |
 
 - **32-bit string offsets only.** One batch holds at most 2 GiB of string bytes; a batch that would exceed it is cut short through the "output full" result. 64-bit offsets (Arrow's `LargeUtf8`) are deferred, not designed out: they would be a second offset width in the same layout.
-- **Conversions only where the layouts differ.** `INT32`, `INT64`, `FLOAT`, `DOUBLE`, and their logical types (dates, timestamps, unsigned integers) are already in Arrow's layout. `BOOLEAN` (a bitmap in Arrow), `INT96`, decimals in fixed-length byte arrays, and float16 need conversion and come in Step 4.
-- **Nested data extends the layout, not replaces it.** A list adds an offsets buffer and a struct adds a validity bitmap, both of which this layout already has. Nothing here blocks Step 7.
+- **Conversions only where the layouts differ.** `INT32`, `INT64`, `FLOAT`, `DOUBLE`, and their logical types (dates, timestamps, unsigned integers) are already in Arrow's layout. `BOOLEAN` (a bitmap in Arrow), `INT96`, decimals in fixed-length byte arrays, and float16 need conversion and come in Step 3a.
+- **Nested data extends the layout, not replaces it.** A list adds an offsets buffer and a struct adds a validity bitmap, both of which this layout already has. Nothing here blocks Step 4.
 
 ### Output buffers are byte slices (decided 2026-11-25)
 
@@ -101,7 +101,7 @@ One behaviour is settled by the code and not stated below: `read` fails with `Re
 - **`ColumnReader`** — the decoding state and scratch for one column.
   - `begin(&chunk, &limits, options)` starts a chunk. `options` (`ReadOptions`) carries what the caller chooses explicitly: whether checksums are verified (default on), whether string bytes are validated as UTF-8, and the output form (values or dictionary codes).
   - `read(bytes, &mut codecs, &mut output, row_count) -> Result<Progress, ReadError>` decodes up to `row_count` rows, crossing page boundaries as needed.
-  - `skip(bytes, row_count)` passes over rows without decoding them. It reads page headers and nothing else: no page body is fetched, checksummed, or decompressed, and the dictionary page is passed over. Rows skipped partway into a page are counted, and the page's decoders catch up when a later `read` prepares that page, so a page skipped through in pieces costs what a page skipped whole does. A page that is malformed past its header is reported by the `read` that needs it, not by `skip`. Every decoder supports passing over values from the start, because selection-aware reads (Step 5) depend on it. It takes no `Codecs`, since it never decompresses.
+  - `skip(bytes, row_count)` passes over rows without decoding them. It reads page headers and nothing else: no page body is fetched, checksummed, or decompressed, and the dictionary page is passed over. Rows skipped partway into a page are counted, and the page's decoders catch up when a later `read` prepares that page, so a page skipped through in pieces costs what a page skipped whole does. A page that is malformed past its header is reported by the `read` that needs it, not by `skip`. Every decoder supports passing over values from the start, because selection-aware reads (Step 5b) depend on it. It takes no `Codecs`, since it never decompresses.
   - `read_dictionary(bytes, &mut codecs, &mut output)` decodes the dictionary page into the caller's buffers when the caller asked for codes.
 - **`ChunkBytes<'a>`** — a slice of the file plus the file offset it starts at.
 - **`ColumnOutput<'a>`** — the caller's buffers for one batch: values, optional offsets, optional validity, and the counts already written (`row_count`, `null_count`, `values_size`). Each call appends after those rows, so one batch can be filled from several pages, several calls, or several column chunks. A required column passes no validity buffer.
@@ -137,7 +137,10 @@ Behaviours worth stating:
 - **Decompression.** One internal slice-based call per codec, with the codec's context in `Codecs`. The result must be exactly the size the header declared. Uncompressed pages are decoded from the caller's bytes in place.
   - **Into the caller's buffer where the page is already the output.** A page of a required fixed-width PLAIN column decompresses to exactly the bytes the output wants. When a batch has room for the whole page, it is decompressed straight into the output and the copy out of scratch never happens. A page that does not fit what is left of the batch, or needs decoding after decompression (levels, dictionary indices, byte arrays), goes through the reader's scratch. Measured against sending every page through the scratch, this saves up to 2% on compressible pages and makes the read ~2.5 times faster on incompressible pages across Snappy, Zstd, and LZ4 raw, where decompression is itself close to a copy ([`column-read.md`](../perf/column-read.md)). The second case is why the path is kept. A page of the writers' default 20,000 rows fits only a batch larger than that, so the common batch of 8,192 rows always takes the scratch.
   - `zstd` (via `zstd_safe::DCtx`, allocated lazily on first Zstd page), `snap`, and `lzzzz` (`LZ4_decompress_safe`) all decompress in one call into an initialized `&mut [u8]`. The reader's scratch is a `Vec<u8>` kept at its high-water length so pages after the first neither reallocate nor zero-fill.
-  - This phase: uncompressed, Snappy, Zstd, LZ4 raw, and LZ4 in the Hadoop framing (with raw-block fallback for legacy writers). Gzip and Brotli come in Step 4; LZO is unsupported.
+  - Gzip goes through `libdeflater` (C libdeflate), one reused decompressor. A page is nearly always one gzip member, read in one call. Several members back to back are one valid gzip file and are read too: `libdeflater` does not report how many bytes a member took, so the next member is found by searching for the trailer (CRC-32 and size) of the one just decompressed. The optional header checksum is not verified; the data checksum is.
+  - Brotli goes through the pure-Rust `brotli-decompressor`. The decoder asks an allocator for its ring buffer and tables on every stream, so `Codecs` hands it the buffers of earlier pages and takes them back, and steady-state reads allocate nothing. `Codecs` keeps what the largest page needed (at most the 16 MiB window plus tables).
+  - Neither format states its decompressed size up front, so a Gzip or Brotli page larger than its header declares is reported as malformed, not as a size mismatch.
+  - Read: uncompressed, Snappy, Gzip, Brotli, Zstd, LZ4 raw, and LZ4 in the Hadoop framing (with raw-block fallback for legacy writers). LZO is unsupported.
 - **Encryption** has one reserved place between framing and decompression. Nothing is built.
 
 ## Decoding
@@ -161,7 +164,7 @@ A PLAIN page of byte arrays is a chain: each value's position is known only afte
    - **Scanning for `[len, 0, 0, 0]` prefixes (REJECTED).** +222% on `byte_array_short/read`. After the block copy, the plain walk is already at the L1 load-to-use floor, about 5.8 cycles a string.
 3. **Dictionary entries in fixed slots (KEPT).** When every entry of a `BYTE_ARRAY` dictionary is at most 32 bytes (and there are at most 65,536), `DictionaryBuffer` also keeps each in a 32-byte slot, so a row is one slot copy with no `[start, len]` lookup: -28.6% on `byte_array_dict_short/read`, -19.4% on `byte_array_dict_nullable_half/read`.
 4. **Decompress into the output and compact in place (REJECTED).** +0.2%, noise. Unlike fixed-width values, strings still need every prefix read and every byte moved, and the scratch is already in L2.
-5. **Not doing the work.** Dictionary codes skip materialization (79 GiB/s on `byte_array_dict_short/read_codes`), and `DELTA_LENGTH_BYTE_ARRAY` (Step 4) stores lengths apart from bytes, so a page is one copy and one running sum. Parkay's writer should prefer it for strings it does not dictionary-encode.
+5. **Not doing the work.** Dictionary codes skip materialization (79 GiB/s on `byte_array_dict_short/read_codes`), and `DELTA_LENGTH_BYTE_ARRAY` (Step 3c) stores lengths apart from bytes, so a page is one copy and one running sum. Parkay's writer should prefer it for strings it does not dictionary-encode.
 
 Views into page bytes would avoid the copy too, and stay deferred as decided.
 

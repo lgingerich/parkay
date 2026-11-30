@@ -11,8 +11,12 @@ use crate::metadata::CompressionCodec;
 pub(crate) enum Codec {
     /// Snappy, as a raw block.
     Snappy,
+    /// Gzip: one member or several back to back.
+    Gzip,
     /// LZ4 in the older Hadoop framing (with raw-block fallback for legacy writers).
     Lz4,
+    /// Brotli.
+    Brotli,
     /// Zstandard.
     Zstd,
     /// LZ4 raw block format.
@@ -26,10 +30,12 @@ impl Codec {
         match codec {
             CompressionCodec::Uncompressed => Ok(None),
             CompressionCodec::Snappy => Ok(Some(Self::Snappy)),
+            CompressionCodec::Gzip => Ok(Some(Self::Gzip)),
             CompressionCodec::Lz4 => Ok(Some(Self::Lz4)),
+            CompressionCodec::Brotli => Ok(Some(Self::Brotli)),
             CompressionCodec::Zstd => Ok(Some(Self::Zstd)),
             CompressionCodec::Lz4Raw => Ok(Some(Self::Lz4Raw)),
-            CompressionCodec::Gzip | CompressionCodec::Lzo | CompressionCodec::Brotli => Err(codec),
+            CompressionCodec::Lzo => Err(codec),
         }
     }
 }
@@ -44,12 +50,28 @@ pub struct Codecs {
     /// Lazily allocated so callers reading uncompressed, Snappy, or LZ4 chunks never
     /// allocate a Zstd decompression context.
     zstd: Option<zstd::zstd_safe::DCtx<'static>>,
+    /// Lazily allocated, as the Zstd context is.
+    gzip: Option<libdeflater::Decompressor>,
+    brotli: BrotliBuffers,
+}
+
+/// The buffers the Brotli decoder asked for on earlier pages, kept so that it allocates
+/// nothing once it has seen the largest page. Empty until a Brotli page is read.
+///
+/// Note: the buffers are never released, so `Codecs` keeps what the largest page needed:
+/// at most the stream's window (16 MiB) and a few hundred KiB of tables.
+#[derive(Default)]
+struct BrotliBuffers {
+    bytes: Vec<Vec<u8>>,
+    words: Vec<Vec<u32>>,
+    codes: Vec<Vec<brotli_decompressor::HuffmanCode>>,
 }
 
 impl fmt::Debug for Codecs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Codecs")
             .field("zstd_initialized", &self.zstd.is_some())
+            .field("gzip_initialized", &self.gzip.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -79,6 +101,11 @@ impl Codecs {
             Codec::Snappy => decompress_snappy(&mut self.snappy, input, output),
             Codec::Lz4Raw => decompress_lz4_raw(input, output, CompressionCodec::Lz4Raw),
             Codec::Lz4 => decompress_lz4_hadoop(input, output),
+            Codec::Brotli => decompress_brotli(&mut self.brotli, input, output),
+            Codec::Gzip => {
+                let inflater = self.gzip.get_or_insert_with(libdeflater::Decompressor::new);
+                decompress_gzip(inflater, input, output)
+            }
             Codec::Zstd => {
                 let decoder = self.zstd.get_or_insert_with(zstd::zstd_safe::DCtx::create);
                 decompress_zstd(decoder, input, output)
@@ -269,6 +296,185 @@ fn decompress_lz4_hadoop(input: &[u8], output: &mut [u8]) -> Result<(), PageErro
     }
 }
 
+/// The first two bytes of every gzip member.
+const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
+
+/// The bytes after the gzip member at the front of `src`, which decompressed to
+/// `member_size` bytes (modulo 2^32) whose CRC-32 is `member_crc`. `None` if the member
+/// is followed by anything but another member.
+///
+/// Note: `libdeflater` does not say how many bytes a member took (libdeflate's
+/// `libdeflate_gzip_decompress_ex` does, but only through `unsafe` calls), so the
+/// member's end is found by its trailer, which holds exactly these two values. The
+/// eight bytes are known, and must be followed by the input's end or a member's magic,
+/// so a match inside the member's own stream is a matter of chance at 2^-80 a byte.
+/// Replace this search if `libdeflater` ever returns the size.
+fn skip_gzip_member(src: &[u8], member_crc: u32, member_size: u32) -> Option<&[u8]> {
+    let mut trailer = [0_u8; 8];
+    trailer[..4].copy_from_slice(&member_crc.to_le_bytes());
+    trailer[4..].copy_from_slice(&member_size.to_le_bytes());
+    // A header is at least 10 bytes, and a DEFLATE stream at least 2.
+    let body = src.get(12..)?;
+    body.windows(8).enumerate().find_map(|(index, window)| {
+        let rest = &body[index + 8..];
+        (window == trailer && (rest.is_empty() || rest.starts_with(&GZIP_MAGIC))).then_some(rest)
+    })
+}
+
+/// Decompresses the gzip members of `input` into `output`.
+fn decompress_gzip(
+    inflater: &mut libdeflater::Decompressor,
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<(), PageError> {
+    let failed = PageError::Decompression {
+        codec: CompressionCodec::Gzip,
+    };
+    let mut src = input;
+    let mut written = 0_usize;
+    // Bounded: every pass takes a member, of at least 18 bytes, from `src`.
+    loop {
+        // libdeflate reads the member at the front of `src` and ignores what follows
+        // it. It checks the member's CRC-32 and size against its trailer, and fails
+        // when the member is malformed, cut short, or larger than the output left. A
+        // member states its size only in its trailer, which cannot be found without
+        // inflating up to it, so a page larger than `output` is only known not to fit.
+        let Ok(produced) = inflater.gzip_decompress(src, &mut output[written..]) else {
+            return Err(failed);
+        };
+        let member = &output[written..written + produced];
+        written += produced;
+        // A trailer ends with the member's size modulo 2^32.
+        let member_size = u32::try_from(produced & 0xFFFF_FFFF).unwrap_or(u32::MAX);
+        // Nearly every page is one member: it fills the output, and the input ends
+        // with its size. Bytes after a member can only pass this check by ending with
+        // that same size.
+        if written == output.len() && src.last_chunk::<4>() == Some(&member_size.to_le_bytes()) {
+            return Ok(());
+        }
+        // Otherwise the page is several members back to back (which is one valid gzip
+        // file), the wrong size, or followed by other bytes.
+        let Some(rest) = skip_gzip_member(src, crc32fast::hash(member), member_size) else {
+            return Err(failed);
+        };
+        if rest.is_empty() {
+            break;
+        }
+        src = rest;
+    }
+    Err(PageError::DecompressedSize {
+        expected: u32::try_from(output.len()).unwrap_or(u32::MAX),
+        found: written as u64,
+    })
+}
+
+/// Lends the Brotli decoder buffers from earlier pages, and takes them back when its
+/// state is dropped.
+struct BrotliAllocator<'a, T>(&'a mut Vec<Vec<T>>);
+
+/// A buffer lent to the Brotli decoder.
+#[derive(Default)]
+struct BrotliBuffer<T>(Vec<T>);
+
+impl<T> brotli_decompressor::SliceWrapper<T> for BrotliBuffer<T> {
+    fn slice(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T> brotli_decompressor::SliceWrapperMut<T> for BrotliBuffer<T> {
+    fn slice_mut(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+}
+
+impl<T: Clone + Default> brotli_decompressor::Allocator<T> for BrotliAllocator<'_, T> {
+    type AllocatedMemory = BrotliBuffer<T>;
+
+    fn alloc_cell(&mut self, len: usize) -> BrotliBuffer<T> {
+        if len == 0 {
+            return BrotliBuffer(Vec::new());
+        }
+        // The smallest kept buffer that holds `len`, or else the largest, which grows.
+        // The decoder holds a dozen or so buffers at once, so few are kept.
+        let fitting = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, buffer)| buffer.capacity() >= len)
+            .min_by_key(|(_, buffer)| buffer.capacity());
+        let largest = self
+            .0
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, buffer)| buffer.capacity());
+        let mut buffer = match fitting.or(largest) {
+            Some((index, _)) => self.0.swap_remove(index),
+            None => Vec::new(),
+        };
+        // Only what the buffer grows by is filled: the rest keeps what an earlier page
+        // left there. The decoder, as the C one it is a port of, writes what it later
+        // reads, and filling a ring buffer for every page costs more than decoding an
+        // incompressible page into it.
+        buffer.truncate(len);
+        buffer.resize(len, T::default());
+        BrotliBuffer(buffer)
+    }
+
+    fn free_cell(&mut self, data: BrotliBuffer<T>) {
+        if data.0.capacity() != 0 {
+            self.0.push(data.0);
+        }
+    }
+}
+
+fn decompress_brotli(
+    buffers: &mut BrotliBuffers,
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<(), PageError> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState};
+
+    let failed = PageError::Decompression {
+        codec: CompressionCodec::Brotli,
+    };
+    // Dropping the state returns every buffer it holds.
+    let mut state = BrotliState::new(
+        BrotliAllocator(&mut buffers.bytes),
+        BrotliAllocator(&mut buffers.words),
+        BrotliAllocator(&mut buffers.codes),
+    );
+    let mut input_left = input.len();
+    let mut input_offset = 0_usize;
+    let mut output_left = output.len();
+    let mut output_offset = 0_usize;
+    let mut total = 0_usize;
+    let result = BrotliDecompressStream(
+        &mut input_left,
+        &mut input_offset,
+        input,
+        &mut output_left,
+        &mut output_offset,
+        output,
+        &mut total,
+        &mut state,
+    );
+    match result {
+        // Bytes after the end of the stream are refused, as they are for Zstd.
+        BrotliResult::ResultSuccess if input_left != 0 => Err(failed),
+        BrotliResult::ResultSuccess if output_offset == output.len() => Ok(()),
+        BrotliResult::ResultSuccess => Err(PageError::DecompressedSize {
+            expected: u32::try_from(output.len()).unwrap_or(u32::MAX),
+            found: output_offset as u64,
+        }),
+        // A stream does not state its size, so one larger than `output` is only known
+        // not to fit.
+        BrotliResult::NeedsMoreOutput
+        | BrotliResult::NeedsMoreInput
+        | BrotliResult::ResultFailure => Err(failed),
+    }
+}
+
 fn decompress_zstd(
     decoder: &mut zstd::zstd_safe::DCtx<'static>,
     input: &[u8],
@@ -335,6 +541,206 @@ mod tests {
         buf
     }
 
+    /// The header flags of a gzip member (RFC 1952, section 2.3.1).
+    const GZIP_FLAG_HEADER_CRC: u8 = 0x02;
+    const GZIP_FLAG_EXTRA: u8 = 0x04;
+    const GZIP_FLAG_NAME: u8 = 0x08;
+    const GZIP_FLAG_COMMENT: u8 = 0x10;
+
+    fn gzip_compress(plain: &[u8]) -> Vec<u8> {
+        let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut member = vec![0_u8; compressor.gzip_compress_bound(plain.len())];
+        let size = compressor.gzip_compress(plain, &mut member).unwrap();
+        member.truncate(size);
+        member
+    }
+
+    /// A gzip member holding `plain`, with every optional header field `flags` asks for.
+    fn gzip_member_with_header(plain: &[u8], flags: u8) -> Vec<u8> {
+        let simple = gzip_compress(plain);
+        let mut member = simple[..10].to_vec();
+        member[3] = flags;
+        if flags & GZIP_FLAG_EXTRA != 0 {
+            member.extend_from_slice(&[3, 0, b'x', b'y', b'z']);
+        }
+        if flags & GZIP_FLAG_NAME != 0 {
+            member.extend_from_slice(b"page.bin\0");
+        }
+        if flags & GZIP_FLAG_COMMENT != 0 {
+            member.extend_from_slice(b"a comment\0");
+        }
+        if flags & GZIP_FLAG_HEADER_CRC != 0 {
+            let crc = crc32fast::hash(&member).to_le_bytes();
+            member.extend_from_slice(&crc[..2]);
+        }
+        member.extend_from_slice(&simple[10..]);
+        member
+    }
+
+    /// Brotli streams of 64 bytes of `5` and of nothing, as the `brotli` crate writes
+    /// them at quality 5. Parkay has no Brotli compressor; the integration tests read
+    /// pages of every shape that arrow-rs compressed.
+    const BROTLI_RUN: [u8; 10] = [0x1B, 0x3F, 0x00, 0x00, 0x24, 0x0A, 0xE2, 0x99, 0x40, 0x12];
+    const BROTLI_EMPTY: [u8; 1] = [0x3B];
+
+    #[test]
+    fn gzip_reads_concatenated_members_and_every_header_field() {
+        let mut codecs = Codecs::new();
+        // Members back to back are one valid gzip file, which parquet-testing's
+        // `concatenated_gzip_members.parquet` holds.
+        let mut multi = gzip_compress(b"first ");
+        multi.extend_from_slice(&gzip_compress(b""));
+        multi.extend_from_slice(&gzip_compress(b"second"));
+        let mut output = [0_u8; 12];
+        codecs.decompress(Codec::Gzip, &multi, &mut output).unwrap();
+        assert_eq!(&output, b"first second");
+        // Members of one size, and empty members after the last byte.
+        let mut equal = gzip_compress(b"abcdef");
+        equal.extend_from_slice(&gzip_compress(b"ghijkl"));
+        equal.extend_from_slice(&gzip_compress(b""));
+        equal.extend_from_slice(&gzip_compress(b""));
+        codecs.decompress(Codec::Gzip, &equal, &mut output).unwrap();
+        assert_eq!(&output, b"abcdefghijkl");
+        // Several members of the wrong total size, and bytes after the last of them.
+        assert_eq!(
+            codecs.decompress(Codec::Gzip, &multi, &mut [0_u8; 13]),
+            Err(PageError::DecompressedSize {
+                expected: 13,
+                found: 12,
+            })
+        );
+        multi.extend_from_slice(&[0xDE, 0xAD]);
+        assert_eq!(
+            codecs.decompress(Codec::Gzip, &multi, &mut output),
+            Err(PageError::Decompression {
+                codec: CompressionCodec::Gzip,
+            })
+        );
+
+        let plain = [3_u8; 64];
+        for flags in 0..32_u8 {
+            let member = gzip_member_with_header(&plain, flags);
+            let mut out = [0_u8; 64];
+            codecs.decompress(Codec::Gzip, &member, &mut out).unwrap();
+            assert_eq!(out, plain, "flags {flags:#04x}");
+        }
+    }
+
+    #[test]
+    fn gzip_rejects_size_mismatch_and_corrupt_input_and_recovers() {
+        let mut codecs = Codecs::new();
+        let plain = [5_u8; 64];
+        let compressed = gzip_compress(&plain);
+        let mut too_large = vec![0_u8; 65];
+        assert_eq!(
+            codecs.decompress(Codec::Gzip, &compressed, &mut too_large),
+            Err(PageError::DecompressedSize {
+                expected: 65,
+                found: 64,
+            })
+        );
+        let mut too_small = vec![0_u8; 63];
+        assert_eq!(
+            codecs.decompress(Codec::Gzip, &compressed, &mut too_small),
+            Err(PageError::Decompression {
+                codec: CompressionCodec::Gzip,
+            })
+        );
+        let end = compressed.len();
+        let mut bad_magic = compressed.clone();
+        bad_magic[1] = 0x8C;
+        let mut bad_method = compressed.clone();
+        bad_method[2] = 7;
+        let mut reserved_flag = compressed.clone();
+        reserved_flag[3] = 0x20;
+        let mut bad_header_crc = gzip_member_with_header(&plain, GZIP_FLAG_HEADER_CRC);
+        bad_header_crc[10] ^= 1;
+        let mut bad_crc = compressed.clone();
+        bad_crc[end - 8] ^= 1;
+        let mut bad_size = compressed.clone();
+        bad_size[end - 4] ^= 1;
+        let mut trailing = compressed.clone();
+        trailing.extend_from_slice(&[0xDE, 0xAD]);
+        let unterminated_name = [0x1F, 0x8B, 8, GZIP_FLAG_NAME, 0, 0, 0, 0, 0, 3, b'a'];
+        for bad in [
+            &[][..],
+            &compressed[..9],
+            &compressed[..end - 1],
+            &compressed[..end - 9],
+            &bad_magic[..],
+            &bad_method[..],
+            &reserved_flag[..],
+            &bad_crc[..],
+            &bad_size[..],
+            &trailing[..],
+            &unterminated_name[..],
+        ] {
+            let mut out = vec![0_u8; 64];
+            assert_eq!(
+                codecs.decompress(Codec::Gzip, bad, &mut out),
+                Err(PageError::Decompression {
+                    codec: CompressionCodec::Gzip,
+                }),
+                "{bad:02x?}"
+            );
+        }
+        // The inflater stays usable after errors.
+        let mut out = vec![0_u8; 64];
+        codecs
+            .decompress(Codec::Gzip, &compressed, &mut out)
+            .unwrap();
+        assert_eq!(out, plain);
+        // libdeflate passes over the optional header checksum without checking it. The
+        // data's own checksum is still checked.
+        codecs
+            .decompress(Codec::Gzip, &bad_header_crc, &mut out)
+            .unwrap();
+        assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn brotli_rejects_size_mismatch_and_corrupt_input() {
+        let mut codecs = Codecs::new();
+        let compressed = BROTLI_RUN.to_vec();
+        let mut too_large = vec![0_u8; 65];
+        assert_eq!(
+            codecs.decompress(Codec::Brotli, &compressed, &mut too_large),
+            Err(PageError::DecompressedSize {
+                expected: 65,
+                found: 64,
+            })
+        );
+        let mut trailing = compressed.clone();
+        trailing.extend_from_slice(&[0xDE, 0xAD]);
+        // Empty, truncated, trailing bytes, and a stream larger than the page.
+        for (bad, size) in [
+            (&[][..], 64),
+            (&compressed[..compressed.len() - 1], 64),
+            (&trailing[..], 64),
+            (&compressed[..], 63),
+        ] {
+            let mut out = vec![0_u8; size];
+            assert_eq!(
+                codecs.decompress(Codec::Brotli, bad, &mut out),
+                Err(PageError::Decompression {
+                    codec: CompressionCodec::Brotli,
+                }),
+                "{bad:02x?} into {size} bytes"
+            );
+        }
+        // The decoder's buffers are reused after errors and across pages.
+        for _ in 0..3 {
+            let mut out = [0_u8; 64];
+            codecs
+                .decompress(Codec::Brotli, &compressed, &mut out)
+                .unwrap();
+            assert_eq!(out, [5_u8; 64]);
+            codecs
+                .decompress(Codec::Brotli, &BROTLI_EMPTY, &mut [])
+                .unwrap();
+        }
+    }
+
     fn lz4_hadoop_frame(chunks: &[&[&[u8]]]) -> Vec<u8> {
         let mut out = Vec::new();
         for sub_blocks in chunks {
@@ -354,7 +760,8 @@ mod tests {
 
     #[test]
     fn every_codec_round_trips_empty_compressible_and_incompressible_blocks() {
-        let compressors: [(Codec, fn(&[u8]) -> Vec<u8>); 4] = [
+        let compressors: [(Codec, fn(&[u8]) -> Vec<u8>); 5] = [
+            (Codec::Gzip, gzip_compress),
             (Codec::Snappy, |plain| {
                 snap::raw::Encoder::new().compress_vec(plain).unwrap()
             }),
@@ -580,7 +987,14 @@ mod tests {
         ) {
             let mut codecs = Codecs::new();
             let mut output = vec![0_u8; expected_size];
-            for codec in [Codec::Snappy, Codec::Lz4, Codec::Zstd, Codec::Lz4Raw] {
+            for codec in [
+                Codec::Snappy,
+                Codec::Gzip,
+                Codec::Lz4,
+                Codec::Brotli,
+                Codec::Zstd,
+                Codec::Lz4Raw,
+            ] {
                 let _ = codecs.decompress(codec, &input, &mut output);
             }
         }

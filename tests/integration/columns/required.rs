@@ -3,7 +3,7 @@
 
 use parkay::Limits;
 use parkay::column::{ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped};
-use parquet::basic::{Compression, ZstdLevel};
+use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::file::properties::WriterVersion;
 
 use super::byte_array::raw_binary_values;
@@ -93,8 +93,11 @@ fn one_reader_and_codecs_are_reused_across_different_codecs() {
         Compression::UNCOMPRESSED,
         Compression::ZSTD(ZstdLevel::default()),
         Compression::SNAPPY,
+        Compression::GZIP(GzipLevel::default()),
         Compression::LZ4_RAW,
+        Compression::BROTLI(BrotliLevel::default()),
         Compression::LZ4,
+        Compression::GZIP(GzipLevel::default()),
         Compression::ZSTD(ZstdLevel::default()),
     ] {
         let file = write_file("required int32 a", written, properties(compression));

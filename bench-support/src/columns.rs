@@ -5,12 +5,12 @@
 //! column chunk. Entries are added as the reader learns to read more: required and
 //! nullable flat fixed-width and `BYTE_ARRAY` columns stored PLAIN or dictionary-encoded
 //! (`RLE_DICTIONARY`), V1 and V2 data pages, uncompressed or compressed with Snappy,
-//! Zstd, or LZ4 raw, with or without per-page CRC-32 checksums, which is what
+//! Zstd, LZ4 raw, gzip, or Brotli, with or without per-page CRC-32 checksums, which is what
 //! `parkay::column` reads.
 
 use std::sync::Arc;
 
-use parquet::basic::{Compression, Encoding, ZstdLevel};
+use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::data_type::{ByteArray, ByteArrayType, DataType, Int32Type, Int64Type};
 use parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
 use parquet::file::properties::{
@@ -45,6 +45,10 @@ pub enum FixtureCodec {
     Zstd,
     /// LZ4 raw blocks.
     Lz4Raw,
+    /// Gzip members (level 6, arrow-rs's default).
+    Gzip,
+    /// Brotli streams (quality 1, arrow-rs's default).
+    Brotli,
 }
 
 /// One entry of the corpus: a file holding one column, written when asked for.
@@ -148,6 +152,11 @@ fn dict_fixture(
 /// - `int32_lz4_raw`: the same repeating values, LZ4 raw-compressed.
 /// - `int32_lz4_raw_random`: the values of `int32`, LZ4 raw-compressed, bringing out the
 ///   direct-to-output path on incompressible LZ4 blocks.
+/// - `int32_gzip`, `int32_gzip_random`, `byte_array_short_gzip`: the repeating values,
+///   the values of `int32`, and the pooled strings of `byte_array_short_lz4_raw`,
+///   gzip-compressed (level 6).
+/// - `int32_brotli`, `int32_brotli_random`, `byte_array_short_brotli`: the same three,
+///   Brotli-compressed (quality 1).
 /// - `int32_crc`: `int32` with valid per-page CRC-32 checksums stamped into every page
 ///   header. Measures CRC cost against the memory-copy floor.
 /// - `int32_lz4_raw_crc`: `int32_lz4_raw` with valid per-page CRC-32 checksums. Measures
@@ -231,11 +240,57 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
         }),
     ]
     .into_iter()
+    .chain(gzip_brotli_column_fixtures())
     .chain(crc_column_fixtures())
     .chain(nullable_column_fixtures())
     .chain(byte_array_column_fixtures())
     .chain(dictionary_column_fixtures())
     .collect()
+}
+
+fn gzip() -> WriterPropertiesBuilder {
+    properties().set_compression(Compression::GZIP(GzipLevel::default()))
+}
+
+fn brotli() -> WriterPropertiesBuilder {
+    properties().set_compression(Compression::BROTLI(BrotliLevel::default()))
+}
+
+fn gzip_brotli_column_fixtures() -> [ColumnFixture; 6] {
+    [
+        fixture("int32_gzip", FixtureCodec::Gzip, false, || {
+            write::<Int32Type>("required int32 a", &int32_run_values(), None, gzip())
+        }),
+        fixture("int32_gzip_random", FixtureCodec::Gzip, false, || {
+            write::<Int32Type>("required int32 a", &int32_values(), None, gzip())
+        }),
+        byte_array_fixture(
+            "byte_array_short_gzip",
+            VALUES_SIZE,
+            FixtureCodec::Gzip,
+            false,
+            || {
+                let values = pooled_short_ascii_byte_arrays(VALUES_SIZE);
+                write::<ByteArrayType>("required binary a (UTF8)", &values, None, gzip())
+            },
+        ),
+        fixture("int32_brotli", FixtureCodec::Brotli, false, || {
+            write::<Int32Type>("required int32 a", &int32_run_values(), None, brotli())
+        }),
+        fixture("int32_brotli_random", FixtureCodec::Brotli, false, || {
+            write::<Int32Type>("required int32 a", &int32_values(), None, brotli())
+        }),
+        byte_array_fixture(
+            "byte_array_short_brotli",
+            VALUES_SIZE,
+            FixtureCodec::Brotli,
+            false,
+            || {
+                let values = pooled_short_ascii_byte_arrays(VALUES_SIZE);
+                write::<ByteArrayType>("required binary a (UTF8)", &values, None, brotli())
+            },
+        ),
+    ]
 }
 
 fn crc_column_fixtures() -> [ColumnFixture; 2] {

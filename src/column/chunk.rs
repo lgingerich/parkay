@@ -247,11 +247,8 @@ mod tests {
 
     #[test]
     fn unsupported_codecs_and_group_nodes_are_rejected() {
-        let cases = [
-            (2, CompressionCodec::Gzip),
-            (3, CompressionCodec::Lzo),
-            (4, CompressionCodec::Brotli),
-        ];
+        // LZO is the one codec of the format that is not read.
+        let cases = [(3, CompressionCodec::Lzo)];
         for (code, codec) in cases {
             let file = minimal_file_with_codec(code);
             let Opened::File { metadata, schema } =

@@ -16,7 +16,7 @@ bytes = "1.12.2"
 libfuzzer-sys = "0.4.13"
 parkay = { path = "..", features = ["internals"] }
 # The baseline the differential targets compare against, as in `bench-support` and tests.
-parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "crc"] }
+parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "crc", "flate2", "flate2-zlib-rs", "brotli"] }
 
 [[bin]]
 name = "thrift_consistency"
