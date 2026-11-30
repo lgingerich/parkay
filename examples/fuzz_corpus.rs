@@ -1,7 +1,8 @@
 //! Writes seed corpora for the fuzz targets: real footers from parquet-testing (up to
 //! 64 KiB each), small synthetic footers, non-struct Thrift values for the Thrift
 //! targets, real page-header slices for `page_header_*` targets, full `.parquet` files
-//! for `column_read_*` targets, and compact byte-stream seeds for structure-aware
+//! for `column_read_*` targets (parquet-testing's, plus small files written here for the
+//! types those cover thinly), and compact byte-stream seeds for structure-aware
 //! (`*_structured`) targets.
 //!
 //! Run through `cargo xtask fuzz`, or directly with
@@ -15,10 +16,19 @@
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use bench_support::{corpus, fixtures};
 use parkay::Limits;
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
+use parquet::basic::{Compression, Encoding, GzipLevel, ZstdLevel};
+use parquet::data_type::{
+    BoolType, ByteArray, ByteArrayType, DataType, FixedLenByteArray, FixedLenByteArrayType, Int96,
+    Int96Type,
+};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
 
 /// Seeds larger than this slow the fuzzer down more than they help.
 const MAX_SEED: usize = 64 * 1024;
@@ -168,6 +178,346 @@ fn page_header_seeds(root: &Path) -> Vec<Vec<u8>> {
     out
 }
 
+/// Rows in each written column seed: several pages of [`SEED_PAGE_ROW_COUNT`] rows, and
+/// small enough that a seed stays a few KiB.
+const SEED_ROW_COUNT: usize = 300;
+/// Rows per data page in a written seed, not a multiple of 8 so pages start inside a byte
+/// of the output bitmaps.
+const SEED_PAGE_ROW_COUNT: usize = 61;
+/// Distinct values a dictionary-encoded seed draws from.
+const SEED_DICTIONARY_COUNT: usize = 8;
+
+/// A column type the written seeds cover: one parquet-testing has few or no small files of.
+#[derive(Clone, Copy)]
+enum SeedType {
+    Boolean,
+    /// A `FIXED_LEN_BYTE_ARRAY` of this many bytes, read as stored.
+    Fixed(usize),
+    Int96,
+    /// A decimal of this precision in a `FIXED_LEN_BYTE_ARRAY` of this many bytes.
+    DecimalFixed {
+        width: usize,
+        precision: u8,
+    },
+    /// A decimal of this precision in a `BYTE_ARRAY`, each value up to this many bytes
+    /// (zero bytes reading as `0`).
+    DecimalByteArray {
+        length_max: usize,
+        precision: u8,
+    },
+}
+
+/// How a written seed encodes its data pages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeedEncoding {
+    Plain,
+    /// Every data page dictionary-encoded.
+    Dictionary,
+    /// Dictionary pages first, then PLAIN once the dictionary outgrows a tiny limit.
+    DictionaryFallback,
+    /// `RLE` boolean values, which Parkay does not read yet: the error path.
+    Rle,
+}
+
+/// One written seed's layout.
+#[derive(Clone, Copy)]
+struct SeedLayout {
+    nullable: bool,
+    version: WriterVersion,
+    compression: Compression,
+    encoding: SeedEncoding,
+}
+
+/// The layouts every seed type is written in: required and nullable, V1 and V2, several
+/// codecs, and PLAIN, dictionary, and fallback-to-PLAIN chunks. `BOOLEAN`, which has no
+/// dictionary, takes PLAIN in their place and adds an `RLE` chunk.
+fn seed_layouts(seed_type: SeedType) -> [SeedLayout; 4] {
+    let dictionary = !matches!(seed_type, SeedType::Boolean);
+    let pick = |encoding| {
+        if dictionary {
+            encoding
+        } else {
+            SeedEncoding::Plain
+        }
+    };
+    [
+        SeedLayout {
+            nullable: false,
+            version: WriterVersion::PARQUET_1_0,
+            compression: Compression::UNCOMPRESSED,
+            encoding: SeedEncoding::Plain,
+        },
+        SeedLayout {
+            nullable: true,
+            version: WriterVersion::PARQUET_2_0,
+            compression: Compression::SNAPPY,
+            encoding: pick(SeedEncoding::Dictionary),
+        },
+        SeedLayout {
+            nullable: true,
+            version: WriterVersion::PARQUET_1_0,
+            compression: Compression::ZSTD(ZstdLevel::default()),
+            encoding: pick(SeedEncoding::DictionaryFallback),
+        },
+        SeedLayout {
+            nullable: false,
+            version: WriterVersion::PARQUET_2_0,
+            compression: Compression::GZIP(GzipLevel::default()),
+            encoding: if dictionary {
+                SeedEncoding::Dictionary
+            } else {
+                SeedEncoding::Rle
+            },
+        },
+    ]
+}
+
+/// The types written as seeds, with the name each seed file starts with.
+const SEED_TYPES: [(&str, SeedType); 8] = [
+    ("boolean", SeedType::Boolean),
+    // 16 bytes has a constant-width kernel; 12 bytes takes the general one.
+    ("flba16", SeedType::Fixed(16)),
+    ("flba12", SeedType::Fixed(12)),
+    ("int96", SeedType::Int96),
+    // Read as 16-byte integers.
+    (
+        "decimal-flba16",
+        SeedType::DecimalFixed {
+            width: 16,
+            precision: 38,
+        },
+    ),
+    // Read as 32-byte integers.
+    (
+        "decimal-flba20",
+        SeedType::DecimalFixed {
+            width: 20,
+            precision: 45,
+        },
+    ),
+    (
+        "decimal-binary38",
+        SeedType::DecimalByteArray {
+            length_max: 16,
+            precision: 38,
+        },
+    ),
+    (
+        "decimal-binary60",
+        SeedType::DecimalByteArray {
+            length_max: 25,
+            precision: 60,
+        },
+    ),
+];
+
+/// Writes the small single-column files for [`SEED_TYPES`] in every [`seed_layouts`]
+/// layout, named for both.
+fn column_seeds() -> Vec<(String, Vec<u8>)> {
+    let mut seeds = Vec::new();
+    for (name, seed_type) in SEED_TYPES {
+        for (index, layout) in seed_layouts(seed_type).into_iter().enumerate() {
+            let nullability = if layout.nullable {
+                "optional"
+            } else {
+                "required"
+            };
+            let version = match layout.version {
+                WriterVersion::PARQUET_1_0 => "v1",
+                WriterVersion::PARQUET_2_0 => "v2",
+            };
+            seeds.push((
+                format!("column-{name}-{index}-{nullability}-{version}"),
+                write_column_seed(seed_type, layout, index as u64),
+            ));
+        }
+    }
+    seeds
+}
+
+/// One seed file of [`SEED_ROW_COUNT`] rows of `seed_type`, laid out as `layout`, with
+/// values drawn from `seed`.
+fn write_column_seed(seed_type: SeedType, layout: SeedLayout, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5DEE_CE66_D1CE_4E5B;
+    let mut random = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 11
+    };
+    let definition_levels: Option<Vec<i16>> = layout.nullable.then(|| {
+        (0..SEED_ROW_COUNT)
+            .map(|_| i16::from(random() % 4 != 0))
+            .collect()
+    });
+    let value_count = definition_levels.as_ref().map_or(SEED_ROW_COUNT, |levels| {
+        levels.iter().filter(|&&level| level == 1).count()
+    });
+    // A dictionary seed repeats a few values; any other draws a new one every row.
+    let distinct_count = match layout.encoding {
+        SeedEncoding::Dictionary => SEED_DICTIONARY_COUNT,
+        SeedEncoding::Plain | SeedEncoding::DictionaryFallback | SeedEncoding::Rle => value_count,
+    };
+    let palette: Vec<Vec<u8>> = (0..distinct_count)
+        .map(|_| seed_value(seed_type, &mut random))
+        .collect();
+    let values: Vec<&[u8]> = (0..value_count)
+        .map(|_| {
+            let index = random() % palette.len().max(1) as u64;
+            palette[usize::try_from(index).unwrap()].as_slice()
+        })
+        .collect();
+    let repetition = if layout.nullable {
+        "optional"
+    } else {
+        "required"
+    };
+    let levels = definition_levels.as_deref();
+    let properties = seed_properties(layout);
+    match seed_type {
+        SeedType::Boolean => {
+            let values: Vec<bool> = values.iter().map(|value| value[0] & 1 == 1).collect();
+            write_seed::<BoolType>(
+                &format!("{repetition} boolean a"),
+                &values,
+                levels,
+                properties,
+            )
+        }
+        SeedType::Fixed(width) => write_seed::<FixedLenByteArrayType>(
+            &format!("{repetition} fixed_len_byte_array({width}) a"),
+            &fixed_values(&values),
+            levels,
+            properties,
+        ),
+        SeedType::Int96 => {
+            let values: Vec<Int96> = values
+                .iter()
+                .map(|value| {
+                    let word = |index: usize| {
+                        u32::from_le_bytes(value[index * 4..index * 4 + 4].try_into().unwrap())
+                    };
+                    let mut int96 = Int96::new();
+                    int96.set_data(word(0), word(1), word(2));
+                    int96
+                })
+                .collect();
+            write_seed::<Int96Type>(
+                &format!("{repetition} int96 a"),
+                &values,
+                levels,
+                properties,
+            )
+        }
+        SeedType::DecimalFixed { width, precision } => write_seed::<FixedLenByteArrayType>(
+            &format!("{repetition} fixed_len_byte_array({width}) a (DECIMAL({precision}, 2))"),
+            &fixed_values(&values),
+            levels,
+            properties,
+        ),
+        SeedType::DecimalByteArray { precision, .. } => {
+            let values: Vec<ByteArray> = values
+                .iter()
+                .map(|value| ByteArray::from(value.to_vec()))
+                .collect();
+            write_seed::<ByteArrayType>(
+                &format!("{repetition} binary a (DECIMAL({precision}, 2))"),
+                &values,
+                levels,
+                properties,
+            )
+        }
+    }
+}
+
+/// Writer properties for `layout`: small pages and no statistics.
+fn seed_properties(layout: SeedLayout) -> WriterProperties {
+    let properties = WriterProperties::builder()
+        .set_writer_version(layout.version)
+        .set_compression(layout.compression)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_data_page_row_count_limit(SEED_PAGE_ROW_COUNT)
+        .set_write_batch_size(SEED_PAGE_ROW_COUNT);
+    // Naming `PLAIN` keeps arrow-rs from falling back to a V2 default (`DELTA_*`, `RLE`)
+    // that Parkay does not read yet.
+    let properties = match layout.encoding {
+        SeedEncoding::Plain => properties
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PLAIN),
+        SeedEncoding::Dictionary => properties
+            .set_dictionary_enabled(true)
+            .set_encoding(Encoding::PLAIN),
+        SeedEncoding::DictionaryFallback => properties
+            .set_dictionary_enabled(true)
+            .set_dictionary_page_size_limit(256)
+            .set_encoding(Encoding::PLAIN),
+        SeedEncoding::Rle => properties
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::RLE),
+    };
+    properties.build()
+}
+
+/// One value of `seed_type` as its stored bytes: an `INT96` as its three little-endian
+/// words, and every other type as Parquet stores it.
+fn seed_value(seed_type: SeedType, random: &mut impl FnMut() -> u64) -> Vec<u8> {
+    let mut bytes =
+        |count: usize| -> Vec<u8> { (0..count).map(|_| random().to_le_bytes()[0]).collect() };
+    match seed_type {
+        SeedType::Boolean => bytes(1),
+        SeedType::Fixed(width) | SeedType::DecimalFixed { width, .. } => bytes(width),
+        SeedType::Int96 => {
+            // Mostly times within 55 years of the Unix epoch; one value in eight is
+            // random words, which convert with wrapping.
+            let mut value = bytes(12);
+            if value[0] % 8 != 0 {
+                const JULIAN_DAY_OF_UNIX_EPOCH: u32 = 2_440_588;
+                const NANOSECONDS_PER_DAY: u64 = 86_400_000_000_000;
+                let words = u64::from_le_bytes(value[..8].try_into().unwrap());
+                let nanoseconds = words % NANOSECONDS_PER_DAY;
+                let day = JULIAN_DAY_OF_UNIX_EPOCH + u32::from(value[8]) * 80;
+                value[..8].copy_from_slice(&nanoseconds.to_le_bytes());
+                value[8..].copy_from_slice(&day.to_le_bytes());
+            }
+            value
+        }
+        SeedType::DecimalByteArray { length_max, .. } => {
+            let length = bytes(1)[0] as usize % (length_max + 1);
+            bytes(length)
+        }
+    }
+}
+
+fn fixed_values(values: &[&[u8]]) -> Vec<FixedLenByteArray> {
+    values
+        .iter()
+        .map(|value| FixedLenByteArray::from(ByteArray::from(value.to_vec())))
+        .collect()
+}
+
+/// A file of one column declared as `column`, in one row group, holding `values` (the
+/// present ones only when `definition_levels` is given).
+fn write_seed<T: DataType>(
+    column: &str,
+    values: &[T::T],
+    definition_levels: Option<&[i16]>,
+    properties: WriterProperties,
+) -> Vec<u8> {
+    let schema = Arc::new(parse_message_type(&format!("message m {{ {column}; }}")).unwrap());
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, Arc::new(properties)).unwrap();
+    let mut row_group = writer.next_row_group().unwrap();
+    let mut column_writer = row_group.next_column().unwrap().unwrap();
+    column_writer
+        .typed::<T>()
+        .write_batch(values, definition_levels, None)
+        .unwrap();
+    column_writer.close().unwrap();
+    row_group.close().unwrap();
+    writer.close().unwrap();
+    file
+}
+
 fn valid_target_name(root: &Path, target: &str) -> bool {
     !target.is_empty()
         && !target.contains(['/', '\\'])
@@ -228,7 +578,16 @@ fn main() -> ExitCode {
             for (i, bytes) in files.iter().enumerate() {
                 fs::write(dir.join(format!("file-{i:03}")), bytes).unwrap();
             }
-            println!("{target}: {} seeds in {}", files.len(), dir.display());
+            let columns = column_seeds();
+            for (name, bytes) in &columns {
+                debug_assert!(bytes.len() <= MAX_SEED);
+                fs::write(dir.join(name), bytes).unwrap();
+            }
+            println!(
+                "{target}: {} seeds in {}",
+                files.len() + columns.len(),
+                dir.display()
+            );
             continue;
         }
         for (i, footer) in footer_seeds.iter().enumerate() {

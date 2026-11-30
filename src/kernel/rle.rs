@@ -56,6 +56,13 @@ enum RunHeader {
 #[inline]
 fn read_run_header(input: &[u8], pos: &mut u32, bit_width: u8) -> Result<RunHeader, RleError> {
     let (header, header_len) = read_rle_varint(input, *pos as usize)?;
+    // A header of zero is a repeated run of no values. No writer puts one inside a
+    // stream, but fastparquet pads the end of a page with zero bytes, so arrow-rs and
+    // Arrow C++ both read a zero header as the end of the values. It is the end here too:
+    // a value asked for past it is missing, where reading on would decode padding.
+    if header == 0 {
+        return Err(RleError::UnexpectedEof);
+    }
     *pos = pos
         .checked_add(header_len)
         .ok_or(RleError::HeaderOverflow)?;
@@ -158,7 +165,8 @@ impl BitRleDecoder {
         Ok(PageLevels::Mixed(decoder))
     }
 
-    /// Advances past any exhausted or zero-length runs until `self.run_remaining > 0`.
+    /// Advances past any exhausted runs, and bit-packed runs of no groups, until
+    /// `self.run_remaining > 0`.
     ///
     /// Bounded: every iteration consumes at least 1 byte from `input` in [`Self::next_run`].
     fn next_non_empty_run(&mut self, input: &[u8]) -> Result<(), RleError> {
@@ -271,7 +279,7 @@ impl BitRleDecoder {
                     let span = self.bit_packed_span(input, take)?;
                     let bit_offset = usize::from(self.bit_offset);
                     valid += if let Some(w) = writer.as_deref_mut() {
-                        w.push_bits(span, bit_offset, take as usize)
+                        w.push_bits::<true>(span, bit_offset, take as usize)
                     } else {
                         count_ones_bits(span, bit_offset, take as usize)
                     };
@@ -409,7 +417,8 @@ impl RleDecoder {
         self.bit_width < 32 && (1_u64 << self.bit_width) <= (max_exclusive as u64)
     }
 
-    /// Advances past any exhausted or zero-length runs until `self.run_remaining > 0`.
+    /// Advances past any exhausted runs, and bit-packed runs of no groups, until
+    /// `self.run_remaining > 0`.
     fn next_non_empty_run(&mut self, input: &[u8]) -> Result<(), RleError> {
         while self.run_remaining == 0 {
             self.next_run(input)?;
@@ -697,8 +706,8 @@ mod tests {
     }
 
     /// Test-only run description for generating arbitrary legal 1-bit RLE/bit-packed
-    /// streams, including streams arrow-rs never writes (runs of length 1, zero-length
-    /// runs, padded final bit-packed groups).
+    /// streams, including streams arrow-rs never writes (runs of length 1, bit-packed
+    /// runs of no groups, padded final bit-packed groups).
     #[derive(Debug, Clone)]
     enum TestRun {
         Repeated { value: bool, count: u32 },
@@ -771,12 +780,9 @@ mod tests {
             Ok(PageLevels::AllNull)
         );
 
-        // Leading zero-length run before an all-valid run still classifies cleanly.
-        let (with_zero, _) = serialize_runs(&[
-            TestRun::Repeated {
-                value: false,
-                count: 0,
-            },
+        // A leading bit-packed run of no groups before an all-valid run still classifies
+        // cleanly.
+        let (with_empty, _) = serialize_runs(&[
             TestRun::BitPacked { bytes: vec![] },
             TestRun::Repeated {
                 value: true,
@@ -784,8 +790,25 @@ mod tests {
             },
         ]);
         assert_eq!(
-            BitRleDecoder::classify(&with_zero, 20),
+            BitRleDecoder::classify(&with_empty, 20),
             Ok(PageLevels::AllValid)
+        );
+
+        // A zero header is the end of the values, as other readers take it: the levels
+        // after it are missing.
+        let (with_zero, _) = serialize_runs(&[
+            TestRun::Repeated {
+                value: false,
+                count: 0,
+            },
+            TestRun::Repeated {
+                value: true,
+                count: 20,
+            },
+        ]);
+        assert_eq!(
+            BitRleDecoder::classify(&with_zero, 20),
+            Err(RleError::UnexpectedEof)
         );
 
         // A shorter repeated run followed by another run is Mixed.
@@ -1038,7 +1061,7 @@ mod tests {
 
     fn arb_test_run() -> impl Strategy<Value = TestRun> {
         prop_oneof![
-            (any::<bool>(), 0_u32..400)
+            (any::<bool>(), 1_u32..400)
                 .prop_map(|(value, count)| TestRun::Repeated { value, count }),
             prop::collection::vec(any::<u8>(), 0..20)
                 .prop_map(|bytes| TestRun::BitPacked { bytes }),
@@ -1047,7 +1070,7 @@ mod tests {
 
     fn arb_general_run() -> impl Strategy<Value = GeneralTestRun> {
         prop_oneof![
-            (any::<u32>(), 0_u32..64)
+            (any::<u32>(), 1_u32..64)
                 .prop_map(|(value, count)| GeneralTestRun::Repeated { value, count }),
             prop::collection::vec(any::<u32>(), 0..48).prop_map(|mut values| {
                 values.truncate((values.len() / 8) * 8);

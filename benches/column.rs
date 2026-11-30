@@ -1,7 +1,7 @@
-//! Reading column chunks: from the bytes of each chunk of a column to values (and, for
-//! variable-width columns, 32-bit Arrow offsets; for nullable columns, an Arrow validity
-//! bitmap and null count) in buffers the caller owns, beside arrow-rs doing the same and
-//! beside a plain copy.
+//! Reading column chunks: from the bytes of each chunk of a column to values (an Arrow
+//! bitmap for `BOOLEAN`; and, for variable-width columns, 32-bit Arrow offsets; for
+//! nullable columns, an Arrow validity bitmap and null count) in buffers the caller owns,
+//! beside arrow-rs doing the same and beside a plain copy.
 //!
 //! Run with `cargo xtask bench --bench column`. The corpus is described in
 //! `bench-support/src/columns.rs`; groups are named `column_ENTRY`. Throughput is in
@@ -31,7 +31,9 @@
 //!   arrow-rs's low-level `read_records` decodes dense values and `Vec<i16>` definition
 //!   levels without spreading into Arrow slots or packing a validity bitmap. For
 //!   `BYTE_ARRAY`, it fills `Vec<ByteArray>` without packing contiguous values + offsets.
-//!   The reference; `cargo xtask bench` runs them only with `--reference`.
+//!   For `INT96` and decimals, each batch's dense values are then converted as arrow-rs's
+//!   array readers convert them (`Int96::to_nanos`; big-endian sign extension into
+//!   `i128`). The reference; `cargo xtask bench` runs them only with `--reference`.
 //! - `memcpy`: copy the decoded bytes, batch by batch, into the same reused buffer. The
 //!   floor: no reader can produce its output faster than it can be written. Saved with
 //!   `--reference`.
@@ -59,11 +61,17 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
 use parkay::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
+    ValuesLayout,
 };
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, PhysicalType, Request, open};
+use parkay::metadata::{
+    ChunkFacts, ChunkSlot, Columns, LogicalType, Opened, PhysicalType, Request, open,
+};
 use parquet::column::page::Page;
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
-use parquet::data_type::{ByteArrayType, DataType, Int32Type, Int64Type};
+use parquet::data_type::{
+    BoolType, ByteArrayType, DataType, FixedLenByteArrayType, Int32Type, Int64Type, Int96,
+    Int96Type,
+};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
 /// Rows per batch: the default of `DataFusion`, and small enough that the batch's buffer stays
@@ -122,8 +130,10 @@ struct Case<'a> {
     chunks: Vec<Chunk>,
     /// Physical type of the column.
     physical_type: PhysicalType,
-    /// Bytes one value takes for fixed-width columns; `None` for `BYTE_ARRAY`.
-    value_size: Option<usize>,
+    /// Whether the column is a decimal, which arrow-rs converts to `i128` after reading.
+    is_decimal: bool,
+    /// How the rows are laid out in the values buffer.
+    layout: ValuesLayout,
     /// Generous bytes-per-row budget for `BYTE_ARRAY` value buffers so normal batches do
     /// not churn `OutputFull`.
     byte_array_bytes_per_row: usize,
@@ -157,7 +167,11 @@ impl<'a> Case<'a> {
             })
             .collect();
         let physical_type = chunks[0].physical_type();
-        let value_size = chunks[0].value_size().map(|size| size as usize);
+        let is_decimal = matches!(
+            schema.column(0).unwrap().logical_type(),
+            Some(LogicalType::Decimal { .. })
+        );
+        let layout = chunks[0].values_layout();
         let is_nullable = chunks[0].definition_level_max() > 0;
         let total_rows: u64 = chunks.iter().map(Chunk::value_count).sum();
         let avg_bytes_per_row =
@@ -167,7 +181,8 @@ impl<'a> Case<'a> {
             file,
             chunks,
             physical_type,
-            value_size,
+            is_decimal,
+            layout,
             byte_array_bytes_per_row,
             is_nullable,
             values: Vec::new(),
@@ -192,11 +207,13 @@ impl<'a> Case<'a> {
     /// Reusable buffers for one batch of `row_count` rows.
     fn buffers(&self, row_count: u32) -> BatchBuffers {
         let rows = row_count as usize;
-        let values_len = match self.value_size {
-            Some(size) => rows * size,
-            None => (rows * self.byte_array_bytes_per_row).max(256 << 10),
+        let values_len = match self.layout {
+            ValuesLayout::Fixed { value_size } => rows * value_size as usize,
+            ValuesLayout::Bitmap => rows.div_ceil(8),
+            ValuesLayout::Variable => (rows * self.byte_array_bytes_per_row).max(256 << 10),
+            other => panic!("unexpected benchmark values layout {other:?}"),
         };
-        let offsets_len = if self.value_size.is_none() {
+        let offsets_len = if self.is_variable() {
             (rows + 1) * 4
         } else {
             0
@@ -214,6 +231,11 @@ impl<'a> Case<'a> {
         }
     }
 
+    /// Whether the column's rows are variable-width, with offsets.
+    fn is_variable(&self) -> bool {
+        self.layout == ValuesLayout::Variable
+    }
+
     /// Pre-sized reusable buffers for dictionary-codes mode.
     fn dict_code_buffers(&self, row_count: u32) -> DictCodeBuffers {
         let rows = row_count as usize;
@@ -225,7 +247,7 @@ impl<'a> Case<'a> {
         DictCodeBuffers {
             row_count,
             dict_values: vec![0; 512 << 10],
-            dict_offsets: if self.value_size.is_none() {
+            dict_offsets: if self.is_variable() {
                 vec![0; (65_536 + 1) * 4]
             } else {
                 Vec::new()
@@ -284,7 +306,7 @@ impl<'a> Case<'a> {
             reader.begin(chunk, &Limits::new(), options);
             loop {
                 let mut output = ColumnOutput::new(&mut buffers.values);
-                if self.value_size.is_none() {
+                if self.is_variable() {
                     output = output.with_offsets(&mut buffers.offsets);
                 }
                 if self.is_nullable {
@@ -295,7 +317,7 @@ impl<'a> Case<'a> {
                     .unwrap();
                 let rows = progress.row_count() as usize;
                 let values_len = usize::try_from(output.values_size()).unwrap();
-                let offsets_len = if self.value_size.is_none() && rows > 0 {
+                let offsets_len = if self.is_variable() && rows > 0 {
                     (rows + 1) * 4
                 } else {
                     0
@@ -343,7 +365,7 @@ impl<'a> Case<'a> {
             reader.begin(chunk, &Limits::new(), opts);
             loop {
                 let mut dict_out = ColumnOutput::new(&mut buffers.dict_values);
-                if self.value_size.is_none() {
+                if self.is_variable() {
                     dict_out = dict_out.with_offsets(&mut buffers.dict_offsets);
                 }
                 match reader.read_dictionary(bytes, codecs, &mut dict_out) {
@@ -449,6 +471,38 @@ impl<'a> Case<'a> {
                     .read_records(batch_row_count as usize, defs, None, values)
                     .unwrap();
                 black_box((&*values, &*def_levels));
+                if records == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// [`Self::arrow_read`], then converting each batch's values with `convert` into
+    /// `converted`, as arrow-rs's array readers convert `INT96` and decimals after
+    /// reading them.
+    fn arrow_read_converted<T: DataType, O>(
+        &self,
+        values: &mut Vec<T::T>,
+        def_levels: &mut Vec<i16>,
+        converted: &mut Vec<O>,
+        batch_row_count: u32,
+        convert: impl Fn(&T::T) -> O,
+    ) {
+        for row_group in 0..self.chunks.len() {
+            let mut column = get_typed_column_reader::<T>(self.arrow_column(row_group));
+            loop {
+                values.clear();
+                let defs = self.is_nullable.then(|| {
+                    def_levels.clear();
+                    &mut *def_levels
+                });
+                let (records, _, _) = column
+                    .read_records(batch_row_count as usize, defs, None, values)
+                    .unwrap();
+                converted.clear();
+                converted.extend(values.iter().map(&convert));
+                black_box((&*converted, &*def_levels));
                 if records == 0 {
                     break;
                 }
@@ -609,6 +663,42 @@ fn bench_arrow_read<T: DataType>(
     b.iter(|| case.arrow_read::<T>(&mut values, &mut def_levels, batch_row_count));
 }
 
+fn bench_arrow_read_converted<T: DataType, O>(
+    b: &mut criterion::Bencher<'_>,
+    case: &Case<'_>,
+    batch_row_count: u32,
+    convert: impl Fn(&T::T) -> O,
+) {
+    let mut values = Vec::new();
+    let mut def_levels = Vec::new();
+    let mut converted = Vec::new();
+    b.iter(|| {
+        case.arrow_read_converted::<T, O>(
+            &mut values,
+            &mut def_levels,
+            &mut converted,
+            batch_row_count,
+            &convert,
+        );
+    });
+}
+
+/// A big-endian two's-complement decimal as arrow-rs's array readers convert it to
+/// `Decimal128`: sign-extended to 16 bytes, then read as `i128`, with an empty value read
+/// as `0` (`parquet::arrow::buffer::bit_util::sign_extend_be`, which is not public).
+fn arrow_decimal128(value: &[u8]) -> i128 {
+    let Some(&first) = value.first() else {
+        return 0;
+    };
+    let mut extended = if first & 0x80 == 0 {
+        [0_u8; 16]
+    } else {
+        [u8::MAX; 16]
+    };
+    extended[16 - value.len()..].copy_from_slice(value);
+    i128::from_be_bytes(extended)
+}
+
 fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
     // Written and prepared on the first benchmark that runs, so `--list` and filtered
     // runs build only the entries they touch.
@@ -659,15 +749,7 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
             );
         }
         group.bench_function(format!("arrow_{workload}"), |b| {
-            let case = case();
-            match case.physical_type {
-                PhysicalType::Int32 => bench_arrow_read::<Int32Type>(b, case, batch_row_count),
-                PhysicalType::Int64 => bench_arrow_read::<Int64Type>(b, case, batch_row_count),
-                PhysicalType::ByteArray => {
-                    bench_arrow_read::<ByteArrayType>(b, case, batch_row_count);
-                }
-                other => panic!("unexpected benchmark physical type {other:?}"),
-            }
+            bench_arrow_read_any(b, case(), batch_row_count);
         });
     }
     if SKIP_ENTRIES.contains(&fixture.name) {
@@ -704,6 +786,41 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
         b.iter(|| run_control(std::slice::from_ref(whole)));
     });
     group.finish();
+}
+
+/// arrow-rs reading every chunk of `case` in batches of `batch_row_count` rows, with the
+/// conversion its array readers make for the column's type.
+fn bench_arrow_read_any(b: &mut criterion::Bencher<'_>, case: &Case<'_>, batch_row_count: u32) {
+    match (case.physical_type, case.is_decimal) {
+        (PhysicalType::Boolean, _) => {
+            bench_arrow_read::<BoolType>(b, case, batch_row_count);
+        }
+        (PhysicalType::Int32, _) => bench_arrow_read::<Int32Type>(b, case, batch_row_count),
+        (PhysicalType::Int64, _) => bench_arrow_read::<Int64Type>(b, case, batch_row_count),
+        (PhysicalType::Int96, _) => {
+            bench_arrow_read_converted::<Int96Type, i64>(b, case, batch_row_count, Int96::to_nanos);
+        }
+        (PhysicalType::ByteArray, false) => {
+            bench_arrow_read::<ByteArrayType>(b, case, batch_row_count);
+        }
+        (PhysicalType::ByteArray, true) => {
+            bench_arrow_read_converted::<ByteArrayType, i128>(b, case, batch_row_count, |value| {
+                arrow_decimal128(value.data())
+            });
+        }
+        (PhysicalType::FixedLenByteArray, false) => {
+            bench_arrow_read::<FixedLenByteArrayType>(b, case, batch_row_count);
+        }
+        (PhysicalType::FixedLenByteArray, true) => {
+            bench_arrow_read_converted::<FixedLenByteArrayType, i128>(
+                b,
+                case,
+                batch_row_count,
+                |value| arrow_decimal128(value.data()),
+            );
+        }
+        other => panic!("unexpected benchmark physical type {other:?}"),
+    }
 }
 
 fn benches(c: &mut Criterion) {

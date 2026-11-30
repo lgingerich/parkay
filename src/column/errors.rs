@@ -5,7 +5,7 @@ use std::fmt;
 use thiserror::Error;
 
 use crate::kernel::RleError;
-use crate::metadata::{CompressionCodec, Encoding, PhysicalType};
+use crate::metadata::{CompressionCodec, Encoding, LogicalType, PhysicalType};
 use crate::page::PageError;
 
 /// Something a column chunk uses that Parkay does not read yet.
@@ -16,6 +16,11 @@ pub enum Unsupported {
     Nested,
     /// A physical type.
     PhysicalType(PhysicalType),
+    /// A logical type of a physical type that is read, whose values need a conversion
+    /// Parkay does not make: a decimal whose precision is outside `1..=76`, which no
+    /// Arrow decimal holds, or one in a `FIXED_LEN_BYTE_ARRAY` wider than the integer its
+    /// precision converts it to.
+    LogicalType(LogicalType),
     /// A compression codec.
     Codec(CompressionCodec),
     /// An encoding of a page's values or levels.
@@ -27,6 +32,7 @@ impl fmt::Display for Unsupported {
         match self {
             Self::Nested => f.write_str("a nested column"),
             Self::PhysicalType(physical_type) => write!(f, "the physical type {physical_type:?}"),
+            Self::LogicalType(logical_type) => write!(f, "the logical type {logical_type:?}"),
             Self::Codec(codec) => write!(f, "the codec {codec:?}"),
             Self::Encoding(encoding) => write!(f, "the encoding {encoding:?}"),
         }
@@ -72,6 +78,20 @@ pub enum ReadError {
         /// Offset in the file of the page's header.
         offset: u64,
     },
+    /// A `BYTE_ARRAY` decimal is longer than the integer its column's precision converts
+    /// it to (16 bytes up to 38 digits, 32 up to 76), so it does not fit.
+    #[error(
+        "the page at byte {offset} of the file holds a decimal of {value_size} bytes, \
+         wider than its {value_size_max}-byte integer"
+    )]
+    DecimalTooWide {
+        /// Offset in the file of the page's header.
+        offset: u64,
+        /// The value's length in bytes.
+        value_size: u32,
+        /// The longest value the column's integer holds.
+        value_size_max: u32,
+    },
     /// A page uses something Parkay does not read yet.
     #[error("the page at byte {offset} of the file uses {feature}, which is not supported")]
     Unsupported {
@@ -94,8 +114,9 @@ pub enum ReadError {
         /// Bytes the buffer holds.
         found: u64,
     },
-    /// The column is variable-width (`BYTE_ARRAY`) and no offsets buffer was passed in
-    /// [`ColumnOutput`](super::ColumnOutput).
+    /// The column's values are variable-width
+    /// ([`ValuesLayout::Variable`](super::ValuesLayout::Variable)) and no offsets buffer
+    /// was passed in [`ColumnOutput`](super::ColumnOutput).
     #[error("a variable-width column requires an offsets buffer")]
     OffsetsMissing,
     /// The output's offsets buffer cannot hold the rows asked for.
@@ -141,6 +162,11 @@ pub(super) enum PageDecodeError {
     Rle(RleError),
     /// Invalid UTF-8 in a decoded `BYTE_ARRAY` value.
     InvalidUtf8,
+    /// A `BYTE_ARRAY` decimal longer than its output integer.
+    DecimalTooWide {
+        value_size: u32,
+        value_size_max: u32,
+    },
     /// A page has nulls and the output has no validity buffer for them.
     ValidityMissing,
 }
@@ -165,6 +191,14 @@ impl PageDecodeError {
             Self::Page(source) => ReadError::Page { offset, source },
             Self::Rle(source) => ReadError::Rle { offset, source },
             Self::InvalidUtf8 => ReadError::InvalidUtf8 { offset },
+            Self::DecimalTooWide {
+                value_size,
+                value_size_max,
+            } => ReadError::DecimalTooWide {
+                offset,
+                value_size,
+                value_size_max,
+            },
             Self::ValidityMissing => ReadError::ValidityMissing,
         }
     }

@@ -3,7 +3,9 @@
 //! - Verifies internal consistency between materialized `read`, `skip`, and
 //!   `read_dictionary` + dictionary-codes `read`.
 //! - When both Parkay and arrow-rs decode a supported flat column chunk, verifies exact
-//!   row-by-row validity and raw-byte value equality.
+//!   row-by-row validity and raw-byte value equality, with arrow-rs's values converted as
+//!   its array readers convert them for `INT96` (nanoseconds) and byte-array decimals
+//!   (16- or 32-byte integers).
 
 #![no_main]
 
@@ -14,13 +16,17 @@ use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
 use parkay::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
+    ValuesLayout,
 };
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, PhysicalType, Request, open};
+use parkay::metadata::{
+    ChunkFacts, ChunkSlot, Columns, LogicalType, Opened, PhysicalType, Request, open,
+};
 use parkay::page::page_header_decode;
 use parkay::thrift::{CompactReader, ElementType};
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
 use parquet::data_type::{
-    AsBytes, ByteArrayType, DataType, DoubleType, FloatType, Int32Type, Int64Type,
+    AsBytes, BoolType, ByteArrayType, DataType, DoubleType, FixedLenByteArrayType, FloatType,
+    Int32Type, Int64Type, Int96, Int96Type,
 };
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
@@ -47,14 +53,32 @@ struct DecodedColumn {
 
 #[derive(Debug)]
 enum DecodedValues {
-    Fixed { width: usize, bytes: Vec<u8> },
-    ByteArray { values: Vec<u8>, offsets: Vec<i32> },
+    Fixed {
+        width: usize,
+        bytes: Vec<u8>,
+    },
+    /// One value per row, `false` for a null row.
+    Bits {
+        bits: Vec<bool>,
+    },
+    ByteArray {
+        values: Vec<u8>,
+        offsets: Vec<i32>,
+    },
 }
 
 enum ReadOutcome {
     Ok(DecodedColumn),
     SkippedBudget,
     Err,
+}
+
+/// The bytes one row of `chunk` takes, or `None` for variable-width values.
+fn value_size(chunk: &Chunk) -> Option<usize> {
+    match chunk.values_layout() {
+        ValuesLayout::Fixed { value_size } => usize::try_from(value_size).ok(),
+        _ => None,
+    }
 }
 
 fn read_bit(bitmap: &[u8], index: usize) -> bool {
@@ -78,10 +102,14 @@ fn parkay_read_fixed(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
 ) -> ReadOutcome {
-    let width = chunk.value_size().expect("fixed chunk has value_size") as usize;
+    let width = value_size(chunk).expect("fixed chunk has a value size");
     let nullable = chunk.definition_level_max() > 0;
     let total_rows = usize::try_from(chunk.value_count()).unwrap_or(usize::MAX);
-    if total_rows.saturating_mul(width) > MAX_BYTES_OUT {
+    // A `FIXED_LEN_BYTE_ARRAY` schema may claim very wide values, so the batch buffer is
+    // bounded as well as the whole output.
+    if total_rows.saturating_mul(width) > MAX_BYTES_OUT
+        || (BATCH_ROWS as usize).saturating_mul(width) > MAX_BYTES_OUT
+    {
         return ReadOutcome::SkippedBudget;
     }
 
@@ -240,6 +268,75 @@ fn parkay_read_byte_array(
     }
 }
 
+/// Reads a `BOOLEAN` chunk: alternately into a fresh output per batch, and appending
+/// batches of other sizes into one output at whatever bit they end, so both the page's
+/// and the output's bit offsets vary.
+fn parkay_read_bitmap(
+    bytes: ChunkBytes<'_>,
+    chunk: &Chunk,
+    limits: &Limits,
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+) -> ReadOutcome {
+    const APPENDED_ROWS: [u32; 4] = [1, 7, 65, 13];
+    let nullable = chunk.definition_level_max() > 0;
+    let total_rows = usize::try_from(chunk.value_count()).unwrap_or(usize::MAX);
+    reader.begin(chunk, limits, ReadOptions::new());
+    // One batch of `BATCH_ROWS`, then appended rows, then the next batch.
+    let capacity = BATCH_ROWS as usize + APPENDED_ROWS.iter().sum::<u32>() as usize;
+    let mut values_buf = vec![0xDE_u8; capacity.div_ceil(8)];
+    let mut validity_buf = vec![0xAA_u8; if nullable { capacity.div_ceil(8) } else { 0 }];
+    let mut out_bits = Vec::with_capacity(total_rows);
+    let mut out_validity = Vec::with_capacity(total_rows);
+    let mut out_nulls = 0usize;
+
+    loop {
+        let mut output = ColumnOutput::new(&mut values_buf);
+        if nullable {
+            output = output.with_validity(&mut validity_buf);
+        }
+        let mut stopped = Stopped::Done;
+        for row_count in std::iter::once(BATCH_ROWS).chain(APPENDED_ROWS) {
+            let Ok(progress) = reader.read(bytes, codecs, &mut output, row_count) else {
+                return ReadOutcome::Err;
+            };
+            stopped = progress.stopped();
+            if stopped != Stopped::Done {
+                break;
+            }
+        }
+        let rows = output.row_count() as usize;
+        let nulls = output.null_count() as usize;
+        assert_eq!(output.values_size(), rows.div_ceil(8) as u64);
+        if nullable {
+            append_validity(&mut out_validity, &validity_buf, rows, nulls);
+        } else {
+            assert_eq!(nulls, 0);
+            out_validity.resize(out_validity.len() + rows, true);
+        }
+        let row_start = out_bits.len();
+        for row in 0..rows {
+            out_bits.push(out_validity[row_start + row] && read_bit(&values_buf, row));
+        }
+        out_nulls += nulls;
+        match stopped {
+            Stopped::Done => {}
+            Stopped::ChunkEnd => {
+                assert_eq!(out_validity.len(), total_rows);
+                return ReadOutcome::Ok(DecodedColumn {
+                    row_count: out_validity.len(),
+                    null_count: out_nulls,
+                    validity: out_validity,
+                    values: DecodedValues::Bits { bits: out_bits },
+                });
+            }
+            Stopped::MissingBytes { .. } | Stopped::OutputFull { .. } => {
+                return ReadOutcome::Err;
+            }
+        }
+    }
+}
+
 fn parkay_read_materialized(
     bytes: ChunkBytes<'_>,
     chunk: &Chunk,
@@ -247,10 +344,10 @@ fn parkay_read_materialized(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
 ) -> ReadOutcome {
-    if chunk.value_size().is_some() {
-        parkay_read_fixed(bytes, chunk, limits, reader, codecs)
-    } else {
-        parkay_read_byte_array(bytes, chunk, limits, reader, codecs)
+    match chunk.values_layout() {
+        ValuesLayout::Fixed { .. } => parkay_read_fixed(bytes, chunk, limits, reader, codecs),
+        ValuesLayout::Bitmap => parkay_read_bitmap(bytes, chunk, limits, reader, codecs),
+        _ => parkay_read_byte_array(bytes, chunk, limits, reader, codecs),
     }
 }
 
@@ -296,7 +393,7 @@ fn read_dictionary_buffer(
     let mut dict_values = vec![0_u8; 4096];
     let mut dict_offsets = Vec::new();
     let dict_count = loop {
-        let mut dict_out = if chunk.value_size().is_some() {
+        let mut dict_out = if value_size(chunk).is_some() {
             ColumnOutput::new(&mut dict_values)
         } else {
             if dict_offsets.is_empty() {
@@ -340,7 +437,7 @@ fn read_dictionary_buffer(
             Stopped::MissingBytes { .. } => return None,
         }
     };
-    let parsed_offsets = if chunk.value_size().is_none() {
+    let parsed_offsets = if value_size(chunk).is_none() {
         (0..=dict_count)
             .map(|i| i32::from_le_bytes(dict_offsets[i * 4..(i + 1) * 4].try_into().unwrap()))
             .collect()
@@ -404,8 +501,7 @@ fn parkay_read_dictionary_codes(
 
         for r in 0..rows {
             let valid = out_validity[row_start + r];
-            if let Some(width) = chunk.value_size() {
-                let w = width as usize;
+            if let Some(w) = value_size(chunk) {
                 if valid {
                     let idx = decode_code(&codes_buf, r, code_size);
                     assert!(idx < dict_count);
@@ -432,9 +528,9 @@ fn parkay_read_dictionary_codes(
         match progress.stopped() {
             Stopped::Done => {}
             Stopped::ChunkEnd => {
-                let values = if let Some(width) = chunk.value_size() {
+                let values = if let Some(width) = value_size(chunk) {
                     DecodedValues::Fixed {
-                        width: width as usize,
+                        width,
                         bytes: out_fixed,
                     }
                 } else {
@@ -608,24 +704,179 @@ fn arrow_read_byte_array(
     })
 }
 
+fn arrow_read_bits(
+    reader: ArrowColumnReader,
+    nullable: bool,
+    expected_rows: usize,
+) -> Option<DecodedColumn> {
+    let mut typed = get_typed_column_reader::<BoolType>(reader);
+    let mut vals = Vec::new();
+    let mut def_levels = Vec::new();
+    let mut out_bits = Vec::with_capacity(expected_rows);
+    let mut out_validity = Vec::with_capacity(expected_rows);
+    let mut out_nulls = 0usize;
+    let mut empty_pages = 0usize;
+
+    while out_validity.len() < expected_rows {
+        vals.clear();
+        def_levels.clear();
+        let batch = (expected_rows - out_validity.len()).min(256);
+        let (records, values_read, levels_read) = if nullable {
+            typed
+                .read_records(batch, Some(&mut def_levels), None, &mut vals)
+                .ok()?
+        } else {
+            typed.read_records(batch, None, None, &mut vals).ok()?
+        };
+        if records == 0 && levels_read == 0 {
+            // As in `arrow_read_fixed`: step past 0-value data pages a bounded number of
+            // times.
+            empty_pages += 1;
+            if empty_pages > 64 {
+                break;
+            }
+            continue;
+        }
+        empty_pages = 0;
+        if nullable {
+            let mut v_idx = 0usize;
+            for &dl in &def_levels[..levels_read] {
+                if dl == 1 {
+                    out_bits.push(*vals.get(v_idx)?);
+                    out_validity.push(true);
+                    v_idx += 1;
+                } else {
+                    out_bits.push(false);
+                    out_validity.push(false);
+                    out_nulls += 1;
+                }
+            }
+            if v_idx != values_read {
+                return None;
+            }
+        } else {
+            out_bits.extend_from_slice(&vals[..values_read]);
+            out_validity.resize(out_validity.len() + values_read, true);
+        }
+    }
+
+    Some(DecodedColumn {
+        row_count: out_validity.len(),
+        null_count: out_nulls,
+        validity: out_validity,
+        values: DecodedValues::Bits { bits: out_bits },
+    })
+}
+
 fn arrow_read_column(
     arrow: &SerializedFileReader<Bytes>,
     rg: usize,
     col: usize,
     chunk: &Chunk,
+    column: &ColumnFacts,
 ) -> Option<DecodedColumn> {
     let rg_reader = arrow.get_row_group(rg).ok()?;
     let col_reader = rg_reader.get_column_reader(col).ok()?;
     let nullable = chunk.definition_level_max() > 0;
     let rows = usize::try_from(chunk.value_count()).ok()?;
-    match chunk.physical_type() {
-        PhysicalType::Int32 => arrow_read_fixed::<Int32Type>(col_reader, nullable, 4, rows),
-        PhysicalType::Int64 => arrow_read_fixed::<Int64Type>(col_reader, nullable, 8, rows),
-        PhysicalType::Float => arrow_read_fixed::<FloatType>(col_reader, nullable, 4, rows),
-        PhysicalType::Double => arrow_read_fixed::<DoubleType>(col_reader, nullable, 8, rows),
-        PhysicalType::ByteArray => arrow_read_byte_array(col_reader, nullable, rows),
-        _ => None,
+    let output_size = value_size(chunk);
+    match (chunk.physical_type(), column.is_decimal) {
+        (PhysicalType::Boolean, _) => arrow_read_bits(col_reader, nullable, rows),
+        (PhysicalType::Int32, _) => arrow_read_fixed::<Int32Type>(col_reader, nullable, 4, rows),
+        (PhysicalType::Int64, _) => arrow_read_fixed::<Int64Type>(col_reader, nullable, 8, rows),
+        (PhysicalType::Float, _) => arrow_read_fixed::<FloatType>(col_reader, nullable, 4, rows),
+        (PhysicalType::Double, _) => arrow_read_fixed::<DoubleType>(col_reader, nullable, 8, rows),
+        (PhysicalType::ByteArray, false) => arrow_read_byte_array(col_reader, nullable, rows),
+        (PhysicalType::ByteArray, true) => {
+            let stored = arrow_read_byte_array(col_reader, nullable, rows)?;
+            convert_rows(stored, output_size?, |value| {
+                arrow_decimal(value, output_size?)
+            })
+        }
+        (PhysicalType::FixedLenByteArray, false) => {
+            let width = output_size?;
+            arrow_read_fixed::<FixedLenByteArrayType>(col_reader, nullable, width, rows)
+        }
+        (PhysicalType::FixedLenByteArray, true) => {
+            let width = usize::try_from(column.type_length?).ok()?;
+            let stored =
+                arrow_read_fixed::<FixedLenByteArrayType>(col_reader, nullable, width, rows)?;
+            convert_rows(stored, output_size?, |value| {
+                arrow_decimal(value, output_size?)
+            })
+        }
+        (PhysicalType::Int96, _) => {
+            let stored = arrow_read_fixed::<Int96Type>(col_reader, nullable, 12, rows)?;
+            convert_rows(stored, 8, |value| {
+                let words: Vec<u32> = value
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| u32::from_le_bytes(*word))
+                    .collect();
+                let mut int96 = Int96::new();
+                int96.set_data(words[0], words[1], words[2]);
+                Some(int96.to_nanos().to_le_bytes().to_vec())
+            })
+        }
     }
+}
+
+/// What Parkay needs to know of a column beyond its chunk to compare it with arrow-rs.
+struct ColumnFacts {
+    /// Whether the column is a decimal, which reads converted from a byte array.
+    is_decimal: bool,
+    /// The column's `type_length`, for a `FIXED_LEN_BYTE_ARRAY`.
+    type_length: Option<u32>,
+}
+
+/// arrow-rs's stored values of `column` turned into fixed-width rows of `output_size`
+/// bytes by `convert`, as its array readers convert them; `None` when a value does not
+/// convert (arrow-rs panics on a decimal longer than its integer, and Parkay errors).
+fn convert_rows(
+    column: DecodedColumn,
+    output_size: usize,
+    convert: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Option<DecodedColumn> {
+    let mut bytes = Vec::with_capacity(column.row_count * output_size);
+    for row in 0..column.row_count {
+        if !column.validity[row] {
+            bytes.resize(bytes.len() + output_size, 0);
+            continue;
+        }
+        let value = match &column.values {
+            DecodedValues::Fixed { width, bytes } => &bytes[row * width..(row + 1) * width],
+            DecodedValues::ByteArray { values, offsets } => {
+                let start = usize::try_from(offsets[row]).ok()?;
+                let end = usize::try_from(offsets[row + 1]).ok()?;
+                &values[start..end]
+            }
+            DecodedValues::Bits { .. } => return None,
+        };
+        bytes.extend(convert(value)?);
+    }
+    Some(DecodedColumn {
+        values: DecodedValues::Fixed {
+            width: output_size,
+            bytes,
+        },
+        ..column
+    })
+}
+
+/// The `output_size`-byte little-endian integer arrow-rs reads the big-endian
+/// two's-complement decimal `value` as (`0` when empty), or `None` when it is longer.
+fn arrow_decimal(value: &[u8], output_size: usize) -> Option<Vec<u8>> {
+    let Some(&first) = value.first() else {
+        return Some(vec![0; output_size]);
+    };
+    if value.len() > output_size {
+        return None;
+    }
+    let mut extended = vec![if first & 0x80 == 0 { 0 } else { u8::MAX }; output_size];
+    extended[output_size - value.len()..].copy_from_slice(value);
+    extended.reverse();
+    Some(extended)
 }
 
 fn assert_columns_equal(lhs: &DecodedColumn, rhs: &DecodedColumn, label: &str) {
@@ -654,6 +905,10 @@ fn assert_columns_equal(lhs: &DecodedColumn, rhs: &DecodedColumn, label: &str) {
                     );
                 }
             }
+        }
+        (DecodedValues::Bits { bits: lb }, DecodedValues::Bits { bits: rb }) => {
+            // Both sides hold `false` for a null row, so every row compares.
+            assert_eq!(lb, rb, "{label}: bits");
         }
         (
             DecodedValues::ByteArray {
@@ -752,7 +1007,7 @@ fuzz_target!(|data: &[u8]| {
 
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
-    let mut decoded_chunks: Vec<(usize, usize, Chunk, DecodedColumn)> = Vec::new();
+    let mut decoded_chunks: Vec<(usize, usize, Chunk, ColumnFacts, DecodedColumn)> = Vec::new();
 
     for rg in 0..rg_count {
         for col in 0..col_count {
@@ -803,7 +1058,11 @@ fuzz_target!(|data: &[u8]| {
                 {
                     assert_columns_equal(&decoded, &from_codes, "materialized vs dictionary_codes");
                 }
-                decoded_chunks.push((rg as usize, col as usize, chunk, decoded));
+                let facts = ColumnFacts {
+                    is_decimal: matches!(node.logical_type(), Some(LogicalType::Decimal { .. })),
+                    type_length: node.type_length(),
+                };
+                decoded_chunks.push((rg as usize, col as usize, chunk, facts, decoded));
             }
         }
     }
@@ -824,7 +1083,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(arrow) = SerializedFileReader::new(Bytes::copy_from_slice(data)) else {
         return;
     };
-    for (rg, col, chunk, parkay_col) in &decoded_chunks {
+    for (rg, col, chunk, facts, parkay_col) in &decoded_chunks {
         let range = chunk.byte_range();
         let (Ok(start), Ok(end)) = (usize::try_from(range.start), usize::try_from(range.end))
         else {
@@ -836,7 +1095,31 @@ fuzz_target!(|data: &[u8]| {
         if !chunk_pages_arrow_comparable(fetched) {
             continue;
         }
-        if let Some(arrow_col) = arrow_read_column(&arrow, *rg, *col, chunk) {
+        let Some(arrow_chunk) = arrow
+            .metadata()
+            .row_groups()
+            .get(*rg)
+            .and_then(|row_group| row_group.columns().get(*col))
+        else {
+            continue;
+        };
+        // Some writers recorded a dictionary page offset of zero, or one at or after the
+        // data pages, for a chunk with no dictionary page. Parkay ignores such an offset
+        // (`Location::start`), as parquet-java and Arrow C++ do; arrow-rs starts reading
+        // there anyway, so for exactly these chunks the two read different bytes and are
+        // not compared. For every other chunk the two must start at the same byte.
+        let data_page_offset = arrow_chunk.data_page_offset();
+        let arrow_start = match arrow_chunk.dictionary_page_offset() {
+            Some(dictionary) if dictionary <= 0 || dictionary >= data_page_offset => continue,
+            Some(dictionary) => dictionary,
+            None => data_page_offset,
+        };
+        assert_eq!(
+            u64::try_from(arrow_start).ok(),
+            Some(range.start),
+            "parkay and arrow-rs start the chunk at different bytes"
+        );
+        if let Some(arrow_col) = arrow_read_column(&arrow, *rg, *col, chunk, facts) {
             assert_columns_equal(parkay_col, &arrow_col, "parkay vs arrow-rs");
         }
     }

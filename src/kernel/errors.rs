@@ -29,3 +29,18 @@ pub enum RleError {
 }
 
 const _: () = assert!(size_of::<RleError>() <= 12);
+
+/// What went wrong converting PLAIN `BYTE_ARRAY` decimals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum DecimalByteArrayError {
+    /// The input ended inside a length prefix, or before a value held as many bytes as
+    /// its length prefix declared.
+    #[error("the PLAIN byte arrays end inside a value")]
+    Truncated,
+    /// A value is longer than the integer it converts to.
+    #[error("a decimal of {value_size} bytes is wider than its output")]
+    TooWide {
+        /// The value's length in bytes.
+        value_size: u32,
+    },
+}

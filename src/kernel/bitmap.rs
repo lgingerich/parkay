@@ -1,10 +1,75 @@
-//! Bit-level operations on Arrow validity bitmaps (least significant bit first, `1` =
-//! present, `0` = null).
+//! Bit-level operations on Arrow bitmaps (least significant bit first): validity bitmaps
+//! (`1` = present, `0` = null) and `BOOLEAN` values, which Parquet's PLAIN encoding packs
+//! in the same bit order.
 //!
 //! Every write operation preserves bits strictly below `dst_bit_offset` in the first
 //! touched byte, overwrites `[dst_bit_offset .. dst_bit_offset + bit_count]`, and clears
 //! unused high bits above the written range in the last touched byte when that byte is
 //! partial.
+
+/// Bits read from `bytes`, from bit `bit_offset` on, least significant bit first.
+#[derive(Debug, Clone, Copy)]
+pub struct Bits<'a> {
+    pub bytes: &'a [u8],
+    pub bit_offset: usize,
+}
+
+/// Bits written into `bytes`, from bit `bit_offset` on, least significant bit first. The
+/// bits below `bit_offset` are kept.
+#[derive(Debug)]
+pub struct BitsMut<'a> {
+    pub bytes: &'a mut [u8],
+    pub bit_offset: usize,
+}
+
+/// Bits of the word [`bits_at`] returns that always hold the slice's bits: a load of 8
+/// bytes shifted down by at most 7 bits.
+pub(super) const BITS_AT_WINDOW: usize = 56;
+
+/// The bits of `bytes` from bit `bit` onward, in the low bits of a word. The low
+/// [`BITS_AT_WINDOW`] are `bytes`'s, read as `0` past its end, so a borrowed slice needs
+/// no padding.
+///
+/// `bit >> 3` must be at most `bytes.len()`.
+#[inline]
+pub(super) fn bits_at(bytes: &[u8], bit: usize) -> u64 {
+    let rest = &bytes[bit >> 3..];
+    let word = match rest.first_chunk::<8>() {
+        Some(word) => u64::from_le_bytes(*word),
+        None => bits_at_end(rest),
+    };
+    word >> (bit & 7)
+}
+
+/// The last bytes of a slice, fewer than 8, as the low bytes of a word.
+///
+/// Kept out of line and cold: it runs only in the last word of a slice, and inlined its
+/// copy call made the loops that call [`bits_at`] spill their pointers every pass.
+#[cold]
+#[inline(never)]
+fn bits_at_end(rest: &[u8]) -> u64 {
+    let mut word = [0_u8; 8];
+    word[..rest.len()].copy_from_slice(rest);
+    u64::from_le_bytes(word)
+}
+
+/// Copies `bit_count` bits from `src` into `dst`: the shifted copy that reads `BOOLEAN`
+/// values with no nulls.
+///
+/// # Panics
+///
+/// Panics if `src` or `dst` does not hold `bit_count` bits from its offset.
+pub fn copy_bits(src: Bits<'_>, dst: BitsMut<'_>, bit_count: usize) {
+    if bit_count == 0 {
+        return;
+    }
+    let BitsMut { bytes, bit_offset } = dst;
+    assert!((src.bit_offset + bit_count).div_ceil(8) <= src.bytes.len());
+    assert!((bit_offset + bit_count).div_ceil(8) <= bytes.len());
+    let mut writer = BitWriter::new(bytes, bit_offset);
+    writer.push_bits::<false>(src.bytes, src.bit_offset, bit_count);
+    writer.finish();
+}
 
 /// Writes `full_words` 8-byte words filled with `fill_byte` into
 /// `dst[dst_byte..dst_byte + full_words * 8]`.
@@ -87,7 +152,8 @@ impl<'a> BitWriter<'a> {
 
     /// Appends `count` (`1..=64`) right-aligned bits from `bits` (bits at and above
     /// `count` must be zero).
-    fn push_word(&mut self, bits: u64, count: u32) {
+    #[inline]
+    pub(super) fn push_word(&mut self, bits: u64, count: u32) {
         debug_assert!((1..=64).contains(&count));
         debug_assert_eq!(bits.checked_shr(count).unwrap_or(0), 0);
 
@@ -104,8 +170,9 @@ impl<'a> BitWriter<'a> {
         }
     }
 
-    /// Streams whole bytes into the accumulator, returning the number of set (`1`) bits.
-    fn push_bytes(&mut self, bytes: &[u8]) -> u32 {
+    /// Streams whole bytes into the accumulator, returning the number of set (`1`) bits
+    /// when `COUNT_ONES` (and `0` otherwise).
+    fn push_bytes<const COUNT_ONES: bool>(&mut self, bytes: &[u8]) -> u32 {
         let mut ones = 0_u32;
         let (chunks, remainder) = bytes.as_chunks::<8>();
         if !chunks.is_empty() {
@@ -115,32 +182,45 @@ impl<'a> BitWriter<'a> {
             if self.acc_bits == 0 {
                 for (src_word, dst_word) in chunks.iter().zip(dst_words.iter_mut()) {
                     *dst_word = *src_word;
-                    ones += u64::from_le_bytes(*src_word).count_ones();
+                    if COUNT_ONES {
+                        ones += u64::from_le_bytes(*src_word).count_ones();
+                    }
                 }
             } else {
                 let shift = self.acc_bits;
                 let inv_shift = 64 - shift;
-                let mut acc = self.acc;
-                for (src_word, dst_word) in chunks.iter().zip(dst_words.iter_mut()) {
-                    let w = u64::from_le_bytes(*src_word);
-                    let out = acc | (w << shift);
-                    *dst_word = out.to_le_bytes();
-                    acc = w >> inv_shift;
-                    ones += w.count_ones();
+                // Each word after the first is made from two source words loaded afresh,
+                // not from a value carried from the word before, so the loop has no
+                // dependency from one pass to the next and vectorizes.
+                let first = u64::from_le_bytes(chunks[0]);
+                dst_words[0] = (self.acc | (first << shift)).to_le_bytes();
+                if COUNT_ONES {
+                    ones += first.count_ones();
                 }
-                self.acc = acc;
+                for (pair, dst_word) in chunks.windows(2).zip(dst_words[1..].iter_mut()) {
+                    let low = u64::from_le_bytes(pair[0]);
+                    let high = u64::from_le_bytes(pair[1]);
+                    *dst_word = ((high << shift) | (low >> inv_shift)).to_le_bytes();
+                    if COUNT_ONES {
+                        ones += high.count_ones();
+                    }
+                }
+                self.acc = u64::from_le_bytes(chunks[chunks.len() - 1]) >> inv_shift;
             }
             self.dst_byte += byte_count;
         }
         for &byte in remainder {
             self.push_word(u64::from(byte), 8);
-            ones += byte.count_ones();
+            if COUNT_ONES {
+                ones += byte.count_ones();
+            }
         }
         ones
     }
 
     /// Streams `bit_count` bits from `src[src_bit_offset..]` into the writer and returns
-    /// the number of set (`1`) bits written.
+    /// the number of set (`1`) bits written when `COUNT_ONES` (and `0` otherwise):
+    /// validity needs the count, values do not.
     ///
     /// A span that fits in one 8-byte load from `src` (the common case for short
     /// bit-packed runs between repeated runs) is pushed as a single word; longer spans,
@@ -148,7 +228,12 @@ impl<'a> BitWriter<'a> {
     ///
     /// Inlined so the writer stays in registers in the caller's run loop.
     #[inline]
-    pub(super) fn push_bits(&mut self, src: &[u8], src_bit_offset: usize, bit_count: usize) -> u32 {
+    pub(super) fn push_bits<const COUNT_ONES: bool>(
+        &mut self,
+        src: &[u8],
+        src_bit_offset: usize,
+        bit_count: usize,
+    ) -> u32 {
         if bit_count == 0 {
             return 0;
         }
@@ -163,7 +248,7 @@ impl<'a> BitWriter<'a> {
             let bits = shifted & (u64::MAX >> (64 - bit_count));
             // `bit_count <= 64` from the branch condition.
             self.push_word(bits, u32::try_from(bit_count).unwrap_or(64));
-            return bits.count_ones();
+            return if COUNT_ONES { bits.count_ones() } else { 0 };
         }
         // The streaming path runs on a copy of the position so no out-of-line call takes
         // the address of `self`: that keeps `acc`, `acc_bits`, and `dst_byte` in
@@ -174,7 +259,7 @@ impl<'a> BitWriter<'a> {
             acc: self.acc,
             acc_bits: self.acc_bits,
         };
-        let ones = streaming.push_bits_streaming(src, src_bit_offset, bit_count);
+        let ones = streaming.push_bits_streaming::<COUNT_ONES>(src, src_bit_offset, bit_count);
         self.dst_byte = streaming.dst_byte;
         self.acc = streaming.acc;
         self.acc_bits = streaming.acc_bits;
@@ -186,7 +271,7 @@ impl<'a> BitWriter<'a> {
     ///
     /// Kept out of line so [`Self::push_bits`] stays small enough to inline.
     #[inline(never)]
-    fn push_bits_streaming(
+    fn push_bits_streaming<const COUNT_ONES: bool>(
         &mut self,
         src: &[u8],
         mut src_bit_offset: usize,
@@ -201,7 +286,9 @@ impl<'a> BitWriter<'a> {
             let mask = (1_u8 << take) - 1;
             let bits = (src[src_bit_offset >> 3] >> src_sub) & mask;
             self.push_word(u64::from(bits), u32::try_from(take).unwrap_or(0));
-            ones += bits.count_ones();
+            if COUNT_ONES {
+                ones += bits.count_ones();
+            }
             src_bit_offset += take;
             remaining -= take;
             if remaining == 0 {
@@ -213,7 +300,7 @@ impl<'a> BitWriter<'a> {
         let src_byte = src_bit_offset >> 3;
         let full_bytes = remaining >> 3;
         if full_bytes > 0 {
-            ones += self.push_bytes(&src[src_byte..src_byte + full_bytes]);
+            ones += self.push_bytes::<COUNT_ONES>(&src[src_byte..src_byte + full_bytes]);
         }
 
         let tail_bits = remaining & 7;
@@ -221,7 +308,9 @@ impl<'a> BitWriter<'a> {
             let mask = (1_u8 << tail_bits) - 1;
             let bits = src[src_byte + full_bytes] & mask;
             self.push_word(u64::from(bits), u32::try_from(tail_bits).unwrap_or(0));
-            ones += bits.count_ones();
+            if COUNT_ONES {
+                ones += bits.count_ones();
+            }
         }
         ones
     }
@@ -353,7 +442,7 @@ mod tests {
             return 0;
         }
         let mut writer = BitWriter::new(dst, dst_bit_offset);
-        let ones = writer.push_bits(src, src_bit_offset, bit_count);
+        let ones = writer.push_bits::<true>(src, src_bit_offset, bit_count);
         writer.finish();
         ones
     }
@@ -454,6 +543,71 @@ mod tests {
         }
     }
 
+    /// Checks `copy_bits` against a bit-by-bit copy: the bits below `dst_off` and past
+    /// the copy's last byte are kept, and the copy's bits are `src`'s.
+    fn verify_copy_bits(src: &[u8], src_off: usize, dst_off: usize, count: usize) {
+        let dst_len = (dst_off + count).div_ceil(8) + 1;
+        let mut dst = vec![0xA5_u8; dst_len];
+        let before = dst.clone();
+        copy_bits(
+            Bits {
+                bytes: src,
+                bit_offset: src_off,
+            },
+            BitsMut {
+                bytes: &mut dst,
+                bit_offset: dst_off,
+            },
+            count,
+        );
+        for i in 0..dst_off {
+            assert_eq!(bit_at(&dst, i), bit_at(&before, i), "prefix bit {i}");
+        }
+        for i in 0..count {
+            assert_eq!(
+                bit_at(&dst, dst_off + i),
+                bit_at(src, src_off + i),
+                "bit {i} (src_off={src_off}, dst_off={dst_off}, count={count})"
+            );
+        }
+        let end_byte = (dst_off + count).div_ceil(8);
+        assert_eq!(dst[end_byte..], before[end_byte..], "bytes after the copy");
+    }
+
+    #[test]
+    fn copy_bits_matches_bit_by_bit_for_all_alignments() {
+        let src: Vec<u8> = (0_u8..80)
+            .map(|i| i.wrapping_mul(97).wrapping_add(13))
+            .collect();
+        for src_off in 0_usize..17 {
+            for dst_off in 0_usize..17 {
+                for count in [
+                    0, 1, 2, 7, 8, 9, 55, 56, 57, 63, 64, 65, 120, 127, 128, 129, 300, 500,
+                ] {
+                    // `src` holds exactly the copied bits, so the tail of the copy reads the
+                    // last bytes of a borrowed slice with no padding.
+                    let src_len = (src_off + count).div_ceil(8);
+                    verify_copy_bits(&src[..src_len], src_off, dst_off, count);
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn copy_bits_matches_bit_by_bit_on_random_bits(
+            src in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..200),
+            src_off in 0_usize..64,
+            dst_off in 0_usize..64,
+            count_seed in 0_usize..1600,
+        ) {
+            let src_bits = src.len() * 8;
+            let src_off = src_off.min(src_bits);
+            let count = count_seed % (src_bits - src_off + 1);
+            verify_copy_bits(&src, src_off, dst_off, count);
+        }
+    }
+
     #[test]
     fn bit_writer_interleaves_repeated_and_bit_slices_across_word_boundaries() {
         let src: Vec<u8> = (0_u8..40)
@@ -491,7 +645,7 @@ mod tests {
                     }
                     expected.extend(std::iter::repeat_n(value, count));
                 } else {
-                    ones += writer.push_bits(&src, a, count);
+                    ones += writer.push_bits::<true>(&src, a, count);
                     for i in 0..count {
                         expected.push(bit_at(&src, a + i));
                     }

@@ -1,6 +1,6 @@
 //! Page header validation, V1 nullable body framing, and definition-level classification.
 
-use super::chunk::ValueKind;
+use super::chunk::StoredForm;
 use super::errors::{PageDecodeError, ReadError, Unsupported};
 use super::page::{PendingPage, StoredBody};
 use crate::kernel::{BitRleDecoder, PageLevels};
@@ -36,7 +36,9 @@ pub(super) enum PageFormat {
 /// What every page of a chunk shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ChunkShape {
-    pub(super) value_kind: ValueKind,
+    /// How the chunk's PLAIN and dictionary pages store a value. A page's sizes are its
+    /// stored values', whatever a read converts them to.
+    pub(super) stored_form: StoredForm,
     /// Whether the chunk is optional (`definition_level_max == 1`).
     pub(super) nullable: bool,
     /// How the chunk's pages are compressed, or `None` when they are stored as they are.
@@ -92,8 +94,12 @@ pub(super) fn parse_page_header(
     let offset = body.page_offset;
     let page_error = |source| ReadError::Page { offset, source };
     let unsupported = |feature| ReadError::Unsupported { offset, feature };
+    let stored_form = shape.stored_form;
     let (value_count, raw_encoding, codec, format) = match header.kind {
         PageKind::Index => return Ok(ParsedHeader::Index),
+        PageKind::Dictionary(_) if !stored_form.allows_dictionary() => {
+            return Err(page_error(PageError::UnexpectedDictionary));
+        }
         PageKind::Dictionary(page) => match page.encoding {
             Encoding::Plain | Encoding::PlainDictionary => (
                 page.value_count,
@@ -125,6 +131,11 @@ pub(super) fn parse_page_header(
             }
         }
         PageKind::DataV2(page) => {
+            // Note: a flat column's page with repetition levels is turned away here. One
+            // writer stores 2 bytes of them (an empty run of bit width 0), in
+            // parquet-testing's `rle_boolean_encoding.parquet`, which arrow-rs reads by
+            // passing over them. Accepting it means a levels offset in both page formats;
+            // it is worth doing with `RLE` booleans (Step 3b), which that file holds.
             let format = if shape.nullable {
                 if page.repetition_levels_size != 0
                     || page.row_count != page.value_count
@@ -172,7 +183,7 @@ pub(super) fn parse_page_header(
         encoding,
         format,
     };
-    validate_header_sizes(header, value_count, &page, shape.value_kind).map_err(page_error)?;
+    validate_header_sizes(header, value_count, &page, stored_form).map_err(page_error)?;
     Ok(if matches!(header.kind, PageKind::Dictionary(_)) {
         ParsedHeader::Dictionary { value_count, page }
     } else {
@@ -187,7 +198,7 @@ fn validate_header_sizes(
     header: &PageHeader,
     value_count: u32,
     page: &PendingPage,
-    value_kind: ValueKind,
+    stored_form: StoredForm,
 ) -> Result<(), PageError> {
     if page.codec.is_none() && header.compressed_size != header.uncompressed_size {
         return Err(PageError::SizesDiffer {
@@ -199,7 +210,7 @@ fn validate_header_sizes(
         PageFormat::Required => check_values_size(
             &PageLevels::AllValid,
             value_count,
-            value_kind,
+            stored_form,
             page.encoding,
             header.uncompressed_size,
         ),
@@ -236,26 +247,26 @@ pub(super) fn classify_levels(
     levels: &[u8],
     values_size: u32,
     value_count: u32,
-    value_kind: ValueKind,
+    stored_form: StoredForm,
     encoding: PageEncoding,
 ) -> Result<PageLevels, PageDecodeError> {
     let levels = BitRleDecoder::classify(levels, value_count)?;
-    check_values_size(&levels, value_count, value_kind, encoding, values_size)?;
+    check_values_size(&levels, value_count, stored_form, encoding, values_size)?;
     Ok(levels)
 }
 
 /// Checks that `values_size` bytes can hold the values of a page of `value_count` rows
 /// with `levels`.
 ///
-/// Every row of an all-valid page has a value, so its PLAIN fixed-width values fill it
-/// exactly and its byte arrays take at least their length prefixes. An all-null PLAIN
-/// page has no values. A page that mixes the two holds no more fixed-width values than
-/// rows, and its exact size is checked as its rows are decoded. A dictionary-encoded page
-/// with a value to look up holds at least its indices' bit width.
+/// Every row of an all-valid page has a value, so its PLAIN fixed-width values and bits
+/// fill it exactly and its byte arrays take at least their length prefixes. An all-null
+/// PLAIN page has no values. A page that mixes the two holds no more fixed-width values
+/// or bits than rows, and its exact size is checked as its rows are decoded. A
+/// dictionary-encoded page with a value to look up holds at least its indices' bit width.
 fn check_values_size(
     levels: &PageLevels,
     value_count: u32,
-    value_kind: ValueKind,
+    stored_form: StoredForm,
     encoding: PageEncoding,
     values_size: u32,
 ) -> Result<(), PageError> {
@@ -271,26 +282,41 @@ fn check_values_size(
         }
         return Ok(());
     }
-    match (levels, value_kind) {
+    match (levels, stored_form) {
         (PageLevels::AllNull, _) => {
             if values_size != 0 {
                 return Err(values_size_error(0, 0));
             }
         }
-        (PageLevels::AllValid, ValueKind::Fixed(value_width)) => {
+        // In `u64`, so a wide value (any `FIXED_LEN_BYTE_ARRAY` width) times a page's
+        // value count cannot wrap.
+        (PageLevels::AllValid, StoredForm::Fixed(value_width)) => {
             let expected = u64::from(value_count) * u64::from(value_width.bytes());
             if u64::from(values_size) != expected {
                 return Err(values_size_error(value_count, expected));
             }
         }
-        (PageLevels::Mixed(_), ValueKind::Fixed(value_width)) => {
+        (PageLevels::Mixed(_), StoredForm::Fixed(value_width)) => {
             let width = value_width.bytes();
             let size_max = u64::from(value_count) * u64::from(width);
             if !values_size.is_multiple_of(width) || u64::from(values_size) > size_max {
                 return Err(values_size_error(value_count, size_max));
             }
         }
-        (PageLevels::AllValid | PageLevels::Mixed(_), ValueKind::ByteArray) => {
+        // Bits are packed into whole bytes, the last one padded.
+        (PageLevels::AllValid, StoredForm::Bits) => {
+            let expected = u64::from(value_count.div_ceil(8));
+            if u64::from(values_size) != expected {
+                return Err(values_size_error(value_count, expected));
+            }
+        }
+        (PageLevels::Mixed(_), StoredForm::Bits) => {
+            let size_max = u64::from(value_count.div_ceil(8));
+            if u64::from(values_size) > size_max {
+                return Err(values_size_error(value_count, size_max));
+            }
+        }
+        (PageLevels::AllValid | PageLevels::Mixed(_), StoredForm::ByteArray) => {
             // Every value has a 4-byte length prefix, and a page of no values no bytes.
             let size_min = u64::from(value_count) * 4;
             let is_short = is_all_valid && u64::from(values_size) < size_min;

@@ -7,7 +7,7 @@ use parkay::column::{
     ChunkBytes, ChunkError, Codecs, ColumnOutput, ColumnReader, PageError, ReadError, ReadOptions,
     Stopped, Unsupported,
 };
-use parkay::metadata::{CompressionCodec, PhysicalType};
+use parkay::metadata::CompressionCodec;
 use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::file::properties::WriterVersion;
 use proptest::prelude::*;
@@ -134,11 +134,6 @@ fn what_is_not_read_yet_is_reported_as_unsupported() {
     assert_eq!(
         chunk_error(&nested_optional),
         ChunkError::Unsupported(Unsupported::Nested)
-    );
-    let booleans = write_file("required boolean a", &[vec![true]], plain());
-    assert_eq!(
-        chunk_error(&booleans),
-        ChunkError::Unsupported(Unsupported::PhysicalType(PhysicalType::Boolean))
     );
     // An unsupported page encoding (DELTA_BINARY_PACKED) is found when its page is reached.
     let delta = plain().set_encoding(parquet::basic::Encoding::DELTA_BINARY_PACKED);

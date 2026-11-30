@@ -308,6 +308,12 @@ columns, first in scalar code and then with SIMD.
   a bitset of the codes used, which costs a pass over the codes. It pays only
   when far fewer rows are selected than the dictionary has entries.
 
+  *Outcome (Step 3a, 2026-11-30).* Converting the dictionary once was adopted:
+  `INT96` and decimal dictionaries are converted as they are loaded, and their
+  data pages gather converted entries (`docs/perf/column-read.md`, "Layout
+  conversions"). Materializing only referenced entries was not built; it waits
+  for selection-aware decoding (Step 5b).
+
 ### 1.4 Definition levels and nulls in flat columns
 
 - **When the maximum definition level is 1, a bit-packed group of definition
@@ -615,21 +621,32 @@ with validity attached in rows: one of the two definitions
   stored. That pass can step over each miniblock by its width without
   unpacking it. Copying bytes one at a time is the part to avoid.
 
-- **Width-specialized loops for FIXED_LEN_BYTE_ARRAY** turn a copy of runtime
-  length into a move of constant size: 273 µs to 65 µs.
+- **Width-specialized loops for FIXED_LEN_BYTE_ARRAY — decided (2026-11-29).**
+  Turn a copy of runtime length into a move of constant size: 273 µs to 65 µs.
   ([arrow-rs#11910][arrow-rs-11910])
 
   *Assessment.* Fits monomorphizing per physical width (section 2.2), for the
   common widths such as 16 bytes for UUIDs and 128-bit decimals.
 
+  *Outcome (Step 3a).* Adopted for 16 bytes (spread and dictionary gather) and
+  2 bytes (spread); every other width takes a run-time-width kernel with
+  32-byte block copies. 12 and 32 were left general until a workload asks
+  (`docs/perf/column-read.md`, "`FIXED_LEN_BYTE_ARRAY` and a run-time value
+  width").
+
 - **PLAIN BOOLEAN through a 256-entry table**, one 64-bit write per byte
-  (3.6x), or a bulk bitmap copy. ([spark#54818][spark-54818],
-  [arrow#39227][arrow-39227])
+  (3.6x), or a bulk bitmap copy — decided (2026-11-30).
+  ([spark#54818][spark-54818], [arrow#39227][arrow-39227])
 
   *Assessment.* Parquet's PLAIN booleans are packed one bit per value, least
   significant bit first, as an Arrow bitmap is. So output as a bitmap is a
   copy with a shift, which is the floor. The table is for output with one byte
   per value.
+
+  *Outcome (Step 3a).* The bitmap copy was adopted: required rows are a
+  shifted bit copy. The byte-per-value table was not needed. Nullable rows
+  use a different table, a bit deposit over the validity bits
+  (`docs/perf/column-read.md`, "`BOOLEAN` into an Arrow bitmap").
 
 - **Derive SIMD strides from the lane count**, not from 256-bit assumptions;
   wrong results appeared on NEON and SVE. ([velox#19130][velox-19130],

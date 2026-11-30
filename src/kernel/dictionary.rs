@@ -6,7 +6,7 @@
 //! Rust.
 
 use super::byte_array::copy_plain_value;
-use super::spread::spread_mapped;
+use super::spread::{for_each_valid_run, spread_mapped};
 
 /// Trailing zero padding appended to `BYTE_ARRAY` dictionary value buffers so 32-byte
 /// fixed-block copies for short strings never read past the end of the buffer.
@@ -65,6 +65,105 @@ pub fn fill_fixed<const W: usize>(dict: &[u8], index: u32, dst: &mut [u8]) {
 
     let value = dict_vals[(index as usize) & (dict_vals.len() - 1)];
     dst_vals.fill(value);
+}
+
+/// The number of `width`-byte entries in `dict`, checked to be a power of two.
+fn power_of_two_entry_count(dict: &[u8], width: usize) -> usize {
+    assert_ne!(width, 0);
+    assert!(dict.len().is_multiple_of(width));
+    let entry_count = dict.len() / width;
+    assert!(entry_count.is_power_of_two());
+    entry_count
+}
+
+/// Copies the `width`-byte entries of `dict` at `indices`, masked by `mask`, into `dst`.
+///
+/// An entry of at most 32 bytes is copied as a fixed 32-byte block where both sides have
+/// room, as short strings are: the bytes past the entry land on rows written next, and a
+/// copy of a length known only at run time would otherwise be a `memcpy` call per row.
+#[inline]
+fn gather_entries(dict: &[u8], width: usize, mask: usize, indices: &[u32], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), indices.len() * width);
+    for (row, &index) in indices.iter().enumerate() {
+        let start = (index as usize & mask) * width;
+        copy_plain_value(dict, start, dst, row * width, width);
+    }
+}
+
+/// Gathers the `width`-byte entries of a power-of-two `dict` at validated `indices` into
+/// `dst`: the counterpart of [`gather_fixed`] for a width known only at run time.
+///
+/// # Panics
+///
+/// Panics if `width` is `0`, if `dict` does not hold a power-of-two number of entries, or
+/// if `dst.len() != indices.len() * width`.
+pub fn gather_fixed_width(dict: &[u8], width: usize, indices: &[u32], dst: &mut [u8]) {
+    let entry_count = power_of_two_entry_count(dict, width);
+    assert_eq!(dst.len(), indices.len() * width);
+    gather_entries(dict, width, entry_count - 1, indices, dst);
+}
+
+/// Fills `dst` with copies of the `width`-byte entry of a power-of-two `dict` at `index`:
+/// the counterpart of [`fill_fixed`] for a width known only at run time.
+///
+/// The filled part is copied onto the rest, doubling each time, so a fill is a few large
+/// copies however narrow the entry is.
+///
+/// # Panics
+///
+/// Panics if `width` is `0`, if `dict` does not hold a power-of-two number of entries, or
+/// if `dst.len()` is not a multiple of `width`.
+pub fn fill_fixed_width(dict: &[u8], width: usize, index: u32, dst: &mut [u8]) {
+    let entry_count = power_of_two_entry_count(dict, width);
+    assert!(dst.len().is_multiple_of(width));
+    if dst.is_empty() {
+        return;
+    }
+    let start = (index as usize & (entry_count - 1)) * width;
+    dst[..width].copy_from_slice(&dict[start..start + width]);
+    let mut filled = width;
+    // Bounded: `filled` at least doubles every pass, up to `dst.len()`.
+    while filled < dst.len() {
+        let count = filled.min(dst.len() - filled);
+        dst.copy_within(..count, filled);
+        filled += count;
+    }
+}
+
+/// Gathers the `width`-byte entries of a power-of-two `dict` at validated `indices` into
+/// the rows of `dst` whose bit in `validity` (from `bit_offset`) is `1`, one gather per
+/// run of valid rows. `dst` holds `dst.len() / width` rows, and `indices` one index per
+/// valid row. Null rows' bytes are unspecified.
+///
+/// Unlike [`spread_values`](super::spread_values) after [`gather_fixed`], this needs no
+/// staging buffer for the dense values, whose size a run-time width does not bound.
+///
+/// # Panics
+///
+/// Panics if `width` is `0`, if `dict` does not hold a power-of-two number of entries, if
+/// `dst` is not a whole number of rows, or if `validity` is shorter than the rows.
+pub fn spread_gather_fixed_width(
+    dict: &[u8],
+    width: usize,
+    indices: &[u32],
+    validity: &[u8],
+    bit_offset: usize,
+    dst: &mut [u8],
+) {
+    let mask = power_of_two_entry_count(dict, width) - 1;
+    assert!(dst.len().is_multiple_of(width));
+    let row_count = dst.len() / width;
+    assert!((bit_offset + row_count).div_ceil(8) <= validity.len());
+    let valid_count = for_each_valid_run(validity, bit_offset, row_count, |dense, row, count| {
+        gather_entries(
+            dict,
+            width,
+            mask,
+            &indices[dense..dense + count],
+            &mut dst[row * width..(row + count) * width],
+        );
+    });
+    debug_assert_eq!(valid_count, indices.len());
 }
 
 /// The low `W` bytes (`1`, `2`, or `4`) of a validated dictionary index: its `W`-byte
@@ -289,6 +388,101 @@ pub fn gather_byte_arrays_short_slots(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::count_ones_bits;
+
+    /// A power-of-two dictionary of `entry_count` distinct `width`-byte entries.
+    fn dictionary(entry_count: usize, width: usize) -> Vec<u8> {
+        (0..entry_count * width)
+            .map(|i| u8::try_from(i.wrapping_mul(13).wrapping_add(i / width) & 0xFF).unwrap())
+            .collect()
+    }
+
+    fn entry(dict: &[u8], width: usize, index: u32) -> &[u8] {
+        &dict[index as usize * width..(index as usize + 1) * width]
+    }
+
+    fn verify_fixed_width_kernels(
+        width: usize,
+        indices: &[u32],
+        validity: &[u8],
+        bit_offset: usize,
+    ) {
+        let dict = dictionary(8, width);
+        let gathered_expected: Vec<u8> = indices
+            .iter()
+            .flat_map(|&index| entry(&dict, width, index).to_vec())
+            .collect();
+        let mut gathered = vec![0_u8; indices.len() * width];
+        gather_fixed_width(&dict, width, indices, &mut gathered);
+        assert_eq!(gathered, gathered_expected, "gather, width {width}");
+
+        for rows in [0, 1, 2, 3, 9, 100] {
+            let mut filled = vec![0_u8; rows * width];
+            fill_fixed_width(&dict, width, 5, &mut filled);
+            assert_eq!(
+                filled,
+                entry(&dict, width, 5).repeat(rows),
+                "fill, width {width}"
+            );
+        }
+
+        let row_count = validity.len() * 8 - bit_offset;
+        let valid_count = count_ones_bits(validity, bit_offset, row_count) as usize;
+        let valid_indices: Vec<u32> = indices.iter().copied().cycle().take(valid_count).collect();
+        let mut expected = vec![0xEE_u8; row_count * width];
+        let mut dense = valid_indices.iter();
+        for (row, out) in expected.chunks_exact_mut(width).enumerate() {
+            let bit = bit_offset + row;
+            if (validity[bit >> 3] >> (bit & 7)) & 1 != 0 {
+                out.copy_from_slice(entry(&dict, width, *dense.next().unwrap()));
+            }
+        }
+        let mut spread = vec![0xEE_u8; row_count * width];
+        spread_gather_fixed_width(
+            &dict,
+            width,
+            &valid_indices,
+            validity,
+            bit_offset,
+            &mut spread,
+        );
+        // Null rows' bytes are unspecified, so only valid rows are compared.
+        for (row, (got, want)) in spread
+            .chunks_exact(width)
+            .zip(expected.chunks_exact(width))
+            .enumerate()
+        {
+            let bit = bit_offset + row;
+            if (validity[bit >> 3] >> (bit & 7)) & 1 != 0 {
+                assert_eq!(got, want, "spread gather, width {width}, row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_width_kernels_match_a_gather_one_entry_at_a_time() {
+        let indices = [0_u32, 7, 3, 3, 1, 6, 2, 5, 4, 0, 7];
+        let all_masks: Vec<u8> = (0_u8..=255).collect();
+        for width in [1, 2, 3, 12, 16, 20, 33] {
+            for bit_offset in [0, 3, 7] {
+                verify_fixed_width_kernels(width, &indices, &all_masks, bit_offset);
+                verify_fixed_width_kernels(width, &indices, &[0xFF; 9], bit_offset);
+                verify_fixed_width_kernels(width, &indices, &[0; 9], bit_offset);
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn fixed_width_kernels_match_on_random_input(
+            indices in proptest::collection::vec(0_u32..8, 1..100),
+            validity in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..40),
+            width in 1_usize..40,
+            bit_offset in 0_usize..8,
+        ) {
+            verify_fixed_width_kernels(width, &indices, &validity, bit_offset);
+        }
+    }
 
     #[test]
     fn write_and_fill_narrow_codes() {

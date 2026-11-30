@@ -6,7 +6,7 @@ use arrow_array::{Array, BinaryArray, StringArray};
 use arrow_buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use parkay::Limits;
 use parkay::column::{
-    ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
+    ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped, ValuesLayout,
 };
 use parkay::metadata::PhysicalType;
 use parquet::basic::Compression;
@@ -90,7 +90,7 @@ fn read_into_arrow_buffers(
 ) {
     let chunk = chunk_of(&open_file(file), 0).unwrap();
     assert_eq!(chunk.physical_type(), PhysicalType::ByteArray);
-    assert_eq!(chunk.value_size(), None);
+    assert_eq!(chunk.values_layout(), ValuesLayout::Variable);
 
     let mut values_buf = MutableBuffer::from_len_zeroed(total_bytes);
     let mut offsets_buf = MutableBuffer::from_len_zeroed((rows + 1) * size_of::<i32>());

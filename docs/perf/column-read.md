@@ -1,6 +1,6 @@
 # Reading a column chunk: sketch and measurements
 
-> **Status (2026-11-28):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section at the end confirms or corrects them, piece by piece as the reader is built. Measured so far: required and nullable flat fixed-width and `BYTE_ARRAY` columns, both PLAIN and dictionary-encoded (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, materialized values and narrow dictionary codes), V1 and V2, uncompressed and compressed with Snappy, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums and UTF-8 validation. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
+> **Status (2026-11-30):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section confirms or corrects them, piece by piece as the reader is built; each later piece has its own sketch in its section. Measured so far: required and nullable flat fixed-width and `BYTE_ARRAY` columns, both PLAIN and dictionary-encoded (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, materialized values and narrow dictionary codes), V1 and V2, uncompressed and compressed with Snappy, Gzip, Brotli, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums and UTF-8 validation; and Step 3a's `FIXED_LEN_BYTE_ARRAY` of any width, PLAIN `BOOLEAN` bitmaps, and `INT96` and decimal conversions. One item is open: "Open: entries bound by per-step work" at the end. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
 
 Reading is sans-I/O, so network and storage cost is the caller's: the number of ranges it fetches. The core spends memory and CPU.
 
@@ -53,11 +53,11 @@ Relations, not absolute times, as for opening a file:
 
 ## Fixtures
 
-The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32` and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, CRC-stamped `int32_crc` and `int32_lz4_raw_crc`; nullable flat fixed-width `int32_nullable_none`, `int32_nullable_sparse`, `int32_nullable_half`, `int32_nullable_dense`, `int64_nullable_half`, and `int32_nullable_v2_lz4_raw`; PLAIN `BYTE_ARRAY` `byte_array_short`, `byte_array_const`, `byte_array_long`, `byte_array_utf8`, `byte_array_nullable_half`, and `byte_array_short_lz4_raw`; and dictionary-encoded `int32_dict_pow2`, `int32_dict_nonpow2`, `int32_dict_large`, `int32_dict_nullable_half`, `byte_array_dict_short`, and `byte_array_dict_nullable_half`. Four entries measured below were later removed as duplicates (see "Corpus pruned" at the end).
+The corpus is in `bench-support/src/columns.rs` and grows with the reader. Built so far: `int32` and `int32_small_pages` (required, PLAIN, uncompressed), `int32_snappy` and `int32_snappy_random`, `int32_zstd` and `int32_zstd_random`, `int32_lz4_raw` and `int32_lz4_raw_random`, CRC-stamped `int32_crc` and `int32_lz4_raw_crc`; nullable flat fixed-width `int32_nullable_none`, `int32_nullable_sparse`, `int32_nullable_half`, `int32_nullable_dense`, `int64_nullable_half`, and `int32_nullable_v2_lz4_raw`; PLAIN `BYTE_ARRAY` `byte_array_short`, `byte_array_const`, `byte_array_long`, `byte_array_utf8`, `byte_array_nullable_half`, and `byte_array_short_lz4_raw`; and dictionary-encoded `int32_dict_pow2`, `int32_dict_nonpow2`, `int32_dict_large`, `int32_dict_nullable_half`, `byte_array_dict_short`, and `byte_array_dict_nullable_half`; and `FIXED_LEN_BYTE_ARRAY` `flba16`, `flba16_nullable_half`, `flba16_dict`, `flba12_nullable_half`, `flba12_dict`, and `flba2_nullable_half`; Gzip and Brotli `int32_gzip`, `int32_gzip_random`, `byte_array_short_gzip`, `int32_brotli`, `int32_brotli_random`, and `byte_array_short_brotli`; `BOOLEAN` `bool`, `bool_nullable_half`, and `bool_nullable_sparse`; and converted `int96`, `int96_nullable_half`, `decimal16`, `decimal16_nullable_half`, `decimal16_dict`, `decimal5`, `decimal5_nullable_half`, `decimal5_dict`, and `decimal_byte_array`. Four entries measured below were later removed as duplicates (see "Corpus pruned" below).
 
 ## Measurements
 
-M3 Max, release build, `cargo xtask bench --bench column`. Numbers are copied from `cargo xtask report`; baselines are named. Every entry decodes 64 MiB of values in batches of 8,192 rows into one reused buffer.
+M3 Max, release build, `cargo xtask bench --bench column`. Numbers are copied from `cargo xtask report`; baselines are named. Every entry decodes 64 MiB of values (64 Mi rows, 8 MiB of bitmap, for `BOOLEAN`; 64 MiB of output for converted entries) in batches of 8,192 rows into one reused buffer.
 
 ### The walking skeleton: required PLAIN uncompressed values (2026-11-25)
 
@@ -518,3 +518,355 @@ Six fixtures: `int32_gzip`, `int32_gzip_random`, `byte_array_short_gzip`, and th
 
 - The gzip floor recompresses the pages with libdeflate, so its stream is not the one in the file (which `arrow-rs` wrote with `zlib-rs`): on `int32_gzip` the floor's stream takes longer to inflate than the file's, and the read comes out under it. Read it as the order of magnitude, not as a bound.
 - Compressible Brotli stays near `arrow-rs` on `INT32` because both spend the time in the same decoder.
+
+## `FIXED_LEN_BYTE_ARRAY` and a run-time value width (2026-11-29)
+
+Step 3a's first increment: the value model carries a run-time byte width (`ValueWidth`, never 0) instead of the two widths 4 and 8, and `FIXED_LEN_BYTE_ARRAY` columns of any `type_length` are read as stored, `type_length` bytes a row (Arrow's `FixedSizeBinary`).
+
+### Cost sketch (written before the code)
+
+| Stage | Floor | Expected |
+|---|---|---|
+| Required PLAIN, uncompressed | `memcpy` of the output | At the floor, as `int32`: the page is the output, whatever the width. |
+| Required PLAIN, compressed | Decompression | At decompression alone when a batch takes a whole page (decompressed straight into the output, as for `INT32`), and decompression plus one copy otherwise. |
+| Nullable PLAIN | `memcpy` plus one pass over the validity bits | `spread_values::<W>`'s 8-row table needs a constant width. For any other width, one copy per run of valid rows (`spread_values_width`): near the floor with few nulls, and bound by the cost of a copy call per run (a few ns) at 50% random nulls, where runs average two rows. |
+| Dictionary gather | One load and store per row while the dictionary is in cache | With the width known only at run time every row is a `memcpy` call of `width` bytes, several times slower than a constant-width copy. A constant `W = 16` (UUIDs; decimals once converted) should be the one specialization worth its code; `W = 2` (float16) is plausible but rarer. |
+| Dictionary codes | As for every type | The codes do not depend on the value width; the dictionary is read once into the caller's buffer. |
+| `skip` | Page headers | Unchanged: no body is touched. |
+
+The general path must work and be correct for every width first; a constant width is added only where a benchmark shows a meaningful win on its fixture.
+
+### What was built
+
+- **Value model.** `StoredForm::{Fixed(ValueWidth), ByteArray}` in `src/column/chunk.rs` is how a chunk's PLAIN and dictionary pages hold a value; `ValueWidth` is a `NonZeroU32`. The output form is derived from it in two places, `Chunk::values_layout` (public, `ValuesLayout::{Fixed { value_size }, Variable}`) and `values_decode` (`Decode` inside a read). Kernels are chosen by `match value_width.bytes()` once per decode step.
+- **Kernels for any width** (`src/kernel/`): `spread_values_width` (one copy per run of valid rows, found 56 rows at a time with `trailing_zeros`/`trailing_ones`), `gather_fixed_width`, `fill_fixed_width` (doubling copies), and `spread_gather_fixed_width` (gathers each run of valid rows straight into place, since a run-time width does not bound a staging buffer). Copies of up to 32 bytes go through `copy_plain_value`'s fixed 32-byte block, as short strings do.
+- **Constant widths kept:** 4 and 8 (as before), 16 for spreading and dictionary gather, and 2 for spreading. Each is one `match` arm over the existing `spread_values::<W>`/`gather_fixed::<W>`/`fill_fixed::<W>`.
+- **Dictionary staging:** each emitter supplies its own staging block (`DenseEmit::DenseScratch`, `[[u8; W]; INDEX_BLOCK_LEN]` for `FixedGather<W>`, `()` otherwise) instead of one 4 KiB array sized for 8-byte values, and `decode_dict_fixed_rows` is out of line so a 16-byte emitter's 8 KiB block is not in the frame of every PLAIN page step.
+
+### Measurements (2026-11-29)
+
+All paired 6-round `--against` runs (`p <= 0.05` sign test, `scan` drift at most 0.1% unless noted). Snapshots: `flba-base` (before any change), `flba-runtime` (run-time-width kernels only, per-run and per-row `memcpy`), `flba-block` (32-byte block copies), and the final tree.
+
+**A profile first.** On `flba-runtime`, `_platform_memmove` plus `DYLD-STUB$$memcpy` took 76% of `flba16_dict/read` and `flba16_nullable_half/read` and 71% of `flba12_dict/read`: one call of a run-time length per dictionary row, or per run of valid rows (two rows on average at half nulls).
+
+**32-byte block copies for run-time widths** (`flba-block`, `flba-runtime` against it):
+
+| Entry | Workload | `flba-runtime` | `flba-block` | Change |
+|---|---|---|---|---|
+| `flba2_nullable_half` | `read` | 56.824 ms | 22.103 ms | -61.1% faster |
+| `flba12_nullable_half` | `read` | 11.417 ms | 7.294 ms | -36.2% faster |
+| `flba16_nullable_half` | `read` | 6.884 ms | 5.204 ms | -24.7% faster |
+| `flba12_dict` | `read` | 18.026 ms | 17.678 ms | -1.9% faster |
+| `flba16_dict` | `read` | 10.807 ms | 13.017 ms | +20.5% slower |
+
+Kept for the spread, where it pays at every width. In the dictionary gather it is a wash at 12 bytes and loses to `memcpy` at 16, which is why 16 got a constant width rather than relying on the block.
+
+**Constant widths 2 and 16** (`flba-const`, `flba-block` against it):
+
+| Entry | Workload | `flba-block` | Constant widths | Change |
+|---|---|---|---|---|
+| `flba16_dict` | `read` | 13.017 ms | 2.904 ms | -77.7% faster |
+| `flba16_nullable_half` | `read` | 5.192 ms | 3.036 ms | -41.5% faster |
+| `flba2_nullable_half` | `read` | 22.035 ms | 8.223 ms | -62.8% faster |
+| `int32_dict_nullable_half` | `read` | 7.180 ms | 7.387 ms | +3.2% slower |
+
+The `int32_dict_nullable_half` cost was the shared staging array growing from 4 to 8 KiB, zeroed once per step. With per-emitter staging (`flba-scratch`, also against `flba-block`) it is gone and the wins stay: `int32_dict_nullable_half/read` 7.180 ms to 7.146 ms (-0.4%, `~`), `/read_codes` 6.065 ms to 6.092 ms (+0.5%), `flba16_dict/read` 13.024 ms to 2.930 ms (-77.5%), `flba16_dict/read_codes` 350.03 µs to 350.95 µs (+0.2%), `flba16_nullable_half/read` 5.273 ms to 3.057 ms (-42.1%).
+
+- **Kept: 16** (UUIDs now, 16-byte decimals after Step 3a's conversions). It is the one width where the general path is several times off: 4.8 GiB/s against 21.5 GiB/s for a dictionary of 256 entries.
+- **Kept: 2 for spreading** (float16). The run copy is bound by one copy per run, and at 2 bytes a value that is most of the work. A 2-byte dictionary gather was not added: no fixture measures one, and the general gather is correct for it.
+- **Not tried: 12, 20, 32.** `INTERVAL` (12) is rare, and the block copy already handles widths up to 32 without a call; a constant width would buy what 16 did on dictionaries only, for columns rarely dictionary-encoded.
+- **Cost:** 3 dispatch arms (about 25 lines), monomorphized code for 3 more instances of existing kernels, and an associated type on the private `DenseEmit` trait. The run-time kernels are about 150 lines plus tests.
+
+**Existing entries against `flba-base`** (run `flba-existing`: the final `src/` with the baseline benches restored and a temporary `Chunk::value_size` shim, since the paired tool requires identical benches; `scan` drift up to 0.8%):
+
+| Entry | Workload | Before | After | Change |
+|---|---|---|---|---|
+| `int32` | `read` | 978.55 µs | 982.91 µs | +0.6% slower |
+| `int32_small_pages` | `read` | 1.946 ms | 2.038 ms | +4.9% slower |
+| `int32_lz4_raw` | `read` | 16.302 ms | 16.401 ms | +0.6% slower |
+| `int32_nullable_half` | `read` | 3.522 ms | 3.522 ms | +0.1% `~` |
+| `int32_nullable_dense` | `read` | 7.937 ms | 7.846 ms | -1.2% `~` |
+| `int64_nullable_half` | `read` | 1.789 ms | 1.798 ms | +0.5% `~` |
+| `int32_dict_pow2` | `read` | 3.530 ms | 3.534 ms | +0.1% `~` |
+| `int32_dict_pow2` | `read_codes` | 1.390 ms | 1.399 ms | +0.6% slower |
+| `int32_dict_large` | `read` | 10.100 ms | 10.138 ms | +0.5% `~` |
+| `int32_dict_nullable_half` | `read` | 7.131 ms | 7.132 ms | -0.1% `~` |
+| `int32_dict_nullable_half` | `read_codes` | 6.065 ms | 6.070 ms | +0.1% `~` |
+| `byte_array_short` | `read` | 9.669 ms | 9.677 ms | +0.0% `~` |
+| `byte_array_dict_short` | `read` | 5.828 ms | 5.833 ms | -0.0% `~` |
+| `byte_array_dict_short` | `read_codes` | 708.62 µs | 709.52 µs | +0.2% `~` |
+
+**`int32_small_pages` +4.9%** (open; see "Open: entries bound by per-step work" at the end of Step 3a). It repeated in three more paired runs (`flba-pages`: +5.2% `read`, +5.3% `read_wide`; `flba-frame`: +5.1%, +5.7%) after two changes aimed at it, neither of which moved it: passing a step's row count to `decode_plain_fixed_rows` instead of dividing by the width, and moving `decode_dict_fixed_rows` out of line (which cut `ActivePage::read`'s stack frame from 10.8 KiB to 2.6 KiB, against 6.7 KiB before this work). A 40-second profile of each tree (`pages-cur` and the baseline's) has one `memmove` call site, the same in both, and parkay's own code at the same share of the baseline's time (46.5% against 47.6%). The 5% is time inside `memmove` copying the same 4 KiB pages. It also shows with 65,536-row batches, whose buffer is page-aligned in both builds, so the cause is not the output buffer's alignment. Pages of the writers' default size (`int32`) are within 0.6%. The fixture is twenty times denser in pages than writers produce.
+
+### Against `arrow-rs` and the floor
+
+Run `flba-final` (unpaired, full) on the final tree, beside the reference saved on 2026-11-30 (`arrow-rs` 60.2.0 `read_records`, which writes dense values without spreading them over null rows, and `memcpy` of the output):
+
+| Entry | Workload | Parkay | `arrow-rs` | Speedup | `memcpy` floor |
+|---|---|---|---|---|---|
+| `flba16` | `read` | 926.86 µs (67.43 GiB/s) | 24.672 ms | 26.62x | 890.67 µs |
+| `flba16` | `read_wide` | 918.92 µs | 25.749 ms | 28.02x | |
+| `flba16_nullable_half` | `read` | 3.065 ms (20.39 GiB/s) | 12.134 ms | 3.96x | 888.64 µs |
+| `flba16_nullable_half` | `read_wide` | 3.033 ms | 13.529 ms | 4.46x | |
+| `flba16_dict` | `read` | 2.939 ms (21.26 GiB/s) | 24.298 ms | 8.27x | 886.26 µs |
+| `flba16_dict` | `read_codes` | 351.27 µs (177.92 GiB/s) | — | — | |
+| `flba12_nullable_half` | `read` | 7.731 ms (8.08 GiB/s) | 16.197 ms | 2.10x | 889.51 µs |
+| `flba12_dict` | `read` | 18.539 ms (3.37 GiB/s) | 32.491 ms | 1.75x | 895.29 µs |
+| `flba12_dict` | `read_codes` | 467.57 µs | — | — | |
+| `flba2_nullable_half` | `read` | 8.319 ms (7.51 GiB/s) | 97.508 ms | 11.72x | 859.92 µs |
+
+- **Required PLAIN is at the copy floor** (4% above `memcpy`), as `int32` is.
+- **Nullable 16-byte values run at 20 GiB/s**, as fast per byte as `int64_nullable_half` (34.8 GiB/s on half the rows' bytes); 2-byte values are bound by rows, not bytes (0.25 ns a row).
+- **A 12-byte dictionary gather is the slow case** (3.4 GiB/s, 4.4 ns a row): one `copy_plain_value` per row plus a bounds check on the entry. It is still 1.75x `arrow-rs`. A constant width of 12 would close most of the gap, as 16 did, but `INTERVAL` columns are rare and rarely dictionary-encoded; it is left until a workload asks.
+
+## `BOOLEAN` into an Arrow bitmap (2026-11-30)
+
+Step 3a's second increment: flat PLAIN `BOOLEAN` columns, required and nullable, read into an Arrow bitmap (one bit per row, least significant bit first, the bit order PLAIN already stores). `RLE` booleans are Step 3b.
+
+### Cost sketch (written before the code)
+
+A row is one bit, so a batch of 8,192 rows is 1 KiB of output: every per-step and per-page cost weighs eight to sixty-four times more against the output than it does for `INT32` or `INT64`.
+
+| Stage | Floor | Expected |
+|---|---|---|
+| Required PLAIN, uncompressed | `memcpy` of the output, plus a shift | A shifted bit copy, one load, two shifts, and a store per 64 rows; the page bits start at bit 0 of a byte, a batch's rows at any bit. Near `memcpy` per output byte, and per batch the page loop's fixed cost (a few tens of ns) is a large share of 1 KiB of work. |
+| Required PLAIN, compressed | Decompression | The copy out of the scratch is an eighth of the scratch's size, so decompressing straight into the output saves little and needs the output to start on a byte; not built unless measured worth it. |
+| Nullable PLAIN | Levels to validity (as for every type), plus the deposit | Each valid row takes the next dense bit, a software `PDEP` of the dense bits into the valid bits. A per-set-bit loop costs a few operations per valid row, so its cost follows the valid count: fine for few rows, slow at half nulls and at few nulls. A branchless word-level deposit should cost a constant per row, near 1 operation, and is compared with it. The dense bits start at any bit inside the page. |
+| All-null rows | Levels alone | No values to decode. |
+| `skip` | Page headers | Unchanged: a skip counts rows, and the values cursor (in bits) catches up when a read next needs the page. |
+| Dictionary | — | The format has none for `BOOLEAN`. |
+
+Fixtures (`bench-support/src/columns.rs`): `bool` (required, pages of 20,020 rows, so pages start inside a byte of most batches), `bool_nullable_half` (50% random nulls), and `bool_nullable_sparse` (1% nulls), each 64 Mi rows (8 MiB of values), against `arrow-rs` (`read_records` into a `Vec<bool>`, one byte per value, without a bitmap) and `memcpy` of the output.
+
+### What was built
+
+- **Value model.** `StoredForm::Bits` (`src/column/chunk.rs`) is the stored form; `ValuesLayout::Bitmap` and `Decode::Bits` are the output forms derived from it. How a row takes up the values buffer is one internal fact, `RowSize::{Bytes(u32), Bit, Varies}` (`Decode::row_size`, `src/column/page.rs`), and the read path branches on it once per step: a bitmap is handed whole to every step, which finds its rows at the step's first row's bit, exactly as the validity bitmap is. A bitmap's steps advance no slice; the call's growth in `values_size` is computed once from its rows, so `ColumnOutput::values_size` is `row_count.div_ceil(8)` however many calls filled the batch.
+- **Kernels.** `copy_bits` (required and all-valid rows) is `BitWriter::push_bits` with its popcount made a const parameter, so values pay for none and validity keeps the fused count. `spread_bits` (nullable rows) deposits the dense bits over the valid rows 56 rows at a time, one table lookup per byte of validity; `bits_at` (moved from `spread.rs` to `bitmap.rs`) loads 56 bits from any bit of a borrowed slice without padding.
+- **Framing.** An all-valid page holds exactly `n.div_ceil(8)` bytes, a mixed page no more, checked from the header or the levels; a mixed page's exact size is checked at its last row. A dictionary page in a `BOOLEAN` chunk is `PageError::UnexpectedDictionary`; a dictionary-encoded data page finds no dictionary (`PageError::DictionaryMissing`); `RLE` values are `Unsupported::Encoding(Rle)`. A footer claiming dictionary pages for a `BOOLEAN` chunk is not believed, so codes are never offered.
+- **Not built: decompressing straight into the output.** It would need the batch to start on a byte boundary, and what it saves, the copy out of the scratch, is the shifted copy `bool` measures below (about 0.6 ms for 8 MiB of output, most of it per-step and per-page cost), small beside decompressing the same pages. Not measured: no fixture compresses booleans.
+
+### Measurements (2026-11-30)
+
+Paired 6-round `--against` runs (`p <= 0.05` sign test, `scan` drift at most 0.5%). Snapshots: `bool-base` (before any change), `bool-perbit` (per-set-bit deposit), `bool-table` (byte-table deposit), `bool-cold` (the table plus the cold `bits_at` tail).
+
+**A profile first.** On `bool-perbit`, the deposit (inlined into `ReadyPage::decode_rows`) took 88.2% of `bool_nullable_half/read` and 86.3% of `bool_nullable_sparse/read`, levels to validity about 7%. On `bool/read`, the shifted copy (`push_bits_streaming::<false>`) took 42.4%, the byte-aligned copies it hands to `memmove` 10.5%, and finding the 3,277 pages (`page_begin`) 13.4%.
+
+**The deposit: three designs** (`bool-perbit` against the table, run `deposit-table`; the table against Hacker's Delight 7-5 `expand`, run `deposit-hd`):
+
+| Entry | Workload | Per set bit | Byte table | Word-level `expand` |
+|---|---|---|---|---|
+| `bool_nullable_half` | `read` | 33.043 ms | 10.523 ms (-68.2%) | 17.962 ms (+70.0% on the table) |
+| `bool_nullable_half` | `read_wide` | 32.035 ms | 10.011 ms (-68.8%) | — |
+| `bool_nullable_sparse` | `read` | 50.316 ms | 17.591 ms (-65.1%) | 24.437 ms (+38.9% on the table) |
+| `bool_nullable_sparse` | `read_wide` | 50.267 ms | 17.241 ms (-65.7%) | — |
+
+- **Kept: the byte table.** For each 8-bit validity mask and each value of as many bits as the mask has set (`3^8` = 6,561 entries, padded to 8 KiB so a masked index needs no bounds check), the deposited byte; 7 lookups per 56 rows, no branch on the bits, and only a shift by the byte's popcount carried from one lookup to the next. It costs about 60 lines with its compile-time builder and stays in L1.
+- **Rejected: one pass per set bit.** Its cost follows the valid rows, and a 1% null rate is its worst case, not its best.
+- **Rejected: `expand`.** Branchless over the whole word, but six dependent rounds of prefix XORs per word cost more than seven independent lookups.
+- **Not tried: x86 `PDEP`.** It needs `unsafe` intrinsics and a run-time feature check, and the reference machine is aarch64, which has no such instruction.
+
+**Two hints on the kernels** (`bool-table` against `bool-cold`, run `bits-at-cold`; `bool-cold` against the final copy, runs `shift-pairs` and `shift-pairs2`):
+
+| Change | Entry | Before | After | Change |
+|---|---|---|---|---|
+| `bits_at`'s short-slice copy out of line, `#[cold]` | `bool_nullable_half/read` | 10.511 ms | 10.252 ms | -2.4% faster |
+| | `bool_nullable_sparse/read` | 17.574 ms | 17.314 ms | -1.5% faster |
+| | `flba12_nullable_half/read` | 7.677 ms | 7.629 ms | -0.1% `~` |
+| Shifted copy from two fresh loads, no carried word | `bool/read` | 703.38 µs | 587.08 µs | -16.5% faster |
+| | `bool_nullable_half/read` | 10.254 ms | 10.349 ms | +0.9% `~` |
+| | `int32_nullable_half/read` | 3.526 ms | 3.544 ms | +0.3% slower |
+| | `int32_dict_nullable_half/read` | 7.134 ms | 7.177 ms | +0.7% `~` |
+
+The inlined copy call in `bits_at` made `spread_bits` spill its pointers every 56 rows (`cargo xtask asm`); out of line it runs once per slice. The shifted copy did not vectorize either way, but without a value carried from word to word it takes 16.5% off the whole required read. A first version counted the ones in a second pass, which cost the validity path 2.7% (`int32_nullable_half`) and 3.7% (`bool_nullable_half`); counting inside the loop removed that.
+
+**Existing entries against `bool-base`** (run `bool-existing`: the final `src/` with the baseline benches restored, since the paired tool requires identical benches; `scan` drift up to 0.5%):
+
+| Entry | Workload | Before | After | Change |
+|---|---|---|---|---|
+| `int32` | `read` | 981.18 µs | 976.86 µs | -0.2% `~` |
+| `int32_small_pages` | `read` | 2.020 ms | 1.911 ms | -5.4% faster |
+| `int32_lz4_raw` | `read` | 16.473 ms | 16.329 ms | -0.9% faster |
+| `int32_nullable_sparse` | `read` | 5.425 ms | 5.345 ms | -1.5% faster |
+| `int32_nullable_half` | `read` | 3.537 ms | 3.542 ms | +0.2% `~` |
+| `int32_nullable_dense` | `read` | 8.062 ms | 7.851 ms | -2.6% faster |
+| `int64_nullable_half` | `read` | 1.803 ms | 1.802 ms | -0.4% `~` |
+| `int32_dict_pow2` | `read` | 3.537 ms | 3.536 ms | -0.0% `~` |
+| `int32_dict_pow2` | `read_codes` | 1.401 ms | 1.400 ms | -0.1% `~` |
+| `int32_dict_large` | `read` | 10.117 ms | 10.095 ms | -0.2% `~` |
+| `int32_dict_large` | `read_codes` | 1.952 ms | 1.957 ms | +0.3% slower |
+| `int32_dict_nullable_half` | `read` | 7.152 ms | 7.168 ms | +0.2% slower |
+| `int32_dict_nullable_half` | `read_codes` | 6.096 ms | 6.107 ms | +0.2% slower |
+| `byte_array_short` | `read` | 9.672 ms | 9.675 ms | +0.1% `~` |
+| `byte_array_dict_short` | `read` | 5.840 ms | 5.877 ms | +0.6% slower |
+| `byte_array_dict_short` | `read_codes` | 712.12 µs | 712.37 µs | +0.0% `~` |
+| `flba16_nullable_half` | `read` | 3.062 ms | 3.054 ms | -0.2% faster |
+| `flba12_nullable_half` | `read` | 7.727 ms | 7.720 ms | -0.1% `~` |
+
+The per-step `RowSize` match costs nothing measurable; no entry is more than 0.6% slower than the baseline. `int32_small_pages` is 5.4% faster with no change aimed at it (see "Open: entries bound by per-step work").
+
+### Against `arrow-rs` and the floor
+
+Run `bool-final` (unpaired, full) on the final tree, beside the reference saved on 2026-11-30 (`arrow-rs` 60.2.0 `read_records` into a `Vec<bool>`, one byte per value and no bitmap; `memcpy` of the 8 MiB of output in 1 KiB batches):
+
+| Entry | Workload | Parkay | `arrow-rs` | Speedup | `memcpy` floor |
+|---|---|---|---|---|---|
+| `bool` | `read` | 587.14 µs (13.31 GiB/s) | 4.661 ms | 7.94x | 131.35 µs |
+| `bool` | `read_wide` | 382.34 µs (20.43 GiB/s) | 4.070 ms | 10.64x | |
+| `bool_nullable_half` | `read` | 10.360 ms (772 MiB/s) | 16.854 ms | 1.63x | 130.87 µs |
+| `bool_nullable_half` | `read_wide` | 9.822 ms | 15.319 ms | 1.56x | |
+| `bool_nullable_sparse` | `read` | 17.300 ms (462 MiB/s) | 27.333 ms | 1.58x | 131.45 µs |
+| `bool_nullable_sparse` | `read_wide` | 16.940 ms | 26.495 ms | 1.56x | |
+
+- **Required is per-row bound by the step and page loop, not the copy.** 8,192 rows are 1 KiB, so each batch is a few tens of ns of copy beside the same fixed costs an `INT32` batch of 32 KiB pays; `read_wide` (65,536 rows a batch) is 35% faster for that reason. 9 ps a row (4.5x `memcpy` of the output).
+- **Nullable rows cost what their levels cost.** At half nulls a row takes 0.15 ns, below `int32_nullable_half`'s 0.21 ns; at 1% nulls 0.26 ns, against 0.32 ns for `int32_nullable_sparse`, and the profile of `bool_nullable_sparse` puts most of the time in walking the levels' many short runs (`BitRleDecoder::next_non_empty_run` 26.4%, plus the inlined walk), the path every nullable type shares. The deposit is no longer the bottleneck.
+- **Cost:** the byte table and its builder (about 60 lines), `spread_bits` (about 40), `copy_bits` and the `COUNT_ONES` parameter (about 30), the `RowSize` model (one enum, three `match` arms), and the bit arms in `page.rs`, `framing.rs`, and `reader.rs` (about 120 lines).
+
+## Layout conversions: `INT96` timestamps and byte-array decimals (2026-11-30)
+
+Step 3a's third increment: a chunk whose output form differs from its stored form. `INT96` (12 bytes: nanoseconds of the day, then the Julian day) becomes 8-byte little-endian nanoseconds since the Unix epoch; a decimal in a `FIXED_LEN_BYTE_ARRAY` or a `BYTE_ARRAY` (big-endian two's complement) becomes a little-endian integer of 16 bytes (precision up to 38) or 32 bytes (up to 76), Arrow's `Decimal128` and `Decimal256`.
+
+### Cost sketch (written before the code)
+
+The output is wider than the input for decimals (16 or 32 bytes from `n`) and narrower for `INT96` (8 from 12), so the floor is the larger of reading the stored bytes and writing the output, plus the conversion's arithmetic.
+
+| Stage | Floor | Expected |
+|---|---|---|
+| `INT96`, required PLAIN | Read 12 and write 8 bytes a row | One 64-bit multiply-add a row. NEON has no 64-bit vector multiply, so the loop is scalar but branch-free: about one row a cycle, near the memory floor for 64 MiB of output. |
+| Decimal `FIXED_LEN_BYTE_ARRAY(n)`, required PLAIN | Read `n` and write 16 bytes a row | A byte reversal and a sign extension. Per row, a fixed 16-byte load at the value, a byte swap, and an arithmetic shift by `(16 - n) * 8` sign-extend without a copy of run-time length; the last values of a page, whose load would pass the end of the borrowed bytes, go through a 16-byte stack copy. Compared with a simple per-value loop (a copy of `n` bytes into a sign-filled array, then a reversal), which costs a `memcpy` call per row. |
+| Decimal `BYTE_ARRAY`, required PLAIN | The length-prefix walk | The walk is sequential, as for strings, and each value is converted as above at its own length. Slower than the fixed width by the dependent walk; arrow-rs builds a binary array first and converts it in a second pass. |
+| Nullable PLAIN | As required, plus the spread | A block of dense values is converted onto the stack and spread with the existing `spread_values::<W>` (`W` = 8, 16, or 32), one `match` a step. The extra copy through an L1-resident block is small beside the conversion. |
+| Dictionary | As for a fixed-width dictionary at the output width | The dictionary is converted once at load, so data pages are the existing gather at 8 or 16 bytes (constant widths), and 32 through the run-time-width gather. No per-row conversion. |
+| Compressed | Decompression, then the conversion | Never decompressed straight into the output: the stored bytes are not the output. |
+| `skip` | Page headers | Unchanged: sizes are checked in the stored form. |
+
+Fixtures: `int96` (required), `int96_nullable_half`, `decimal16` (`FIXED_LEN_BYTE_ARRAY(16)`, precision 38), `decimal16_nullable_half`, `decimal16_dict`, `decimal5` (`FIXED_LEN_BYTE_ARRAY(5)`, precision 11), `decimal5_nullable_half`, `decimal5_dict`, and `decimal_byte_array` (lengths 1 to 16), against arrow-rs (`read_records` plus its own conversion: `Int96::to_nanos`, and big-endian sign extension into `i128` as its array readers do) and `memcpy` of the output.
+
+### What was built
+
+- **Value model.** `ValueForm::{AsStored(StoredForm), Converted(Conversion)}` (`src/column/chunk.rs`), chosen once in `Chunk::new` from the physical and logical type. `Conversion::{Int96ToNanoseconds, DecimalFromFixed { stored_width, output }, DecimalFromByteArray { output }}` (`output: DecimalWidth::{Sixteen, ThirtyTwo}`, by precision 1..=38 or 39..=76). The stored form (`ValueForm::stored_form`) is what framing, size checks, and skips use; the output form is `ValuesLayout::Fixed` (public) and `Decode::Fixed(FixedDecode { output_width, conversion })` inside a read. One decode arm per step: a PLAIN page goes to `decode_plain_converted_rows` (`src/column/conversion.rs`) when `conversion` is set; a dictionary page is read through it once at load, so data pages gather converted entries in the existing fixed-width gather (8 and 16 as constants, 32 at the run-time width).
+- **Kernels** (`src/kernel/convert.rs`): `convert_int96_to_nanoseconds` (8 instructions a value, a `madd`; NEON has no 64-bit multiply, so it does not vectorize); `convert_decimals_to_{128,256}` (one fixed 16- or 32-byte load at each value's first byte, byte swap, arithmetic shift by `(output - n) * 8`; the last few values of an input go through a cold stack copy, so borrowed input needs no padding); `convert_byte_array_decimals_to_{128,256}` (the length walk, then the same load and shift; empty is `0`, longer than the output is `DecimalTooWide`).
+- **Nulls.** Dense values of a block are converted onto the stack and spread with the existing `spread_values::<W>`; an all-valid block converts straight into its rows.
+- **Allocation.** A dictionary's entries are allocated only once its stored bytes are at hand, since a converted entry can be 32 times its stored size.
+
+### Measurements (2026-11-30)
+
+Paired 6-round `--against` runs (`p <= 0.05` sign test, `scan` drift at most 1.5%). Snapshots: `conv-base` (before any `src/` change, with this increment's benches), `conv-overlap` (first complete version, 256-row blocks), `conv-block1024`, `conv-block16k` (final).
+
+**A profile first.** On `conv-overlap`, `int96_nullable_half/read` spent 38.1% in the spread and 37.5% in `convert_plain_values`: the conversion ran in 256-row blocks, about 128 values a call.
+
+| Design | Entry (`read`) | Before | After | Change |
+|---|---|---|---|---|
+| Block of 1,024 rows (against 256) | `int96_nullable_half` | 3.656 ms | 3.239 ms | -11.4% faster |
+| | `decimal5_nullable_half` | 5.115 ms | 4.791 ms | -6.4% faster |
+| | `decimal16_nullable_half` | 4.927 ms | 4.791 ms | -2.8% faster |
+| Block of 16 KiB (against 1,024 rows) | all three | | | `~` (within 0.5%) |
+| Spread while converting, `spread_mapped` over `[u8; 12]` (against the block) | `int96_nullable_half` | 3.228 ms | 5.234 ms | +62.2% slower |
+| Simple per-value loop (copy into a sign-filled word, reverse) against the overlapping load | `decimal16` | 3.155 ms | 11.160 ms | +253.5% slower |
+| | `decimal5` | 3.175 ms | 14.389 ms | +353.2% slower |
+| | `decimal5_nullable_half` | 4.803 ms | 10.210 ms | +112.6% slower |
+
+- **Kept: the overlapping load.** The simple loop pays a `memcpy` call of a run-time length per value; the load and shift costs about 17 instructions and no branch.
+- **Kept: one block path, sized 16 KiB** (2,048 rows at 8 bytes, 1,024 at 16, 512 at 32). It measured the same as 1,024 rows and gives every width the same stack.
+- **Rejected: spreading while converting.** The 8-row table converts every lane, nulls included, so at half nulls it converts twice the values.
+- **Not built: a constant-width 32-byte dictionary gather.** No fixture measures one; the run-time gather copies 32 bytes in one block without a call. Noted at `decode_dict_fixed_rows`.
+
+**Existing entries against `conv-base`** (run `conv-existing`, `scan` drift up to 1.2%):
+
+| Entry | Workload | Before | After | Change |
+|---|---|---|---|---|
+| `int32` | `read` | 978.16 µs | 985.52 µs | +0.8% slower |
+| `int32_small_pages` | `read` | 1.949 ms | 2.044 ms | +4.8% slower |
+| `int32_lz4_raw` | `read` | 16.432 ms | 16.334 ms | -0.5% `~` |
+| `int32_nullable_sparse` | `read` | 5.358 ms | 5.357 ms | +0.1% `~` |
+| `int32_nullable_half` | `read` | 3.557 ms | 3.557 ms | -0.0% `~` |
+| `int32_nullable_dense` | `read` | 7.954 ms | 7.878 ms | -1.0% faster |
+| `int64_nullable_half` | `read` | 1.807 ms | 1.806 ms | -0.0% `~` |
+| `int32_dict_pow2` | `read` | 3.537 ms | 3.543 ms | +0.1% `~` |
+| `int32_dict_pow2` | `read_codes` | 1.400 ms | 1.399 ms | -0.1% `~` |
+| `int32_dict_large` | `read` | 10.135 ms | 10.152 ms | +0.4% `~` |
+| `int32_dict_nullable_half` | `read` | 7.144 ms | 7.162 ms | +0.2% `~` |
+| `int32_dict_nullable_half` | `read_codes` | 6.095 ms | 6.105 ms | +0.3% `~` |
+| `byte_array_short` | `read` | 9.679 ms | 9.679 ms | -0.0% `~` |
+| `byte_array_dict_short` | `read` | 5.858 ms | 5.874 ms | +0.3% `~` |
+| `byte_array_dict_short` | `read_codes` | 709.95 µs | 712.68 µs | +0.4% `~` |
+| `flba16` | `read` | 923.86 µs | 926.54 µs | +0.3% slower |
+| `flba16_nullable_half` | `read` | 3.069 ms | 3.060 ms | -0.3% `~` |
+| `flba16_dict` | `read` | 2.933 ms | 2.927 ms | -0.4% `~` |
+| `flba12_nullable_half` | `read` | 7.742 ms | 7.740 ms | +0.0% `~` |
+| `flba12_dict` | `read` | 18.844 ms | 18.783 ms | -0.4% `~` |
+| `bool` | `read` | 591.13 µs | 620.40 µs | +4.9% slower |
+| `bool_nullable_half` | `read` | 10.400 ms | 10.393 ms | -0.0% `~` |
+
+**`bool` and `int32_small_pages` are about 5% slower** (open; see below). Both repeated in a second run (`conv-existing2`: `bool/read` +5.7%, `/read_wide` +6.3%, `int32_small_pages/read` +5.1%, `/read_wide` +5.0%, `int32/read` +0.9%). One hypothesis was tested and rejected: computing the stored form once per call instead of once per step in `read_pages` (run `conv-hoist-ab`: +4.8% and +6.1%, unchanged). A profile of `bool/read` puts its time where the previous increment's did (the shifted copy 28.1%, `page_begin` 15.3%, the read loop 13.0%). Every data-bound entry is within 1%.
+
+### Against `arrow-rs` and the floor
+
+Run `conv-final` (unpaired, full) on the final tree, beside the reference saved on 2026-11-30 (`arrow-rs` 60.2.0 `read_records` plus its conversion, which writes dense values without spreading them over null rows; `memcpy` of the output):
+
+| Entry | Workload | Parkay | `arrow-rs` | Speedup | `memcpy` floor |
+|---|---|---|---|---|---|
+| `int96` | `read` | 2.348 ms (26.62 GiB/s) | 5.844 ms | 2.49x | 881.87 µs |
+| `int96_nullable_half` | `read` | 3.235 ms (19.32 GiB/s) | 4.469 ms | 1.38x | 890.04 µs |
+| `decimal16` | `read` | 3.104 ms (20.14 GiB/s) | 48.781 ms | 15.72x | 884.28 µs |
+| `decimal16_nullable_half` | `read` | 4.750 ms (13.16 GiB/s) | 24.655 ms | 5.19x | 884.39 µs |
+| `decimal16_dict` | `read` | 2.938 ms (21.27 GiB/s) | 49.290 ms | 16.78x | 889.96 µs |
+| `decimal16_dict` | `read_codes` | 350.95 µs | — | — | |
+| `decimal5` | `read` | 3.137 ms (19.92 GiB/s) | 51.488 ms | 16.41x | 886.47 µs |
+| `decimal5_nullable_half` | `read` | 4.775 ms (13.09 GiB/s) | 26.042 ms | 5.45x | 881.12 µs |
+| `decimal5_dict` | `read` | 2.939 ms (21.27 GiB/s) | 51.966 ms | 17.68x | 884.71 µs |
+| `decimal_byte_array` | `read` | 6.293 ms (9.93 GiB/s) | 85.577 ms | 13.60x | 883.19 µs |
+
+- **`INT96` is bound by its multiply**: 0.28 ns a row for 12 bytes in and 8 out, one scalar `madd` each. arrow-rs's dense loop is the same arithmetic over a `Vec<Int96>`, so the margin is smaller than for decimals; at half nulls it also skips the spread Parkay does.
+- **Fixed-width decimals run at 0.75 ns a row** whatever the stored width, the same as the 16-byte dictionary gather; arrow-rs pays for a `Vec<FixedLenByteArray>` (one `Bytes` a value) before converting.
+- **Dictionaries cost what an unconverted 16-byte dictionary costs** (`flba16_dict` 2.927 ms in `conv-existing`): the conversion runs once per chunk.
+- **`BYTE_ARRAY` decimals** are bound by the sequential length walk (1.5 ns a row), as strings are.
+- **Cost:** the value model (`ValueForm`, `Conversion`, `DecimalWidth`, `FixedDecode`; about 150 lines with docs), `conversion.rs` (about 170), the kernels (about 230 plus tests), and one dictionary-allocation check.
+
+### Review pass: the value model, flattened
+
+A review after the three increments reshaped what a read carries per step; the sections above describe each increment as it was built, and name types this pass removed.
+
+- **`Decode` is flat.** `Decode::{Fixed(ValueWidth), Converted(Conversion), Bits, Codes, ByteArray}` (`src/column/page.rs`): a conversion is its own variant, not an optional field of a `FixedDecode` (removed), so a step is one `match` and direct decompression is `Decode::Fixed` alone. `RowSize` is removed too: `Decode::values_layout` returns the public `ValuesLayout`, found once per call.
+- **Chosen once per chunk.** `ColumnReader::begin` records `Decode::of_values(..)` beside a `ChunkShape` that holds the `StoredForm`; nothing re-derives either per step or per page.
+- **One page-end size check.** A PLAIN page's left-over bytes are checked in one place for every stored form (`StoredForm::plain_size_read`), where four copies were.
+- **PLAIN decoding has its own file.** The PLAIN decoders moved from `page.rs` to `src/column/plain.rs`, beside `conversion.rs`; `page.rs` keeps the page lifecycle and the per-step dispatch.
+- **Spread kernels share a signature.** `spread_values`, `spread_values_width`, and `spread_bits` all take a `ValidityWindow`.
+- **A compressed dictionary of converted entries is decompressed before its entries are allocated.** A header could claim up to `page_size_max` one-byte decimals over a few stored bytes, and size a 64-fold allocation before any byte was decompressed.
+
+- **A run header of zero ends the values** (`read_run_header`), as arrow-rs and Arrow C++ read it; found by the fuzz target on a mutated dictionary page.
+
+Paired run `review-fix` (`.a` is the pre-review tree `review-base`, `.b` the reviewed tree, 6 rounds, scan drift up to 0.5%), copied from `cargo xtask report review-fix.a review-fix.b`:
+
+| Benchmark | `review-fix.a` | `review-fix.b` | Change | Verdict |
+|---|---|---|---|---|
+| `bool/read` | 620.35 µs | 617.54 µs | -0.3% | ~ |
+| `bool/read_wide` | 405.36 µs | 398.72 µs | -1.5% | faster |
+| `decimal16_nullable_half/read` | 4.783 ms | 4.753 ms | -0.2% | ~ |
+| `int32/read` | 998.79 µs | 989.67 µs | -0.5% | ~ |
+| `int32/skip` | 37.27 µs | 34.87 µs | -6.3% | faster |
+| `int32_dict_pow2/read` | 3.571 ms | 3.733 ms | +4.8% | slower |
+| `int32_dict_pow2/read_wide` | 3.889 ms | 4.027 ms | +3.6% | slower |
+| `int32_dict_pow2/read_codes` | 1.402 ms | 1.407 ms | +0.3% | slower |
+| `int32_nullable_half/read` | 3.553 ms | 3.441 ms | -3.4% | faster |
+| `int32_nullable_half/read_wide` | 3.439 ms | 3.341 ms | -2.8% | faster |
+| `int32_nullable_half/skip` | 37.12 µs | 34.84 µs | -6.5% | faster |
+| `int32_small_pages/read` | 2.020 ms | 2.016 ms | -0.4% | ~ |
+| `int32_small_pages/read_wide` | 2.308 ms | 2.300 ms | -0.5% | ~ |
+| `int96_nullable_half/read` | 3.243 ms | 3.211 ms | -1.4% | faster |
+| `int96_nullable_half/read_wide` | 3.063 ms | 3.025 ms | -1.2% | faster |
+
+- **Skips are 6% faster**: a page header is parsed against a `ChunkShape` that holds the stored form, with nothing derived per page.
+- **Nullable `INT32` is about 3% faster**, and nullable `INT96` about 1%.
+- **The two entries below did not move** (`bool/read` -0.3%, `int32_small_pages/read` -0.4%): the slimmer per-step path does not explain their earlier swings, which stay open.
+- **`int32_dict_pow2` materialized reads are 3.6% to 4.8% slower, and not located.** No kernel on its path changed: a profile of the reviewed tree puts 71.1% of the read in `gather_fixed::<4>` and 19.6% in `unpack_groups_u32`, both untouched, with 1.7% in `next_non_empty_run`, where the new zero-header check is. Its codes reads, through the same page loop and RLE decoder, moved 0.3%. The confirming run was not taken: the machine stayed busy (Spotlight indexing) through 15 minutes of retries. It is the first thing to measure when the dictionary path is next touched: `cargo xtask bench --bench column --entry int32_dict_pow2,int32_dict_large,int32_dict_nullable_half --workload read,read_wide,scan --against <the commit before this one>`.
+
+## Open: entries bound by per-step work (Step 3a)
+
+Two entries whose time is in the per-step and per-page loop, not in their data, moved by about 5% across Step 3a's increments with no change aimed at them and no explanation found:
+
+| Entry (`read`) | `FIXED_LEN_BYTE_ARRAY` increment | `BOOLEAN` increment | Conversions increment |
+|---|---|---|---|
+| `int32_small_pages` | +4.9% slower | -5.4% faster | +4.8% slower |
+| `bool` | — | (new) | +4.9% slower |
+
+Each slower result repeated in a second paired run, and the hypotheses tested are in each increment's section above; none moved them. Profiles put the time where it was before each change (`memmove` of the same 4 KiB pages for `int32_small_pages`; the shifted copy and `page_begin` for `bool`). Every data-bound entry stayed within about 1%, and pages of the writers' default size (`int32`) within 0.9%. Under the measurement rule in `AGENTS.md` (a swing of about 5% that no change targets and no profile diff locates is recorded and left alone), this is left open: if a later change to the page loop is measured, these two entries are the first to look at, and a swing that grows past 5% is profiled then.

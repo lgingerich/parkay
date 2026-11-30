@@ -3,15 +3,18 @@
 //!
 //! Each entry is one file with one column, shaped to bring out one cost of reading a
 //! column chunk. Entries are added as the reader learns to read more: required and
-//! nullable flat fixed-width and `BYTE_ARRAY` columns stored PLAIN or dictionary-encoded
-//! (`RLE_DICTIONARY`), V1 and V2 data pages, uncompressed or compressed with Snappy,
+//! nullable flat fixed-width, `BOOLEAN`, `BYTE_ARRAY`, `INT96`, and decimal columns stored
+//! PLAIN or dictionary-encoded (`RLE_DICTIONARY`), V1 and V2 data pages, uncompressed or compressed with Snappy,
 //! Zstd, LZ4 raw, gzip, or Brotli, with or without per-page CRC-32 checksums, which is what
 //! `parkay::column` reads.
 
 use std::sync::Arc;
 
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
-use parquet::data_type::{ByteArray, ByteArrayType, DataType, Int32Type, Int64Type};
+use parquet::data_type::{
+    BoolType, ByteArray, ByteArrayType, DataType, FixedLenByteArray, FixedLenByteArrayType,
+    Int32Type, Int64Type, Int96, Int96Type,
+};
 use parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
 use parquet::file::properties::{
     EnabledStatistics, WriterProperties, WriterPropertiesBuilder, WriterVersion,
@@ -245,7 +248,297 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     .chain(nullable_column_fixtures())
     .chain(byte_array_column_fixtures())
     .chain(dictionary_column_fixtures())
+    .chain(fixed_len_byte_array_column_fixtures())
+    .chain(boolean_column_fixtures())
+    .chain(conversion_column_fixtures())
     .collect()
+}
+
+/// Entries whose output form differs from how they are stored, PLAIN uncompressed unless
+/// named `_dict`, each [`VALUES_SIZE`] bytes of output:
+/// - `int96`: required `INT96` timestamps (12 bytes stored), read as 8-byte nanoseconds.
+/// - `int96_nullable_half`: the same, optional, ~50% random nulls.
+/// - `decimal16`: required `DECIMAL(38, 2)` in `FIXED_LEN_BYTE_ARRAY(16)`, read as 16-byte
+///   little-endian integers: a byte reversal a row.
+/// - `decimal16_nullable_half`, `decimal16_dict`: the same with ~50% random nulls, and
+///   from 256 dictionary entries.
+/// - `decimal5`, `decimal5_nullable_half`, `decimal5_dict`: `DECIMAL(11, 2)` in
+///   `FIXED_LEN_BYTE_ARRAY(5)`, the narrow width a writer picks for 11 digits: a sign
+///   extension too.
+/// - `decimal_byte_array`: required `DECIMAL(38, 2)` in `BYTE_ARRAY`, 1 to 16 bytes a
+///   value: a length-prefix walk before the conversion.
+fn conversion_column_fixtures() -> [ColumnFixture; 9] {
+    [
+        conversion_fixture("int96", 8, false, || write_int96(None)),
+        conversion_fixture("int96_nullable_half", 8, false, || write_int96(Some(50))),
+        conversion_fixture("decimal16", 16, false, || write_decimal(16, None)),
+        conversion_fixture("decimal16_nullable_half", 16, false, || {
+            write_decimal(16, Some(50))
+        }),
+        conversion_fixture("decimal16_dict", 16, true, || write_decimal_dict(16)),
+        conversion_fixture("decimal5", 16, false, || write_decimal(5, None)),
+        conversion_fixture("decimal5_nullable_half", 16, false, || {
+            write_decimal(5, Some(50))
+        }),
+        conversion_fixture("decimal5_dict", 16, true, || write_decimal_dict(5)),
+        conversion_fixture("decimal_byte_array", 16, false, write_decimal_byte_array),
+    ]
+}
+
+/// An uncompressed entry whose rows take `output_size` bytes once read, as many as fit in
+/// [`VALUES_SIZE`].
+fn conversion_fixture(
+    name: &'static str,
+    output_size: usize,
+    bench_dict_codes: bool,
+    write: fn() -> Vec<u8>,
+) -> ColumnFixture {
+    ColumnFixture {
+        name,
+        values_size: VALUES_SIZE / output_size * output_size,
+        codec: FixtureCodec::Uncompressed,
+        has_crc: false,
+        bench_utf8: false,
+        bench_dict_codes,
+        write,
+    }
+}
+
+/// A PLAIN file of `INT96` timestamps within about 55 years of the Unix epoch, as many as
+/// read into [`VALUES_SIZE`] bytes of nanoseconds, required or with `null_percent` nulls.
+fn write_int96(null_percent: Option<u8>) -> Vec<u8> {
+    const JULIAN_DAY_OF_UNIX_EPOCH: u32 = 2_440_588;
+    const NANOSECONDS_PER_DAY: u64 = 86_400_000_000_000;
+    let count = VALUES_SIZE / 8;
+    let values: Vec<Int96> = lcg_sequence(count, 0x2F1B_6C3A_9D45_E871)
+        .map(|random| {
+            let nanoseconds = random % NANOSECONDS_PER_DAY;
+            let day = JULIAN_DAY_OF_UNIX_EPOCH + u32::from((random >> 48) as u16 % 20_000);
+            let mut value = Int96::new();
+            value.set_data(
+                (nanoseconds & 0xFFFF_FFFF) as u32,
+                (nanoseconds >> 32) as u32,
+                day,
+            );
+            value
+        })
+        .collect();
+    let (repetition, def) = match null_percent {
+        Some(null_percent) => ("optional", Some(null_mask(count, null_percent))),
+        None => ("required", None),
+    };
+    write::<Int96Type>(
+        &format!("{repetition} int96 a"),
+        &values,
+        def.as_deref(),
+        properties(),
+    )
+}
+
+/// The declaration of a decimal column stored in `FIXED_LEN_BYTE_ARRAY(width)`, with the
+/// most digits that width holds (38 in 16 bytes, 11 in 5).
+fn decimal_column(repetition: &str, width: usize) -> String {
+    let precision = match width {
+        16 => 38,
+        _ => 11,
+    };
+    format!("{repetition} fixed_len_byte_array({width}) a (DECIMAL({precision}, 2))")
+}
+
+/// A PLAIN file of `width`-byte decimals that do not repeat, as many as read into
+/// [`VALUES_SIZE`] bytes of 16-byte integers, required or with `null_percent` nulls.
+fn write_decimal(width: usize, null_percent: Option<u8>) -> Vec<u8> {
+    let count = VALUES_SIZE / 16;
+    let bytes: Vec<u8> = sequence(count * width / 8 + 1).flatten().collect();
+    let values: Vec<FixedLenByteArray> = bytes
+        .chunks_exact(width)
+        .take(count)
+        .map(|value| FixedLenByteArray::from(ByteArray::from(value.to_vec())))
+        .collect();
+    let (repetition, def) = match null_percent {
+        Some(null_percent) => ("optional", Some(null_mask(count, null_percent))),
+        None => ("required", None),
+    };
+    write::<FixedLenByteArrayType>(
+        &decimal_column(repetition, width),
+        &values,
+        def.as_deref(),
+        properties(),
+    )
+}
+
+/// A required dictionary-encoded file of `width`-byte decimals from 256 entries, as many as
+/// read into [`VALUES_SIZE`] bytes of 16-byte integers.
+fn write_decimal_dict(width: usize) -> Vec<u8> {
+    let count = VALUES_SIZE / 16;
+    let palette_bytes: Vec<u8> = sequence(256 * width / 8 + 1).flatten().collect();
+    let palette: Vec<FixedLenByteArray> = palette_bytes
+        .chunks_exact(width)
+        .take(256)
+        .map(|value| FixedLenByteArray::from(ByteArray::from(value.to_vec())))
+        .collect();
+    let values: Vec<FixedLenByteArray> = dict_indices(count, 256)
+        .map(|index| palette[index].clone())
+        .collect();
+    write::<FixedLenByteArrayType>(
+        &decimal_column("required", width),
+        &values,
+        None,
+        dict_properties(),
+    )
+}
+
+/// A PLAIN file of `DECIMAL(38, 2)` values in `BYTE_ARRAY`, 1 to 16 bytes each, as many as
+/// read into [`VALUES_SIZE`] bytes of 16-byte integers.
+fn write_decimal_byte_array() -> Vec<u8> {
+    let count = VALUES_SIZE / 16;
+    let backing: Vec<u8> = sequence(count * 2).flatten().collect();
+    let backing = ByteArray::from(backing);
+    let values: Vec<ByteArray> = lcg_sequence(count, 0x6A09_E667_F3BC_C908)
+        .enumerate()
+        .map(|(index, random)| backing.slice(index * 16, usize::from((random % 16) as u8) + 1))
+        .collect();
+    write::<ByteArrayType>(
+        "required binary a (DECIMAL(38, 2))",
+        &values,
+        None,
+        properties(),
+    )
+}
+
+/// Rows in a `BOOLEAN` entry: a bit each, so [`VALUES_SIZE`] rows are an eighth of its
+/// bytes of values. Fewer bytes than the other entries, but as many rows as the densest
+/// of them has, and still more than a core's own caches hold.
+const BOOL_ROW_COUNT: usize = VALUES_SIZE;
+
+/// `BOOLEAN` entries, PLAIN uncompressed, in pages of 20,020 rows (20 write batches of
+/// 1,001): not a multiple of 8, so pages start inside a byte of most batches.
+/// - `bool`: required random values. A shifted bit copy.
+/// - `bool_nullable_half`: optional, ~50% random nulls. The bit-level deposit at its
+///   worst for a per-row loop.
+/// - `bool_nullable_sparse`: optional, ~1% nulls. Most 56-row windows have a null, so
+///   a deposit cannot fall back on copying whole words.
+fn boolean_column_fixtures() -> [ColumnFixture; 3] {
+    [
+        bool_fixture("bool", || write_bool(None)),
+        bool_fixture("bool_nullable_half", || write_bool(Some(50))),
+        bool_fixture("bool_nullable_sparse", || write_bool(Some(1))),
+    ]
+}
+
+fn bool_fixture(name: &'static str, write: fn() -> Vec<u8>) -> ColumnFixture {
+    ColumnFixture {
+        name,
+        values_size: BOOL_ROW_COUNT / 8,
+        codec: FixtureCodec::Uncompressed,
+        has_crc: false,
+        bench_utf8: false,
+        bench_dict_codes: false,
+        write,
+    }
+}
+
+/// A file of [`BOOL_ROW_COUNT`] random `BOOLEAN` rows, required or with `null_percent`
+/// nulls.
+fn write_bool(null_percent: Option<u8>) -> Vec<u8> {
+    let values: Vec<bool> = sequence(BOOL_ROW_COUNT / 64)
+        .flat_map(|word| {
+            let word = u64::from_le_bytes(word);
+            (0..64).map(move |bit| (word >> bit) & 1 == 1)
+        })
+        .collect();
+    let properties = properties().set_write_batch_size(1001);
+    match null_percent {
+        Some(null_percent) => {
+            let def = null_mask(BOOL_ROW_COUNT, null_percent);
+            write::<BoolType>("optional boolean a", &values, Some(&def), properties)
+        }
+        None => write::<BoolType>("required boolean a", &values, None, properties),
+    }
+}
+
+/// `FIXED_LEN_BYTE_ARRAY` entries, read as stored:
+/// - `flba16`: required 16-byte values (UUIDs), PLAIN uncompressed. A copy, as `int32` is.
+/// - `flba16_nullable_half`: the same, optional, ~50% random nulls. With
+///   `flba12_nullable_half`, it measures whether a constant width of 16 earns its place.
+/// - `flba16_dict`: required 16-byte values from 256 dictionary entries.
+/// - `flba12_nullable_half`, `flba12_dict`: the same two at 12 bytes (`INTERVAL`'s width),
+///   which no constant-width kernel covers.
+/// - `flba2_nullable_half`: optional 2-byte values (float16), ~50% random nulls.
+fn fixed_len_byte_array_column_fixtures() -> [ColumnFixture; 6] {
+    [
+        flba_fixture("flba16", 16, false, || write_flba(16, None)),
+        flba_fixture("flba16_nullable_half", 16, false, || {
+            write_flba(16, Some(50))
+        }),
+        flba_fixture("flba16_dict", 16, true, || write_flba_dict(16)),
+        flba_fixture("flba12_nullable_half", 12, false, || {
+            write_flba(12, Some(50))
+        }),
+        flba_fixture("flba12_dict", 12, true, || write_flba_dict(12)),
+        flba_fixture("flba2_nullable_half", 2, false, || write_flba(2, Some(50))),
+    ]
+}
+
+/// An uncompressed entry of `width`-byte rows, as many as fit in [`VALUES_SIZE`].
+fn flba_fixture(
+    name: &'static str,
+    width: usize,
+    bench_dict_codes: bool,
+    write: fn() -> Vec<u8>,
+) -> ColumnFixture {
+    ColumnFixture {
+        name,
+        values_size: VALUES_SIZE / width * width,
+        codec: FixtureCodec::Uncompressed,
+        has_crc: false,
+        bench_utf8: false,
+        bench_dict_codes,
+        write,
+    }
+}
+
+/// A PLAIN uncompressed file of `width`-byte rows that do not repeat, as many as fit in
+/// [`VALUES_SIZE`], required or with `null_percent` nulls.
+fn write_flba(width: usize, null_percent: Option<u8>) -> Vec<u8> {
+    let count = VALUES_SIZE / width;
+    let bytes: Vec<u8> = sequence(count * width / 8 + 1).flatten().collect();
+    let values: Vec<FixedLenByteArray> = bytes
+        .chunks_exact(width)
+        .take(count)
+        .map(|value| FixedLenByteArray::from(ByteArray::from(value.to_vec())))
+        .collect();
+    let (repetition, def) = match null_percent {
+        Some(null_percent) => ("optional", Some(null_mask(count, null_percent))),
+        None => ("required", None),
+    };
+    write::<FixedLenByteArrayType>(
+        &format!("{repetition} fixed_len_byte_array({width}) a"),
+        &values,
+        def.as_deref(),
+        properties(),
+    )
+}
+
+/// A required dictionary-encoded file of `width`-byte rows from 256 entries, as many as
+/// fit in [`VALUES_SIZE`].
+fn write_flba_dict(width: usize) -> Vec<u8> {
+    let count = VALUES_SIZE / width;
+    let palette_bytes: Vec<u8> = sequence(256 * width / 8 + 1).flatten().collect();
+    let palette: Vec<FixedLenByteArray> = palette_bytes
+        .chunks_exact(width)
+        .take(256)
+        .map(|value| FixedLenByteArray::from(ByteArray::from(value.to_vec())))
+        .collect();
+    let values: Vec<FixedLenByteArray> = dict_indices(count, 256)
+        .map(|index| palette[index].clone())
+        .collect();
+    write::<FixedLenByteArrayType>(
+        &format!("required fixed_len_byte_array({width}) a"),
+        &values,
+        None,
+        dict_properties(),
+    )
 }
 
 fn gzip() -> WriterPropertiesBuilder {
@@ -535,19 +828,24 @@ fn int32_dict_values(count: usize, distinct: usize) -> Vec<i32> {
     let palette: Vec<i32> = sequence(distinct)
         .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
+    dict_indices(count, distinct)
+        .map(|index| palette[index])
+        .collect()
+}
+
+/// Repeatable indices into `distinct` dictionary entries, each row group starting with
+/// every entry once so its dictionary holds all of them.
+fn dict_indices(count: usize, distinct: usize) -> impl Iterator<Item = usize> {
     let per_rg = count.div_ceil(ROW_GROUP_COUNT);
     let mut state = 0x7F4A_7C15_9E37_79B9_u64;
-    (0..count)
-        .map(|i| {
-            let rg_pos = i % per_rg;
-            let idx = if rg_pos < distinct {
-                rg_pos
-            } else {
-                usize::try_from(next_lcg(&mut state) % (distinct as u64)).unwrap_or(0)
-            };
-            palette[idx]
-        })
-        .collect()
+    (0..count).map(move |i| {
+        let rg_pos = i % per_rg;
+        if rg_pos < distinct {
+            rg_pos
+        } else {
+            usize::try_from(next_lcg(&mut state) % (distinct as u64)).unwrap_or(0)
+        }
+    })
 }
 
 /// Repeatable short ASCII strings (4..=16 bytes) drawn from `distinct` dictionary entries,

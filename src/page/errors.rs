@@ -149,8 +149,9 @@ pub enum PageError {
     /// dictionary page.
     #[error("a dictionary-encoded data page appeared without a dictionary page")]
     DictionaryMissing,
-    /// A dictionary page appeared after a dictionary or data page in the same chunk.
-    #[error("a dictionary page appeared after another page in the column chunk")]
+    /// A dictionary page appeared after a dictionary or data page in the same chunk, or
+    /// in a chunk of values that have no dictionary (`BOOLEAN`).
+    #[error("a dictionary page appeared where the column chunk allows none")]
     UnexpectedDictionary,
     /// A plain data page appeared in a chunk being read as dictionary codes.
     #[error("a plain data page appeared in a chunk read as dictionary codes")]

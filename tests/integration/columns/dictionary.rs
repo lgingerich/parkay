@@ -14,22 +14,30 @@ use arrow_array::{
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use parkay::Limits;
 use parkay::column::{
-    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
-    Unsupported,
+    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, PageError, ReadError, ReadOptions,
+    Stopped, Unsupported, ValuesLayout,
 };
-use parkay::metadata::PhysicalType;
+use parkay::metadata::{LogicalType, PhysicalType};
 use parquet::basic::{Compression, ZstdLevel};
-use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, FloatType, Int32Type, Int64Type};
+use parquet::data_type::{
+    BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArray, FixedLenByteArrayType,
+    FloatType, Int32Type, Int64Type, Int96, Int96Type,
+};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
 use proptest::prelude::*;
 
 use super::support::{
-    arrow_byte_arrays_at, arrow_nullable_at, arrow_values_at, bit_at, chunk_at, chunk_of, codecs,
-    configs, open_file, read_byte_array_chunk, read_chunk, read_nullable_byte_array_chunk,
-    read_nullable_chunk, sequence, unpack_byte_array_rows, with_nulls, with_run_nulls, write_file,
+    arrow_byte_arrays_at, arrow_nullable_at, arrow_rows_at, arrow_values_at, bit_at,
+    boolean_output, chunk_at, chunk_of, codecs, configs, decimal_output, int96_output, open_file,
+    read_byte_array_chunk, read_chunk, read_nullable_byte_array_chunk, read_nullable_chunk,
+    read_rows, sequence, unpack_byte_array_rows, value_size, with_nulls, with_run_nulls,
+    write_file,
 };
 
-fn dict_properties(compression: Compression, version: WriterVersion) -> WriterPropertiesBuilder {
+pub(super) fn dict_properties(
+    compression: Compression,
+    version: WriterVersion,
+) -> WriterPropertiesBuilder {
     WriterProperties::builder()
         .set_writer_version(version)
         .set_dictionary_enabled(true)
@@ -87,7 +95,7 @@ fn decode_dictionary_entries(
     chunk: &Chunk,
     dict_values_cap: usize,
 ) -> Result<Vec<Vec<u8>>, ReadError> {
-    if let Some(val_size) = chunk.value_size() {
+    if let Some(val_size) = value_size(chunk) {
         let mut dict_buf = vec![0xDE_u8; 4];
         loop {
             let mut out = ColumnOutput::new(&mut dict_buf);
@@ -95,8 +103,8 @@ fn decode_dictionary_entries(
                 Ok(progress) => {
                     assert_eq!(progress.stopped(), Stopped::Done);
                     let count = progress.row_count() as usize;
-                    return Ok(dict_buf[..count * val_size as usize]
-                        .chunks_exact(val_size as usize)
+                    return Ok(dict_buf[..count * val_size]
+                        .chunks_exact(val_size)
                         .map(<[u8]>::to_vec)
                         .collect());
                 }
@@ -141,7 +149,7 @@ fn decode_dictionary_entries(
 
 /// Decodes a dictionary-encoded chunk in dictionary-codes mode and reconstructs the
 /// materialized rows (one `Option<Vec<u8>>` per row) plus the reported code width.
-fn read_as_dictionary_codes(
+pub(super) fn read_as_dictionary_codes(
     file: &[u8],
     chunk: &Chunk,
     batch_rows: u32,
@@ -764,7 +772,30 @@ fn arrow_expected_rows(
     col: usize,
     phys: PhysicalType,
     nullable: bool,
+    value_size: Option<usize>,
+    is_decimal: bool,
 ) -> Vec<Option<Vec<u8>>> {
+    // Converted columns: `INT96` as arrow-rs's nanosecond timestamps, and byte-array
+    // decimals as its `Decimal128`/`Decimal256` integers.
+    let slot = (rg, col);
+    match (phys, is_decimal) {
+        (PhysicalType::Int96, _) => {
+            return arrow_rows_at::<Int96Type>(file, slot, nullable, int96_output);
+        }
+        (PhysicalType::ByteArray, true) => {
+            let size = value_size.unwrap();
+            return arrow_rows_at::<ByteArrayType>(file, slot, nullable, |value| {
+                decimal_output(value.data(), size)
+            });
+        }
+        (PhysicalType::FixedLenByteArray, true) => {
+            let size = value_size.unwrap();
+            return arrow_rows_at::<FixedLenByteArrayType>(file, slot, nullable, |value| {
+                decimal_output(value.data(), size)
+            });
+        }
+        _ => {}
+    }
     match (phys, nullable) {
         (PhysicalType::Int32, true) => arrow_nullable_at::<Int32Type>(file, rg, col),
         (PhysicalType::Int32, false) => arrow_values_at::<Int32Type>(file, rg, col)
@@ -799,7 +830,51 @@ fn arrow_expected_rows(
             .into_iter()
             .map(Some)
             .collect(),
+        (PhysicalType::FixedLenByteArray, true) => {
+            arrow_nullable_at::<FixedLenByteArrayType>(file, rg, col)
+        }
+        (PhysicalType::FixedLenByteArray, false) => {
+            let width = value_size.unwrap();
+            arrow_values_at::<FixedLenByteArrayType>(file, rg, col)
+                .chunks_exact(width)
+                .map(|c| Some(c.to_vec()))
+                .collect()
+        }
         _ => unreachable!(),
+    }
+}
+
+/// Checks that a `BOOLEAN` chunk of a parquet-testing file reads what arrow-rs reads from
+/// the chunk at `(row group, column)`, and returns whether it was read: `RLE`-encoded
+/// booleans are not read yet.
+fn booleans_match_arrow_rs(
+    file: &[u8],
+    chunk: &Chunk,
+    (row_group, column): (usize, usize),
+    label: &str,
+) -> bool {
+    let nullable = chunk.definition_level_max() > 0;
+    match read_rows(file, chunk, 37, 64, ReadOptions::new()) {
+        Ok((got, _)) => {
+            let slot = (row_group, column);
+            let expected =
+                arrow_rows_at::<BoolType>(file, slot, nullable, |&value| boolean_output(value));
+            assert_eq!(got, expected, "{label}");
+            true
+        }
+        Err(ReadError::Unsupported {
+            feature: Unsupported::Encoding(_),
+            ..
+        }) => false,
+        // Note: `rle_boolean_encoding.parquet`'s one page is `RLE` booleans in a version 2
+        // page that stores 2 bytes of repetition levels for a flat column, which the
+        // framing turns away before the encoding (see `parse_page_header`). Reading it
+        // waits for `RLE` booleans.
+        Err(ReadError::Page {
+            source: PageError::LevelsInvalid,
+            ..
+        }) if label.starts_with("rle_boolean_encoding.parquet") => false,
+        Err(other) => panic!("{label}: unexpected {other:?}"),
     }
 }
 
@@ -815,9 +890,7 @@ fn parquet_testing_all_supported_columns_match_arrow_rs() {
         .collect();
     entries.sort();
 
-    let mut files_checked = 0_usize;
-    let mut materialized_cols = 0_usize;
-    let mut code_cols = 0_usize;
+    let mut tally = SweepTally::default();
 
     for path in entries {
         let name = path.file_name().unwrap().to_str().unwrap();
@@ -834,7 +907,7 @@ fn parquet_testing_all_supported_columns_match_arrow_rs() {
             continue;
         }
         let opened = open_file(&file);
-        files_checked += 1;
+        tally.files += 1;
         for rg in 0..opened.metadata.row_group_count() {
             for col in 0..opened.schema.column_count() {
                 let node = opened.schema.column(col).unwrap();
@@ -843,24 +916,15 @@ fn parquet_testing_all_supported_columns_match_arrow_rs() {
                 };
                 let nullable = chunk.definition_level_max() > 0;
                 let phys = node.physical_type().unwrap();
-                let res = match (phys, nullable) {
-                    (PhysicalType::ByteArray, true) => {
-                        read_nullable_byte_array_chunk(&file, &chunk, 37, 64, ReadOptions::new())
-                            .map(|(r, _)| r)
-                    }
-                    (PhysicalType::ByteArray, false) => {
-                        read_byte_array_chunk(&file, &chunk, 37, 64, ReadOptions::new())
-                            .map(|r| r.into_iter().map(Some).collect())
-                    }
-                    (_, true) => read_nullable_chunk(&file, &chunk, 37).map(|(r, _)| r),
-                    (_, false) => {
-                        let w = chunk.value_size().unwrap() as usize;
-                        read_chunk(&file, &chunk, 37)
-                            .map(|raw| raw.chunks_exact(w).map(|c| Some(c.to_vec())).collect())
-                    }
-                };
-                let got = match res {
-                    Ok(got) => got,
+                if chunk.values_layout() == ValuesLayout::Bitmap {
+                    let label = format!("{name}: rg {rg} col {col}");
+                    let slot = (rg as usize, col as usize);
+                    tally.boolean +=
+                        usize::from(booleans_match_arrow_rs(&file, &chunk, slot, &label));
+                    continue;
+                }
+                let got = match read_rows(&file, &chunk, 37, 64, ReadOptions::new()) {
+                    Ok((got, _)) => got,
                     Err(ReadError::Unsupported {
                         feature: Unsupported::Encoding(_),
                         ..
@@ -868,10 +932,18 @@ fn parquet_testing_all_supported_columns_match_arrow_rs() {
                     Err(other) => panic!("{name}: rg {rg} col {col} unexpected {other:?}"),
                 };
 
-                let expected =
-                    arrow_expected_rows(&file, rg as usize, col as usize, phys, nullable);
+                let is_decimal = matches!(node.logical_type(), Some(LogicalType::Decimal { .. }));
+                let expected = arrow_expected_rows(
+                    &file,
+                    rg as usize,
+                    col as usize,
+                    phys,
+                    nullable,
+                    value_size(&chunk),
+                    is_decimal,
+                );
                 assert_eq!(got, expected, "{name}: rg {rg} col {col}");
-                materialized_cols += 1;
+                tally.count_materialized(phys, is_decimal);
 
                 if chunk.is_dictionary_encoded() {
                     let (got_codes, _, _) =
@@ -880,24 +952,55 @@ fn parquet_testing_all_supported_columns_match_arrow_rs() {
                                 panic!("{name}: rg {rg} col {col} codes failed: {e:?}")
                             });
                     assert_eq!(got_codes, expected, "{name}: rg {rg} col {col} codes");
-                    code_cols += 1;
+                    tally.codes += 1;
                 }
             }
         }
     }
 
-    assert!(
-        files_checked >= 35,
-        "expected >= 35 valid parquet-testing files, got {files_checked}"
-    );
-    assert!(
-        materialized_cols >= 80,
-        "expected >= 80 supported columns across parquet-testing, got {materialized_cols}"
-    );
-    assert!(
-        code_cols >= 10,
-        "expected >= 10 all-dictionary code columns across parquet-testing, got {code_cols}"
-    );
+    tally.assert_enough();
+}
+
+/// What the parquet-testing sweep compared, by kind, so a sweep that silently skips a
+/// kind fails.
+#[derive(Debug, Default)]
+struct SweepTally {
+    files: usize,
+    materialized: usize,
+    codes: usize,
+    fixed_len_byte_array: usize,
+    boolean: usize,
+    int96: usize,
+    byte_array_decimal: usize,
+}
+
+impl SweepTally {
+    /// Counts a materialized column of `physical_type`.
+    fn count_materialized(&mut self, physical_type: PhysicalType, is_decimal: bool) {
+        self.materialized += 1;
+        match physical_type {
+            PhysicalType::FixedLenByteArray => self.fixed_len_byte_array += 1,
+            PhysicalType::Int96 => self.int96 += 1,
+            _ => {}
+        }
+        let is_byte_array = matches!(
+            physical_type,
+            PhysicalType::ByteArray | PhysicalType::FixedLenByteArray
+        );
+        if is_decimal && is_byte_array {
+            self.byte_array_decimal += 1;
+        }
+    }
+
+    fn assert_enough(&self) {
+        assert!(self.files >= 35, "{self:?}");
+        assert!(self.materialized >= 80, "{self:?}");
+        assert!(self.codes >= 10, "{self:?}");
+        assert!(self.fixed_len_byte_array >= 1, "{self:?}");
+        assert!(self.boolean >= 1, "{self:?}");
+        assert!(self.int96 >= 3, "{self:?}");
+        assert!(self.byte_array_decimal >= 3, "{self:?}");
+    }
 }
 
 /// The files the damaged-chunk test damages: required and nullable INT32 and
@@ -929,6 +1032,39 @@ static DAMAGED_FILES: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
                 &[with_nulls(dict_strings(600, 19, 505), 30, 506)],
                 props(),
             ));
+            // Converted values: `INT96` timestamps, and decimals of a fixed width and in
+            // byte arrays of up to 16 bytes.
+            let int96: Vec<Int96> = dict_i32_values(600, 19, 507)
+                .into_iter()
+                .map(|value| {
+                    let mut int96 = Int96::new();
+                    int96.set_data(value.cast_unsigned(), 0, 2_440_588);
+                    int96
+                })
+                .collect();
+            files.push(write_file(
+                "optional int96 a",
+                &[with_nulls(int96, 30, 508)],
+                props(),
+            ));
+            let fixed: Vec<FixedLenByteArray> = dict_i32_values(600, 19, 509)
+                .into_iter()
+                .map(|value| FixedLenByteArray::from(value.to_be_bytes().to_vec()))
+                .collect();
+            files.push(write_file(
+                "optional fixed_len_byte_array(4) a (DECIMAL(9, 2))",
+                &[with_nulls(fixed, 30, 510)],
+                props(),
+            ));
+            let short: Vec<ByteArray> = dict_strings(600, 19, 511)
+                .into_iter()
+                .map(|value| ByteArray::from(value.data()[..value.len().min(16)].to_vec()))
+                .collect();
+            files.push(write_file(
+                "required binary a (DECIMAL(38, 2))",
+                &[short],
+                props(),
+            ));
         }
     }
     files
@@ -945,7 +1081,8 @@ proptest! {
     ) {
         let mut file = file.get(&DAMAGED_FILES).clone();
         let chunk = chunk_of(&open_file(&file), 0).unwrap();
-        let is_byte_array = chunk.physical_type() == PhysicalType::ByteArray;
+        // A decimal in a byte array is read into fixed-width rows, as any converted value is.
+        let is_byte_array = chunk.values_layout() == ValuesLayout::Variable;
         let nullable = chunk.definition_level_max() > 0;
         let range = chunk.byte_range();
         let (start, end) = (

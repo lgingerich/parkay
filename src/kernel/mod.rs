@@ -6,29 +6,41 @@
 //!
 //! # How to read this module
 //!
-//! - `errors.rs`: [`RleError`], errors from malformed RLE/bit-packed hybrid streams.
-//! - `bitmap.rs`: bit-level fills, shifted copies fused with popcount, and popcounts on
-//!   Arrow validity bitmaps.
+//! - `errors.rs`: [`RleError`], errors from malformed RLE/bit-packed hybrid streams, and
+//!   [`DecimalByteArrayError`], from PLAIN `BYTE_ARRAY` decimals that cannot be converted.
+//! - `bitmap.rs`: bit-level fills, shifted copies (with or without a popcount), and
+//!   popcounts on Arrow bitmaps: validity, and `BOOLEAN` values ([`copy_bits`] over
+//!   [`Bits`] and [`BitsMut`]).
 //! - `bitpack.rs`: 8-value group bit-unpacking for bit widths `0..=32`.
 //! - `rle.rs`: Parquet RLE/bit-packed hybrid decoders for 1-bit definition levels
 //!   ([`BitRleDecoder`], [`PageLevels`]) and general `0..=32`-bit streams
 //!   ([`RleDecoder`], [`RleChunk`]).
 //! - `spread.rs`: spreading dense fixed-width values into sparse output rows by validity
-//!   bits ([`spread_values`]).
+//!   bits: [`spread_values`] for a width known at compile time (a branch-free 8-row
+//!   table), [`spread_values_width`] for any width (one copy per run of valid rows), and
+//!   [`spread_bits`] for one-bit `BOOLEAN` values (a bit-level deposit).
 //! - `byte_array.rs`: decoding, skipping, offset spreading, and UTF-8 validation for
 //!   PLAIN `BYTE_ARRAY` values into Arrow 32-bit offsets and value bytes.
-//! - `dictionary.rs`: power-of-two dictionary gather for fixed-width and `BYTE_ARRAY`
-//!   values, plus narrow code writers (`u8`/`u16`/`u32`).
+//! - `dictionary.rs`: power-of-two dictionary gather for fixed-width values (over
+//!   `[[u8; W]]`, and `*_width` kernels for any width) and `BYTE_ARRAY` values, plus
+//!   narrow code writers (`u8`/`u16`/`u32`).
+//! - `convert.rs`: converting dense values to an output form other than their stored
+//!   one: `INT96` to nanoseconds since the Unix epoch
+//!   ([`convert_int96_to_nanoseconds`]), and big-endian decimals, of a fixed width or
+//!   PLAIN `BYTE_ARRAY`, to 16- or 32-byte little-endian integers
+//!   ([`convert_decimals_to_128`], [`convert_byte_array_decimals_to_128`], and their
+//!   `_256` counterparts), one fixed-size load and shift per value.
 
 mod bitmap;
 mod bitpack;
 mod byte_array;
+mod convert;
 mod dictionary;
 mod errors;
 mod rle;
 mod spread;
 
-pub use bitmap::{count_ones_bits, fill_bits};
+pub use bitmap::{Bits, BitsMut, copy_bits, count_ones_bits, fill_bits};
 #[cfg(feature = "internals")]
 pub use bitpack::unpack_groups_u32;
 #[cfg(feature = "internals")]
@@ -37,11 +49,16 @@ pub use byte_array::{
     ByteArrayTruncated, ValidityWindow, decode_plain_byte_arrays, fill_offsets,
     skip_plain_byte_arrays, spread_offsets_in_place, validate_utf8_byte_arrays,
 };
+pub use convert::{
+    INT96_SIZE, convert_byte_array_decimals_to_128, convert_byte_array_decimals_to_256,
+    convert_decimals_to_128, convert_decimals_to_256, convert_int96_to_nanoseconds,
+};
 pub use dictionary::{
     ByteArrayGatherResult, DICT_VALUE_PAD, INDEX_BLOCK_LEN, SHORT_DICT_MAX_ENTRIES,
-    SHORT_DICT_SLOT_SIZE, fill_codes, fill_fixed, gather_byte_arrays, gather_byte_arrays_repeated,
-    gather_byte_arrays_short_slots, gather_fixed, spread_codes, write_codes,
+    SHORT_DICT_SLOT_SIZE, fill_codes, fill_fixed, fill_fixed_width, gather_byte_arrays,
+    gather_byte_arrays_repeated, gather_byte_arrays_short_slots, gather_fixed, gather_fixed_width,
+    spread_codes, spread_gather_fixed_width, write_codes,
 };
-pub use errors::RleError;
+pub use errors::{DecimalByteArrayError, RleError};
 pub use rle::{BitRleDecoder, PageLevels, RleChunk, RleDecoder};
-pub use spread::spread_values;
+pub use spread::{spread_bits, spread_values, spread_values_width};

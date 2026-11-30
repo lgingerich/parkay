@@ -1,16 +1,18 @@
 //! Reader-owned dictionary storage, lazy dictionary loading, and dictionary data-page
 //! decoding for fixed-width values, `BYTE_ARRAY` strings, and narrow dictionary codes.
 
-use super::chunk::{CodeWidth, ValueWidth};
+use super::chunk::{CodeWidth, ValueWidth, ValuesLayout};
 use super::errors::{PageDecodeError, ReadError};
 use super::output::{ChunkBytes, Stopped};
 use super::page::{ActivePage, Decode, DenseByteArrays, PrepareContext, RowValidity, Target};
 use crate::kernel::{
     ByteArrayGatherResult, DICT_VALUE_PAD, INDEX_BLOCK_LEN, RleChunk, RleDecoder,
-    SHORT_DICT_MAX_ENTRIES, SHORT_DICT_SLOT_SIZE, count_ones_bits, fill_codes, fill_fixed,
-    gather_byte_arrays, gather_byte_arrays_repeated, gather_byte_arrays_short_slots, gather_fixed,
-    spread_codes, spread_values, write_codes,
+    SHORT_DICT_MAX_ENTRIES, SHORT_DICT_SLOT_SIZE, ValidityWindow, count_ones_bits, fill_codes,
+    fill_fixed, fill_fixed_width, gather_byte_arrays, gather_byte_arrays_repeated,
+    gather_byte_arrays_short_slots, gather_fixed, gather_fixed_width, spread_codes,
+    spread_gather_fixed_width, spread_values, write_codes,
 };
+use crate::page::PageError;
 
 /// Reusable reader-owned storage for the current chunk's decoded dictionary entries,
 /// for materialized reads.
@@ -56,22 +58,63 @@ impl DictionaryBuffer {
         context: &mut PrepareContext<'_>,
     ) -> Result<Option<Stopped>, ReadError> {
         let entry_count = page.value_count();
+        // The entry count comes from the header, so the header alone must not size an
+        // allocation larger than the page it describes.
+        if entry_count > 0 {
+            let stop = match decode {
+                // A converted entry can be 32 times as wide as its stored bytes (a decimal
+                // stored in 1 byte), and a compressed page's stored bytes say nothing of
+                // how many entries it holds. The page is prepared first, so the entries
+                // are allocated only for bytes that were really decompressed.
+                Decode::Converted(_) => page.prepare(bytes, context)?,
+                // Entries as wide as they are stored take no more than the page's
+                // decompressed size, which the scratch is sized by too.
+                Decode::Fixed(_)
+                | Decode::Bits
+                | Decode::Codes { .. }
+                | Decode::ByteArray { .. } => match page.pending().body.fetch(bytes) {
+                    Some(_) => None,
+                    None => Some(page.pending().body.missing_bytes()),
+                },
+            };
+            if let Some(stop) = stop {
+                return Ok(Some(stop));
+            }
+        }
         let capacity = (entry_count as usize).max(1).next_power_of_two();
         self.entry_count = 0;
         self.short_slots.clear();
         self.short_lens.clear();
         self.values.clear();
         self.offsets.clear();
-        let values_size = if let Some(row_size) = decode.row_size() {
-            // Fixed-width entries are padded with zeros to the power-of-two capacity.
-            self.values.resize(capacity * row_size as usize, 0);
-            entry_count as usize * row_size as usize
-        } else {
-            // A dictionary's strings take no more than the page's decompressed bytes.
-            self.values
-                .resize(page.pending().uncompressed_size as usize, 0);
-            self.offsets.resize(entry_count as usize * 4, 0);
-            self.values.len()
+        let values_layout = decode.values_layout();
+        let values_size = match values_layout {
+            ValuesLayout::Fixed {
+                value_size: row_size,
+            } => {
+                // Fixed-width entries are padded with zeros to the power-of-two capacity.
+                // A dictionary of no entries holds nothing, and no index can be looked up
+                // in it: padding it to one entry would allocate a whole value, which for a
+                // `FIXED_LEN_BYTE_ARRAY` the schema alone may make gigabytes wide.
+                let entry_capacity = if entry_count == 0 { 0 } else { capacity };
+                self.values.resize(entry_capacity * row_size as usize, 0);
+                entry_count as usize * row_size as usize
+            }
+            ValuesLayout::Variable => {
+                // A dictionary's strings take no more than the page's decompressed bytes.
+                self.values
+                    .resize(page.pending().uncompressed_size as usize, 0);
+                self.offsets.resize(entry_count as usize * 4, 0);
+                self.values.len()
+            }
+            // `parse_page_header` turns away a dictionary page in a chunk of bits, so this
+            // is not reached; it is the same error, not a panic.
+            ValuesLayout::Bitmap => {
+                return Err(ReadError::Page {
+                    offset: page.pending().body.page_offset,
+                    source: PageError::UnexpectedDictionary,
+                });
+            }
         };
         let bytes_written = if entry_count > 0 {
             let target = Target {
@@ -93,11 +136,17 @@ impl DictionaryBuffer {
         } else {
             0
         };
-        if decode.row_size().is_none() {
+        if values_layout == ValuesLayout::Variable {
             self.byte_array_entries_build(bytes_written, capacity);
         }
         self.entry_count = entry_count;
         Ok(None)
+    }
+
+    /// Bytes allocated for the entries' values.
+    #[cfg(test)]
+    pub(super) fn values_capacity(&self) -> usize {
+        self.values.capacity()
     }
 
     /// Turns the ending offsets of the dictionary's strings, read into `self.offsets`, into
@@ -208,14 +257,21 @@ impl DictionaryState {
 }
 
 /// What decoded dictionary indices are written out as: the fixed-width values they index
-/// (`W = 4 | 8`), or the indices themselves as narrow unsigned codes (`W = 1 | 2 | 4`).
+/// (of any width), or the indices themselves as narrow unsigned codes (`1 | 2 | 4` bytes).
 trait DenseEmit {
-    const WIDTH: usize;
+    /// Where [`spread_indices`](Self::spread_indices) stages a block of dense values, made
+    /// once per decode step: sized to the emitter's width, or `()` for one that stages
+    /// nothing.
+    type DenseScratch;
+    /// Bytes each row takes in the output. A constant for every emitter but
+    /// [`FixedGatherWidth`].
+    fn width(&self) -> usize;
+    fn dense_scratch(&self) -> Self::DenseScratch;
     fn emit_repeated(&self, value: u32, dst: &mut [u8]);
     fn emit_values(&self, indices: &[u32], dst: &mut [u8]);
-    /// Spreads `indices` (length = valid count in `row_count`) into `dst` according to
-    /// `validity`, optionally reusing `dense_scratch` (`len >= indices.len() * WIDTH`) to
-    /// avoid gathering dictionary values for null rows.
+    /// Spreads `indices` (length = valid count in `row_count`, at most
+    /// [`INDEX_BLOCK_LEN`]) into `dst` according to `validity`, staging in
+    /// `dense_scratch` where that avoids gathering dictionary values for null rows.
     fn spread_indices(
         &self,
         indices: &[u32],
@@ -223,7 +279,7 @@ trait DenseEmit {
         bit_offset: usize,
         dst: &mut [u8],
         row_count: usize,
-        dense_scratch: &mut [u8],
+        dense_scratch: &mut Self::DenseScratch,
     );
 }
 
@@ -231,7 +287,14 @@ trait DenseEmit {
 struct FixedGather<'a, const W: usize>(&'a [u8]);
 
 impl<const W: usize> DenseEmit for FixedGather<'_, W> {
-    const WIDTH: usize = W;
+    /// One block of dense values, gathered before they are spread over the block's rows.
+    type DenseScratch = [[u8; W]; INDEX_BLOCK_LEN];
+    fn width(&self) -> usize {
+        W
+    }
+    fn dense_scratch(&self) -> Self::DenseScratch {
+        [[0; W]; INDEX_BLOCK_LEN]
+    }
     fn emit_repeated(&self, value: u32, dst: &mut [u8]) {
         fill_fixed::<W>(self.0, value, dst);
     }
@@ -245,11 +308,59 @@ impl<const W: usize> DenseEmit for FixedGather<'_, W> {
         bit_offset: usize,
         dst: &mut [u8],
         row_count: usize,
-        dense_scratch: &mut [u8],
+        dense_scratch: &mut Self::DenseScratch,
     ) {
-        let dense = &mut dense_scratch[..indices.len() * W];
+        let dense = &mut dense_scratch.as_flattened_mut()[..indices.len() * W];
         gather_fixed::<W>(self.0, indices, dense);
-        spread_values::<W>(dense, validity, bit_offset, dst, row_count, indices.len());
+        debug_assert_eq!(dst.len(), row_count * W);
+        let window = ValidityWindow {
+            bytes: validity,
+            bit_offset,
+            // A step's rows are a `u32`, and its indices no more.
+            valid_count: u32::try_from(indices.len()).unwrap_or(u32::MAX),
+        };
+        spread_values::<W>(dense, window, dst);
+    }
+}
+
+/// Emits the values of a power-of-two fixed-width dictionary whose width is known only at
+/// run time.
+struct FixedGatherWidth<'a> {
+    dictionary: &'a [u8],
+    width: usize,
+}
+
+impl DenseEmit for FixedGatherWidth<'_> {
+    /// A run-time width does not bound a block of dense values, so they are gathered
+    /// straight into their rows instead.
+    type DenseScratch = ();
+    fn width(&self) -> usize {
+        self.width
+    }
+    fn dense_scratch(&self) -> Self::DenseScratch {}
+    fn emit_repeated(&self, value: u32, dst: &mut [u8]) {
+        fill_fixed_width(self.dictionary, self.width, value, dst);
+    }
+    fn emit_values(&self, indices: &[u32], dst: &mut [u8]) {
+        gather_fixed_width(self.dictionary, self.width, indices, dst);
+    }
+    fn spread_indices(
+        &self,
+        indices: &[u32],
+        validity: &[u8],
+        bit_offset: usize,
+        dst: &mut [u8],
+        _row_count: usize,
+        (): &mut Self::DenseScratch,
+    ) {
+        spread_gather_fixed_width(
+            self.dictionary,
+            self.width,
+            indices,
+            validity,
+            bit_offset,
+            dst,
+        );
     }
 }
 
@@ -257,7 +368,12 @@ impl<const W: usize> DenseEmit for FixedGather<'_, W> {
 struct Codes<const W: usize>;
 
 impl<const W: usize> DenseEmit for Codes<W> {
-    const WIDTH: usize = W;
+    /// Codes are written as they are spread, so nothing is staged.
+    type DenseScratch = ();
+    fn width(&self) -> usize {
+        W
+    }
+    fn dense_scratch(&self) -> Self::DenseScratch {}
     fn emit_repeated(&self, value: u32, dst: &mut [u8]) {
         fill_codes::<W>(value, dst);
     }
@@ -271,14 +387,14 @@ impl<const W: usize> DenseEmit for Codes<W> {
         bit_offset: usize,
         dst: &mut [u8],
         row_count: usize,
-        _dense_scratch: &mut [u8],
+        (): &mut Self::DenseScratch,
     ) {
         spread_codes::<W>(indices, validity, bit_offset, dst, row_count);
     }
 }
 
-/// Decodes `dst.len() / E::WIDTH` dense dictionary indices from `rle` via `emit`, reusing
-/// `index_buf`.
+/// Decodes `dst.len() / emit.width()` dense dictionary indices from `rle` via `emit`,
+/// reusing `index_buf`.
 fn decode_dense<E: DenseEmit>(
     rle: &mut RleDecoder,
     rle_data: &[u8],
@@ -287,7 +403,7 @@ fn decode_dense<E: DenseEmit>(
     emit: &E,
     index_buf: &mut [u32; INDEX_BLOCK_LEN],
 ) -> Result<(), PageDecodeError> {
-    let w = E::WIDTH;
+    let w = emit.width();
     let count = dst.len() / w;
     let mut done = 0_usize;
     while done < count {
@@ -337,6 +453,12 @@ fn decode_indices_into(
 
 /// Decodes one step's fixed-width dictionary-encoded rows into `dst`, which holds exactly
 /// those rows.
+///
+/// Kept out of line: each width's emitter stages a block of dense values on the stack
+/// (8 KiB for 16-byte values), and inlined into the per-step page read that frame is
+/// carried by PLAIN steps too (`ActivePage::read` took 10.8 KiB of stack inlined, 2.6 KiB
+/// not; dictionary reads measured unchanged).
+#[inline(never)]
 pub(super) fn decode_dict_fixed_rows(
     rle: &mut RleDecoder,
     rle_data: &[u8],
@@ -347,13 +469,28 @@ pub(super) fn decode_dict_fixed_rows(
 ) -> Result<(), PageDecodeError> {
     let dict_len = dictionary.entry_count;
     let values = dictionary.values.as_slice();
-    match value_width {
-        ValueWidth::Four => {
+    match value_width.bytes() {
+        4 => {
             let emit = FixedGather::<4>(values);
             decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &emit)
         }
-        ValueWidth::Eight => {
+        8 => {
             let emit = FixedGather::<8>(values);
+            decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &emit)
+        }
+        // UUIDs, and decimals of up to 38 digits once converted: a constant width makes
+        // each row two 8-byte moves instead of a copy of a run-time length.
+        // Note: 32-byte decimals (39 to 76 digits) take the run-time width, whose 32-byte
+        // block copy needs no call; a constant 32 is added if a benchmark shows it pays.
+        16 => {
+            let emit = FixedGather::<16>(values);
+            decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &emit)
+        }
+        _ => {
+            let emit = FixedGatherWidth {
+                dictionary: values,
+                width: value_width.bytes_usize(),
+            };
             decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &emit)
         }
     }
@@ -401,9 +538,9 @@ fn decode_dict_emit<E: DenseEmit>(
         RowValidity::AllNull => return Ok(()),
         RowValidity::Mixed(window) => window,
     };
-    let w = E::WIDTH;
+    let w = emit.width();
     let row_count = dst.len() / w;
-    let mut dense_scratch = [0_u8; INDEX_BLOCK_LEN * 8];
+    let mut dense_scratch = emit.dense_scratch();
     for block_start in (0..row_count).step_by(INDEX_BLOCK_LEN) {
         let block_rows = (row_count - block_start).min(INDEX_BLOCK_LEN);
         let block_bit_offset = window.bit_offset + block_start;

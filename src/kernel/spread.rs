@@ -3,8 +3,15 @@
 //!
 //! For a validity bitmap (LSB-first, `1` = valid, `0` = null), each valid row receives
 //! the next `W`-byte value from `src`, and each null row's bytes in `dst` are left
-//! unspecified. Written once over `[[u8; W]]` so `INT32`/`FLOAT` (`W = 4`) and
-//! `INT64`/`DOUBLE` (`W = 8`) share one kernel with zero `unsafe`.
+//! unspecified. Written once over `[[u8; W]]` so every width known at compile time shares
+//! one kernel with zero `unsafe`: `INT32`/`FLOAT` (`W = 4`), `INT64`/`DOUBLE` (`W = 8`),
+//! and the 2-, 16-, and 32-byte values of float16, UUIDs, and decimals. Values whose width
+//! is known only at run time (`FIXED_LEN_BYTE_ARRAY`) are spread one run of valid rows at a
+//! time ([`spread_values_width`]), and one-bit values (`BOOLEAN`) by a bit-level deposit
+//! ([`spread_bits`]).
+
+use super::bitmap::{BITS_AT_WINDOW, BitWriter, Bits, BitsMut, bits_at, copy_bits};
+use super::byte_array::{ValidityWindow, copy_plain_value};
 
 /// Packed 8-lane prefix-sum offsets and popcount indexed by an 8-bit validity mask.
 ///
@@ -52,26 +59,23 @@ pub(super) const fn valid_in_byte(packed: u32) -> u32 {
     packed >> 21
 }
 
-/// Spreads `valid_count` dense `W`-byte values from `src` into `row_count` output rows in
-/// `dst`, placing values at the positions where `validity[bit_offset + r]` is `1`.
+/// Spreads the dense `W`-byte values of `src` into the rows of `dst`, placing values at
+/// the rows whose bit in `validity` is `1`.
 ///
+/// `dst` holds `dst.len() / W` rows, and `src` exactly `validity.valid_count` values.
 /// Null rows' bytes in `dst` are unspecified.
 ///
 /// # Panics
 ///
-/// Panics if slice lengths do not match `row_count`, `valid_count`, and `bit_offset`.
-pub fn spread_values<const W: usize>(
-    src: &[u8],
-    validity: &[u8],
-    bit_offset: usize,
-    dst: &mut [u8],
-    row_count: usize,
-    valid_count: usize,
-) {
+/// Panics if `src` or `dst` is not a whole number of values, if `src` does not hold
+/// `validity.valid_count` of them, or if `validity` is shorter than the rows.
+pub fn spread_values<const W: usize>(src: &[u8], validity: ValidityWindow<'_>, dst: &mut [u8]) {
+    let row_count = dst.len() / W;
+    let valid_count = validity.valid_count as usize;
     assert_eq!(dst.len(), row_count * W);
     assert_eq!(src.len(), valid_count * W);
     assert!(valid_count <= row_count);
-    assert!((bit_offset + row_count).div_ceil(8) <= validity.len());
+    assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
 
     if valid_count == row_count {
         dst.copy_from_slice(src);
@@ -82,7 +86,14 @@ pub fn spread_values<const W: usize>(
     }
 
     let (src_vals, _) = src.as_chunks::<W>();
-    spread_mapped::<W, [u8; W], _>(src_vals, validity, bit_offset, dst, row_count, |v| v);
+    spread_mapped::<W, [u8; W], _>(
+        src_vals,
+        validity.bytes,
+        validity.bit_offset,
+        dst,
+        row_count,
+        |v| v,
+    );
 }
 
 /// Fused spread kernel that maps each dense source element through `map` while spreading
@@ -267,6 +278,197 @@ fn spread_branchless<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
     src_idx
 }
 
+/// Calls `copy_run(dense_index, row, count)` for each run of `count` valid rows starting
+/// at `row`, among the `row_count` rows whose validity starts at bit `bit_offset`, in row
+/// order. `dense_index` is the number of valid rows before the run. Returns the number of
+/// valid rows.
+///
+/// A run that crosses a 56-row window is reported in two parts. This is the spread for
+/// values whose width is known only at run time: one copy per run of valid rows, instead
+/// of one per row, so a column with few nulls costs a few large copies.
+#[inline]
+pub(super) fn for_each_valid_run(
+    validity: &[u8],
+    bit_offset: usize,
+    row_count: usize,
+    mut copy_run: impl FnMut(usize, usize, usize),
+) -> usize {
+    debug_assert!((bit_offset + row_count).div_ceil(8) <= validity.len());
+    let mut window_start = 0_usize;
+    let mut dense_index = 0_usize;
+    // Bounded: every pass moves `window_start` forward by at least one row.
+    while window_start < row_count {
+        let window_rows = (row_count - window_start).min(BITS_AT_WINDOW);
+        let mask = (1_u64 << window_rows) - 1;
+        let mut bits = bits_at(validity, bit_offset + window_start) & mask;
+        let mut row = window_start;
+        // Bounded: every pass clears at least one set bit of `bits`.
+        while bits != 0 {
+            let nulls = bits.trailing_zeros();
+            bits >>= nulls;
+            // `bits` has at most `BITS_AT_WINDOW` set, so this shift is below 64.
+            let valid = bits.trailing_ones();
+            bits >>= valid;
+            row += nulls as usize;
+            copy_run(dense_index, row, valid as usize);
+            row += valid as usize;
+            dense_index += valid as usize;
+        }
+        window_start += window_rows;
+    }
+    dense_index
+}
+
+/// Spreads the dense `width`-byte values of `src` into the rows of `dst` whose bit in
+/// `validity` is `1`: the counterpart of [`spread_values`] for a width known only at run
+/// time, such as a `FIXED_LEN_BYTE_ARRAY` column's.
+///
+/// `dst` holds `dst.len() / width` rows, and `src` exactly `validity.valid_count` values.
+/// Null rows' bytes in `dst` are unspecified.
+///
+/// # Panics
+///
+/// Panics if `width` is `0`, if `src` or `dst` is not a whole number of values, if `src`
+/// does not hold `validity.valid_count` of them, or if `validity` is shorter than the rows.
+pub fn spread_values_width(src: &[u8], validity: ValidityWindow<'_>, dst: &mut [u8], width: usize) {
+    assert_ne!(width, 0);
+    assert_eq!(src.len(), validity.valid_count as usize * width);
+    assert!(dst.len().is_multiple_of(width));
+    let row_count = dst.len() / width;
+    assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
+    // A run of at most 32 bytes is copied as a fixed 32-byte block where both sides have
+    // room: the bytes past the run land on rows that are null or written next, and runs
+    // average two rows at half nulls, where a `memcpy` call per run would dominate.
+    let valid_count = for_each_valid_run(
+        validity.bytes,
+        validity.bit_offset,
+        row_count,
+        |dense, row, count| {
+            copy_plain_value(src, dense * width, dst, row * width, count * width);
+        },
+    );
+    debug_assert_eq!(valid_count * width, src.len());
+}
+
+/// Spreads the dense bits of `dense` (`BOOLEAN` values) into the `row_count` rows of
+/// `dst` whose bit in `validity` is `1`: a bit-level deposit, 56 rows at a time. A null
+/// row's bit is written as `0`.
+///
+/// # Panics
+///
+/// Panics if `validity` or `dst` holds fewer than `row_count` bits from its offset, or
+/// `dense` fewer than `validity.valid_count`.
+pub fn spread_bits(
+    dense: Bits<'_>,
+    validity: ValidityWindow<'_>,
+    dst: BitsMut<'_>,
+    row_count: usize,
+) {
+    let valid_count = validity.valid_count as usize;
+    assert!((dense.bit_offset + valid_count).div_ceil(8) <= dense.bytes.len());
+    assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
+    assert!((dst.bit_offset + row_count).div_ceil(8) <= dst.bytes.len());
+    assert!(valid_count <= row_count);
+    if valid_count == row_count {
+        copy_bits(dense, dst, row_count);
+        return;
+    }
+    let mut writer = BitWriter::new(dst.bytes, dst.bit_offset);
+    let mut dense_bit = dense.bit_offset;
+    let mut row = 0_usize;
+    // Bounded: every pass moves `row` forward by at least one row.
+    while row < row_count {
+        let window_rows = (row_count - row).min(BITS_AT_WINDOW);
+        let window_mask = u64::MAX >> (64 - window_rows);
+        let valid = bits_at(validity.bytes, validity.bit_offset + row) & window_mask;
+        let window_valid_count = valid.count_ones();
+        let values = bits_at(dense.bytes, dense_bit) & !(u64::MAX << window_valid_count);
+        // `window_rows` is in `1..=56`.
+        writer.push_word(
+            deposit_bits(values, valid),
+            u32::try_from(window_rows).unwrap_or(0),
+        );
+        dense_bit += window_valid_count as usize;
+        row += window_rows;
+    }
+    writer.finish();
+    debug_assert_eq!(dense_bit - dense.bit_offset, valid_count);
+}
+
+/// Entries of [`DEPOSIT_BYTES`]: one for each 8-bit mask and each value of as many bits
+/// as the mask has set, `3^8` in all, padded to a power of two so an index masked by
+/// `DEPOSIT_BYTES_SIZE - 1` is in range by construction.
+const DEPOSIT_BYTES_SIZE: usize = 8192;
+
+/// For each 8-bit validity mask: where its entries start in [`DEPOSIT_BYTES`], how many
+/// bits it has set, and a mask of that many low bits.
+static DEPOSIT_INDEX: [(u16, u8, u8); 256] = deposit_tables().0;
+
+/// For each 8-bit mask `m` and each value `v` of `m.count_ones()` bits, at
+/// `DEPOSIT_INDEX[m].0 + v`: `v`'s bits placed, in order, at the set bits of `m`.
+static DEPOSIT_BYTES: [u8; DEPOSIT_BYTES_SIZE] = deposit_tables().1;
+
+/// Builds [`DEPOSIT_INDEX`] and [`DEPOSIT_BYTES`] at compile time.
+const fn deposit_tables() -> ([(u16, u8, u8); 256], [u8; DEPOSIT_BYTES_SIZE]) {
+    let mut index = [(0_u16, 0_u8, 0_u8); 256];
+    let mut bytes = [0_u8; DEPOSIT_BYTES_SIZE];
+    // `start` in two types, kept equal, since a `const fn` has no checked conversion.
+    let mut start = 0_usize;
+    let mut start_u16 = 0_u16;
+    let mut mask = 0_usize;
+    while mask < 256 {
+        let mut count = 0_u8;
+        let mut value_mask = 0_u8;
+        let mut bit = 0_usize;
+        while bit < 8 {
+            if (mask >> bit) & 1 != 0 {
+                value_mask |= 1 << count;
+                count += 1;
+            }
+            bit += 1;
+        }
+        index[mask] = (start_u16, count, value_mask);
+        let mut value = 0_usize;
+        while value < 1 << count {
+            let mut out = 0_u8;
+            let mut next = 0_usize;
+            let mut out_bit = 0_usize;
+            while out_bit < 8 {
+                if (mask >> out_bit) & 1 != 0 {
+                    if (value >> next) & 1 != 0 {
+                        out |= 1 << out_bit;
+                    }
+                    next += 1;
+                }
+                out_bit += 1;
+            }
+            bytes[start + value] = out;
+            value += 1;
+        }
+        start += 1 << count;
+        start_u16 += 1 << count;
+        mask += 1;
+    }
+    assert!(start <= DEPOSIT_BYTES_SIZE);
+    (index, bytes)
+}
+
+/// The low bits of `values` placed, in order, at the set bits of `valid`, whose bits
+/// past the 56th are `0`: a software `PDEP`, one table lookup per byte of `valid`, with
+/// no branch on the bits.
+#[inline]
+fn deposit_bits(mut values: u64, valid: u64) -> u64 {
+    let mut out = 0_u64;
+    for (byte, &mask) in valid.to_le_bytes()[..BITS_AT_WINDOW / 8].iter().enumerate() {
+        let (start, count, value_mask) = DEPOSIT_INDEX[usize::from(mask)];
+        let value = values.to_le_bytes()[0] & value_mask;
+        let index = (usize::from(start) + usize::from(value)) & (DEPOSIT_BYTES_SIZE - 1);
+        out |= u64::from(DEPOSIT_BYTES[index]) << (byte * 8);
+        values >>= count;
+    }
+    out
+}
+
 /// Spreads `dst.len()` (`1..=8`) rows using the lowest bits of `byte`, returning the
 /// updated `src_idx`.
 fn spread_tail_bits<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
@@ -301,7 +503,12 @@ mod tests {
             .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(11)) & 0xFF).unwrap())
             .collect();
         let mut dst = vec![0xCC_u8; row_count * W];
-        spread_values::<W>(&src, validity, bit_offset, &mut dst, row_count, valid_count);
+        let window = ValidityWindow {
+            bytes: validity,
+            bit_offset,
+            valid_count: u32::try_from(valid_count).unwrap(),
+        };
+        spread_values::<W>(&src, window, &mut dst);
 
         let mut expected_src = 0_usize;
         for row in 0..row_count {
@@ -334,6 +541,191 @@ mod tests {
             verify_spread::<8>(&all_ones, bit_offset, 200);
             verify_spread::<4>(&all_zeros, bit_offset, 200);
             verify_spread::<8>(&all_zeros, bit_offset, 200);
+        }
+    }
+
+    /// What spreading `src` over the valid rows does, one row at a time.
+    fn spread_reference(
+        src: &[u8],
+        validity: &[u8],
+        bit_offset: usize,
+        dst: &mut [u8],
+        width: usize,
+    ) {
+        let mut dense = src.chunks_exact(width);
+        for (row, out) in dst.chunks_exact_mut(width).enumerate() {
+            if bit_at(validity, bit_offset + row) {
+                out.copy_from_slice(dense.next().unwrap());
+            }
+        }
+        assert!(dense.next().is_none());
+    }
+
+    fn verify_spread_width(validity: &[u8], bit_offset: usize, row_count: usize, width: usize) {
+        let valid_count = count_ones_bits(validity, bit_offset, row_count) as usize;
+        let src: Vec<u8> = (0..valid_count * width)
+            .map(|i| u8::try_from(i.wrapping_mul(31).wrapping_add(7) & 0xFF).unwrap())
+            .collect();
+        let mut expected = vec![0xCC_u8; row_count * width];
+        spread_reference(&src, validity, bit_offset, &mut expected, width);
+        let mut dst = vec![0xCC_u8; row_count * width];
+        let window = ValidityWindow {
+            bytes: validity,
+            bit_offset,
+            valid_count: u32::try_from(valid_count).unwrap(),
+        };
+        spread_values_width(&src, window, &mut dst, width);
+        // Null rows' bytes are unspecified, so only valid rows are compared.
+        for (row, (got, want)) in dst
+            .chunks_exact(width)
+            .zip(expected.chunks_exact(width))
+            .enumerate()
+        {
+            if bit_at(validity, bit_offset + row) {
+                assert_eq!(
+                    got, want,
+                    "width={width}, bit_offset={bit_offset}, row={row}/{row_count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spread_of_any_width_matches_a_row_by_row_spread() {
+        let all_masks: Vec<u8> = (0_u8..=255).collect();
+        let mostly_null: Vec<u8> = (0_u8..=255).map(|byte| byte & 0x11).collect();
+        let all_ones = vec![0xFF_u8; 64];
+        let all_zeros = vec![0_u8; 64];
+        for validity in [&all_masks, &mostly_null, &all_ones, &all_zeros] {
+            for width in [1, 2, 3, 12, 16, 33] {
+                for bit_offset in [0, 1, 7, 8, 13] {
+                    for row_count in [0, 1, 7, 55, 56, 57, 63, 64, 65, 130, 400] {
+                        verify_spread_width(validity, bit_offset, row_count, width);
+                    }
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn spread_of_any_width_matches_a_row_by_row_spread_on_random_validity(
+            validity in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..80),
+            width in 1_usize..40,
+            bit_offset in 0_usize..8,
+        ) {
+            let row_count = validity.len() * 8 - bit_offset;
+            verify_spread_width(&validity, bit_offset, row_count, width);
+        }
+    }
+
+    /// Checks `spread_bits` against a bit-by-bit spread: each valid row takes the next
+    /// dense bit, a null row's bit is `0`, and the bits below `dst_off` and past the
+    /// spread's last byte are kept.
+    fn verify_spread_bits(
+        dense: &[u8],
+        dense_off: usize,
+        validity: &[u8],
+        validity_off: usize,
+        dst_off: usize,
+        row_count: usize,
+    ) {
+        let valid_count = count_ones_bits(validity, validity_off, row_count);
+        // `dense` holds exactly the bits spread, so the last window reads the end of a
+        // borrowed slice with no padding.
+        let dense = &dense[..(dense_off + valid_count as usize).div_ceil(8)];
+        let dst_len = (dst_off + row_count).div_ceil(8) + 1;
+        let mut dst = vec![0x5A_u8; dst_len];
+        let before = dst.clone();
+        spread_bits(
+            Bits {
+                bytes: dense,
+                bit_offset: dense_off,
+            },
+            ValidityWindow {
+                bytes: validity,
+                bit_offset: validity_off,
+                valid_count,
+            },
+            BitsMut {
+                bytes: &mut dst,
+                bit_offset: dst_off,
+            },
+            row_count,
+        );
+        for i in 0..dst_off {
+            assert_eq!(bit_at(&dst, i), bit_at(&before, i), "prefix bit {i}");
+        }
+        let mut dense_index = dense_off;
+        for row in 0..row_count {
+            let expected = if bit_at(validity, validity_off + row) {
+                dense_index += 1;
+                bit_at(dense, dense_index - 1)
+            } else {
+                false
+            };
+            assert_eq!(
+                bit_at(&dst, dst_off + row),
+                expected,
+                "row {row}/{row_count} (dense_off={dense_off}, validity_off={validity_off}, \
+                 dst_off={dst_off})"
+            );
+        }
+        let end_byte = (dst_off + row_count).div_ceil(8);
+        assert_eq!(
+            dst[end_byte..],
+            before[end_byte..],
+            "bytes after the spread"
+        );
+    }
+
+    #[test]
+    fn spread_bits_matches_bit_by_bit_for_all_alignments() {
+        let dense: Vec<u8> = (0_u8..=255)
+            .map(|i| i.wrapping_mul(59).wrapping_add(3))
+            .collect();
+        let all_masks: Vec<u8> = (0_u8..=255).collect();
+        let mostly_null: Vec<u8> = (0_u8..=255).map(|byte| byte & 0x11).collect();
+        let mostly_valid: Vec<u8> = (0_u8..=255).map(|byte| byte | 0xEE).collect();
+        let all_ones = vec![0xFF_u8; 256];
+        let all_zeros = vec![0_u8; 256];
+        for validity in [
+            &all_masks,
+            &mostly_null,
+            &mostly_valid,
+            &all_ones,
+            &all_zeros,
+        ] {
+            for dense_off in [0, 1, 3, 7, 8, 13] {
+                for validity_off in [0, 1, 5, 7, 8] {
+                    for dst_off in [0, 1, 6, 7, 8, 9] {
+                        for row_count in [0, 1, 7, 8, 9, 55, 56, 57, 63, 64, 65, 113, 400] {
+                            verify_spread_bits(
+                                &dense,
+                                dense_off,
+                                validity,
+                                validity_off,
+                                dst_off,
+                                row_count,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn spread_bits_matches_bit_by_bit_on_random_bits(
+            dense in proptest::collection::vec(proptest::prelude::any::<u8>(), 200),
+            validity in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..150),
+            dense_off in 0_usize..16,
+            validity_off in 0_usize..8,
+            dst_off in 0_usize..64,
+        ) {
+            let row_count = validity.len() * 8 - validity_off;
+            verify_spread_bits(&dense, dense_off, &validity, validity_off, dst_off, row_count);
         }
     }
 

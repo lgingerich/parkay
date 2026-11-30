@@ -35,6 +35,11 @@ impl<'a> ChunkBytes<'a> {
 /// The buffers follow Arrow's physical layout and are plain bytes:
 /// - Fixed-width values are packed back to back, little-endian (a null row's value bytes
 ///   are unspecified).
+/// - `BOOLEAN` values ([`ValuesLayout::Bitmap`](super::ValuesLayout::Bitmap)) are one bit
+///   per row, least significant bit first, as validity is: `row_count.div_ceil(8)` bytes.
+///   Each read writes its rows' bits from bit [`row_count`](Self::row_count) on and keeps
+///   the bits of the rows before it, whatever bit a read starts at. A null row's bit is
+///   unspecified.
 /// - Variable-width (`BYTE_ARRAY`) values pack every string's bytes back to back into
 ///   `values` alongside `rows + 1` 32-bit little-endian signed offsets attached via
 ///   [`with_offsets`](Self::with_offsets). A null row repeats the previous offset. One
@@ -106,7 +111,10 @@ impl<'a> ColumnOutput<'a> {
         self.null_count
     }
 
-    /// Total bytes written into the `values` buffer so far.
+    /// The bytes at the front of the `values` buffer that hold the rows written so far.
+    ///
+    /// For a bitmap ([`ValuesLayout::Bitmap`](super::ValuesLayout::Bitmap)) that is
+    /// `row_count().div_ceil(8)`, however many calls wrote the rows.
     #[must_use]
     pub const fn values_size(&self) -> u64 {
         self.values_size
