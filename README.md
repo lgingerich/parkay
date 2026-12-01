@@ -33,6 +33,16 @@ Parquet suits this kind of work because reading and writing it are stateless: by
 - **[`AGENTS.md`](AGENTS.md)**: working rules written from reviewing past agent sessions, so each mistake is made once.
 - **[`docs/perf/`](docs/perf/)**: what was tried, measured, kept, and rejected, so later sessions don't repeat dead ends.
 
+
+## Misc Ideas
+
+- O(1) random access:
+  - Parquet has two compression layers: type-agnostic codecs (ZSTD, LZ4, etc.), as well as type-aware encodings (PLAIN, RLE, ALP, etc.)
+  - Using a general compression codec improves compression ratio's, but in turn, obfuscates individual row-level data
+  - If we were to disable general compression in Parquet settings, I think it should be possible to give O(1) random access, at least for certain encodings
+  - Need to investigate more if we would have the necessary stats to point to exact byte-level offsets for individual row access. We probably don't, but maybe there's something I can build which is still compliant with the Parquet spec.
+  - **MOTIVATION**: O(1) random access is a significant benefit of alternative file formats like Vortex and Lance. If Parquet could offer something similar, in many cases, it would be worth losing a bit of compression in return for significantly faster data reads (decoding) and lower memory overhead. This would likely need to be paired with predicate filtering pushed down into encoded data pages (i.e. filter data from WHERE clause before decoding).
+
 ## Setup
 
 ```bash
