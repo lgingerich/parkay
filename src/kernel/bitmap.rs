@@ -74,22 +74,19 @@ pub fn copy_bits(src: Bits<'_>, dst: BitsMut<'_>, bit_count: usize) {
 /// Writes `full_words` 8-byte words filled with `fill_byte` into
 /// `dst[dst_byte..dst_byte + full_words * 8]`.
 fn write_repeated_words(dst: &mut [u8], dst_byte: usize, full_words: usize, fill_byte: u8) {
-    let slice = &mut dst[dst_byte..dst_byte + full_words * 8];
-    if full_words <= 4 {
-        let word = [fill_byte; 8];
-        let (words, _) = slice.as_chunks_mut::<8>();
-        for slot in words {
-            *slot = word;
-        }
-    } else {
-        slice.fill(fill_byte);
-    }
+    // Note: a `memset` call, 25% of `bool_rle_runs` in a profile. A loop of word stores
+    // for short runs compiles to the same call, and four separate stores, each behind a
+    // branch on the count, measured slower (+8.7% on `bool_rle_runs`, +6.7% on
+    // `int32_nullable_dense`): the branches on random run lengths mispredict where
+    // `memset`'s do not.
+    dst[dst_byte..dst_byte + full_words * 8].fill(fill_byte);
 }
 
 /// 64-bit register accumulator for streaming bits into an Arrow validity bitmap.
 ///
 /// Packs alternating repeated runs and bit-packed slices into aligned 64-bit stores
-/// without per-run `memset` calls or intermediate flush/seek round-trips.
+/// without intermediate flush/seek round-trips; only the whole words inside a repeated
+/// run are a `memset`.
 pub(super) struct BitWriter<'a> {
     dst: &'a mut [u8],
     dst_byte: usize,
@@ -209,10 +206,17 @@ impl<'a> BitWriter<'a> {
             }
             self.dst_byte += byte_count;
         }
-        for &byte in remainder {
-            self.push_word(u64::from(byte), 8);
+        // The last 0 to 7 bytes go in as one word: a short span (a bit-packed run of
+        // levels or values ends with up to 7 bytes) costs one push, not one a byte.
+        if !remainder.is_empty() {
+            let mut word = 0_u64;
+            for (index, &byte) in remainder.iter().enumerate() {
+                word |= u64::from(byte) << (index * 8);
+            }
+            // At most 7 bytes, so 56 bits.
+            self.push_word(word, u32::try_from(remainder.len() * 8).unwrap_or(56));
             if COUNT_ONES {
-                ones += byte.count_ones();
+                ones += word.count_ones();
             }
         }
         ones

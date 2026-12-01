@@ -1,6 +1,6 @@
 # Reading a column chunk: sketch and measurements
 
-> **Status (2026-11-30):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section confirms or corrects them, piece by piece as the reader is built; each later piece has its own sketch in its section. Measured so far: required and nullable flat fixed-width and `BYTE_ARRAY` columns, both PLAIN and dictionary-encoded (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, materialized values and narrow dictionary codes), V1 and V2, uncompressed and compressed with Snappy, Gzip, Brotli, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums and UTF-8 validation; and Step 3a's `FIXED_LEN_BYTE_ARRAY` of any width, PLAIN `BOOLEAN` bitmaps, and `INT96` and decimal conversions. One item is open: "Open: entries bound by per-step work" at the end. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
+> **Status (2026-12-01):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section confirms or corrects them, piece by piece as the reader is built; each later piece has its own sketch in its section. Measured so far: required and nullable flat fixed-width and `BYTE_ARRAY` columns, both PLAIN and dictionary-encoded (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, materialized values and narrow dictionary codes), V1 and V2, uncompressed and compressed with Snappy, Gzip, Brotli, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums and UTF-8 validation; and Step 3a's `FIXED_LEN_BYTE_ARRAY` of any width, PLAIN `BOOLEAN` bitmaps, and `INT96` and decimal conversions; and Step 3b's `BYTE_STREAM_SPLIT`, `DELTA_BINARY_PACKED`, and `RLE` boolean pages. One item is open: "Open: entries bound by per-step work" at the end. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
 
 Reading is sans-I/O, so network and storage cost is the caller's: the number of ranges it fetches. The core spends memory and CPU.
 
@@ -870,3 +870,293 @@ Two entries whose time is in the per-step and per-page loop, not in their data, 
 | `bool` | — | (new) | +4.9% slower |
 
 Each slower result repeated in a second paired run, and the hypotheses tested are in each increment's section above; none moved them. Profiles put the time where it was before each change (`memmove` of the same 4 KiB pages for `int32_small_pages`; the shifted copy and `page_begin` for `bool`). Every data-bound entry stayed within about 1%, and pages of the writers' default size (`int32`) within 0.9%. Under the measurement rule in `AGENTS.md` (a swing of about 5% that no change targets and no profile diff locates is recorded and left alone), this is left open: if a later change to the page loop is measured, these two entries are the first to look at, and a swing that grows past 5% is profiled then.
+
+Step 3b: across the first two increments `int32_small_pages` was -6.5% (`regress-delta`); the third moved it +5.3% to +10.2% (confirmed, profiled, not located; see "`RLE` booleans, `BIT_PACKED` levels, and V2 repetition bytes"), past the 5% this section leaves alone.
+
+## `BYTE_STREAM_SPLIT` (2026-11-30)
+
+Step 3b's first increment: `BYTE_STREAM_SPLIT` pages for every type that allows them (`INT32`, `INT64`, `FLOAT`, `DOUBLE`, `FIXED_LEN_BYTE_ARRAY` as stored or as decimals), with the plumbing the other encodings of the step share: `TypeEncodings`, `PageError::EncodingNotAllowed`, and one file a value encoding in `src/column/`.
+
+### Cost sketch (written before the code)
+
+A page of `N` values of `W` bytes is `W` streams of `N` bytes; decoding is a transpose. The values take the bytes PLAIN ones do, so the floor is the same copy, plus the shuffle.
+
+| Stage | Floor | Expected |
+|---|---|---|
+| Required, widths 4 and 8 | `memcpy` of the output | One loop over `[[u8; W]]`, a byte load a stream and a byte store a value; LLVM turns the stores into interleaving stores (`st4`, table shuffles), so near the copy. |
+| Required, other widths (`FIXED_LEN_BYTE_ARRAY`) | `memcpy` | A run-time width, a block of values at a time so each stream is read in one pass and the block stays in L1. Several times the copy. |
+| Nullable | Levels, plus the spread | Dense values decoded onto the stack a block at a time and spread with the existing `spread_values::<W>`. |
+| `skip` | Page headers | The PLAIN cursor in values: an advance. |
+
+Fixtures: `float_split`, `double_split`, `float_split_nullable_half`, `flba16_split`, `flba2_split` (uncompressed, values that do not repeat), against arrow-rs and `memcpy`.
+
+### What was built
+
+- **One cursor shared with PLAIN.** `SplitCursor` (`src/column/byte_stream_split.rs`) counts values consumed; size checks and skips are PLAIN's (`advance_plain_fixed_values`), and the end-of-page check is the one `check_page_end`.
+- **Kernels** (`src/kernel/byte_stream_split.rs`): `decode_byte_stream_split::<W>` for widths 2, 4, 8 (the plain per-stream loop) and 16 (two stages: 4-byte words a block at a time, then the words interleaved); `decode_byte_stream_split_width` at a run-time width; `spread_byte_stream_split_width`, which decodes each run of valid rows straight into its rows at a width with no constant kernel.
+- **Type legality** chosen once in `Chunk::new` (`TypeEncodings`), and a page in an encoding its type does not allow is `PageError::EncodingNotAllowed`.
+
+### Measurements (2026-11-30)
+
+Run `bss-v1` (unpaired, the first complete version, every width but 4 and 8 at the run-time width), copied from `cargo xtask report bss-v1`:
+
+| Benchmark | `bss-v1` | `arrow-rs` | Speedup |
+|---|---|---|---|
+| `double_split/read` | 2.597 ms ± 0.1% 24.07 GiB/s | 3.688 ms | 1.42x |
+| `flba16_split/read` | 19.842 ms ± 0.1% 3.15 GiB/s | 43.576 ms | 2.20x |
+| `flba2_split/read` | 20.410 ms ± 0.0% 3.06 GiB/s | 201.717 ms | 9.88x |
+| `float_split/read` | 1.850 ms ± 0.5% 33.78 GiB/s | 2.654 ms | 1.43x |
+| `float_split_nullable_half/read` | 4.702 ms ± 0.2% 13.29 GiB/s | 4.596 ms | 0.98x |
+
+Constant widths for the run-time-width entries, paired 6-round runs against `bss-a` (the `bss-v1` tree), copied from `cargo xtask report bss-b.a bss-b.b` and `cargo xtask report bss-c.a bss-c.b`:
+
+| Design | Benchmark | Before | After | Change |
+|---|---|---|---|---|
+| Constant width 2, plain per-stream loop (`bss-b`) | `flba2_split/read` | 20.496 ms | 1.892 ms | -90.8% faster |
+| Constant width 16, two stages (`bss-b`) | `flba16_split/read` | 19.840 ms | 5.214 ms | -73.8% faster |
+| Width 8 in two stages too (`bss-b`) | `double_split/read` | 2.672 ms | 5.847 ms | +118.9% slower |
+| Width 8 back on the plain loop (`bss-c`) | `double_split/read` | 2.665 ms | 2.700 ms | +0.2% `~` |
+| | `flba16_split/read` | 19.903 ms | 5.430 ms | -73.2% faster |
+
+- **Kept: the plain loop at widths 2, 4, and 8.** LLVM turns its byte stores into `st2`, `st4`, and table shuffles with `trn2`.
+- **Kept: two stages at width 16**, where the same loop stays scalar: -73.8% against the run-time width.
+- **Rejected: two stages at width 8**, +118.9% against the shuffles the plain loop already gets.
+
+### Against `arrow-rs` and the floor
+
+Run `bss-final` (unpaired, the final tree of the increment), copied from `cargo xtask report bss-final`, with the reference's `memcpy` of the output:
+
+| Benchmark | `bss-final` | `arrow-rs` | Speedup | `memcpy` floor |
+|---|---|---|---|---|
+| `float_split/read` | 2.018 ms ± 0.6% 30.97 GiB/s | 2.654 ms | 1.32x | 897.19 µs |
+| `double_split/read` | 3.386 ms ± 2.9% 18.46 GiB/s | 3.688 ms | 1.09x | 886.99 µs |
+| `flba16_split/read` | 5.331 ms ± 0.2% 11.72 GiB/s | 43.576 ms | 8.17x | 892.84 µs |
+| `flba2_split/read` | 1.984 ms ± 0.2% 31.50 GiB/s | 201.717 ms | 101.67x | 858.16 µs |
+| `float_split_nullable_half/read` | 4.974 ms ± 0.6% 12.57 GiB/s | 4.596 ms | 0.92x | 901.40 µs |
+| `float_split_nullable_half/read_wide` | 4.729 ms ± 0.3% 13.22 GiB/s | 4.218 ms | 0.89x | |
+
+(`double_split/read` was 2.700 ms in the paired `bss-c` run; the unpaired 3.386 ms carries a ± 2.9% spread and is the noisier figure.)
+
+- **`flba16_split` is about 6 times the copy floor** (5.331 ms against 892.84 µs): the two stages write every byte twice, once as words on the stack.
+- **Nullable floats are below arrow-rs** (0.89x to 0.92x). arrow-rs writes the dense values without spreading them over null rows; Parkay's profile put 8.4% of the read in `memset` zeroing the 16 KiB stack block once a step in `decode_dense_blocks`, beside the spread itself. Followed up in Step 3b's third increment (below).
+- **Cost:** the cursor and steps (`byte_stream_split.rs`, about 240 lines with tests), the kernels (about 350 with tests), `TypeEncodings` and `EncodingNotAllowed` (about 60).
+
+## `DELTA_BINARY_PACKED` (2026-11-30)
+
+Step 3b's second increment: `DELTA_BINARY_PACKED` `INT32` and `INT64` pages.
+
+### Cost sketch (written before the code)
+
+A value is the one before it plus a block's minimum delta plus its unpacked delta: a bit-unpack (as for dictionary indices, but up to 64 bits) followed by a prefix sum, a serial dependency the copy floor does not have.
+
+| Stage | Floor | Expected |
+|---|---|---|
+| Unpack | The packed bytes | The existing group unpacking, widened to 64 bits for `INT64`; one width dispatch a run of groups. |
+| Prefix sum | One add a value | A loop-carried add: about one value a cycle in a scalar loop, several times the copy floor. |
+| Constant miniblocks (width 0) | Writing the output | A fill of an arithmetic sequence; skipped in O(1). |
+| Nullable | Levels, plus the spread | Dense values onto the stack a block at a time, spread as conversions do. |
+| `skip` | Summing packed deltas | No values written. |
+
+Fixtures: `int32_delta_sorted`, `int64_delta_sorted` (narrow miniblocks), `int32_delta`, `int64_delta` (32- and 64-bit miniblocks), `int32_delta_step`, `int64_delta_step` (width 0), `int64_delta_nullable_half`, against arrow-rs and `memcpy`.
+
+### What was built
+
+- **`DeltaDecoder`** (`src/kernel/delta_binary_packed.rs`): positions, counts, and the last value, `Copy`, so a read stops anywhere; whole groups unpacked a run at a time onto the stack (`unpack_groups_u32`, `unpack_groups_u64`) and summed into the output in the values' own width, wrapping; width-0 miniblocks filled without unpacking and skipped in O(1); a skip sums deltas without writing values.
+- **`DeltaCursor`** (`src/column/delta_binary_packed.rs`): the header's value count held to the page's levels when it is prepared and at its last row, where the stream must also end with the section. Errors are `DeltaError` (`ReadError::Delta`).
+
+### Measurements (2026-11-30)
+
+Run `delta-v1` (unpaired, the first complete version), copied from `cargo xtask report delta-v1`:
+
+| Benchmark | `delta-v1` | `arrow-rs` | Speedup |
+|---|---|---|---|
+| `int32_delta/read` | 8.840 ms ± 0.1% 7.07 GiB/s | 11.308 ms | 1.28x |
+| `int32_delta_sorted/read` | 8.961 ms ± 0.1% 6.97 GiB/s | 11.330 ms | 1.26x |
+| `int32_delta_step/read` | 1.981 ms ± 0.0% 31.55 GiB/s | 6.510 ms | 3.29x |
+| `int64_delta/read` | 5.501 ms ± 0.0% 11.36 GiB/s | 6.511 ms | 1.18x |
+| `int64_delta_nullable_half/read` | 4.854 ms ± 0.1% 12.88 GiB/s | 4.532 ms | 0.93x |
+| `int64_delta_sorted/read` | 5.547 ms ± 0.1% 11.27 GiB/s | 5.704 ms | 1.03x |
+| `int64_delta_step/read` | 1.281 ms ± 0.1% 48.79 GiB/s | 3.827 ms | 2.99x |
+
+**A profile first.** On `delta-v1`, 82% of a read was the summing loop, which carried two `udiv`s (finding a miniblock's place) and a `memset` of the unpack buffer a miniblock.
+
+Two changes, each a paired 6-round run, copied from `cargo xtask report ab-overhead.a ab-overhead.b` (the per-miniblock overhead removed: no division, no zeroing) and `cargo xtask report ab-blocked.a ab-blocked.b` (the prefix sum blocked: each 8-value group's partial sums are taken apart from the running value, so the chain from one value to the next is one add a group rather than one a value):
+
+| Benchmark | Before overhead fix | After | Change | After blocked sum | Change |
+|---|---|---|---|---|---|
+| `int32_delta/read` | 8.948 ms | 7.271 ms | -18.7% faster | 6.722 ms | -7.5% faster |
+| `int32_delta_sorted/read` | 9.018 ms | 7.193 ms | -19.6% faster | 6.834 ms | -5.0% faster |
+| `int32_delta_step/read` | 1.985 ms | 2.001 ms | +0.9% slower | 2.123 ms | +6.1% slower |
+| `int64_delta/read` | 5.486 ms | 3.692 ms | -32.6% faster | 2.881 ms | -21.9% faster |
+| `int64_delta_nullable_half/read` | 4.851 ms | 3.957 ms | -18.5% faster | 3.500 ms | -11.3% faster |
+| `int64_delta_sorted/read` | 5.548 ms | 3.674 ms | -33.7% faster | 2.639 ms | -28.2% faster |
+| `int64_delta_step/read` | 1.290 ms | 1.296 ms | +0.6% `~` | 1.336 ms | +3.4% slower |
+
+(The "after" of the first run and the "before" of the second are separate paired measurements of the same tree.) The step entries take the width-0 fill, which neither change touched; see the confirming run in the third increment's section below.
+
+**Existing entries** against `delta-base` (run `regress-delta`, shared entries only, `scan` drift up to 2.1%), copied from `cargo xtask report regress-delta.a regress-delta.b`: every compared entry `~` (`bool`, `byte_array_short`, `float_split`, `int32`, `int32_dict_large`, `int32_dict_nullable_half`, `int32_dict_pow2`, `int32_nullable_half`, `int64_nullable_half`, all within -2.9% to +1.3%) except `int32_small_pages/read`, 2.080 ms to 1.947 ms, -6.5% faster, with no change aimed at it (see "Open: entries bound by per-step work").
+
+### Against `arrow-rs` and the floor
+
+The final tree of the increment (`ab-blocked.b`), with the reference's `memcpy` of the output:
+
+| Benchmark | Parkay | `arrow-rs` | Speedup | `memcpy` floor |
+|---|---|---|---|---|
+| `int32_delta/read` | 6.722 ms ± 0.2% 9.30 GiB/s | 11.308 ms | 1.68x | 1.008 ms |
+| `int32_delta_sorted/read` | 6.834 ms ± 0.3% 9.15 GiB/s | 11.330 ms | 1.66x | 966.14 µs |
+| `int32_delta_step/read` | 2.123 ms ± 1.0% 29.44 GiB/s | 6.510 ms | 3.07x | 1.139 ms |
+| `int64_delta/read` | 2.881 ms ± 0.9% 21.69 GiB/s | 6.511 ms | 2.26x | 887.69 µs |
+| `int64_delta_nullable_half/read` | 3.500 ms ± 0.3% 17.86 GiB/s | 4.532 ms | 1.29x | 894.55 µs |
+| `int64_delta_sorted/read` | 2.639 ms ± 0.1% 23.69 GiB/s | 5.704 ms | 2.16x | 913.04 µs |
+| `int64_delta_step/read` | 1.336 ms ± 0.4% 46.78 GiB/s | 3.827 ms | 2.86x | 893.85 µs |
+
+- **1.29x to 3.07x arrow-rs.** `INT32` is about 6.7 times the copy floor (the same work a value as `INT64` over half the bytes), `INT64` about 3 times.
+- **Not taken: a fused unpack-and-sum per bit width** (about 100 monomorphized functions, 0 to 64 bits for two value widths), which would never write the deltas. It is the next step if delta columns turn out to bound real reads, and needs sign-off under `AGENTS.md`'s complexity rule.
+- **Cost:** the decoder (about 670 lines with docs), its tests and test generator (about 760), 64-bit group unpacking (about 190), and the cursor (about 200 with tests).
+
+## `RLE` booleans, `BIT_PACKED` levels, and V2 repetition bytes (2026-12-01)
+
+Step 3b's third increment: `RLE` `BOOLEAN` values (arrow-rs's default for booleans in version 2 pages), the deprecated `BIT_PACKED` definition levels of version 1 pages, and version 2 pages of flat columns that store repetition-level bytes. `src/column/page.rs` was split along the seam between preparing a page and decoding it (`prepare.rs`), a pure move.
+
+### Cost sketch (written before the code)
+
+The values are a hybrid stream of bit width 1, which the definition-level decoder already turns into an Arrow bitmap: a bit-packed group is the output's bits, copied with a shift; a repeated run is a fill.
+
+| Stage | Floor | Expected |
+|---|---|---|
+| Required, random bits | `memcpy` of the output | Bit-packed runs of up to 504 values (arrow-rs's 63 groups), each one shifted copy, plus a run header every 63 bytes: close to PLAIN `bool`'s shifted copy. |
+| Required, long runs | Writing the output | Fills, a word at a time; faster than PLAIN, which copies bits it could fill. |
+| Nullable | Levels, plus the deposit | The step's dense bits decoded onto the stack (256 bytes zeroed a step) and deposited with `spread_bits`, as PLAIN booleans are: about `bool_nullable_half`. |
+| `skip` | Page headers | Unchanged; the decoder catches up by walking runs without writing. |
+| `BIT_PACKED` levels | — | No writer emits them: one copy of the page into the scratch and a bit reversal of its level bytes, then the existing levels path. Not measured. |
+| V2 repetition bytes | — | An offset in the page's layout. Not measured. |
+
+Fixtures: `bool_rle` (required random bits, all bit-packed), `bool_rle_runs` (required runs of 1 to 256 values), `bool_rle_nullable_half` (random bits, ~50% nulls), in version 2 pages of 20,020 rows as `bool`'s, against arrow-rs, `memcpy`, and PLAIN `bool` / `bool_nullable_half`.
+
+### What was built
+
+- **One decoder for levels and values.** `BitRleDecoder::decode_validity` and `skip_validity` became `decode_bits` and `skip_bits`; the same 1-bit walk (with its fused popcount) decodes `RLE` values straight into the values bitmap at the batch's bit. `BitRleDecoder::size_read` gives the bytes up to the end of the current run, for the end-of-page check.
+- **`RleBooleanCursor`** (`src/column/rle_boolean.rs`): the 4-byte length checked to be the rest of the section, the step (required straight into the bitmap; with nulls, a 256-byte block of dense bits on the stack, then `spread_bits`), the skip, and the end-of-page check (the run of the last value ends the stream).
+- **`BIT_PACKED` levels**: `PageFormat::V1BitPackedNullable`, framed by `frame_v1_bit_packed_body`, prepared by copying the page into the scratch and reversing its level bytes (`PendingPage::prepare_v1_bit_packed`), then classified by a popcount (`BitRleDecoder::classify_bit_packed`) into the usual `PageLevels`.
+- **V2 repetition bytes**: `PageFormat::V2Nullable { rep_levels_size, def_levels_size }`; the definition levels start after them. As first built a required page took them too (`PageFormat::Required { rep_levels_size }`); the review pass below took that back.
+
+### Measurements (2026-12-01)
+
+Run `rle-final` (unpaired, the tree before the one kernel change kept below), copied from `cargo xtask report rle-final`, beside the reference saved on 2026-12-01 (`arrow-rs` 60.2.0 `read_records` into a `Vec<bool>`) and its `memcpy` of the output:
+
+| Benchmark | `rle-final` | `arrow-rs` | Speedup | `memcpy` floor |
+|---|---|---|---|---|
+| `bool/read` (PLAIN) | 664.58 µs ± 0.2% 11.76 GiB/s | 4.347 ms | 6.54x | 125.96 µs |
+| `bool/read_wide` (PLAIN) | 426.60 µs ± 0.1% 18.31 GiB/s | 3.803 ms | 8.92x | |
+| `bool_rle/read` | 3.401 ms ± 0.1% 2.30 GiB/s | 8.813 ms | 2.59x | 131.90 µs |
+| `bool_rle/read_wide` | 3.050 ms ± 0.1% 2.56 GiB/s | 7.905 ms | 2.59x | |
+| `bool_rle_runs/read` | 4.829 ms ± 0.1% 1.62 GiB/s | 8.800 ms | 1.82x | 130.68 µs |
+| `bool_rle_runs/read_wide` | 4.599 ms ± 0.1% 1.70 GiB/s | 8.702 ms | 1.89x | |
+| `bool_nullable_half/read` (PLAIN) | 10.058 ms ± 0.2% 795 MiB/s | 16.457 ms | 1.64x | 127.46 µs |
+| `bool_rle_nullable_half/read` | 12.992 ms ± 0.0% 616 MiB/s | 18.969 ms | 1.46x | 130.53 µs |
+| `bool_rle_nullable_half/read_wide` | 12.570 ms ± 0.1% 636 MiB/s | 17.412 ms | 1.39x | |
+
+**Profiles** (`cargo xtask profile --breakdown`): `bool_rle/read` spends 53.3% in the shifted copy of bit-packed runs (`push_bits_streaming::<true>`), 22.5% in the inlined run walk (`decode_bits`), and 12.1% reading run headers (`next_non_empty_run`): arrow-rs writes random bits as bit-packed runs of at most 63 groups (504 values, 63 bytes), so each run pays the copy's setup, about 25 ns a run. `bool_rle_runs/read` spends 35.2% reading run headers, 30.6% in the walk, and 25.5% in `memset`, which LLVM makes of the fill of a repeated run's whole words. `bool_rle_nullable_half/read` spends 47.0% in `spread_bits`, the deposit PLAIN booleans share, and 24.4% in the copy of bit-packed runs.
+
+Two changes to the shared `BitWriter`, each a paired 6-round run against `rle-v1` (the tree of `rle-final`), copied from `cargo xtask report rle-remainder.a rle-remainder.b` and `cargo xtask report rle-stores.a rle-stores.b`:
+
+| Change | Benchmark (`read`) | Before | After | Change |
+|---|---|---|---|---|
+| A span's last 0 to 7 bytes pushed as one word, not one push a byte (`rle-remainder`) | `bool_rle` | 3.391 ms | 3.350 ms | -1.4% faster |
+| | `bool_rle_nullable_half` | 12.989 ms | 12.906 ms | -0.7% faster |
+| | `bool_nullable_half` | 10.032 ms | 9.975 ms | -0.6% faster |
+| | `bool_rle_runs`, `bool`, `int32_nullable_half`, `int32_nullable_sparse` | | | `~` |
+| Up to four word stores behind branches in place of the `memset` (`rle-stores`) | `bool_rle_runs` | 4.882 ms | 5.325 ms | +8.7% slower |
+| | `int32_nullable_dense` | 6.836 ms | 7.295 ms | +6.7% slower |
+| | `int32_nullable_sparse` | 4.836 ms | 4.977 ms | +3.0% slower |
+| | `bool_nullable_sparse` | 15.424 ms | 15.834 ms | +2.6% slower |
+
+- **Kept: the remainder as one word** (about 10 lines), a small win on every bit-packed span, levels too.
+- **Rejected: explicit stores for short fills.** The branches on random run lengths mispredict where `memset`'s do not; recorded at `write_repeated_words`.
+- **Not taken: an inline word-at-a-time copy for spans of up to a few hundred bits.** Required `RLE` booleans are 5 times PLAIN's time (3.4 ms against 0.66 ms for 8 MiB of output), bound by per-run cost, and already 2.6 times arrow-rs. A boolean column is one bit a row, a small share of a table's read, so the next step waits for a profile of a real table that shows it.
+- **`RLE` with nulls costs what PLAIN with nulls costs, plus the runs** (13.0 ms against 10.1 ms): the levels and the deposit dominate both.
+- **Cost:** `rle_boolean.rs` (about 200 lines with tests), the kernel additions (`classify_bit_packed`, `size_read`, about 40), the framing and preparing of `BIT_PACKED` levels and repetition bytes (about 120), and the dispatch arms (about 30).
+
+### Loose ends of the earlier increments
+
+**The delta step entries (`int32_delta_step`, `int64_delta_step`).** A confirming paired run of the tree before the blocked prefix sum (`delta-v2`) against this increment's tree, copied from `cargo xtask report delta-step-confirm.a delta-step-confirm.b`: `int32_delta_step/read` 1.992 ms to 2.177 ms (+9.1% slower), `/read_wide` +9.7%; `int64_delta_step/read` 1.275 ms to 1.347 ms (+5.3% slower), `/read_wide` +2.8%. Of that, this increment's own share is small (`regress-rle`, below: +2.4% and +1.4%). A profile of `int32_delta_step/read` puts 87.1% in `DeltaDecoder::decode`, with the width-0 fill inlined into it, so the profile does not separate the fill from the rest. One cheap fix was tried and rejected: filling a constant miniblock a group of 8 at a time from precomputed multiples (as the blocked sum does) made `int32_delta_step/read` +271.9% and `int64_delta_step/read` +42.1% slower against `delta-v2` (run `delta-step-fill`): LLVM already vectorizes the one-add-a-value fill as an induction, and the rewrite defeated that. Left as it is: the step entries are 2.8 to 3.0 times arrow-rs, and the blocked sum that moved them took 5% to 28% off every entry with data. If the fill matters, compare the assembly of `DeltaDecoder::decode` before and after the blocked sum (`cargo xtask asm`).
+
+**Nullable `BYTE_STREAM_SPLIT` floats and the stack block.** A 4 KiB block in place of 16 KiB in `decode_dense_blocks` (a quarter of the zeroing a step), paired against `rle-base`, copied from `cargo xtask report block4k.a block4k.b`:
+
+| Benchmark | `block4k.a` (16 KiB) | `block4k.b` (4 KiB) | Change |
+|---|---|---|---|
+| `float_split_nullable_half/read` | 4.699 ms | 4.524 ms | -3.8% faster |
+| `float_split_nullable_half/read_wide` | 4.478 ms | 5.063 ms | +13.3% slower |
+| `int64_delta_nullable_half/read` | 3.465 ms | 4.022 ms | +16.0% slower |
+| `int64_delta_nullable_half/read_wide` | 3.343 ms | 4.319 ms | +29.2% slower |
+| `int96_nullable_half/read` | 3.165 ms | 3.254 ms | +3.0% slower |
+| `int96_nullable_half/read_wide` | 3.005 ms | 3.378 ms | +12.5% slower |
+| `decimal16_nullable_half/read` | 4.721 ms | 4.862 ms | +3.2% slower |
+| `decimal16_nullable_half/read_wide` | 4.616 ms | 4.775 ms | +3.7% slower |
+
+Rejected: four times as many blocks a step cost more than the zeroing saved, everywhere but the one entry. The 16 KiB block stays, and the `// Note:` at `decode_dense_blocks` records the result and the remaining options (a reader-owned staging buffer, or a forward spread in place). Nullable split floats stay at 0.92x to 0.98x arrow-rs, which skips the spread.
+
+**Existing entries against `rle-base`** (run `regress-rle`, this increment's tree with the 16 KiB block, before the `BitWriter` remainder change; shared entries only; `scan` drift up to 0.3%), copied from `cargo xtask report regress-rle.a regress-rle.b`:
+
+| Benchmark | `regress-rle.a` | `regress-rle.b` | Change |
+|---|---|---|---|
+| `bool/read` | 684.94 µs | 675.82 µs | -1.4% `~` |
+| `bool/read_wide` | 462.91 µs | 447.73 µs | -3.2% faster |
+| `bool_nullable_half/read` | 10.021 ms | 10.052 ms | +0.3% `~` |
+| `bool_nullable_sparse/read` | 15.378 ms | 15.446 ms | +0.4% slower |
+| `byte_array_short/read` | 9.686 ms | 9.692 ms | +0.1% `~` |
+| `decimal16_nullable_half/read` | 4.714 ms | 4.738 ms | +0.5% `~` |
+| `float_split/read` | 1.987 ms | 1.985 ms | -0.1% `~` |
+| `float_split_nullable_half/read` | 4.680 ms | 4.671 ms | -0.3% `~` |
+| `int32/read` | 1.003 ms | 1.002 ms | -0.1% `~` |
+| `int32_delta_step/read` | 2.126 ms | 2.176 ms | +2.4% slower |
+| `int32_dict_pow2/read` | 3.736 ms | 3.750 ms | +0.4% slower |
+| `int32_nullable_half/read` | 3.444 ms | 3.454 ms | +0.4% `~` |
+| `int32_small_pages/read` | 2.106 ms | 2.214 ms | +5.3% slower |
+| `int32_small_pages/read_wide` | 2.355 ms | 2.577 ms | +8.7% slower |
+| `int64_delta/read` | 2.891 ms | 2.901 ms | +0.4% slower |
+| `int64_delta_nullable_half/read` | 3.451 ms | 3.462 ms | +0.3% `~` |
+| `int64_delta_step/read` | 1.340 ms | 1.359 ms | +1.4% slower |
+| `int96_nullable_half/read` | 3.193 ms | 3.191 ms | -0.1% `~` |
+
+- **`int32_small_pages` is slower, confirmed** (run `small-pages-confirm`: `/read` 1.950 ms to 2.150 ms, +10.2%; `/read_wide` +9.3%; `int32/read` +1.0% `~`). Its 4 KiB pages make it the entry most bound by the per-page path, which this increment touched (the V1 and V2 arms of `parse_page_header`, a field on `PageFormat::Required` that the stored-values check in `ActivePage::new` matches, and a larger `PageFormat`). The profile (`sp-now`) has the same shape as before (51.5% `memmove`, 28.9% `page_begin` with the header parse inlined), so it does not locate the cost. Open: see "Open: entries bound by per-step work"; at about 10% it is past the 5% that rule leaves alone, and is the first thing to look at in a review of this increment.
+- Every data-bound entry is within 0.5%.
+
+### Review pass: one resolution of a page's encoding (2026-12-01)
+
+A review of the three increments found the per-step dispatch split three ways: `decode_step_values` matched what the read writes against the page's encoding, the bit and byte-array arms matched the encoding again, and the split and delta cursors matched what the read writes again. About a dozen arms returned errors for pairs that `parse_page_header` had already turned away, with three `not_allowed` helpers and two unit tests that existed only for them.
+
+What changed, with no change to what is read:
+
+- **A page's encoding is resolved once, in `parse_page_header`**, against what the chunk's values are read as (`ValuesDecode`): `PageEncoding::Dictionary(DictionaryValues)`, `ByteStreamSplit(SplitValues)`, `DeltaBinaryPacked(DeltaValueType)`, `RleBoolean`. A pair the format does not allow is `PageError::EncodingNotAllowed` there and has no representation past it, so `decode_step_values` is one `match` on the page's encoding and each encoding's step has no arm for values it cannot hold. A dictionary-encoded data page in a `BOOLEAN` chunk is now `EncodingNotAllowed` from its header, where it was `DictionaryMissing`.
+- **`TypeEncodings` is gone.** The values settle every encoding but `DELTA_BINARY_PACKED`; the chunk carries one fact for it (`Chunk::delta_binary_packed`).
+- **`Decode` is the chunk's `ValuesDecode` plus the codes a read asked for**, so a PLAIN step (the dictionary page among them) is never handed codes.
+- **The three cursors have one shape** (`begin` or `new`, `decode_step`, `skip`, `check_page_end`), and the PLAIN and dictionary steps moved to `plain.rs` and `dictionary.rs` as `decode_plain_step` and `decode_dictionary_step`. The block-and-spread drivers, for fixed-width values and for bits, are in `dense_blocks.rs`.
+- **`check_values_size` no longer pre-checks delta and `RLE` streams**; each cursor's `begin` is the one place. A required delta page too short for its header is now `DeltaError::UnexpectedEof` from the read that prepares it.
+- **A required column's V2 page must again store no level bytes.** Only a nullable column's page is known to store repetition bytes (`rle_boolean_encoding.parquet`), and `PageFormat::Required` is fieldless again, as before Step 3b.
+- **`write_repeated_words` is one `fill`**: its short-run loop compiled to the same `memset`.
+
+Paired against the tree before the pass (`review-base`), `/read`, copied from `cargo xtask report review-dispatch.a review-dispatch.b`:
+
+| Entry | Before | After | Change |
+|---|---|---|---|
+| `bool/read` | 665.32 µs | 687.71 µs | +3.5% slower |
+| `bool_rle/read` | 3.350 ms | 3.358 ms | +0.3% `~` |
+| `bool_rle_nullable_half/read` | 12.907 ms | 12.841 ms | -0.5% `~` |
+| `byte_array_dict_short/read` | 5.851 ms | 5.856 ms | +0.2% `~` |
+| `byte_array_short/read` | 9.680 ms | 9.703 ms | +0.2% slower |
+| `decimal16_nullable_half/read` | 4.750 ms | 4.756 ms | +0.4% `~` |
+| `flba16_split/read` | 5.171 ms | 5.101 ms | -1.3% `~` |
+| `float_split/read` | 1.963 ms | 1.957 ms | -0.1% `~` |
+| `float_split_nullable_half/read` | 4.688 ms | 4.701 ms | +0.1% `~` |
+| `int32/read` | 991.82 µs | 1.001 ms | +0.9% slower |
+| `int32_delta_step/read` | 2.173 ms | 2.157 ms | -0.5% `~` |
+| `int32_dict_pow2/read` | 3.746 ms | 3.738 ms | -0.2% `~` |
+| `int32_nullable_half/read` | 3.436 ms | 3.437 ms | +0.1% `~` |
+| `int32_small_pages/read` | 2.113 ms | 2.180 ms | +3.1% slower |
+| `int64_delta/read` | 2.907 ms | 2.898 ms | -0.3% `~` |
+| `int64_delta_nullable_half/read` | 3.470 ms | 3.491 ms | +0.5% slower |
+
+- **Three PLAIN entries are slower by a few percent.** A confirming run with `#[inline]` on `decode_plain_step` (`review-inline`) gave `bool/read` +3.3%, `int32/read` +0.7%, and `int32_small_pages/read` +1.7%. On `bool` that is about 20 µs over some 65,000 decode steps, a third of a nanosecond a step: the scale of code placement, not of added work. Recorded and left, under the 5% rule.
+- **The `int32_small_pages` slowdown of the third increment is not located.** Making `PageFormat::Required` fieldless again, the field the note above suspected, did not bring it back; the entry stayed where the increment left it. It remains open, with the note in "Open: entries bound by per-step work".
+- **Cost:** `src/column/` went from 5,381 lines to 5,334 for the same behaviour: the unreachable arms, helpers, and their tests are gone, and one new file (`dense_blocks.rs`, 105 lines) holds what `conversion.rs` and `rle_boolean.rs` each held of the drivers.

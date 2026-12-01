@@ -8,11 +8,13 @@
 //!
 //! Reads required and nullable flat `INT32`, `INT64`, `FLOAT`, `DOUBLE`,
 //! `FIXED_LEN_BYTE_ARRAY` (as stored, of any `type_length` above 0), and `BYTE_ARRAY`
-//! columns encoded with `PLAIN`, `RLE_DICTIONARY`, or `PLAIN_DICTIONARY` (with RLE
-//! definition levels); `INT96` columns, converted to nanoseconds since the Unix epoch;
+//! columns encoded with `PLAIN`, `RLE_DICTIONARY`, or `PLAIN_DICTIONARY`, the
+//! fixed-width ones with `BYTE_STREAM_SPLIT`, and `INT32` and `INT64` with
+//! `DELTA_BINARY_PACKED`; `INT96` columns, converted to nanoseconds since the Unix epoch;
 //! decimals in `FIXED_LEN_BYTE_ARRAY` and `BYTE_ARRAY`, converted to 16- or 32-byte
-//! little-endian integers; and `BOOLEAN` columns encoded with `PLAIN` (into an Arrow
-//! bitmap). Pages may be uncompressed or compressed with Snappy, Gzip, Brotli, Zstd, LZ4
+//! little-endian integers; and `BOOLEAN` columns encoded with `PLAIN` or `RLE` (into an
+//! Arrow bitmap). Definition levels are `RLE`, or the deprecated `BIT_PACKED` in version 1
+//! pages. Pages may be uncompressed or compressed with Snappy, Gzip, Brotli, Zstd, LZ4
 //! raw, or LZ4 in Hadoop framing, with CRC-32 page checksum verification on by default,
 //! optional UTF-8 validation (`simdutf8`), and optional zero-materialization
 //! dictionary-codes output (`ReadOptions::with_dictionary_codes`); everything else is
@@ -26,26 +28,46 @@
 //!   its stored form (how its PLAIN pages hold a value, which page sizes and skips go by)
 //!   and the output form a read writes, the same or a conversion of it chosen once in
 //!   [`Chunk::new`].
-//! - `conversion.rs`: PLAIN values converted to an output form other than their stored
-//!   one as they are decoded (`INT96` timestamps and decimals). A dictionary is converted
-//!   once as it is loaded, so its pages are gathered as any fixed-width dictionary's.
+//!   It also says whether its type allows `DELTA_BINARY_PACKED`, the one encoding its
+//!   value form does not settle.
+//! - `conversion.rs`: values converted to an output form other than their stored one as
+//!   they are decoded (`INT96` timestamps and decimals). A dictionary is converted once
+//!   as it is loaded, so its pages are gathered as any fixed-width dictionary's.
+//! - `dense_blocks.rs`: the block-and-spread drivers for rows with nulls whose values
+//!   are decoded rather than copied, one for fixed-width values and one for bits.
+//! - `byte_stream_split.rs`: `BYTE_STREAM_SPLIT` pages, as stored or converted, sharing
+//!   the PLAIN cursor and checks.
+//! - `delta_binary_packed.rs`: `DELTA_BINARY_PACKED` pages of `INT32` and `INT64`: the
+//!   stream's header checked against the page's levels, its values decoded or skipped,
+//!   and its end checked at the page's last row.
+//! - `rle_boolean.rs`: `RLE` `BOOLEAN` pages: the length prefix checked, the hybrid
+//!   stream decoded into the values bitmap or skipped, and its end checked at the page's
+//!   last row.
 //! - `options.rs`: [`ReadOptions`], explicit choices per chunk.
 //! - `output.rs`: [`ChunkBytes`], [`ColumnOutput`], and [`Progress`].
 //! - `reader.rs`: [`ColumnReader`], chunk-level orchestration across pages.
-//! - `framing.rs`: page-header validation, V1 body framing, and level classification.
-//! - `dictionary.rs`: reader-owned power-of-two dictionary storage and dictionary
-//!   data-page decoding (fixed-width, `BYTE_ARRAY`, and narrow codes).
-//! - `page.rs`: one data page: preparing it once, the one place levels become validity,
-//!   dispatching each step's rows to their decoder, and passing over rows a skip counted.
-//! - `plain.rs`: PLAIN values decoded as they are stored (fixed-width, bits, and byte
+//! - `framing.rs`: page-header validation, where a page's encoding is held to the
+//!   chunk's values and resolved into what the page decodes to, V1 body framing (`RLE`
+//!   levels behind their length, or `BIT_PACKED` ones), and level classification.
+//! - `dictionary.rs`: reader-owned power-of-two dictionary storage and the
+//!   dictionary-encoded step (fixed-width, `BYTE_ARRAY`, and narrow codes).
+//! - `prepare.rs`: preparing one data page once: its body fetched, checksummed, and
+//!   decompressed (into the reader's scratch, or straight into the caller's values), and
+//!   its levels framed and classified.
+//! - `page.rs`: one prepared data page: the one place levels become validity, the one
+//!   `match` a step on the page's encoding, and passing over rows a skip counted.
+//! - `plain.rs`: the PLAIN step (fixed-width values, converted ones, bits, and byte
 //!   arrays), and the PLAIN cursor a skip moves.
 //! - `errors.rs`: the errors.
 //!
 //! Page framing is in `crate::page`, and decoding kernels are in `crate::kernel`. The
 //! design is in `docs/subsystems/columns.md`.
 
+mod byte_stream_split;
 mod chunk;
 mod conversion;
+mod delta_binary_packed;
+mod dense_blocks;
 mod dictionary;
 mod errors;
 mod framing;
@@ -53,7 +75,9 @@ mod options;
 mod output;
 mod page;
 mod plain;
+mod prepare;
 mod reader;
+mod rle_boolean;
 
 pub use chunk::{Chunk, ValuesLayout};
 pub use errors::{ChunkError, ReadError, Unsupported};
@@ -61,9 +85,9 @@ pub use options::ReadOptions;
 pub use output::{ChunkBytes, ColumnOutput, Progress, Stopped};
 pub use reader::ColumnReader;
 
-// A read takes the decompressors and can fail with a page or RLE error, so those types
-// are part of this module's API even though page framing and kernels are not.
-pub use crate::kernel::RleError;
+// A read takes the decompressors and can fail with a page, RLE, or delta error, so those
+// types are part of this module's API even though page framing and kernels are not.
+pub use crate::kernel::{DeltaError, RleError};
 pub use crate::page::{Codecs, PageError, PageStructure};
 
 // Nothing a caller holds while reading shares state or is tied to a thread, so a
@@ -77,6 +101,7 @@ const _: () = {
     movable_and_shareable::<Codecs>();
     movable_and_shareable::<Progress>();
     movable_and_shareable::<RleError>();
+    movable_and_shareable::<DeltaError>();
     movable_and_shareable::<crate::Limits>();
     movable_and_shareable::<crate::metadata::Metadata>();
     movable_and_shareable::<crate::metadata::Schema>();

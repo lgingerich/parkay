@@ -1,8 +1,12 @@
-//! Bit-unpacking kernels for Parquet RLE/bit-packed hybrid runs (`bit_width` in `0..=32`).
+//! Bit-unpacking kernels for Parquet bit-packed groups: RLE/bit-packed hybrid runs
+//! (`bit_width` in `0..=32`, into `u32`) and `DELTA_BINARY_PACKED` miniblocks (`0..=64`,
+//! into `u64`).
 //!
 //! Each Parquet bit-packed group holds 8 little-endian values packed tightly into
-//! `bit_width` bytes. Dispatch happens once per run (`unpack_groups_u32`), giving the
-//! compiler fixed shift and mask constants across every 8-value group with zero `unsafe`.
+//! `bit_width` bytes. Dispatch happens once per run (`unpack_groups_u32`,
+//! `unpack_groups_u64`), giving the compiler fixed shift and mask constants across every
+//! 8-value group with zero `unsafe`. Widths up to 32 share one group kernel; the `u64`
+//! form widens its lanes.
 
 /// Unpacks `dst.len()` values (`dst.len()` must be a multiple of 8) packed at
 /// `bit_width` (`0..=32`) bits per value from `src` into `dst`.
@@ -111,6 +115,143 @@ fn unpack_groups_w<const W: usize>(src: &[u8], dst: &mut [u32]) {
     }
 }
 
+/// Unpacks `dst.len()` values (`dst.len()` must be a multiple of 8) packed at
+/// `bit_width` (`0..=64`) bits per value from `src` into `dst`.
+///
+/// # Panics
+///
+/// Panics if `bit_width > 64`, `dst.len()` is not a multiple of 8, or `src` holds fewer
+/// than `(dst.len() / 8) * usize::from(bit_width)` bytes.
+pub fn unpack_groups_u64(src: &[u8], dst: &mut [u64], bit_width: u8) {
+    assert!(dst.len().is_multiple_of(8));
+
+    match bit_width {
+        0 => dst.fill(0),
+        1 => unpack_groups_widened::<1>(src, dst),
+        2 => unpack_groups_widened::<2>(src, dst),
+        3 => unpack_groups_widened::<3>(src, dst),
+        4 => unpack_groups_widened::<4>(src, dst),
+        5 => unpack_groups_widened::<5>(src, dst),
+        6 => unpack_groups_widened::<6>(src, dst),
+        7 => unpack_groups_widened::<7>(src, dst),
+        8 => unpack_groups_widened::<8>(src, dst),
+        9 => unpack_groups_widened::<9>(src, dst),
+        10 => unpack_groups_widened::<10>(src, dst),
+        11 => unpack_groups_widened::<11>(src, dst),
+        12 => unpack_groups_widened::<12>(src, dst),
+        13 => unpack_groups_widened::<13>(src, dst),
+        14 => unpack_groups_widened::<14>(src, dst),
+        15 => unpack_groups_widened::<15>(src, dst),
+        16 => unpack_groups_widened::<16>(src, dst),
+        17 => unpack_groups_widened::<17>(src, dst),
+        18 => unpack_groups_widened::<18>(src, dst),
+        19 => unpack_groups_widened::<19>(src, dst),
+        20 => unpack_groups_widened::<20>(src, dst),
+        21 => unpack_groups_widened::<21>(src, dst),
+        22 => unpack_groups_widened::<22>(src, dst),
+        23 => unpack_groups_widened::<23>(src, dst),
+        24 => unpack_groups_widened::<24>(src, dst),
+        25 => unpack_groups_widened::<25>(src, dst),
+        26 => unpack_groups_widened::<26>(src, dst),
+        27 => unpack_groups_widened::<27>(src, dst),
+        28 => unpack_groups_widened::<28>(src, dst),
+        29 => unpack_groups_widened::<29>(src, dst),
+        30 => unpack_groups_widened::<30>(src, dst),
+        31 => unpack_groups_widened::<31>(src, dst),
+        32 => unpack_groups_widened::<32>(src, dst),
+        33 => unpack_groups_w64::<33>(src, dst),
+        34 => unpack_groups_w64::<34>(src, dst),
+        35 => unpack_groups_w64::<35>(src, dst),
+        36 => unpack_groups_w64::<36>(src, dst),
+        37 => unpack_groups_w64::<37>(src, dst),
+        38 => unpack_groups_w64::<38>(src, dst),
+        39 => unpack_groups_w64::<39>(src, dst),
+        40 => unpack_groups_w64::<40>(src, dst),
+        41 => unpack_groups_w64::<41>(src, dst),
+        42 => unpack_groups_w64::<42>(src, dst),
+        43 => unpack_groups_w64::<43>(src, dst),
+        44 => unpack_groups_w64::<44>(src, dst),
+        45 => unpack_groups_w64::<45>(src, dst),
+        46 => unpack_groups_w64::<46>(src, dst),
+        47 => unpack_groups_w64::<47>(src, dst),
+        48 => unpack_groups_w64::<48>(src, dst),
+        49 => unpack_groups_w64::<49>(src, dst),
+        50 => unpack_groups_w64::<50>(src, dst),
+        51 => unpack_groups_w64::<51>(src, dst),
+        52 => unpack_groups_w64::<52>(src, dst),
+        53 => unpack_groups_w64::<53>(src, dst),
+        54 => unpack_groups_w64::<54>(src, dst),
+        55 => unpack_groups_w64::<55>(src, dst),
+        56 => unpack_groups_w64::<56>(src, dst),
+        57 => unpack_groups_w64::<57>(src, dst),
+        58 => unpack_groups_w64::<58>(src, dst),
+        59 => unpack_groups_w64::<59>(src, dst),
+        60 => unpack_groups_w64::<60>(src, dst),
+        61 => unpack_groups_w64::<61>(src, dst),
+        62 => unpack_groups_w64::<62>(src, dst),
+        63 => unpack_groups_w64::<63>(src, dst),
+        64 => unpack_groups_w64::<64>(src, dst),
+        other => panic!("bit_width {other} exceeds 64"),
+    }
+}
+
+/// [`unpack_groups_w`] into `u64` lanes, for widths `1..=32`: the 32-bit group kernel,
+/// widened.
+fn unpack_groups_widened<const W: usize>(src: &[u8], dst: &mut [u64]) {
+    let needed = (dst.len() / 8) * W;
+    assert!(src.len() >= needed);
+    let (src_chunks, _) = src[..needed].as_chunks::<W>();
+    let (dst_chunks, _) = dst.as_chunks_mut::<8>();
+    for (in_group, out_group) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        *out_group = unpack_group_w::<W>(in_group).map(u64::from);
+    }
+}
+
+/// Tight per-width loop unpacking `src` (at least `(dst.len() / 8) * W` bytes) into
+/// `dst`, for widths `33..=64`.
+fn unpack_groups_w64<const W: usize>(src: &[u8], dst: &mut [u64]) {
+    let needed = (dst.len() / 8) * W;
+    assert!(src.len() >= needed);
+    let (src_chunks, _) = src[..needed].as_chunks::<W>();
+    let (dst_chunks, _) = dst.as_chunks_mut::<8>();
+    for (in_group, out_group) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        *out_group = unpack_group_w64::<W>(in_group);
+    }
+}
+
+/// Unpacks one 8-value group of `W`-bit little-endian integers (`33 <= W <= 64`) from
+/// `input` into `[u64; 8]`.
+#[inline]
+fn unpack_group_w64<const W: usize>(input: &[u8; W]) -> [u64; 8] {
+    const { assert!(W >= 33 && W <= 64) };
+    if W == 64 {
+        let (words, _) = input.as_chunks::<8>();
+        return std::array::from_fn(|i| u64::from_le_bytes(words[i]));
+    }
+    let mut buf = [0_u8; 64];
+    buf[..W].copy_from_slice(input);
+    let (word_bytes, _) = buf.as_chunks::<8>();
+    let words: [u64; 8] = std::array::from_fn(|i| u64::from_le_bytes(word_bytes[i]));
+    std::array::from_fn(|i| extract_lane_u64::<W>(&words, i))
+}
+
+/// Extracts lane `i` (`0..8`) of a `W`-bit (`33..=64`) packed 8-value group from `words`.
+#[inline]
+const fn extract_lane_u64<const W: usize>(words: &[u64; 8], i: usize) -> u64 {
+    let mask = u64::MAX >> (64 - W);
+    let bit = i * W;
+    let word = bit / 64;
+    let shift = bit % 64;
+    if shift + W <= 64 {
+        (words[word] >> shift) & mask
+    } else {
+        // `shift > 0` here, and the group's `8 * W` bits end inside `words`.
+        let lo = words[word] >> shift;
+        let hi = words[word + 1] << (64 - shift);
+        (lo | hi) & mask
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +299,47 @@ mod tests {
             assert_eq!(got, expected, "bit_width={bit_width}");
             // No groups at all is a no-op at every width.
             unpack_groups_u32(&[], &mut [], bit_width);
+        }
+    }
+
+    /// Bit-by-bit reference packer for 64-bit `values` (`values.len()` multiple of 8).
+    fn pack_reference_u64(values: &[u64], bit_width: u8) -> Vec<u8> {
+        let width = usize::from(bit_width);
+        let mut out = vec![0_u8; (values.len() / 8) * width];
+        let mut bit_position = 0_usize;
+        for &value in values {
+            for bit in 0..width {
+                if (value >> bit) & 1 != 0 {
+                    out[bit_position >> 3] |= 1_u8 << (bit_position & 7);
+                }
+                bit_position += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn unpack_u64_all_bit_widths_0_to_64() {
+        for bit_width in 0_u8..=64 {
+            let max = if bit_width == 0 {
+                0
+            } else {
+                u64::MAX >> (64 - bit_width)
+            };
+            let expected: Vec<u64> = (0_u64..64)
+                .map(|index| match index {
+                    0 => 0,
+                    1 => max,
+                    2 => max >> 1,
+                    3 => 1 & max,
+                    _ => index.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17) & max,
+                })
+                .collect();
+            let packed = pack_reference_u64(&expected, bit_width);
+            let mut got = vec![0xDEAD_BEEF_u64; expected.len()];
+            unpack_groups_u64(&packed, &mut got, bit_width);
+            assert_eq!(got, expected, "bit_width={bit_width}");
+            unpack_groups_u64(&[], &mut [], bit_width);
         }
     }
 }

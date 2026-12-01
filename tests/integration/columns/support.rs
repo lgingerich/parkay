@@ -17,7 +17,7 @@ use parquet::column::reader::get_typed_column_reader;
 use parquet::column::writer::ColumnWriterImpl;
 use parquet::data_type::{
     AsBytes, BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FixedLenByteArray,
-    FixedLenByteArrayType, Int32Type, Int64Type, Int96, Int96Type,
+    FixedLenByteArrayType, FloatType, Int32Type, Int64Type, Int96, Int96Type,
 };
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -89,6 +89,10 @@ impl ParquetScalar for i32 {
 
 impl ParquetScalar for i64 {
     type Data = Int64Type;
+}
+
+impl ParquetScalar for f32 {
+    type Data = FloatType;
 }
 
 impl ParquetScalar for f64 {
@@ -505,6 +509,79 @@ pub(super) fn written_chunk<R: WriteRows>(
     let file = write_file(declaration, std::slice::from_ref(rows), properties);
     let chunk = chunk_of(&open_file(&file), 0).unwrap();
     (file, chunk)
+}
+
+/// The data page encodings the footer gives for column `column` of row group 0.
+pub(super) fn data_page_encodings(file: &[u8], column: u32) -> parkay::metadata::Encodings {
+    let opened = open_file(file);
+    let mut facts = ChunkFacts::new();
+    let request = Request::new(Columns::All, 0..1)
+        .with_location()
+        .with_data_page_encodings();
+    opened.metadata.extract(&request, &mut facts).unwrap();
+    let slot = ChunkSlot {
+        row_group: 0,
+        column,
+    };
+    facts.location(slot).unwrap().data_page_encodings().unwrap()
+}
+
+/// `file` with the footer's page encoding statistics changed to say that its data pages
+/// in `encoding` (its value in `parquet.thrift`, below 64) are dictionary-encoded, as a
+/// broken writer might.
+pub(super) fn with_pages_claimed_dictionary_encoded(file: &[u8], encoding: u8) -> Vec<u8> {
+    let mut file = file.to_vec();
+    let footer_size = u32::from_le_bytes(file[file.len() - 8..file.len() - 4].try_into().unwrap());
+    let footer_end = file.len() - 8;
+    let footer_start = footer_end - footer_size as usize;
+    // A `PageEncodingStats` of a version 1 or 2 data page (`page_type` 0 or 3, zigzag 0
+    // or 6) in `encoding`: fields 1 and 2 as compact `i32`s.
+    let mut patched = 0;
+    for index in footer_start..footer_end - 4 {
+        let window = &file[index..index + 4];
+        if window[0] == 0x15
+            && matches!(window[1], 0x00 | 0x06)
+            && window[2..] == [0x15, encoding << 1]
+        {
+            // `RLE_DICTIONARY` is 8, zigzag 16.
+            file[index + 3] = 0x10;
+            patched += 1;
+        }
+    }
+    assert!(
+        patched > 0,
+        "no page of {encoding} in the encoding statistics"
+    );
+    file
+}
+
+/// `file`, written by arrow-rs with one PLAIN chunk, with its first data page's header
+/// changed to say its values are in `encoding` (its value in `parquet.thrift`, below 64).
+pub(super) fn with_first_page_claimed(
+    file: &[u8],
+    chunk: &Chunk,
+    value_count: i32,
+    encoding: u8,
+) -> Vec<u8> {
+    let mut file = file.to_vec();
+    let start = usize::try_from(chunk.byte_range().start).unwrap();
+    // The `DataPageHeader`'s fields 1 and 2 as compact `i32`s: `num_values`, then the
+    // encoding, PLAIN (zigzag 0), which becomes `encoding`.
+    let mut pattern = vec![0x15];
+    let mut zigzag = u32::try_from(value_count).unwrap() << 1;
+    while zigzag >= 0x80 {
+        pattern.push(u8::try_from(zigzag & 0x7F).unwrap() | 0x80);
+        zigzag >>= 7;
+    }
+    pattern.push(u8::try_from(zigzag).unwrap());
+    pattern.extend([0x15, 0x00]);
+    let header = &file[start..start + 64];
+    let at = header
+        .windows(pattern.len())
+        .position(|window| window == pattern.as_slice())
+        .expect("the data page header");
+    file[start + at + pattern.len() - 1] = encoding << 1;
+    file
 }
 
 /// Bytes of values a read of byte arrays starts with when a test does not size them

@@ -30,6 +30,55 @@ pub enum RleError {
 
 const _: () = assert!(size_of::<RleError>() <= 12);
 
+/// What went wrong decoding a Parquet `DELTA_BINARY_PACKED` stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum DeltaError {
+    /// The stream ends inside its header, a block's header, or the packed deltas of a
+    /// value asked for.
+    #[error("the DELTA_BINARY_PACKED stream ends before its values do")]
+    UnexpectedEof,
+    /// A varint is longer than 10 bytes or holds more than 64 bits, or the header's block
+    /// size, miniblock count, or value count holds more than 32.
+    #[error("a DELTA_BINARY_PACKED header field overflows")]
+    HeaderOverflow,
+    /// The header's block size is not a positive multiple of 128, split into miniblocks
+    /// of a multiple of 32 values each.
+    #[error(
+        "a DELTA_BINARY_PACKED block of {block_size} values in {miniblock_count} miniblocks \
+         is not a positive multiple of 128 values in miniblocks of a multiple of 32"
+    )]
+    InvalidBlockShape {
+        /// The block size the header gives.
+        block_size: u32,
+        /// The miniblocks per block the header gives.
+        miniblock_count: u32,
+    },
+    /// A miniblock's deltas are packed wider than the values they add up to.
+    #[error("a DELTA_BINARY_PACKED miniblock's bit width {bit_width} exceeds {bit_width_max}")]
+    InvalidBitWidth {
+        /// The miniblock's bit width.
+        bit_width: u8,
+        /// The width of the values: 32 or 64.
+        bit_width_max: u8,
+    },
+    /// The first value or a block's minimum delta of a stream of 32-bit values is outside
+    /// the 32-bit range.
+    #[error("a DELTA_BINARY_PACKED first value or minimum delta does not fit in 32 bits")]
+    ValueOverflow,
+    /// The stream holds another count of values than its page reads.
+    #[error("the DELTA_BINARY_PACKED stream holds {value_count} values, and its page reads {read}")]
+    ValueCount {
+        /// The value count the stream's header gives.
+        value_count: u32,
+        /// The values the page reads from it: at least this many when a read runs past
+        /// the stream's end, and at most when a page of nulls has fewer rows than it.
+        read: u32,
+    },
+}
+
+const _: () = assert!(size_of::<DeltaError>() <= 12);
+
 /// What went wrong converting PLAIN `BYTE_ARRAY` decimals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DecimalByteArrayError {

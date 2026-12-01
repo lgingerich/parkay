@@ -27,7 +27,8 @@ pub(super) const BATCH_ROW_COUNTS: [u32; 5] = [1, 7, 320, 1000, 100_000];
 
 /// Skips, reads, and skips again through a chunk of 2,000 rows: from the start, across
 /// pages, inside a page, and to the last row.
-const SKIPS: [(u32, u32, u32); 4] = [(0, 10, 5), (299, 2, 600), (330, 5, 5), (1999, 1, 0)];
+pub(super) const SKIPS: [(u32, u32, u32); 4] =
+    [(0, 10, 5), (299, 2, 600), (330, 5, 5), (1999, 1, 0)];
 
 /// One column type as the shared tests see it: how it is declared, the values written,
 /// and the bytes a read writes for each.

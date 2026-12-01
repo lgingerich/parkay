@@ -14,8 +14,8 @@ use arrow_array::{
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use parkay::Limits;
 use parkay::column::{
-    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, PageError, ReadError, ReadOptions,
-    Stopped, Unsupported, ValuesLayout,
+    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
+    Unsupported, ValuesLayout,
 };
 use parkay::metadata::{LogicalType, PhysicalType};
 use parquet::basic::{Compression, ZstdLevel};
@@ -766,7 +766,7 @@ fn dictionary_incremental_missing_bytes_and_skipping() {
 
 /// Reads expected values for a column chunk via `arrow-rs` in uniform `Option<Vec<u8>>`
 /// form for corpus-wide parity checks.
-fn arrow_expected_rows(
+pub(super) fn arrow_expected_rows(
     file: &[u8],
     rg: usize,
     col: usize,
@@ -845,8 +845,8 @@ fn arrow_expected_rows(
 }
 
 /// Checks that a `BOOLEAN` chunk of a parquet-testing file reads what arrow-rs reads from
-/// the chunk at `(row group, column)`, and returns whether it was read: `RLE`-encoded
-/// booleans are not read yet.
+/// the chunk at `(row group, column)`, and returns whether it was read: a page in an
+/// encoding Parkay does not read (none of the files has one) must say so.
 fn booleans_match_arrow_rs(
     file: &[u8],
     chunk: &Chunk,
@@ -866,14 +866,6 @@ fn booleans_match_arrow_rs(
             feature: Unsupported::Encoding(_),
             ..
         }) => false,
-        // Note: `rle_boolean_encoding.parquet`'s one page is `RLE` booleans in a version 2
-        // page that stores 2 bytes of repetition levels for a flat column, which the
-        // framing turns away before the encoding (see `parse_page_header`). Reading it
-        // waits for `RLE` booleans.
-        Err(ReadError::Page {
-            source: PageError::LevelsInvalid,
-            ..
-        }) if label.starts_with("rle_boolean_encoding.parquet") => false,
         Err(other) => panic!("{label}: unexpected {other:?}"),
     }
 }

@@ -4,9 +4,13 @@
 use super::chunk::{CodeWidth, ValueWidth, ValuesLayout};
 use super::errors::{PageDecodeError, ReadError};
 use super::output::{ChunkBytes, Stopped};
-use super::page::{ActivePage, Decode, DenseByteArrays, PrepareContext, RowValidity, Target};
+use super::page::{
+    ActivePage, CodesDecode, Decode, DenseByteArrays, RowValidity, Step, Target, ValuesDecode,
+    decode_byte_array_rows,
+};
+use super::prepare::PrepareContext;
 use crate::kernel::{
-    ByteArrayGatherResult, DICT_VALUE_PAD, INDEX_BLOCK_LEN, RleChunk, RleDecoder,
+    ByteArrayGatherResult, DICT_VALUE_PAD, INDEX_BLOCK_LEN, PageLevels, RleChunk, RleDecoder,
     SHORT_DICT_MAX_ENTRIES, SHORT_DICT_SLOT_SIZE, ValidityWindow, count_ones_bits, fill_codes,
     fill_fixed, fill_fixed_width, gather_byte_arrays, gather_byte_arrays_repeated,
     gather_byte_arrays_short_slots, gather_fixed, gather_fixed_width, spread_codes,
@@ -54,28 +58,32 @@ impl DictionaryBuffer {
         &mut self,
         mut page: ActivePage,
         bytes: ChunkBytes<'_>,
-        decode: Decode,
+        values_decode: ValuesDecode,
         context: &mut PrepareContext<'_>,
     ) -> Result<Option<Stopped>, ReadError> {
+        // The entries are the chunk's values, whatever a read of its rows writes.
+        let decode = Decode {
+            values: values_decode,
+            codes: None,
+        };
         let entry_count = page.value_count();
         // The entry count comes from the header, so the header alone must not size an
         // allocation larger than the page it describes.
         if entry_count > 0 {
-            let stop = match decode {
+            let stop = match decode.values {
                 // A converted entry can be 32 times as wide as its stored bytes (a decimal
                 // stored in 1 byte), and a compressed page's stored bytes say nothing of
                 // how many entries it holds. The page is prepared first, so the entries
                 // are allocated only for bytes that were really decompressed.
-                Decode::Converted(_) => page.prepare(bytes, context)?,
+                ValuesDecode::Converted(_) => page.prepare(bytes, context)?,
                 // Entries as wide as they are stored take no more than the page's
                 // decompressed size, which the scratch is sized by too.
-                Decode::Fixed(_)
-                | Decode::Bits
-                | Decode::Codes { .. }
-                | Decode::ByteArray { .. } => match page.pending().body.fetch(bytes) {
-                    Some(_) => None,
-                    None => Some(page.pending().body.missing_bytes()),
-                },
+                ValuesDecode::Fixed(_) | ValuesDecode::Bits | ValuesDecode::ByteArray { .. } => {
+                    match page.pending().body.fetch(bytes) {
+                        Some(_) => None,
+                        None => Some(page.pending().body.missing_bytes()),
+                    }
+                }
             };
             if let Some(stop) = stop {
                 return Ok(Some(stop));
@@ -451,6 +459,105 @@ fn decode_indices_into(
     Ok(None)
 }
 
+/// What a materialized read looks up for a dictionary-encoded page's indices, settled
+/// from the chunk's values when the page's header is parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DictionaryValues {
+    /// Entries of this width, as the dictionary holds them: stored values as they are,
+    /// or converted ones at the width the conversion made them.
+    Fixed(ValueWidth),
+    /// Byte arrays, as Arrow offsets and bytes.
+    ByteArray,
+}
+
+/// What one step writes for a dictionary-encoded page's indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DictionaryOutput {
+    /// The entries the indices name.
+    Values(DictionaryValues),
+    /// The indices themselves, as narrow unsigned codes.
+    Codes(CodesDecode),
+}
+
+impl DictionaryOutput {
+    /// The codes a read asked for, or else the page's values.
+    pub(super) const fn new(values: DictionaryValues, codes: Option<CodesDecode>) -> Self {
+        match codes {
+            Some(codes) => Self::Codes(codes),
+            None => Self::Values(values),
+        }
+    }
+}
+
+/// The decoder at the first index of `values`, the values section of a dictionary-encoded
+/// page with `levels`, and the size of the bit width ahead of the indices: one byte, or
+/// none when the page stores none.
+pub(super) fn begin_dictionary_indices(
+    values: &[u8],
+    levels: &PageLevels,
+) -> Result<(RleDecoder, u32), PageDecodeError> {
+    let (bit_width, prefix_size) = match (levels, values.first()) {
+        // A page of nothing but nulls reads no index, and may or may not store a bit
+        // width. A page with no values section has no index to read either, which its
+        // levels may yet contradict: this decoder then reports the end of its input at
+        // the first index asked for.
+        (PageLevels::AllNull, _) | (_, None) => (1, 0),
+        (PageLevels::AllValid | PageLevels::Mixed(_), Some(&bit_width)) => (bit_width, 1),
+    };
+    Ok((RleDecoder::new(bit_width)?, prefix_size))
+}
+
+/// Decodes one step's rows from `indices`, a dictionary-encoded page's indices, into
+/// `target`: the one `match` a dictionary step on what it writes.
+pub(super) fn decode_dictionary_step(
+    rle: &mut RleDecoder,
+    indices: &[u8],
+    dictionary: &DictionaryBuffer,
+    output: DictionaryOutput,
+    row_validity: RowValidity<'_>,
+    target: Target<'_>,
+) -> Result<Step, PageDecodeError> {
+    let row_count = target.row_count;
+    let valid_count = row_validity.valid_count(row_count);
+    match output {
+        DictionaryOutput::Values(DictionaryValues::Fixed(value_width)) => {
+            let dst = target.values;
+            decode_dict_fixed_rows(rle, indices, dictionary, value_width, row_validity, dst)?;
+            Ok(Step::whole(row_count, valid_count, dst.len()))
+        }
+        DictionaryOutput::Values(DictionaryValues::ByteArray) => {
+            let base_offset = target.base_offset;
+            decode_byte_array_rows(
+                row_validity,
+                target,
+                |dst_values, dense_offsets, dense_count| {
+                    decode_dict_byte_arrays(
+                        rle,
+                        indices,
+                        dictionary,
+                        dst_values,
+                        dense_offsets,
+                        base_offset,
+                        dense_count,
+                    )
+                },
+            )
+        }
+        DictionaryOutput::Codes(codes) => {
+            let dst = target.values;
+            decode_dict_code_rows(
+                rle,
+                indices,
+                codes.dictionary_value_count,
+                codes.code_width,
+                row_validity,
+                dst,
+            )?;
+            Ok(Step::whole(row_count, valid_count, dst.len()))
+        }
+    }
+}
+
 /// Decodes one step's fixed-width dictionary-encoded rows into `dst`, which holds exactly
 /// those rows.
 ///
@@ -459,7 +566,7 @@ fn decode_indices_into(
 /// carried by PLAIN steps too (`ActivePage::read` took 10.8 KiB of stack inlined, 2.6 KiB
 /// not; dictionary reads measured unchanged).
 #[inline(never)]
-pub(super) fn decode_dict_fixed_rows(
+fn decode_dict_fixed_rows(
     rle: &mut RleDecoder,
     rle_data: &[u8],
     dictionary: &DictionaryBuffer,
@@ -498,7 +605,7 @@ pub(super) fn decode_dict_fixed_rows(
 
 /// Decodes one step's dictionary indices as narrow codes (`u8`/`u16`/`u32`) into `dst`,
 /// which holds exactly those rows.
-pub(super) fn decode_dict_code_rows(
+fn decode_dict_code_rows(
     rle: &mut RleDecoder,
     rle_data: &[u8],
     dict_len: u32,
@@ -574,7 +681,7 @@ fn decode_dict_emit<E: DenseEmit>(
 /// value that did not fit if `dst_values` runs out of room.
 ///
 /// UTF-8 was validated once when the dictionary page was loaded, so none is checked here.
-pub(super) fn decode_dict_byte_arrays(
+fn decode_dict_byte_arrays(
     rle: &mut RleDecoder,
     rle_data: &[u8],
     dictionary: &DictionaryBuffer,

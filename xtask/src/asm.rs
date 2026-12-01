@@ -144,6 +144,14 @@ fn cap_lines(text: &str, max_lines: usize) -> (String, usize) {
 
 fn cargo_asm() -> Command {
     let mut command = cargo();
+    // Assembly is emitted for the library alone, which under LTO is code from LLVM's
+    // pre-link pipeline: no loop vectorization or unrolling, which run only once the
+    // final binary links. Without LTO the library takes the whole pipeline, so the
+    // assembly shows the loops vectorized as the measured binary has them. Inlining can
+    // still differ from that binary, across crates and within this one (the bench
+    // profile links with thin LTO over several codegen units): for a question of what
+    // was inlined, disassemble the binary `profile` builds.
+    command.env("CARGO_PROFILE_RELEASE_PROFILING_LTO", "false");
     command.args([
         "asm",
         "--locked",

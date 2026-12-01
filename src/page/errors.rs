@@ -4,7 +4,7 @@ use std::fmt;
 
 use thiserror::Error;
 
-use crate::metadata::CompressionCodec;
+use crate::metadata::{CompressionCodec, Encoding};
 use crate::thrift::ThriftError;
 
 /// The page header structure an error concerns, named as in `parquet.thrift`.
@@ -153,9 +153,23 @@ pub enum PageError {
     /// in a chunk of values that have no dictionary (`BOOLEAN`).
     #[error("a dictionary page appeared where the column chunk allows none")]
     UnexpectedDictionary,
-    /// A plain data page appeared in a chunk being read as dictionary codes.
-    #[error("a plain data page appeared in a chunk read as dictionary codes")]
+    /// A data page that is not dictionary-encoded appeared in a chunk being read as
+    /// dictionary codes.
+    #[error(
+        "a data page that is not dictionary-encoded appeared in a chunk read as dictionary \
+         codes"
+    )]
     DictionaryFallback,
+    /// A data page's values are in an encoding the format does not allow for the column's
+    /// physical type, such as `BYTE_STREAM_SPLIT` values in a `BOOLEAN` column.
+    #[error(
+        "a data page's values are in the encoding {encoding:?}, which the column's physical \
+         type does not allow"
+    )]
+    EncodingNotAllowed {
+        /// The encoding the page's header gives.
+        encoding: Encoding,
+    },
 }
 
 // Returned once per page. Keep it from growing unnoticed.

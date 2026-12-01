@@ -4,16 +4,16 @@
 //! Each entry is one file with one column, shaped to bring out one cost of reading a
 //! column chunk. Entries are added as the reader learns to read more: required and
 //! nullable flat fixed-width, `BOOLEAN`, `BYTE_ARRAY`, `INT96`, and decimal columns stored
-//! PLAIN or dictionary-encoded (`RLE_DICTIONARY`), V1 and V2 data pages, uncompressed or compressed with Snappy,
-//! Zstd, LZ4 raw, gzip, or Brotli, with or without per-page CRC-32 checksums, which is what
-//! `parkay::column` reads.
+//! PLAIN, dictionary-encoded (`RLE_DICTIONARY`), or `BYTE_STREAM_SPLIT`, V1 and V2 data
+//! pages, uncompressed or compressed with Snappy, Zstd, LZ4 raw, gzip, or Brotli, with or
+//! without per-page CRC-32 checksums, which is what `parkay::column` reads.
 
 use std::sync::Arc;
 
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::data_type::{
-    BoolType, ByteArray, ByteArrayType, DataType, FixedLenByteArray, FixedLenByteArrayType,
-    Int32Type, Int64Type, Int96, Int96Type,
+    BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FixedLenByteArray,
+    FixedLenByteArrayType, FloatType, Int32Type, Int64Type, Int96, Int96Type,
 };
 use parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
 use parquet::file::properties::{
@@ -251,7 +251,192 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     .chain(fixed_len_byte_array_column_fixtures())
     .chain(boolean_column_fixtures())
     .chain(conversion_column_fixtures())
+    .chain(byte_stream_split_column_fixtures())
+    .chain(delta_binary_packed_column_fixtures())
     .collect()
+}
+
+/// `DELTA_BINARY_PACKED` entries, uncompressed, each as many rows as fit in
+/// [`VALUES_SIZE`], in blocks of 128 values in 4 miniblocks as arrow-rs writes them. A
+/// PLAIN page of the same width is a copy, so `int32` (and every entry's `memcpy`) is the
+/// floor these are held to:
+/// - `int32_delta_sorted`, `int64_delta_sorted`: ascending ids and microsecond
+///   timestamps, each 1 to 16 (ids) or up to 1,024 (timestamps) above the last: narrow
+///   miniblocks of 4 to 10 bits.
+/// - `int32_delta`, `int64_delta`: the values of `int32`, which do not repeat or sort:
+///   miniblocks of 32 and 64 bits, whose unpacking is a widening copy.
+/// - `int32_delta_step`, `int64_delta_step`: values a constant step apart, miniblocks of
+///   bit width 0: the prefix sum alone.
+/// - `int64_delta_nullable_half`: the timestamps of `int64_delta_sorted`, optional, ~50%
+///   random nulls: blocks of dense values decoded onto the stack and spread, beside
+///   `int64_nullable_half`.
+fn delta_binary_packed_column_fixtures() -> [ColumnFixture; 7] {
+    [
+        fixture(
+            "int32_delta_sorted",
+            FixtureCodec::Uncompressed,
+            false,
+            || write_delta::<Int32Type>("int32", &int32_sorted_values(), None),
+        ),
+        fixture("int32_delta", FixtureCodec::Uncompressed, false, || {
+            write_delta::<Int32Type>("int32", &int32_values(), None)
+        }),
+        fixture(
+            "int32_delta_step",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let values: Vec<i32> = (0..VALUES_SIZE / 4)
+                    .map(|index| i32::try_from(index).unwrap_or(i32::MAX).wrapping_mul(7))
+                    .collect();
+                write_delta::<Int32Type>("int32", &values, None)
+            },
+        ),
+        fixture(
+            "int64_delta_sorted",
+            FixtureCodec::Uncompressed,
+            false,
+            || write_delta::<Int64Type>("int64", &int64_timestamp_values(), None),
+        ),
+        fixture("int64_delta", FixtureCodec::Uncompressed, false, || {
+            write_delta::<Int64Type>("int64", &int64_values(), None)
+        }),
+        fixture(
+            "int64_delta_step",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let values: Vec<i64> = (0..VALUES_SIZE / 8)
+                    .map(|index| 1_700_000_000_000_000 + 1_000 * i64::try_from(index).unwrap_or(0))
+                    .collect();
+                write_delta::<Int64Type>("int64", &values, None)
+            },
+        ),
+        fixture(
+            "int64_delta_nullable_half",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = null_mask(VALUES_SIZE / 8, 50);
+                write_delta::<Int64Type>("int64", &int64_timestamp_values(), Some(&def))
+            },
+        ),
+    ]
+}
+
+/// A `DELTA_BINARY_PACKED` file of `values`, declared `type_name`, required or with
+/// `def_levels`.
+fn write_delta<T: DataType>(
+    type_name: &str,
+    values: &[T::T],
+    def_levels: Option<&[i16]>,
+) -> Vec<u8> {
+    let repetition = if def_levels.is_some() {
+        "optional"
+    } else {
+        "required"
+    };
+    let properties = properties().set_encoding(Encoding::DELTA_BINARY_PACKED);
+    write::<T>(
+        &format!("{repetition} {type_name} a"),
+        values,
+        def_levels,
+        properties,
+    )
+}
+
+/// Ascending ids, each 1 to 16 above the last.
+fn int32_sorted_values() -> Vec<i32> {
+    lcg_sequence(VALUES_SIZE / 4, 0x2545_F491_4F6C_DD1D)
+        .scan(0_i32, |last, word| {
+            *last = last.wrapping_add(i32::from(u8::try_from(word % 16).unwrap_or(0)) + 1);
+            Some(*last)
+        })
+        .collect()
+}
+
+/// Ascending microsecond timestamps, each up to 1,024 above the last.
+fn int64_timestamp_values() -> Vec<i64> {
+    lcg_sequence(VALUES_SIZE / 8, 0x2545_F491_4F6C_DD1D)
+        .scan(1_700_000_000_000_000_i64, |last, word| {
+            *last += i64::from(u16::try_from(word % 1_025).unwrap_or(0));
+            Some(*last)
+        })
+        .collect()
+}
+
+/// `BYTE_STREAM_SPLIT` entries, uncompressed, of values that do not repeat, each as many
+/// rows as fit in [`VALUES_SIZE`]. A PLAIN page of the same width is a copy, so `int32`
+/// and `flba16` (and every entry's `memcpy`) are the floor these are held to:
+/// - `float_split`, `double_split`: required `FLOAT` and `DOUBLE`, the constant-width
+///   kernels of 4 and 8 bytes.
+/// - `float_split_nullable_half`: optional `FLOAT`, ~50% random nulls: blocks of dense
+///   values decoded onto the stack and spread, beside `int32_nullable_half`.
+/// - `flba16_split`, `flba2_split`: required `FIXED_LEN_BYTE_ARRAY(16)` (UUIDs) and
+///   `(2)` (float16), the constant-width kernels of 16 (two stages) and 2 bytes.
+fn byte_stream_split_column_fixtures() -> [ColumnFixture; 5] {
+    [
+        flba_fixture("float_split", 4, false, || {
+            write_split::<FloatType>("float", &float_values(), None)
+        }),
+        flba_fixture("double_split", 8, false, || {
+            write_split::<DoubleType>("double", &double_values(), None)
+        }),
+        flba_fixture("float_split_nullable_half", 4, false, || {
+            let def = null_mask(VALUES_SIZE / 4, 50);
+            write_split::<FloatType>("float", &float_values(), Some(&def))
+        }),
+        flba_fixture("flba16_split", 16, false, || write_flba_split(16)),
+        flba_fixture("flba2_split", 2, false, || write_flba_split(2)),
+    ]
+}
+
+/// A `BYTE_STREAM_SPLIT` file of `values`, declared `type_name`, required or with
+/// `def_levels`.
+fn write_split<T: DataType>(
+    type_name: &str,
+    values: &[T::T],
+    def_levels: Option<&[i16]>,
+) -> Vec<u8> {
+    let repetition = if def_levels.is_some() {
+        "optional"
+    } else {
+        "required"
+    };
+    let properties = properties().set_encoding(Encoding::BYTE_STREAM_SPLIT);
+    write::<T>(
+        &format!("{repetition} {type_name} a"),
+        values,
+        def_levels,
+        properties,
+    )
+}
+
+/// A required `BYTE_STREAM_SPLIT` file of `width`-byte rows that do not repeat, as many
+/// as fit in [`VALUES_SIZE`].
+fn write_flba_split(width: usize) -> Vec<u8> {
+    let count = VALUES_SIZE / width;
+    let bytes: Vec<u8> = sequence(count * width / 8 + 1).flatten().collect();
+    let values: Vec<FixedLenByteArray> = bytes
+        .chunks_exact(width)
+        .take(count)
+        .map(|value| FixedLenByteArray::from(ByteArray::from(value.to_vec())))
+        .collect();
+    write_split::<FixedLenByteArrayType>(&format!("fixed_len_byte_array({width})"), &values, None)
+}
+
+fn float_values() -> Vec<f32> {
+    int32_values()
+        .into_iter()
+        .map(|value| f32::from_bits(value.cast_unsigned()))
+        .collect()
+}
+
+fn double_values() -> Vec<f64> {
+    int64_values()
+        .into_iter()
+        .map(|value| f64::from_bits(value.cast_unsigned()))
+        .collect()
 }
 
 /// Entries whose output form differs from how they are stored, PLAIN uncompressed unless
@@ -418,12 +603,70 @@ const BOOL_ROW_COUNT: usize = VALUES_SIZE;
 ///   worst for a per-row loop.
 /// - `bool_nullable_sparse`: optional, ~1% nulls. Most 56-row windows have a null, so
 ///   a deposit cannot fall back on copying whole words.
-fn boolean_column_fixtures() -> [ColumnFixture; 3] {
+///
+/// And `RLE` in version 2 pages, as arrow-rs writes booleans by default, of the same
+/// page size:
+/// - `bool_rle`: required random values, so every run is bit-packed. The hybrid decoder's
+///   copy of bit-packed runs into the bitmap, against `bool`'s copy of PLAIN bits.
+/// - `bool_rle_runs`: required runs of 1 to 256 of one value, so most of the values are
+///   in repeated runs. The decoder's fills.
+/// - `bool_rle_nullable_half`: optional random values, ~50% random nulls. A block of
+///   dense bits decoded onto the stack and deposited, against `bool_nullable_half`.
+fn boolean_column_fixtures() -> [ColumnFixture; 6] {
     [
         bool_fixture("bool", || write_bool(None)),
         bool_fixture("bool_nullable_half", || write_bool(Some(50))),
         bool_fixture("bool_nullable_sparse", || write_bool(Some(1))),
+        bool_fixture("bool_rle", || write_bool_rle(&random_bools(), None)),
+        bool_fixture("bool_rle_runs", || write_bool_rle(&run_bools(), None)),
+        bool_fixture("bool_rle_nullable_half", || {
+            write_bool_rle(&random_bools(), Some(50))
+        }),
     ]
+}
+
+/// [`BOOL_ROW_COUNT`] random `BOOLEAN` values.
+fn random_bools() -> Vec<bool> {
+    sequence(BOOL_ROW_COUNT / 64)
+        .flat_map(|word| {
+            let word = u64::from_le_bytes(word);
+            (0..64).map(move |bit| (word >> bit) & 1 == 1)
+        })
+        .collect()
+}
+
+/// [`BOOL_ROW_COUNT`] `BOOLEAN` values in runs of 1 to 256 of one value, alternating.
+fn run_bools() -> Vec<bool> {
+    let mut values = Vec::with_capacity(BOOL_ROW_COUNT);
+    let mut value = false;
+    for word in sequence(BOOL_ROW_COUNT) {
+        if values.len() == BOOL_ROW_COUNT {
+            break;
+        }
+        let run = usize::from(word[0]) + 1;
+        values.extend(std::iter::repeat_n(
+            value,
+            run.min(BOOL_ROW_COUNT - values.len()),
+        ));
+        value = !value;
+    }
+    values
+}
+
+/// A file of `values` as `RLE` `BOOLEAN` rows in version 2 pages, required or with
+/// `null_percent` nulls.
+fn write_bool_rle(values: &[bool], null_percent: Option<u8>) -> Vec<u8> {
+    let properties = properties()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_encoding(Encoding::RLE)
+        .set_write_batch_size(1001);
+    match null_percent {
+        Some(null_percent) => {
+            let def = null_mask(BOOL_ROW_COUNT, null_percent);
+            write::<BoolType>("optional boolean a", values, Some(&def), properties)
+        }
+        None => write::<BoolType>("required boolean a", values, None, properties),
+    }
 }
 
 fn bool_fixture(name: &'static str, write: fn() -> Vec<u8>) -> ColumnFixture {
@@ -441,12 +684,7 @@ fn bool_fixture(name: &'static str, write: fn() -> Vec<u8>) -> ColumnFixture {
 /// A file of [`BOOL_ROW_COUNT`] random `BOOLEAN` rows, required or with `null_percent`
 /// nulls.
 fn write_bool(null_percent: Option<u8>) -> Vec<u8> {
-    let values: Vec<bool> = sequence(BOOL_ROW_COUNT / 64)
-        .flat_map(|word| {
-            let word = u64::from_le_bytes(word);
-            (0..64).map(move |bit| (word >> bit) & 1 == 1)
-        })
-        .collect();
+    let values = random_bools();
     let properties = properties().set_write_batch_size(1001);
     match null_percent {
         Some(null_percent) => {

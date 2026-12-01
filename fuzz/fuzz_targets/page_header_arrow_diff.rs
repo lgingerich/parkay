@@ -245,6 +245,16 @@ fuzz_target!(|data: &[u8]| {
     {
         return;
     }
+    // arrow-rs 60.2 adds a V2 page's two level sizes as `i32` before checking them
+    // (`serialized_reader.rs`, `decode_page`), which overflows, and panics with overflow
+    // checks on, when their sum passes `i32::MAX`. Parkay adds them checked and rejects
+    // such a page, so there is nothing to compare.
+    if let PageKind::DataV2(page) = header.kind
+        && u64::from(page.definition_levels_size) + u64::from(page.repetition_levels_size)
+            > u64::from(i32::MAX.unsigned_abs())
+    {
+        return;
+    }
 
     compare_with_arrow(data, header, header_size);
 });

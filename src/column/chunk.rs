@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 
 use super::errors::{ChunkError, Unsupported};
+use crate::kernel::DeltaValueType;
 use crate::metadata::{Encodings, Location, LogicalType, Node, PhysicalType};
 use crate::page::Codec;
 
@@ -200,8 +201,8 @@ impl Conversion {
 /// What a read writes for a chunk's values: the stored form as it is, or a conversion of
 /// it.
 ///
-/// The output form callers see is [`Chunk::values_layout`]; inside a read it is `Decode`
-/// (`Decode::of_values` in `page.rs`), whose layout the reader slices buffers by. Both are
+/// The output form callers see is [`Chunk::values_layout`]; inside a read it is
+/// `ValuesDecode` (in `page.rs`), whose layout the reader slices buffers by. Both are
 /// derived from this alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ValueForm {
@@ -327,6 +328,25 @@ impl Chunk {
     /// How this chunk's values are stored, and what a read writes for them.
     pub(super) const fn value_form(&self) -> ValueForm {
         self.value_form
+    }
+
+    /// The values a `DELTA_BINARY_PACKED` page of this chunk holds, or `None` when its
+    /// type does not allow the encoding: the format allows it for `INT32` and `INT64`.
+    ///
+    /// Every other encoding a type restricts is settled by the chunk's value form alone.
+    /// This one is not: a stored width of 4 bytes is an `INT32` or a `FLOAT`. It is
+    /// chosen here from the type, so that nothing past the chunk looks at a type again.
+    pub(super) const fn delta_binary_packed(&self) -> Option<DeltaValueType> {
+        match self.physical_type {
+            PhysicalType::Int32 => Some(DeltaValueType::Int32),
+            PhysicalType::Int64 => Some(DeltaValueType::Int64),
+            PhysicalType::Boolean
+            | PhysicalType::Int96
+            | PhysicalType::Float
+            | PhysicalType::Double
+            | PhysicalType::ByteArray
+            | PhysicalType::FixedLenByteArray => None,
+        }
     }
 
     /// Whether this chunk is optional (`definition_level_max == 1`).

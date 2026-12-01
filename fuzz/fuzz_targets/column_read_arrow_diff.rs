@@ -2,10 +2,13 @@
 //! - Never panics on arbitrary bytes.
 //! - Verifies internal consistency between materialized `read`, `skip`, and
 //!   `read_dictionary` + dictionary-codes `read`.
-//! - When both Parkay and arrow-rs decode a supported flat column chunk, verifies exact
-//!   row-by-row validity and raw-byte value equality, with arrow-rs's values converted as
-//!   its array readers convert them for `INT96` (nanoseconds) and byte-array decimals
-//!   (16- or 32-byte integers).
+//! - When both Parkay and arrow-rs decode a supported flat column chunk (`PLAIN`,
+//!   dictionary-encoded, `BYTE_STREAM_SPLIT`, `DELTA_BINARY_PACKED`, and `RLE` boolean
+//!   pages; not a nullable chunk with `BIT_PACKED` levels, which the two read in opposite
+//!   bit orders), verifies
+//!   exact row-by-row validity and raw-byte value equality, with arrow-rs's values
+//!   converted as its array readers convert them for `INT96` (nanoseconds) and
+//!   byte-array decimals (16- or 32-byte integers).
 
 #![no_main]
 
@@ -19,9 +22,9 @@ use parkay::column::{
     ValuesLayout,
 };
 use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, LogicalType, Opened, PhysicalType, Request, open,
+    ChunkFacts, ChunkSlot, Columns, Encoding, LogicalType, Opened, PhysicalType, Request, open,
 };
-use parkay::page::page_header_decode;
+use parkay::page::{PageKind, page_header_decode};
 use parkay::thrift::{CompactReader, ElementType};
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
 use parquet::data_type::{
@@ -952,8 +955,20 @@ fn smoke_huge_chunk(
 /// Whether every page header in `fetched` satisfies the Thrift rules arrow-rs assumes
 /// (ascending field ids, schema wire types, no bool lists/maps). arrow-rs ignores wire
 /// types on known fields and can lose sync on mutated headers where Parkay skips them.
-fn chunk_pages_arrow_comparable(fetched: &[u8]) -> bool {
+///
+/// A nullable chunk's V1 page with deprecated `BIT_PACKED` definition levels is not
+/// comparable either: Parkay reads each level byte from its most significant bit down,
+/// as the format and parquet-java's packer have it, and arrow-rs from its least (its
+/// `BitReader`), and slices the levels without checking the page holds them.
+///
+/// Nor is a dictionary-encoded data page that holds no values, one of no rows or of
+/// nothing but nulls by `validity`, what Parkay read of the chunk's rows: Parkay reads no
+/// index of such a page, whatever bytes its values section holds, and arrow-rs reads the
+/// first run header of every page's indices when it starts the page, and panics in
+/// `BitReader::get_vlq_int` (parquet 60.2) on one longer than 9 bytes.
+fn chunk_pages_arrow_comparable(fetched: &[u8], nullable: bool, validity: &[bool]) -> bool {
     let mut pos = 0usize;
+    let mut row = 0usize;
     while pos < fetched.len() {
         let slice = &fetched[pos..];
         let Ok((header, header_size)) = page_header_decode(slice) else {
@@ -965,6 +980,29 @@ fn chunk_pages_arrow_comparable(fetched: &[u8]) -> bool {
             || common::walk(&mut CompactReader::new(slice, 0), ElementType::Struct, 0).is_none()
         {
             return false;
+        }
+        if let PageKind::Data(page) = &header.kind
+            && nullable
+            && page.definition_level_encoding == Encoding::BitPacked
+        {
+            return false;
+        }
+        let data_page = match &header.kind {
+            PageKind::Data(page) => Some((page.value_count, page.encoding)),
+            PageKind::DataV2(page) => Some((page.value_count, page.encoding)),
+            PageKind::Dictionary(_) | PageKind::Index => None,
+        };
+        if let Some((value_count, encoding)) = data_page {
+            let row_end = row.saturating_add(value_count as usize);
+            let page_rows = validity.get(row..row_end).unwrap_or(&[]);
+            let is_dictionary_encoded = matches!(
+                encoding,
+                Encoding::RleDictionary | Encoding::PlainDictionary
+            );
+            if is_dictionary_encoded && !page_rows.contains(&true) {
+                return false;
+            }
+            row = row_end;
         }
         let step = (header_size as usize).saturating_add(header.compressed_size as usize);
         if step == 0 || pos.saturating_add(step) > fetched.len() {
@@ -1092,7 +1130,8 @@ fuzz_target!(|data: &[u8]| {
         let Some(fetched) = data.get(start..end) else {
             continue;
         };
-        if !chunk_pages_arrow_comparable(fetched) {
+        let nullable = chunk.definition_level_max() > 0;
+        if !chunk_pages_arrow_comparable(fetched, nullable, &parkay_col.validity) {
             continue;
         }
         let Some(arrow_chunk) = arrow

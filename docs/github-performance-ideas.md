@@ -583,6 +583,14 @@ with validity attached in rows: one of the two definitions
   as floats, so the kernel needs widths 4 and 8 and an arbitrary width.
   ([parquet-format#229][pqfmt-229])
 
+  *Outcome (Step 3b).* No explicit SIMD was needed for 2, 4, and 8 bytes: one
+  scalar loop over `[[u8; W]]` with a byte store a stream compiles to NEON's
+  interleaving stores and table shuffles, 1.09x to 1.32x arrow-rs. 16 bytes
+  is decoded in two stages (words, then their interleaving), -73.8% against
+  the run-time-width kernel; the same two stages at 8 bytes were +118.9%
+  slower and rejected. Other widths take a blocked run-time-width loop
+  (`docs/perf/column-read.md`, "`BYTE_STREAM_SPLIT`").
+
 - **DELTA_BINARY_PACKED.** Doris computes the prefix sum in registers, with a
   carry from one vector to the next. Trino unpacks into the output, then sums
   in the output's own width, so narrow types wrap as they should. Its
@@ -605,6 +613,17 @@ with validity attached in rows: one of the two definitions
   sink is the generic consumer design.md decided against. What it shows is
   only that a constant miniblock deserves its own path, and in Parkay's shape
   that path is a run the column reader handles.
+
+  *Outcome (Step 3b).* Adopted: sums in the values' own width (wrapping, with
+  tests), width-0 miniblocks filled without unpacking and skipped in O(1),
+  skips that sum packed deltas without writing values, and miniblock widths
+  read from the stream as reached (nothing kept per block). The prefix sum is
+  scalar, blocked by 8-value groups so the carried chain is one add a group
+  (-5.0% to -28.2%), after removing per-miniblock divisions and zeroing
+  (-18.7% to -33.7%): 1.29x to 3.07x arrow-rs, `INT32` about 6.7 and `INT64`
+  about 3 times the copy floor. Not taken: fusing unpacking and summing per
+  bit width, about 100 monomorphized functions, which needs sign-off
+  (`docs/perf/column-read.md`, "`DELTA_BINARY_PACKED`").
 
 - **DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY.** When skipping
   DELTA_BYTE_ARRAY values, Trino walks the suffixes backwards and copies only

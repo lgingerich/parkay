@@ -1,9 +1,12 @@
 //! Page header validation, V1 nullable body framing, and definition-level classification.
 
-use super::chunk::StoredForm;
+use super::byte_stream_split::SplitValues;
+use super::chunk::{Conversion, StoredForm};
+use super::dictionary::DictionaryValues;
 use super::errors::{PageDecodeError, ReadError, Unsupported};
-use super::page::{PendingPage, StoredBody};
-use crate::kernel::{BitRleDecoder, PageLevels};
+use super::page::ValuesDecode;
+use super::prepare::{PendingPage, StoredBody};
+use crate::kernel::{BitRleDecoder, DeltaValueType, PageLevels};
 use crate::metadata::Encoding;
 use crate::page::header::{PageHeader, PageKind};
 use crate::page::{Codec, PageError};
@@ -14,8 +17,18 @@ pub(super) enum PageEncoding {
     /// PLAIN encoding (little-endian fixed-width or length-prefixed `BYTE_ARRAY`).
     Plain,
     /// Dictionary-encoded indices (`RLE_DICTIONARY` or legacy `PLAIN_DICTIONARY`):
-    /// 1-byte `bit_width` followed by RLE/bit-packed hybrid indices.
-    Dictionary,
+    /// 1-byte `bit_width` followed by RLE/bit-packed hybrid indices. Every chunk but one
+    /// of bits may have a dictionary.
+    Dictionary(DictionaryValues),
+    /// `BYTE_STREAM_SPLIT` values: as many streams as a stored value has bytes, stream
+    /// `j` holding byte `j` of every value. Only fixed-width values are stored so.
+    ByteStreamSplit(SplitValues),
+    /// `DELTA_BINARY_PACKED` `INT32` or `INT64` values: a header, then blocks of
+    /// bit-packed deltas.
+    DeltaBinaryPacked(DeltaValueType),
+    /// `RLE` `BOOLEAN` values: a 4-byte little-endian length, then an RLE/bit-packed
+    /// hybrid stream of bit width 1.
+    RleBoolean,
 }
 
 /// How a data page's body is laid out on disk.
@@ -27,10 +40,19 @@ pub(super) enum PageFormat {
     /// Nullable V1 data page: decompressed body starts with a 4-byte little-endian
     /// definition-levels length prefix, followed by RLE levels and dense values.
     V1Nullable,
-    /// Nullable V2 data page: body starts with `def_levels_size` uncompressed bytes of
-    /// RLE definition levels (no length prefix), followed by dense values (which may be
-    /// compressed independently).
-    V2Nullable { def_levels_size: u32 },
+    /// Nullable V1 data page whose definition levels are in the deprecated `BIT_PACKED`
+    /// encoding: the decompressed body starts with one bit a row, packed from the most
+    /// significant bit of each byte down, in whole bytes and with no length prefix,
+    /// followed by dense values.
+    V1BitPackedNullable,
+    /// Nullable V2 data page: body starts with `rep_levels_size` uncompressed bytes of
+    /// repetition levels, passed over, then `def_levels_size` of RLE definition levels
+    /// (no length prefix), followed by dense values (which may be compressed
+    /// independently).
+    V2Nullable {
+        rep_levels_size: u32,
+        def_levels_size: u32,
+    },
 }
 
 /// What every page of a chunk shares.
@@ -39,6 +61,13 @@ pub(super) struct ChunkShape {
     /// How the chunk's PLAIN and dictionary pages store a value. A page's sizes are its
     /// stored values', whatever a read converts them to.
     pub(super) stored_form: StoredForm,
+    /// What a materialized read writes for the chunk's values. Which encodings a page of
+    /// the chunk may use, and what each decodes to, follow from it.
+    pub(super) values_decode: ValuesDecode,
+    /// The values a `DELTA_BINARY_PACKED` page of the chunk holds, or `None` when the
+    /// chunk's type does not allow the encoding. It is the one encoding the values alone
+    /// do not settle: 4 stored bytes are an `INT32`, which allows it, or a `FLOAT`.
+    pub(super) delta_binary_packed: Option<DeltaValueType>,
     /// Whether the chunk is optional (`definition_level_max == 1`).
     pub(super) nullable: bool,
     /// How the chunk's pages are compressed, or `None` when they are stored as they are.
@@ -61,7 +90,7 @@ pub(super) enum ParsedHeader {
 ///
 /// For dictionary data pages with non-null values, `values_start` points to the byte
 /// immediately after the 1-byte `bit_width` prefix, so `slices(buf).1` is the RLE
-/// indices payload directly.
+/// indices payload directly; likewise past the 4-byte length of `RLE` boolean values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PageLayout {
     pub(super) levels_start: u32,
@@ -110,47 +139,55 @@ pub(super) fn parse_page_header(
             other => return Err(unsupported(Unsupported::Encoding(other))),
         },
         PageKind::Data(page) => {
-            if !shape.nullable {
-                (
-                    page.value_count,
-                    page.encoding,
-                    shape.codec,
-                    PageFormat::Required,
-                )
-            } else if page.value_count > 0 && page.definition_level_encoding != Encoding::Rle {
-                return Err(unsupported(Unsupported::Encoding(
-                    page.definition_level_encoding,
-                )));
+            // A required column's page has no level bytes, whatever encoding its header
+            // gives them (old parquet-mr files say `BIT_PACKED`).
+            let format = if shape.nullable {
+                match page.definition_level_encoding {
+                    Encoding::Rle => PageFormat::V1Nullable,
+                    Encoding::BitPacked => PageFormat::V1BitPackedNullable,
+                    // A page of no rows reads no levels.
+                    other => {
+                        if page.value_count > 0 {
+                            return Err(unsupported(Unsupported::Encoding(other)));
+                        }
+                        PageFormat::V1Nullable
+                    }
+                }
             } else {
-                (
-                    page.value_count,
-                    page.encoding,
-                    shape.codec,
-                    PageFormat::V1Nullable,
-                )
-            }
+                PageFormat::Required
+            };
+            (page.value_count, page.encoding, shape.codec, format)
         }
         PageKind::DataV2(page) => {
-            // Note: a flat column's page with repetition levels is turned away here. One
-            // writer stores 2 bytes of them (an empty run of bit width 0), in
-            // parquet-testing's `rle_boolean_encoding.parquet`, which arrow-rs reads by
-            // passing over them. Accepting it means a levels offset in both page formats;
-            // it is worth doing with `RLE` booleans (Step 3b), which that file holds.
+            let rep_levels_size = page.repetition_levels_size;
+            let def_levels_size = page.definition_levels_size;
             let format = if shape.nullable {
-                if page.repetition_levels_size != 0
+                // A flat column has no repetition levels, but one writer stores 2 bytes
+                // of them anyway (an empty run of bit width 0, in parquet-testing's
+                // `rle_boolean_encoding.parquet`), which arrow-rs passes over. So does
+                // this, once they and the definition levels after them are found to fit
+                // the page.
+                let fits_page = |levels_size: u32| {
+                    levels_size <= header.compressed_size && levels_size <= header.uncompressed_size
+                };
+                let levels_size = rep_levels_size.checked_add(def_levels_size);
+                if !levels_size.is_some_and(fits_page)
                     || page.row_count != page.value_count
                     || page.null_count > page.value_count
-                    || page.definition_levels_size > header.compressed_size
-                    || page.definition_levels_size > header.uncompressed_size
                 {
                     return Err(page_error(PageError::LevelsInvalid));
                 }
                 PageFormat::V2Nullable {
-                    def_levels_size: page.definition_levels_size,
+                    rep_levels_size,
+                    def_levels_size,
                 }
             } else {
-                let levels_size =
-                    page.definition_levels_size != 0 || page.repetition_levels_size != 0;
+                // Note: a required column's page must store no level bytes at all. The
+                // writer above would store 2 bytes of each kind in one, and no file from
+                // it with a required column is known. Passing over them would put a
+                // levels size on the format every required page has, on the path each of
+                // them takes; if such a file turns up, give it a format of its own.
+                let levels_size = def_levels_size != 0 || rep_levels_size != 0;
                 if levels_size || page.null_count != 0 || page.row_count != page.value_count {
                     return Err(page_error(PageError::LevelsInvalid));
                 }
@@ -165,17 +202,7 @@ pub(super) fn parse_page_header(
             (page.value_count, page.encoding, codec, format)
         }
     };
-    let encoding = match raw_encoding {
-        Encoding::Plain => PageEncoding::Plain,
-        Encoding::RleDictionary | Encoding::PlainDictionary => PageEncoding::Dictionary,
-        Encoding::Rle
-        | Encoding::BitPacked
-        | Encoding::DeltaBinaryPacked
-        | Encoding::DeltaLengthByteArray
-        | Encoding::DeltaByteArray
-        | Encoding::ByteStreamSplit
-        | Encoding::Alp => return Err(unsupported(Unsupported::Encoding(raw_encoding))),
-    };
+    let encoding = page_encoding(raw_encoding, shape, offset)?;
     let page = PendingPage {
         body,
         uncompressed_size: header.uncompressed_size,
@@ -189,6 +216,86 @@ pub(super) fn parse_page_header(
     } else {
         ParsedHeader::Data { value_count, page }
     })
+}
+
+/// How the page whose header, at file offset `offset`, gives `encoding` for its values is
+/// decoded in a chunk of `shape`, and what it decodes to.
+///
+/// This is the one place an encoding is held to the chunk's values: a page in an encoding
+/// they do not allow is malformed, and is turned away here, so every decode step past it
+/// is handed values its encoding holds.
+const fn page_encoding(
+    encoding: Encoding,
+    shape: ChunkShape,
+    offset: u64,
+) -> Result<PageEncoding, ReadError> {
+    let allowed = match encoding {
+        Encoding::Plain => Some(PageEncoding::Plain),
+        // The dictionary holds its entries as a read writes them, converted ones at the
+        // width the conversion made them. The format gives `BOOLEAN` no dictionary.
+        Encoding::RleDictionary | Encoding::PlainDictionary => match shape.values_decode {
+            ValuesDecode::Fixed(value_width) => Some(PageEncoding::Dictionary(
+                DictionaryValues::Fixed(value_width),
+            )),
+            ValuesDecode::Converted(conversion) => {
+                let value_width = conversion.output_width();
+                Some(PageEncoding::Dictionary(DictionaryValues::Fixed(
+                    value_width,
+                )))
+            }
+            ValuesDecode::ByteArray { .. } => {
+                Some(PageEncoding::Dictionary(DictionaryValues::ByteArray))
+            }
+            ValuesDecode::Bits => None,
+        },
+        // Every type whose values are fixed-width as a read writes them allows the
+        // encoding, and of the converted types a decimal in a `FIXED_LEN_BYTE_ARRAY`
+        // does; `INT96` does not.
+        Encoding::ByteStreamSplit => match shape.values_decode {
+            ValuesDecode::Fixed(value_width) => Some(PageEncoding::ByteStreamSplit(
+                SplitValues::AsStored(value_width),
+            )),
+            ValuesDecode::Converted(Conversion::DecimalFromFixed {
+                stored_width,
+                output,
+            }) => Some(PageEncoding::ByteStreamSplit(SplitValues::Decimal {
+                stored_width,
+                output,
+            })),
+            ValuesDecode::Converted(
+                Conversion::Int96ToNanoseconds | Conversion::DecimalFromByteArray { .. },
+            )
+            | ValuesDecode::Bits
+            | ValuesDecode::ByteArray { .. } => None,
+        },
+        Encoding::DeltaBinaryPacked => match shape.delta_binary_packed {
+            Some(value_type) => Some(PageEncoding::DeltaBinaryPacked(value_type)),
+            None => None,
+        },
+        // The one type that allows `RLE` values is `BOOLEAN`, the one type read as bits.
+        Encoding::Rle => match shape.values_decode {
+            ValuesDecode::Bits => Some(PageEncoding::RleBoolean),
+            ValuesDecode::Fixed(_)
+            | ValuesDecode::Converted(_)
+            | ValuesDecode::ByteArray { .. } => None,
+        },
+        Encoding::BitPacked
+        | Encoding::DeltaLengthByteArray
+        | Encoding::DeltaByteArray
+        | Encoding::Alp => {
+            return Err(ReadError::Unsupported {
+                offset,
+                feature: Unsupported::Encoding(encoding),
+            });
+        }
+    };
+    match allowed {
+        Some(page_encoding) => Ok(page_encoding),
+        None => Err(ReadError::Page {
+            offset,
+            source: PageError::EncodingNotAllowed { encoding },
+        }),
+    }
 }
 
 /// Checks what a header alone tells of a page's sizes: they agree when the page is
@@ -214,7 +321,9 @@ fn validate_header_sizes(
             page.encoding,
             header.uncompressed_size,
         ),
-        PageFormat::V1Nullable | PageFormat::V2Nullable { .. } => Ok(()),
+        PageFormat::V1Nullable
+        | PageFormat::V1BitPackedNullable
+        | PageFormat::V2Nullable { .. } => Ok(()),
     }
 }
 
@@ -241,28 +350,72 @@ pub(super) fn frame_v1_nullable_body(body: &[u8]) -> Result<PageLayout, PageErro
     })
 }
 
+/// Frames the decompressed body of a V1 nullable page of `value_count` rows whose
+/// definition levels are `BIT_PACKED`: one bit a row in whole bytes, with no length
+/// prefix, then the values.
+pub(super) fn frame_v1_bit_packed_body(
+    body: &[u8],
+    value_count: u32,
+) -> Result<PageLayout, PageError> {
+    let levels_size = value_count.div_ceil(8);
+    let body_len = u32::try_from(body.len())
+        .ok()
+        .ok_or(PageError::LevelsInvalid)?;
+    if levels_size > body_len {
+        return Err(PageError::LevelsInvalid);
+    }
+    Ok(PageLayout {
+        levels_start: 0,
+        values_start: levels_size,
+        values_end: body_len,
+    })
+}
+
+/// How a nullable page's definition levels are encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LevelsEncoding {
+    /// An RLE/bit-packed hybrid stream of bit width 1.
+    Rle,
+    /// `BIT_PACKED` levels already put in the bit order of a hybrid stream's bit-packed
+    /// run: one bit a row, least significant bit first.
+    BitPackedReversed,
+}
+
 /// Classifies a nullable page's definition levels and checks its `values_size` bytes of
 /// values against them.
 pub(super) fn classify_levels(
     levels: &[u8],
+    levels_encoding: LevelsEncoding,
     values_size: u32,
     value_count: u32,
     stored_form: StoredForm,
     encoding: PageEncoding,
 ) -> Result<PageLevels, PageDecodeError> {
-    let levels = BitRleDecoder::classify(levels, value_count)?;
+    let levels = match levels_encoding {
+        LevelsEncoding::Rle => BitRleDecoder::classify(levels, value_count)?,
+        LevelsEncoding::BitPackedReversed => {
+            BitRleDecoder::classify_bit_packed(levels, value_count)?
+        }
+    };
     check_values_size(&levels, value_count, stored_form, encoding, values_size)?;
     Ok(levels)
 }
 
 /// Checks that `values_size` bytes can hold the values of a page of `value_count` rows
-/// with `levels`.
+/// with `levels`, for the encodings whose size the count of values gives.
 ///
 /// Every row of an all-valid page has a value, so its PLAIN fixed-width values and bits
 /// fill it exactly and its byte arrays take at least their length prefixes. An all-null
 /// PLAIN page has no values. A page that mixes the two holds no more fixed-width values
 /// or bits than rows, and its exact size is checked as its rows are decoded. A
 /// dictionary-encoded page with a value to look up holds at least its indices' bit width.
+/// `BYTE_STREAM_SPLIT` values take the bytes PLAIN ones of their width do, only
+/// reordered, so they are checked alike: a mixed page's whole values are its streams'
+/// length, and its levels are held to that count as its rows are decoded.
+///
+/// `DELTA_BINARY_PACKED` and `RLE` values are streams of no size their count gives. Each
+/// is checked by its own cursor: what its header or length prefix says when the page is
+/// prepared, and its end at the page's last row.
 fn check_values_size(
     levels: &PageLevels,
     value_count: u32,
@@ -276,11 +429,15 @@ fn check_values_size(
         found: values_size,
     };
     let is_all_valid = matches!(levels, PageLevels::AllValid);
-    if encoding == PageEncoding::Dictionary {
-        if is_all_valid && value_count > 0 && values_size == 0 {
-            return Err(values_size_error(value_count, 1));
+    match encoding {
+        PageEncoding::Dictionary(_) => {
+            if is_all_valid && value_count > 0 && values_size == 0 {
+                return Err(values_size_error(value_count, 1));
+            }
+            return Ok(());
         }
-        return Ok(());
+        PageEncoding::DeltaBinaryPacked(_) | PageEncoding::RleBoolean => return Ok(()),
+        PageEncoding::Plain | PageEncoding::ByteStreamSplit(_) => {}
     }
     match (levels, stored_form) {
         (PageLevels::AllNull, _) => {

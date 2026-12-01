@@ -118,7 +118,6 @@ fn a_reader_with_no_chunk_begun_is_at_the_end_of_one() {
 #[test]
 fn what_is_not_read_yet_is_reported_as_unsupported() {
     let plain = || properties(Compression::UNCOMPRESSED);
-    let values = [int32_values(100, 16)];
     let chunk_error = |file: &[u8]| chunk_of(&open_file(file), 0).unwrap_err();
     let repeated = write_file("repeated int32 a", &[Vec::<i32>::new()], plain());
     assert_eq!(
@@ -135,15 +134,16 @@ fn what_is_not_read_yet_is_reported_as_unsupported() {
         chunk_error(&nested_optional),
         ChunkError::Unsupported(Unsupported::Nested)
     );
-    // An unsupported page encoding (DELTA_BINARY_PACKED) is found when its page is reached.
-    let delta = plain().set_encoding(parquet::basic::Encoding::DELTA_BINARY_PACKED);
-    let delta = write_file("required int32 a", &values, delta);
+    // An unsupported page encoding (DELTA_LENGTH_BYTE_ARRAY) is found when its page is
+    // reached.
+    let delta = plain().set_encoding(parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY);
+    let delta = write_file("required binary a", &[variable_utf8_values(100, 16)], delta);
     let chunk = chunk_of(&open_file(&delta), 0).unwrap();
     assert_eq!(
-        read_chunk(&delta, &chunk, 10),
+        read_byte_array_chunk(&delta, &chunk, 10, 1 << 16, ReadOptions::new()),
         Err(ReadError::Unsupported {
             offset: chunk.byte_range().start,
-            feature: Unsupported::Encoding(parkay::metadata::Encoding::DeltaBinaryPacked),
+            feature: Unsupported::Encoding(parkay::metadata::Encoding::DeltaLengthByteArray),
         })
     );
 }

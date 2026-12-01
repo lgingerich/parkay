@@ -69,8 +69,8 @@ use parkay::metadata::{
 use parquet::column::page::Page;
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
 use parquet::data_type::{
-    BoolType, ByteArrayType, DataType, FixedLenByteArrayType, Int32Type, Int64Type, Int96,
-    Int96Type,
+    BoolType, ByteArrayType, DataType, DoubleType, FixedLenByteArrayType, FloatType, Int32Type,
+    Int64Type, Int96, Int96Type,
 };
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
@@ -797,6 +797,8 @@ fn bench_arrow_read_any(b: &mut criterion::Bencher<'_>, case: &Case<'_>, batch_r
         }
         (PhysicalType::Int32, _) => bench_arrow_read::<Int32Type>(b, case, batch_row_count),
         (PhysicalType::Int64, _) => bench_arrow_read::<Int64Type>(b, case, batch_row_count),
+        (PhysicalType::Float, _) => bench_arrow_read::<FloatType>(b, case, batch_row_count),
+        (PhysicalType::Double, _) => bench_arrow_read::<DoubleType>(b, case, batch_row_count),
         (PhysicalType::Int96, _) => {
             bench_arrow_read_converted::<Int96Type, i64>(b, case, batch_row_count, Int96::to_nanos);
         }
@@ -819,7 +821,6 @@ fn bench_arrow_read_any(b: &mut criterion::Bencher<'_>, case: &Case<'_>, batch_r
                 |value| arrow_decimal128(value.data()),
             );
         }
-        other => panic!("unexpected benchmark physical type {other:?}"),
     }
 }
 

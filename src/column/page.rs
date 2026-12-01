@@ -1,134 +1,50 @@
-//! One data page: its stored body, preparing it once, and decoding or passing over its
-//! rows.
+//! One data page: decoding or passing over its rows once it is prepared (`prepare.rs`),
+//! and the page a reader is in.
 
+use super::byte_stream_split::SplitCursor;
 use super::chunk::{CodeWidth, Conversion, StoredForm, ValueForm, ValueWidth, ValuesLayout};
-use super::conversion::decode_plain_converted_rows;
+use super::delta_binary_packed::DeltaCursor;
 use super::dictionary::{
-    DictionaryBuffer, decode_dict_byte_arrays, decode_dict_code_rows, decode_dict_fixed_rows,
+    DictionaryBuffer, DictionaryOutput, DictionaryValues, begin_dictionary_indices,
+    decode_dictionary_step,
 };
 use super::errors::{PageDecodeError, ReadError};
-use super::framing::{
-    PageEncoding, PageFormat, PageLayout, classify_levels, frame_v1_nullable_body,
-};
+use super::framing::{PageEncoding, PageFormat, PageLayout};
 use super::output::{ChunkBytes, Stopped};
 use super::plain::{
-    advance_plain_bits, advance_plain_fixed_values, decode_plain_bit_rows,
-    decode_plain_dense_byte_arrays, decode_plain_fixed_rows, truncated_byte_arrays,
-    values_size_error,
+    advance_plain_bits, advance_plain_fixed_values, check_plain_page_end, decode_plain_step,
+    truncated_byte_arrays,
 };
+use super::prepare::{PendingPage, PrepareContext, Prepared};
+use super::rle_boolean::RleBooleanCursor;
 use crate::kernel::{
-    BitsMut, ByteArrayTruncated, PageLevels, RleDecoder, ValidityWindow, fill_bits, fill_offsets,
+    ByteArrayTruncated, PageLevels, RleDecoder, ValidityWindow, fill_bits, fill_offsets,
     skip_plain_byte_arrays, spread_offsets_in_place,
 };
-use crate::page::{Codec, Codecs, PageError, verify_checksum};
 
-/// Where a page's stored body is in the file, and the checksum it must match.
+/// What a materialized read writes for a chunk's values, chosen once when the chunk
+/// begins: its PLAIN pages, the dictionary page among them, are decoded by it, and the
+/// header of every other page is resolved against it (`parse_page_header`), so a decode
+/// step is never handed an encoding the chunk's values do not allow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct StoredBody {
-    /// Offset in the file of the page's header, for error reporting.
-    pub(super) page_offset: u64,
-    /// Offset in the file of the body.
-    pub(super) offset: u64,
-    /// Stored byte length of the body (`header.compressed_size`).
-    pub(super) size: u32,
-    /// The CRC-32 the stored body must match, when the header has one and verification is
-    /// on.
-    pub(super) crc: Option<u32>,
-}
-
-impl StoredBody {
-    /// The [`Stopped::MissingBytes`] range that holds the body.
-    pub(super) const fn missing_bytes(self) -> Stopped {
-        Stopped::MissingBytes {
-            start: self.offset,
-            end: self.offset + self.size as u64,
-        }
-    }
-
-    /// The stored body, or `None` when `bytes` does not hold all of it.
-    pub(super) fn fetch(self, bytes: ChunkBytes<'_>) -> Option<&[u8]> {
-        bytes.from(self.offset).get(..self.size as usize)
-    }
-
-    /// The stored body with its checksum verified, or `Ok(None)` when `bytes` does not
-    /// hold all of it.
-    pub(super) fn fetch_and_verify(
-        self,
-        bytes: ChunkBytes<'_>,
-    ) -> Result<Option<&[u8]>, ReadError> {
-        let Some(body) = self.fetch(bytes) else {
-            return Ok(None);
-        };
-        if let Some(expected) = self.crc {
-            verify_checksum(body, expected).map_err(|source| ReadError::Page {
-                offset: self.page_offset,
-                source,
-            })?;
-        }
-        Ok(Some(body))
-    }
-}
-
-/// What a chunk's pages share, and the reader's reusable buffers for preparing one.
-pub(super) struct PrepareContext<'a> {
-    /// How the chunk's PLAIN pages store a value.
-    pub(super) stored_form: StoredForm,
-    pub(super) codecs: &'a mut Codecs,
-    pub(super) scratch: &'a mut Vec<u8>,
-}
-
-/// Decompresses `src` into exactly `dst`.
-///
-/// A section with no bytes on either side is left alone: codecs reject empty input, and a
-/// page of nothing but nulls stores no values.
-pub(super) fn decompress_section(
-    codecs: &mut Codecs,
-    codec: Codec,
-    src: &[u8],
-    dst: &mut [u8],
-) -> Result<(), PageError> {
-    if src.is_empty() && dst.is_empty() {
-        return Ok(());
-    }
-    codecs.decompress(codec, src, dst)
-}
-
-/// Ensures `scratch` is at least `size` bytes long and returns `&mut scratch[..size]`.
-pub(super) fn ensure_scratch(scratch: &mut Vec<u8>, size: usize) -> &mut [u8] {
-    if scratch.len() < size {
-        scratch.resize(size, 0);
-    }
-    &mut scratch[..size]
-}
-
-/// What a read turns a page's values into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Decode {
-    /// Fixed-width values written as they are stored, PLAIN or looked up in the
-    /// dictionary.
+pub(super) enum ValuesDecode {
+    /// Fixed-width values written as they are stored.
     Fixed(ValueWidth),
-    /// Fixed-width values that PLAIN values are converted to. A dictionary is a PLAIN
+    /// Fixed-width values that stored values are converted to. A dictionary is a PLAIN
     /// page read once, so it holds its entries converted, and a dictionary-encoded page
     /// gathers them as it would stored ones.
     Converted(Conversion),
-    /// PLAIN one-bit values (`BOOLEAN`), as an Arrow bitmap.
+    /// One-bit values (`BOOLEAN`), as an Arrow bitmap.
     Bits,
-    /// The dictionary indices themselves, as narrow unsigned codes.
-    Codes {
-        /// Entries in the chunk's dictionary: every code must be below it.
-        dictionary_value_count: u32,
-        code_width: CodeWidth,
-    },
-    /// Byte arrays, PLAIN or looked up in the dictionary, as Arrow offsets and bytes.
+    /// Byte arrays, as Arrow offsets and bytes.
     ByteArray { validate_utf8: bool },
 }
 
-impl Decode {
-    /// How a materialized read decodes a chunk's values, and a dictionary page's in any
-    /// read: the output form `value_form` says, matching [`Chunk::values_layout`].
+impl ValuesDecode {
+    /// The output form `value_form` says, matching [`Chunk::values_layout`].
     ///
     /// [`Chunk::values_layout`]: super::Chunk::values_layout
-    pub(super) const fn of_values(value_form: ValueForm, validate_utf8: bool) -> Self {
+    pub(super) const fn new(value_form: ValueForm, validate_utf8: bool) -> Self {
         match value_form {
             ValueForm::AsStored(StoredForm::Fixed(value_width)) => Self::Fixed(value_width),
             ValueForm::AsStored(StoredForm::Bits) => Self::Bits,
@@ -139,9 +55,8 @@ impl Decode {
         }
     }
 
-    /// How the rows take up the values buffer, which decides the part of it each decode
-    /// step is handed ([`Target::values`]).
-    pub(super) const fn values_layout(self) -> ValuesLayout {
+    /// How the values' rows take up the values buffer.
+    const fn values_layout(self) -> ValuesLayout {
         match self {
             Self::Fixed(value_width) => ValuesLayout::Fixed {
                 value_size: value_width.bytes(),
@@ -149,11 +64,41 @@ impl Decode {
             Self::Converted(conversion) => ValuesLayout::Fixed {
                 value_size: conversion.output_width().bytes(),
             },
-            Self::Codes { code_width, .. } => ValuesLayout::Fixed {
-                value_size: code_width.bytes(),
-            },
             Self::Bits => ValuesLayout::Bitmap,
             Self::ByteArray { .. } => ValuesLayout::Variable,
+        }
+    }
+}
+
+/// The dictionary indices a read writes in place of values, as narrow unsigned codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CodesDecode {
+    /// Entries in the chunk's dictionary: every code must be below it.
+    pub(super) dictionary_value_count: u32,
+    pub(super) code_width: CodeWidth,
+}
+
+/// What a read writes: the chunk's values, or the dictionary indices of a chunk read as
+/// codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Decode {
+    /// How the chunk's values are decoded. Even a read of codes decodes values: the
+    /// dictionary page's.
+    pub(super) values: ValuesDecode,
+    /// The codes a dictionary-encoded page's rows are written as, when the read asked for
+    /// them. The reader's `page_begin` turns away every other data page of such a chunk.
+    pub(super) codes: Option<CodesDecode>,
+}
+
+impl Decode {
+    /// How the rows take up the values buffer, which decides the part of it each decode
+    /// step is handed ([`Target::values`]).
+    pub(super) const fn values_layout(self) -> ValuesLayout {
+        match self.codes {
+            Some(codes) => ValuesLayout::Fixed {
+                value_size: codes.code_width.bytes(),
+            },
+            None => self.values.values_layout(),
         }
     }
 }
@@ -189,6 +134,19 @@ pub(super) struct Step {
     pub(super) bytes_written: usize,
     /// When the values buffer filled, the [`Stopped::OutputFull`] hint.
     pub(super) output_full_needed: Option<u32>,
+}
+
+impl Step {
+    /// A step that wrote every one of its `row_count` rows, `valid_count` of them not
+    /// null, in `bytes_written` bytes of its values.
+    pub(super) const fn whole(row_count: u32, valid_count: u32, bytes_written: usize) -> Self {
+        Self {
+            rows: row_count,
+            valid: valid_count,
+            bytes_written,
+            output_full_needed: None,
+        }
+    }
 }
 
 /// The dense (non-null) byte arrays one step decoded, with their ending offsets.
@@ -254,7 +212,7 @@ fn decode_levels<'a>(
             let Some(validity) = validity else {
                 return Err(PageDecodeError::ValidityMissing);
             };
-            let valid_count = decoder.decode_validity(levels, validity, bit_offset, row_count)?;
+            let valid_count = decoder.decode_bits(levels, validity, bit_offset, row_count)?;
             Ok(RowValidity::Mixed(ValidityWindow {
                 bytes: validity,
                 bit_offset,
@@ -273,137 +231,7 @@ fn skip_levels(
     match levels_state {
         PageLevels::AllValid => Ok(row_count),
         PageLevels::AllNull => Ok(0),
-        PageLevels::Mixed(decoder) => Ok(decoder.skip_validity(levels, row_count)?),
-    }
-}
-
-/// What a data page's header says about its body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PendingPage {
-    pub(super) body: StoredBody,
-    /// Uncompressed byte length of the page body (`header.uncompressed_size`).
-    pub(super) uncompressed_size: u32,
-    /// How the page body (or V2 values section) is compressed, or `None` when it is
-    /// stored as it is.
-    pub(super) codec: Option<Codec>,
-    /// Values encoding (`Plain` or `Dictionary`).
-    pub(super) encoding: PageEncoding,
-    /// On-disk body layout.
-    pub(super) format: PageFormat,
-}
-
-/// Outcome of [`PendingPage::prepare`].
-enum Prepared {
-    /// The page is ready to decode from.
-    Ready(ReadyPage),
-    /// The whole page was decompressed straight into the caller's values.
-    Written,
-    /// `bytes` does not hold the page's stored body.
-    Missing(Stopped),
-}
-
-impl PendingPage {
-    /// Fetches the body, verifies its checksum, and makes the page ready to decode:
-    /// decompressed if need be, its levels classified, its sizes checked.
-    ///
-    /// With `direct`, a compressed PLAIN page with no nulls is decompressed straight into
-    /// the caller's values instead, saving the copy out of the scratch (measured at up to
-    /// 2.5x on values a codec cannot shrink; `docs/perf/column-read.md`).
-    ///
-    /// Kept out of line: it runs once per page, and inlining it into the per-batch
-    /// read loop spills that loop's state to the stack (measured: `int32_small_pages`).
-    #[inline(never)]
-    fn prepare(
-        self,
-        bytes: ChunkBytes<'_>,
-        value_count: u32,
-        context: &mut PrepareContext<'_>,
-        direct: Option<&mut Target<'_>>,
-    ) -> Result<Prepared, ReadError> {
-        let Some(body) = self.body.fetch_and_verify(bytes)? else {
-            return Ok(Prepared::Missing(self.body.missing_bytes()));
-        };
-        self.prepare_body(body, value_count, context, direct)
-            .map_err(|err| err.into_read_error(self.body.page_offset))
-    }
-
-    /// [`Self::prepare`] after the body is fetched and verified.
-    fn prepare_body(
-        self,
-        body: &[u8],
-        value_count: u32,
-        context: &mut PrepareContext<'_>,
-        direct: Option<&mut Target<'_>>,
-    ) -> Result<Prepared, PageDecodeError> {
-        // A required page is values alone, and a V2 page stores its levels uncompressed
-        // ahead of its values. A V1 nullable page compresses both together.
-        let (levels_size, levels) = match self.format {
-            PageFormat::V1Nullable => {
-                return self.prepare_v1_nullable(body, value_count, context);
-            }
-            PageFormat::Required => (0, PageLevels::AllValid),
-            PageFormat::V2Nullable { def_levels_size } => {
-                let levels = classify_levels(
-                    &body[..def_levels_size as usize],
-                    self.uncompressed_size - def_levels_size,
-                    value_count,
-                    context.stored_form,
-                    self.encoding,
-                )?;
-                (def_levels_size, levels)
-            }
-        };
-        let layout = PageLayout {
-            levels_start: 0,
-            values_start: levels_size,
-            values_end: self.uncompressed_size,
-        };
-        let Some(codec) = self.codec else {
-            return ReadyPage::new(false, layout, levels, self.encoding, body).map(Prepared::Ready);
-        };
-        let (stored_levels, stored_values) = body.split_at(levels_size as usize);
-        if let Some(target) = direct
-            && self.encoding == PageEncoding::Plain
-            && matches!(levels, PageLevels::AllValid)
-        {
-            decompress_section(context.codecs, codec, stored_values, target.values)?;
-            if let Some(validity) = target.validity.as_deref_mut() {
-                fill_bits(validity, target.bit_offset, target.row_count as usize, true);
-            }
-            return Ok(Prepared::Written);
-        }
-        let scratch = ensure_scratch(context.scratch, self.uncompressed_size as usize);
-        let (scratch_levels, scratch_values) = scratch.split_at_mut(levels_size as usize);
-        scratch_levels.copy_from_slice(stored_levels);
-        decompress_section(context.codecs, codec, stored_values, scratch_values)?;
-        ReadyPage::new(true, layout, levels, self.encoding, scratch).map(Prepared::Ready)
-    }
-
-    /// Prepares a V1 nullable page, whose levels are found only once the body is
-    /// decompressed.
-    fn prepare_v1_nullable(
-        self,
-        body: &[u8],
-        value_count: u32,
-        context: &mut PrepareContext<'_>,
-    ) -> Result<Prepared, PageDecodeError> {
-        let buf: &[u8] = if let Some(codec) = self.codec {
-            let scratch = ensure_scratch(context.scratch, self.uncompressed_size as usize);
-            decompress_section(context.codecs, codec, body, scratch)?;
-            scratch
-        } else {
-            body
-        };
-        let layout = frame_v1_nullable_body(buf)?;
-        let levels = classify_levels(
-            layout.slices(buf).0,
-            layout.values_bytes(),
-            value_count,
-            context.stored_form,
-            self.encoding,
-        )?;
-        let in_scratch = self.codec.is_some();
-        ReadyPage::new(in_scratch, layout, levels, self.encoding, buf).map(Prepared::Ready)
+        PageLevels::Mixed(decoder) => Ok(decoder.skip_bits(levels, row_count)?),
     }
 }
 
@@ -413,8 +241,76 @@ enum ValuesState {
     /// PLAIN encoding: dense values consumed (fixed-width values and bits) or bytes
     /// consumed (`BYTE_ARRAY`).
     Plain { cursor: u32 },
-    /// Dictionary-encoded indices (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`).
-    Dictionary { rle: RleDecoder },
+    /// Dictionary-encoded indices (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`), and what a
+    /// materialized read looks up for them.
+    Dictionary {
+        rle: RleDecoder,
+        values: DictionaryValues,
+    },
+    /// `BYTE_STREAM_SPLIT` values: dense values consumed.
+    ByteStreamSplit(SplitCursor),
+    /// `DELTA_BINARY_PACKED` values: the stream's decoder.
+    DeltaBinaryPacked(DeltaCursor),
+    /// `RLE` `BOOLEAN` values: the stream's decoder.
+    RleBoolean(RleBooleanCursor),
+}
+
+impl ValuesState {
+    /// The state at the first value of `values`, the values section of a page of
+    /// `page_value_count` rows with `levels`, and the bytes at the front of `values`
+    /// that are not values (a dictionary-encoded page's bit width, the length of an `RLE`
+    /// stream), which the page's layout then leaves out.
+    ///
+    /// What each encoding can check of its values before any is read is checked here.
+    fn begin(
+        encoding: PageEncoding,
+        values: &[u8],
+        levels: &PageLevels,
+        page_value_count: u32,
+    ) -> Result<(Self, u32), PageDecodeError> {
+        match encoding {
+            PageEncoding::Plain => Ok((Self::Plain { cursor: 0 }, 0)),
+            PageEncoding::Dictionary(dictionary_values) => {
+                let (rle, prefix_size) = begin_dictionary_indices(values, levels)?;
+                let state = Self::Dictionary {
+                    rle,
+                    values: dictionary_values,
+                };
+                Ok((state, prefix_size))
+            }
+            PageEncoding::ByteStreamSplit(split_values) => {
+                Ok((Self::ByteStreamSplit(SplitCursor::new(split_values)), 0))
+            }
+            PageEncoding::DeltaBinaryPacked(value_type) => {
+                let delta = DeltaCursor::begin(values, value_type, levels, page_value_count)?;
+                Ok((Self::DeltaBinaryPacked(delta), 0))
+            }
+            PageEncoding::RleBoolean => {
+                let (rle, prefix_size) = RleBooleanCursor::begin(values, levels, page_value_count)?;
+                Ok((Self::RleBoolean(rle), prefix_size))
+            }
+        }
+    }
+
+    /// Checks, at a page's last row, that its rows read all of `values`, the values
+    /// section of a page of `page_value_count` rows: each encoding holds its values to
+    /// the section's end in its own way. Dictionary indices are not held to it.
+    fn check_page_end(
+        self,
+        stored_form: StoredForm,
+        values: &[u8],
+        page_value_count: u32,
+    ) -> Result<(), PageDecodeError> {
+        match self {
+            Self::Plain { cursor } => {
+                check_plain_page_end(cursor, stored_form, values, page_value_count)
+            }
+            Self::Dictionary { .. } => Ok(()),
+            Self::ByteStreamSplit(split) => split.check_page_end(values, page_value_count),
+            Self::DeltaBinaryPacked(delta) => delta.check_page_end(values, page_value_count),
+            Self::RleBoolean(rle) => rle.check_page_end(values, page_value_count),
+        }
+    }
 }
 
 /// The rows of the page a step decodes from.
@@ -428,7 +324,7 @@ pub(super) struct PageRows {
 
 /// A data page whose checksum is verified, levels classified, and bytes ready to decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReadyPage {
+pub(super) struct ReadyPage {
     /// Whether the page was decompressed into the reader's scratch. Otherwise it is read
     /// where it is stored, in the caller's bytes.
     in_scratch: bool,
@@ -448,36 +344,18 @@ impl ReadyPage {
         }
     }
 
-    /// A ready page over `buf`, its decompressed body.
-    ///
-    /// The values of a dictionary-encoded page begin with one byte, the bit width of its
-    /// indices, which is taken off `layout`'s values here.
-    fn new(
+    /// A ready page of `page_value_count` rows over `buf`, its decompressed body.
+    pub(super) fn new(
         in_scratch: bool,
         mut layout: PageLayout,
         levels: PageLevels,
         encoding: PageEncoding,
         buf: &[u8],
+        page_value_count: u32,
     ) -> Result<Self, PageDecodeError> {
-        let values = match encoding {
-            PageEncoding::Plain => return Ok(Self::plain(in_scratch, layout, levels)),
-            PageEncoding::Dictionary => {
-                let bit_width = match (levels, layout.slices(buf).1.first()) {
-                    // A page of nothing but nulls reads no index, and may or may not store
-                    // a bit width. A page with no values section has no index to read
-                    // either, which its levels may yet contradict: this decoder then
-                    // reports the end of its input at the first index asked for.
-                    (PageLevels::AllNull, _) | (_, None) => 1,
-                    (PageLevels::AllValid | PageLevels::Mixed(_), Some(&bit_width)) => {
-                        layout.values_start += 1;
-                        bit_width
-                    }
-                };
-                ValuesState::Dictionary {
-                    rle: RleDecoder::new(bit_width)?,
-                }
-            }
-        };
+        let (values, prefix_size) =
+            ValuesState::begin(encoding, layout.slices(buf).1, &levels, page_value_count)?;
+        layout.values_start += prefix_size;
         Ok(Self {
             in_scratch,
             layout,
@@ -523,17 +401,12 @@ impl ReadyPage {
             let valid_before = skip_levels(&mut self.levels, levels, step.rows)?;
             debug_assert_eq!(valid_before, step.valid);
         }
-        // The page's last row ends its PLAIN values: bytes left over are an error. This
-        // is the one place that is checked, for every stored form.
-        if step.rows == page.left
-            && let ValuesState::Plain { cursor } = self.values
-        {
-            let size_read = stored_form.plain_size_read(cursor);
-            if size_read != values.len() as u64 {
-                return Err(PageDecodeError::Page(values_size_error(
-                    page.count, size_read, values,
-                )));
-            }
+        // The page's last row ends its values: bytes or delta values left over are an
+        // error, and for split values, levels that disagree with the streams' length. This
+        // is the one place that is checked, for every stored form and encoding.
+        if step.rows == page.left {
+            self.values
+                .check_page_end(stored_form, values, page.count)?;
         }
         Ok(step)
     }
@@ -563,15 +436,22 @@ impl ReadyPage {
                 )?;
                 *cursor += u32::try_from(skipped).unwrap_or(values_size - *cursor);
             }
-            (ValuesState::Dictionary { rle }, _) => rle.skip(values, valid)?,
+            (ValuesState::Dictionary { rle, .. }, _) => rle.skip(values, valid)?,
+            (ValuesState::ByteStreamSplit(split), _) => {
+                split.skip(values, valid, page_value_count)?;
+            }
+            (ValuesState::DeltaBinaryPacked(delta), _) => delta.skip(values, valid)?,
+            (ValuesState::RleBoolean(rle), _) => rle.skip(values, valid)?,
         }
         Ok(())
     }
 }
 
 /// Decodes the values of one step's rows, whose validity is `row_validity`, from
-/// `values`, the page's values section, into `target`: the one `match` a step on what
-/// the read writes and how the page encodes it.
+/// `values`, the page's values section, into `target`: the one `match` a step on how the
+/// page encodes its values. What each encoding writes was settled when the page's header
+/// was parsed, against the chunk's values, so no arm here can be handed values it does
+/// not hold.
 fn decode_step_values(
     values_state: &mut ValuesState,
     values: &[u8],
@@ -581,170 +461,62 @@ fn decode_step_values(
     dictionary: &DictionaryBuffer,
     page: PageRows,
 ) -> Result<Step, PageDecodeError> {
-    let Target {
-        values: dst_values,
-        offsets: dst_offsets,
-        validity: _,
-        bit_offset,
-        base_offset,
-        row_count,
-    } = target;
-    let whole_step = Step {
-        rows: row_count,
-        valid: row_validity.valid_count(row_count),
-        bytes_written: dst_values.len(),
-        output_full_needed: None,
-    };
-    let step = match (decode, values_state) {
-        (Decode::Fixed(value_width), ValuesState::Plain { cursor }) => {
-            decode_plain_fixed_rows(
-                cursor,
-                values,
-                value_width,
-                row_validity,
-                dst_values,
-                page.count,
-                row_count,
-            )?;
-            whole_step
+    // Only a dictionary-encoded page is read as codes: the reader's `page_begin` turns
+    // away every other data page of a chunk read as them.
+    debug_assert!(decode.codes.is_none() || matches!(values_state, ValuesState::Dictionary { .. }));
+    match values_state {
+        ValuesState::Plain { cursor } => {
+            decode_plain_step(cursor, values, decode.values, row_validity, target, page)
         }
-        (Decode::Converted(conversion), ValuesState::Plain { cursor }) => {
-            decode_plain_converted_rows(
-                cursor,
-                values,
-                conversion,
-                row_validity,
-                dst_values,
-                page.count,
-            )?;
-            whole_step
+        ValuesState::Dictionary {
+            rle,
+            values: dictionary_values,
+        } => {
+            let output = DictionaryOutput::new(*dictionary_values, decode.codes);
+            decode_dictionary_step(rle, values, dictionary, output, row_validity, target)
         }
-        (Decode::Bits, ValuesState::Plain { cursor }) => {
-            let dst = BitsMut {
-                bytes: dst_values,
-                bit_offset,
-            };
-            decode_plain_bit_rows(cursor, values, row_validity, dst, page.count, row_count)?;
-            Step {
-                bytes_written: 0,
-                ..whole_step
-            }
+        ValuesState::ByteStreamSplit(split) => {
+            split.decode_step(values, row_validity, target, page.count)
         }
-        // `parse_page_header` turns away a dictionary page in a chunk of bits, so a
-        // dictionary-encoded page there finds no dictionary and is turned away too.
-        // This is not reached; it is the same error, not a panic.
-        (Decode::Bits, ValuesState::Dictionary { .. }) => {
-            return Err(PageDecodeError::Page(PageError::DictionaryMissing));
-        }
-        (Decode::Fixed(width), ValuesState::Dictionary { rle }) => {
-            decode_dict_fixed_rows(rle, values, dictionary, width, row_validity, dst_values)?;
-            whole_step
-        }
-        // The dictionary holds its entries converted, so they are gathered as they
-        // are, at the width the conversion made them.
-        (Decode::Converted(conversion), ValuesState::Dictionary { rle }) => {
-            let width = conversion.output_width();
-            decode_dict_fixed_rows(rle, values, dictionary, width, row_validity, dst_values)?;
-            whole_step
-        }
-        (
-            Decode::Codes {
-                dictionary_value_count,
-                code_width,
-            },
-            ValuesState::Dictionary { rle },
-        ) => {
-            decode_dict_code_rows(
-                rle,
-                values,
-                dictionary_value_count,
-                code_width,
-                row_validity,
-                dst_values,
-            )?;
-            whole_step
-        }
-        // The reader's `page_begin` turns away a PLAIN page in a chunk read as codes,
-        // so this is not reached; it is the same error, not a panic.
-        (Decode::Codes { .. }, ValuesState::Plain { .. }) => {
-            return Err(PageDecodeError::Page(PageError::DictionaryFallback));
-        }
-        (Decode::ByteArray { validate_utf8 }, values_state) => decode_byte_array_rows(
-            values_state,
-            values,
-            dictionary,
-            row_validity,
-            ByteArrayOutput {
-                values: dst_values,
-                offsets: dst_offsets,
-                base_offset,
-                validate_utf8,
-            },
-            page,
-        )?,
-    };
-    Ok(step)
+        ValuesState::DeltaBinaryPacked(delta) => delta.decode_step(values, row_validity, target),
+        ValuesState::RleBoolean(rle) => rle.decode_step(values, row_validity, target),
+    }
 }
 
 /// The caller's buffers for one step's byte arrays.
 pub(super) struct ByteArrayOutput<'a> {
     /// All the room left for string bytes.
     pub(super) values: &'a mut [u8],
-    /// Four bytes per row of the step, or, handed to the PLAIN decoder of the step's
-    /// dense values, four bytes per dense value.
+    /// Four bytes per dense (non-null) value of the step.
     pub(super) offsets: &'a mut [u8],
     /// The offset the first byte of `values` has.
     pub(super) base_offset: u32,
     pub(super) validate_utf8: bool,
 }
 
-/// Decodes one step's byte arrays, PLAIN or looked up in the dictionary, stopping at the
-/// row whose bytes do not fit in `output.values`.
+/// Decodes one step's byte arrays into `target`, stopping at the row whose bytes do not
+/// fit in its values.
 ///
-/// The dense (non-null) values are decoded first, with their offsets written to the tail
-/// of the step's offsets, and the offsets are then spread over the null rows in place.
-fn decode_byte_array_rows(
-    values_state: &mut ValuesState,
-    values: &[u8],
-    dictionary: &DictionaryBuffer,
+/// The dense (non-null) values are decoded first, by `decode_dense` (PLAIN, or looked up
+/// in the dictionary): it is handed the room for string bytes, the tail of the step's
+/// offsets, four bytes a dense value, and the count of dense values. The offsets are then
+/// spread over the null rows in place.
+pub(super) fn decode_byte_array_rows(
     row_validity: RowValidity<'_>,
-    output: ByteArrayOutput<'_>,
-    page: PageRows,
+    target: Target<'_>,
+    decode_dense: impl FnOnce(&mut [u8], &mut [u8], u32) -> Result<DenseByteArrays, PageDecodeError>,
 ) -> Result<Step, PageDecodeError> {
-    let ByteArrayOutput {
+    let Target {
         values: dst_values,
         offsets: dst_offsets,
         base_offset,
-        validate_utf8,
-    } = output;
-    let row_count = u32::try_from(dst_offsets.len() / 4).unwrap_or(u32::MAX);
+        row_count,
+        ..
+    } = target;
+    debug_assert_eq!(dst_offsets.len(), row_count as usize * 4);
     let valid_count = row_validity.valid_count(row_count);
     let dense_start = (row_count - valid_count) as usize * 4;
-    let dense_offsets = &mut dst_offsets[dense_start..];
-    let dense = match values_state {
-        ValuesState::Dictionary { rle } => decode_dict_byte_arrays(
-            rle,
-            values,
-            dictionary,
-            dst_values,
-            dense_offsets,
-            base_offset,
-            valid_count,
-        )?,
-        ValuesState::Plain { cursor } => decode_plain_dense_byte_arrays(
-            cursor,
-            values,
-            ByteArrayOutput {
-                values: dst_values,
-                offsets: dense_offsets,
-                base_offset,
-                validate_utf8,
-            },
-            row_validity,
-            valid_count,
-            page,
-        )?,
-    };
+    let dense = decode_dense(dst_values, &mut dst_offsets[dense_start..], valid_count)?;
     let rows = match row_validity {
         RowValidity::AllValid => dense.count,
         RowValidity::AllNull => {
@@ -787,6 +559,10 @@ pub(super) struct ActivePage {
     /// once.
     ready: Option<ReadyPage>,
 }
+
+// The reader starts one of these a page, in place: its size is the cost of that. The
+// largest values state is a delta stream's decoder.
+const _: () = assert!(size_of::<ActivePage>() <= 176);
 
 impl ActivePage {
     /// A page of `value_count` rows, none read yet. Only a dictionary page may have none.
@@ -886,7 +662,8 @@ impl ActivePage {
         } else {
             // A fixed-width batch that takes the page whole can be decompressed into, when
             // its rows are the stored values as they are.
-            let is_stored_values = matches!(decode, Decode::Fixed(_));
+            let is_stored_values =
+                decode.codes.is_none() && matches!(decode.values, ValuesDecode::Fixed(_));
             let is_whole_page = target.row_count == self.value_count && is_stored_values;
             let direct = is_whole_page.then_some(&mut target);
             match self

@@ -51,7 +51,7 @@ fn flba_values(count: usize, width: usize, seed: u64) -> Vec<FixedLenByteArray> 
 }
 
 /// A column of `width`-byte values as the shared tests see it: read as stored.
-fn case(width: usize) -> ColumnCase<FixedLenByteArray> {
+pub(super) fn case(width: usize) -> ColumnCase<FixedLenByteArray> {
     ColumnCase {
         physical_type: PhysicalType::FixedLenByteArray,
         values_layout: ValuesLayout::Fixed {

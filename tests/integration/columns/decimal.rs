@@ -136,7 +136,7 @@ fn byte_array_decimals(count: usize, size_max: usize, seed: u64) -> Vec<ByteArra
 
 /// A decimal column of `precision` digits in a `width`-byte `FIXED_LEN_BYTE_ARRAY` as the
 /// shared tests see it: read as the integer arrow-rs reads it as.
-fn fixed_case(width: usize, precision: u8) -> ColumnCase<FixedLenByteArray> {
+pub(super) fn fixed_case(width: usize, precision: u8) -> ColumnCase<FixedLenByteArray> {
     let size = output_size(precision);
     ColumnCase {
         physical_type: PhysicalType::FixedLenByteArray,

@@ -6,7 +6,8 @@ use super::errors::ReadError;
 use super::framing::{ChunkShape, PageEncoding, ParsedHeader, parse_page_header};
 use super::options::ReadOptions;
 use super::output::{ChunkBytes, ColumnOutput, Progress, Stopped};
-use super::page::{ActivePage, Decode, PrepareContext, StoredBody, Target};
+use super::page::{ActivePage, CodesDecode, Decode, Target, ValuesDecode};
+use super::prepare::{PrepareContext, StoredBody};
 use crate::kernel::fill_bits;
 use crate::limits::Limits;
 use crate::page::{Codecs, PageError, page_frame};
@@ -39,7 +40,7 @@ pub struct ColumnReader {
     value_count_left: u64,
     /// What [`begin`](Self::begin) recorded of the current chunk, or `None` before it is
     /// called.
-    chunk: Option<ChunkRead>,
+    chunk: Option<ChunkShape>,
     /// Whether dictionary-codes mode is active for the current chunk.
     dictionary_codes: bool,
     /// Whether at least one data page header has been consumed in this chunk.
@@ -57,16 +58,6 @@ pub struct ColumnReader {
     scratch: Vec<u8>,
     /// Reusable storage for the decoded entries of a materialized dictionary.
     dictionary: DictionaryBuffer,
-}
-
-/// What a reader keeps of the chunk it is reading, chosen once when the chunk begins.
-#[derive(Debug, Clone, Copy)]
-struct ChunkRead {
-    /// What the chunk's pages share.
-    shape: ChunkShape,
-    /// How a materialized read decodes the chunk's values, and a dictionary page's in any
-    /// read.
-    values_decode: Decode,
 }
 
 /// What one `read` or `read_dictionary` call got through.
@@ -92,13 +83,12 @@ impl ColumnReader {
         self.chunk_end = range.end;
         self.value_count_left = chunk.value_count();
         let value_form = chunk.value_form();
-        self.chunk = Some(ChunkRead {
-            shape: ChunkShape {
-                stored_form: value_form.stored_form(),
-                nullable: chunk.nullable(),
-                codec: chunk.codec(),
-            },
-            values_decode: Decode::of_values(value_form, options.validate_utf8()),
+        self.chunk = Some(ChunkShape {
+            stored_form: value_form.stored_form(),
+            values_decode: ValuesDecode::new(value_form, options.validate_utf8()),
+            delta_binary_packed: chunk.delta_binary_packed(),
+            nullable: chunk.nullable(),
+            codec: chunk.codec(),
         });
         self.dictionary_codes = options.dictionary_codes() && chunk.is_dictionary_encoded();
         self.seen_data_page = false;
@@ -167,12 +157,13 @@ impl ColumnReader {
         codecs: &mut Codecs,
         output: &mut ColumnOutput<'_>,
     ) -> Result<Progress, ReadError> {
-        let Some(ChunkRead {
-            shape,
-            values_decode: decode,
-        }) = self.chunk
-        else {
+        let Some(shape) = self.chunk else {
             return Err(ReadError::DictionaryCodesNotActive);
+        };
+        // The dictionary's entries are the chunk's values.
+        let decode = Decode {
+            values: shape.values_decode,
+            codes: None,
         };
         if !self.dictionary_codes {
             return Err(ReadError::DictionaryCodesNotActive);
@@ -268,23 +259,27 @@ impl ColumnReader {
         output: &mut ColumnOutput<'_>,
         row_count: u32,
     ) -> Result<Progress, ReadError> {
-        let Some(chunk) = self.chunk else {
+        let Some(shape) = self.chunk else {
             return Ok(empty_reader_progress(row_count));
         };
-        let nullable = chunk.shape.nullable;
-        let decode = if self.dictionary_codes {
+        let nullable = shape.nullable;
+        let codes_decode = if self.dictionary_codes {
             let DictionaryState::Ready { entry_count } = self.dict_state else {
                 return Err(ReadError::DictionaryNotRead);
             };
-            Decode::Codes {
+            Some(CodesDecode {
                 dictionary_value_count: entry_count,
                 code_width: CodeWidth::for_dict_len(entry_count),
-            }
+            })
         } else {
-            chunk.values_decode
+            None
+        };
+        let decode = Decode {
+            values: shape.values_decode,
+            codes: codes_decode,
         };
         let target = batch_target(output, decode, nullable, row_count)?;
-        let batch = self.read_pages(bytes, codecs, chunk, decode, target)?;
+        let batch = self.read_pages(bytes, codecs, shape, decode, target)?;
         Ok(append_batch(output, nullable, &batch))
     }
 
@@ -295,11 +290,10 @@ impl ColumnReader {
         &mut self,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
-        chunk: ChunkRead,
+        shape: ChunkShape,
         decode: Decode,
         target: Target<'_>,
     ) -> Result<Batch, ReadError> {
-        let shape = chunk.shape;
         // The same for every step, so it is found once.
         let values_layout = decode.values_layout();
         let Target {
@@ -323,7 +317,7 @@ impl ColumnReader {
             // found, is loaded before any page is prepared: a dictionary-encoded page
             // needs it, and loading may use the scratch a prepared page would occupy.
             if let DictionaryState::Pending(page) = self.dict_state {
-                if let Some(stop) = self.load_dictionary(page, bytes, codecs, chunk)? {
+                if let Some(stop) = self.load_dictionary(page, bytes, codecs, shape)? {
                     break stop;
                 }
                 continue;
@@ -407,7 +401,7 @@ impl ColumnReader {
     /// Returns an error if a page header is malformed or uses something Parkay does not
     /// read yet. After a page error the chunk cannot be read further.
     pub fn skip(&mut self, bytes: ChunkBytes<'_>, row_count: u32) -> Result<Progress, ReadError> {
-        let Some(ChunkRead { shape, .. }) = self.chunk else {
+        let Some(shape) = self.chunk else {
             return Ok(empty_reader_progress(row_count));
         };
         let mut rows = 0_u32;
@@ -446,10 +440,10 @@ impl ColumnReader {
         page: ActivePage,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
-        chunk: ChunkRead,
+        shape: ChunkShape,
     ) -> Result<Option<Stopped>, ReadError> {
         let mut context = PrepareContext {
-            stored_form: chunk.shape.stored_form,
+            stored_form: shape.stored_form,
             codecs,
             scratch: &mut self.scratch,
         };
@@ -457,7 +451,7 @@ impl ColumnReader {
         // their output form and gathered as they are.
         let stop = self
             .dictionary
-            .load(page, bytes, chunk.values_decode, &mut context)?;
+            .load(page, bytes, shape.values_decode, &mut context)?;
         if stop.is_none() {
             self.dict_state = DictionaryState::Ready {
                 entry_count: page.value_count(),
@@ -541,12 +535,12 @@ impl ColumnReader {
                 self.dict_state = DictionaryState::Pending(ActivePage::new(value_count, page));
             }
             ParsedHeader::Data { value_count, page } => {
-                let needs_dictionary =
-                    self.dictionary_codes || page.encoding == PageEncoding::Dictionary;
+                let is_dictionary_encoded = matches!(page.encoding, PageEncoding::Dictionary(_));
+                let needs_dictionary = self.dictionary_codes || is_dictionary_encoded;
                 if needs_dictionary && matches!(self.dict_state, DictionaryState::None) {
                     return Err(page_error(PageError::DictionaryMissing));
                 }
-                if self.dictionary_codes && page.encoding == PageEncoding::Plain {
+                if self.dictionary_codes && !is_dictionary_encoded {
                     return Err(page_error(PageError::DictionaryFallback));
                 }
                 if u64::from(value_count) > self.value_count_left {
