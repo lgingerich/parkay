@@ -1,0 +1,64 @@
+//! Fixed-block slack byte copies and checked `usize -> u32` narrowing helpers shared by
+//! spreading and variable-width decoders.
+
+/// Fixed-block copy width for short strings and runs (covers up to 32 bytes with a single
+/// branch-free 2x128-bit load/store pair instead of calling `memmove`).
+pub(crate) const FIXED_COPY_LEN: usize = 32;
+
+/// Copies `len` bytes from `src[data_start..]` to `dst[dst_pos..]`, using a branch-free
+/// 32-byte fixed block when `len <= FIXED_COPY_LEN` and both slices have 32 bytes of
+/// slack.
+pub(crate) fn copy_bytes_slack(
+    src: &[u8],
+    data_start: usize,
+    dst: &mut [u8],
+    dst_pos: usize,
+    len: usize,
+) {
+    if len <= FIXED_COPY_LEN
+        && let (Some(src_block), Some(dst_block)) = (
+            src.get(data_start..)
+                .and_then(<[u8]>::first_chunk::<FIXED_COPY_LEN>),
+            dst.get_mut(dst_pos..)
+                .and_then(<[u8]>::first_chunk_mut::<FIXED_COPY_LEN>),
+        )
+    {
+        *dst_block = *src_block;
+        return;
+    }
+    dst[dst_pos..dst_pos + len].copy_from_slice(&src[data_start..data_start + len]);
+}
+
+/// Copies the `size` bytes at `dst[source_start..]` to `dst[destination_start..]`
+/// (`source_start + size <= destination_start`): a value's prefix, from the value before
+/// it in the same output. A fixed 32-byte block when `size <= 32` and both have the room,
+/// as [`copy_bytes_slack`] copies.
+#[inline(always)]
+pub(crate) fn copy_prefix_within(
+    dst: &mut [u8],
+    source_start: usize,
+    destination_start: usize,
+    size: usize,
+) {
+    debug_assert!(source_start + size <= destination_start);
+    if size <= FIXED_COPY_LEN
+        && let Some(block) = dst
+            .get(source_start..)
+            .and_then(<[u8]>::first_chunk::<FIXED_COPY_LEN>)
+            .copied()
+        && let Some(target) = dst
+            .get_mut(destination_start..)
+            .and_then(<[u8]>::first_chunk_mut::<FIXED_COPY_LEN>)
+    {
+        *target = block;
+        return;
+    }
+    dst.copy_within(source_start..source_start + size, destination_start);
+}
+
+/// The `u32` of a count or size that a check before it bounded by a `u32`, a page's bytes
+/// or rows, or by `i32::MAX`, an Arrow offset.
+pub(crate) fn bounded_u32(value: usize) -> u32 {
+    debug_assert!(u32::try_from(value).is_ok());
+    u32::try_from(value).unwrap_or(u32::MAX)
+}

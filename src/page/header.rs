@@ -1,6 +1,6 @@
 //! What a page header says, as plain values.
 
-use crate::metadata::Encoding;
+use crate::types::Encoding;
 
 /// The header in front of one page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

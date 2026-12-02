@@ -1,30 +1,17 @@
-//! Decoding of the Thrift compact protocol, which Parquet uses for its footer and
-//! page headers.
+//! Zero-allocation Thrift compact-protocol reader for Parquet footers and page headers.
 //!
-//! This layer knows nothing about Parquet's own structs; those decoders are built on
-//! top of it. It reads from a borrowed buffer and returns an error on any malformed
-//! input. It allocates nothing, except that [`CompactReader::skip_marking`] grows the
-//! [`Marks`] its caller owns.
+//! Format-agnostic and self-contained (imports nothing else from `parkay`). Every returned
+//! length is checked against remaining input; unknown container nesting in
+//! [`CompactReader::skip`] is bounded by [`SKIP_DEPTH_MAX`]. Only
+//! [`CompactReader::skip_marking`] grows caller-owned [`Marks`].
 //!
-//! Every length the reader returns has been checked against the remaining input, so a
-//! caller may allocate in proportion to it. The only unbounded structure an attacker
-//! controls is the nesting of unknown fields, and [`CompactReader::skip`] limits that.
-//!
-//! This module imports nothing else from the crate, so it can move to its own crate
-//! unchanged if that is ever needed.
-//!
-//! # How to read this module
-//!
-//! - `types.rs`: public wire types ([`ElementType`], [`FieldType`], [`Field`],
-//!   [`ListHeader`](types::ListHeader)) and compact-protocol type-code constants.
-//! - `reader.rs`: [`FieldCursor`] and [`CompactReader`]'s value-reading methods.
-//! - `varint.rs`: unsigned LEB128 varint, zigzag decoding, and container-size decoding.
-//! - `marks.rs`: [`Marks`] and the marker trait used when skipping.
-//! - `skip.rs`: canonical recursive value skipping (both plain and marking).
+//! - `types.rs`: wire types ([`ElementType`], [`FieldType`], [`Field`]) and type codes.
+//! - `reader.rs` / `varint.rs`: [`CompactReader`], [`FieldCursor`], LEB128/zigzag decoding.
+//! - `skip.rs` / `marks.rs`: recursive structural skipping and template bit-marking.
+//! - `wire.rs`: shared struct-decoding helpers ([`Seen`], [`reader_offset`], checked reads).
 //! - `errors.rs`: [`ThriftError`] and [`VarintTarget`].
 //!
-//! Reference: the Thrift compact protocol specification,
-//! `doc/specs/thrift-compact-protocol.md` in the Apache Thrift repository.
+//! Reference: Apache Thrift `doc/specs/thrift-compact-protocol.md`.
 
 mod errors;
 mod marks;
@@ -36,6 +23,7 @@ pub(crate) mod test_support;
 mod tests;
 mod types;
 mod varint;
+mod wire;
 
 pub use errors::{ThriftError, VarintTarget};
 pub use marks::Marks;
@@ -43,6 +31,7 @@ pub use reader::{CompactReader, FieldCursor};
 #[cfg(feature = "internals")]
 pub use types::ListHeader;
 pub use types::{ElementType, Field, FieldType};
+pub use wire::{Seen, read_enum, read_non_negative_i32, read_non_negative_i64, reader_offset};
 
 /// Maximum container nesting that [`CompactReader::skip`] descends into.
 ///

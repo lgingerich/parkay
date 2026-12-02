@@ -23,7 +23,7 @@ Read `ARCHITECTURE.md` before non-trivial changes. Priority: performance, bounde
 ## Rust & API
 - **No internal back-compat:** Update internal APIs in place and migrate all callers—no `*_trusted`/`*_unchecked` parallels or duplicate constructors. Fix known issues when found; mark any deliberate simplification (allowed only where input cannot reach its ceiling) with its ceiling and upgrade path.
 - **Public APIs:** Private fields + `pub fn` accessors (matching names across siblings); borrowed inputs (`&str`, `&[T]`), owned returns unless zero-copy is explicit; wire/external types at boundaries only. Use `Display`/`FromStr`/`From`/`TryFrom`/`AsRef`/`Borrow` over `to_*`/`from_*` free functions.
-- **Modules & errors:** Multi-file modules use `<module>/mod.rs` + `thiserror` in `<module>/errors.rs` (`anyhow` in bins/tests/examples; no `Box<dyn Error>`). Layer bottom-up via `#[from]`; leaf errors name the bad input/constraint; avoid `map_err` except for boundary context or orphan rules. Handle and test every error path.
+- **Modules & errors:** Multi-file modules use `<module>/mod.rs`; shared error types live in `src/errors.rs` (`thiserror`; `thrift/errors.rs` stays standalone so `thrift/` has zero imports from `parkay`; `anyhow` in bins/tests/examples; no `Box<dyn Error>`). Layer bottom-up via `#[from]`; leaf errors name the bad input/constraint; avoid `map_err` except for boundary context or orphan rules. Handle and test every error path.
 
 ## Tiger Style
 - **Control flow & bounds:** Branch in parents, keep pure loops in leaves. No recursion without a code-enforced depth limit in `ARCHITECTURE.md`. Bound every loop, size, and count (checked or asserted).

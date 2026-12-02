@@ -1,9 +1,9 @@
 //! Opening a file: from the bytes at its end to its [`Metadata`].
 
-use super::errors::OpenError;
 use super::file::Metadata;
 use super::schema::Schema;
 use super::wire::file_metadata;
+use crate::errors::OpenError;
 use crate::limits::Limits;
 
 /// The bytes every Parquet file ends with: the footer's length, then the magic.

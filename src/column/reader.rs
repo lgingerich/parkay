@@ -1,17 +1,19 @@
 //! [`ColumnReader`]: decoding one column chunk into the caller's buffers.
 
-use super::chunk::{Chunk, CodeWidth, ValuesLayout};
-use super::delta_byte_array::DeltaByteArrayState;
-use super::dictionary::{DictionaryBuffer, DictionaryState};
-use super::errors::ReadError;
-use super::framing::{ChunkShape, PageEncoding, ParsedHeader, parse_page_header};
+use super::chunk::{Chunk, ValuesLayout};
 use super::options::ReadOptions;
 use super::output::{ChunkBytes, ColumnOutput, Progress, Stopped};
-use super::page::{ActivePage, CodesDecode, Decode, Target, ValuesDecode};
-use super::prepare::{PrepareContext, StoredBody};
-use crate::kernel::fill_bits;
+use super::page::{
+    ActivePage, ChunkShape, Decode, DictionaryState, PageEncoding, ParsedHeader, PrepareContext,
+    StoredBody, load_dictionary_page, parse_page_header,
+};
+use crate::encoding::delta_byte_array::DeltaByteArrayState;
+use crate::encoding::dictionary::DictionaryBuffer;
+use crate::encoding::{CodeWidth, CodesDecode, Target, ValuesDecode};
+use crate::errors::ReadError;
 use crate::limits::Limits;
-use crate::page::{Codecs, PageError, page_frame};
+use crate::page::{Codecs, page_frame};
+use crate::primitives::fill_bits;
 
 /// The fewest bytes asked for when a page header is not in the bytes passed. Each
 /// further request for the same header doubles what was passed.
@@ -180,9 +182,8 @@ impl ColumnReader {
             match self.dict_state {
                 DictionaryState::None => {
                     if self.position == self.chunk_end {
-                        return Err(ReadError::Page {
+                        return Err(ReadError::DictionaryMissing {
                             offset: self.position,
-                            source: PageError::DictionaryMissing,
                         });
                     }
                     if let Some(stop) = self.page_begin(bytes, shape)? {
@@ -458,9 +459,13 @@ impl ColumnReader {
         };
         // The dictionary is read as a PLAIN page is, so converted entries are stored in
         // their output form and gathered as they are.
-        let stop = self
-            .dictionary
-            .load(page, bytes, shape.values_decode, &mut context)?;
+        let stop = load_dictionary_page(
+            &mut self.dictionary,
+            page,
+            bytes,
+            shape.values_decode,
+            &mut context,
+        )?;
         if stop.is_none() {
             self.dict_state = DictionaryState::Ready {
                 entry_count: page.value_count(),
@@ -505,7 +510,6 @@ impl ColumnReader {
         debug_assert!(self.page.is_none());
         debug_assert!(self.position <= self.chunk_end);
         let offset = self.position;
-        let page_error = |source| ReadError::Page { offset, source };
         let chunk_size_left = self.chunk_end - self.position;
         if chunk_size_left == 0 {
             return Err(ReadError::ValuesMissing {
@@ -513,7 +517,8 @@ impl ColumnReader {
             });
         }
         let input = bytes.from(self.position);
-        let Some(frame) = page_frame(input, chunk_size_left, &self.limits).map_err(page_error)?
+        let Some(frame) = page_frame(input, chunk_size_left, &self.limits)
+            .map_err(|source| ReadError::Page { offset, source })?
         else {
             let fetch_size = HEADER_FETCH_SIZE_MIN.max((input.len() as u64).saturating_mul(2));
             return Ok(Some(Stopped::MissingBytes {
@@ -539,7 +544,7 @@ impl ColumnReader {
             ParsedHeader::Index => {}
             ParsedHeader::Dictionary { value_count, page } => {
                 if !matches!(self.dict_state, DictionaryState::None) || self.seen_data_page {
-                    return Err(page_error(PageError::UnexpectedDictionary));
+                    return Err(ReadError::UnexpectedDictionary { offset });
                 }
                 self.dict_state = DictionaryState::Pending(ActivePage::new(value_count, page));
             }
@@ -547,16 +552,17 @@ impl ColumnReader {
                 let is_dictionary_encoded = matches!(page.encoding, PageEncoding::Dictionary(_));
                 let needs_dictionary = self.dictionary_codes || is_dictionary_encoded;
                 if needs_dictionary && matches!(self.dict_state, DictionaryState::None) {
-                    return Err(page_error(PageError::DictionaryMissing));
+                    return Err(ReadError::DictionaryMissing { offset });
                 }
                 if self.dictionary_codes && !is_dictionary_encoded {
-                    return Err(page_error(PageError::DictionaryFallback));
+                    return Err(ReadError::DictionaryFallback { offset });
                 }
                 if u64::from(value_count) > self.value_count_left {
-                    return Err(page_error(PageError::ValueCount {
+                    return Err(ReadError::ValueCount {
+                        offset,
                         found: value_count,
                         left: self.value_count_left,
-                    }));
+                    });
                 }
                 self.seen_data_page = true;
                 self.value_count_left -= u64::from(value_count);
@@ -753,4 +759,567 @@ const fn check_validity_len(validity: &[u8], total_rows: u64) -> Result<(), Read
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::column::chunk::TypeEncodings;
+    use crate::encoding::delta_binary_packed::DeltaValueType;
+    use crate::encoding::{Conversion, DecimalWidth, StoredForm, ValueForm, ValueWidth};
+    use crate::errors::{PageError, RleError};
+    use crate::page::Codec;
+    use crate::thrift::test_support::{Value, encoded};
+
+    struct V2HeaderSpec {
+        value_count: i32,
+        null_count: i32,
+        def_levels_size: i32,
+        encoding: i32,
+        uncompressed_size: i32,
+        compressed_size: i32,
+        is_compressed: bool,
+        crc: Option<u32>,
+    }
+
+    fn v2_page_header(
+        value_count: i32,
+        uncompressed_size: i32,
+        compressed_size: i32,
+        is_compressed: bool,
+        crc: Option<u32>,
+    ) -> Vec<u8> {
+        v2_encoded_page_header(&V2HeaderSpec {
+            value_count,
+            null_count: 0,
+            def_levels_size: 0,
+            encoding: 0, // PLAIN
+            uncompressed_size,
+            compressed_size,
+            is_compressed,
+            crc,
+        })
+    }
+
+    fn v2_nullable_page_header(
+        value_count: i32,
+        null_count: i32,
+        def_levels_size: i32,
+        uncompressed_size: i32,
+        compressed_size: i32,
+        is_compressed: bool,
+        crc: Option<u32>,
+    ) -> Vec<u8> {
+        v2_encoded_page_header(&V2HeaderSpec {
+            value_count,
+            null_count,
+            def_levels_size,
+            encoding: 0, // PLAIN
+            uncompressed_size,
+            compressed_size,
+            is_compressed,
+            crc,
+        })
+    }
+
+    fn v2_encoded_page_header(spec: &V2HeaderSpec) -> Vec<u8> {
+        let data_v2 = vec![
+            (1, Value::I32(spec.value_count)),
+            (2, Value::I32(spec.null_count)),
+            (3, Value::I32(spec.value_count)),
+            (4, Value::I32(spec.encoding)),
+            (5, Value::I32(spec.def_levels_size)),
+            (6, Value::I32(0)),
+            (7, Value::Bool(spec.is_compressed)),
+        ];
+        let mut fields = vec![
+            (1, Value::I32(3)), // DATA_PAGE_V2
+            (2, Value::I32(spec.uncompressed_size)),
+            (3, Value::I32(spec.compressed_size)),
+        ];
+        if let Some(crc) = spec.crc {
+            fields.push((4, Value::I32(crc.cast_signed())));
+        }
+        fields.push((8, Value::Struct(data_v2)));
+        encoded(&Value::Struct(fields))
+    }
+
+    fn dict_page_header(
+        value_count: i32,
+        uncompressed_size: i32,
+        compressed_size: i32,
+        encoding: i32,
+        crc: Option<u32>,
+    ) -> Vec<u8> {
+        let dict_hdr = vec![(1, Value::I32(value_count)), (2, Value::I32(encoding))];
+        let mut fields = vec![
+            (1, Value::I32(2)), // DICTIONARY_PAGE
+            (2, Value::I32(uncompressed_size)),
+            (3, Value::I32(compressed_size)),
+        ];
+        if let Some(crc) = crc {
+            fields.push((4, Value::I32(crc.cast_signed())));
+        }
+        fields.push((7, Value::Struct(dict_hdr)));
+        encoded(&Value::Struct(fields))
+    }
+
+    impl ColumnReader {
+        fn shape_mut(&mut self) -> &mut ChunkShape {
+            self.chunk.as_mut().unwrap()
+        }
+
+        fn set_value_form(&mut self, value_form: ValueForm) {
+            let validate_utf8 = self.options.validate_utf8();
+            let shape = self.shape_mut();
+            shape.stored_form = value_form.stored_form();
+            shape.values_decode = ValuesDecode::new(value_form, validate_utf8);
+            shape.type_encodings = match value_form {
+                ValueForm::AsStored(StoredForm::ByteArray)
+                | ValueForm::Converted(
+                    Conversion::DecimalFromByteArray { .. } | Conversion::DecimalFromFixed { .. },
+                ) => TypeEncodings::DeltaByteArray,
+                ValueForm::AsStored(StoredForm::Bits | StoredForm::Fixed(_))
+                | ValueForm::Converted(Conversion::Int96ToNanoseconds) => TypeEncodings::None,
+            };
+        }
+    }
+
+    fn reader_for_raw_chunk(
+        chunk_len: usize,
+        value_count: u64,
+        codec: Option<Codec>,
+    ) -> ColumnReader {
+        ColumnReader {
+            position: 0,
+            chunk_end: chunk_len as u64,
+            value_count_left: value_count,
+            chunk: Some(ChunkShape {
+                stored_form: StoredForm::Fixed(ValueWidth::new(4).unwrap()),
+                values_decode: ValuesDecode::Fixed(ValueWidth::new(4).unwrap()),
+                type_encodings: TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32),
+                nullable: false,
+                codec,
+            }),
+            dictionary_codes: false,
+            seen_data_page: false,
+            options: ReadOptions::new(),
+            limits: Limits::new(),
+            dict_state: DictionaryState::None,
+            page: None,
+            scratch: Vec::new(),
+            dictionary: DictionaryBuffer::default(),
+            delta_byte_array: DeltaByteArrayState::default(),
+        }
+    }
+
+    fn header_plus(header_len: u64, extra: usize) -> usize {
+        usize::try_from(header_len).unwrap() + extra
+    }
+
+    #[test]
+    fn v2_page_with_is_compressed_false_in_snappy_chunk_is_read_in_place() {
+        let values = [10_i32, -20, 30, 40];
+        let body: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let mut chunk = v2_page_header(4, 16, 16, false, None);
+        chunk.extend_from_slice(&body);
+
+        let mut reader = reader_for_raw_chunk(chunk.len(), 4, Some(Codec::Snappy));
+        let mut codecs = Codecs::new();
+        let mut batch = [0_u8; 16];
+        let mut output = ColumnOutput::new(&mut batch);
+        let progress = reader
+            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 4)
+            .unwrap();
+        assert_eq!(
+            (
+                progress.row_count(),
+                progress.null_count(),
+                progress.stopped()
+            ),
+            (4, 0, Stopped::Done)
+        );
+        assert_eq!(batch, body.as_slice());
+        assert_eq!(reader.scratch, [0_u8; 0]);
+    }
+
+    #[test]
+    fn row_count_overflowing_u32_is_rejected_without_panicking() {
+        let mut reader = reader_for_raw_chunk(0, 0, None);
+        let mut codecs = Codecs::new();
+        let mut batch = [0_u8; 16];
+        let mut output = ColumnOutput {
+            values: &mut batch,
+            offsets: None,
+            validity: None,
+            row_count: u32::MAX - 1,
+            null_count: 0,
+            values_size: 0,
+        };
+        assert_eq!(
+            reader.read(ChunkBytes::new(&[], 0), &mut codecs, &mut output, 2),
+            Err(ReadError::OutputTooSmall {
+                needed: (u64::from(u32::MAX) + 1) * 4,
+                found: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn a_bitmap_output_is_capped_at_u32_max_rows() {
+        let mut chunk = v2_page_header(8, 1, 1, false, None);
+        chunk.push(0xFF);
+        let mut reader = reader_for_raw_chunk(chunk.len(), 8, None);
+        reader.set_value_form(ValueForm::AsStored(StoredForm::Bits));
+        let mut values = [0_u8; 4];
+        let mut output = ColumnOutput {
+            values: &mut values,
+            offsets: None,
+            validity: None,
+            row_count: u32::MAX - 1,
+            null_count: 0,
+            values_size: 0,
+        };
+        assert_eq!(
+            reader.read(
+                ChunkBytes::new(&chunk, 0),
+                &mut Codecs::new(),
+                &mut output,
+                2
+            ),
+            Err(ReadError::OutputTooSmall {
+                needed: (u64::from(u32::MAX) + 1) / 8,
+                found: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn v2_all_valid_compressed_nullable_page_decompresses_straight_into_output() {
+        let values: Vec<u8> = [11_i32, 22, 33, 44]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let compressed = snap::raw::Encoder::new().compress_vec(&values).unwrap();
+        let def_levels = [8_u8, 1];
+        let uncompressed_size = i32::try_from(def_levels.len() + values.len()).unwrap();
+        let compressed_size = i32::try_from(def_levels.len() + compressed.len()).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&def_levels);
+        body.extend_from_slice(&compressed);
+        let crc = crc32fast::hash(&body);
+
+        let mut chunk =
+            v2_nullable_page_header(4, 0, 2, uncompressed_size, compressed_size, true, Some(crc));
+        chunk.extend_from_slice(&body);
+
+        let mut reader = reader_for_raw_chunk(chunk.len(), 4, Some(Codec::Snappy));
+        reader.shape_mut().nullable = true;
+        let mut codecs = Codecs::new();
+        let mut batch = [0_u8; 16];
+        let mut validity = [0_u8; 1];
+        let mut output = ColumnOutput::new(&mut batch).with_validity(&mut validity);
+        let progress = reader
+            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 4)
+            .unwrap();
+        assert_eq!(
+            (
+                progress.row_count(),
+                progress.null_count(),
+                progress.stopped()
+            ),
+            (4, 0, Stopped::Done)
+        );
+        assert_eq!(batch, values.as_slice());
+        assert_eq!(validity, [0b0000_1111]);
+        assert!(
+            reader.scratch.is_empty(),
+            "direct path must not grow scratch"
+        );
+    }
+
+    #[test]
+    fn stored_page_crc_requires_full_page_and_checks_after_partial_skip() {
+        let plain: Vec<u8> = [10_i32, 20, 30, 40]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let good_crc = crc32fast::hash(&plain);
+        let header = v2_page_header(4, 16, 16, false, Some(good_crc));
+        let body_start = header.len() as u64;
+        let mut chunk = header;
+        chunk.extend_from_slice(&plain);
+
+        let mut reader = reader_for_raw_chunk(chunk.len(), 4, None);
+        let mut codecs = Codecs::new();
+        let mut batch = [0xCC_u8; 8];
+        let mut output = ColumnOutput::new(&mut batch);
+        let short = &chunk[..header_plus(body_start, 8)];
+        let progress = reader
+            .read(ChunkBytes::new(short, 0), &mut codecs, &mut output, 2)
+            .unwrap();
+        assert_eq!(
+            (progress.row_count(), progress.stopped()),
+            (
+                0,
+                Stopped::MissingBytes {
+                    start: body_start,
+                    end: body_start + 16,
+                }
+            )
+        );
+        assert_eq!(batch, [0xCC_u8; 8]);
+
+        let mut output1 = ColumnOutput::new(&mut batch);
+        let p1 = reader
+            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output1, 2)
+            .unwrap();
+        assert_eq!((p1.row_count(), p1.stopped()), (2, Stopped::Done));
+        assert_eq!(&batch, &plain[..8]);
+        assert!(reader.page.is_some_and(|page| page.rows_left() == 2));
+
+        let mut batch2 = [0_u8; 8];
+        let mut output2 = ColumnOutput::new(&mut batch2);
+        let p2 = reader
+            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output2, 2)
+            .unwrap();
+        assert_eq!((p2.row_count(), p2.stopped()), (2, Stopped::Done));
+        assert_eq!(&batch2, &plain[8..]);
+        assert_eq!(reader.page, None);
+
+        let mut bad_prefix = chunk.clone();
+        bad_prefix[usize::try_from(body_start).unwrap()] ^= 0x01;
+        let expected_found = crc32fast::hash(&bad_prefix[usize::try_from(body_start).unwrap()..]);
+        let mut partial_reader = reader_for_raw_chunk(bad_prefix.len(), 4, None);
+        let partial_skip = partial_reader
+            .skip(ChunkBytes::new(&bad_prefix, 0), 2)
+            .unwrap();
+        assert_eq!(
+            (partial_skip.row_count(), partial_skip.stopped()),
+            (2, Stopped::Done)
+        );
+        let mut tail = [0xBB_u8; 8];
+        let mut tail_out = ColumnOutput::new(&mut tail);
+        assert_eq!(
+            partial_reader.read(
+                ChunkBytes::new(&bad_prefix, 0),
+                &mut codecs,
+                &mut tail_out,
+                2
+            ),
+            Err(ReadError::Page {
+                offset: 0,
+                source: PageError::Checksum {
+                    expected: good_crc,
+                    found: expected_found,
+                },
+            })
+        );
+        assert_eq!(tail, [0xBB_u8; 8]);
+    }
+
+    #[test]
+    fn byte_array_32_bit_offset_cap_triggers_output_full() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&4_u32.to_le_bytes());
+        body.extend_from_slice(b"abcd");
+        let mut chunk = v2_page_header(1, 8, 8, false, None);
+        chunk.extend_from_slice(&body);
+
+        let mut reader = reader_for_raw_chunk(chunk.len(), 1, None);
+        reader.set_value_form(ValueForm::AsStored(StoredForm::ByteArray));
+        let mut codecs = Codecs::new();
+        let mut values = [0_u8; 16];
+        let mut offsets = [0_u8; 12];
+        let mut output = ColumnOutput {
+            values: &mut values,
+            offsets: Some(&mut offsets),
+            validity: None,
+            row_count: 1,
+            null_count: 0,
+            values_size: (i32::MAX as u64) - 2,
+        };
+        let progress = reader
+            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 1)
+            .unwrap();
+        assert_eq!(
+            progress,
+            Progress {
+                row_count: 0,
+                null_count: 0,
+                stopped: Stopped::OutputFull { needed: 4 },
+            }
+        );
+    }
+
+    #[test]
+    fn skipping_through_a_page_in_pieces_never_touches_its_body() {
+        // A compressed page whose body is not valid Snappy and does not match its
+        // checksum, followed by a good page.
+        let garbage = [0xFF_u8; 6];
+        let mut chunk = v2_page_header(4, 16, 6, true, Some(1));
+        let header_size = chunk.len();
+        chunk.extend_from_slice(&garbage);
+        let good: Vec<u8> = [5_i32, 6]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        chunk.extend_from_slice(&v2_page_header(2, 8, 8, false, None));
+        chunk.extend_from_slice(&good);
+
+        let mut codecs = Codecs::new();
+        for pieces in [&[4_u32][..], &[1, 3], &[1, 1, 2], &[3, 1]] {
+            let mut reader = reader_for_raw_chunk(chunk.len(), 6, Some(Codec::Snappy));
+            for &count in pieces {
+                // Only the header of the page being skipped is passed.
+                let skipped = reader
+                    .skip(ChunkBytes::new(&chunk[..header_size], 0), count)
+                    .unwrap();
+                assert_eq!(
+                    (skipped.row_count(), skipped.stopped()),
+                    (count, Stopped::Done)
+                );
+            }
+            assert_eq!(reader.scratch, [0_u8; 0]);
+            let mut batch = [0_u8; 8];
+            let mut output = ColumnOutput::new(&mut batch);
+            let progress = reader
+                .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 2)
+                .unwrap();
+            assert_eq!(
+                (progress.row_count(), progress.stopped()),
+                (2, Stopped::Done)
+            );
+            assert_eq!(batch, good.as_slice());
+        }
+    }
+
+    #[test]
+    fn an_empty_dictionary_of_very_wide_values_allocates_nothing() {
+        // A `FIXED_LEN_BYTE_ARRAY` whose schema says 1 MiB a value (as it could say 4 GiB),
+        // with a dictionary of no entries and a page that looks one up.
+        let width = 1 << 20;
+        let mut chunk = dict_page_header(0, 0, 0, 0, None);
+        let data_page_offset = chunk.len() as u64;
+        chunk.extend_from_slice(&v2_encoded_page_header(&V2HeaderSpec {
+            value_count: 1,
+            null_count: 0,
+            def_levels_size: 0,
+            encoding: 8, // RLE_DICTIONARY
+            uncompressed_size: 1,
+            compressed_size: 1,
+            is_compressed: false,
+            crc: None,
+        }));
+        chunk.push(0); // An index bit width of 0: every index is 0.
+        let mut reader = reader_for_raw_chunk(chunk.len(), 1, None);
+        reader.set_value_form(ValueForm::AsStored(StoredForm::Fixed(
+            ValueWidth::new(width).unwrap(),
+        )));
+        let mut values = vec![0_u8; width as usize];
+        let mut output = ColumnOutput::new(&mut values);
+        assert_eq!(
+            reader.read(
+                ChunkBytes::new(&chunk, 0),
+                &mut Codecs::new(),
+                &mut output,
+                1
+            ),
+            Err(ReadError::Rle {
+                offset: data_page_offset,
+                source: RleError::ValueOutOfRange { value: 0, max: 0 },
+            })
+        );
+        assert_eq!(reader.dictionary.values_capacity(), 0);
+    }
+
+    #[test]
+    fn a_compressed_converted_dictionary_is_allocated_only_once_it_decompresses() {
+        // A compressed dictionary of 1-byte decimals whose header claims a million
+        // entries, 16 MiB once converted, over four stored bytes that are no Snappy
+        // block: the read fails before the entries are allocated.
+        let entry_count = 1 << 20;
+        let mut chunk = dict_page_header(entry_count, entry_count, 4, 0, None);
+        chunk.extend_from_slice(&[0xFF; 4]);
+        // The dictionary is loaded when a data page is found after it.
+        chunk.extend_from_slice(&v2_encoded_page_header(&V2HeaderSpec {
+            value_count: 1,
+            null_count: 0,
+            def_levels_size: 0,
+            encoding: 8, // RLE_DICTIONARY
+            uncompressed_size: 4,
+            compressed_size: 4,
+            is_compressed: false,
+            crc: None,
+        }));
+        chunk.extend_from_slice(&[12, 2, 5, 0]);
+        let mut reader = reader_for_raw_chunk(chunk.len(), 1, Some(Codec::Snappy));
+        reader.set_value_form(ValueForm::Converted(Conversion::DecimalFromFixed {
+            stored_width: ValueWidth::new(1).unwrap(),
+            output: DecimalWidth::Sixteen,
+        }));
+        let mut values = [0_u8; 16];
+        let mut output = ColumnOutput::new(&mut values);
+        let read = reader.read(
+            ChunkBytes::new(&chunk, 0),
+            &mut Codecs::new(),
+            &mut output,
+            1,
+        );
+        assert!(
+            matches!(read, Err(ReadError::Page { offset: 0, .. })),
+            "{read:?}"
+        );
+        assert_eq!(reader.dictionary.values_capacity(), 0);
+    }
+
+    #[test]
+    fn a_converted_dictionary_is_allocated_only_once_its_bytes_are_at_hand() {
+        // A dictionary of 1-byte decimals, each 16 bytes once converted: 4,096 entries
+        // the header claims and the bytes passed do not hold.
+        let entry_count = 4096;
+        let header = dict_page_header(entry_count, entry_count, entry_count, 0, None);
+        let mut chunk = header.clone();
+        chunk.extend((0..entry_count).map(|index| u8::try_from(index % 128).unwrap()));
+        chunk.extend_from_slice(&v2_encoded_page_header(&V2HeaderSpec {
+            value_count: 1,
+            null_count: 0,
+            def_levels_size: 0,
+            encoding: 8, // RLE_DICTIONARY
+            uncompressed_size: 4,
+            compressed_size: 4,
+            is_compressed: false,
+            crc: None,
+        }));
+        // Bit width 12, then a run of one index 5 in two bytes.
+        chunk.extend_from_slice(&[12, 2, 5, 0]);
+        let mut reader = reader_for_raw_chunk(chunk.len(), 1, None);
+        reader.set_value_form(ValueForm::Converted(Conversion::DecimalFromFixed {
+            stored_width: ValueWidth::new(1).unwrap(),
+            output: DecimalWidth::Sixteen,
+        }));
+        let mut values = [0_u8; 16];
+        let mut output = ColumnOutput::new(&mut values);
+        let progress = reader
+            .read(
+                ChunkBytes::new(&header, 0),
+                &mut Codecs::new(),
+                &mut output,
+                1,
+            )
+            .unwrap();
+        assert!(matches!(progress.stopped(), Stopped::MissingBytes { .. }));
+        assert_eq!(reader.dictionary.values_capacity(), 0);
+        // Given the bytes, the entry is read converted: 5 sign-extended.
+        let read = reader
+            .read(
+                ChunkBytes::new(&chunk, 0),
+                &mut Codecs::new(),
+                &mut output,
+                1,
+            )
+            .unwrap();
+        assert_eq!(read.row_count(), 1);
+        assert_eq!(i128::from_le_bytes(values), 5);
+    }
+}

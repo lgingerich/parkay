@@ -1,35 +1,20 @@
-//! Passing over column chunks by comparing them with earlier ones.
+//! Structural template matching to skip repeated column chunks without reparsing Thrift.
 //!
-//! Thrift has no length prefixes, so the pass that opens a file finds where a column
-//! chunk ends by parsing it, one field after another, each step waiting on the one
-//! before. But a column's chunks in successive row groups are usually alike: the same
-//! fields in the same order, holding other values.
+//! Because Thrift has no length prefixes, `open` normally walks every byte of every
+//! `ColumnChunk`. [`CompactReader::skip_marking`] records a bitmask of the bits parsing
+//! actually inspects; any later chunk of the same column matching its template under that
+//! mask follows identical parse steps and ends at the same offset. Varying integer/binary
+//! lengths are stepped over and remembered, and an alternate slot preserves a column's
+//! previous template for alternating shapes (e.g., all-null vs. non-null row groups).
 //!
-//! Parsing a chunk reads only some of its bits, and
-//! [`skip_marking`](CompactReader::skip_marking) records which. A later chunk of the
-//! same column that agrees with an earlier one, its template, on every bit that was
-//! read is parsed by the same steps and so has the same length. Comparing the two under
-//! that mask finds this out at close to the speed of reading the bytes.
-//!
-//! Integers and binaries may differ in length without changing the steps: a file
-//! offset grows by a byte, or a string minimum is longer. A chunk that differs from
-//! its template only in those is found by stepping over them, and the template then
-//! remembers which of its lengths vary, so that later chunks are compared around them
-//! without being stopped by them.
-//!
-//! A column whose chunks alternate between two shapes (such as all-null and non-null
-//! row groups) keeps its previous template in an alternate slot so both shapes match
-//! without reparsing.
-//!
-//! Whatever the comparison cannot settle is parsed as before, so this accepts and
-//! rejects exactly what parsing does. Debug builds, the tests, and the fuzz targets
-//! parse every chunk that matched and check that it ends where the comparison said.
+//! Any mismatch falls back to full parsing, so template skipping accepts and rejects
+//! identically to parsing (cross-checked in debug, test, and fuzz builds).
 
 mod compare;
 
 use self::compare::{Stepped, VARIABLE_COUNT_MAX, Variable, matched_end, stepped_end};
-use super::errors::FooterError;
 use super::utils::footer_u32;
+use crate::errors::FooterError;
 use crate::thrift::{CompactReader, ElementType, Marks};
 
 /// What the pass keeps for one column.
@@ -343,9 +328,14 @@ impl Templates {
                 self.park_alternate(index);
                 return self.template_build(index, footer, start);
             }
-            self.columns[index].size = 0;
-            self.columns[index].alternate = 0;
-            self.live_count = self.live_count.saturating_sub(1);
+            // Only evict the existing template if this column misses too often or no row
+            // groups remain. When `may_build` refused only because the mask/binaries
+            // budget is full, keep the healthy template alive for subsequent row groups.
+            if self.columns[index].misses_too_often() || self.row_groups_left == 0 {
+                self.columns[index].size = 0;
+                self.columns[index].alternate = 0;
+                self.live_count = self.live_count.saturating_sub(1);
+            }
             return skip_end(footer, start);
         }
         if self.may_build(self.columns[index]) {
@@ -608,4 +598,50 @@ fn skip_end(footer: &[u8], start: usize) -> Result<usize, FooterError> {
     let mut reader = CompactReader::new(footer, start);
     reader.skip(ElementType::Struct)?;
     Ok(reader.position())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encodes a 5-byte Thrift compact struct with two i32 fields (field ids 1 and 2).
+    fn struct_fields_1_2() -> [u8; 5] {
+        // delta 1, I32 (5) -> 0x15, val 1 -> 0x02; delta 1, I32 -> 0x15, val 1 -> 0x02; stop 0x00.
+        [0x15, 0x02, 0x15, 0x02, 0x00]
+    }
+
+    /// Encodes a 5-byte Thrift compact struct with two i32 fields (field ids 2 and 3).
+    fn struct_fields_2_3() -> [u8; 5] {
+        // delta 2, I32 (5) -> 0x25, val 1 -> 0x02; delta 1, I32 -> 0x15, val 1 -> 0x02; stop 0x00.
+        [0x25, 0x02, 0x15, 0x02, 0x00]
+    }
+
+    #[test]
+    fn full_mask_budget_keeps_healthy_template_alive_across_single_miss() {
+        let shape_a = struct_fields_1_2();
+        let shape_b = struct_fields_2_3();
+        let mut footer = Vec::new();
+        let mut bounds = vec![0_usize];
+        // Row groups 0, 1, 3, 4 have shape A; row group 2 is an outlier with shape B.
+        for chunk in [shape_a, shape_a, shape_b, shape_a, shape_a] {
+            footer.extend_from_slice(&chunk);
+            bounds.push(footer.len());
+        }
+        // Budget permits building 1 template (`shape_a.len() >= size_of::<u32>()`), then
+        // fills the mask so no replacement can be built when row group 2 misses.
+        let mut templates = Templates::new(128, 5);
+        templates.mask_size_max = shape_a.len();
+        for bound in bounds.windows(2) {
+            let mut pos = [u32::MAX];
+            let end = templates
+                .chunks_locate(&footer, bound[0], &mut pos)
+                .unwrap();
+            assert_eq!(end, bound[1]);
+        }
+        // Template from RG 0 matched RG 1, missed RG 2 without being evicted, and then
+        // matched RG 3 and RG 4.
+        assert!(templates.has_template(0));
+        assert_eq!(templates.miss_count(0), 1);
+        assert_eq!(templates.hit_count(0), 3);
+    }
 }

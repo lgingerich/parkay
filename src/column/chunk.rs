@@ -1,230 +1,16 @@
 //! [`Chunk`]: what a reader needs to know about one column chunk before reading it.
 
-use std::num::NonZeroU32;
 use std::ops::Range;
 
-use super::errors::{ChunkError, Unsupported};
-use crate::kernel::{AlpValueType, DeltaValueType};
-use crate::metadata::{Encodings, Location, LogicalType, Node, PhysicalType};
+use crate::encoding::alp::AlpValueType;
+use crate::encoding::delta_binary_packed::DeltaValueType;
+use crate::encoding::{
+    Conversion, DecimalWidth, StoredForm, ValueForm, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR,
+};
+use crate::errors::{ChunkError, Unsupported};
+use crate::metadata::{Encodings, Location, Node};
 use crate::page::Codec;
-
-/// The byte width of one fixed-width value, stored or written: 4 for `INT32` and `FLOAT`,
-/// 8 for `INT64` and `DOUBLE`, 12 for a stored `INT96`, the column's `type_length` for
-/// `FIXED_LEN_BYTE_ARRAY`, and 8, 16, or 32 for a converted value.
-///
-/// Never zero, so a run of values always advances through its bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ValueWidth(NonZeroU32);
-
-impl ValueWidth {
-    /// The width of `bytes` bytes, or `None` for zero.
-    pub(super) const fn new(bytes: u32) -> Option<Self> {
-        match NonZeroU32::new(bytes) {
-            Some(bytes) => Some(Self(bytes)),
-            None => None,
-        }
-    }
-
-    /// Width in bytes as a `u32`.
-    pub(super) const fn bytes(self) -> u32 {
-        self.0.get()
-    }
-
-    /// Width in bytes as a `usize`, for slice indexing.
-    pub(super) const fn bytes_usize(self) -> usize {
-        self.0.get() as usize
-    }
-}
-
-/// The width of `INT32` and `FLOAT` values.
-const WIDTH_FOUR: ValueWidth = ValueWidth(NonZeroU32::MIN.saturating_add(3));
-/// The width of `INT64` and `DOUBLE` values, and of `INT96` timestamps once converted.
-const WIDTH_EIGHT: ValueWidth = ValueWidth(NonZeroU32::MIN.saturating_add(7));
-/// The width of a stored `INT96` value.
-pub(super) const WIDTH_TWELVE: ValueWidth = ValueWidth(NonZeroU32::MIN.saturating_add(11));
-/// The width of a decimal converted to Arrow's `Decimal128`.
-const WIDTH_SIXTEEN: ValueWidth = ValueWidth(NonZeroU32::MIN.saturating_add(15));
-/// The width of a decimal converted to Arrow's `Decimal256`.
-const WIDTH_THIRTY_TWO: ValueWidth = ValueWidth(NonZeroU32::MIN.saturating_add(31));
-
-const _: () = assert!(WIDTH_FOUR.bytes() == 4);
-const _: () = assert!(WIDTH_EIGHT.bytes() == 8);
-const _: () = assert!(WIDTH_TWELVE.bytes_usize() == crate::kernel::INT96_SIZE);
-const _: () = assert!(WIDTH_SIXTEEN.bytes() == 16);
-const _: () = assert!(WIDTH_THIRTY_TWO.bytes() == 32);
-
-/// Narrow unsigned integer width for dictionary codes (`u8`, `u16`, or `u32`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CodeWidth {
-    /// 1-byte unsigned code (`u8`), for dictionaries with at most 256 entries.
-    One = 1,
-    /// 2-byte little-endian unsigned code (`u16`), for dictionaries with up to 65,536 entries.
-    Two = 2,
-    /// 4-byte little-endian unsigned code (`u32`), for larger dictionaries.
-    Four = 4,
-}
-
-impl CodeWidth {
-    /// Narrowest code width that represents every index `0..dict_len`.
-    pub(super) const fn for_dict_len(dict_len: u32) -> Self {
-        if dict_len <= 256 {
-            Self::One
-        } else if dict_len <= 65_536 {
-            Self::Two
-        } else {
-            Self::Four
-        }
-    }
-
-    /// Width in bytes as a `u32`.
-    pub(super) const fn bytes(self) -> u32 {
-        self as u32
-    }
-}
-
-/// How a chunk stores one value in a PLAIN page, which is also how its dictionary page
-/// stores an entry.
-///
-/// This is the stored form. Page sizes are checked, and skipped values passed over, in
-/// it. What a read writes is the output form, which [`ValueForm`] says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StoredForm {
-    /// Fixed-width values back to back (`INT32`, `FLOAT`, `INT64`, `DOUBLE`, `INT96`, and
-    /// `FIXED_LEN_BYTE_ARRAY`).
-    Fixed(ValueWidth),
-    /// One bit a value, least significant bit first (`BOOLEAN`): the bit order of an
-    /// Arrow bitmap.
-    Bits,
-    /// Variable-width byte arrays (`BYTE_ARRAY`, 4-byte length prefix per PLAIN value).
-    ByteArray,
-}
-
-impl StoredForm {
-    /// Whether a chunk of these values may have a dictionary. The format gives `BOOLEAN`
-    /// none: a dictionary of two values would never be smaller than the bits.
-    pub(super) const fn allows_dictionary(self) -> bool {
-        match self {
-            Self::Fixed(_) | Self::ByteArray => true,
-            Self::Bits => false,
-        }
-    }
-
-    /// The bytes of a PLAIN page's values that a cursor at `cursor` has read: the cursor
-    /// counts values for a fixed width, bits for bits (packed into whole bytes), and
-    /// bytes for byte arrays.
-    pub(super) const fn plain_size_read(self, cursor: u32) -> u64 {
-        match self {
-            Self::Fixed(width) => cursor as u64 * width.bytes() as u64,
-            Self::Bits => (cursor as u64).div_ceil(8),
-            Self::ByteArray => cursor as u64,
-        }
-    }
-}
-
-/// The width of a decimal once converted: Arrow's `Decimal128` for a precision of up to
-/// 38 digits, and `Decimal256` for up to 76.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DecimalWidth {
-    /// A 16-byte little-endian two's-complement integer.
-    Sixteen,
-    /// A 32-byte little-endian two's-complement integer.
-    ThirtyTwo,
-}
-
-impl DecimalWidth {
-    /// The width Arrow gives a decimal of `precision` digits, or `None` when no Arrow
-    /// decimal has that many (or the precision is not positive).
-    const fn for_precision(precision: i32) -> Option<Self> {
-        match precision {
-            1..=38 => Some(Self::Sixteen),
-            39..=76 => Some(Self::ThirtyTwo),
-            _ => None,
-        }
-    }
-
-    /// The width as a value width.
-    pub(super) const fn value_width(self) -> ValueWidth {
-        match self {
-            Self::Sixteen => WIDTH_SIXTEEN,
-            Self::ThirtyTwo => WIDTH_THIRTY_TWO,
-        }
-    }
-}
-
-/// How a read turns a stored value into an output form that differs from it, chosen once
-/// for a chunk by [`Chunk::new`].
-///
-/// Every output form a conversion makes is fixed-width. A PLAIN page's values are
-/// converted as they are decoded, each written once to its row; a dictionary is converted
-/// once as it is loaded, so its data pages gather converted entries as any fixed-width
-/// dictionary's do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Conversion {
-    /// An `INT96` timestamp (12 bytes: little-endian nanoseconds within the day, then the
-    /// little-endian Julian day) to 8-byte little-endian signed nanoseconds since the
-    /// Unix epoch, wrapping outside the years 1677 to 2262 as arrow-rs does.
-    // Note: nanoseconds are the one unit built, arrow-rs's default for `INT96`. A caller
-    // that needs dates outside the nanosecond range would choose a coarser unit here.
-    Int96ToNanoseconds,
-    /// A decimal in a `FIXED_LEN_BYTE_ARRAY` of `stored_width` bytes, big-endian two's
-    /// complement, to a little-endian integer of `output` bytes.
-    DecimalFromFixed {
-        stored_width: ValueWidth,
-        output: DecimalWidth,
-    },
-    /// A decimal in a `BYTE_ARRAY` (big-endian two's complement of any length up to
-    /// `output`, an empty value being `0`) to a little-endian integer of `output` bytes.
-    DecimalFromByteArray { output: DecimalWidth },
-}
-
-impl Conversion {
-    /// The width of each value as stored, or `None` for byte arrays.
-    pub(super) const fn stored_width(self) -> Option<ValueWidth> {
-        match self {
-            Self::Int96ToNanoseconds => Some(WIDTH_TWELVE),
-            Self::DecimalFromFixed { stored_width, .. } => Some(stored_width),
-            Self::DecimalFromByteArray { .. } => None,
-        }
-    }
-
-    /// The width of each value once converted.
-    pub(super) const fn output_width(self) -> ValueWidth {
-        match self {
-            Self::Int96ToNanoseconds => WIDTH_EIGHT,
-            Self::DecimalFromFixed { output, .. } | Self::DecimalFromByteArray { output } => {
-                output.value_width()
-            }
-        }
-    }
-}
-
-/// What a read writes for a chunk's values: the stored form as it is, or a conversion of
-/// it.
-///
-/// The output form callers see is [`Chunk::values_layout`]; inside a read it is
-/// `ValuesDecode` (in `page.rs`), whose layout the reader slices buffers by. Both are
-/// derived from this alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ValueForm {
-    /// The output form is the stored form, byte for byte.
-    AsStored(StoredForm),
-    /// The output form is fixed-width values that the conversion makes from the stored
-    /// ones.
-    Converted(Conversion),
-}
-
-impl ValueForm {
-    /// How the chunk's PLAIN and dictionary pages store a value.
-    pub(super) const fn stored_form(self) -> StoredForm {
-        match self {
-            Self::AsStored(stored_form) => stored_form,
-            Self::Converted(conversion) => match conversion.stored_width() {
-                Some(width) => StoredForm::Fixed(width),
-                None => StoredForm::ByteArray,
-            },
-        }
-    }
-}
+use crate::types::{LogicalType, PhysicalType};
 
 /// The type-specific encodings a chunk's physical type allows beyond what its value form
 /// settles ([`Chunk::type_encodings`]).
@@ -493,11 +279,11 @@ fn decimal_output(column: Node<'_>) -> Result<Option<(LogicalType, DecimalWidth)
 mod tests {
     use super::*;
     use crate::Limits;
-    use crate::metadata::{
-        ChunkFacts, ChunkSlot, Columns, CompressionCodec, Opened, Request, open,
-    };
+    use crate::encoding::WIDTH_TWELVE;
+    use crate::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
     use crate::thrift::ElementType;
     use crate::thrift::test_support::{Value, encoded};
+    use crate::types::CompressionCodec;
 
     fn minimal_file_with_codec(codec_code: i32) -> Vec<u8> {
         minimal_file(1, codec_code, &[]) // INT32

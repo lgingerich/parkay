@@ -1,13 +1,14 @@
 //! [`Metadata`]: what is kept of one file after it is opened, and the accessors that
 //! read it.
 
-use super::errors::FooterError;
-use super::types::{ColumnOrder, KeyValue};
+use super::types::KeyValue;
 use super::utils::footer_u32;
 use super::wire::file_metadata::{
     Footer, RowGroup, StructList, column_order_decode, created_by_decode,
 };
 use super::wire::key_value::key_value_decode;
+use crate::errors::FooterError;
+use crate::types::ColumnOrder;
 
 /// The metadata of one file: its footer, kept as bytes, and a directory of where each
 /// column chunk's metadata is in them.
@@ -236,7 +237,7 @@ impl<'a> Iterator for KeyValues<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metadata::errors::Structure;
+    use crate::errors::Structure;
     use crate::thrift::ElementType;
     use crate::thrift::test_support::{Value, encoded};
 

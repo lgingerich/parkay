@@ -6,13 +6,13 @@
 //! the chunks: that record is the footer directory.
 
 use super::schema_element::schema_decode;
+use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::limits::Limits;
-use crate::metadata::errors::{FooterError, Structure, Unsupported};
 use crate::metadata::schema::Schema;
 use crate::metadata::template::{Templates, chunks_parse};
-use crate::metadata::types::ColumnOrder;
 use crate::metadata::utils::{Seen, invalid_value, missing_field, offset, read_str, read_u64};
 use crate::thrift::{CompactReader, ElementType, Field, FieldCursor, FieldType};
+use crate::types::ColumnOrder;
 
 /// What the footer says about one row group as a whole.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

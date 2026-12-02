@@ -3,8 +3,8 @@
 
 use std::fmt;
 
-use super::errors::PageError;
-use crate::metadata::CompressionCodec;
+use crate::errors::PageError;
+use crate::types::CompressionCodec;
 
 /// The codecs a page can be decompressed with. A page stored as it is has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +299,46 @@ fn decompress_lz4_hadoop(input: &[u8], output: &mut [u8]) -> Result<(), PageErro
 /// The first two bytes of every gzip member.
 const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
 
+/// The header flags of a gzip member (RFC 1952, section 2.3.1).
+const GZIP_FLAG_HEADER_CRC: u8 = 0x02;
+const GZIP_FLAG_EXTRA: u8 = 0x04;
+const GZIP_FLAG_NAME: u8 = 0x08;
+const GZIP_FLAG_COMMENT: u8 = 0x10;
+
+/// Returns the byte length of the gzip member header starting `src` (RFC 1952, §2.3.1),
+/// skipping any optional `FEXTRA`, `FNAME`, `FCOMMENT`, and `FHCRC` fields so a trailer
+/// scan never matches bytes inside the header itself.
+fn gzip_header_len(src: &[u8]) -> Option<usize> {
+    let flags = *src.get(3)?;
+    let mut pos = 10_usize;
+    if src.len() < pos {
+        return None;
+    }
+    if flags & GZIP_FLAG_EXTRA != 0 {
+        let len_bytes: [u8; 2] = src.get(pos..pos + 2)?.try_into().ok()?;
+        let xlen = usize::from(u16::from_le_bytes(len_bytes));
+        pos = pos.checked_add(2)?.checked_add(xlen)?;
+        if pos > src.len() {
+            return None;
+        }
+    }
+    if flags & GZIP_FLAG_NAME != 0 {
+        let nul = src.get(pos..)?.iter().position(|&b| b == 0)?;
+        pos = pos.checked_add(nul)?.checked_add(1)?;
+    }
+    if flags & GZIP_FLAG_COMMENT != 0 {
+        let nul = src.get(pos..)?.iter().position(|&b| b == 0)?;
+        pos = pos.checked_add(nul)?.checked_add(1)?;
+    }
+    if flags & GZIP_FLAG_HEADER_CRC != 0 {
+        pos = pos.checked_add(2)?;
+        if pos > src.len() {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
 /// The bytes after the gzip member at the front of `src`, which decompressed to
 /// `member_size` bytes (modulo 2^32) whose CRC-32 is `member_crc`. `None` if the member
 /// is followed by anything but another member.
@@ -313,8 +353,10 @@ fn skip_gzip_member(src: &[u8], member_crc: u32, member_size: u32) -> Option<&[u
     let mut trailer = [0_u8; 8];
     trailer[..4].copy_from_slice(&member_crc.to_le_bytes());
     trailer[4..].copy_from_slice(&member_size.to_le_bytes());
-    // A header is at least 10 bytes, and a DEFLATE stream at least 2.
-    let body = src.get(12..)?;
+    // Skip past the full RFC 1952 header (including optional fields) plus the minimum
+    // 2-byte DEFLATE stream before scanning for the 8-byte trailer.
+    let body_start = gzip_header_len(src)?.checked_add(2)?;
+    let body = src.get(body_start..)?;
     body.windows(8).enumerate().find_map(|(index, window)| {
         let rest = &body[index + 8..];
         (window == trailer && (rest.is_empty() || rest.starts_with(&GZIP_MAGIC))).then_some(rest)
@@ -541,12 +583,6 @@ mod tests {
         buf
     }
 
-    /// The header flags of a gzip member (RFC 1952, section 2.3.1).
-    const GZIP_FLAG_HEADER_CRC: u8 = 0x02;
-    const GZIP_FLAG_EXTRA: u8 = 0x04;
-    const GZIP_FLAG_NAME: u8 = 0x08;
-    const GZIP_FLAG_COMMENT: u8 = 0x10;
-
     fn gzip_compress(plain: &[u8]) -> Vec<u8> {
         let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
         let mut member = vec![0_u8; compressor.gzip_compress_bound(plain.len())];
@@ -624,6 +660,31 @@ mod tests {
             codecs.decompress(Codec::Gzip, &member, &mut out).unwrap();
             assert_eq!(out, plain, "flags {flags:#04x}");
         }
+    }
+
+    #[test]
+    fn gzip_skips_fextra_containing_fake_trailer_and_magic() {
+        let mut codecs = Codecs::new();
+        let part1 = b"hello ";
+        let part2 = b"world!";
+        let simple1 = gzip_compress(part1);
+        let crc1 = crc32fast::hash(part1);
+        let size1 = u32::try_from(part1.len()).unwrap();
+        // Embed `[crc1][size1][0x1F, 0x8B]` inside the first member's FEXTRA field.
+        let mut extra = Vec::with_capacity(10);
+        extra.extend_from_slice(&crc1.to_le_bytes());
+        extra.extend_from_slice(&size1.to_le_bytes());
+        extra.extend_from_slice(&GZIP_MAGIC);
+        let mut member1 = simple1[..10].to_vec();
+        member1[3] = GZIP_FLAG_EXTRA;
+        member1.extend_from_slice(&u16::try_from(extra.len()).unwrap().to_le_bytes());
+        member1.extend_from_slice(&extra);
+        member1.extend_from_slice(&simple1[10..]);
+        let mut stream = member1;
+        stream.extend_from_slice(&gzip_compress(part2));
+        let mut out = [0_u8; 12];
+        codecs.decompress(Codec::Gzip, &stream, &mut out).unwrap();
+        assert_eq!(&out, b"hello world!");
     }
 
     #[test]

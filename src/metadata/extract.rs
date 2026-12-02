@@ -8,10 +8,10 @@
 
 use std::ops::Range;
 
-use super::errors::ExtractError;
 use super::file::Metadata;
 use super::types::{Location, Statistics};
 use super::wire::column_chunk::{Chunk, column_chunk_decode};
+use crate::errors::ExtractError;
 
 /// Which leaf columns a [`Request`] covers.
 #[derive(Debug, Clone, Copy)]

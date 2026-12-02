@@ -1,37 +1,33 @@
-//! Page framing: finding the pages of a column chunk in its bytes.
+//! Sans-I/O page framing: header decoding, V1/V2 body framing, CRC-32 checks, and codecs.
 //!
-//! A column chunk is a run of pages, each a Thrift header followed by the page's
-//! bytes. A header has no length prefix, so the next page is found only by decoding the
-//! header in front of it. This module does that for one page at a time and checks what
-//! the header claims before anything acts on it. It performs no I/O.
+//! - `header.rs`: parsed page header types (`PageHeader`, `PageKind`, V1/V2/dictionary).
+//! - `wire.rs`: Thrift compact-protocol `PageHeader` decoder built on `crate::thrift`.
+//! - `body.rs`: V1/V2 body framing, CRC-32 verification, and section decompression.
+//! - `codec.rs`: [`Codecs`], the unified reusable decompressor interface.
 //!
-//! # How to read this module
-//!
-//! - `header.rs`: what a page header says, as plain values.
-//! - `wire/`: the decoder from Thrift bytes to those values, built on `crate::thrift`
-//!   the way `metadata/wire/` is.
-//! - `codec.rs`: [`Codecs`], the one interface over the decompressors.
-//! - `errors.rs`: [`PageError`].
-//!
-//! The design is in `docs/subsystems/columns.md`.
+//! Page error types live in [`crate::errors`] (re-exported below).
 
+pub(crate) mod body;
 mod codec;
-mod errors;
 pub(crate) mod header;
 mod wire;
 
+pub(crate) use body::{
+    PageLayout, decompress_section, ensure_scratch, frame_v1_bit_packed_body,
+    frame_v1_nullable_body, verify_checksum,
+};
 pub(crate) use codec::Codec;
 pub use codec::Codecs;
-pub use errors::{PageError, PageStructure};
 #[cfg(feature = "internals")]
 pub use header::{DataPage, DataPageV2, DictionaryPage, PageHeader, PageKind};
 #[cfg(feature = "internals")]
-pub use wire::page_header::page_header_decode;
+pub use wire::page_header_decode;
 
 #[cfg(not(feature = "internals"))]
 use self::header::PageHeader;
 #[cfg(not(feature = "internals"))]
-use self::wire::page_header::page_header_decode;
+use self::wire::page_header_decode;
+pub use crate::errors::PageError;
 use crate::limits::Limits;
 use crate::thrift::ThriftError;
 
@@ -42,21 +38,6 @@ pub struct Frame {
     pub header: PageHeader,
     /// Bytes the header takes. The page's own bytes follow.
     pub header_size: u32,
-}
-
-/// Checks a page's stored bytes against the IEEE CRC-32 checksum recorded in its header.
-///
-/// # Errors
-///
-/// Returns [`PageError::Checksum`] if the computed CRC-32 differs from `expected`.
-pub(crate) fn verify_checksum(body: &[u8], expected: u32) -> Result<(), PageError> {
-    // `crc32fast::hash` takes a plain byte slice and handles any length and alignment
-    // internally, so no caller-side length or alignment guard is needed.
-    let found = crc32fast::hash(body);
-    if found != expected {
-        return Err(PageError::Checksum { expected, found });
-    }
-    Ok(())
 }
 
 /// Finds the page whose header starts `input`.
@@ -83,12 +64,19 @@ pub fn page_frame(
     let whole_chunk_given = input.len() as u64 >= chunk_size_left;
     let (header, header_size) = match page_header_decode(input) {
         Ok(decoded) => decoded,
+        Err(PageError::Thrift(ThriftError::SizeExceedsInput { offset, size, .. }))
+            if u64::from(offset) + u64::from(size) > chunk_size_left =>
+        {
+            return Err(PageError::HeaderTruncated);
+        }
         // Both are what a header cut short looks like: the input ends inside a value, or
         // a length runs past the end of the input.
         Err(PageError::Thrift(
             ThriftError::UnexpectedEof { .. } | ThriftError::SizeExceedsInput { .. },
         )) if !whole_chunk_given => return Ok(None),
-        Err(PageError::Thrift(ThriftError::UnexpectedEof { .. })) => {
+        Err(PageError::Thrift(
+            ThriftError::UnexpectedEof { .. } | ThriftError::SizeExceedsInput { .. },
+        )) => {
             return Err(PageError::HeaderTruncated);
         }
         Err(error) => return Err(error),
@@ -111,4 +99,30 @@ pub fn page_frame(
         header,
         header_size,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_frame_rejects_oversized_field_length_as_truncated_header() {
+        // Thrift compact struct with an unknown binary field (id 15, type BINARY = 8)
+        // claiming 100 bytes, followed by only 2 bytes in `input`.
+        let header = [0xF8_u8, 100, 0xAA, 0xBB];
+        let limits = Limits::default();
+        // When `chunk_size_left` cannot possibly hold the 100-byte binary, reject right
+        // away rather than asking for more bytes.
+        assert_eq!(
+            page_frame(&header, 20, &limits),
+            Err(PageError::HeaderTruncated)
+        );
+        // When the whole chunk is already given, also return `HeaderTruncated`.
+        assert_eq!(
+            page_frame(&header, header.len() as u64, &limits),
+            Err(PageError::HeaderTruncated)
+        );
+        // When the remaining chunk is large enough to hold the binary, ask for more.
+        assert_eq!(page_frame(&header, 200, &limits), Ok(None));
+    }
 }

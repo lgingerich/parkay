@@ -2,10 +2,11 @@
 //! for, and nothing else.
 
 use super::statistics::statistics_decode;
-use crate::metadata::errors::{FooterError, Structure, Unsupported};
-use crate::metadata::types::{CompressionCodec, ENCODINGS_ALL, Encodings, Location, Statistics};
+use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
+use crate::metadata::types::{Location, Statistics};
 use crate::metadata::utils::{Seen, invalid_value, offset, read_enum, read_u32, read_u64};
 use crate::thrift::{CompactReader, ElementType, FieldCursor, FieldType};
+use crate::types::{CompressionCodec, ENCODINGS_ALL, Encodings};
 
 /// Encodings, codec, value count, both sizes, and the data page offset.
 const LOCATION_REQUIRED: u32 = (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 9);

@@ -1,6 +1,6 @@
 //! Decoding a column chunk's `Statistics`.
 
-use crate::metadata::errors::{FooterError, Structure};
+use crate::errors::{FooterError, Structure};
 use crate::metadata::types::{Bytes, Statistics};
 use crate::metadata::utils::{Seen, footer_u32, read_u64};
 use crate::thrift::{CompactReader, FieldCursor, FieldType};

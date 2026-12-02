@@ -1,14 +1,14 @@
 //! Decoding the schema: the footer's flat list of `SchemaElement`, and placing its
 //! elements in a tree.
 
+use crate::errors::{FooterError, SchemaProblem, Structure};
 use crate::limits::Limits;
-use crate::metadata::errors::{FooterError, SchemaProblem, Structure};
 use crate::metadata::schema::{NodeData, Schema};
-use crate::metadata::types::{LogicalType, PhysicalType, Repetition, TimeUnit};
 use crate::metadata::utils::{
     Seen, footer_u32, invalid_value, offset, read_enum, read_str, read_u32,
 };
 use crate::thrift::{CompactReader, ElementType, FieldCursor, FieldType};
+use crate::types::{LogicalType, PhysicalType, Repetition, TimeUnit};
 
 /// Decodes the schema field of a footer: a list of `SchemaElement`.
 pub(in crate::metadata) fn schema_decode(

@@ -3,7 +3,7 @@
 //! parquet-testing's `delta_length_byte_array.parquet` against arrow-rs, and the types
 //! that do not allow the encoding.
 
-use parkay::column::{PageError, ReadError, ReadOptions};
+use parkay::column::{ReadError, ReadOptions};
 use parkay::metadata::Encoding;
 use parquet::basic::{Compression, Encoding as ArrowEncoding};
 use parquet::data_type::ByteArray;
@@ -81,11 +81,9 @@ fn a_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
     let claimed = with_first_page_claimed(&int_file, &int_chunk, 4, DELTA_LENGTH_BYTE_ARRAY);
     assert_eq!(
         read_chunk(&claimed, &int_chunk, 4),
-        Err(ReadError::Page {
+        Err(ReadError::EncodingNotAllowed {
             offset: int_chunk.byte_range().start,
-            source: PageError::EncodingNotAllowed {
-                encoding: Encoding::DeltaLengthByteArray,
-            },
+            encoding: Encoding::DeltaLengthByteArray,
         })
     );
 }

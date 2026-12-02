@@ -689,7 +689,7 @@ fn skip_deeply_nested_map_struct_failure_is_linear() {
         marking.skip_marking(ElementType::Struct, &mut marks),
         Err(ThriftError::UnexpectedEof { .. })
     ));
-    assert_eq!(marks.mask(), []);
+    assert_eq!(marks.mask(), [0_u8; 0]);
 }
 
 // ---------------------------------------------------------------------------

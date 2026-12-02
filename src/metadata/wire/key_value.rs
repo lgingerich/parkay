@@ -1,6 +1,6 @@
 //! Decoding one `KeyValue` pair of a file's metadata.
 
-use crate::metadata::errors::{FooterError, Structure};
+use crate::errors::{FooterError, Structure};
 use crate::metadata::types::KeyValue;
 use crate::metadata::utils::{Seen, read_str};
 use crate::thrift::{CompactReader, FieldCursor, FieldType};

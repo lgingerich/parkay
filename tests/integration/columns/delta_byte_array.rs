@@ -5,7 +5,7 @@
 //! parquet-testing's files, against arrow-rs and their CSV; and the types that do not
 //! allow the encoding.
 
-use parkay::column::{PageError, ReadError, ReadOptions, ValuesLayout};
+use parkay::column::{ReadError, ReadOptions, ValuesLayout};
 use parkay::metadata::{Encoding, PhysicalType};
 use parquet::basic::{Compression, Encoding as ArrowEncoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
@@ -246,11 +246,9 @@ fn a_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
     for written in files {
         let chunk = chunk_at(&open_file(&written), 0, 0).unwrap();
         let file = with_first_page_claimed(&written, &chunk, 4, DELTA_BYTE_ARRAY);
-        let expected = ReadError::Page {
+        let expected = ReadError::EncodingNotAllowed {
             offset: chunk.byte_range().start,
-            source: PageError::EncodingNotAllowed {
-                encoding: Encoding::DeltaByteArray,
-            },
+            encoding: Encoding::DeltaByteArray,
         };
         assert_eq!(
             read_rows(&file, &chunk, 4, 1 << 16, ReadOptions::new()),

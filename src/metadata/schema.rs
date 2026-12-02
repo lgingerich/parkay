@@ -5,8 +5,8 @@
 //! validated string, and adds what a reader needs from the tree: each node's parent and
 //! the definition and repetition levels of each leaf column.
 
-use super::types::{LogicalType, PhysicalType, Repetition};
 use super::utils::footer_u32;
+use crate::types::{LogicalType, PhysicalType, Repetition};
 
 /// What the schema keeps for one node of the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

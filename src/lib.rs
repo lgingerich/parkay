@@ -15,8 +15,12 @@
 )]
 
 pub mod column;
+mod encoding;
+pub mod errors;
 mod limits;
 pub mod metadata;
+mod primitives;
+pub mod types;
 
 pub use limits::{
     FOOTER_SIZE_MAX_DEFAULT, Limits, PAGE_SIZE_MAX_DEFAULT, SCHEMA_DEPTH_MAX_DEFAULT,
@@ -24,16 +28,6 @@ pub use limits::{
 
 // Internal modules are public only under the `internals` feature, so the fuzz targets
 // and benchmarks (separate crates) can reach them. Not a stable API.
-#[cfg(feature = "internals")]
-#[doc(hidden)]
-pub mod kernel;
-#[cfg(not(feature = "internals"))]
-#[expect(
-    unreachable_pub,
-    reason = "items are public only under the `internals` feature"
-)]
-mod kernel;
-
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub mod page;
@@ -53,3 +47,30 @@ pub mod thrift;
     reason = "items are public only under the `internals` feature"
 )]
 mod thrift;
+
+// Nothing a caller holds while reading shares state or is tied to a thread, so a
+// scanner can hand each file or column chunk to any thread without the core changing.
+// These fail to compile if a public type stops being movable or shareable between threads.
+const _: () = {
+    const fn movable_and_shareable<T: Send + Sync>() {}
+    movable_and_shareable::<Limits>();
+    movable_and_shareable::<metadata::Metadata>();
+    movable_and_shareable::<metadata::Schema>();
+    movable_and_shareable::<metadata::ChunkFacts>();
+    movable_and_shareable::<column::Chunk>();
+    movable_and_shareable::<column::ReadOptions>();
+    movable_and_shareable::<column::ColumnReader>();
+    movable_and_shareable::<column::Codecs>();
+    movable_and_shareable::<column::Progress>();
+    movable_and_shareable::<errors::ThriftError>();
+    movable_and_shareable::<errors::FooterError>();
+    movable_and_shareable::<errors::OpenError>();
+    movable_and_shareable::<errors::ExtractError>();
+    movable_and_shareable::<errors::PageError>();
+    movable_and_shareable::<errors::RleError>();
+    movable_and_shareable::<errors::DeltaError>();
+    movable_and_shareable::<errors::DeltaByteArrayError>();
+    movable_and_shareable::<errors::AlpError>();
+    movable_and_shareable::<errors::ChunkError>();
+    movable_and_shareable::<errors::ReadError>();
+};
