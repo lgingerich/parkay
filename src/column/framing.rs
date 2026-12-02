@@ -1,14 +1,14 @@
 //! Page header validation, V1 nullable body framing, and definition-level classification.
 
 use super::byte_stream_split::SplitValues;
-use super::chunk::{Conversion, DeltaEncodings, StoredForm};
+use super::chunk::{Conversion, StoredForm, TypeEncodings};
 use super::delta_byte_array::DeltaByteArrayValues;
 use super::delta_length_byte_array::DeltaLengthValues;
 use super::dictionary::DictionaryValues;
 use super::errors::{PageDecodeError, ReadError, Unsupported};
 use super::page::ValuesDecode;
 use super::prepare::{PendingPage, StoredBody};
-use crate::kernel::{BitRleDecoder, DeltaValueType, PageLevels};
+use crate::kernel::{AlpValueType, BitRleDecoder, DeltaValueType, PageLevels};
 use crate::metadata::Encoding;
 use crate::page::header::{PageHeader, PageKind};
 use crate::page::{Codec, PageError};
@@ -34,6 +34,9 @@ pub(super) enum PageEncoding {
     /// `DELTA_BYTE_ARRAY` prefix-encoded `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY` values:
     /// prefix lengths, suffix lengths, then concatenated suffix bytes.
     DeltaByteArray(DeltaByteArrayValues),
+    /// `ALP` `FLOAT` or `DOUBLE` values: a 7-byte header, a vector offset table, and
+    /// vectors of FOR bit-packed deltas with decimal scaling and raw IEEE-754 exceptions.
+    Alp(AlpValueType),
     /// `RLE` `BOOLEAN` values: a 4-byte little-endian length, then an RLE/bit-packed
     /// hybrid stream of bit width 1.
     RleBoolean,
@@ -72,9 +75,10 @@ pub(super) struct ChunkShape {
     /// What a materialized read writes for the chunk's values. Which encodings a page of
     /// the chunk may use, and what each decodes to, follow from it.
     pub(super) values_decode: ValuesDecode,
-    /// Which delta encodings the chunk's type allows that the values alone do not settle:
-    /// 4 stored bytes are an `INT32`, a `FLOAT`, or a `FIXED_LEN_BYTE_ARRAY(4)`.
-    pub(super) delta_encodings: DeltaEncodings,
+    /// Which type-specific encoding the chunk's physical type allows that the values
+    /// alone do not settle: 4 stored bytes are an `INT32`, a `FLOAT`, or a
+    /// `FIXED_LEN_BYTE_ARRAY(4)`.
+    pub(super) type_encodings: TypeEncodings,
     /// Whether the chunk is optional (`definition_level_max == 1`).
     pub(super) nullable: bool,
     /// How the chunk's pages are compressed, or `None` when they are stored as they are.
@@ -228,6 +232,37 @@ pub(super) fn parse_page_header(
 /// How the page whose header, at file offset `offset`, gives `encoding` for its values is
 /// decoded in a chunk of `shape`, and what it decodes to.
 ///
+/// `DELTA_BYTE_ARRAY` is allowed for `BYTE_ARRAY` and `FIXED_LEN_BYTE_ARRAY` (as stored
+/// or decimal). Fixed-width values as stored are the one form other types share.
+const fn delta_byte_array_encoding(shape: ChunkShape) -> Option<PageEncoding> {
+    match shape.values_decode {
+        ValuesDecode::ByteArray { validate_utf8 } => Some(PageEncoding::DeltaByteArray(
+            DeltaByteArrayValues::ByteArray { validate_utf8 },
+        )),
+        ValuesDecode::Fixed(value_width) => match shape.type_encodings {
+            TypeEncodings::DeltaByteArray => Some(PageEncoding::DeltaByteArray(
+                DeltaByteArrayValues::Fixed(value_width),
+            )),
+            TypeEncodings::DeltaBinaryPacked(_) | TypeEncodings::Alp(_) | TypeEncodings::None => {
+                None
+            }
+        },
+        ValuesDecode::Converted(Conversion::DecimalFromByteArray { output }) => Some(
+            PageEncoding::DeltaByteArray(DeltaByteArrayValues::DecimalFromByteArray(output)),
+        ),
+        ValuesDecode::Converted(Conversion::DecimalFromFixed {
+            stored_width,
+            output,
+        }) => Some(PageEncoding::DeltaByteArray(
+            DeltaByteArrayValues::DecimalFromFixed {
+                stored_width,
+                output,
+            },
+        )),
+        ValuesDecode::Converted(Conversion::Int96ToNanoseconds) | ValuesDecode::Bits => None,
+    }
+}
+
 /// This is the one place an encoding is held to the chunk's values: a page in an encoding
 /// they do not allow is malformed, and is turned away here, so every decode step past it
 /// is handed values its encoding holds.
@@ -275,11 +310,11 @@ const fn page_encoding(
             | ValuesDecode::Bits
             | ValuesDecode::ByteArray { .. } => None,
         },
-        Encoding::DeltaBinaryPacked => match shape.delta_encodings {
-            DeltaEncodings::BinaryPacked(value_type) => {
+        Encoding::DeltaBinaryPacked => match shape.type_encodings {
+            TypeEncodings::DeltaBinaryPacked(value_type) => {
                 Some(PageEncoding::DeltaBinaryPacked(value_type))
             }
-            DeltaEncodings::ByteArray | DeltaEncodings::Neither => None,
+            TypeEncodings::Alp(_) | TypeEncodings::DeltaByteArray | TypeEncodings::None => None,
         },
         // `DELTA_LENGTH_BYTE_ARRAY` is allowed for `BYTE_ARRAY` only (as stored or
         // decimal).
@@ -303,34 +338,15 @@ const fn page_encoding(
             | ValuesDecode::Converted(_)
             | ValuesDecode::ByteArray { .. } => None,
         },
-        // `DELTA_BYTE_ARRAY` is allowed for `BYTE_ARRAY` and `FIXED_LEN_BYTE_ARRAY` (as
-        // stored or decimal). Fixed-width values as stored are the one form other types
-        // share.
-        Encoding::DeltaByteArray => match shape.values_decode {
-            ValuesDecode::ByteArray { validate_utf8 } => Some(PageEncoding::DeltaByteArray(
-                DeltaByteArrayValues::ByteArray { validate_utf8 },
-            )),
-            ValuesDecode::Fixed(value_width) => match shape.delta_encodings {
-                DeltaEncodings::ByteArray => Some(PageEncoding::DeltaByteArray(
-                    DeltaByteArrayValues::Fixed(value_width),
-                )),
-                DeltaEncodings::BinaryPacked(_) | DeltaEncodings::Neither => None,
-            },
-            ValuesDecode::Converted(Conversion::DecimalFromByteArray { output }) => Some(
-                PageEncoding::DeltaByteArray(DeltaByteArrayValues::DecimalFromByteArray(output)),
-            ),
-            ValuesDecode::Converted(Conversion::DecimalFromFixed {
-                stored_width,
-                output,
-            }) => Some(PageEncoding::DeltaByteArray(
-                DeltaByteArrayValues::DecimalFromFixed {
-                    stored_width,
-                    output,
-                },
-            )),
-            ValuesDecode::Converted(Conversion::Int96ToNanoseconds) | ValuesDecode::Bits => None,
+        Encoding::DeltaByteArray => delta_byte_array_encoding(shape),
+        // `ALP` is allowed for `FLOAT` and `DOUBLE` only.
+        Encoding::Alp => match shape.type_encodings {
+            TypeEncodings::Alp(value_type) => Some(PageEncoding::Alp(value_type)),
+            TypeEncodings::DeltaBinaryPacked(_)
+            | TypeEncodings::DeltaByteArray
+            | TypeEncodings::None => None,
         },
-        Encoding::BitPacked | Encoding::Alp => {
+        Encoding::BitPacked => {
             return Err(ReadError::Unsupported {
                 offset,
                 feature: Unsupported::Encoding(encoding),
@@ -461,10 +477,10 @@ pub(super) fn classify_levels(
 /// reordered, so they are checked alike: a mixed page's whole values are its streams'
 /// length, and its levels are held to that count as its rows are decoded.
 ///
-/// `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `RLE` values
-/// are streams of no size their count gives. Each is checked by its own cursor: what its
-/// header or length prefix says when the page is prepared, and its end at the page's last
-/// row.
+/// `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `ALP`, and
+/// `RLE` values are streams of no size their count gives. Each is checked by its own
+/// cursor: what its header or length prefix says when the page is prepared, and its end
+/// at the page's last row.
 fn check_values_size(
     levels: &PageLevels,
     value_count: u32,
@@ -488,6 +504,7 @@ fn check_values_size(
         PageEncoding::DeltaBinaryPacked(_)
         | PageEncoding::DeltaLengthByteArray(_)
         | PageEncoding::DeltaByteArray(_)
+        | PageEncoding::Alp(_)
         | PageEncoding::RleBoolean => return Ok(()),
         PageEncoding::Plain | PageEncoding::ByteStreamSplit(_) => {}
     }

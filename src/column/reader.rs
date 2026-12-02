@@ -92,7 +92,7 @@ impl ColumnReader {
         self.chunk = Some(ChunkShape {
             stored_form: value_form.stored_form(),
             values_decode: ValuesDecode::new(value_form, options.validate_utf8()),
-            delta_encodings: chunk.delta_encodings(),
+            type_encodings: chunk.type_encodings(),
             nullable: chunk.nullable(),
             codec: chunk.codec(),
         });

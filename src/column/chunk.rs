@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 
 use super::errors::{ChunkError, Unsupported};
-use crate::kernel::DeltaValueType;
+use crate::kernel::{AlpValueType, DeltaValueType};
 use crate::metadata::{Encodings, Location, LogicalType, Node, PhysicalType};
 use crate::page::Codec;
 
@@ -226,16 +226,22 @@ impl ValueForm {
     }
 }
 
-/// The delta encodings a chunk's type allows beyond what its value form settles
-/// ([`Chunk::delta_encodings`]).
+/// The type-specific encodings a chunk's physical type allows beyond what its value form
+/// settles ([`Chunk::type_encodings`]).
+///
+/// A stored width of 4 bytes is an `INT32` (`DELTA_BINARY_PACKED`), a `FLOAT` (`ALP`),
+/// or a `FIXED_LEN_BYTE_ARRAY(4)` (`DELTA_BYTE_ARRAY`), and 8 bytes analogously. These
+/// three families are pairwise disjoint, so one enum settles all of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DeltaEncodings {
+pub(super) enum TypeEncodings {
     /// `INT32` or `INT64`: `DELTA_BINARY_PACKED` pages of these values.
-    BinaryPacked(DeltaValueType),
+    DeltaBinaryPacked(DeltaValueType),
+    /// `FLOAT` or `DOUBLE`: `ALP` pages of these values.
+    Alp(AlpValueType),
     /// `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY`: `DELTA_BYTE_ARRAY` pages.
-    ByteArray,
-    /// Every other type: neither.
-    Neither,
+    DeltaByteArray,
+    /// `BOOLEAN` or `INT96`: none of the above.
+    None,
 }
 
 /// How a read lays out the rows of a chunk in [`ColumnOutput::values`](super::ColumnOutput):
@@ -342,23 +348,21 @@ impl Chunk {
         self.value_form
     }
 
-    /// Which of the delta encodings whose types the chunk's value form does not settle
-    /// its type allows.
+    /// Which of the type-specific encodings whose types the chunk's value form does not
+    /// settle its physical type allows.
     ///
-    /// Every other encoding a type restricts is settled by the chunk's value form alone.
-    /// These two are not: a stored width of 4 bytes is an `INT32`, which allows
-    /// `DELTA_BINARY_PACKED`, a `FLOAT`, which allows neither, or a
-    /// `FIXED_LEN_BYTE_ARRAY(4)`, which allows `DELTA_BYTE_ARRAY`. It is chosen here from
-    /// the type, so that nothing past the chunk looks at a type again.
-    pub(super) const fn delta_encodings(&self) -> DeltaEncodings {
+    /// Chosen here once from the physical type, so nothing past the chunk inspects a
+    /// physical type again.
+    pub(super) const fn type_encodings(&self) -> TypeEncodings {
         match self.physical_type {
-            PhysicalType::Int32 => DeltaEncodings::BinaryPacked(DeltaValueType::Int32),
-            PhysicalType::Int64 => DeltaEncodings::BinaryPacked(DeltaValueType::Int64),
-            PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => DeltaEncodings::ByteArray,
-            PhysicalType::Boolean
-            | PhysicalType::Int96
-            | PhysicalType::Float
-            | PhysicalType::Double => DeltaEncodings::Neither,
+            PhysicalType::Int32 => TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32),
+            PhysicalType::Int64 => TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int64),
+            PhysicalType::Float => TypeEncodings::Alp(AlpValueType::Float),
+            PhysicalType::Double => TypeEncodings::Alp(AlpValueType::Double),
+            PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => {
+                TypeEncodings::DeltaByteArray
+            }
+            PhysicalType::Boolean | PhysicalType::Int96 => TypeEncodings::None,
         }
     }
 

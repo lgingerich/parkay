@@ -32,7 +32,7 @@ fn read_delta(
     let mut reader = reader_for_raw_chunk(chunk.len(), u64::from(value_count), None);
     let width = ValueWidth::new(u32::try_from(size).unwrap()).unwrap();
     reader.set_value_form(ValueForm::AsStored(StoredForm::Fixed(width)));
-    reader.shape_mut().delta_encodings = DeltaEncodings::BinaryPacked(value_type);
+    reader.shape_mut().type_encodings = TypeEncodings::DeltaBinaryPacked(value_type);
     reader.shape_mut().nullable = nullable;
     let bytes = ChunkBytes::new(chunk, 0);
     assert_eq!(reader.skip(bytes, skip)?.row_count(), skip);

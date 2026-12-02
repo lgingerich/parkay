@@ -111,13 +111,17 @@ const SPARSE_STRIDE_ROW_COUNT: u32 = 1024;
 
 /// The entries `read_sparse` runs on: the encodings whose skip inside a page reads the
 /// values it passes over, and PLAIN byte arrays beside them.
-const SPARSE_ENTRIES: [&str; 6] = [
+const SPARSE_ENTRIES: [&str; 10] = [
     "byte_array_short",
     "byte_array_delta_length_short",
     "byte_array_delta_prefix_short",
     "byte_array_delta_prefix_long",
     "flba16_delta_prefix",
     "flba16_delta_prefix_nullable_half",
+    "float_alp",
+    "float_alp_exceptions",
+    "double_alp",
+    "double_alp_exceptions",
 ];
 
 /// Non-uncompressed codec for the `decompress` floor benchmark.

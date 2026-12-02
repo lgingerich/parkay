@@ -1,5 +1,6 @@
 //! Reading column chunks through Parkay's public API.
 
+mod alp;
 mod boolean;
 mod byte_array;
 mod byte_stream_split;

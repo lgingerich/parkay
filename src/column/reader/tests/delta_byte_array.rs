@@ -48,7 +48,7 @@ fn read_fixed(
     let mut reader = reader_for_raw_chunk(chunk.len(), u64::from(value_count), None);
     let value_width = ValueWidth::new(width).unwrap();
     reader.set_value_form(ValueForm::AsStored(StoredForm::Fixed(value_width)));
-    reader.shape_mut().delta_encodings = DeltaEncodings::ByteArray;
+    reader.shape_mut().type_encodings = TypeEncodings::DeltaByteArray;
     reader.shape_mut().nullable = nullable;
     let bytes = ChunkBytes::new(chunk, 0);
     assert_eq!(reader.skip(bytes, skip_count)?.row_count(), skip_count);
@@ -428,23 +428,20 @@ fn a_page_in_a_chunk_of_a_type_not_allowing_it_is_an_error() {
     let cases = [
         (
             fixed_four,
-            DeltaEncodings::BinaryPacked(DeltaValueType::Int32),
+            TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32),
         ),
-        (fixed_four, DeltaEncodings::Neither),
-        (
-            ValueForm::AsStored(StoredForm::Bits),
-            DeltaEncodings::Neither,
-        ),
+        (fixed_four, TypeEncodings::None),
+        (ValueForm::AsStored(StoredForm::Bits), TypeEncodings::None),
         (
             ValueForm::Converted(Conversion::Int96ToNanoseconds),
-            DeltaEncodings::Neither,
+            TypeEncodings::None,
         ),
     ];
     let mut codecs = Codecs::new();
-    for (value_form, delta_encodings) in cases {
+    for (value_form, type_encodings) in cases {
         let mut reader = reader_for_raw_chunk(page.len(), 2, None);
         reader.set_value_form(value_form);
-        reader.shape_mut().delta_encodings = delta_encodings;
+        reader.shape_mut().type_encodings = type_encodings;
         let mut values = [0_u8; 32];
         let mut output = ColumnOutput::new(&mut values);
         assert_eq!(
@@ -455,7 +452,7 @@ fn a_page_in_a_chunk_of_a_type_not_allowing_it_is_an_error() {
                     encoding: Encoding::DeltaByteArray,
                 },
             }),
-            "{value_form:?}, {delta_encodings:?}"
+            "{value_form:?}, {type_encodings:?}"
         );
     }
 }

@@ -1310,3 +1310,86 @@ And the reads, from `cleanup-v2` (the skip change does not reach them):
 `flba16_delta_prefix_nullable_half/read` is 12.55x arrow-rs (110.546 ms) at 8.810 ms, beside a 891.33 µs `memcpy` floor.
 
 - **Cost:** the kernels are 343 lines (`DELTA_LENGTH_BYTE_ARRAY`) and 1,003 in four files (`DELTA_BYTE_ARRAY`: 422, 237, 227, 117), their tests 197 and 404; the column cursors 102 and 240 lines. `src/` went from 30,293 lines to 30,082 and `tests/` from 8,048 to 7,222 over the pass: the byte-array and decimal integration tests run over every encoding instead of each delta file copying them.
+
+## `ALP` (2026-12-02)
+
+Step 3d adds `ALP` (`ALP = 10`, Adaptive Lossless floating-Point) decoding for `FLOAT` and `DOUBLE`. `arrow-rs` 60.2.0 implements both ALP encoding and decoding, so benchmarks compare Parkay against `arrow-rs` 60.2.0, `memcpy` of the output, and the decoder's own unpack + reverse-FOR + two-multiply bound.
+
+### Cost sketch (written before the code)
+
+| Workload / Stage | Floor | Expected |
+|---|---|---|
+| Required `FLOAT` / `DOUBLE`, no exceptions | `memcpy` + bit-unpack + FOR add + 2× FP multiply | Each vector holds `vector_size` (default 1,024) bit-packed unsigned deltas (`bit_width` in `0..=32` or `0..=64`), a frame-of-reference integer, and `(exponent, factor)`. With `bit_width` around 10–14 bits on 2-decimal data, the input is 3–6x smaller than the output; work is CPU-bound on bit-unpacking, integer-to-float conversion (`scvtf`), and the two normative IEEE-754 multiplications (`* 10^f * 10^-e`). Fusing 8-value group unpacking with FOR add + scale in registers (avoiding a full-vector or stack-tile intermediate pass) and eliding `* 1.0` when `factor == 0` are candidate fast paths to measure against the plain staged decoder. |
+| Required `FLOAT` / `DOUBLE`, ~10% exceptions | Decode + positional raw-bit overwrites | Exceptions are stored as `u16` positions + raw IEEE-754 bytes (4 or 8 bytes, no NaN canonicalization). Vector validation checks all positions `< vector_len` once on vector entry; patching overwrites `output[pos]` with the stored bytes. Expect modest overhead proportional to exception rate. |
+| Constant (`bit_width == 0`) vectors | `memcpy` / store bandwidth | All deltas are 0; precompute the single decoded value once and fill the output slice without unpacking, matching the `memcpy` floor. |
+| Nullable `FLOAT` / `DOUBLE` (50% nulls) | Decode of dense values + `spread_values::<4\|8>` + RLE levels | Decodes dense non-null values into a 16 KiB stack block (`dense_blocks.rs`) and spreads via the 8-row table, as `DELTA_BINARY_PACKED` does. |
+| `read_sparse` (64 rows of every 1,024) | Decode of 1/16 of values + O(1) vector-offset jumps | ALP's per-page vector offset table lets `skip` jump whole vectors in O(1) without touching skipped bytes, and skip within a vector by bit-index arithmetic without unpacking. Tracking sorted exception positions avoids O(exceptions) rescans on small sub-vector reads. |
+
+Fixtures: `float_alp`, `float_alp_exceptions`, `float_alp_nullable_half`, `double_alp`, `double_alp_exceptions`, and `double_alp_nullable_half` (all uncompressed, 64 MiB of output, written with `arrow-rs` `Encoding::ALP`), with `read_sparse` over both clean and exception-bearing `FLOAT` and `DOUBLE` entries.
+
+### What was built
+
+- **Kernel decoder (`AlpDecoder`, `src/kernel/alp.rs`)**: `Copy`, borrow-free cursor (`size_of::<AlpDecoder>() <= 56` bytes, `ActivePage <= 184` bytes), allocating nothing. Validates the 7-byte ALP header (`compression_mode == 0`, `integer_encoding == 0`, `log_vector_size in 3..=15`, `num_elements >= 0`) and offset table bounds in `new`, and parses/validates each vector lazily on demand (`exponent <= 10|18`, `factor <= exponent`, `num_exceptions <= vector_len`, `bit_width <= 32|64`, exact vector byte length, and all exception positions `< vector_len`). All 13 error variants live in `AlpError` (`src/kernel/errors.rs`, `<= 12` bytes), surfaced as `ReadError::Alp`.
+- **Decoding & scaling**: `bit_width == 0` fills with the single precomputed value; partial leading/trailing 8-value groups unpack through a zero-padded stack copy so borrowed slices need no padding; aligned full 8-value groups unpack in 128-element L1-resident stack tiles via `unpack_groups_u32`/`unpack_groups_u64` and run a NEON-vectorized reverse-FOR + `scvtf` + IEEE-754 decimal scaling pass (`factor == 0` elides the identity `* 1.0` multiply; `factor > 0` runs the exact two-step `((n as f32|f64) * 10^f) * 10^-e`). Exceptions overwrite raw IEEE-754 bytes directly (preserving custom NaN payloads, `-0.0`, `±Inf`, and subnormals bit-for-bit).
+- **O(1) skipping**: intra-vector skips advance the cursor without unpacking; cross-vector skips jump directly via the `u32` offset table while preserving contiguity validation when landing on the immediately next unparsed vector.
+- **Column cursor & framing (`src/column/alp.rs`, `framing.rs`, `chunk.rs`)**: `AlpCursor` mirrors `DeltaCursor` and uses `decode_dense_blocks::<4|8>` for nullable pages. `Chunk::type_encodings` unifies the three pairwise-disjoint type-specific encoding families (`DeltaBinaryPacked`, `Alp`, `DeltaByteArray`, `None`), rejecting `ALP` on any non-`FLOAT`/`DOUBLE` column as `PageError::EncodingNotAllowed`. All-null pages accept both 0-byte sections and 7-byte zero-element headers (what `arrow-rs` writes), rejecting trailing bytes via `check_page_end`.
+
+### Profiles and fast-path tuning (2026-12-02)
+
+Note: background host load (`sqlemma-run` / `integration`) was active during measurements, so benchmarks were run with `--allow-noisy` and all fast-path decisions were made from 6-round paired alternating runs (`--against`) with per-group `scan` drift controls.
+
+**Baseline profile (`step3d-plain`, `cargo xtask profile --breakdown`):**
+- `column_float_alp/read`: `48.3%` in `AlpDecoder::decode` (16-wide NEON `add.4s` + `scvtf.4s` + two `fmul.4s` over the 128-element stack tile), `48.3%` in `unpack_groups_u32`, `3.4%` in framing/page/reader.
+- `column_float_alp_exceptions/read`: `55.9%` in `AlpDecoder::decode`, `41.0%` in `unpack_groups_u32`.
+- `column_float_alp_exceptions/read_sparse`: `64.1%` in `AlpDecoder::decode`, `12.8%` in `column::reader`, `12.1%` in `column::page`, `7.6%` in `unpack_groups_u32`.
+
+Three candidate fast paths were measured individually in paired 6-round runs:
+
+| Candidate | Compared against | Benchmark | Before | After | Change | Verdict |
+|---|---|---|---|---|---|---|
+| **1. `factor == 0` single-multiply** (`step3d-cand1`, **kept**) | `step3d-plain` | `double_alp/read` | 2.176 ms | 1.943 ms | -11.6% | faster |
+| | | `float_alp/read` | 3.066 ms | 2.827 ms | -7.9% | faster |
+| | | `double_alp_nullable_half/read` | 3.349 ms | 3.298 ms | -1.6% | `~` |
+| | | `float_alp_nullable_half/read` | 5.748 ms | 5.711 ms | -0.5% | `~` |
+| **2. Fused 8-group unpack + FOR + scale** (`step3d-cand2-req`, **rejected**) | `step3d-cand1` | `double_alp/read` | 1.879 ms | 1.944 ms | +3.5% | slower |
+| | | `double_alp_exceptions/read` | 2.224 ms | 2.266 ms | +1.8% | slower |
+| | | `float_alp/read` | 2.788 ms | 3.253 ms | +16.7% | slower |
+| **3a. Uninlined validation + indexed sorted cursor** (`step3d-cand3`, **refined**) | `step3d-cand1` | `double_alp_exceptions/read` | 2.222 ms | 2.290 ms | +2.6% | `~` |
+| | | `double_alp_exceptions/read_sparse` | 761.05 µs | 711.86 µs | -6.3% | faster |
+| | | `float_alp_exceptions/read` | 3.393 ms | 3.490 ms | +3.0% | slower |
+| | | `float_alp_exceptions/read_sparse` | 1.393 ms | 1.279 ms | -8.1% | faster |
+| **3b. Inlined NEON `cmhi.8h` validation + zipped full-vector/sorted-cursor patch** (`step3d-cand3b`, **kept**) | `step3d-cand1` | `double_alp_exceptions/read` | 2.247 ms | 2.240 ms | -0.4% | `~` |
+| | | `double_alp_exceptions/read_sparse` | 778.55 µs | 677.56 µs | -12.2% | `~` |
+| | | `float_alp_exceptions/read` | 3.400 ms | 3.394 ms | -0.2% | `~` |
+| | | `float_alp_exceptions/read_sparse` | 1.493 ms | 1.229 ms | -16.0% | faster |
+
+- **Kept: Candidate 1 (`factor == 0` single-multiply, ~16 lines).** When `factor == 0`, `POW10[0] == 1.0`, and every integer converted via `i32 as f32` / `i64 as f64` is finite and non-`-0.0`, so eliding `* 1.0` is bit-identical and removes 1/3 of the FP ops in the NEON loop (-11.6% `DOUBLE`, -7.9% `FLOAT`).
+- **Rejected: Candidate 2 (fused 8-group unpack + FOR + scale, reverted).** Unlike x86-64 AVX2 hand-written intrinsics in `arrow-go`, fusing scalar/NEON bit-unpacking directly with `scvtf` + `fmul` on Apple Silicon AArch64 introduced cross-bank GPR↔NEON transfers, `zip1`/`zip2` transpose shuffles, register pressure, and ~60 KiB of monomorphized code across 96 widths, slowing `float_alp/read` by +16.7% and `double_alp/read` by +3.5%. The 128-element L1-resident tile lets `unpack_groups_*` and the 16-wide pure-NEON scale loop pipeline cleanly without contention.
+- **Kept: Candidate 3b (inlined branchless `cmhi.8h` position validation + zipped full-vector scatter & sorted-cursor partial patch, ~50 lines).** Replacing the indexed `while` loop with zipped slices and a dedicated full-vector path eliminated Candidate 3a's +3.0% regression on dense reads while cutting `read_sparse` on exception-bearing vectors by -12.2% to -16.0%.
+
+### Against `arrow-rs` and the floor
+
+Run `step3d-final` (unpaired, full, tree `33a77539e4`, `--allow-noisy`), copied from `target/xtask/runs/step3d-final.txt`, beside the `arrow-rs` 60.2.0 reference and `memcpy` floor saved on 2026-12-02:
+
+| Benchmark | `step3d-final` | `arrow-rs` 60.2.0 | Speedup | `memcpy` floor |
+|---|---|---|---|---|
+| `double_alp/read` | 1.884 ms ± 0.3% 33.17 GiB/s | 3.228 ms | 1.71x | 1.020 ms |
+| `double_alp/read_wide` | 2.089 ms ± 0.1% 29.92 GiB/s | 2.868 ms | 1.37x | |
+| `double_alp/read_sparse` | 594.00 µs ± 0.3% 105.22 GiB/s | — | — | |
+| `double_alp_exceptions/read` | 2.200 ms ± 0.2% 28.41 GiB/s | 4.269 ms | 1.94x | 993.35 µs |
+| `double_alp_exceptions/read_wide` | 2.353 ms ± 0.1% 26.56 GiB/s | 3.223 ms | 1.37x | |
+| `double_alp_exceptions/read_sparse` | 678.15 µs ± 0.3% 92.16 GiB/s | — | — | |
+| `double_alp_nullable_half/read` | 3.227 ms ± 0.1% 19.37 GiB/s | 4.040 ms | 1.25x | 994.09 µs |
+| `double_alp_nullable_half/read_wide` | 3.106 ms ± 0.1% 20.12 GiB/s | 3.372 ms | 1.09x | |
+| `float_alp/read` | 2.789 ms ± 0.1% 22.41 GiB/s | 5.113 ms | 1.83x | 1.020 ms |
+| `float_alp/read_wide` | 2.877 ms ± 1.1% 21.72 GiB/s | 4.688 ms | 1.63x | |
+| `float_alp/read_sparse` | 1.115 ms ± 3.9% 56.05 GiB/s | — | — | |
+| `float_alp_exceptions/read` | 3.584 ms ± 0.6% 17.44 GiB/s* | 5.385 ms | 1.50x | 1.005 ms |
+| `float_alp_exceptions/read_wide` | 3.597 ms ± 0.6% 17.38 GiB/s* | 5.301 ms | 1.47x | |
+| `float_alp_exceptions/read_sparse` | 1.538 ms ± 3.4% 40.64 GiB/s* | — | — | |
+| `float_alp_nullable_half/read` | 5.849 ms ± 2.0% 10.68 GiB/s | 6.390 ms | 1.09x | 997.58 µs |
+| `float_alp_nullable_half/read_wide` | 5.535 ms ± 0.8% 11.29 GiB/s | 6.062 ms | 1.10x | |
+
+*\*In the cleaner paired run `step3d-cand3b`, `float_alp_exceptions/read` measured `3.394 ms` (`18.41 GiB/s`, `1.59x` arrow-rs) and `float_alp_exceptions/read_sparse` measured `1.229 ms` (`50.87 GiB/s`); an external `integration` process spiked CPU during the `float_alp*` tail of the unpaired `step3d-final` run (`scan` drifted +3.5%).*
+
+- **1.09x to 1.94x `arrow-rs` 60.2.0** across every entry, reaching **33.17 GiB/s** on `DOUBLE` (1.85x the `memcpy` floor) and **22.41 GiB/s** on `FLOAT` (2.73x `memcpy`), while nullable entries also pack Arrow validity bitmaps and spread into Arrow slots (work `arrow-rs`'s `read_records` skips).

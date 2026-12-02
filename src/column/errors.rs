@@ -4,7 +4,7 @@ use std::fmt;
 
 use thiserror::Error;
 
-use crate::kernel::{DeltaByteArrayError, DeltaError, RleError};
+use crate::kernel::{AlpError, DeltaByteArrayError, DeltaError, RleError};
 use crate::metadata::{CompressionCodec, Encoding, LogicalType, PhysicalType};
 use crate::page::PageError;
 
@@ -91,6 +91,15 @@ pub enum ReadError {
         offset: u64,
         /// What is wrong with the values.
         source: DeltaByteArrayError,
+    },
+    /// A page's `ALP` values section is malformed, or its element count disagrees with
+    /// the page's.
+    #[error("the page at byte {offset} of the file: {source}")]
+    Alp {
+        /// Offset in the file of the page's header.
+        offset: u64,
+        /// What is wrong with the ALP values section.
+        source: AlpError,
     },
     /// A `BYTE_ARRAY` page contains invalid UTF-8 when
     /// [`ReadOptions::validate_utf8`](super::ReadOptions::validate_utf8) is enabled.
@@ -188,6 +197,9 @@ pub(super) enum PageDecodeError {
     /// `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` values that disagree with their
     /// lengths.
     DeltaByteArray(DeltaByteArrayError),
+    /// A malformed `ALP` values section, or one whose element count disagrees with its
+    /// page.
+    Alp(AlpError),
     /// Invalid UTF-8 in a decoded `BYTE_ARRAY` value.
     InvalidUtf8,
     /// A `BYTE_ARRAY` decimal longer than its output integer.
@@ -214,6 +226,12 @@ impl From<RleError> for PageDecodeError {
 impl From<DeltaError> for PageDecodeError {
     fn from(error: DeltaError) -> Self {
         Self::Delta(error)
+    }
+}
+
+impl From<AlpError> for PageDecodeError {
+    fn from(error: AlpError) -> Self {
+        Self::Alp(error)
     }
 }
 
@@ -248,6 +266,7 @@ impl PageDecodeError {
             Self::Rle(source) => ReadError::Rle { offset, source },
             Self::Delta(source) => ReadError::Delta { offset, source },
             Self::DeltaByteArray(source) => ReadError::DeltaByteArray { offset, source },
+            Self::Alp(source) => ReadError::Alp { offset, source },
             Self::InvalidUtf8 => ReadError::InvalidUtf8 { offset },
             Self::DecimalTooWide {
                 value_size,

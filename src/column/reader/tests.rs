@@ -1,6 +1,6 @@
 use super::*;
 use crate::column::chunk::{
-    Conversion, DecimalWidth, DeltaEncodings, StoredForm, ValueForm, ValueWidth,
+    Conversion, DecimalWidth, StoredForm, TypeEncodings, ValueForm, ValueWidth,
 };
 use crate::kernel::{DeltaValueType, RleError};
 use crate::page::Codec;
@@ -113,21 +113,21 @@ impl ColumnReader {
     /// Makes the chunk's values `value_form`, as `begin` would have for the type they
     /// say. Fixed-width values as stored are of several types; they are taken as a
     /// `FLOAT` or `DOUBLE`, which allows no delta encoding, and a test of an `INT32`,
-    /// `INT64`, or `FIXED_LEN_BYTE_ARRAY` sets [`ChunkShape::delta_encodings`] itself.
+    /// `INT64`, or `FIXED_LEN_BYTE_ARRAY` sets [`ChunkShape::type_encodings`] itself.
     fn set_value_form(&mut self, value_form: ValueForm) {
         let validate_utf8 = self.options.validate_utf8();
         let shape = self.shape_mut();
         shape.stored_form = value_form.stored_form();
         shape.values_decode = ValuesDecode::new(value_form, validate_utf8);
-        shape.delta_encodings = match value_form {
+        shape.type_encodings = match value_form {
             // `BYTE_ARRAY`, or a decimal in one or in a `FIXED_LEN_BYTE_ARRAY`.
             ValueForm::AsStored(StoredForm::ByteArray)
             | ValueForm::Converted(
                 Conversion::DecimalFromByteArray { .. } | Conversion::DecimalFromFixed { .. },
-            ) => DeltaEncodings::ByteArray,
+            ) => TypeEncodings::DeltaByteArray,
             // `BOOLEAN`, `INT96`, or (taken as) `FLOAT` and `DOUBLE`.
             ValueForm::AsStored(StoredForm::Bits | StoredForm::Fixed(_))
-            | ValueForm::Converted(Conversion::Int96ToNanoseconds) => DeltaEncodings::Neither,
+            | ValueForm::Converted(Conversion::Int96ToNanoseconds) => TypeEncodings::None,
         };
     }
 }
@@ -141,7 +141,7 @@ fn reader_for_raw_chunk(chunk_len: usize, value_count: u64, codec: Option<Codec>
         chunk: Some(ChunkShape {
             stored_form: StoredForm::Fixed(ValueWidth::new(4).unwrap()),
             values_decode: ValuesDecode::Fixed(ValueWidth::new(4).unwrap()),
-            delta_encodings: DeltaEncodings::BinaryPacked(DeltaValueType::Int32),
+            type_encodings: TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32),
             nullable: false,
             codec,
         }),
@@ -952,6 +952,7 @@ fn header_plus(header_len: u64, extra: usize) -> usize {
     usize::try_from(header_len).unwrap() + extra
 }
 
+mod alp;
 mod bit_packed_levels;
 mod boolean;
 mod byte_stream_split;

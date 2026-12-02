@@ -139,6 +139,108 @@ pub enum DeltaByteArrayError {
 
 const _: () = assert!(size_of::<DeltaByteArrayError>() <= 16);
 
+/// What went wrong decoding a Parquet `ALP` values section of `FLOAT` or `DOUBLE` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum AlpError {
+    /// The section ends inside its header, offset table, or a vector's metadata.
+    #[error("the ALP values section ends before its header or vectors finish")]
+    UnexpectedEof,
+    /// The header names a compression mode other than `0` (ALP).
+    #[error("ALP compression mode {mode} is not supported (expected 0)")]
+    UnsupportedCompressionMode {
+        /// The compression mode byte in the header.
+        mode: u8,
+    },
+    /// The header names an integer encoding other than `0` (FOR + bit-packing).
+    #[error("ALP integer encoding {encoding} is not supported (expected 0)")]
+    UnsupportedIntegerEncoding {
+        /// The integer encoding byte in the header.
+        encoding: u8,
+    },
+    /// The header's `log_vector_size` is outside the inclusive range `3..=15`.
+    #[error("ALP log_vector_size {log_vector_size} is outside 3..=15")]
+    InvalidLogVectorSize {
+        /// The `log_vector_size` byte in the header.
+        log_vector_size: u8,
+    },
+    /// The header's signed element count is negative.
+    #[error("ALP element count {count} is negative")]
+    NegativeElementCount {
+        /// The negative element count in the header.
+        count: i32,
+    },
+    /// A vector offset is out of bounds, non-monotonic, or not contiguous with the
+    /// preceding vector.
+    #[error("ALP vector {vector_index} offset {offset} is out of bounds or not contiguous")]
+    InvalidVectorOffset {
+        /// Index of the vector in the offset table.
+        vector_index: u32,
+        /// The invalid byte offset relative to the offset table.
+        offset: u32,
+    },
+    /// A vector's decimal exponent exceeds the maximum for its floating-point type (`10`
+    /// for `FLOAT`, `18` for `DOUBLE`).
+    #[error("ALP exponent {exponent} exceeds maximum {exponent_max}")]
+    InvalidExponent {
+        /// The exponent byte in the vector's `AlpInfo`.
+        exponent: u8,
+        /// The highest exponent allowed for the type: `10` or `18`.
+        exponent_max: u8,
+    },
+    /// A vector's decimal factor exceeds its exponent.
+    #[error("ALP factor {factor} exceeds exponent {exponent}")]
+    InvalidFactor {
+        /// The factor byte in the vector's `AlpInfo`.
+        factor: u8,
+        /// The exponent byte in the vector's `AlpInfo`.
+        exponent: u8,
+    },
+    /// A vector declares more exceptions than it holds elements.
+    #[error("ALP vector declares {exception_count} exceptions for {vector_len} elements")]
+    TooManyExceptions {
+        /// The exception count in the vector's `AlpInfo`.
+        exception_count: u16,
+        /// The number of elements in the vector.
+        vector_len: u16,
+    },
+    /// A vector's packed delta bit width exceeds the width of its type (`32` for `FLOAT`,
+    /// `64` for `DOUBLE`).
+    #[error("ALP bit width {bit_width} exceeds {bit_width_max}")]
+    InvalidBitWidth {
+        /// The bit width byte in the vector's `ForInfo`.
+        bit_width: u8,
+        /// The width of the values: `32` or `64`.
+        bit_width_max: u8,
+    },
+    /// A vector's byte span in the section does not match the size its metadata declares.
+    #[error("ALP vector has {found} bytes, expected {expected}")]
+    VectorSizeMismatch {
+        /// Expected stored byte size of the vector.
+        expected: u32,
+        /// Actual byte span given by the offset table (or end of section).
+        found: u32,
+    },
+    /// An exception position is outside the vector's element range.
+    #[error("ALP exception position {position} is out of bounds for vector length {vector_len}")]
+    ExceptionOutOfBounds {
+        /// The out-of-bounds exception index.
+        position: u16,
+        /// The number of elements in the vector.
+        vector_len: u16,
+    },
+    /// The section holds another count of values than its page reads.
+    #[error("the ALP values section holds {value_count} values, and its page reads {read}")]
+    ValueCount {
+        /// The element count the ALP header gives.
+        value_count: u32,
+        /// The values the page reads from it.
+        read: u32,
+    },
+}
+
+const _: () = assert!(size_of::<AlpError>() <= 12);
+
 /// What went wrong converting PLAIN `BYTE_ARRAY` decimals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DecimalByteArrayError {

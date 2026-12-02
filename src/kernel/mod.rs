@@ -11,8 +11,13 @@
 //! - `errors.rs`: [`RleError`], errors from malformed RLE/bit-packed hybrid streams,
 //!   [`DeltaError`], from malformed `DELTA_BINARY_PACKED` streams,
 //!   [`DeltaByteArrayError`], from malformed `DELTA_LENGTH_BYTE_ARRAY` and
-//!   `DELTA_BYTE_ARRAY` values sections, and [`DecimalByteArrayError`], from PLAIN
-//!   `BYTE_ARRAY` decimals that cannot be converted.
+//!   `DELTA_BYTE_ARRAY` values sections, [`AlpError`], from malformed `ALP` values
+//!   sections, and [`DecimalByteArrayError`], from PLAIN `BYTE_ARRAY` decimals that
+//!   cannot be converted.
+//! - `alp.rs`: [`AlpDecoder`], a borrow-free `Copy` decoder of `ALP` values sections of
+//!   `FLOAT` or `DOUBLE` values ([`AlpValueType`]): per-vector FOR bit-unpacking,
+//!   normative two-step decimal scaling, raw IEEE-754 exception patching, and O(1) skips
+//!   across vectors via the page's offset table. Errors are [`AlpError`].
 //! - `bitmap.rs`: bit-level fills, shifted copies (with or without a popcount), and
 //!   popcounts on Arrow bitmaps: validity, and `BOOLEAN` values ([`copy_bits`] over
 //!   [`Bits`] and [`BitsMut`]).
@@ -58,6 +63,7 @@
 //!   ([`convert_decimals_to_128`], [`convert_byte_array_decimals_to_128`], and their
 //!   `_256` counterparts), one fixed-size load and shift per value.
 
+mod alp;
 mod bitmap;
 mod bitpack;
 mod byte_array;
@@ -71,6 +77,9 @@ mod errors;
 mod rle;
 mod spread;
 
+#[cfg(test)]
+pub(crate) use alp::test_support as alp_test_support;
+pub use alp::{AlpDecoder, AlpValueType};
 pub use bitmap::{Bits, BitsMut, copy_bits, count_ones_bits, fill_bits};
 #[cfg(feature = "internals")]
 pub use bitpack::{unpack_groups_u32, unpack_groups_u64};
@@ -97,6 +106,6 @@ pub use dictionary::{
     gather_byte_arrays_repeated, gather_byte_arrays_short_slots, gather_fixed, gather_fixed_width,
     spread_codes, spread_gather_fixed_width, write_codes,
 };
-pub use errors::{DecimalByteArrayError, DeltaByteArrayError, DeltaError, RleError};
+pub use errors::{AlpError, DecimalByteArrayError, DeltaByteArrayError, DeltaError, RleError};
 pub use rle::{BitRleDecoder, PageLevels, RleChunk, RleDecoder};
 pub use spread::{spread_bits, spread_values, spread_values_width, spread_values_width_in_place};

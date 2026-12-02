@@ -23,8 +23,8 @@ use parkay::Limits;
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
 use parquet::basic::{Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::data_type::{
-    BoolType, ByteArray, ByteArrayType, DataType, FixedLenByteArray, FixedLenByteArrayType,
-    FloatType, Int32Type, Int64Type, Int96, Int96Type,
+    BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FixedLenByteArray,
+    FixedLenByteArrayType, FloatType, Int32Type, Int64Type, Int96, Int96Type,
 };
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::file::writer::SerializedFileWriter;
@@ -191,8 +191,10 @@ const SEED_DICTIONARY_COUNT: usize = 8;
 #[derive(Clone, Copy)]
 enum SeedType {
     Boolean,
-    /// `FLOAT`, the constant 4-byte `BYTE_STREAM_SPLIT` kernel.
+    /// `FLOAT`, the constant 4-byte `BYTE_STREAM_SPLIT` and `ALP` kernels.
     Float,
+    /// `DOUBLE`, the 8-byte `ALP` kernel.
+    Double,
     /// `INT32`, for `DELTA_BINARY_PACKED`'s 32-bit sums.
     Int32,
     /// `INT64`, the constant 8-byte `BYTE_STREAM_SPLIT` kernel and
@@ -237,6 +239,9 @@ enum SeedEncoding {
     /// `DELTA_BYTE_ARRAY` prefix-encoded values (`BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY`,
     /// and decimals over either).
     DeltaByteArray,
+    /// `ALP` floating-point values (`FLOAT`, `DOUBLE`) with decimals and IEEE-754
+    /// exceptions.
+    Alp,
 }
 
 /// One written seed's layout.
@@ -265,6 +270,7 @@ fn seed_layouts(seed_type: SeedType) -> Vec<SeedLayout> {
         seed_type,
         SeedType::ByteArray | SeedType::DecimalByteArray { .. }
     );
+    let alp = matches!(seed_type, SeedType::Float | SeedType::Double);
     let delta_byte_array = matches!(
         seed_type,
         SeedType::ByteArray
@@ -340,14 +346,18 @@ fn seed_layouts(seed_type: SeedType) -> Vec<SeedLayout> {
     if delta_byte_array {
         push_pair(SeedEncoding::DeltaByteArray, Compression::LZ4_RAW);
     }
+    if alp {
+        push_pair(SeedEncoding::Alp, Compression::ZSTD(ZstdLevel::default()));
+    }
     layouts
 }
 
 /// The types written as seeds, with the name each seed file starts with.
-const SEED_TYPES: [(&str, SeedType); 12] = [
+const SEED_TYPES: [(&str, SeedType); 13] = [
     ("boolean", SeedType::Boolean),
     ("binary", SeedType::ByteArray),
     ("float", SeedType::Float),
+    ("double", SeedType::Double),
     ("int32", SeedType::Int32),
     ("int64", SeedType::Int64),
     // 16 bytes has a constant-width kernel; 12 bytes takes the general one.
@@ -438,10 +448,13 @@ fn write_column_seed(seed_type: SeedType, layout: SeedLayout, seed: u64) -> Vec<
         | SeedEncoding::ByteStreamSplit
         | SeedEncoding::DeltaBinaryPacked
         | SeedEncoding::DeltaLengthByteArray
-        | SeedEncoding::DeltaByteArray => value_count,
+        | SeedEncoding::DeltaByteArray
+        | SeedEncoding::Alp => value_count,
     };
     let mut palette: Vec<Vec<u8>> = if layout.encoding == SeedEncoding::DeltaBinaryPacked {
         ascending_values(seed_type, value_count, &mut random)
+    } else if layout.encoding == SeedEncoding::Alp {
+        alp_values(seed_type, value_count, &mut random)
     } else {
         (0..distinct_count)
             .map(|_| seed_value(seed_type, &mut random))
@@ -452,7 +465,7 @@ fn write_column_seed(seed_type: SeedType, layout: SeedLayout, seed: u64) -> Vec<
     }
     let values: Vec<&[u8]> = if matches!(
         layout.encoding,
-        SeedEncoding::DeltaBinaryPacked | SeedEncoding::DeltaByteArray
+        SeedEncoding::DeltaBinaryPacked | SeedEncoding::DeltaByteArray | SeedEncoding::Alp
     ) {
         palette.iter().map(Vec::as_slice).collect()
     } else {
@@ -488,51 +501,36 @@ fn write_typed_seed(
     properties: WriterProperties,
 ) -> Vec<u8> {
     match seed_type {
-        SeedType::Boolean => {
-            let values: Vec<bool> = values.iter().map(|value| value[0] & 1 == 1).collect();
-            write_seed::<BoolType>(
-                &format!("{repetition} boolean a"),
-                &values,
-                levels,
-                properties,
-            )
-        }
-        SeedType::Float => {
-            let values: Vec<f32> = values
-                .iter()
-                .map(|value| f32::from_le_bytes(value[..4].try_into().unwrap()))
-                .collect();
-            write_seed::<FloatType>(
-                &format!("{repetition} float a"),
-                &values,
-                levels,
-                properties,
-            )
-        }
-        SeedType::Int32 => {
-            let values: Vec<i32> = values
-                .iter()
-                .map(|value| i32::from_le_bytes(value[..4].try_into().unwrap()))
-                .collect();
-            write_seed::<Int32Type>(
-                &format!("{repetition} int32 a"),
-                &values,
-                levels,
-                properties,
-            )
-        }
-        SeedType::Int64 => {
-            let values: Vec<i64> = values
-                .iter()
-                .map(|value| i64::from_le_bytes(value[..8].try_into().unwrap()))
-                .collect();
-            write_seed::<Int64Type>(
-                &format!("{repetition} int64 a"),
-                &values,
-                levels,
-                properties,
-            )
-        }
+        SeedType::Boolean => write_seed::<BoolType>(
+            &format!("{repetition} boolean a"),
+            &values.iter().map(|v| v[0] & 1 == 1).collect::<Vec<_>>(),
+            levels,
+            properties,
+        ),
+        SeedType::Float => write_seed::<FloatType>(
+            &format!("{repetition} float a"),
+            &le_values(values, f32::from_le_bytes),
+            levels,
+            properties,
+        ),
+        SeedType::Double => write_seed::<DoubleType>(
+            &format!("{repetition} double a"),
+            &le_values(values, f64::from_le_bytes),
+            levels,
+            properties,
+        ),
+        SeedType::Int32 => write_seed::<Int32Type>(
+            &format!("{repetition} int32 a"),
+            &le_values(values, i32::from_le_bytes),
+            levels,
+            properties,
+        ),
+        SeedType::Int64 => write_seed::<Int64Type>(
+            &format!("{repetition} int64 a"),
+            &le_values(values, i64::from_le_bytes),
+            levels,
+            properties,
+        ),
         SeedType::ByteArray => write_seed::<ByteArrayType>(
             &format!("{repetition} binary a"),
             &byte_array_values(values),
@@ -545,25 +543,12 @@ fn write_typed_seed(
             levels,
             properties,
         ),
-        SeedType::Int96 => {
-            let values: Vec<Int96> = values
-                .iter()
-                .map(|value| {
-                    let word = |index: usize| {
-                        u32::from_le_bytes(value[index * 4..index * 4 + 4].try_into().unwrap())
-                    };
-                    let mut int96 = Int96::new();
-                    int96.set_data(word(0), word(1), word(2));
-                    int96
-                })
-                .collect();
-            write_seed::<Int96Type>(
-                &format!("{repetition} int96 a"),
-                &values,
-                levels,
-                properties,
-            )
-        }
+        SeedType::Int96 => write_seed::<Int96Type>(
+            &format!("{repetition} int96 a"),
+            &int96_values(values),
+            levels,
+            properties,
+        ),
         SeedType::DecimalFixed { width, precision } => write_seed::<FixedLenByteArrayType>(
             &format!("{repetition} fixed_len_byte_array({width}) a (DECIMAL({precision}, 2))"),
             &fixed_values(values),
@@ -577,6 +562,27 @@ fn write_typed_seed(
             properties,
         ),
     }
+}
+
+fn le_values<const N: usize, T>(values: &[&[u8]], decode: fn([u8; N]) -> T) -> Vec<T> {
+    values
+        .iter()
+        .map(|value| decode(value[..N].try_into().unwrap()))
+        .collect()
+}
+
+fn int96_values(values: &[&[u8]]) -> Vec<Int96> {
+    values
+        .iter()
+        .map(|value| {
+            let word = |index: usize| {
+                u32::from_le_bytes(value[index * 4..index * 4 + 4].try_into().unwrap())
+            };
+            let mut int96 = Int96::new();
+            int96.set_data(word(0), word(1), word(2));
+            int96
+        })
+        .collect()
 }
 
 /// Writer properties for `layout`: small pages and no statistics.
@@ -615,6 +621,9 @@ fn seed_properties(layout: SeedLayout) -> WriterProperties {
         SeedEncoding::DeltaByteArray => properties
             .set_dictionary_enabled(false)
             .set_encoding(Encoding::DELTA_BYTE_ARRAY),
+        SeedEncoding::Alp => properties
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::ALP),
     };
     properties.build()
 }
@@ -648,6 +657,52 @@ fn ascending_values(
         .collect()
 }
 
+/// `count` decimal-friendly `FLOAT` or `DOUBLE` values with ~5% IEEE-754 exceptions
+/// (custom NaN payloads, `-0.0`, `±Inf`, subnormals) so ALP encodes both scaled deltas
+/// and exception patches.
+fn alp_values(seed_type: SeedType, count: usize, random: &mut impl FnMut() -> u64) -> Vec<Vec<u8>> {
+    const F32_SPECIALS: [u32; 6] = [
+        0x7FC0_DEAD,
+        0xFFC0_0001,
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        (-0.0_f32).to_bits(),
+        1e-40_f32.to_bits(),
+    ];
+    const F64_SPECIALS: [u64; 6] = [
+        0x7FF8_00DE_ADBE_EF00,
+        0xFFF8_0000_0000_0001,
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        (-0.0_f64).to_bits(),
+        5e-324_f64.to_bits(),
+    ];
+    (0..count)
+        .map(|index| {
+            let word = random();
+            if let SeedType::Float = seed_type {
+                let bits = if index % 19 == 0 {
+                    F32_SPECIALS[(index / 19) % F32_SPECIALS.len()]
+                } else {
+                    let cents = i32::try_from(word % 100_000).unwrap() - 50_000;
+                    #[expect(clippy::cast_precision_loss, reason = "fuzz seed generator")]
+                    ((cents as f32) * 0.01).to_bits()
+                };
+                bits.to_le_bytes().to_vec()
+            } else {
+                let bits = if index % 19 == 0 {
+                    F64_SPECIALS[(index / 19) % F64_SPECIALS.len()]
+                } else {
+                    let units = (word % 1_000_000).cast_signed() - 500_000;
+                    #[expect(clippy::cast_precision_loss, reason = "fuzz seed generator")]
+                    ((units as f64) * 0.0001).to_bits()
+                };
+                bits.to_le_bytes().to_vec()
+            }
+        })
+        .collect()
+}
+
 /// One value of `seed_type` as its stored bytes: an `INT96` as its three little-endian
 /// words, and every other type as Parquet stores it.
 fn seed_value(seed_type: SeedType, random: &mut impl FnMut() -> u64) -> Vec<u8> {
@@ -656,7 +711,7 @@ fn seed_value(seed_type: SeedType, random: &mut impl FnMut() -> u64) -> Vec<u8> 
     match seed_type {
         SeedType::Boolean => bytes(1),
         SeedType::Float | SeedType::Int32 => bytes(4),
-        SeedType::Int64 => bytes(8),
+        SeedType::Int64 | SeedType::Double => bytes(8),
         SeedType::ByteArray => {
             let length = bytes(1)[0] as usize % 28;
             bytes(length)

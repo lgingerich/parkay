@@ -5,7 +5,7 @@
 //!   without writing them), and `read_dictionary` + dictionary-codes `read`.
 //! - When both Parkay and arrow-rs decode a supported flat column chunk (`PLAIN`,
 //!   dictionary-encoded, `BYTE_STREAM_SPLIT`, `DELTA_BINARY_PACKED`,
-//!   `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `RLE` boolean pages; not a
+//!   `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `ALP`, and `RLE` boolean pages; not a
 //!   nullable chunk with `BIT_PACKED` levels, which the two read in opposite bit orders),
 //!   verifies
 //!   exact row-by-row validity and raw-byte value equality, with arrow-rs's values

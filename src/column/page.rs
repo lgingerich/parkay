@@ -1,6 +1,7 @@
 //! One data page: decoding or passing over its rows once it is prepared (`prepare.rs`),
 //! and the page a reader is in.
 
+use super::alp::AlpCursor;
 use super::byte_stream_split::SplitCursor;
 use super::chunk::{CodeWidth, Conversion, StoredForm, ValueForm, ValueWidth, ValuesLayout};
 use super::delta_binary_packed::DeltaCursor;
@@ -285,6 +286,8 @@ enum ValuesState {
     /// `DELTA_BYTE_ARRAY` values, what they decode to: the section's decoder and the
     /// value before the next are the reader's ([`DeltaByteArrayState`]).
     DeltaByteArray(DeltaByteArrayValues),
+    /// `ALP` `FLOAT` or `DOUBLE` values: the section's decoder.
+    Alp(AlpCursor),
     /// `RLE` `BOOLEAN` values: the stream's decoder.
     RleBoolean(RleBooleanCursor),
 }
@@ -333,6 +336,10 @@ impl ValuesState {
                 delta_byte_array.begin(values, levels, page_value_count)?;
                 Ok((Self::DeltaByteArray(delta_byte_array_values), 0))
             }
+            PageEncoding::Alp(value_type) => {
+                let alp = AlpCursor::begin(values, value_type, levels, page_value_count)?;
+                Ok((Self::Alp(alp), 0))
+            }
             PageEncoding::RleBoolean => {
                 let (rle, prefix_size) = RleBooleanCursor::begin(values, levels, page_value_count)?;
                 Ok((Self::RleBoolean(rle), prefix_size))
@@ -361,6 +368,7 @@ impl ValuesState {
                 delta_length.check_page_end(values, page_value_count)
             }
             Self::DeltaByteArray(_) => delta_byte_array.check_page_end(values, page_value_count),
+            Self::Alp(alp) => alp.check_page_end(values, page_value_count),
             Self::RleBoolean(rle) => rle.check_page_end(values, page_value_count),
         }
     }
@@ -520,6 +528,7 @@ impl ReadyPage {
             (ValuesState::DeltaByteArray(delta_byte_array_values), _) => {
                 delta_byte_array.skip(values, *delta_byte_array_values, valid)?;
             }
+            (ValuesState::Alp(alp), _) => alp.skip(values, valid)?,
             (ValuesState::RleBoolean(rle), _) => rle.skip(values, valid)?,
         }
         Ok(())
@@ -565,6 +574,7 @@ fn decode_step_values(
         ValuesState::DeltaByteArray(delta_byte_array_values) => buffers
             .delta_byte_array
             .decode_step(values, *delta_byte_array_values, row_validity, target),
+        ValuesState::Alp(alp) => alp.decode_step(values, row_validity, target),
         ValuesState::RleBoolean(rle) => rle.decode_step(values, row_validity, target),
     }
 }

@@ -255,6 +255,7 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     .chain(conversion_column_fixtures())
     .chain(byte_stream_split_column_fixtures())
     .chain(delta_binary_packed_column_fixtures())
+    .chain(alp_column_fixtures())
     .chain(delta_length_byte_array_column_fixtures())
     .chain(delta_byte_array_column_fixtures())
     .collect()
@@ -1812,4 +1813,109 @@ fn write_zigzag_i32(out: &mut Vec<u8>, value: i32) {
         }
         out.push(byte | 0x80);
     }
+}
+
+/// `ALP` entries, uncompressed, each as many rows as fit in [`VALUES_SIZE`] (16M `FLOAT`
+/// or 8M `DOUBLE`), written with arrow-rs's `Encoding::ALP` (1,024-element vectors):
+/// - `float_alp`, `double_alp`: required clean decimal measurements (0% exceptions, narrow
+///   bit-packed deltas).
+/// - `float_alp_exceptions`, `double_alp_exceptions`: required decimals with ~5% IEEE-754
+///   exceptions (custom NaN payloads, `-0.0`, `±Inf`, high-precision values) patched per
+///   vector.
+/// - `float_alp_nullable_half`, `double_alp_nullable_half`: optional with ~50% random
+///   nulls and ~2% exceptions, testing stack-staged dense ALP decode + spread.
+fn alp_column_fixtures() -> [ColumnFixture; 6] {
+    [
+        flba_fixture("float_alp", 4, false, || {
+            write_alp::<FloatType>("float", &alp_float_values(0), None)
+        }),
+        flba_fixture("float_alp_exceptions", 4, false, || {
+            write_alp::<FloatType>("float", &alp_float_values(20), None)
+        }),
+        flba_fixture("float_alp_nullable_half", 4, false, || {
+            let def = null_mask(VALUES_SIZE / 4, 50);
+            write_alp::<FloatType>("float", &alp_float_values(50), Some(&def))
+        }),
+        flba_fixture("double_alp", 8, false, || {
+            write_alp::<DoubleType>("double", &alp_double_values(0), None)
+        }),
+        flba_fixture("double_alp_exceptions", 8, false, || {
+            write_alp::<DoubleType>("double", &alp_double_values(20), None)
+        }),
+        flba_fixture("double_alp_nullable_half", 8, false, || {
+            let def = null_mask(VALUES_SIZE / 8, 50);
+            write_alp::<DoubleType>("double", &alp_double_values(50), Some(&def))
+        }),
+    ]
+}
+
+/// An `ALP` file of `values`, declared `type_name`, required or with `def_levels`.
+fn write_alp<T: DataType>(type_name: &str, values: &[T::T], def_levels: Option<&[i16]>) -> Vec<u8> {
+    let repetition = if def_levels.is_some() {
+        "optional"
+    } else {
+        "required"
+    };
+    let properties = properties().set_encoding(Encoding::ALP);
+    write::<T>(
+        &format!("{repetition} {type_name} a"),
+        values,
+        def_levels,
+        properties,
+    )
+}
+
+/// Decimal `FLOAT` values (`±81.92`, 2 decimal places); when `exception_every > 0`, one
+/// value in every `exception_every` is replaced by an IEEE-754 exception (NaN payload,
+/// `-0.0`, `±Inf`, or an unrepresentable high-precision value).
+fn alp_float_values(exception_every: usize) -> Vec<f32> {
+    const SPECIALS: [u32; 6] = [
+        0x7FC0_DEAD,
+        0xFFC0_0001,
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        (-0.0_f32).to_bits(),
+        std::f32::consts::PI.to_bits(),
+    ];
+    lcg_sequence(VALUES_SIZE / 4, 0xA1B2_C3D4_E5F6_0718)
+        .enumerate()
+        .map(|(index, word)| {
+            if exception_every > 0 && index % exception_every == 0 {
+                f32::from_bits(SPECIALS[(index / exception_every) % SPECIALS.len()])
+            } else {
+                let cents = i32::try_from(word & 0x3FFF).unwrap_or(0) - 8192;
+                #[expect(clippy::cast_precision_loss, reason = "benchmark fixture generator")]
+                {
+                    (cents as f32) * 0.01
+                }
+            }
+        })
+        .collect()
+}
+
+/// Decimal `DOUBLE` values (`±52.4288`, 4 decimal places); when `exception_every > 0`,
+/// one value in every `exception_every` is replaced by an IEEE-754 exception.
+fn alp_double_values(exception_every: usize) -> Vec<f64> {
+    const SPECIALS: [u64; 6] = [
+        0x7FF8_00DE_ADBE_EF00,
+        0xFFF8_0000_0000_0001,
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        (-0.0_f64).to_bits(),
+        std::f64::consts::PI.to_bits(),
+    ];
+    lcg_sequence(VALUES_SIZE / 8, 0x1928_3746_5564_7382)
+        .enumerate()
+        .map(|(index, word)| {
+            if exception_every > 0 && index % exception_every == 0 {
+                f64::from_bits(SPECIALS[(index / exception_every) % SPECIALS.len()])
+            } else {
+                let units = (word & 0xF_FFFF).cast_signed() - 524_288;
+                #[expect(clippy::cast_precision_loss, reason = "benchmark fixture generator")]
+                {
+                    (units as f64) * 0.0001
+                }
+            }
+        })
+        .collect()
 }

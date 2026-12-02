@@ -134,15 +134,15 @@ fn what_is_not_read_yet_is_reported_as_unsupported() {
         chunk_error(&nested_optional),
         ChunkError::Unsupported(Unsupported::Nested)
     );
-    // An unsupported page encoding (`ALP`, code 10) is found when its page is reached.
-    let written = write_file("required float a", &[vec![1.0_f32; 100]], plain());
+    // An unsupported page encoding (`BIT_PACKED`, code 4) is found when its page is reached.
+    let written = write_file("required int32 a", &[vec![1_i32; 100]], plain());
     let chunk = chunk_of(&open_file(&written), 0).unwrap();
-    let alp = with_first_page_claimed(&written, &chunk, 100, 10);
+    let bit_packed = with_first_page_claimed(&written, &chunk, 100, 4);
     assert_eq!(
-        read_chunk(&alp, &chunk, 10),
+        read_chunk(&bit_packed, &chunk, 10),
         Err(ReadError::Unsupported {
             offset: chunk.byte_range().start,
-            feature: Unsupported::Encoding(parkay::metadata::Encoding::Alp),
+            feature: Unsupported::Encoding(parkay::metadata::Encoding::BitPacked),
         })
     );
 }
