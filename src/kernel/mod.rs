@@ -1,14 +1,18 @@
 //! Decoding kernels over plain slices.
 //!
 //! Every kernel is pure scalar Rust (`#![deny(unsafe_code)]`) over byte slices and plain
-//! state structs, with no references kept across calls and no allocations. Branching over
-//! page kinds and codecs lives in [`crate::column`]; kernels stay small, tight loops.
+//! state structs, with no references kept across calls and no allocations but one: the
+//! caller's buffer of a `DELTA_BYTE_ARRAY` section's previous value, which grows to the
+//! longest value it holds and is reused after. Branching over page kinds and codecs lives
+//! in [`crate::column`]; kernels stay small, tight loops.
 //!
 //! # How to read this module
 //!
 //! - `errors.rs`: [`RleError`], errors from malformed RLE/bit-packed hybrid streams,
-//!   [`DeltaError`], from malformed `DELTA_BINARY_PACKED` streams, and
-//!   [`DecimalByteArrayError`], from PLAIN `BYTE_ARRAY` decimals that cannot be converted.
+//!   [`DeltaError`], from malformed `DELTA_BINARY_PACKED` streams,
+//!   [`DeltaByteArrayError`], from malformed `DELTA_LENGTH_BYTE_ARRAY` and
+//!   `DELTA_BYTE_ARRAY` values sections, and [`DecimalByteArrayError`], from PLAIN
+//!   `BYTE_ARRAY` decimals that cannot be converted.
 //! - `bitmap.rs`: bit-level fills, shifted copies (with or without a popcount), and
 //!   popcounts on Arrow bitmaps: validity, and `BOOLEAN` values ([`copy_bits`] over
 //!   [`Bits`] and [`BitsMut`]).
@@ -20,6 +24,14 @@
 //!   values' own width, constant (bit width 0) miniblocks filled and skipped without
 //!   unpacking, and skips that sum deltas without writing values. Errors are
 //!   [`DeltaError`].
+//! - `delta_length_byte_array.rs`: [`DeltaLengthByteArrayDecoder`], a borrow-free decoder
+//!   of `DELTA_LENGTH_BYTE_ARRAY` values sections into Arrow 32-bit offsets and
+//!   contiguous bytes (one copy per batch), or 16- / 32-byte little-endian decimals.
+//! - `delta_byte_array.rs`: [`DeltaByteArrayDecoder`], a borrow-free decoder of
+//!   `DELTA_BYTE_ARRAY` (prefix-encoded) values sections into byte arrays,
+//!   `FIXED_LEN_BYTE_ARRAY` values, or 16- / 32-byte little-endian decimals, each prefix
+//!   copied from the value before it in the output, the value before a call's first
+//!   kept in the caller's buffer.
 //! - `rle.rs`: Parquet RLE/bit-packed hybrid decoders for 1-bit streams, definition
 //!   levels and `RLE` `BOOLEAN` values, into Arrow bitmaps ([`BitRleDecoder`],
 //!   [`PageLevels`], which also classifies deprecated `BIT_PACKED` levels once put in
@@ -27,7 +39,8 @@
 //!   [`RleChunk`]).
 //! - `spread.rs`: spreading dense fixed-width values into sparse output rows by validity
 //!   bits: [`spread_values`] for a width known at compile time (a branch-free 8-row
-//!   table), [`spread_values_width`] for any width (one copy per run of valid rows), and
+//!   table), [`spread_values_width`] for any width (one copy per run of valid rows), the
+//!   same in place from the tail of the output ([`spread_values_width_in_place`]), and
 //!   [`spread_bits`] for one-bit `BOOLEAN` values (a bit-level deposit).
 //! - `byte_array.rs`: decoding, skipping, offset spreading, and UTF-8 validation for
 //!   PLAIN `BYTE_ARRAY` values into Arrow 32-bit offsets and value bytes.
@@ -51,6 +64,8 @@ mod byte_array;
 mod byte_stream_split;
 mod convert;
 mod delta_binary_packed;
+mod delta_byte_array;
+mod delta_length_byte_array;
 mod dictionary;
 mod errors;
 mod rle;
@@ -59,11 +74,10 @@ mod spread;
 pub use bitmap::{Bits, BitsMut, copy_bits, count_ones_bits, fill_bits};
 #[cfg(feature = "internals")]
 pub use bitpack::{unpack_groups_u32, unpack_groups_u64};
-#[cfg(feature = "internals")]
-pub use byte_array::ByteArrayDecoded;
 pub use byte_array::{
-    ByteArrayTruncated, ValidityWindow, decode_plain_byte_arrays, fill_offsets,
-    skip_plain_byte_arrays, spread_offsets_in_place, validate_utf8_byte_arrays,
+    ByteArrayDecoded, ByteArrayOutput, ByteArrayTruncated, ValidityWindow,
+    decode_plain_byte_arrays, fill_offsets, skip_plain_byte_arrays, spread_offsets_in_place,
+    validate_utf8_byte_arrays,
 };
 pub use byte_stream_split::{
     decode_byte_stream_split, decode_byte_stream_split_width, spread_byte_stream_split_width,
@@ -75,12 +89,14 @@ pub use convert::{
 #[cfg(test)]
 pub(crate) use delta_binary_packed::test_support as delta_test_support;
 pub use delta_binary_packed::{DeltaDecoder, DeltaValueType};
+pub use delta_byte_array::DeltaByteArrayDecoder;
+pub use delta_length_byte_array::DeltaLengthByteArrayDecoder;
 pub use dictionary::{
     ByteArrayGatherResult, DICT_VALUE_PAD, INDEX_BLOCK_LEN, SHORT_DICT_MAX_ENTRIES,
     SHORT_DICT_SLOT_SIZE, fill_codes, fill_fixed, fill_fixed_width, gather_byte_arrays,
     gather_byte_arrays_repeated, gather_byte_arrays_short_slots, gather_fixed, gather_fixed_width,
     spread_codes, spread_gather_fixed_width, write_codes,
 };
-pub use errors::{DecimalByteArrayError, DeltaError, RleError};
+pub use errors::{DecimalByteArrayError, DeltaByteArrayError, DeltaError, RleError};
 pub use rle::{BitRleDecoder, PageLevels, RleChunk, RleDecoder};
-pub use spread::{spread_bits, spread_values, spread_values_width};
+pub use spread::{spread_bits, spread_values, spread_values_width, spread_values_width_in_place};

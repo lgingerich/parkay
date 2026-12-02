@@ -123,6 +123,44 @@ pub fn convert_byte_array_decimals_to_256(
     convert_byte_array_decimals::<DECIMAL256_SIZE>(src, dst, decimal256_from_word)
 }
 
+/// Converts the big-endian two's-complement decimal at `src[start..start + value_size]`
+/// (`value_size <= 16`) into a 16-byte little-endian integer. An empty slice is `0`.
+#[inline]
+pub(super) fn convert_decimal_at_128(src: &[u8], start: usize, value_size: usize) -> [u8; 16] {
+    convert_decimal_at::<DECIMAL128_SIZE>(src, start, value_size, decimal128_from_word)
+}
+
+/// Converts the big-endian two's-complement decimal at `src[start..start + value_size]`
+/// (`value_size <= 32`) into a 32-byte little-endian integer. An empty slice is `0`.
+#[inline]
+pub(super) fn convert_decimal_at_256(src: &[u8], start: usize, value_size: usize) -> [u8; 32] {
+    convert_decimal_at::<DECIMAL256_SIZE>(src, start, value_size, decimal256_from_word)
+}
+
+/// Converts one big-endian two's-complement decimal at `src[start..start + value_size]`
+/// (`value_size <= SIZE`) into a `SIZE`-byte little-endian integer with `from_word`.
+#[inline]
+fn convert_decimal_at<const SIZE: usize>(
+    src: &[u8],
+    start: usize,
+    value_size: usize,
+    from_word: impl Fn(&[u8; SIZE], usize) -> [u8; SIZE],
+) -> [u8; SIZE] {
+    debug_assert!(value_size <= SIZE);
+    // A shift by the whole word is not defined, so an empty value is the one case set
+    // apart.
+    if value_size == 0 {
+        [0; SIZE]
+    } else if let Some(word) = src.get(start..).and_then(<[u8]>::first_chunk::<SIZE>) {
+        from_word(word, value_size)
+    } else {
+        from_word(
+            &decimal_tail_word(&src[start..start + value_size]),
+            value_size,
+        )
+    }
+}
+
 /// Converts the `value_size`-byte decimals of `src` into `SIZE`-byte integers in `dst`
 /// with `from_word`, loading `SIZE` bytes from each value's first.
 #[inline]
@@ -169,15 +207,7 @@ fn convert_byte_array_decimals<const SIZE: usize>(
         if size > SIZE {
             return Err(DecimalByteArrayError::TooWide { value_size });
         }
-        // A shift by the whole word is not defined, so an empty value is the one case
-        // set apart.
-        *output = if size == 0 {
-            [0; SIZE]
-        } else if let Some(word) = src.get(value_start..).and_then(<[u8]>::first_chunk::<SIZE>) {
-            from_word(word, size)
-        } else {
-            from_word(&decimal_tail_word(&src[value_start..value_end]), size)
-        };
+        *output = convert_decimal_at(src, value_start, size, &from_word);
     }
     Ok(position)
 }

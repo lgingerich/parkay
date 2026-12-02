@@ -6,6 +6,8 @@ mod byte_stream_split;
 mod checksums;
 mod decimal;
 mod delta_binary_packed;
+mod delta_byte_array;
+mod delta_length_byte_array;
 mod dictionary;
 mod errors;
 mod fixed_len_byte_array;

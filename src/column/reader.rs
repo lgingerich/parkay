@@ -1,6 +1,7 @@
 //! [`ColumnReader`]: decoding one column chunk into the caller's buffers.
 
 use super::chunk::{Chunk, CodeWidth, ValuesLayout};
+use super::delta_byte_array::DeltaByteArrayState;
 use super::dictionary::{DictionaryBuffer, DictionaryState};
 use super::errors::ReadError;
 use super::framing::{ChunkShape, PageEncoding, ParsedHeader, parse_page_header};
@@ -29,7 +30,9 @@ const HEADER_FETCH_SIZE_MIN: u64 = 256;
 /// A reader holds positions and counts, and no reference to the chunk's bytes, so the
 /// same bytes are passed to every call. It performs no I/O, starts no threads, and shares
 /// nothing: each call runs to its end on the thread that made it. It allocates only to
-/// grow its scratch or dictionary storage for a page larger than any it has seen before.
+/// grow its scratch or dictionary storage for a page larger than any it has seen before,
+/// or the buffer of a `DELTA_BYTE_ARRAY` page's previous value for a value longer than
+/// any before.
 #[derive(Debug, Default)]
 pub struct ColumnReader {
     /// Byte offset in the file of the next page header.
@@ -58,6 +61,9 @@ pub struct ColumnReader {
     scratch: Vec<u8>,
     /// Reusable storage for the decoded entries of a materialized dictionary.
     dictionary: DictionaryBuffer,
+    /// The decoder of a `DELTA_BYTE_ARRAY` page, and reusable storage for the value before
+    /// its next, which a page's reads and skips carry from one call to the next.
+    delta_byte_array: DeltaByteArrayState,
 }
 
 /// What one `read` or `read_dictionary` call got through.
@@ -86,7 +92,7 @@ impl ColumnReader {
         self.chunk = Some(ChunkShape {
             stored_form: value_form.stored_form(),
             values_decode: ValuesDecode::new(value_form, options.validate_utf8()),
-            delta_binary_packed: chunk.delta_binary_packed(),
+            delta_encodings: chunk.delta_encodings(),
             nullable: chunk.nullable(),
             codec: chunk.codec(),
         });
@@ -204,6 +210,7 @@ impl ColumnReader {
                 stored_form: shape.stored_form,
                 codecs,
                 scratch: &mut self.scratch,
+                delta_byte_array: &mut self.delta_byte_array,
             };
             match page.read(bytes, &mut context, decode, target, &self.dictionary)? {
                 Ok(step) => {
@@ -344,6 +351,7 @@ impl ColumnReader {
                 stored_form: shape.stored_form,
                 codecs,
                 scratch: &mut self.scratch,
+                delta_byte_array: &mut self.delta_byte_array,
             };
             let step_target = Target {
                 values: &mut values[..step_values_size],
@@ -446,6 +454,7 @@ impl ColumnReader {
             stored_form: shape.stored_form,
             codecs,
             scratch: &mut self.scratch,
+            delta_byte_array: &mut self.delta_byte_array,
         };
         // The dictionary is read as a PLAIN page is, so converted entries are stored in
         // their output form and gathered as they are.

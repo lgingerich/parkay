@@ -566,3 +566,90 @@ fn a_read_resumes_inside_a_group_at_every_width() {
         }
     }
 }
+
+#[test]
+fn end_offset_steps_over_the_blocks_holding_values() {
+    for value_type in [DeltaValueType::Int32, DeltaValueType::Int64] {
+        for count in [0_i64, 1, 2, 31, 32, 33, 127, 128, 129, 300] {
+            let values: Vec<i64> = (0..count).map(|index| (index * 7) % 19).collect();
+            let mut encoded = DeltaStream::of_values(&values, value_type).encode();
+            let end = u32::try_from(encoded.len()).unwrap();
+            encoded.extend_from_slice(b"bytes after the stream");
+            let decoder = DeltaDecoder::new(&encoded, value_type).unwrap();
+            assert_eq!(
+                decoder.end_offset(&encoded),
+                Ok(end),
+                "{value_type:?}, {count} values"
+            );
+        }
+    }
+}
+
+#[test]
+fn end_offset_ignores_the_widths_of_miniblocks_holding_no_values() {
+    // Header (128, 4, 4 values, first 1) in 5 bytes, then the block's min delta 1 in one:
+    // the four bit widths start at byte 6. Three deltas fill only the first miniblock.
+    let mut encoded = DeltaStream::of_values(&[1, 2, 3, 4], DeltaValueType::Int32).encode();
+    let bit_widths_start = 6;
+    encoded[bit_widths_start + 1] = 99;
+    encoded[bit_widths_start + 2] = 255;
+    encoded[bit_widths_start + 3] = 33;
+    let decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int32).unwrap();
+    assert_eq!(
+        decoder.end_offset(&encoded),
+        Ok(u32::try_from(encoded.len()).unwrap())
+    );
+}
+
+#[test]
+fn end_offset_rejects_what_decoding_rejects() {
+    let encoded = DeltaStream::of_values(&[1, 2, 3, 4], DeltaValueType::Int32).encode();
+    let decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int32).unwrap();
+    // The block's data cut short, and its bit widths cut off.
+    assert_eq!(
+        decoder.end_offset(&encoded[..encoded.len() - 1]),
+        Err(DeltaError::UnexpectedEof)
+    );
+    assert_eq!(
+        decoder.end_offset(&encoded[..7]),
+        Err(DeltaError::UnexpectedEof)
+    );
+    // The first miniblock, which holds values, wider than 32 bits.
+    let mut wide = encoded.clone();
+    wide[6] = 33;
+    assert_eq!(
+        decoder.end_offset(&wide),
+        Err(DeltaError::InvalidBitWidth {
+            bit_width: 33,
+            bit_width_max: 32,
+        })
+    );
+    // A min delta outside the 32-bit range.
+    let mut out_of_range = encoded[..5].to_vec();
+    write_zigzag(&mut out_of_range, i64::from(i32::MAX) + 1);
+    out_of_range.extend_from_slice(&encoded[6..]);
+    assert_eq!(
+        decoder.end_offset(&out_of_range),
+        Err(DeltaError::ValueOverflow)
+    );
+}
+
+#[test]
+fn check_values_read_counts_the_values_left() {
+    let encoded = DeltaStream::of_values(&[1, 2, 3], DeltaValueType::Int64).encode();
+    let mut decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int64).unwrap();
+    decoder.skip(&encoded, 1).unwrap();
+    assert_eq!(
+        decoder.check_values_read(),
+        Err(DeltaError::ValueCount {
+            value_count: 3,
+            read: 1,
+        })
+    );
+    decoder.skip(&encoded, 2).unwrap();
+    assert_eq!(decoder.check_values_read(), Ok(()));
+    assert_eq!(
+        DeltaDecoder::empty(DeltaValueType::Int32).check_values_read(),
+        Ok(())
+    );
+}

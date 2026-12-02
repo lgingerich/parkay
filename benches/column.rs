@@ -26,6 +26,11 @@
 //!   chunk + `read` with `ReadOptions::new().with_dictionary_codes(true)`.
 //! - `skip`: `ColumnReader::skip` over every row. Only page headers are read, so this
 //!   is what finding the pages costs. Run on the entries of [`SKIP_ENTRIES`] only.
+//! - `read_sparse`: a row selection, [`SPARSE_READ_ROW_COUNT`] rows read of every
+//!   [`SPARSE_STRIDE_ROW_COUNT`] and the rest skipped, so most skips land inside a page
+//!   already prepared and move its cursors past values without writing them. Run on
+//!   the entries of [`SPARSE_ENTRIES`] only. Its throughput counts the whole entry's
+//!   bytes, so compare its times, not its rates.
 //! - `arrow_read`, `arrow_read_wide`, `arrow_skip`: arrow-rs's column reader doing the
 //!   same, with its file reader built outside the timed region. For nullable columns,
 //!   arrow-rs's low-level `read_records` decodes dense values and `Vec<i16>` definition
@@ -94,6 +99,25 @@ const SKIP_ENTRIES: [&str; 7] = [
     "int32_nullable_v2_lz4_raw",
     "byte_array_short",
     "byte_array_dict_short",
+];
+
+/// Rows `read_sparse` reads at the start of each stride.
+const SPARSE_READ_ROW_COUNT: u32 = 64;
+
+/// Rows in each stride of `read_sparse`: a read of [`SPARSE_READ_ROW_COUNT`] rows, then
+/// a skip of the rest. Well under a page of the default size, so a page is read in about
+/// twenty pieces with skips inside it between them.
+const SPARSE_STRIDE_ROW_COUNT: u32 = 1024;
+
+/// The entries `read_sparse` runs on: the encodings whose skip inside a page reads the
+/// values it passes over, and PLAIN byte arrays beside them.
+const SPARSE_ENTRIES: [&str; 6] = [
+    "byte_array_short",
+    "byte_array_delta_length_short",
+    "byte_array_delta_prefix_short",
+    "byte_array_delta_prefix_long",
+    "flba16_delta_prefix",
+    "flba16_delta_prefix_nullable_half",
 ];
 
 /// Non-uncompressed codec for the `decompress` floor benchmark.
@@ -424,6 +448,47 @@ impl<'a> Case<'a> {
         }
     }
 
+    /// Reads [`SPARSE_READ_ROW_COUNT`] rows of every [`SPARSE_STRIDE_ROW_COUNT`] of every
+    /// chunk into `buffers`, skipping the rest, and returns how many rows were read.
+    fn read_sparse(
+        &self,
+        reader: &mut ColumnReader,
+        codecs: &mut Codecs,
+        buffers: &mut BatchBuffers,
+    ) -> u64 {
+        let bytes = ChunkBytes::new(self.file, 0);
+        let mut row_count = 0;
+        for chunk in &self.chunks {
+            reader.begin(chunk, &Limits::new(), ReadOptions::new());
+            loop {
+                let mut output = ColumnOutput::new(&mut buffers.values);
+                if self.is_variable() {
+                    output = output.with_offsets(&mut buffers.offsets);
+                }
+                if self.is_nullable {
+                    output = output.with_validity(&mut buffers.validity);
+                }
+                let progress = reader
+                    .read(bytes, codecs, &mut output, SPARSE_READ_ROW_COUNT)
+                    .unwrap();
+                row_count += u64::from(progress.row_count());
+                black_box(&buffers.values);
+                match progress.stopped() {
+                    Stopped::Done => {}
+                    Stopped::ChunkEnd => break,
+                    other => panic!("a batch of {SPARSE_READ_ROW_COUNT} rows stopped: {other:?}"),
+                }
+                let skipped = reader
+                    .skip(bytes, SPARSE_STRIDE_ROW_COUNT - SPARSE_READ_ROW_COUNT)
+                    .unwrap();
+                if skipped.stopped() == Stopped::ChunkEnd {
+                    break;
+                }
+            }
+        }
+        row_count
+    }
+
     /// Skips every row of every chunk, and returns how many rows that was.
     fn skip(&self, reader: &mut ColumnReader) -> u64 {
         let bytes = ChunkBytes::new(self.file, 0);
@@ -750,6 +815,15 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
         }
         group.bench_function(format!("arrow_{workload}"), |b| {
             bench_arrow_read_any(b, case(), batch_row_count);
+        });
+    }
+    if SPARSE_ENTRIES.contains(&fixture.name) {
+        group.bench_function("read_sparse", |b| {
+            let case = case();
+            let mut reader = ColumnReader::new();
+            let mut codecs = Codecs::new();
+            let mut buffers = case.buffers(SPARSE_READ_ROW_COUNT);
+            b.iter(|| black_box(case.read_sparse(&mut reader, &mut codecs, &mut buffers)));
         });
     }
     if SKIP_ENTRIES.contains(&fixture.name) {

@@ -13,24 +13,8 @@ fn split_streams(values: &[i32]) -> Vec<u8> {
 /// A version 2 page of `value_count` rows, `null_count` of them null, whose levels are
 /// `levels` and whose values are `values` in `BYTE_STREAM_SPLIT`, stored as they are.
 fn split_v2_page(value_count: i32, null_count: i32, levels: &[u8], values: &[u8]) -> Vec<u8> {
-    let size = i32::try_from(levels.len() + values.len()).unwrap();
-    let mut chunk = v2_encoded_page_header(&V2HeaderSpec {
-        value_count,
-        null_count,
-        def_levels_size: i32::try_from(levels.len()).unwrap(),
-        encoding: 9, // BYTE_STREAM_SPLIT
-        uncompressed_size: size,
-        compressed_size: size,
-        is_compressed: false,
-        crc: None,
-    });
-    chunk.extend_from_slice(levels);
-    chunk.extend_from_slice(values);
-    chunk
+    v2_values_page(value_count, null_count, 9, levels, values)
 }
-
-/// Levels of ten rows in two bit-packed groups, valid at rows 0, 2, 4, 6, and 8.
-const SPLIT_LEVELS: [u8; 3] = [5, 0x55, 0x01];
 
 /// Reads the one `INT32` page of `chunk`, `value_count` rows, skipping `skip` rows first,
 /// then reading in batches of `batch` into one output: one entry per row read.
@@ -72,7 +56,7 @@ fn split_pages_read_and_skip_from_any_row() {
     let values: Vec<i32> = (0..10).map(|index| index * 0x0102_0304 - 7).collect();
     let required = split_v2_page(10, 0, &[], &split_streams(&values));
     let dense = [11, -22, 0x7FFF_FFFF, i32::MIN, 55];
-    let nullable = split_v2_page(10, 5, &SPLIT_LEVELS, &split_streams(&dense));
+    let nullable = split_v2_page(10, 5, &LEVELS, &split_streams(&dense));
     let nullable_rows: Vec<Option<i32>> = (0..10)
         .map(|row| (row % 2 == 0).then(|| dense[row / 2]))
         .collect();
@@ -115,19 +99,19 @@ fn a_split_page_holds_exactly_its_values_streams() {
     let long = split_v2_page(2, 0, &[], &[0; 9]);
     assert_eq!(read_split_int32(&long, 2, false, 0, 2), size_error(2, 8, 9));
     // A nullable page's streams are a whole number of values, no more than its rows'.
-    let ragged = split_v2_page(10, 5, &SPLIT_LEVELS, &[0; 21]);
+    let ragged = split_v2_page(10, 5, &LEVELS, &[0; 21]);
     assert_eq!(
         read_split_int32(&ragged, 10, true, 0, 10),
         size_error(10, 40, 21)
     );
-    let too_many = split_v2_page(10, 5, &SPLIT_LEVELS, &[0; 44]);
+    let too_many = split_v2_page(10, 5, &LEVELS, &[0; 44]);
     assert_eq!(
         read_split_int32(&too_many, 10, true, 0, 10),
         size_error(10, 40, 44)
     );
     // Streams of six values under levels of five valid rows: the page's last row finds
     // a value left over, whether the rows before it were read or skipped.
-    let six = split_v2_page(10, 5, &SPLIT_LEVELS, &split_streams(&[1, 2, 3, 4, 5, 6]));
+    let six = split_v2_page(10, 5, &LEVELS, &split_streams(&[1, 2, 3, 4, 5, 6]));
     for (skip, batch) in [(0, 10), (0, 3), (9, 1)] {
         assert_eq!(
             read_split_int32(&six, 10, true, skip, batch),
@@ -135,7 +119,7 @@ fn a_split_page_holds_exactly_its_values_streams() {
         );
     }
     // Streams of four values under five valid rows: the fifth value is past them.
-    let four = split_v2_page(10, 5, &SPLIT_LEVELS, &split_streams(&[1, 2, 3, 4]));
+    let four = split_v2_page(10, 5, &LEVELS, &split_streams(&[1, 2, 3, 4]));
     assert_eq!(
         read_split_int32(&four, 10, true, 0, 10),
         size_error(10, 20, 16)
@@ -240,7 +224,7 @@ fn split_decimals_are_converted_in_place_of_their_rows() {
     let streams: Vec<u8> = (0..3)
         .flat_map(|byte| dense.iter().map(move |value| value[byte]))
         .collect();
-    let chunk = split_v2_page(10, 5, &SPLIT_LEVELS, &streams);
+    let chunk = split_v2_page(10, 5, &LEVELS, &streams);
     let mut reader = reader_for_raw_chunk(chunk.len(), 10, None);
     reader.set_value_form(ValueForm::Converted(Conversion::DecimalFromFixed {
         stored_width: ValueWidth::new(3).unwrap(),

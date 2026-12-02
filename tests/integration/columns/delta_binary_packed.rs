@@ -6,21 +6,21 @@
 //! pages, parquet-testing's files (against arrow-rs and their CSV), and the pages a
 //! column's type does not allow.
 
-use parkay::column::{PageError, ReadError, ReadOptions, Unsupported, ValuesLayout};
+use parkay::column::{PageError, ReadError, ReadOptions, ValuesLayout};
 use parkay::metadata::{Encoding, PhysicalType};
 use parquet::basic::{Compression, Encoding as ArrowEncoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
 
-use super::dictionary::{arrow_expected_rows, dict_properties, read_as_dictionary_codes};
+use super::dictionary::{dict_properties, read_as_dictionary_codes};
 use super::matrix::{
     BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_rows_read_from_requested_bytes,
     assert_skips_leave_rows_out,
 };
 use super::support::{
-    ParquetScalar, chunk_at, codecs, configs, data_page_encodings, open_file, parquet_testing_file,
-    properties, read_rows, sequence, value_size, with_first_page_claimed, with_nulls,
-    with_pages_claimed_dictionary_encoded, write_file,
+    ParquetScalar, assert_parquet_testing_file_matches, chunk_at, codecs, configs,
+    data_page_encodings, open_file, properties, read_rows, sequence, with_first_page_claimed,
+    with_nulls, with_pages_claimed_dictionary_encoded, write_file,
 };
 
 /// `DELTA_BINARY_PACKED` in `parquet.thrift`.
@@ -406,102 +406,15 @@ fn a_delta_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
     }
 }
 
-/// The fields of the parquet-testing CSV `name`, a column at a time, unquoted.
-///
-/// The integer columns, the only ones read from these, come first in every file, ahead
-/// of any string that might quote a comma.
-fn csv_columns(name: &str, column_count: usize) -> Vec<Vec<String>> {
-    let csv = String::from_utf8(parquet_testing_file(name)).unwrap();
-    let mut columns = vec![Vec::new(); column_count];
-    // The first line names the columns.
-    for line in csv.lines().skip(1) {
-        for (column, field) in columns.iter_mut().zip(line.split(',')) {
-            column.push(field.trim_matches('"').to_owned());
-        }
-    }
-    columns
-}
-
-/// Reads every column of the parquet-testing file `name` against arrow-rs, and the
-/// integer ones against `csv` too. A column of another encoding Parkay does not read yet
-/// (`DELTA_BYTE_ARRAY` strings) must say so. Returns how many columns held delta pages.
-fn assert_parquet_testing_file_matches(name: &str, csv: &str) -> usize {
-    let file = parquet_testing_file(name);
-    let opened = open_file(&file);
-    let mut delta_columns = 0;
-    let column_count = opened.schema.column_count();
-    let csv_columns = csv_columns(csv, column_count as usize);
-    for column in 0..column_count {
-        let node = opened.schema.column(column).unwrap();
-        let chunk = chunk_at(&opened, 0, column).unwrap();
-        let physical_type = node.physical_type().unwrap();
-        let label = format!("{name}: column {column}");
-        if physical_type == PhysicalType::ByteArray {
-            let result = read_rows(&file, &chunk, 37, 1 << 16, ReadOptions::new());
-            let Err(ReadError::Unsupported { feature, .. }) = result else {
-                panic!("{label}: {result:?}");
-            };
-            assert_eq!(
-                feature,
-                Unsupported::Encoding(Encoding::DeltaByteArray),
-                "{label}"
-            );
-            continue;
-        }
-        let expected = arrow_expected_rows(
-            &file,
-            0,
-            column as usize,
-            physical_type,
-            chunk.definition_level_max() > 0,
-            value_size(&chunk),
-            false,
-        );
-        for batch in [1, 37, 1000] {
-            let (rows, _) = read_rows(&file, &chunk, batch, 1 << 16, ReadOptions::new()).unwrap();
-            assert_eq!(rows, expected, "{label}, batch {batch}");
-        }
-        // An empty field is a null.
-        let from_csv: Vec<Option<Vec<u8>>> = csv_columns[column as usize]
-            .iter()
-            .map(|field| {
-                (!field.is_empty()).then(|| match physical_type {
-                    PhysicalType::Int32 => int32_bytes(field.parse().unwrap()),
-                    _ => int64_bytes(field.parse().unwrap()),
-                })
-            })
-            .collect();
-        assert_eq!(expected, from_csv, "{label} against its CSV");
-        if data_page_encodings(&file, column).contains(Encoding::DeltaBinaryPacked) {
-            delta_columns += 1;
-        }
-    }
-    delta_columns
-}
-
 #[test]
-fn parquet_testing_delta_files_match_arrow_rs_and_their_csv() {
+fn parquet_testing_delta_binary_packed_matches_arrow_rs_and_its_csv() {
     // 65 `INT64` columns of every bit width from 0 to 64, and one `INT32`.
-    assert_eq!(
-        assert_parquet_testing_file_matches(
-            "delta_binary_packed.parquet",
-            "delta_binary_packed_expect.csv"
-        ),
-        66
+    let encodings = assert_parquet_testing_file_matches(
+        "delta_binary_packed.parquet",
+        "delta_binary_packed_expect.csv",
     );
-    // Nine integer columns each, beside eight `DELTA_BYTE_ARRAY` strings.
-    assert_eq!(
-        assert_parquet_testing_file_matches(
-            "delta_encoding_required_column.parquet",
-            "delta_encoding_required_column_expect.csv"
-        ),
-        9
-    );
-    assert_eq!(
-        assert_parquet_testing_file_matches(
-            "delta_encoding_optional_column.parquet",
-            "delta_encoding_optional_column_expect.csv"
-        ),
-        9
-    );
+    assert_eq!(encodings.len(), 66);
+    for column_encodings in encodings {
+        assert!(column_encodings.contains(Encoding::DeltaBinaryPacked));
+    }
 }

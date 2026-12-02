@@ -1,9 +1,10 @@
 //! Decimal column chunk tests: big-endian two's-complement decimals stored in
 //! `FIXED_LEN_BYTE_ARRAY` and `BYTE_ARRAY`, read as little-endian integers of 16 bytes
 //! (precision up to 38, Arrow's `Decimal128`) or 32 bytes (up to 76, `Decimal256`), and
-//! compared with the values arrow-rs reads. Required and nullable, PLAIN, dictionary
-//! (materialized and as codes), and falling back to PLAIN, with skips, incremental reads,
-//! the zero-copy Arrow handoff, and the decimals that are turned away or fail to read.
+//! compared with the values arrow-rs reads. Required and nullable, PLAIN,
+//! `DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY`, dictionary (materialized and as
+//! codes), and falling back to PLAIN, with skips, incremental reads, the zero-copy Arrow
+//! handoff, and the decimals that are turned away or fail to read.
 
 use arrow_array::types::{Decimal128Type, Decimal256Type};
 use arrow_array::{Array, Decimal128Array, Decimal256Array, PrimitiveArray};
@@ -11,10 +12,11 @@ use arrow_buffer::{BooleanBuffer, NullBuffer, ScalarBuffer, i256};
 use parkay::Limits;
 use parkay::column::{ChunkError, ColumnReader, ReadError, ReadOptions, Unsupported, ValuesLayout};
 use parkay::metadata::{LogicalType, PhysicalType};
-use parquet::basic::{Compression, ZstdLevel};
+use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::data_type::{ByteArray, FixedLenByteArray};
 use parquet::file::properties::WriterVersion;
 
+use super::byte_array::ENCODINGS;
 use super::dictionary::{dict_properties, read_as_dictionary_codes};
 use super::matrix::{
     BATCH_ROW_COUNTS, ColumnCase, assert_short_values_read_nothing, read_into_arrow_buffers,
@@ -166,11 +168,18 @@ fn byte_array_case(precision: u8, size_max: usize) -> ColumnCase<ByteArray> {
 
 #[test]
 fn fixed_len_byte_array_decimals_match_arrow_rs() {
-    for (width, precision) in FIXED_WIDTHS {
-        let case = fixed_case(width, precision);
-        for (compression, version) in configs() {
-            let properties = || properties(compression).set_writer_version(version);
-            case.assert_matches_arrow_rs(properties, &BATCH_ROW_COUNTS);
+    // The encodings of a `FIXED_LEN_BYTE_ARRAY`'s pages that store the values themselves.
+    for encoding in [Encoding::PLAIN, Encoding::DELTA_BYTE_ARRAY] {
+        for (width, precision) in FIXED_WIDTHS {
+            let case = fixed_case(width, precision);
+            for (compression, version) in configs() {
+                let properties = || {
+                    properties(compression)
+                        .set_writer_version(version)
+                        .set_encoding(encoding)
+                };
+                case.assert_matches_arrow_rs(properties, &BATCH_ROW_COUNTS);
+            }
         }
     }
 }
@@ -179,12 +188,18 @@ fn fixed_len_byte_array_decimals_match_arrow_rs() {
 fn byte_array_decimals_match_arrow_rs() {
     // Values of every length up to 16 bytes (precision 38) and up to 32 (precision 60),
     // minimal and not, and empty values, which read as zero.
-    for (precision, size_max) in [(38, 16), (60, 32)] {
-        let case = byte_array_case(precision, size_max);
-        for (compression, version) in configs() {
-            let properties = || properties(compression).set_writer_version(version);
-            let required = case.assert_matches_arrow_rs(properties, &BATCH_ROW_COUNTS);
-            assert_eq!(required[0], Some(vec![0; output_size(precision)]));
+    for encoding in ENCODINGS {
+        for (precision, size_max) in [(38, 16), (60, 32)] {
+            let case = byte_array_case(precision, size_max);
+            for (compression, version) in configs() {
+                let properties = || {
+                    properties(compression)
+                        .set_writer_version(version)
+                        .set_encoding(encoding)
+                };
+                let required = case.assert_matches_arrow_rs(properties, &BATCH_ROW_COUNTS);
+                assert_eq!(required[0], Some(vec![0; output_size(precision)]));
+            }
         }
     }
 }

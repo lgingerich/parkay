@@ -300,6 +300,113 @@ pub(super) fn parquet_testing_file(name: &str) -> Vec<u8> {
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
 }
 
+/// Splits one CSV line into optional field values, respecting `"..."` quotes (which may
+/// contain commas). An unquoted empty field is `None` (null); a quoted field is `Some`.
+fn split_csv_line(line: &str) -> Vec<Option<String>> {
+    let mut fields = Vec::new();
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    loop {
+        if index < bytes.len() && bytes[index] == b'"' {
+            index += 1;
+            let start = index;
+            while index < bytes.len() && bytes[index] != b'"' {
+                index += 1;
+            }
+            fields.push(Some(line[start..index].to_owned()));
+            if index < bytes.len() {
+                index += 1; // closing quote
+            }
+            if index < bytes.len() && bytes[index] == b',' {
+                index += 1;
+            } else {
+                break;
+            }
+        } else {
+            let start = index;
+            while index < bytes.len() && bytes[index] != b',' {
+                index += 1;
+            }
+            let raw = &line[start..index];
+            fields.push((!raw.is_empty()).then(|| raw.to_owned()));
+            if index < bytes.len() && bytes[index] == b',' {
+                index += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    fields
+}
+
+/// The fields of the parquet-testing CSV `name`, a column at a time, unquoted.
+fn csv_columns(name: &str, column_count: usize) -> Vec<Vec<Option<String>>> {
+    let csv = String::from_utf8(parquet_testing_file(name)).unwrap();
+    let mut columns = vec![Vec::new(); column_count];
+    // The first line names the columns.
+    for line in csv.lines().skip(1) {
+        let fields = split_csv_line(line);
+        assert_eq!(fields.len(), column_count, "{name}: row {line:?}");
+        for (column, field) in columns.iter_mut().zip(fields) {
+            column.push(field);
+        }
+    }
+    columns
+}
+
+/// Reads every column of the parquet-testing file `name`, of `INT32`, `INT64`, and
+/// `BYTE_ARRAY` values, against arrow-rs and against `csv`, the CSV of its expected
+/// values: in batches of a row, of a few rows, and of many, and through a values buffer
+/// too small for most of its byte arrays. Returns each column's data page encodings.
+pub(super) fn assert_parquet_testing_file_matches(
+    name: &str,
+    csv: &str,
+) -> Vec<parkay::metadata::Encodings> {
+    let file = parquet_testing_file(name);
+    let opened = open_file(&file);
+    let column_count = opened.schema.column_count();
+    let csv_columns = csv_columns(csv, column_count as usize);
+    (0..column_count)
+        .map(|column| {
+            let chunk = chunk_at(&opened, 0, column).unwrap();
+            let physical_type = chunk.physical_type();
+            let label = format!("{name}: column {column}");
+            let expected = super::dictionary::arrow_expected_rows(
+                &file,
+                0,
+                column as usize,
+                physical_type,
+                chunk.definition_level_max() > 0,
+                value_size(&chunk),
+                false,
+            );
+            let options = ReadOptions::new().with_validate_utf8(true);
+            for (batch, values_capacity) in [(1, 1 << 16), (37, 1 << 16), (1000, 1 << 16), (64, 16)]
+            {
+                let (rows, _) = read_rows(&file, &chunk, batch, values_capacity, options).unwrap();
+                assert_eq!(rows, expected, "{label}, batch {batch}");
+            }
+            let from_csv: Vec<Option<Vec<u8>>> = csv_columns[column as usize]
+                .iter()
+                .map(|field| {
+                    field.as_ref().map(|text| match physical_type {
+                        parkay::metadata::PhysicalType::Int32 => {
+                            text.parse::<i32>().unwrap().to_le_bytes().to_vec()
+                        }
+                        parkay::metadata::PhysicalType::Int64 => {
+                            text.parse::<i64>().unwrap().to_le_bytes().to_vec()
+                        }
+                        parkay::metadata::PhysicalType::ByteArray => text.as_bytes().to_vec(),
+                        other => panic!("{label}: unexpected physical type {other:?}"),
+                    })
+                })
+                .collect();
+            assert_eq!(expected, from_csv, "{label} against its CSV");
+            data_page_encodings(&file, column)
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic test data generators and row comparison helpers
 // ---------------------------------------------------------------------------

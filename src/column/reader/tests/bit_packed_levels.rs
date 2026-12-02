@@ -6,10 +6,9 @@
 
 use super::*;
 
-/// `PLAIN`, `RLE`, `BIT_PACKED`, and `RLE_DICTIONARY` in `parquet.thrift`.
+/// `PLAIN`, `RLE`, and `RLE_DICTIONARY` in `parquet.thrift`.
 const PLAIN: i32 = 0;
 const RLE: i32 = 3;
-const BIT_PACKED: i32 = 4;
 const RLE_DICTIONARY: i32 = 8;
 
 /// `validity` as `BIT_PACKED` levels: one bit a row, from the most significant bit of
@@ -22,30 +21,6 @@ fn bit_packed_levels(validity: &[bool]) -> Vec<u8> {
         }
     }
     levels
-}
-
-/// A V1 data page of `value_count` rows whose values are in `encoding` and whose body is
-/// `body`, compressed with Snappy when `compressed`.
-fn v1_page(value_count: i32, encoding: i32, body: &[u8], compressed: bool) -> Vec<u8> {
-    let stored = if compressed {
-        snap::raw::Encoder::new().compress_vec(body).unwrap()
-    } else {
-        body.to_vec()
-    };
-    let data_page = vec![
-        (1, Value::I32(value_count)),
-        (2, Value::I32(encoding)),
-        (3, Value::I32(BIT_PACKED)),
-        (4, Value::I32(BIT_PACKED)),
-    ];
-    let mut page = encoded(&Value::Struct(vec![
-        (1, Value::I32(0)), // DATA_PAGE
-        (2, Value::I32(i32::try_from(body.len()).unwrap())),
-        (3, Value::I32(i32::try_from(stored.len()).unwrap())),
-        (5, Value::Struct(data_page)),
-    ]));
-    page.extend_from_slice(&stored);
-    page
 }
 
 /// The levels of `validity` followed by `values`, as one page body.
@@ -146,7 +121,7 @@ fn bit_packed_levels_over_plain_values() {
             .collect();
         let expected = rows_of(&validity, &dense);
         for compressed in [false, true] {
-            let page = v1_page(13, PLAIN, &body(&validity, &values), compressed);
+            let page = v1_bit_packed_page(13, PLAIN, &body(&validity, &values), compressed);
             assert_reads(&page, Values::Int32, compressed, &expected);
         }
     }
@@ -177,7 +152,7 @@ fn bit_packed_levels_over_dictionary_indices() {
                 chunk.extend_from_slice(&stored);
             }
             let values: &[u8] = if valid_count == 0 { &[] } else { &indices };
-            chunk.extend(v1_page(
+            chunk.extend(v1_bit_packed_page(
                 13,
                 RLE_DICTIONARY,
                 &body(&validity, values),
@@ -208,7 +183,7 @@ fn bit_packed_levels_over_bits() {
         let expected = rows_of(&validity, &dense);
         for (encoding, values) in [(PLAIN, &plain), (RLE, &rle)] {
             for compressed in [false, true] {
-                let page = v1_page(13, encoding, &body(&validity, values), compressed);
+                let page = v1_bit_packed_page(13, encoding, &body(&validity, values), compressed);
                 assert_reads(&page, Values::Bits, compressed, &expected);
             }
         }
@@ -219,7 +194,7 @@ fn bit_packed_levels_over_bits() {
 fn a_page_too_short_for_its_bit_packed_levels_is_an_error() {
     // Twenty rows take three bytes of levels.
     for compressed in [false, true] {
-        let page = v1_page(20, PLAIN, &[0xFF, 0xFF], compressed);
+        let page = v1_bit_packed_page(20, PLAIN, &[0xFF, 0xFF], compressed);
         assert_eq!(
             read_nullable(&page, 20, Values::Int32, compressed, 0, 20),
             Err(ReadError::Page {
@@ -236,7 +211,7 @@ fn a_required_page_has_no_level_bytes_whatever_its_header_says() {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect();
-    let page = v1_page(2, PLAIN, &values, false);
+    let page = v1_bit_packed_page(2, PLAIN, &values, false);
     let mut reader = reader_for_raw_chunk(page.len(), 2, None);
     let mut out = [0_u8; 8];
     let mut output = ColumnOutput::new(&mut out);

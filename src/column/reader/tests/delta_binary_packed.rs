@@ -11,27 +11,11 @@ fn delta_stream(values: &[i64], value_type: DeltaValueType) -> Vec<u8> {
     DeltaStream::of_values(values, value_type).encode()
 }
 
-/// A version 2 page of `value_count` rows, `null_count` of them null, whose levels are
-/// `levels` and whose values are `stream`, stored as they are.
+/// A version 2 `DELTA_BINARY_PACKED` page of `value_count` rows, `null_count` of them
+/// null, whose levels are `levels` and whose values are `stream`, stored as they are.
 fn delta_v2_page(value_count: i32, null_count: i32, levels: &[u8], stream: &[u8]) -> Vec<u8> {
-    let size = i32::try_from(levels.len() + stream.len()).unwrap();
-    let mut chunk = v2_encoded_page_header(&V2HeaderSpec {
-        value_count,
-        null_count,
-        def_levels_size: i32::try_from(levels.len()).unwrap(),
-        encoding: 5, // DELTA_BINARY_PACKED
-        uncompressed_size: size,
-        compressed_size: size,
-        is_compressed: false,
-        crc: None,
-    });
-    chunk.extend_from_slice(levels);
-    chunk.extend_from_slice(stream);
-    chunk
+    v2_values_page(value_count, null_count, 5, levels, stream)
 }
-
-/// Levels of ten rows in two bit-packed groups, valid at rows 0, 2, 4, 6, and 8.
-const LEVELS: [u8; 3] = [5, 0x55, 0x01];
 
 /// Reads the one page of `chunk`, `value_count` rows of `value_type`, skipping `skip`
 /// rows first, then reading in batches of `batch` into one output: one entry per row
@@ -48,7 +32,7 @@ fn read_delta(
     let mut reader = reader_for_raw_chunk(chunk.len(), u64::from(value_count), None);
     let width = ValueWidth::new(u32::try_from(size).unwrap()).unwrap();
     reader.set_value_form(ValueForm::AsStored(StoredForm::Fixed(width)));
-    reader.shape_mut().delta_binary_packed = Some(value_type);
+    reader.shape_mut().delta_encodings = DeltaEncodings::BinaryPacked(value_type);
     reader.shape_mut().nullable = nullable;
     let bytes = ChunkBytes::new(chunk, 0);
     assert_eq!(reader.skip(bytes, skip)?.row_count(), skip);

@@ -5,9 +5,65 @@
 //! but the format allows: wider bit widths than the deltas need, any block shape, padding
 //! of any bits, and arbitrary bit widths for miniblocks that hold no values. It can also
 //! end the last miniblock at the byte holding its last value, as a writer that does not
-//! pad would.
+//! pad would. On it are built the values sections of the two encodings whose lengths are
+//! such streams, `DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY`.
 
 use super::DeltaValueType;
+
+/// The `DELTA_BINARY_PACKED` `INT32` stream a writer makes of `values`.
+pub(crate) fn encode_i32_stream(values: &[i32]) -> Vec<u8> {
+    let wide: Vec<i64> = values.iter().map(|&value| i64::from(value)).collect();
+    DeltaStream::of_values(&wide, DeltaValueType::Int32).encode()
+}
+
+/// The `DELTA_LENGTH_BYTE_ARRAY` values section of `values`: their lengths, then their
+/// bytes.
+pub(crate) fn encode_delta_length_byte_array(values: &[&[u8]]) -> Vec<u8> {
+    let lengths: Vec<i32> = values
+        .iter()
+        .map(|value| i32::try_from(value.len()).unwrap())
+        .collect();
+    let mut section = encode_i32_stream(&lengths);
+    for value in values {
+        section.extend_from_slice(value);
+    }
+    section
+}
+
+/// The `DELTA_BYTE_ARRAY` values section of `values`, each value's prefix the longest it
+/// shares with the one before it: prefix lengths, suffix lengths, then the suffixes.
+pub(crate) fn encode_delta_byte_array(values: &[&[u8]]) -> Vec<u8> {
+    let mut prefix_lengths = Vec::with_capacity(values.len());
+    let mut suffix_lengths = Vec::with_capacity(values.len());
+    let mut suffixes = Vec::new();
+    let mut previous: &[u8] = &[];
+    for &value in values {
+        let prefix_size = previous
+            .iter()
+            .zip(value)
+            .take_while(|(previous_byte, byte)| previous_byte == byte)
+            .count();
+        let suffix = &value[prefix_size..];
+        prefix_lengths.push(i32::try_from(prefix_size).unwrap());
+        suffix_lengths.push(i32::try_from(suffix.len()).unwrap());
+        suffixes.extend_from_slice(suffix);
+        previous = value;
+    }
+    encode_delta_byte_array_lengths(&prefix_lengths, &suffix_lengths, &suffixes)
+}
+
+/// The `DELTA_BYTE_ARRAY` values section of the given lengths and suffixes, which need
+/// not agree: for malformed sections.
+pub(crate) fn encode_delta_byte_array_lengths(
+    prefix_lengths: &[i32],
+    suffix_lengths: &[i32],
+    suffixes: &[u8],
+) -> Vec<u8> {
+    let mut section = encode_i32_stream(prefix_lengths);
+    section.extend_from_slice(&encode_i32_stream(suffix_lengths));
+    section.extend_from_slice(suffixes);
+    section
+}
 
 /// One miniblock: its bit width, and every residual it packs (each delta less the
 /// block's min delta). Residuals past the stream's last value are padding.

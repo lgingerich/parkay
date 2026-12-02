@@ -4,6 +4,8 @@
 use super::byte_stream_split::SplitCursor;
 use super::chunk::{CodeWidth, Conversion, StoredForm, ValueForm, ValueWidth, ValuesLayout};
 use super::delta_binary_packed::DeltaCursor;
+use super::delta_byte_array::{DeltaByteArrayState, DeltaByteArrayValues};
+use super::delta_length_byte_array::DeltaLengthCursor;
 use super::dictionary::{
     DictionaryBuffer, DictionaryOutput, DictionaryValues, begin_dictionary_indices,
     decode_dictionary_step,
@@ -18,8 +20,9 @@ use super::plain::{
 use super::prepare::{PendingPage, PrepareContext, Prepared};
 use super::rle_boolean::RleBooleanCursor;
 use crate::kernel::{
-    ByteArrayTruncated, PageLevels, RleDecoder, ValidityWindow, fill_bits, fill_offsets,
-    skip_plain_byte_arrays, spread_offsets_in_place,
+    ByteArrayDecoded, ByteArrayOutput, ByteArrayTruncated, PageLevels, RleDecoder, ValidityWindow,
+    fill_bits, fill_offsets, skip_plain_byte_arrays, spread_offsets_in_place,
+    validate_utf8_byte_arrays,
 };
 
 /// What a materialized read writes for a chunk's values, chosen once when the chunk
@@ -155,9 +158,35 @@ pub(super) struct DenseByteArrays {
     /// Values decoded, fewer than asked for only when the values buffer filled.
     pub(super) count: u32,
     /// String bytes written.
-    pub(super) bytes_written: usize,
+    pub(super) bytes_written: u32,
     /// When the values buffer filled, the [`Stopped::OutputFull`] hint.
     pub(super) output_full_needed: Option<u32>,
+}
+
+impl DenseByteArrays {
+    /// What a decoder `decoded`, with the hint for a values buffer it filled: the value
+    /// bytes the page's unread values need, `value_size_left`, which is found only then,
+    /// at least the next value's and at most an Arrow offset's reach.
+    pub(super) fn new(
+        decoded: ByteArrayDecoded,
+        value_size_left: impl FnOnce() -> Result<u64, PageDecodeError>,
+    ) -> Result<Self, PageDecodeError> {
+        let output_full_needed = match decoded.next_value_size {
+            Some(next_value_size) => {
+                let needed = value_size_left()?
+                    .max(u64::from(next_value_size))
+                    .min(u64::from(i32::MAX.cast_unsigned()));
+                // At most `i32::MAX`.
+                Some(u32::try_from(needed).unwrap_or(u32::MAX))
+            }
+            None => None,
+        };
+        Ok(Self {
+            count: decoded.rows,
+            bytes_written: decoded.dst_written,
+            output_full_needed,
+        })
+    }
 }
 
 /// The validity of the rows of one decode step, after their levels were decoded into the
@@ -251,6 +280,11 @@ enum ValuesState {
     ByteStreamSplit(SplitCursor),
     /// `DELTA_BINARY_PACKED` values: the stream's decoder.
     DeltaBinaryPacked(DeltaCursor),
+    /// `DELTA_LENGTH_BYTE_ARRAY` values: the section's decoder.
+    DeltaLengthByteArray(DeltaLengthCursor),
+    /// `DELTA_BYTE_ARRAY` values, what they decode to: the section's decoder and the
+    /// value before the next are the reader's ([`DeltaByteArrayState`]).
+    DeltaByteArray(DeltaByteArrayValues),
     /// `RLE` `BOOLEAN` values: the stream's decoder.
     RleBoolean(RleBooleanCursor),
 }
@@ -267,6 +301,7 @@ impl ValuesState {
         values: &[u8],
         levels: &PageLevels,
         page_value_count: u32,
+        delta_byte_array: &mut DeltaByteArrayState,
     ) -> Result<(Self, u32), PageDecodeError> {
         match encoding {
             PageEncoding::Plain => Ok((Self::Plain { cursor: 0 }, 0)),
@@ -285,6 +320,19 @@ impl ValuesState {
                 let delta = DeltaCursor::begin(values, value_type, levels, page_value_count)?;
                 Ok((Self::DeltaBinaryPacked(delta), 0))
             }
+            PageEncoding::DeltaLengthByteArray(delta_length_values) => {
+                let cursor = DeltaLengthCursor::begin(
+                    values,
+                    delta_length_values,
+                    levels,
+                    page_value_count,
+                )?;
+                Ok((Self::DeltaLengthByteArray(cursor), 0))
+            }
+            PageEncoding::DeltaByteArray(delta_byte_array_values) => {
+                delta_byte_array.begin(values, levels, page_value_count)?;
+                Ok((Self::DeltaByteArray(delta_byte_array_values), 0))
+            }
             PageEncoding::RleBoolean => {
                 let (rle, prefix_size) = RleBooleanCursor::begin(values, levels, page_value_count)?;
                 Ok((Self::RleBoolean(rle), prefix_size))
@@ -300,6 +348,7 @@ impl ValuesState {
         stored_form: StoredForm,
         values: &[u8],
         page_value_count: u32,
+        delta_byte_array: &DeltaByteArrayState,
     ) -> Result<(), PageDecodeError> {
         match self {
             Self::Plain { cursor } => {
@@ -308,9 +357,22 @@ impl ValuesState {
             Self::Dictionary { .. } => Ok(()),
             Self::ByteStreamSplit(split) => split.check_page_end(values, page_value_count),
             Self::DeltaBinaryPacked(delta) => delta.check_page_end(values, page_value_count),
+            Self::DeltaLengthByteArray(delta_length) => {
+                delta_length.check_page_end(values, page_value_count)
+            }
+            Self::DeltaByteArray(_) => delta_byte_array.check_page_end(values, page_value_count),
             Self::RleBoolean(rle) => rle.check_page_end(values, page_value_count),
         }
     }
+}
+
+/// The reader's buffers a data page's values are decoded with, beside the page's own
+/// state: what outlives the page.
+pub(super) struct ValuesBuffers<'a> {
+    /// A dictionary-encoded page's entries.
+    pub(super) dictionary: &'a DictionaryBuffer,
+    /// A `DELTA_BYTE_ARRAY` page's decoder and the value before its next.
+    pub(super) delta_byte_array: &'a mut DeltaByteArrayState,
 }
 
 /// The rows of the page a step decodes from.
@@ -352,9 +414,15 @@ impl ReadyPage {
         encoding: PageEncoding,
         buf: &[u8],
         page_value_count: u32,
+        delta_byte_array: &mut DeltaByteArrayState,
     ) -> Result<Self, PageDecodeError> {
-        let (values, prefix_size) =
-            ValuesState::begin(encoding, layout.slices(buf).1, &levels, page_value_count)?;
+        let (values, prefix_size) = ValuesState::begin(
+            encoding,
+            layout.slices(buf).1,
+            &levels,
+            page_value_count,
+            delta_byte_array,
+        )?;
         layout.values_start += prefix_size;
         Ok(Self {
             in_scratch,
@@ -372,7 +440,7 @@ impl ReadyPage {
         decode: Decode,
         stored_form: StoredForm,
         mut target: Target<'_>,
-        dictionary: &DictionaryBuffer,
+        buffers: &mut ValuesBuffers<'_>,
         page: PageRows,
     ) -> Result<Step, PageDecodeError> {
         let (levels, values) = self.layout.slices(buf);
@@ -391,7 +459,7 @@ impl ReadyPage {
             decode,
             row_validity,
             target,
-            dictionary,
+            buffers,
             page,
         )?;
         if step.rows < row_count {
@@ -405,8 +473,12 @@ impl ReadyPage {
         // error, and for split values, levels that disagree with the streams' length. This
         // is the one place that is checked, for every stored form and encoding.
         if step.rows == page.left {
-            self.values
-                .check_page_end(stored_form, values, page.count)?;
+            self.values.check_page_end(
+                stored_form,
+                values,
+                page.count,
+                buffers.delta_byte_array,
+            )?;
         }
         Ok(step)
     }
@@ -419,6 +491,7 @@ impl ReadyPage {
         count: u32,
         stored_form: StoredForm,
         page_value_count: u32,
+        delta_byte_array: &mut DeltaByteArrayState,
     ) -> Result<(), PageDecodeError> {
         let (levels, values) = self.layout.slices(buf);
         let values_size = self.layout.values_bytes();
@@ -441,6 +514,12 @@ impl ReadyPage {
                 split.skip(values, valid, page_value_count)?;
             }
             (ValuesState::DeltaBinaryPacked(delta), _) => delta.skip(values, valid)?,
+            (ValuesState::DeltaLengthByteArray(delta_length), _) => {
+                delta_length.skip(values, valid)?;
+            }
+            (ValuesState::DeltaByteArray(delta_byte_array_values), _) => {
+                delta_byte_array.skip(values, *delta_byte_array_values, valid)?;
+            }
             (ValuesState::RleBoolean(rle), _) => rle.skip(values, valid)?,
         }
         Ok(())
@@ -458,7 +537,7 @@ fn decode_step_values(
     decode: Decode,
     row_validity: RowValidity<'_>,
     target: Target<'_>,
-    dictionary: &DictionaryBuffer,
+    buffers: &mut ValuesBuffers<'_>,
     page: PageRows,
 ) -> Result<Step, PageDecodeError> {
     // Only a dictionary-encoded page is read as codes: the reader's `page_begin` turns
@@ -473,38 +552,37 @@ fn decode_step_values(
             values: dictionary_values,
         } => {
             let output = DictionaryOutput::new(*dictionary_values, decode.codes);
+            let dictionary = buffers.dictionary;
             decode_dictionary_step(rle, values, dictionary, output, row_validity, target)
         }
         ValuesState::ByteStreamSplit(split) => {
             split.decode_step(values, row_validity, target, page.count)
         }
         ValuesState::DeltaBinaryPacked(delta) => delta.decode_step(values, row_validity, target),
+        ValuesState::DeltaLengthByteArray(delta_length) => {
+            delta_length.decode_step(values, row_validity, target)
+        }
+        ValuesState::DeltaByteArray(delta_byte_array_values) => buffers
+            .delta_byte_array
+            .decode_step(values, *delta_byte_array_values, row_validity, target),
         ValuesState::RleBoolean(rle) => rle.decode_step(values, row_validity, target),
     }
-}
-
-/// The caller's buffers for one step's byte arrays.
-pub(super) struct ByteArrayOutput<'a> {
-    /// All the room left for string bytes.
-    pub(super) values: &'a mut [u8],
-    /// Four bytes per dense (non-null) value of the step.
-    pub(super) offsets: &'a mut [u8],
-    /// The offset the first byte of `values` has.
-    pub(super) base_offset: u32,
-    pub(super) validate_utf8: bool,
 }
 
 /// Decodes one step's byte arrays into `target`, stopping at the row whose bytes do not
 /// fit in its values.
 ///
-/// The dense (non-null) values are decoded first, by `decode_dense` (PLAIN, or looked up
-/// in the dictionary): it is handed the room for string bytes, the tail of the step's
-/// offsets, four bytes a dense value, and the count of dense values. The offsets are then
-/// spread over the null rows in place.
+/// The dense (non-null) values are decoded first, by `decode_dense` (PLAIN, a delta
+/// encoding, or looked up in the dictionary): it is handed the room for string bytes and
+/// the tail of the step's offsets, four bytes a dense value. Their bytes are validated as
+/// UTF-8 when `validate_utf8` asks, for every encoding here (a dictionary's entries are
+/// validated once, when it is loaded). The offsets are then spread over the null rows in
+/// place.
 pub(super) fn decode_byte_array_rows(
     row_validity: RowValidity<'_>,
     target: Target<'_>,
-    decode_dense: impl FnOnce(&mut [u8], &mut [u8], u32) -> Result<DenseByteArrays, PageDecodeError>,
+    validate_utf8: bool,
+    decode_dense: impl FnOnce(ByteArrayOutput<'_>) -> Result<DenseByteArrays, PageDecodeError>,
 ) -> Result<Step, PageDecodeError> {
     let Target {
         values: dst_values,
@@ -516,7 +594,18 @@ pub(super) fn decode_byte_array_rows(
     debug_assert_eq!(dst_offsets.len(), row_count as usize * 4);
     let valid_count = row_validity.valid_count(row_count);
     let dense_start = (row_count - valid_count) as usize * 4;
-    let dense = decode_dense(dst_values, &mut dst_offsets[dense_start..], valid_count)?;
+    let dense = decode_dense(ByteArrayOutput {
+        values: &mut *dst_values,
+        offsets: &mut dst_offsets[dense_start..],
+        base_offset,
+    })?;
+    if validate_utf8 {
+        let dense_end = dense_start + dense.count as usize * 4;
+        let values = &dst_values[..dense.bytes_written as usize];
+        if !validate_utf8_byte_arrays(values, &dst_offsets[dense_start..dense_end], base_offset) {
+            return Err(PageDecodeError::InvalidUtf8);
+        }
+    }
     let rows = match row_validity {
         RowValidity::AllValid => dense.count,
         RowValidity::AllNull => {
@@ -530,7 +619,7 @@ pub(super) fn decode_byte_array_rows(
     Ok(Step {
         rows,
         valid: dense.count,
-        bytes_written: dense.bytes_written,
+        bytes_written: dense.bytes_written as usize,
         output_full_needed: dense.output_full_needed,
     })
 }
@@ -561,8 +650,11 @@ pub(super) struct ActivePage {
 }
 
 // The reader starts one of these a page, in place: its size is the cost of that. The
-// largest values state is a delta stream's decoder.
-const _: () = assert!(size_of::<ActivePage>() <= 176);
+// largest values state is a `DELTA_LENGTH_BYTE_ARRAY` section's decoder, a delta stream's
+// and the offset of its next value, which took it from 176 bytes to 184. A
+// `DELTA_BYTE_ARRAY` section's two streams would take it past 240, so that decoder is the
+// reader's (`DeltaByteArrayState`).
+const _: () = assert!(size_of::<ActivePage>() <= 184);
 
 impl ActivePage {
     /// A page of `value_count` rows, none read yet. Only a dictionary page may have none.
@@ -698,6 +790,7 @@ impl ActivePage {
                     self.skip_pending,
                     context.stored_form,
                     self.value_count,
+                    context.delta_byte_array,
                 )
                 .map_err(|err| err.into_read_error(page_offset))?;
             self.skip_pending = 0;
@@ -706,8 +799,12 @@ impl ActivePage {
             count: self.value_count,
             left: self.value_count_left,
         };
+        let mut buffers = ValuesBuffers {
+            dictionary,
+            delta_byte_array: context.delta_byte_array,
+        };
         let step = ready
-            .decode_rows(buf, decode, context.stored_form, target, dictionary, page)
+            .decode_rows(buf, decode, context.stored_form, target, &mut buffers, page)
             .map_err(|err| err.into_read_error(page_offset))?;
         self.value_count_left -= step.rows;
         Ok(Ok(step))

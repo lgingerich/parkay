@@ -8,7 +8,7 @@
 
 /// Fixed-block copy width for short strings (covers up to 32-byte strings with a single
 /// branch-free 2x128-bit load/store pair instead of calling `memmove`).
-const FIXED_COPY_LEN: usize = 32;
+pub(super) const FIXED_COPY_LEN: usize = 32;
 
 use super::spread::{SPREAD_PACKED, valid_below, valid_in_byte};
 
@@ -28,18 +28,32 @@ pub struct ValidityWindow<'a> {
     pub valid_count: u32,
 }
 
-/// Outcome of decoding PLAIN `BYTE_ARRAY` values into caller buffers.
+/// The caller's buffers dense byte arrays are decoded into, as Arrow lays them out: the
+/// values' bytes back to back, and each value's ending offset.
+#[derive(Debug)]
+pub struct ByteArrayOutput<'a> {
+    /// All the room left for value bytes.
+    pub values: &'a mut [u8],
+    /// Four bytes a value to decode: its ending offset, a 32-bit little-endian integer.
+    pub offsets: &'a mut [u8],
+    /// The offset the first byte of `values` has.
+    pub base_offset: u32,
+}
+
+/// Outcome of decoding byte arrays (PLAIN, `DELTA_LENGTH_BYTE_ARRAY`, or
+/// `DELTA_BYTE_ARRAY`) into a [`ByteArrayOutput`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteArrayDecoded {
-    /// Values written into `dst_offsets`.
+    /// Values written into the output's offsets.
     pub rows: u32,
-    /// Bytes consumed from `src` (4-byte length prefixes plus string bytes).
-    pub src_consumed: usize,
-    /// String bytes written into `dst_values`.
-    pub dst_written: usize,
-    /// When decoding stopped early because the next value did not fit in `dst_values`,
-    /// that value's byte length (`> dst_values.len() - dst_written`). `None` when every
-    /// requested row was decoded.
+    /// Bytes read from the input: PLAIN length prefixes and value bytes, or the value
+    /// bytes or suffixes of a delta encoding.
+    pub src_consumed: u32,
+    /// Value bytes written into the output's values.
+    pub dst_written: u32,
+    /// When decoding stopped early because the next value did not fit in the output's
+    /// values, that value's byte length (`> values.len() - dst_written`). `None` when
+    /// every requested row was decoded.
     pub next_value_size: Option<u32>,
 }
 
@@ -87,14 +101,63 @@ pub(super) fn copy_plain_value(
     dst[dst_pos..dst_pos + len].copy_from_slice(&src[data_start..data_start + len]);
 }
 
-/// Decodes up to `row_count` PLAIN `BYTE_ARRAY` values, stored back to back in `src`,
-/// into `dst_values` and `dst_offsets` (`row_count * 4` bytes, writing each value's ending
-/// 32-bit LE offset starting from `base_offset`).
+/// Copies the `size` bytes at `dst[source_start..]` to `dst[destination_start..]`
+/// (`source_start + size <= destination_start`): a value's prefix, from the value before
+/// it in the same output. A fixed 32-byte block when `size <= 32` and both have the room,
+/// as [`copy_plain_value`] copies.
+#[inline(always)]
+pub(super) fn copy_prefix_within(
+    dst: &mut [u8],
+    source_start: usize,
+    destination_start: usize,
+    size: usize,
+) {
+    debug_assert!(source_start + size <= destination_start);
+    if size <= FIXED_COPY_LEN
+        && let Some(block) = dst
+            .get(source_start..)
+            .and_then(<[u8]>::first_chunk::<FIXED_COPY_LEN>)
+            .copied()
+        && let Some(target) = dst
+            .get_mut(destination_start..)
+            .and_then(<[u8]>::first_chunk_mut::<FIXED_COPY_LEN>)
+    {
+        *target = block;
+        return;
+    }
+    dst.copy_within(source_start..source_start + size, destination_start);
+}
+
+/// Checks the buffers a byte-array decoder is handed, and returns the rows it decodes:
+/// one per four bytes of `output.offsets`.
+///
+/// # Panics
+///
+/// Panics if `output.offsets` is not a whole number of offsets, or if
+/// `u64::from(output.base_offset) + output.values.len() as u64 > i32::MAX as u64`: an
+/// Arrow offset is an `i32`, and the reader sizes the values it hands out to fit.
+pub(super) fn byte_array_output_rows(output: &ByteArrayOutput<'_>) -> usize {
+    let offset_max = i32::MAX.cast_unsigned();
+    assert!(output.offsets.len().is_multiple_of(4));
+    assert!(output.base_offset <= offset_max);
+    assert!(output.values.len() <= (offset_max - output.base_offset) as usize);
+    output.offsets.len() / 4
+}
+
+/// The `u32` of a count or size that a check before it bounded by a `u32`, a page's bytes
+/// or rows, or by `i32::MAX`, an Arrow offset.
+pub(super) fn bounded_u32(value: usize) -> u32 {
+    debug_assert!(u32::try_from(value).is_ok());
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// Decodes PLAIN `BYTE_ARRAY` values, stored back to back in `src`, into `output`: one
+/// for each of its offsets, each offset the value's end from `output.base_offset`.
 ///
 /// These are the dense values of a batch. For a batch with nulls the caller passes the
 /// tail of its offsets and then spreads them with [`spread_offsets_in_place`].
 ///
-/// Stops before consuming the value that would overflow `dst_values` and reports its
+/// Stops before consuming the value that would overflow `output.values` and reports its
 /// length in [`ByteArrayDecoded::next_value_size`].
 ///
 /// # Errors
@@ -103,20 +166,17 @@ pub(super) fn copy_plain_value(
 ///
 /// # Panics
 ///
-/// Panics if `dst_offsets.len() != row_count as usize * 4` or if
-/// `u64::from(base_offset) + dst_values.len() as u64 > i32::MAX as u64`.
+/// Panics if `output` is not one a decoder can be handed (`byte_array_output_rows`).
 pub fn decode_plain_byte_arrays(
     src: &[u8],
-    dst_values: &mut [u8],
-    dst_offsets: &mut [u8],
-    base_offset: u32,
-    row_count: u32,
+    output: ByteArrayOutput<'_>,
 ) -> Result<ByteArrayDecoded, ByteArrayTruncated> {
-    let offset_max = i32::MAX.cast_unsigned();
-    assert_eq!(dst_offsets.len(), row_count as usize * 4);
-    assert!(base_offset <= offset_max);
-    assert!(dst_values.len() <= (offset_max - base_offset) as usize);
-
+    let row_count = byte_array_output_rows(&output);
+    let ByteArrayOutput {
+        values: dst_values,
+        offsets: dst_offsets,
+        base_offset,
+    } = output;
     let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
     let mut row_start = 0_usize;
     let mut src_pos = 0_usize;
@@ -158,9 +218,9 @@ pub fn decode_plain_byte_arrays(
         let len = len_u32 as usize;
         if len > dst_values.len() - dst_pos {
             return Ok(ByteArrayDecoded {
-                rows: u32::try_from(row_start + rel_idx).unwrap_or(row_count),
-                src_consumed: src_pos,
-                dst_written: dst_pos,
+                rows: bounded_u32(row_start + rel_idx),
+                src_consumed: bounded_u32(src_pos),
+                dst_written: bounded_u32(dst_pos),
                 next_value_size: Some(len_u32),
             });
         }
@@ -172,9 +232,9 @@ pub fn decode_plain_byte_arrays(
     }
 
     Ok(ByteArrayDecoded {
-        rows: row_count,
-        src_consumed: src_pos,
-        dst_written: dst_pos,
+        rows: bounded_u32(row_count),
+        src_consumed: bounded_u32(src_pos),
+        dst_written: bounded_u32(dst_pos),
         next_value_size: None,
     })
 }
@@ -519,18 +579,19 @@ mod tests {
         let mut dst_offsets = vec![0_u8; items.len() * 4];
         let decoded = decode_plain_byte_arrays(
             &encoded,
-            &mut dst_values,
-            &mut dst_offsets,
-            10,
-            u32::try_from(items.len()).unwrap(),
+            ByteArrayOutput {
+                values: &mut dst_values,
+                offsets: &mut dst_offsets,
+                base_offset: 10,
+            },
         )
         .unwrap();
         assert_eq!(
             decoded,
             ByteArrayDecoded {
                 rows: 5,
-                src_consumed: encoded.len(),
-                dst_written: total_bytes,
+                src_consumed: u32::try_from(encoded.len()).unwrap(),
+                dst_written: u32::try_from(total_bytes).unwrap(),
                 next_value_size: None,
             }
         );
@@ -569,17 +630,18 @@ mod tests {
                 let mut dst_offsets = vec![0_u8; slices.len() * 4];
                 let decoded = decode_plain_byte_arrays(
                     &encoded,
-                    &mut dst_values,
-                    &mut dst_offsets,
-                    12,
-                    u32::try_from(slices.len()).unwrap(),
+                    ByteArrayOutput {
+                        values: &mut dst_values,
+                        offsets: &mut dst_offsets,
+                        base_offset: 12,
+                    },
                 )
                 .unwrap();
                 assert_eq!(
                     (
                         decoded.rows as usize,
-                        decoded.dst_written,
-                        decoded.src_consumed
+                        decoded.dst_written as usize,
+                        decoded.src_consumed as usize
                     ),
                     (slices.len(), total, encoded.len())
                 );
@@ -601,7 +663,14 @@ mod tests {
             &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0],
         ] {
             assert_eq!(
-                decode_plain_byte_arrays(bad, &mut dst, &mut offsets, 0, 1),
+                decode_plain_byte_arrays(
+                    bad,
+                    ByteArrayOutput {
+                        values: &mut dst,
+                        offsets: &mut offsets,
+                        base_offset: 0,
+                    },
+                ),
                 Err(ByteArrayTruncated)
             );
             assert_eq!(skip_plain_byte_arrays(bad, 1), Err(ByteArrayTruncated));
@@ -617,10 +686,11 @@ mod tests {
             let mut offsets = vec![0_u8; strings.len() * 4];
             decode_plain_byte_arrays(
                 &encoded,
-                &mut values,
-                &mut offsets,
-                base,
-                u32::try_from(strings.len()).unwrap(),
+                ByteArrayOutput {
+                    values: &mut values,
+                    offsets: &mut offsets,
+                    base_offset: base,
+                },
             )
             .unwrap();
             validate_utf8_byte_arrays(&values, &offsets, base)
@@ -674,10 +744,11 @@ mod tests {
                 let valid_count_u32 = u32::try_from(valid_count).unwrap();
                 let decoded = decode_plain_byte_arrays(
                     &encoded,
-                    &mut dst_values,
-                    &mut dst_offsets[(rows - valid_count) * 4..],
-                    base_offset,
-                    valid_count_u32,
+                    ByteArrayOutput {
+                        values: &mut dst_values,
+                        offsets: &mut dst_offsets[(rows - valid_count) * 4..],
+                        base_offset,
+                    },
                 )
                 .unwrap();
                 let covered = spread_offsets_in_place(
@@ -709,17 +780,19 @@ mod tests {
                     }
                 }
                 prop_assert_eq!(dense_idx, decoded.rows as usize);
-                prop_assert_eq!(expected_bytes, decoded.dst_written);
+                let dst_written = decoded.dst_written as usize;
+                let src_consumed = decoded.src_consumed as usize;
+                prop_assert_eq!(expected_bytes, dst_written);
                 // Each decoded value consumed its 4-byte length and its bytes, so a
                 // batch that stops early resumes at the value that did not fit.
-                prop_assert_eq!(decoded.src_consumed, expected_bytes + dense_idx * 4);
+                prop_assert_eq!(src_consumed, expected_bytes + dense_idx * 4);
                 if covered == rows {
                     prop_assert_eq!(decoded.next_value_size, None);
-                    prop_assert_eq!(decoded.src_consumed, encoded.len());
+                    prop_assert_eq!(src_consumed, encoded.len());
                 } else {
                     let next_len = dense_strings[dense_idx].len();
                     prop_assert_eq!(decoded.next_value_size, Some(u32::try_from(next_len).unwrap()));
-                    prop_assert!(next_len > cap - decoded.dst_written);
+                    prop_assert!(next_len > cap - dst_written);
                 }
             }
         }

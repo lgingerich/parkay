@@ -640,6 +640,22 @@ with validity attached in rows: one of the two definitions
   stored. That pass can step over each miniblock by its width without
   unpacking it. Copying bytes one at a time is the part to avoid.
 
+  *Outcome (Step 3c, 2026-12-01).* All three adopted: `DeltaDecoder::end_offset`
+  steps over miniblock bit widths without unpacking to locate the payload (and
+  suffix-lengths stream); `DELTA_LENGTH_BYTE_ARRAY` decodes 1,024 lengths at a
+  time straight into the offsets slice, runs an 8-lane tree prefix sum, copies
+  the contiguous payload in one `copy_from_slice` (-8.1% to -25.4% over a stack
+  buffer, reaching 52.24 GiB/s on long strings and 11.68 GiB/s on short strings,
+  2.4x to 10.8x arrow-rs), and checks UTF-8 in one `simdutf8` call per step;
+  `DELTA_BYTE_ARRAY` uses Trino's backward walk over skipped suffix lengths
+  (rebuilding every skipped value instead measured 1.9 to 4.4 times slower on
+  `read_sparse`),
+  32-byte block copies straight out of `output.values` for `BYTE_ARRAY`, and
+  branchless `u128` register blending for `FIXED_LEN_BYTE_ARRAY(16)` (-71.1%,
+  reaching 4.7x to 19.1x arrow-rs; applying `u128` blending behind a length
+  branch on variable-width `BYTE_ARRAY` was +73.9% slower and rejected).
+  (`docs/perf/column-read.md`, "`DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY`").
+
 - **Width-specialized loops for FIXED_LEN_BYTE_ARRAY — decided (2026-11-29).**
   Turn a copy of runtime length into a move of constant size: 273 µs to 65 µs.
   ([arrow-rs#11910][arrow-rs-11910])

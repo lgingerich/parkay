@@ -88,6 +88,26 @@ pub struct DeltaDecoder {
 const _: () = assert!(size_of::<DeltaDecoder>() <= 56);
 
 impl DeltaDecoder {
+    /// The decoder of a stream of `value_type` values that holds none: what an empty
+    /// `input` gives [`Self::new`].
+    #[must_use]
+    pub const fn empty(value_type: DeltaValueType) -> Self {
+        Self {
+            position: 0,
+            value_count: 0,
+            value_count_left: 0,
+            miniblock_value_count: 0,
+            miniblock_count: 0,
+            miniblock_index: 0,
+            miniblock_value_count_left: 0,
+            bit_widths_position: 0,
+            bit_width: 0,
+            value_type,
+            min_delta: 0,
+            last_value: 0,
+        }
+    }
+
     /// A decoder at the first value of `input`, a stream of `value_type` values, its
     /// header checked.
     ///
@@ -108,20 +128,7 @@ impl DeltaDecoder {
         input: &[u8],
         value_type: DeltaValueType,
     ) -> Result<Self, DeltaError> {
-        let empty = Self {
-            position: 0,
-            value_count: 0,
-            value_count_left: 0,
-            miniblock_value_count: 0,
-            miniblock_count: 0,
-            miniblock_index: 0,
-            miniblock_value_count_left: 0,
-            bit_widths_position: 0,
-            bit_width: 0,
-            value_type,
-            min_delta: 0,
-            last_value: 0,
-        };
+        let empty = Self::empty(value_type);
         if input.is_empty() {
             return Ok(empty);
         }
@@ -165,6 +172,22 @@ impl DeltaDecoder {
         self.value_count_left
     }
 
+    /// Checks that every value of the stream was read or skipped, as a page's last row
+    /// requires of the stream of its values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError::ValueCount`] if any value is left.
+    pub const fn check_values_read(&self) -> Result<(), DeltaError> {
+        if self.value_count_left > 0 {
+            return Err(DeltaError::ValueCount {
+                value_count: self.value_count,
+                read: self.value_count - self.value_count_left,
+            });
+        }
+        Ok(())
+    }
+
     /// The bytes of the stream through the end of the miniblock the next value is in, or
     /// through the last group read when none is: once every value is read, where the
     /// stream ends. A writer pads the last miniblock to its full size, which this counts;
@@ -180,6 +203,81 @@ impl DeltaDecoder {
         let group_start = consumed - consumed % 8;
         let groups_left = (self.miniblock_value_count - group_start) / 8;
         position + groups_left as u64 * self.bit_width as u64
+    }
+
+    /// Byte offset inside `input` where this freshly created stream ends, found by
+    /// stepping over block headers and active miniblocks without unpacking any deltas.
+    ///
+    /// Used by `DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY` to locate the section
+    /// following a length stream. Unused trailing miniblocks in the last block are not
+    /// validated and add no bytes, per the Parquet specification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError`] if any block header is truncated, a 32-bit block's
+    /// minimum delta overflows `i32`, an active miniblock's bit width exceeds the value
+    /// width, or the active miniblocks extend past `input`.
+    pub fn end_offset(&self, input: &[u8]) -> Result<u32, DeltaError> {
+        match self.value_type {
+            DeltaValueType::Int32 => self.end_offset_typed::<u32>(input),
+            DeltaValueType::Int64 => self.end_offset_typed::<u64>(input),
+        }
+    }
+
+    fn end_offset_typed<T: DeltaInt>(&self, input: &[u8]) -> Result<u32, DeltaError> {
+        debug_assert_eq!(self.value_count_left, self.value_count);
+        if self.value_count <= 1 {
+            return Ok(self.position);
+        }
+        let mut position = self.position as usize;
+        // The header holds the first value; the blocks hold the rest.
+        let mut value_count_left = self.value_count - 1;
+        // `miniblock_value_count * miniblock_count == block_size`, which fit a `u32`.
+        let block_value_count = self.miniblock_value_count * self.miniblock_count;
+        let miniblock_group_count = self.miniblock_value_count as usize / GROUP_VALUE_COUNT;
+        // Bounded: each pass reads a block header of at least 2 bytes, and takes at least
+        // one value off `value_count_left`.
+        while value_count_left > 0 {
+            let (_, widths_end) = self.read_block_header::<T>(input, &mut position)?;
+            let block_values = value_count_left.min(block_value_count);
+            // A writer pads only the miniblocks holding values: the widths of the others
+            // are arbitrary, and they take no bytes.
+            let active_count = block_values.div_ceil(self.miniblock_value_count) as usize;
+            let mut data_size = 0_usize;
+            for &bit_width in &input[position..position + active_count] {
+                check_bit_width::<T>(bit_width)?;
+                // Checked: a 32-bit `usize` overflows at a miniblock of 2^31 values.
+                data_size = usize::from(bit_width)
+                    .checked_mul(miniblock_group_count)
+                    .and_then(|miniblock_size| data_size.checked_add(miniblock_size))
+                    .ok_or(DeltaError::UnexpectedEof)?;
+            }
+            position = widths_end
+                .checked_add(data_size)
+                .filter(|&end| end <= input.len())
+                .ok_or(DeltaError::UnexpectedEof)?;
+            value_count_left -= block_values;
+        }
+        // `position <= input.len() <= u32::MAX` (`Self::new`).
+        Ok(u32::try_from(position).unwrap_or(u32::MAX))
+    }
+
+    /// Reads the header of the block at `*position` of `input`: its min delta, which must
+    /// fit the values, and the bit widths of all its miniblocks, which must all be in
+    /// `input`. Leaves `*position` at the first bit width, and returns the min delta and
+    /// the offset past the last.
+    fn read_block_header<T: DeltaInt>(
+        &self,
+        input: &[u8],
+        position: &mut usize,
+    ) -> Result<(T, usize), DeltaError> {
+        let min_delta = T::from_header(read_zigzag(input, position)?)?;
+        // Every miniblock's width is stored, needed or not.
+        let widths_end = position
+            .checked_add(self.miniblock_count as usize)
+            .filter(|&end| end <= input.len())
+            .ok_or(DeltaError::UnexpectedEof)?;
+        Ok((min_delta, widths_end))
     }
 
     /// Whether the first value, which the header holds, is still to be read.
@@ -298,12 +396,7 @@ impl DeltaDecoder {
             self.miniblock_index = next_index;
         } else {
             let mut position = self.position as usize;
-            let min_delta = T::from_header(read_zigzag(input, &mut position)?)?;
-            // Every miniblock's width is stored, needed or not.
-            let widths_end = position
-                .checked_add(self.miniblock_count as usize)
-                .filter(|&end| end <= input.len())
-                .ok_or(DeltaError::UnexpectedEof)?;
+            let (min_delta, widths_end) = self.read_block_header::<T>(input, &mut position)?;
             // Both are at most the input's length, a `u32` (`Self::new`).
             self.bit_widths_position = u32::try_from(position).unwrap_or(u32::MAX);
             self.position = u32::try_from(widths_end).unwrap_or(u32::MAX);
@@ -312,12 +405,7 @@ impl DeltaDecoder {
         }
         let width_at = self.bit_widths_position as usize + self.miniblock_index as usize;
         let bit_width = *input.get(width_at).ok_or(DeltaError::UnexpectedEof)?;
-        if bit_width > T::BIT_WIDTH_MAX {
-            return Err(DeltaError::InvalidBitWidth {
-                bit_width,
-                bit_width_max: T::BIT_WIDTH_MAX,
-            });
-        }
+        check_bit_width::<T>(bit_width)?;
         self.bit_width = bit_width;
         self.miniblock_value_count_left = self.miniblock_value_count;
         Ok(())
@@ -486,12 +574,28 @@ fn whole_groups_stored(
 ) -> usize {
     let group_count = value_count / GROUP_VALUE_COUNT;
     let size_left = input_size.saturating_sub(position);
-    if group_count * bit_width <= size_left {
+    // Checked: a 32-bit `usize` overflows at a miniblock of 2^31 values, which is then
+    // as short as one that does not fit.
+    if group_count
+        .checked_mul(bit_width)
+        .is_some_and(|size| size <= size_left)
+    {
         group_count
     } else {
         // Only a stream's last miniblock is short, so this division is rare.
         size_left.checked_div(bit_width).unwrap_or(0)
     }
+}
+
+/// Checks a miniblock's bit width against the widest its values allow.
+fn check_bit_width<T: DeltaInt>(bit_width: u8) -> Result<(), DeltaError> {
+    if bit_width > T::BIT_WIDTH_MAX {
+        return Err(DeltaError::InvalidBitWidth {
+            bit_width,
+            bit_width_max: T::BIT_WIDTH_MAX,
+        });
+    }
+    Ok(())
 }
 
 /// Unpacks the group at `position` of `input`, of which the first `value_count` (`1..=8`)

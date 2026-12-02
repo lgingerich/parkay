@@ -4,10 +4,12 @@
 //! Each entry is one file with one column, shaped to bring out one cost of reading a
 //! column chunk. Entries are added as the reader learns to read more: required and
 //! nullable flat fixed-width, `BOOLEAN`, `BYTE_ARRAY`, `INT96`, and decimal columns stored
-//! PLAIN, dictionary-encoded (`RLE_DICTIONARY`), or `BYTE_STREAM_SPLIT`, V1 and V2 data
-//! pages, uncompressed or compressed with Snappy, Zstd, LZ4 raw, gzip, or Brotli, with or
+//! PLAIN, dictionary-encoded (`RLE_DICTIONARY`), `BYTE_STREAM_SPLIT`, `RLE`
+//! (`BOOLEAN`), `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, or `DELTA_BYTE_ARRAY`,
+//! V1 and V2 data pages, uncompressed or compressed with Snappy, Zstd, LZ4 raw, gzip, or Brotli, with or
 //! without per-page CRC-32 checksums, which is what `parkay::column` reads.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
@@ -253,7 +255,224 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     .chain(conversion_column_fixtures())
     .chain(byte_stream_split_column_fixtures())
     .chain(delta_binary_packed_column_fixtures())
+    .chain(delta_length_byte_array_column_fixtures())
+    .chain(delta_byte_array_column_fixtures())
     .collect()
+}
+
+/// `DELTA_LENGTH_BYTE_ARRAY` entries, uncompressed, matching the PLAIN `BYTE_ARRAY` and
+/// `decimal_byte_array` entries so the two encodings compare on identical data:
+/// - `byte_array_delta_length_short`: required short ASCII strings (4..=16 bytes, mean 10).
+/// - `byte_array_delta_length_long`: required longer ASCII strings (64..=256 bytes, mean 160).
+/// - `byte_array_delta_length_utf8`: required multi-byte UTF-8 strings (8..=24 bytes).
+/// - `byte_array_delta_length_nullable_half`: optional short ASCII strings, ~50% random nulls.
+/// - `decimal_byte_array_delta_length`: required `DECIMAL(38, 2)` in `BYTE_ARRAY`, 1..=16 bytes.
+fn delta_length_byte_array_column_fixtures() -> [ColumnFixture; 5] {
+    const ENCODING: Encoding = Encoding::DELTA_LENGTH_BYTE_ARRAY;
+    [
+        byte_array_fixture(
+            "byte_array_delta_length_short",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            true,
+            || {
+                let values = ascii_byte_arrays(4, 16, VALUES_SIZE);
+                write_byte_arrays("required binary a (UTF8)", &values, None, ENCODING)
+            },
+        ),
+        byte_array_fixture(
+            "byte_array_delta_length_long",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            true,
+            || {
+                let values = ascii_byte_arrays(64, 256, VALUES_SIZE);
+                write_byte_arrays("required binary a (UTF8)", &values, None, ENCODING)
+            },
+        ),
+        byte_array_fixture(
+            "byte_array_delta_length_utf8",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            true,
+            || {
+                let values = multibyte_utf8_byte_arrays(VALUES_SIZE);
+                write_byte_arrays("required binary a (UTF8)", &values, None, ENCODING)
+            },
+        ),
+        byte_array_fixture(
+            "byte_array_delta_length_nullable_half",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let values = ascii_byte_arrays(4, 16, VALUES_SIZE);
+                let def = null_mask_with_valid_count(values.len(), 50);
+                write_byte_arrays("optional binary a (UTF8)", &values, Some(&def), ENCODING)
+            },
+        ),
+        conversion_fixture("decimal_byte_array_delta_length", 16, false, || {
+            write_decimal_byte_array(ENCODING)
+        }),
+    ]
+}
+
+/// A file of `BYTE_ARRAY` values declared `column` in `encoding`, required or with
+/// `def_levels`.
+fn write_byte_arrays(
+    column: &str,
+    values: &[ByteArray],
+    def_levels: Option<&[i16]>,
+    encoding: Encoding,
+) -> Vec<u8> {
+    write::<ByteArrayType>(
+        column,
+        values,
+        def_levels,
+        properties().set_encoding(encoding),
+    )
+}
+
+/// `DELTA_BYTE_ARRAY` (prefix-encoded) entries, uncompressed, with realistic shared
+/// prefixes across consecutive rows:
+/// - `byte_array_delta_prefix_short`: required short ASCII strings (8..=24 bytes, 5..=14B
+///   shared prefix).
+/// - `byte_array_delta_prefix_long`: required longer path/URL-shaped ASCII strings
+///   (64..=256 bytes, 48..=180B shared prefix).
+/// - `byte_array_delta_prefix_nullable_half`: optional short prefix-sharing ASCII strings,
+///   ~50% random nulls.
+/// - `flba16_delta_prefix`: required 16-byte `FIXED_LEN_BYTE_ARRAY` values with shared
+///   leading prefixes (UUIDv7/timestamp-prefixed keys, 8..=12B shared prefix).
+/// - `flba16_delta_prefix_nullable_half`: the same, optional, ~50% random nulls: the
+///   fixed-width values decoded among nulls.
+fn delta_byte_array_column_fixtures() -> [ColumnFixture; 5] {
+    const ENCODING: Encoding = Encoding::DELTA_BYTE_ARRAY;
+    [
+        byte_array_fixture(
+            "byte_array_delta_prefix_short",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            true,
+            || {
+                let values = prefix_ascii_byte_arrays(8..=24, 5..=14, VALUES_SIZE);
+                write_byte_arrays("required binary a (UTF8)", &values, None, ENCODING)
+            },
+        ),
+        byte_array_fixture(
+            "byte_array_delta_prefix_long",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            true,
+            || {
+                let values = prefix_ascii_byte_arrays(64..=256, 48..=180, VALUES_SIZE);
+                write_byte_arrays("required binary a (UTF8)", &values, None, ENCODING)
+            },
+        ),
+        byte_array_fixture(
+            "byte_array_delta_prefix_nullable_half",
+            VALUES_SIZE,
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let values = prefix_ascii_byte_arrays(8..=24, 5..=14, VALUES_SIZE);
+                let def = null_mask_with_valid_count(values.len(), 50);
+                write_byte_arrays("optional binary a (UTF8)", &values, Some(&def), ENCODING)
+            },
+        ),
+        flba_fixture("flba16_delta_prefix", 16, false, || {
+            write_flba16_delta_prefix(None)
+        }),
+        flba_fixture("flba16_delta_prefix_nullable_half", 16, false, || {
+            write_flba16_delta_prefix(Some(50))
+        }),
+    ]
+}
+
+/// Repeatable printable ASCII byte arrays of lengths in `sizes` where consecutive rows
+/// share a prefix of a length in `prefix_sizes` (resetting every 64 rows), totaling
+/// exactly `total_bytes` of decoded string data.
+fn prefix_ascii_byte_arrays(
+    sizes: RangeInclusive<usize>,
+    prefix_sizes: RangeInclusive<usize>,
+    total_bytes: usize,
+) -> Vec<ByteArray> {
+    const ALPHABET: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+    let size_span = (sizes.end() - sizes.start() + 1) as u64;
+    let prefix_span = (prefix_sizes.end() - prefix_sizes.start() + 1) as u64;
+    let mean = usize::midpoint(*sizes.start(), *sizes.end()).max(1);
+    let mut backing = vec![0_u8; total_bytes];
+    let mut ranges = Vec::with_capacity(total_bytes / mean + 1);
+    let mut state = 0x3C6E_F372_FE94_F82B_u64;
+    let mut position = 0_usize;
+    let mut previous_start = 0_usize;
+    let mut previous_size = 0_usize;
+    let mut row = 0_usize;
+    while position < total_bytes {
+        let wanted = sizes.start() + usize::try_from(next_lcg(&mut state) % size_span).unwrap_or(0);
+        let size = wanted.min(total_bytes - position);
+        let prefix_size = if previous_size == 0 || row.is_multiple_of(64) {
+            0
+        } else {
+            let target = prefix_sizes.start()
+                + usize::try_from(next_lcg(&mut state) % prefix_span).unwrap_or(0);
+            target.min(previous_size).min(size)
+        };
+        if prefix_size > 0 {
+            backing.copy_within(previous_start..previous_start + prefix_size, position);
+        }
+        let mut cursor = position + prefix_size;
+        let end = position + size;
+        while cursor < end {
+            let mut word = next_lcg(&mut state);
+            let step = (end - cursor).min(8);
+            for slot in &mut backing[cursor..cursor + step] {
+                *slot = ALPHABET[usize::from((word & 63) as u8)];
+                word >>= 6;
+            }
+            cursor += step;
+        }
+        ranges.push((position, size));
+        previous_start = position;
+        previous_size = size;
+        position = end;
+        row += 1;
+    }
+    let backing = ByteArray::from(backing);
+    ranges
+        .into_iter()
+        .map(|(start, size)| backing.slice(start, size))
+        .collect()
+}
+
+/// A `DELTA_BYTE_ARRAY` file of 16-byte `FIXED_LEN_BYTE_ARRAY` values with shared leading
+/// prefixes (8..=12 bytes between consecutive rows, shaped like timestamp-prefixed keys),
+/// as many rows as fit in [`VALUES_SIZE`], required or with `null_percent` nulls.
+fn write_flba16_delta_prefix(null_percent: Option<u8>) -> Vec<u8> {
+    let count = VALUES_SIZE / 16;
+    let mut backing = vec![0_u8; count * 16];
+    let mut state = 0xBB67_AE85_84CA_A73B_u64;
+    for (index, slot) in backing.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let high = (0x0190_0000_0000_0000_u64).wrapping_add((index / 64) as u64);
+        let middle = u32::try_from((index / 4) & 0xFFFF_FFFF).unwrap_or(0);
+        let low = (next_lcg(&mut state) & 0xFFFF_FFFF) as u32;
+        slot[0..8].copy_from_slice(&high.to_be_bytes());
+        slot[8..12].copy_from_slice(&middle.to_be_bytes());
+        slot[12..16].copy_from_slice(&low.to_be_bytes());
+    }
+    let backing = ByteArray::from(backing);
+    let values: Vec<FixedLenByteArray> = (0..count)
+        .map(|index| FixedLenByteArray::from(backing.slice(index * 16, 16)))
+        .collect();
+    let (repetition, def) = match null_percent {
+        Some(null_percent) => ("optional", Some(null_mask(count, null_percent))),
+        None => ("required", None),
+    };
+    write::<FixedLenByteArrayType>(
+        &format!("{repetition} fixed_len_byte_array(16) a"),
+        &values,
+        def.as_deref(),
+        properties().set_encoding(Encoding::DELTA_BYTE_ARRAY),
+    )
 }
 
 /// `DELTA_BINARY_PACKED` entries, uncompressed, each as many rows as fit in
@@ -466,7 +685,9 @@ fn conversion_column_fixtures() -> [ColumnFixture; 9] {
             write_decimal(5, Some(50))
         }),
         conversion_fixture("decimal5_dict", 16, true, || write_decimal_dict(5)),
-        conversion_fixture("decimal_byte_array", 16, false, write_decimal_byte_array),
+        conversion_fixture("decimal_byte_array", 16, false, || {
+            write_decimal_byte_array(Encoding::PLAIN)
+        }),
     ]
 }
 
@@ -573,9 +794,9 @@ fn write_decimal_dict(width: usize) -> Vec<u8> {
     )
 }
 
-/// A PLAIN file of `DECIMAL(38, 2)` values in `BYTE_ARRAY`, 1 to 16 bytes each, as many as
-/// read into [`VALUES_SIZE`] bytes of 16-byte integers.
-fn write_decimal_byte_array() -> Vec<u8> {
+/// A file of `DECIMAL(38, 2)` values in `BYTE_ARRAY` in `encoding`, 1 to 16 bytes each,
+/// as many as read into [`VALUES_SIZE`] bytes of 16-byte integers.
+fn write_decimal_byte_array(encoding: Encoding) -> Vec<u8> {
     let count = VALUES_SIZE / 16;
     let backing: Vec<u8> = sequence(count * 2).flatten().collect();
     let backing = ByteArray::from(backing);
@@ -587,7 +808,7 @@ fn write_decimal_byte_array() -> Vec<u8> {
         "required binary a (DECIMAL(38, 2))",
         &values,
         None,
-        properties(),
+        properties().set_encoding(encoding),
     )
 }
 

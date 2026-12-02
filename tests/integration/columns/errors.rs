@@ -16,7 +16,7 @@ use super::byte_array::variable_utf8_values;
 use super::support::{
     chunk_of, codecs, int32_run_values, int32_values, le_bytes, open_file, properties,
     read_byte_array_chunk, read_chunk, read_nullable_byte_array_chunk, read_nullable_chunk,
-    with_nulls, write_file,
+    with_first_page_claimed, with_nulls, write_file,
 };
 
 #[test]
@@ -134,16 +134,15 @@ fn what_is_not_read_yet_is_reported_as_unsupported() {
         chunk_error(&nested_optional),
         ChunkError::Unsupported(Unsupported::Nested)
     );
-    // An unsupported page encoding (DELTA_LENGTH_BYTE_ARRAY) is found when its page is
-    // reached.
-    let delta = plain().set_encoding(parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY);
-    let delta = write_file("required binary a", &[variable_utf8_values(100, 16)], delta);
-    let chunk = chunk_of(&open_file(&delta), 0).unwrap();
+    // An unsupported page encoding (`ALP`, code 10) is found when its page is reached.
+    let written = write_file("required float a", &[vec![1.0_f32; 100]], plain());
+    let chunk = chunk_of(&open_file(&written), 0).unwrap();
+    let alp = with_first_page_claimed(&written, &chunk, 100, 10);
     assert_eq!(
-        read_byte_array_chunk(&delta, &chunk, 10, 1 << 16, ReadOptions::new()),
+        read_chunk(&alp, &chunk, 10),
         Err(ReadError::Unsupported {
             offset: chunk.byte_range().start,
-            feature: Unsupported::Encoding(parkay::metadata::Encoding::DeltaLengthByteArray),
+            feature: Unsupported::Encoding(parkay::metadata::Encoding::Alp),
         })
     );
 }

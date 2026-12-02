@@ -350,6 +350,43 @@ pub fn spread_values_width(src: &[u8], validity: ValidityWindow<'_>, dst: &mut [
     debug_assert_eq!(valid_count * width, src.len());
 }
 
+/// Spreads the dense `width`-byte values at the tail of `dst`, `validity.valid_count` of
+/// them, forward into the rows of `dst` whose bit in `validity` is `1`, in place: for
+/// values decoded straight into the output rather than onto the stack.
+///
+/// A run's rows never start after its dense values, nor end after the next run's start,
+/// so runs copied in row order read only values not yet overwritten. Each run is one
+/// copy of its exact size: a fixed 32-byte block could overwrite the next run's values.
+/// Null rows' bytes in `dst` are unspecified.
+///
+/// # Panics
+///
+/// Panics if `width` is `0`, if `dst` is not a whole number of values or holds fewer
+/// rows than `validity.valid_count`, or if `validity` is shorter than the rows.
+pub fn spread_values_width_in_place(dst: &mut [u8], validity: ValidityWindow<'_>, width: usize) {
+    assert_ne!(width, 0);
+    assert!(dst.len().is_multiple_of(width));
+    let row_count = dst.len() / width;
+    let valid_count = validity.valid_count as usize;
+    assert!(valid_count <= row_count);
+    assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
+    let dense_start = (row_count - valid_count) * width;
+    let spread_count = for_each_valid_run(
+        validity.bytes,
+        validity.bit_offset,
+        row_count,
+        |dense, row, count| {
+            let source = dense_start + dense * width;
+            let destination = row * width;
+            debug_assert!(destination <= source);
+            if destination < source {
+                dst.copy_within(source..source + count * width, destination);
+            }
+        },
+    );
+    debug_assert_eq!(spread_count, valid_count);
+}
+
 /// Spreads the dense bits of `dense` (`BOOLEAN` values) into the `row_count` rows of
 /// `dst` whose bit in `validity` is `1`: a bit-level deposit, 56 rows at a time. A null
 /// row's bit is written as `0`.

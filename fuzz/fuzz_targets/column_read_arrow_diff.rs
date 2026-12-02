@@ -1,11 +1,13 @@
 //! End-to-end column reads through Parkay's public API against arrow-rs:
 //! - Never panics on arbitrary bytes.
-//! - Verifies internal consistency between materialized `read`, `skip`, and
-//!   `read_dictionary` + dictionary-codes `read`.
+//! - Verifies internal consistency between materialized `read`, `skip`, a `skip` into
+//!   the chunk followed by a `read` of the rest (which moves a page's cursors past values
+//!   without writing them), and `read_dictionary` + dictionary-codes `read`.
 //! - When both Parkay and arrow-rs decode a supported flat column chunk (`PLAIN`,
-//!   dictionary-encoded, `BYTE_STREAM_SPLIT`, `DELTA_BINARY_PACKED`, and `RLE` boolean
-//!   pages; not a nullable chunk with `BIT_PACKED` levels, which the two read in opposite
-//!   bit orders), verifies
+//!   dictionary-encoded, `BYTE_STREAM_SPLIT`, `DELTA_BINARY_PACKED`,
+//!   `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `RLE` boolean pages; not a
+//!   nullable chunk with `BIT_PACKED` levels, which the two read in opposite bit orders),
+//!   verifies
 //!   exact row-by-row validity and raw-byte value equality, with arrow-rs's values
 //!   converted as its array readers convert them for `INT96` (nanoseconds) and
 //!   byte-array decimals (16- or 32-byte integers).
@@ -98,16 +100,46 @@ fn append_validity(dst: &mut Vec<bool>, bitmap: &[u8], rows: usize, expected_nul
     assert_eq!(nulls, expected_nulls, "validity bitmap null_count mismatch");
 }
 
+/// Begins `chunk` and skips its first `skip_count` rows, a call at a time; whether all
+/// were skipped.
+fn begin_after_skip(
+    bytes: ChunkBytes<'_>,
+    chunk: &Chunk,
+    limits: &Limits,
+    reader: &mut ColumnReader,
+    skip_count: u32,
+) -> bool {
+    reader.begin(chunk, limits, ReadOptions::new());
+    let mut count_left = skip_count;
+    // Bounded: every call skips a row or stops.
+    while count_left > 0 {
+        let Ok(progress) = reader.skip(bytes, count_left) else {
+            return false;
+        };
+        count_left -= progress.row_count();
+        if progress.stopped() != Stopped::Done || progress.row_count() == 0 {
+            break;
+        }
+    }
+    count_left == 0
+}
+
+/// The rows of `chunk` from row `skip_count` on, as `usize`.
+fn rows_after_skip(chunk: &Chunk, skip_count: u32) -> usize {
+    usize::try_from(chunk.value_count().saturating_sub(u64::from(skip_count))).unwrap_or(usize::MAX)
+}
+
 fn parkay_read_fixed(
     bytes: ChunkBytes<'_>,
     chunk: &Chunk,
     limits: &Limits,
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
+    skip_count: u32,
 ) -> ReadOutcome {
     let width = value_size(chunk).expect("fixed chunk has a value size");
     let nullable = chunk.definition_level_max() > 0;
-    let total_rows = usize::try_from(chunk.value_count()).unwrap_or(usize::MAX);
+    let total_rows = rows_after_skip(chunk, skip_count);
     // A `FIXED_LEN_BYTE_ARRAY` schema may claim very wide values, so the batch buffer is
     // bounded as well as the whole output.
     if total_rows.saturating_mul(width) > MAX_BYTES_OUT
@@ -116,7 +148,9 @@ fn parkay_read_fixed(
         return ReadOutcome::SkippedBudget;
     }
 
-    reader.begin(chunk, limits, ReadOptions::new());
+    if !begin_after_skip(bytes, chunk, limits, reader, skip_count) {
+        return ReadOutcome::Err;
+    }
     let mut batch = vec![0xDE_u8; BATCH_ROWS as usize * width];
     let mut validity_buf = vec![
         0xAA_u8;
@@ -178,10 +212,13 @@ fn parkay_read_byte_array(
     limits: &Limits,
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
+    skip_count: u32,
 ) -> ReadOutcome {
     let nullable = chunk.definition_level_max() > 0;
-    let total_rows = usize::try_from(chunk.value_count()).unwrap_or(usize::MAX);
-    reader.begin(chunk, limits, ReadOptions::new());
+    let total_rows = rows_after_skip(chunk, skip_count);
+    if !begin_after_skip(bytes, chunk, limits, reader, skip_count) {
+        return ReadOutcome::Err;
+    }
 
     let mut values_buf = vec![0xDE_u8; 1024];
     let mut offsets_buf = vec![0xAA_u8; (BATCH_ROWS as usize + 1) * 4];
@@ -280,11 +317,14 @@ fn parkay_read_bitmap(
     limits: &Limits,
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
+    skip_count: u32,
 ) -> ReadOutcome {
     const APPENDED_ROWS: [u32; 4] = [1, 7, 65, 13];
     let nullable = chunk.definition_level_max() > 0;
-    let total_rows = usize::try_from(chunk.value_count()).unwrap_or(usize::MAX);
-    reader.begin(chunk, limits, ReadOptions::new());
+    let total_rows = rows_after_skip(chunk, skip_count);
+    if !begin_after_skip(bytes, chunk, limits, reader, skip_count) {
+        return ReadOutcome::Err;
+    }
     // One batch of `BATCH_ROWS`, then appended rows, then the next batch.
     let capacity = BATCH_ROWS as usize + APPENDED_ROWS.iter().sum::<u32>() as usize;
     let mut values_buf = vec![0xDE_u8; capacity.div_ceil(8)];
@@ -340,17 +380,55 @@ fn parkay_read_bitmap(
     }
 }
 
+/// Reads the rows of `chunk` from row `skip_count` on, the rows before it skipped.
 fn parkay_read_materialized(
     bytes: ChunkBytes<'_>,
     chunk: &Chunk,
     limits: &Limits,
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
+    skip_count: u32,
 ) -> ReadOutcome {
     match chunk.values_layout() {
-        ValuesLayout::Fixed { .. } => parkay_read_fixed(bytes, chunk, limits, reader, codecs),
-        ValuesLayout::Bitmap => parkay_read_bitmap(bytes, chunk, limits, reader, codecs),
-        _ => parkay_read_byte_array(bytes, chunk, limits, reader, codecs),
+        ValuesLayout::Fixed { .. } => {
+            parkay_read_fixed(bytes, chunk, limits, reader, codecs, skip_count)
+        }
+        ValuesLayout::Bitmap => {
+            parkay_read_bitmap(bytes, chunk, limits, reader, codecs, skip_count)
+        }
+        _ => parkay_read_byte_array(bytes, chunk, limits, reader, codecs, skip_count),
+    }
+}
+
+/// The rows of `decoded` from `first_row` on, as a read that skipped the rows before them
+/// decodes them.
+fn rows_from(decoded: &DecodedColumn, first_row: usize) -> DecodedColumn {
+    let validity = decoded.validity[first_row..].to_vec();
+    let null_count = validity.iter().filter(|&&valid| !valid).count();
+    let values = match &decoded.values {
+        DecodedValues::Fixed { width, bytes } => DecodedValues::Fixed {
+            width: *width,
+            bytes: bytes[first_row * width..].to_vec(),
+        },
+        DecodedValues::Bits { bits } => DecodedValues::Bits {
+            bits: bits[first_row..].to_vec(),
+        },
+        DecodedValues::ByteArray { values, offsets } => {
+            let start = offsets[first_row];
+            DecodedValues::ByteArray {
+                values: values[usize::try_from(start).unwrap()..].to_vec(),
+                offsets: offsets[first_row..]
+                    .iter()
+                    .map(|offset| offset - start)
+                    .collect(),
+            }
+        }
+    };
+    DecodedColumn {
+        row_count: decoded.row_count - first_row,
+        null_count,
+        validity,
+        values,
     }
 }
 
@@ -1076,7 +1154,7 @@ fuzz_target!(|data: &[u8]| {
                 continue;
             }
 
-            let mat = parkay_read_materialized(bytes, &chunk, &limits, &mut reader, &mut codecs);
+            let mat = parkay_read_materialized(bytes, &chunk, &limits, &mut reader, &mut codecs, 0);
             let skip_res = parkay_skip_all(bytes, &chunk, &limits, &mut reader);
 
             if let ReadOutcome::Ok(decoded) = mat {
@@ -1085,6 +1163,31 @@ fuzz_target!(|data: &[u8]| {
                     Some(chunk.value_count()),
                     "skip must succeed with full value_count whenever read succeeded"
                 );
+                // A skip into the chunk, mostly inside a page, then a read of the rest: the
+                // rows the whole read got from there on. The count varies with the input.
+                if decoded.row_count > 1 {
+                    let skip_count = data.len() % decoded.row_count;
+                    let skip_count_u32 = u32::try_from(skip_count).unwrap();
+                    let rest = parkay_read_materialized(
+                        bytes,
+                        &chunk,
+                        &limits,
+                        &mut reader,
+                        &mut codecs,
+                        skip_count_u32,
+                    );
+                    match rest {
+                        ReadOutcome::Ok(rest) => assert_columns_equal(
+                            &rows_from(&decoded, skip_count),
+                            &rest,
+                            "read vs skip then read",
+                        ),
+                        ReadOutcome::SkippedBudget => {}
+                        ReadOutcome::Err => {
+                            panic!("a skip then read failed where a whole read succeeded")
+                        }
+                    }
+                }
                 if chunk.is_dictionary_encoded()
                     && let Some(from_codes) = parkay_read_dictionary_codes(
                         bytes,

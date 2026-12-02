@@ -45,9 +45,6 @@ fn rle_v2_page(
     chunk
 }
 
-/// Levels of ten rows in two bit-packed groups, valid at rows 0, 2, 4, 6, and 8.
-const LEVELS: [u8; 3] = [5, 0x55, 0x01];
-
 /// Reads the one page of `chunk`, `value_count` booleans, skipping `skip` rows first and
 /// then reading in batches of `batch` into one output at bit offset 3: one entry per row
 /// read.

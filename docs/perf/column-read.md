@@ -1,6 +1,6 @@
 # Reading a column chunk: sketch and measurements
 
-> **Status (2026-12-01):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section confirms or corrects them, piece by piece as the reader is built; each later piece has its own sketch in its section. Measured so far: required and nullable flat fixed-width and `BYTE_ARRAY` columns, both PLAIN and dictionary-encoded (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, materialized values and narrow dictionary codes), V1 and V2, uncompressed and compressed with Snappy, Gzip, Brotli, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums and UTF-8 validation; and Step 3a's `FIXED_LEN_BYTE_ARRAY` of any width, PLAIN `BOOLEAN` bitmaps, and `INT96` and decimal conversions; and Step 3b's `BYTE_STREAM_SPLIT`, `DELTA_BINARY_PACKED`, and `RLE` boolean pages. One item is open: "Open: entries bound by per-step work" at the end. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
+> **Status (2026-12-01):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section confirms or corrects them, piece by piece as the reader is built; each later piece has its own sketch in its section. Measured so far: required and nullable flat fixed-width and `BYTE_ARRAY` columns, both PLAIN and dictionary-encoded (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`, materialized values and narrow dictionary codes), V1 and V2, uncompressed and compressed with Snappy, Gzip, Brotli, Zstd, and LZ4 raw, with and without per-page CRC-32 checksums and UTF-8 validation; and Step 3a's `FIXED_LEN_BYTE_ARRAY` of any width, PLAIN `BOOLEAN` bitmaps, and `INT96` and decimal conversions; Step 3b's `BYTE_STREAM_SPLIT`, `DELTA_BINARY_PACKED`, and `RLE` boolean pages; and Step 3c's `DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY` pages. One item is open: "Open: entries bound by per-step work" at the end. The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
 
 Reading is sans-I/O, so network and storage cost is the caller's: the number of ranges it fetches. The core spends memory and CPU.
 
@@ -1160,3 +1160,153 @@ Paired against the tree before the pass (`review-base`), `/read`, copied from `c
 - **Three PLAIN entries are slower by a few percent.** A confirming run with `#[inline]` on `decode_plain_step` (`review-inline`) gave `bool/read` +3.3%, `int32/read` +0.7%, and `int32_small_pages/read` +1.7%. On `bool` that is about 20 µs over some 65,000 decode steps, a third of a nanosecond a step: the scale of code placement, not of added work. Recorded and left, under the 5% rule.
 - **The `int32_small_pages` slowdown of the third increment is not located.** Making `PageFormat::Required` fieldless again, the field the note above suspected, did not bring it back; the entry stayed where the increment left it. It remains open, with the note in "Open: entries bound by per-step work".
 - **Cost:** `src/column/` went from 5,381 lines to 5,334 for the same behaviour: the unreachable arms, helpers, and their tests are gone, and one new file (`dense_blocks.rs`, 105 lines) holds what `conversion.rs` and `rle_boolean.rs` each held of the drivers.
+
+## `DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY` (2026-12-01)
+
+Step 3c adds the two delta byte-array encodings in two increments: `DELTA_LENGTH_BYTE_ARRAY` (`BYTE_ARRAY`, as strings/binary or decimals) and `DELTA_BYTE_ARRAY` (`BYTE_ARRAY` and `FIXED_LEN_BYTE_ARRAY`, as stored or as decimals).
+
+### Cost sketch (written before the code)
+
+| Encoding / Stage | Floor | Expected |
+|---|---|---|
+| `DELTA_LENGTH_BYTE_ARRAY`, long strings | `memcpy` of the output | Lengths are a tiny `INT32` `DELTA_BINARY_PACKED` stream and payload bytes are already contiguous: one bulk `copy_from_slice`, near the copy floor. |
+| `DELTA_LENGTH_BYTE_ARRAY`, short strings | `memcpy` + length decode + prefix sum | No per-value length walk as in PLAIN: decoding lengths in bulk, running a prefix sum into offsets, and copying the contiguous payload in one shot should beat PLAIN `byte_array_short`. |
+| `DELTA_LENGTH_BYTE_ARRAY`, UTF-8 | Decode + `simdutf8` over the payload | One `simdutf8` call over the contiguous payload slice plus one continuation-byte check per string boundary (not per-value UTF-8 calls). |
+| `DELTA_LENGTH_BYTE_ARRAY`, decimals | Length decode + decimal conversion | Decode lengths in stack blocks and convert each value straight from the payload slice without copying bytes. |
+| `DELTA_BYTE_ARRAY`, `BYTE_ARRAY` | Reconstructing each value (prefix + suffix) | Inherently serial per value (each prefix comes from the previous non-null value), so well below the copy floor; keeping prefixes in `output.values` with 32-byte block copies avoids a per-value heap/scratch round trip. |
+| `DELTA_BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY(16)` | 16-byte prefix/suffix combine per value | Fixed width lets each value be combined in registers (`u128` mask/blend) once the block's `prefix + suffix == 16` check passes. |
+| `skip` | Stepping over lengths without copying output | `DELTA_LENGTH_BYTE_ARRAY` sums lengths to advance the payload cursor; `DELTA_BYTE_ARRAY` walks skipped suffix lengths backwards to reconstruct only the last skipped value into the reader's previous-value buffer. |
+
+Fixtures: `byte_array_delta_length_short`, `byte_array_delta_length_long`, `byte_array_delta_length_utf8`, `byte_array_delta_length_nullable_half`, `decimal_byte_array_delta_length`, `byte_array_delta_prefix_short`, `byte_array_delta_prefix_long`, `byte_array_delta_prefix_nullable_half`, and `flba16_delta_prefix` (all uncompressed, 64 MiB of output), against `arrow-rs` and `memcpy`.
+
+### What was built
+
+- **Stream-end scan without unpacking.** `DeltaDecoder::end_offset` (`src/kernel/delta_binary_packed.rs`) steps across miniblock bit widths to locate where the concatenated payload (or the suffix-lengths stream and payload) starts when a page is prepared, with no allocation and no upfront delta unpacking.
+- **`DELTA_LENGTH_BYTE_ARRAY`** (`DeltaLengthByteArrayDecoder` in `src/kernel/delta_length_byte_array.rs`, `src/column/delta_length_byte_array.rs`): byte-array reads decode 1,024 lengths at a time straight into the caller's offsets, check them non-negative, turn them into offsets with an 8-lane tree prefix sum (`prefix_sum_offsets_in_place`), and copy the step's value bytes in one `copy_from_slice` (going back to the last whole row that fits on `Stopped::OutputFull`). Decimals and skips decode lengths in 512-entry stack blocks.
+- **`DELTA_BYTE_ARRAY`** (`DeltaByteArrayDecoder` in `src/kernel/delta_byte_array/`, `src/column/delta_byte_array.rs`): decodes prefix and suffix lengths in 512-value stack blocks, and is handed the value before its first in a `Vec<u8>` the reader owns (`DeltaByteArrayState`), across batches, `OutputFull` pauses, and skips inside a page. Byte-array reads copy prefixes from the preceding value already in `output.values` with 32-byte fixed-block copies (`copy_prefix_within` + `copy_plain_value`). 16-byte `FIXED_LEN_BYTE_ARRAY` values are checked `prefix + suffix == 16` a block at a time and blended branchlessly in a `u128` register (`rebuild_fixed_16`). A skip checks its values front to back and rebuilds only the last, back to front.
+
+### Measurements and tuning (2026-12-01)
+
+#### Increment 1 (`DELTA_LENGTH_BYTE_ARRAY`): direct decode into offsets + 8-lane tree prefix sum
+
+The first implementation (`step3c-inc1-v1`) decoded lengths into a 256-entry stack buffer and ran a scalar prefix-sum loop copying offsets out. Decoding 1,024-value chunks straight into the caller's offsets slice and turning them into offsets in place with an 8-lane tree prefix sum (`prefix_sum_offsets_in_place`), plus 512-entry blocks for skips/decimals, won across every entry. Paired 6-round run against `step3c-inc1-v1` (scan drift up to 0.1%), copied from `cargo xtask report step3c-inc1-v2.a step3c-inc1-v2.b`:
+
+| Benchmark (`read`) | `step3c-inc1-v2.a` | `step3c-inc1-v2.b` | Change | Verdict |
+|---|---|---|---|---|
+| `byte_array_delta_length_long` | 1.296 ms | 1.193 ms | -8.1% | faster |
+| `byte_array_delta_length_short` | 7.097 ms | 5.296 ms | -25.4% | faster |
+| `byte_array_delta_length_utf8` | 5.350 ms | 4.090 ms | -23.6% | faster |
+| `byte_array_delta_length_nullable_half` | 11.661 ms | 9.621 ms | -17.5% | faster |
+| `decimal_byte_array_delta_length` | 7.909 ms | 7.193 ms | -9.0% | faster |
+
+#### Increment 2 (`DELTA_BYTE_ARRAY`): `FLBA16` fast-path fix + `u128` blend (kept); `BYTE_ARRAY` `u128` blend (rejected)
+
+Profiling the first `DELTA_BYTE_ARRAY` tree (`step3c-inc2-v1`) on `flba16_delta_prefix/read` (36.086 ms) showed 80.4% of samples in the cold `#[inline(never)]` path (`_platform_memmove` + `decode_fixed_block_checked`): the block validator's `bad |= p | s; bad == 0` guard accidentally required all lengths to be zero, sending 100% of blocks to the cold path. Fixing the guard to `sign_or >= 0 && mismatch == 0` and adding branchless `u128` register blending (`blend_prefix_16`) for 16-byte fixed values cut `flba16_delta_prefix/read` by **-71.1%**. The two changes were measured together, so the blend's own share, against the fixed guard with the generic 32-byte block copies, is not known.
+
+We also tested applying `blend_prefix_16` to variable-width `BYTE_ARRAY` behind `if total_usize > 16` (`step3c-inc2-v2`). On 8..=24B short strings that branch is ~50/50 unpredictable and mispredictions regressed every `BYTE_ARRAY` entry (+18.0% to +73.9%), so we reverted `decode_byte_array_block_fast` to the branch-predicted 32-byte block copies (`step3c-inc2-v3`). Paired 6-round runs against `step3c-inc2-v1`, copied from `cargo xtask report step3c-inc2-v2.a step3c-inc2-v2.b` and `cargo xtask report step3c-inc2-v3.a step3c-inc2-v3.b`:
+
+| Design | Benchmark (`read`) | Before | After | Change | Verdict |
+|---|---|---|---|---|---|
+| `FLBA16` fix + `u128` blend **and** `BYTE_ARRAY` `u128` blend (`step3c-inc2-v2`, **rejected**) | `byte_array_delta_prefix_long` | 5.922 ms | 6.990 ms | +18.0% | slower |
+| | `byte_array_delta_prefix_short` | 13.752 ms | 23.909 ms | +73.9% | slower |
+| | `byte_array_delta_prefix_nullable_half` | 16.536 ms | 26.955 ms | +63.0% | slower |
+| | `flba16_delta_prefix` | 36.035 ms | 10.393 ms | -71.2% | faster |
+| `FLBA16` fix + `u128` blend **only** (`step3c-inc2-v3`, **kept**) | `byte_array_delta_prefix_long` | 5.922 ms | 5.977 ms | +0.8% | `~` |
+| | `byte_array_delta_prefix_short` | 13.738 ms | 13.772 ms | +0.2% | `~` |
+| | `byte_array_delta_prefix_nullable_half` | 16.584 ms | 16.626 ms | +0.0% | `~` |
+| | `flba16_delta_prefix` | 36.086 ms | 10.422 ms | -71.1% | faster |
+
+### Against `arrow-rs` and the floor
+
+Run `step3c-final` (unpaired, full, tree `19efe9b862`), copied from `cargo xtask report step3c-final`, beside the reference saved on 2026-12-01 (`arrow-rs` 60.2.0 `read_records` plus its decimal conversion, and `memcpy` of the output):
+
+| Benchmark | `step3c-final` | `arrow-rs` | Speedup | `memcpy` floor |
+|---|---|---|---|---|
+| `byte_array_delta_length_long/read` | 1.226 ms ± 0.1% 50.99 GiB/s | 2.987 ms | 2.44x | 909.52 µs |
+| `byte_array_delta_length_long/read_wide` | 1.196 ms ± 0.1% 52.24 GiB/s | 2.983 ms | 2.49x | |
+| `byte_array_delta_length_long/read_utf8` | 1.904 ms ± 0.1% 32.82 GiB/s | — | — | |
+| `byte_array_delta_length_short/read` | 5.352 ms ± 0.1% 11.68 GiB/s | 45.768 ms | 8.55x | 901.34 µs |
+| `byte_array_delta_length_short/read_wide` | 5.364 ms ± 0.1% 11.65 GiB/s | 47.436 ms | 8.84x | |
+| `byte_array_delta_length_short/read_utf8` | 6.774 ms ± 0.1% 9.23 GiB/s | — | — | |
+| `byte_array_delta_length_utf8/read` | 4.122 ms ± 0.3% 15.16 GiB/s | 29.020 ms | 7.04x | 894.82 µs |
+| `byte_array_delta_length_utf8/read_utf8` | 11.351 ms ± 0.6% 5.51 GiB/s | — | — | |
+| `byte_array_delta_length_nullable_half/read` | 9.758 ms ± 0.1% 6.40 GiB/s | 48.575 ms | 4.98x | 879.34 µs |
+| `byte_array_delta_length_nullable_half/read_wide` | 9.807 ms ± 0.1% 6.37 GiB/s | 50.023 ms | 5.10x | |
+| `decimal_byte_array_delta_length/read` | 7.226 ms ± 0.1% 8.65 GiB/s | 74.637 ms | 10.33x | 969.89 µs |
+| `decimal_byte_array_delta_length/read_wide` | 7.196 ms ± 0.1% 8.69 GiB/s | 77.359 ms | 10.75x | |
+| `byte_array_delta_prefix_long/read` | 5.986 ms ± 0.1% 10.44 GiB/s | 28.066 ms | 4.69x | 890.58 µs |
+| `byte_array_delta_prefix_long/read_utf8` | 6.628 ms ± 0.1% 9.43 GiB/s | — | — | |
+| `byte_array_delta_prefix_short/read` | 13.800 ms ± 0.1% 4.53 GiB/s | 241.254 ms | 17.48x | 883.77 µs |
+| `byte_array_delta_prefix_short/read_utf8` | 14.528 ms ± 0.1% 4.30 GiB/s | — | — | |
+| `byte_array_delta_prefix_nullable_half/read` | 16.704 ms ± 0.0% 3.74 GiB/s | 264.373 ms | 15.83x | 907.24 µs |
+| `byte_array_delta_prefix_nullable_half/read_wide` | 16.685 ms ± 0.1% 3.75 GiB/s | 252.409 ms | 15.13x | |
+| `flba16_delta_prefix/read` | 10.477 ms ± 0.0% 5.97 GiB/s | 197.542 ms | 18.85x | 904.36 µs |
+| `flba16_delta_prefix/read_wide` | 10.453 ms ± 0.1% 5.98 GiB/s | 199.292 ms | 19.07x | |
+
+- **`DELTA_LENGTH_BYTE_ARRAY` beats PLAIN on short strings by nearly 2x** (5.352 ms / 11.68 GiB/s vs. 9.746 ms / 6.41 GiB/s on `byte_array_short`), and reaches 52.24 GiB/s on long strings (1.3x the `memcpy` floor).
+- **`DELTA_BYTE_ARRAY` reaches 4.69x to 19.07x `arrow-rs`** across all four workloads, despite serial per-value prefix dependency: `arrow-rs` allocates a `Bytes` per reconstructed value where Parkay reconstructs straight into `output.values` (or registers for `FLBA16`).
+- **Existing entries against `step3c-base` (`671c50690f`) — zero regressions.** Paired 6-round runs (`step3c-reg-strings`, scan drift up to 0.2%; `step3c-reg-scalars`, scan drift 0.0%), copied from `cargo xtask report step3c-reg-strings.a step3c-reg-strings.b` and `cargo xtask report step3c-reg-scalars.a step3c-reg-scalars.b`:
+
+| Benchmark (`read`) | `step3c-base` | After Step 3c | Change | Verdict |
+|---|---|---|---|---|
+| `byte_array_nullable_half` | 13.773 ms | 13.814 ms | +0.3% | `~` |
+| `byte_array_short` | 9.708 ms | 9.746 ms | +0.0% | `~` |
+| `decimal_byte_array` | 6.239 ms | 6.159 ms | -1.0% | faster |
+| `flba16` | 951.49 µs | 945.61 µs | -0.1% | `~` |
+| `bool` | 684.76 µs | 672.50 µs | -1.8% | faster |
+| `int32` | 1.002 ms | 1.002 ms | +0.0% | `~` |
+| `int32_delta_sorted` | 6.823 ms | 6.842 ms | +0.4% | `~` |
+| `int32_small_pages` | 2.173 ms | 2.117 ms | -2.4% | faster |
+
+- **Cost:** `DELTA_LENGTH_BYTE_ARRAY` kernel (586 lines with tests) + cursor (259 lines); `DELTA_BYTE_ARRAY` kernel (1,470 lines with tests) + cursor (524 lines); hand-built unit tests (890 lines) and integration tests (1,272 lines). In existing source files, 482 lines added and 48 removed: `kernel/delta_binary_packed.rs` +144 (`end_offset` and `decode_i32_values`), `column/page.rs` +90, `column/framing.rs` +59, `column/prepare.rs` +44, `kernel/convert.rs` +39, `kernel/errors.rs` +29, and smaller edits. Benchmark fixtures in `bench-support`: +208 lines. These are the increment's first form; the review pass below replaced most of it.
+
+### Review pass: one decoder per encoding, each fast path measured alone (2026-12-02)
+
+A review of the increment found its decode correct (a differential harness of 52 million rows against arrow-rs, and 60,000 corrupted files, without a mismatch or a panic) and its structure heavy. The pass rebuilt it:
+
+- **Kernel decoders.** `DeltaLengthByteArrayDecoder` and `DeltaByteArrayDecoder` are `Copy` cursors over a values section, as `DeltaDecoder` is over a stream, holding their streams' positions; the free functions, the two input and three result types, and the two-call skip protocol (`DeltaByteArraySkipBlock`) are gone. Every byte-array decoder takes one `ByteArrayOutput` and returns `ByteArrayDecoded`. `DELTA_BYTE_ARRAY`'s value before the next is handed to every call the same way, the reader's `Vec<u8>`; its kernel is a module of four files (the decoder, byte arrays, fixed-width values, decimals).
+- **One copy of the delta decode.** `decode_i32_values`, a line-for-line copy of `decode` writing `i32`s, is gone; `end_offset` shares the block-header read with the decode and checks its products for 32-bit targets.
+- **Errors.** One `DeltaByteArrayError` (thiserror, in `kernel/errors.rs`) for both encodings' values, surfaced as `ReadError::DeltaByteArray`; `DeltaError` holds only `DELTA_BINARY_PACKED`'s again. A decimal too wide carries its output's size, so no mapping guesses it.
+- **Page state.** `DELTA_LENGTH_BYTE_ARRAY`'s cursor is back in the page's values state (`ActivePage` 176 to 184 bytes); `DELTA_BYTE_ARRAY`'s decoder and value stay the reader's, and reach a step with the dictionary in one `ValuesBuffers`, which removed both `too_many_arguments` exceptions. The chunk carries one fact for the delta encodings its type allows (`Chunk::delta_encodings`), not two that could disagree.
+- **`OutputFull` for `DELTA_BYTE_ARRAY`** asks for every value byte left in the page, prefixes included (it gave the suffix bytes left, 330 bytes where 29.9 KB were needed in the review's case).
+- **Measurement.** A nullable 16-byte entry, `flba16_delta_prefix_nullable_half`, and a workload of skips inside pages, `read_sparse` (64 of every 1,024 rows read, the rest skipped), on `SPARSE_ENTRIES`. The tree with them and the increment's code is the snapshot `cleanup-harness`.
+
+**Each fast path against its plain form.** Run `cleanup-v1` (6 paired rounds against `cleanup-harness`, scan drift up to 0.8%) replaced each with the plain code the review proposed; each moves only its own entries. Copied from `cargo xtask report cleanup-v1.a cleanup-v1.b`:
+
+| Plain form in place of | Benchmark | `cleanup-harness` | Plain form | Change | Verdict |
+|---|---|---|---|---|---|
+| 8-lane tree prefix sum (a one-add-a-value loop) | `byte_array_delta_length_short/read` | 5.345 ms | 6.084 ms | +15.1% | slower |
+| | `byte_array_delta_length_utf8/read` | 4.115 ms | 4.601 ms | +12.1% | slower |
+| | `byte_array_delta_length_nullable_half/read` | 9.631 ms | 10.485 ms | +8.5% | slower |
+| Back-to-front skip (every value rebuilt front to back) | `byte_array_delta_prefix_short/read_sparse` | 9.456 ms | 41.494 ms | +336.8% | slower |
+| | `byte_array_delta_prefix_long/read_sparse` | 1.137 ms | 4.282 ms | +277.4% | slower |
+| | `flba16_delta_prefix/read_sparse` | 10.171 ms | 19.586 ms | +92.7% | slower |
+| 16-byte `u128` blend (the copying loop) | `flba16_delta_prefix/read` | 10.461 ms | 12.220 ms | +17.1% | slower |
+| 16-byte nullable rows by blocks and table (in place, a copy per run; and no blend) | `flba16_delta_prefix_nullable_half/read` | 8.806 ms | 13.780 ms | +56.5% | slower |
+
+The rest of the structure moved nothing measurable: `byte_array_short`, `byte_array_nullable_half`, `byte_array_dict_short`, `decimal_byte_array`, `int32`, `int32_small_pages` (the larger `ActivePage`), and `int32_delta_sorted` were all `~`, and the `DELTA_BYTE_ARRAY` reads were `~` or faster (`byte_array_delta_prefix_nullable_half/read` -1.7%).
+
+**All four kept.** Run `cleanup-v2`, the four restored, against `cleanup-harness` (copied from `cargo xtask report cleanup-v2.a cleanup-v2.b`), was `~` or faster on every entry but the fixed-width skips: `flba16_delta_prefix_nullable_half/read_sparse` +8.0% slower, confirmed at +9.8% (and `flba16_delta_prefix/read_sparse` +10.5%) in `cleanup-v2-sparse`. A profile diff against the increment's code (`sparse-flba-old`) located nothing past a point; what had changed was that the skip checked fixed-width lengths a value at a time and stored each suffix's start. Checking a fixed-width block's lengths at once, as a read does, and finding each suffix from the block's end while walking back, run `cleanup-v3-sparse` against `cleanup-harness`:
+
+| Benchmark (`read_sparse`) | `cleanup-harness` | After | Change | Verdict |
+|---|---|---|---|---|
+| `byte_array_delta_prefix_long` | 1.118 ms | 1.028 ms | -7.9% | faster |
+| `byte_array_delta_prefix_short` | 9.449 ms | 8.262 ms | -12.4% | faster |
+| `flba16_delta_prefix` | 10.151 ms | 7.268 ms | -28.5% | faster |
+| `flba16_delta_prefix_nullable_half` | 6.826 ms | 5.626 ms | -17.8% | faster |
+
+And the reads, from `cleanup-v2` (the skip change does not reach them):
+
+| Benchmark | `cleanup-harness` | After | Change | Verdict |
+|---|---|---|---|---|
+| `byte_array_delta_length_short/read` | 5.308 ms | 5.317 ms | +0.1% | `~` |
+| `byte_array_delta_length_long/read` | 1.199 ms | 1.203 ms | -0.0% | `~` |
+| `byte_array_delta_length_utf8/read_utf8` | 11.457 ms | 11.389 ms | -0.6% | `~` |
+| `byte_array_delta_prefix_short/read` | 14.054 ms | 13.647 ms | -2.6% | faster |
+| `byte_array_delta_prefix_long/read` | 6.114 ms | 5.978 ms | -2.0% | `~` |
+| `flba16_delta_prefix/read` | 10.661 ms | 10.320 ms | -2.5% | faster |
+| `flba16_delta_prefix_nullable_half/read` | 8.852 ms | 8.810 ms | -0.8% | `~` |
+
+`flba16_delta_prefix_nullable_half/read` is 12.55x arrow-rs (110.546 ms) at 8.810 ms, beside a 891.33 µs `memcpy` floor.
+
+- **Cost:** the kernels are 343 lines (`DELTA_LENGTH_BYTE_ARRAY`) and 1,003 in four files (`DELTA_BYTE_ARRAY`: 422, 237, 227, 117), their tests 197 and 404; the column cursors 102 and 240 lines. `src/` went from 30,293 lines to 30,082 and `tests/` from 8,048 to 7,222 over the pass: the byte-array and decimal integration tests run over every encoding instead of each delta file copying them.

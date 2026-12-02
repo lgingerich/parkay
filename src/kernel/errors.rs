@@ -79,6 +79,66 @@ pub enum DeltaError {
 
 const _: () = assert!(size_of::<DeltaError>() <= 12);
 
+/// What went wrong decoding a Parquet `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY`
+/// values section: its `DELTA_BINARY_PACKED` length streams, or the values they give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum DeltaByteArrayError {
+    /// A length stream is malformed.
+    #[error("a delta byte-array length stream: {0}")]
+    Lengths(#[from] DeltaError),
+    /// A `DELTA_BYTE_ARRAY` section's prefix and suffix length streams hold different
+    /// counts of values.
+    #[error(
+        "the DELTA_BYTE_ARRAY prefix lengths hold {prefix_count} values, and its suffix \
+         lengths {suffix_count}"
+    )]
+    LengthCounts {
+        /// The value count of the prefix lengths stream's header.
+        prefix_count: u32,
+        /// The value count of the suffix lengths stream's header.
+        suffix_count: u32,
+    },
+    /// A value length, or a prefix or suffix length, is negative.
+    #[error("a delta byte-array length {length} is negative")]
+    NegativeLength {
+        /// The negative length decoded from the stream.
+        length: i32,
+    },
+    /// A `DELTA_BYTE_ARRAY` prefix is longer than the value before it.
+    #[error(
+        "a DELTA_BYTE_ARRAY prefix of {prefix_size} bytes is longer than the {previous_size} \
+         bytes of the value before it"
+    )]
+    PrefixTooLong {
+        /// The prefix length decoded from the stream.
+        prefix_size: u32,
+        /// The byte length of the value before it (0 before the first value).
+        previous_size: u32,
+    },
+    /// A `DELTA_BYTE_ARRAY` value of a `FIXED_LEN_BYTE_ARRAY` is not the type's length.
+    #[error("a DELTA_BYTE_ARRAY fixed-length value has {found} bytes, expected {expected}")]
+    FixedValueSize {
+        /// The type's length.
+        expected: u32,
+        /// The value's length (`prefix + suffix`).
+        found: u32,
+    },
+    /// The section ends before the value bytes its lengths add up to.
+    #[error("the delta byte-array values end before the bytes their lengths add up to")]
+    Truncated,
+    /// A decimal is longer than the integer it converts to.
+    #[error("a decimal of {value_size} bytes is wider than its {value_size_max}-byte output")]
+    DecimalTooWide {
+        /// The value's length.
+        value_size: u32,
+        /// The output integer's size: 16 or 32 bytes.
+        value_size_max: u32,
+    },
+}
+
+const _: () = assert!(size_of::<DeltaByteArrayError>() <= 16);
+
 /// What went wrong converting PLAIN `BYTE_ARRAY` decimals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DecimalByteArrayError {

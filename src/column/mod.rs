@@ -9,17 +9,19 @@
 //! Reads required and nullable flat `INT32`, `INT64`, `FLOAT`, `DOUBLE`,
 //! `FIXED_LEN_BYTE_ARRAY` (as stored, of any `type_length` above 0), and `BYTE_ARRAY`
 //! columns encoded with `PLAIN`, `RLE_DICTIONARY`, or `PLAIN_DICTIONARY`, the
-//! fixed-width ones with `BYTE_STREAM_SPLIT`, and `INT32` and `INT64` with
-//! `DELTA_BINARY_PACKED`; `INT96` columns, converted to nanoseconds since the Unix epoch;
-//! decimals in `FIXED_LEN_BYTE_ARRAY` and `BYTE_ARRAY`, converted to 16- or 32-byte
-//! little-endian integers; and `BOOLEAN` columns encoded with `PLAIN` or `RLE` (into an
-//! Arrow bitmap). Definition levels are `RLE`, or the deprecated `BIT_PACKED` in version 1
-//! pages. Pages may be uncompressed or compressed with Snappy, Gzip, Brotli, Zstd, LZ4
-//! raw, or LZ4 in Hadoop framing, with CRC-32 page checksum verification on by default,
-//! optional UTF-8 validation (`simdutf8`), and optional zero-materialization
-//! dictionary-codes output (`ReadOptions::with_dictionary_codes`); everything else is
-//! reported as [`Unsupported`]. [`Chunk::values_layout`] says how a chunk's rows are laid
-//! out in the output: Arrow's physical layout for the column.
+//! fixed-width ones with `BYTE_STREAM_SPLIT`, `INT32` and `INT64` with
+//! `DELTA_BINARY_PACKED`, `BYTE_ARRAY` with `DELTA_LENGTH_BYTE_ARRAY`, and `BYTE_ARRAY`
+//! and `FIXED_LEN_BYTE_ARRAY` with `DELTA_BYTE_ARRAY`; `INT96`
+//! columns, converted to nanoseconds since the Unix epoch; decimals in
+//! `FIXED_LEN_BYTE_ARRAY` and `BYTE_ARRAY`, converted to 16- or 32-byte little-endian
+//! integers; and `BOOLEAN` columns encoded with `PLAIN` or `RLE` (into an Arrow bitmap).
+//! Definition levels are `RLE`, or the deprecated `BIT_PACKED` in version 1 pages. Pages
+//! may be uncompressed or compressed with Snappy, Gzip, Brotli, Zstd, LZ4 raw, or LZ4 in
+//! Hadoop framing, with CRC-32 page checksum verification on by default, optional UTF-8
+//! validation (`simdutf8`), and optional zero-materialization dictionary-codes output
+//! (`ReadOptions::with_dictionary_codes`); everything else is reported as
+//! [`Unsupported`]. [`Chunk::values_layout`] says how a chunk's rows are laid out in the
+//! output: Arrow's physical layout for the column.
 //!
 //! # How to read this module
 //!
@@ -40,6 +42,13 @@
 //! - `delta_binary_packed.rs`: `DELTA_BINARY_PACKED` pages of `INT32` and `INT64`: the
 //!   stream's header checked against the page's levels, its values decoded or skipped,
 //!   and its end checked at the page's last row.
+//! - `delta_length_byte_array.rs`: `DELTA_LENGTH_BYTE_ARRAY` pages of `BYTE_ARRAY`
+//!   values (as stored or decimal): the lengths header checked against the page's levels,
+//!   its values decoded or skipped, and the section's end checked at the page's last row.
+//! - `delta_byte_array.rs`: `DELTA_BYTE_ARRAY` (prefix-encoded) pages of `BYTE_ARRAY`
+//!   and `FIXED_LEN_BYTE_ARRAY` values (as stored or decimal), alike; the section's
+//!   decoder and the value before its next, which a step or skip ends on and the next
+//!   begins from, are the [`ColumnReader`]'s, reused from page to page.
 //! - `rle_boolean.rs`: `RLE` `BOOLEAN` pages: the length prefix checked, the hybrid
 //!   stream decoded into the values bitmap or skipped, and its end checked at the page's
 //!   last row.
@@ -67,6 +76,8 @@ mod byte_stream_split;
 mod chunk;
 mod conversion;
 mod delta_binary_packed;
+mod delta_byte_array;
+mod delta_length_byte_array;
 mod dense_blocks;
 mod dictionary;
 mod errors;
@@ -87,7 +98,7 @@ pub use reader::ColumnReader;
 
 // A read takes the decompressors and can fail with a page, RLE, or delta error, so those
 // types are part of this module's API even though page framing and kernels are not.
-pub use crate::kernel::{DeltaError, RleError};
+pub use crate::kernel::{DeltaByteArrayError, DeltaError, RleError};
 pub use crate::page::{Codecs, PageError, PageStructure};
 
 // Nothing a caller holds while reading shares state or is tied to a thread, so a

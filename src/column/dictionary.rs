@@ -10,9 +10,9 @@ use super::page::{
 };
 use super::prepare::PrepareContext;
 use crate::kernel::{
-    ByteArrayGatherResult, DICT_VALUE_PAD, INDEX_BLOCK_LEN, PageLevels, RleChunk, RleDecoder,
-    SHORT_DICT_MAX_ENTRIES, SHORT_DICT_SLOT_SIZE, ValidityWindow, count_ones_bits, fill_codes,
-    fill_fixed, fill_fixed_width, gather_byte_arrays, gather_byte_arrays_repeated,
+    ByteArrayGatherResult, ByteArrayOutput, DICT_VALUE_PAD, INDEX_BLOCK_LEN, PageLevels, RleChunk,
+    RleDecoder, SHORT_DICT_MAX_ENTRIES, SHORT_DICT_SLOT_SIZE, ValidityWindow, count_ones_bits,
+    fill_codes, fill_fixed, fill_fixed_width, gather_byte_arrays, gather_byte_arrays_repeated,
     gather_byte_arrays_short_slots, gather_fixed, gather_fixed_width, spread_codes,
     spread_gather_fixed_width, spread_values, write_codes,
 };
@@ -525,23 +525,11 @@ pub(super) fn decode_dictionary_step(
             decode_dict_fixed_rows(rle, indices, dictionary, value_width, row_validity, dst)?;
             Ok(Step::whole(row_count, valid_count, dst.len()))
         }
+        // A dictionary's entries were validated as UTF-8, if asked, when it was loaded.
         DictionaryOutput::Values(DictionaryValues::ByteArray) => {
-            let base_offset = target.base_offset;
-            decode_byte_array_rows(
-                row_validity,
-                target,
-                |dst_values, dense_offsets, dense_count| {
-                    decode_dict_byte_arrays(
-                        rle,
-                        indices,
-                        dictionary,
-                        dst_values,
-                        dense_offsets,
-                        base_offset,
-                        dense_count,
-                    )
-                },
-            )
+            decode_byte_array_rows(row_validity, target, false, |dense| {
+                decode_dict_byte_arrays(rle, indices, dictionary, dense)
+            })
         }
         DictionaryOutput::Codes(codes) => {
             let dst = target.values;
@@ -676,24 +664,28 @@ fn decode_dict_emit<E: DenseEmit>(
     Ok(())
 }
 
-/// Gathers up to `count` dense `BYTE_ARRAY` dictionary entries into `dst_values`, with
-/// their ending offsets in `dst_offsets` (`count * 4` bytes), leaving `rle` at the first
-/// value that did not fit if `dst_values` runs out of room.
+/// Gathers dense `BYTE_ARRAY` dictionary entries into `output`, one for each of its
+/// offsets, leaving `rle` at the first value that did not fit if `output.values` runs out
+/// of room.
 ///
 /// UTF-8 was validated once when the dictionary page was loaded, so none is checked here.
 fn decode_dict_byte_arrays(
     rle: &mut RleDecoder,
     rle_data: &[u8],
     dictionary: &DictionaryBuffer,
-    mut dst_values: &mut [u8],
-    mut dst_offsets: &mut [u8],
-    base_offset: u32,
-    count: u32,
+    output: ByteArrayOutput<'_>,
 ) -> Result<DenseByteArrays, PageDecodeError> {
+    let ByteArrayOutput {
+        values: mut dst_values,
+        offsets: mut dst_offsets,
+        base_offset,
+    } = output;
+    // A step's rows fit a `u32`.
+    let count = u32::try_from(dst_offsets.len() / 4).unwrap_or(u32::MAX);
     let dict_len = dictionary.entry_count;
     let mut index_buf = [0_u32; INDEX_BLOCK_LEN];
     let mut done = 0_u32;
-    let mut bytes_written = 0_usize;
+    let mut bytes_written = 0_u32;
     let mut cur_offset = base_offset;
 
     while done < count {
@@ -714,9 +706,11 @@ fn decode_dict_byte_arrays(
             ),
         };
         let gathered_count = u32::try_from(gathered.count).unwrap_or(count - done);
+        // At most the values' room, which an Arrow offset reaches.
+        let gathered_size = u32::try_from(gathered.dst_written).unwrap_or(0);
         done += gathered_count;
-        bytes_written += gathered.dst_written;
-        cur_offset += u32::try_from(gathered.dst_written).unwrap_or(0);
+        bytes_written += gathered_size;
+        cur_offset += gathered_size;
         if gathered.next_value_size.is_some() {
             // The run was taken whole and only part of it fit: go back and pass over
             // that part alone.

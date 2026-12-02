@@ -198,6 +198,9 @@ enum SeedType {
     /// `INT64`, the constant 8-byte `BYTE_STREAM_SPLIT` kernel and
     /// `DELTA_BINARY_PACKED`'s 64-bit sums.
     Int64,
+    /// Variable-width `BYTE_ARRAY` strings, exercising `DELTA_LENGTH_BYTE_ARRAY` and
+    /// `DELTA_BYTE_ARRAY` prefix reconstruction.
+    ByteArray,
     /// A `FIXED_LEN_BYTE_ARRAY` of this many bytes, read as stored.
     Fixed(usize),
     Int96,
@@ -229,6 +232,11 @@ enum SeedEncoding {
     /// `DELTA_BINARY_PACKED` values (`INT32`, `INT64`), in order and of steps that change
     /// size every few dozen values, so the miniblocks take many bit widths.
     DeltaBinaryPacked,
+    /// `DELTA_LENGTH_BYTE_ARRAY` values (`BYTE_ARRAY` and `BYTE_ARRAY` decimals).
+    DeltaLengthByteArray,
+    /// `DELTA_BYTE_ARRAY` prefix-encoded values (`BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY`,
+    /// and decimals over either).
+    DeltaByteArray,
 }
 
 /// One written seed's layout.
@@ -253,6 +261,17 @@ fn seed_layouts(seed_type: SeedType) -> Vec<SeedLayout> {
         SeedType::Float | SeedType::Int64 | SeedType::Fixed(_) | SeedType::DecimalFixed { .. }
     );
     let delta = matches!(seed_type, SeedType::Int32 | SeedType::Int64);
+    let delta_length = matches!(
+        seed_type,
+        SeedType::ByteArray | SeedType::DecimalByteArray { .. }
+    );
+    let delta_byte_array = matches!(
+        seed_type,
+        SeedType::ByteArray
+            | SeedType::Fixed(_)
+            | SeedType::DecimalFixed { .. }
+            | SeedType::DecimalByteArray { .. }
+    );
     let pick = |encoding| {
         if dictionary {
             encoding
@@ -290,60 +309,44 @@ fn seed_layouts(seed_type: SeedType) -> Vec<SeedLayout> {
             },
         },
     ];
-    if split {
+    let mut push_pair = |encoding: SeedEncoding, v2_compression: Compression| {
         layouts.extend([
             SeedLayout {
                 nullable: false,
                 version: WriterVersion::PARQUET_1_0,
                 compression: Compression::UNCOMPRESSED,
-                encoding: SeedEncoding::ByteStreamSplit,
+                encoding,
             },
             SeedLayout {
                 nullable: true,
                 version: WriterVersion::PARQUET_2_0,
-                compression: Compression::LZ4_RAW,
-                encoding: SeedEncoding::ByteStreamSplit,
+                compression: v2_compression,
+                encoding,
             },
         ]);
+    };
+    if split {
+        push_pair(SeedEncoding::ByteStreamSplit, Compression::LZ4_RAW);
     }
     if rle {
-        layouts.extend([
-            SeedLayout {
-                nullable: false,
-                version: WriterVersion::PARQUET_1_0,
-                compression: Compression::UNCOMPRESSED,
-                encoding: SeedEncoding::Rle,
-            },
-            SeedLayout {
-                nullable: true,
-                version: WriterVersion::PARQUET_2_0,
-                compression: Compression::LZ4_RAW,
-                encoding: SeedEncoding::Rle,
-            },
-        ]);
+        push_pair(SeedEncoding::Rle, Compression::LZ4_RAW);
     }
     if delta {
-        layouts.extend([
-            SeedLayout {
-                nullable: false,
-                version: WriterVersion::PARQUET_1_0,
-                compression: Compression::UNCOMPRESSED,
-                encoding: SeedEncoding::DeltaBinaryPacked,
-            },
-            SeedLayout {
-                nullable: true,
-                version: WriterVersion::PARQUET_2_0,
-                compression: Compression::UNCOMPRESSED,
-                encoding: SeedEncoding::DeltaBinaryPacked,
-            },
-        ]);
+        push_pair(SeedEncoding::DeltaBinaryPacked, Compression::UNCOMPRESSED);
+    }
+    if delta_length {
+        push_pair(SeedEncoding::DeltaLengthByteArray, Compression::LZ4_RAW);
+    }
+    if delta_byte_array {
+        push_pair(SeedEncoding::DeltaByteArray, Compression::LZ4_RAW);
     }
     layouts
 }
 
 /// The types written as seeds, with the name each seed file starts with.
-const SEED_TYPES: [(&str, SeedType); 11] = [
+const SEED_TYPES: [(&str, SeedType); 12] = [
     ("boolean", SeedType::Boolean),
+    ("binary", SeedType::ByteArray),
     ("float", SeedType::Float),
     ("int32", SeedType::Int32),
     ("int64", SeedType::Int64),
@@ -433,16 +436,24 @@ fn write_column_seed(seed_type: SeedType, layout: SeedLayout, seed: u64) -> Vec<
         | SeedEncoding::DictionaryFallback
         | SeedEncoding::Rle
         | SeedEncoding::ByteStreamSplit
-        | SeedEncoding::DeltaBinaryPacked => value_count,
+        | SeedEncoding::DeltaBinaryPacked
+        | SeedEncoding::DeltaLengthByteArray
+        | SeedEncoding::DeltaByteArray => value_count,
     };
-    let palette: Vec<Vec<u8>> = if layout.encoding == SeedEncoding::DeltaBinaryPacked {
+    let mut palette: Vec<Vec<u8>> = if layout.encoding == SeedEncoding::DeltaBinaryPacked {
         ascending_values(seed_type, value_count, &mut random)
     } else {
         (0..distinct_count)
             .map(|_| seed_value(seed_type, &mut random))
             .collect()
     };
-    let values: Vec<&[u8]> = if layout.encoding == SeedEncoding::DeltaBinaryPacked {
+    if layout.encoding == SeedEncoding::DeltaByteArray {
+        palette.sort();
+    }
+    let values: Vec<&[u8]> = if matches!(
+        layout.encoding,
+        SeedEncoding::DeltaBinaryPacked | SeedEncoding::DeltaByteArray
+    ) {
         palette.iter().map(Vec::as_slice).collect()
     } else {
         (0..value_count)
@@ -522,6 +533,12 @@ fn write_typed_seed(
                 properties,
             )
         }
+        SeedType::ByteArray => write_seed::<ByteArrayType>(
+            &format!("{repetition} binary a"),
+            &byte_array_values(values),
+            levels,
+            properties,
+        ),
         SeedType::Fixed(width) => write_seed::<FixedLenByteArrayType>(
             &format!("{repetition} fixed_len_byte_array({width}) a"),
             &fixed_values(values),
@@ -553,18 +570,12 @@ fn write_typed_seed(
             levels,
             properties,
         ),
-        SeedType::DecimalByteArray { precision, .. } => {
-            let values: Vec<ByteArray> = values
-                .iter()
-                .map(|value| ByteArray::from(value.to_vec()))
-                .collect();
-            write_seed::<ByteArrayType>(
-                &format!("{repetition} binary a (DECIMAL({precision}, 2))"),
-                &values,
-                levels,
-                properties,
-            )
-        }
+        SeedType::DecimalByteArray { precision, .. } => write_seed::<ByteArrayType>(
+            &format!("{repetition} binary a (DECIMAL({precision}, 2))"),
+            &byte_array_values(values),
+            levels,
+            properties,
+        ),
     }
 }
 
@@ -598,6 +609,12 @@ fn seed_properties(layout: SeedLayout) -> WriterProperties {
         SeedEncoding::DeltaBinaryPacked => properties
             .set_dictionary_enabled(false)
             .set_encoding(Encoding::DELTA_BINARY_PACKED),
+        SeedEncoding::DeltaLengthByteArray => properties
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_LENGTH_BYTE_ARRAY),
+        SeedEncoding::DeltaByteArray => properties
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_BYTE_ARRAY),
     };
     properties.build()
 }
@@ -640,6 +657,10 @@ fn seed_value(seed_type: SeedType, random: &mut impl FnMut() -> u64) -> Vec<u8> 
         SeedType::Boolean => bytes(1),
         SeedType::Float | SeedType::Int32 => bytes(4),
         SeedType::Int64 => bytes(8),
+        SeedType::ByteArray => {
+            let length = bytes(1)[0] as usize % 28;
+            bytes(length)
+        }
         SeedType::Fixed(width) | SeedType::DecimalFixed { width, .. } => bytes(width),
         SeedType::Int96 => {
             // Mostly times within 55 years of the Unix epoch; one value in eight is
@@ -661,6 +682,13 @@ fn seed_value(seed_type: SeedType, random: &mut impl FnMut() -> u64) -> Vec<u8> 
             bytes(length)
         }
     }
+}
+
+fn byte_array_values(values: &[&[u8]]) -> Vec<ByteArray> {
+    values
+        .iter()
+        .map(|value| ByteArray::from(value.to_vec()))
+        .collect()
 }
 
 fn fixed_values(values: &[&[u8]]) -> Vec<FixedLenByteArray> {

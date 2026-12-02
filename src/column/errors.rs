@@ -4,7 +4,7 @@ use std::fmt;
 
 use thiserror::Error;
 
-use crate::kernel::{DeltaError, RleError};
+use crate::kernel::{DeltaByteArrayError, DeltaError, RleError};
 use crate::metadata::{CompressionCodec, Encoding, LogicalType, PhysicalType};
 use crate::page::PageError;
 
@@ -72,14 +72,25 @@ pub enum ReadError {
         /// What is wrong with the RLE stream.
         source: RleError,
     },
-    /// A page's `DELTA_BINARY_PACKED` values are malformed, or their count disagrees with
-    /// the page's.
+    /// A page's `DELTA_BINARY_PACKED` stream is malformed, or its count of values
+    /// disagrees with the page's: its values', or the lengths of its
+    /// `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` values.
     #[error("the page at byte {offset} of the file: {source}")]
     Delta {
         /// Offset in the file of the page's header.
         offset: u64,
         /// What is wrong with the stream.
         source: DeltaError,
+    },
+    /// A page's `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` values disagree with
+    /// their lengths: a length is negative or out of range, or the values end before
+    /// their lengths do.
+    #[error("the page at byte {offset} of the file: {source}")]
+    DeltaByteArray {
+        /// Offset in the file of the page's header.
+        offset: u64,
+        /// What is wrong with the values.
+        source: DeltaByteArrayError,
     },
     /// A `BYTE_ARRAY` page contains invalid UTF-8 when
     /// [`ReadOptions::validate_utf8`](super::ReadOptions::validate_utf8) is enabled.
@@ -146,7 +157,7 @@ pub enum ReadError {
     #[error("the validity buffer holds {found} bytes, and the rows asked for need {needed}")]
     ValidityTooSmall {
         /// Bytes the validity buffer must hold for the rows already in it and the rows
-        /// asked for.
+        /// asked for (`rows.div_ceil(8)`).
         needed: u64,
         /// Bytes the validity buffer holds.
         found: u64,
@@ -171,8 +182,12 @@ pub(super) enum PageDecodeError {
     /// Malformed RLE/bit-packed hybrid definition levels, dictionary indices, or `RLE`
     /// `BOOLEAN` values.
     Rle(RleError),
-    /// Malformed `DELTA_BINARY_PACKED` values.
+    /// A malformed `DELTA_BINARY_PACKED` stream: of values, or of a delta byte-array
+    /// encoding's lengths.
     Delta(DeltaError),
+    /// `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` values that disagree with their
+    /// lengths.
+    DeltaByteArray(DeltaByteArrayError),
     /// Invalid UTF-8 in a decoded `BYTE_ARRAY` value.
     InvalidUtf8,
     /// A `BYTE_ARRAY` decimal longer than its output integer.
@@ -202,6 +217,28 @@ impl From<DeltaError> for PageDecodeError {
     }
 }
 
+impl From<DeltaByteArrayError> for PageDecodeError {
+    /// A malformed length stream is reported as any `DELTA_BINARY_PACKED` stream is, and
+    /// a decimal too wide as a PLAIN one is.
+    fn from(error: DeltaByteArrayError) -> Self {
+        match error {
+            DeltaByteArrayError::Lengths(source) => Self::Delta(source),
+            DeltaByteArrayError::DecimalTooWide {
+                value_size,
+                value_size_max,
+            } => Self::DecimalTooWide {
+                value_size,
+                value_size_max,
+            },
+            DeltaByteArrayError::LengthCounts { .. }
+            | DeltaByteArrayError::NegativeLength { .. }
+            | DeltaByteArrayError::PrefixTooLong { .. }
+            | DeltaByteArrayError::FixedValueSize { .. }
+            | DeltaByteArrayError::Truncated => Self::DeltaByteArray(error),
+        }
+    }
+}
+
 impl PageDecodeError {
     /// Attaches the page's file `offset` to turn this internal error into a public
     /// [`ReadError`].
@@ -210,6 +247,7 @@ impl PageDecodeError {
             Self::Page(source) => ReadError::Page { offset, source },
             Self::Rle(source) => ReadError::Rle { offset, source },
             Self::Delta(source) => ReadError::Delta { offset, source },
+            Self::DeltaByteArray(source) => ReadError::DeltaByteArray { offset, source },
             Self::InvalidUtf8 => ReadError::InvalidUtf8 { offset },
             Self::DecimalTooWide {
                 value_size,

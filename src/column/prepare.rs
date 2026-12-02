@@ -3,6 +3,7 @@
 //! are decoded (`page.rs`).
 
 use super::chunk::StoredForm;
+use super::delta_byte_array::DeltaByteArrayState;
 use super::errors::{PageDecodeError, ReadError};
 use super::framing::{
     LevelsEncoding, PageEncoding, PageFormat, PageLayout, classify_levels,
@@ -60,12 +61,16 @@ impl StoredBody {
     }
 }
 
-/// What a chunk's pages share, and the reader's reusable buffers for preparing one.
+/// What a chunk's pages share, and the reader's reusable buffers for preparing and
+/// decoding one.
 pub(super) struct PrepareContext<'a> {
     /// How the chunk's PLAIN pages store a value.
     pub(super) stored_form: StoredForm,
     pub(super) codecs: &'a mut Codecs,
     pub(super) scratch: &'a mut Vec<u8>,
+    /// A `DELTA_BYTE_ARRAY` page's decoder and the value before its next, which outlive
+    /// a page: a page that begins sets them.
+    pub(super) delta_byte_array: &'a mut DeltaByteArrayState,
 }
 
 /// Decompresses `src` into exactly `dst`.
@@ -183,8 +188,16 @@ impl PendingPage {
             values_end: self.uncompressed_size,
         };
         let Some(codec) = self.codec else {
-            return ReadyPage::new(false, layout, levels, self.encoding, body, value_count)
-                .map(Prepared::Ready);
+            return ReadyPage::new(
+                false,
+                layout,
+                levels,
+                self.encoding,
+                body,
+                value_count,
+                context.delta_byte_array,
+            )
+            .map(Prepared::Ready);
         };
         let (stored_levels, stored_values) = body.split_at(levels_size as usize);
         if let Some(target) = direct
@@ -201,8 +214,16 @@ impl PendingPage {
         let (scratch_levels, scratch_values) = scratch.split_at_mut(levels_size as usize);
         scratch_levels.copy_from_slice(stored_levels);
         decompress_section(context.codecs, codec, stored_values, scratch_values)?;
-        ReadyPage::new(true, layout, levels, self.encoding, scratch, value_count)
-            .map(Prepared::Ready)
+        ReadyPage::new(
+            true,
+            layout,
+            levels,
+            self.encoding,
+            scratch,
+            value_count,
+            context.delta_byte_array,
+        )
+        .map(Prepared::Ready)
     }
 
     /// Prepares a V1 nullable page with `RLE` levels, which are found only once the body
@@ -230,8 +251,16 @@ impl PendingPage {
             self.encoding,
         )?;
         let in_scratch = self.codec.is_some();
-        ReadyPage::new(in_scratch, layout, levels, self.encoding, buf, value_count)
-            .map(Prepared::Ready)
+        ReadyPage::new(
+            in_scratch,
+            layout,
+            levels,
+            self.encoding,
+            buf,
+            value_count,
+            context.delta_byte_array,
+        )
+        .map(Prepared::Ready)
     }
 
     /// Prepares a V1 nullable page whose definition levels are in the deprecated
@@ -270,7 +299,15 @@ impl PendingPage {
             context.stored_form,
             self.encoding,
         )?;
-        ReadyPage::new(true, layout, levels, self.encoding, scratch, value_count)
-            .map(Prepared::Ready)
+        ReadyPage::new(
+            true,
+            layout,
+            levels,
+            self.encoding,
+            scratch,
+            value_count,
+            context.delta_byte_array,
+        )
+        .map(Prepared::Ready)
     }
 }

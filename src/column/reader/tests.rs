@@ -1,5 +1,7 @@
 use super::*;
-use crate::column::chunk::{Conversion, DecimalWidth, StoredForm, ValueForm, ValueWidth};
+use crate::column::chunk::{
+    Conversion, DecimalWidth, DeltaEncodings, StoredForm, ValueForm, ValueWidth,
+};
 use crate::kernel::{DeltaValueType, RleError};
 use crate::page::Codec;
 use crate::thrift::test_support::{Value, encoded};
@@ -108,14 +110,25 @@ impl ColumnReader {
         self.chunk.as_mut().unwrap()
     }
 
-    /// Makes the chunk's values `value_form`, as `begin` would have for a type other
-    /// than `INT32` and `INT64`: one that does not allow `DELTA_BINARY_PACKED`.
+    /// Makes the chunk's values `value_form`, as `begin` would have for the type they
+    /// say. Fixed-width values as stored are of several types; they are taken as a
+    /// `FLOAT` or `DOUBLE`, which allows no delta encoding, and a test of an `INT32`,
+    /// `INT64`, or `FIXED_LEN_BYTE_ARRAY` sets [`ChunkShape::delta_encodings`] itself.
     fn set_value_form(&mut self, value_form: ValueForm) {
         let validate_utf8 = self.options.validate_utf8();
         let shape = self.shape_mut();
         shape.stored_form = value_form.stored_form();
         shape.values_decode = ValuesDecode::new(value_form, validate_utf8);
-        shape.delta_binary_packed = None;
+        shape.delta_encodings = match value_form {
+            // `BYTE_ARRAY`, or a decimal in one or in a `FIXED_LEN_BYTE_ARRAY`.
+            ValueForm::AsStored(StoredForm::ByteArray)
+            | ValueForm::Converted(
+                Conversion::DecimalFromByteArray { .. } | Conversion::DecimalFromFixed { .. },
+            ) => DeltaEncodings::ByteArray,
+            // `BOOLEAN`, `INT96`, or (taken as) `FLOAT` and `DOUBLE`.
+            ValueForm::AsStored(StoredForm::Bits | StoredForm::Fixed(_))
+            | ValueForm::Converted(Conversion::Int96ToNanoseconds) => DeltaEncodings::Neither,
+        };
     }
 }
 
@@ -128,7 +141,7 @@ fn reader_for_raw_chunk(chunk_len: usize, value_count: u64, codec: Option<Codec>
         chunk: Some(ChunkShape {
             stored_form: StoredForm::Fixed(ValueWidth::new(4).unwrap()),
             values_decode: ValuesDecode::Fixed(ValueWidth::new(4).unwrap()),
-            delta_binary_packed: Some(DeltaValueType::Int32),
+            delta_encodings: DeltaEncodings::BinaryPacked(DeltaValueType::Int32),
             nullable: false,
             codec,
         }),
@@ -140,7 +153,124 @@ fn reader_for_raw_chunk(chunk_len: usize, value_count: u64, codec: Option<Codec>
         page: None,
         scratch: Vec::new(),
         dictionary: DictionaryBuffer::default(),
+        delta_byte_array: DeltaByteArrayState::default(),
     }
+}
+
+/// Levels of ten rows in two bit-packed groups, valid at rows 0, 2, 4, 6, and 8.
+const LEVELS: [u8; 3] = [5, 0x55, 0x01];
+
+/// A version 2 page of `value_count` rows, `null_count` of them null, whose levels are
+/// `levels` and whose values section is `values` in `encoding` (its code in
+/// `parquet.thrift`), all stored as they are.
+fn v2_values_page(
+    value_count: i32,
+    null_count: i32,
+    encoding: i32,
+    levels: &[u8],
+    values: &[u8],
+) -> Vec<u8> {
+    let size = i32::try_from(levels.len() + values.len()).unwrap();
+    let mut chunk = v2_encoded_page_header(&V2HeaderSpec {
+        value_count,
+        null_count,
+        def_levels_size: i32::try_from(levels.len()).unwrap(),
+        encoding,
+        uncompressed_size: size,
+        compressed_size: size,
+        is_compressed: false,
+        crc: None,
+    });
+    chunk.extend_from_slice(levels);
+    chunk.extend_from_slice(values);
+    chunk
+}
+
+/// A version 1 data page of `value_count` rows whose definition levels are `BIT_PACKED`
+/// and whose values are in `encoding` (its code in `parquet.thrift`): its body, the
+/// levels then the values, is `body`, compressed with Snappy when `compressed`.
+fn v1_bit_packed_page(value_count: i32, encoding: i32, body: &[u8], compressed: bool) -> Vec<u8> {
+    /// `BIT_PACKED` in `parquet.thrift`.
+    const BIT_PACKED: i32 = 4;
+    let stored = if compressed {
+        snap::raw::Encoder::new().compress_vec(body).unwrap()
+    } else {
+        body.to_vec()
+    };
+    let data_page = vec![
+        (1, Value::I32(value_count)),
+        (2, Value::I32(encoding)),
+        (3, Value::I32(BIT_PACKED)),
+        (4, Value::I32(BIT_PACKED)),
+    ];
+    let mut page = encoded(&Value::Struct(vec![
+        (1, Value::I32(0)), // DATA_PAGE
+        (2, Value::I32(i32::try_from(body.len()).unwrap())),
+        (3, Value::I32(i32::try_from(stored.len()).unwrap())),
+        (5, Value::Struct(data_page)),
+    ]));
+    page.extend_from_slice(&stored);
+    page
+}
+
+/// How [`read_byte_arrays`] reads a chunk.
+#[derive(Debug, Clone, Copy)]
+struct ByteArrayRead {
+    nullable: bool,
+    validate_utf8: bool,
+    /// Rows skipped before the first read.
+    skip_count: u32,
+    /// Rows asked for in each read.
+    batch_row_count: u32,
+    /// The values buffer's size, grown to the hint when a value does not fit.
+    values_size: usize,
+}
+
+/// Reads a `BYTE_ARRAY` chunk of `value_count` rows as `read` says: one entry per row
+/// read, `None` for a null.
+fn read_byte_arrays(
+    chunk: &[u8],
+    value_count: u32,
+    read: ByteArrayRead,
+) -> Result<Vec<Option<Vec<u8>>>, ReadError> {
+    let mut reader = reader_for_raw_chunk(chunk.len(), u64::from(value_count), None);
+    reader.options = ReadOptions::new().with_validate_utf8(read.validate_utf8);
+    reader.set_value_form(ValueForm::AsStored(StoredForm::ByteArray));
+    reader.shape_mut().nullable = read.nullable;
+    let bytes = ChunkBytes::new(chunk, 0);
+    assert_eq!(
+        reader.skip(bytes, read.skip_count)?.row_count(),
+        read.skip_count
+    );
+    let mut row_count_left = value_count - read.skip_count;
+    let mut rows = Vec::with_capacity(row_count_left as usize);
+    let mut codecs = Codecs::new();
+    let mut values = vec![0_u8; read.values_size];
+    while row_count_left > 0 {
+        let asked = read.batch_row_count.min(row_count_left);
+        let mut offsets = vec![0_u8; (asked as usize + 1) * 4];
+        let mut validity = vec![0_u8; (asked as usize).div_ceil(8)];
+        let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
+        if read.nullable {
+            output = output.with_validity(&mut validity);
+        }
+        let progress = reader.read(bytes, &mut codecs, &mut output, asked)?;
+        let read_count = progress.row_count() as usize;
+        let (ends, _) = offsets.as_chunks::<4>();
+        for row in 0..read_count {
+            let valid = !read.nullable || (validity[row / 8] >> (row % 8)) & 1 == 1;
+            let start = u32::from_le_bytes(ends[row]) as usize;
+            let end = u32::from_le_bytes(ends[row + 1]) as usize;
+            rows.push(valid.then(|| values[start..end].to_vec()));
+        }
+        row_count_left -= progress.row_count();
+        if let Stopped::OutputFull { needed } = progress.stopped()
+            && read_count == 0
+        {
+            values.resize(needed as usize, 0);
+        }
+    }
+    Ok(rows)
 }
 
 #[test]
@@ -826,4 +956,6 @@ mod bit_packed_levels;
 mod boolean;
 mod byte_stream_split;
 mod delta_binary_packed;
+mod delta_byte_array;
+mod delta_length_byte_array;
 mod rle_boolean;

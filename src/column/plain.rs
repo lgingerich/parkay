@@ -11,12 +11,11 @@ use super::chunk::{StoredForm, ValueWidth};
 use super::conversion::decode_plain_converted_rows;
 use super::errors::PageDecodeError;
 use super::page::{
-    ByteArrayOutput, DenseByteArrays, PageRows, RowValidity, Step, Target, ValuesDecode,
-    decode_byte_array_rows,
+    DenseByteArrays, PageRows, RowValidity, Step, Target, ValuesDecode, decode_byte_array_rows,
 };
 use crate::kernel::{
-    Bits, BitsMut, ByteArrayTruncated, copy_bits, decode_plain_byte_arrays, spread_bits,
-    spread_values, spread_values_width, validate_utf8_byte_arrays,
+    Bits, BitsMut, ByteArrayOutput, ByteArrayTruncated, copy_bits, decode_plain_byte_arrays,
+    spread_bits, spread_values, spread_values_width,
 };
 use crate::page::PageError;
 
@@ -63,27 +62,9 @@ pub(super) fn decode_plain_step(
             Ok(Step::whole(row_count, valid_count, 0))
         }
         ValuesDecode::ByteArray { validate_utf8 } => {
-            let base_offset = target.base_offset;
-            decode_byte_array_rows(
-                row_validity,
-                target,
-                |dst_values, dense_offsets, dense_count| {
-                    let dense = ByteArrayOutput {
-                        values: dst_values,
-                        offsets: dense_offsets,
-                        base_offset,
-                        validate_utf8,
-                    };
-                    decode_plain_dense_byte_arrays(
-                        cursor,
-                        values,
-                        dense,
-                        row_validity,
-                        dense_count,
-                        page,
-                    )
-                },
-            )
+            decode_byte_array_rows(row_validity, target, validate_utf8, |output| {
+                decode_plain_dense_byte_arrays(cursor, values, output, row_validity, page)
+            })
         }
     }
 }
@@ -97,13 +78,23 @@ pub(super) fn check_plain_page_end(
     values: &[u8],
     page_value_count: u32,
 ) -> Result<(), PageDecodeError> {
-    let size_read = stored_form.plain_size_read(cursor);
+    check_values_read(
+        stored_form.plain_size_read(cursor),
+        values,
+        page_value_count,
+    )?;
+    Ok(())
+}
+
+/// Checks, at a page's last row, that its rows read exactly `values`, the values section
+/// of a page of `page_value_count` rows, when they read `size_read` bytes of it.
+pub(super) fn check_values_read(
+    size_read: u64,
+    values: &[u8],
+    page_value_count: u32,
+) -> Result<(), PageError> {
     if size_read != values.len() as u64 {
-        return Err(PageDecodeError::Page(values_size_error(
-            page_value_count,
-            size_read,
-            values,
-        )));
+        return Err(values_size_error(page_value_count, size_read, values));
     }
     Ok(())
 }
@@ -172,56 +163,31 @@ fn decode_plain_bit_rows(
     Ok(())
 }
 
-/// Decodes up to `valid_count` dense PLAIN byte arrays from `values`, the page's values
-/// section, at `cursor`, into `dense` (whose offsets are `valid_count * 4` bytes),
-/// stopping at the first value that does not fit in `dense.values`.
+/// Decodes dense PLAIN byte arrays from `values`, the page's values section, at `cursor`,
+/// into `output`, one for each of its offsets, stopping at the first value that does not
+/// fit in `output.values`.
 fn decode_plain_dense_byte_arrays(
     cursor: &mut u32,
     values: &[u8],
-    dense: ByteArrayOutput<'_>,
+    output: ByteArrayOutput<'_>,
     row_validity: RowValidity<'_>,
-    valid_count: u32,
     page: PageRows,
 ) -> Result<DenseByteArrays, PageDecodeError> {
-    let ByteArrayOutput {
-        values: dst_values,
-        offsets: dense_offsets,
-        base_offset,
-        validate_utf8,
-    } = dense;
+    let valid_count = u32::try_from(output.offsets.len() / 4).unwrap_or(u32::MAX);
     let values_size = u32::try_from(values.len()).unwrap_or(u32::MAX);
-    let decoded = decode_plain_byte_arrays(
-        &values[*cursor as usize..],
-        dst_values,
-        dense_offsets,
-        base_offset,
-        valid_count,
-    )
-    .map_err(|ByteArrayTruncated| truncated_byte_arrays(page.count, values_size))?;
-    *cursor += u32::try_from(decoded.src_consumed).unwrap_or(values_size - *cursor);
-    if validate_utf8
-        && !validate_utf8_byte_arrays(
-            &dst_values[..decoded.dst_written],
-            &dense_offsets[..decoded.rows as usize * 4],
-            base_offset,
-        )
-    {
-        return Err(PageDecodeError::InvalidUtf8);
-    }
+    let decoded = decode_plain_byte_arrays(&values[*cursor as usize..], output)
+        .map_err(|ByteArrayTruncated| truncated_byte_arrays(page.count, values_size))?;
+    *cursor += decoded.src_consumed;
     // The values still to come in the page, as far as this step knows: the hint for a
     // full buffer takes their length prefixes off the bytes left.
     let values_left_min = match row_validity {
         RowValidity::AllValid => page.left,
         RowValidity::AllNull | RowValidity::Mixed(_) => valid_count,
     };
-    Ok(DenseByteArrays {
-        count: decoded.rows,
-        bytes_written: decoded.dst_written,
-        output_full_needed: decoded.next_value_size.map(|next_value_size| {
-            (values_size - *cursor)
-                .saturating_sub((values_left_min - decoded.rows).saturating_mul(4))
-                .max(next_value_size)
-        }),
+    DenseByteArrays::new(decoded, || {
+        let value_size_left = (values_size - *cursor)
+            .saturating_sub((values_left_min - decoded.rows).saturating_mul(4));
+        Ok(u64::from(value_size_left))
     })
 }
 

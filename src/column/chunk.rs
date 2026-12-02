@@ -226,6 +226,18 @@ impl ValueForm {
     }
 }
 
+/// The delta encodings a chunk's type allows beyond what its value form settles
+/// ([`Chunk::delta_encodings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeltaEncodings {
+    /// `INT32` or `INT64`: `DELTA_BINARY_PACKED` pages of these values.
+    BinaryPacked(DeltaValueType),
+    /// `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY`: `DELTA_BYTE_ARRAY` pages.
+    ByteArray,
+    /// Every other type: neither.
+    Neither,
+}
+
 /// How a read lays out the rows of a chunk in [`ColumnOutput::values`](super::ColumnOutput):
 /// Arrow's physical layout for the column's values.
 ///
@@ -330,22 +342,23 @@ impl Chunk {
         self.value_form
     }
 
-    /// The values a `DELTA_BINARY_PACKED` page of this chunk holds, or `None` when its
-    /// type does not allow the encoding: the format allows it for `INT32` and `INT64`.
+    /// Which of the delta encodings whose types the chunk's value form does not settle
+    /// its type allows.
     ///
     /// Every other encoding a type restricts is settled by the chunk's value form alone.
-    /// This one is not: a stored width of 4 bytes is an `INT32` or a `FLOAT`. It is
-    /// chosen here from the type, so that nothing past the chunk looks at a type again.
-    pub(super) const fn delta_binary_packed(&self) -> Option<DeltaValueType> {
+    /// These two are not: a stored width of 4 bytes is an `INT32`, which allows
+    /// `DELTA_BINARY_PACKED`, a `FLOAT`, which allows neither, or a
+    /// `FIXED_LEN_BYTE_ARRAY(4)`, which allows `DELTA_BYTE_ARRAY`. It is chosen here from
+    /// the type, so that nothing past the chunk looks at a type again.
+    pub(super) const fn delta_encodings(&self) -> DeltaEncodings {
         match self.physical_type {
-            PhysicalType::Int32 => Some(DeltaValueType::Int32),
-            PhysicalType::Int64 => Some(DeltaValueType::Int64),
+            PhysicalType::Int32 => DeltaEncodings::BinaryPacked(DeltaValueType::Int32),
+            PhysicalType::Int64 => DeltaEncodings::BinaryPacked(DeltaValueType::Int64),
+            PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => DeltaEncodings::ByteArray,
             PhysicalType::Boolean
             | PhysicalType::Int96
             | PhysicalType::Float
-            | PhysicalType::Double
-            | PhysicalType::ByteArray
-            | PhysicalType::FixedLenByteArray => None,
+            | PhysicalType::Double => DeltaEncodings::Neither,
         }
     }
 

@@ -1,0 +1,262 @@
+//! `DELTA_BYTE_ARRAY` column chunk tests, beside the byte-array and decimal tests every
+//! encoding of their values shares: strings and `FIXED_LEN_BYTE_ARRAY` values of every
+//! width with long shared prefixes, against arrow-rs, through values buffers too small for
+//! them, and with rows skipped inside pages; a fallback from dictionary pages;
+//! parquet-testing's files, against arrow-rs and their CSV; and the types that do not
+//! allow the encoding.
+
+use parkay::column::{PageError, ReadError, ReadOptions, ValuesLayout};
+use parkay::metadata::{Encoding, PhysicalType};
+use parquet::basic::{Compression, Encoding as ArrowEncoding};
+use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
+use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
+
+use super::dictionary::dict_properties;
+use super::matrix::{BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_skips_leave_rows_out};
+use super::support::{
+    assert_parquet_testing_file_matches, chunk_at, configs, data_page_encodings, open_file,
+    properties, read_byte_array_chunk, read_rows, sequence, with_first_page_claimed, with_nulls,
+    write_file,
+};
+
+/// `DELTA_BYTE_ARRAY` in `parquet.thrift`.
+const DELTA_BYTE_ARRAY: u8 = 7;
+
+/// `FIXED_LEN_BYTE_ARRAY` widths read: those of the constant-width kernels elsewhere (1,
+/// 2, 4, 8, and 16) and others (3, 12, 20, and 33).
+const FIXED_WIDTHS: [usize; 9] = [1, 2, 3, 4, 8, 12, 16, 20, 33];
+
+/// Properties for a file of small `DELTA_BYTE_ARRAY` pages compressed with `compression`.
+fn dba_properties(compression: Compression) -> WriterPropertiesBuilder {
+    properties(compression).set_encoding(ArrowEncoding::DELTA_BYTE_ARRAY)
+}
+
+/// Sorted strings of path and identifier shapes, with empty and multibyte ones among
+/// them: long shared prefixes, prefixes of none, and values shorter than the one before.
+fn prefix_utf8_values(count: usize, seed: u64) -> Vec<ByteArray> {
+    let mut strings: Vec<String> = sequence(count, seed)
+        .enumerate()
+        .map(|(index, word)| {
+            if index % 47 == 0 {
+                String::new()
+            } else if index % 29 == 0 {
+                format!("café/résumé/{:03}/λ{:04x}", word % 7, word & 0xFFFF)
+            } else {
+                format!(
+                    "org.apache.parquet/region-{:02}/table-{:02}/row-{:06x}",
+                    word % 5,
+                    (word >> 8) % 11,
+                    word & 0xFF_FFFF
+                )
+            }
+        })
+        .collect();
+    strings.sort();
+    strings
+        .into_iter()
+        .map(|string| ByteArray::from(string.into_bytes()))
+        .collect()
+}
+
+/// Sorted `width`-byte values whose first half is drawn from few bytes, so consecutive
+/// values share leading bytes at every width.
+fn prefix_flba_values(count: usize, width: usize, seed: u64) -> Vec<FixedLenByteArray> {
+    let mut values: Vec<Vec<u8>> = sequence(count, seed)
+        .map(|word| {
+            (0..width)
+                .map(|index| {
+                    if index < width / 2 {
+                        ((word >> ((index % 3) * 2)) & 0x03) as u8
+                    } else {
+                        (word.rotate_left(u32::try_from(index * 7).unwrap()) & 0xFF) as u8
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    values.sort();
+    values
+        .into_iter()
+        .map(|value| FixedLenByteArray::from(ByteArray::from(value)))
+        .collect()
+}
+
+/// A string column of prefix-sharing values as the shared tests see it.
+fn prefix_strings_case() -> ColumnCase<ByteArray> {
+    ColumnCase {
+        physical_type: PhysicalType::ByteArray,
+        values_layout: ValuesLayout::Variable,
+        declaration: Box::new(|repetition| format!("{repetition} binary a (STRING)")),
+        values: Box::new(prefix_utf8_values),
+        output: Box::new(|value| value.data().to_vec()),
+    }
+}
+
+/// A `FIXED_LEN_BYTE_ARRAY(width)` column of prefix-sharing values as the shared tests
+/// see it.
+fn prefix_flba_case(width: usize) -> ColumnCase<FixedLenByteArray> {
+    ColumnCase {
+        physical_type: PhysicalType::FixedLenByteArray,
+        values_layout: ValuesLayout::Fixed {
+            value_size: u32::try_from(width).unwrap(),
+        },
+        declaration: Box::new(move |repetition| {
+            format!("{repetition} fixed_len_byte_array({width}) a")
+        }),
+        values: Box::new(move |count, seed| prefix_flba_values(count, width, seed)),
+        output: Box::new(|value| value.data().to_vec()),
+    }
+}
+
+#[test]
+fn prefix_sharing_strings_match_arrow_rs_through_full_values_buffers() {
+    let case = prefix_strings_case();
+    for (compression, version) in configs() {
+        let properties = || dba_properties(compression).set_writer_version(version);
+        let required_rows = case.assert_matches_arrow_rs(properties, &BATCH_ROW_COUNTS);
+        let (file, chunk) = case.written_chunk("required", &(case.values)(1001, 1), properties());
+        assert!(data_page_encodings(&file, 0).contains(Encoding::DeltaByteArray));
+        // Each full buffer asks for the rest of its page, prefixes and all.
+        let options = ReadOptions::new().with_validate_utf8(true);
+        for (batch, values_capacity) in [(7, 64), (320, 64), (1000, 4096)] {
+            let (rows, _) = read_rows(&file, &chunk, batch, values_capacity, options).unwrap();
+            assert_eq!(rows, required_rows, "{compression:?} {version:?} {batch}");
+        }
+    }
+}
+
+#[test]
+fn prefix_sharing_fixed_len_byte_arrays_match_arrow_rs() {
+    for width in FIXED_WIDTHS {
+        let case = prefix_flba_case(width);
+        for (compression, version) in configs() {
+            let properties = || dba_properties(compression).set_writer_version(version);
+            case.assert_matches_arrow_rs(properties, &BATCH_ROW_COUNTS);
+        }
+        let (file, _) = case.written_chunk(
+            "required",
+            &(case.values)(10, 1),
+            dba_properties(Compression::UNCOMPRESSED),
+        );
+        assert!(
+            data_page_encodings(&file, 0).contains(Encoding::DeltaByteArray),
+            "width {width}"
+        );
+    }
+}
+
+#[test]
+fn fixed_len_byte_array_rows_skipped_inside_pages_are_left_out() {
+    for width in [3, 16] {
+        let case = prefix_flba_case(width);
+        let rows = with_nulls(prefix_flba_values(2000, width, 838), 40, 839);
+        let properties =
+            dba_properties(Compression::SNAPPY).set_writer_version(WriterVersion::PARQUET_2_0);
+        let (file, chunk) = case.written_chunk("optional", &rows, properties);
+        assert_skips_leave_rows_out(&file, &chunk, &case.output_rows(&rows), &SKIPS);
+    }
+}
+
+#[test]
+fn dictionary_fallback_to_delta_byte_array_reads_materialized() {
+    let values: Vec<ByteArray> = (0..1200)
+        .map(|index| ByteArray::from(format!("shared/prefix/row_{index:06}_payload").into_bytes()))
+        .collect();
+    let properties = dict_properties(Compression::UNCOMPRESSED, WriterVersion::PARQUET_2_0)
+        .set_encoding(ArrowEncoding::DELTA_BYTE_ARRAY)
+        .set_dictionary_page_size_limit(512);
+    let file = write_file(
+        "required binary a",
+        std::slice::from_ref(&values),
+        properties,
+    );
+    let encodings = data_page_encodings(&file, 0);
+    assert!(
+        encodings.contains(Encoding::DeltaByteArray),
+        "expected a fallback to DELTA_BYTE_ARRAY, got {encodings:?}"
+    );
+    let chunk = chunk_at(&open_file(&file), 0, 0).unwrap();
+    let options = ReadOptions::new().with_validate_utf8(true);
+    let rows = read_byte_array_chunk(&file, &chunk, 137, 4096, options).unwrap();
+    let expected: Vec<Vec<u8>> = values.iter().map(|value| value.data().to_vec()).collect();
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn parquet_testing_delta_files_match_arrow_rs_and_their_csv() {
+    // Nine string columns.
+    let string_encodings = assert_parquet_testing_file_matches(
+        "delta_byte_array.parquet",
+        "delta_byte_array_expect.csv",
+    );
+    assert_eq!(string_encodings.len(), 9);
+    for column_encodings in string_encodings {
+        assert!(column_encodings.contains(Encoding::DeltaByteArray));
+    }
+    // Nine `DELTA_BINARY_PACKED` integer columns each, beside eight strings.
+    for name in [
+        "delta_encoding_required_column",
+        "delta_encoding_optional_column",
+    ] {
+        let encodings = assert_parquet_testing_file_matches(
+            &format!("{name}.parquet"),
+            &format!("{name}_expect.csv"),
+        );
+        let count = |encoding| {
+            encodings
+                .iter()
+                .filter(|column_encodings| column_encodings.contains(encoding))
+                .count()
+        };
+        assert_eq!(count(Encoding::DeltaBinaryPacked), 9, "{name}");
+        assert_eq!(count(Encoding::DeltaByteArray), 8, "{name}");
+    }
+}
+
+#[test]
+fn a_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
+    let props = || properties(Compression::UNCOMPRESSED);
+    let files = [
+        write_file("required int32 a", &[vec![1_i32, 2, 3, 4]], props()),
+        write_file("required int64 a", &[vec![1_i64, 2, 3, 4]], props()),
+        write_file(
+            "required boolean a",
+            &[vec![true, false, true, false]],
+            props(),
+        ),
+        write_file(
+            "required int96 a",
+            &[vec![Int96::from(vec![0, 0, 2_440_588]); 4]],
+            props(),
+        ),
+        // Of the widths of a `FIXED_LEN_BYTE_ARRAY` that does, but not one.
+        write_file("required float a", &[vec![1.0_f32, 2.0, 3.0, 4.0]], props()),
+        write_file(
+            "required double a",
+            &[vec![1.0_f64, 2.0, 3.0, 4.0]],
+            props(),
+        ),
+        // A decimal in an `INT32`, unlike one in a `FIXED_LEN_BYTE_ARRAY` or `BYTE_ARRAY`.
+        write_file(
+            "required int32 a (DECIMAL(9, 2))",
+            &[vec![100_i32, 200, 300, 400]],
+            props(),
+        ),
+    ];
+    for written in files {
+        let chunk = chunk_at(&open_file(&written), 0, 0).unwrap();
+        let file = with_first_page_claimed(&written, &chunk, 4, DELTA_BYTE_ARRAY);
+        let expected = ReadError::Page {
+            offset: chunk.byte_range().start,
+            source: PageError::EncodingNotAllowed {
+                encoding: Encoding::DeltaByteArray,
+            },
+        };
+        assert_eq!(
+            read_rows(&file, &chunk, 4, 1 << 16, ReadOptions::new()),
+            Err(expected),
+            "{:?}",
+            chunk.physical_type()
+        );
+    }
+}

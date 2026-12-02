@@ -1,5 +1,7 @@
-//! Required and nullable PLAIN `BYTE_ARRAY` column chunk tests: round trips, zero-copy
-//! Arrow `StringArray`/`BinaryArray` handoff, `Stopped::OutputFull`, UTF-8 validation
+//! Required and nullable `BYTE_ARRAY` column chunk tests, each over pages of every
+//! encoding that stores the values themselves (PLAIN, `DELTA_LENGTH_BYTE_ARRAY`, and
+//! `DELTA_BYTE_ARRAY`): round trips through every codec, zero-copy Arrow
+//! `StringArray`/`BinaryArray` handoff, `Stopped::OutputFull`, UTF-8 validation
 //! (`simdutf8`), skipping, and incremental fetches.
 
 use arrow_array::{Array, BinaryArray, StringArray};
@@ -9,16 +11,32 @@ use parkay::column::{
     ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped, ValuesLayout,
 };
 use parkay::metadata::PhysicalType;
-use parquet::basic::Compression;
+use parquet::basic::{Compression, Encoding};
 use parquet::data_type::ByteArray;
-use parquet::file::properties::WriterVersion;
+use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
 
 use super::support::{
-    assert_round_trip, chunk_of, configs, open_file, properties, read_byte_array_chunk,
+    assert_round_trip, chunk_of, codecs, configs, open_file, properties, read_byte_array_chunk,
     read_byte_array_chunk_incrementally, read_nullable_byte_array_chunk, sequence,
     unpack_byte_array_rows, unpack_nullable_byte_array_rows, with_nulls, with_run_nulls,
     write_file,
 };
+
+/// The encodings of a `BYTE_ARRAY` column's data pages that store the values themselves,
+/// rather than a dictionary's indices: every test here reads pages of each.
+pub(super) const ENCODINGS: [Encoding; 3] = [
+    Encoding::PLAIN,
+    Encoding::DELTA_LENGTH_BYTE_ARRAY,
+    Encoding::DELTA_BYTE_ARRAY,
+];
+
+/// Properties for a file of small pages of `encoding`, compressed with `compression`.
+pub(super) fn encoded_properties(
+    encoding: Encoding,
+    compression: Compression,
+) -> WriterPropertiesBuilder {
+    properties(compression).set_encoding(encoding)
+}
 
 pub(super) fn variable_utf8_values(count: usize, seed: u64) -> Vec<ByteArray> {
     let alphabet = [
@@ -135,8 +153,11 @@ fn read_into_arrow_buffers(
 
 #[test]
 fn required_and_nullable_byte_array_columns_round_trip() {
-    for (compression, version) in configs() {
-        let props = || properties(compression).set_writer_version(version);
+    for (encoding, (compression, version)) in ENCODINGS
+        .into_iter()
+        .flat_map(|encoding| configs().map(|config| (encoding, config)))
+    {
+        let props = || encoded_properties(encoding, compression).set_writer_version(version);
 
         let required_groups = [
             variable_utf8_values(1000, 501),
@@ -162,12 +183,42 @@ fn required_and_nullable_byte_array_columns_round_trip() {
     }
 }
 
+#[test]
+fn byte_arrays_read_through_every_codec() {
+    let values = variable_utf8_values(700, 720);
+    let expected: Vec<Vec<u8>> = values.iter().map(|value| value.data().to_vec()).collect();
+    for encoding in ENCODINGS {
+        for compression in codecs() {
+            let file = write_file(
+                "required binary a",
+                std::slice::from_ref(&values),
+                encoded_properties(encoding, compression),
+            );
+            let chunk = chunk_of(&open_file(&file), 0).unwrap();
+            let options = ReadOptions::new().with_validate_utf8(true);
+            let rows = read_byte_array_chunk(&file, &chunk, 137, 4096, options).unwrap();
+            assert_eq!(rows, expected, "{encoding:?} {compression:?}");
+        }
+    }
+}
+
 /// What an Arrow adapter does: Arrow allocates the buffers, Parkay fills them as bytes,
 /// and the same allocations become the array. Which codec the pages use does not matter
 /// to this.
 #[test]
 fn byte_array_output_is_an_arrow_string_or_binary_array_without_a_copy() {
-    let props = || properties(Compression::SNAPPY).set_writer_version(WriterVersion::PARQUET_2_0);
+    for encoding in ENCODINGS {
+        assert_arrow_arrays_without_a_copy(encoding);
+    }
+}
+
+/// Reads required strings and nullable binary values of pages of `encoding` into Arrow's
+/// buffers, and checks the arrays made of them hold the values in the same allocations.
+fn assert_arrow_arrays_without_a_copy(encoding: Encoding) {
+    let props = || {
+        encoded_properties(encoding, Compression::SNAPPY)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+    };
 
     {
         let req_values = variable_utf8_values(900, 520);
@@ -248,9 +299,17 @@ fn byte_array_output_is_an_arrow_string_or_binary_array_without_a_copy() {
 
 #[test]
 fn output_full_supports_both_flushing_and_growing_for_required_and_nullable() {
+    for encoding in ENCODINGS {
+        assert_output_full_flushes_and_grows(encoding);
+    }
+}
+
+/// Reads required and nullable strings of pages of `encoding` into values buffers too
+/// small for them: flushed and reused, and grown to the hint.
+fn assert_output_full_flushes_and_grows(encoding: Encoding) {
     for compression in [Compression::UNCOMPRESSED, Compression::LZ4_RAW] {
         for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-            let props = || properties(compression).set_writer_version(version);
+            let props = || encoded_properties(encoding, compression).set_writer_version(version);
 
             // Required and nullable with tiny starting buffers (flush strategy).
             let req_rows = variable_utf8_values(1000, 530);
@@ -343,6 +402,14 @@ fn output_full_supports_both_flushing_and_growing_for_required_and_nullable() {
 
 #[test]
 fn empty_strings_and_nulls_succeed_with_zero_byte_values_buffer() {
+    for encoding in ENCODINGS {
+        assert_empty_strings_read_into_no_bytes(encoding);
+    }
+}
+
+/// Reads required empty strings, and nullable ones beside nulls, of pages of `encoding`
+/// into a values buffer of no bytes.
+fn assert_empty_strings_read_into_no_bytes(encoding: Encoding) {
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
     let mut values: [u8; 0] = [];
@@ -351,7 +418,7 @@ fn empty_strings_and_nulls_succeed_with_zero_byte_values_buffer() {
     let req_file = write_file(
         "required binary a",
         &[vec![ByteArray::from(""); 20]],
-        properties(Compression::UNCOMPRESSED),
+        encoded_properties(encoding, Compression::UNCOMPRESSED),
     );
     reader.begin(
         &chunk_of(&open_file(&req_file), 0).unwrap(),
@@ -386,7 +453,7 @@ fn empty_strings_and_nulls_succeed_with_zero_byte_values_buffer() {
     let opt_file = write_file(
         "optional binary a",
         &[opt_empty],
-        properties(Compression::UNCOMPRESSED),
+        encoded_properties(encoding, Compression::UNCOMPRESSED),
     );
     reader.begin(
         &chunk_of(&open_file(&opt_file), 0).unwrap(),
@@ -477,8 +544,13 @@ fn one_byte_array_batch_is_filled_from_several_chunks() {
 
 #[test]
 fn byte_array_incremental_missing_bytes_required_and_nullable() {
-    for (compression, version) in configs().into_iter().take(2) {
-        let props = || properties(compression).set_writer_version(version);
+    for (encoding, (compression, version)) in ENCODINGS.into_iter().flat_map(|encoding| {
+        configs()
+            .into_iter()
+            .take(2)
+            .map(move |config| (encoding, config))
+    }) {
+        let props = || encoded_properties(encoding, compression).set_writer_version(version);
         let req = raw_binary_values(1500, 550);
         let req_expected: Vec<Option<Vec<u8>>> =
             req.iter().map(|b| Some(b.data().to_vec())).collect();
@@ -512,16 +584,23 @@ fn byte_array_incremental_missing_bytes_required_and_nullable() {
                 ReadOptions::new(),
             )
             .unwrap();
-            assert!(fetches > 4);
-            assert_eq!((nulls, got), (want_nulls, expected));
+            assert!(fetches > 4, "{encoding:?}");
+            assert_eq!((nulls, got), (want_nulls, expected), "{encoding:?}");
         }
     }
 }
 
+/// Skipped rows of pages of every encoding are left out: whole pages, which are not
+/// decoded, and rows inside a page, which a delta encoding's skip passes over.
 #[test]
 fn byte_array_skipped_rows_are_left_out() {
-    for (compression, version) in configs().into_iter().take(2) {
-        let props = || properties(compression).set_writer_version(version);
+    for (encoding, (compression, version)) in ENCODINGS.into_iter().flat_map(|encoding| {
+        configs()
+            .into_iter()
+            .take(2)
+            .map(move |config| (encoding, config))
+    }) {
+        let props = || encoded_properties(encoding, compression).set_writer_version(version);
         let rows = with_nulls(variable_utf8_values(1500, 560), 40, 660);
         let file = write_file("optional binary a", std::slice::from_ref(&rows), props());
         let chunk = chunk_of(&open_file(&file), 0).unwrap();
@@ -579,13 +658,25 @@ fn byte_array_skipped_rows_are_left_out() {
                 &validity,
                 kept.len(),
             );
-            assert_eq!((nulls, got), (out_nulls, kept));
+            assert_eq!(
+                (nulls, got),
+                (out_nulls, kept),
+                "{encoding:?}, skip {skip_first}"
+            );
         }
     }
 }
 
 #[test]
 fn utf8_validation_rejects_invalid_and_split_sequences_when_enabled() {
+    for encoding in ENCODINGS {
+        assert_utf8_validated(encoding);
+    }
+}
+
+/// Reads invalid UTF-8 of pages of `encoding`, validated and not, and a page of it
+/// skipped whole.
+fn assert_utf8_validated(encoding: Encoding) {
     let b = |bytes: &[u8]| Some(ByteArray::from(bytes.to_vec()));
     // Which byte sequences are invalid is `simdutf8`'s to know, and the kernel's tests
     // cover sequences split across strings. Here: an error reaches the caller with the
@@ -602,12 +693,12 @@ fn utf8_validation_rejects_invalid_and_split_sequences_when_enabled() {
         let file = write_file(
             "optional binary a",
             std::slice::from_ref(&rows),
-            properties(Compression::UNCOMPRESSED),
+            encoded_properties(encoding, Compression::UNCOMPRESSED),
         );
         let chunk = chunk_of(&open_file(&file), 0).unwrap();
         let (raw, _) =
             read_nullable_byte_array_chunk(&file, &chunk, 100, 1024, ReadOptions::new()).unwrap();
-        assert_eq!(raw.len(), rows.len(), "{label}");
+        assert_eq!(raw.len(), rows.len(), "{encoding:?} {label}");
         let err = read_nullable_byte_array_chunk(
             &file,
             &chunk,
@@ -621,7 +712,7 @@ fn utf8_validation_rejects_invalid_and_split_sequences_when_enabled() {
             ReadError::InvalidUtf8 {
                 offset: chunk.byte_range().start
             },
-            "{label}"
+            "{encoding:?} {label}"
         );
     }
 
@@ -631,7 +722,7 @@ fn utf8_validation_rejects_invalid_and_split_sequences_when_enabled() {
     let file = write_file(
         "required binary a",
         &[mixed_pages],
-        properties(Compression::UNCOMPRESSED),
+        encoded_properties(encoding, Compression::UNCOMPRESSED),
     );
     let chunk = chunk_of(&open_file(&file), 0).unwrap();
     let mut reader = ColumnReader::new();

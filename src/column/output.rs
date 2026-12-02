@@ -182,8 +182,10 @@ pub enum Stopped {
     /// buffer—or grow the `values` buffer if [`ColumnOutput::values_size`] plus `needed`
     /// stays within `i32::MAX`—and call again.
     OutputFull {
-        /// Value bytes needed for the unread rows remaining in the current page (always
-        /// at least the next value's byte length, and at most `i32::MAX`).
+        /// Value bytes needed for the unread rows remaining in the current page, always
+        /// at least the next value's byte length and at most `i32::MAX`. A
+        /// dictionary-encoded page gives only the next value's length: its rows' lengths
+        /// are found only by looking each one up.
         needed: u32,
     },
 }

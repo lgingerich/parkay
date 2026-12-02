@@ -33,22 +33,7 @@ impl DeltaCursor {
         page_value_count: u32,
     ) -> Result<Self, PageDecodeError> {
         let decoder = DeltaDecoder::new(stream, value_type)?;
-        let value_count = decoder.value_count();
-        let read = match levels {
-            PageLevels::AllValid => Some(page_value_count),
-            PageLevels::AllNull => Some(0),
-            // The levels' count of values is known once they are read: here, only that
-            // there are no more than rows.
-            PageLevels::Mixed(_) => (value_count > page_value_count).then_some(page_value_count),
-        };
-        if let Some(read) = read
-            && read != value_count
-        {
-            return Err(PageDecodeError::Delta(DeltaError::ValueCount {
-                value_count,
-                read,
-            }));
-        }
+        check_header_value_count(&decoder, levels, page_value_count)?;
         Ok(Self { decoder })
     }
 
@@ -69,14 +54,7 @@ impl DeltaCursor {
         stream: &[u8],
         page_value_count: u32,
     ) -> Result<(), PageDecodeError> {
-        let left = self.decoder.value_count_left();
-        if left > 0 {
-            let value_count = self.decoder.value_count();
-            return Err(PageDecodeError::Delta(DeltaError::ValueCount {
-                value_count,
-                read: value_count - left,
-            }));
-        }
+        self.decoder.check_values_read()?;
         let size_read = self.decoder.size_read();
         if size_read < stream.len() as u64 {
             return Err(PageDecodeError::Page(values_size_error(
@@ -118,6 +96,35 @@ impl DeltaCursor {
         let valid_count = row_validity.valid_count(row_count);
         Ok(Step::whole(row_count, valid_count, dst.len()))
     }
+}
+
+/// Checks the value count of `stream`'s header, the stream of a page's values or of its
+/// values' lengths, against what `levels`, the levels of a page of `page_value_count`
+/// rows, tell before they are read: that it is every row, none, or no more than the
+/// rows. Its exact count is checked at the page's last row
+/// ([`DeltaDecoder::check_values_read`]).
+pub(super) fn check_header_value_count(
+    stream: &DeltaDecoder,
+    levels: &PageLevels,
+    page_value_count: u32,
+) -> Result<(), PageDecodeError> {
+    let value_count = stream.value_count();
+    let read = match levels {
+        PageLevels::AllValid => Some(page_value_count),
+        PageLevels::AllNull => Some(0),
+        // The levels' count of values is known once they are read: here, only that there
+        // are no more than rows.
+        PageLevels::Mixed(_) => (value_count > page_value_count).then_some(page_value_count),
+    };
+    if let Some(read) = read
+        && read != value_count
+    {
+        return Err(PageDecodeError::Delta(DeltaError::ValueCount {
+            value_count,
+            read,
+        }));
+    }
+    Ok(())
 }
 
 /// Decodes the valid rows of `window` from `stream` into `dst`, `W` bytes a row, a block
