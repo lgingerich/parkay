@@ -495,8 +495,10 @@ pub(crate) fn check_header_value_count(
 ) -> Result<(), DecodeError> {
     let read = match levels {
         PageLevels::AllValid => Some(page_value_count),
-        PageLevels::AllNull => Some(0),
-        PageLevels::Mixed(_) => (value_count > page_value_count).then_some(page_value_count),
+        PageLevels::AllNull { .. } => Some(0),
+        PageLevels::BitMixed(_) | PageLevels::MultiMixed(_) => {
+            (value_count > page_value_count).then_some(page_value_count)
+        }
     };
     if let Some(read) = read
         && read != value_count

@@ -96,13 +96,17 @@ pub(crate) fn frame_v1_nullable_body(body: &[u8]) -> Result<PageLayout, DecodeEr
 }
 
 /// Frames the decompressed body of a V1 nullable page of `value_count` rows whose
-/// definition levels are `BIT_PACKED`: one bit a row in whole bytes, with no length
-/// prefix, then the values.
+/// definition levels are `BIT_PACKED`: `bit_width` bits a row in whole bytes, with no
+/// length prefix, then the values.
 pub(crate) fn frame_v1_bit_packed_body(
     body: &[u8],
     value_count: u32,
+    bit_width: u8,
 ) -> Result<PageLayout, DecodeError> {
-    let levels_size = value_count.div_ceil(8);
+    let levels_bits = u64::from(value_count) * u64::from(bit_width);
+    let levels_size = u32::try_from(levels_bits.div_ceil(8))
+        .ok()
+        .ok_or(DecodeError::LevelsInvalid)?;
     let body_len = u32::try_from(body.len())
         .ok()
         .ok_or(DecodeError::LevelsInvalid)?;

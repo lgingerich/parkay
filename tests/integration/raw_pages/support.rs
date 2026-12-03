@@ -130,13 +130,15 @@ pub(super) fn encoded(value: &Value) -> Vec<u8> {
 // Synthetic Parquet file builder and public-API reader helper
 // ---------------------------------------------------------------------------
 
-/// Describes the single flat column of a synthetic Parquet file wrapping raw page bytes.
+/// Describes the single non-repeated column of a synthetic Parquet file wrapping raw
+/// page bytes.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ColumnSpec {
     pub(super) physical_type: i32,
     pub(super) type_length: Option<i32>,
     pub(super) decimal_precision: Option<i32>,
     pub(super) nullable: bool,
+    pub(super) optional_ancestors: u8,
     pub(super) codec: i32,
     pub(super) all_dictionary: bool,
 }
@@ -148,6 +150,7 @@ impl ColumnSpec {
             type_length: None,
             decimal_precision: None,
             nullable: false,
+            optional_ancestors: 0,
             codec: CODEC_UNCOMPRESSED,
             all_dictionary: false,
         }
@@ -208,6 +211,11 @@ impl ColumnSpec {
         self
     }
 
+    pub(super) const fn optional_ancestors(mut self, count: u8) -> Self {
+        self.optional_ancestors = count;
+        self
+    }
+
     pub(super) const fn codec(mut self, codec: i32) -> Self {
         self.codec = codec;
         self
@@ -245,6 +253,17 @@ pub(super) fn wrap_raw_chunk(chunk_bytes: &[u8], value_count: u64, spec: ColumnS
         (4, Value::Binary(b"schema".to_vec())),
         (5, Value::I32(1)),
     ]);
+    let mut schema_elements = vec![root];
+    let mut path = Vec::with_capacity(usize::from(spec.optional_ancestors) + 1);
+    for depth in 0..spec.optional_ancestors {
+        let name = format!("g{depth}").into_bytes();
+        schema_elements.push(Value::Struct(vec![
+            (3, Value::I32(1)), // OPTIONAL
+            (4, Value::Binary(name.clone())),
+            (5, Value::I32(1)),
+        ]));
+        path.push(Value::Binary(name));
+    }
     let mut leaf = vec![
         (1, Value::I32(spec.physical_type)),
         (3, Value::I32(i32::from(spec.nullable))),
@@ -259,16 +278,15 @@ pub(super) fn wrap_raw_chunk(chunk_bytes: &[u8], value_count: u64, spec: ColumnS
         leaf.push((8, Value::I32(precision)));
     }
     leaf.sort_by_key(|(field, _)| *field);
+    schema_elements.push(Value::Struct(leaf));
+    path.push(Value::Binary(b"a".to_vec()));
 
     let chunk_size = i64::try_from(chunk_bytes.len()).unwrap();
     let num_values = i64::try_from(value_count).unwrap();
     let mut column_meta = vec![
         (1, Value::I32(spec.physical_type)),
         (2, Value::List(ElemType::I32, vec![Value::I32(0)])),
-        (
-            3,
-            Value::List(ElemType::Binary, vec![Value::Binary(b"a".to_vec())]),
-        ),
+        (3, Value::List(ElemType::Binary, path)),
         (4, Value::I32(spec.codec)),
         (5, Value::I64(num_values)),
         (6, Value::I64(chunk_size)),
@@ -291,10 +309,7 @@ pub(super) fn wrap_raw_chunk(chunk_bytes: &[u8], value_count: u64, spec: ColumnS
     ]);
     let footer = encoded(&Value::Struct(vec![
         (1, Value::I32(2)),
-        (
-            2,
-            Value::List(ElemType::Struct, vec![root, Value::Struct(leaf)]),
-        ),
+        (2, Value::List(ElemType::Struct, schema_elements)),
         (3, Value::I64(num_values)),
         (4, Value::List(ElemType::Struct, vec![row_group])),
     ]));

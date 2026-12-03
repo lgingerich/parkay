@@ -78,7 +78,7 @@ pub struct Chunk {
     value_count: u64,
     physical_type: PhysicalType,
     value_form: ValueForm,
-    nullable: bool,
+    definition_level_max: u8,
     all_dictionary: bool,
     codec: Option<Codec>,
 }
@@ -92,14 +92,15 @@ impl Chunk {
     /// # Errors
     ///
     /// Returns an error if `column` is a group, or if the column or the chunk uses
-    /// something Parkay does not read yet: among them a decimal whose precision is
-    /// outside `1..=76`, and a decimal in a `FIXED_LEN_BYTE_ARRAY` wider than the integer
-    /// its precision converts it to.
+    /// something Parkay does not read yet: among them a column inside a repeated group
+    /// (`repetition_level_max() > 0`), a decimal whose precision is outside `1..=76`, and
+    /// a decimal in a `FIXED_LEN_BYTE_ARRAY` wider than the integer its precision converts
+    /// it to.
     pub fn new(column: Node<'_>, location: &Location) -> Result<Self, ChunkError> {
         let Some(physical_type) = column.physical_type() else {
             return Err(ChunkError::NotAColumn);
         };
-        if column.repetition_level_max() > 0 || column.definition_level_max() > 1 {
+        if column.repetition_level_max() > 0 {
             return Err(ChunkError::Unsupported(Unsupported::Nested));
         }
         let value_form = value_form(column, physical_type)?;
@@ -118,7 +119,7 @@ impl Chunk {
             value_count: location.value_count(),
             physical_type,
             value_form,
-            nullable: column.definition_level_max() > 0,
+            definition_level_max: column.definition_level_max(),
             all_dictionary,
             codec,
         })
@@ -152,11 +153,6 @@ impl Chunk {
         }
     }
 
-    /// Whether this chunk is optional (`definition_level_max == 1`).
-    pub(super) const fn nullable(&self) -> bool {
-        self.nullable
-    }
-
     /// The chunk's bytes in the file: the range a caller fetches to read it.
     #[must_use]
     pub const fn byte_range(&self) -> Range<u64> {
@@ -164,7 +160,8 @@ impl Chunk {
         self.start..self.start + self.size
     }
 
-    /// The number of values in the chunk, which for a flat column is its number of rows.
+    /// The number of values in the chunk, which for a non-repeated column is its number
+    /// of rows.
     #[must_use]
     pub const fn value_count(&self) -> u64 {
         self.value_count
@@ -193,11 +190,12 @@ impl Chunk {
         }
     }
 
-    /// The column's maximum definition level: `0` for a required flat column, `1` for an
-    /// optional (nullable) flat column.
+    /// The column's maximum definition level: `0` for a required column with no optional
+    /// ancestors, `1` for a flat optional column (or a required leaf inside one optional
+    /// struct), and `> 1` for a column nested inside optional structs.
     #[must_use]
     pub const fn definition_level_max(&self) -> u8 {
-        if self.nullable { 1 } else { 0 }
+        self.definition_level_max
     }
 
     /// Whether the footer's `encoding_stats` prove every data page in this chunk is

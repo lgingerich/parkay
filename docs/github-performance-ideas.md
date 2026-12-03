@@ -1016,6 +1016,15 @@ for.
   zeros taken while the levels decode. arrow-rs list building was 35–55% of
   instructions. ([clickhouse#117627][ch-117627],
   [arrow-rs#12017][arrow-rs-12017])
+
+  *Outcome (Step 4a, 2026-12-02).* Adopted for optional-struct validity: leaf
+  validity, every attached `AncestorValidity` bitmap, and all null counts are
+  produced in one pass over the definition-level stream (`decode_multi_levels`,
+  using direct 2-bit bit-planes for `max_level` 2–3, exact 8-lane SWAR
+  `levels_ge_mask_64` for 3–8 bits, and stack-streamed `BitCursor`s), cutting
+  mixed struct reads by -55.2% to -64.5% to 1.02–1.29x `arrow-rs`
+  (`docs/perf/column-read.md`, "Optional structs"). List offset production
+  remains for Step 4b.
 - **Read only levels for COUNT and array sizes.** ClickHouse picks the
   cheapest fixed-width leaf under an array that no other column reads, and
   decodes only its levels. ([clickhouse#86144][ch-86144],
@@ -1028,6 +1037,11 @@ for.
 - **Skip the repetition-level buffer when the maximum repetition is 0**:
   Trino found 38 GB of all-zero buffers in one heap dump.
   ([trino#31381][trino-31381])
+
+  *Outcome (Step 4a, 2026-12-02).* Adopted: non-repeated columns (flat and
+  optional structs) neither allocate nor decode a repetition-level buffer, and
+  V2 pages carrying legacy empty repetition-level bytes skip past them without
+  decoding.
 - **Carry a row across a page boundary explicitly.** Trino keeps flags for a
   last row that is unfinished or skipped.
   ([trino/NestedColumnReader.java][trino-nested])

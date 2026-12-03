@@ -13,6 +13,7 @@
     reason = "a one-shot tool that panics on bad fixtures"
 )]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -248,6 +249,7 @@ enum SeedEncoding {
 #[derive(Clone, Copy)]
 struct SeedLayout {
     nullable: bool,
+    optional_ancestors: u8,
     version: WriterVersion,
     compression: Compression,
     encoding: SeedEncoding,
@@ -288,24 +290,28 @@ fn seed_layouts(seed_type: SeedType) -> Vec<SeedLayout> {
     let mut layouts = vec![
         SeedLayout {
             nullable: false,
+            optional_ancestors: 0,
             version: WriterVersion::PARQUET_1_0,
             compression: Compression::UNCOMPRESSED,
             encoding: SeedEncoding::Plain,
         },
         SeedLayout {
             nullable: true,
+            optional_ancestors: 0,
             version: WriterVersion::PARQUET_2_0,
             compression: Compression::SNAPPY,
             encoding: pick(SeedEncoding::Dictionary),
         },
         SeedLayout {
             nullable: true,
+            optional_ancestors: 0,
             version: WriterVersion::PARQUET_1_0,
             compression: Compression::ZSTD(ZstdLevel::default()),
             encoding: pick(SeedEncoding::DictionaryFallback),
         },
         SeedLayout {
             nullable: false,
+            optional_ancestors: 0,
             version: WriterVersion::PARQUET_2_0,
             compression: Compression::GZIP(GzipLevel::default()),
             encoding: if dictionary {
@@ -319,12 +325,14 @@ fn seed_layouts(seed_type: SeedType) -> Vec<SeedLayout> {
         layouts.extend([
             SeedLayout {
                 nullable: false,
+                optional_ancestors: 0,
                 version: WriterVersion::PARQUET_1_0,
                 compression: Compression::UNCOMPRESSED,
                 encoding,
             },
             SeedLayout {
                 nullable: true,
+                optional_ancestors: 0,
                 version: WriterVersion::PARQUET_2_0,
                 compression: v2_compression,
                 encoding,
@@ -396,8 +404,103 @@ const SEED_TYPES: [(&str, SeedType); 13] = [
     ),
 ];
 
+/// Optional-struct (`def_max >= 2`, `rep_max == 0`) seeds covering bit widths 2..=5 across
+/// V1/V2, codecs, and encodings.
+fn optional_struct_seeds() -> Vec<(String, Vec<u8>)> {
+    let layout = |nullable, optional_ancestors, version, compression, encoding| SeedLayout {
+        nullable,
+        optional_ancestors,
+        version,
+        compression,
+        encoding,
+    };
+    let v1 = WriterVersion::PARQUET_1_0;
+    let v2 = WriterVersion::PARQUET_2_0;
+    let zstd = Compression::ZSTD(ZstdLevel::default());
+    let specs = [
+        (
+            "nested-int32-d2-plain-v1",
+            SeedType::Int32,
+            layout(true, 1, v1, Compression::UNCOMPRESSED, SeedEncoding::Plain),
+        ),
+        (
+            "nested-int32-d3-dict-v2",
+            SeedType::Int32,
+            layout(true, 2, v2, Compression::SNAPPY, SeedEncoding::Dictionary),
+        ),
+        (
+            "nested-int32-d5-delta-v2",
+            SeedType::Int32,
+            layout(
+                true,
+                4,
+                v2,
+                Compression::LZ4_RAW,
+                SeedEncoding::DeltaBinaryPacked,
+            ),
+        ),
+        (
+            "nested-int32-d16-plain-v2",
+            SeedType::Int32,
+            layout(true, 15, v2, Compression::SNAPPY, SeedEncoding::Plain),
+        ),
+        (
+            "nested-int64-d2-bss-v2",
+            SeedType::Int64,
+            layout(true, 1, v2, zstd, SeedEncoding::ByteStreamSplit),
+        ),
+        (
+            "nested-bool-d3-rle-v2",
+            SeedType::Boolean,
+            layout(true, 2, v2, Compression::SNAPPY, SeedEncoding::Rle),
+        ),
+        (
+            "nested-binary-d3-dict-v2",
+            SeedType::ByteArray,
+            layout(true, 2, v2, Compression::SNAPPY, SeedEncoding::Dictionary),
+        ),
+        (
+            "nested-binary-d4-dlba-v2",
+            SeedType::ByteArray,
+            layout(
+                true,
+                3,
+                v2,
+                Compression::LZ4_RAW,
+                SeedEncoding::DeltaLengthByteArray,
+            ),
+        ),
+        (
+            "nested-binary-d2-dba-v2",
+            SeedType::ByteArray,
+            layout(
+                true,
+                1,
+                v2,
+                Compression::SNAPPY,
+                SeedEncoding::DeltaByteArray,
+            ),
+        ),
+        (
+            "nested-flba12-d3-plain-v1",
+            SeedType::Fixed(12),
+            layout(false, 3, v1, Compression::SNAPPY, SeedEncoding::Plain),
+        ),
+    ];
+    specs
+        .iter()
+        .enumerate()
+        .map(|(idx, &(name, seed_type, spec_layout))| {
+            (
+                name.to_owned(),
+                write_column_seed(seed_type, spec_layout, 900 + idx as u64),
+            )
+        })
+        .collect()
+}
+
 /// Writes the small single-column files for [`SEED_TYPES`] in every [`seed_layouts`]
-/// layout, named for both.
+/// layout, plus optional-struct seeds, named for both.
 fn column_seeds() -> Vec<(String, Vec<u8>)> {
     let mut seeds = Vec::new();
     for (name, seed_type) in SEED_TYPES {
@@ -417,6 +520,7 @@ fn column_seeds() -> Vec<(String, Vec<u8>)> {
             ));
         }
     }
+    seeds.extend(optional_struct_seeds());
     seeds
 }
 
@@ -430,13 +534,39 @@ fn write_column_seed(seed_type: SeedType, layout: SeedLayout, seed: u64) -> Vec<
             .wrapping_add(1_442_695_040_888_963_407);
         state >> 11
     };
-    let definition_levels: Option<Vec<i16>> = layout.nullable.then(|| {
-        (0..SEED_ROW_COUNT)
-            .map(|_| i16::from(random() % 4 != 0))
-            .collect()
+    let def_max = layout.optional_ancestors + u8::from(layout.nullable);
+    let definition_levels: Option<Vec<i16>> = (def_max > 0).then(|| {
+        if def_max == 1 {
+            (0..SEED_ROW_COUNT)
+                .map(|_| i16::from(random() % 4 != 0))
+                .collect()
+        } else {
+            let modulus = u64::from(def_max) + 1;
+            let mut levels = Vec::with_capacity(SEED_ROW_COUNT);
+            while levels.len() < SEED_ROW_COUNT {
+                let r = random();
+                let val = if r.is_multiple_of(4) {
+                    i16::from(def_max)
+                } else {
+                    i16::try_from((r >> 4) % modulus).unwrap()
+                };
+                let run_len = if r & 4 == 0 {
+                    1
+                } else {
+                    usize::try_from((r >> 10) % 16 + 4).unwrap()
+                };
+                let take = run_len.min(SEED_ROW_COUNT - levels.len());
+                levels.extend(std::iter::repeat_n(val, take));
+            }
+            levels
+        }
     });
+    let present_level = i16::from(def_max);
     let value_count = definition_levels.as_ref().map_or(SEED_ROW_COUNT, |levels| {
-        levels.iter().filter(|&&level| level == 1).count()
+        levels
+            .iter()
+            .filter(|&&level| level == present_level)
+            .count()
     });
     // A dictionary seed repeats a few values; a delta seed takes ascending ones in order;
     // any other draws a new one every row.
@@ -485,10 +615,28 @@ fn write_column_seed(seed_type: SeedType, layout: SeedLayout, seed: u64) -> Vec<
     write_typed_seed(
         seed_type,
         repetition,
+        layout.optional_ancestors,
         &values,
         levels,
         seed_properties(layout),
     )
+}
+
+/// Wraps a leaf declaration in `optional_ancestors` nested `optional group`s.
+fn wrap_optional_ancestors(leaf_decl: &str, optional_ancestors: u8) -> String {
+    if optional_ancestors == 0 {
+        return format!("{leaf_decl};");
+    }
+    let mut out = String::new();
+    for depth in 0..optional_ancestors {
+        write!(out, "optional group g{depth} {{ ").unwrap();
+    }
+    out.push_str(leaf_decl);
+    out.push(';');
+    for _ in 0..optional_ancestors {
+        out.push_str(" }");
+    }
+    out
 }
 
 /// A file of one `seed_type` column with `repetition`, holding `values` (the present ones
@@ -496,67 +644,71 @@ fn write_column_seed(seed_type: SeedType, layout: SeedLayout, seed: u64) -> Vec<
 fn write_typed_seed(
     seed_type: SeedType,
     repetition: &str,
+    optional_ancestors: u8,
     values: &[&[u8]],
     levels: Option<&[i16]>,
     properties: WriterProperties,
 ) -> Vec<u8> {
+    let decl = |leaf: &str| wrap_optional_ancestors(leaf, optional_ancestors);
     match seed_type {
         SeedType::Boolean => write_seed::<BoolType>(
-            &format!("{repetition} boolean a"),
+            &decl(&format!("{repetition} boolean a")),
             &values.iter().map(|v| v[0] & 1 == 1).collect::<Vec<_>>(),
             levels,
             properties,
         ),
         SeedType::Float => write_seed::<FloatType>(
-            &format!("{repetition} float a"),
+            &decl(&format!("{repetition} float a")),
             &le_values(values, f32::from_le_bytes),
             levels,
             properties,
         ),
         SeedType::Double => write_seed::<DoubleType>(
-            &format!("{repetition} double a"),
+            &decl(&format!("{repetition} double a")),
             &le_values(values, f64::from_le_bytes),
             levels,
             properties,
         ),
         SeedType::Int32 => write_seed::<Int32Type>(
-            &format!("{repetition} int32 a"),
+            &decl(&format!("{repetition} int32 a")),
             &le_values(values, i32::from_le_bytes),
             levels,
             properties,
         ),
         SeedType::Int64 => write_seed::<Int64Type>(
-            &format!("{repetition} int64 a"),
+            &decl(&format!("{repetition} int64 a")),
             &le_values(values, i64::from_le_bytes),
             levels,
             properties,
         ),
         SeedType::ByteArray => write_seed::<ByteArrayType>(
-            &format!("{repetition} binary a"),
+            &decl(&format!("{repetition} binary a")),
             &byte_array_values(values),
             levels,
             properties,
         ),
         SeedType::Fixed(width) => write_seed::<FixedLenByteArrayType>(
-            &format!("{repetition} fixed_len_byte_array({width}) a"),
+            &decl(&format!("{repetition} fixed_len_byte_array({width}) a")),
             &fixed_values(values),
             levels,
             properties,
         ),
         SeedType::Int96 => write_seed::<Int96Type>(
-            &format!("{repetition} int96 a"),
+            &decl(&format!("{repetition} int96 a")),
             &int96_values(values),
             levels,
             properties,
         ),
         SeedType::DecimalFixed { width, precision } => write_seed::<FixedLenByteArrayType>(
-            &format!("{repetition} fixed_len_byte_array({width}) a (DECIMAL({precision}, 2))"),
+            &decl(&format!(
+                "{repetition} fixed_len_byte_array({width}) a (DECIMAL({precision}, 2))"
+            )),
             &fixed_values(values),
             levels,
             properties,
         ),
         SeedType::DecimalByteArray { precision, .. } => write_seed::<ByteArrayType>(
-            &format!("{repetition} binary a (DECIMAL({precision}, 2))"),
+            &decl(&format!("{repetition} binary a (DECIMAL({precision}, 2))")),
             &byte_array_values(values),
             levels,
             properties,
@@ -753,15 +905,16 @@ fn fixed_values(values: &[&[u8]]) -> Vec<FixedLenByteArray> {
         .collect()
 }
 
-/// A file of one column declared as `column`, in one row group, holding `values` (the
-/// present ones only when `definition_levels` is given).
+/// A file of one column declared as `column` (including any wrapping optional groups and
+/// trailing `;`), in one row group, holding `values` (the present ones only when
+/// `definition_levels` is given).
 fn write_seed<T: DataType>(
     column: &str,
     values: &[T::T],
     definition_levels: Option<&[i16]>,
     properties: WriterProperties,
 ) -> Vec<u8> {
-    let schema = Arc::new(parse_message_type(&format!("message m {{ {column}; }}")).unwrap());
+    let schema = Arc::new(parse_message_type(&format!("message m {{ {column} }}")).unwrap());
     let mut file = Vec::new();
     let mut writer = SerializedFileWriter::new(&mut file, schema, Arc::new(properties)).unwrap();
     let mut row_group = writer.next_row_group().unwrap();

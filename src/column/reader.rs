@@ -2,7 +2,7 @@
 
 use super::chunk::{Chunk, ValuesLayout};
 use super::options::ReadOptions;
-use super::output::{ChunkBytes, ColumnOutput, Progress, Stopped};
+use super::output::{AncestorValidity, ChunkBytes, ColumnOutput, Progress, Stopped};
 use super::page::{
     ActivePage, ChunkShape, Decode, DictionaryState, PageEncoding, ParsedHeader, PrepareContext,
     StoredBody, load_dictionary_page, parse_page_header,
@@ -27,7 +27,9 @@ const HEADER_FETCH_SIZE_MIN: u64 = 256;
 /// [`ReadOptions::with_dictionary_codes`] is active for an all-dictionary chunk
 /// ([`is_dictionary_codes`](Self::is_dictionary_codes) returns `true`), call
 /// [`read_dictionary`](Self::read_dictionary) once first, then [`read`](Self::read) to
-/// receive narrow unsigned integer codes (`u8`, `u16`, or `u32`).
+/// receive narrow unsigned integer codes (`u8`, `u16`, or `u32`). To also build validity
+/// bitmaps for optional ancestor structs in the same pass over definition levels, attach
+/// them with [`ColumnOutput::with_ancestors`].
 ///
 /// A reader holds positions and counts, and no reference to the chunk's bytes, so the
 /// same bytes are passed to every call. It performs no I/O, starts no threads, and shares
@@ -95,7 +97,7 @@ impl ColumnReader {
             stored_form: value_form.stored_form(),
             values_decode: ValuesDecode::new(value_form, options.validate_utf8()),
             type_encodings: chunk.type_encodings(),
-            nullable: chunk.nullable(),
+            definition_level_max: chunk.definition_level_max(),
             codec: chunk.codec(),
         });
         self.dictionary_codes = options.dictionary_codes() && chunk.is_dictionary_encoded();
@@ -155,15 +157,17 @@ impl ColumnReader {
     /// # Errors
     ///
     /// Returns [`ReadError::DictionaryCodesNotActive`] if dictionary-codes mode is not
-    /// active, buffer-sizing errors if `output` is too small, [`ReadError::InvalidUtf8`]
-    /// for invalid UTF-8 when [`ReadOptions::validate_utf8`] is enabled,
-    /// [`ReadError::DecimalTooWide`] for a `BYTE_ARRAY` decimal entry too long for its
-    /// integer, or page/checksum errors if the dictionary page is missing or malformed.
+    /// active, buffer-sizing errors if `output` is too small,
+    /// [`ReadError::InvalidAncestorThreshold`] if `output` carries ancestor validity
+    /// buffers, [`ReadError::InvalidUtf8`] for invalid UTF-8 when
+    /// [`ReadOptions::validate_utf8`] is enabled, [`ReadError::DecimalTooWide`] for a
+    /// `BYTE_ARRAY` decimal entry too long for its integer, or page/checksum errors if
+    /// the dictionary page is missing or malformed.
     pub fn read_dictionary(
         &mut self,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
-        output: &mut ColumnOutput<'_>,
+        output: &mut ColumnOutput<'_, '_>,
     ) -> Result<Progress, ReadError> {
         let Some(shape) = self.chunk else {
             return Err(ReadError::DictionaryCodesNotActive);
@@ -199,7 +203,8 @@ impl ColumnReader {
         // A dictionary page is a required PLAIN page of the column's values, so it is
         // read out as one, converted as any PLAIN page is.
         let row_count = page.rows_left();
-        let target = batch_target(output, decode, false, row_count)?;
+        let (target, ancestors) = batch_target(output, decode, 0, row_count)?;
+        debug_assert!(ancestors.is_empty());
         let mut batch = Batch {
             rows: 0,
             nulls: 0,
@@ -209,11 +214,19 @@ impl ColumnReader {
         if row_count > 0 {
             let mut context = PrepareContext {
                 stored_form: shape.stored_form,
+                definition_level_max: 0,
                 codecs,
                 scratch: &mut self.scratch,
                 delta_byte_array: &mut self.delta_byte_array,
             };
-            match page.read(bytes, &mut context, decode, target, &self.dictionary)? {
+            match page.read(
+                bytes,
+                &mut context,
+                decode,
+                target,
+                &mut [],
+                &self.dictionary,
+            )? {
                 Ok(step) => {
                     batch.rows = step.rows;
                     batch.values_size = step.bytes_written;
@@ -251,26 +264,35 @@ impl ColumnReader {
     /// compact unsigned integer codes (`1`, `2`, or `4` bytes per row) into
     /// `output.values` without requiring `output.offsets`.
     ///
+    /// When optional ancestor struct validity outputs are attached via
+    /// [`ColumnOutput::with_ancestors`], every ancestor bitmap is filled in the same pass
+    /// over definition levels, appending at `output.row_count()` and accumulating each
+    /// ancestor's [`null_count`](AncestorValidity::null_count). Every threshold must be
+    /// in `1..=chunk.definition_level_max()`, and every bitmap must hold
+    /// `output.row_count() + row_count` bits.
+    ///
     /// # Errors
     ///
     /// Returns an error if [`read_dictionary`](Self::read_dictionary) has not finished in
     /// dictionary-codes mode, if `output` lacks required offsets or validity buffers or
-    /// cannot hold the rows asked for (in which case nothing is read), if a `BYTE_ARRAY`
-    /// value contains invalid UTF-8 when [`ReadOptions::validate_utf8`] is enabled, if a
-    /// `BYTE_ARRAY` decimal is too long for its integer ([`ReadError::DecimalTooWide`]),
-    /// or if a page is malformed, fails its checksum, or uses something Parkay does not
-    /// read yet. After a page error the chunk cannot be read further.
+    /// cannot hold the rows asked for (in which case nothing is read), if an attached
+    /// [`AncestorValidity`] has an out-of-range threshold
+    /// ([`ReadError::InvalidAncestorThreshold`]) or an undersized bitmap
+    /// ([`ReadError::AncestorValidityTooSmall`]), if a `BYTE_ARRAY` value contains
+    /// invalid UTF-8 when [`ReadOptions::validate_utf8`] is enabled, if a `BYTE_ARRAY`
+    /// decimal is too long for its integer ([`ReadError::DecimalTooWide`]), or if a page
+    /// is malformed, fails its checksum, or uses something Parkay does not read yet.
+    /// After a page error the chunk cannot be read further.
     pub fn read(
         &mut self,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
-        output: &mut ColumnOutput<'_>,
+        output: &mut ColumnOutput<'_, '_>,
         row_count: u32,
     ) -> Result<Progress, ReadError> {
         let Some(shape) = self.chunk else {
             return Ok(empty_reader_progress(row_count));
         };
-        let nullable = shape.nullable;
         let codes_decode = if self.dictionary_codes {
             let DictionaryState::Ready { entry_count } = self.dict_state else {
                 return Err(ReadError::DictionaryNotRead);
@@ -286,9 +308,10 @@ impl ColumnReader {
             values: shape.values_decode,
             codes: codes_decode,
         };
-        let target = batch_target(output, decode, nullable, row_count)?;
-        let batch = self.read_pages(bytes, codecs, shape, decode, target)?;
-        Ok(append_batch(output, nullable, &batch))
+        let (target, ancestors) =
+            batch_target(output, decode, shape.definition_level_max, row_count)?;
+        let batch = self.read_pages(bytes, codecs, shape, decode, target, ancestors)?;
+        Ok(append_batch(output, shape.nullable(), &batch))
     }
 
     /// The one page loop of `read`, for every value kind and encoding: it finds pages and
@@ -301,6 +324,7 @@ impl ColumnReader {
         shape: ChunkShape,
         decode: Decode,
         target: Target<'_>,
+        ancestors: &mut [AncestorValidity<'_>],
     ) -> Result<Batch, ReadError> {
         // The same for every step, so it is found once.
         let values_layout = decode.values_layout();
@@ -350,6 +374,7 @@ impl ColumnReader {
             };
             let mut context = PrepareContext {
                 stored_form: shape.stored_form,
+                definition_level_max: shape.definition_level_max,
                 codecs,
                 scratch: &mut self.scratch,
                 delta_byte_array: &mut self.delta_byte_array,
@@ -362,11 +387,17 @@ impl ColumnReader {
                 base_offset,
                 row_count: wanted,
             };
-            let step =
-                match page.read(bytes, &mut context, decode, step_target, &self.dictionary)? {
-                    Ok(step) => step,
-                    Err(stop) => break stop,
-                };
+            let step = match page.read(
+                bytes,
+                &mut context,
+                decode,
+                step_target,
+                ancestors,
+                &self.dictionary,
+            )? {
+                Ok(step) => step,
+                Err(stop) => break stop,
+            };
             if page.rows_left() == 0 {
                 self.page = None;
             }
@@ -453,6 +484,7 @@ impl ColumnReader {
     ) -> Result<Option<Stopped>, ReadError> {
         let mut context = PrepareContext {
             stored_form: shape.stored_form,
+            definition_level_max: 0,
             codecs,
             scratch: &mut self.scratch,
             delta_byte_array: &mut self.delta_byte_array,
@@ -577,7 +609,7 @@ impl ColumnReader {
 }
 
 /// Adds what `batch` wrote to `output`'s counts, and reports it.
-fn append_batch(output: &mut ColumnOutput<'_>, nullable: bool, batch: &Batch) -> Progress {
+fn append_batch(output: &mut ColumnOutput<'_, '_>, nullable: bool, batch: &Batch) -> Progress {
     // A required column's validity, if the caller passed one, is filled once here, not
     // page by page.
     if !nullable && let Some(validity) = output.validity.as_deref_mut() {
@@ -598,14 +630,15 @@ fn append_batch(output: &mut ColumnOutput<'_>, nullable: bool, batch: &Batch) ->
     }
 }
 
-/// Checks that `output` can take `row_count` more rows of what `decode` writes, and
-/// returns the part of its buffers those rows go to.
-fn batch_target<'a>(
-    output: &'a mut ColumnOutput<'_>,
+/// Checks that `output` (including any attached ancestors) can take `row_count` more rows
+/// of what `decode` writes, and returns the part of `output`'s buffers those rows go to.
+fn batch_target<'a, 'b>(
+    output: &'a mut ColumnOutput<'_, 'b>,
     decode: Decode,
-    nullable: bool,
+    definition_level_max: u8,
     row_count: u32,
-) -> Result<Target<'a>, ReadError> {
+) -> Result<(Target<'a>, &'a mut [AncestorValidity<'b>]), ReadError> {
+    let nullable = definition_level_max > 0;
     if nullable && output.validity.is_none() {
         return Err(ReadError::ValidityMissing);
     }
@@ -636,19 +669,42 @@ fn batch_target<'a>(
     if let Some(validity) = output.validity.as_deref() {
         check_validity_len(validity, total_rows)?;
     }
-    Ok(Target {
-        values,
-        offsets,
-        // A required column's validity is filled by `append_batch`.
-        validity: if nullable {
-            output.validity.as_deref_mut()
-        } else {
-            None
+    let needed_bitmap_size = total_rows.div_ceil(8);
+    for (index, ancestor) in output.ancestors.iter().enumerate() {
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        if ancestor.threshold == 0 || ancestor.threshold > definition_level_max {
+            return Err(ReadError::InvalidAncestorThreshold {
+                index,
+                threshold: ancestor.threshold,
+                max: definition_level_max,
+            });
+        }
+        let found = ancestor.bitmap.len() as u64;
+        if needed_bitmap_size > found {
+            return Err(ReadError::AncestorValidityTooSmall {
+                index,
+                threshold: ancestor.threshold,
+                needed: needed_bitmap_size,
+                found,
+            });
+        }
+    }
+    Ok((
+        Target {
+            values,
+            offsets,
+            // A required column's validity is filled by `append_batch`.
+            validity: if nullable {
+                output.validity.as_deref_mut()
+            } else {
+                None
+            },
+            bit_offset: output.row_count as usize,
+            base_offset,
+            row_count,
         },
-        bit_offset: output.row_count as usize,
-        base_offset,
-        row_count,
-    })
+        output.ancestors,
+    ))
 }
 
 /// Progress returned by `read` or `skip` before [`ColumnReader::begin`] has been called.
@@ -895,7 +951,7 @@ mod tests {
                 stored_form: StoredForm::Fixed(ValueWidth::new(4).unwrap()),
                 values_decode: ValuesDecode::Fixed(ValueWidth::new(4).unwrap()),
                 type_encodings: TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32),
-                nullable: false,
+                definition_level_max: 0,
                 codec,
             }),
             dictionary_codes: false,
@@ -952,6 +1008,7 @@ mod tests {
             values: &mut batch,
             offsets: None,
             validity: None,
+            ancestors: &mut [],
             row_count: u32::MAX - 1,
             null_count: 0,
             values_size: 0,
@@ -976,6 +1033,7 @@ mod tests {
             values: &mut values,
             offsets: None,
             validity: None,
+            ancestors: &mut [],
             row_count: u32::MAX - 1,
             null_count: 0,
             values_size: 0,
@@ -1014,7 +1072,7 @@ mod tests {
         chunk.extend_from_slice(&body);
 
         let mut reader = reader_for_raw_chunk(chunk.len(), 4, Some(Codec::Snappy));
-        reader.shape_mut().nullable = true;
+        reader.shape_mut().definition_level_max = 1;
         let mut codecs = Codecs::new();
         let mut batch = [0_u8; 16];
         let mut validity = [0_u8; 1];
@@ -1032,6 +1090,66 @@ mod tests {
         );
         assert_eq!(batch, values.as_slice());
         assert_eq!(validity, [0b0000_1111]);
+        assert!(
+            reader.scratch.is_empty(),
+            "direct path must not grow scratch"
+        );
+    }
+
+    #[test]
+    fn v2_all_valid_compressed_nested_page_decompresses_direct_and_fills_ancestors() {
+        let values: Vec<u8> = [11_i32, 22, 33, 44]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let compressed = snap::raw::Encoder::new().compress_vec(&values).unwrap();
+        // Repeated run of 4 copies of definition level 3 (`definition_level_max == 3`, `bit_width == 2`).
+        let def_levels = [8_u8, 3];
+        let uncompressed_size = i32::try_from(def_levels.len() + values.len()).unwrap();
+        let compressed_size = i32::try_from(def_levels.len() + compressed.len()).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&def_levels);
+        body.extend_from_slice(&compressed);
+
+        let mut chunk =
+            v2_nullable_page_header(4, 0, 2, uncompressed_size, compressed_size, true, None);
+        chunk.extend_from_slice(&body);
+
+        let mut reader = reader_for_raw_chunk(chunk.len(), 4, Some(Codec::Snappy));
+        reader.shape_mut().definition_level_max = 3;
+        let mut codecs = Codecs::new();
+        let mut batch = [0_u8; 16];
+        let mut validity = [0_u8; 1];
+        let mut ancestor_1_bitmap = [0_u8; 1];
+        let mut ancestor_2_bitmap = [0_u8; 1];
+        let mut ancestors = [
+            AncestorValidity::new(1, &mut ancestor_1_bitmap),
+            AncestorValidity::new(2, &mut ancestor_2_bitmap),
+        ];
+        {
+            let mut output = ColumnOutput::new(&mut batch)
+                .with_validity(&mut validity)
+                .with_ancestors(&mut ancestors);
+            let progress = reader
+                .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 4)
+                .unwrap();
+            assert_eq!(
+                (
+                    progress.row_count(),
+                    progress.null_count(),
+                    progress.stopped()
+                ),
+                (4, 0, Stopped::Done)
+            );
+            assert_eq!(output.ancestors()[0].null_count(), 0);
+            assert_eq!(output.ancestors()[1].null_count(), 0);
+        }
+        assert_eq!(ancestors[0].null_count(), 0);
+        assert_eq!(ancestors[1].null_count(), 0);
+        assert_eq!(batch, values.as_slice());
+        assert_eq!(validity, [0b0000_1111]);
+        assert_eq!(ancestor_1_bitmap, [0b0000_1111]);
+        assert_eq!(ancestor_2_bitmap, [0b0000_1111]);
         assert!(
             reader.scratch.is_empty(),
             "direct path must not grow scratch"
@@ -1135,6 +1253,7 @@ mod tests {
             values: &mut values,
             offsets: Some(&mut offsets),
             validity: None,
+            ancestors: &mut [],
             row_count: 1,
             null_count: 0,
             values_size: (i32::MAX as u64) - 2,

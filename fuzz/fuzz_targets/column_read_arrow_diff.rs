@@ -1,16 +1,18 @@
 //! End-to-end column reads through Parkay's public API against arrow-rs:
 //! - Never panics on arbitrary bytes.
-//! - Verifies internal consistency between materialized `read`, `skip`, a `skip` into
-//!   the chunk followed by a `read` of the rest (which moves a page's cursors past values
-//!   without writing them), and `read_dictionary` + dictionary-codes `read`.
-//! - When both Parkay and arrow-rs decode a supported flat column chunk (`PLAIN`,
+//! - Verifies internal consistency between materialized `read` without and with
+//!   `ColumnOutput::with_ancestors` (for nullable flat and optional-struct columns),
+//!   `skip`, a `skip` into the chunk followed by a `read` with ancestors of the rest
+//!   (which moves a page's cursors past values without writing them), and
+//!   `read_dictionary` + dictionary-codes `read`.
+//! - When both Parkay and arrow-rs decode a supported non-repeated column chunk (`PLAIN`,
 //!   dictionary-encoded, `BYTE_STREAM_SPLIT`, `DELTA_BINARY_PACKED`,
 //!   `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `ALP`, and `RLE` boolean pages; not a
 //!   nullable chunk with `BIT_PACKED` levels, which the two read in opposite bit orders),
-//!   verifies
-//!   exact row-by-row validity and raw-byte value equality, with arrow-rs's values
-//!   converted as its array readers convert them for `INT96` (nanoseconds) and
-//!   byte-array decimals (16- or 32-byte integers).
+//!   verifies exact row-by-row leaf validity, every requested ancestor validity bitmap,
+//!   and raw-byte value equality, with arrow-rs's values converted as its array readers
+//!   convert them for `INT96` (nanoseconds) and byte-array decimals (16- or 32-byte
+//!   integers).
 
 #![no_main]
 
@@ -20,8 +22,8 @@ use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
 use parkay::column::{
-    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
-    ValuesLayout,
+    AncestorValidity, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError,
+    ReadOptions, Stopped, ValuesLayout,
 };
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Encoding, LogicalType, Opened, PhysicalType, Request, open,
@@ -73,9 +75,18 @@ enum DecodedValues {
 }
 
 enum ReadOutcome {
-    Ok(DecodedColumn),
+    Ok(DecodedColumn, Vec<Vec<bool>>),
     SkippedBudget,
     Err,
+}
+
+/// Representative ancestor thresholds to extract in one pass for a chunk with `def_max`.
+fn ancestor_thresholds(def_max: u8) -> Vec<u8> {
+    match def_max {
+        0 => Vec::new(),
+        1..=4 => (1..=def_max).collect(),
+        _ => vec![1, def_max / 2, def_max - 1, def_max],
+    }
 }
 
 /// The bytes one row of `chunk` takes, or `None` for variable-width values.
@@ -98,6 +109,79 @@ fn append_validity(dst: &mut Vec<bool>, bitmap: &[u8], rows: usize, expected_nul
         nulls += usize::from(!valid);
     }
     assert_eq!(nulls, expected_nulls, "validity bitmap null_count mismatch");
+}
+
+struct ValidityAccum {
+    nullable: bool,
+    validity_buf: Vec<u8>,
+    anc_bufs: Vec<Vec<u8>>,
+    out_validity: Vec<bool>,
+    out_ancestors: Vec<Vec<bool>>,
+    out_nulls: usize,
+}
+
+impl ValidityAccum {
+    fn new(nullable: bool, bitmap_len: usize, total_rows: usize, thresholds: &[u8]) -> Self {
+        Self {
+            nullable,
+            validity_buf: vec![0xAA_u8; if nullable { bitmap_len } else { 0 }],
+            anc_bufs: thresholds
+                .iter()
+                .map(|_| vec![0xAA_u8; bitmap_len])
+                .collect(),
+            out_validity: Vec::with_capacity(total_rows),
+            out_ancestors: thresholds
+                .iter()
+                .map(|_| Vec::with_capacity(total_rows))
+                .collect(),
+            out_nulls: 0,
+        }
+    }
+
+    fn append(&mut self, rows: usize, nulls: usize, anc_nulls: &[usize]) {
+        if self.nullable {
+            append_validity(&mut self.out_validity, &self.validity_buf, rows, nulls);
+        } else {
+            assert_eq!(nulls, 0);
+            self.out_validity
+                .resize(self.out_validity.len() + rows, true);
+        }
+        for ((dst, buf), &expected_anc_nulls) in self
+            .out_ancestors
+            .iter_mut()
+            .zip(self.anc_bufs.iter())
+            .zip(anc_nulls.iter())
+        {
+            append_validity(dst, buf, rows, expected_anc_nulls);
+        }
+        self.out_nulls += nulls;
+    }
+}
+
+fn make_ancestors<'a>(thresholds: &[u8], anc_bufs: &'a mut [Vec<u8>]) -> Vec<AncestorValidity<'a>> {
+    thresholds
+        .iter()
+        .zip(anc_bufs.iter_mut())
+        .map(|(&threshold, buf)| AncestorValidity::new(threshold, buf))
+        .collect()
+}
+
+fn append_byte_array_offsets(
+    out_offsets: &mut Vec<i32>,
+    offsets_buf: &[u8],
+    rows: usize,
+    base: i32,
+    written_bytes: usize,
+) {
+    let mut prev = 0_i32;
+    for r in 0..rows {
+        let start = i32::from_le_bytes(offsets_buf[r * 4..(r + 1) * 4].try_into().unwrap());
+        let end = i32::from_le_bytes(offsets_buf[(r + 1) * 4..(r + 2) * 4].try_into().unwrap());
+        assert!(start == prev && end >= start);
+        prev = end;
+        out_offsets.push(base + end);
+    }
+    assert_eq!(usize::try_from(prev).unwrap(), written_bytes);
 }
 
 /// Begins `chunk` and skips its first `skip_count` rows, a call at a time; whether all
@@ -136,6 +220,7 @@ fn parkay_read_fixed(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
     skip_count: u32,
+    thresholds: &[u8],
 ) -> ReadOutcome {
     let width = value_size(chunk).expect("fixed chunk has a value size");
     let nullable = chunk.definition_level_max() > 0;
@@ -151,53 +236,51 @@ fn parkay_read_fixed(
     if !begin_after_skip(bytes, chunk, limits, reader, skip_count) {
         return ReadOutcome::Err;
     }
+    let bitmap_len = (BATCH_ROWS as usize).div_ceil(8);
     let mut batch = vec![0xDE_u8; BATCH_ROWS as usize * width];
-    let mut validity_buf = vec![
-        0xAA_u8;
-        if nullable {
-            (BATCH_ROWS as usize).div_ceil(8)
-        } else {
-            0
-        }
-    ];
+    let mut accum = ValidityAccum::new(nullable, bitmap_len, total_rows, thresholds);
     let mut out_bytes = Vec::with_capacity(total_rows * width);
-    let mut out_validity = Vec::with_capacity(total_rows);
-    let mut out_nulls = 0usize;
 
     loop {
-        let mut output = if nullable {
-            ColumnOutput::new(&mut batch).with_validity(&mut validity_buf)
-        } else {
-            ColumnOutput::new(&mut batch)
-        };
-        let Ok(progress) = reader.read(bytes, codecs, &mut output, BATCH_ROWS) else {
-            return ReadOutcome::Err;
+        let (progress, out_row_count, out_null_count, anc_nulls) = {
+            let mut ancestors = make_ancestors(thresholds, &mut accum.anc_bufs);
+            let mut output = ColumnOutput::new(&mut batch);
+            if nullable {
+                output = output.with_validity(&mut accum.validity_buf);
+            }
+            let mut output = output.with_ancestors(&mut ancestors);
+            let Ok(progress) = reader.read(bytes, codecs, &mut output, BATCH_ROWS) else {
+                return ReadOutcome::Err;
+            };
+            let anc_nulls: Vec<usize> = output
+                .ancestors()
+                .iter()
+                .map(|anc| anc.null_count() as usize)
+                .collect();
+            (progress, output.row_count(), output.null_count(), anc_nulls)
         };
         let rows = progress.row_count() as usize;
         let nulls = progress.null_count() as usize;
-        assert_eq!(output.row_count(), progress.row_count());
-        assert_eq!(output.null_count(), progress.null_count());
+        assert_eq!(out_row_count, progress.row_count());
+        assert_eq!(out_null_count, progress.null_count());
         out_bytes.extend_from_slice(&batch[..rows * width]);
-        if nullable {
-            append_validity(&mut out_validity, &validity_buf, rows, nulls);
-        } else {
-            assert_eq!(nulls, 0);
-            out_validity.resize(out_validity.len() + rows, true);
-        }
-        out_nulls += nulls;
+        accum.append(rows, nulls, &anc_nulls);
         match progress.stopped() {
             Stopped::Done => {}
             Stopped::ChunkEnd => {
-                assert_eq!(out_validity.len(), total_rows);
-                return ReadOutcome::Ok(DecodedColumn {
-                    row_count: out_validity.len(),
-                    null_count: out_nulls,
-                    validity: out_validity,
-                    values: DecodedValues::Fixed {
-                        width,
-                        bytes: out_bytes,
+                assert_eq!(accum.out_validity.len(), total_rows);
+                return ReadOutcome::Ok(
+                    DecodedColumn {
+                        row_count: accum.out_validity.len(),
+                        null_count: accum.out_nulls,
+                        validity: accum.out_validity,
+                        values: DecodedValues::Fixed {
+                            width,
+                            bytes: out_bytes,
+                        },
                     },
-                });
+                    accum.out_ancestors,
+                );
             }
             Stopped::MissingBytes { .. } | Stopped::OutputFull { .. } => {
                 return ReadOutcome::Err;
@@ -213,6 +296,7 @@ fn parkay_read_byte_array(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
     skip_count: u32,
+    thresholds: &[u8],
 ) -> ReadOutcome {
     let nullable = chunk.definition_level_max() > 0;
     let total_rows = rows_after_skip(chunk, skip_count);
@@ -220,38 +304,45 @@ fn parkay_read_byte_array(
         return ReadOutcome::Err;
     }
 
+    let bitmap_len = (BATCH_ROWS as usize).div_ceil(8);
     let mut values_buf = vec![0xDE_u8; 1024];
     let mut offsets_buf = vec![0xAA_u8; (BATCH_ROWS as usize + 1) * 4];
-    let mut validity_buf = vec![
-        0xAA_u8;
-        if nullable {
-            (BATCH_ROWS as usize).div_ceil(8)
-        } else {
-            0
-        }
-    ];
-
+    let mut accum = ValidityAccum::new(nullable, bitmap_len, total_rows, thresholds);
     let mut out_values = Vec::new();
     let mut out_offsets = Vec::with_capacity(total_rows + 1);
     out_offsets.push(0_i32);
-    let mut out_validity = Vec::with_capacity(total_rows);
-    let mut out_nulls = 0usize;
 
     loop {
-        let mut output = ColumnOutput::new(&mut values_buf).with_offsets(&mut offsets_buf);
-        if nullable {
-            output = output.with_validity(&mut validity_buf);
-        }
-        let Ok(progress) = reader.read(bytes, codecs, &mut output, BATCH_ROWS) else {
-            return ReadOutcome::Err;
+        let (progress, out_row_count, out_null_count, values_size, anc_nulls) = {
+            let mut ancestors = make_ancestors(thresholds, &mut accum.anc_bufs);
+            let mut output = ColumnOutput::new(&mut values_buf).with_offsets(&mut offsets_buf);
+            if nullable {
+                output = output.with_validity(&mut accum.validity_buf);
+            }
+            let mut output = output.with_ancestors(&mut ancestors);
+            let Ok(progress) = reader.read(bytes, codecs, &mut output, BATCH_ROWS) else {
+                return ReadOutcome::Err;
+            };
+            let anc_nulls: Vec<usize> = output
+                .ancestors()
+                .iter()
+                .map(|anc| anc.null_count() as usize)
+                .collect();
+            (
+                progress,
+                output.row_count(),
+                output.null_count(),
+                output.values_size(),
+                anc_nulls,
+            )
         };
         let rows = progress.row_count() as usize;
         let nulls = progress.null_count() as usize;
-        let Ok(written_bytes) = usize::try_from(output.values_size()) else {
+        let Ok(written_bytes) = usize::try_from(values_size) else {
             return ReadOutcome::SkippedBudget;
         };
-        assert_eq!(output.row_count(), progress.row_count());
-        assert_eq!(output.null_count(), progress.null_count());
+        assert_eq!(out_row_count, progress.row_count());
+        assert_eq!(out_null_count, progress.null_count());
 
         if rows > 0 {
             let Some(base) = i32::try_from(out_values.len()).ok() else {
@@ -261,38 +352,30 @@ fn parkay_read_byte_array(
                 return ReadOutcome::SkippedBudget;
             }
             out_values.extend_from_slice(&values_buf[..written_bytes]);
-            let mut prev = 0_i32;
-            for r in 0..rows {
-                let start = i32::from_le_bytes(offsets_buf[r * 4..(r + 1) * 4].try_into().unwrap());
-                let end =
-                    i32::from_le_bytes(offsets_buf[(r + 1) * 4..(r + 2) * 4].try_into().unwrap());
-                assert!(start == prev && end >= start);
-                prev = end;
-                out_offsets.push(base + end);
+            append_byte_array_offsets(&mut out_offsets, &offsets_buf, rows, base, written_bytes);
+            accum.append(rows, nulls, &anc_nulls);
+        } else {
+            for expected_anc_nulls in anc_nulls {
+                assert_eq!(expected_anc_nulls, 0);
             }
-            assert_eq!(usize::try_from(prev).unwrap(), written_bytes);
-            if nullable {
-                append_validity(&mut out_validity, &validity_buf, rows, nulls);
-            } else {
-                assert_eq!(nulls, 0);
-                out_validity.resize(out_validity.len() + rows, true);
-            }
-            out_nulls += nulls;
         }
 
         match progress.stopped() {
             Stopped::Done => {}
             Stopped::ChunkEnd => {
-                assert_eq!(out_validity.len(), total_rows);
-                return ReadOutcome::Ok(DecodedColumn {
-                    row_count: out_validity.len(),
-                    null_count: out_nulls,
-                    validity: out_validity,
-                    values: DecodedValues::ByteArray {
-                        values: out_values,
-                        offsets: out_offsets,
+                assert_eq!(accum.out_validity.len(), total_rows);
+                return ReadOutcome::Ok(
+                    DecodedColumn {
+                        row_count: accum.out_validity.len(),
+                        null_count: accum.out_nulls,
+                        validity: accum.out_validity,
+                        values: DecodedValues::ByteArray {
+                            values: out_values,
+                            offsets: out_offsets,
+                        },
                     },
-                });
+                    accum.out_ancestors,
+                );
             }
             Stopped::OutputFull { needed } => {
                 if rows == 0 {
@@ -318,6 +401,7 @@ fn parkay_read_bitmap(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
     skip_count: u32,
+    thresholds: &[u8],
 ) -> ReadOutcome {
     const APPENDED_ROWS: [u32; 4] = [1, 7, 65, 13];
     let nullable = chunk.definition_level_max() > 0;
@@ -327,51 +411,61 @@ fn parkay_read_bitmap(
     }
     // One batch of `BATCH_ROWS`, then appended rows, then the next batch.
     let capacity = BATCH_ROWS as usize + APPENDED_ROWS.iter().sum::<u32>() as usize;
-    let mut values_buf = vec![0xDE_u8; capacity.div_ceil(8)];
-    let mut validity_buf = vec![0xAA_u8; if nullable { capacity.div_ceil(8) } else { 0 }];
+    let bitmap_len = capacity.div_ceil(8);
+    let mut values_buf = vec![0xDE_u8; bitmap_len];
+    let mut accum = ValidityAccum::new(nullable, bitmap_len, total_rows, thresholds);
     let mut out_bits = Vec::with_capacity(total_rows);
-    let mut out_validity = Vec::with_capacity(total_rows);
-    let mut out_nulls = 0usize;
 
     loop {
-        let mut output = ColumnOutput::new(&mut values_buf);
-        if nullable {
-            output = output.with_validity(&mut validity_buf);
-        }
-        let mut stopped = Stopped::Done;
-        for row_count in std::iter::once(BATCH_ROWS).chain(APPENDED_ROWS) {
-            let Ok(progress) = reader.read(bytes, codecs, &mut output, row_count) else {
-                return ReadOutcome::Err;
-            };
-            stopped = progress.stopped();
-            if stopped != Stopped::Done {
-                break;
+        let (stopped, rows, nulls, values_size, anc_nulls) = {
+            let mut ancestors = make_ancestors(thresholds, &mut accum.anc_bufs);
+            let mut output = ColumnOutput::new(&mut values_buf);
+            if nullable {
+                output = output.with_validity(&mut accum.validity_buf);
             }
-        }
-        let rows = output.row_count() as usize;
-        let nulls = output.null_count() as usize;
-        assert_eq!(output.values_size(), rows.div_ceil(8) as u64);
-        if nullable {
-            append_validity(&mut out_validity, &validity_buf, rows, nulls);
-        } else {
-            assert_eq!(nulls, 0);
-            out_validity.resize(out_validity.len() + rows, true);
-        }
+            let mut output = output.with_ancestors(&mut ancestors);
+            let mut stopped = Stopped::Done;
+            for row_count in std::iter::once(BATCH_ROWS).chain(APPENDED_ROWS) {
+                let Ok(progress) = reader.read(bytes, codecs, &mut output, row_count) else {
+                    return ReadOutcome::Err;
+                };
+                stopped = progress.stopped();
+                if stopped != Stopped::Done {
+                    break;
+                }
+            }
+            let anc_nulls: Vec<usize> = output
+                .ancestors()
+                .iter()
+                .map(|anc| anc.null_count() as usize)
+                .collect();
+            (
+                stopped,
+                output.row_count() as usize,
+                output.null_count() as usize,
+                output.values_size(),
+                anc_nulls,
+            )
+        };
+        assert_eq!(values_size, rows.div_ceil(8) as u64);
+        accum.append(rows, nulls, &anc_nulls);
         let row_start = out_bits.len();
         for row in 0..rows {
-            out_bits.push(out_validity[row_start + row] && read_bit(&values_buf, row));
+            out_bits.push(accum.out_validity[row_start + row] && read_bit(&values_buf, row));
         }
-        out_nulls += nulls;
         match stopped {
             Stopped::Done => {}
             Stopped::ChunkEnd => {
-                assert_eq!(out_validity.len(), total_rows);
-                return ReadOutcome::Ok(DecodedColumn {
-                    row_count: out_validity.len(),
-                    null_count: out_nulls,
-                    validity: out_validity,
-                    values: DecodedValues::Bits { bits: out_bits },
-                });
+                assert_eq!(accum.out_validity.len(), total_rows);
+                return ReadOutcome::Ok(
+                    DecodedColumn {
+                        row_count: accum.out_validity.len(),
+                        null_count: accum.out_nulls,
+                        validity: accum.out_validity,
+                        values: DecodedValues::Bits { bits: out_bits },
+                    },
+                    accum.out_ancestors,
+                );
             }
             Stopped::MissingBytes { .. } | Stopped::OutputFull { .. } => {
                 return ReadOutcome::Err;
@@ -388,15 +482,16 @@ fn parkay_read_materialized(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
     skip_count: u32,
+    thresholds: &[u8],
 ) -> ReadOutcome {
     match chunk.values_layout() {
         ValuesLayout::Fixed { .. } => {
-            parkay_read_fixed(bytes, chunk, limits, reader, codecs, skip_count)
+            parkay_read_fixed(bytes, chunk, limits, reader, codecs, skip_count, thresholds)
         }
         ValuesLayout::Bitmap => {
-            parkay_read_bitmap(bytes, chunk, limits, reader, codecs, skip_count)
+            parkay_read_bitmap(bytes, chunk, limits, reader, codecs, skip_count, thresholds)
         }
-        _ => parkay_read_byte_array(bytes, chunk, limits, reader, codecs, skip_count),
+        _ => parkay_read_byte_array(bytes, chunk, limits, reader, codecs, skip_count, thresholds),
     }
 }
 
@@ -634,15 +729,18 @@ fn parkay_read_dictionary_codes(
 
 fn arrow_read_fixed<T: DataType>(
     reader: ArrowColumnReader,
-    nullable: bool,
+    def_max: u8,
     width: usize,
     expected_rows: usize,
-) -> Option<DecodedColumn> {
+) -> Option<(DecodedColumn, Vec<i16>)> {
+    let nullable = def_max > 0;
+    let present_level = i16::from(def_max);
     let mut typed = get_typed_column_reader::<T>(reader);
     let mut vals = Vec::new();
     let mut def_levels = Vec::new();
     let mut out_bytes = Vec::with_capacity(expected_rows * width);
     let mut out_validity = Vec::with_capacity(expected_rows);
+    let mut out_def_levels = Vec::with_capacity(if nullable { expected_rows } else { 0 });
     let mut out_nulls = 0usize;
     let mut empty_pages = 0usize;
 
@@ -669,9 +767,10 @@ fn arrow_read_fixed<T: DataType>(
         }
         empty_pages = 0;
         if nullable {
+            out_def_levels.extend_from_slice(&def_levels[..levels_read]);
             let mut v_idx = 0usize;
             for &dl in &def_levels[..levels_read] {
-                if dl == 1 {
+                if dl == present_level {
                     let raw = vals.get(v_idx)?.as_bytes();
                     out_bytes.extend_from_slice(raw);
                     out_validity.push(true);
@@ -693,22 +792,27 @@ fn arrow_read_fixed<T: DataType>(
         }
     }
 
-    Some(DecodedColumn {
-        row_count: out_validity.len(),
-        null_count: out_nulls,
-        validity: out_validity,
-        values: DecodedValues::Fixed {
-            width,
-            bytes: out_bytes,
+    Some((
+        DecodedColumn {
+            row_count: out_validity.len(),
+            null_count: out_nulls,
+            validity: out_validity,
+            values: DecodedValues::Fixed {
+                width,
+                bytes: out_bytes,
+            },
         },
-    })
+        out_def_levels,
+    ))
 }
 
 fn arrow_read_byte_array(
     reader: ArrowColumnReader,
-    nullable: bool,
+    def_max: u8,
     expected_rows: usize,
-) -> Option<DecodedColumn> {
+) -> Option<(DecodedColumn, Vec<i16>)> {
+    let nullable = def_max > 0;
+    let present_level = i16::from(def_max);
     let mut typed = get_typed_column_reader::<ByteArrayType>(reader);
     let mut vals = Vec::new();
     let mut def_levels = Vec::new();
@@ -716,6 +820,7 @@ fn arrow_read_byte_array(
     let mut out_offsets = Vec::with_capacity(expected_rows + 1);
     out_offsets.push(0_i32);
     let mut out_validity = Vec::with_capacity(expected_rows);
+    let mut out_def_levels = Vec::with_capacity(if nullable { expected_rows } else { 0 });
     let mut out_nulls = 0usize;
     let mut empty_pages = 0usize;
 
@@ -742,9 +847,10 @@ fn arrow_read_byte_array(
         }
         empty_pages = 0;
         if nullable {
+            out_def_levels.extend_from_slice(&def_levels[..levels_read]);
             let mut v_idx = 0usize;
             for &dl in &def_levels[..levels_read] {
-                if dl == 1 {
+                if dl == present_level {
                     let s = vals.get(v_idx)?.data();
                     if out_values.len().saturating_add(s.len()) > MAX_BYTES_OUT {
                         return None;
@@ -774,27 +880,33 @@ fn arrow_read_byte_array(
         }
     }
 
-    Some(DecodedColumn {
-        row_count: out_validity.len(),
-        null_count: out_nulls,
-        validity: out_validity,
-        values: DecodedValues::ByteArray {
-            values: out_values,
-            offsets: out_offsets,
+    Some((
+        DecodedColumn {
+            row_count: out_validity.len(),
+            null_count: out_nulls,
+            validity: out_validity,
+            values: DecodedValues::ByteArray {
+                values: out_values,
+                offsets: out_offsets,
+            },
         },
-    })
+        out_def_levels,
+    ))
 }
 
 fn arrow_read_bits(
     reader: ArrowColumnReader,
-    nullable: bool,
+    def_max: u8,
     expected_rows: usize,
-) -> Option<DecodedColumn> {
+) -> Option<(DecodedColumn, Vec<i16>)> {
+    let nullable = def_max > 0;
+    let present_level = i16::from(def_max);
     let mut typed = get_typed_column_reader::<BoolType>(reader);
     let mut vals = Vec::new();
     let mut def_levels = Vec::new();
     let mut out_bits = Vec::with_capacity(expected_rows);
     let mut out_validity = Vec::with_capacity(expected_rows);
+    let mut out_def_levels = Vec::with_capacity(if nullable { expected_rows } else { 0 });
     let mut out_nulls = 0usize;
     let mut empty_pages = 0usize;
 
@@ -820,9 +932,10 @@ fn arrow_read_bits(
         }
         empty_pages = 0;
         if nullable {
+            out_def_levels.extend_from_slice(&def_levels[..levels_read]);
             let mut v_idx = 0usize;
             for &dl in &def_levels[..levels_read] {
-                if dl == 1 {
+                if dl == present_level {
                     out_bits.push(*vals.get(v_idx)?);
                     out_validity.push(true);
                     v_idx += 1;
@@ -841,12 +954,15 @@ fn arrow_read_bits(
         }
     }
 
-    Some(DecodedColumn {
-        row_count: out_validity.len(),
-        null_count: out_nulls,
-        validity: out_validity,
-        values: DecodedValues::Bits { bits: out_bits },
-    })
+    Some((
+        DecodedColumn {
+            row_count: out_validity.len(),
+            null_count: out_nulls,
+            validity: out_validity,
+            values: DecodedValues::Bits { bits: out_bits },
+        },
+        out_def_levels,
+    ))
 }
 
 fn arrow_read_column(
@@ -855,40 +971,42 @@ fn arrow_read_column(
     col: usize,
     chunk: &Chunk,
     column: &ColumnFacts,
-) -> Option<DecodedColumn> {
+) -> Option<(DecodedColumn, Vec<i16>)> {
     let rg_reader = arrow.get_row_group(rg).ok()?;
     let col_reader = rg_reader.get_column_reader(col).ok()?;
-    let nullable = chunk.definition_level_max() > 0;
+    let def_max = chunk.definition_level_max();
     let rows = usize::try_from(chunk.value_count()).ok()?;
     let output_size = value_size(chunk);
     match (chunk.physical_type(), column.is_decimal) {
-        (PhysicalType::Boolean, _) => arrow_read_bits(col_reader, nullable, rows),
-        (PhysicalType::Int32, _) => arrow_read_fixed::<Int32Type>(col_reader, nullable, 4, rows),
-        (PhysicalType::Int64, _) => arrow_read_fixed::<Int64Type>(col_reader, nullable, 8, rows),
-        (PhysicalType::Float, _) => arrow_read_fixed::<FloatType>(col_reader, nullable, 4, rows),
-        (PhysicalType::Double, _) => arrow_read_fixed::<DoubleType>(col_reader, nullable, 8, rows),
-        (PhysicalType::ByteArray, false) => arrow_read_byte_array(col_reader, nullable, rows),
+        (PhysicalType::Boolean, _) => arrow_read_bits(col_reader, def_max, rows),
+        (PhysicalType::Int32, _) => arrow_read_fixed::<Int32Type>(col_reader, def_max, 4, rows),
+        (PhysicalType::Int64, _) => arrow_read_fixed::<Int64Type>(col_reader, def_max, 8, rows),
+        (PhysicalType::Float, _) => arrow_read_fixed::<FloatType>(col_reader, def_max, 4, rows),
+        (PhysicalType::Double, _) => arrow_read_fixed::<DoubleType>(col_reader, def_max, 8, rows),
+        (PhysicalType::ByteArray, false) => arrow_read_byte_array(col_reader, def_max, rows),
         (PhysicalType::ByteArray, true) => {
-            let stored = arrow_read_byte_array(col_reader, nullable, rows)?;
-            convert_rows(stored, output_size?, |value| {
+            let (stored, defs) = arrow_read_byte_array(col_reader, def_max, rows)?;
+            let converted = convert_rows(stored, output_size?, |value| {
                 arrow_decimal(value, output_size?)
-            })
+            })?;
+            Some((converted, defs))
         }
         (PhysicalType::FixedLenByteArray, false) => {
             let width = output_size?;
-            arrow_read_fixed::<FixedLenByteArrayType>(col_reader, nullable, width, rows)
+            arrow_read_fixed::<FixedLenByteArrayType>(col_reader, def_max, width, rows)
         }
         (PhysicalType::FixedLenByteArray, true) => {
             let width = usize::try_from(column.type_length?).ok()?;
-            let stored =
-                arrow_read_fixed::<FixedLenByteArrayType>(col_reader, nullable, width, rows)?;
-            convert_rows(stored, output_size?, |value| {
+            let (stored, defs) =
+                arrow_read_fixed::<FixedLenByteArrayType>(col_reader, def_max, width, rows)?;
+            let converted = convert_rows(stored, output_size?, |value| {
                 arrow_decimal(value, output_size?)
-            })
+            })?;
+            Some((converted, defs))
         }
         (PhysicalType::Int96, _) => {
-            let stored = arrow_read_fixed::<Int96Type>(col_reader, nullable, 12, rows)?;
-            convert_rows(stored, 8, |value| {
+            let (stored, defs) = arrow_read_fixed::<Int96Type>(col_reader, def_max, 12, rows)?;
+            let converted = convert_rows(stored, 8, |value| {
                 let words: Vec<u32> = value
                     .as_chunks::<4>()
                     .0
@@ -898,7 +1016,8 @@ fn arrow_read_column(
                 let mut int96 = Int96::new();
                 int96.set_data(words[0], words[1], words[2]);
                 Some(int96.to_nanos().to_le_bytes().to_vec())
-            })
+            })?;
+            Some((converted, defs))
         }
     }
 }
@@ -1091,6 +1210,16 @@ fn chunk_pages_arrow_comparable(fetched: &[u8], nullable: bool, validity: &[bool
     true
 }
 
+type DecodedEntry = (
+    usize,
+    usize,
+    Chunk,
+    ColumnFacts,
+    DecodedColumn,
+    Vec<u8>,
+    Vec<Vec<bool>>,
+);
+
 fuzz_target!(|data: &[u8]| {
     if data.len() > MAX_INPUT_BYTES {
         return;
@@ -1123,7 +1252,7 @@ fuzz_target!(|data: &[u8]| {
 
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
-    let mut decoded_chunks: Vec<(usize, usize, Chunk, ColumnFacts, DecodedColumn)> = Vec::new();
+    let mut decoded_chunks: Vec<DecodedEntry> = Vec::new();
 
     for rg in 0..rg_count {
         for col in 0..col_count {
@@ -1154,17 +1283,45 @@ fuzz_target!(|data: &[u8]| {
                 continue;
             }
 
-            let mat = parkay_read_materialized(bytes, &chunk, &limits, &mut reader, &mut codecs, 0);
+            let mat =
+                parkay_read_materialized(bytes, &chunk, &limits, &mut reader, &mut codecs, 0, &[]);
             let skip_res = parkay_skip_all(bytes, &chunk, &limits, &mut reader);
 
-            if let ReadOutcome::Ok(decoded) = mat {
+            if let ReadOutcome::Ok(decoded, _) = mat {
                 assert_eq!(
                     skip_res,
                     Some(chunk.value_count()),
                     "skip must succeed with full value_count whenever read succeeded"
                 );
+                let thresholds = ancestor_thresholds(chunk.definition_level_max());
+                let parkay_ancestors = if thresholds.is_empty() {
+                    Vec::new()
+                } else {
+                    match parkay_read_materialized(
+                        bytes,
+                        &chunk,
+                        &limits,
+                        &mut reader,
+                        &mut codecs,
+                        0,
+                        &thresholds,
+                    ) {
+                        ReadOutcome::Ok(with_anc, anc_bits) => {
+                            assert_columns_equal(
+                                &decoded,
+                                &with_anc,
+                                "read vs read with ancestors",
+                            );
+                            anc_bits
+                        }
+                        ReadOutcome::SkippedBudget => Vec::new(),
+                        ReadOutcome::Err => {
+                            panic!("read with ancestors failed where read succeeded")
+                        }
+                    }
+                };
                 // A skip into the chunk, mostly inside a page, then a read of the rest: the
-                // rows the whole read got from there on. The count varies with the input.
+                // rows (and ancestor bitmaps) the whole read got from there on.
                 if decoded.row_count > 1 {
                     let skip_count = data.len() % decoded.row_count;
                     let skip_count_u32 = u32::try_from(skip_count).unwrap();
@@ -1175,13 +1332,27 @@ fuzz_target!(|data: &[u8]| {
                         &mut reader,
                         &mut codecs,
                         skip_count_u32,
+                        if parkay_ancestors.is_empty() {
+                            &[]
+                        } else {
+                            &thresholds
+                        },
                     );
                     match rest {
-                        ReadOutcome::Ok(rest) => assert_columns_equal(
-                            &rows_from(&decoded, skip_count),
-                            &rest,
-                            "read vs skip then read",
-                        ),
+                        ReadOutcome::Ok(rest, rest_anc) => {
+                            assert_columns_equal(
+                                &rows_from(&decoded, skip_count),
+                                &rest,
+                                "read vs skip then read",
+                            );
+                            for (full, partial) in parkay_ancestors.iter().zip(rest_anc.iter()) {
+                                assert_eq!(
+                                    &full[skip_count..],
+                                    partial.as_slice(),
+                                    "read with ancestors vs skip then read with ancestors"
+                                );
+                            }
+                        }
                         ReadOutcome::SkippedBudget => {}
                         ReadOutcome::Err => {
                             panic!("a skip then read failed where a whole read succeeded")
@@ -1203,7 +1374,15 @@ fuzz_target!(|data: &[u8]| {
                     is_decimal: matches!(node.logical_type(), Some(LogicalType::Decimal { .. })),
                     type_length: node.type_length(),
                 };
-                decoded_chunks.push((rg as usize, col as usize, chunk, facts, decoded));
+                decoded_chunks.push((
+                    rg as usize,
+                    col as usize,
+                    chunk,
+                    facts,
+                    decoded,
+                    thresholds,
+                    parkay_ancestors,
+                ));
             }
         }
     }
@@ -1224,7 +1403,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(arrow) = SerializedFileReader::new(Bytes::copy_from_slice(data)) else {
         return;
     };
-    for (rg, col, chunk, facts, parkay_col) in &decoded_chunks {
+    for (rg, col, chunk, facts, parkay_col, thresholds, parkay_ancestors) in &decoded_chunks {
         let range = chunk.byte_range();
         let (Ok(start), Ok(end)) = (usize::try_from(range.start), usize::try_from(range.end))
         else {
@@ -1261,8 +1440,20 @@ fuzz_target!(|data: &[u8]| {
             Some(range.start),
             "parkay and arrow-rs start the chunk at different bytes"
         );
-        if let Some(arrow_col) = arrow_read_column(&arrow, *rg, *col, chunk, facts) {
+        if let Some((arrow_col, arrow_defs)) = arrow_read_column(&arrow, *rg, *col, chunk, facts) {
             assert_columns_equal(parkay_col, &arrow_col, "parkay vs arrow-rs");
+            if !parkay_ancestors.is_empty() && arrow_defs.len() == parkay_col.row_count {
+                for (&threshold, got) in thresholds.iter().zip(parkay_ancestors.iter()) {
+                    let want: Vec<bool> = arrow_defs
+                        .iter()
+                        .map(|&dl| dl >= i16::from(threshold))
+                        .collect();
+                    assert_eq!(
+                        got, &want,
+                        "parkay vs arrow-rs ancestor validity (threshold {threshold})"
+                    );
+                }
+            }
         }
     }
 });

@@ -674,7 +674,7 @@ pub(crate) enum DecimalByteArrayError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unsupported {
-    /// A column inside a repeated or nested optional group.
+    /// A column inside a repeated group.
     Nested,
     /// A physical type.
     PhysicalType(PhysicalType),
@@ -924,6 +924,37 @@ pub enum ReadError {
         needed: u64,
         /// Bytes the validity buffer holds.
         found: u64,
+    },
+    /// An [`AncestorValidity`](crate::column::AncestorValidity) bitmap cannot hold the
+    /// rows asked for.
+    #[error(
+        "ancestor validity buffer {index} (threshold {threshold}) holds {found} bytes, \
+         and the rows asked for need {needed}"
+    )]
+    AncestorValidityTooSmall {
+        /// Index of the undersized entry in the caller's ancestor slice.
+        index: u32,
+        /// The ancestor entry's definition-level threshold.
+        threshold: u8,
+        /// Bytes the bitmap must hold for the rows already in it and the rows asked for
+        /// (`rows.div_ceil(8)`).
+        needed: u64,
+        /// Bytes the bitmap holds.
+        found: u64,
+    },
+    /// An [`AncestorValidity`](crate::column::AncestorValidity) threshold is `0` or
+    /// exceeds the chunk's maximum definition level.
+    #[error(
+        "ancestor validity entry {index} has threshold {threshold}, invalid for definition \
+         level maximum {max}"
+    )]
+    InvalidAncestorThreshold {
+        /// Index of the invalid entry in the caller's ancestor slice.
+        index: u32,
+        /// The invalid threshold supplied by the caller.
+        threshold: u8,
+        /// The chunk's maximum definition level.
+        max: u8,
     },
     /// [`ColumnReader::read_dictionary`](crate::column::ColumnReader::read_dictionary) was
     /// called on a chunk that is not being read as dictionary codes.

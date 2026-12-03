@@ -93,13 +93,13 @@ fn write_repeated_words(dst: &mut [u8], dst_byte: usize, full_words: usize, fill
     dst[dst_byte..dst_byte + full_words * 8].fill(fill_byte);
 }
 
-/// 64-bit register accumulator for streaming bits into an Arrow validity bitmap.
+/// Borrow-free 64-bit register accumulator state for streaming bits into an Arrow bitmap.
 ///
-/// Packs alternating repeated runs and bit-packed slices into aligned 64-bit stores
-/// without intermediate flush/seek round-trips; only the whole words inside a repeated
-/// run are a `memset`.
-pub(crate) struct BitWriter<'a> {
-    dst: &'a mut [u8],
+/// Separating the accumulator state from `&mut [u8]` lets callers keep a small stack array
+/// of cursors across a batch (one per optional ancestor bitmap) without heap allocation or
+/// per-block `BitWriter::new`/`finish` round-trips.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BitCursor {
     dst_byte: usize,
     /// Pending bits in `[0..acc_bits)`, with all bits `>= acc_bits` guaranteed zero.
     acc: u64,
@@ -107,10 +107,11 @@ pub(crate) struct BitWriter<'a> {
     acc_bits: u32,
 }
 
-impl<'a> BitWriter<'a> {
-    /// Creates a writer positioned at `dst_bit_offset` in `dst`, preserving any existing
+impl BitCursor {
+    /// Creates a cursor positioned at `dst_bit_offset` in `dst`, preserving any existing
     /// bits below `dst_bit_offset` in the initial byte.
-    pub(crate) fn new(dst: &'a mut [u8], dst_bit_offset: usize) -> Self {
+    #[inline]
+    pub(crate) fn new(dst: &[u8], dst_bit_offset: usize) -> Self {
         let dst_byte = dst_bit_offset >> 3;
         let sub = dst_bit_offset & 7;
         let acc = if sub == 0 {
@@ -119,7 +120,6 @@ impl<'a> BitWriter<'a> {
             u64::from(dst[dst_byte] & ((1_u8 << sub) - 1))
         };
         Self {
-            dst,
             dst_byte,
             acc,
             acc_bits: u32::try_from(sub).unwrap_or(0),
@@ -127,13 +127,15 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Writes the full 64-bit accumulator to `dst` and advances `dst_byte` by 8.
-    fn flush_word(&mut self) {
-        self.dst[self.dst_byte..self.dst_byte + 8].copy_from_slice(&self.acc.to_le_bytes());
+    #[inline]
+    fn flush_word(&mut self, dst: &mut [u8]) {
+        dst[self.dst_byte..self.dst_byte + 8].copy_from_slice(&self.acc.to_le_bytes());
         self.dst_byte += 8;
     }
 
-    /// Appends `count` copies of `value` (`true` -> `1`, `false` -> `0`).
-    pub(crate) fn push_repeated(&mut self, value: bool, count: u32) {
+    /// Appends `count` copies of `value` (`true` -> `1`, `false` -> `0`) into `dst`.
+    #[inline]
+    pub(crate) fn push_repeated(&mut self, dst: &mut [u8], value: bool, count: u32) {
         let space = 64 - self.acc_bits;
         if count < space {
             if value {
@@ -145,12 +147,12 @@ impl<'a> BitWriter<'a> {
         if value {
             self.acc |= u64::MAX << self.acc_bits;
         }
-        self.flush_word();
+        self.flush_word(dst);
         let rem = count - space;
         let full_words = (rem >> 6) as usize;
         if full_words > 0 {
             let fill_byte = if value { 0xFF } else { 0x00 };
-            write_repeated_words(self.dst, self.dst_byte, full_words, fill_byte);
+            write_repeated_words(dst, self.dst_byte, full_words, fill_byte);
             self.dst_byte += full_words * 8;
         }
         let tail = rem & 63;
@@ -159,16 +161,16 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Appends `count` (`1..=64`) right-aligned bits from `bits` (bits at and above
-    /// `count` must be zero).
+    /// `count` must be zero) into `dst`.
     #[inline]
-    pub(crate) fn push_word(&mut self, bits: u64, count: u32) {
+    pub(crate) fn push_word(&mut self, dst: &mut [u8], bits: u64, count: u32) {
         debug_assert!((1..=64).contains(&count));
         debug_assert_eq!(bits.checked_shr(count).unwrap_or(0), 0);
 
         self.acc |= bits << self.acc_bits;
         let total = self.acc_bits + count;
         if total >= 64 {
-            self.flush_word();
+            self.flush_word(dst);
             // The bits of `bits` that did not fit above the old `acc_bits`; none when
             // the accumulator was empty, where the shift would be by 64.
             self.acc = bits.checked_shr(64 - self.acc_bits).unwrap_or(0);
@@ -178,6 +180,52 @@ impl<'a> BitWriter<'a> {
         }
     }
 
+    /// Flushes any remaining pending bits to `dst`, clearing unused high bits in the
+    /// final partial byte.
+    #[inline]
+    pub(crate) fn finish(mut self, dst: &mut [u8]) {
+        while self.acc_bits >= 8 {
+            dst[self.dst_byte] = (self.acc & 0xFF) as u8;
+            self.dst_byte += 1;
+            self.acc >>= 8;
+            self.acc_bits -= 8;
+        }
+        if self.acc_bits > 0 {
+            dst[self.dst_byte] = (self.acc & 0xFF) as u8;
+        }
+    }
+}
+
+/// 64-bit register accumulator for streaming bits into an Arrow validity bitmap.
+///
+/// Packs alternating repeated runs and bit-packed slices into aligned 64-bit stores
+/// without intermediate flush/seek round-trips; only the whole words inside a repeated
+/// run are a `memset`.
+pub(crate) struct BitWriter<'a> {
+    dst: &'a mut [u8],
+    cursor: BitCursor,
+}
+
+impl<'a> BitWriter<'a> {
+    /// Creates a writer positioned at `dst_bit_offset` in `dst`, preserving any existing
+    /// bits below `dst_bit_offset` in the initial byte.
+    pub(crate) fn new(dst: &'a mut [u8], dst_bit_offset: usize) -> Self {
+        let cursor = BitCursor::new(dst, dst_bit_offset);
+        Self { dst, cursor }
+    }
+
+    /// Appends `count` copies of `value` (`true` -> `1`, `false` -> `0`).
+    pub(crate) fn push_repeated(&mut self, value: bool, count: u32) {
+        self.cursor.push_repeated(self.dst, value, count);
+    }
+
+    /// Appends `count` (`1..=64`) right-aligned bits from `bits` (bits at and above
+    /// `count` must be zero).
+    #[inline]
+    pub(crate) fn push_word(&mut self, bits: u64, count: u32) {
+        self.cursor.push_word(self.dst, bits, count);
+    }
+
     /// Streams whole bytes into the accumulator, returning the number of set (`1`) bits
     /// when `COUNT_ONES` (and `0` otherwise).
     fn push_bytes<const COUNT_ONES: bool>(&mut self, bytes: &[u8]) -> u32 {
@@ -185,9 +233,9 @@ impl<'a> BitWriter<'a> {
         let (chunks, remainder) = bytes.as_chunks::<8>();
         if !chunks.is_empty() {
             let byte_count = chunks.len() * 8;
-            let (dst_words, _) =
-                self.dst[self.dst_byte..self.dst_byte + byte_count].as_chunks_mut::<8>();
-            if self.acc_bits == 0 {
+            let (dst_words, _) = self.dst[self.cursor.dst_byte..self.cursor.dst_byte + byte_count]
+                .as_chunks_mut::<8>();
+            if self.cursor.acc_bits == 0 {
                 for (src_word, dst_word) in chunks.iter().zip(dst_words.iter_mut()) {
                     *dst_word = *src_word;
                     if COUNT_ONES {
@@ -195,13 +243,13 @@ impl<'a> BitWriter<'a> {
                     }
                 }
             } else {
-                let shift = self.acc_bits;
+                let shift = self.cursor.acc_bits;
                 let inv_shift = 64 - shift;
                 // Each word after the first is made from two source words loaded afresh,
                 // not from a value carried from the word before, so the loop has no
                 // dependency from one pass to the next and vectorizes.
                 let first = u64::from_le_bytes(chunks[0]);
-                dst_words[0] = (self.acc | (first << shift)).to_le_bytes();
+                dst_words[0] = (self.cursor.acc | (first << shift)).to_le_bytes();
                 if COUNT_ONES {
                     ones += first.count_ones();
                 }
@@ -213,9 +261,9 @@ impl<'a> BitWriter<'a> {
                         ones += high.count_ones();
                     }
                 }
-                self.acc = u64::from_le_bytes(chunks[chunks.len() - 1]) >> inv_shift;
+                self.cursor.acc = u64::from_le_bytes(chunks[chunks.len() - 1]) >> inv_shift;
             }
-            self.dst_byte += byte_count;
+            self.cursor.dst_byte += byte_count;
         }
         // The last 0 to 7 bytes go in as one word: a short span (a bit-packed run of
         // levels or values ends with up to 7 bytes) costs one push, not one a byte.
@@ -270,14 +318,10 @@ impl<'a> BitWriter<'a> {
         // registers across the caller's run loop.
         let mut streaming = BitWriter {
             dst: &mut *self.dst,
-            dst_byte: self.dst_byte,
-            acc: self.acc,
-            acc_bits: self.acc_bits,
+            cursor: self.cursor,
         };
         let ones = streaming.push_bits_streaming::<COUNT_ONES>(src, src_bit_offset, bit_count);
-        self.dst_byte = streaming.dst_byte;
-        self.acc = streaming.acc;
-        self.acc_bits = streaming.acc_bits;
+        self.cursor = streaming.cursor;
         ones
     }
 
@@ -332,17 +376,102 @@ impl<'a> BitWriter<'a> {
 
     /// Flushes any remaining pending bits to `dst`, clearing unused high bits in the
     /// final partial byte.
-    pub(crate) fn finish(mut self) {
-        while self.acc_bits >= 8 {
-            self.dst[self.dst_byte] = (self.acc & 0xFF) as u8;
-            self.dst_byte += 1;
-            self.acc >>= 8;
-            self.acc_bits -= 8;
+    pub(crate) fn finish(self) {
+        self.cursor.finish(self.dst);
+    }
+}
+
+/// Writes `count` (`1..=64`) right-aligned bits from `bits` into `dst` starting at
+/// `dst_bit_offset`, preserving bits strictly below `dst_bit_offset` in the first
+/// touched byte and clearing unused high bits in the last partial byte.
+///
+/// # Panics
+///
+/// Panics if `count` is outside `1..=64` or `dst` does not hold
+/// `(dst_bit_offset + count as usize).div_ceil(8)` bytes.
+#[inline]
+pub(crate) fn write_word_bits(dst: &mut [u8], dst_bit_offset: usize, bits: u64, count: u32) {
+    debug_assert!((1..=64).contains(&count));
+    debug_assert!((dst_bit_offset + count as usize).div_ceil(8) <= dst.len());
+    let mut writer = BitWriter::new(dst, dst_bit_offset);
+    writer.push_word(bits, count);
+    writer.finish();
+}
+
+/// Packs 8 unsigned comparisons `chunk[i] >= threshold` into one LSB-first validity byte.
+///
+/// `low_threshold` must be `u64::from(threshold & 0x7F) * 0x0101_0101_0101_0101`, and
+/// `THRESHOLD_HIGH` must equal `threshold >= 128`.
+///
+/// Subtracting `threshold & 0x7F` from `(word | 0x80..80)` stays in `[1, 255]` per lane
+/// (so borrows never cross lanes) and leaves bit 7 set iff `(level & 0x7F) >= (threshold &
+/// 0x7F)`. Combining with bit 7 of `word` (`|` for `threshold < 128`, `&` for `>= 128`)
+/// resolves the full `0..=255` unsigned comparison, and multiplying by `GATHER_MUL` packs
+/// bits `7, 15, ..., 63` into bits `56..64` with zero bit collisions.
+#[inline]
+fn levels_ge_mask_8<const THRESHOLD_HIGH: bool>(chunk: [u8; 8], low_threshold: u64) -> u8 {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const GATHER_MUL: u64 = 0x0002_0408_1020_4081;
+
+    let word = u64::from_le_bytes(chunk);
+    let diff = (word | HIGH_BITS).wrapping_sub(low_threshold);
+    let ge_high = if THRESHOLD_HIGH {
+        (word & diff) & HIGH_BITS
+    } else {
+        (word | diff) & HIGH_BITS
+    };
+    (ge_high.wrapping_mul(GATHER_MUL) >> 56) as u8
+}
+
+/// Packs 64 comparisons `levels[i] >= threshold` into an LSB-first `u64` validity word.
+#[inline]
+pub(crate) fn levels_ge_mask_64(levels: &[u8; 64], threshold: u8) -> u64 {
+    const LANE_ONES: u64 = 0x0101_0101_0101_0101;
+
+    let low_threshold = u64::from(threshold & 0x7F) * LANE_ONES;
+    let mut bytes = [0_u8; 8];
+    let (chunks, _) = levels.as_chunks::<8>();
+    if threshold < 128 {
+        for (chunk, out) in chunks.iter().zip(bytes.iter_mut()) {
+            *out = levels_ge_mask_8::<false>(*chunk, low_threshold);
         }
-        if self.acc_bits > 0 {
-            self.dst[self.dst_byte] = (self.acc & 0xFF) as u8;
+    } else {
+        for (chunk, out) in chunks.iter().zip(bytes.iter_mut()) {
+            *out = levels_ge_mask_8::<true>(*chunk, low_threshold);
         }
     }
+    u64::from_le_bytes(bytes)
+}
+
+/// Packs `levels.len()` (`<= 64`) comparisons `levels[i] >= threshold` into the low bits
+/// of an LSB-first `u64` validity word (bits at and above `levels.len()` are zero).
+#[inline]
+pub(crate) fn levels_ge_mask_tail(levels: &[u8], threshold: u8) -> u64 {
+    const LANE_ONES: u64 = 0x0101_0101_0101_0101;
+
+    debug_assert!(levels.len() <= 64);
+    let (chunks, remainder) = levels.as_chunks::<8>();
+    let mut bytes = [0_u8; 8];
+    if !chunks.is_empty() {
+        let low_threshold = u64::from(threshold & 0x7F) * LANE_ONES;
+        if threshold < 128 {
+            for (chunk, out) in chunks.iter().zip(bytes.iter_mut()) {
+                *out = levels_ge_mask_8::<false>(*chunk, low_threshold);
+            }
+        } else {
+            for (chunk, out) in chunks.iter().zip(bytes.iter_mut()) {
+                *out = levels_ge_mask_8::<true>(*chunk, low_threshold);
+            }
+        }
+    }
+    if !remainder.is_empty() {
+        let mut last = 0_u8;
+        for (bit, &level) in remainder.iter().enumerate() {
+            last |= u8::from(level >= threshold) << bit;
+        }
+        bytes[chunks.len()] = last;
+    }
+    u64::from_le_bytes(bytes)
 }
 
 /// Counts the number of set (`1`) bits in `bytes` using 8-byte chunks.
@@ -464,6 +593,39 @@ mod tests {
 
     fn bit_at(bytes: &[u8], bit_index: usize) -> bool {
         (bytes[bit_index >> 3] >> (bit_index & 7)) & 1 != 0
+    }
+
+    #[test]
+    fn levels_ge_mask_matches_elementwise_comparisons() {
+        // Test every possible `u8` level (`0..=255`) against every possible `u8`
+        // threshold (`0..=255`), including boundary values around 127/128.
+        let blocks: [[u8; 64]; 4] = std::array::from_fn(|block| {
+            std::array::from_fn(|i| u8::try_from(block * 64 + i).unwrap())
+        });
+        for threshold in 0_u8..=255 {
+            for levels in &blocks {
+                let word = levels_ge_mask_64(levels, threshold);
+                for (i, &level) in levels.iter().enumerate() {
+                    assert_eq!(
+                        (word >> i) & 1 == 1,
+                        level >= threshold,
+                        "64 threshold={threshold} level={level} i={i}"
+                    );
+                }
+            }
+            let mixed: [u8; 64] =
+                std::array::from_fn(|i| u8::try_from((i * 37 + 125) & 0xFF).unwrap());
+            let word = levels_ge_mask_64(&mixed, threshold);
+            for len in [0_usize, 1, 7, 8, 9, 16, 31, 63, 64] {
+                let tail = levels_ge_mask_tail(&mixed[..len], threshold);
+                let expected = if len == 64 {
+                    word
+                } else {
+                    word & ((1_u64 << len) - 1)
+                };
+                assert_eq!(tail, expected, "tail threshold={threshold} len={len}");
+            }
+        }
     }
 
     #[test]

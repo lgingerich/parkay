@@ -167,15 +167,21 @@ pub(super) fn write_file<R: WriteRows>(
     file
 }
 
-/// Reads all values (and definition levels when `nullable`) from `column` of `row_group`
-/// using arrow-rs.
-fn arrow_read_raw<T: DataType>(
+/// Reads all values (and definition levels when `nullable`) plus `max_def_level` from
+/// `column` of `row_group` using arrow-rs.
+pub(super) fn arrow_read_raw<T: DataType>(
     file: &[u8],
     row_group: usize,
     column: usize,
     nullable: bool,
-) -> (Vec<T::T>, Vec<i16>) {
+) -> (Vec<T::T>, Vec<i16>, i16) {
     let reader = SerializedFileReader::new(Bytes::copy_from_slice(file)).unwrap();
+    let max_def_level = reader
+        .metadata()
+        .file_metadata()
+        .schema_descr()
+        .column(column)
+        .max_def_level();
     let column_reader = reader
         .get_row_group(row_group)
         .unwrap()
@@ -191,7 +197,7 @@ fn arrow_read_raw<T: DataType>(
             break;
         }
     }
-    (values, def_levels)
+    (values, def_levels, max_def_level)
 }
 
 /// What arrow-rs reads from required column `column` of `row_group`, as value bytes back
@@ -200,7 +206,7 @@ pub(super) fn arrow_values_at<T: DataType>(file: &[u8], row_group: usize, column
 where
     T::T: AsBytes,
 {
-    let (values, _) = arrow_read_raw::<T>(file, row_group, column, false);
+    let (values, _, _) = arrow_read_raw::<T>(file, row_group, column, false);
     values
         .iter()
         .flat_map(|value| value.as_bytes().to_vec())
@@ -210,12 +216,12 @@ where
 /// What arrow-rs reads from required `BYTE_ARRAY` column `column` of `row_group`, as
 /// individual byte vectors.
 pub(super) fn arrow_byte_arrays_at(file: &[u8], row_group: usize, column: usize) -> Vec<Vec<u8>> {
-    let (values, _) = arrow_read_raw::<ByteArrayType>(file, row_group, column, false);
+    let (values, _, _) = arrow_read_raw::<ByteArrayType>(file, row_group, column, false);
     values.into_iter().map(|v| v.data().to_vec()).collect()
 }
 
-/// What arrow-rs reads from nullable flat column `column` of `row_group`: one
-/// `Option<Vec<u8>>` per row.
+/// What arrow-rs reads from nullable (flat or optional-struct) column `column` of
+/// `row_group`: one `Option<Vec<u8>>` per row.
 pub(super) fn arrow_nullable_at<T: DataType>(
     file: &[u8],
     row_group: usize,
@@ -224,32 +230,32 @@ pub(super) fn arrow_nullable_at<T: DataType>(
 where
     T::T: AsBytes,
 {
-    let (values, def_levels) = arrow_read_raw::<T>(file, row_group, column, true);
+    let (values, def_levels, max_def) = arrow_read_raw::<T>(file, row_group, column, true);
     let mut value_iter = values.iter();
     let out = def_levels
         .into_iter()
-        .map(|level| (level == 1).then(|| value_iter.next().unwrap().as_bytes().to_vec()))
+        .map(|level| (level == max_def).then(|| value_iter.next().unwrap().as_bytes().to_vec()))
         .collect();
     assert!(value_iter.next().is_none());
     out
 }
 
-/// What arrow-rs reads from flat column `column` of `row_group`, each value turned into
-/// its output bytes by `output`: one entry per row, `None` for a null.
+/// What arrow-rs reads from non-repeated column `column` of `row_group`, each value
+/// turned into its output bytes by `output`: one entry per row, `None` for a null.
 pub(super) fn arrow_rows_at<T: DataType>(
     file: &[u8],
     (row_group, column): (usize, usize),
     nullable: bool,
     output: impl Fn(&T::T) -> Vec<u8>,
 ) -> Vec<Option<Vec<u8>>> {
-    let (values, def_levels) = arrow_read_raw::<T>(file, row_group, column, nullable);
+    let (values, def_levels, max_def) = arrow_read_raw::<T>(file, row_group, column, nullable);
     if !nullable {
         return values.iter().map(|value| Some(output(value))).collect();
     }
     let mut value_iter = values.iter();
     let out = def_levels
         .into_iter()
-        .map(|level| (level == 1).then(|| output(value_iter.next().unwrap())))
+        .map(|level| (level == max_def).then(|| output(value_iter.next().unwrap())))
         .collect();
     assert!(value_iter.next().is_none());
     out
@@ -729,7 +735,7 @@ impl OutputBuffers {
 
     /// An output over the buffers, with the offsets of byte arrays and the validity of a
     /// nullable chunk.
-    pub(super) fn output(&mut self) -> ColumnOutput<'_> {
+    pub(super) fn output(&mut self) -> ColumnOutput<'_, 'static> {
         let mut output = ColumnOutput::new(&mut self.values);
         if self.layout == ValuesLayout::Variable {
             output = output.with_offsets(&mut self.offsets);
@@ -912,7 +918,7 @@ pub(super) fn read_nullable_byte_array_chunk(
 fn drive_incremental_read(
     file: &[u8],
     chunk: &Chunk,
-    output: &mut ColumnOutput<'_>,
+    output: &mut ColumnOutput<'_, '_>,
     batch_row_count: u32,
     options: ReadOptions,
 ) -> Result<usize, ReadError> {

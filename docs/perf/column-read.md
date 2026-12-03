@@ -1393,3 +1393,97 @@ Run `step3d-final` (unpaired, full, tree `33a77539e4`, `--allow-noisy`), copied 
 *\*In the cleaner paired run `step3d-cand3b`, `float_alp_exceptions/read` measured `3.394 ms` (`18.41 GiB/s`, `1.59x` arrow-rs) and `float_alp_exceptions/read_sparse` measured `1.229 ms` (`50.87 GiB/s`); an external `integration` process spiked CPU during the `float_alp*` tail of the unpaired `step3d-final` run (`scan` drifted +3.5%).*
 
 - **1.09x to 1.94x `arrow-rs` 60.2.0** across every entry, reaching **33.17 GiB/s** on `DOUBLE` (1.85x the `memcpy` floor) and **22.41 GiB/s** on `FLOAT` (2.73x `memcpy`), while nullable entries also pack Arrow validity bitmaps and spread into Arrow slots (work `arrow-rs`'s `read_records` skips).
+
+## Optional structs (Step 4a, 2026-12-02)
+
+Step 4a adds multi-bit definition-level decoding (`definition_level_max` in `2..=255`, `repetition_level_max == 0`) and single-pass per-leaf ancestor validity bitmaps via `ColumnOutput::with_ancestors(&mut [AncestorValidity])`.
+
+### Cost sketch and fixtures
+
+| Workload / Stage | Floor | Expected |
+|---|---|---|
+| Optional struct `INT32` (`def_max` 2 or 3), mixed bit-packed levels (~50% leaf valid, 25% struct null, 25% leaf null) | `memcpy` (64 MiB values) + 2-bit level decode + `spread_values::<4>` | Each row carries a 2-bit definition level (2× the level input of flat nullable `def_max == 1`). Unpacking 2-bit levels to `u8` bytes and comparing per threshold in scalar loops costs ~2–3× more than `BitRleDecoder`; direct 2-bit bit-plane compaction (`bit0`, `bit1`) turns every threshold `1..=3` into one bitwise op per 64 rows, approaching flat nullable `def_max == 1` speed. |
+| Optional struct `INT32` (`def_max` 2 or 3), mostly-valid (~95% leaf valid, ~3% leaf null, ~2% struct null; short RLE runs + occasional bit-packed groups) | `memcpy` + RLE run headers + `spread_values::<4>` | Mostly-valid runs are dominated by RLE run-header decoding (`read_rle_varint`) and spreading dense values over mostly-1 validity words. Adding 1–2 ancestor bitmaps adds one `fill_bits` / `BitCursor` word write per run/block. |
+| Flat columns (`def_max` 0 and 1) | Unchanged (`step4a-base`) | `BitRleDecoder` (`PageLevels::BitMixed`) and required fast paths remain untouched; `ColumnOutput` carries `&mut []` ancestors with zero work when empty. |
+
+Fixtures (`bench-support/src/columns.rs`, `benches/column.rs`, 64 MiB output = 16,777,216 `INT32` rows each, uncompressed):
+- `int32_struct_d2_mixed` (`def_max == 2`, 50% valid / 25% level-1 / 25% level-0; `read`, `read_1anc`, `read_wide`)
+- `int32_struct_d2_mostly_valid` (`def_max == 2`, ~95% valid / ~3% level-1 / ~2% level-0; `read`, `read_1anc`, `read_wide`)
+- `int32_struct_d3_mixed` (`def_max == 3`, 50% valid / ~17% each of levels 0, 1, 2; `read`, `read_1anc`, `read_2anc`, `read_wide`)
+- `int32_struct_d3_mostly_valid` (`def_max == 3`, ~95% valid / ~5% across levels 0..=2; `read`, `read_1anc`, `read_2anc`, `read_wide`)
+
+### Flat-column regression check vs. `step4a-base`
+
+Before optimizing multi-bit levels, flat benchmarks were checked against `step4a-base` (`5fa9f00b7c`, tree `d7650e949b`, 6 paired rounds each, scan drift up to 0.2%). Copied from `cargo xtask report step4a_reg_a.a step4a_reg_a.b` and `step4a_reg_b.a step4a_reg_b.b`:
+
+| Benchmark (`read`) | `step4a-base` | Step 4a (pre-opt) | Change | Verdict |
+|---|---|---|---|---|
+| `column_int32/read` | 989.85 µs ± 0.2% 63.14 GiB/s | 995.28 µs ± 0.2% 62.80 GiB/s | +0.6% | slower |
+| `column_int32_nullable_none/read` | 1.049 ms ± 0.1% 59.59 GiB/s | 1.057 ms ± 0.3% 59.14 GiB/s | +0.7% | slower |
+| `column_int32_nullable_half/read` | 3.436 ms ± 0.3% 18.19 GiB/s | 3.444 ms ± 0.7% 18.15 GiB/s | +0.0% | `~` |
+| `column_int32_nullable_dense/read` | 6.825 ms ± 0.2% 9.16 GiB/s | 6.825 ms ± 0.3% 9.16 GiB/s | -0.0% | `~` |
+| `column_int32_dict_nullable_half/read` | 7.062 ms ± 0.1% 8.85 GiB/s | 7.074 ms ± 0.0% 8.83 GiB/s | +0.2% | slower |
+| `column_byte_array_nullable_half/read` | 13.676 ms ± 0.2% 4.57 GiB/s | 13.761 ms ± 0.1% 4.54 GiB/s | +0.5% | slower |
+
+Every flat benchmark stayed within +0.7% of `step4a-base` (and the optimization pass below later sped up `column_int32_nullable_dense/read` by -6.3% and moved `column_int32_nullable_half/read` -1.1%).
+
+### Profile and optimization pass (vs. `step4a-preopt`)
+
+The initial Step 4a implementation (`step4a-preopt`, commit `ebf935a014`, tree `c69e7d9733`) unpacked multi-bit levels through `unpack_groups_u8` into `[u8; 64]`, built masks with scalar per-byte loops (`levels_ge_mask_64`), and reopened `BitWriter` per 64-row block for each ancestor. It ran at 0.44–0.47x `arrow-rs` on mixed struct workloads (`9.008 ms` vs `4.152 ms` on `int32_struct_d2_mixed/read`, `13.015 ms` with 1 ancestor, `16.170 ms` with 2 ancestors).
+
+**Profiles (`cargo xtask profile --breakdown`):**
+- `step4a_d2_1anc` (`int32_struct_d2_mixed/read_1anc`, pre-opt, 6,528 samples):
+  - `40.49%` `parkay::primitives::bitmap` (scalar `levels_ge_mask_64` + per-block `write_word_bits`)
+  - `20.44%` `parkay::column::page` (`decode_multi_levels`)
+  - `20.07%` `parkay::primitives::spread`
+  - `16.74%` `parkay::primitives::bitpack` (`unpack_groups_u8` for 2-bit levels)
+  - `1.24%` `parkay::encoding::rle`
+- `step4a_d2_mostly` (`int32_struct_d2_mostly_valid/read`, pre-opt, 6,800 samples):
+  - `35.13%` `parkay::primitives::spread`
+  - `23.22%` `parkay::encoding::rle` (varint header + repeated-value reads)
+  - `17.87%` `parkay::column::page`
+  - `9.49%` `parkay::primitives::bitmap`
+  - `8.03%` `libc memory`
+  - `4.99%` `parkay::primitives::bitpack`
+
+Four targeted optimizations were applied (tree `76fd47d758`, zero `unsafe`):
+1. **Direct 2-bit bit-plane decoding (`walk_bit_packed_2bit` / `compact_even_bits` / `LevelRun::BitPlanes2`, `src/encoding/rle.rs`)**: for `bit_width == 2` (`max_level` 2 or 3), decodes raw `u64` words straight into compacted 32-bit even/odd bit-planes without unpacking to `[u8; 64]`. With 0 ancestors (`!EMIT_RUNS`), only the leaf plane is compacted; with ancestors (`EMIT_RUNS`), `(bit0, bit1)` is emitted once so thresholds `1`, `2`, and `3` reduce to `bit0 | bit1`, `bit1`, and `bit0 & bit1` per 64 rows.
+2. **Exact 8-lane SWAR `levels_ge_mask_64` (`src/primitives/bitmap.rs`)**: replaces scalar byte-by-byte comparison for `bit_width` `3..=8` with exact 8-byte SWAR comparison (valid for all `0..=255`, exhaustively unit-tested over all 65,536 pairs).
+3. **Borrow-free 24-byte `BitCursor` (`src/primitives/bitmap.rs`, `src/column/page.rs`)**: factored out of `BitWriter` so `decode_multi_levels` streams up to 8 ancestor bitmaps on the stack across an entire batch without reopening `BitWriter` per 64-row block.
+4. **Inline 1- and 2-byte `read_rle_varint` + 1-byte `read_run_header_byte` (`src/encoding/rle.rs`)**: fast inline header decode shared by both `LevelRleDecoder` and `BitRleDecoder` (with a `#[cold]` multi-byte fallback).
+
+**Post-optimization profile (`step4a_d2_1anc_opt`, `int32_struct_d2_mixed/read_1anc`, 7,117 samples):**
+- `51.51%` `parkay::primitives::spread` (was `20.07%`; now the dominant stage, matching flat nullable columns)
+- `42.49%` `parkay::column::page` (inlined 2-bit bit-plane + `BitCursor` loop)
+- `2.37%` `libc memory`
+- `1.80%` `parkay::encoding::rle`
+- `0.20%` `parkay::primitives::bitpack` (was `16.74%`)
+- `0.00%` `parkay::primitives::bitmap` (was `40.49%`)
+
+### Measured results vs. `step4a-preopt`, `arrow-rs` 60.2.0, and the copy floor
+
+Paired 6-round alternating runs (`step4a_opt_d2`, `step4a_opt_d3a`, `step4a_opt_d3b`; tree `76fd47d758` vs. `step4a-preopt` tree `c69e7d9733`; per-group `scan` drift ≤ 1.2%, `≤ 0.3%`, `≤ 0.2%`), beside `arrow-rs` 60.2.0 and `memcpy` floors saved on 2026-12-02 (`reference-column.log`). Copied verbatim from `cargo xtask report step4a_opt_d2.a step4a_opt_d2.b`, `step4a_opt_d3a`, and `step4a_opt_d3b`:
+
+| Benchmark | `step4a-preopt` | Step 4a (final) | Change | `arrow-rs` 60.2.0 | Speedup | `memcpy` floor |
+|---|---|---|---|---|---|---|
+| `int32_struct_d2_mixed/read` | 9.035 ms ± 1.2% 6.92 GiB/s | 4.008 ms ± 1.0% 15.60 GiB/s | -55.8% faster | 4.152 ms | 1.04x | 899.36 µs |
+| `int32_struct_d2_mixed/read_1anc` | 13.070 ms ± 1.3% 4.78 GiB/s | 5.357 ms ± 1.3% 11.67 GiB/s | -58.9% faster | — | — | |
+| `int32_struct_d2_mixed/read_wide` | 8.867 ms ± 1.4% 7.05 GiB/s | 3.808 ms ± 1.1% 16.41 GiB/s | -57.0% faster | 3.877 ms | 1.02x | |
+| `int32_struct_d2_mostly_valid/read` | 7.818 ms ± 1.2% 7.99 GiB/s | 5.741 ms ± 1.0% 10.89 GiB/s | -26.5% faster | 7.434 ms | 1.29x | 895.22 µs |
+| `int32_struct_d2_mostly_valid/read_1anc` | 10.347 ms ± 2.6% 6.04 GiB/s | 7.111 ms ± 0.9% 8.79 GiB/s | -31.5% faster | — | — | |
+| `int32_struct_d2_mostly_valid/read_wide` | 7.685 ms ± 2.4% 8.13 GiB/s | 5.651 ms ± 1.1% 11.06 GiB/s | -26.8% faster | 7.040 ms | 1.25x | |
+| `int32_struct_d3_mixed/read` | 8.924 ms ± 1.2% 7.00 GiB/s | 3.987 ms ± 1.4% 15.67 GiB/s | -55.2% faster | 4.185 ms | 1.05x | 902.80 µs |
+| `int32_struct_d3_mixed/read_1anc` | 12.830 ms ± 0.9% 4.87 GiB/s | 5.339 ms ± 1.4% 11.71 GiB/s | -58.3% faster | — | — | |
+| `int32_struct_d3_mixed/read_2anc` | 16.268 ms ± 1.0% 3.84 GiB/s | 5.783 ms ± 1.6% 10.81 GiB/s | -64.5% faster | — | — | |
+| `int32_struct_d3_mixed/read_wide` | 8.713 ms ± 0.9% 7.17 GiB/s | 3.815 ms ± 1.6% 16.38 GiB/s | -56.2% faster | 3.884 ms | 1.02x | |
+| `int32_struct_d3_mostly_valid/read` | 7.785 ms ± 2.8% 8.03 GiB/s | 5.775 ms ± 1.3% 10.82 GiB/s | -26.1% faster | 7.465 ms | 1.29x | 904.62 µs |
+| `int32_struct_d3_mostly_valid/read_1anc` | 10.223 ms ± 3.9% 6.11 GiB/s | 7.131 ms ± 1.9% 8.77 GiB/s | -30.5% faster | — | — | |
+| `int32_struct_d3_mostly_valid/read_2anc` | 12.024 ms ± 2.2% 5.20 GiB/s | 7.801 ms ± 1.6% 8.01 GiB/s | -35.8% faster | — | — | |
+| `int32_struct_d3_mostly_valid/read_wide` | 7.680 ms ± 2.8% 8.14 GiB/s | 5.662 ms ± 1.1% 11.04 GiB/s | -26.7% faster | 7.039 ms | 1.24x | |
+| `int32_nullable_half/read` (flat control) | 3.502 ms ± 2.4% 17.85 GiB/s | 3.470 ms ± 0.5% 18.01 GiB/s | -1.1% `~` | 4.444 ms | 1.28x | |
+| `int32_nullable_dense/read` (flat control) | 6.858 ms ± 1.2% 9.11 GiB/s | 6.444 ms ± 1.3% 9.70 GiB/s | -6.3% faster | 16.297 ms | 2.53x | |
+| `int32_nullable_dense/read_wide` (flat control) | 6.865 ms ± 1.4% 9.10 GiB/s | 6.432 ms ± 1.2% 9.72 GiB/s | -6.0% faster | 16.314 ms | 2.54x | |
+
+*Note: on `int32_struct_d2/d3`, Parkay's `read` packs Arrow validity bitmaps and spreads dense values into Arrow row slots (and `read_1anc`/`read_2anc` additionally pack 1–2 ancestor struct validity bitmaps in the same pass); `arrow-rs`'s `read_records` benchmark reads dense values plus raw `i16` definition levels without building Arrow validity bitmaps. Even with that extra work, Parkay beats `arrow-rs` on every comparable workload (**1.02x to 1.29x**), and adding a second ancestor bitmap costs only **+0.44 ms** (+8%) on mixed and **+0.67 ms** (+9%) on mostly-valid.*
+
+- **Complexity cost:** net `src/` delta is +2,026 lines (`encoding/rle.rs` +1,250 including unit tests, `column/page.rs` +279, `primitives/bitmap.rs` +162, `column/reader.rs` +112, `primitives/bitpack.rs` +103, `column/output.rs` +80, `errors.rs` +31, `page/body.rs` +4, plus small wiring edits). `LevelRleDecoder` is 12 bytes (`Copy`), `PageLevels` is 16 bytes, and `ActivePage` remains `<= 184` bytes; zero allocations in steady state and zero `unsafe`.

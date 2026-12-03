@@ -7,7 +7,7 @@
 //!
 //! - `chunk.rs`: [`Chunk`], [`ValuesLayout`], and once-per-chunk stored/output form selection.
 //! - `options.rs`: [`ReadOptions`] (checksums, UTF-8 validation, dictionary codes).
-//! - `output.rs`: [`ChunkBytes`], [`ColumnOutput`], [`Progress`], and [`Stopped`].
+//! - `output.rs`: [`AncestorValidity`], [`ChunkBytes`], [`ColumnOutput`], [`Progress`], and [`Stopped`].
 //! - `page.rs`: page header validation, body prep, lazy dictionaries, levels, and dispatch.
 //! - `reader.rs`: [`ColumnReader`], chunk-level orchestration across pages.
 //!
@@ -22,7 +22,7 @@ mod reader;
 
 pub use chunk::{Chunk, ValuesLayout};
 pub use options::ReadOptions;
-pub use output::{ChunkBytes, ColumnOutput, Progress, Stopped};
+pub use output::{AncestorValidity, ChunkBytes, ColumnOutput, Progress, Stopped};
 pub use reader::ColumnReader;
 
 // A read takes the decompressors and can fail with chunk, read, page, RLE, delta, or ALP

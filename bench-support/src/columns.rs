@@ -3,11 +3,12 @@
 //!
 //! Each entry is one file with one column, shaped to bring out one cost of reading a
 //! column chunk. Entries are added as the reader learns to read more: required and
-//! nullable flat fixed-width, `BOOLEAN`, `BYTE_ARRAY`, `INT96`, and decimal columns stored
-//! PLAIN, dictionary-encoded (`RLE_DICTIONARY`), `BYTE_STREAM_SPLIT`, `RLE`
-//! (`BOOLEAN`), `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, or `DELTA_BYTE_ARRAY`,
-//! V1 and V2 data pages, uncompressed or compressed with Snappy, Zstd, LZ4 raw, gzip, or Brotli, with or
-//! without per-page CRC-32 checksums, which is what `parkay::column` reads.
+//! nullable flat fixed-width, optional-struct nested, `BOOLEAN`, `BYTE_ARRAY`, `INT96`,
+//! and decimal columns stored PLAIN, dictionary-encoded (`RLE_DICTIONARY`),
+//! `BYTE_STREAM_SPLIT`, `RLE` (`BOOLEAN`), `DELTA_BINARY_PACKED`,
+//! `DELTA_LENGTH_BYTE_ARRAY`, or `DELTA_BYTE_ARRAY`, V1 and V2 data pages, uncompressed
+//! or compressed with Snappy, Zstd, LZ4 raw, gzip, or Brotli, with or without per-page
+//! CRC-32 checksums, which is what `parkay::column` reads.
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -23,9 +24,10 @@ use parquet::file::properties::{
 };
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::SchemaDescriptor;
 
 /// Bytes of decoded values in every entry: enough that a read does not fit in a core's
-/// own caches, as a scan of a real column does not. A smoke-test build keeps every
+/// own caches, as a scan of a real column does. A smoke-test build keeps every
 /// entry's shape (several pages in each row group, and more rows than the largest
 /// dictionary has entries) at 1 MiB, so writing all the entries takes about a second.
 const VALUES_SIZE: usize = if crate::SMOKE { 1 << 20 } else { 64 << 20 };
@@ -248,6 +250,7 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     .chain(gzip_brotli_column_fixtures())
     .chain(crc_column_fixtures())
     .chain(nullable_column_fixtures())
+    .chain(nested_struct_column_fixtures())
     .chain(byte_array_column_fixtures())
     .chain(dictionary_column_fixtures())
     .chain(fixed_len_byte_array_column_fixtures())
@@ -259,6 +262,79 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     .chain(delta_length_byte_array_column_fixtures())
     .chain(delta_byte_array_column_fixtures())
     .collect()
+}
+
+/// Optional-struct nested entries (`definition_level_max` 2 and 3, no repetition), PLAIN
+/// uncompressed, each [`VALUES_SIZE`] bytes of `INT32` rows:
+/// - `int32_struct_d2_mixed`: `optional group s { optional int32 a; }` (`def_max == 2`),
+///   ~50% valid (`2`), ~25% leaf-null (`1`), ~25% struct-null (`0`). Worst case for
+///   2-bit bit-packed definition levels, leaf spreading, and 1-ancestor extraction.
+/// - `int32_struct_d2_mostly_valid`: the same schema, ~99% valid (`2`), ~1% nulls split
+///   across `0` and `1` (long repeated runs of `2` interspersed with rare nulls).
+/// - `int32_struct_d3_mixed`: `optional group outer { optional group inner { optional
+///   int32 a; } }` (`def_max == 3`), ~50% valid (`3`), ~50% nulls split evenly across
+///   `0`, `1`, and `2`. Exercises 0, 1, and 2 ancestor validity bitmaps in one pass.
+/// - `int32_struct_d3_mostly_valid`: the same schema, ~99% valid (`3`), ~1% nulls split
+///   across `0`, `1`, and `2`.
+fn nested_struct_column_fixtures() -> [ColumnFixture; 4] {
+    const D2_SCHEMA: &str = "message m { optional group s { optional int32 a; } }";
+    const D3_SCHEMA: &str =
+        "message m { optional group outer { optional group inner { optional int32 a; } } }";
+    [
+        fixture(
+            "int32_struct_d2_mixed",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = nested_def_levels(VALUES_SIZE / 4, 2, 50);
+                write_with_schema::<Int32Type>(D2_SCHEMA, &int32_values(), Some(&def), properties())
+            },
+        ),
+        fixture(
+            "int32_struct_d2_mostly_valid",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = nested_def_levels(VALUES_SIZE / 4, 2, 1);
+                write_with_schema::<Int32Type>(D2_SCHEMA, &int32_values(), Some(&def), properties())
+            },
+        ),
+        fixture(
+            "int32_struct_d3_mixed",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = nested_def_levels(VALUES_SIZE / 4, 3, 50);
+                write_with_schema::<Int32Type>(D3_SCHEMA, &int32_values(), Some(&def), properties())
+            },
+        ),
+        fixture(
+            "int32_struct_d3_mostly_valid",
+            FixtureCodec::Uncompressed,
+            false,
+            || {
+                let def = nested_def_levels(VALUES_SIZE / 4, 3, 1);
+                write_with_schema::<Int32Type>(D3_SCHEMA, &int32_values(), Some(&def), properties())
+            },
+        ),
+    ]
+}
+
+/// Repeatable multi-level definition levels in `0..=max_def`: approximately
+/// `100 - null_percent` percent of rows are valid (`max_def`), and the remaining
+/// `null_percent` percent are spread evenly across `0..max_def`.
+fn nested_def_levels(count: usize, max_def: i16, null_percent: u8) -> Vec<i16> {
+    let threshold = (u32::from(null_percent) * 65_536) / 100;
+    let null_levels = u64::try_from(max_def).unwrap_or(1);
+    lcg_sequence(count, 0xD1B5_4A32_D192_ED03_u64)
+        .map(|word| {
+            if u32::from((word & 0xFFFF) as u16) >= threshold {
+                max_def
+            } else {
+                i16::try_from((word >> 16) % null_levels).unwrap_or(0)
+            }
+        })
+        .collect()
 }
 
 /// `DELTA_LENGTH_BYTE_ARRAY` entries, uncompressed, matching the PLAIN `BYTE_ARRAY` and
@@ -1579,20 +1655,37 @@ fn properties() -> WriterPropertiesBuilder {
 /// groups. When `def_levels` is `Some`, each row group takes its slice of definition
 /// levels (`0` = null, `1` = valid) and draws the matching count of dense values from
 /// `values`.
-#[expect(
-    clippy::expect_used,
-    reason = "benchmark setup should panic on a fixture that cannot be written"
-)]
 fn write<T: DataType>(
     column: &str,
     values: &[T::T],
     def_levels: Option<&[i16]>,
     properties: WriterPropertiesBuilder,
 ) -> Vec<u8> {
-    let schema = Arc::new(
-        parse_message_type(&format!("message m {{ {column}; }}"))
-            .expect("the schema is well-formed"),
-    );
+    write_with_schema::<T>(
+        &format!("message m {{ {column}; }}"),
+        values,
+        def_levels,
+        properties,
+    )
+}
+
+/// Writes a single-leaf file with schema `message_schema`, split evenly over
+/// [`ROW_GROUP_COUNT`] row groups. When `def_levels` is `Some`, each row group counts
+/// rows at the leaf's maximum definition level to slice dense values from `values`.
+#[expect(
+    clippy::expect_used,
+    reason = "benchmark setup should panic on a fixture that cannot be written"
+)]
+fn write_with_schema<T: DataType>(
+    message_schema: &str,
+    values: &[T::T],
+    def_levels: Option<&[i16]>,
+    properties: WriterPropertiesBuilder,
+) -> Vec<u8> {
+    let schema = Arc::new(parse_message_type(message_schema).expect("the schema is well-formed"));
+    let max_def = SchemaDescriptor::new(Arc::clone(&schema))
+        .column(0)
+        .max_def_level();
     let mut file = Vec::new();
     let mut writer = SerializedFileWriter::new(&mut file, schema, Arc::new(properties.build()))
         .expect("the writer accepts the schema");
@@ -1604,7 +1697,7 @@ fn write<T: DataType>(
         let row_end = (row_offset + row_group_rows).min(row_count);
         let rg_defs = def_levels.map(|levels| &levels[row_offset..row_end]);
         let rg_value_count = rg_defs.map_or(row_end - row_offset, |levels| {
-            levels.iter().filter(|&&d| d == 1).count()
+            levels.iter().filter(|&&d| d == max_def).count()
         });
         let rg_values = &values[value_offset..value_offset + rg_value_count];
         value_offset += rg_value_count;

@@ -227,7 +227,7 @@ impl BitmapBuffers {
         }
     }
 
-    fn output(&mut self, nullable: bool) -> ColumnOutput<'_> {
+    fn output(&mut self, nullable: bool) -> ColumnOutput<'_, 'static> {
         let output = ColumnOutput::new(&mut self.values);
         if nullable {
             output.with_validity(&mut self.validity)

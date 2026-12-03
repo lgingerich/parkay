@@ -30,6 +30,51 @@ impl<'a> ChunkBytes<'a> {
     }
 }
 
+/// One optional ancestor struct's validity bitmap filled in the same pass as a leaf
+/// column's definition levels when attached to [`ColumnOutput`] via
+/// [`ColumnOutput::with_ancestors`].
+///
+/// Bit `i` (LSB-first) is `1` when row `i`'s definition level is at least
+/// [`threshold`](Self::threshold), and `0` otherwise. For an optional struct group in
+/// the schema, its threshold is that group node's
+/// [`Node::definition_level_max`](crate::metadata::Node::definition_level_max) (in
+/// `1..=chunk.definition_level_max()`).
+///
+/// Each [`ColumnReader::read`](super::ColumnReader::read) call appends at the leaf
+/// [`ColumnOutput::row_count`] and accumulates [`null_count`](Self::null_count) across
+/// calls into the same batch.
+#[derive(Debug)]
+pub struct AncestorValidity<'a> {
+    pub(super) threshold: u8,
+    pub(super) bitmap: &'a mut [u8],
+    pub(super) null_count: u32,
+}
+
+impl<'a> AncestorValidity<'a> {
+    /// Creates an ancestor validity output for optional ancestor threshold `threshold`
+    /// (`1..=chunk.definition_level_max()`), writing into `bitmap`.
+    #[must_use]
+    pub const fn new(threshold: u8, bitmap: &'a mut [u8]) -> Self {
+        Self {
+            threshold,
+            bitmap,
+            null_count: 0,
+        }
+    }
+
+    /// The definition-level threshold at or above which a row is valid for this ancestor.
+    #[must_use]
+    pub const fn threshold(&self) -> u8 {
+        self.threshold
+    }
+
+    /// The number of null rows (`definition_level < threshold`) written so far.
+    #[must_use]
+    pub const fn null_count(&self) -> u32 {
+        self.null_count
+    }
+}
+
 /// The caller's buffers for one batch of one column.
 ///
 /// The buffers follow Arrow's physical layout and are plain bytes:
@@ -46,38 +91,46 @@ impl<'a> ChunkBytes<'a> {
 ///   batch holds at most `i32::MAX` bytes of string data.
 /// - Validity, when provided via [`with_validity`](Self::with_validity), is one bit per
 ///   row, least significant bit first (`1` = present, `0` = null).
+/// - Optional ancestor struct validity bitmaps, when attached via
+///   [`with_ancestors`](Self::with_ancestors), are filled in the same pass over
+///   definition levels.
 ///
 /// Each read appends after the rows already written, so one batch can be filled from
 /// several pages, calls, or column chunks.
 #[derive(Debug)]
-pub struct ColumnOutput<'a> {
+pub struct ColumnOutput<'a, 'b> {
     pub(super) values: &'a mut [u8],
     pub(super) offsets: Option<&'a mut [u8]>,
     pub(super) validity: Option<&'a mut [u8]>,
+    pub(super) ancestors: &'a mut [AncestorValidity<'b>],
     pub(super) row_count: u32,
     pub(super) null_count: u32,
     pub(super) values_size: u64,
 }
 
-impl<'a> ColumnOutput<'a> {
-    /// An empty batch that writes values into `values`, with no offsets or validity
-    /// buffer.
+impl<'a> ColumnOutput<'a, 'static> {
+    /// An empty batch that writes values into `values`, with no offsets, validity, or
+    /// ancestor validity buffers.
     ///
     /// For a variable-width (`BYTE_ARRAY`) column, attach a 32-bit offsets buffer with
     /// [`with_offsets`](Self::with_offsets). For a nullable column, attach a validity
-    /// buffer with [`with_validity`](Self::with_validity).
+    /// buffer with [`with_validity`](Self::with_validity). For optional ancestor structs,
+    /// attach ancestor validity bitmaps with [`with_ancestors`](Self::with_ancestors).
     #[must_use]
     pub const fn new(values: &'a mut [u8]) -> Self {
         Self {
             values,
             offsets: None,
             validity: None,
+            ancestors: &mut [],
             row_count: 0,
             null_count: 0,
             values_size: 0,
         }
     }
+}
 
+impl<'a, 'b> ColumnOutput<'a, 'b> {
     /// Attaches a 32-bit little-endian offsets buffer (`(rows + 1) * 4` bytes) for a
     /// variable-width (`BYTE_ARRAY`) column.
     ///
@@ -97,6 +150,33 @@ impl<'a> ColumnOutput<'a> {
     pub const fn with_validity(mut self, validity: &'a mut [u8]) -> Self {
         self.validity = Some(validity);
         self
+    }
+
+    /// Attaches optional ancestor struct validity outputs filled in the same pass over
+    /// definition levels as the leaf column.
+    ///
+    /// Every entry's threshold must be in `1..=chunk.definition_level_max()`, and every
+    /// bitmap must hold `row_count() + requested_rows` bits.
+    #[must_use]
+    pub const fn with_ancestors<'c>(
+        self,
+        ancestors: &'a mut [AncestorValidity<'c>],
+    ) -> ColumnOutput<'a, 'c> {
+        ColumnOutput {
+            values: self.values,
+            offsets: self.offsets,
+            validity: self.validity,
+            ancestors,
+            row_count: self.row_count,
+            null_count: self.null_count,
+            values_size: self.values_size,
+        }
+    }
+
+    /// The attached optional ancestor validity outputs.
+    #[must_use]
+    pub const fn ancestors(&self) -> &[AncestorValidity<'b>] {
+        self.ancestors
     }
 
     /// The number of rows written so far.

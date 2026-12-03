@@ -18,6 +18,8 @@
 //! - `read_wide`: the same in batches of [`BATCH_ROW_COUNT_WIDE`] rows, which hold
 //!   several pages of the default size. A compressed page is then decompressed straight
 //!   into the batch; in `read` it goes through the reader's scratch first.
+//! - `read_1anc`, `read_2anc`, on nested optional-struct entries: `read` extracting 1 or
+//!   2 ancestor validity bitmaps alongside the leaf via `ColumnOutput::with_ancestors`.
 //! - `read_no_crc`, `read_wide_no_crc`, on CRC-stamped entries: the same with
 //!   `ReadOptions::new().with_verify_checksums(false)`.
 //! - `read_utf8`, `read_wide_utf8`, on UTF-8 `BYTE_ARRAY` entries: the same with
@@ -65,8 +67,8 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
 use parkay::column::{
-    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
-    ValuesLayout,
+    AncestorValidity, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError,
+    ReadOptions, Stopped, ValuesLayout,
 };
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, LogicalType, Opened, PhysicalType, Request, open,
@@ -124,6 +126,21 @@ const SPARSE_ENTRIES: [&str; 10] = [
     "double_alp_exceptions",
 ];
 
+/// Nested optional-struct entries and the ancestor-validity workloads to run beyond
+/// `read` (0 ancestors).
+const NESTED_ANCESTOR_WORKLOADS: [(&str, &[(&str, &[u8])]); 4] = [
+    ("int32_struct_d2_mixed", &[("read_1anc", &[1])]),
+    ("int32_struct_d2_mostly_valid", &[("read_1anc", &[1])]),
+    (
+        "int32_struct_d3_mixed",
+        &[("read_1anc", &[1]), ("read_2anc", &[1, 2])],
+    ),
+    (
+        "int32_struct_d3_mostly_valid",
+        &[("read_1anc", &[1]), ("read_2anc", &[1, 2])],
+    ),
+];
+
 /// Non-uncompressed codec for the `decompress` floor benchmark.
 #[derive(Clone, Copy)]
 enum CompressedCodec {
@@ -139,6 +156,7 @@ struct BatchBuffers {
     values: Vec<u8>,
     offsets: Vec<u8>,
     validity: Vec<u8>,
+    ancestors: Vec<Vec<u8>>,
 }
 
 /// Reusable caller buffers for dictionary-codes mode (dictionary values/offsets + code batch).
@@ -165,7 +183,7 @@ struct Case<'a> {
     /// Generous bytes-per-row budget for `BYTE_ARRAY` value buffers so normal batches do
     /// not churn `OutputFull`.
     byte_array_bytes_per_row: usize,
-    /// Whether the column is nullable (`definition_level_max == 1`).
+    /// Whether the column is nullable (`definition_level_max >= 1`).
     is_nullable: bool,
     /// The decoded bytes of every chunk, back to back: what `memcpy` copies.
     values: Vec<u8>,
@@ -225,6 +243,7 @@ impl<'a> Case<'a> {
             &mut codecs,
             &mut buffers,
             ReadOptions::new(),
+            &[],
             |decoded, _, _, _| decoded_bytes.extend_from_slice(decoded),
         );
         assert_eq!(decoded_bytes.len(), decoded_size);
@@ -234,6 +253,12 @@ impl<'a> Case<'a> {
 
     /// Reusable buffers for one batch of `row_count` rows.
     fn buffers(&self, row_count: u32) -> BatchBuffers {
+        self.buffers_with_ancestors(row_count, 0)
+    }
+
+    /// Reusable buffers for one batch of `row_count` rows and `ancestor_count` ancestor
+    /// validity bitmaps.
+    fn buffers_with_ancestors(&self, row_count: u32, ancestor_count: usize) -> BatchBuffers {
         let rows = row_count as usize;
         let values_len = match self.layout {
             ValuesLayout::Fixed { value_size } => rows * value_size as usize,
@@ -251,11 +276,15 @@ impl<'a> Case<'a> {
         } else {
             0
         };
+        let ancestors = (0..ancestor_count)
+            .map(|_| vec![0_u8; rows.div_ceil(8)])
+            .collect();
         BatchBuffers {
             row_count,
             values: vec![0; values_len],
             offsets: vec![0; offsets_len],
             validity: vec![0; validity_len],
+            ancestors,
         }
     }
 
@@ -319,13 +348,16 @@ impl<'a> Case<'a> {
     }
 
     /// Reads every chunk in batches into `buffers`, handing each batch's values, offsets
-    /// (for `BYTE_ARRAY`), validity slice, and null count to `seen`.
+    /// (for `BYTE_ARRAY`), validity slice, and null count to `seen`. When
+    /// `ancestor_thresholds` is non-empty, extracts those ancestor validity bitmaps in
+    /// the same pass with zero per-batch heap allocations.
     fn read(
         &self,
         reader: &mut ColumnReader,
         codecs: &mut Codecs,
         buffers: &mut BatchBuffers,
         options: ReadOptions,
+        ancestor_thresholds: &[u8],
         mut seen: impl FnMut(&[u8], &[u8], &[u8], u32),
     ) {
         let bytes = ChunkBytes::new(self.file, 0);
@@ -340,11 +372,53 @@ impl<'a> Case<'a> {
                 if self.is_nullable {
                     output = output.with_validity(&mut buffers.validity);
                 }
-                let progress = reader
-                    .read(bytes, codecs, &mut output, batch_row_count)
-                    .unwrap();
+                let (progress, values_size) = match ancestor_thresholds {
+                    [] => {
+                        let progress = reader
+                            .read(bytes, codecs, &mut output, batch_row_count)
+                            .unwrap();
+                        (progress, output.values_size())
+                    }
+                    &[t0] => {
+                        let mut ancestors = [AncestorValidity::new(t0, &mut buffers.ancestors[0])];
+                        let mut output = output.with_ancestors(&mut ancestors);
+                        let progress = reader
+                            .read(bytes, codecs, &mut output, batch_row_count)
+                            .unwrap();
+                        let anc_nulls = output.ancestors()[0].null_count();
+                        let values_size = output.values_size();
+                        let valid_len = (progress.row_count() as usize).div_ceil(8);
+                        black_box((&buffers.ancestors[0][..valid_len], anc_nulls));
+                        (progress, values_size)
+                    }
+                    &[t0, t1] => {
+                        let [buf0, buf1] = buffers.ancestors.as_mut_slice() else {
+                            panic!("expected 2 ancestor buffers");
+                        };
+                        let mut ancestors = [
+                            AncestorValidity::new(t0, buf0),
+                            AncestorValidity::new(t1, buf1),
+                        ];
+                        let mut output = output.with_ancestors(&mut ancestors);
+                        let progress = reader
+                            .read(bytes, codecs, &mut output, batch_row_count)
+                            .unwrap();
+                        let anc_nulls0 = output.ancestors()[0].null_count();
+                        let anc_nulls1 = output.ancestors()[1].null_count();
+                        let values_size = output.values_size();
+                        let valid_len = (progress.row_count() as usize).div_ceil(8);
+                        black_box((
+                            &buffers.ancestors[0][..valid_len],
+                            &buffers.ancestors[1][..valid_len],
+                            anc_nulls0,
+                            anc_nulls1,
+                        ));
+                        (progress, values_size)
+                    }
+                    other => panic!("unsupported benchmark ancestor count {}", other.len()),
+                };
                 let rows = progress.row_count() as usize;
-                let values_len = usize::try_from(output.values_size()).unwrap();
+                let values_len = usize::try_from(values_size).unwrap();
                 let offsets_len = if self.is_variable() && rows > 0 {
                     (rows + 1) * 4
                 } else {
@@ -684,18 +758,20 @@ fn bench_read_variant<'a>(
     case: impl Fn() -> &'a Case<'a>,
     batch_row_count: u32,
     options: ReadOptions,
+    ancestor_thresholds: &'static [u8],
 ) {
     group.bench_function(name, |b| {
         let case = case();
         let mut reader = ColumnReader::new();
         let mut codecs = Codecs::new();
-        let mut buffers = case.buffers(batch_row_count);
+        let mut buffers = case.buffers_with_ancestors(batch_row_count, ancestor_thresholds.len());
         b.iter(|| {
             case.read(
                 &mut reader,
                 &mut codecs,
                 &mut buffers,
                 options,
+                ancestor_thresholds,
                 |decoded, offsets, valid_bits, null_count| {
                     black_box((decoded, offsets, valid_bits, null_count));
                 },
@@ -768,6 +844,40 @@ fn arrow_decimal128(value: &[u8]) -> i128 {
     i128::from_be_bytes(extended)
 }
 
+fn bench_skip_and_sparse<'a>(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    name: &str,
+    case: impl Fn() -> &'a Case<'a>,
+) {
+    if SPARSE_ENTRIES.contains(&name) {
+        group.bench_function("read_sparse", |b| {
+            let case = case();
+            let mut reader = ColumnReader::new();
+            let mut codecs = Codecs::new();
+            let mut buffers = case.buffers(SPARSE_READ_ROW_COUNT);
+            b.iter(|| black_box(case.read_sparse(&mut reader, &mut codecs, &mut buffers)));
+        });
+    }
+    if SKIP_ENTRIES.contains(&name) {
+        group.bench_function("skip", |b| {
+            let case = case();
+            let mut reader = ColumnReader::new();
+            b.iter(|| black_box(case.skip(&mut reader)));
+        });
+        group.bench_function("arrow_skip", |b| {
+            let case = case();
+            match case.physical_type {
+                PhysicalType::Int32 => b.iter(|| black_box(case.arrow_skip::<Int32Type>())),
+                PhysicalType::Int64 => b.iter(|| black_box(case.arrow_skip::<Int64Type>())),
+                PhysicalType::ByteArray => {
+                    b.iter(|| black_box(case.arrow_skip::<ByteArrayType>()));
+                }
+                other => panic!("unexpected benchmark physical type {other:?}"),
+            }
+        });
+    }
+}
+
 fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
     // Written and prepared on the first benchmark that runs, so `--list` and filtered
     // runs build only the entries they touch.
@@ -787,6 +897,7 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
             case,
             batch_row_count,
             ReadOptions::new(),
+            &[],
         );
         if fixture.has_crc {
             let no_crc = ReadOptions::new().with_verify_checksums(false);
@@ -796,6 +907,7 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
                 case,
                 batch_row_count,
                 no_crc,
+                &[],
             );
         }
         if fixture.bench_utf8 {
@@ -806,6 +918,7 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
                 case,
                 batch_row_count,
                 utf8,
+                &[],
             );
         }
         if fixture.bench_dict_codes {
@@ -821,33 +934,22 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
             bench_arrow_read_any(b, case(), batch_row_count);
         });
     }
-    if SPARSE_ENTRIES.contains(&fixture.name) {
-        group.bench_function("read_sparse", |b| {
-            let case = case();
-            let mut reader = ColumnReader::new();
-            let mut codecs = Codecs::new();
-            let mut buffers = case.buffers(SPARSE_READ_ROW_COUNT);
-            b.iter(|| black_box(case.read_sparse(&mut reader, &mut codecs, &mut buffers)));
-        });
+    if let Some((_, ancestor_workloads)) = NESTED_ANCESTOR_WORKLOADS
+        .iter()
+        .find(|(name, _)| *name == fixture.name)
+    {
+        for &(workload, thresholds) in *ancestor_workloads {
+            bench_read_variant(
+                &mut group,
+                workload,
+                case,
+                BATCH_ROW_COUNT,
+                ReadOptions::new(),
+                thresholds,
+            );
+        }
     }
-    if SKIP_ENTRIES.contains(&fixture.name) {
-        group.bench_function("skip", |b| {
-            let case = case();
-            let mut reader = ColumnReader::new();
-            b.iter(|| black_box(case.skip(&mut reader)));
-        });
-        group.bench_function("arrow_skip", |b| {
-            let case = case();
-            match case.physical_type {
-                PhysicalType::Int32 => b.iter(|| black_box(case.arrow_skip::<Int32Type>())),
-                PhysicalType::Int64 => b.iter(|| black_box(case.arrow_skip::<Int64Type>())),
-                PhysicalType::ByteArray => {
-                    b.iter(|| black_box(case.arrow_skip::<ByteArrayType>()));
-                }
-                other => panic!("unexpected benchmark physical type {other:?}"),
-            }
-        });
-    }
+    bench_skip_and_sparse(&mut group, fixture.name, case);
     bench_decompress(&mut group, case, fixture.codec);
     group.bench_function("memcpy", |b| {
         let case = case();
@@ -908,6 +1010,12 @@ fn benches(c: &mut Criterion) {
         assert!(
             fixtures.iter().any(|fixture| fixture.name == name),
             "`{name}` in SKIP_ENTRIES is not a corpus entry"
+        );
+    }
+    for (name, _) in NESTED_ANCESTOR_WORKLOADS {
+        assert!(
+            fixtures.iter().any(|fixture| fixture.name == name),
+            "`{name}` in NESTED_ANCESTOR_WORKLOADS is not a corpus entry"
         );
     }
     for fixture in &fixtures {

@@ -53,7 +53,7 @@ fn rle_v2_page(
 
 /// Writes 3 prefix rows into `output` using a valid 3-row PLAIN boolean chunk so the
 /// subsequent read starts at bit offset 3 through the public API.
-fn prime_three_boolean_rows(output: &mut ColumnOutput<'_>, codecs: &mut Codecs) {
+fn prime_three_boolean_rows(output: &mut ColumnOutput<'_, '_>, codecs: &mut Codecs) {
     let mut prefix = v2_page_header(3, 1, 1, false, None);
     prefix.push(0b101);
     let raw = wrap_raw_chunk(&prefix, 3, ColumnSpec::boolean());

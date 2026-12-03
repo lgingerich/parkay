@@ -413,8 +413,11 @@ pub(crate) fn begin_dictionary_indices(
         // width. A page with no values section has no index to read either, which its
         // levels may yet contradict: this decoder then reports the end of its input at
         // the first index asked for.
-        (PageLevels::AllNull, _) | (_, None) => (1, 0),
-        (PageLevels::AllValid | PageLevels::Mixed(_), Some(&bit_width)) => (bit_width, 1),
+        (PageLevels::AllNull { .. }, _) | (_, None) => (1, 0),
+        (
+            PageLevels::AllValid | PageLevels::BitMixed(_) | PageLevels::MultiMixed(_),
+            Some(&bit_width),
+        ) => (bit_width, 1),
     };
     Ok((RleDecoder::new(bit_width)?, prefix_size))
 }

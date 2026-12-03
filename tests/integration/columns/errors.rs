@@ -4,8 +4,8 @@ use std::sync::LazyLock;
 
 use parkay::Limits;
 use parkay::column::{
-    ChunkBytes, ChunkError, Codecs, ColumnOutput, ColumnReader, PageError, ReadError, ReadOptions,
-    Stopped, Unsupported,
+    AncestorValidity, ChunkBytes, ChunkError, Codecs, ColumnOutput, ColumnReader, PageError,
+    ReadError, ReadOptions, Stopped, Unsupported,
 };
 use parkay::metadata::CompressionCodec;
 use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
@@ -98,6 +98,192 @@ fn nullable_output_missing_or_too_small_validity_reads_nothing() {
 }
 
 #[test]
+fn ancestor_validity_threshold_errors_read_nothing() {
+    let required_file = write_file(
+        "required int32 a",
+        &[int32_values(16, 1)],
+        properties(Compression::UNCOMPRESSED),
+    );
+    let required_chunk = chunk_of(&open_file(&required_file), 0).unwrap();
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&required_chunk, &Limits::new(), ReadOptions::new());
+    let mut req_values = vec![0_u8; 16 * 4];
+    let mut anc_buf = vec![0_u8; 2];
+    {
+        let mut ancestors = [AncestorValidity::new(1, &mut anc_buf)];
+        let mut output = ColumnOutput::new(&mut req_values).with_ancestors(&mut ancestors);
+        assert_eq!(
+            reader.read(
+                ChunkBytes::new(&required_file, 0),
+                &mut codecs,
+                &mut output,
+                16,
+            ),
+            Err(ReadError::InvalidAncestorThreshold {
+                index: 0,
+                threshold: 1,
+                max: 0,
+            })
+        );
+        assert_eq!(output.row_count(), 0);
+    }
+
+    let optional_rows = with_nulls(int32_values(20, 10), 4, 20);
+    let optional_file = write_file(
+        "optional int32 a",
+        std::slice::from_ref(&optional_rows),
+        properties(Compression::UNCOMPRESSED),
+    );
+    let optional_chunk = chunk_of(&open_file(&optional_file), 0).unwrap();
+    reader.begin(&optional_chunk, &Limits::new(), ReadOptions::new());
+    let mut opt_values = vec![0_u8; 20 * 4];
+    let mut validity = vec![0_u8; 3];
+    for bad_threshold in [0_u8, 2] {
+        let mut anc = vec![0_u8; 3];
+        let mut ancestors = [AncestorValidity::new(bad_threshold, &mut anc)];
+        let mut output = ColumnOutput::new(&mut opt_values)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut ancestors);
+        assert_eq!(
+            reader.read(
+                ChunkBytes::new(&optional_file, 0),
+                &mut codecs,
+                &mut output,
+                20,
+            ),
+            Err(ReadError::InvalidAncestorThreshold {
+                index: 0,
+                threshold: bad_threshold,
+                max: 1,
+            })
+        );
+        assert_eq!(output.row_count(), 0);
+    }
+    // Second ancestor carrying an invalid threshold reports index 1.
+    let mut ok_anc = vec![0_u8; 3];
+    let mut bad_anc = vec![0_u8; 3];
+    let mut ancestors = [
+        AncestorValidity::new(1, &mut ok_anc),
+        AncestorValidity::new(2, &mut bad_anc),
+    ];
+    let mut output = ColumnOutput::new(&mut opt_values)
+        .with_validity(&mut validity)
+        .with_ancestors(&mut ancestors);
+    assert_eq!(
+        reader.read(
+            ChunkBytes::new(&optional_file, 0),
+            &mut codecs,
+            &mut output,
+            20,
+        ),
+        Err(ReadError::InvalidAncestorThreshold {
+            index: 1,
+            threshold: 2,
+            max: 1,
+        })
+    );
+    assert_eq!(output.row_count(), 0);
+}
+
+#[test]
+fn ancestor_validity_too_small_reads_nothing() {
+    let optional_rows = with_nulls(int32_values(20, 10), 4, 20);
+    let optional_file = write_file(
+        "optional int32 a",
+        std::slice::from_ref(&optional_rows),
+        properties(Compression::UNCOMPRESSED),
+    );
+    let optional_chunk = chunk_of(&open_file(&optional_file), 0).unwrap();
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&optional_chunk, &Limits::new(), ReadOptions::new());
+    let mut opt_values = vec![0_u8; 20 * 4];
+    let mut validity = vec![0_u8; 3];
+
+    // Too-small ancestor bitmap reports its index and threshold, reads nothing, and leaves
+    // the reader untouched.
+    {
+        let mut ok_anc = vec![0_u8; 3];
+        let mut short_anc = vec![0_u8; 2]; // 20 rows need 3 bytes
+        let mut ancestors = [
+            AncestorValidity::new(1, &mut ok_anc),
+            AncestorValidity::new(1, &mut short_anc),
+        ];
+        let mut output = ColumnOutput::new(&mut opt_values)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut ancestors);
+        assert_eq!(
+            reader.read(
+                ChunkBytes::new(&optional_file, 0),
+                &mut codecs,
+                &mut output,
+                20,
+            ),
+            Err(ReadError::AncestorValidityTooSmall {
+                index: 1,
+                threshold: 1,
+                needed: 3,
+                found: 2,
+            })
+        );
+        assert_eq!(output.row_count(), 0);
+    }
+
+    let mut anc = vec![0_u8; 3];
+    let mut ancestors = [AncestorValidity::new(1, &mut anc)];
+    let mut output = ColumnOutput::new(&mut opt_values)
+        .with_validity(&mut validity)
+        .with_ancestors(&mut ancestors);
+    let progress = reader
+        .read(
+            ChunkBytes::new(&optional_file, 0),
+            &mut codecs,
+            &mut output,
+            20,
+        )
+        .unwrap();
+    assert_eq!(
+        (progress.row_count(), progress.stopped()),
+        (20, Stopped::Done)
+    );
+    assert_eq!(output.ancestors()[0].null_count(), progress.null_count());
+    assert_eq!(ancestors[0].null_count(), progress.null_count());
+    assert_eq!(anc, validity);
+}
+
+#[test]
+fn read_dictionary_rejects_ancestors() {
+    // Dictionary entries have no definition levels, so `read_dictionary` rejects ancestors.
+    let dict_props = properties(Compression::UNCOMPRESSED).set_dictionary_enabled(true);
+    let dict_file = write_file("optional int32 a", &[vec![Some(7_i32); 32]], dict_props);
+    let dict_chunk = chunk_of(&open_file(&dict_file), 0).unwrap();
+    let mut dict_reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    dict_reader.begin(
+        &dict_chunk,
+        &Limits::new(),
+        ReadOptions::new().with_dictionary_codes(true),
+    );
+    let mut dict_values = vec![0_u8; 16];
+    let mut dict_anc_buf = vec![0_u8; 2];
+    let mut dict_ancestors = [AncestorValidity::new(1, &mut dict_anc_buf)];
+    let mut dict_output = ColumnOutput::new(&mut dict_values).with_ancestors(&mut dict_ancestors);
+    assert_eq!(
+        dict_reader.read_dictionary(
+            ChunkBytes::new(&dict_file, 0),
+            &mut codecs,
+            &mut dict_output,
+        ),
+        Err(ReadError::InvalidAncestorThreshold {
+            index: 0,
+            threshold: 1,
+            max: 0,
+        })
+    );
+}
+
+#[test]
 fn a_reader_with_no_chunk_begun_is_at_the_end_of_one() {
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
@@ -124,16 +310,24 @@ fn what_is_not_read_yet_is_reported_as_unsupported() {
         chunk_error(&repeated),
         ChunkError::Unsupported(Unsupported::Nested)
     );
-    // An optional leaf inside an optional group has definition_level_max == 2 (nested).
+    // Repeated groups still have repetition_level_max > 0 (step 4b) and are unsupported.
+    let repeated_group = write_file(
+        "repeated group g { optional int32 a; }",
+        &[Vec::<i32>::new()],
+        plain(),
+    );
+    assert_eq!(
+        chunk_error(&repeated_group),
+        ChunkError::Unsupported(Unsupported::Nested)
+    );
+    // Optional structs without repetition have definition_level_max == 2 and are supported.
     let nested_optional = write_file(
         "optional group g { optional int32 a; }",
         &[Vec::<i32>::new()],
         plain(),
     );
-    assert_eq!(
-        chunk_error(&nested_optional),
-        ChunkError::Unsupported(Unsupported::Nested)
-    );
+    let nested_chunk = chunk_of(&open_file(&nested_optional), 0).unwrap();
+    assert_eq!(nested_chunk.definition_level_max(), 2);
     // An unsupported page encoding (`BIT_PACKED`, code 4) is found when its page is reached.
     let written = write_file("required int32 a", &[vec![1_i32; 100]], plain());
     let chunk = chunk_of(&open_file(&written), 0).unwrap();

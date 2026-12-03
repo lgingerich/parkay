@@ -14,6 +14,7 @@ mod errors;
 mod fixed_len_byte_array;
 mod int96;
 mod matrix;
+mod nested_structs;
 mod nullable;
 mod required;
 mod support;

@@ -1,12 +1,77 @@
-//! Bit-unpacking kernels for Parquet bit-packed groups: RLE/bit-packed hybrid runs
-//! (`bit_width` in `0..=32`, into `u32`) and `DELTA_BINARY_PACKED` miniblocks (`0..=64`,
-//! into `u64`).
+//! Bit-unpacking kernels for Parquet bit-packed groups: multi-bit level runs
+//! (`bit_width` in `0..=8`, into `u8`), RLE/bit-packed hybrid runs (`bit_width` in
+//! `0..=32`, into `u32`), and `DELTA_BINARY_PACKED` miniblocks (`0..=64`, into `u64`).
 //!
 //! Each Parquet bit-packed group holds 8 little-endian values packed tightly into
-//! `bit_width` bytes. Dispatch happens once per run (`unpack_groups_u32`,
-//! `unpack_groups_u64`), giving the compiler fixed shift and mask constants across every
-//! 8-value group with zero `unsafe`. Widths up to 32 share one group kernel; the `u64`
-//! form widens its lanes.
+//! `bit_width` bytes. Dispatch happens once per run (`unpack_groups_u8`,
+//! `unpack_groups_u32`, `unpack_groups_u64`), giving the compiler fixed shift and mask
+//! constants across every 8-value group with zero `unsafe`.
+
+/// Unpacks `dst.len()` values (`dst.len()` must be a multiple of 8) packed at
+/// `bit_width` (`0..=8`) bits per value from `src` into `dst`.
+///
+/// # Panics
+///
+/// Panics if `bit_width > 8`, `dst.len()` is not a multiple of 8, or `src` holds fewer
+/// than `(dst.len() / 8) * usize::from(bit_width)` bytes.
+pub(crate) fn unpack_groups_u8(src: &[u8], dst: &mut [u8], bit_width: u8) {
+    assert!(dst.len().is_multiple_of(8));
+
+    match bit_width {
+        0 => dst.fill(0),
+        1 => unpack_groups_w8::<1>(src, dst),
+        2 => unpack_groups_w8::<2>(src, dst),
+        3 => unpack_groups_w8::<3>(src, dst),
+        4 => unpack_groups_w8::<4>(src, dst),
+        5 => unpack_groups_w8::<5>(src, dst),
+        6 => unpack_groups_w8::<6>(src, dst),
+        7 => unpack_groups_w8::<7>(src, dst),
+        8 => {
+            assert!(src.len() >= dst.len());
+            dst.copy_from_slice(&src[..dst.len()]);
+        }
+        other => panic!("bit_width {other} exceeds 8"),
+    }
+}
+
+/// Unpacks one 8-value group of `bit_width`-bit (`0..=8`) integers from `src`,
+/// zero-padding on the stack only when `src` holds fewer than `bit_width` bytes (such as
+/// a truncated final group).
+///
+/// # Panics
+///
+/// Panics if `bit_width > 8`.
+#[inline]
+pub(crate) fn unpack_group_padded_u8(src: &[u8], bit_width: u8) -> [u8; 8] {
+    let bit_width_bytes = usize::from(bit_width);
+    let mut group = [0_u8; 8];
+    if let Some(full) = src.get(..bit_width_bytes) {
+        unpack_groups_u8(full, &mut group, bit_width);
+    } else {
+        let mut padded = [0_u8; 8];
+        padded[..src.len()].copy_from_slice(src);
+        unpack_groups_u8(&padded[..bit_width_bytes], &mut group, bit_width);
+    }
+    group
+}
+
+/// Tight per-width loop unpacking `src` (at least `(dst.len() / 8) * W` bytes) into
+/// `dst`, for widths `1..=7`. Every 8-value group is `W <= 7` bytes, so it fits in one
+/// `u64` register.
+fn unpack_groups_w8<const W: usize>(src: &[u8], dst: &mut [u8]) {
+    const { assert!(W >= 1 && W <= 7) };
+    let needed = (dst.len() / 8) * W;
+    assert!(src.len() >= needed);
+    let (src_chunks, _) = src[..needed].as_chunks::<W>();
+    let (dst_chunks, _) = dst.as_chunks_mut::<8>();
+    let mask = (1_u64 << W) - 1;
+    for (in_group, out_group) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let mut bytes = [0_u8; 8];
+        bytes[..W].copy_from_slice(in_group);
+        let word = u64::from_le_bytes(bytes);
+        *out_group = std::array::from_fn(|i| u8::try_from((word >> (i * W)) & mask).unwrap_or(0));
+    }
+}
 
 /// Unpacks `dst.len()` values (`dst.len()` must be a multiple of 8) packed at
 /// `bit_width` (`0..=32`) bits per value from `src` into `dst`.
@@ -333,6 +398,44 @@ pub(crate) fn pack_lsb_u64(values: &[u64], bit_width: u8) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpack_u8_all_bit_widths_0_to_8() {
+        for bit_width in 0_u8..=8 {
+            let max_val = if bit_width == 0 {
+                0_u8
+            } else if bit_width == 8 {
+                u8::MAX
+            } else {
+                (1_u8 << bit_width) - 1
+            };
+            let expected: Vec<u8> = (0_u8..64)
+                .map(|i| match i {
+                    0 => 0,
+                    1 => max_val,
+                    2 => max_val >> 1,
+                    3 => 1 & max_val,
+                    _ => i.wrapping_mul(37).wrapping_add(11) & max_val,
+                })
+                .collect();
+            let as_u32: Vec<u32> = expected.iter().copied().map(u32::from).collect();
+            let packed = pack_lsb_u32(&as_u32, bit_width);
+            let mut got = vec![0xAA_u8; expected.len()];
+            unpack_groups_u8(&packed, &mut got, bit_width);
+            assert_eq!(got, expected, "bit_width={bit_width}");
+            unpack_groups_u8(&[], &mut [], bit_width);
+            // Full and truncated single groups.
+            assert_eq!(
+                unpack_group_padded_u8(&packed[..usize::from(bit_width)], bit_width),
+                expected[..8]
+            );
+            if bit_width > 0 {
+                let needed = (3 * usize::from(bit_width)).div_ceil(8);
+                let partial = unpack_group_padded_u8(&packed[..needed], bit_width);
+                assert_eq!(&partial[..3], &expected[..3], "u8 partial bw={bit_width}");
+            }
+        }
+    }
 
     #[test]
     fn unpack_all_bit_widths_0_to_32() {
