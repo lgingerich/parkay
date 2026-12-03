@@ -3,11 +3,12 @@ use std::path::Path;
 
 use proptest::prelude::*;
 
-use super::test_support::{Value, encoded, put_zigzag};
+use super::test_support::{Value, encoded};
 use super::{
     CompactReader, ElementType, FieldCursor, FieldType, Marks, SKIP_DEPTH_MAX, ThriftError,
     VarintTarget,
 };
+use crate::primitives::varint::test_support::write_zigzag;
 
 // ---------------------------------------------------------------------------
 // A generic decoder over the dynamic value tree of `test_support`, for round trips.
@@ -113,7 +114,7 @@ fn varint_boundaries_decode_exactly() {
         i64::MAX,
     ] {
         let mut bytes = Vec::new();
-        put_zigzag(value, &mut bytes);
+        write_zigzag(&mut bytes, value);
         let mut reader = reader_over(&bytes);
         assert_eq!(reader.read_i64(), Ok(value));
         assert_eq!(reader.position(), bytes.len());

@@ -19,8 +19,7 @@ use super::rle::PageLevels;
 use super::{RowValidity, Step, Target, check_header_value_count, values_size_error};
 use crate::errors::{AlpError, DecodeError};
 use crate::primitives::{
-    ValidityWindow, decode_dense_blocks, unpack_group_padded_u32, unpack_group_padded_u64,
-    unpack_groups_u32, unpack_groups_u64,
+    BitMaskSlice, decode_dense_blocks, unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
 };
 
 /// Byte length of the ALP page-level header.
@@ -701,7 +700,7 @@ impl AlpCursor {
 fn decode_alp_blocks<const W: usize>(
     decoder: &mut AlpDecoder,
     stream: &[u8],
-    window: ValidityWindow<'_>,
+    window: BitMaskSlice<'_>,
     dst: &mut [u8],
 ) -> Result<(), AlpError> {
     decode_dense_blocks::<W, AlpError>(window, dst, |dense| decoder.decode(stream, dense))
@@ -900,7 +899,7 @@ impl AlpFloat<4> for f32 {
 
     #[inline]
     fn unpack_group_padded(src: &[u8], bit_width: u8) -> [u32; GROUP_VALUE_COUNT] {
-        unpack_group_padded_u32(src, bit_width)
+        unpack_group_padded(src, bit_width)
     }
 }
 
@@ -951,7 +950,7 @@ impl AlpFloat<8> for f64 {
 
     #[inline]
     fn unpack_group_padded(src: &[u8], bit_width: u8) -> [u64; GROUP_VALUE_COUNT] {
-        unpack_group_padded_u64(src, bit_width)
+        unpack_group_padded(src, bit_width)
     }
 }
 

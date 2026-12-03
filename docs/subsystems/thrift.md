@@ -7,7 +7,7 @@ Architectural rationale and contracts for Parkay's Thrift compact-protocol reade
 Parquet uses Thrift compact protocol for file footers, page indexes, and page headers. Parkay implements its own reader over a borrowed `&[u8]` because:
 - Generated Thrift crates decode eagerly into owned struct trees, whereas Parkay's lazy metadata design needs zero-allocation reading and fast structural skipping (`skip` and `skip_marking`).
 - `arrow-rs`'s custom Thrift parser is crate-private.
-- `src/thrift/` knows nothing about Parquet and imports nothing else from `parkay`, so it can be tested, fuzzed, benchmarked, or extracted as a standalone crate unchanged.
+- `src/thrift/` knows nothing about Parquet and imports nothing else from `parkay` but `primitives::varint` (the one ULEB128/zigzag decoder, itself dependency-free and shared with the RLE and `DELTA_BINARY_PACKED` decoders), so it can be tested, fuzzed, benchmarked, or extracted as a standalone crate together with that one file.
 
 ## Safety and bounds invariants
 

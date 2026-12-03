@@ -22,7 +22,7 @@ use super::{
 };
 use crate::errors::{DecodeError, DeltaByteArrayError};
 use crate::primitives::{
-    ValidityWindow, bounded_u32, decode_dense_blocks, spread_values_width_in_place,
+    BitMaskSlice, bounded_u32, decode_dense_blocks, spread_values_width_in_place,
 };
 
 mod decimal;
@@ -389,7 +389,7 @@ impl DeltaByteArrayState {
                 self.decode_fixed_16_blocks(section, window, dst)?;
             }
             RowValidity::Mixed(window) => {
-                let dense_start = dst.len() - window.valid_count as usize * width;
+                let dense_start = dst.len() - window.ones_count as usize * width;
                 let dense = &mut dst[dense_start..];
                 self.decoder
                     .decode_fixed(section, &mut self.previous, width, dense)?;
@@ -408,7 +408,7 @@ impl DeltaByteArrayState {
     fn decode_fixed_16_blocks(
         &mut self,
         section: &[u8],
-        window: ValidityWindow<'_>,
+        window: BitMaskSlice<'_>,
         dst: &mut [u8],
     ) -> Result<(), DecodeError> {
         decode_dense_blocks::<16, DecodeError>(window, dst, |dense| {

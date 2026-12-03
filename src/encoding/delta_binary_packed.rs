@@ -17,9 +17,9 @@
 use super::rle::PageLevels;
 use super::{RowValidity, Step, Target, check_header_value_count, values_size_error};
 use crate::errors::{DecodeError, DeltaError};
+use crate::primitives::varint::{Uleb128, VarintError, read_uleb128};
 use crate::primitives::{
-    ValidityWindow, decode_dense_blocks, unpack_group_padded_u32, unpack_group_padded_u64,
-    unpack_groups_u32, unpack_groups_u64,
+    BitMaskSlice, decode_dense_blocks, unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
 };
 
 /// Values in a bit-packed group: 8, so a group of any bit width ends on a byte.
@@ -31,9 +31,6 @@ const _: () = assert!(32 % GROUP_VALUE_COUNT == 0);
 /// Deltas unpacked onto the stack at a time: 1 KiB of 64-bit deltas, and a whole
 /// miniblock of the 32 or 64 values every known writer puts in one.
 const UNPACK_VALUE_COUNT: usize = 128;
-
-/// Bytes in the longest ULEB128 varint of a 64-bit value.
-const VARINT_SIZE_MAX: usize = 10;
 
 /// The values of a `DELTA_BINARY_PACKED` stream: the physical types that allow the
 /// encoding.
@@ -595,7 +592,7 @@ pub(super) fn check_delta_header_value_count(
 fn decode_delta_blocks<const W: usize>(
     decoder: &mut DeltaDecoder,
     stream: &[u8],
-    window: ValidityWindow<'_>,
+    window: BitMaskSlice<'_>,
     dst: &mut [u8],
 ) -> Result<(), DeltaError> {
     decode_dense_blocks::<W, DeltaError>(window, dst, |dense| decoder.decode(stream, dense))
@@ -733,37 +730,29 @@ fn unpack_group<T: DeltaInt>(
 }
 
 /// Reads a header count, a ULEB128 varint of at most 32 bits, at `*position` of `input`.
+/// It is read as 64 bits so a padded count, as long as any 64-bit varint, is accepted.
 fn read_header_count(input: &[u8], position: &mut usize) -> Result<u32, DeltaError> {
-    u32::try_from(read_uleb128(input, position)?)
+    u32::try_from(read_header_varint(input, position)?)
         .ok()
         .ok_or(DeltaError::HeaderOverflow)
 }
 
 /// Reads a zigzag-encoded ULEB128 varint at `*position` of `input`.
 fn read_zigzag(input: &[u8], position: &mut usize) -> Result<i64, DeltaError> {
-    let value = read_uleb128(input, position)?;
-    Ok((value >> 1).cast_signed() ^ (value & 1).cast_signed().wrapping_neg())
+    Ok(read_header_varint(input, position)?.zigzag_decode())
 }
 
 /// Reads a ULEB128 varint of at most 64 bits at `*position` of `input`, and moves
 /// `*position` past it.
-fn read_uleb128(input: &[u8], position: &mut usize) -> Result<u64, DeltaError> {
-    let mut value = 0_u64;
-    for index in 0..VARINT_SIZE_MAX {
-        let byte = *input
-            .get(*position + index)
-            .ok_or(DeltaError::UnexpectedEof)?;
-        if index == VARINT_SIZE_MAX - 1 && byte > 1 {
-            // The tenth byte holds bit 63 alone.
-            return Err(DeltaError::HeaderOverflow);
+fn read_header_varint(input: &[u8], position: &mut usize) -> Result<u64, DeltaError> {
+    match read_uleb128::<u64>(input, *position) {
+        Ok((value, length)) => {
+            *position += usize::from(length);
+            Ok(value)
         }
-        value |= u64::from(byte & 0x7F) << (7 * index);
-        if byte < 0x80 {
-            *position += index + 1;
-            return Ok(value);
-        }
+        Err(VarintError::UnexpectedEof) => Err(DeltaError::UnexpectedEof),
+        Err(VarintError::Overflow) => Err(DeltaError::HeaderOverflow),
     }
-    Err(DeltaError::HeaderOverflow)
 }
 
 /// The values in each miniblock of a block of `block_size` values in `miniblock_count`
@@ -853,7 +842,7 @@ impl DeltaInt for u32 {
     }
 
     fn unpack_group_padded(src: &[u8], bit_width: u8) -> [Self; GROUP_VALUE_COUNT] {
-        unpack_group_padded_u32(src, bit_width)
+        unpack_group_padded(src, bit_width)
     }
 }
 
@@ -890,7 +879,7 @@ impl DeltaInt for u64 {
     }
 
     fn unpack_group_padded(src: &[u8], bit_width: u8) -> [Self; GROUP_VALUE_COUNT] {
-        unpack_group_padded_u64(src, bit_width)
+        unpack_group_padded(src, bit_width)
     }
 }
 
@@ -901,6 +890,7 @@ pub(crate) mod test_support {
 
     use super::DeltaValueType;
     use crate::primitives::pack_lsb_u64;
+    use crate::primitives::varint::test_support::{write_uleb128, write_zigzag};
 
     /// The `DELTA_BINARY_PACKED` `INT32` stream a writer makes of `values`.
     pub(crate) fn encode_i32_stream(values: &[i32]) -> Vec<u8> {
@@ -1110,29 +1100,15 @@ pub(crate) mod test_support {
             DeltaValueType::Int64 => bits.cast_signed(),
         }
     }
-
-    pub(crate) fn write_uleb128(out: &mut Vec<u8>, mut value: u64) {
-        while value >= 0x80 {
-            out.push(u8::try_from(value & 0x7F).unwrap() | 0x80);
-            value >>= 7;
-        }
-        out.push(u8::try_from(value).unwrap());
-    }
-
-    pub(crate) fn write_zigzag(out: &mut Vec<u8>, value: i64) {
-        write_uleb128(
-            out,
-            (value << 1).cast_unsigned() ^ (value >> 63).cast_unsigned(),
-        );
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
-    use super::test_support::{Block, DeltaStream, Miniblock, write_uleb128, write_zigzag};
+    use super::test_support::{Block, DeltaStream, Miniblock};
     use super::*;
+    use crate::primitives::varint::test_support::{write_uleb128, write_zigzag};
 
     /// `values` (the low bits of each) as little-endian bytes of `value_type`'s width.
     fn value_bytes(values: &[u64], value_type: DeltaValueType) -> Vec<u8> {

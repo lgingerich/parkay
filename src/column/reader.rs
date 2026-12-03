@@ -613,12 +613,7 @@ fn append_batch(output: &mut ColumnOutput<'_, '_>, nullable: bool, batch: &Batch
     // A required column's validity, if the caller passed one, is filled once here, not
     // page by page.
     if !nullable && let Some(validity) = output.validity.as_deref_mut() {
-        fill_bits(
-            validity,
-            output.row_count as usize,
-            batch.rows as usize,
-            true,
-        );
+        fill_bits(validity, output.row_count as usize, batch.rows, true);
     }
     output.row_count += batch.rows;
     output.null_count += batch.nulls;

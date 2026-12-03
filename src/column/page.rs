@@ -32,8 +32,8 @@ use crate::page::{
     frame_v1_nullable_body, verify_checksum,
 };
 use crate::primitives::{
-    BitCursor, Bits, BitsMut, ValidityWindow, copy_bits, count_ones_bits, fill_bits,
-    levels_ge_mask_64, levels_ge_mask_tail, write_word_bits,
+    BitCursor, BitMaskSlice, Bits, BitsMut, bytes_ge_mask_64, bytes_ge_mask_tail, copy_bits,
+    count_ones_bits, fill_bits, write_word_bits,
 };
 use crate::types::Encoding;
 
@@ -342,7 +342,7 @@ impl PendingPage {
         {
             decompress_section(context.codecs, codec, stored_values, target.values)?;
             if let Some(validity) = target.validity.as_deref_mut() {
-                fill_bits(validity, target.bit_offset, target.row_count as usize, true);
+                fill_bits(validity, target.bit_offset, target.row_count, true);
             }
             return Ok(Prepared::Written);
         }
@@ -908,7 +908,7 @@ fn apply_level_run_to_ancestors(
             if !overflow.is_empty() {
                 for ancestor in overflow {
                     let is_valid = value >= ancestor.threshold;
-                    fill_bits(ancestor.bitmap, bit_offset, count as usize, is_valid);
+                    fill_bits(ancestor.bitmap, bit_offset, count, is_valid);
                     if !is_valid {
                         ancestor.null_count += count;
                     }
@@ -942,26 +942,26 @@ fn apply_level_run_to_ancestors(
             let count = u32::try_from(levels.len()).unwrap_or(0);
             if let Ok(full) = <&[u8; 64]>::try_from(levels) {
                 for (ancestor, cursor) in inline.iter_mut().zip(cursors.iter_mut()) {
-                    let mask = levels_ge_mask_64(full, ancestor.threshold);
+                    let mask = bytes_ge_mask_64(full, ancestor.threshold);
                     cursor.push_word(ancestor.bitmap, mask, 64);
                     ancestor.null_count += 64 - mask.count_ones();
                 }
                 if !overflow.is_empty() {
                     for ancestor in overflow {
-                        let mask = levels_ge_mask_64(full, ancestor.threshold);
+                        let mask = bytes_ge_mask_64(full, ancestor.threshold);
                         write_word_bits(ancestor.bitmap, bit_offset, mask, 64);
                         ancestor.null_count += 64 - mask.count_ones();
                     }
                 }
             } else {
                 for (ancestor, cursor) in inline.iter_mut().zip(cursors.iter_mut()) {
-                    let mask = levels_ge_mask_tail(levels, ancestor.threshold);
+                    let mask = bytes_ge_mask_tail(levels, ancestor.threshold);
                     cursor.push_word(ancestor.bitmap, mask, count);
                     ancestor.null_count += count - mask.count_ones();
                 }
                 if !overflow.is_empty() {
                     for ancestor in overflow {
-                        let mask = levels_ge_mask_tail(levels, ancestor.threshold);
+                        let mask = bytes_ge_mask_tail(levels, ancestor.threshold);
                         write_word_bits(ancestor.bitmap, bit_offset, mask, count);
                         ancestor.null_count += count - mask.count_ones();
                     }
@@ -1010,10 +1010,10 @@ fn decode_multi_levels<'a>(
         }
         valid
     };
-    Ok(RowValidity::Mixed(ValidityWindow {
+    Ok(RowValidity::Mixed(BitMaskSlice {
         bytes: validity,
         bit_offset,
-        valid_count,
+        ones_count: valid_count,
     }))
 }
 
@@ -1032,20 +1032,20 @@ fn decode_levels<'a>(
     match levels_state {
         PageLevels::AllValid => {
             if let Some(validity) = validity {
-                fill_bits(validity, bit_offset, row_count as usize, true);
+                fill_bits(validity, bit_offset, row_count, true);
             }
             for ancestor in ancestors {
-                fill_bits(ancestor.bitmap, bit_offset, row_count as usize, true);
+                fill_bits(ancestor.bitmap, bit_offset, row_count, true);
             }
             Ok(RowValidity::AllValid)
         }
         PageLevels::AllNull { level } => {
             if let Some(validity) = validity {
-                fill_bits(validity, bit_offset, row_count as usize, false);
+                fill_bits(validity, bit_offset, row_count, false);
             }
             for ancestor in ancestors {
                 let is_valid = *level >= ancestor.threshold;
-                fill_bits(ancestor.bitmap, bit_offset, row_count as usize, is_valid);
+                fill_bits(ancestor.bitmap, bit_offset, row_count, is_valid);
                 if !is_valid {
                     ancestor.null_count += row_count;
                 }
@@ -1078,10 +1078,10 @@ fn decode_levels<'a>(
                     ancestor.null_count += null_count;
                 }
             }
-            Ok(RowValidity::Mixed(ValidityWindow {
+            Ok(RowValidity::Mixed(BitMaskSlice {
                 bytes: validity,
                 bit_offset,
-                valid_count,
+                ones_count: valid_count,
             }))
         }
         PageLevels::MultiMixed(decoder) => {
@@ -1558,12 +1558,7 @@ impl ActivePage {
                 Prepared::Ready(ready) => self.ready.insert(ready),
                 Prepared::Written => {
                     for ancestor in ancestors {
-                        fill_bits(
-                            ancestor.bitmap,
-                            target.bit_offset,
-                            self.value_count as usize,
-                            true,
-                        );
+                        fill_bits(ancestor.bitmap, target.bit_offset, self.value_count, true);
                     }
                     self.value_count_left = 0;
                     return Ok(Ok(Step {

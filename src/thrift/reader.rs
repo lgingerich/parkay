@@ -3,7 +3,8 @@
 
 use super::errors::{ThriftError, VarintTarget};
 use super::types::{ElementType, Field, FieldType, ListHeader};
-use super::varint::{UnsignedVarint, decode_i64, varint_i64_error};
+use super::varint::{decode_i64, varint_i64_error};
+use crate::primitives::varint::Uleb128;
 
 /// Largest container size or binary length the protocol allows (the maximum `i32`).
 pub(super) const SIZE_MAX: u32 = i32::MAX.cast_unsigned();

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::errors::{ByteArrayTruncated, DecodeError};
 use crate::primitives::{
-    Bits, BitsMut, FIXED_COPY_LEN, SPREAD_PACKED, ValidityWindow, bounded_u32, copy_bits,
+    BitMaskSlice, Bits, BitsMut, FIXED_COPY_LEN, SPREAD_PACKED, bounded_u32, copy_bits,
     copy_bytes_slack, spread_bits, spread_values, spread_values_width, valid_below, valid_in_byte,
 };
 
@@ -262,7 +262,7 @@ fn spread_offsets_scalar(
 /// of `offsets`, across the batch's rows, repeating the previous offset (starting from
 /// `base_offset`) at each null row. Returns the number of rows the offsets now cover.
 ///
-/// `offsets` holds one entry per row of the batch, and `validity.valid_count` is the
+/// `offsets` holds one entry per row of the batch, and `validity.ones_count` is the
 /// batch's valid rows. `dense_count` of them were decoded, into
 /// `offsets[(row_count - valid_count) * 4..]`. When that is all of them, every row is
 /// covered. When the values buffer filled first, the rows covered are those before the
@@ -271,18 +271,18 @@ fn spread_offsets_scalar(
 /// # Panics
 ///
 /// Panics if `offsets.len()` is not a multiple of 4, if `validity` does not hold a bit for
-/// every row, or if `dense_count > validity.valid_count` or `validity.valid_count` exceeds
+/// every row, or if `dense_count > validity.ones_count` or `validity.ones_count` exceeds
 /// the row count.
 pub(crate) fn spread_offsets_in_place(
     offsets: &mut [u8],
-    validity: ValidityWindow<'_>,
+    validity: BitMaskSlice<'_>,
     dense_count: u32,
     base_offset: u32,
 ) -> u32 {
     assert!(offsets.len().is_multiple_of(4));
     let (slots, _) = offsets.as_chunks_mut::<4>();
     let row_count = slots.len();
-    let valid_count = validity.valid_count as usize;
+    let valid_count = validity.ones_count as usize;
     let dense_count = dense_count as usize;
     assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
     assert!(valid_count <= row_count);
@@ -885,10 +885,10 @@ mod tests {
                 .unwrap();
                 let covered = spread_offsets_in_place(
                     &mut dst_offsets,
-                    ValidityWindow {
+                    BitMaskSlice {
                         bytes: &validity,
                         bit_offset,
-                        valid_count: valid_count_u32,
+                        ones_count: valid_count_u32,
                     },
                     decoded.rows,
                     base_offset,

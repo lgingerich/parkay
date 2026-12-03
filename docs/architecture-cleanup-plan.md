@@ -1,6 +1,6 @@
 # Architecture & Single-Canonical-Path Refactoring Plan
 
-> **Status:** Phase 0 done (baseline snapshot `pre-refactor`; `layers` step in `cargo xtask check` with 48 known violations) — ready for Phase 1.
+> **Status:** Phases 0–1 done (baseline snapshot `pre-refactor`; `layers` step in `cargo xtask check` with 48 known violations; one varint decoder, one bit-writing engine, one bitpack group loop) — ready for Phase 2.
 > **Baseline:** `main` @ `01444dc` (post-Step 4a, 45 Rust source files in `src/`, 32,048 total lines: 23,851 prod + 8,197 unit tests).
 > **Guiding principles:**
 > 1. **Strict layered separation:** Lower layers must not know about higher layers. In particular, bit/byte primitives and Parquet wire encodings must know **nothing** about Arrow layouts, validity bitmaps, null spreading, 32-bit offsets, UTF-8 validation, page-level orchestration, or logical-type conversions.
@@ -11,7 +11,7 @@
 
 ## 1. Full-Codebase Architectural Audit (Current State)
 
-Every file in `src/` was audited for import edges, layer responsibilities, and duplicated paths. Three subsystems are already structurally clean (`src/types.rs`, `src/limits.rs`, `src/thrift/`, `src/metadata/`), and `src/page/` has only one minor leak. Architectural drift is concentrated in **`src/primitives/`**, **`src/encoding/`**, **`src/column/page.rs`**, **`src/errors.rs`**, and the **lack of mechanical enforcement in `xtask/`**.
+Every file in `src/` was audited for import edges, layer responsibilities, and duplicated paths. Four subsystems are already structurally clean (`src/types.rs`, `src/limits.rs`, `src/thrift/`, `src/metadata/`), and `src/page/` has only one minor leak. Architectural drift is concentrated in **`src/primitives/`**, **`src/encoding/`**, **`src/column/page.rs`**, **`src/errors.rs`**, and the **lack of mechanical enforcement in `xtask/`**.
 
 ### 1.1 Layer-Boundary Violations (Lower Layers Knowing About Arrow & Higher Layers)
 
@@ -269,7 +269,7 @@ Each phase is self-contained, reviewable, leaves the repo compiling and green un
    - Resolving `super::` paths found sibling edges the audit in Section 1 missed; they are allowlisted under Phase 3 (see Phase 3, step 2).
 3. **Gate:** `cargo xtask check` passes.
 
-### Phase 1: Layer 1 (`primitives/` & `thrift/`) Cleanup & Single Canonical Primitives
+### Phase 1: Layer 1 (`primitives/` & `thrift/`) Cleanup & Single Canonical Primitives ✅
 **Goal:** Eliminate duplicated varint & bit-writing code, deduplicate `bitpack.rs`, and scrub Parquet/Arrow terminology out of `primitives/`.
 1. Add `src/primitives/varint.rs` (canonical `read_uleb128_u32`, `read_uleb128_u64`, `zigzag_decode_i32`, `zigzag_decode_i64`).
 2. Rewire `src/thrift/varint.rs`, `src/encoding/rle.rs`, and `src/encoding/delta_binary_packed.rs` to use `primitives::varint` (deleting the 3 duplicate ULEB128/zigzag implementations).
@@ -281,6 +281,13 @@ Each phase is self-contained, reviewable, leaves the repo compiling and green un
 5. Rename `for_each_valid_run` -> `for_each_set_run` in `src/primitives/spread.rs` (deferring moving `decode_dense_*_blocks` to Phase 3 so Phase 1 stays tightly scoped to Layer 1).
 6. Tighten `xtask` layer rules for `primitives/` and `thrift/`.
 7. **Gate:** `cargo xtask check` + `cargo xtask bench --against pre-refactor` (verify thrift + column benchmarks have 0% regression).
+
+**As built:**
+- Step 1: one generic `read_uleb128::<T: Uleb128>` (`u16`/`u32`/`u64`; inline 1- and 2-byte paths, a cold general path) with `Uleb128::zigzag_decode`, rather than four named functions. Each caller maps `VarintError` to its own error (`ThriftError`, `RleError`, `DeltaError`). The three old decoders accepted exactly the same bytes (a `u32`'s 5th byte `< 0x10`, a `u64`'s 10th byte `<= 1`), so no input changes behaviour. Test encoders live in `primitives::varint::test_support`.
+- Step 3: `copy_bits`, `write_word_bits`, `fill_bits` (now `bit_count: u32`, its whole words still a `memset` via `BitCursor::push_repeated`), and the streaming `push_bits` path all run on `BitCursor`. **Deviation:** `BitWriter` stays as a logic-free borrow bundle that forwards to the cursor, because Phase 2 rewrites the RLE walkers that thread it and deletes it then; removing it now would rewrite those hot walkers twice.
+- Step 4: one `unpack_groups_with` group loop under the `_w8`/`_w`/`_widened`/`_w64` kernels and one generic `unpack_group_padded::<T: PackedLane>`; the width-dispatch tables are unchanged.
+- Step 6: nothing to tighten; `RULES` already allows `thrift` only `primitives::varint::**` and `primitives` nothing.
+- Gate (paired, 6 rounds each): thrift 14 faster, 33 unchanged, `thrift_very_wide/skip` +0.5%; column skips 17–21% faster. The first run showed `bool_rle_runs/read` +17.6%: with `fill_bits` as a second caller, LLVM stopped inlining `BitCursor::push_repeated` into `BitRleDecoder::decode_bits`. `#[inline(always)]` restored it (−0.3%); `int32_nullable_dense/read` +1.5% and `int32_nullable_sparse/read` +2.5% (not significant) remain, with the same out-of-line calls as before the refactor.
 
 ### Phase 2: Consolidate `src/encoding/rle/` & Remove Arrow `BitWriter` / `PageLevels` From RLE
 **Goal:** Collapse the 3 RLE decoders and 2 run-header parsers into one canonical `HybridCore<V>` and move `PageLevels` out of Layer 2 into `src/column/levels.rs`.

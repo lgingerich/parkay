@@ -14,8 +14,8 @@ use super::{
 };
 use crate::errors::DecodeError;
 use crate::primitives::{
-    ValidityWindow, bounded_u32, copy_bytes_slack, count_ones_bits, for_each_valid_run,
-    spread_mapped, spread_values,
+    BitMaskSlice, bounded_u32, copy_bytes_slack, count_ones_bits, for_each_set_run, spread_mapped,
+    spread_values,
 };
 
 /// Trailing zero padding appended to `BYTE_ARRAY` dictionary value buffers so 32-byte
@@ -233,11 +233,11 @@ impl<const W: usize> DenseEmit for FixedGather<'_, W> {
         let dense = &mut dense_scratch.as_flattened_mut()[..indices.len() * W];
         gather_fixed::<W>(self.0, indices, dense);
         debug_assert_eq!(dst.len(), row_count * W);
-        let window = ValidityWindow {
+        let window = BitMaskSlice {
             bytes: validity,
             bit_offset,
             // A step's rows are a `u32`, and its indices no more.
-            valid_count: u32::try_from(indices.len()).unwrap_or(u32::MAX),
+            ones_count: u32::try_from(indices.len()).unwrap_or(u32::MAX),
         };
         spread_values::<W>(dense, window, dst);
     }
@@ -786,7 +786,7 @@ pub(crate) fn spread_gather_fixed_width(
     assert!(dst.len().is_multiple_of(width));
     let row_count = dst.len() / width;
     assert!((bit_offset + row_count).div_ceil(8) <= validity.len());
-    let valid_count = for_each_valid_run(validity, bit_offset, row_count, |dense, row, count| {
+    let valid_count = for_each_set_run(validity, bit_offset, row_count, |dense, row, count| {
         gather_entries(
             dict,
             width,

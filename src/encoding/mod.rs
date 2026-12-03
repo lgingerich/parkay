@@ -23,7 +23,7 @@ use crate::encoding::plain::{
 };
 use crate::encoding::rle::PageLevels;
 use crate::errors::DecodeError;
-use crate::primitives::ValidityWindow;
+use crate::primitives::BitMaskSlice;
 
 /// The byte width of one fixed-width value, stored or written: 4 for `INT32` and `FLOAT`,
 /// 8 for `INT64` and `DOUBLE`, 12 for a stored `INT96`, the column's `type_length` for
@@ -370,7 +370,7 @@ pub(crate) enum RowValidity<'a> {
     /// The page has nothing but nulls.
     AllNull,
     /// The page mixes both; the step's rows may still be all of one kind.
-    Mixed(ValidityWindow<'a>),
+    Mixed(BitMaskSlice<'a>),
 }
 
 impl RowValidity<'_> {
@@ -379,7 +379,7 @@ impl RowValidity<'_> {
         match self {
             Self::AllValid => row_count,
             Self::AllNull => 0,
-            Self::Mixed(window) => window.valid_count,
+            Self::Mixed(window) => window.ones_count,
         }
     }
 }

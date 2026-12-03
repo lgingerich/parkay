@@ -1,49 +1,9 @@
-//! Unsigned LEB128 varint, zigzag-encoded integer, and container-size decoding for the
-//! Thrift compact protocol.
+//! Varint, zigzag-encoded integer, and container-size reading for the Thrift compact
+//! protocol, over the shared LEB128 decoder in `primitives::varint`.
 
 use super::errors::{ThriftError, VarintTarget};
 use super::reader::{CompactReader, SIZE_MAX, eof, saturate_u32};
-
-/// Unsigned integer types that carry a Thrift LEB128 varint and its zigzag-encoded signed
-/// counterpart.
-pub(super) trait UnsignedVarint: Copy {
-    type Signed;
-    const BITS: u32;
-
-    fn from_u8(byte: u8) -> Self;
-    fn shl_or(self, payload: u8, shift: u32) -> Self;
-
-    /// Reverses Thrift's zigzag encoding: `(n >> 1) ^ -(n & 1)`.
-    fn zigzag_decode(self) -> Self::Signed;
-}
-
-macro_rules! impl_unsigned_varint {
-    ($($unsigned:ty => $signed:ty),+ $(,)?) => {
-        $(
-            impl UnsignedVarint for $unsigned {
-                type Signed = $signed;
-                const BITS: u32 = <$unsigned>::BITS;
-
-                #[inline(always)]
-                fn from_u8(byte: u8) -> Self {
-                    Self::from(byte)
-                }
-
-                #[inline(always)]
-                fn shl_or(self, payload: u8, shift: u32) -> Self {
-                    self | (Self::from(payload) << shift)
-                }
-
-                #[inline(always)]
-                fn zigzag_decode(self) -> $signed {
-                    ((self >> 1) ^ (self & 1).wrapping_neg()).cast_signed()
-                }
-            }
-        )+
-    };
-}
-
-impl_unsigned_varint!(u16 => i16, u32 => i32, u64 => i64);
+use crate::primitives::varint::{Uleb128, VarintError, read_uleb128};
 
 /// Builds a varint-overflow error. Cold, to keep it out of hot loops.
 #[cold]
@@ -51,6 +11,23 @@ fn varint_overflow(start: usize, target: VarintTarget) -> ThriftError {
     ThriftError::VarintOverflow {
         offset: saturate_u32(start),
         target,
+    }
+}
+
+/// Builds the error for a varint at `start` of `input` that failed to read. Cold, to keep
+/// it out of hot loops.
+#[cold]
+fn varint_error(
+    input: &[u8],
+    start: usize,
+    target: VarintTarget,
+    error: VarintError,
+) -> ThriftError {
+    match error {
+        // Bytes are read in order, so the first one missing is the input's end (or
+        // `start` itself, when the varint starts past it).
+        VarintError::UnexpectedEof => eof(input.len().max(start), 1),
+        VarintError::Overflow => varint_overflow(start, target),
     }
 }
 
@@ -76,46 +53,19 @@ impl CompactReader<'_> {
         Ok(size)
     }
 
-    /// Reads an unsigned LEB128 varint whose value must fit in `T::BITS` bits.
-    ///
-    /// Padded encodings (extra `0x80` continuation bytes) are accepted, as the
-    /// reference implementations do, as long as they stay within the byte limit for
-    /// the width. Bits beyond the width are rejected rather than discarded.
-    pub(super) fn read_varint<T: UnsignedVarint>(
+    /// Reads an unsigned LEB128 varint whose value must fit in `T::BITS` bits (see
+    /// [`read_uleb128`] for what it accepts).
+    pub(super) fn read_varint<T: Uleb128>(
         &mut self,
         target: VarintTarget,
     ) -> Result<T, ThriftError> {
         let start = self.position;
-        let Some(&first) = self.input.get(start) else {
-            return Err(eof(start, 1));
-        };
-        // Fast path: a value below 0x80 is one byte and fits every width.
-        if first < 0x80 {
-            self.position = start + 1;
-            return Ok(T::from_u8(first));
-        }
-        let mut value = T::from_u8(first & 0x7F);
-        let mut pos = start + 1;
-        let mut shift = 7_u32;
-        loop {
-            if shift >= T::BITS {
-                return Err(varint_overflow(start, target));
+        match read_uleb128::<T>(self.input, start) {
+            Ok((value, length)) => {
+                self.position = start + usize::from(length);
+                Ok(value)
             }
-            let Some(&byte) = self.input.get(pos) else {
-                return Err(eof(pos, 1));
-            };
-            pos += 1;
-            let payload = byte & 0x7F;
-            let room = T::BITS - shift;
-            if room < 7 && payload >> room != 0 {
-                return Err(varint_overflow(start, target));
-            }
-            value = value.shl_or(payload, shift);
-            if byte & 0x80 == 0 {
-                self.position = pos;
-                return Ok(value);
-            }
-            shift += 7;
+            Err(error) => Err(varint_error(self.input, start, target, error)),
         }
     }
 }
@@ -123,9 +73,11 @@ impl CompactReader<'_> {
 /// Decodes a multi-byte zigzag `i64` varint from `input[start..]`, returning
 /// `(value, byte_len)` in registers, or `(0, 0)` on EOF or overflow.
 ///
-/// Out of line so multi-field decoders stay compact and keep their reader in registers
-/// (benchmarked: ~25–35% faster on metadata `open_all`). Callers handle single-byte
-/// varints (`byte < 0x80`) inline before calling here.
+/// A specialization of [`read_uleb128`] for the multi-byte `i64`s that fill footers
+/// (offsets and sizes): it reads eight bytes as one word. Out of line so multi-field
+/// decoders stay compact and keep their reader in registers (benchmarked: ~25–35%
+/// faster on metadata `open_all`). Callers handle single-byte varints (`byte < 0x80`)
+/// inline before calling here.
 #[inline(never)]
 pub(super) fn decode_i64(input: &[u8], start: usize) -> (i64, u8) {
     let Some(rest) = input.get(start..) else {
@@ -151,14 +103,10 @@ pub(super) fn decode_i64(input: &[u8], start: usize) -> (i64, u8) {
 #[cold]
 #[inline(never)]
 fn decode_i64_tail(rest: &[u8]) -> (i64, u8) {
-    let mut reader = CompactReader::new(rest, 0);
-    if let Ok(raw) = reader.read_varint::<u64>(VarintTarget::I64) {
-        if let Ok(len) = u8::try_from(reader.position) {
-            return (raw.zigzag_decode(), len);
-        }
-        debug_assert!(false, "a valid 64-bit varint is at most 10 bytes");
+    match read_uleb128::<u64>(rest, 0) {
+        Ok((raw, length)) => (raw.zigzag_decode(), length),
+        Err(_) => (0, 0),
     }
-    (0, 0)
 }
 
 /// Diagnoses why [`decode_i64`] failed at `start`. Kept cold so the hot varint path
@@ -166,8 +114,8 @@ fn decode_i64_tail(rest: &[u8]) -> (i64, u8) {
 #[cold]
 #[inline(never)]
 pub(super) fn varint_i64_error(input: &[u8], start: usize) -> ThriftError {
-    if let Err(err) = CompactReader::new(input, start).read_varint::<u64>(VarintTarget::I64) {
-        return err;
+    if let Err(error) = read_uleb128::<u64>(input, start) {
+        return varint_error(input, start, VarintTarget::I64, error);
     }
     debug_assert!(false, "varint_i64_error called on valid varint");
     varint_overflow(start, VarintTarget::I64)

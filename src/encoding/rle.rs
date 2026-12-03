@@ -9,14 +9,11 @@
 
 use super::{RowValidity, Step, Target, values_size_error};
 use crate::errors::{DecodeError, RleError};
+use crate::primitives::varint::{VarintError, read_uleb128};
 use crate::primitives::{
-    BitWriter, BitsMut, ValidityWindow, count_ones_bits, decode_dense_bit_blocks,
-    levels_ge_mask_64, levels_ge_mask_tail, unpack_group_padded_u8, unpack_group_padded_u32,
-    unpack_groups_u8, unpack_groups_u32,
+    BitMaskSlice, BitWriter, BitsMut, bytes_ge_mask_64, bytes_ge_mask_tail, count_ones_bits,
+    decode_dense_bit_blocks, unpack_group_padded, unpack_groups_u8, unpack_groups_u32,
 };
-
-/// Maximum bytes in an unsigned 32-bit LEB128 varint.
-const VARINT_LEN_MAX: usize = 5;
 
 /// Bytes of the length prefix ahead of an `RLE` `BOOLEAN` page's stream.
 const LENGTH_PREFIX_SIZE: u32 = 4;
@@ -37,12 +34,9 @@ pub(crate) const fn bit_width_for_max(max_level: u8) -> u8 {
     }
 }
 
-/// Reads an unsigned 32-bit LEB128 varint from `input[start..]`, returning
-/// `(value, bytes_consumed)`.
-///
-/// Fast-paths 1-byte and 2-byte varints (covers repeated runs up to 8,191 rows and
-/// bit-packed runs up to 65,528 rows) inline and delegates longer or truncated varints
-/// to [`read_rle_varint_slow`].
+/// Reads a run header, an unsigned 32-bit LEB128 varint, from `input[start..]`,
+/// returning `(value, bytes_consumed)`. One- and two-byte headers (repeated runs up to
+/// 8,191 rows, bit-packed runs up to 65,528 rows) decode inline.
 ///
 /// # Errors
 ///
@@ -50,45 +44,11 @@ pub(crate) const fn bit_width_for_max(max_level: u8) -> u8 {
 /// [`RleError::HeaderOverflow`] if it exceeds 32 bits.
 #[inline]
 fn read_rle_varint(input: &[u8], start: usize) -> Result<(u32, u32), RleError> {
-    let Some(&first) = input.get(start) else {
-        return Err(RleError::UnexpectedEof);
-    };
-    if first < 0x80 {
-        return Ok((u32::from(first), 1));
+    match read_uleb128::<u32>(input, start) {
+        Ok((value, length)) => Ok((value, u32::from(length))),
+        Err(VarintError::UnexpectedEof) => Err(RleError::UnexpectedEof),
+        Err(VarintError::Overflow) => Err(RleError::HeaderOverflow),
     }
-    if let Some(&second) = input.get(start + 1)
-        && second < 0x80
-    {
-        return Ok((u32::from(first & 0x7F) | (u32::from(second) << 7), 2));
-    }
-    read_rle_varint_slow(input, start)
-}
-
-/// General 1..=5-byte unsigned LEB128 varint path for [`read_rle_varint`].
-#[cold]
-#[inline(never)]
-fn read_rle_varint_slow(input: &[u8], start: usize) -> Result<(u32, u32), RleError> {
-    let mut value = 0_u32;
-    let mut shift = 0_u32;
-    for index in 0..VARINT_LEN_MAX {
-        let Some(&byte) = input.get(start + index) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        if index == VARINT_LEN_MAX - 1 {
-            // The 5th byte holds only the top 4 bits (bits 28..32); any higher bit or
-            // continuation bit overflows `u32`.
-            if byte >= 0x10 {
-                return Err(RleError::HeaderOverflow);
-            }
-            return Ok((value | (u32::from(byte) << shift), 5));
-        }
-        value |= u32::from(byte & 0x7F) << shift;
-        if byte < 0x80 {
-            return Ok((value, u32::try_from(index + 1).unwrap_or(5)));
-        }
-        shift += 7;
-    }
-    Err(RleError::HeaderOverflow)
 }
 
 /// Decoded Parquet RLE/bit-packed run header.
@@ -866,9 +826,9 @@ impl LevelRleDecoder {
                 validate_levels_u8(slice, self.max_level)?;
             }
             let mask = if value_count == 64 {
-                levels_ge_mask_64(&levels, self.max_level)
+                bytes_ge_mask_64(&levels, self.max_level)
             } else {
-                levels_ge_mask_tail(slice, self.max_level)
+                bytes_ge_mask_tail(slice, self.max_level)
             };
             if let Some(writer) = writer.as_deref_mut() {
                 writer.push_word(mask, groups * 8);
@@ -910,12 +870,12 @@ impl LevelRleDecoder {
             return Err(RleError::UnexpectedEof);
         }
         let packed = &available[..available.len().min(bit_width_usize)];
-        let group = unpack_group_padded_u8(packed, bit_width);
+        let group = unpack_group_padded::<u8>(packed, bit_width);
         let slice = &group[lane..end_lane];
         if !self.values_bounded_by_bit_width(bit_width) {
             validate_levels_u8(slice, self.max_level)?;
         }
-        let mask = levels_ge_mask_tail(slice, self.max_level);
+        let mask = bytes_ge_mask_tail(slice, self.max_level);
         if let Some(writer) = writer {
             writer.push_word(mask, step);
         }
@@ -990,9 +950,9 @@ impl LevelRleDecoder {
                 validate_levels_u8(slice, self.max_level)?;
             }
             let mask = if chunk == 64 {
-                levels_ge_mask_64(&levels, self.max_level)
+                bytes_ge_mask_64(&levels, self.max_level)
             } else {
-                levels_ge_mask_tail(slice, self.max_level)
+                bytes_ge_mask_tail(slice, self.max_level)
             };
             let chunk_u32 = u32::try_from(chunk).unwrap_or(0);
             if let Some(writer) = writer.as_deref_mut() {
@@ -1281,7 +1241,7 @@ impl RleBooleanCursor {
 fn decode_rle_bit_blocks(
     decoder: &mut BitRleDecoder,
     stream: &[u8],
-    window: ValidityWindow<'_>,
+    window: BitMaskSlice<'_>,
     dst: &mut BitsMut<'_>,
     row_count: u32,
 ) -> Result<(), RleError> {
@@ -1441,7 +1401,7 @@ impl RleDecoder {
     /// rather than a padding zero.
     fn unpack_tail_group(&mut self, packed: &[u8], consumed: u8) {
         let group_size = usize::from(self.bit_width);
-        self.group_buf = unpack_group_padded_u32(packed, self.bit_width);
+        self.group_buf = unpack_group_padded(packed, self.bit_width);
         self.group_len = if packed.len() == group_size {
             8
         } else {
@@ -1725,16 +1685,8 @@ mod tests {
         BitPacked { bytes: Vec<u8> },
     }
 
-    fn write_varint(out: &mut Vec<u8>, mut value: u32) {
-        loop {
-            let byte = (value & 0x7F) as u8;
-            value >>= 7;
-            if value == 0 {
-                out.push(byte);
-                break;
-            }
-            out.push(byte | 0x80);
-        }
+    fn write_varint(out: &mut Vec<u8>, value: u32) {
+        crate::primitives::varint::test_support::write_uleb128(out, u64::from(value));
     }
 
     fn serialize_runs(runs: &[TestRun]) -> (Vec<u8>, Vec<bool>) {
@@ -2460,11 +2412,11 @@ mod tests {
             let mut validity = vec![0x55_u8; (init_offset + total).div_ceil(8)];
             let valid_total = match classified {
                 PageLevels::AllValid => {
-                    fill_bits(&mut validity, init_offset, total, true);
+                    fill_bits(&mut validity, init_offset, total_u32,true);
                     total_u32
                 }
                 PageLevels::AllNull { .. } => {
-                    fill_bits(&mut validity, init_offset, total, false);
+                    fill_bits(&mut validity, init_offset, total_u32,false);
                     0
                 }
                 PageLevels::BitMixed(mut decoder) => {
@@ -2525,13 +2477,13 @@ mod tests {
 
             let valid_total = match classified {
                 PageLevels::AllValid => {
-                    fill_bits(&mut leaf_validity, init_offset, total, true);
-                    fill_bits(&mut anc_validity, init_offset, total, true);
+                    fill_bits(&mut leaf_validity, init_offset, total_u32,true);
+                    fill_bits(&mut anc_validity, init_offset, total_u32,true);
                     total_u32
                 }
                 PageLevels::AllNull { level } => {
-                    fill_bits(&mut leaf_validity, init_offset, total, false);
-                    fill_bits(&mut anc_validity, init_offset, total, level >= anc_threshold);
+                    fill_bits(&mut leaf_validity, init_offset, total_u32,false);
+                    fill_bits(&mut anc_validity, init_offset, total_u32,level >= anc_threshold);
                     0
                 }
                 PageLevels::MultiMixed(mut decoder) => {
@@ -2573,7 +2525,7 @@ mod tests {
                                             fill_bits(
                                                 &mut anc_validity,
                                                 bit,
-                                                count as usize,
+                                                count,
                                                 value >= anc_threshold,
                                             );
                                         }
@@ -2587,7 +2539,7 @@ mod tests {
                                             write_word_bits(&mut anc_validity, bit, mask, count);
                                         }
                                         LevelRun::Values(levels) => {
-                                            let mask = levels_ge_mask_tail(levels, anc_threshold);
+                                            let mask = bytes_ge_mask_tail(levels, anc_threshold);
                                             write_word_bits(
                                                 &mut anc_validity,
                                                 bit,

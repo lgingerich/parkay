@@ -7,6 +7,7 @@
 //! order, long-form field ids, unknown fields, and repeated fields.
 
 use super::types::{ElementType, wire_type};
+use crate::primitives::varint::test_support::{write_uleb128, write_zigzag};
 
 /// One Thrift value. A struct lists its fields as `(id, value)` in the order to write
 /// them.
@@ -67,22 +68,6 @@ pub(crate) const fn type_code(element_type: ElementType) -> u8 {
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "each byte takes the low 7 bits, or the final value below 0x80"
-)]
-pub(crate) fn put_varint(mut value: u64, out: &mut Vec<u8>) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-pub(crate) fn put_zigzag(value: i64, out: &mut Vec<u8>) {
-    put_varint(((value << 1) ^ (value >> 63)).cast_unsigned(), out);
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
     reason = "the short form is used only for sizes below 15"
 )]
 pub(crate) fn put_list_header(element_type: ElementType, size: usize, out: &mut Vec<u8>) {
@@ -90,7 +75,7 @@ pub(crate) fn put_list_header(element_type: ElementType, size: usize, out: &mut 
         out.push(((size as u8) << 4) | type_code(element_type));
     } else {
         out.push(0xF0 | type_code(element_type));
-        put_varint(size as u64, out);
+        write_uleb128(out, size as u64);
     }
 }
 
@@ -107,12 +92,12 @@ pub(crate) fn encode(value: &Value, out: &mut Vec<u8>) {
             wire_type::BOOL_FALSE
         }),
         Value::I8(v) => out.push(v.cast_unsigned()),
-        Value::I16(v) => put_zigzag(i64::from(*v), out),
-        Value::I32(v) => put_zigzag(i64::from(*v), out),
-        Value::I64(v) => put_zigzag(*v, out),
+        Value::I16(v) => write_zigzag(out, i64::from(*v)),
+        Value::I32(v) => write_zigzag(out, i64::from(*v)),
+        Value::I64(v) => write_zigzag(out, *v),
         Value::Double(bits) => out.extend_from_slice(&bits.to_le_bytes()),
         Value::Binary(bytes) => {
-            put_varint(bytes.len() as u64, out);
+            write_uleb128(out, bytes.len() as u64);
             out.extend_from_slice(bytes);
         }
         Value::List(element_type, items) | Value::Set(element_type, items) => {
@@ -122,7 +107,7 @@ pub(crate) fn encode(value: &Value, out: &mut Vec<u8>) {
             }
         }
         Value::Map(key_type, value_type, entries) => {
-            put_varint(entries.len() as u64, out);
+            write_uleb128(out, entries.len() as u64);
             if !entries.is_empty() {
                 out.push((type_code(*key_type) << 4) | type_code(*value_type));
             }
@@ -154,7 +139,7 @@ pub(crate) fn encode(value: &Value, out: &mut Vec<u8>) {
                     out.push(((delta as u8) << 4) | code);
                 } else {
                     out.push(code);
-                    put_zigzag(i64::from(*id), out);
+                    write_zigzag(out, i64::from(*id));
                 }
                 if !matches!(field, Value::Bool(_)) {
                     encode(field, out);

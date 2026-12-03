@@ -14,7 +14,7 @@ use super::convert::{convert_fixed_decimals, decode_converted_rows};
 use super::plain::advance_plain_fixed_values;
 use super::{DecimalWidth, RowValidity, Step, Target, ValueWidth, values_size_error};
 use crate::errors::DecodeError;
-use crate::primitives::{ValidityWindow, decode_dense_blocks, for_each_valid_run};
+use crate::primitives::{BitMaskSlice, decode_dense_blocks, for_each_set_run};
 
 /// Values a run-time-width kernel decodes at a time: each of a block's streams is read in
 /// one pass, and the block's output stays in L1 for every pass at the widths a writer
@@ -198,7 +198,7 @@ fn decode_split_rows(
 fn decode_split_blocks<const W: usize>(
     streams: &[u8],
     start: usize,
-    window: ValidityWindow<'_>,
+    window: BitMaskSlice<'_>,
     dst: &mut [u8],
 ) {
     let mut next = start;
@@ -324,7 +324,7 @@ pub(crate) fn decode_byte_stream_split_width(
     decode_width_values(streams, stream_size, width, start, dst);
 }
 
-/// Decodes `validity.valid_count` values from value `start` of `streams` (as
+/// Decodes `validity.ones_count` values from value `start` of `streams` (as
 /// [`decode_byte_stream_split_width`] reads them) into the rows of `dst`, `width` bytes
 /// each, whose bit in `validity` is `1`: each run of valid rows straight from the
 /// streams. Null rows' bytes in `dst` are left as they are.
@@ -338,15 +338,15 @@ pub(crate) fn spread_byte_stream_split_width(
     streams: &[u8],
     width: usize,
     start: usize,
-    validity: ValidityWindow<'_>,
+    validity: BitMaskSlice<'_>,
     dst: &mut [u8],
 ) {
-    let valid_count = validity.valid_count as usize;
+    let valid_count = validity.ones_count as usize;
     let stream_size = check_width_streams(streams, width, start, valid_count * width);
     assert!(dst.len().is_multiple_of(width));
     let row_count = dst.len() / width;
     assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
-    let decoded = for_each_valid_run(
+    let decoded = for_each_set_run(
         validity.bytes,
         validity.bit_offset,
         row_count,
@@ -477,10 +477,10 @@ mod tests {
             check(width, 0, 0, 0);
         }
         let mut dst = [];
-        let validity = ValidityWindow {
+        let validity = BitMaskSlice {
             bytes: &[],
             bit_offset: 0,
-            valid_count: 0,
+            ones_count: 0,
         };
         spread_byte_stream_split_width(&[], 3, 0, validity, &mut dst);
     }
@@ -513,10 +513,10 @@ mod tests {
         let streams = split(&values(value_count, width, 11), width);
         let dense = reference(&streams, width, start, valid_count);
         let mut dst = vec![0xCC_u8; row_count * width];
-        let window = ValidityWindow {
+        let window = BitMaskSlice {
             bytes: validity,
             bit_offset,
-            valid_count: u32::try_from(valid_count).unwrap(),
+            ones_count: u32::try_from(valid_count).unwrap(),
         };
         spread_byte_stream_split_width(&streams, width, start, window, &mut dst);
         let mut dense_values = dense.chunks_exact(width);
