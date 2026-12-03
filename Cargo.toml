@@ -6,7 +6,7 @@ rust-version = "1.100.0"
 description = "A high-performance Parquet reader and writer"
 readme = "README.md"
 repository = "https://github.com/lgingerich/parkay"
-license = "MIT"
+license = "Apache-2.0"
 
 [workspace]
 # The root package is the default member, so plain `cargo build`/`test`/`clippy` act on

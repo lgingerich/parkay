@@ -56,4 +56,4 @@ Builds use [`kache`](https://github.com/kunobi-ninja/kache) as the `rustc-wrappe
 
 ## License
 
-MIT. See [LICENSE](./LICENSE). `format/parquet.thrift` and the `testdata/parquet-testing` submodule are Apache-2.0, from the Apache Parquet project.
+Apache-2.0. See [LICENSE](./LICENSE). `format/parquet.thrift` and the `testdata/parquet-testing` submodule are also Apache-2.0, from the Apache Parquet project.
