@@ -1,0 +1,349 @@
+# Architecture & Single-Canonical-Path Refactoring Plan
+
+> **Status:** Approved plan — ready for Phase 0 execution.
+> **Baseline:** `main` @ `01444dc` (post-Step 4a, 45 Rust source files in `src/`, 32,048 total lines: 23,851 prod + 8,197 unit tests).
+> **Guiding principles:**
+> 1. **Strict layered separation:** Lower layers must not know about higher layers. In particular, bit/byte primitives and Parquet wire encodings must know **nothing** about Arrow layouts, validity bitmaps, null spreading, 32-bit offsets, UTF-8 validation, page-level orchestration, or logical-type conversions.
+> 2. **Single canonical path:** Every core mechanism (RLE hybrid decoding, bit writing, varint decoding, LSB bit-unpacking, nullable dense-block staging) has **one** authoritative implementation, with thin zero-cost specializations only where layout or throughput requires it.
+> 3. **Zero performance or invariant regression:** Preserve `#![deny(unsafe_code)]`, sans-I/O, zero steady-state allocations, `ActivePage <= 184 B`, `PageLevels == 16 B`, and measured `cargo xtask bench` throughput at every phase.
+
+---
+
+## 1. Full-Codebase Architectural Audit (Current State)
+
+Every file in `src/` was audited for import edges, layer responsibilities, and duplicated paths. Three subsystems are already structurally clean (`src/types.rs`, `src/limits.rs`, `src/thrift/`, `src/metadata/`), and `src/page/` has only one minor leak. Architectural drift is concentrated in **`src/primitives/`**, **`src/encoding/`**, **`src/column/page.rs`**, **`src/errors.rs`**, and the **lack of mechanical enforcement in `xtask/`**.
+
+### 1.1 Layer-Boundary Violations (Lower Layers Knowing About Arrow & Higher Layers)
+
+| # | Current Location | What Leaks Downward | Why It Violates Clean Layering |
+|---|---|---|---|
+| **L1** | `src/encoding/mod.rs` (509 lines) | `DecimalWidth`, `Conversion`, `ValueForm`, `ValuesDecode`, `CodesDecode`, `Target<'a>`, `Step`, `DenseByteArrays`, `RowValidity<'a>`, `PageRows`, `decode_byte_array_rows`, `check_header_value_count(&PageLevels)` | Layer 2 (`encoding/`) currently owns the **entire Arrow output-buffer and column-step orchestration vocabulary**, plus `PageLevels` awareness and Arrow UTF-8 validation. |
+| **L2** | All 8 encoding decoders (`alp.rs`, `byte_stream_split.rs`, `delta_binary_packed.rs`, `delta_length_byte_array.rs`, `delta_byte_array/`, `dictionary.rs`, `plain.rs`, `rle.rs`) | Every encoding embeds a `*Cursor::begin(..., &PageLevels)` + `*Cursor::decode_step(..., RowValidity, Target) -> Step` shell, nullable spreading (`ValidityWindow`, `decode_dense_blocks`, `for_each_valid_run`), Arrow offset writing (`ByteArrayOutput`), and/or `DecimalWidth` conversion. | Mixes two orthogonal responsibilities in every file: **(a)** pure Parquet wire-format decoding vs. **(b)** Arrow batch materialization, null spreading, and page-step accounting. |
+| **L3** | `src/encoding/rle.rs` (`LevelRleDecoder::walk_runs`, `PageLevels`, `RleBooleanCursor`) | `LevelRleDecoder::walk_runs` takes `leaf: &mut BitWriter<'_>` and `max_def: u8` and directly writes Arrow validity bitmaps inside Layer 2. `PageLevels` (page-level classification) also lives inside `encoding/rle.rs`. | RLE wire decoding should yield raw runs/planes, not write Arrow validity bitmaps or own page-level state (`PageLevels`). |
+| **L4** | `src/encoding/plain.rs` (`ByteArrayOutput`, `spread_offsets_in_place`, `fill_offsets`, `validate_utf8_byte_arrays`) | Owns Arrow's 32-bit signed offset buffer layout (`ByteArrayOutput`) and `simdutf8` UTF-8 validation. `delta_length_byte_array.rs`, `delta_byte_array/variable.rs`, `dictionary.rs`, and `encoding/mod.rs` all reach sideways into `encoding::plain` for `ByteArrayOutput`. | Horizontal cross-encoding coupling caused by placing an Arrow output-buffer writer inside `plain.rs`. |
+| **L5** | `src/encoding/convert.rs` (393 prod lines) + `delta_byte_array/decimal.rs` (120 prod lines) | `INT96 -> Arrow Timestamp(Nanosecond)` and big-endian `Decimal -> Arrow Decimal128 / Decimal256` live inside `src/encoding/`, imported by `plain.rs`, `byte_stream_split.rs`, `delta_length_byte_array.rs`, and `delta_byte_array/`. | Physical-to-Arrow representation conversion is a **Layer 3 Arrow-layout concern**, not a Parquet wire encoding. |
+| **L6** | `src/encoding/dictionary.rs` (`DictionaryBuffer`, short-string slots, `gather_*`, `spread_codes`) | Stores **already-converted Arrow values** (e.g., `Decimal128`/`INT96`-as-ns) and directly gathers into Arrow `ByteArrayOutput` and Arrow code buffers (`CodeWidth`). | Only dictionary index RLE decoding belongs in Layer 2; Arrow-layout dictionary storage, conversion, and gather belong in Layer 3. |
+| **L7** | `src/primitives/bitmap.rs` & `src/primitives/spread.rs` | `ValidityWindow`, `levels_ge_mask_64` / `levels_ge_mask_tail`, `decode_dense_blocks`, `decode_dense_bit_blocks`, `for_each_valid_run`. | `primitives/` is supposed to be format-agnostic Layer 1 bit/byte kernels, yet it contains Parquet level terminology (`levels_ge_mask_*`), Arrow validity terminology (`ValidityWindow`, `for_each_valid_run`), and 16 KiB stack-staging column-step drivers (`decode_dense_blocks`, `decode_dense_bit_blocks`). |
+| **L8** | `src/page/body.rs` (121 lines) | Imports `crate::errors::DecodeError` (`DecodeError::LevelsInvalid`), and `PageLayout::values_start` is later mutated by `column/page.rs` to strip encoding-specific prefixes (dictionary `bit_width`, RLE boolean 4-byte length). | Layer 2 `page/` should return `PageError` only (never `DecodeError`) and model page framing cleanly without encoding-specific comments or mutations. |
+| **L9** | `src/errors.rs` (1,079 lines) | Mixes public API errors with crate-internal plumbing errors (`ByteArrayTruncated`, `DecimalByteArrayError`, `DecodeError`). | Blurs Layer 0 public vocabulary with Layer 2/3 internal control flow. |
+| **L10** | `xtask/src/check.rs` | `test_layout` only checks for stray `.rs` files in `tests/`. There is **zero automated import/layer boundary checking**. | `ARCHITECTURE.md` declares a strict acyclic layer DAG, but nothing mechanically prevents layer leaks or forbidden imports from creeping in. |
+
+### 1.2 Duplicated Mechanics (Violating "Single Canonical Path")
+
+| # | Mechanism | Current Duplicated Paths | Concrete Cost / Risk |
+|---|---|---|---|
+| **D1** | **Parquet RLE/bit-packed hybrid decoding** (`src/encoding/rle.rs`, 1,632 prod lines) | **3 separate decoders** for the exact same wire format: `BitRleDecoder` (1-bit), `LevelRleDecoder` (`2..=8`-bit), `RleDecoder` (`0..=32`-bit) — plus **2 separate run-header parsers** (`read_run_header_byte` vs. `read_run_header`) and 3 separate run-kind enums (`RunKind`, `MultiRunKind`, `GeneralRunKind`). | Bug fixes (like fastparquet zero-header padding or EOF bounds) must be applied in 3 places; Step 4b (repetition levels) would either bloat `LevelRleDecoder` further or add a 4th copy. |
+| **D2** | **Bit-level writing & filling** (`src/primitives/bitmap.rs`, 572 prod lines) | **5 overlapping APIs**: `BitCursor` (borrow-free accumulator), `BitWriter<'a>` (wrapper around `BitCursor`), `write_word_bits` (opens a `BitWriter` for 1 word), `copy_bits` (opens a `BitWriter`), and `fill_bits` (separate hand-rolled byte-fill loop instead of `BitCursor::push_repeated`). | Callers guess which bit-writing API to use; `fill_bits` duplicates edge-masking math already handled by `BitCursor`. |
+| **D3** | **ULEB128 & zigzag varint decoding** | **3 independent implementations**: `thrift/varint.rs` (`read_varint<T>` + `zigzag_decode`), `encoding/rle.rs` (`read_rle_varint` + `read_rle_varint_slow`), and `encoding/delta_binary_packed.rs` (`read_uleb128` + `read_zigzag`). | Three separate overflow/truncation implementations of identical LEB128 math. |
+| **D4** | **Nullable dense-block staging wrappers** | **5 separate copies** of the same `match row_validity { AllValid \| AllNull \| Mixed(w) => #[inline(never)] decode_dense_blocks::<W>(...) }` pattern across `alp.rs` (`decode_alp_blocks`), `delta_binary_packed.rs` (`decode_delta_blocks`), `convert.rs` (`decode_converted_rows`), `byte_stream_split.rs`, and `rle.rs` (`decode_dense_bit_blocks`). | Boilerplate duplicated in every encoding file; any staging-buffer optimization (e.g., reader-owned scratch instead of 16 KiB stack zeroing) would have to be changed in 5 places. |
+| **D5** | **LSB bit-unpacking dispatch & padded tails** (`src/primitives/bitpack.rs`, 363 prod lines) | **3 parallel families** (`unpack_groups_u8`/`u32`/`u64` + `unpack_group_padded_u8`/`u32`/`u64`) with duplicated match tables and identical zero-pad copy-to-stack wrappers. | High repetition and maintenance surface when tuning or adding SIMD unpack paths. |
+| **D6** | **Monolithic `src/column/page.rs`** (1,743 prod lines, 0 unit tests) | Mixes 6 responsibilities in one file: chunk-to-page encoding validation, V1/V2 body prep, level classification/decoding/ancestors, `ValuesState` cursor dispatch, `ActivePage` state machine + `OutputFull` rollback, and dictionary page loading. Also passes `ancestors` separately alongside `Target` through `read_pages` / `ActivePage::read` / `ReadyPage::decode_rows`. | Hard to navigate, hard to unit-test sub-components in isolation, and will become unwieldy once Step 4b adds repetition levels and list/map offset reconstruction. |
+
+---
+
+## 2. Target Layered Architecture & Ownership Rules
+
+The root cause of the current leaks is that **Arrow physical-layout materialization** had no dedicated home in Layer 3, so it spilled downward into Layer 2 (`encoding/`) and Layer 1 (`primitives/`).
+
+Giving Arrow layout materialization an explicit home inside **`src/column/layout/`** (Layer 3) cleanly restores a strict, acyclic, mechanically enforceable 4-layer DAG where **Layers 0–2 have zero knowledge of Arrow**.
+
+### 2.1 Target Layer Map
+
+```text
+Layer 0 — Vocabulary, Bounds & Public Errors (zero upward deps)
+  src/types.rs          Parquet spec enums & bitmasks
+  src/limits.rs         Caller-configured Limits
+  src/errors.rs         100% public error types (re-exporting ThriftError)
+
+Layer 1 — Format-Agnostic Primitives & Wire Protocols (imports: Layer 1 internal only; thrift -> primitives::varint)
+  src/primitives/
+    varint.rs           [NEW] Single canonical ULEB128 (u32/u64) + zigzag (i32/i64)
+    bitmap.rs           Bits, BitsMut, BitMaskSlice, ONE BitCursor engine, bytes_ge_mask_{64,tail}, count_ones_bits
+    bitpack.rs          Deduplicated LSB bit-unpacking (u8 / u32 / u64)
+    spread.rs           Pure dense-to-sparse scatter/deposit (SPREAD_PACKED, spread_*, for_each_set_run)
+    bytes.rs            copy_bytes_slack, copy_prefix_within, bounded_u32
+  src/thrift/           Compact-protocol reader (delegates varint math to primitives::varint)
+
+Layer 2 — Pure Parquet Format Mechanics (imports: Layers 0–1 ONLY; ZERO Arrow, ZERO simdutf8, ZERO cross-sibling leaks)
+  src/page/             Thrift PageHeader wire decoder, header bounds, CRC-32, Codecs, raw V1/V2 section splitting (PageError only)
+  src/encoding/         Pure wire-format decoders over &[u8] -> dense Parquet-native values/runs ONLY
+    mod.rs              Thin module exports + tiny wire-level helpers (ValueWidth, ByteArrayTruncated)
+    rle/                [CONSOLIDATED] Single HybridCore<V> + thin BitRleDecoder / ByteRleDecoder / IntRleDecoder + cold BitPackedMsb
+    plain.rs            Pure PLAIN fixed/bits/byte-array slice reading & skipping ONLY
+    byte_stream_split.rs Pure dense de-interleaving (SplitDecoder / decode_byte_stream_split)
+    delta_binary_packed.rs Pure DeltaDecoder ONLY
+    delta_length_byte_array.rs Pure DeltaLengthByteArrayDecoder ONLY (dense lengths + byte slices)
+    delta_byte_array/   Pure DeltaByteArrayDecoder ONLY (prefix/suffix reconstruction; NO decimal conversion, NO Arrow offsets)
+    alp.rs              Pure AlpDecoder ONLY
+    (convert.rs REMOVED from Layer 2 -> moved to Layer 3 column/layout/convert.rs)
+    (dictionary.rs REMOVED from Layer 2 -> Arrow DictionaryBuffer moved to Layer 3 column/layout/dictionary.rs)
+
+Layer 3 — Public Sans-I/O Subsystems (imports: Layers 0–2; metadata/ never imports page/encoding/column/primitives)
+  src/metadata/         Sans-I/O file opening, footer/schema/chunk-fact extraction (already clean)
+  src/column/           Public column reader + Arrow physical-layout assembly
+    mod.rs              Public re-exports
+    chunk.rs            Chunk descriptor (Parquet Physical/Logical -> Arrow ValuesLayout + Conversion)
+    options.rs          ReadOptions
+    output.rs           ChunkBytes, AncestorValidity, ColumnOutput, Progress, Stopped
+    reader.rs           ColumnReader (page loop, scratch/codecs reuse, chunk bounds)
+    errors.rs           [NEW] Internal column decode errors (DecodeError, DecimalByteArrayError)
+    layout/             [NEW] Arrow physical-layout materialization (ALL Arrow knowledge lives HERE)
+      mod.rs            Target (including ancestors), Step, RowValidity, ValuesDecode, CodesDecode, StoredForm, ValueForm
+      blocks.rs         Single canonical nullable dense-block driver (decode_nullable_fixed_blocks, decode_nullable_bit_blocks)
+      byte_array.rs     Arrow 32-bit offsets (ByteArrayOutput, spread_offsets_in_place, fill_offsets) + simdutf8 validation
+      convert.rs        INT96 -> Arrow Timestamp(Nanosecond), BE Decimal -> Arrow Decimal128/256
+      dictionary.rs     Arrow-ready DictionaryBuffer, short-string slots, fixed/byte-array gather, narrow codes
+    levels.rs           [NEW] PageLevels, level classification, flat & multi-bit def-level -> Arrow leaf + ancestor bitmaps (BitCursor)
+    page/               [SPLIT from 1,743-line column/page.rs]
+      mod.rs            ReadyPage, ActivePage (<= 184 B), DictionaryState, OutputFull rollback
+      header.rs         ChunkShape, PageEncoding, PageFormat, parse_page_header, validate_header_sizes, check_values_size
+      prepare.rs        StoredBody, PendingPage, PrepareContext (CRC + decompress + V1/V2 framing via crate::page)
+      values.rs         ValuesState + thin step adapters wiring Layer 2 decoders to column/layout/
+```
+
+### 2.2 Explicit Import & Dependency Matrix (Mechanically Enforced in `xtask`)
+
+Every non-test section of `src/**/*.rs` will be checked against this exact matrix by `cargo xtask check`:
+
+| Module | Allowed `crate::` Imports | Explicitly Forbidden |
+|---|---|---|
+| `src/types.rs`, `src/limits.rs` | *(none)* | Everything |
+| `src/errors.rs` | `types`, `thrift::{ThriftError, VarintTarget}` | `primitives`, `page`, `encoding`, `metadata`, `column` |
+| `src/primitives/*` | `super::*` / `crate::primitives::*` only | `types`, `limits`, `errors`, `thrift`, `page`, `encoding`, `metadata`, `column`, `simdutf8` |
+| `src/thrift/*` | `primitives::varint` (and `thrift::*`) | `types`, `limits`, `errors`, `page`, `encoding`, `metadata`, `column` |
+| `src/page/*` | `types`, `limits`, `errors::PageError`/`PageStructure`, `thrift` | `primitives`, `encoding`, `metadata`, `column`, internal decode errors |
+| `src/encoding/*` | `types`, `errors::{RleError, DeltaError, DeltaByteArrayError, AlpError}`, `primitives` | `page`, `metadata`, `column`, `thrift`, `simdutf8`, `errors::{ReadError, PageError, ChunkError}` |
+| `src/metadata/*` | `types`, `limits`, `errors`, `thrift` | `primitives`, `page`, `encoding`, `column` |
+| `src/column/*` | `types`, `limits`, `errors`, `primitives`, `page`, `encoding`, `metadata` (public API only) | `thrift` (must go through `page/` or `metadata/`) |
+
+**Additional intra-module rules in `src/encoding/`:**
+- Encodings must not form lateral tangles; only spec-level compositions are permitted:
+  - `delta_length_byte_array` -> `delta_binary_packed` (per Parquet spec, lengths are `DELTA_BINARY_PACKED`)
+  - `delta_byte_array` -> `delta_binary_packed` (per Parquet spec, prefix/suffix lengths are `DELTA_BINARY_PACKED`)
+  - `encoding::rle` is self-contained (depends only on `primitives` and `errors::RleError`)
+  - `encoding::plain`, `encoding::alp`, and `encoding::byte_stream_split` are completely independent leaf decoders (zero imports of sibling encodings).
+
+---
+
+## 3. Single Canonical Path Consolidations (Detailed Designs)
+
+### 3.1 `primitives/varint.rs` — One ULEB128 + ZigZag Primitive
+- **Problem:** Three hand-rolled LEB128 decoders (`thrift/varint.rs`, `encoding/rle.rs`, `encoding/delta_binary_packed.rs`) and two zigzag decoders.
+- **Canonical design:**
+  - `pub(crate) enum VarintError { UnexpectedEof, Overflow }`
+  - `pub(crate) fn read_uleb128_u32(input: &[u8], pos: usize) -> Result<(u32, usize), VarintError>` (inline 1- and 2-byte fast path + `#[cold] #[inline(never)]` slow path — preserving the exact RLE hot-path optimization).
+  - `pub(crate) fn read_uleb128_u64(input: &[u8], pos: usize) -> Result<(u64, usize), VarintError>` (inline 1-byte fast path + loop up to 10 bytes).
+  - `pub(crate) const fn zigzag_decode_i32(v: u32) -> i32` and `zigzag_decode_i64(v: u64) -> i64`.
+- **Callers:**
+  - `thrift/varint.rs`: calls `primitives::varint`, maps `VarintError` -> `ThriftError` (preserving exact `offset` and `VarintTarget` diagnostics).
+  - `encoding/rle`: calls `read_uleb128_u32`, maps `VarintError` -> `RleError`.
+  - `encoding/delta_binary_packed`: calls `read_uleb128_u64` + `zigzag_decode_i64`, maps `VarintError` -> `DeltaError`.
+
+### 3.2 `primitives/bitmap.rs` & `primitives/spread.rs` — One `BitCursor` Engine, Pure Naming
+- **Unify bit writing onto `BitCursor`:**
+  - `BitCursor` is already borrow-free and supports `push_bits`, `push_word`, `push_repeated`, `flush`, `push_all_ones`, and `push_all_zeros`.
+  - **Delete `BitWriter<'a>`** (a thin `{ dst: &'a mut [u8], cursor: BitCursor }` wrapper only used in `rle.rs`, `copy_bits`, and `write_word_bits`).
+  - **Reimplement `fill_bits`, `copy_bits`, and `write_word_bits`** directly via `BitCursor` (with `BitCursor::push_repeated` keeping the bulk `slice::fill` fast path for whole-byte runs so performance is identical or faster).
+- **Remove Parquet/Arrow concepts from Layer 1:**
+  - Rename `ValidityWindow<'a>` -> `BitMaskSlice<'a>` (fields: `bytes: &'a [u8]`, `bit_offset: usize`, `ones_count: u32`).
+  - Rename `levels_ge_mask_64` / `levels_ge_mask_tail` -> `bytes_ge_mask_64` / `bytes_ge_mask_tail` (pure SWAR byte-threshold comparison).
+  - Rename `for_each_valid_run` -> `for_each_set_run`.
+  - **Move `decode_dense_blocks` and `decode_dense_bit_blocks` out of `primitives/spread.rs`** into `column/layout/blocks.rs` (Layer 3), keeping `primitives/spread.rs` strictly pure scatter/deposit kernels (`SPREAD_PACKED`, `spread_values`, `spread_mapped`, `spread_values_width`, `spread_values_width_in_place`, `spread_bits`).
+
+### 3.3 `primitives/bitpack.rs` — Deduplicated LSB Bit-Unpacking
+- **Problem:** `unpack_groups_u8`/`u32`/`u64` and `unpack_group_padded_u8`/`u32`/`u64` duplicate the same group-loop skeleton, match dispatch, and stack-padded tail helper three times.
+- **Canonical design:**
+  - Keep the generated/unrolled per-width kernels (critical for SIMD auto-vectorization), but factor the common padded-tail wrapper (`copy_padded_group<const MAX_BYTES: usize>(src, bit_width)`) and group-loop scaffolding into a single macro or generic helper over `u8`/`u32`/`u64`.
+
+### 3.4 `encoding/rle/` — One Canonical RLE/Bit-Packed Hybrid Core (Zero Arrow Awareness)
+- **Problem:** `src/encoding/rle.rs` is 2,696 lines (1,632 prod) with 3 parallel hybrid decoders (`BitRleDecoder`, `LevelRleDecoder`, `RleDecoder`), 2 parallel run-header parsers (`read_run_header_byte`, `read_run_header`), and Arrow `BitWriter` + `PageLevels` baked directly into `LevelRleDecoder::walk_runs`.
+- **Canonical design (`src/encoding/rle/`):**
+  1. **`core.rs` — Single wire-format state machine (`HybridCore<V>`):**
+     - **One `read_run_header`** using `primitives::varint::read_uleb128_u32` (specialized on `V: RleWord`: for `V = u8`, reads 1 repeated byte; for `V = u32`, reads `bit_width.div_ceil(8)` LE bytes — identical generated assembly to `read_run_header_byte` with zero duplicated zero-header/overflow logic).
+     - **One compact run-state struct `HybridCore<V>`:**
+       - `pos: u32`, `run_left: u32`, `run_value: V`, `bit_offset: u8`, `bit_width: u8`, `kind: CoreRunKind` (`Empty | Repeated | BitPacked`).
+       - **Size budget:** For `V = u8`, `HybridCore<u8>` is **12 bytes** (matching today's `BitRleDecoder` and `LevelRleDecoder` — guaranteeing `PageLevels == 16 B` and `ActivePage <= 184 B`). For `V = u32`, `HybridCore<u32>` is **16 bytes**.
+     - **One canonical `next_run` / `skip_values` / `advance_bit_packed`** logic handling fastparquet zero-header EOF convention, checked span arithmetic, and bit-packed partial-group cursor tracking (`bit_offset` in `0..8`).
+  2. **`bit.rs` — `BitRleDecoder` (1-bit thin front-end over `HybridCore<u8>`):**
+     - Pure 1-bit stream decoder for both flat definition levels and `RLE` `BOOLEAN` values.
+     - Exposes `decode_bits(&mut self, input: &[u8], dst: &mut BitCursor, dst_bytes: &mut [u8], count: u32) -> Result<u32, RleError>` (returns popcount of `1`s) and `skip(&mut self, input: &[u8], count: u32) -> Result<u32, RleError>` (returns count of `1`s skipped).
+     - **Zero** `RleBooleanCursor`, **zero** `RowValidity`/`Target`/`Step`, **zero** `decode_dense_bit_blocks` (those move to `column/page/values.rs` using `column/layout/blocks.rs`).
+  3. **`byte.rs` — `ByteRleDecoder` (`2..=8`-bit thin front-end over `HybridCore<u8>`):**
+     - Exposes a **pure** run-walking primitive:
+       ```rust
+       pub(crate) enum ByteRun<'a> {
+           Repeated { value: u8, count: u32 },
+           /// Pure 2-bit bit-planes for 1..=64 symbols:
+           /// `lo_bits` = bit 0 of each symbol, `hi_bits` = bit 1 of each symbol.
+           BitPlanes2 { lo_bits: u64, hi_bits: u64, count: u32 },
+           /// Unpacked symbol slice (`1..=64` bytes).
+           Symbols(&'a [u8]),
+       }
+       ```
+     - `walk_runs(&mut self, input: &[u8], count: u32, emit: impl FnMut(ByteRun<'_>)) -> Result<(), RleError>`
+     - Removes `BitWriter`, `max_def`, `leaf_ones`, `PageLevels`, and `BitPackedMsb` from Layer 2.
+     - Because `emit` is a generic `impl FnMut`, LLVM inlines the Arrow leaf + ancestor `BitCursor` writes from `column/levels.rs` directly into `walk_runs`, producing identical machine code to today's fused loop while keeping `encoding/rle` 100% Arrow-free.
+     - **Bonus for Step 4b:** Repetition levels (`max_rep >= 1`) reuse the exact same `BitRleDecoder` / `ByteRleDecoder::walk_runs` with zero new RLE code.
+  4. **`int.rs` — `IntRleDecoder` (`0..=32`-bit thin front-end over `HybridCore<u32>`):**
+     - Used for dictionary indices (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`), including the 1-byte `bit_width` prefix helper.
+     - Holds `core: HybridCore<u32>` + partial-group `[u32; 8]` tail buffer (~48 B), exposes `next_chunk` (`RleChunk::Repeated` | `RleChunk::Values`) and `skip`.
+  5. **`bit_packed_msb.rs` — Deprecated V1 `BIT_PACKED` (~50 lines):**
+     - Self-contained cold decoder for legacy MSB-first V1 `BIT_PACKED` levels, emitting `ByteRun::Symbols` to the same `column/levels.rs` consumer.
+
+### 3.5 Separating Pure Parquet Encodings (Layer 2) from Arrow Step Adapters (Layer 3)
+
+Every encoding in `src/encoding/` becomes a **pure dense Parquet decoder** with a uniform, minimal contract:
+
+| Layer 2 Decoder (`src/encoding/`) | Pure Input & Output (Zero Arrow) | Moved to Layer 3 (`src/column/`) |
+|---|---|---|
+| `rle::{BitRleDecoder, ByteRleDecoder, IntRleDecoder, BitPackedMsb}` | `&[u8]` -> raw bits / `ByteRun` / `RleChunk` | `PageLevels` -> `column/levels.rs`; `RleBooleanCursor` -> `column/page/values.rs` |
+| `plain` | `&[u8]` -> fixed/bit ranges, `next_plain_value`, `skip_plain_byte_arrays`, `decode_plain_bits` | `ByteArrayOutput`, `spread_offsets_in_place`, `fill_offsets`, `validate_utf8_byte_arrays` -> `column/layout/byte_array.rs`; `decode_plain_step` -> `column/page/values.rs` |
+| `byte_stream_split` | `SplitDecoder` (tracks dense `value_index`/`total_values`), `decode_byte_stream_split::<W>`, `decode_byte_stream_split_width` | `SplitValues`, `SplitCursor::decode_step`, nullable spreading & decimal conversion -> `column/page/values.rs` + `column/layout/{blocks,convert}.rs` |
+| `delta_binary_packed` | `DeltaDecoder::new`, `decode(&mut [u8])`, `skip(u32)`, `value_count`, `size_read`, `check_values_read` | `DeltaCursor`, `check_delta_header_value_count`, `decode_delta_blocks` -> `column/page/values.rs` + `column/layout/blocks.rs` |
+| `delta_length_byte_array` | `DeltaLengthByteArrayDecoder`: emits dense lengths (`next_lengths_block`) and raw payload slices (or drives a generic `DenseByteSink` trait / callback) | `DeltaLengthCursor`, `DeltaLengthValues`, Arrow offset writing (`ByteArrayOutput`), decimal conversion -> `column/page/values.rs` + `column/layout/{byte_array,convert}.rs` |
+| `delta_byte_array/` | `DeltaByteArrayDecoder`: reconstructs dense prefix+suffix values into caller fixed slices or a generic dense byte sink | `DeltaByteArrayValues`, `DeltaByteArrayState` step adapter, `decimal.rs`, Arrow `ByteArrayOutput` -> `column/page/values.rs` + `column/layout/{byte_array,convert}.rs` |
+| `alp` | `AlpDecoder::new`, `decode(&mut [u8])`, `skip(u32)`, `value_count`, `size_read`, `check_values_read` | `AlpCursor`, `decode_alp_blocks` -> `column/page/values.rs` + `column/layout/blocks.rs` |
+| `dictionary` | *(Removed from Layer 2; 1-byte `bit_width` prefix + `IntRleDecoder` live in `encoding::rle`)* | `DictionaryBuffer`, short-string slot table, Arrow `gather_*`, `spread_codes`, `decode_dictionary_step` -> `column/layout/dictionary.rs` |
+| `convert.rs` | *(Removed from Layer 2)* | Moved intact to `src/column/layout/convert.rs` |
+
+> **Zero-overhead seam for `delta_length_byte_array` and `delta_byte_array`:**
+> Rather than allocating an intermediate `Vec` or losing `OutputFull` partial-step behavior, Layer 2 exposes a zero-cost dense sink or block cursor:
+> - `DeltaLengthByteArrayDecoder` holds the `DeltaDecoder` (for lengths) + payload offset; its block cursor lets Layer 3 (`column/layout/byte_array.rs`) copy straight into Arrow's `values` + `offsets` buffer with `OutputFull` checking, **or** feed directly into `column/layout/convert.rs` for `DecimalFromByteArray`, without Layer 2 ever knowing what an Arrow offset or a `Decimal128` is.
+> - `DeltaByteArrayDecoder` (fixed-width & variable-width) reconstructs dense values into either a fixed-width `&mut [u8]` slice or a generic `ByteArraySink` (implemented by Arrow `ByteArrayOutput` in Layer 3 and by decimal conversion in Layer 3), keeping `copy_bytes_slack` / `copy_prefix_within` hot loops completely monomorphized and allocation-free.
+
+### 3.6 `column/layout/blocks.rs` — One Canonical Nullable Dense-Block Driver
+- Consolidates all 5 scattered copies (`decode_alp_blocks`, `decode_delta_blocks`, `decode_converted_rows`, `byte_stream_split` nullable path, `rle` bit nullable path) into two `#[inline(never)]` canonical functions in `src/column/layout/blocks.rs`:
+  - `decode_nullable_fixed_blocks<const W: usize, E>(row_validity: RowValidity<'_>, dst: &mut [u8], decode_dense: impl FnMut(&mut [u8]) -> Result<(), E>) -> Result<(), E>`
+  - `decode_nullable_bit_blocks<E>(row_validity: RowValidity<'_>, dst: BitsMut<'_>, row_count: usize, decode_dense: impl FnMut(BitsMut<'_>, u32) -> Result<(), E>) -> Result<(), E>`
+- Handles `AllValid` (direct decode into `dst`), `AllNull` (no-op / zero bits), and `Mixed(window)` (16 KiB / 256 B stack block + `primitives::spread_values` / `spread_bits`) in **one single place**.
+- Keeping `#[inline(never)]` preserves stack-frame isolation so `ActivePage::read` never pays for a 16 KiB stack frame on non-nullable or PLAIN paths.
+
+### 3.7 `column/page/` & `column/levels.rs` — Breaking Up the 1,743-Line God File
+- Split `src/column/page.rs` (1,743 prod lines, 0 unit tests) into 5 cohesive, unit-testable modules:
+  1. `src/column/levels.rs` (~300 lines): `PageLevels` (still `== 16` B), `LevelsEncoding`, `classify_levels`, `decode_levels`, `decode_multi_levels`, `apply_level_run_to_ancestors`, `skip_levels`. Uses Layer 2 `BitRleDecoder` / `ByteRleDecoder` / `BitPackedMsb` + Layer 1 `BitCursor` / `bytes_ge_mask_64`.
+  2. `src/column/page/header.rs` (~300 lines): `ChunkShape`, `PageEncoding`, `PageFormat`, `ParsedHeader`, `parse_page_header`, `validate_header_sizes`, `check_values_size`.
+  3. `src/column/page/prepare.rs` (~250 lines): `StoredBody`, `PendingPage`, `PrepareContext`, CRC verification, decompression, V1/V2 section framing via `crate::page::*`.
+  4. `src/column/page/values.rs` (~450 lines): `ValuesState`, `ValuesBuffers`, `begin`, `decode_step`, `skip`, `check_page_end` — thin dispatch wiring Layer 2 pure decoders to `column/layout/*`.
+  5. `src/column/page/mod.rs` (~300 lines): `ReadyPage`, `ActivePage` (preserving `<= 184` B compile-time assertion), `DictionaryState`, `load_dictionary_page`, `OutputFull` rollback.
+- **Clean up `Target<'a, 'b>`:** Fold `ancestors: &'a mut [AncestorValidity<'b>]` directly into `Target` so `read_pages` / `ActivePage::read` / `ReadyPage::decode_rows` pass one cohesive per-step output bundle instead of threading `ancestors` alongside `target`.
+
+### 3.8 `errors.rs` & `page/body.rs` Cleanup
+- Fix `src/page/body.rs`: `frame_v1_nullable_body` and `frame_v1_bit_packed_body` return a `PageError` (never `DecodeError::LevelsInvalid`), completely severing `page/`'s import of internal decode errors. Stop mutating `PageLayout::values_start` for encoding-specific sub-headers (keep `PageLayout` strictly as raw `(levels, values)` slices and let `column/page/values.rs` slice off the 1-byte dictionary `bit_width` or 4-byte RLE boolean length prefix).
+- Keep all public error enums in `src/errors.rs` (preserving the public API and `Send + Sync` checks in `src/lib.rs`).
+- Move internal-only plumbing errors (`DecodeError`, `DecimalByteArrayError`) to `src/column/errors.rs` and `ByteArrayTruncated` to `src/encoding/mod.rs`, leaving `src/errors.rs` 100% public Layer 0 error types.
+
+---
+
+## 4. Finalized Design Decisions
+
+1. **`DictionaryBuffer` lives in Layer 3 (`src/column/layout/dictionary.rs`):** Because `DictionaryBuffer` stores already-converted Arrow values (`INT96 -> ns`, `Decimal128/256`, Arrow-ready short-string slots) and gathers directly into Arrow `ByteArrayOutput` and `CodeWidth` buffers, it belongs in `column/layout/dictionary.rs`. Only the 1-byte `bit_width` prefix parser and `IntRleDecoder` stay in Layer 2 `encoding::rle`.
+2. **Internal errors leave `src/errors.rs`:** `DecodeError` and `DecimalByteArrayError` move to `src/column/errors.rs`; `ByteArrayTruncated` moves to `src/encoding/mod.rs`. `src/errors.rs` contains strictly public Layer 0 error types, and `src/page/body.rs` returns `PageError` only.
+
+---
+
+## 5. Performance, Size & Safety Guardrails
+
+Every phase in this refactoring is strictly **behavior-preserving** and gated by automated checks:
+
+| Invariant / Gate | Verification Command | Requirement |
+|---|---|---|
+| Correctness, lints, docs, layer boundaries | `cargo xtask check` | 100% pass (all 487+ tests, clippy, rustdoc, new `layer_boundaries` check) |
+| Zero `unsafe` in `primitives/`, `encoding/`, `column/` | `#![deny(unsafe_code)]` | Preserved on every touched/created module |
+| Struct size budgets | Compile-time `const` asserts in `column/page/` & `column/levels.rs` | `size_of::<ActivePage>() <= 184`, `size_of::<PageLevels>() == 16` |
+| Steady-state zero allocations | Existing unit + integration tests | Zero new per-page or per-step heap allocations |
+| Throughput & codegen parity | `cargo xtask snapshot pre-refactor` before Phase 1; `cargo xtask bench --against pre-refactor` after Phases 1, 2, 3, and 4 | **No regression > 2%** on any column benchmark (especially `int32_nullable_*`, `struct_*`, `dict_*`, `alp_*`, `delta_*`, `string_*`, `bool_rle_*`) |
+| Fuzzing & `internals` feature | `cargo check --all-targets --features internals` + short fuzz smoke on `column_read_arrow_diff` & `page_header_arrow_diff` after Phase 5 | Zero regressions; `benches/` and `fuzz/` unaffected |
+
+---
+
+## 6. Step-by-Step Execution Roadmap
+
+Each phase is self-contained, reviewable, leaves the repo compiling and green under `cargo xtask check`, and can be committed independently.
+
+### Phase 0: Mechanical Layer Enforcement & Benchmark Baseline
+**Goal:** Lock in our benchmark baseline and add automated layer-boundary enforcement to `xtask` before moving a single line of `src/`.
+1. Capture baseline performance snapshot: `cargo xtask snapshot pre-refactor`.
+2. Add `layer_boundaries` check to `xtask/src/check.rs`:
+   - Scans non-test production code in every `src/**/*.rs` file for `use crate::` and qualified `crate::` paths (plus forbidden external crates like `simdutf8` in Layers 0–2).
+   - Enforces the Layer 0–3 DAG matrix from Section 2.2, with an explicit, documented, shrinking `KNOWN_VIOLATIONS` allowlist for the exact leaks to be fixed in Phases 1–5 (so the check fails immediately on any *new* leak and shrinks to an **empty allowlist** by Phase 5).
+3. **Gate:** `cargo xtask check` passes.
+
+### Phase 1: Layer 1 (`primitives/` & `thrift/`) Cleanup & Single Canonical Primitives
+**Goal:** Eliminate duplicated varint & bit-writing code, deduplicate `bitpack.rs`, and scrub Parquet/Arrow terminology out of `primitives/`.
+1. Add `src/primitives/varint.rs` (canonical `read_uleb128_u32`, `read_uleb128_u64`, `zigzag_decode_i32`, `zigzag_decode_i64`).
+2. Rewire `src/thrift/varint.rs`, `src/encoding/rle.rs`, and `src/encoding/delta_binary_packed.rs` to use `primitives::varint` (deleting the 3 duplicate ULEB128/zigzag implementations).
+3. Unify `src/primitives/bitmap.rs` onto `BitCursor`:
+   - Remove `BitWriter<'a>`.
+   - Reimplement `fill_bits`, `copy_bits`, and `write_word_bits` via `BitCursor` (preserving bulk byte-fill fast path).
+   - Rename `ValidityWindow` -> `BitMaskSlice`, `levels_ge_mask_{64,tail}` -> `bytes_ge_mask_{64,tail}`.
+4. Deduplicate `src/primitives/bitpack.rs` (`unpack_groups_{u8,u32,u64}` & `unpack_group_padded_{u8,u32,u64}` shared scaffolding/tail helper).
+5. Rename `for_each_valid_run` -> `for_each_set_run` in `src/primitives/spread.rs` (deferring moving `decode_dense_*_blocks` to Phase 3 so Phase 1 stays tightly scoped to Layer 1).
+6. Tighten `xtask` layer rules for `primitives/` and `thrift/`.
+7. **Gate:** `cargo xtask check` + `cargo xtask bench --against pre-refactor` (verify thrift + column benchmarks have 0% regression).
+
+### Phase 2: Consolidate `src/encoding/rle/` & Remove Arrow `BitWriter` / `PageLevels` From RLE
+**Goal:** Collapse the 3 RLE decoders and 2 run-header parsers into one canonical `HybridCore<V>` and move `PageLevels` out of Layer 2 into `src/column/levels.rs`.
+1. Convert `src/encoding/rle.rs` into `src/encoding/rle/{mod.rs, core.rs, bit.rs, byte.rs, int.rs, bit_packed_msb.rs}`:
+   - `core.rs`: single `HybridCore<V>` state machine + single `read_run_header` (using `primitives::varint`).
+   - `bit.rs`: `BitRleDecoder` over `HybridCore<u8>` (12 B).
+   - `byte.rs`: `ByteRleDecoder` over `HybridCore<u8>` (12 B) yielding pure `ByteRun::{Repeated, BitPlanes2, Symbols}` — **zero `BitWriter`, zero `max_def`, zero `PageLevels`**.
+   - `int.rs`: `IntRleDecoder` over `HybridCore<u32>` + `[u32; 8]` partial-group buffer + dictionary `bit_width` header helper.
+   - `bit_packed_msb.rs`: cold V1 `BIT_PACKED` decoder yielding `ByteRun::Symbols`.
+2. Create `src/column/levels.rs` and move `PageLevels`, `LevelsEncoding`, `classify_levels`, `decode_levels`, `decode_multi_levels`, `apply_level_run_to_ancestors`, and `skip_levels` there (consuming `BitRleDecoder` / `ByteRleDecoder` / `BitPackedMsb` and streaming into leaf + ancestor `BitCursor`s).
+3. Assert `size_of::<PageLevels>() == 16` in `src/column/levels.rs` and `size_of::<ActivePage>() <= 184`.
+4. Migrate RLE unit tests cleanly into `src/encoding/rle/` (testing pure RLE wire decoding) and level-to-validity tests into `src/column/levels.rs`.
+5. **Gate:** `cargo xtask check` + `cargo xtask bench --against pre-refactor` (specifically inspect `struct_*`, `int32_nullable_*`, `dict_*`, `bool_rle_*`).
+
+### Phase 3: Extract Arrow Physical-Layout Layer (`src/column/layout/`) Out of `src/encoding/`
+**Goal:** Achieve **zero Arrow knowledge in `src/encoding/`** and **one canonical nullable dense-block driver**.
+1. Create `src/column/layout/`:
+   - `mod.rs`: move `CodeWidth`, `StoredForm`, `DecimalWidth`, `Conversion`, `ValueForm`, `ValuesDecode`, `CodesDecode`, `Target` (now including `ancestors`), `Step`, `DenseByteArrays`, `RowValidity`, `PageRows`, `check_values_read`, `values_size_error`, `check_header_value_count` out of `src/encoding/mod.rs`.
+   - `blocks.rs`: move `decode_dense_blocks` and `decode_dense_bit_blocks` out of `src/primitives/spread.rs` and unify them into the single canonical `decode_nullable_fixed_blocks` and `decode_nullable_bit_blocks` (deleting `decode_alp_blocks`, `decode_delta_blocks`, `decode_converted_rows` wrappers).
+   - `convert.rs`: move `src/encoding/convert.rs` here verbatim (plus decimal byte-array adapter from `delta_byte_array/decimal.rs`).
+   - `byte_array.rs`: move `ByteArrayOutput`, `ByteArrayDecoded`, `spread_offsets_in_place`, `fill_offsets`, `validate_utf8_byte_arrays` (`simdutf8`), and `decode_byte_array_rows` out of `src/encoding/plain.rs` and `src/encoding/mod.rs`.
+   - `dictionary.rs`: move `DictionaryBuffer`, short-string slot cache, `DictionaryValues`, `DictionaryOutput`, `gather_*`, `spread_gather_*`, `write_codes`, `spread_codes`, `fill_codes`, and `decode_dictionary_step` out of `src/encoding/dictionary.rs`.
+2. Strip every `*Cursor::decode_step` / `Target` / `Step` / `RowValidity` / `PageLevels` / `DecimalWidth` / `ByteArrayOutput` adapter out of Layer 2:
+   - `encoding/alp.rs` -> pure `AlpDecoder` only.
+   - `encoding/delta_binary_packed.rs` -> pure `DeltaDecoder` only.
+   - `encoding/byte_stream_split.rs` -> pure `SplitDecoder` + `decode_byte_stream_split*` only.
+   - `encoding/plain.rs` -> pure PLAIN slice/bit/byte-array primitives only.
+   - `encoding/delta_length_byte_array.rs` -> pure `DeltaLengthByteArrayDecoder` emitting dense slices / driving a generic dense byte sink.
+   - `encoding/delta_byte_array/` -> pure `DeltaByteArrayDecoder` (delete `decimal.rs` from Layer 2; drive generic dense byte sink / fixed-width slice).
+   - `encoding/rle/` -> move `RleBooleanCursor` out to Layer 3.
+   - `encoding/dictionary.rs` -> removed (index decoding uses `encoding::rle::IntRleDecoder` directly).
+   - `encoding/mod.rs` -> shrinks from 509 lines to ~60 lines (pure module exports + `ValueWidth` + `ByteArrayTruncated`).
+3. Tighten `xtask` `layer_boundaries`: `src/encoding/` now has **zero** allowlisted violations — forbidden from importing `simdutf8`, `page`, `metadata`, `column`, `thrift`, or internal column decode errors.
+4. **Gate:** `cargo xtask check` + `cargo xtask bench --against pre-refactor` (verify every encoding benchmark stays within ±2%).
+
+### Phase 4: Split `src/column/page.rs` Into Focused, Unit-Testable Modules
+**Goal:** Replace the 1,743-line monolithic `src/column/page.rs` with 4 small, cohesive modules and cleanly wire `column/layout/` + `column/levels.rs`.
+1. Split `src/column/page.rs` into `src/column/page/`:
+   - `header.rs`: `ChunkShape`, `PageEncoding`, `PageFormat`, `ParsedHeader`, `parse_page_header`, `validate_header_sizes`, `check_values_size`.
+   - `prepare.rs`: `StoredBody`, `PendingPage`, `PrepareContext`, CRC + decompression + V1/V2 body framing.
+   - `values.rs`: `ValuesState`, `ValuesBuffers`, thin step dispatch binding Layer 2 decoders to `column/layout/*`.
+   - `mod.rs`: `ReadyPage`, `ActivePage` (`<= 184` B), `DictionaryState`, `load_dictionary_page`, `OutputFull` rollback.
+2. Thread `ancestors` inside `Target<'a, 'b>` cleanly through `column/reader.rs` -> `ActivePage::read` -> `ReadyPage::decode_rows`.
+3. Add targeted unit tests directly alongside `page/header.rs`, `page/prepare.rs`, `levels.rs`, and `layout/*`.
+4. **Gate:** `cargo xtask check` + `cargo xtask bench --against pre-refactor`.
+
+### Phase 5: `page/body.rs` & `errors.rs` Hygiene, Full Enforcement, Docs & Fuzz Verification
+**Goal:** Eliminate the final remaining allowlist entries in `xtask`, clean up error boundaries, and update architecture docs.
+1. Fix `src/page/body.rs` to return a `PageError` (never `DecodeError::LevelsInvalid`), and stop mutating `PageLayout::values_start` for encoding-specific headers (keep `PageLayout` strictly as raw `(levels, values)` slices and let `column/page/values.rs` slice off the 1-byte dictionary `bit_width` or 4-byte RLE boolean length prefix).
+2. Move internal-only `DecodeError` and `DecimalByteArrayError` out of public `src/errors.rs` into `src/column/errors.rs`, keeping `src/errors.rs` 100% public Layer 0 error types.
+3. Remove the temporary `KNOWN_VIOLATIONS` allowlist from `xtask/src/check.rs` so the strict layer DAG is enforced unconditionally on every `cargo xtask check`.
+4. Update `ARCHITECTURE.md` and `docs/subsystems/columns.md` to reflect the new module structure and mechanical enforcement.
+5. **Final verification gate:**
+   - `cargo xtask check`
+   - `cargo check --all-targets --features internals`
+   - `cargo xtask bench --against pre-refactor` (full comparison table)
+   - Smoke fuzz run on `column_read_arrow_diff` and `page_header_arrow_diff`
+
+---
+
+## 7. How This Cleanly Unlocks Step 4b (Repeated Data: Lists & Maps)
+
+Once Phases 0–5 land, implementing Step 4b (repetition levels + list/map offset reconstruction + cross-page record boundaries) requires **zero changes to Layers 0, 1, or 2**:
+- **Layer 2 `page/body.rs`** already splits raw V2 `(rep_levels, def_levels, values)` and will simply add the V1 4-byte rep-levels prefix splitter cleanly inside `page/body.rs`.
+- **Layer 2 `encoding/rle/`** already decodes any `1..=8`-bit RLE stream via `BitRleDecoder` / `ByteRleDecoder::walk_runs` — repetition levels reuse the **exact same single canonical RLE core** with zero new decoder code.
+- **Layer 3 `column/levels.rs`** is now an isolated module dedicated to level interpretation, so adding repetition-level decoding and list/map offset emission alongside `PageLevels` and `AncestorValidity` stays cleanly separated from value encodings and page framing.
+- **Layer 3 `column/layout/`** cleanly encapsulates Arrow buffer materialization (values, validity, ancestors, and soon list/map 32-bit/64-bit offsets), while every Parquet value encoding remains untouched and unaware of nesting.
