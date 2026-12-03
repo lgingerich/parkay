@@ -10,6 +10,7 @@ mod bench;
 mod check;
 mod clean;
 mod fuzz;
+mod layers;
 mod profile;
 mod status;
 

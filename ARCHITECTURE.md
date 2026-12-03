@@ -15,6 +15,8 @@ Module boundaries and repo-wide invariants.
 - **Layer 2 (Parquet page & encoding mechanics):** `page/`, `encoding/`. May import Layers 0–1; neither imports `metadata/` or `column/`.
 - **Layer 3 (public sans-I/O subsystems):** `metadata/`, `column/`. Composes Layers 0–2; `column/` consumes `metadata/`'s public API only.
 
+`cargo xtask check` enforces the allowed imports per layer (`RULES` in `xtask/src/layers.rs`, including that encodings do not import sibling encodings beyond spec compositions). Existing leaks still to be removed by [`docs/architecture-cleanup-plan.md`](docs/architecture-cleanup-plan.md) are listed in its `KNOWN_VIOLATIONS`, which may only shrink.
+
 | Path | Visibility / scope | Boundary rule |
 |---|---|---|
 | `src/types.rs` | `pub` | Format-wide Parquet enums and bitmasks (`PhysicalType`, `LogicalType`, `Repetition`, `CompressionCodec`, `Encoding`, `Encodings`, `ColumnOrder`, `TimeUnit`). Re-exported from `metadata`. |

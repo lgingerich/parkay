@@ -1,6 +1,6 @@
 # Architecture & Single-Canonical-Path Refactoring Plan
 
-> **Status:** Approved plan — ready for Phase 0 execution.
+> **Status:** Phase 0 done (baseline snapshot `pre-refactor`; `layers` step in `cargo xtask check` with 48 known violations) — ready for Phase 1.
 > **Baseline:** `main` @ `01444dc` (post-Step 4a, 45 Rust source files in `src/`, 32,048 total lines: 23,851 prod + 8,197 unit tests).
 > **Guiding principles:**
 > 1. **Strict layered separation:** Lower layers must not know about higher layers. In particular, bit/byte primitives and Parquet wire encodings must know **nothing** about Arrow layouts, validity bitmaps, null spreading, 32-bit offsets, UTF-8 validation, page-level orchestration, or logical-type conversions.
@@ -247,7 +247,7 @@ Every phase in this refactoring is strictly **behavior-preserving** and gated by
 
 | Invariant / Gate | Verification Command | Requirement |
 |---|---|---|
-| Correctness, lints, docs, layer boundaries | `cargo xtask check` | 100% pass (all 487+ tests, clippy, rustdoc, new `layer_boundaries` check) |
+| Correctness, lints, docs, layer boundaries | `cargo xtask check` | 100% pass (all 487+ tests, clippy, rustdoc, new `layers` check) |
 | Zero `unsafe` in `primitives/`, `encoding/`, `column/` | `#![deny(unsafe_code)]` | Preserved on every touched/created module |
 | Struct size budgets | Compile-time `const` asserts in `column/page/` & `column/levels.rs` | `size_of::<ActivePage>() <= 184`, `size_of::<PageLevels>() == 16` |
 | Steady-state zero allocations | Existing unit + integration tests | Zero new per-page or per-step heap allocations |
@@ -260,12 +260,13 @@ Every phase in this refactoring is strictly **behavior-preserving** and gated by
 
 Each phase is self-contained, reviewable, leaves the repo compiling and green under `cargo xtask check`, and can be committed independently.
 
-### Phase 0: Mechanical Layer Enforcement & Benchmark Baseline
+### Phase 0: Mechanical Layer Enforcement & Benchmark Baseline ✅
 **Goal:** Lock in our benchmark baseline and add automated layer-boundary enforcement to `xtask` before moving a single line of `src/`.
-1. Capture baseline performance snapshot: `cargo xtask snapshot pre-refactor`.
-2. Add `layer_boundaries` check to `xtask/src/check.rs`:
-   - Scans non-test production code in every `src/**/*.rs` file for `use crate::` and qualified `crate::` paths (plus forbidden external crates like `simdutf8` in Layers 0–2).
-   - Enforces the Layer 0–3 DAG matrix from Section 2.2, with an explicit, documented, shrinking `KNOWN_VIOLATIONS` allowlist for the exact leaks to be fixed in Phases 1–5 (so the check fails immediately on any *new* leak and shrinks to an **empty allowlist** by Phase 5).
+1. Capture baseline performance snapshot: `cargo xtask snapshot pre-refactor` (taken at `41296b2`).
+2. Add the `layers` step (`xtask/src/layers.rs`) to `cargo xtask check`, in both full and `--fast` runs:
+   - Scans non-test production code in every `src/**/*.rs` file for paths anchored at `crate::`, `super::`, or `self::` (use trees expanded, comments, literals, `pub(...)`, and `#[cfg(test)]` items dropped), resolving each to the module file it lands in, plus gated external crates (`simdutf8`, allowed only in Layer 3).
+   - Enforces the Layer 0–3 DAG matrix from Section 2.2 (`RULES`; each `encoding/` child is its own unit, so sibling imports fail unless the matrix allows them), with an explicit, phase-grouped `KNOWN_VIOLATIONS` allowlist of exact `file: target` leaks. A new leak fails the check, and so does an allowlist entry whose leak is gone, so the list can only shrink, reaching **empty** by Phase 5.
+   - Resolving `super::` paths found sibling edges the audit in Section 1 missed; they are allowlisted under Phase 3 (see Phase 3, step 2).
 3. **Gate:** `cargo xtask check` passes.
 
 ### Phase 1: Layer 1 (`primitives/` & `thrift/`) Cleanup & Single Canonical Primitives
@@ -312,7 +313,8 @@ Each phase is self-contained, reviewable, leaves the repo compiling and green un
    - `encoding/rle/` -> move `RleBooleanCursor` out to Layer 3.
    - `encoding/dictionary.rs` -> removed (index decoding uses `encoding::rle::IntRleDecoder` directly).
    - `encoding/mod.rs` -> shrinks from 509 lines to ~60 lines (pure module exports + `ValueWidth` + `ByteArrayTruncated`).
-3. Tighten `xtask` `layer_boundaries`: `src/encoding/` now has **zero** allowlisted violations — forbidden from importing `simdutf8`, `page`, `metadata`, `column`, `thrift`, or internal column decode errors.
+   - Sibling edges the `layers` check found beyond Section 1's audit must also go: `byte_stream_split` -> `convert`/`plain::advance_plain_fixed_values`, `convert` -> `plain::{advance_plain_fixed_values, next_plain_value}`, `plain` -> `convert::decode_plain_converted_rows`, `delta_length_byte_array` -> `convert`/`plain`, `dictionary` -> `rle::{RleChunk, RleDecoder}` (resolved by moving `dictionary` to Layer 3), and `delta_byte_array` -> `delta_length_byte_array::{first_negative_length, sum_lengths}` (these length helpers need a home that both may use, such as `delta_binary_packed` or `encoding/mod.rs`).
+3. Shrink `KNOWN_VIOLATIONS` in `xtask/src/layers.rs`: `src/encoding/` now has **zero** allowlisted violations — forbidden from importing `simdutf8`, `page`, `metadata`, `column`, `thrift`, or internal column decode errors.
 4. **Gate:** `cargo xtask check` + `cargo xtask bench --against pre-refactor` (verify every encoding benchmark stays within ±2%).
 
 ### Phase 4: Split `src/column/page.rs` Into Focused, Unit-Testable Modules
@@ -330,7 +332,7 @@ Each phase is self-contained, reviewable, leaves the repo compiling and green un
 **Goal:** Eliminate the final remaining allowlist entries in `xtask`, clean up error boundaries, and update architecture docs.
 1. Fix `src/page/body.rs` to return a `PageError` (never `DecodeError::LevelsInvalid`), and stop mutating `PageLayout::values_start` for encoding-specific headers (keep `PageLayout` strictly as raw `(levels, values)` slices and let `column/page/values.rs` slice off the 1-byte dictionary `bit_width` or 4-byte RLE boolean length prefix).
 2. Move internal-only `DecodeError` and `DecimalByteArrayError` out of public `src/errors.rs` into `src/column/errors.rs`, keeping `src/errors.rs` 100% public Layer 0 error types.
-3. Remove the temporary `KNOWN_VIOLATIONS` allowlist from `xtask/src/check.rs` so the strict layer DAG is enforced unconditionally on every `cargo xtask check`.
+3. Empty the `KNOWN_VIOLATIONS` allowlist in `xtask/src/layers.rs` so the strict layer DAG is enforced unconditionally on every `cargo xtask check`.
 4. Update `ARCHITECTURE.md` and `docs/subsystems/columns.md` to reflect the new module structure and mechanical enforcement.
 5. **Final verification gate:**
    - `cargo xtask check`
