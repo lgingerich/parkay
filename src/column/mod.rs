@@ -15,6 +15,7 @@
 //! `encoding`, and `primitives`; see `docs/subsystems/columns.md`.
 
 mod chunk;
+mod levels;
 mod options;
 mod output;
 mod page;

@@ -1,6 +1,6 @@
 # Architecture & Single-Canonical-Path Refactoring Plan
 
-> **Status:** Phases 0–1 done (baseline snapshot `pre-refactor`; `layers` step in `cargo xtask check` with 48 known violations; one varint decoder, one bit-writing engine, one bitpack group loop) — ready for Phase 2.
+> **Status:** Phases 0–2 done (baseline snapshots `pre-refactor` and `pre-refactor-apache`; `layers` step in `cargo xtask check` with 43 known violations; one varint decoder, one bit-writing engine, one bitpack group loop, one RLE run-header parser, level semantics in `column/levels.rs`) — ready for Phase 3.
 > **Baseline:** `main` @ `01444dc` (post-Step 4a, 45 Rust source files in `src/`, 32,048 total lines: 23,851 prod + 8,197 unit tests).
 > **Guiding principles:**
 > 1. **Strict layered separation:** Lower layers must not know about higher layers. In particular, bit/byte primitives and Parquet wire encodings must know **nothing** about Arrow layouts, validity bitmaps, null spreading, 32-bit offsets, UTF-8 validation, page-level orchestration, or logical-type conversions.
@@ -289,7 +289,7 @@ Each phase is self-contained, reviewable, leaves the repo compiling and green un
 - Step 6: nothing to tighten; `RULES` already allows `thrift` only `primitives::varint::**` and `primitives` nothing.
 - Gate (paired, 6 rounds each): thrift 14 faster, 33 unchanged, `thrift_very_wide/skip` +0.5%; column skips 17–21% faster. The first run showed `bool_rle_runs/read` +17.6%: with `fill_bits` as a second caller, LLVM stopped inlining `BitCursor::push_repeated` into `BitRleDecoder::decode_bits`. `#[inline(always)]` restored it (−0.3%); `int32_nullable_dense/read` +1.5% and `int32_nullable_sparse/read` +2.5% (not significant) remain, with the same out-of-line calls as before the refactor.
 
-### Phase 2: Consolidate `src/encoding/rle/` & Remove Arrow `BitWriter` / `PageLevels` From RLE
+### Phase 2: Consolidate `src/encoding/rle/` & Remove Arrow `BitWriter` / `PageLevels` From RLE ✅
 **Goal:** Collapse the 3 RLE decoders and 2 run-header parsers into one canonical `HybridCore<V>` and move `PageLevels` out of Layer 2 into `src/column/levels.rs`.
 1. Convert `src/encoding/rle.rs` into `src/encoding/rle/{mod.rs, core.rs, bit.rs, byte.rs, int.rs, bit_packed_msb.rs}`:
    - `core.rs`: single `HybridCore<V>` state machine + single `read_run_header` (using `primitives::varint`).
@@ -301,6 +301,13 @@ Each phase is self-contained, reviewable, leaves the repo compiling and green un
 3. Assert `size_of::<PageLevels>() == 16` in `src/column/levels.rs` and `size_of::<ActivePage>() <= 184`.
 4. Migrate RLE unit tests cleanly into `src/encoding/rle/` (testing pure RLE wire decoding) and level-to-validity tests into `src/column/levels.rs`.
 5. **Gate:** `cargo xtask check` + `cargo xtask bench --against pre-refactor` (specifically inspect `struct_*`, `int32_nullable_*`, `dict_*`, `bool_rle_*`).
+
+**As built:**
+- Step 1: `rle/{mod, core, bit, byte, int, bit_packed_msb, boolean, tests}.rs`. `core.rs` holds the one `read_run_header` and `HybridCore<V>` (12 B for `u8`, 16 B for `u32`), used by `ByteRleDecoder` and `IntRleDecoder` (still 48 B: the core's `offset` counts its buffered values, which sit in the high lanes of the group buffer). **Deviations:** `BitRleDecoder` reads headers through `read_run_header` but keeps its own 12-byte run state with the bit folded into the run kind: the shared state cost 6–13% on reads of many short runs (`bool_rle_runs`, `int32_nullable_dense`). `ByteRun::BitPlanes2` carries its planes spread over even bits (`[u64; 2]` each) with `compact_plane`, so the consumer compacts only the mask it needs (one for the leaf, one per ancestor). Runs go to an `#[inline(always)]` `ByteRunSink` rather than a closure: called from 5 places in the walk, a closure stayed out of line (+17% on `struct_*` reads). `RleBooleanCursor` waits in `rle/boolean.rs` for Phase 3.
+- Step 2: `column/levels.rs` owns `PageLevels` (`AllValid`, `AllNull`, `Flat`, `Nested`, `NestedMsb`; still 16 B), `LevelsEncoding`, `PageLevels::{classify, values, decode, skip}`, and every check of a level against its maximum. **Addition:** encodings take a `PageValues` summary (`All`, `None`, `Some`, `SomeOrNone`) from `encoding/mod.rs` instead of `PageLevels`, which removed the five `encoding → rle::PageLevels` violations. `BitWriter` is deleted.
+- Step 4: wire tests in `rle/tests.rs`; classification, validity, and ancestor proptests (up to 10 ancestors, past the 8 inline cursors) in `column/levels.rs`.
+- Also fixed: Phase 1 made the `DELTA_BINARY_PACKED` header reader inline the varint decoder, which pushed `next_miniblock` out of the value loop (+4% on `int32_delta/read`); the header reader is out of line again.
+- Gate (paired vs `pre-refactor-apache`: `pre-refactor` plus the relicense's `Cargo.toml` license fields, which the harness compares), the 9 entries whose code changed, `read`/`skip`/`read_1anc`: 7 faster (`int32_struct_d3_mostly_valid/read` −7.3%, `int32_nullable_half/skip` −17.3%), 4 unchanged, `int32_nullable_dense/read` +3.1% (+1.5% of it from Phase 1; the flat decoder's run loop is the old one again). The sweep over every entry runs once at the end of the cleanup rather than per phase.
 
 ### Phase 3: Extract Arrow Physical-Layout Layer (`src/column/layout/`) Out of `src/encoding/`
 **Goal:** Achieve **zero Arrow knowledge in `src/encoding/`** and **one canonical nullable dense-block driver**.

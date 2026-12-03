@@ -14,8 +14,7 @@
 //! dispatch per run) onto the stack, then summed into the output; a miniblock of bit
 //! width 0 is a constant delta, filled without unpacking and skipped in O(1).
 
-use super::rle::PageLevels;
-use super::{RowValidity, Step, Target, check_header_value_count, values_size_error};
+use super::{PageValues, RowValidity, Step, Target, check_header_value_count, values_size_error};
 use crate::errors::{DecodeError, DeltaError};
 use crate::primitives::varint::{Uleb128, VarintError, read_uleb128};
 use crate::primitives::{
@@ -495,18 +494,18 @@ pub(crate) struct DeltaCursor {
 
 impl DeltaCursor {
     /// A cursor at the first value of `stream`, the values section of a page of
-    /// `page_value_count` rows with `levels`, whose header is checked here, and its value
+    /// `page_value_count` rows holding `page_values`, whose header is checked here, and its value
     /// count against what the levels tell of the page's values.
     ///
     /// The stream of a page of nothing but nulls holds no values, and may be empty.
     pub(crate) fn begin(
         stream: &[u8],
         value_type: DeltaValueType,
-        levels: &PageLevels,
+        page_values: PageValues,
         page_value_count: u32,
     ) -> Result<Self, DecodeError> {
         let decoder = DeltaDecoder::new(stream, value_type)?;
-        check_delta_header_value_count(&decoder, levels, page_value_count)?;
+        check_delta_header_value_count(&decoder, page_values, page_value_count)?;
         Ok(Self { decoder })
     }
 
@@ -568,16 +567,16 @@ impl DeltaCursor {
 }
 
 /// Checks the value count of `stream`'s header, the stream of a page's values or of its
-/// values' lengths, against what `levels`, the levels of a page of `page_value_count`
-/// rows, tell before they are read.
+/// values' lengths, against what `page_values` tells of a page of `page_value_count`
+/// rows before they are read.
 pub(super) fn check_delta_header_value_count(
     stream: &DeltaDecoder,
-    levels: &PageLevels,
+    page_values: PageValues,
     page_value_count: u32,
 ) -> Result<(), DecodeError> {
     check_header_value_count(
         stream.value_count(),
-        levels,
+        page_values,
         page_value_count,
         |value_count, read| DecodeError::Delta(DeltaError::ValueCount { value_count, read }),
     )
@@ -744,6 +743,11 @@ fn read_zigzag(input: &[u8], position: &mut usize) -> Result<i64, DeltaError> {
 
 /// Reads a ULEB128 varint of at most 64 bits at `*position` of `input`, and moves
 /// `*position` past it.
+///
+/// Kept out of line: headers are read once a miniblock, and inlining the varint decoder
+/// here grew `next_miniblock` past being inlined into the value loop (4% on
+/// `int32_delta/read`).
+#[inline(never)]
 fn read_header_varint(input: &[u8], position: &mut usize) -> Result<u64, DeltaError> {
     match read_uleb128::<u64>(input, *position) {
         Ok((value, length)) => {

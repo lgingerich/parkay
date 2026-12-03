@@ -7,9 +7,9 @@
 //! Rust.
 
 use super::plain::{ByteArrayOutput, byte_array_output_rows};
-use super::rle::{PageLevels, RleChunk, RleDecoder};
+use super::rle::{IntRleDecoder, RleChunk};
 use super::{
-    CodeWidth, CodesDecode, DenseByteArrays, RowValidity, Step, Target, ValueWidth,
+    CodeWidth, CodesDecode, DenseByteArrays, PageValues, RowValidity, Step, Target, ValueWidth,
     decode_byte_array_rows,
 };
 use crate::errors::DecodeError;
@@ -316,7 +316,7 @@ impl<const W: usize> DenseEmit for Codes<W> {
 /// Decodes `dst.len() / emit.width()` dense dictionary indices from `rle` via `emit`,
 /// reusing `index_buf`.
 fn decode_dense<E: DenseEmit>(
-    rle: &mut RleDecoder,
+    rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dict_len: u32,
     dst: &mut [u8],
@@ -346,7 +346,7 @@ fn decode_dense<E: DenseEmit>(
 /// single repeated RLE run covers the entire slice without touching `dst`, or `Ok(None)`
 /// once `dst` holds the decoded indices.
 fn decode_indices_into(
-    rle: &mut RleDecoder,
+    rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dict_len: u32,
     dst: &mut [u32],
@@ -402,30 +402,29 @@ impl DictionaryOutput {
 }
 
 /// The decoder at the first index of `values`, the values section of a dictionary-encoded
-/// page with `levels`, and the size of the bit width ahead of the indices: one byte, or
+/// page holding `page_values`, and the size of the bit width ahead of the indices: one byte, or
 /// none when the page stores none.
 pub(crate) fn begin_dictionary_indices(
     values: &[u8],
-    levels: &PageLevels,
-) -> Result<(RleDecoder, u32), DecodeError> {
-    let (bit_width, prefix_size) = match (levels, values.first()) {
+    page_values: PageValues,
+) -> Result<(IntRleDecoder, u32), DecodeError> {
+    let (bit_width, prefix_size) = match (page_values, values.first()) {
         // A page of nothing but nulls reads no index, and may or may not store a bit
         // width. A page with no values section has no index to read either, which its
         // levels may yet contradict: this decoder then reports the end of its input at
         // the first index asked for.
-        (PageLevels::AllNull { .. }, _) | (_, None) => (1, 0),
-        (
-            PageLevels::AllValid | PageLevels::BitMixed(_) | PageLevels::MultiMixed(_),
-            Some(&bit_width),
-        ) => (bit_width, 1),
+        (PageValues::None, _) | (_, None) => (1, 0),
+        (PageValues::All | PageValues::Some | PageValues::SomeOrNone, Some(&bit_width)) => {
+            (bit_width, 1)
+        }
     };
-    Ok((RleDecoder::new(bit_width)?, prefix_size))
+    Ok((IntRleDecoder::new(bit_width)?, prefix_size))
 }
 
 /// Decodes one step's rows from `indices`, a dictionary-encoded page's indices, into
 /// `target`: the one `match` a dictionary step on what it writes.
 pub(crate) fn decode_dictionary_step(
-    rle: &mut RleDecoder,
+    rle: &mut IntRleDecoder,
     indices: &[u8],
     dictionary: &DictionaryBuffer,
     output: DictionaryOutput,
@@ -470,7 +469,7 @@ pub(crate) fn decode_dictionary_step(
 /// not; dictionary reads measured unchanged).
 #[inline(never)]
 fn decode_dict_fixed_rows(
-    rle: &mut RleDecoder,
+    rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dictionary: &DictionaryBuffer,
     value_width: ValueWidth,
@@ -509,7 +508,7 @@ fn decode_dict_fixed_rows(
 /// Decodes one step's dictionary indices as narrow codes (`u8`/`u16`/`u32`) into `dst`,
 /// which holds exactly those rows.
 fn decode_dict_code_rows(
-    rle: &mut RleDecoder,
+    rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dict_len: u32,
     code_width: CodeWidth,
@@ -533,7 +532,7 @@ fn decode_dict_code_rows(
 /// block whose valid rows are one repeated run is filled, and any other block has its
 /// valid rows' indices decoded and spread over its rows.
 fn decode_dict_emit<E: DenseEmit>(
-    rle: &mut RleDecoder,
+    rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dict_len: u32,
     row_validity: RowValidity<'_>,
@@ -590,7 +589,7 @@ fn decode_dict_emit<E: DenseEmit>(
 /// (+14% on `column_byte_array_dict_short/read`).
 #[inline(never)]
 fn decode_dict_byte_arrays(
-    rle: &mut RleDecoder,
+    rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dictionary: &DictionaryBuffer,
     output: ByteArrayOutput<'_>,

@@ -6,10 +6,10 @@
 //! a batch decodes its lengths in L1-resident blocks straight into the caller's offsets,
 //! turns them into offsets in place, and copies all its bytes in one `copy_from_slice`.
 
+use super::PageValues;
 use super::convert::{convert_decimal_at_128, convert_decimal_at_256, decode_converted_rows};
 use super::delta_binary_packed::{DeltaDecoder, DeltaValueType, check_delta_header_value_count};
 use super::plain::{ByteArrayDecoded, ByteArrayOutput, byte_array_output_rows};
-use super::rle::PageLevels;
 use super::{
     DecimalWidth, DenseByteArrays, RowValidity, Step, Target, check_values_read,
     decode_byte_array_rows,
@@ -313,18 +313,18 @@ pub(crate) struct DeltaLengthCursor {
 
 impl DeltaLengthCursor {
     /// A cursor at the first value of `section`, the values section of a page of
-    /// `page_value_count` rows with `levels`, that decodes to `values`. The lengths
+    /// `page_value_count` rows holding `page_values`, that decodes to `values`. The lengths
     /// header's value count is checked against what the levels tell of the page's values.
     ///
     /// The section of a page of nothing but nulls holds no values, and may be empty.
     pub(crate) fn begin(
         section: &[u8],
         values: DeltaLengthValues,
-        levels: &PageLevels,
+        page_values: PageValues,
         page_value_count: u32,
     ) -> Result<Self, DecodeError> {
         let decoder = DeltaLengthByteArrayDecoder::new(section)?;
-        check_delta_header_value_count(decoder.lengths(), levels, page_value_count)?;
+        check_delta_header_value_count(decoder.lengths(), page_values, page_value_count)?;
         Ok(Self { decoder, values })
     }
 

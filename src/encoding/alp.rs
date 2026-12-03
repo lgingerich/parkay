@@ -15,8 +15,7 @@
 //! jump across whole vectors in O(1) via the offset table and seek within a vector in
 //! O(1) without unpacking.
 
-use super::rle::PageLevels;
-use super::{RowValidity, Step, Target, check_header_value_count, values_size_error};
+use super::{PageValues, RowValidity, Step, Target, check_header_value_count, values_size_error};
 use crate::errors::{AlpError, DecodeError};
 use crate::primitives::{
     BitMaskSlice, decode_dense_blocks, unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
@@ -616,7 +615,7 @@ pub(crate) struct AlpCursor {
 
 impl AlpCursor {
     /// A cursor at the first value of `stream`, the values section of a page of
-    /// `page_value_count` rows with `levels`, whose header is checked here, and its
+    /// `page_value_count` rows holding `page_values`, whose header is checked here, and its
     /// element count against what the levels tell of the page's values.
     ///
     /// An all-null page holds no values and may store either an empty values section or
@@ -624,13 +623,13 @@ impl AlpCursor {
     pub(crate) fn begin(
         stream: &[u8],
         value_type: AlpValueType,
-        levels: &PageLevels,
+        page_values: PageValues,
         page_value_count: u32,
     ) -> Result<Self, DecodeError> {
         let decoder = AlpDecoder::new(stream, value_type)?;
         check_header_value_count(
             decoder.value_count(),
-            levels,
+            page_values,
             page_value_count,
             |value_count, read| DecodeError::Alp(AlpError::ValueCount { value_count, read }),
         )?;

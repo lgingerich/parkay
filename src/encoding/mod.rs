@@ -21,7 +21,6 @@ use crate::encoding::plain::{
     ByteArrayDecoded, ByteArrayOutput, fill_offsets, spread_offsets_in_place,
     validate_utf8_byte_arrays,
 };
-use crate::encoding::rle::PageLevels;
 use crate::errors::DecodeError;
 use crate::primitives::BitMaskSlice;
 
@@ -484,19 +483,34 @@ pub(crate) const fn truncated_byte_arrays(page_value_count: u32, values_size: u3
     }
 }
 
+/// What a page's definition levels tell of its values before any is decoded: the
+/// encodings hold a header's value count or a length prefix to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageValues {
+    /// Every row has a value.
+    All,
+    /// No row has a value.
+    None,
+    /// A flat column's mixed levels: some rows have a value, at most every row.
+    Some,
+    /// A nested column's mixed levels: levels below the maximum may be all there is, so
+    /// the page may hold no value.
+    SomeOrNone,
+}
+
 /// Checks a stream header's `value_count` (used by `DELTA_BINARY_PACKED`,
-/// `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `ALP`) against what `levels` tells
-/// before decoding: every row, none, or at most the page's rows.
+/// `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `ALP`) against what `page_values`
+/// tells before decoding: every row, none, or at most the page's rows.
 pub(crate) fn check_header_value_count(
     value_count: u32,
-    levels: &PageLevels,
+    page_values: PageValues,
     page_value_count: u32,
     make_err: impl FnOnce(u32, u32) -> DecodeError,
 ) -> Result<(), DecodeError> {
-    let read = match levels {
-        PageLevels::AllValid => Some(page_value_count),
-        PageLevels::AllNull { .. } => Some(0),
-        PageLevels::BitMixed(_) | PageLevels::MultiMixed(_) => {
+    let read = match page_values {
+        PageValues::All => Some(page_value_count),
+        PageValues::None => Some(0),
+        PageValues::Some | PageValues::SomeOrNone => {
             (value_count > page_value_count).then_some(page_value_count)
         }
     };

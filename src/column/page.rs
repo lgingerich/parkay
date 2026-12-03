@@ -3,6 +3,7 @@
 //! per-step decoding or skipping into caller buffers.
 
 use super::chunk::{TypeEncodings, ValuesLayout};
+use super::levels::{LevelsEncoding, PageLevels};
 use super::output::{AncestorValidity, ChunkBytes, Stopped};
 use crate::encoding::alp::{AlpCursor, AlpValueType};
 use crate::encoding::byte_stream_split::{SplitCursor, SplitValues};
@@ -17,13 +18,10 @@ use crate::encoding::plain::{
     advance_plain_bits, advance_plain_fixed_values, check_plain_page_end, decode_plain_step,
     skip_plain_byte_arrays,
 };
-use crate::encoding::rle::{
-    BitRleDecoder, LevelRleDecoder, LevelRun, PageLevels, RleBooleanCursor, RleDecoder,
-    bit_width_for_max,
-};
+use crate::encoding::rle::{IntRleDecoder, RleBooleanCursor, bit_width_for_max};
 use crate::encoding::{
-    CodesDecode, Conversion, PageRows, RowValidity, Step, StoredForm, Target, ValuesDecode,
-    truncated_byte_arrays,
+    CodesDecode, Conversion, PageRows, PageValues, RowValidity, Step, StoredForm, Target,
+    ValuesDecode, truncated_byte_arrays,
 };
 use crate::errors::{ByteArrayTruncated, DecodeError, ReadError, Unsupported};
 use crate::page::header::{PageHeader, PageKind};
@@ -31,10 +29,7 @@ use crate::page::{
     Codec, Codecs, PageLayout, decompress_section, ensure_scratch, frame_v1_bit_packed_body,
     frame_v1_nullable_body, verify_checksum,
 };
-use crate::primitives::{
-    BitCursor, BitMaskSlice, Bits, BitsMut, bytes_ge_mask_64, bytes_ge_mask_tail, copy_bits,
-    count_ones_bits, fill_bits, write_word_bits,
-};
+use crate::primitives::{count_ones_bits, fill_bits};
 use crate::types::Encoding;
 
 /// What a read writes: the chunk's values, or the dictionary indices of a chunk read as
@@ -406,7 +401,7 @@ impl PendingPage {
     /// For flat columns (`definition_level_max == 1`), the bits of each level byte are
     /// reversed in place in the scratch buffer so the levels become a standard 1-bit
     /// LSB-first bit-packed run. For nested columns (`definition_level_max >= 2`),
-    /// [`LevelRleDecoder`] reads the MSB-first stream directly without copying
+    /// [`BitPackedMsb`](crate::encoding::rle::BitPackedMsb) reads the MSB-first stream directly without copying
     /// uncompressed pages.
     fn prepare_v1_bit_packed(
         self,
@@ -732,7 +727,7 @@ fn validate_header_sizes(
     }
     match page.format {
         PageFormat::Required => check_values_size(
-            &PageLevels::AllValid,
+            PageValues::All,
             value_count,
             stored_form,
             page.encoding,
@@ -743,17 +738,6 @@ fn validate_header_sizes(
         | PageFormat::V1BitPackedNullable
         | PageFormat::V2Nullable { .. } => Ok(()),
     }
-}
-
-/// How a nullable page's definition levels are encoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LevelsEncoding {
-    /// An RLE/bit-packed hybrid stream.
-    Rle,
-    /// `BIT_PACKED` 1-bit levels already reversed into LSB-first order.
-    BitPackedReversed,
-    /// Deprecated V1 `BIT_PACKED` multi-bit (`2..=8`) levels in MSB-first order.
-    BitPackedMsb,
 }
 
 /// Classifies a nullable page's definition levels and checks its `values_size` bytes of
@@ -767,29 +751,19 @@ fn classify_levels(
     stored_form: StoredForm,
     encoding: PageEncoding,
 ) -> Result<PageLevels, DecodeError> {
-    let levels = match levels_encoding {
-        LevelsEncoding::Rle => match definition_level_max {
-            0 => return Err(DecodeError::LevelsInvalid),
-            1 => BitRleDecoder::classify(levels, value_count)?,
-            2..=u8::MAX => LevelRleDecoder::classify(levels, value_count, definition_level_max)?,
-        },
-        LevelsEncoding::BitPackedReversed => match definition_level_max {
-            1 => BitRleDecoder::classify_bit_packed(levels, value_count)?,
-            0 | 2..=u8::MAX => return Err(DecodeError::LevelsInvalid),
-        },
-        LevelsEncoding::BitPackedMsb => match definition_level_max {
-            0 | 1 => return Err(DecodeError::LevelsInvalid),
-            2..=u8::MAX => {
-                LevelRleDecoder::classify_bit_packed_msb(levels, value_count, definition_level_max)?
-            }
-        },
-    };
-    check_values_size(&levels, value_count, stored_form, encoding, values_size)?;
+    let levels = PageLevels::classify(levels, levels_encoding, definition_level_max, value_count)?;
+    check_values_size(
+        levels.values(),
+        value_count,
+        stored_form,
+        encoding,
+        values_size,
+    )?;
     Ok(levels)
 }
 
 /// Checks that `values_size` bytes can hold the values of a page of `value_count` rows
-/// with `levels`, for the encodings whose size the count of values gives.
+/// holding `page_values`, for the encodings whose size the count of values gives.
 ///
 /// Every row of an all-valid page has a value, so its PLAIN fixed-width values and bits
 /// fill it exactly and its byte arrays take at least their length prefixes. An all-null
@@ -805,7 +779,7 @@ fn classify_levels(
 /// cursor: what its header or length prefix says when the page is prepared, and its end
 /// at the page's last row.
 fn check_values_size(
-    levels: &PageLevels,
+    page_values: PageValues,
     value_count: u32,
     stored_form: StoredForm,
     encoding: PageEncoding,
@@ -816,7 +790,7 @@ fn check_values_size(
         expected,
         found: values_size,
     };
-    let is_all_valid = matches!(levels, PageLevels::AllValid);
+    let is_all_valid = page_values == PageValues::All;
     match encoding {
         PageEncoding::Dictionary(_) => {
             if is_all_valid && value_count > 0 && values_size == 0 {
@@ -831,21 +805,21 @@ fn check_values_size(
         | PageEncoding::RleBoolean => return Ok(()),
         PageEncoding::Plain | PageEncoding::ByteStreamSplit(_) => {}
     }
-    match (levels, stored_form) {
-        (PageLevels::AllNull { .. }, _) => {
+    match (page_values, stored_form) {
+        (PageValues::None, _) => {
             if values_size != 0 {
                 return Err(values_size_error(0, 0));
             }
         }
         // In `u64`, so a wide value (any `FIXED_LEN_BYTE_ARRAY` width) times a page's
         // value count cannot wrap.
-        (PageLevels::AllValid, StoredForm::Fixed(value_width)) => {
+        (PageValues::All, StoredForm::Fixed(value_width)) => {
             let expected = u64::from(value_count) * u64::from(value_width.bytes());
             if u64::from(values_size) != expected {
                 return Err(values_size_error(value_count, expected));
             }
         }
-        (PageLevels::BitMixed(_) | PageLevels::MultiMixed(_), StoredForm::Fixed(value_width)) => {
+        (PageValues::Some | PageValues::SomeOrNone, StoredForm::Fixed(value_width)) => {
             let width = value_width.bytes();
             let size_max = u64::from(value_count) * u64::from(width);
             if !values_size.is_multiple_of(width) || u64::from(values_size) > size_max {
@@ -853,22 +827,19 @@ fn check_values_size(
             }
         }
         // Bits are packed into whole bytes, the last one padded.
-        (PageLevels::AllValid, StoredForm::Bits) => {
+        (PageValues::All, StoredForm::Bits) => {
             let expected = u64::from(value_count.div_ceil(8));
             if u64::from(values_size) != expected {
                 return Err(values_size_error(value_count, expected));
             }
         }
-        (PageLevels::BitMixed(_) | PageLevels::MultiMixed(_), StoredForm::Bits) => {
+        (PageValues::Some | PageValues::SomeOrNone, StoredForm::Bits) => {
             let size_max = u64::from(value_count.div_ceil(8));
             if u64::from(values_size) > size_max {
                 return Err(values_size_error(value_count, size_max));
             }
         }
-        (
-            PageLevels::AllValid | PageLevels::BitMixed(_) | PageLevels::MultiMixed(_),
-            StoredForm::ByteArray,
-        ) => {
+        (PageValues::All | PageValues::Some | PageValues::SomeOrNone, StoredForm::ByteArray) => {
             // Every value has a 4-byte length prefix, and a page of no values no bytes.
             let size_min = u64::from(value_count) * 4;
             let is_short = is_all_valid && u64::from(values_size) < size_min;
@@ -880,230 +851,6 @@ fn check_values_size(
     Ok(())
 }
 
-/// Ancestor validity bitmaps kept in inline stack [`BitCursor`]s during a multi-bit level
-/// decode step; schemas nested deeper than 8 optional structs fall back to direct bit
-/// writes for the remaining ancestors.
-const INLINE_ANCESTOR_CURSORS: usize = 8;
-
-/// Applies one validated run of definition levels to `ancestors`, streaming the first
-/// `cursors.len()` ancestors through persistent [`BitCursor`]s and falling back to direct
-/// bit writes for any overflow ancestors beyond [`INLINE_ANCESTOR_CURSORS`].
-#[inline]
-fn apply_level_run_to_ancestors(
-    ancestors: &mut [AncestorValidity<'_>],
-    cursors: &mut [BitCursor],
-    bit_offset: usize,
-    run: LevelRun<'_>,
-) {
-    let (inline, overflow) = ancestors.split_at_mut(cursors.len());
-    match run {
-        LevelRun::Repeated { value, count } => {
-            for (ancestor, cursor) in inline.iter_mut().zip(cursors.iter_mut()) {
-                let is_valid = value >= ancestor.threshold;
-                cursor.push_repeated(ancestor.bitmap, is_valid, count);
-                if !is_valid {
-                    ancestor.null_count += count;
-                }
-            }
-            if !overflow.is_empty() {
-                for ancestor in overflow {
-                    let is_valid = value >= ancestor.threshold;
-                    fill_bits(ancestor.bitmap, bit_offset, count, is_valid);
-                    if !is_valid {
-                        ancestor.null_count += count;
-                    }
-                }
-            }
-        }
-        LevelRun::BitPlanes2 { bit0, bit1, count } => {
-            // `validate_ancestors` enforces `1 <= threshold <= max_level <= 3` for 2-bit
-            // levels, and bits at and above `count` in `bit0` and `bit1` are zero.
-            let mask_for = |threshold: u8| match threshold {
-                1 => bit0 | bit1,
-                2 => bit1,
-                3 => bit0 & bit1,
-                _ => 0,
-            };
-            for (ancestor, cursor) in inline.iter_mut().zip(cursors.iter_mut()) {
-                let mask = mask_for(ancestor.threshold);
-                cursor.push_word(ancestor.bitmap, mask, count);
-                ancestor.null_count += count - mask.count_ones();
-            }
-            if !overflow.is_empty() {
-                for ancestor in overflow {
-                    let mask = mask_for(ancestor.threshold);
-                    write_word_bits(ancestor.bitmap, bit_offset, mask, count);
-                    ancestor.null_count += count - mask.count_ones();
-                }
-            }
-        }
-        LevelRun::Values(levels) => {
-            debug_assert!((1..=64).contains(&levels.len()));
-            let count = u32::try_from(levels.len()).unwrap_or(0);
-            if let Ok(full) = <&[u8; 64]>::try_from(levels) {
-                for (ancestor, cursor) in inline.iter_mut().zip(cursors.iter_mut()) {
-                    let mask = bytes_ge_mask_64(full, ancestor.threshold);
-                    cursor.push_word(ancestor.bitmap, mask, 64);
-                    ancestor.null_count += 64 - mask.count_ones();
-                }
-                if !overflow.is_empty() {
-                    for ancestor in overflow {
-                        let mask = bytes_ge_mask_64(full, ancestor.threshold);
-                        write_word_bits(ancestor.bitmap, bit_offset, mask, 64);
-                        ancestor.null_count += 64 - mask.count_ones();
-                    }
-                }
-            } else {
-                for (ancestor, cursor) in inline.iter_mut().zip(cursors.iter_mut()) {
-                    let mask = bytes_ge_mask_tail(levels, ancestor.threshold);
-                    cursor.push_word(ancestor.bitmap, mask, count);
-                    ancestor.null_count += count - mask.count_ones();
-                }
-                if !overflow.is_empty() {
-                    for ancestor in overflow {
-                        let mask = bytes_ge_mask_tail(levels, ancestor.threshold);
-                        write_word_bits(ancestor.bitmap, bit_offset, mask, count);
-                        ancestor.null_count += count - mask.count_ones();
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Decodes multi-bit definition levels (`definition_level_max >= 2`) for `row_count` rows
-/// into `validity` and any requested `ancestors`.
-///
-/// Kept out of line so the 64-byte unpack buffer and multi-bit loops do not inflate
-/// [`ReadyPage::decode_rows`] for flat columns.
-#[inline(never)]
-fn decode_multi_levels<'a>(
-    decoder: &mut LevelRleDecoder,
-    levels: &[u8],
-    validity: Option<&'a mut [u8]>,
-    ancestors: &mut [AncestorValidity<'_>],
-    bit_offset: usize,
-    row_count: u32,
-) -> Result<RowValidity<'a>, DecodeError> {
-    let Some(validity) = validity else {
-        return Err(DecodeError::ValidityMissing);
-    };
-    let valid_count = if ancestors.is_empty() {
-        decoder.decode_leaf(levels, validity, bit_offset, row_count)?
-    } else {
-        let inline_count = ancestors.len().min(INLINE_ANCESTOR_CURSORS);
-        let mut cursors = [BitCursor::default(); INLINE_ANCESTOR_CURSORS];
-        for (cursor, ancestor) in cursors[..inline_count].iter_mut().zip(ancestors.iter()) {
-            *cursor = BitCursor::new(ancestor.bitmap, bit_offset);
-        }
-        let valid =
-            decoder.decode_with_runs(levels, validity, bit_offset, row_count, |offset, run| {
-                apply_level_run_to_ancestors(
-                    ancestors,
-                    &mut cursors[..inline_count],
-                    bit_offset + offset as usize,
-                    run,
-                );
-            })?;
-        for (cursor, ancestor) in cursors[..inline_count].iter().zip(ancestors.iter_mut()) {
-            cursor.finish(ancestor.bitmap);
-        }
-        valid
-    };
-    Ok(RowValidity::Mixed(BitMaskSlice {
-        bytes: validity,
-        bit_offset,
-        ones_count: valid_count,
-    }))
-}
-
-/// Decodes the levels of the next `row_count` rows into `validity`, if there is one, and
-/// fills any requested `ancestors` validity bitmaps in the same pass.
-///
-/// This is the one place levels become validity bits, for every value kind and encoding.
-fn decode_levels<'a>(
-    levels_state: &mut PageLevels,
-    levels: &[u8],
-    validity: Option<&'a mut [u8]>,
-    ancestors: &mut [AncestorValidity<'_>],
-    bit_offset: usize,
-    row_count: u32,
-) -> Result<RowValidity<'a>, DecodeError> {
-    match levels_state {
-        PageLevels::AllValid => {
-            if let Some(validity) = validity {
-                fill_bits(validity, bit_offset, row_count, true);
-            }
-            for ancestor in ancestors {
-                fill_bits(ancestor.bitmap, bit_offset, row_count, true);
-            }
-            Ok(RowValidity::AllValid)
-        }
-        PageLevels::AllNull { level } => {
-            if let Some(validity) = validity {
-                fill_bits(validity, bit_offset, row_count, false);
-            }
-            for ancestor in ancestors {
-                let is_valid = *level >= ancestor.threshold;
-                fill_bits(ancestor.bitmap, bit_offset, row_count, is_valid);
-                if !is_valid {
-                    ancestor.null_count += row_count;
-                }
-            }
-            Ok(RowValidity::AllNull)
-        }
-        PageLevels::BitMixed(decoder) => {
-            // Only a nullable column's page has levels, and `read` hands every nullable
-            // column a bitmap, so this is not reached; it is an error, not a panic.
-            let Some(validity) = validity else {
-                return Err(DecodeError::ValidityMissing);
-            };
-            let valid_count = decoder.decode_bits(levels, validity, bit_offset, row_count)?;
-            if !ancestors.is_empty() {
-                // `definition_level_max == 1`, so every validated ancestor has
-                // `threshold == 1`, matching the leaf validity bits identically.
-                let null_count = row_count - valid_count;
-                for ancestor in ancestors {
-                    copy_bits(
-                        Bits {
-                            bytes: validity,
-                            bit_offset,
-                        },
-                        BitsMut {
-                            bytes: ancestor.bitmap,
-                            bit_offset,
-                        },
-                        row_count as usize,
-                    );
-                    ancestor.null_count += null_count;
-                }
-            }
-            Ok(RowValidity::Mixed(BitMaskSlice {
-                bytes: validity,
-                bit_offset,
-                ones_count: valid_count,
-            }))
-        }
-        PageLevels::MultiMixed(decoder) => {
-            decode_multi_levels(decoder, levels, validity, ancestors, bit_offset, row_count)
-        }
-    }
-}
-
-/// Passes over the levels of the next `row_count` rows, returning how many are not null.
-fn skip_levels(
-    levels_state: &mut PageLevels,
-    levels: &[u8],
-    row_count: u32,
-) -> Result<u32, DecodeError> {
-    match levels_state {
-        PageLevels::AllValid => Ok(row_count),
-        PageLevels::AllNull { .. } => Ok(0),
-        PageLevels::BitMixed(decoder) => Ok(decoder.skip_bits(levels, row_count)?),
-        PageLevels::MultiMixed(decoder) => Ok(decoder.skip_levels(levels, row_count)?),
-    }
-}
-
 /// Values-section decoding cursor for a [`ReadyPage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValuesState {
@@ -1113,7 +860,7 @@ enum ValuesState {
     /// Dictionary-encoded indices (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`), and what a
     /// materialized read looks up for them.
     Dictionary {
-        rle: RleDecoder,
+        rle: IntRleDecoder,
         values: DictionaryValues,
     },
     /// `BYTE_STREAM_SPLIT` values: dense values consumed.
@@ -1133,7 +880,7 @@ enum ValuesState {
 
 impl ValuesState {
     /// The state at the first value of `values`, the values section of a page of
-    /// `page_value_count` rows with `levels`, and the bytes at the front of `values`
+    /// `page_value_count` rows holding `page_values`, and the bytes at the front of `values`
     /// that are not values (a dictionary-encoded page's bit width, the length of an `RLE`
     /// stream), which the page's layout then leaves out.
     ///
@@ -1141,14 +888,14 @@ impl ValuesState {
     fn begin(
         encoding: PageEncoding,
         values: &[u8],
-        levels: &PageLevels,
+        page_values: PageValues,
         page_value_count: u32,
         delta_byte_array: &mut DeltaByteArrayState,
     ) -> Result<(Self, u32), DecodeError> {
         match encoding {
             PageEncoding::Plain => Ok((Self::Plain { cursor: 0 }, 0)),
             PageEncoding::Dictionary(dictionary_values) => {
-                let (rle, prefix_size) = begin_dictionary_indices(values, levels)?;
+                let (rle, prefix_size) = begin_dictionary_indices(values, page_values)?;
                 let state = Self::Dictionary {
                     rle,
                     values: dictionary_values,
@@ -1159,28 +906,29 @@ impl ValuesState {
                 Ok((Self::ByteStreamSplit(SplitCursor::new(split_values)), 0))
             }
             PageEncoding::DeltaBinaryPacked(value_type) => {
-                let delta = DeltaCursor::begin(values, value_type, levels, page_value_count)?;
+                let delta = DeltaCursor::begin(values, value_type, page_values, page_value_count)?;
                 Ok((Self::DeltaBinaryPacked(delta), 0))
             }
             PageEncoding::DeltaLengthByteArray(delta_length_values) => {
                 let cursor = DeltaLengthCursor::begin(
                     values,
                     delta_length_values,
-                    levels,
+                    page_values,
                     page_value_count,
                 )?;
                 Ok((Self::DeltaLengthByteArray(cursor), 0))
             }
             PageEncoding::DeltaByteArray(delta_byte_array_values) => {
-                delta_byte_array.begin(values, levels, page_value_count)?;
+                delta_byte_array.begin(values, page_values, page_value_count)?;
                 Ok((Self::DeltaByteArray(delta_byte_array_values), 0))
             }
             PageEncoding::Alp(value_type) => {
-                let alp = AlpCursor::begin(values, value_type, levels, page_value_count)?;
+                let alp = AlpCursor::begin(values, value_type, page_values, page_value_count)?;
                 Ok((Self::Alp(alp), 0))
             }
             PageEncoding::RleBoolean => {
-                let (rle, prefix_size) = RleBooleanCursor::begin(values, levels, page_value_count)?;
+                let (rle, prefix_size) =
+                    RleBooleanCursor::begin(values, page_values, page_value_count)?;
                 Ok((Self::RleBoolean(rle), prefix_size))
             }
         }
@@ -1257,7 +1005,7 @@ impl ReadyPage {
         let (values, prefix_size) = ValuesState::begin(
             encoding,
             layout.slices(buf).1,
-            &levels,
+            levels.values(),
             page_value_count,
             delta_byte_array,
         )?;
@@ -1285,8 +1033,7 @@ impl ReadyPage {
         let row_count = target.row_count;
         let bit_offset = target.bit_offset;
         let levels_before = self.levels;
-        let row_validity = decode_levels(
-            &mut self.levels,
+        let row_validity = self.levels.decode(
             levels,
             target.validity.take(),
             ancestors,
@@ -1306,7 +1053,7 @@ impl ReadyPage {
             // Byte arrays filled the values buffer: the levels go back to the row that
             // did not fit, where the next read resumes.
             self.levels = levels_before;
-            let valid_before = skip_levels(&mut self.levels, levels, step.rows)?;
+            let valid_before = self.levels.skip(levels, step.rows)?;
             debug_assert_eq!(valid_before, step.valid);
             // Roll back ancestor null counts for the uncommitted tail `[step.rows..row_count)`.
             let uncommitted = row_count - step.rows;
@@ -1345,7 +1092,7 @@ impl ReadyPage {
     ) -> Result<(), DecodeError> {
         let (levels, values) = self.layout.slices(buf);
         let values_size = self.layout.values_bytes();
-        let valid = skip_levels(&mut self.levels, levels, count)?;
+        let valid = self.levels.skip(levels, count)?;
         match (&mut self.values, stored_form) {
             (ValuesState::Plain { cursor }, StoredForm::Fixed(value_width)) => {
                 advance_plain_fixed_values(cursor, values, valid, value_width, page_value_count)?;

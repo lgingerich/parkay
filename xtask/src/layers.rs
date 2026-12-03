@@ -148,14 +148,6 @@ const ROOT_REEXPORTS: &[(&str, &str)] = &[
 /// `docs/architecture-cleanup-plan.md` that removes them. Remove an entry in the change
 /// that fixes it; the check fails while a listed leak no longer exists.
 const KNOWN_VIOLATIONS: &[&str] = &[
-    // Phase 2: `PageLevels` moves from `encoding/rle.rs` to `column/levels.rs`, and `rle`
-    // stops writing Arrow validity bitmaps.
-    "src/encoding/alp.rs: encoding::rle::PageLevels",
-    "src/encoding/delta_binary_packed.rs: encoding::rle::PageLevels",
-    "src/encoding/delta_byte_array/mod.rs: encoding::rle::PageLevels",
-    "src/encoding/delta_length_byte_array.rs: encoding::rle::PageLevels",
-    "src/encoding/dictionary.rs: encoding::rle::PageLevels",
-    "src/encoding/rle.rs: errors::DecodeError",
     // Phase 3: Arrow layout (`Target`, `Step`, `ByteArrayOutput`, conversions, dictionary
     // storage) and internal decode errors leave `encoding/` for `column/layout/`, and
     // encodings stop reaching into siblings.
@@ -192,14 +184,15 @@ const KNOWN_VIOLATIONS: &[&str] = &[
     "src/encoding/delta_length_byte_array.rs: errors::DecodeError",
     "src/encoding/dictionary.rs: encoding::plain::ByteArrayOutput",
     "src/encoding/dictionary.rs: encoding::plain::byte_array_output_rows",
+    "src/encoding/dictionary.rs: encoding::rle::IntRleDecoder",
     "src/encoding/dictionary.rs: encoding::rle::RleChunk",
-    "src/encoding/dictionary.rs: encoding::rle::RleDecoder",
     "src/encoding/dictionary.rs: errors::DecodeError",
     "src/encoding/mod.rs: errors::DecodeError",
     "src/encoding/plain.rs: encoding::convert::decode_plain_converted_rows",
     "src/encoding/plain.rs: errors::ByteArrayTruncated",
     "src/encoding/plain.rs: errors::DecodeError",
     "src/encoding/plain.rs: simdutf8",
+    "src/encoding/rle/boolean.rs: errors::DecodeError",
     // Phase 5: `page/body.rs` returns `PageError` only.
     "src/page/body.rs: errors::DecodeError",
 ];

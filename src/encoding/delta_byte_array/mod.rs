@@ -12,10 +12,10 @@
 //! - `fixed.rs`: `FIXED_LEN_BYTE_ARRAY` values as stored.
 //! - `decimal.rs`: `BYTE_ARRAY` and `FIXED_LEN_BYTE_ARRAY` decimals to 16-/32-byte ints.
 
+use super::PageValues;
 use super::convert::decode_converted_rows;
 use super::delta_binary_packed::{DeltaDecoder, DeltaValueType, check_delta_header_value_count};
 use super::delta_length_byte_array::{first_negative_length, sum_lengths};
-use super::rle::PageLevels;
 use super::{
     DecimalWidth, DenseByteArrays, RowValidity, Step, Target, ValueWidth, check_values_read,
     decode_byte_array_rows,
@@ -278,7 +278,7 @@ pub(crate) struct DeltaByteArrayState {
 
 impl DeltaByteArrayState {
     /// Starts a page at the first value of `section`, the values section of a page of
-    /// `page_value_count` rows with `levels`. Both length headers' value counts are
+    /// `page_value_count` rows holding `page_values`. Both length headers' value counts are
     /// checked: against each other, and against what the levels tell of the page's
     /// values.
     ///
@@ -286,11 +286,11 @@ impl DeltaByteArrayState {
     pub(crate) fn begin(
         &mut self,
         section: &[u8],
-        levels: &PageLevels,
+        page_values: PageValues,
         page_value_count: u32,
     ) -> Result<(), DecodeError> {
         let decoder = DeltaByteArrayDecoder::new(section)?;
-        check_delta_header_value_count(decoder.prefix_lengths(), levels, page_value_count)?;
+        check_delta_header_value_count(decoder.prefix_lengths(), page_values, page_value_count)?;
         self.decoder = decoder;
         self.previous.clear();
         Ok(())

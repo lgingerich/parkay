@@ -201,54 +201,6 @@ impl BitCursor {
     }
 }
 
-/// A bitmap borrowed together with a [`BitCursor`] into it, for the RLE level walkers that
-/// thread one optional writer through many functions. Every method forwards to the
-/// cursor.
-///
-/// Note: Phase 2 of `docs/architecture-cleanup-plan.md` stops `encoding::rle` writing
-/// bitmaps, and deletes this with it; until then it only bundles the borrow.
-pub(crate) struct BitWriter<'a> {
-    dst: &'a mut [u8],
-    cursor: BitCursor,
-}
-
-impl<'a> BitWriter<'a> {
-    /// Creates a writer positioned at `dst_bit_offset` in `dst`, preserving any existing
-    /// bits below `dst_bit_offset` in the initial byte.
-    pub(crate) fn new(dst: &'a mut [u8], dst_bit_offset: usize) -> Self {
-        let cursor = BitCursor::new(dst, dst_bit_offset);
-        Self { dst, cursor }
-    }
-
-    /// See [`BitCursor::push_repeated`].
-    pub(crate) fn push_repeated(&mut self, value: bool, count: u32) {
-        self.cursor.push_repeated(self.dst, value, count);
-    }
-
-    /// See [`BitCursor::push_word`].
-    #[inline]
-    pub(crate) fn push_word(&mut self, bits: u64, count: u32) {
-        self.cursor.push_word(self.dst, bits, count);
-    }
-
-    /// See [`BitCursor::push_bits`].
-    #[inline]
-    pub(crate) fn push_bits<const COUNT_ONES: bool>(
-        &mut self,
-        src: &[u8],
-        src_bit_offset: usize,
-        bit_count: usize,
-    ) -> u32 {
-        self.cursor
-            .push_bits::<COUNT_ONES>(self.dst, src, src_bit_offset, bit_count)
-    }
-
-    /// See [`BitCursor::finish`].
-    pub(crate) fn finish(self) {
-        self.cursor.finish(self.dst);
-    }
-}
-
 impl BitCursor {
     /// Streams whole bytes into `dst`, returning the number of set (`1`) bits when
     /// `COUNT_ONES` (and `0` otherwise).
@@ -441,7 +393,10 @@ fn bytes_ge_mask_8<const THRESHOLD_HIGH: bool>(chunk: [u8; 8], low_threshold: u6
 }
 
 /// Packs 64 comparisons `values[i] >= threshold` into an LSB-first `u64` mask.
-#[inline]
+///
+/// Always inlined: called per 64 levels in the nested-level loops, which LLVM otherwise
+/// leaves calling it.
+#[inline(always)]
 pub(crate) fn bytes_ge_mask_64(values: &[u8; 64], threshold: u8) -> u64 {
     const LANE_ONES: u64 = 0x0101_0101_0101_0101;
 
@@ -565,7 +520,7 @@ pub(crate) fn fill_bits(dst: &mut [u8], dst_bit_offset: usize, bit_count: u32, v
 mod tests {
     use super::*;
 
-    /// Copies `bit_count` bits through one [`BitWriter`], returning the ones copied.
+    /// Copies `bit_count` bits through one [`BitCursor`], returning the ones copied.
     fn copy_bits_and_count_ones(
         src: &[u8],
         src_bit_offset: usize,
@@ -576,9 +531,9 @@ mod tests {
         if bit_count == 0 {
             return 0;
         }
-        let mut writer = BitWriter::new(dst, dst_bit_offset);
-        let ones = writer.push_bits::<true>(src, src_bit_offset, bit_count);
-        writer.finish();
+        let mut cursor = BitCursor::new(dst, dst_bit_offset);
+        let ones = cursor.push_bits::<true>(dst, src, src_bit_offset, bit_count);
+        cursor.finish(dst);
         ones
     }
 
@@ -801,25 +756,25 @@ mod tests {
             let before = dst.clone();
 
             let mut expected = Vec::with_capacity(total_bits);
-            let mut writer = BitWriter::new(&mut dst, dst_off);
+            let mut cursor = BitCursor::new(&dst, dst_off);
             let mut ones = 0_u32;
             for &(is_rep, a, count) in ops {
                 if is_rep {
                     let value = a != 0;
                     let count_u32 = u32::try_from(count).unwrap();
-                    writer.push_repeated(value, count_u32);
+                    cursor.push_repeated(&mut dst, value, count_u32);
                     if value {
                         ones += count_u32;
                     }
                     expected.extend(std::iter::repeat_n(value, count));
                 } else {
-                    ones += writer.push_bits::<true>(&src, a, count);
+                    ones += cursor.push_bits::<true>(&mut dst, &src, a, count);
                     for i in 0..count {
                         expected.push(bit_at(&src, a + i));
                     }
                 }
             }
-            writer.finish();
+            cursor.finish(&mut dst);
 
             let expected_ones: u32 = expected.iter().map(|&b| u32::from(b)).sum();
             assert_eq!(ones, expected_ones);
