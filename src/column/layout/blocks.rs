@@ -314,12 +314,15 @@ mod tests {
             };
             assert_eq!(bit_at(&dst, dst_offset + row), expected, "row {row}");
         }
-        // Bits ahead of the rows are kept. Past them, a spread may write the rest of the
-        // last row's byte (rows are appended in order, so nothing is there yet), but no
-        // byte after it.
-        let end_byte = (dst_offset + row_count).div_ceil(8);
+        // Bits ahead of the rows and bytes after their last byte are kept. The rest of
+        // that byte is cleared, as every bitmap write leaves it (`BitCursor`).
+        let end_bit = dst_offset + row_count;
+        let end_byte = end_bit.div_ceil(8);
         for index in (0..dst_offset).chain(end_byte * 8..dst.len() * 8) {
             assert!(bit_at(&dst, index), "bit {index} outside the rows");
+        }
+        for index in end_bit..end_byte * 8 {
+            assert!(!bit_at(&dst, index), "bit {index} after the rows");
         }
     }
 

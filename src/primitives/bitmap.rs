@@ -66,6 +66,7 @@ fn bits_at_end(rest: &[u8]) -> u64 {
 }
 
 /// Copies `bit_count` bits from `src` into `dst`, shifting them to `dst`'s bit offset.
+/// The bits after the copy in its last byte become `0` ([`BitCursor`]).
 ///
 /// # Panics
 ///
@@ -100,6 +101,16 @@ fn write_repeated_words(dst: &mut [u8], dst_byte: usize, full_words: usize, fill
 /// inside a long repeated run are a `memset`. Holding no borrow of the bitmap lets
 /// callers keep a small stack array of cursors across a batch (one per bitmap) without
 /// heap allocation or per-block setup.
+///
+/// A write keeps the bits before its start, clears the bits after its end in its last
+/// byte to `0`, and leaves every later byte alone. It writes whole bytes, never
+/// read-modify-write past its end, because bits are appended in order: nothing is past
+/// the end yet. This is Arrow C++'s `FirstTimeBitmapWriter` contract (Parquet C++ builds
+/// list validity with it), and the cleared bits keep arrow-rs's `BooleanBufferBuilder`
+/// invariant that a bitmap's bits past its length are `0`. Arrow's format leaves those
+/// bits unspecified, so readers must not depend on them, but some arrow-rs builders `OR`
+/// into the last byte and rely on them being `0`. A caller that needs the bits after a
+/// write kept must save and restore them itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BitCursor {
     dst_byte: usize,
@@ -501,7 +512,8 @@ pub(crate) fn count_ones_bits(src: &[u8], src_bit_offset: usize, bit_count: usiz
 }
 
 /// Fills `[dst_bit_offset .. dst_bit_offset + bit_count]` in `dst` with `value`
-/// (`true` -> `1`, `false` -> `0`).
+/// (`true` -> `1`, `false` -> `0`). The bits after the range in its last byte become `0`
+/// ([`BitCursor`]).
 ///
 /// # Panics
 ///
@@ -539,6 +551,14 @@ mod tests {
 
     fn bit_at(bytes: &[u8], bit_index: usize) -> bool {
         (bytes[bit_index >> 3] >> (bit_index & 7)) & 1 != 0
+    }
+
+    /// Asserts that the bits from `end_bit` to the end of its byte are `0`, as every
+    /// write through a [`BitCursor`] leaves them.
+    fn assert_cleared_after(bytes: &[u8], end_bit: usize) {
+        for i in end_bit..end_bit.div_ceil(8) * 8 {
+            assert!(!bit_at(bytes, i), "bit {i} after the write's end {end_bit}");
+        }
     }
 
     #[test]
@@ -605,6 +625,9 @@ mod tests {
                             "written bit {i} (start={start}, count={count}, value={value})"
                         );
                     }
+                    if count > 0 {
+                        assert_cleared_after(&dst, start + count as usize);
+                    }
                 }
             }
         }
@@ -667,7 +690,8 @@ mod tests {
     }
 
     /// Checks `copy_bits` against a bit-by-bit copy: the bits below `dst_off` and past
-    /// the copy's last byte are kept, and the copy's bits are `src`'s.
+    /// the copy's last byte are kept, the copy's bits are `src`'s, and the bits after
+    /// them in their last byte are `0`.
     fn verify_copy_bits(src: &[u8], src_off: usize, dst_off: usize, count: usize) {
         let dst_len = (dst_off + count).div_ceil(8) + 1;
         let mut dst = vec![0xA5_u8; dst_len];
@@ -695,6 +719,9 @@ mod tests {
         }
         let end_byte = (dst_off + count).div_ceil(8);
         assert_eq!(dst[end_byte..], before[end_byte..], "bytes after the copy");
+        if count > 0 {
+            assert_cleared_after(&dst, dst_off + count);
+        }
     }
 
     #[test]

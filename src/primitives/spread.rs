@@ -402,7 +402,8 @@ pub(crate) fn spread_values_width_in_place(
 
 /// Spreads the dense bits of `dense` (`BOOLEAN` values) into the `row_count` rows of
 /// `dst` whose bit in `validity` is `1`: a bit-level deposit, 56 rows at a time. A null
-/// row's bit is written as `0`.
+/// row's bit is written as `0`, as are the bits after the rows in their last byte
+/// ([`BitCursor`]).
 ///
 /// # Panics
 ///
@@ -671,8 +672,8 @@ mod tests {
     }
 
     /// Checks `spread_bits` against a bit-by-bit spread: each valid row takes the next
-    /// dense bit, a null row's bit is `0`, and the bits below `dst_off` and past the
-    /// spread's last byte are kept.
+    /// dense bit, a null row's bit is `0`, the bits after the rows in their last byte are
+    /// `0`, and the bits below `dst_off` and past the spread's last byte are kept.
     fn verify_spread_bits(
         dense: &[u8],
         dense_off: usize,
@@ -728,6 +729,11 @@ mod tests {
             before[end_byte..],
             "bytes after the spread"
         );
+        if row_count > 0 {
+            for i in dst_off + row_count..end_byte * 8 {
+                assert!(!bit_at(&dst, i), "bit {i} after the rows");
+            }
+        }
     }
 
     #[test]

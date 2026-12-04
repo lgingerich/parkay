@@ -985,8 +985,8 @@ mod tests {
     #[test]
     fn all_null_levels_fill_each_ancestor_by_its_threshold() {
         // Rows 3..13 of bitmaps whose other bits are set, so a fill that strays ahead of
-        // the rows shows. Rows are appended in order, so a fill may clear the rest of the
-        // last row's byte.
+        // the rows shows. The rest of the last row's byte is cleared, as every bitmap
+        // write leaves it (`BitCursor`).
         let mut validity = [0xFF_u8; 2];
         let mut bitmaps = [[0xFF_u8; 2]; 3];
         let [first, second, third] = &mut bitmaps;
