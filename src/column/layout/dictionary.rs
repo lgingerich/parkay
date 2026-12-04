@@ -8,9 +8,9 @@
 
 use super::byte_array::{ByteArrayOutput, byte_array_output_rows, decode_byte_array_rows};
 use super::{CodeWidth, CodesDecode, DenseByteArrays, PageValues, RowValidity, Step, Target};
+use crate::column::errors::DecodeError;
 use crate::encoding::ValueWidth;
 use crate::encoding::rle::{IntRleDecoder, RleChunk};
-use crate::errors::DecodeError;
 use crate::primitives::{
     BitMaskSlice, bounded_u32, copy_bytes_slack, count_ones_bits, for_each_set_run, spread_mapped,
     spread_values,
@@ -29,6 +29,13 @@ const SHORT_DICT_MAX_ENTRIES: usize = 65_536;
 
 /// Number of indices unpacked per stack block during fused RLE + gather loops.
 const INDEX_BLOCK_LEN: usize = 512;
+
+/// Stack buffer of [`INDEX_BLOCK_LEN`] decoded dictionary indices (2 KiB), aligned to its
+/// own size so it never straddles a 4 KiB or 16 KiB OS page boundary regardless of caller
+/// stack depth (crossing a 16 KiB page boundary inside the hot unpack + narrow-code loop
+/// costs ~300–450 µs on Apple M3 Max).
+#[repr(align(2048))]
+struct IndexBuf([u32; INDEX_BLOCK_LEN]);
 
 /// Reusable reader-owned storage for the current chunk's decoded dictionary entries,
 /// for materialized reads.
@@ -406,24 +413,24 @@ impl DictionaryOutput {
     }
 }
 
-/// The decoder at the first index of `values`, the values section of a dictionary-encoded
-/// page holding `page_values`, and the size of the bit width ahead of the indices: one byte, or
-/// none when the page stores none.
+/// The decoder at the first index of `values`, the raw values section of a
+/// dictionary-encoded page holding `page_values` (whose leading 1-byte bit width is sliced
+/// off before passing the RLE stream to the decoder).
 pub(in crate::column) fn begin_dictionary_indices(
     values: &[u8],
     page_values: PageValues,
-) -> Result<(IntRleDecoder, u32), DecodeError> {
-    let (bit_width, prefix_size) = match (page_values, values.first()) {
+) -> Result<IntRleDecoder, DecodeError> {
+    let bit_width = match (page_values, values.first()) {
         // A page of nothing but nulls reads no index, and may or may not store a bit
         // width. A page with no values section has no index to read either, which its
         // levels may yet contradict: this decoder then reports the end of its input at
         // the first index asked for.
-        (PageValues::None, _) | (_, None) => (1, 0),
+        (PageValues::None, _) | (_, None) => 1,
         (PageValues::All | PageValues::Some | PageValues::SomeOrNone, Some(&bit_width)) => {
-            (bit_width, 1)
+            bit_width
         }
     };
-    Ok((IntRleDecoder::new(bit_width)?, prefix_size))
+    Ok(IntRleDecoder::new(bit_width)?)
 }
 
 /// Decodes one step's rows from `indices`, a dictionary-encoded page's indices, into
@@ -544,10 +551,10 @@ fn decode_dict_emit<E: DenseEmit>(
     dst: &mut [u8],
     emit: &E,
 ) -> Result<(), DecodeError> {
-    let mut index_buf = [0_u32; INDEX_BLOCK_LEN];
+    let mut index_buf = IndexBuf([0_u32; INDEX_BLOCK_LEN]);
     let window = match row_validity {
         RowValidity::AllValid => {
-            return decode_dense(rle, rle_data, dict_len, dst, emit, &mut index_buf);
+            return decode_dense(rle, rle_data, dict_len, dst, emit, &mut index_buf.0);
         }
         RowValidity::AllNull => return Ok(()),
         RowValidity::Mixed(window) => window,
@@ -561,9 +568,9 @@ fn decode_dict_emit<E: DenseEmit>(
         let block_valid = count_ones_bits(window.bytes, block_bit_offset, block_rows) as usize;
         let block_dst = &mut dst[block_start * w..(block_start + block_rows) * w];
         if block_valid == block_rows {
-            decode_dense(rle, rle_data, dict_len, block_dst, emit, &mut index_buf)?;
+            decode_dense(rle, rle_data, dict_len, block_dst, emit, &mut index_buf.0)?;
         } else if block_valid > 0 {
-            let indices = &mut index_buf[..block_valid];
+            let indices = &mut index_buf.0[..block_valid];
             if let Some(repeated) = decode_indices_into(rle, rle_data, dict_len, indices)? {
                 emit.emit_repeated(repeated, block_dst);
             } else {
@@ -607,7 +614,7 @@ fn decode_dict_byte_arrays(
     // A step's rows fit a `u32`.
     let count = u32::try_from(dst_offsets.len() / 4).unwrap_or(u32::MAX);
     let dict_len = dictionary.entry_count;
-    let mut index_buf = [0_u32; INDEX_BLOCK_LEN];
+    let mut index_buf = IndexBuf([0_u32; INDEX_BLOCK_LEN]);
     let mut done = 0_u32;
     let mut bytes_written = 0_u32;
     let mut cur_offset = base_offset;
@@ -615,7 +622,7 @@ fn decode_dict_byte_arrays(
     while done < count {
         let rle_before = *rle;
         let remaining = (count - done) as usize;
-        let gathered = match rle.decode_next_run(rle_data, &mut index_buf, remaining, dict_len)? {
+        let gathered = match rle.decode_next_run(rle_data, &mut index_buf.0, remaining, dict_len)? {
             RleChunk::Repeated { value, count: n } => dictionary.gather_byte_arrays_repeated(
                 value,
                 ByteArrayOutput {
@@ -625,7 +632,7 @@ fn decode_dict_byte_arrays(
                 },
             ),
             RleChunk::Values { count: n } => dictionary.gather_byte_arrays(
-                &index_buf[..n],
+                &index_buf.0[..n],
                 ByteArrayOutput {
                     values: dst_values,
                     offsets: &mut dst_offsets[..n * 4],

@@ -2,7 +2,9 @@
 //! (both 1-bit flat and multi-bit optional structs), plus multi-bit raw-page error and
 //! truncated-group checks.
 
-use parkay::column::{AncestorValidity, Codecs, ColumnOutput, ReadError, ReadOptions, RleError};
+use parkay::column::{
+    AncestorValidity, Codecs, ColumnOutput, PageError, ReadError, ReadOptions, RleError,
+};
 
 use super::support::{
     CHUNK_OFFSET, CODEC_SNAPPY, CODEC_UNCOMPRESSED, ColumnSpec, dict_page_header,
@@ -245,8 +247,12 @@ fn a_page_too_short_for_its_bit_packed_levels_is_an_error() {
         let page = v1_bit_packed_page(20, PLAIN, &[0xFF, 0xFF], compressed);
         assert_eq!(
             read_nullable(&page, 20, Values::Int32, compressed, 0, 20),
-            Err(ReadError::LevelsInvalid {
+            Err(ReadError::Page {
                 offset: CHUNK_OFFSET,
+                source: PageError::LevelsTruncated {
+                    needed: 3,
+                    found: 2,
+                },
             })
         );
     }

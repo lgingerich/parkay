@@ -1,16 +1,16 @@
 //! Page-body framing, checksum verification, and section decompression for V1 and V2
 //! Parquet pages.
 
-use crate::errors::{DecodeError, PageError};
+use crate::errors::PageError;
 use crate::page::codec::{Codec, Codecs};
 
-/// Byte offsets of the definition levels (`levels_start..values_start`) and values
+/// Byte offsets of the definition levels (`levels_start..values_start`) and raw values
 /// (`values_start..values_end`) inside a prepared page buffer (either the file bytes or
 /// the reader's scratch buffer).
 ///
-/// For dictionary data pages with non-null values, `values_start` points to the byte
-/// immediately after the 1-byte `bit_width` prefix, so `slices(buf).1` is the RLE
-/// indices payload directly; likewise past the 4-byte length of `RLE` boolean values.
+/// Encoding-specific sub-headers inside the values section (such as a dictionary page's
+/// 1-byte `bit_width` or an `RLE` `BOOLEAN` page's 4-byte length prefix) remain inside
+/// `values_start..values_end` and are handled by the values decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PageLayout {
     pub(crate) levels_start: u32,
@@ -74,20 +74,35 @@ pub(crate) fn ensure_scratch(scratch: &mut Vec<u8>, size: usize) -> &mut [u8] {
 
 /// Parses the 4-byte little-endian definition-levels length prefix at the front of a
 /// decompressed V1 nullable data page.
-pub(crate) fn frame_v1_nullable_body(body: &[u8]) -> Result<PageLayout, DecodeError> {
+///
+/// # Errors
+///
+/// Returns [`PageError::LevelsTruncated`] if `body` ends before the 4-byte length prefix
+/// or holds fewer bytes than the prefix declares, or [`PageError::PageTooLarge`] if
+/// `body` exceeds `u32::MAX` bytes.
+pub(crate) fn frame_v1_nullable_body(body: &[u8]) -> Result<PageLayout, PageError> {
+    let Ok(body_len) = u32::try_from(body.len()) else {
+        return Err(PageError::PageTooLarge {
+            size: u32::MAX,
+            limit: u32::MAX,
+        });
+    };
     let Some((len_bytes, rest)) = body.split_first_chunk::<4>() else {
-        return Err(DecodeError::LevelsInvalid);
+        return Err(PageError::LevelsTruncated {
+            needed: 4,
+            found: body_len,
+        });
     };
     let levels_len = u32::from_le_bytes(*len_bytes);
-    if levels_len as usize > rest.len() {
-        return Err(DecodeError::LevelsInvalid);
+    if u64::from(levels_len) > rest.len() as u64 {
+        return Err(PageError::LevelsTruncated {
+            needed: 4 + u64::from(levels_len),
+            found: body_len,
+        });
     }
-    let body_len = u32::try_from(body.len())
-        .ok()
-        .ok_or(DecodeError::LevelsInvalid)?;
-    let values_start = 4_u32
-        .checked_add(levels_len)
-        .ok_or(DecodeError::LevelsInvalid)?;
+    // `levels_len <= rest.len() == body_len - 4`, so `4 + levels_len <= body_len`.
+    let values_start = 4 + levels_len;
+    debug_assert!(values_start <= body_len);
     Ok(PageLayout {
         levels_start: 4,
         values_start,
@@ -98,24 +113,114 @@ pub(crate) fn frame_v1_nullable_body(body: &[u8]) -> Result<PageLayout, DecodeEr
 /// Frames the decompressed body of a V1 nullable page of `value_count` rows whose
 /// definition levels are `BIT_PACKED`: `bit_width` bits a row in whole bytes, with no
 /// length prefix, then the values.
+///
+/// # Errors
+///
+/// Returns [`PageError::LevelsTruncated`] if `body` holds fewer bytes than the
+/// `BIT_PACKED` levels require, or [`PageError::PageTooLarge`] if `body` exceeds
+/// `u32::MAX` bytes.
 pub(crate) fn frame_v1_bit_packed_body(
     body: &[u8],
     value_count: u32,
     bit_width: u8,
-) -> Result<PageLayout, DecodeError> {
+) -> Result<PageLayout, PageError> {
+    let Ok(body_len) = u32::try_from(body.len()) else {
+        return Err(PageError::PageTooLarge {
+            size: u32::MAX,
+            limit: u32::MAX,
+        });
+    };
     let levels_bits = u64::from(value_count) * u64::from(bit_width);
-    let levels_size = u32::try_from(levels_bits.div_ceil(8))
-        .ok()
-        .ok_or(DecodeError::LevelsInvalid)?;
-    let body_len = u32::try_from(body.len())
-        .ok()
-        .ok_or(DecodeError::LevelsInvalid)?;
-    if levels_size > body_len {
-        return Err(DecodeError::LevelsInvalid);
+    let needed = levels_bits.div_ceil(8);
+    if needed > u64::from(body_len) {
+        return Err(PageError::LevelsTruncated {
+            needed,
+            found: body_len,
+        });
     }
+    // `needed <= body_len <= u32::MAX`.
+    let values_start = u32::try_from(needed).unwrap_or(body_len);
     Ok(PageLayout {
         levels_start: 0,
-        values_start: levels_size,
+        values_start,
         values_end: body_len,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_v1_nullable_body_splits_length_prefixed_levels_and_rejects_short_bodies() {
+        let body = [2_u8, 0, 0, 0, 0x03, 0x05, 0xAA, 0xBB];
+        let layout = frame_v1_nullable_body(&body).unwrap();
+        assert_eq!(
+            layout,
+            PageLayout {
+                levels_start: 4,
+                values_start: 6,
+                values_end: 8,
+            }
+        );
+        assert_eq!(layout.slices(&body), (&[0x03, 0x05][..], &[0xAA, 0xBB][..]));
+        assert_eq!(layout.values_bytes(), 2);
+
+        // Fewer than 4 bytes for the length prefix.
+        assert_eq!(
+            frame_v1_nullable_body(&[1, 2, 3]),
+            Err(PageError::LevelsTruncated {
+                needed: 4,
+                found: 3,
+            })
+        );
+        // Prefix declares more bytes than follow it, including `u32::MAX` overflow check.
+        assert_eq!(
+            frame_v1_nullable_body(&[5, 0, 0, 0, 1, 2, 3, 4]),
+            Err(PageError::LevelsTruncated {
+                needed: 9,
+                found: 8,
+            })
+        );
+        assert_eq!(
+            frame_v1_nullable_body(&[0xFF, 0xFF, 0xFF, 0xFF]),
+            Err(PageError::LevelsTruncated {
+                needed: 4 + u64::from(u32::MAX),
+                found: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn frame_v1_bit_packed_body_splits_exact_bytes_and_rejects_short_bodies() {
+        // 13 rows at 1 bit = 2 level bytes; 2 bytes of values follow.
+        let body = [0xAA, 0xBB, 1, 2];
+        let layout = frame_v1_bit_packed_body(&body, 13, 1).unwrap();
+        assert_eq!(
+            layout,
+            PageLayout {
+                levels_start: 0,
+                values_start: 2,
+                values_end: 4,
+            }
+        );
+        assert_eq!(layout.slices(&body), (&[0xAA, 0xBB][..], &[1, 2][..]));
+
+        // 5 rows at 3 bits = 15 bits -> 2 bytes; body of 1 byte is too short.
+        assert_eq!(
+            frame_v1_bit_packed_body(&[0xFF], 5, 3),
+            Err(PageError::LevelsTruncated {
+                needed: 2,
+                found: 1,
+            })
+        );
+        // 20 rows at 1 bit = 3 bytes; body of 2 bytes is too short.
+        assert_eq!(
+            frame_v1_bit_packed_body(&[0xFF, 0xFF], 20, 1),
+            Err(PageError::LevelsTruncated {
+                needed: 3,
+                found: 2,
+            })
+        );
+    }
 }

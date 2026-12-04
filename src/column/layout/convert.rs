@@ -18,6 +18,7 @@ use super::blocks::decode_nullable_fixed_blocks;
 use super::{
     Conversion, DecimalWidth, RowValidity, advance_plain_fixed_values, truncated_byte_arrays,
 };
+use crate::column::errors::{DecimalByteArrayError, DecodeError};
 use crate::encoding::byte_stream_split::decode_byte_stream_split_width;
 use crate::encoding::delta_byte_array::{
     DeltaByteArrayDecoder, LENGTH_BLOCK_COUNT as DELTA_BYTE_ARRAY_LENGTH_BLOCK_COUNT, LengthBlocks,
@@ -26,7 +27,7 @@ use crate::encoding::delta_byte_array::{
 use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
 use crate::encoding::plain::next_plain_value;
 use crate::encoding::{ByteArrayTruncated, ValueWidth, WIDTH_TWELVE};
-use crate::errors::{DecimalByteArrayError, DecodeError, DeltaByteArrayError};
+use crate::errors::DeltaByteArrayError;
 use crate::primitives::bounded_u32;
 
 /// Bytes of an `INT96` value: 8 of nanoseconds within the day, then 4 of Julian day.

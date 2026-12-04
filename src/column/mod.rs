@@ -6,6 +6,8 @@
 //! layout, and unsupported format features return [`Unsupported`].
 //!
 //! - `chunk.rs`: [`Chunk`], [`ValuesLayout`], and once-per-chunk stored/output form selection.
+//! - `errors.rs`: internal-only page preparation/decode error types (`DecodeError`,
+//!   `DecimalByteArrayError`) before file offsets are attached to form [`ReadError`].
 //! - `layout/`: Arrow physical-layout adapters (`Target`, `Step`, byte-array offsets + UTF-8
 //!   validation, INT96/decimal conversions, dictionary buffers/gather, nullable block staging).
 //! - `levels.rs`: page definition-level classification and leaf/ancestor validity bitmaps.
@@ -16,10 +18,11 @@
 //!   step dispatch (`values/`), and the active page with lazy dictionary loading (`mod.rs`).
 //! - `reader.rs`: [`ColumnReader`], chunk-level orchestration across pages.
 //!
-//! Errors live in [`crate::errors`] (re-exported below). Lower layers live in `page`,
+//! Public errors live in [`crate::errors`] (re-exported below). Lower layers live in `page`,
 //! `encoding`, and `primitives`; see `docs/subsystems/columns.md`.
 
 mod chunk;
+mod errors;
 mod layout;
 mod levels;
 mod options;

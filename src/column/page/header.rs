@@ -6,11 +6,12 @@
 use super::prepare::{PendingPage, StoredBody};
 use super::values::{DeltaByteArrayValues, DeltaLengthValues, SplitValues};
 use crate::column::chunk::TypeEncodings;
+use crate::column::errors::DecodeError;
 use crate::column::layout::dictionary::DictionaryValues;
 use crate::column::layout::{Conversion, PageValues, StoredForm, ValuesDecode};
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
-use crate::errors::{DecodeError, ReadError, Unsupported};
+use crate::errors::{ReadError, Unsupported};
 use crate::page::Codec;
 use crate::page::header::{PageHeader, PageKind};
 use crate::types::Encoding;

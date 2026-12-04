@@ -2,6 +2,7 @@
 //! arrays after a stream of their lengths, and `DELTA_BYTE_ARRAY` prefix-encoded byte
 //! arrays.
 
+use crate::column::errors::DecodeError;
 use crate::column::layout::blocks::decode_nullable_fixed_blocks;
 use crate::column::layout::byte_array::{
     decode_byte_array_rows, decode_delta_byte_arrays, decode_delta_length_byte_arrays,
@@ -19,7 +20,7 @@ use crate::encoding::delta_binary_packed::{DeltaDecoder, DeltaValueType};
 use crate::encoding::delta_byte_array::DeltaByteArrayDecoder;
 use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
 use crate::encoding::{DeltaValuesError, ValueWidth};
-use crate::errors::{DecodeError, DeltaError};
+use crate::errors::DeltaError;
 use crate::primitives::spread_values_width_in_place;
 
 /// Where a `DELTA_BINARY_PACKED` page's reads are in its values section: the stream's

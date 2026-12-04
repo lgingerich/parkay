@@ -5,13 +5,14 @@
 //! The RLE decoders return the symbols a stream holds; what a level means (its maximum,
 //! the threshold each ancestor is valid at) is decided here.
 
+use super::errors::DecodeError;
 use super::layout::{PageValues, RowValidity};
 use super::output::AncestorValidity;
 use crate::encoding::rle::{
     BitPackedMsb, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, bit_width_for_max,
     compact_plane,
 };
-use crate::errors::{DecodeError, RleError};
+use crate::errors::RleError;
 use crate::primitives::{
     BitCursor, BitMaskSlice, Bits, BitsMut, bytes_ge_mask_64, bytes_ge_mask_tail, copy_bits,
     count_ones_bits, fill_bits, write_word_bits,

@@ -1,5 +1,6 @@
 //! PLAIN values: fixed-width values and bits back to back, or length-prefixed byte arrays.
 
+use crate::column::errors::DecodeError;
 use crate::column::layout::byte_array::{
     ByteArrayOutput, decode_byte_array_rows, decode_plain_byte_arrays,
 };
@@ -10,7 +11,6 @@ use crate::column::layout::{
 };
 use crate::encoding::plain::skip_plain_byte_arrays;
 use crate::encoding::{ByteArrayTruncated, ValueWidth};
-use crate::errors::DecodeError;
 use crate::primitives::{
     Bits, BitsMut, copy_bits, spread_bits, spread_values, spread_values_width,
 };

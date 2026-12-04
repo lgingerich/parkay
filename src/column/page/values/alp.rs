@@ -1,11 +1,12 @@
 //! `ALP` `FLOAT` and `DOUBLE` values.
 
+use crate::column::errors::DecodeError;
 use crate::column::layout::blocks::decode_nullable_fixed_blocks;
 use crate::column::layout::{
     PageValues, RowValidity, Step, Target, check_header_value_count, values_size_error,
 };
 use crate::encoding::alp::{AlpDecoder, AlpValueType};
-use crate::errors::{AlpError, DecodeError};
+use crate::errors::AlpError;
 
 /// Where an `ALP` page's reads are in its values section: the section's decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

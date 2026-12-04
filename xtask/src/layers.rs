@@ -5,9 +5,7 @@
 //! A tiny lexer drops comments, string and char literals, `pub(...)` visibility paths, and
 //! `#[cfg(test)]` items, so doc links and test helpers never count as dependencies.
 //!
-//! [`KNOWN_VIOLATIONS`] lists the leaks the architecture cleanup plan
-//! (`docs/architecture-cleanup-plan.md`) still has to fix. It only shrinks: a new leak
-//! fails the check, and so does an entry whose leak is gone.
+//! [`KNOWN_VIOLATIONS`] is empty: the layer DAG is enforced with no exceptions.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -144,13 +142,9 @@ const ROOT_REEXPORTS: &[(&str, &str)] = &[
     ("SCHEMA_DEPTH_MAX_DEFAULT", "limits"),
 ];
 
-/// Leaks still to be fixed, as `file: target`, grouped by the phase of
-/// `docs/architecture-cleanup-plan.md` that removes them. Remove an entry in the change
-/// that fixes it; the check fails while a listed leak no longer exists.
-const KNOWN_VIOLATIONS: &[&str] = &[
-    // Phase 5: `page/body.rs` returns `PageError` only.
-    "src/page/body.rs: errors::DecodeError",
-];
+/// Historical allowlist from `docs/architecture-cleanup-plan.md`, now empty: every layer
+/// rule is enforced unconditionally, and no new exceptions may be added.
+const KNOWN_VIOLATIONS: &[&str] = &[];
 
 /// Checks every source file under `root/src` against [`RULES`] and [`KNOWN_VIOLATIONS`],
 /// printing a report. Returns how many known violations remain.

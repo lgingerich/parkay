@@ -17,18 +17,25 @@ pub(in crate::column) use split::SplitValues;
 
 use super::Decode;
 use super::header::PageEncoding;
+use crate::column::errors::DecodeError;
 use crate::column::layout::dictionary::{
     DictionaryBuffer, DictionaryOutput, DictionaryValues, begin_dictionary_indices,
     decode_dictionary_step,
 };
 use crate::column::layout::{PageRows, PageValues, RowValidity, Step, StoredForm, Target};
 use crate::encoding::rle::IntRleDecoder;
-use crate::errors::DecodeError;
 use alp::AlpCursor;
 use delta::{DeltaCursor, DeltaLengthCursor};
 use plain::PlainCursor;
 use rle_boolean::RleBooleanCursor;
 use split::SplitCursor;
+
+/// Slices the RLE dictionary indices payload off the raw `values` section, past its
+/// 1-byte `bit_width` prefix (or empty if the section is empty).
+#[inline]
+fn dictionary_indices(values: &[u8]) -> &[u8] {
+    values.get(1..).unwrap_or(&[])
+}
 
 /// Values-section decoding cursor for a ready page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,35 +79,34 @@ impl ValuesState {
         Self::Plain(PlainCursor::new())
     }
 
-    /// The state at the first value of `values`, the values section of a page of
-    /// `page_value_count` rows holding `page_values`, and the bytes at the front of `values`
-    /// that are not values (a dictionary-encoded page's bit width, the length of an `RLE`
-    /// stream), which the page's layout then leaves out.
+    /// The state at the first value of `values`, the raw values section of a page of
+    /// `page_value_count` rows holding `page_values`.
     ///
-    /// What each encoding can check of its values before any is read is checked here.
+    /// What each encoding can check of its values (including encoding-specific sub-headers
+    /// such as a dictionary `bit_width` or an `RLE` boolean length prefix) before any row
+    /// is read is checked here.
     pub(super) fn begin(
         encoding: PageEncoding,
         values: &[u8],
         page_values: PageValues,
         page_value_count: u32,
         delta_byte_array: &mut DeltaByteArrayState,
-    ) -> Result<(Self, u32), DecodeError> {
+    ) -> Result<Self, DecodeError> {
         match encoding {
-            PageEncoding::Plain => Ok((Self::plain(), 0)),
+            PageEncoding::Plain => Ok(Self::plain()),
             PageEncoding::Dictionary(dictionary_values) => {
-                let (rle, prefix_size) = begin_dictionary_indices(values, page_values)?;
-                let state = Self::Dictionary {
+                let rle = begin_dictionary_indices(values, page_values)?;
+                Ok(Self::Dictionary {
                     rle,
                     values: dictionary_values,
-                };
-                Ok((state, prefix_size))
+                })
             }
             PageEncoding::ByteStreamSplit(split_values) => {
-                Ok((Self::ByteStreamSplit(SplitCursor::new(split_values)), 0))
+                Ok(Self::ByteStreamSplit(SplitCursor::new(split_values)))
             }
             PageEncoding::DeltaBinaryPacked(value_type) => {
                 let delta = DeltaCursor::begin(values, value_type, page_values, page_value_count)?;
-                Ok((Self::DeltaBinaryPacked(delta), 0))
+                Ok(Self::DeltaBinaryPacked(delta))
             }
             PageEncoding::DeltaLengthByteArray(delta_length_values) => {
                 let cursor = DeltaLengthCursor::begin(
@@ -109,20 +115,19 @@ impl ValuesState {
                     page_values,
                     page_value_count,
                 )?;
-                Ok((Self::DeltaLengthByteArray(cursor), 0))
+                Ok(Self::DeltaLengthByteArray(cursor))
             }
             PageEncoding::DeltaByteArray(delta_byte_array_values) => {
                 delta_byte_array.begin(values, page_values, page_value_count)?;
-                Ok((Self::DeltaByteArray(delta_byte_array_values), 0))
+                Ok(Self::DeltaByteArray(delta_byte_array_values))
             }
             PageEncoding::Alp(value_type) => {
                 let alp = AlpCursor::begin(values, value_type, page_values, page_value_count)?;
-                Ok((Self::Alp(alp), 0))
+                Ok(Self::Alp(alp))
             }
             PageEncoding::RleBoolean => {
-                let (rle, prefix_size) =
-                    RleBooleanCursor::begin(values, page_values, page_value_count)?;
-                Ok((Self::RleBoolean(rle), prefix_size))
+                let rle = RleBooleanCursor::begin(values, page_values, page_value_count)?;
+                Ok(Self::RleBoolean(rle))
             }
         }
     }
@@ -158,7 +163,8 @@ impl ValuesState {
             } => {
                 let output = DictionaryOutput::new(*dictionary_values, decode.codes);
                 let dictionary = buffers.dictionary;
-                decode_dictionary_step(rle, values, dictionary, output, row_validity, target)
+                let indices = dictionary_indices(values);
+                decode_dictionary_step(rle, indices, dictionary, output, row_validity, target)
             }
             Self::ByteStreamSplit(split) => {
                 split.decode_step(values, row_validity, target, page.count)
@@ -191,7 +197,7 @@ impl ValuesState {
     ) -> Result<(), DecodeError> {
         match self {
             Self::Plain(plain) => plain.skip(values, valid_count, stored_form, page_value_count),
-            Self::Dictionary { rle, .. } => Ok(rle.skip(values, valid_count)?),
+            Self::Dictionary { rle, .. } => Ok(rle.skip(dictionary_indices(values), valid_count)?),
             Self::ByteStreamSplit(split) => split.skip(values, valid_count, page_value_count),
             Self::DeltaBinaryPacked(delta) => delta.skip(values, valid_count),
             Self::DeltaLengthByteArray(delta_length) => delta_length.skip(values, valid_count),

@@ -18,11 +18,12 @@ pub(super) use prepare::{PendingPage, PrepareContext, StoredBody};
 pub(super) use values::DeltaByteArrayState;
 
 use super::chunk::ValuesLayout;
+use super::errors::DecodeError;
 use super::layout::dictionary::DictionaryBuffer;
 use super::layout::{CodesDecode, PageRows, Step, StoredForm, Target, ValuesDecode};
 use super::levels::PageLevels;
 use super::output::{ChunkBytes, Stopped};
-use crate::errors::{DecodeError, ReadError};
+use crate::errors::ReadError;
 use crate::page::PageLayout;
 use crate::primitives::{count_ones_bits, fill_bits};
 use header::PageFormat;
@@ -101,21 +102,20 @@ impl ReadyPage {
     /// A ready page of `page_value_count` rows over `buf`, its decompressed body.
     fn new(
         in_scratch: bool,
-        mut layout: PageLayout,
+        layout: PageLayout,
         levels: PageLevels,
         encoding: PageEncoding,
         buf: &[u8],
         page_value_count: u32,
         delta_byte_array: &mut DeltaByteArrayState,
     ) -> Result<Self, DecodeError> {
-        let (values, prefix_size) = ValuesState::begin(
+        let values = ValuesState::begin(
             encoding,
             layout.slices(buf).1,
             levels.values(),
             page_value_count,
             delta_byte_array,
         )?;
-        layout.values_start += prefix_size;
         Ok(Self {
             in_scratch,
             layout,

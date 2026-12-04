@@ -23,23 +23,13 @@ use std::ops::Range;
 
 use byte_array::ByteArrayDecoded;
 
+use super::errors::DecodeError;
 use super::output::AncestorValidity;
 use crate::encoding::delta_binary_packed::DeltaDecoder;
 use crate::encoding::plain::{plain_bits_start, plain_fixed_range};
-use crate::encoding::{
-    DeltaValuesError, ValueWidth, WIDTH_EIGHT, WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWELVE,
-};
-use crate::errors::{DecodeError, DeltaError};
+use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWELVE};
+use crate::errors::DeltaError;
 use crate::primitives::BitMaskSlice;
-
-impl From<DeltaValuesError> for DecodeError {
-    fn from(error: DeltaValuesError) -> Self {
-        match error {
-            DeltaValuesError::Delta(error) => Self::Delta(error),
-            DeltaValuesError::ByteArray(error) => Self::DeltaByteArray(error),
-        }
-    }
-}
 
 /// Narrow unsigned integer width for dictionary codes (`u8`, `u16`, or `u32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

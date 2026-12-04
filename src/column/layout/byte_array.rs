@@ -3,6 +3,7 @@
 //! for PLAIN, `DELTA_LENGTH_BYTE_ARRAY`, and `DELTA_BYTE_ARRAY`.
 
 use super::{DenseByteArrays, RowValidity, Step, Target};
+use crate::column::errors::DecodeError;
 use crate::encoding::delta_byte_array::{
     DeltaByteArrayDecoder, LENGTH_BLOCK_COUNT, LengthBlocks, LengthPair, LengthPairs, check_pair,
     prefix_too_long,
@@ -10,7 +11,7 @@ use crate::encoding::delta_byte_array::{
 use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
 use crate::encoding::plain::next_plain_value;
 use crate::encoding::{ByteArrayTruncated, sum_lengths};
-use crate::errors::{DecodeError, DeltaByteArrayError};
+use crate::errors::DeltaByteArrayError;
 use crate::primitives::{
     BitMaskSlice, FIXED_COPY_LEN, SPREAD_PACKED, bounded_u32, copy_bytes_slack, copy_prefix_within,
     valid_below, valid_in_byte,

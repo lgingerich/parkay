@@ -5,11 +5,12 @@
 use super::ReadyPage;
 use super::header::{PageEncoding, PageFormat, check_values_size};
 use super::values::DeltaByteArrayState;
+use crate::column::errors::DecodeError;
 use crate::column::layout::{StoredForm, Target};
 use crate::column::levels::{LevelsEncoding, PageLevels};
 use crate::column::output::{ChunkBytes, Stopped};
 use crate::encoding::rle::bit_width_for_max;
-use crate::errors::{DecodeError, ReadError};
+use crate::errors::ReadError;
 use crate::page::{
     Codec, Codecs, PageLayout, decompress_section, ensure_scratch, frame_v1_bit_packed_body,
     frame_v1_nullable_body, verify_checksum,
@@ -611,8 +612,12 @@ mod tests {
         body[0] = 11;
         assert_eq!(
             error(&buffers.prepare(v1_page, &body, 8, 1, None)),
-            ReadError::LevelsInvalid {
-                offset: PAGE_OFFSET
+            ReadError::Page {
+                offset: PAGE_OFFSET,
+                source: PageError::LevelsTruncated {
+                    needed: 15,
+                    found: 14,
+                },
             }
         );
     }
@@ -652,17 +657,31 @@ mod tests {
     }
 
     #[test]
-    fn bytes_ahead_of_an_encoding_s_values_are_left_out_of_them() {
+    fn page_layout_keeps_encoding_prefixes_inside_values() {
         let mut buffers = Buffers::new();
-        // A dictionary-encoded page's bit width.
+        // A dictionary-encoded page's 1-byte bit width stays inside the raw values slice.
         let dictionary = PageEncoding::Dictionary(DictionaryValues::Fixed(WIDTH_FOUR));
         let dictionary_page = page(3, dictionary, PageFormat::Required);
         let dictionary_ready =
             ready(&buffers.prepare(dictionary_page, &[2, 0x02, 0b1110_0100], 4, 0, None));
-        assert_eq!(dictionary_ready.layout.values_start, 1);
-        // An `RLE` `BOOLEAN` page's stream length.
+        assert_eq!(
+            dictionary_ready.layout,
+            PageLayout {
+                levels_start: 0,
+                values_start: 0,
+                values_end: 3,
+            }
+        );
+        // An `RLE` `BOOLEAN` page's 4-byte stream length stays inside the raw values slice.
         let boolean_page = page(6, PageEncoding::RleBoolean, PageFormat::Required);
         let boolean_ready = ready(&buffers.prepare(boolean_page, &[2, 0, 0, 0, 16, 1], 8, 0, None));
-        assert_eq!(boolean_ready.layout.values_start, 4);
+        assert_eq!(
+            boolean_ready.layout,
+            PageLayout {
+                levels_start: 0,
+                values_start: 0,
+                values_end: 6,
+            }
+        );
     }
 }

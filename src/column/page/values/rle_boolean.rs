@@ -1,9 +1,10 @@
 //! `RLE` `BOOLEAN` values: a 4-byte length, then a hybrid stream of bit width 1.
 
+use crate::column::errors::DecodeError;
 use crate::column::layout::blocks::decode_nullable_bit_blocks;
 use crate::column::layout::{PageValues, RowValidity, Step, Target, values_size_error};
 use crate::encoding::rle::BitRleDecoder;
-use crate::errors::{DecodeError, RleError};
+use crate::errors::RleError;
 use crate::primitives::BitsMut;
 
 /// Bytes of the length prefix ahead of an `RLE` `BOOLEAN` page's stream.
@@ -22,25 +23,24 @@ pub(in crate::column::page) struct RleBooleanCursor {
 }
 
 impl RleBooleanCursor {
-    /// A cursor at the first value of the stream in `values`, the values section of a
-    /// page of `page_value_count` rows holding `page_values`, and the size of the length
-    /// prefix ahead of the stream, which is checked here.
+    /// A cursor at the first value of the stream in `values`, the raw values section of a
+    /// page of `page_value_count` rows holding `page_values`.
     ///
-    /// The length must be the rest of the section exactly: a writer gives the stream's
-    /// length, and nothing follows it. A page of nothing but nulls holds no values, and
-    /// its writer may store nothing at all (no prefix) or an empty stream; in nested
-    /// columns a page with mixed definition levels all below `definition_level_max` also
-    /// holds no values.
+    /// The 4-byte length prefix ahead of the stream is checked here: it must be the rest
+    /// of the section exactly, because a writer gives the stream's length and nothing
+    /// follows it. A page of nothing but nulls holds no values, and its writer may store
+    /// nothing at all (no prefix) or an empty stream; in nested columns a page with mixed
+    /// definition levels all below `definition_level_max` also holds no values.
     pub(super) fn begin(
         values: &[u8],
         page_values: PageValues,
         page_value_count: u32,
-    ) -> Result<(Self, u32), DecodeError> {
+    ) -> Result<Self, DecodeError> {
         let cursor = Self {
             decoder: BitRleDecoder::new(),
         };
         if values.is_empty() && matches!(page_values, PageValues::None | PageValues::SomeOrNone) {
-            return Ok((cursor, 0));
+            return Ok(cursor);
         }
         let Some((length, stream)) = values.split_first_chunk::<4>() else {
             let expected = u64::from(RLE_BOOLEAN_LENGTH_PREFIX_SIZE);
@@ -51,45 +51,56 @@ impl RleBooleanCursor {
             let expected = u64::from(length) + u64::from(RLE_BOOLEAN_LENGTH_PREFIX_SIZE);
             return Err(values_size_error(page_value_count, expected, values));
         }
-        Ok((cursor, RLE_BOOLEAN_LENGTH_PREFIX_SIZE))
+        Ok(cursor)
     }
 
-    /// Passes over `valid_count` values of `stream`.
-    pub(super) fn skip(&mut self, stream: &[u8], valid_count: u32) -> Result<(), DecodeError> {
-        self.decoder.skip_bits(stream, valid_count)?;
+    /// Slices the RLE stream off the raw `values` section, past its 4-byte length prefix
+    /// (or empty for an all-null page that stored no prefix).
+    #[inline]
+    fn stream(values: &[u8]) -> &[u8] {
+        values
+            .get(RLE_BOOLEAN_LENGTH_PREFIX_SIZE as usize..)
+            .unwrap_or(&[])
+    }
+
+    /// Passes over `valid_count` values of `values`.
+    pub(super) fn skip(&mut self, values: &[u8], valid_count: u32) -> Result<(), DecodeError> {
+        self.decoder.skip_bits(Self::stream(values), valid_count)?;
         Ok(())
     }
 
-    /// Checks, at the page's last row, that the run holding its last value ends `stream`,
-    /// the stream of a page of `page_value_count` rows.
+    /// Checks, at the page's last row, that the run holding its last value ends the stream
+    /// inside `values`, the values section of a page of `page_value_count` rows.
     pub(super) fn check_page_end(
         self,
-        stream: &[u8],
+        values: &[u8],
         page_value_count: u32,
     ) -> Result<(), DecodeError> {
+        let stream = Self::stream(values);
         let size_read = self.decoder.size_read();
         if size_read != stream.len() as u64 {
             // The sizes are the section's, prefix included: a stream that was read has
-            // one.
+            // one (an empty section with `size_read == 0` matched `stream.len() == 0`).
             let prefix = u64::from(RLE_BOOLEAN_LENGTH_PREFIX_SIZE);
             return Err(DecodeError::ValuesSize {
                 values: page_value_count,
                 expected: size_read + prefix,
-                found: u32::try_from(stream.len() as u64 + prefix).unwrap_or(u32::MAX),
+                found: u32::try_from(values.len()).unwrap_or(u32::MAX),
             });
         }
         Ok(())
     }
 
-    /// Decodes one step's rows from `stream` into `target`, whose values are the bitmap
+    /// Decodes one step's rows from `values` into `target`, whose values are the bitmap
     /// through the step's last row, and moves past the step's values. A row that is null
     /// is left alone when the whole step is, and gets a `0` bit otherwise.
     pub(super) fn decode_step(
         &mut self,
-        stream: &[u8],
+        values: &[u8],
         row_validity: RowValidity<'_>,
         target: Target<'_, '_>,
     ) -> Result<Step, DecodeError> {
+        let stream = Self::stream(values);
         let Target {
             values: bytes,
             bit_offset,
@@ -117,10 +128,14 @@ mod tests {
 
     #[test]
     fn the_length_prefix_is_the_rest_of_the_section() {
-        let prefix_size = |values: &[u8], page_values: PageValues| {
-            RleBooleanCursor::begin(values, page_values, 8).map(|(_, size)| size)
+        let begin = |values: &[u8], page_values: PageValues| {
+            RleBooleanCursor::begin(values, page_values, 8)
         };
-        assert_eq!(prefix_size(&[2, 0, 0, 0, 16, 1], PageValues::All), Ok(4));
+        let valid_section = [2_u8, 0, 0, 0, 16, 1];
+        let mut cursor = begin(&valid_section, PageValues::All).unwrap();
+        cursor.skip(&valid_section, 8).unwrap();
+        cursor.check_page_end(&valid_section, 8).unwrap();
+
         let size_error = |expected, found| DecodeError::ValuesSize {
             values: 8,
             expected,
@@ -135,17 +150,19 @@ mod tests {
         ] {
             let found = u32::try_from(values.len()).unwrap();
             assert_eq!(
-                prefix_size(values, PageValues::All),
+                begin(values, PageValues::All),
                 Err(size_error(expected, found)),
                 "{values:?}"
             );
         }
         // A page of nulls (or mixed nested levels with zero valid values) may store no
         // stream, or an empty one.
-        assert_eq!(prefix_size(&[], PageValues::None), Ok(0));
-        assert_eq!(prefix_size(&[0, 0, 0, 0], PageValues::None), Ok(4));
-        assert_eq!(prefix_size(&[], PageValues::SomeOrNone), Ok(0));
+        let empty = begin(&[], PageValues::None).unwrap();
+        empty.check_page_end(&[], 8).unwrap();
+        let zero_len = begin(&[0, 0, 0, 0], PageValues::None).unwrap();
+        zero_len.check_page_end(&[0, 0, 0, 0], 8).unwrap();
+        begin(&[], PageValues::SomeOrNone).unwrap();
         // A flat page with mixed levels has values, so its prefix must be there.
-        assert_eq!(prefix_size(&[], PageValues::Some), Err(size_error(4, 0)));
+        assert_eq!(begin(&[], PageValues::Some), Err(size_error(4, 0)));
     }
 }
