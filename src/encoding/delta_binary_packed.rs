@@ -14,12 +14,9 @@
 //! dispatch per run) onto the stack, then summed into the output; a miniblock of bit
 //! width 0 is a constant delta, filled without unpacking and skipped in O(1).
 
-use super::{PageValues, RowValidity, Step, Target, check_header_value_count, values_size_error};
-use crate::errors::{DecodeError, DeltaError};
+use crate::errors::DeltaError;
 use crate::primitives::varint::{Uleb128, VarintError, read_uleb128};
-use crate::primitives::{
-    BitMaskSlice, decode_dense_blocks, unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
-};
+use crate::primitives::{unpack_group_padded, unpack_groups_u32, unpack_groups_u64};
 
 /// Values in a bit-packed group: 8, so a group of any bit width ends on a byte.
 const GROUP_VALUE_COUNT: usize = 8;
@@ -483,118 +480,6 @@ impl DeltaDecoder {
         self.last_value = last.to_bits();
         Ok(())
     }
-}
-
-/// Where a `DELTA_BINARY_PACKED` page's reads are in its values section: the stream's
-/// decoder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DeltaCursor {
-    decoder: DeltaDecoder,
-}
-
-impl DeltaCursor {
-    /// A cursor at the first value of `stream`, the values section of a page of
-    /// `page_value_count` rows holding `page_values`, whose header is checked here, and its value
-    /// count against what the levels tell of the page's values.
-    ///
-    /// The stream of a page of nothing but nulls holds no values, and may be empty.
-    pub(crate) fn begin(
-        stream: &[u8],
-        value_type: DeltaValueType,
-        page_values: PageValues,
-        page_value_count: u32,
-    ) -> Result<Self, DecodeError> {
-        let decoder = DeltaDecoder::new(stream, value_type)?;
-        check_delta_header_value_count(&decoder, page_values, page_value_count)?;
-        Ok(Self { decoder })
-    }
-
-    /// Passes over `valid_count` values of `stream`, the page's values section.
-    pub(crate) fn skip(&mut self, stream: &[u8], valid_count: u32) -> Result<(), DecodeError> {
-        self.decoder.skip(stream, valid_count)?;
-        Ok(())
-    }
-
-    /// Checks, at the page's last row, that its rows read every value of `stream`, the
-    /// values section of a page of `page_value_count` rows, and that no bytes follow the
-    /// stream's last miniblock.
-    ///
-    /// A stream whose last miniblock is cut short at the section's end is accepted, as
-    /// arrow-rs and Arrow C++ accept it, once every value's bits were found in it.
-    pub(crate) fn check_page_end(
-        self,
-        stream: &[u8],
-        page_value_count: u32,
-    ) -> Result<(), DecodeError> {
-        self.decoder.check_values_read()?;
-        let size_read = self.decoder.size_read();
-        if size_read < stream.len() as u64 {
-            return Err(values_size_error(page_value_count, size_read, stream));
-        }
-        Ok(())
-    }
-
-    /// Decodes one step's rows from `stream`, the page's values section, into `target`,
-    /// whose values hold exactly the step's rows as they are stored, and moves past the
-    /// step's values.
-    pub(crate) fn decode_step(
-        &mut self,
-        stream: &[u8],
-        row_validity: RowValidity<'_>,
-        target: Target<'_>,
-    ) -> Result<Step, DecodeError> {
-        let row_count = target.row_count;
-        let dst = target.values;
-        debug_assert_eq!(
-            dst.len(),
-            row_count as usize * self.decoder.value_type().value_size()
-        );
-        match row_validity {
-            RowValidity::AllValid => self.decoder.decode(stream, dst)?,
-            RowValidity::AllNull => {}
-            RowValidity::Mixed(window) => match self.decoder.value_type() {
-                DeltaValueType::Int32 => {
-                    decode_delta_blocks::<4>(&mut self.decoder, stream, window, dst)?;
-                }
-                DeltaValueType::Int64 => {
-                    decode_delta_blocks::<8>(&mut self.decoder, stream, window, dst)?;
-                }
-            },
-        }
-        let valid_count = row_validity.valid_count(row_count);
-        Ok(Step::whole(row_count, valid_count, dst.len()))
-    }
-}
-
-/// Checks the value count of `stream`'s header, the stream of a page's values or of its
-/// values' lengths, against what `page_values` tells of a page of `page_value_count`
-/// rows before they are read.
-pub(super) fn check_delta_header_value_count(
-    stream: &DeltaDecoder,
-    page_values: PageValues,
-    page_value_count: u32,
-) -> Result<(), DecodeError> {
-    check_header_value_count(
-        stream.value_count(),
-        page_values,
-        page_value_count,
-        |value_count, read| DecodeError::Delta(DeltaError::ValueCount { value_count, read }),
-    )
-}
-
-/// Decodes the valid rows of `window` from `stream` into `dst`, `W` bytes a row, a block
-/// at a time: onto the stack, then spread over the block's rows.
-///
-/// Kept out of line: the block is on the stack, and inlined into the per-step page read
-/// that frame would be carried by every other step too.
-#[inline(never)]
-fn decode_delta_blocks<const W: usize>(
-    decoder: &mut DeltaDecoder,
-    stream: &[u8],
-    window: BitMaskSlice<'_>,
-    dst: &mut [u8],
-) -> Result<(), DeltaError> {
-    decode_dense_blocks::<W, DeltaError>(window, dst, |dense| decoder.decode(stream, dense))
 }
 
 /// What a walk over a miniblock does with its deltas: write the values they add up to,

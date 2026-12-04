@@ -2,11 +2,25 @@
 //! prefix copied from the value before it in the output.
 
 use super::{
-    DeltaByteArrayDecoder, DeltaByteArrayError, LENGTH_BLOCK_COUNT, LengthBlocks, LengthPair,
-    LengthPairs, Rebuild, check_fixed_size, check_pair,
+    DeltaByteArrayDecoder, DeltaValuesError, LENGTH_BLOCK_COUNT, LengthBlocks, LengthPair,
+    LengthPairs, check_fixed_size, check_pair,
 };
-use crate::errors::DecodeError;
+use crate::errors::DeltaByteArrayError;
 use crate::primitives::{bounded_u32, copy_bytes_slack, copy_prefix_within};
+
+/// How far a fixed-width rebuild has progressed into its output and through the suffixes.
+struct FixedRebuild<'a> {
+    /// The suffixes from the call's first value's.
+    suffixes: &'a [u8],
+    /// Bytes written to the output.
+    written: usize,
+    /// Bytes of `suffixes` read.
+    suffix_position: usize,
+    /// Where in the output the last value written starts.
+    previous_start: usize,
+    /// Bytes of the last value written, or of the value before the call's first.
+    previous_size: usize,
+}
 
 impl DeltaByteArrayDecoder {
     /// Decodes the next `dst.len() / width` values of `section`, of a
@@ -14,9 +28,9 @@ impl DeltaByteArrayDecoder {
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError`] if a length stream is malformed or holds fewer values than
-    /// asked for, a length is negative, a prefix is longer than the value before it, a
-    /// value is not `width` bytes, or the section ends before a suffix does.
+    /// Returns [`DeltaValuesError`] if a length stream is malformed or holds fewer values
+    /// than asked for, a length is negative, a prefix is longer than the value before it,
+    /// a value is not `width` bytes, or the section ends before a suffix does.
     ///
     /// # Panics
     ///
@@ -28,7 +42,7 @@ impl DeltaByteArrayDecoder {
         previous: &mut Vec<u8>,
         width: usize,
         dst: &mut [u8],
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), DeltaValuesError> {
         assert_ne!(width, 0);
         assert!(dst.len().is_multiple_of(width));
         // Every call and skip holds a value to the width, so `previous` is one or none.
@@ -37,15 +51,12 @@ impl DeltaByteArrayDecoder {
         if row_count == 0 {
             return Ok(());
         }
-        let mut rebuild = Rebuild {
-            suffixes: section
-                .get(self.suffixes_offset as usize..)
-                .ok_or(DeltaByteArrayError::Truncated)?,
+        let mut rebuild = FixedRebuild {
+            suffixes: self.remaining_suffixes(section)?,
             written: 0,
             suffix_position: 0,
             previous_start: 0,
             previous_size: previous.len(),
-            offset: 0,
         };
         let mut lengths = LengthBlocks::new();
         let mut row_index = 0_usize;
@@ -76,7 +87,7 @@ impl DeltaByteArrayDecoder {
         }
         previous.clear();
         previous.extend_from_slice(&dst[dst.len() - width..]);
-        self.suffixes_offset += bounded_u32(rebuild.suffix_position);
+        self.advance_suffixes(bounded_u32(rebuild.suffix_position));
         Ok(())
     }
 }
@@ -88,7 +99,7 @@ fn rebuild_first_fixed(
     previous: &[u8],
     width: usize,
     dst: &mut [u8],
-    rebuild: &mut Rebuild<'_>,
+    rebuild: &mut FixedRebuild<'_>,
 ) -> Result<(), DeltaByteArrayError> {
     let (prefix_size, suffix_size) = check_pair(pair, rebuild.previous_size)?;
     check_fixed_size(prefix_size + suffix_size, bounded_u32(width))?;
@@ -140,8 +151,8 @@ const PREFIX_MASKS_16: [u128; 32] = {
 /// or a copy of a run-time size. The copying loop in its place measured 17.1% slower on
 /// `flba16_delta_prefix` (`docs/perf/column-read.md`).
 #[inline]
-fn rebuild_fixed_16(pairs: LengthPairs<'_>, dst: &mut [u8], rebuild: &mut Rebuild<'_>) {
-    let value_count = pairs.prefixes.len();
+fn rebuild_fixed_16(pairs: LengthPairs<'_>, dst: &mut [u8], rebuild: &mut FixedRebuild<'_>) {
+    let value_count = pairs.prefixes().len();
     if value_count == 0 {
         return;
     }
@@ -174,7 +185,12 @@ fn load_16(bytes: &[u8], start: usize) -> [u8; 16] {
 /// Rebuilds the fixed-width values of `pairs`, which [`fixed_suffix_size`] passed, into
 /// `dst` after the last one written, each prefix copied from the value before it there.
 #[inline]
-fn rebuild_fixed(pairs: LengthPairs<'_>, width: usize, dst: &mut [u8], rebuild: &mut Rebuild<'_>) {
+fn rebuild_fixed(
+    pairs: LengthPairs<'_>,
+    width: usize,
+    dst: &mut [u8],
+    rebuild: &mut FixedRebuild<'_>,
+) {
     let mut written = rebuild.written;
     let mut suffix_position = rebuild.suffix_position;
     let mut previous_start = rebuild.previous_start;
@@ -206,7 +222,7 @@ fn rebuild_fixed_checked(
     pairs: LengthPairs<'_>,
     width: usize,
     dst: &mut [u8],
-    rebuild: &mut Rebuild<'_>,
+    rebuild: &mut FixedRebuild<'_>,
 ) -> Result<(), DeltaByteArrayError> {
     for pair in pairs.iter() {
         let (prefix_size, suffix_size) = check_pair(pair, width)?;

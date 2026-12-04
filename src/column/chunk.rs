@@ -2,11 +2,10 @@
 
 use std::ops::Range;
 
+use super::layout::{Conversion, DecimalWidth, StoredForm, ValueForm};
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
-use crate::encoding::{
-    Conversion, DecimalWidth, StoredForm, ValueForm, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR,
-};
+use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_FOUR};
 use crate::errors::{ChunkError, Unsupported};
 use crate::metadata::{Encodings, Location, Node};
 use crate::page::Codec;

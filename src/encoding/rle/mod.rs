@@ -5,14 +5,12 @@
 //! - [`ByteRleDecoder`]: `2..=8`-bit streams walked as [`ByteRun`]s, and
 //!   [`BitPackedMsb`] for deprecated V1 `BIT_PACKED` streams in the same form.
 //! - [`IntRleDecoder`] / [`RleChunk`]: `0..=32`-bit streams of dictionary indices.
-//! - [`RleBooleanCursor`]: per-page cursor for `RLE`-encoded `BOOLEAN` values sections.
 //!
 //! What a symbol means (a definition level, its maximum, the validity it gives) is the
 //! caller's: these decoders return what the stream holds.
 
 mod bit;
 mod bit_packed_msb;
-mod boolean;
 mod byte;
 mod core;
 mod int;
@@ -21,7 +19,6 @@ pub(crate) mod tests;
 
 pub(crate) use bit::BitRleDecoder;
 pub(crate) use bit_packed_msb::BitPackedMsb;
-pub(crate) use boolean::RleBooleanCursor;
 pub(crate) use byte::{ByteRleDecoder, ByteRun, ByteRunSink, compact_plane};
 pub(crate) use int::{IntRleDecoder, RleChunk};
 

@@ -1,17 +1,15 @@
-//! Dictionary storage, gather/narrow-code kernels, and dictionary data-page decoding for
-//! fixed-width values, `BYTE_ARRAY` strings, and narrow dictionary codes.
+//! Arrow-ready dictionary storage, gather/narrow-code kernels, and dictionary data-page
+//! decoding for fixed-width values, `BYTE_ARRAY` strings, and narrow dictionary codes.
 //!
 //! Reader-owned dictionary storage is rounded up to a power-of-two entry count, so
 //! indexing by `(index as usize) & (capacity - 1)` after block-level validation proves
 //! every access in bounds to the compiler and drops per-element bounds checks in safe
 //! Rust.
 
-use super::plain::{ByteArrayOutput, byte_array_output_rows};
-use super::rle::{IntRleDecoder, RleChunk};
-use super::{
-    CodeWidth, CodesDecode, DenseByteArrays, PageValues, RowValidity, Step, Target, ValueWidth,
-    decode_byte_array_rows,
-};
+use super::byte_array::{ByteArrayOutput, byte_array_output_rows, decode_byte_array_rows};
+use super::{CodeWidth, CodesDecode, DenseByteArrays, PageValues, RowValidity, Step, Target};
+use crate::encoding::ValueWidth;
+use crate::encoding::rle::{IntRleDecoder, RleChunk};
 use crate::errors::DecodeError;
 use crate::primitives::{
     BitMaskSlice, bounded_u32, copy_bytes_slack, count_ones_bits, for_each_set_run, spread_mapped,
@@ -20,17 +18,17 @@ use crate::primitives::{
 
 /// Trailing zero padding appended to `BYTE_ARRAY` dictionary value buffers so 32-byte
 /// fixed-block copies for short strings never read past the end of the buffer.
-pub(crate) const DICT_VALUE_PAD: usize = 32;
+const DICT_VALUE_PAD: usize = 32;
 
 /// Fixed slot size (in bytes) for short-string dictionary entries.
-pub(crate) const SHORT_DICT_SLOT_SIZE: usize = 32;
+const SHORT_DICT_SLOT_SIZE: usize = 32;
 
 /// Maximum dictionary entry count that builds fixed 32-byte short-string slots (caps
 /// slot storage at 2 MiB, where a dictionary would already be cache-miss bound).
-pub(crate) const SHORT_DICT_MAX_ENTRIES: usize = 65_536;
+const SHORT_DICT_MAX_ENTRIES: usize = 65_536;
 
 /// Number of indices unpacked per stack block during fused RLE + gather loops.
-pub(crate) const INDEX_BLOCK_LEN: usize = 512;
+const INDEX_BLOCK_LEN: usize = 512;
 
 /// Reusable reader-owned storage for the current chunk's decoded dictionary entries,
 /// for materialized reads.
@@ -39,7 +37,7 @@ pub(crate) const INDEX_BLOCK_LEN: usize = 512;
 /// entry count so gather kernels index via `index & (capacity - 1)` without per-element
 /// bounds checks after block-level validation.
 #[derive(Debug, Default)]
-pub(crate) struct DictionaryBuffer {
+pub(in crate::column) struct DictionaryBuffer {
     /// Number of entries in the loaded dictionary.
     entry_count: u32,
     /// For fixed-width columns: power-of-two `entry_count * W` bytes.
@@ -63,7 +61,7 @@ pub(crate) struct DictionaryBuffer {
 impl DictionaryBuffer {
     /// Clears any previously loaded dictionary, resetting `entry_count` to `0` while
     /// keeping allocated capacities for reuse.
-    pub(crate) fn clear(&mut self) {
+    pub(in crate::column) fn clear(&mut self) {
         self.entry_count = 0;
         self.short_slots.clear();
         self.short_lens.clear();
@@ -74,7 +72,11 @@ impl DictionaryBuffer {
     /// Prepares storage for `entry_count` fixed-width entries of `row_size` bytes each,
     /// padded with zeros up to a power-of-two entry count, and returns the slice to decode
     /// `entry_count` entries into.
-    pub(crate) fn prepare_fixed(&mut self, entry_count: u32, row_size: u32) -> &mut [u8] {
+    pub(in crate::column) fn prepare_fixed(
+        &mut self,
+        entry_count: u32,
+        row_size: u32,
+    ) -> &mut [u8] {
         self.clear();
         let capacity = (entry_count as usize).max(1).next_power_of_two();
         // Fixed-width entries are padded with zeros to the power-of-two capacity.
@@ -88,13 +90,13 @@ impl DictionaryBuffer {
     }
 
     /// Marks `entry_count` fixed-width entries as loaded.
-    pub(crate) const fn finish_fixed(&mut self, entry_count: u32) {
+    pub(in crate::column) const fn finish_fixed(&mut self, entry_count: u32) {
         self.entry_count = entry_count;
     }
 
     /// Prepares storage for `entry_count` variable-width byte-array entries from a page of
     /// `uncompressed_size` bytes, returning `(values_buf, offsets_buf)` to decode into.
-    pub(crate) fn prepare_byte_arrays(
+    pub(in crate::column) fn prepare_byte_arrays(
         &mut self,
         uncompressed_size: u32,
         entry_count: u32,
@@ -109,7 +111,7 @@ impl DictionaryBuffer {
     /// Finalizes `entry_count` variable-width entries after `bytes_written` string bytes
     /// and their ending offsets were decoded into the slices returned by
     /// [`prepare_byte_arrays`](Self::prepare_byte_arrays).
-    pub(crate) fn finish_byte_arrays(&mut self, entry_count: u32, bytes_written: usize) {
+    pub(in crate::column) fn finish_byte_arrays(&mut self, entry_count: u32, bytes_written: usize) {
         let capacity = (entry_count as usize).max(1).next_power_of_two();
         self.byte_array_entries_build(bytes_written, capacity);
         self.entry_count = entry_count;
@@ -117,7 +119,7 @@ impl DictionaryBuffer {
 
     /// Bytes allocated for the entries' values.
     #[cfg(test)]
-    pub(crate) fn values_capacity(&self) -> usize {
+    pub(in crate::column) fn values_capacity(&self) -> usize {
         self.values.capacity()
     }
 
@@ -374,7 +376,7 @@ fn decode_indices_into(
 /// What a materialized read looks up for a dictionary-encoded page's indices, settled
 /// from the chunk's values when the page's header is parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DictionaryValues {
+pub(in crate::column) enum DictionaryValues {
     /// Entries of this width, as the dictionary holds them: stored values as they are,
     /// or converted ones at the width the conversion made them.
     Fixed(ValueWidth),
@@ -384,7 +386,7 @@ pub(crate) enum DictionaryValues {
 
 /// What one step writes for a dictionary-encoded page's indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DictionaryOutput {
+pub(in crate::column) enum DictionaryOutput {
     /// The entries the indices name.
     Values(DictionaryValues),
     /// The indices themselves, as narrow unsigned codes.
@@ -393,7 +395,10 @@ pub(crate) enum DictionaryOutput {
 
 impl DictionaryOutput {
     /// The codes a read asked for, or else the page's values.
-    pub(crate) const fn new(values: DictionaryValues, codes: Option<CodesDecode>) -> Self {
+    pub(in crate::column) const fn new(
+        values: DictionaryValues,
+        codes: Option<CodesDecode>,
+    ) -> Self {
         match codes {
             Some(codes) => Self::Codes(codes),
             None => Self::Values(values),
@@ -404,7 +409,7 @@ impl DictionaryOutput {
 /// The decoder at the first index of `values`, the values section of a dictionary-encoded
 /// page holding `page_values`, and the size of the bit width ahead of the indices: one byte, or
 /// none when the page stores none.
-pub(crate) fn begin_dictionary_indices(
+pub(in crate::column) fn begin_dictionary_indices(
     values: &[u8],
     page_values: PageValues,
 ) -> Result<(IntRleDecoder, u32), DecodeError> {
@@ -423,7 +428,7 @@ pub(crate) fn begin_dictionary_indices(
 
 /// Decodes one step's rows from `indices`, a dictionary-encoded page's indices, into
 /// `target`: the one `match` a dictionary step on what it writes.
-pub(crate) fn decode_dictionary_step(
+pub(in crate::column) fn decode_dictionary_step(
     rle: &mut IntRleDecoder,
     indices: &[u8],
     dictionary: &DictionaryBuffer,
@@ -662,7 +667,7 @@ fn decode_dict_byte_arrays(
 ///
 /// Panics if `dict` does not hold a power-of-two number of `W`-byte entries or if
 /// `dst.len() != indices.len() * W`.
-pub(crate) fn gather_fixed<const W: usize>(dict: &[u8], indices: &[u32], dst: &mut [u8]) {
+fn gather_fixed<const W: usize>(dict: &[u8], indices: &[u32], dst: &mut [u8]) {
     let (dict_vals, dict_rem) = dict.as_chunks::<W>();
     assert_eq!(dict_rem.len(), 0);
     assert!(dict_vals.len().is_power_of_two());
@@ -687,7 +692,7 @@ pub(crate) fn gather_fixed<const W: usize>(dict: &[u8], indices: &[u32], dst: &m
 ///
 /// Panics if `dict` does not hold a power-of-two number of `W`-byte entries or if
 /// `dst.len()` is not a multiple of `W`.
-pub(crate) fn fill_fixed<const W: usize>(dict: &[u8], index: u32, dst: &mut [u8]) {
+fn fill_fixed<const W: usize>(dict: &[u8], index: u32, dst: &mut [u8]) {
     let (dict_vals, dict_rem) = dict.as_chunks::<W>();
     assert_eq!(dict_rem.len(), 0);
     assert!(dict_vals.len().is_power_of_two());
@@ -728,7 +733,7 @@ fn gather_entries(dict: &[u8], width: usize, mask: usize, indices: &[u32], dst: 
 ///
 /// Panics if `width` is `0`, if `dict` does not hold a power-of-two number of entries, or
 /// if `dst.len() != indices.len() * width`.
-pub(crate) fn gather_fixed_width(dict: &[u8], width: usize, indices: &[u32], dst: &mut [u8]) {
+fn gather_fixed_width(dict: &[u8], width: usize, indices: &[u32], dst: &mut [u8]) {
     let entry_count = power_of_two_entry_count(dict, width);
     assert_eq!(dst.len(), indices.len() * width);
     gather_entries(dict, width, entry_count - 1, indices, dst);
@@ -744,7 +749,7 @@ pub(crate) fn gather_fixed_width(dict: &[u8], width: usize, indices: &[u32], dst
 ///
 /// Panics if `width` is `0`, if `dict` does not hold a power-of-two number of entries, or
 /// if `dst.len()` is not a multiple of `width`.
-pub(crate) fn fill_fixed_width(dict: &[u8], width: usize, index: u32, dst: &mut [u8]) {
+fn fill_fixed_width(dict: &[u8], width: usize, index: u32, dst: &mut [u8]) {
     let entry_count = power_of_two_entry_count(dict, width);
     assert!(dst.len().is_multiple_of(width));
     if dst.is_empty() {
@@ -773,7 +778,7 @@ pub(crate) fn fill_fixed_width(dict: &[u8], width: usize, index: u32, dst: &mut 
 ///
 /// Panics if `width` is `0`, if `dict` does not hold a power-of-two number of entries, if
 /// `dst` is not a whole number of rows, or if `validity` is shorter than the rows.
-pub(crate) fn spread_gather_fixed_width(
+fn spread_gather_fixed_width(
     dict: &[u8],
     width: usize,
     indices: &[u32],
@@ -812,7 +817,7 @@ fn code_bytes<const W: usize>(index: u32) -> [u8; W] {
 /// # Panics
 ///
 /// Panics if `dst.len() != indices.len() * W`.
-pub(crate) fn write_codes<const W: usize>(indices: &[u32], dst: &mut [u8]) {
+fn write_codes<const W: usize>(indices: &[u32], dst: &mut [u8]) {
     assert_eq!(dst.len(), indices.len() * W);
     let (dst_chunks, _) = dst.as_chunks_mut::<W>();
     for (&index, out) in indices.iter().zip(dst_chunks.iter_mut()) {
@@ -826,7 +831,7 @@ pub(crate) fn write_codes<const W: usize>(indices: &[u32], dst: &mut [u8]) {
 /// # Panics
 ///
 /// Panics if slice lengths do not match `row_count`, `indices.len()`, and `bit_offset`.
-pub(crate) fn spread_codes<const W: usize>(
+fn spread_codes<const W: usize>(
     indices: &[u32],
     validity: &[u8],
     bit_offset: usize,
@@ -848,7 +853,7 @@ pub(crate) fn spread_codes<const W: usize>(
 /// # Panics
 ///
 /// Panics if `dst.len()` is not a multiple of `W`.
-pub(crate) fn fill_codes<const W: usize>(value: u32, dst: &mut [u8]) {
+fn fill_codes<const W: usize>(value: u32, dst: &mut [u8]) {
     let (dst_chunks, rem) = dst.as_chunks_mut::<W>();
     assert_eq!(rem.len(), 0);
     dst_chunks.fill(code_bytes(value));
@@ -856,13 +861,13 @@ pub(crate) fn fill_codes<const W: usize>(value: u32, dst: &mut [u8]) {
 
 /// Outcome of gathering `BYTE_ARRAY` values from a dictionary into a [`ByteArrayOutput`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ByteArrayGatherResult {
+struct ByteArrayGatherResult {
     /// Number of values successfully written into `output.values` and `output.offsets`.
-    pub(crate) count: u32,
+    count: u32,
     /// Number of value bytes written into `output.values`.
-    pub(crate) dst_written: u32,
+    dst_written: u32,
     /// If `output.values` lacked room for the next string, its byte length; otherwise `None`.
-    pub(crate) next_value_size: Option<u32>,
+    next_value_size: Option<u32>,
 }
 
 /// Gathers `BYTE_ARRAY` strings for validated `indices` from a power-of-two `dict_entries`
@@ -878,7 +883,7 @@ pub(crate) struct ByteArrayGatherResult {
 /// or if `output.offsets.len() != indices.len() * 4`.
 #[must_use]
 #[inline(never)]
-pub(crate) fn gather_byte_arrays(
+fn gather_byte_arrays(
     dict_values: &[u8],
     dict_entries: &[[u32; 2]],
     indices: &[u32],
@@ -930,7 +935,7 @@ pub(crate) fn gather_byte_arrays(
 /// `byte_array_output_rows` invariants (including `base_offset + values.len() <= i32::MAX`).
 #[must_use]
 #[inline(never)]
-pub(crate) fn gather_byte_arrays_repeated(
+fn gather_byte_arrays_repeated(
     dict_values: &[u8],
     dict_entries: &[[u32; 2]],
     index: u32,
@@ -987,7 +992,7 @@ pub(crate) fn gather_byte_arrays_repeated(
 /// `base_offset + values.len() <= i32::MAX`), or `output.offsets.len() != indices.len() * 4`.
 #[must_use]
 #[inline(never)]
-pub(crate) fn gather_byte_arrays_short_slots(
+fn gather_byte_arrays_short_slots(
     short_slots: &[[u8; SHORT_DICT_SLOT_SIZE]],
     short_lens: &[u8],
     indices: &[u32],

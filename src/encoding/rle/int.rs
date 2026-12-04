@@ -107,14 +107,15 @@ impl IntRleDecoder {
     /// rather than a padding zero.
     fn unpack_tail_group(&mut self, packed: &[u8], consumed: u8) -> &[u32] {
         let group_size = usize::from(self.core.bit_width);
+        if packed.len() == group_size {
+            unpack_groups_u32(packed, &mut self.group_buf, self.core.bit_width);
+            self.core.offset = 8 - consumed;
+            return &self.group_buf[..usize::from(consumed)];
+        }
+        debug_assert!(packed.len() < group_size);
         let group: [u32; 8] = unpack_group_padded(packed, self.core.bit_width);
-        let group_len = if packed.len() == group_size {
-            8
-        } else {
-            debug_assert!(packed.len() < group_size);
-            // `packed.len() < group_size` makes this less than 8.
-            packed.len() * 8 / group_size
-        };
+        // `packed.len() < group_size` makes this less than 8.
+        let group_len = packed.len() * 8 / group_size;
         debug_assert!(usize::from(consumed) <= group_len);
         let start = 8 - group_len;
         self.group_buf[start..].copy_from_slice(&group[..group_len]);

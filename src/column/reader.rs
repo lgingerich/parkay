@@ -1,15 +1,15 @@
 //! [`ColumnReader`]: decoding one column chunk into the caller's buffers.
 
 use super::chunk::{Chunk, ValuesLayout};
+use super::layout::cursors::DeltaByteArrayState;
+use super::layout::dictionary::DictionaryBuffer;
+use super::layout::{CodeWidth, CodesDecode, Target, ValuesDecode};
 use super::options::ReadOptions;
 use super::output::{AncestorValidity, ChunkBytes, ColumnOutput, Progress, Stopped};
 use super::page::{
     ActivePage, ChunkShape, Decode, DictionaryState, PageEncoding, ParsedHeader, PrepareContext,
     StoredBody, load_dictionary_page, parse_page_header,
 };
-use crate::encoding::delta_byte_array::DeltaByteArrayState;
-use crate::encoding::dictionary::DictionaryBuffer;
-use crate::encoding::{CodeWidth, CodesDecode, Target, ValuesDecode};
 use crate::errors::ReadError;
 use crate::limits::Limits;
 use crate::page::{Codecs, page_frame};
@@ -813,8 +813,9 @@ const fn check_validity_len(validity: &[u8], total_rows: u64) -> Result<(), Read
 mod tests {
     use super::*;
     use crate::column::chunk::TypeEncodings;
+    use crate::column::layout::{Conversion, DecimalWidth, StoredForm, ValueForm};
+    use crate::encoding::ValueWidth;
     use crate::encoding::delta_binary_packed::DeltaValueType;
-    use crate::encoding::{Conversion, DecimalWidth, StoredForm, ValueForm, ValueWidth};
     use crate::errors::{PageError, RleError};
     use crate::page::Codec;
     use crate::thrift::test_support::{Value, encoded};

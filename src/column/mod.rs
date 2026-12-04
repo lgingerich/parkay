@@ -6,6 +6,10 @@
 //! layout, and unsupported format features return [`Unsupported`].
 //!
 //! - `chunk.rs`: [`Chunk`], [`ValuesLayout`], and once-per-chunk stored/output form selection.
+//! - `layout/`: Arrow physical-layout adapters (`Target`, `Step`, byte-array offsets + UTF-8
+//!   validation, INT96/decimal conversions, dictionary buffers/gather, nullable block staging,
+//!   and per-encoding page cursors).
+//! - `levels.rs`: page definition-level classification and leaf/ancestor validity bitmaps.
 //! - `options.rs`: [`ReadOptions`] (checksums, UTF-8 validation, dictionary codes).
 //! - `output.rs`: [`AncestorValidity`], [`ChunkBytes`], [`ColumnOutput`], [`Progress`], and [`Stopped`].
 //! - `page.rs`: page header validation, body prep, lazy dictionaries, levels, and dispatch.
@@ -15,6 +19,7 @@
 //! `encoding`, and `primitives`; see `docs/subsystems/columns.md`.
 
 mod chunk;
+mod layout;
 mod levels;
 mod options;
 mod output;

@@ -21,7 +21,6 @@ pub(crate) use bitpack::{
 };
 pub(crate) use bytes::{FIXED_COPY_LEN, bounded_u32, copy_bytes_slack, copy_prefix_within};
 pub(crate) use spread::{
-    SPREAD_PACKED, decode_dense_bit_blocks, decode_dense_blocks, for_each_set_run, spread_bits,
-    spread_mapped, spread_values, spread_values_width, spread_values_width_in_place, valid_below,
-    valid_in_byte,
+    SPREAD_PACKED, for_each_set_run, spread_bits, spread_mapped, spread_values,
+    spread_values_width, spread_values_width_in_place, valid_below, valid_in_byte,
 };

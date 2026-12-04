@@ -1,6 +1,6 @@
 # Architecture & Single-Canonical-Path Refactoring Plan
 
-> **Status:** Phases 0–2 done (baseline snapshots `pre-refactor` and `pre-refactor-apache`; `layers` step in `cargo xtask check` with 43 known violations; one varint decoder, one bit-writing engine, one bitpack group loop, one RLE run-header parser, level semantics in `column/levels.rs`) — ready for Phase 3.
+> **Status:** Phases 0–3 done (baseline snapshots `pre-refactor` and `pre-refactor-apache`; `layers` step in `cargo xtask check` down to 1 known violation; Arrow physical-layout materialization extracted to `src/column/layout/`, zero Arrow knowledge in `src/encoding/`) — ready for Phase 4.
 > **Baseline:** `main` @ `01444dc` (post-Step 4a, 45 Rust source files in `src/`, 32,048 total lines: 23,851 prod + 8,197 unit tests).
 > **Guiding principles:**
 > 1. **Strict layered separation:** Lower layers must not know about higher layers. In particular, bit/byte primitives and Parquet wire encodings must know **nothing** about Arrow layouts, validity bitmaps, null spreading, 32-bit offsets, UTF-8 validation, page-level orchestration, or logical-type conversions.
@@ -133,7 +133,7 @@ Every non-test section of `src/**/*.rs` will be checked against this exact matri
   - `pub(crate) enum VarintError { UnexpectedEof, Overflow }`
   - `pub(crate) fn read_uleb128_u32(input: &[u8], pos: usize) -> Result<(u32, usize), VarintError>` (inline 1- and 2-byte fast path + `#[cold] #[inline(never)]` slow path — preserving the exact RLE hot-path optimization).
   - `pub(crate) fn read_uleb128_u64(input: &[u8], pos: usize) -> Result<(u64, usize), VarintError>` (inline 1-byte fast path + loop up to 10 bytes).
-  - `pub(crate) const fn zigzag_decode_i32(v: u32) -> i32` and `zigzag_decode_i64(v: u64) -> i64`.
+  - `pub(crate) const fn zigzag_decode_i32(v: u32) -> i32` and `pub(crate) const fn zigzag_decode_i64(v: u64) -> i64`.
 - **Callers:**
   - `thrift/varint.rs`: calls `primitives::varint`, maps `VarintError` -> `ThriftError` (preserving exact `offset` and `VarintTarget` diagnostics).
   - `encoding/rle`: calls `read_uleb128_u32`, maps `VarintError` -> `RleError`.
@@ -309,7 +309,7 @@ Each phase is self-contained, reviewable, leaves the repo compiling and green un
 - Also fixed: Phase 1 made the `DELTA_BINARY_PACKED` header reader inline the varint decoder, which pushed `next_miniblock` out of the value loop (+4% on `int32_delta/read`); the header reader is out of line again.
 - Gate (paired vs `pre-refactor-apache`: `pre-refactor` plus the relicense's `Cargo.toml` license fields, which the harness compares), the 9 entries whose code changed, `read`/`skip`/`read_1anc`: 7 faster (`int32_struct_d3_mostly_valid/read` −7.3%, `int32_nullable_half/skip` −17.3%), 4 unchanged, `int32_nullable_dense/read` +3.1% (+1.5% of it from Phase 1; the flat decoder's run loop is the old one again). The sweep over every entry runs once at the end of the cleanup rather than per phase.
 
-### Phase 3: Extract Arrow Physical-Layout Layer (`src/column/layout/`) Out of `src/encoding/`
+### Phase 3: Extract Arrow Physical-Layout Layer (`src/column/layout/`) Out of `src/encoding/` ✅
 **Goal:** Achieve **zero Arrow knowledge in `src/encoding/`** and **one canonical nullable dense-block driver**.
 1. Create `src/column/layout/`:
    - `mod.rs`: move `CodeWidth`, `StoredForm`, `DecimalWidth`, `Conversion`, `ValueForm`, `ValuesDecode`, `CodesDecode`, `Target` (now including `ancestors`), `Step`, `DenseByteArrays`, `RowValidity`, `PageRows`, `check_values_read`, `values_size_error`, `check_header_value_count` out of `src/encoding/mod.rs`.
@@ -330,6 +330,16 @@ Each phase is self-contained, reviewable, leaves the repo compiling and green un
    - Sibling edges the `layers` check found beyond Section 1's audit must also go: `byte_stream_split` -> `convert`/`plain::advance_plain_fixed_values`, `convert` -> `plain::{advance_plain_fixed_values, next_plain_value}`, `plain` -> `convert::decode_plain_converted_rows`, `delta_length_byte_array` -> `convert`/`plain`, `dictionary` -> `rle::{RleChunk, RleDecoder}` (resolved by moving `dictionary` to Layer 3), and `delta_byte_array` -> `delta_length_byte_array::{first_negative_length, sum_lengths}` (these length helpers need a home that both may use, such as `delta_binary_packed` or `encoding/mod.rs`).
 3. Shrink `KNOWN_VIOLATIONS` in `xtask/src/layers.rs`: `src/encoding/` now has **zero** allowlisted violations — forbidden from importing `simdutf8`, `page`, `metadata`, `column`, `thrift`, or internal column decode errors.
 4. **Gate:** `cargo xtask check` + `cargo xtask bench --against pre-refactor` (verify every encoding benchmark stays within ±2%).
+
+**As built:**
+- Step 1: created `src/column/layout/{mod, blocks, byte_array, convert, cursors, dictionary}.rs`. `blocks.rs` replaces `primitives::spread::decode_dense_{blocks,bit_blocks}` with `decode_nullable_fixed_blocks` and `decode_nullable_bit_blocks`; `byte_array.rs` owns `ByteArrayOutput`, offset spreading/prefix-sums, UTF-8 validation (`simdutf8`), and the shared `decode_byte_array_rows` step driver; `convert.rs` owns INT96 and decimal conversions across PLAIN, split, delta-length, and delta-byte-array; `dictionary.rs` owns `DictionaryBuffer` and index-to-Arrow gather/code paths. **Deviations:** `Target` still leaves `ancestors` separate until Phase 4 splits `src/column/page.rs`; per-encoding page-step cursors (`SplitCursor`, `DeltaCursor`, `DeltaLengthCursor`, `DeltaByteArrayCursor`, `AlpCursor`, `RleBooleanCursor`, plus `decode_plain_step`) live in `src/column/layout/cursors.rs` until Phase 4 moves step dispatch into `src/column/page/values.rs`.
+- Step 2: every decoder in `src/encoding/` is now a pure Parquet wire decoder with zero Arrow, `simdutf8`, `DecodeError`, `PageValues`, or cross-sibling leaks (`encoding/convert.rs`, `encoding/dictionary.rs`, `encoding/rle/boolean.rs`, and `encoding/delta_byte_array/{decimal,variable}.rs` deleted). `src/encoding/mod.rs` shrunk from 509 to 121 lines holding `ValueWidth`, `ByteArrayTruncated`, `DeltaValuesError`, and the shared length helpers (`sum_lengths`, `first_negative_length`) used by `delta_length_byte_array` and `delta_byte_array`.
+- Step 3: cleared all 42 Phase 3 entries from `KNOWN_VIOLATIONS` in `xtask/src/layers.rs` (43 → 1 remaining: `src/page/body.rs: errors::DecodeError`, scheduled for Phase 5).
+- Codegen fixes that held the 2% gate:
+  1. `IntRleDecoder::unpack_tail_group` (`src/encoding/rle/int.rs`) tightened partial-group unpacking for dictionary indices.
+  2. `src/column/layout/convert.rs`: `#[inline(never)]` on `decode_converted_rows` and `convert_byte_array_decimals_to_{128,256}` plus branchless two-64-bit-half `decimal128_from_word` with `std::hint::select_unpredictable` (fixed `+2.9%` on `decimal_byte_array/read` to `+0.9% ~`, and sped up `decimal16_nullable_half/read` by `−6.6%`).
+  3. `src/column/layout/byte_array.rs`: `#[inline(never)]` on `decode_delta_length_byte_arrays` — inlining it into `decode_byte_array_rows` let LLVM reassociate the 8-lane tree prefix sum into a serial 8-add chain (`+5.3%` nullable / `+14.1%` short); `#[inline(never)]` restored the exact baseline tree and flipped both faster (`−2.0%` nullable, `−1.1%` short).
+- Gate (paired vs `pre-refactor-apache`, 6 rounds each, 9 batches / 29 column workloads covering plain, dictionary, byte-stream-split, delta, ALP, RLE bool, byte-array, decimal/INT96, delta-length, and delta-prefix): **11 faster, 0 slower, 18 unchanged (`~`), max positive delta +1.4% (`float_alp/read`, `~`)**. Notable improvements: `bool_rle/read` −6.7%, `decimal16_nullable_half/read` −6.6%, `int64_delta_nullable_half/read` −4.3%, `byte_array_delta_length_nullable_half/read` −2.0%, `bool_rle_nullable_half/read` −1.8%, `double_alp_nullable_half/read` −1.6%, `byte_array_delta_prefix_short/read` −1.3%, `byte_array_delta_length_short/read` −1.1%, `int96_nullable_half/read` −1.1%, `byte_array_nullable_half/read` −0.8%.
 
 ### Phase 4: Split `src/column/page.rs` Into Focused, Unit-Testable Modules
 **Goal:** Replace the 1,743-line monolithic `src/column/page.rs` with 4 small, cohesive modules and cleanly wire `column/layout/` + `column/levels.rs`.

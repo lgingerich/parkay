@@ -645,12 +645,6 @@ pub enum AlpError {
 
 const _: () = assert!(size_of::<AlpError>() <= 12);
 
-/// The PLAIN `BYTE_ARRAY` input ended inside a 4-byte length prefix or before a value
-/// held as many bytes as its length prefix declared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("the PLAIN byte arrays end inside a value")]
-pub(crate) struct ByteArrayTruncated;
-
 /// What went wrong converting PLAIN `BYTE_ARRAY` decimals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub(crate) enum DecimalByteArrayError {
@@ -932,7 +926,7 @@ pub enum ReadError {
          and the rows asked for need {needed}"
     )]
     AncestorValidityTooSmall {
-        /// Index of the undersized entry in the caller's ancestor slice.
+        /// Index of the invalid entry in the caller's ancestor slice.
         index: u32,
         /// The ancestor entry's definition-level threshold.
         threshold: u8,

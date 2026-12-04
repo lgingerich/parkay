@@ -1,0 +1,1439 @@
+//! Arrow variable-width `BYTE_ARRAY` materialization: 32-bit signed ending offsets,
+//! nullable offset spreading, UTF-8 validation (`simdutf8`), and dense byte-array decoders
+//! for PLAIN, `DELTA_LENGTH_BYTE_ARRAY`, and `DELTA_BYTE_ARRAY`.
+
+use super::{DenseByteArrays, RowValidity, Step, Target};
+use crate::encoding::delta_byte_array::{
+    DeltaByteArrayDecoder, LENGTH_BLOCK_COUNT, LengthBlocks, LengthPair, LengthPairs, check_pair,
+    prefix_too_long,
+};
+use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
+use crate::encoding::plain::next_plain_value;
+use crate::encoding::{ByteArrayTruncated, sum_lengths};
+use crate::errors::{DecodeError, DeltaByteArrayError};
+use crate::primitives::{
+    BitMaskSlice, FIXED_COPY_LEN, SPREAD_PACKED, bounded_u32, copy_bytes_slack, copy_prefix_within,
+    valid_below, valid_in_byte,
+};
+
+/// Lengths decoded straight into the output's offsets at a time for
+/// `DELTA_LENGTH_BYTE_ARRAY`: 4 KiB, which stays in L1 while amortizing the decoder's
+/// per-call setup.
+const DELTA_LENGTH_OFFSET_BLOCK_COUNT: usize = 1024;
+
+/// The caller's buffers dense byte arrays are decoded into, as Arrow lays them out: the
+/// values' bytes back to back, and each value's ending offset.
+#[derive(Debug)]
+pub(super) struct ByteArrayOutput<'a> {
+    /// All the room left for value bytes.
+    pub(super) values: &'a mut [u8],
+    /// Four bytes a value to decode: its ending offset, a 32-bit little-endian integer.
+    pub(super) offsets: &'a mut [u8],
+    /// The offset the first byte of `values` has.
+    pub(super) base_offset: u32,
+}
+
+/// Outcome of decoding byte arrays (PLAIN, `DELTA_LENGTH_BYTE_ARRAY`, or
+/// `DELTA_BYTE_ARRAY`) into a [`ByteArrayOutput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ByteArrayDecoded {
+    /// Values written into the output's offsets.
+    pub(super) rows: u32,
+    /// Bytes read from the input: PLAIN length prefixes and value bytes, or the value
+    /// bytes or suffixes of a delta encoding.
+    pub(super) src_consumed: u32,
+    /// Value bytes written into the output's values.
+    pub(super) dst_written: u32,
+    /// When decoding stopped early because the next value did not fit in the output's
+    /// values, that value's byte length (`> values.len() - dst_written`). `None` when
+    /// every requested row was decoded.
+    pub(super) next_value_size: Option<u32>,
+}
+
+/// Checks the buffers a byte-array decoder is handed, and returns the rows it decodes:
+/// one per four bytes of `output.offsets`.
+///
+/// # Panics
+///
+/// Panics if `output.offsets` is not a whole number of offsets, or if
+/// `u64::from(output.base_offset) + output.values.len() as u64 > i32::MAX as u64`: an
+/// Arrow offset is an `i32`, and the reader sizes the values it hands out to fit.
+pub(super) fn byte_array_output_rows(output: &ByteArrayOutput<'_>) -> usize {
+    let offset_max = i32::MAX.cast_unsigned();
+    assert!(output.offsets.len().is_multiple_of(4));
+    assert!(output.base_offset <= offset_max);
+    assert!(output.values.len() <= (offset_max - output.base_offset) as usize);
+    output.offsets.len() / 4
+}
+
+/// Decodes one step's byte arrays into `target`, stopping at the row whose bytes do not
+/// fit in its values.
+///
+/// The dense (non-null) values are decoded first, by `decode_dense` (PLAIN, a delta
+/// encoding, or looked up in the dictionary): it is handed the room for string bytes and
+/// the tail of the step's offsets, four bytes a dense value. Their bytes are validated as
+/// UTF-8 when `validate_utf8` asks, for every encoding here (a dictionary's entries are
+/// validated once, when it is loaded). The offsets are then spread over the null rows in
+/// place.
+pub(super) fn decode_byte_array_rows(
+    row_validity: RowValidity<'_>,
+    target: Target<'_>,
+    validate_utf8: bool,
+    decode_dense: impl FnOnce(ByteArrayOutput<'_>) -> Result<DenseByteArrays, DecodeError>,
+) -> Result<Step, DecodeError> {
+    let Target {
+        values: dst_values,
+        offsets: dst_offsets,
+        base_offset,
+        row_count,
+        ..
+    } = target;
+    debug_assert_eq!(dst_offsets.len(), row_count as usize * 4);
+    let valid_count = row_validity.valid_count(row_count);
+    let dense_start = (row_count - valid_count) as usize * 4;
+    let dense = decode_dense(ByteArrayOutput {
+        values: &mut *dst_values,
+        offsets: &mut dst_offsets[dense_start..],
+        base_offset,
+    })?;
+    if validate_utf8 {
+        let dense_end = dense_start + dense.count as usize * 4;
+        let values = &dst_values[..dense.bytes_written as usize];
+        if !validate_utf8_byte_arrays(values, &dst_offsets[dense_start..dense_end], base_offset) {
+            return Err(DecodeError::InvalidUtf8);
+        }
+    }
+    let rows = match row_validity {
+        RowValidity::AllValid => dense.count,
+        RowValidity::AllNull => {
+            fill_offsets(dst_offsets, base_offset);
+            row_count
+        }
+        RowValidity::Mixed(window) => {
+            spread_offsets_in_place(dst_offsets, window, dense.count, base_offset)
+        }
+    };
+    Ok(Step {
+        rows,
+        valid: dense.count,
+        bytes_written: dense.bytes_written as usize,
+        output_full_needed: dense.output_full_needed,
+    })
+}
+
+/// Decodes PLAIN `BYTE_ARRAY` values, stored back to back in `src`, into `output`: one
+/// for each of its offsets, each offset the value's end from `output.base_offset`.
+///
+/// These are the dense values of a batch. For a batch with nulls the caller passes the
+/// tail of its offsets and then spreads them with [`spread_offsets_in_place`].
+///
+/// Stops before consuming the value that would overflow `output.values` and reports its
+/// length in [`ByteArrayDecoded::next_value_size`].
+///
+/// # Errors
+///
+/// Returns [`ByteArrayTruncated`] if `src` ends inside a length prefix or value body.
+///
+/// # Panics
+///
+/// Panics if `output` is not one a decoder can be handed (`byte_array_output_rows`).
+pub(super) fn decode_plain_byte_arrays(
+    src: &[u8],
+    output: ByteArrayOutput<'_>,
+) -> Result<ByteArrayDecoded, ByteArrayTruncated> {
+    let row_count = byte_array_output_rows(&output);
+    let ByteArrayOutput {
+        values: dst_values,
+        offsets: dst_offsets,
+        base_offset,
+    } = output;
+    let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
+    let mut row_start = 0_usize;
+    let mut src_pos = 0_usize;
+    let mut dst_pos = 0_usize;
+    let mut cur_offset = base_offset;
+
+    // Fast path for constant-length short strings: when the first three values share a
+    // length in `1..=32`, verify and decode 8 values in parallel per iteration.
+    if offset_chunks.len() >= 8
+        && let Some(first_len) = src.first_chunk::<4>()
+    {
+        let len0_u32 = u32::from_le_bytes(*first_len);
+        let len0 = len0_u32 as usize;
+        let stride = 4 + len0;
+        if (1..=FIXED_COPY_LEN).contains(&len0)
+            && src
+                .get(stride..)
+                .and_then(<[u8]>::first_chunk::<4>)
+                .is_some_and(|b| u32::from_le_bytes(*b) == len0_u32)
+            && src
+                .get(2 * stride..)
+                .and_then(<[u8]>::first_chunk::<4>)
+                .is_some_and(|b| u32::from_le_bytes(*b) == len0_u32)
+        {
+            let done = if len0 <= 16 {
+                decode_const_len_blocks::<16>(src, dst_values, offset_chunks, base_offset, len0)
+            } else {
+                decode_const_len_blocks::<32>(src, dst_values, offset_chunks, base_offset, len0)
+            };
+            row_start = done;
+            src_pos = done * stride;
+            dst_pos = done * len0;
+            cur_offset = base_offset + u32::try_from(dst_pos).unwrap_or(0);
+        }
+    }
+
+    for (rel_idx, offset_slot) in offset_chunks[row_start..].iter_mut().enumerate() {
+        let (len_u32, data_start, data_end) = next_plain_value(src, src_pos)?;
+        let len = len_u32 as usize;
+        if len > dst_values.len() - dst_pos {
+            return Ok(ByteArrayDecoded {
+                rows: bounded_u32(row_start + rel_idx),
+                src_consumed: bounded_u32(src_pos),
+                dst_written: bounded_u32(dst_pos),
+                next_value_size: Some(len_u32),
+            });
+        }
+        copy_bytes_slack(src, data_start, dst_values, dst_pos, len);
+        src_pos = data_end;
+        dst_pos += len;
+        cur_offset += len_u32;
+        *offset_slot = cur_offset.to_le_bytes();
+    }
+
+    Ok(ByteArrayDecoded {
+        rows: bounded_u32(row_count),
+        src_consumed: bounded_u32(src_pos),
+        dst_written: bounded_u32(dst_pos),
+        next_value_size: None,
+    })
+}
+
+/// Verifies and decodes blocks of 8 constant-length (`1..=COPY_W`) PLAIN byte arrays in
+/// parallel, returning the number of rows decoded (a multiple of 8). Stops cleanly on the
+/// first length mismatch or when the remaining tail lacks `COPY_W` bytes of slack.
+fn decode_const_len_blocks<const COPY_W: usize>(
+    src: &[u8],
+    dst_values: &mut [u8],
+    offset_chunks: &mut [[u8; 4]],
+    base_offset: u32,
+    len0: usize,
+) -> usize {
+    debug_assert!((1..=COPY_W).contains(&len0));
+    let Ok(len0_u32) = u32::try_from(len0) else {
+        return 0;
+    };
+    let stride = 4 + len0;
+    let src_need = 7 * stride + 4 + COPY_W;
+    let dst_need = 7 * len0 + COPY_W;
+
+    let mut rows_done = 0_usize;
+    let mut src_pos = 0_usize;
+    let mut dst_pos = 0_usize;
+    let mut cur = base_offset;
+
+    while offset_chunks.len() - rows_done >= 8
+        && src.len() - src_pos >= src_need
+        && dst_values.len() - dst_pos >= dst_need
+    {
+        let s = &src[src_pos..src_pos + src_need];
+        // Verify all 8 length prefixes without a serial dependency chain.
+        let mut diff = 0_u32;
+        for lane in 0..8 {
+            let mut raw = [0_u8; 4];
+            raw.copy_from_slice(&s[lane * stride..lane * stride + 4]);
+            diff |= u32::from_le_bytes(raw) ^ len0_u32;
+        }
+        if diff != 0 {
+            break;
+        }
+
+        let d = &mut dst_values[dst_pos..dst_pos + dst_need];
+        for lane in 0..8 {
+            let src_off = lane * stride + 4;
+            let dst_off = lane * len0;
+            d[dst_off..dst_off + COPY_W].copy_from_slice(&s[src_off..src_off + COPY_W]);
+        }
+
+        let out_offsets: [[u8; 4]; 8] = std::array::from_fn(|lane| {
+            let n = u32::try_from(lane + 1).unwrap_or(0);
+            (cur + n * len0_u32).to_le_bytes()
+        });
+        offset_chunks[rows_done..rows_done + 8].copy_from_slice(&out_offsets);
+
+        cur += 8 * len0_u32;
+        src_pos += 8 * stride;
+        dst_pos += 8 * len0;
+        rows_done += 8;
+    }
+
+    rows_done
+}
+
+/// Decodes the next `DELTA_LENGTH_BYTE_ARRAY` values of `section` from `decoder` into
+/// `output`, one for each of its offsets, each offset the value's end from
+/// `output.base_offset`.
+///
+/// Lengths are decoded in L1-resident blocks straight into `output.offsets`, turned into
+/// ending offsets in place by an 8-lane tree prefix sum, and the batch's value bytes are
+/// copied in one `copy_from_slice`. Stops before the value that does not fit in
+/// `output.values`, rewinding `decoder` to that value so the next call resumes there.
+///
+/// Kept out of line: when inlined into [`decode_byte_array_rows`], LLVM reassociates the
+/// 8-lane tree prefix sum into a serial 8-add chain (+14% on short-string reads).
+#[inline(never)]
+pub(super) fn decode_delta_length_byte_arrays(
+    decoder: &mut DeltaLengthByteArrayDecoder,
+    section: &[u8],
+    output: ByteArrayOutput<'_>,
+) -> Result<ByteArrayDecoded, DecodeError> {
+    let row_count = byte_array_output_rows(&output);
+    let ByteArrayOutput {
+        values: dst_values,
+        offsets: dst_offsets,
+        base_offset,
+    } = output;
+    let lengths_stream = decoder.lengths_stream(section)?;
+    let values = decoder.remaining_values(section)?;
+    let (offset_slots, _) = dst_offsets.as_chunks_mut::<4>();
+    let mut row_index = 0_usize;
+    let mut size_written = 0_usize;
+    let mut offset = base_offset;
+    let mut next_value_size = None;
+    // Bounded: every pass moves `row_index` forward by `block.len() >= 1`, or stops.
+    while row_index < row_count {
+        let block_count = (row_count - row_index).min(DELTA_LENGTH_OFFSET_BLOCK_COUNT);
+        let decoder_before = *decoder;
+        let block = &mut offset_slots[row_index..row_index + block_count];
+        decoder.decode_lengths(lengths_stream, block)?;
+        let (sign_bits, block_size) = sum_lengths(block);
+        let dst_size_left = (dst_values.len() - size_written) as u64;
+        let values_size_left = (values.len() - size_written) as u64;
+        if sign_bits >= 0 && block_size <= dst_size_left && block_size <= values_size_left {
+            offset = prefix_sum_offsets_in_place(block, offset);
+            // At most `dst_values.len()`.
+            size_written += usize::try_from(block_size).unwrap_or(0);
+            row_index += block_count;
+            continue;
+        }
+        // A negative length, the section's end, or a value that does not fit is in this
+        // block: rows are taken one at a time up to it.
+        for (index, slot) in block.iter_mut().enumerate() {
+            let length = i32::from_le_bytes(*slot);
+            let Ok(size) = usize::try_from(length) else {
+                return Err(DeltaByteArrayError::NegativeLength { length }.into());
+            };
+            if size > values.len() - size_written {
+                return Err(DeltaByteArrayError::Truncated.into());
+            }
+            if size > dst_values.len() - size_written {
+                // The lengths stream goes back to this value, where the next call resumes.
+                *decoder = decoder_before;
+                decoder.skip_lengths(lengths_stream, bounded_u32(index))?;
+                row_index += index;
+                next_value_size = Some(length.cast_unsigned());
+                break;
+            }
+            offset += length.cast_unsigned();
+            *slot = offset.to_le_bytes();
+            size_written += size;
+        }
+        if next_value_size.is_some() {
+            break;
+        }
+        row_index += block_count;
+    }
+    dst_values[..size_written].copy_from_slice(&values[..size_written]);
+    decoder.advance_values(bounded_u32(size_written));
+    Ok(ByteArrayDecoded {
+        rows: bounded_u32(row_index),
+        src_consumed: bounded_u32(size_written),
+        dst_written: bounded_u32(size_written),
+        next_value_size,
+    })
+}
+
+/// Replaces each little-endian length in `block` with the offset of its value's end, from
+/// `offset`, and returns the last.
+///
+/// An 8-lane tree prefix sum: the chain from one group of 8 to the next is one add, not
+/// one a value. A one-add-a-value loop measured 8-15% slower on the short-string entries
+/// (`docs/perf/column-read.md`).
+#[inline]
+fn prefix_sum_offsets_in_place(block: &mut [[u8; 4]], offset: u32) -> u32 {
+    let mut offset = offset;
+    let (groups, tail) = block.as_chunks_mut::<8>();
+    for group in groups {
+        let lengths = group.map(u32::from_le_bytes);
+        let sum_01 = lengths[0].wrapping_add(lengths[1]);
+        let sum_23 = lengths[2].wrapping_add(lengths[3]);
+        let sum_45 = lengths[4].wrapping_add(lengths[5]);
+        let sum_67 = lengths[6].wrapping_add(lengths[7]);
+        let sum_0123 = sum_01.wrapping_add(sum_23);
+        let partials = [
+            lengths[0],
+            sum_01,
+            sum_01.wrapping_add(lengths[2]),
+            sum_0123,
+            sum_0123.wrapping_add(lengths[4]),
+            sum_0123.wrapping_add(sum_45),
+            sum_0123.wrapping_add(sum_45.wrapping_add(lengths[6])),
+            sum_0123.wrapping_add(sum_45.wrapping_add(sum_67)),
+        ];
+        for (slot, partial) in group.iter_mut().zip(partials) {
+            *slot = offset.wrapping_add(partial).to_le_bytes();
+        }
+        offset = offset.wrapping_add(partials[7]);
+    }
+    for slot in tail {
+        offset = offset.wrapping_add(u32::from_le_bytes(*slot));
+        *slot = offset.to_le_bytes();
+    }
+    offset
+}
+
+/// How far [`decode_delta_byte_arrays`] has rebuilt its values into `output` and through
+/// the suffix stream.
+struct DeltaByteArrayRebuild<'a> {
+    /// The suffixes from the call's first value's.
+    suffixes: &'a [u8],
+    /// Bytes written to the output.
+    written: usize,
+    /// Bytes of `suffixes` read.
+    suffix_position: usize,
+    /// Where in the output the last value written starts.
+    previous_start: usize,
+    /// Bytes of the last value written, or of the value before the call's first.
+    previous_size: usize,
+    /// End offset of the last value written.
+    offset: u32,
+}
+
+/// Decodes the next `DELTA_BYTE_ARRAY` values of `section` from `decoder` into `output`,
+/// one for each of its offsets, each offset the value's end from `output.base_offset`,
+/// and leaves `previous` holding the last.
+///
+/// Stops before the value that does not fit in `output.values`, at which the next call
+/// resumes, and reports its length in [`ByteArrayDecoded::next_value_size`].
+pub(super) fn decode_delta_byte_arrays(
+    decoder: &mut DeltaByteArrayDecoder,
+    section: &[u8],
+    previous: &mut Vec<u8>,
+    output: ByteArrayOutput<'_>,
+) -> Result<ByteArrayDecoded, DecodeError> {
+    let row_count = byte_array_output_rows(&output);
+    let ByteArrayOutput {
+        values,
+        offsets,
+        base_offset,
+    } = output;
+    let (offset_slots, _) = offsets.as_chunks_mut::<4>();
+    let mut rebuild = DeltaByteArrayRebuild {
+        suffixes: decoder.remaining_suffixes(section)?,
+        written: 0,
+        suffix_position: 0,
+        previous_start: 0,
+        previous_size: previous.len(),
+        offset: base_offset,
+    };
+    let mut lengths = LengthBlocks::new();
+    let mut row_index = 0_usize;
+    let mut next_value_size = None;
+    // Bounded: every pass moves `row_index` forward by `block_count >= 1`, or stops.
+    while row_index < row_count {
+        let block_count = (row_count - row_index).min(LENGTH_BLOCK_COUNT);
+        let decoder_before = *decoder;
+        let pairs = decoder.decode_lengths(section, &mut lengths, block_count)?;
+        let offsets_block = &mut offset_slots[row_index..row_index + block_count];
+        // A call's first value takes its prefix from `previous`; every other, from the
+        // value before it in `values`.
+        let first_index = if row_index == 0 {
+            let first = rebuild_first_byte_array(
+                pairs.get(0),
+                previous,
+                values,
+                &mut offsets_block[0],
+                &mut rebuild,
+            )?;
+            if let Some(size) = first {
+                *decoder = decoder_before;
+                next_value_size = Some(size);
+                break;
+            }
+            1
+        } else {
+            0
+        };
+        let rest = pairs.from(first_index);
+        let offsets_rest = &mut offsets_block[first_index..];
+        if byte_arrays_fit(rest, &rebuild, values.len()) {
+            rebuild_byte_arrays(rest, values, offsets_rest, &mut rebuild)?;
+            row_index += block_count;
+            continue;
+        }
+        let stop = rebuild_byte_arrays_checked(rest, values, offsets_rest, &mut rebuild)?;
+        if let Some((index, size)) = stop {
+            // The length streams go back to the value that does not fit, where the next
+            // call resumes.
+            let read_count = first_index + index;
+            *decoder = decoder_before;
+            decoder.skip_lengths(section, bounded_u32(read_count))?;
+            row_index += read_count;
+            next_value_size = Some(size);
+            break;
+        }
+        row_index += block_count;
+    }
+    if row_index > 0 {
+        previous.clear();
+        previous.extend_from_slice(&values[rebuild.previous_start..rebuild.written]);
+    }
+    decoder.advance_suffixes(bounded_u32(rebuild.suffix_position));
+    Ok(ByteArrayDecoded {
+        rows: bounded_u32(row_index),
+        src_consumed: bounded_u32(rebuild.suffix_position),
+        dst_written: bounded_u32(rebuild.written),
+        next_value_size,
+    })
+}
+
+/// Rebuilds a call's first value, whose prefix is `previous`'s, at the front of `values`.
+/// Returns its size, and writes nothing, when `values` cannot hold it.
+#[inline]
+fn rebuild_first_byte_array(
+    pair: LengthPair,
+    previous: &[u8],
+    values: &mut [u8],
+    offset_slot: &mut [u8; 4],
+    rebuild: &mut DeltaByteArrayRebuild<'_>,
+) -> Result<Option<u32>, DeltaByteArrayError> {
+    let (prefix_size, suffix_size) = check_pair(pair, rebuild.previous_size)?;
+    if suffix_size > rebuild.suffixes.len() {
+        return Err(DeltaByteArrayError::Truncated);
+    }
+    let size = prefix_size + suffix_size;
+    if size > values.len() {
+        // A prefix and a suffix, each at most `i32::MAX`.
+        return Ok(Some(u32::try_from(size).unwrap_or(u32::MAX)));
+    }
+    values[..prefix_size].copy_from_slice(&previous[..prefix_size]);
+    values[prefix_size..size].copy_from_slice(&rebuild.suffixes[..suffix_size]);
+    rebuild.previous_size = size;
+    rebuild.written = size;
+    rebuild.suffix_position = suffix_size;
+    rebuild.offset += bounded_u32(size);
+    *offset_slot = rebuild.offset.to_le_bytes();
+    Ok(None)
+}
+
+/// Whether every length of `pairs` is non-negative and their values fit both the output
+/// and the suffixes left, so [`rebuild_byte_arrays`] needs no other check than prefixes'.
+#[inline]
+fn byte_arrays_fit(
+    pairs: LengthPairs<'_>,
+    rebuild: &DeltaByteArrayRebuild<'_>,
+    values_size: usize,
+) -> bool {
+    let (prefix_sign_bits, prefix_size) = sum_lengths(pairs.prefixes());
+    let (suffix_sign_bits, suffix_size) = sum_lengths(pairs.suffixes());
+    let values_size_left = (values_size - rebuild.written) as u64;
+    let suffix_size_left = (rebuild.suffixes.len() - rebuild.suffix_position) as u64;
+    (prefix_sign_bits | suffix_sign_bits) >= 0
+        && prefix_size + suffix_size <= values_size_left
+        && suffix_size <= suffix_size_left
+}
+
+/// Rebuilds the byte arrays of `pairs`, which [`byte_arrays_fit`] passed, into `values`
+/// after the last one written, each prefix copied from the value before it there.
+#[inline]
+fn rebuild_byte_arrays(
+    pairs: LengthPairs<'_>,
+    values: &mut [u8],
+    offset_slots: &mut [[u8; 4]],
+    rebuild: &mut DeltaByteArrayRebuild<'_>,
+) -> Result<(), DeltaByteArrayError> {
+    let mut written = rebuild.written;
+    let mut suffix_position = rebuild.suffix_position;
+    let mut previous_start = rebuild.previous_start;
+    let mut previous_size = rebuild.previous_size;
+    let mut offset = rebuild.offset;
+    for (pair, offset_slot) in pairs.iter().zip(offset_slots) {
+        let prefix_size = pair.prefix.cast_unsigned() as usize;
+        let suffix_size = pair.suffix.cast_unsigned() as usize;
+        if prefix_size > previous_size {
+            return Err(prefix_too_long(prefix_size, previous_size));
+        }
+        copy_prefix_within(values, previous_start, written, prefix_size);
+        copy_bytes_slack(
+            rebuild.suffixes,
+            suffix_position,
+            values,
+            written + prefix_size,
+            suffix_size,
+        );
+        let size = prefix_size + suffix_size;
+        previous_start = written;
+        previous_size = size;
+        written += size;
+        suffix_position += suffix_size;
+        offset += pair.prefix.cast_unsigned() + pair.suffix.cast_unsigned();
+        *offset_slot = offset.to_le_bytes();
+    }
+    rebuild.written = written;
+    rebuild.suffix_position = suffix_position;
+    rebuild.previous_start = previous_start;
+    rebuild.previous_size = previous_size;
+    rebuild.offset = offset;
+    Ok(())
+}
+
+/// Rebuilds the byte arrays of `pairs` one at a time, each checked, as far as the first
+/// that does not fit `values`: its index in `pairs` and its size, or `None` if all do.
+#[cold]
+#[inline(never)]
+fn rebuild_byte_arrays_checked(
+    pairs: LengthPairs<'_>,
+    values: &mut [u8],
+    offset_slots: &mut [[u8; 4]],
+    rebuild: &mut DeltaByteArrayRebuild<'_>,
+) -> Result<Option<(usize, u32)>, DeltaByteArrayError> {
+    for (index, (pair, offset_slot)) in pairs.iter().zip(offset_slots).enumerate() {
+        let (prefix_size, suffix_size) = check_pair(pair, rebuild.previous_size)?;
+        if suffix_size > rebuild.suffixes.len() - rebuild.suffix_position {
+            return Err(DeltaByteArrayError::Truncated);
+        }
+        let size = prefix_size + suffix_size;
+        if size > values.len() - rebuild.written {
+            // A prefix and a suffix, each at most `i32::MAX`.
+            return Ok(Some((index, u32::try_from(size).unwrap_or(u32::MAX))));
+        }
+        let written = rebuild.written;
+        values.copy_within(
+            rebuild.previous_start..rebuild.previous_start + prefix_size,
+            written,
+        );
+        values[written + prefix_size..written + size].copy_from_slice(
+            &rebuild.suffixes[rebuild.suffix_position..rebuild.suffix_position + suffix_size],
+        );
+        rebuild.previous_start = written;
+        rebuild.previous_size = size;
+        rebuild.written += size;
+        rebuild.suffix_position += suffix_size;
+        rebuild.offset += bounded_u32(size);
+        *offset_slot = rebuild.offset.to_le_bytes();
+    }
+    Ok(None)
+}
+
+/// Spreads `count` (`1..=8`) offset slots from the lowest bits of `byte`, returning `true`
+/// when `dst_idx` catches up to `src_idx` (meaning all remaining rows are valid and
+/// already sit in place).
+fn spread_offsets_scalar(
+    slots: &mut [[u8; 4]],
+    src_idx: &mut usize,
+    dst_idx: &mut usize,
+    cur: &mut [u8; 4],
+    mut byte: u8,
+    count: usize,
+) -> bool {
+    for _ in 0..count {
+        if *dst_idx == *src_idx {
+            return true;
+        }
+        if (byte & 1) != 0 {
+            *cur = slots[*src_idx];
+            *src_idx += 1;
+        }
+        slots[*dst_idx] = *cur;
+        *dst_idx += 1;
+        byte >>= 1;
+    }
+    *dst_idx == *src_idx
+}
+
+/// Spreads the dense 32-bit LE ending offsets of a batch's valid rows, held at the tail
+/// of `offsets`, across the batch's rows, repeating the previous offset (starting from
+/// `base_offset`) at each null row. Returns the number of rows the offsets now cover.
+///
+/// `offsets` holds one entry per row of the batch, and `validity.ones_count` is the
+/// batch's valid rows. `dense_count` of them were decoded, into
+/// `offsets[(row_count - valid_count) * 4..]`. When that is all of them, every row is
+/// covered. When the values buffer filled first, the rows covered are those before the
+/// first valid row left undecoded, so a caller can stop there and resume at that row.
+///
+/// # Panics
+///
+/// Panics if `offsets.len()` is not a multiple of 4, if `validity` does not hold a bit for
+/// every row, or if `dense_count > validity.ones_count` or `validity.ones_count` exceeds
+/// the row count.
+pub(super) fn spread_offsets_in_place(
+    offsets: &mut [u8],
+    validity: BitMaskSlice<'_>,
+    dense_count: u32,
+    base_offset: u32,
+) -> u32 {
+    assert!(offsets.len().is_multiple_of(4));
+    let (slots, _) = offsets.as_chunks_mut::<4>();
+    let row_count = slots.len();
+    let valid_count = validity.ones_count as usize;
+    let dense_count = dense_count as usize;
+    assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
+    assert!(valid_count <= row_count);
+    assert!(dense_count <= valid_count);
+
+    let dense_start = row_count - valid_count;
+    let covered = if dense_count == valid_count {
+        row_count
+    } else {
+        valid_row_index(validity.bytes, validity.bit_offset, row_count, dense_count)
+    };
+    if dense_count == 0 {
+        slots[..covered].fill(base_offset.to_le_bytes());
+    } else {
+        if covered < row_count {
+            // The dense offsets move to the tail of the rows they cover.
+            slots.copy_within(
+                dense_start..dense_start + dense_count,
+                covered - dense_count,
+            );
+        }
+        spread_offsets(
+            &mut slots[..covered],
+            validity.bytes,
+            validity.bit_offset,
+            dense_count,
+            base_offset,
+        );
+    }
+    u32::try_from(covered).unwrap_or(u32::MAX)
+}
+
+/// The row index of the valid bit numbered `valid_index` (from 0) among the `row_count`
+/// bits of `validity` starting at `bit_offset`, or `row_count` if there are not that many.
+fn valid_row_index(
+    validity: &[u8],
+    bit_offset: usize,
+    row_count: usize,
+    valid_index: usize,
+) -> usize {
+    let mut seen = 0_usize;
+    for row in 0..row_count {
+        let bit = bit_offset + row;
+        if (validity[bit >> 3] >> (bit & 7)) & 1 != 0 {
+            if seen == valid_index {
+                return row;
+            }
+            seen += 1;
+        }
+    }
+    row_count
+}
+
+/// Spreads the `valid_count` dense offsets at the tail of `slots` across all of `slots`.
+///
+/// Sweeping left-to-right never overwrites an unread dense offset because at row `dst`,
+/// `dst - consumed_valid == nulls_seen <= total_nulls == row_count - valid_count`, so
+/// `dst <= (row_count - valid_count) + consumed_valid == src`.
+fn spread_offsets(
+    slots: &mut [[u8; 4]],
+    validity: &[u8],
+    bit_offset: usize,
+    valid_count: usize,
+    base_offset: u32,
+) {
+    let row_count = slots.len();
+    let mut src_idx = row_count - valid_count;
+    let mut dst_idx = 0_usize;
+    let mut cur = base_offset.to_le_bytes();
+
+    // Align `validity` to a byte boundary with at most 7 scalar rows.
+    let sub = bit_offset & 7;
+    if sub != 0 {
+        let prefix = (8 - sub).min(row_count);
+        let byte = validity[bit_offset >> 3] >> sub;
+        if spread_offsets_scalar(slots, &mut src_idx, &mut dst_idx, &mut cur, byte, prefix) {
+            return;
+        }
+    }
+
+    let remaining = row_count - dst_idx;
+    let full_bytes = remaining >> 3;
+    let tail_bits = remaining & 7;
+    let byte_start = (bit_offset + dst_idx) >> 3;
+
+    // 16-entry scratch window: a lane's index is at most `7 + 1`, so every lookup is
+    // branch-free and bounds-check-free while staging `slots[src_idx..+8]` before
+    // writing `slots[dst_idx..+8]` (safe even when source and dest overlap).
+    let mut window = [[0_u8; 4]; 16];
+    for &byte in &validity[byte_start..byte_start + full_bytes] {
+        if dst_idx == src_idx {
+            return;
+        }
+        if src_idx + 8 <= row_count {
+            window[0] = cur;
+            window[1..9].copy_from_slice(&slots[src_idx..src_idx + 8]);
+            let packed = SPREAD_PACKED[usize::from(byte)];
+            // A row takes the offset of the last valid row up to and including it: the
+            // offset before the byte (`window[0]`) when there is none.
+            let out: [[u8; 4]; 8] = std::array::from_fn(|lane| {
+                let valid_through = valid_below(packed, lane) + ((u32::from(byte) >> lane) & 1);
+                window[valid_through as usize]
+            });
+            slots[dst_idx..dst_idx + 8].copy_from_slice(&out);
+            src_idx += valid_in_byte(packed) as usize;
+            cur = out[7];
+            dst_idx += 8;
+        } else if spread_offsets_scalar(slots, &mut src_idx, &mut dst_idx, &mut cur, byte, 8) {
+            return;
+        }
+    }
+
+    if tail_bits != 0 {
+        let byte = validity[byte_start + full_bytes];
+        if spread_offsets_scalar(slots, &mut src_idx, &mut dst_idx, &mut cur, byte, tail_bits) {
+            return;
+        }
+    }
+
+    debug_assert_eq!(src_idx, row_count);
+    debug_assert_eq!(dst_idx, row_count);
+}
+
+/// Fills every 4-byte entry of `dst_offsets` with `offset` in little-endian byte order.
+///
+/// # Panics
+///
+/// Panics if `dst_offsets.len()` is not a multiple of 4.
+pub(super) fn fill_offsets(dst_offsets: &mut [u8], offset: u32) {
+    assert!(dst_offsets.len().is_multiple_of(4));
+    let (chunks, _) = dst_offsets.as_chunks_mut::<4>();
+    chunks.fill(offset.to_le_bytes());
+}
+
+/// Validates that every string in `values` delimited by `offsets` (each a 32-bit LE
+/// ending offset starting from `base_offset`) is valid UTF-8.
+///
+/// Fast-paths pure-ASCII buffers in one pass (no byte can be invalid UTF-8 or a
+/// continuation byte, so per-string boundaries need not be visited). For non-ASCII
+/// buffers, validates the contiguous bytes with `simdutf8` and checks that no string
+/// boundary lands on a UTF-8 continuation byte (`0x80..=0xBF`). Together those two
+/// conditions are necessary and sufficient for every individual string to be valid UTF-8.
+///
+/// # Panics
+///
+/// Panics if `offsets.len()` is not a multiple of 4.
+#[must_use]
+pub(super) fn validate_utf8_byte_arrays(values: &[u8], offsets: &[u8], base_offset: u32) -> bool {
+    assert!(offsets.len().is_multiple_of(4));
+    if values.is_empty() || values.is_ascii() {
+        return true;
+    }
+    if simdutf8::basic::from_utf8(values).is_err() {
+        return false;
+    }
+    let (offset_chunks, _) = offsets.as_chunks::<4>();
+    let mut bad = 0_u8;
+    for &raw in offset_chunks {
+        let pos = u32::from_le_bytes(raw).wrapping_sub(base_offset) as usize;
+        if let Some(&b) = values.get(pos) {
+            bad |= u8::from((b & 0xC0) == 0x80);
+        }
+    }
+    bad == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::encoding::delta_binary_packed::test_support::{
+        encode_delta_byte_array, encode_delta_byte_array_lengths, encode_delta_length_byte_array,
+        encode_i32_stream,
+    };
+    use crate::primitives::count_ones_bits;
+
+    fn encode_plain(strings: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for s in strings {
+            out.extend_from_slice(&u32::try_from(s.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(s);
+        }
+        out
+    }
+
+    fn read_offsets(raw: &[u8], base: u32) -> Vec<u32> {
+        std::iter::once(base)
+            .chain(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes),
+            )
+            .collect()
+    }
+
+    fn assert_decoded_strings(values: &[u8], offsets: &[u8], base: u32, expected: &[&[u8]]) {
+        let offsets = read_offsets(offsets, base);
+        assert_eq!(offsets.len(), expected.len() + 1);
+        for (i, want) in expected.iter().enumerate() {
+            let start = (offsets[i] - base) as usize;
+            let end = (offsets[i + 1] - base) as usize;
+            assert_eq!(&values[start..end], *want);
+        }
+    }
+
+    #[test]
+    fn decode_required_plain_byte_arrays() {
+        let items: &[&[u8]] = &[b"", b"a", b"hello", b"rust \xF0\x9F\xA6\x80", b""];
+        let encoded = encode_plain(items);
+        let total_bytes: usize = items.iter().map(|s| s.len()).sum();
+
+        let mut dst_values = vec![0xCC_u8; total_bytes];
+        let mut dst_offsets = vec![0_u8; items.len() * 4];
+        let decoded = decode_plain_byte_arrays(
+            &encoded,
+            ByteArrayOutput {
+                values: &mut dst_values,
+                offsets: &mut dst_offsets,
+                base_offset: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            decoded,
+            ByteArrayDecoded {
+                rows: 5,
+                src_consumed: u32::try_from(encoded.len()).unwrap(),
+                dst_written: u32::try_from(total_bytes).unwrap(),
+                next_value_size: None,
+            }
+        );
+        assert_decoded_strings(&dst_values, &dst_offsets, 10, items);
+        assert!(validate_utf8_byte_arrays(&dst_values, &dst_offsets, 10));
+    }
+
+    #[test]
+    fn const_len_fast_path_and_mismatch_fallback() {
+        for len in [1_usize, 10, 16, 17, 24, 32] {
+            let owned: Vec<Vec<u8>> = (0..35)
+                .map(|i| vec![u8::try_from((i * 13 + len) & 0x7F).unwrap(); len])
+                .collect();
+            let mut with_mismatch = owned.clone();
+            with_mismatch[19] = vec![b'z'; len + 3];
+
+            for case in [&owned, &with_mismatch] {
+                let slices: Vec<&[u8]> = case.iter().map(Vec::as_slice).collect();
+                let encoded = encode_plain(&slices);
+                let total: usize = slices.iter().map(|s| s.len()).sum();
+                let mut dst_values = vec![0xAA_u8; total + 64];
+                let mut dst_offsets = vec![0_u8; slices.len() * 4];
+                let decoded = decode_plain_byte_arrays(
+                    &encoded,
+                    ByteArrayOutput {
+                        values: &mut dst_values,
+                        offsets: &mut dst_offsets,
+                        base_offset: 12,
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    (
+                        decoded.rows as usize,
+                        decoded.dst_written as usize,
+                        decoded.src_consumed as usize
+                    ),
+                    (slices.len(), total, encoded.len())
+                );
+                assert_decoded_strings(&dst_values, &dst_offsets, 12, &slices);
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_and_negative_length_plain_inputs_error() {
+        let mut dst = [0_u8; 16];
+        let mut offsets = [0_u8; 4];
+        for bad in [
+            &[1_u8, 0, 0][..],
+            &[5, 0, 0, 0, b'a', b'b'],
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0],
+        ] {
+            assert_eq!(
+                decode_plain_byte_arrays(
+                    bad,
+                    ByteArrayOutput {
+                        values: &mut dst,
+                        offsets: &mut offsets,
+                        base_offset: 0,
+                    },
+                ),
+                Err(ByteArrayTruncated)
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_validation_catches_split_multibyte_sequences_across_boundaries() {
+        let check = |strings: &[&[u8]], base: u32| {
+            let encoded = encode_plain(strings);
+            let total: usize = strings.iter().map(|s| s.len()).sum();
+            let mut values = vec![0_u8; total];
+            let mut offsets = vec![0_u8; strings.len() * 4];
+            decode_plain_byte_arrays(
+                &encoded,
+                ByteArrayOutput {
+                    values: &mut values,
+                    offsets: &mut offsets,
+                    base_offset: base,
+                },
+            )
+            .unwrap();
+            validate_utf8_byte_arrays(&values, &offsets, base)
+        };
+
+        assert!(!check(&[&[0xC2], &[0xA2]], 0));
+        assert!(!check(&[&[0xE2], &[], &[0x82, 0xAC]], 7));
+        assert!(!check(&[b"ok", &[0xFF]], 0));
+        assert!(check(
+            &[
+                b"",
+                "café".as_bytes(),
+                "日本語".as_bytes(),
+                "🦀".as_bytes(),
+                b""
+            ],
+            5
+        ));
+        assert!(check(&[b"hello", b"", b"world"], 0));
+        assert!(check(&["🦀".as_bytes()], 3));
+    }
+
+    fn decode_delta_length_rows(
+        decoder: &mut DeltaLengthByteArrayDecoder,
+        section: &[u8],
+        values: &mut [u8],
+        row_count: usize,
+    ) -> Result<(ByteArrayDecoded, Vec<u8>), DecodeError> {
+        let mut offsets = vec![0_u8; row_count * 4];
+        let output = ByteArrayOutput {
+            values,
+            offsets: &mut offsets,
+            base_offset: 0,
+        };
+        let outcome = decode_delta_length_byte_arrays(decoder, section, output)?;
+        Ok((outcome, offsets))
+    }
+
+    fn decode_delta_length_all(
+        section: &[u8],
+        values_size: usize,
+        batch_row_count: u32,
+    ) -> Result<Vec<Vec<u8>>, DecodeError> {
+        let mut decoder = DeltaLengthByteArrayDecoder::new(section)?;
+        let mut count_left = decoder.lengths().value_count();
+        let mut strings = Vec::with_capacity(count_left as usize);
+        let mut buffer = vec![0_u8; values_size];
+        while count_left > 0 {
+            let row_count = count_left.min(batch_row_count) as usize;
+            let (outcome, offsets) =
+                decode_delta_length_rows(&mut decoder, section, &mut buffer, row_count)?;
+            let mut start = 0_usize;
+            for end in &offsets.as_chunks::<4>().0[..outcome.rows as usize] {
+                let end = u32::from_le_bytes(*end) as usize;
+                strings.push(buffer[start..end].to_vec());
+                start = end;
+            }
+            assert_eq!(start, outcome.dst_written as usize);
+            assert_eq!(outcome.src_consumed, outcome.dst_written);
+            count_left -= outcome.rows;
+            if let Some(needed) = outcome.next_value_size {
+                assert!(needed as usize > buffer.len() - start);
+                if outcome.rows == 0 {
+                    buffer.resize(needed as usize, 0);
+                }
+            }
+        }
+        assert_eq!(decoder.size_read() as usize, section.len());
+        decoder.lengths().check_values_read()?;
+        Ok(strings)
+    }
+
+    #[test]
+    fn delta_length_strings_round_trip_through_full_buffers_and_skips() {
+        let owned: Vec<Vec<u8>> = (0..300)
+            .map(|index| {
+                let byte = b'a' + u8::try_from(index % 26).unwrap();
+                vec![byte; (index * 13) % 29]
+            })
+            .collect();
+        let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let section = encode_delta_length_byte_array(&slices);
+        for values_size in [1, 7, 32, 200, 10_000] {
+            for batch_row_count in [1, 17, 128, 300] {
+                let strings =
+                    decode_delta_length_all(&section, values_size, batch_row_count).unwrap();
+                assert_eq!(
+                    strings, owned,
+                    "{values_size} bytes, {batch_row_count} rows"
+                );
+            }
+        }
+        for skip_count in [0_u32, 1, 31, 128, 250, 300] {
+            let mut decoder = DeltaLengthByteArrayDecoder::new(&section).unwrap();
+            decoder.skip(&section, skip_count).unwrap();
+            let rest: Vec<u8> = owned[skip_count as usize..].concat();
+            assert_eq!(decoder.value_size_left(&section), rest.len() as u64);
+            let mut buffer = vec![0_u8; rest.len()];
+            let row_count = 300 - skip_count as usize;
+            let (outcome, _) =
+                decode_delta_length_rows(&mut decoder, &section, &mut buffer, row_count).unwrap();
+            assert_eq!(outcome.rows as usize, row_count);
+            assert_eq!(outcome.next_value_size, None);
+            assert_eq!(buffer, rest, "skip {skip_count}");
+            assert_eq!(decoder.size_read() as usize, section.len());
+        }
+    }
+
+    #[test]
+    fn delta_length_full_buffer_and_errors() {
+        let section = encode_delta_length_byte_array(&[b"ab", b"cdef", b"ghijkl"]);
+        let mut decoder = DeltaLengthByteArrayDecoder::new(&section).unwrap();
+        let mut buffer = [0_u8; 3];
+        let (outcome, _) =
+            decode_delta_length_rows(&mut decoder, &section, &mut buffer, 3).unwrap();
+        assert_eq!(outcome.rows, 1);
+        assert_eq!(outcome.next_value_size, Some(4));
+        assert_eq!(decoder.value_size_left(&section), 10);
+
+        let mut negative = encode_i32_stream(&[3, -1, 2]);
+        negative.extend_from_slice(b"abcde");
+        let mut dec = DeltaLengthByteArrayDecoder::new(&negative).unwrap();
+        let mut buf = [0_u8; 64];
+        assert_eq!(
+            decode_delta_length_rows(&mut dec, &negative, &mut buf, 2).map(|_| ()),
+            Err(DecodeError::DeltaByteArray(
+                DeltaByteArrayError::NegativeLength { length: -1 }
+            ))
+        );
+
+        let mut truncated = encode_i32_stream(&[3, 4]);
+        truncated.extend_from_slice(b"abcdef");
+        let mut trunc_dec = DeltaLengthByteArrayDecoder::new(&truncated).unwrap();
+        assert_eq!(
+            decode_delta_length_rows(&mut trunc_dec, &truncated, &mut buf, 2).map(|_| ()),
+            Err(DecodeError::DeltaByteArray(DeltaByteArrayError::Truncated))
+        );
+
+        let empty: &[u8] = &[];
+        assert_eq!(
+            decode_delta_length_rows(&mut decoder.clone(), empty, &mut buf[..16], 2).map(|_| ()),
+            Err(DecodeError::DeltaByteArray(DeltaByteArrayError::Truncated))
+        );
+    }
+
+    fn split_strings(buffer: &[u8], offsets: &[u8]) -> Vec<Vec<u8>> {
+        let mut start = 0_usize;
+        offsets
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|end| {
+                let end = u32::from_le_bytes(*end) as usize;
+                let string = buffer[start..end].to_vec();
+                start = end;
+                string
+            })
+            .collect()
+    }
+
+    fn decode_delta_byte_array_rows(
+        decoder: &mut DeltaByteArrayDecoder,
+        section: &[u8],
+        previous: &mut Vec<u8>,
+        buffer: &mut [u8],
+        row_count: usize,
+    ) -> Result<(ByteArrayDecoded, Vec<u8>), DecodeError> {
+        let mut offsets = vec![0_u8; row_count * 4];
+        let output = ByteArrayOutput {
+            values: buffer,
+            offsets: &mut offsets,
+            base_offset: 0,
+        };
+        let outcome = decode_delta_byte_arrays(decoder, section, previous, output)?;
+        Ok((outcome, offsets))
+    }
+
+    fn decode_delta_byte_array_all(
+        section: &[u8],
+        skip_count: u32,
+        values_size: usize,
+        batch_row_count: u32,
+    ) -> Result<Vec<Vec<u8>>, DecodeError> {
+        let mut decoder = DeltaByteArrayDecoder::new(section)?;
+        let mut previous = Vec::new();
+        decoder.skip(section, &mut previous, None, skip_count)?;
+        let mut count_left = decoder.prefix_lengths().value_count_left();
+        let mut strings = Vec::with_capacity(count_left as usize);
+        let mut buffer = vec![0_u8; values_size];
+        while count_left > 0 {
+            let row_count = count_left.min(batch_row_count) as usize;
+            let size_left = decoder.value_size_left(section)?;
+            let (outcome, offsets) = decode_delta_byte_array_rows(
+                &mut decoder,
+                section,
+                &mut previous,
+                &mut buffer,
+                row_count,
+            )?;
+            let rows = outcome.rows as usize;
+            strings.extend(split_strings(&buffer, &offsets[..rows * 4]));
+            if rows > 0 {
+                assert_eq!(&previous, strings.last().unwrap());
+            }
+            assert_eq!(
+                decoder.value_size_left(section)?,
+                size_left - u64::from(outcome.dst_written)
+            );
+            count_left -= outcome.rows;
+            if let Some(needed) = outcome.next_value_size
+                && rows == 0
+            {
+                buffer.resize(needed as usize, 0);
+            }
+        }
+        assert_eq!(decoder.size_read() as usize, section.len());
+        decoder.prefix_lengths().check_values_read()?;
+        Ok(strings)
+    }
+
+    fn mixed_strings() -> Vec<Vec<u8>> {
+        let mut strings: Vec<Vec<u8>> = Vec::with_capacity(700);
+        for index in 0..700_usize {
+            let string = match index % 7 {
+                0 => format!("https://example.com/api/v1/items/{index:06}"),
+                1 => {
+                    format!("https://example.com/api/v1/items/{index:06}/details/extra-long-suffix")
+                }
+                2 => strings
+                    .last()
+                    .map_or_else(String::new, |last| String::from_utf8(last.clone()).unwrap()),
+                3 => String::new(),
+                4 => format!("prefix_{:04}", index / 10),
+                5 => format!("prefix_{:04}_tail_{index}", index / 10),
+                _ => format!("z{index}"),
+            };
+            strings.push(string.into_bytes());
+        }
+        strings
+    }
+
+    #[test]
+    fn delta_byte_array_strings_round_trip_through_full_buffers_and_skips() {
+        let owned = mixed_strings();
+        let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let section = encode_delta_byte_array(&slices);
+        for values_size in [1, 7, 32, 200, 100_000] {
+            for batch_row_count in [1, 17, 512, 700] {
+                let strings =
+                    decode_delta_byte_array_all(&section, 0, values_size, batch_row_count).unwrap();
+                assert_eq!(
+                    strings, owned,
+                    "{values_size} bytes, {batch_row_count} rows"
+                );
+            }
+        }
+        for skip_count in [1_u32, 2, 31, 511, 512, 513, 699, 700] {
+            let strings = decode_delta_byte_array_all(&section, skip_count, 100_000, 700).unwrap();
+            assert_eq!(strings, owned[skip_count as usize..], "skip {skip_count}");
+        }
+    }
+
+    #[test]
+    fn delta_byte_array_full_buffer_and_errors() {
+        let owned: Vec<Vec<u8>> = (0..300_u32)
+            .map(|index| {
+                let mut value = vec![b'p'; 90];
+                value.extend_from_slice(format!("{index:010}").as_bytes());
+                value
+            })
+            .collect();
+        let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let section = encode_delta_byte_array(&slices);
+        let mut decoder = DeltaByteArrayDecoder::new(&section).unwrap();
+        let mut previous = Vec::new();
+        let mut buffer = [0_u8; 250];
+        let (outcome, _) =
+            decode_delta_byte_array_rows(&mut decoder, &section, &mut previous, &mut buffer, 300)
+                .unwrap();
+        assert_eq!(outcome.rows, 2);
+        assert_eq!(outcome.next_value_size, Some(100));
+        assert_eq!(decoder.value_size_left(&section), Ok(298 * 100));
+
+        let cases = [
+            (
+                encode_delta_byte_array_lengths(&[1, 0], &[2, 2], b"abcd"),
+                DeltaByteArrayError::PrefixTooLong {
+                    prefix_size: 1,
+                    previous_size: 0,
+                },
+            ),
+            (
+                encode_delta_byte_array_lengths(&[0, 3], &[2, 1], b"abc"),
+                DeltaByteArrayError::PrefixTooLong {
+                    prefix_size: 3,
+                    previous_size: 2,
+                },
+            ),
+            (
+                encode_delta_byte_array_lengths(&[0, -2], &[2, 1], b"abc"),
+                DeltaByteArrayError::NegativeLength { length: -2 },
+            ),
+            (
+                encode_delta_byte_array_lengths(&[0, 0], &[2, -1], b"abc"),
+                DeltaByteArrayError::NegativeLength { length: -1 },
+            ),
+            (
+                encode_delta_byte_array_lengths(&[0, 1], &[3, 4], b"abcdef"),
+                DeltaByteArrayError::Truncated,
+            ),
+        ];
+        for (bad_section, error) in cases {
+            let mut dec = DeltaByteArrayDecoder::new(&bad_section).unwrap();
+            let mut buf = [0_u8; 64];
+            assert_eq!(
+                decode_delta_byte_array_rows(&mut dec, &bad_section, &mut Vec::new(), &mut buf, 2)
+                    .map(|_| ()),
+                Err(DecodeError::DeltaByteArray(error)),
+                "{error:?}"
+            );
+        }
+
+        let empty: &[u8] = &[];
+        let mut buf = [0_u8; 16];
+        assert_eq!(
+            decode_delta_byte_array_rows(&mut decoder.clone(), empty, &mut Vec::new(), &mut buf, 2)
+                .map(|_| ()),
+            Err(DecodeError::DeltaByteArray(DeltaByteArrayError::Truncated))
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn dense_decode_and_offset_spread_match_reference(
+            validity in prop::collection::vec(any::<u8>(), 1..32),
+            bit_offset in 0_usize..16,
+            row_count in 0_usize..160,
+            strings in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..48), 0..160),
+            base_offset in 0_u32..1000,
+            cap_limit in 0_usize..512,
+        ) {
+            let max_bits = validity.len() * 8;
+            if bit_offset > max_bits {
+                return Ok(());
+            }
+            let rows = row_count.min(max_bits - bit_offset);
+            let valid_count = count_ones_bits(&validity, bit_offset, rows) as usize;
+            let dense_strings: Vec<&[u8]> = (0..valid_count)
+                .map(|i| if strings.is_empty() { &[][..] } else { strings[i % strings.len()].as_slice() })
+                .collect();
+            let encoded = encode_plain(&dense_strings);
+            let total_bytes: usize = dense_strings.iter().map(|s| s.len()).sum();
+
+            for cap in [total_bytes + 64, total_bytes, cap_limit] {
+                let mut dst_values = vec![0xDE_u8; cap];
+                let mut dst_offsets = vec![0xAA_u8; rows * 4];
+                let valid_count_u32 = u32::try_from(valid_count).unwrap();
+                let decoded = decode_plain_byte_arrays(
+                    &encoded,
+                    ByteArrayOutput {
+                        values: &mut dst_values,
+                        offsets: &mut dst_offsets[(rows - valid_count) * 4..],
+                        base_offset,
+                    },
+                )
+                .unwrap();
+                let covered = spread_offsets_in_place(
+                    &mut dst_offsets,
+                    BitMaskSlice {
+                        bytes: &validity,
+                        bit_offset,
+                        ones_count: valid_count_u32,
+                    },
+                    decoded.rows,
+                    base_offset,
+                ) as usize;
+
+                let offsets = read_offsets(&dst_offsets[..covered * 4], base_offset);
+                let mut dense_idx = 0_usize;
+                let mut expected_bytes = 0_usize;
+                for row in 0..covered {
+                    let bit = bit_offset + row;
+                    let is_valid = (validity[bit >> 3] >> (bit & 7)) & 1 != 0;
+                    let start = (offsets[row] - base_offset) as usize;
+                    let end = (offsets[row + 1] - base_offset) as usize;
+                    if is_valid {
+                        let want = dense_strings[dense_idx];
+                        prop_assert_eq!(&dst_values[start..end], want);
+                        dense_idx += 1;
+                        expected_bytes += want.len();
+                    } else {
+                        prop_assert_eq!(start, end);
+                    }
+                }
+                prop_assert_eq!(dense_idx, decoded.rows as usize);
+                let dst_written = decoded.dst_written as usize;
+                let src_consumed = decoded.src_consumed as usize;
+                prop_assert_eq!(expected_bytes, dst_written);
+                prop_assert_eq!(src_consumed, expected_bytes + dense_idx * 4);
+                if covered == rows {
+                    prop_assert_eq!(decoded.next_value_size, None);
+                    prop_assert_eq!(src_consumed, encoded.len());
+                } else {
+                    let next_len = dense_strings[dense_idx].len();
+                    prop_assert_eq!(decoded.next_value_size, Some(u32::try_from(next_len).unwrap()));
+                    prop_assert!(next_len > cap - dst_written);
+                }
+            }
+        }
+
+        #[test]
+        fn random_delta_length_strings_round_trip_at_any_buffer_and_batch_size(
+            strings in prop::collection::vec(
+                prop::collection::vec(any::<u8>(), 0..40),
+                0..200,
+            ),
+            values_size in 1_usize..128,
+            batch_row_count in 1_u32..160,
+        ) {
+            let slices: Vec<&[u8]> = strings.iter().map(Vec::as_slice).collect();
+            let section = encode_delta_length_byte_array(&slices);
+            let decoded_strings = decode_delta_length_all(&section, values_size, batch_row_count).unwrap();
+            prop_assert_eq!(decoded_strings, strings);
+        }
+
+        #[test]
+        fn random_delta_byte_array_strings_read_after_any_skip_match_a_whole_read(
+            mut strings in prop::collection::vec(
+                prop::collection::vec(b'a'..=b'f', 0..48),
+                0..160,
+            ),
+            values_size in 1_usize..96,
+            batch_row_count in 1_u32..80,
+            skip_count in 0_usize..=160,
+        ) {
+            if values_size % 2 == 0 {
+                strings.sort();
+            }
+            let slices: Vec<&[u8]> = strings.iter().map(Vec::as_slice).collect();
+            let section = encode_delta_byte_array(&slices);
+            let skip_count = skip_count.min(strings.len());
+            let skip_count_u32 = u32::try_from(skip_count).unwrap();
+            let decoded_strings =
+                decode_delta_byte_array_all(&section, skip_count_u32, values_size, batch_row_count)
+                    .unwrap();
+            prop_assert_eq!(&decoded_strings[..], &strings[skip_count..]);
+        }
+    }
+}

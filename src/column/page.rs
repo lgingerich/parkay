@@ -3,27 +3,27 @@
 //! per-step decoding or skipping into caller buffers.
 
 use super::chunk::{TypeEncodings, ValuesLayout};
-use super::levels::{LevelsEncoding, PageLevels};
-use super::output::{AncestorValidity, ChunkBytes, Stopped};
-use crate::encoding::alp::{AlpCursor, AlpValueType};
-use crate::encoding::byte_stream_split::{SplitCursor, SplitValues};
-use crate::encoding::delta_binary_packed::{DeltaCursor, DeltaValueType};
-use crate::encoding::delta_byte_array::{DeltaByteArrayState, DeltaByteArrayValues};
-use crate::encoding::delta_length_byte_array::{DeltaLengthCursor, DeltaLengthValues};
-use crate::encoding::dictionary::{
+use super::layout::cursors::{
+    AlpCursor, DeltaByteArrayState, DeltaByteArrayValues, DeltaCursor, DeltaLengthCursor,
+    DeltaLengthValues, RleBooleanCursor, SplitCursor, SplitValues, advance_plain_bits,
+    advance_plain_fixed_values, check_plain_page_end, decode_plain_step,
+};
+use super::layout::dictionary::{
     DictionaryBuffer, DictionaryOutput, DictionaryValues, begin_dictionary_indices,
     decode_dictionary_step,
 };
-use crate::encoding::plain::{
-    advance_plain_bits, advance_plain_fixed_values, check_plain_page_end, decode_plain_step,
-    skip_plain_byte_arrays,
-};
-use crate::encoding::rle::{IntRleDecoder, RleBooleanCursor, bit_width_for_max};
-use crate::encoding::{
+use super::layout::{
     CodesDecode, Conversion, PageRows, PageValues, RowValidity, Step, StoredForm, Target,
     ValuesDecode, truncated_byte_arrays,
 };
-use crate::errors::{ByteArrayTruncated, DecodeError, ReadError, Unsupported};
+use super::levels::{LevelsEncoding, PageLevels};
+use super::output::{AncestorValidity, ChunkBytes, Stopped};
+use crate::encoding::ByteArrayTruncated;
+use crate::encoding::alp::AlpValueType;
+use crate::encoding::delta_binary_packed::DeltaValueType;
+use crate::encoding::plain::skip_plain_byte_arrays;
+use crate::encoding::rle::{IntRleDecoder, bit_width_for_max};
+use crate::errors::{DecodeError, ReadError, Unsupported};
 use crate::page::header::{PageHeader, PageKind};
 use crate::page::{
     Codec, Codecs, PageLayout, decompress_section, ensure_scratch, frame_v1_bit_packed_body,
