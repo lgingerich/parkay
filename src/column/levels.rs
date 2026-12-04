@@ -981,4 +981,82 @@ mod tests {
         );
         assert_eq!(out, [2, 2, 2, 1, 2]);
     }
+
+    #[test]
+    fn all_null_levels_fill_each_ancestor_by_its_threshold() {
+        // Rows 3..13 of bitmaps whose other bits are set, so a fill that strays ahead of
+        // the rows shows. Rows are appended in order, so a fill may clear the rest of the
+        // last row's byte.
+        let mut validity = [0xFF_u8; 2];
+        let mut bitmaps = [[0xFF_u8; 2]; 3];
+        let [first, second, third] = &mut bitmaps;
+        let mut ancestors = [
+            AncestorValidity::new(1, first),
+            AncestorValidity::new(2, second),
+            AncestorValidity::new(3, third),
+        ];
+        let mut page = PageLevels::AllNull { level: 2 };
+        assert_eq!(page.values(), PageValues::None);
+        let row_validity = page.decode(&[], Some(&mut validity), &mut ancestors, 3, 10);
+        assert!(matches!(row_validity, Ok(RowValidity::AllNull)));
+        let nulls: Vec<u32> = ancestors.iter().map(AncestorValidity::null_count).collect();
+        // An ancestor whose threshold the page's one level reaches is valid throughout.
+        assert_eq!(nulls, [0, 0, 10]);
+        assert_eq!(validity, [0b0000_0111, 0]);
+        assert_eq!(bitmaps[..2], [[0xFF, 0b0001_1111]; 2]);
+        assert_eq!(bitmaps[2], [0b0000_0111, 0]);
+        assert_eq!(page.skip(&[], 4), Ok(0));
+    }
+
+    #[test]
+    fn all_valid_levels_fill_the_leaf_and_every_ancestor() {
+        let mut validity = [0_u8; 2];
+        let mut bitmap = [0_u8; 2];
+        let mut ancestors = [AncestorValidity::new(1, &mut bitmap)];
+        let mut page = PageLevels::AllValid;
+        assert_eq!(page.values(), PageValues::All);
+        let row_validity = page.decode(&[], Some(&mut validity), &mut ancestors, 3, 10);
+        assert!(matches!(row_validity, Ok(RowValidity::AllValid)));
+        assert_eq!(ancestors[0].null_count(), 0);
+        assert_eq!(validity, [0b1111_1000, 0b0001_1111]);
+        assert_eq!(bitmap, validity);
+        assert_eq!(page.skip(&[], 4), Ok(4));
+        // A required column's page fills no validity of its own.
+        assert!(matches!(
+            page.decode(&[], None, &mut [], 0, 10),
+            Ok(RowValidity::AllValid)
+        ));
+    }
+
+    #[test]
+    fn flat_levels_are_every_ancestor_s_validity_too() {
+        // One bit-packed group: rows 0, 2, 4, and 5 valid.
+        let levels = [0x03, 0b0011_0101];
+        let mut page = rle(&levels, 1, 8).unwrap();
+        assert_eq!(page.values(), PageValues::Some);
+        let mut validity = [0_u8; 1];
+        let mut bitmaps = [[0_u8; 1]; 2];
+        let [first, second] = &mut bitmaps;
+        let mut ancestors = [
+            AncestorValidity::new(1, first),
+            AncestorValidity::new(1, second),
+        ];
+        let row_validity = page
+            .decode(&levels, Some(&mut validity), &mut ancestors, 0, 8)
+            .unwrap();
+        let RowValidity::Mixed(mask) = row_validity else {
+            panic!("mixed levels");
+        };
+        assert_eq!(mask.ones_count, 4);
+        assert_eq!(ancestors[0].null_count(), 4);
+        assert_eq!(ancestors[1].null_count(), 4);
+        assert_eq!(validity, [0b0011_0101]);
+        assert_eq!(bitmaps, [[0b0011_0101]; 2]);
+        // Mixed levels need a bitmap to decode into.
+        let mut unread_page = rle(&levels, 1, 8).unwrap();
+        assert!(matches!(
+            unread_page.decode(&levels, None, &mut [], 0, 8),
+            Err(DecodeError::ValidityMissing)
+        ));
+    }
 }

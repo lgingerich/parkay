@@ -1,0 +1,229 @@
+//! A data page's values section: the cursor each encoding keeps across a page's steps
+//! ([`ValuesState`]), and the one `match` a step on how the page encodes its values.
+//!
+//! Each encoding's cursor holds its Layer 2 decoder (`crate::encoding`), checks what its
+//! header or length prefix says when the page begins and its end at the page's last row,
+//! and decodes a step's rows into the caller's buffers through `column/layout/` (nullable
+//! block staging, Arrow offsets and UTF-8, conversions, and dictionary gathers).
+
+mod alp;
+mod delta;
+mod plain;
+mod rle_boolean;
+mod split;
+
+pub(in crate::column) use delta::{DeltaByteArrayState, DeltaByteArrayValues, DeltaLengthValues};
+pub(in crate::column) use split::SplitValues;
+
+use super::Decode;
+use super::header::PageEncoding;
+use crate::column::layout::dictionary::{
+    DictionaryBuffer, DictionaryOutput, DictionaryValues, begin_dictionary_indices,
+    decode_dictionary_step,
+};
+use crate::column::layout::{PageRows, PageValues, RowValidity, Step, StoredForm, Target};
+use crate::encoding::rle::IntRleDecoder;
+use crate::errors::DecodeError;
+use alp::AlpCursor;
+use delta::{DeltaCursor, DeltaLengthCursor};
+use plain::PlainCursor;
+use rle_boolean::RleBooleanCursor;
+use split::SplitCursor;
+
+/// Values-section decoding cursor for a ready page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ValuesState {
+    /// PLAIN encoding: dense values consumed (fixed-width values and bits) or bytes
+    /// consumed (`BYTE_ARRAY`).
+    Plain(PlainCursor),
+    /// Dictionary-encoded indices (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`), and what a
+    /// materialized read looks up for them.
+    Dictionary {
+        rle: IntRleDecoder,
+        values: DictionaryValues,
+    },
+    /// `BYTE_STREAM_SPLIT` values: dense values consumed.
+    ByteStreamSplit(SplitCursor),
+    /// `DELTA_BINARY_PACKED` values: the stream's decoder.
+    DeltaBinaryPacked(DeltaCursor),
+    /// `DELTA_LENGTH_BYTE_ARRAY` values: the section's decoder.
+    DeltaLengthByteArray(DeltaLengthCursor),
+    /// `DELTA_BYTE_ARRAY` values, what they decode to: the section's decoder and the
+    /// value before its next are the reader's ([`DeltaByteArrayState`]).
+    DeltaByteArray(DeltaByteArrayValues),
+    /// `ALP` `FLOAT` or `DOUBLE` values: the section's decoder.
+    Alp(AlpCursor),
+    /// `RLE` `BOOLEAN` values: the stream's decoder.
+    RleBoolean(RleBooleanCursor),
+}
+
+/// The reader's buffers a data page's values are decoded with, beside the page's own
+/// state: what outlives the page.
+pub(super) struct ValuesBuffers<'a> {
+    /// A dictionary-encoded page's entries.
+    pub(super) dictionary: &'a DictionaryBuffer,
+    /// A `DELTA_BYTE_ARRAY` page's decoder and the value before its next.
+    pub(super) delta_byte_array: &'a mut DeltaByteArrayState,
+}
+
+impl ValuesState {
+    /// The state at the first value of a PLAIN page.
+    pub(super) const fn plain() -> Self {
+        Self::Plain(PlainCursor::new())
+    }
+
+    /// The state at the first value of `values`, the values section of a page of
+    /// `page_value_count` rows holding `page_values`, and the bytes at the front of `values`
+    /// that are not values (a dictionary-encoded page's bit width, the length of an `RLE`
+    /// stream), which the page's layout then leaves out.
+    ///
+    /// What each encoding can check of its values before any is read is checked here.
+    pub(super) fn begin(
+        encoding: PageEncoding,
+        values: &[u8],
+        page_values: PageValues,
+        page_value_count: u32,
+        delta_byte_array: &mut DeltaByteArrayState,
+    ) -> Result<(Self, u32), DecodeError> {
+        match encoding {
+            PageEncoding::Plain => Ok((Self::plain(), 0)),
+            PageEncoding::Dictionary(dictionary_values) => {
+                let (rle, prefix_size) = begin_dictionary_indices(values, page_values)?;
+                let state = Self::Dictionary {
+                    rle,
+                    values: dictionary_values,
+                };
+                Ok((state, prefix_size))
+            }
+            PageEncoding::ByteStreamSplit(split_values) => {
+                Ok((Self::ByteStreamSplit(SplitCursor::new(split_values)), 0))
+            }
+            PageEncoding::DeltaBinaryPacked(value_type) => {
+                let delta = DeltaCursor::begin(values, value_type, page_values, page_value_count)?;
+                Ok((Self::DeltaBinaryPacked(delta), 0))
+            }
+            PageEncoding::DeltaLengthByteArray(delta_length_values) => {
+                let cursor = DeltaLengthCursor::begin(
+                    values,
+                    delta_length_values,
+                    page_values,
+                    page_value_count,
+                )?;
+                Ok((Self::DeltaLengthByteArray(cursor), 0))
+            }
+            PageEncoding::DeltaByteArray(delta_byte_array_values) => {
+                delta_byte_array.begin(values, page_values, page_value_count)?;
+                Ok((Self::DeltaByteArray(delta_byte_array_values), 0))
+            }
+            PageEncoding::Alp(value_type) => {
+                let alp = AlpCursor::begin(values, value_type, page_values, page_value_count)?;
+                Ok((Self::Alp(alp), 0))
+            }
+            PageEncoding::RleBoolean => {
+                let (rle, prefix_size) =
+                    RleBooleanCursor::begin(values, page_values, page_value_count)?;
+                Ok((Self::RleBoolean(rle), prefix_size))
+            }
+        }
+    }
+
+    /// Decodes the values of one step's rows, whose validity is `row_validity`, from
+    /// `values`, the page's values section, into `target`: the one `match` a step on how
+    /// the page encodes its values. What each encoding writes was settled when the page's
+    /// header was parsed, against the chunk's values, so no arm here can be handed values
+    /// it does not hold.
+    ///
+    /// Inlined into the page's read, as it was when both were in one module: out of line,
+    /// every step pays a call and the PLAIN arm's kernels are inlined here instead.
+    #[inline]
+    pub(super) fn decode_step(
+        &mut self,
+        values: &[u8],
+        decode: Decode,
+        row_validity: RowValidity<'_>,
+        target: Target<'_, '_>,
+        buffers: &mut ValuesBuffers<'_>,
+        page: PageRows,
+    ) -> Result<Step, DecodeError> {
+        // Only a dictionary-encoded page is read as codes: the reader's `page_begin` turns
+        // away every other data page of a chunk read as them.
+        debug_assert!(decode.codes.is_none() || matches!(self, Self::Dictionary { .. }));
+        match self {
+            Self::Plain(plain) => {
+                plain.decode_step(values, decode.values, row_validity, target, page)
+            }
+            Self::Dictionary {
+                rle,
+                values: dictionary_values,
+            } => {
+                let output = DictionaryOutput::new(*dictionary_values, decode.codes);
+                let dictionary = buffers.dictionary;
+                decode_dictionary_step(rle, values, dictionary, output, row_validity, target)
+            }
+            Self::ByteStreamSplit(split) => {
+                split.decode_step(values, row_validity, target, page.count)
+            }
+            Self::DeltaBinaryPacked(delta) => delta.decode_step(values, row_validity, target),
+            Self::DeltaLengthByteArray(delta_length) => {
+                delta_length.decode_step(values, row_validity, target)
+            }
+            Self::DeltaByteArray(delta_byte_array_values) => buffers.delta_byte_array.decode_step(
+                values,
+                *delta_byte_array_values,
+                row_validity,
+                target,
+            ),
+            Self::Alp(alp) => alp.decode_step(values, row_validity, target),
+            Self::RleBoolean(rle) => rle.decode_step(values, row_validity, target),
+        }
+    }
+
+    /// Passes over `valid_count` values of `values`, the values section of a page of
+    /// `page_value_count` rows whose PLAIN values are stored as `stored_form`, without
+    /// writing them.
+    pub(super) fn skip(
+        &mut self,
+        values: &[u8],
+        valid_count: u32,
+        stored_form: StoredForm,
+        page_value_count: u32,
+        delta_byte_array: &mut DeltaByteArrayState,
+    ) -> Result<(), DecodeError> {
+        match self {
+            Self::Plain(plain) => plain.skip(values, valid_count, stored_form, page_value_count),
+            Self::Dictionary { rle, .. } => Ok(rle.skip(values, valid_count)?),
+            Self::ByteStreamSplit(split) => split.skip(values, valid_count, page_value_count),
+            Self::DeltaBinaryPacked(delta) => delta.skip(values, valid_count),
+            Self::DeltaLengthByteArray(delta_length) => delta_length.skip(values, valid_count),
+            Self::DeltaByteArray(delta_byte_array_values) => {
+                delta_byte_array.skip(values, *delta_byte_array_values, valid_count)
+            }
+            Self::Alp(alp) => alp.skip(values, valid_count),
+            Self::RleBoolean(rle) => rle.skip(values, valid_count),
+        }
+    }
+
+    /// Checks, at a page's last row, that its rows read all of `values`, the values
+    /// section of a page of `page_value_count` rows: each encoding holds its values to
+    /// the section's end in its own way. Dictionary indices are not held to it.
+    pub(super) fn check_page_end(
+        self,
+        stored_form: StoredForm,
+        values: &[u8],
+        page_value_count: u32,
+        delta_byte_array: &DeltaByteArrayState,
+    ) -> Result<(), DecodeError> {
+        match self {
+            Self::Plain(plain) => plain.check_page_end(stored_form, values, page_value_count),
+            Self::Dictionary { .. } => Ok(()),
+            Self::ByteStreamSplit(split) => split.check_page_end(values, page_value_count),
+            Self::DeltaBinaryPacked(delta) => delta.check_page_end(values, page_value_count),
+            Self::DeltaLengthByteArray(delta_length) => {
+                delta_length.check_page_end(values, page_value_count)
+            }
+            Self::DeltaByteArray(_) => delta_byte_array.check_page_end(values, page_value_count),
+            Self::Alp(alp) => alp.check_page_end(values, page_value_count),
+            Self::RleBoolean(rle) => rle.check_page_end(values, page_value_count),
+        }
+    }
+}

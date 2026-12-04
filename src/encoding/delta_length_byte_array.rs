@@ -2,7 +2,8 @@
 //!
 //! A section is a `DELTA_BINARY_PACKED` `INT32` stream of non-negative value lengths,
 //! then the bytes of every value back to back. Arrow-layout materialization (32-bit
-//! offsets, decimal conversions, and per-page cursors) lives in `column::layout`.
+//! offsets and decimal conversions) lives in `column::layout`, and the per-page cursor in
+//! `column::page::values`.
 
 use super::delta_binary_packed::{DeltaDecoder, DeltaValueType};
 use super::{DeltaValuesError, first_negative_length, sum_lengths};

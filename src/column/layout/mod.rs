@@ -10,18 +10,22 @@
 //!   `Decimal128`, and `Decimal256` (`convert.rs`).
 //! - Power-of-two Arrow-ready dictionary storage, short-string slots, gather, and narrow
 //!   codes (`dictionary.rs`).
-//! - Per-page encoding step cursors wiring Layer 2 wire decoders to Arrow buffers
-//!   (`cursors.rs`).
+//!
+//! The per-encoding page cursors that drive these, a step at a time, are in
+//! `column/page/values/`.
 
 pub(super) mod blocks;
 pub(super) mod byte_array;
 pub(super) mod convert;
-pub(super) mod cursors;
 pub(super) mod dictionary;
+
+use std::ops::Range;
 
 use byte_array::ByteArrayDecoded;
 
+use super::output::AncestorValidity;
 use crate::encoding::delta_binary_packed::DeltaDecoder;
+use crate::encoding::plain::{plain_bits_start, plain_fixed_range};
 use crate::encoding::{
     DeltaValuesError, ValueWidth, WIDTH_EIGHT, WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWELVE,
 };
@@ -246,7 +250,7 @@ pub(super) struct CodesDecode {
 }
 
 /// The caller's buffers for the rows of one decode step.
-pub(super) struct Target<'a> {
+pub(super) struct Target<'a, 'b> {
     /// For fixed-width values and codes, exactly the step's rows. For bits, whose rows
     /// share bytes, the whole bitmap through the step's last row, its rows from bit
     /// `bit_offset`. For byte arrays, all the room left for string bytes.
@@ -255,8 +259,12 @@ pub(super) struct Target<'a> {
     pub(super) offsets: &'a mut [u8],
     /// The validity bitmap of a nullable column.
     pub(super) validity: Option<&'a mut [u8]>,
-    /// The step's first row in the batch: the bit of `validity`, and for bits of
-    /// `values`, that holds it.
+    /// The validity bitmaps of the column's optional ancestors the caller asked for,
+    /// filled from the same definition levels as `validity`. Empty for a required column
+    /// and a dictionary page.
+    pub(super) ancestors: &'a mut [AncestorValidity<'b>],
+    /// The step's first row in the batch: the bit of `validity` and of every ancestor's
+    /// bitmap, and for bits of `values`, that holds it.
     pub(super) bit_offset: usize,
     /// For byte arrays, the offset the first byte of `values` has.
     pub(super) base_offset: u32,
@@ -293,7 +301,7 @@ impl Step {
 
 /// The dense (non-null) byte arrays one step decoded, with their ending offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DenseByteArrays {
+pub(super) struct DenseByteArrays {
     /// Values decoded, fewer than asked for only when the values buffer filled.
     count: u32,
     /// String bytes written.
@@ -306,7 +314,7 @@ impl DenseByteArrays {
     /// What a decoder `decoded`, with the hint for a values buffer it filled: the value
     /// bytes the page's unread values need, `value_size_left`, which is found only then,
     /// at least the next value's and at most an Arrow offset's reach.
-    fn new(
+    pub(super) fn new(
         decoded: ByteArrayDecoded,
         value_size_left: impl FnOnce() -> Result<u64, DecodeError>,
     ) -> Result<Self, DecodeError> {
@@ -402,6 +410,33 @@ pub(super) fn values_size_error(
     }
 }
 
+/// Advances `cursor` past `valid` one-bit values and returns the bit of `values`, the
+/// page's dense bits, that the first of them is at.
+#[inline]
+pub(super) fn advance_plain_bits(
+    cursor: &mut u32,
+    values: &[u8],
+    valid: u32,
+    page_value_count: u32,
+) -> Result<usize, DecodeError> {
+    plain_bits_start(cursor, values, valid)
+        .map_err(|size| values_size_error(page_value_count, size, values))
+}
+
+/// Advances `cursor` past `valid` fixed-width values and returns the bytes they take in
+/// `values`, the page's dense values.
+#[inline]
+pub(super) fn advance_plain_fixed_values(
+    cursor: &mut u32,
+    values: &[u8],
+    valid: u32,
+    value_width: ValueWidth,
+    page_value_count: u32,
+) -> Result<Range<usize>, DecodeError> {
+    plain_fixed_range(cursor, values, valid, value_width)
+        .map_err(|end| values_size_error(page_value_count, end, values))
+}
+
 /// The decode error for PLAIN byte arrays that end inside a value.
 pub(super) const fn truncated_byte_arrays(page_value_count: u32, values_size: u32) -> DecodeError {
     DecodeError::ValuesSize {
@@ -449,4 +484,199 @@ pub(super) fn check_delta_header_value_count(
         page_value_count,
         |value_count, read| DecodeError::Delta(DeltaError::ValueCount { value_count, read }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoding::WIDTH_FOUR;
+
+    #[test]
+    fn dictionary_codes_take_the_narrowest_width_that_holds_every_index() {
+        for (dict_len, code_width) in [
+            (0, CodeWidth::One),
+            (256, CodeWidth::One),
+            (257, CodeWidth::Two),
+            (65_536, CodeWidth::Two),
+            (65_537, CodeWidth::Four),
+            (u32::MAX, CodeWidth::Four),
+        ] {
+            assert_eq!(CodeWidth::for_dict_len(dict_len), code_width, "{dict_len}");
+        }
+        assert_eq!(CodeWidth::Two.bytes(), 2);
+    }
+
+    #[test]
+    fn a_value_form_knows_its_stored_and_output_widths() {
+        for (precision, width) in [
+            (-1, None),
+            (0, None),
+            (1, Some(DecimalWidth::Sixteen)),
+            (38, Some(DecimalWidth::Sixteen)),
+            (39, Some(DecimalWidth::ThirtyTwo)),
+            (76, Some(DecimalWidth::ThirtyTwo)),
+            (77, None),
+        ] {
+            assert_eq!(DecimalWidth::for_precision(precision), width, "{precision}");
+        }
+        let width_five = ValueWidth::new(5).unwrap();
+        let fixed_decimal = Conversion::DecimalFromFixed {
+            stored_width: width_five,
+            output: DecimalWidth::Sixteen,
+        };
+        let byte_array_decimal = Conversion::DecimalFromByteArray {
+            output: DecimalWidth::ThirtyTwo,
+        };
+        for (conversion, stored_form, output_width) in [
+            (
+                Conversion::Int96ToNanoseconds,
+                StoredForm::Fixed(WIDTH_TWELVE),
+                WIDTH_EIGHT,
+            ),
+            (fixed_decimal, StoredForm::Fixed(width_five), WIDTH_SIXTEEN),
+            (byte_array_decimal, StoredForm::ByteArray, WIDTH_THIRTY_TWO),
+        ] {
+            assert_eq!(
+                ValueForm::Converted(conversion).stored_form(),
+                stored_form,
+                "{conversion:?}"
+            );
+            assert_eq!(conversion.output_width(), output_width, "{conversion:?}");
+            // Every conversion's output is fixed-width, and never text.
+            assert_eq!(
+                ValuesDecode::new(ValueForm::Converted(conversion), true),
+                ValuesDecode::Converted(conversion)
+            );
+        }
+        for stored_form in [StoredForm::Fixed(WIDTH_FOUR), StoredForm::Bits] {
+            assert_eq!(ValueForm::AsStored(stored_form).stored_form(), stored_form);
+        }
+        assert_eq!(
+            ValuesDecode::new(ValueForm::AsStored(StoredForm::ByteArray), true),
+            ValuesDecode::ByteArray {
+                validate_utf8: true
+            }
+        );
+        assert!(!StoredForm::Bits.allows_dictionary());
+        assert!(StoredForm::ByteArray.allows_dictionary());
+        // A PLAIN cursor counts values, bits, or bytes, by the stored form.
+        assert_eq!(StoredForm::Fixed(WIDTH_TWELVE).plain_size_read(3), 36);
+        assert_eq!(StoredForm::Bits.plain_size_read(9), 2);
+        assert_eq!(StoredForm::ByteArray.plain_size_read(7), 7);
+        assert_eq!(
+            StoredForm::Fixed(WIDTH_THIRTY_TWO).plain_size_read(u32::MAX),
+            u64::from(u32::MAX) * 32
+        );
+    }
+
+    #[test]
+    fn a_stream_header_s_value_count_is_held_to_the_page_s_levels() {
+        let check = |value_count, page_values| {
+            check_header_value_count(value_count, page_values, 8, |value_count, read| {
+                DecodeError::ValuesSize {
+                    values: value_count,
+                    expected: u64::from(read),
+                    found: 0,
+                }
+            })
+        };
+        let error = |value_count, read| {
+            Err(DecodeError::ValuesSize {
+                values: value_count,
+                expected: read,
+                found: 0,
+            })
+        };
+        assert_eq!(check(8, PageValues::All), Ok(()));
+        assert_eq!(check(7, PageValues::All), error(7, 8));
+        assert_eq!(check(0, PageValues::None), Ok(()));
+        assert_eq!(check(1, PageValues::None), error(1, 0));
+        // Mixed levels give a count of values only once they are read: at most a row each.
+        for page_values in [PageValues::Some, PageValues::SomeOrNone] {
+            assert_eq!(check(0, page_values), Ok(()));
+            assert_eq!(check(8, page_values), Ok(()));
+            assert_eq!(check(9, page_values), error(9, 8));
+        }
+    }
+
+    #[test]
+    fn a_full_values_buffer_asks_for_what_the_page_has_left() {
+        let decoded = |next_value_size| ByteArrayDecoded {
+            rows: 3,
+            src_consumed: 20,
+            dst_written: 10,
+            next_value_size,
+        };
+        let dense = DenseByteArrays::new(decoded(None), || panic!("not full")).unwrap();
+        assert_eq!(
+            dense,
+            DenseByteArrays {
+                count: 3,
+                bytes_written: 10,
+                output_full_needed: None,
+            }
+        );
+        let needed = |next_value_size, value_size_left| {
+            DenseByteArrays::new(decoded(Some(next_value_size)), || Ok(value_size_left))
+                .map(|full| full.output_full_needed)
+        };
+        assert_eq!(needed(5, 100), Ok(Some(100)));
+        // At least the value that did not fit, at most an Arrow offset's reach.
+        assert_eq!(needed(500, 100), Ok(Some(500)));
+        let offset_max = i32::MAX.cast_unsigned();
+        assert_eq!(needed(5, u64::MAX), Ok(Some(offset_max)));
+        assert_eq!(needed(u32::MAX, 0), Ok(Some(offset_max)));
+        assert_eq!(
+            DenseByteArrays::new(decoded(Some(5)), || Err(DecodeError::InvalidUtf8)),
+            Err(DecodeError::InvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn plain_advances_report_the_size_the_page_lacks() {
+        let values = [0_u8; 8];
+        let mut cursor = 0;
+        assert_eq!(
+            advance_plain_fixed_values(&mut cursor, &values, 2, WIDTH_FOUR, 5),
+            Ok(0..8)
+        );
+        assert_eq!(cursor, 2);
+        assert_eq!(
+            advance_plain_fixed_values(&mut cursor, &values, 1, WIDTH_FOUR, 5),
+            Err(DecodeError::ValuesSize {
+                values: 5,
+                expected: 12,
+                found: 8,
+            })
+        );
+        let bits = [0xFF_u8];
+        let mut bit_cursor = 0;
+        assert_eq!(advance_plain_bits(&mut bit_cursor, &bits, 3, 9), Ok(0));
+        assert_eq!(advance_plain_bits(&mut bit_cursor, &bits, 5, 9), Ok(3));
+        assert_eq!(
+            advance_plain_bits(&mut bit_cursor, &bits, 1, 9),
+            Err(DecodeError::ValuesSize {
+                values: 9,
+                expected: 2,
+                found: 1,
+            })
+        );
+        assert_eq!(
+            truncated_byte_arrays(3, 10),
+            DecodeError::ValuesSize {
+                values: 3,
+                expected: 11,
+                found: 10,
+            }
+        );
+        assert_eq!(check_values_read(8, &values, 2), Ok(()));
+        assert_eq!(
+            check_values_read(6, &values, 2),
+            Err(DecodeError::ValuesSize {
+                values: 2,
+                expected: 6,
+                found: 8,
+            })
+        );
+    }
 }

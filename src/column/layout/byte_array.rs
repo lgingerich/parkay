@@ -24,11 +24,11 @@ const DELTA_LENGTH_OFFSET_BLOCK_COUNT: usize = 1024;
 /// The caller's buffers dense byte arrays are decoded into, as Arrow lays them out: the
 /// values' bytes back to back, and each value's ending offset.
 #[derive(Debug)]
-pub(super) struct ByteArrayOutput<'a> {
+pub(in crate::column) struct ByteArrayOutput<'a> {
     /// All the room left for value bytes.
     pub(super) values: &'a mut [u8],
     /// Four bytes a value to decode: its ending offset, a 32-bit little-endian integer.
-    pub(super) offsets: &'a mut [u8],
+    pub(in crate::column) offsets: &'a mut [u8],
     /// The offset the first byte of `values` has.
     pub(super) base_offset: u32,
 }
@@ -36,12 +36,12 @@ pub(super) struct ByteArrayOutput<'a> {
 /// Outcome of decoding byte arrays (PLAIN, `DELTA_LENGTH_BYTE_ARRAY`, or
 /// `DELTA_BYTE_ARRAY`) into a [`ByteArrayOutput`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ByteArrayDecoded {
+pub(in crate::column) struct ByteArrayDecoded {
     /// Values written into the output's offsets.
-    pub(super) rows: u32,
+    pub(in crate::column) rows: u32,
     /// Bytes read from the input: PLAIN length prefixes and value bytes, or the value
     /// bytes or suffixes of a delta encoding.
-    pub(super) src_consumed: u32,
+    pub(in crate::column) src_consumed: u32,
     /// Value bytes written into the output's values.
     pub(super) dst_written: u32,
     /// When decoding stopped early because the next value did not fit in the output's
@@ -75,9 +75,9 @@ pub(super) fn byte_array_output_rows(output: &ByteArrayOutput<'_>) -> usize {
 /// UTF-8 when `validate_utf8` asks, for every encoding here (a dictionary's entries are
 /// validated once, when it is loaded). The offsets are then spread over the null rows in
 /// place.
-pub(super) fn decode_byte_array_rows(
+pub(in crate::column) fn decode_byte_array_rows(
     row_validity: RowValidity<'_>,
-    target: Target<'_>,
+    target: Target<'_, '_>,
     validate_utf8: bool,
     decode_dense: impl FnOnce(ByteArrayOutput<'_>) -> Result<DenseByteArrays, DecodeError>,
 ) -> Result<Step, DecodeError> {
@@ -137,7 +137,7 @@ pub(super) fn decode_byte_array_rows(
 /// # Panics
 ///
 /// Panics if `output` is not one a decoder can be handed (`byte_array_output_rows`).
-pub(super) fn decode_plain_byte_arrays(
+pub(in crate::column) fn decode_plain_byte_arrays(
     src: &[u8],
     output: ByteArrayOutput<'_>,
 ) -> Result<ByteArrayDecoded, ByteArrayTruncated> {
@@ -282,7 +282,7 @@ fn decode_const_len_blocks<const COPY_W: usize>(
 /// Kept out of line: when inlined into [`decode_byte_array_rows`], LLVM reassociates the
 /// 8-lane tree prefix sum into a serial 8-add chain (+14% on short-string reads).
 #[inline(never)]
-pub(super) fn decode_delta_length_byte_arrays(
+pub(in crate::column) fn decode_delta_length_byte_arrays(
     decoder: &mut DeltaLengthByteArrayDecoder,
     section: &[u8],
     output: ByteArrayOutput<'_>,
@@ -415,7 +415,7 @@ struct DeltaByteArrayRebuild<'a> {
 ///
 /// Stops before the value that does not fit in `output.values`, at which the next call
 /// resumes, and reports its length in [`ByteArrayDecoded::next_value_size`].
-pub(super) fn decode_delta_byte_arrays(
+pub(in crate::column) fn decode_delta_byte_arrays(
     decoder: &mut DeltaByteArrayDecoder,
     section: &[u8],
     previous: &mut Vec<u8>,

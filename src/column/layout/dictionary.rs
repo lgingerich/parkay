@@ -434,7 +434,7 @@ pub(in crate::column) fn decode_dictionary_step(
     dictionary: &DictionaryBuffer,
     output: DictionaryOutput,
     row_validity: RowValidity<'_>,
-    target: Target<'_>,
+    target: Target<'_, '_>,
 ) -> Result<Step, DecodeError> {
     let row_count = target.row_count;
     let valid_count = row_validity.valid_count(row_count);

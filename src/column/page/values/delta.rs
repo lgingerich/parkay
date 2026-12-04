@@ -1,0 +1,411 @@
+//! The delta encodings: `DELTA_BINARY_PACKED` integers, `DELTA_LENGTH_BYTE_ARRAY` byte
+//! arrays after a stream of their lengths, and `DELTA_BYTE_ARRAY` prefix-encoded byte
+//! arrays.
+
+use crate::column::layout::blocks::decode_nullable_fixed_blocks;
+use crate::column::layout::byte_array::{
+    decode_byte_array_rows, decode_delta_byte_arrays, decode_delta_length_byte_arrays,
+};
+use crate::column::layout::convert::{
+    decode_converted_rows, decode_delta_byte_array_decimals_128,
+    decode_delta_byte_array_decimals_256, decode_delta_length_decimals_128,
+    decode_delta_length_decimals_256,
+};
+use crate::column::layout::{
+    DecimalWidth, DenseByteArrays, PageValues, RowValidity, Step, Target,
+    check_delta_header_value_count, check_values_read, values_size_error,
+};
+use crate::encoding::delta_binary_packed::{DeltaDecoder, DeltaValueType};
+use crate::encoding::delta_byte_array::DeltaByteArrayDecoder;
+use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
+use crate::encoding::{DeltaValuesError, ValueWidth};
+use crate::errors::{DecodeError, DeltaError};
+use crate::primitives::spread_values_width_in_place;
+
+/// Where a `DELTA_BINARY_PACKED` page's reads are in its values section: the stream's
+/// decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::column::page) struct DeltaCursor {
+    decoder: DeltaDecoder,
+}
+
+impl DeltaCursor {
+    /// A cursor at the first value of `stream`, the values section of a page of
+    /// `page_value_count` rows holding `page_values`, whose header is checked here, and its
+    /// value count against what the levels tell of the page's values.
+    ///
+    /// The stream of a page of nothing but nulls holds no values, and may be empty.
+    pub(super) fn begin(
+        stream: &[u8],
+        value_type: DeltaValueType,
+        page_values: PageValues,
+        page_value_count: u32,
+    ) -> Result<Self, DecodeError> {
+        let decoder = DeltaDecoder::new(stream, value_type)?;
+        check_delta_header_value_count(&decoder, page_values, page_value_count)?;
+        Ok(Self { decoder })
+    }
+
+    /// Passes over `valid_count` values of `stream`, the page's values section.
+    pub(super) fn skip(&mut self, stream: &[u8], valid_count: u32) -> Result<(), DecodeError> {
+        self.decoder.skip(stream, valid_count)?;
+        Ok(())
+    }
+
+    /// Checks, at the page's last row, that its rows read every value of `stream`, the
+    /// values section of a page of `page_value_count` rows, and that no bytes follow the
+    /// stream's last miniblock.
+    ///
+    /// A stream whose last miniblock is cut short at the section's end is accepted, as
+    /// arrow-rs and Arrow C++ accept it, once every value's bits were found in it.
+    pub(super) fn check_page_end(
+        self,
+        stream: &[u8],
+        page_value_count: u32,
+    ) -> Result<(), DecodeError> {
+        self.decoder.check_values_read()?;
+        let size_read = self.decoder.size_read();
+        if size_read < stream.len() as u64 {
+            return Err(values_size_error(page_value_count, size_read, stream));
+        }
+        Ok(())
+    }
+
+    /// Decodes one step's rows from `stream`, the page's values section, into `target`,
+    /// whose values hold exactly the step's rows as they are stored, and moves past the
+    /// step's values.
+    pub(super) fn decode_step(
+        &mut self,
+        stream: &[u8],
+        row_validity: RowValidity<'_>,
+        target: Target<'_, '_>,
+    ) -> Result<Step, DecodeError> {
+        let row_count = target.row_count;
+        let dst = target.values;
+        debug_assert_eq!(
+            dst.len(),
+            row_count as usize * self.decoder.value_type().value_size()
+        );
+        match self.decoder.value_type() {
+            DeltaValueType::Int32 => {
+                decode_nullable_fixed_blocks::<4, DeltaError>(row_validity, dst, |dense| {
+                    self.decoder.decode(stream, dense)
+                })?;
+            }
+            DeltaValueType::Int64 => {
+                decode_nullable_fixed_blocks::<8, DeltaError>(row_validity, dst, |dense| {
+                    self.decoder.decode(stream, dense)
+                })?;
+            }
+        }
+        let valid_count = row_validity.valid_count(row_count);
+        Ok(Step::whole(row_count, valid_count, dst.len()))
+    }
+}
+
+/// What a `DELTA_LENGTH_BYTE_ARRAY` page decodes to, settled when its header is parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::column) enum DeltaLengthValues {
+    /// Variable-width byte arrays (Arrow `Binary` or `Utf8`).
+    ByteArray { validate_utf8: bool },
+    /// Big-endian two's-complement decimals in a `BYTE_ARRAY`, converted to 16- or
+    /// 32-byte little-endian integers.
+    Decimal(DecimalWidth),
+}
+
+/// Where a `DELTA_LENGTH_BYTE_ARRAY` page's reads are in its values section, and what
+/// they decode to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::column::page) struct DeltaLengthCursor {
+    decoder: DeltaLengthByteArrayDecoder,
+    values: DeltaLengthValues,
+}
+
+impl DeltaLengthCursor {
+    /// A cursor at the first value of `section`, the values section of a page of
+    /// `page_value_count` rows holding `page_values`, that decodes to `values`. The lengths
+    /// header's value count is checked against what the levels tell of the page's values.
+    ///
+    /// The section of a page of nothing but nulls holds no values, and may be empty.
+    pub(super) fn begin(
+        section: &[u8],
+        values: DeltaLengthValues,
+        page_values: PageValues,
+        page_value_count: u32,
+    ) -> Result<Self, DecodeError> {
+        let decoder = DeltaLengthByteArrayDecoder::new(section)?;
+        check_delta_header_value_count(decoder.lengths(), page_values, page_value_count)?;
+        Ok(Self { decoder, values })
+    }
+
+    /// Passes over `valid_count` values of `section` without reading their bytes.
+    pub(super) fn skip(&mut self, section: &[u8], valid_count: u32) -> Result<(), DecodeError> {
+        self.decoder.skip(section, valid_count)?;
+        Ok(())
+    }
+
+    /// Checks, at the page's last row, that its rows read every length and every value
+    /// byte of `section`, the values section of a page of `page_value_count` rows.
+    pub(super) fn check_page_end(
+        self,
+        section: &[u8],
+        page_value_count: u32,
+    ) -> Result<(), DecodeError> {
+        self.decoder.lengths().check_values_read()?;
+        let size_read = u64::from(self.decoder.size_read());
+        check_values_read(size_read, section, page_value_count)
+    }
+
+    /// Decodes one step's rows from `section` into `target`, and moves past their values.
+    pub(super) fn decode_step(
+        &mut self,
+        section: &[u8],
+        row_validity: RowValidity<'_>,
+        target: Target<'_, '_>,
+    ) -> Result<Step, DecodeError> {
+        match self.values {
+            DeltaLengthValues::ByteArray { validate_utf8 } => {
+                decode_byte_array_rows(row_validity, target, validate_utf8, |output| {
+                    let decoded =
+                        decode_delta_length_byte_arrays(&mut self.decoder, section, output)?;
+                    // Every value's bytes are in the section, back to back.
+                    DenseByteArrays::new(decoded, || Ok(self.decoder.value_size_left(section)))
+                })
+            }
+            DeltaLengthValues::Decimal(output) => {
+                let row_count = target.row_count;
+                let dst = target.values;
+                decode_converted_rows(
+                    output.value_width(),
+                    row_validity,
+                    dst,
+                    |dense| match output {
+                        DecimalWidth::Sixteen => {
+                            decode_delta_length_decimals_128(&mut self.decoder, section, dense)
+                        }
+                        DecimalWidth::ThirtyTwo => {
+                            decode_delta_length_decimals_256(&mut self.decoder, section, dense)
+                        }
+                    },
+                )?;
+                let valid_count = row_validity.valid_count(row_count);
+                Ok(Step::whole(row_count, valid_count, dst.len()))
+            }
+        }
+    }
+}
+
+/// What a `DELTA_BYTE_ARRAY` page decodes to, settled when its header is parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::column) enum DeltaByteArrayValues {
+    /// Variable-width byte arrays (Arrow `Binary` or `Utf8`).
+    ByteArray { validate_utf8: bool },
+    /// Fixed-width byte arrays (`FIXED_LEN_BYTE_ARRAY(W)`), written as stored.
+    Fixed(ValueWidth),
+    /// Big-endian two's-complement decimals in a `BYTE_ARRAY`, converted to 16- or
+    /// 32-byte little-endian integers.
+    DecimalFromByteArray(DecimalWidth),
+    /// Big-endian two's-complement decimals in a `FIXED_LEN_BYTE_ARRAY(stored_width)`,
+    /// converted to 16- or 32-byte little-endian integers.
+    DecimalFromFixed {
+        stored_width: ValueWidth,
+        output: DecimalWidth,
+    },
+}
+
+impl DeltaByteArrayValues {
+    /// The width every value must have, or `None` for a `BYTE_ARRAY`'s.
+    const fn fixed_width(self) -> Option<u32> {
+        match self {
+            Self::Fixed(width)
+            | Self::DecimalFromFixed {
+                stored_width: width,
+                ..
+            } => Some(width.bytes()),
+            Self::ByteArray { .. } | Self::DecimalFromByteArray(_) => None,
+        }
+    }
+}
+
+/// The reader's state for its `DELTA_BYTE_ARRAY` pages: the decoder of the page it is in,
+/// and the value before its next.
+///
+/// Held by the reader, not the page: a page's two length streams would take `ActivePage`
+/// past its size budget.
+#[derive(Debug, Default)]
+pub(in crate::column) struct DeltaByteArrayState {
+    decoder: DeltaByteArrayDecoder,
+    /// The last value read or skipped in the page, empty before its first. Reused from
+    /// page to page, so it allocates only for a value longer than any before.
+    previous: Vec<u8>,
+}
+
+impl DeltaByteArrayState {
+    /// Starts a page at the first value of `section`, the values section of a page of
+    /// `page_value_count` rows holding `page_values`. Both length headers' value counts are
+    /// checked: against each other, and against what the levels tell of the page's
+    /// values.
+    ///
+    /// The section of a page of nothing but nulls holds no values, and may be empty.
+    pub(super) fn begin(
+        &mut self,
+        section: &[u8],
+        page_values: PageValues,
+        page_value_count: u32,
+    ) -> Result<(), DecodeError> {
+        let decoder = DeltaByteArrayDecoder::new(section)?;
+        check_delta_header_value_count(decoder.prefix_lengths(), page_values, page_value_count)?;
+        self.decoder = decoder;
+        self.previous.clear();
+        Ok(())
+    }
+
+    /// Passes over `valid_count` values of `section`, which decode to `values`, without
+    /// writing them.
+    pub(super) fn skip(
+        &mut self,
+        section: &[u8],
+        values: DeltaByteArrayValues,
+        valid_count: u32,
+    ) -> Result<(), DecodeError> {
+        let fixed_width = values.fixed_width();
+        self.decoder
+            .skip(section, &mut self.previous, fixed_width, valid_count)?;
+        Ok(())
+    }
+
+    /// Checks, at the page's last row, that its rows read every length and every suffix
+    /// byte of `section`, the values section of a page of `page_value_count` rows.
+    pub(super) fn check_page_end(
+        &self,
+        section: &[u8],
+        page_value_count: u32,
+    ) -> Result<(), DecodeError> {
+        // The suffix lengths are read with the prefix lengths, a value at a time, and
+        // their counts are the same.
+        self.decoder.prefix_lengths().check_values_read()?;
+        let size_read = u64::from(self.decoder.size_read());
+        check_values_read(size_read, section, page_value_count)
+    }
+
+    /// Decodes one step's rows from `section`, whose values decode to `values`, into
+    /// `target`, and moves past their values.
+    pub(super) fn decode_step(
+        &mut self,
+        section: &[u8],
+        values: DeltaByteArrayValues,
+        row_validity: RowValidity<'_>,
+        target: Target<'_, '_>,
+    ) -> Result<Step, DecodeError> {
+        match values {
+            DeltaByteArrayValues::ByteArray { validate_utf8 } => {
+                decode_byte_array_rows(row_validity, target, validate_utf8, |output| {
+                    let decoded = decode_delta_byte_arrays(
+                        &mut self.decoder,
+                        section,
+                        &mut self.previous,
+                        output,
+                    )?;
+                    // A value's prefix is not among the bytes left in the section, so a
+                    // full buffer decodes the prefix lengths left to say what the page
+                    // needs.
+                    DenseByteArrays::new(decoded, || Ok(self.decoder.value_size_left(section)?))
+                })
+            }
+            DeltaByteArrayValues::Fixed(value_width) => {
+                let row_count = target.row_count;
+                let dst = target.values;
+                self.decode_fixed_rows(section, value_width, row_validity, dst)?;
+                let valid_count = row_validity.valid_count(row_count);
+                Ok(Step::whole(row_count, valid_count, dst.len()))
+            }
+            DeltaByteArrayValues::DecimalFromByteArray(output) => {
+                self.decode_decimal_step(section, output, None, row_validity, target)
+            }
+            DeltaByteArrayValues::DecimalFromFixed {
+                stored_width,
+                output,
+            } => {
+                let fixed_width = Some(stored_width.bytes());
+                self.decode_decimal_step(section, output, fixed_width, row_validity, target)
+            }
+        }
+    }
+
+    /// Decodes one step of `FIXED_LEN_BYTE_ARRAY(value_width)` rows into `dst`. Rows with
+    /// nulls have their values decoded at the tail of `dst`, then spread forward over the
+    /// rows in place, a copy per run of valid rows; 16-byte rows (UUIDs, decimals) a block
+    /// at a time onto the stack and spread a row at a time from a table. Spreading them in
+    /// place, with the kernel's 16-byte blend also taken out, measured 56.5% slower on
+    /// `flba16_delta_prefix_nullable_half` (`docs/perf/column-read.md`). No other width
+    /// was measured.
+    fn decode_fixed_rows(
+        &mut self,
+        section: &[u8],
+        value_width: ValueWidth,
+        row_validity: RowValidity<'_>,
+        dst: &mut [u8],
+    ) -> Result<(), DecodeError> {
+        let width = value_width.bytes_usize();
+        if width == 16 {
+            decode_nullable_fixed_blocks::<16, DeltaValuesError>(row_validity, dst, |dense| {
+                self.decoder
+                    .decode_fixed(section, &mut self.previous, 16, dense)
+            })?;
+            return Ok(());
+        }
+        match row_validity {
+            RowValidity::AllValid => {
+                self.decoder
+                    .decode_fixed(section, &mut self.previous, width, dst)?;
+            }
+            RowValidity::AllNull => {}
+            RowValidity::Mixed(window) => {
+                let dense_start = dst.len() - window.ones_count as usize * width;
+                let dense = &mut dst[dense_start..];
+                self.decoder
+                    .decode_fixed(section, &mut self.previous, width, dense)?;
+                spread_values_width_in_place(dst, window, width);
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes one step of decimals, of a `BYTE_ARRAY` (`fixed_width` `None`) or a
+    /// `FIXED_LEN_BYTE_ARRAY` of `fixed_width` bytes, into `target` as `output` integers.
+    fn decode_decimal_step(
+        &mut self,
+        section: &[u8],
+        output: DecimalWidth,
+        fixed_width: Option<u32>,
+        row_validity: RowValidity<'_>,
+        target: Target<'_, '_>,
+    ) -> Result<Step, DecodeError> {
+        let row_count = target.row_count;
+        let dst = target.values;
+        let previous = &mut self.previous;
+        decode_converted_rows(
+            output.value_width(),
+            row_validity,
+            dst,
+            |dense| match output {
+                DecimalWidth::Sixteen => decode_delta_byte_array_decimals_128(
+                    &mut self.decoder,
+                    section,
+                    previous,
+                    fixed_width,
+                    dense,
+                ),
+                DecimalWidth::ThirtyTwo => decode_delta_byte_array_decimals_256(
+                    &mut self.decoder,
+                    section,
+                    previous,
+                    fixed_width,
+                    dense,
+                ),
+            },
+        )?;
+        let valid_count = row_validity.valid_count(row_count);
+        Ok(Step::whole(row_count, valid_count, dst.len()))
+    }
+}

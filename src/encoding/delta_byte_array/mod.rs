@@ -6,8 +6,8 @@
 //! `suffix[i]`. Lengths are decoded in 512-value stack blocks; callers own the `previous`
 //! buffer across steps.
 //!
-//! Arrow-layout materialization (`BYTE_ARRAY` 32-bit offsets, decimal conversions, and
-//! per-page cursors) lives in `column::layout`.
+//! Arrow-layout materialization (`BYTE_ARRAY` 32-bit offsets and decimal conversions)
+//! lives in `column::layout`, and the per-page state in `column::page::values`.
 
 use super::delta_binary_packed::{DeltaDecoder, DeltaValueType};
 use super::{DeltaValuesError, first_negative_length, sum_lengths};

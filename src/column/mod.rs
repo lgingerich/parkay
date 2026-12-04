@@ -7,12 +7,13 @@
 //!
 //! - `chunk.rs`: [`Chunk`], [`ValuesLayout`], and once-per-chunk stored/output form selection.
 //! - `layout/`: Arrow physical-layout adapters (`Target`, `Step`, byte-array offsets + UTF-8
-//!   validation, INT96/decimal conversions, dictionary buffers/gather, nullable block staging,
-//!   and per-encoding page cursors).
+//!   validation, INT96/decimal conversions, dictionary buffers/gather, nullable block staging).
 //! - `levels.rs`: page definition-level classification and leaf/ancestor validity bitmaps.
 //! - `options.rs`: [`ReadOptions`] (checksums, UTF-8 validation, dictionary codes).
 //! - `output.rs`: [`AncestorValidity`], [`ChunkBytes`], [`ColumnOutput`], [`Progress`], and [`Stopped`].
-//! - `page.rs`: page header validation, body prep, lazy dictionaries, levels, and dispatch.
+//! - `page/`: one page read a step at a time: header validation against the chunk
+//!   (`header.rs`), body preparation (`prepare.rs`), the per-encoding values cursors and
+//!   step dispatch (`values/`), and the active page with lazy dictionary loading (`mod.rs`).
 //! - `reader.rs`: [`ColumnReader`], chunk-level orchestration across pages.
 //!
 //! Errors live in [`crate::errors`] (re-exported below). Lower layers live in `page`,

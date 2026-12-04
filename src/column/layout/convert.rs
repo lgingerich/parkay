@@ -15,8 +15,9 @@
 //! [`super::dictionary`] and never come here.
 
 use super::blocks::decode_nullable_fixed_blocks;
-use super::cursors::advance_plain_fixed_values;
-use super::{Conversion, DecimalWidth, RowValidity, truncated_byte_arrays};
+use super::{
+    Conversion, DecimalWidth, RowValidity, advance_plain_fixed_values, truncated_byte_arrays,
+};
 use crate::encoding::byte_stream_split::decode_byte_stream_split_width;
 use crate::encoding::delta_byte_array::{
     DeltaByteArrayDecoder, LENGTH_BLOCK_COUNT as DELTA_BYTE_ARRAY_LENGTH_BLOCK_COUNT, LengthBlocks,
@@ -55,7 +56,7 @@ const DELTA_LENGTH_DECIMAL_BLOCK_COUNT: usize = 512;
 
 /// Decodes one step's PLAIN rows from `values`, the page's dense stored values, into
 /// `dst`, which holds exactly the step's rows of `conversion`'s output.
-pub(super) fn decode_plain_converted_rows(
+pub(in crate::column) fn decode_plain_converted_rows(
     cursor: &mut u32,
     values: &[u8],
     conversion: Conversion,
@@ -76,7 +77,7 @@ pub(super) fn decode_plain_converted_rows(
 /// Kept out of line: the block it spreads from is on the stack, and inlined into the
 /// per-step page read that frame would be carried by every other step too.
 #[inline(never)]
-pub(super) fn decode_converted_rows(
+pub(in crate::column) fn decode_converted_rows(
     output_width: ValueWidth,
     row_validity: RowValidity<'_>,
     dst: &mut [u8],
@@ -151,7 +152,7 @@ fn convert_plain_values(
 /// Decodes `BYTE_STREAM_SPLIT` decimals from value `start` of `streams`, `stored_width`
 /// bytes each, onto the stack a block at a time, and converts each block into `dst`,
 /// `output` bytes a value.
-pub(super) fn convert_split_decimals(
+pub(in crate::column) fn convert_split_decimals(
     streams: &[u8],
     stored_width: ValueWidth,
     start: usize,
@@ -175,7 +176,7 @@ pub(super) fn convert_split_decimals(
 /// Decodes the next `dst.len() / 16` `DELTA_LENGTH_BYTE_ARRAY` values of `section`,
 /// big-endian two's-complement decimals, into 16-byte little-endian integers
 /// (`Decimal128`).
-pub(super) fn decode_delta_length_decimals_128(
+pub(in crate::column) fn decode_delta_length_decimals_128(
     decoder: &mut DeltaLengthByteArrayDecoder,
     section: &[u8],
     dst: &mut [u8],
@@ -186,7 +187,7 @@ pub(super) fn decode_delta_length_decimals_128(
 /// Decodes the next `dst.len() / 32` `DELTA_LENGTH_BYTE_ARRAY` values of `section`,
 /// big-endian two's-complement decimals, into 32-byte little-endian integers
 /// (`Decimal256`).
-pub(super) fn decode_delta_length_decimals_256(
+pub(in crate::column) fn decode_delta_length_decimals_256(
     decoder: &mut DeltaLengthByteArrayDecoder,
     section: &[u8],
     dst: &mut [u8],
@@ -240,7 +241,7 @@ fn decode_delta_length_decimals<const SIZE: usize>(
 /// two's-complement decimals of a `BYTE_ARRAY` (`fixed_width` `None`) or a
 /// `FIXED_LEN_BYTE_ARRAY` of `fixed_width` bytes, into 16-byte little-endian integers
 /// (`Decimal128`), and leaves `previous` holding the last.
-pub(super) fn decode_delta_byte_array_decimals_128(
+pub(in crate::column) fn decode_delta_byte_array_decimals_128(
     decoder: &mut DeltaByteArrayDecoder,
     section: &[u8],
     previous: &mut Vec<u8>,
@@ -260,7 +261,7 @@ pub(super) fn decode_delta_byte_array_decimals_128(
 /// Decodes the next `dst.len() / 32` `DELTA_BYTE_ARRAY` values of `section` into 32-byte
 /// little-endian integers (`Decimal256`), as [`decode_delta_byte_array_decimals_128`] does
 /// into 16.
-pub(super) fn decode_delta_byte_array_decimals_256(
+pub(in crate::column) fn decode_delta_byte_array_decimals_256(
     decoder: &mut DeltaByteArrayDecoder,
     section: &[u8],
     previous: &mut Vec<u8>,

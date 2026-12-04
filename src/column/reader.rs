@@ -1,14 +1,13 @@
 //! [`ColumnReader`]: decoding one column chunk into the caller's buffers.
 
 use super::chunk::{Chunk, ValuesLayout};
-use super::layout::cursors::DeltaByteArrayState;
 use super::layout::dictionary::DictionaryBuffer;
 use super::layout::{CodeWidth, CodesDecode, Target, ValuesDecode};
 use super::options::ReadOptions;
-use super::output::{AncestorValidity, ChunkBytes, ColumnOutput, Progress, Stopped};
+use super::output::{ChunkBytes, ColumnOutput, Progress, Stopped};
 use super::page::{
-    ActivePage, ChunkShape, Decode, DictionaryState, PageEncoding, ParsedHeader, PrepareContext,
-    StoredBody, load_dictionary_page, parse_page_header,
+    ActivePage, ChunkShape, Decode, DeltaByteArrayState, DictionaryState, PageEncoding,
+    ParsedHeader, PrepareContext, StoredBody, load_dictionary_page, parse_page_header,
 };
 use crate::errors::ReadError;
 use crate::limits::Limits;
@@ -203,8 +202,9 @@ impl ColumnReader {
         // A dictionary page is a required PLAIN page of the column's values, so it is
         // read out as one, converted as any PLAIN page is.
         let row_count = page.rows_left();
-        let (target, ancestors) = batch_target(output, decode, 0, row_count)?;
-        debug_assert!(ancestors.is_empty());
+        // A dictionary has no levels, so `batch_target` turns away every ancestor.
+        let target = batch_target(output, decode, 0, row_count)?;
+        debug_assert!(target.ancestors.is_empty());
         let mut batch = Batch {
             rows: 0,
             nulls: 0,
@@ -219,14 +219,7 @@ impl ColumnReader {
                 scratch: &mut self.scratch,
                 delta_byte_array: &mut self.delta_byte_array,
             };
-            match page.read(
-                bytes,
-                &mut context,
-                decode,
-                target,
-                &mut [],
-                &self.dictionary,
-            )? {
+            match page.read(bytes, &mut context, decode, target, &self.dictionary)? {
                 Ok(step) => {
                     batch.rows = step.rows;
                     batch.values_size = step.bytes_written;
@@ -267,7 +260,7 @@ impl ColumnReader {
     /// When optional ancestor struct validity outputs are attached via
     /// [`ColumnOutput::with_ancestors`], every ancestor bitmap is filled in the same pass
     /// over definition levels, appending at `output.row_count()` and accumulating each
-    /// ancestor's [`null_count`](AncestorValidity::null_count). Every threshold must be
+    /// ancestor's [`null_count`](super::AncestorValidity::null_count). Every threshold must be
     /// in `1..=chunk.definition_level_max()`, and every bitmap must hold
     /// `output.row_count() + row_count` bits.
     ///
@@ -276,7 +269,7 @@ impl ColumnReader {
     /// Returns an error if [`read_dictionary`](Self::read_dictionary) has not finished in
     /// dictionary-codes mode, if `output` lacks required offsets or validity buffers or
     /// cannot hold the rows asked for (in which case nothing is read), if an attached
-    /// [`AncestorValidity`] has an out-of-range threshold
+    /// [`AncestorValidity`](super::AncestorValidity) has an out-of-range threshold
     /// ([`ReadError::InvalidAncestorThreshold`]) or an undersized bitmap
     /// ([`ReadError::AncestorValidityTooSmall`]), if a `BYTE_ARRAY` value contains
     /// invalid UTF-8 when [`ReadOptions::validate_utf8`] is enabled, if a `BYTE_ARRAY`
@@ -308,9 +301,8 @@ impl ColumnReader {
             values: shape.values_decode,
             codes: codes_decode,
         };
-        let (target, ancestors) =
-            batch_target(output, decode, shape.definition_level_max, row_count)?;
-        let batch = self.read_pages(bytes, codecs, shape, decode, target, ancestors)?;
+        let target = batch_target(output, decode, shape.definition_level_max, row_count)?;
+        let batch = self.read_pages(bytes, codecs, shape, decode, target)?;
         Ok(append_batch(output, shape.nullable(), &batch))
     }
 
@@ -323,8 +315,7 @@ impl ColumnReader {
         codecs: &mut Codecs,
         shape: ChunkShape,
         decode: Decode,
-        target: Target<'_>,
-        ancestors: &mut [AncestorValidity<'_>],
+        target: Target<'_, '_>,
     ) -> Result<Batch, ReadError> {
         // The same for every step, so it is found once.
         let values_layout = decode.values_layout();
@@ -332,6 +323,7 @@ impl ColumnReader {
             mut values,
             mut offsets,
             mut validity,
+            ancestors,
             bit_offset,
             mut base_offset,
             row_count,
@@ -383,21 +375,16 @@ impl ColumnReader {
                 values: &mut values[..step_values_size],
                 offsets: &mut offsets[..step_offsets_size],
                 validity: validity.as_deref_mut(),
+                ancestors: &mut *ancestors,
                 bit_offset: bit_offset + rows as usize,
                 base_offset,
                 row_count: wanted,
             };
-            let step = match page.read(
-                bytes,
-                &mut context,
-                decode,
-                step_target,
-                ancestors,
-                &self.dictionary,
-            )? {
-                Ok(step) => step,
-                Err(stop) => break stop,
-            };
+            let step =
+                match page.read(bytes, &mut context, decode, step_target, &self.dictionary)? {
+                    Ok(step) => step,
+                    Err(stop) => break stop,
+                };
             if page.rows_left() == 0 {
                 self.page = None;
             }
@@ -626,13 +613,14 @@ fn append_batch(output: &mut ColumnOutput<'_, '_>, nullable: bool, batch: &Batch
 }
 
 /// Checks that `output` (including any attached ancestors) can take `row_count` more rows
-/// of what `decode` writes, and returns the part of `output`'s buffers those rows go to.
+/// of what `decode` writes, and returns the part of `output`'s buffers those rows go to,
+/// its ancestors' bitmaps included.
 fn batch_target<'a, 'b>(
     output: &'a mut ColumnOutput<'_, 'b>,
     decode: Decode,
     definition_level_max: u8,
     row_count: u32,
-) -> Result<(Target<'a>, &'a mut [AncestorValidity<'b>]), ReadError> {
+) -> Result<Target<'a, 'b>, ReadError> {
     let nullable = definition_level_max > 0;
     if nullable && output.validity.is_none() {
         return Err(ReadError::ValidityMissing);
@@ -684,22 +672,20 @@ fn batch_target<'a, 'b>(
             });
         }
     }
-    Ok((
-        Target {
-            values,
-            offsets,
-            // A required column's validity is filled by `append_batch`.
-            validity: if nullable {
-                output.validity.as_deref_mut()
-            } else {
-                None
-            },
-            bit_offset: output.row_count as usize,
-            base_offset,
-            row_count,
+    Ok(Target {
+        values,
+        offsets,
+        // A required column's validity is filled by `append_batch`.
+        validity: if nullable {
+            output.validity.as_deref_mut()
+        } else {
+            None
         },
-        output.ancestors,
-    ))
+        ancestors: output.ancestors,
+        bit_offset: output.row_count as usize,
+        base_offset,
+        row_count,
+    })
 }
 
 /// Progress returned by `read` or `skip` before [`ColumnReader::begin`] has been called.
@@ -814,6 +800,7 @@ mod tests {
     use super::*;
     use crate::column::chunk::TypeEncodings;
     use crate::column::layout::{Conversion, DecimalWidth, StoredForm, ValueForm};
+    use crate::column::output::AncestorValidity;
     use crate::encoding::ValueWidth;
     use crate::encoding::delta_binary_packed::DeltaValueType;
     use crate::errors::{PageError, RleError};
