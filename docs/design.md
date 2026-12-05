@@ -106,7 +106,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | 3d | ALP *(done: [`columns.md`](subsystems/columns.md))* | ALP float encoding (`FLOAT`, `DOUBLE`), measured against `arrow-rs` 60.2.0 and the copy floor |
 | **4** | **Nested data** | |
 | 4a | Optional structs *(done: [`columns.md`](subsystems/columns.md))* | Definition levels above 1 without repetition, per-leaf ancestor thresholds to validity |
-| 4b | Repeated data | Repetition levels, bulk level-to-offset reconstruction, lists and maps including legacy list layouts, records spanning pages without an offset index. *(Small housekeeping alongside 4b: refresh stale `arrow-rs` column benchmark reference baselines and audit other hot stack staging buffers—e.g. `column/layout/blocks.rs` and delta 512-entry stack arrays—for Apple Silicon 16 KiB page-boundary cliffs like `IndexBuf` in `dictionary.rs`.)* |
+| 4b | Repeated data | Repetition levels, bulk level-to-offset reconstruction, lists and maps including legacy list layouts, records spanning pages without an offset index *(pre-4b housekeeping done: `arrow-rs` column reference baselines refreshed and hot stack staging buffers audited in [`docs/perf/column-read.md`](perf/column-read.md))* |
 | **5** | **Pruning & selection-aware decode** | |
 | 5a | Index decoding & pruning | Page index and Bloom filter decoding; row-group and page pruning under the statistics trust rules |
 | 5b | Selection-aware decode | Bitmask selection, per-page skip vs. decode-then-compact, predicates on codes/runs, record selection across pages |

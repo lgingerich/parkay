@@ -394,6 +394,6 @@ Once Phases 0–5 land, implementing Step 4b (repetition levels + list/map offse
 - **Layer 3 `column/levels.rs`** is now an isolated module dedicated to level interpretation, so adding repetition-level decoding and list/map offset emission alongside `PageLevels` and `AncestorValidity` stays cleanly separated from value encodings and page framing.
 - **Layer 3 `column/layout/`** cleanly encapsulates Arrow buffer materialization (values, validity, ancestors, and soon list/map 32-bit/64-bit offsets), while every Parquet value encoding remains untouched and unaware of nesting.
 
-**Optional small follow-ups to fold in before or alongside Step 4b:**
-- Refresh the stale `arrow-rs` column benchmark reference baselines (`cargo xtask bench --reference --bench column`) so live speedup ratios reflect the post-cleanup code.
-- Audit other hot stack staging buffers (such as `column/layout/blocks.rs` 16 KiB / 256 B buffers and the delta 512-entry stack arrays) for Apple Silicon 16 KiB OS page-boundary straddling like the `IndexBuf` fix in `column/layout/dictionary.rs`.
+**Pre-Step 4b housekeeping (completed 2026-12-04, see [`docs/perf/column-read.md`](perf/column-read.md)):**
+- ✅ Refreshed all 87 `arrow-rs` column benchmark entries (`cargo xtask bench --reference --bench column` -> `ref column: 280 current`, zero noisy/stale).
+- ✅ Audited all 11 fixed-size stack staging buffers across `src/` for Apple Silicon 16 KiB OS page-boundary cliffs: fixed confirmed +17–21% cliff on `src/encoding/byte_stream_split.rs` (`WordBlock`, `#[repr(align(1024))]`, + `#[inline(never)] fn decode_byte_stream_split_words`, eliminating `flba16_split/read` variance across `PAD`), empirically A/B tested and reverted `DenseBlock` (`#[repr(align(16384))]`) in `column/layout/blocks.rs` (net wash `-1.2%..+1.0%` at ~64 KiB probed frame cost), and verified the remaining audited staging buffers clean.

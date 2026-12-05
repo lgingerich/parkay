@@ -22,12 +22,21 @@ const WORD_BLOCK_VALUE_COUNT: usize = 64;
 /// The most 4-byte words a value of a constant width has (16 bytes).
 const WORD_COUNT_MAX: usize = 4;
 
+/// 1 KiB word staging block aligned to its own size so it never straddles an OS page
+/// boundary (4 KiB or 16 KiB), avoiding store-forwarding stalls between Stage 1
+/// byte-interleave stores and Stage 2 32-bit word loads on `W == 16`.
+#[repr(align(1024))]
+struct WordBlock([[[u8; 4]; WORD_BLOCK_VALUE_COUNT]; WORD_COUNT_MAX]);
+
+const _: () = assert!(size_of::<WordBlock>() == 1024);
+
 /// Decodes the `dst.len()` values from value `start` of `streams`, `W` streams of
 /// `streams.len() / W` bytes, into `dst`.
 ///
 /// One byte store a stream, which LLVM turns into interleaving stores on aarch64: `st2`
 /// and `st4` for `W` of 2 and 4, and table shuffles with `trn2` for 8. For 16 the same
-/// loop stays scalar, so it is decoded in two stages: its 4-byte words a block at a time
+/// loop stays scalar, so it is decoded in two stages in an out-of-line helper with a
+/// 1 KiB-aligned staging block ([`WordBlock`]): its 4-byte words a block at a time
 /// (`st4` of bytes), then the words interleaved (`st4` of 32-bit lanes). Measured on
 /// `flba16_split`: -73.8% against the run-time-width kernel. The same two stages for 8
 /// (`st2` of 32-bit lanes) were +118.9% slower than the shuffles on `double_split`, so 8
@@ -58,14 +67,25 @@ pub(crate) fn decode_byte_stream_split<const W: usize>(
         }
         return;
     }
+    decode_byte_stream_split_words(&lanes, dst);
+}
+
+/// Decodes constant widths wider than 8 bytes in two stages through a page-aligned
+/// [`WordBlock`] on the stack.
+///
+/// Kept out of line (`#[inline(never)]`) so stack realignment to 1,024 bytes stays isolated
+/// to this helper and cannot spill into `W <= 8` decoders, `decode_split_rows`, or
+/// `ActivePage::read`.
+#[inline(never)]
+fn decode_byte_stream_split_words<const W: usize>(lanes: &[&[u8]; W], dst: &mut [[u8; W]]) {
     assert!(W.is_multiple_of(4));
     let word_count = W / 4;
     assert!(word_count <= WORD_COUNT_MAX);
-    let mut words = [[[0_u8; 4]; WORD_BLOCK_VALUE_COUNT]; WORD_COUNT_MAX];
+    let mut words = WordBlock([[[0_u8; 4]; WORD_BLOCK_VALUE_COUNT]; WORD_COUNT_MAX]);
     for (block_index, block) in dst.chunks_mut(WORD_BLOCK_VALUE_COUNT).enumerate() {
         let block_start = block_index * WORD_BLOCK_VALUE_COUNT;
         let block_count = block.len();
-        for (word_index, block_words) in words[..word_count].iter_mut().enumerate() {
+        for (word_index, block_words) in words.0[..word_count].iter_mut().enumerate() {
             let word_lanes: [&[u8]; 4] = std::array::from_fn(|byte| {
                 &lanes[word_index * 4 + byte][block_start..block_start + block_count]
             });
@@ -76,7 +96,7 @@ pub(crate) fn decode_byte_stream_split<const W: usize>(
             }
         }
         for (index, value) in block.iter_mut().enumerate() {
-            for (word_index, block_words) in words[..word_count].iter().enumerate() {
+            for (word_index, block_words) in words.0[..word_count].iter().enumerate() {
                 value[word_index * 4..word_index * 4 + 4].copy_from_slice(&block_words[index]);
             }
         }

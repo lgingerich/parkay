@@ -1487,3 +1487,75 @@ Paired 6-round alternating runs (`step4a_opt_d2`, `step4a_opt_d3a`, `step4a_opt_
 *Note: on `int32_struct_d2/d3`, Parkay's `read` packs Arrow validity bitmaps and spreads dense values into Arrow row slots (and `read_1anc`/`read_2anc` additionally pack 1–2 ancestor struct validity bitmaps in the same pass); `arrow-rs`'s `read_records` benchmark reads dense values plus raw `i16` definition levels without building Arrow validity bitmaps. Even with that extra work, Parkay beats `arrow-rs` on every comparable workload (**1.02x to 1.29x**), and adding a second ancestor bitmap costs only **+0.44 ms** (+8%) on mixed and **+0.67 ms** (+9%) on mostly-valid.*
 
 - **Complexity cost:** net `src/` delta is +2,026 lines (`encoding/rle.rs` +1,250 including unit tests, `column/page.rs` +279, `primitives/bitmap.rs` +162, `column/reader.rs` +112, `primitives/bitpack.rs` +103, `column/output.rs` +80, `errors.rs` +31, `page/body.rs` +4, plus small wiring edits). `LevelRleDecoder` is 12 bytes (`Copy`), `PageLevels` is 16 bytes, and `ActivePage` remains `<= 184` bytes; zero allocations in steady state and zero `unsafe`.
+
+## Stack staging buffer alignment audit & reference baseline refresh (2026-12-04)
+
+Follow-up to Phase 5 of the architecture cleanup (`IndexBuf` in `src/column/layout/dictionary.rs`, where Criterion's `alloca` stack padding periodically placed a 2 KiB stack array across an Apple Silicon 16 KiB OS page boundary at +300–450 µs cost). We refreshed all stale `arrow-rs` column reference baselines and audited every fixed-size stack staging buffer across `src/` for 16 KiB page-boundary cliffs.
+
+### Audit inventory of fixed-size stack staging buffers (`src/`)
+
+All 11 fixed-size stack staging buffers on column decode paths (tested across stack-padding offsets via `PAD` against the pre-audit `9792c5053d` binary):
+
+| Location | Buffer & size | Current alignment | Stack-offset (`PAD`) sweep & `+16384` check | Verdict & action |
+|---|---|---|---|---|
+| `src/column/layout/dictionary.rs:38` | `IndexBuf` (`[u32; 512]`, 2,048 B) | `#[repr(align(2048))]` | `byte_array_dict_short/read_codes` at `PAD=0, 2048, 16384`: `743.7–753.8 µs` (`1.4%` total spread) | Verified flat control; unchanged |
+| `src/encoding/byte_stream_split.rs:64` | `words` -> `WordBlock` (`[[[u8; 4]; 64]; 4]`, 1,024 B) | `#[repr(align(1024))]` (added) | `flba16_split/read` jumped `+17–21%` (`4.519–4.692 ms` off-cliff vs `5.254–5.557 ms` at `PAD=13312/13824` and repeated at `PAD=29696 = 13312 + 16384`) | **Confirmed 16 KiB cliff; fixed with `WordBlock` + `#[inline(never)] fn decode_byte_stream_split_words`** |
+| `src/column/layout/blocks.rs:71` | `block` (`[u8; 16384]`, 16,384 B) | 8-byte aligned (`sp + 0x38`) | `float_split_nullable_half/read` varied `4.770–5.552 ms` without `+16384` repeatability; paired A/B with `DenseBlock` (`#[repr(align(16384))]`) mixed `-1.2%..+1.0%` and kept `5.2%` spread (`4.557–4.794 ms`) vs `5.4%` unaligned | **Reverted `DenseBlock`** (net wash, ~64 KiB guard-probed stack frame) |
+| `src/column/layout/blocks.rs:133` | `block` (`[u8; 256]`, 256 B) | Unaligned | `bool_rle_nullable_half/read`: `12.705–13.529 ms` at 1 KiB steps (non-periodic `12.731–12.934 ms`); 128 B fine sweep (`0..=16256`, `n=128`): `12.712–13.173 ms` (`+3.2%` max, 0 spikes > +5%) | Clean; unchanged |
+| `src/encoding/alp.rs:898` | `tile` (`[T::Int; 128]`, 512 B `f32` / 1,024 B `f64`) | `T::Int` (4 / 8 B) | `double_alp/read`: `1.876–1.985 ms` (0 spikes); `float_alp/read` 256 B fine sweep (`0..=16128`, `n=64`): `2.767–2.816 ms` (`+0.9%` max, 0 spikes > +5%) | Clean; unchanged |
+| `src/encoding/delta_binary_packed.rs:335,358` | `deltas` (`[T; 128]`, 512 B `i32` / 1,024 B `i64`) | `T` (4 / 8 B) | `int32_delta/read` `6.685–7.103 ms` (`6.690–6.843 ms` repeats); `int32_delta_sorted/read` 256 B sweep (0 spikes); `int64_delta_sorted/read` 512 B sweep (`2.604–2.664 ms` repeatable) | Clean; unchanged |
+| `src/encoding/delta_byte_array/mod.rs:133,244` | `LengthBlocks` (`[i32; 512] x 2`, 4,096 B) | 4-byte aligned | 2 KiB sweeps on `flba16_delta_prefix/read` (`10.131–10.528 ms`, `3.8%` spread) and `byte_array_delta_prefix_short/read` (`13.403–13.936 ms`, `3.9%` spread) | Clean; unchanged |
+| `src/encoding/delta_length_byte_array.rs:133`, `src/column/layout/convert.rs:214` | `lengths` (`[i32; 512]`, 2,048 B) | 4-byte aligned | `decimal_byte_array_delta_length/read`: `7.241–7.333 ms` (`1.3%` spread); `byte_array_delta_length_short/read_sparse`: `3.874–4.431 ms` across `+16384` (no periodicity) | Clean; unchanged |
+| `src/column/layout/dictionary.rs:220` | `FixedGather::<W>::DenseScratch` (`2/4/8 KiB`) | Aligned by `IndexBuf` | `int32_dict_nullable_half/read`: `7.028–7.313 ms` (`4.0%` spread); `decode_dict_fixed_rows` already 2 KiB-aligns `sp` via `IndexBuf` | Clean; unchanged |
+| `src/column/layout/convert.rs:166` | `convert_split_decimals` (`[u8; 4096]`, 4,096 B) | Unaligned | Cold/unbenchmarked fixed decimal split path | Left untouched |
+| `src/encoding/rle/byte.rs:209`, `bit_packed_msb.rs:101` | `symbols` (`[u8; 64]`, 64 B) | Unaligned | Unused on `d2`/`d3` structs (which decode via 2-bit bit-planes) | Left untouched |
+
+### `WordBlock` in `src/encoding/byte_stream_split.rs` (`flba16_split/read` 16 KiB cliff fix)
+
+- **Root cause:** On `W == 16`, `decode_byte_stream_split` Stages 1 and 2 write `[[[u8; 4]; 64]; 4]` (`1,024 B`) via `st4.16b` byte-interleave stores and immediately reload those 4 streams 256 B apart for Stage 2 32-bit word interleaving. With unaligned `sp` (`sub sp, sp, #0x450`), crossing a 16 KiB OS page boundary inside `words` caused repeatable **+17–21% (+750–800 µs)** store-forwarding stalls (the `bss-final` baseline in Step 3b above, at `5.331 ms`, was sitting on this cliff).
+- **Fix:** Wrapped `words` in `#[repr(align(1024))] struct WordBlock([[[u8; 4]; WORD_BLOCK_VALUE_COUNT]; WORD_COUNT_MAX]);` (`const _: () = assert!(size_of::<WordBlock>() == 1024);`) and factored the `W > 8` body into an out-of-line `#[inline(never)] fn decode_byte_stream_split_words`.
+- **Disassembly check (`nm` + `objdump`):** `decode_byte_stream_split_words::<16>` realigns `sp` once (`and sp, x9, #0xfffffffffffffc00`) and preserves all 5 NEON `st4` vector stores; `decode_byte_stream_split::<2/4/8/16>`, `SplitCursor::decode_step`, and `ActivePage::read` retain zero stack realignment.
+
+**Targeted & 1 KiB `PAD` repeatability on `column_flba16_split/read` (before vs. after `WordBlock`):**
+
+| `PAD` (mod 16 KiB) | Before (`9792c5053d`, unaligned) | After `WordBlock` | Change |
+|---|---|---|---|
+| `3072` (`3072`) | `4544.4 µs`, `4506.0 µs` | `4487.0 µs`, `4526.0 µs` | Flat (off-cliff control) |
+| `19456` (`3072`) | `4602.9 µs`, `4616.0 µs` | `4514.2 µs`, `4551.5 µs` | Flat (`+16384` control) |
+| `12800` (`12800`) | `4645.4 µs`, `4725.9 µs` | `4507.8 µs`, `4552.4 µs` | Cliff edge smoothed |
+| `13312` (`13312`) | `5259.9 µs`, `5334.4 µs` | `4509.3 µs`, `4512.1 µs` | **-14.3% to -15.4%** (cliff gone) |
+| `29696` (`13312`) | `5254.1 µs`, `5303.0 µs` | `4512.3 µs`, `4526.7 µs` | **-14.1% to -14.6%** (`+16384` repeat gone) |
+| `13824` (`13824`) | `5363.5 µs`, `5556.5 µs` | `4529.6 µs`, `4534.6 µs` | **-15.5% to -18.4%** (peak cliff gone) |
+| 16-pt sweep (`0..15360`, 1 KiB step) | `4.519–5.533 ms` (`21.8%` spread) | `4.496–4.596 ms` (`+1.7%` max over `4.517 ms` med) | Page-boundary cliff eliminated |
+
+**Paired 6-round A/B vs. `stack-audit-base` (`3cd1b9e9d9`, tree `aab2d2076c`), copied from `cargo xtask report stack-audit-split.a stack-audit-split.b`** (scan drift `<= 0.1%`; `arrow-rs` and `memcpy` floor from the fresh 2026-12-04 reference save):
+
+| Benchmark | `stack-audit-split.a` | `stack-audit-split.b` | Change | Verdict | `arrow-rs` | Speedup | `memcpy` floor |
+|---|---|---|---|---|---|---|---|
+| `column_double_split/read` | 2.634 ms ± 0.2% 23.73 GiB/s | 2.631 ms ± 0.2% 23.76 GiB/s | -0.1% | `~` | 3.704 ms | 1.41x | 887.56 µs |
+| `column_flba16_split/read` | 4.481 ms ± 0.2% 13.95 GiB/s | 4.488 ms ± 0.1% 13.93 GiB/s | +0.2% | `~` | 43.685 ms | 9.73x | 893.50 µs |
+| `column_flba2_split/read` | 1.893 ms ± 1.6% 33.02 GiB/s | 1.891 ms ± 0.8% 33.05 GiB/s | +0.1% | `~` | 202.922 ms | 107.31x | 861.73 µs |
+| `column_float_split/read` | 1.955 ms ± 1.7% 31.97 GiB/s | 1.951 ms ± 1.5% 32.04 GiB/s | -0.2% | `~` | 2.592 ms | 1.33x | 899.90 µs |
+
+- **Complexity cost:** +20 net lines in `src/encoding/byte_stream_split.rs` (`WordBlock` + `decode_byte_stream_split_words`), zero `unsafe`, zero heap allocations, and zero regression on `W <= 8` (`~`).
+
+### `DenseBlock` test in `src/column/layout/blocks.rs` (16 KiB alignment — **reverted**)
+
+Paired 6-round A/B batches testing `#[repr(align(16384))] struct DenseBlock([u8; DENSE_BLOCK_SIZE]);` against `stack-audit-after-split` (`9d0b336566`, tree `a759ea49aa`), copied from `cargo xtask report stack-audit-blocks-1.a stack-audit-blocks-1.b` and `stack-audit-blocks-2.a stack-audit-blocks-2.b` (scan drift `<= 0.1%`):
+
+| Benchmark | `stack-audit-after-split` | With `DenseBlock` | Change | Verdict | `arrow-rs` | Speedup | `memcpy` floor |
+|---|---|---|---|---|---|---|---|
+| `column_float_split_nullable_half/read` | 4.596 ms ± 0.4% 13.60 GiB/s | 4.555 ms ± 0.3% 13.72 GiB/s | -0.9% | faster | 4.509 ms | 0.99x | 898.42 µs |
+| `column_decimal16_nullable_half/read` | 4.489 ms ± 0.1% 13.92 GiB/s | 4.495 ms ± 0.2% 13.90 GiB/s | +0.2% | `~` | 24.632 ms | 5.48x | 886.59 µs |
+| `column_int96_nullable_half/read` | 3.174 ms ± 0.2% 19.69 GiB/s | 3.184 ms ± 0.1% 19.63 GiB/s | +0.3% | slower | 4.506 ms | 1.42x | 890.72 µs |
+| `column_double_alp_nullable_half/read` | 3.175 ms ± 0.2% 19.68 GiB/s | 3.166 ms ± 0.3% 19.74 GiB/s | -0.2% | `~` | 3.896 ms | 1.23x | 894.22 µs |
+| `column_flba16_delta_prefix_nullable_half/read` | 8.632 ms ± 0.1% 7.24 GiB/s | 8.528 ms ± 0.1% 7.33 GiB/s | -1.2% | faster | 98.247 ms | 11.52x | 899.06 µs |
+| `column_float_alp_nullable_half/read` | 5.518 ms ± 0.2% 11.33 GiB/s | 5.575 ms ± 0.1% 11.21 GiB/s | +1.0% | slower | 6.056 ms | 1.09x | 883.62 µs |
+| `column_int64_delta_nullable_half/read` | 3.397 ms ± 0.1% 18.40 GiB/s | 3.397 ms ± 0.2% 18.40 GiB/s | +0.1% | `~` | 4.551 ms | 1.34x | 891.07 µs |
+
+- **Why reverted:** Across the 7 `blocks.rs` workloads the result is a wash (`-1.2%`/`-0.9%` vs `+1.0%`/`+0.3%`), and a repeatability sweep across `PAD = 0, 4096, 8192, 10240, 16384` on `column_float_split_nullable_half/read` kept the same `~5%` placement spread (`4.557–4.794 ms`, `5.2%` spread with `DenseBlock` vs `4.601–4.849 ms`, `5.4%` unaligned). Disassembly of `decode_mixed_fixed_blocks::<4>` showed `#[repr(align(16384))]` forced a **~64 KiB (`0xf000 + 0xfa0`) stack frame with a 4 KiB guard-page probe loop** per call (`ActivePage::read` stayed untouched at `sub sp, sp, #0x260`). Reverted `src/column/layout/blocks.rs` to keep zero diff.
+
+### `arrow-rs` column reference refresh (`2026-12-04`)
+
+- Refreshed all 87 `column` entries (280 reference, decompression, scan, and `memcpy` floor benchmarks) sequentially across 13 batches under `9792c5053d` (`cargo xtask bench --reference --bench column`).
+- Verified `cargo xtask status`: `ref column: 280 current; saved 2026-12-04 15:14:21 to 2026-12-04 16:27:17` (`0` stale, `0` missing, `0` noisy, clearing the prior noisy ALP entries from `2026-12-02`). `ref meta` (`32 STALE`) and `ref thrift` (`32 STALE`) from `2026-11-23` remain out of scope.
