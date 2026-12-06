@@ -33,11 +33,11 @@ const ALP_EXPONENT_MAX_F32: u8 = 10;
 /// Maximum legal decimal exponent for `DOUBLE`.
 const ALP_EXPONENT_MAX_F64: u8 = 18;
 /// Byte length of per-vector `AlpInfo` (`exponent`, `factor`, `num_exceptions`).
-const ALP_INFO_SIZE: usize = 4;
+const ALP_INFO_SIZE: u32 = 4;
 /// Byte length of a `FLOAT` vector header (`AlpInfo` + `i32` FOR + `bit_width`).
-const FLOAT_VECTOR_HEADER_SIZE: usize = ALP_INFO_SIZE + 4 + 1;
+const FLOAT_VECTOR_HEADER_SIZE: u32 = ALP_INFO_SIZE + 4 + 1;
 /// Byte length of a `DOUBLE` vector header (`AlpInfo` + `i64` FOR + `bit_width`).
-const DOUBLE_VECTOR_HEADER_SIZE: usize = ALP_INFO_SIZE + 8 + 1;
+const DOUBLE_VECTOR_HEADER_SIZE: u32 = ALP_INFO_SIZE + 8 + 1;
 /// Values in one bit-packed group: 8, so every full group ends on a byte boundary.
 const GROUP_VALUE_COUNT: usize = 8;
 /// Values unpacked onto the stack per tile in the staged decode path (512 B for `FLOAT`,
@@ -86,7 +86,7 @@ impl AlpValueType {
         }
     }
 
-    const fn vector_header_size(self) -> usize {
+    const fn vector_header_size(self) -> u32 {
         match self {
             Self::Float => FLOAT_VECTOR_HEADER_SIZE,
             Self::Double => DOUBLE_VECTOR_HEADER_SIZE,
@@ -233,16 +233,19 @@ impl AlpDecoder {
         } else {
             ((num_elements - 1) >> log_vector_size) + 1
         };
-        let offsets_size = u64::from(vector_count) * 4;
-        if offsets_size > body.len() as u64 {
+        // At most `2^28` vectors (`i32::MAX` elements, at least 8 a vector), so their
+        // 4-byte offsets fit a `u32`.
+        const {
+            assert!(
+                ((i32::MAX.cast_unsigned() >> ALP_LOG_VECTOR_SIZE_MIN) + 1)
+                    .checked_mul(4)
+                    .is_some()
+            );
+        }
+        let expected_vector_offset = vector_count * 4;
+        if expected_vector_offset as usize > body.len() {
             return Err(AlpError::UnexpectedEof);
         }
-        // `offsets_size <= body.len() < stream.len() <= u32::MAX`.
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "checked <= body.len() which fits in u32"
-        )]
-        let expected_vector_offset = offsets_size as u32;
         Ok(Self {
             num_elements,
             elements_read: 0,
@@ -301,7 +304,7 @@ impl AlpDecoder {
         if self.elements_read != self.num_elements {
             return Err(AlpError::ValueCount {
                 value_count: self.num_elements,
-                read: self.elements_read,
+                read: self.elements_read as u64,
             });
         }
         Ok(())
@@ -325,19 +328,16 @@ impl AlpDecoder {
         if count_usize == 0 {
             return Ok(());
         }
-        let Ok(count) = u32::try_from(count_usize) else {
-            return Err(AlpError::ValueCount {
-                value_count: self.num_elements,
-                read: u32::MAX,
-            });
-        };
         let remaining = self.num_elements - self.elements_read;
-        if count > remaining {
-            return Err(AlpError::ValueCount {
-                value_count: self.num_elements,
-                read: self.elements_read.saturating_add(count),
-            });
-        }
+        let count = match u32::try_from(count_usize) {
+            Ok(count) if count <= remaining => count,
+            Ok(_) | Err(_) => {
+                return Err(AlpError::ValueCount {
+                    value_count: self.num_elements,
+                    read: u64::from(self.elements_read) + count_usize as u64,
+                });
+            }
+        };
 
         let mut written_values = 0_u32;
         // Bounded: every iteration decodes at least 1 value and advances `written_values`.
@@ -345,21 +345,18 @@ impl AlpDecoder {
             if self.vector_left == 0 {
                 self.load_current_vector(stream)?;
             }
-            let take = (count - written_values).min(u32::from(self.vector_left));
+            // At most `vector_left`, so a count past `u16::MAX` takes all of it.
+            let take = u16::try_from(count - written_values)
+                .map_or(self.vector_left, |left| left.min(self.vector_left));
             let in_vector = self.current_in_vector();
             let dst_start = written_values as usize * value_size;
-            let dst_end = dst_start + take as usize * value_size;
+            let dst_end = dst_start + usize::from(take) * value_size;
             let out = &mut dst[dst_start..dst_end];
-            self.decode_from_current_vector(stream, in_vector, take as usize, out)?;
+            self.decode_from_current_vector(stream, in_vector, take, out)?;
 
-            self.elements_read += take;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "take <= u32::from(self.vector_left) <= u16::MAX"
-            )]
-            let take_u16 = take as u16;
-            self.vector_left -= take_u16;
-            written_values += take;
+            self.elements_read += u32::from(take);
+            self.vector_left -= take;
+            written_values += u32::from(take);
         }
         Ok(())
     }
@@ -381,17 +378,14 @@ impl AlpDecoder {
         if count > remaining {
             return Err(AlpError::ValueCount {
                 value_count: self.num_elements,
-                read: self.elements_read.saturating_add(count),
+                read: u64::from(self.elements_read) + u64::from(count),
             });
         }
-        if count <= u32::from(self.vector_left) {
+        if let Ok(count_in_vector) = u16::try_from(count)
+            && count_in_vector <= self.vector_left
+        {
             self.elements_read += count;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "count <= u32::from(self.vector_left) <= u16::MAX"
-            )]
-            let count_u16 = count as u16;
-            self.vector_left -= count_u16;
+            self.vector_left -= count_in_vector;
             self.exception_cursor = u16::MAX;
             return Ok(());
         }
@@ -435,9 +429,11 @@ impl AlpDecoder {
 
     /// Vector-local index (`0..vector_size`) of the next element to read.
     #[inline]
-    const fn current_in_vector(&self) -> usize {
-        let mask = (1_u32 << self.log_vector_size) - 1;
-        (self.elements_read & mask) as usize
+    fn current_in_vector(&self) -> u16 {
+        // The low `log_vector_size` bits, at most `ALP_LOG_VECTOR_SIZE_MAX` (15): all in
+        // the low half, so masking that half first loses nothing.
+        let mask = (1_u16 << self.log_vector_size) - 1;
+        ((self.elements_read & 0xFFFF) as u16) & mask
     }
 
     /// Parses and validates the vector containing `self.elements_read`, caching its
@@ -471,34 +467,25 @@ impl AlpDecoder {
             });
         }
 
-        let vector_size = 1_u32 << self.log_vector_size;
+        // At most `2^ALP_LOG_VECTOR_SIZE_MAX`, which fits a `u16`.
+        let vector_size = 1_u16 << self.log_vector_size;
         let vector_start_elem = vector_index << self.log_vector_size;
-        let vector_len_u32 = (self.num_elements - vector_start_elem).min(vector_size);
-        debug_assert!((1..=1 << ALP_LOG_VECTOR_SIZE_MAX).contains(&vector_len_u32));
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "vector_size <= 32768 <= u16::MAX"
-        )]
-        let vector_len = vector_len_u32 as u16;
+        // The elements left past a `u16` fill the whole vector.
+        let vector_len = u16::try_from(self.num_elements - vector_start_elem)
+            .map_or(vector_size, |left| left.min(vector_size));
+        debug_assert_ne!(vector_len, 0);
 
         let vector_bytes = &body[start as usize..end as usize];
         let parsed = parse_vector_header(vector_bytes, self.value_type, vector_len)?;
 
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "all offsets are within stream.len() <= u32::MAX"
-        )]
+        // Every offset is within the stream, which `new` held to a `u32`.
         let packed_start = ALP_HEADER_SIZE as u32 + start + parsed.header_size;
         let exceptions_pos_start = packed_start + parsed.packed_size;
         let exceptions_val_start = exceptions_pos_start + parsed.positions_size;
 
         let in_vector = self.current_in_vector();
-        debug_assert!(in_vector < usize::from(vector_len));
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "in_vector < vector_len <= u16::MAX"
-        )]
-        let vector_left = vector_len - in_vector as u16;
+        debug_assert!(in_vector < vector_len);
+        let vector_left = vector_len - in_vector;
 
         self.expected_vector_offset = end;
         self.packed_start = packed_start;
@@ -521,8 +508,8 @@ impl AlpDecoder {
     fn decode_from_current_vector(
         &mut self,
         stream: &[u8],
-        in_vector: usize,
-        count: usize,
+        in_vector: u16,
+        count: u16,
         out: &mut [u8],
     ) -> Result<(), AlpError> {
         let packed_start = self.packed_start as usize;
@@ -570,15 +557,15 @@ impl AlpDecoder {
         packed: &[u8],
         exc_positions: &[u8],
         exc_values: &[u8],
-        in_vector: usize,
-        count: usize,
+        in_vector: u16,
+        count: u16,
         out: &mut [u8],
     ) {
         let for_bits = T::for_bits_from_u64(self.frame_of_reference);
         let scale0 = T::scale0(self.factor);
         let scale1 = T::scale1(self.exponent);
         let (dst, _) = out.as_chunks_mut::<W>();
-        debug_assert_eq!(dst.len(), count);
+        debug_assert_eq!(dst.len(), usize::from(count));
         decode_range::<T, W>(
             packed,
             self.bit_width,
@@ -590,7 +577,7 @@ impl AlpDecoder {
             dst,
         );
         if self.num_exceptions > 0 {
-            let full_vector = in_vector == 0 && count == usize::from(self.vector_left);
+            let full_vector = in_vector == 0 && count == self.vector_left;
             patch_exceptions::<W>(
                 exc_positions,
                 exc_values,
@@ -625,7 +612,7 @@ fn parse_vector_header(
     vector_len: u16,
 ) -> Result<ParsedVectorHeader, AlpError> {
     let header_size = value_type.vector_header_size();
-    if vector_bytes.len() < header_size {
+    if vector_bytes.len() < header_size as usize {
         return Err(AlpError::UnexpectedEof);
     }
 
@@ -682,36 +669,30 @@ fn parse_vector_header(
     }
 
     // Bounded: `vector_len <= 32768`, `bit_width <= 64`, `num_exceptions <= 32768`,
-    // so none of these products or sums can overflow even `u32`.
-    let packed_size = (usize::from(vector_len) * usize::from(bit_width)).div_ceil(8);
-    let positions_size = usize::from(num_exceptions) * 2;
-    let values_size = usize::from(num_exceptions) * value_type.value_size();
+    // so none of these products or sums can overflow `u32`.
+    let packed_size = (u32::from(vector_len) * u32::from(bit_width)).div_ceil(8);
+    let positions_size = u32::from(num_exceptions) * 2;
+    let values_size = u32::from(num_exceptions) * value_type.value_size() as u32;
     let expected_size = header_size + packed_size + positions_size + values_size;
-    if vector_bytes.len() != expected_size {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "expected_size <= 600 KiB and vector_bytes.len() <= u32::MAX"
-        )]
+    if vector_bytes.len() != expected_size as usize {
         return Err(AlpError::VectorSizeMismatch {
-            expected: expected_size as u32,
+            expected: expected_size,
+            // Part of a stream `AlpDecoder::new` held to a `u32`.
             found: vector_bytes.len() as u32,
         });
     }
 
-    let positions_offset = header_size + packed_size;
-    let positions_bytes = &vector_bytes[positions_offset..positions_offset + positions_size];
+    let positions_offset = (header_size + packed_size) as usize;
+    let positions_bytes =
+        &vector_bytes[positions_offset..positions_offset + positions_size as usize];
     let (pos_chunks, _) = positions_bytes.as_chunks::<2>();
     let exceptions_sorted = validate_exception_positions(pos_chunks, vector_len)?;
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "header_size <= 13, packed_size <= 256 KiB, positions_size <= 64 KiB"
-    )]
     Ok(ParsedVectorHeader {
         frame_of_reference,
-        header_size: header_size as u32,
-        packed_size: packed_size as u32,
-        positions_size: positions_size as u32,
+        header_size,
+        packed_size,
+        positions_size,
         num_exceptions,
         exponent,
         factor,
@@ -749,13 +730,8 @@ impl AlpFloat<4> for f32 {
 
     #[inline]
     fn for_bits_from_u64(bits: u64) -> u32 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "frame_of_reference was zero-extended from u32 for FLOAT"
-        )]
-        {
-            bits as u32
-        }
+        // A `FLOAT` vector's frame of reference was read as a `u32` and zero-extended.
+        (bits & 0xFFFF_FFFF) as u32
     }
 
     #[inline]
@@ -865,7 +841,7 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
     scale0: T,
     scale1: T,
     factor_is_zero: bool,
-    in_vector: usize,
+    in_vector: u16,
     dst: &mut [[u8; W]],
 ) {
     if bit_width == 0 {
@@ -875,7 +851,7 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
     }
 
     let bw = usize::from(bit_width);
-    let mut idx = in_vector;
+    let mut idx = usize::from(in_vector);
     let mut written = 0_usize;
     let count = dst.len();
 
@@ -986,12 +962,13 @@ fn first_oob_exception(pos_chunks: &[[u8; 2]], vector_len: u16) -> AlpError {
 fn patch_exceptions<const W: usize>(
     exc_positions: &[u8],
     exc_values: &[u8],
-    lo: usize,
+    lo: u16,
     full_vector: bool,
     exceptions_sorted: bool,
     cursor: &mut u16,
     dst: &mut [[u8; W]],
 ) {
+    let lo = usize::from(lo);
     let (pos_chunks, _) = exc_positions.as_chunks::<2>();
     let (val_chunks, _) = exc_values.as_chunks::<W>();
     debug_assert_eq!(pos_chunks.len(), val_chunks.len());
@@ -1025,13 +1002,12 @@ fn patch_exceptions<const W: usize>(
             }
             advanced += 1;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "start + advanced <= pos_chunks.len() <= 32768 < u16::MAX"
-        )]
-        {
-            *cursor = (start + advanced) as u16;
-        }
+        // At most `pos_chunks.len()`, the vector's exception count, a `u16` below
+        // `u16::MAX` (at most `2^ALP_LOG_VECTOR_SIZE_MAX`): never the "search again" mark.
+        let Ok(next) = u16::try_from(start + advanced) else {
+            unreachable!("an exception index exceeds the vector's u16 exception count")
+        };
+        *cursor = next;
         return;
     }
 
@@ -1082,11 +1058,8 @@ mod test_support {
             out.extend_from_slice(&num_exceptions.to_le_bytes());
             match value_type {
                 AlpValueType::Float => {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "test spec stores 32-bit FOR in low 32 bits"
-                    )]
-                    let for_u32 = self.frame_of_reference as u32;
+                    // The test spec stores a 32-bit frame of reference in the low bits.
+                    let for_u32 = (self.frame_of_reference & 0xFFFF_FFFF) as u32;
                     out.extend_from_slice(&for_u32.to_le_bytes());
                 }
                 AlpValueType::Double => {
@@ -1101,11 +1074,8 @@ mod test_support {
             for &(_, bits) in &self.exceptions {
                 match value_type {
                     AlpValueType::Float => {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "test spec stores f32 raw bits in low 32 bits"
-                        )]
-                        let bits_u32 = bits as u32;
+                        // The test spec stores an `f32`'s raw bits in the low bits.
+                        let bits_u32 = (bits & 0xFFFF_FFFF) as u32;
                         out.extend_from_slice(&bits_u32.to_le_bytes());
                     }
                     AlpValueType::Double => {
@@ -1122,19 +1092,14 @@ mod test_support {
             let mut out = Vec::with_capacity(self.deltas.len() * value_size);
             match value_type {
                 AlpValueType::Float => {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "test spec stores 32-bit FOR in low 32 bits"
-                    )]
-                    let for_u32 = self.frame_of_reference as u32;
+                    // The low bits: 32-bit frames of reference and deltas (`encode`).
+                    let for_u32 = (self.frame_of_reference & 0xFFFF_FFFF) as u32;
                     let p = POW10_F32[usize::from(self.factor)];
                     let np = NEG_POW10_F32[usize::from(self.exponent)];
                     for &delta in &self.deltas {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "FLOAT deltas are 32-bit"
-                        )]
-                        let encoded = (delta as u32).wrapping_add(for_u32).cast_signed();
+                        let encoded = ((delta & 0xFFFF_FFFF) as u32)
+                            .wrapping_add(for_u32)
+                            .cast_signed();
                         #[expect(
                             clippy::cast_precision_loss,
                             reason = "ALP normative decode converts i32 to f32"
@@ -1144,11 +1109,8 @@ mod test_support {
                     }
                     for &(pos, bits) in &self.exceptions {
                         let start = usize::from(pos) * 4;
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "FLOAT raw bits fit in u32"
-                        )]
-                        let raw = (bits as u32).to_le_bytes();
+                        // An `f32`'s raw bits, in the low bits.
+                        let raw = ((bits & 0xFFFF_FFFF) as u32).to_le_bytes();
                         out[start..start + 4].copy_from_slice(&raw);
                     }
                 }
@@ -1579,6 +1541,16 @@ mod tests {
                 Err(AlpError::ValueCount {
                     value_count: 8,
                     read: 9,
+                })
+            );
+            // One value read, then a skip of `u32::MAX` more: the read is one past a
+            // `u32`, which the error once saturated at `u32::MAX`.
+            dec.skip(&valid_stream, 1).unwrap();
+            assert_eq!(
+                dec.skip(&valid_stream, u32::MAX),
+                Err(AlpError::ValueCount {
+                    value_count: 8,
+                    read: u64::from(u32::MAX) + 1,
                 })
             );
         }

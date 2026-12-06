@@ -47,7 +47,8 @@ fn main() {
         let share_schema = fixture.name == "many_files" && fixture.footers.len() > 1;
         let mut parkay_schema: Option<Schema> = None;
         let mut arrow_schema: Option<SchemaDescPtr> = None;
-        let (mut ours, mut theirs) = (0_usize, 0_usize);
+        // Parkay reports `u64` sizes; arrow-rs reports `usize`.
+        let (mut ours, mut theirs) = (0_u64, 0_usize);
         for (footer, file_size) in fixture.footers.iter().zip(&fixture.file_sizes) {
             let tail = footer_tail(footer);
             let Opened::File { metadata, schema } =

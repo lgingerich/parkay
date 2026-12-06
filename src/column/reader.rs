@@ -74,7 +74,7 @@ struct Batch {
     rows: u32,
     nulls: u32,
     /// Bytes written into the values buffer.
-    values_size: usize,
+    values_size: u64,
     stopped: Stopped,
 }
 
@@ -222,7 +222,7 @@ impl ColumnReader {
             match page.read(bytes, &mut context, decode, target, &self.dictionary)? {
                 Ok(step) => {
                     batch.rows = step.rows;
-                    batch.values_size = step.bytes_written;
+                    batch.values_size = step.bytes_written as u64;
                     if let Some(needed) = step.output_full_needed {
                         batch.stopped = Stopped::OutputFull { needed };
                     }
@@ -268,7 +268,10 @@ impl ColumnReader {
     ///
     /// Returns an error if [`read_dictionary`](Self::read_dictionary) has not finished in
     /// dictionary-codes mode, if `output` lacks required offsets or validity buffers or
-    /// cannot hold the rows asked for (in which case nothing is read), if an attached
+    /// cannot hold the rows asked for, in its buffers or past a `u32` of rows
+    /// ([`ReadError::RowsBeyondLimit`]), or if a variable-width column is read into an
+    /// output already holding more value bytes than an offset reaches
+    /// ([`ReadError::ValuesBeyondOffsets`]) (in each case nothing is read), if an attached
     /// [`AncestorValidity`](super::AncestorValidity) has an out-of-range threshold
     /// ([`ReadError::InvalidAncestorThreshold`]) or an undersized bitmap
     /// ([`ReadError::AncestorValidityTooSmall`]), if a `BYTE_ARRAY` value contains
@@ -330,7 +333,7 @@ impl ColumnReader {
         } = target;
         let mut rows = 0_u32;
         let mut nulls = 0_u32;
-        let mut values_size = 0_usize;
+        let mut values_size = 0_u64;
         // Bounded: every pass reads at least one row, loads the dictionary or starts a
         // page (after which the next pass reads from it), or leaves the loop.
         let stopped = loop {
@@ -390,11 +393,11 @@ impl ColumnReader {
             }
             rows += step.rows;
             nulls += step.rows - step.valid;
-            values_size += step.bytes_written;
+            values_size += step.bytes_written as u64;
             // Only byte arrays read the base offset, and their bytes are capped at
             // `i32::MAX` in all. Fixed-width steps can sum past a `u32` (a few rows of a
             // very wide `FIXED_LEN_BYTE_ARRAY` do), so the sum wraps rather than overflows.
-            base_offset = base_offset.wrapping_add(u32::try_from(step.bytes_written).unwrap_or(0));
+            base_offset = base_offset.wrapping_add(step.bytes_written as u32);
             if let Some(needed) = step.output_full_needed {
                 break Stopped::OutputFull { needed };
             }
@@ -404,7 +407,8 @@ impl ColumnReader {
         // A bitmap's rows share bytes, so its steps report none: what it grew by follows
         // from the rows, and summed over calls is exactly the bytes that hold them.
         if values_layout == ValuesLayout::Bitmap {
-            values_size = bitmap_size(bit_offset + rows as usize) - bitmap_size(bit_offset);
+            values_size =
+                bitmap_size(bit_offset as u64 + u64::from(rows)) - bitmap_size(bit_offset as u64);
         }
         Ok(Batch {
             rows,
@@ -604,7 +608,7 @@ fn append_batch(output: &mut ColumnOutput<'_, '_>, nullable: bool, batch: &Batch
     }
     output.row_count += batch.rows;
     output.null_count += batch.nulls;
-    output.values_size += batch.values_size as u64;
+    output.values_size += batch.values_size;
     Progress {
         row_count: batch.rows,
         null_count: batch.nulls,
@@ -625,6 +629,12 @@ fn batch_target<'a, 'b>(
     if nullable && output.validity.is_none() {
         return Err(ReadError::ValidityMissing);
     }
+    // The one place the `u32` row count is enforced: past it, the buffers' sizes below
+    // are reported as they are rather than capped.
+    let total_rows = u64::from(output.row_count) + u64::from(row_count);
+    if total_rows > u64::from(u32::MAX) {
+        return Err(ReadError::RowsBeyondLimit { rows: total_rows });
+    }
     let (values, offsets, base_offset): (&mut [u8], &mut [u8], u32) =
         match (decode.values_layout(), output.offsets.as_deref_mut()) {
             (ValuesLayout::Fixed { value_size }, _) => {
@@ -643,18 +653,17 @@ fn batch_target<'a, 'b>(
             (ValuesLayout::Variable, Some(offsets)) => {
                 let offsets = slice_offsets_batch(offsets, output.row_count, row_count)?;
                 let (values, base_offset) =
-                    slice_byte_array_values(output.values, output.values_size);
+                    slice_byte_array_values(output.values, output.values_size)?;
                 (values, offsets, base_offset)
             }
             (ValuesLayout::Variable, None) => return Err(ReadError::OffsetsMissing),
         };
-    let total_rows = u64::from(output.row_count) + u64::from(row_count);
     if let Some(validity) = output.validity.as_deref() {
         check_validity_len(validity, total_rows)?;
     }
-    let needed_bitmap_size = total_rows.div_ceil(8);
+    let needed_bitmap_size = bitmap_size(total_rows);
     for (index, ancestor) in output.ancestors.iter().enumerate() {
-        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        let index = index as u64;
         if ancestor.threshold == 0 || ancestor.threshold > definition_level_max {
             return Err(ReadError::InvalidAncestorThreshold {
                 index,
@@ -698,8 +707,7 @@ const fn empty_reader_progress(row_count: u32) -> Progress {
 }
 
 /// Validates that `values` can hold `initial_row_count + row_count` elements of byte
-/// width `stride` (capped at `u32::MAX` total rows so `ColumnOutput::row_count` cannot
-/// overflow) and returns the mutable slice for the new batch.
+/// width `stride` and returns the mutable slice for the new batch.
 fn slice_values_batch_stride(
     values: &mut [u8],
     initial_row_count: u32,
@@ -707,9 +715,8 @@ fn slice_values_batch_stride(
     stride: u32,
 ) -> Result<&mut [u8], ReadError> {
     let total_rows = u64::from(initial_row_count) + u64::from(row_count);
-    let width = u64::from(stride);
-    let needed = total_rows * width;
-    let found = (values.len() as u64).min(u64::from(u32::MAX) * width);
+    let needed = total_rows * u64::from(stride);
+    let found = values.len() as u64;
     if needed > found {
         return Err(ReadError::OutputTooSmall { needed, found });
     }
@@ -720,51 +727,52 @@ fn slice_values_batch_stride(
 }
 
 /// The bytes of a bitmap that hold `row_count` rows, a bit each.
-const fn bitmap_size(row_count: usize) -> usize {
+const fn bitmap_size(row_count: u64) -> u64 {
     row_count.div_ceil(8)
 }
 
 /// Validates that the bitmap `values` can hold `initial_row_count + row_count` rows, a bit
-/// each (capped at `u32::MAX` total rows so `ColumnOutput::row_count` cannot overflow), and
-/// returns it through the batch's last row: rows share bytes, so every step is handed the
-/// whole bitmap.
+/// each, and returns it through the batch's last row: rows share bytes, so every step is
+/// handed the whole bitmap.
 fn slice_values_batch_bits(
     values: &mut [u8],
     initial_row_count: u32,
     row_count: u32,
 ) -> Result<&mut [u8], ReadError> {
     let total_rows = u64::from(initial_row_count) + u64::from(row_count);
-    let needed = total_rows.div_ceil(8);
+    let needed = bitmap_size(total_rows);
     let found = values.len() as u64;
-    let row_count_max = found.saturating_mul(8).min(u64::from(u32::MAX));
-    if total_rows > row_count_max {
+    if needed > found {
         return Err(ReadError::OutputTooSmall { needed, found });
     }
-    // At most `found`, a `usize`, so the conversion cannot fail.
-    let size = usize::try_from(needed).unwrap_or(values.len());
-    Ok(&mut values[..size])
+    Ok(&mut values[..needed as usize])
 }
 
 /// Slices the appendable tail of `values` starting at `values_size`, capped so 32-bit
 /// Arrow offsets never exceed `i32::MAX`, and returns `(append_slice, base_offset)`.
-fn slice_byte_array_values(values: &mut [u8], values_size: u64) -> (&mut [u8], u32) {
-    let max_append = (i32::MAX as u64).saturating_sub(values_size);
-    let values_len = values.len() as u64;
-    let (start, room) = if values_size < values_len {
-        let start = usize::try_from(values_size).unwrap_or(values.len());
-        let room = usize::try_from((values_len - values_size).min(max_append)).unwrap_or(0);
-        (start, room)
-    } else {
-        (values.len(), 0)
-    };
-    let base_offset = u32::try_from(values_size).unwrap_or(i32::MAX.cast_unsigned());
-    (&mut values[start..start + room], base_offset)
+///
+/// # Errors
+///
+/// Returns [`ReadError::ValuesBeyondOffsets`] if `values_size` is past `i32::MAX`: byte
+/// array batches never write past it, so the output was filled by fixed-width reads.
+fn slice_byte_array_values(
+    values: &mut [u8],
+    values_size: u64,
+) -> Result<(&mut [u8], u32), ReadError> {
+    let offset_max = i32::MAX.cast_unsigned();
+    if values_size > u64::from(offset_max) {
+        return Err(ReadError::ValuesBeyondOffsets { values_size });
+    }
+    // At most `i32::MAX`, just checked.
+    let base_offset = values_size as u32;
+    let start = (base_offset as usize).min(values.len());
+    let room = ((offset_max - base_offset) as usize).min(values.len() - start);
+    Ok((&mut values[start..start + room], base_offset))
 }
 
-/// Validates that `offsets` can hold `(initial_row_count + row_count + 1) * 4` bytes
-/// (capped at `u32::MAX` total rows), initializes the leading `0` offset when
-/// `initial_row_count == 0`, and returns the mutable slice for the `row_count` ending
-/// offsets of this call.
+/// Validates that `offsets` can hold `(initial_row_count + row_count + 1) * 4` bytes,
+/// initializes the leading `0` offset when `initial_row_count == 0`, and returns the
+/// mutable slice for the `row_count` ending offsets of this call.
 fn slice_offsets_batch(
     offsets: &mut [u8],
     initial_row_count: u32,
@@ -772,8 +780,7 @@ fn slice_offsets_batch(
 ) -> Result<&mut [u8], ReadError> {
     let total_rows = u64::from(initial_row_count) + u64::from(row_count);
     let needed = (total_rows + 1) * 4;
-    let max_offsets_bytes = (u64::from(u32::MAX) + 1) * 4;
-    let found = (offsets.len() as u64).min(max_offsets_bytes);
+    let found = offsets.len() as u64;
     if needed > found {
         return Err(ReadError::OffsetsTooSmall { needed, found });
     }
@@ -787,7 +794,7 @@ fn slice_offsets_batch(
 
 /// Validates that `validity` has enough bits for `total_rows`.
 const fn check_validity_len(validity: &[u8], total_rows: u64) -> Result<(), ReadError> {
-    let needed = total_rows.div_ceil(8);
+    let needed = bitmap_size(total_rows);
     let found = validity.len() as u64;
     if needed > found {
         return Err(ReadError::ValidityTooSmall { needed, found });
@@ -806,6 +813,24 @@ mod tests {
     use crate::errors::{PageError, RleError};
     use crate::page::Codec;
     use crate::thrift::test_support::{Value, encoded};
+
+    /// An output that fixed-width reads filled past an Arrow offset's reach cannot take
+    /// byte arrays: an error, where the base offset used to be clamped.
+    #[test]
+    fn byte_array_values_past_an_offset_are_an_error() {
+        let mut values = [0_u8; 8];
+        let offset_max = u64::from(i32::MAX.cast_unsigned());
+        assert!(matches!(
+            slice_byte_array_values(&mut values, offset_max + 1),
+            Err(ReadError::ValuesBeyondOffsets { values_size }) if values_size == offset_max + 1
+        ));
+        let (full_tail, full_offset) = slice_byte_array_values(&mut values, offset_max).unwrap();
+        assert_eq!(full_offset, i32::MAX.cast_unsigned());
+        assert_eq!(full_tail.len(), 0);
+        let (tail, base_offset) = slice_byte_array_values(&mut values, 3).unwrap();
+        assert_eq!(base_offset, 3);
+        assert_eq!(tail.len(), 5);
+    }
 
     struct V2HeaderSpec {
         value_count: i32,
@@ -998,9 +1023,8 @@ mod tests {
         };
         assert_eq!(
             reader.read(ChunkBytes::new(&[], 0), &mut codecs, &mut output, 2),
-            Err(ReadError::OutputTooSmall {
-                needed: (u64::from(u32::MAX) + 1) * 4,
-                found: 16,
+            Err(ReadError::RowsBeyondLimit {
+                rows: u64::from(u32::MAX) + 1,
             })
         );
     }
@@ -1028,9 +1052,8 @@ mod tests {
                 &mut output,
                 2
             ),
-            Err(ReadError::OutputTooSmall {
-                needed: (u64::from(u32::MAX) + 1) / 8,
-                found: 4,
+            Err(ReadError::RowsBeyondLimit {
+                rows: u64::from(u32::MAX) + 1,
             })
         );
     }

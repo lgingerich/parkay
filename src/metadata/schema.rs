@@ -63,8 +63,7 @@ impl Schema {
     /// The node at `index` in depth-first order. Index 0 is the root.
     #[must_use]
     pub fn node(&self, index: u32) -> Option<Node<'_>> {
-        let in_range = usize::try_from(index).is_ok_and(|index| index < self.nodes.len());
-        in_range.then_some(Node {
+        (index < self.node_count()).then_some(Node {
             schema: self,
             index,
         })
@@ -79,18 +78,19 @@ impl Schema {
     /// The leaf column at `index`, in the order column chunks are stored.
     #[must_use]
     pub fn column(&self, index: u32) -> Option<Node<'_>> {
-        let leaf = *self.leaves.get(usize::try_from(index).ok()?)?;
+        let leaf = *self.leaves.get(index as usize)?;
         self.node(leaf)
     }
 
     /// The bytes of memory this schema holds.
     #[must_use]
-    pub fn memory_size(&self) -> usize {
-        size_of::<Self>()
+    pub fn memory_size(&self) -> u64 {
+        // Summed as `usize`, which cannot overflow for memory that exists, then widened.
+        (size_of::<Self>()
             + self.names.capacity()
             + self.nodes.capacity() * size_of::<NodeData>()
             + self.leaves.capacity() * size_of::<u32>()
-            + self.footer_prefix.capacity()
+            + self.footer_prefix.capacity()) as u64
     }
 
     /// Records the leading bytes of the footer this schema came from, so a later footer

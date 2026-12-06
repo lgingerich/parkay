@@ -151,11 +151,12 @@ impl Metadata {
 
     /// The bytes of memory this metadata holds.
     #[must_use]
-    pub fn memory_size(&self) -> usize {
-        size_of::<Self>()
+    pub fn memory_size(&self) -> u64 {
+        // Summed as `usize`, which cannot overflow for memory that exists, then widened.
+        (size_of::<Self>()
             + self.footer.len()
             + self.chunk_positions.len() * size_of::<u32>()
-            + self.row_groups.len() * size_of::<RowGroup>()
+            + self.row_groups.len() * size_of::<RowGroup>()) as u64
     }
 
     /// The bytes of the footer at `offset`, `size` long. `None` if they are not within

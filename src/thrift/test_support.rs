@@ -66,10 +66,6 @@ pub(crate) const fn type_code(element_type: ElementType) -> u8 {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the short form is used only for sizes below 15"
-)]
 pub(crate) fn put_list_header(element_type: ElementType, size: usize, out: &mut Vec<u8>) {
     if size < 15 {
         out.push(((size as u8) << 4) | type_code(element_type));
@@ -80,7 +76,6 @@ pub(crate) fn put_list_header(element_type: ElementType, size: usize, out: &mut 
 }
 
 #[expect(
-    clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "the delta form is used only for deltas in 1..=15"
 )]

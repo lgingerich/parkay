@@ -338,20 +338,17 @@ impl Builder {
 
     /// Adds the element at `index` under the innermost open group.
     fn push(&mut self, index: u32, element: &Element<'_>) -> Result<(), FooterError> {
-        let depth = self.open.len();
-        if depth > usize::from(self.depth_max) {
-            return Err(FooterError::SchemaTooDeep {
-                element: index,
-                limit: self.depth_max,
-            });
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "depth <= self.depth_max which is a u8"
-        )]
-        {
-            self.depth_reached = self.depth_reached.max(depth as u8);
-        }
+        // The file decides the depth; past `depth_max`, a `u8`, it is an error.
+        let depth = match u8::try_from(self.open.len()) {
+            Ok(depth) if depth <= self.depth_max => depth,
+            Ok(_) | Err(_) => {
+                return Err(FooterError::SchemaTooDeep {
+                    element: index,
+                    limit: self.depth_max,
+                });
+            }
+        };
+        self.depth_reached = self.depth_reached.max(depth);
         let parent = if let Some(parent) = self.open.last_mut() {
             debug_assert!(parent.children_left > 0);
             parent.children_left -= 1;

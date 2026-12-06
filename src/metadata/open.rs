@@ -69,7 +69,7 @@ pub fn open(
     limits: &Limits,
     schema_shared: Option<&Schema>,
 ) -> Result<Opened, OpenError> {
-    let tail_size = size_u64(tail.len());
+    let tail_size = tail.len() as u64;
     if tail_size > file_size {
         return Err(OpenError::TailLongerThanFile {
             tail_size,
@@ -132,10 +132,4 @@ fn trailer_check(trailer: [u8; 8], file_size: u64, limits: Limits) -> Result<u32
         });
     }
     Ok(footer_size)
-}
-
-/// A length in memory as a size in a file. A `usize` is at most 64 bits on every target
-/// Rust supports.
-fn size_u64(size: usize) -> u64 {
-    u64::try_from(size).unwrap_or(u64::MAX)
 }

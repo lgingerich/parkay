@@ -283,6 +283,22 @@ pub enum ExtractError {
         /// Leaf columns in the file.
         count: u32,
     },
+    /// The request names more columns, repeats included, than the `u32` a request counts.
+    #[error(
+        "the request names {count} columns, past the {} a request counts",
+        u32::MAX
+    )]
+    ColumnCount {
+        /// Columns the request names.
+        count: u64,
+    },
+    /// The request covers more column chunks than this platform's `usize` indexes, which
+    /// only a 32-bit target can reach.
+    #[error("the request covers {count} column chunks, more than memory indexes")]
+    ChunkCount {
+        /// Row groups requested times columns requested.
+        count: u64,
+    },
     /// One column chunk's metadata is wrong. Chunks that were not requested are not
     /// looked at, so they cannot cause this.
     #[error("row group {row_group}, column {column}: {source}")]
@@ -498,11 +514,12 @@ pub enum DeltaError {
         value_count: u32,
         /// The values the page reads from it: at least this many when a read runs past
         /// the stream's end, and at most when a page of nulls has fewer rows than it.
-        read: u32,
+        /// A `u64`: the values read before plus a read's count can pass a `u32`.
+        read: u64,
     },
 }
 
-const _: () = assert!(size_of::<DeltaError>() <= 12);
+const _: () = assert!(size_of::<DeltaError>() <= 16);
 
 /// What went wrong decoding a Parquet `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY`
 /// values section beyond its `DELTA_BINARY_PACKED` length streams (which report
@@ -649,12 +666,13 @@ pub enum AlpError {
     ValueCount {
         /// The element count the ALP header gives.
         value_count: u32,
-        /// The values the page reads from it.
-        read: u32,
+        /// The values the page reads from it. A `u64`: the values read before plus a
+        /// read's count can pass a `u32`.
+        read: u64,
     },
 }
 
-const _: () = assert!(size_of::<AlpError>() <= 12);
+const _: () = assert!(size_of::<AlpError>() <= 16);
 
 // ---------------------------------------------------------------------------
 // Column chunk reading errors
@@ -880,6 +898,13 @@ pub enum ReadError {
         /// Values the chunk still owed.
         left: u64,
     },
+    /// The output would hold more rows than [`ColumnOutput::row_count`](crate::column::ColumnOutput::row_count),
+    /// a `u32`, counts.
+    #[error("the output would hold {rows} rows, past the {} it counts", u32::MAX)]
+    RowsBeyondLimit {
+        /// The rows already in the output and the rows asked for.
+        rows: u64,
+    },
     /// The output's values buffer cannot hold the rows asked for.
     #[error("the values buffer holds {found} bytes, and the rows asked for need {needed}")]
     OutputTooSmall {
@@ -893,6 +918,17 @@ pub enum ReadError {
     /// buffer was passed in [`ColumnOutput`](crate::column::ColumnOutput).
     #[error("a variable-width column requires an offsets buffer")]
     OffsetsMissing,
+    /// The output already holds more value bytes than an Arrow offset (`i32`) reaches, so
+    /// a variable-width column's rows cannot be added to it: it was filled by reads of a
+    /// fixed-width column.
+    #[error(
+        "the output holds {values_size} value bytes, past the {} an offset reaches",
+        i32::MAX
+    )]
+    ValuesBeyondOffsets {
+        /// Value bytes the output holds.
+        values_size: u64,
+    },
     /// The output's offsets buffer cannot hold the rows asked for.
     #[error("the offsets buffer holds {found} bytes, and the rows asked for need {needed}")]
     OffsetsTooSmall {
@@ -922,8 +958,8 @@ pub enum ReadError {
          and the rows asked for need {needed}"
     )]
     AncestorValidityTooSmall {
-        /// Index of the invalid entry in the caller's ancestor slice.
-        index: u32,
+        /// Index of the invalid entry in the caller's ancestor slice, which has no bound.
+        index: u64,
         /// The ancestor entry's definition-level threshold.
         threshold: u8,
         /// Bytes the bitmap must hold for the rows already in it and the rows asked for
@@ -939,8 +975,8 @@ pub enum ReadError {
          level maximum {max}"
     )]
     InvalidAncestorThreshold {
-        /// Index of the invalid entry in the caller's ancestor slice.
-        index: u32,
+        /// Index of the invalid entry in the caller's ancestor slice, which has no bound.
+        index: u64,
         /// The invalid threshold supplied by the caller.
         threshold: u8,
         /// The chunk's maximum definition level.

@@ -145,6 +145,10 @@ unused_dependencies             = "warn"
 [workspace.lints.clippy]
 pedantic                        = { level = "warn", priority = -2 }
 type_complexity                 = "allow"
+# Globally warning on every internal narrowing cast forces helper / `#[expect]` sprawl
+# at slice and indexing sites; external and wire boundaries validate with `try_from`
+# (AGENTS.md, "Integer types").
+cast_possible_truncation        = "allow"
 # Forced inlining is allowed, but every `#[inline]`, `#[inline(always)]`, and `#[cold]`
 # must be backed by a benchmark (see ARCHITECTURE.md, "Performance tooling").
 inline_always                   = "allow"

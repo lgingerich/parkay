@@ -443,7 +443,7 @@ pub(super) fn check_header_value_count(
     value_count: u32,
     page_values: PageValues,
     page_value_count: u32,
-    make_err: impl FnOnce(u32, u32) -> DecodeError,
+    make_err: impl FnOnce(u32, u64) -> DecodeError,
 ) -> Result<(), DecodeError> {
     let read = match page_values {
         PageValues::All => Some(page_value_count),
@@ -455,7 +455,7 @@ pub(super) fn check_header_value_count(
     if let Some(read) = read
         && read != value_count
     {
-        return Err(make_err(value_count, read));
+        return Err(make_err(value_count, u64::from(read)));
     }
     Ok(())
 }
@@ -565,7 +565,7 @@ mod tests {
             check_header_value_count(value_count, page_values, 8, |value_count, read| {
                 DecodeError::ValuesSize {
                     values: value_count,
-                    expected: u64::from(read),
+                    expected: read,
                     found: 0,
                 }
             })

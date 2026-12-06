@@ -132,7 +132,8 @@ impl ByteRleDecoder {
     }
 
     /// Moves `pos` past `size` bytes of whole groups.
-    fn advance_groups(&mut self, size: usize) -> Result<(), RleError> {
+    fn advance_groups(&mut self, size: u64) -> Result<(), RleError> {
+        // `size` is the span `packed_span` just returned, so it fits the input.
         self.core.pos = u32::try_from(size)
             .ok()
             .and_then(|size| self.core.pos.checked_add(size))
@@ -150,7 +151,8 @@ impl ByteRleDecoder {
         emit: &mut impl ByteRunSink,
     ) -> Result<(), RleError> {
         debug_assert_eq!(self.core.bit_width, 2);
-        let packed = self.packed_span(input, u64::from(full_groups) * 2)?;
+        let packed_size = u64::from(full_groups) * 2;
+        let packed = self.packed_span(input, packed_size)?;
         let (blocks, rest) = packed.as_chunks::<16>();
         for block in blocks {
             let (lo, hi) = block.split_at(8);
@@ -183,10 +185,12 @@ impl ByteRleDecoder {
                 }
             };
             let (bit0, bit1) = split_2bit_words(lo, hi);
-            let count = u32::try_from(rest.len() * 4).unwrap_or(0);
+            // The groups past the last whole 16-byte block, 8 symbols each.
+            let count = (full_groups % 8) * 8;
+            debug_assert_eq!(count as usize, rest.len() * 4);
             emit.run(ByteRun::BitPlanes2 { bit0, bit1, count })?;
         }
-        self.advance_groups(packed.len())?;
+        self.advance_groups(packed_size)?;
         self.core.run_remaining -= full_groups * 8;
         Ok(())
     }
@@ -205,14 +209,15 @@ impl ByteRleDecoder {
             return self.walk_full_groups_2bit(input, full_groups, emit);
         }
         let group_size = usize::from(bit_width);
-        let packed = self.packed_span(input, u64::from(full_groups) * u64::from(bit_width))?;
+        let packed_size = u64::from(full_groups) * u64::from(bit_width);
+        let packed = self.packed_span(input, packed_size)?;
         let mut symbols = [0_u8; 64];
         for block in packed.chunks(8 * group_size) {
             let count = block.len() / group_size * 8;
             unpack_groups_u8(block, &mut symbols[..count], bit_width);
             emit.run(ByteRun::Symbols(&symbols[..count]))?;
         }
-        self.advance_groups(packed.len())?;
+        self.advance_groups(packed_size)?;
         self.core.run_remaining -= full_groups * 8;
         Ok(())
     }
@@ -229,10 +234,13 @@ impl ByteRleDecoder {
     ) -> Result<u32, RleError> {
         let bit_width = self.core.bit_width;
         let group_size = usize::from(bit_width);
-        let lane = usize::from(self.core.offset);
-        let step = take.min(u32::from(8 - self.core.offset));
-        let end_lane = lane + step as usize;
-        let needed = (end_lane * group_size).div_ceil(8);
+        let lanes_left = 8 - self.core.offset;
+        // A `take` past a `u8` takes the rest of the group.
+        let step = u8::try_from(take).map_or(lanes_left, |take| take.min(lanes_left));
+        let end_lane = self.core.offset + step;
+        let lane_index = usize::from(self.core.offset);
+        let end_lane_index = usize::from(end_lane);
+        let needed = (end_lane_index * group_size).div_ceil(8);
         let Some(available) = input.get(self.core.pos as usize..) else {
             return Err(RleError::UnexpectedEof);
         };
@@ -241,7 +249,7 @@ impl ByteRleDecoder {
         }
         let packed = &available[..available.len().min(group_size)];
         let group = unpack_group_padded::<u8>(packed, bit_width);
-        emit.run(ByteRun::Symbols(&group[lane..end_lane]))?;
+        emit.run(ByteRun::Symbols(&group[lane_index..end_lane_index]))?;
         if end_lane == 8 {
             self.core.pos = self
                 .core
@@ -250,10 +258,10 @@ impl ByteRleDecoder {
                 .ok_or(RleError::HeaderOverflow)?;
             self.core.offset = 0;
         } else {
-            self.core.offset = u8::try_from(end_lane).unwrap_or(0);
+            self.core.offset = end_lane;
         }
-        self.core.run_remaining -= step;
-        Ok(step)
+        self.core.run_remaining -= u32::from(step);
+        Ok(u32::from(step))
     }
 
     /// Walks the next `count` symbols of `input` across runs, passing each stretch to

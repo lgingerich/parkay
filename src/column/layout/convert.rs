@@ -28,7 +28,6 @@ use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
 use crate::encoding::plain::next_plain_value;
 use crate::encoding::{ByteArrayTruncated, ValueWidth, WIDTH_TWELVE};
 use crate::errors::DeltaByteArrayError;
-use crate::primitives::bounded_u32;
 
 /// Bytes of an `INT96` value: 8 of nanoseconds within the day, then 4 of Julian day.
 pub(super) const INT96_SIZE: usize = 12;
@@ -224,7 +223,7 @@ fn decode_delta_length_decimals<const SIZE: usize>(
             if size > SIZE {
                 return Err(DecodeError::DecimalTooWide {
                     value_size: length.cast_unsigned(),
-                    value_size_max: bounded_u32(SIZE),
+                    value_size_max: SIZE as u32,
                 });
             }
             if size > section.len() - position {
@@ -234,7 +233,7 @@ fn decode_delta_length_decimals<const SIZE: usize>(
             position += size;
         }
     }
-    decoder.advance_values(bounded_u32(position - start_position));
+    decoder.advance_values((position - start_position) as u32);
     Ok(())
 }
 
@@ -315,8 +314,8 @@ fn decode_delta_byte_array_decimals<const SIZE: usize>(
                 check_fixed_size(size, expected)?;
             } else if size > SIZE {
                 return Err(DecodeError::DecimalTooWide {
-                    value_size: bounded_u32(size),
-                    value_size_max: bounded_u32(SIZE),
+                    value_size: size as u32,
+                    value_size_max: SIZE as u32,
                 });
             } else {
                 // At most the output's size, which every value of a decimal's
@@ -335,7 +334,7 @@ fn decode_delta_byte_array_decimals<const SIZE: usize>(
     }
     previous.clear();
     previous.extend_from_slice(&value[..value_size]);
-    decoder.advance_suffixes(bounded_u32(suffix_position));
+    decoder.advance_suffixes(suffix_position as u32);
     Ok(())
 }
 

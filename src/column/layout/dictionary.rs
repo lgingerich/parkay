@@ -12,8 +12,7 @@ use crate::column::errors::DecodeError;
 use crate::encoding::ValueWidth;
 use crate::encoding::rle::{IntRleDecoder, RleChunk};
 use crate::primitives::{
-    BitMaskSlice, bounded_u32, copy_bytes_slack, count_ones_bits, for_each_set_run, spread_mapped,
-    spread_values,
+    BitMaskSlice, copy_bytes_slack, count_ones_bits, for_each_set_run, spread_mapped, spread_values,
 };
 
 /// Trailing zero padding appended to `BYTE_ARRAY` dictionary value buffers so 32-byte
@@ -336,13 +335,15 @@ fn decode_dense<E: DenseEmit>(
     let count = dst.len() / w;
     let mut done = 0_usize;
     while done < count {
-        let remaining = count - done;
+        let remaining = (count - done) as u32;
         match rle.decode_next_run(rle_data, index_buf, remaining, dict_len)? {
             RleChunk::Repeated { value, count: n } => {
+                let n = n as usize;
                 emit.emit_repeated(value, &mut dst[done * w..(done + n) * w]);
                 done += n;
             }
             RleChunk::Values { count: n } => {
+                let n = n as usize;
                 emit.emit_values(&index_buf[..n], &mut dst[done * w..(done + n) * w]);
                 done += n;
             }
@@ -363,9 +364,10 @@ fn decode_indices_into(
     let count = dst.len();
     let mut done = 0_usize;
     while done < count {
-        let remaining = count - done;
+        let remaining = (count - done) as u32;
         match rle.decode_next_run(rle_data, &mut dst[done..], remaining, dict_len)? {
             RleChunk::Repeated { value, count: n } => {
+                let n = n as usize;
                 if done == 0 && n == count {
                     return Ok(Some(value));
                 }
@@ -373,7 +375,7 @@ fn decode_indices_into(
                 done += n;
             }
             RleChunk::Values { count: n } => {
-                done += n;
+                done += n as usize;
             }
         }
     }
@@ -612,7 +614,7 @@ fn decode_dict_byte_arrays(
         base_offset,
     } = output;
     // A step's rows fit a `u32`.
-    let count = u32::try_from(dst_offsets.len() / 4).unwrap_or(u32::MAX);
+    let count = (dst_offsets.len() / 4) as u32;
     let dict_len = dictionary.entry_count;
     let mut index_buf = IndexBuf([0_u32; INDEX_BLOCK_LEN]);
     let mut done = 0_u32;
@@ -621,24 +623,27 @@ fn decode_dict_byte_arrays(
 
     while done < count {
         let rle_before = *rle;
-        let remaining = (count - done) as usize;
+        let remaining = count - done;
         let gathered = match rle.decode_next_run(rle_data, &mut index_buf.0, remaining, dict_len)? {
             RleChunk::Repeated { value, count: n } => dictionary.gather_byte_arrays_repeated(
                 value,
                 ByteArrayOutput {
                     values: dst_values,
-                    offsets: &mut dst_offsets[..n * 4],
+                    offsets: &mut dst_offsets[..n as usize * 4],
                     base_offset: cur_offset,
                 },
             ),
-            RleChunk::Values { count: n } => dictionary.gather_byte_arrays(
-                &index_buf.0[..n],
-                ByteArrayOutput {
-                    values: dst_values,
-                    offsets: &mut dst_offsets[..n * 4],
-                    base_offset: cur_offset,
-                },
-            ),
+            RleChunk::Values { count: n } => {
+                let n = n as usize;
+                dictionary.gather_byte_arrays(
+                    &index_buf.0[..n],
+                    ByteArrayOutput {
+                        values: dst_values,
+                        offsets: &mut dst_offsets[..n * 4],
+                        base_offset: cur_offset,
+                    },
+                )
+            }
         };
         done += gathered.count;
         bytes_written += gathered.dst_written;
@@ -915,8 +920,8 @@ fn gather_byte_arrays(
         let len = len_u32 as usize;
         if len > dst_values.len() - dst_pos {
             return ByteArrayGatherResult {
-                count: bounded_u32(i),
-                dst_written: bounded_u32(dst_pos),
+                count: i as u32,
+                dst_written: dst_pos as u32,
                 next_value_size: Some(len_u32),
             };
         }
@@ -927,8 +932,8 @@ fn gather_byte_arrays(
     }
 
     ByteArrayGatherResult {
-        count: bounded_u32(row_count),
-        dst_written: bounded_u32(dst_pos),
+        count: row_count as u32,
+        dst_written: dst_pos as u32,
         next_value_size: None,
     }
 }
@@ -961,7 +966,7 @@ fn gather_byte_arrays_repeated(
     if len_u32 == 0 {
         offset_chunks.fill(base_offset.to_le_bytes());
         return ByteArrayGatherResult {
-            count: bounded_u32(count),
+            count: count as u32,
             dst_written: 0,
             next_value_size: None,
         };
@@ -981,8 +986,8 @@ fn gather_byte_arrays_repeated(
     }
 
     ByteArrayGatherResult {
-        count: bounded_u32(fit),
-        dst_written: bounded_u32(dst_pos),
+        count: fit as u32,
+        dst_written: dst_pos as u32,
         next_value_size: (fit < count).then_some(len_u32),
     }
 }
@@ -1029,8 +1034,8 @@ fn gather_byte_arrays_short_slots(
         } else {
             if len > dst_values.len() - dst_pos {
                 return ByteArrayGatherResult {
-                    count: bounded_u32(i),
-                    dst_written: bounded_u32(dst_pos),
+                    count: i as u32,
+                    dst_written: dst_pos as u32,
                     next_value_size: Some(u32::from(len_u8)),
                 };
             }
@@ -1042,8 +1047,8 @@ fn gather_byte_arrays_short_slots(
     }
 
     ByteArrayGatherResult {
-        count: bounded_u32(row_count),
-        dst_written: bounded_u32(dst_pos),
+        count: row_count as u32,
+        dst_written: dst_pos as u32,
         next_value_size: None,
     }
 }

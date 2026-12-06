@@ -77,11 +77,11 @@ fn constant_length_values(count: usize, len: usize, seed: u64) -> Vec<ByteArray>
 pub(super) fn raw_binary_values(count: usize, seed: u64) -> Vec<ByteArray> {
     sequence(count, seed)
         .map(|r| {
-            let len = usize::from((r & 0xFF) as u8) % 24;
+            let len = ((r & 0xFF) as u8) % 24;
             let bytes: Vec<u8> = (0..len)
                 .map(|i| {
                     let byte = ((r >> ((i & 7) * 8)) & 0xFF) as u8;
-                    byte.wrapping_add(u8::try_from(i).unwrap_or(0).wrapping_mul(31))
+                    byte.wrapping_add(i.wrapping_mul(31))
                 })
                 .collect();
             ByteArray::from(bytes)

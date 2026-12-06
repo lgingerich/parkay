@@ -13,8 +13,8 @@ use crate::encoding::plain::next_plain_value;
 use crate::encoding::{ByteArrayTruncated, sum_lengths};
 use crate::errors::DeltaByteArrayError;
 use crate::primitives::{
-    BitMaskSlice, FIXED_COPY_LEN, SPREAD_PACKED, bounded_u32, copy_bytes_slack, copy_prefix_within,
-    valid_below, valid_in_byte,
+    BitMaskSlice, FIXED_COPY_LEN, SPREAD_PACKED, copy_bytes_slack, copy_prefix_within, valid_below,
+    valid_in_byte,
 };
 
 /// Lengths decoded straight into the output's offsets at a time for
@@ -180,7 +180,7 @@ pub(in crate::column) fn decode_plain_byte_arrays(
             row_start = done;
             src_pos = done * stride;
             dst_pos = done * len0;
-            cur_offset = base_offset + u32::try_from(dst_pos).unwrap_or(0);
+            cur_offset = base_offset + dst_pos as u32;
         }
     }
 
@@ -189,9 +189,9 @@ pub(in crate::column) fn decode_plain_byte_arrays(
         let len = len_u32 as usize;
         if len > dst_values.len() - dst_pos {
             return Ok(ByteArrayDecoded {
-                rows: bounded_u32(row_start + rel_idx),
-                src_consumed: bounded_u32(src_pos),
-                dst_written: bounded_u32(dst_pos),
+                rows: (row_start + rel_idx) as u32,
+                src_consumed: src_pos as u32,
+                dst_written: dst_pos as u32,
                 next_value_size: Some(len_u32),
             });
         }
@@ -203,9 +203,9 @@ pub(in crate::column) fn decode_plain_byte_arrays(
     }
 
     Ok(ByteArrayDecoded {
-        rows: bounded_u32(row_count),
-        src_consumed: bounded_u32(src_pos),
-        dst_written: bounded_u32(dst_pos),
+        rows: row_count as u32,
+        src_consumed: src_pos as u32,
+        dst_written: dst_pos as u32,
         next_value_size: None,
     })
 }
@@ -330,7 +330,7 @@ pub(in crate::column) fn decode_delta_length_byte_arrays(
             if size > dst_values.len() - size_written {
                 // The lengths stream goes back to this value, where the next call resumes.
                 *decoder = decoder_before;
-                decoder.skip_lengths(lengths_stream, bounded_u32(index))?;
+                decoder.skip_lengths(lengths_stream, index as u32)?;
                 row_index += index;
                 next_value_size = Some(length.cast_unsigned());
                 break;
@@ -345,11 +345,11 @@ pub(in crate::column) fn decode_delta_length_byte_arrays(
         row_index += block_count;
     }
     dst_values[..size_written].copy_from_slice(&values[..size_written]);
-    decoder.advance_values(bounded_u32(size_written));
+    decoder.advance_values(size_written as u32);
     Ok(ByteArrayDecoded {
-        rows: bounded_u32(row_index),
-        src_consumed: bounded_u32(size_written),
-        dst_written: bounded_u32(size_written),
+        rows: row_index as u32,
+        src_consumed: size_written as u32,
+        dst_written: size_written as u32,
         next_value_size,
     })
 }
@@ -478,7 +478,7 @@ pub(in crate::column) fn decode_delta_byte_arrays(
             // call resumes.
             let read_count = first_index + index;
             *decoder = decoder_before;
-            decoder.skip_lengths(section, bounded_u32(read_count))?;
+            decoder.skip_lengths(section, read_count as u32)?;
             row_index += read_count;
             next_value_size = Some(size);
             break;
@@ -489,11 +489,11 @@ pub(in crate::column) fn decode_delta_byte_arrays(
         previous.clear();
         previous.extend_from_slice(&values[rebuild.previous_start..rebuild.written]);
     }
-    decoder.advance_suffixes(bounded_u32(rebuild.suffix_position));
+    decoder.advance_suffixes(rebuild.suffix_position as u32);
     Ok(ByteArrayDecoded {
-        rows: bounded_u32(row_index),
-        src_consumed: bounded_u32(rebuild.suffix_position),
-        dst_written: bounded_u32(rebuild.written),
+        rows: row_index as u32,
+        src_consumed: rebuild.suffix_position as u32,
+        dst_written: rebuild.written as u32,
         next_value_size,
     })
 }
@@ -515,14 +515,14 @@ fn rebuild_first_byte_array(
     let size = prefix_size + suffix_size;
     if size > values.len() {
         // A prefix and a suffix, each at most `i32::MAX`.
-        return Ok(Some(u32::try_from(size).unwrap_or(u32::MAX)));
+        return Ok(Some(size as u32));
     }
     values[..prefix_size].copy_from_slice(&previous[..prefix_size]);
     values[prefix_size..size].copy_from_slice(&rebuild.suffixes[..suffix_size]);
     rebuild.previous_size = size;
     rebuild.written = size;
     rebuild.suffix_position = suffix_size;
-    rebuild.offset += bounded_u32(size);
+    rebuild.offset += size as u32;
     *offset_slot = rebuild.offset.to_le_bytes();
     Ok(None)
 }
@@ -606,7 +606,7 @@ fn rebuild_byte_arrays_checked(
         let size = prefix_size + suffix_size;
         if size > values.len() - rebuild.written {
             // A prefix and a suffix, each at most `i32::MAX`.
-            return Ok(Some((index, u32::try_from(size).unwrap_or(u32::MAX))));
+            return Ok(Some((index, size as u32)));
         }
         let written = rebuild.written;
         values.copy_within(
@@ -620,7 +620,7 @@ fn rebuild_byte_arrays_checked(
         rebuild.previous_size = size;
         rebuild.written += size;
         rebuild.suffix_position += suffix_size;
-        rebuild.offset += bounded_u32(size);
+        rebuild.offset += size as u32;
         *offset_slot = rebuild.offset.to_le_bytes();
     }
     Ok(None)

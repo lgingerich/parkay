@@ -172,14 +172,15 @@ impl IntRleDecoder {
     ) -> Result<(), RleError> {
         let mut done = 0_usize;
         while done < dst.len() {
-            let remaining = dst.len() - done;
+            let remaining = u32::try_from(dst.len() - done).unwrap();
             match self.decode_next_run(input, &mut dst[done..], remaining, max_exclusive)? {
                 RleChunk::Repeated { value, count } => {
+                    let count = count as usize;
                     dst[done..done + count].fill(value);
                     done += count;
                 }
                 RleChunk::Values { count } => {
-                    done += count;
+                    done += count as usize;
                 }
             }
         }

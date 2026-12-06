@@ -425,10 +425,6 @@ impl Random {
     /// A lowercase word of 3 to 64 letters.
     fn word(&mut self) -> ByteArray {
         let len = 3 + self.below(62);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "below(26) is always in 0..26, fitting in u8"
-        )]
         let letters: Vec<u8> = (0..len).map(|_| b'a' + self.below(26) as u8).collect();
         ByteArray::from(letters)
     }
@@ -478,7 +474,6 @@ impl Flat {
 /// `sparse_alternating` is set, kind 7 is all null in odd row groups.
 #[expect(
     clippy::unwrap_used,
-    clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
     clippy::too_many_lines,
@@ -779,7 +774,6 @@ message nested {
 }";
 
 #[expect(
-    clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
     reason = "synthetic nested test data with bounded random values"

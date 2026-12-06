@@ -6,7 +6,7 @@ use super::{
     LengthPairs, check_fixed_size, check_pair,
 };
 use crate::errors::DeltaByteArrayError;
-use crate::primitives::{bounded_u32, copy_bytes_slack, copy_prefix_within};
+use crate::primitives::{copy_bytes_slack, copy_prefix_within};
 
 /// How far a fixed-width rebuild has progressed into its output and through the suffixes.
 struct FixedRebuild<'a> {
@@ -87,7 +87,7 @@ impl DeltaByteArrayDecoder {
         }
         previous.clear();
         previous.extend_from_slice(&dst[dst.len() - width..]);
-        self.advance_suffixes(bounded_u32(rebuild.suffix_position));
+        self.advance_suffixes(rebuild.suffix_position as u32);
         Ok(())
     }
 }
@@ -102,7 +102,7 @@ fn rebuild_first_fixed(
     rebuild: &mut FixedRebuild<'_>,
 ) -> Result<(), DeltaByteArrayError> {
     let (prefix_size, suffix_size) = check_pair(pair, rebuild.previous_size)?;
-    check_fixed_size(prefix_size + suffix_size, bounded_u32(width))?;
+    check_fixed_size(prefix_size + suffix_size, width as u32)?;
     if suffix_size > rebuild.suffixes.len() {
         return Err(DeltaByteArrayError::Truncated);
     }
@@ -226,7 +226,7 @@ fn rebuild_fixed_checked(
 ) -> Result<(), DeltaByteArrayError> {
     for pair in pairs.iter() {
         let (prefix_size, suffix_size) = check_pair(pair, width)?;
-        check_fixed_size(prefix_size + suffix_size, bounded_u32(width))?;
+        check_fixed_size(prefix_size + suffix_size, width as u32)?;
         if suffix_size > rebuild.suffixes.len() - rebuild.suffix_position {
             return Err(DeltaByteArrayError::Truncated);
         }

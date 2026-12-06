@@ -97,32 +97,34 @@ impl BitPackedMsb {
         if end > input.len() {
             return Err(RleError::UnexpectedEof);
         }
-        let value_mask = (1_u16 << bit_width) - 1;
+        // `bit_width` is `2..=8` (`new`), so a value is the low bits of a byte.
+        let value_mask = u8::MAX >> (8 - self.bit_width);
         let mut symbols = [0_u8; 64];
         let mut byte_index = start;
         let mut bit_offset = u16::from(self.bit_offset);
         let mut done = 0_u32;
         while done < count {
-            let chunk = (count - done).min(64) as usize;
-            for slot in &mut symbols[..chunk] {
+            let chunk = (count - done).min(64);
+            for slot in &mut symbols[..chunk as usize] {
                 let first_byte = input[byte_index];
                 let second_byte = input.get(byte_index + 1).copied().unwrap_or(0);
                 let word = u16::from_be_bytes([first_byte, second_byte]);
                 let shift = 16 - bit_offset - bit_width;
-                *slot = u8::try_from((word >> shift) & value_mask).unwrap_or(0);
+                *slot = ((word >> shift) & 0xFF) as u8 & value_mask;
                 bit_offset += bit_width;
                 if bit_offset >= 8 {
                     byte_index += 1;
                     bit_offset -= 8;
                 }
             }
-            emit.run(ByteRun::Symbols(&symbols[..chunk]))?;
-            done += u32::try_from(chunk).unwrap_or(0);
+            emit.run(ByteRun::Symbols(&symbols[..chunk as usize]))?;
+            done += chunk;
         }
         self.pos = u32::try_from(byte_index)
             .ok()
             .ok_or(RleError::HeaderOverflow)?;
-        self.bit_offset = u8::try_from(bit_offset).unwrap_or(0);
+        debug_assert_eq!(u64::from(bit_offset), needed_bits % 8);
+        self.bit_offset = (needed_bits % 8) as u8;
         self.remaining -= count;
         Ok(())
     }

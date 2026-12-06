@@ -107,7 +107,7 @@ pub(super) fn offset(reader: &CompactReader<'_>) -> u32 {
 #[inline]
 pub(super) fn footer_u32(value: usize) -> u32 {
     debug_assert!(u32::try_from(value).is_ok());
-    u32::try_from(value).unwrap_or(u32::MAX)
+    value as u32
 }
 
 /// Reads an `i64` field that holds a count, a size, or an offset, none of which can be

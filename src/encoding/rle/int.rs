@@ -13,12 +13,12 @@ pub(crate) enum RleChunk {
         /// The repeated value.
         value: u32,
         /// Number of repetitions (`>= 1`).
-        count: usize,
+        count: u32,
     },
     /// `count` validated values written into the caller's scratch buffer (`buf[..count]`).
     Values {
         /// Number of values written (`>= 1`).
-        count: usize,
+        count: u32,
     },
 }
 
@@ -114,12 +114,16 @@ impl IntRleDecoder {
         }
         debug_assert!(packed.len() < group_size);
         let group: [u32; 8] = unpack_group_padded(packed, self.core.bit_width);
-        // `packed.len() < group_size` makes this less than 8.
-        let group_len = packed.len() * 8 / group_size;
-        debug_assert!(usize::from(consumed) <= group_len);
-        let start = 8 - group_len;
-        self.group_buf[start..].copy_from_slice(&group[..group_len]);
-        self.core.offset = u8::try_from(group_len).unwrap_or(0) - consumed;
+        // `packed.len() < group_size` makes this less than 8. Runs once, for a truncated
+        // final group.
+        let Ok(group_len) = u8::try_from(packed.len() * 8 / group_size) else {
+            unreachable!("a group shorter than its bit width holds fewer than 8 values")
+        };
+        debug_assert!(consumed <= group_len);
+        let group_len_index = usize::from(group_len);
+        let start = 8 - group_len_index;
+        self.group_buf[start..].copy_from_slice(&group[..group_len_index]);
+        self.core.offset = group_len - consumed;
         &self.group_buf[start..start + usize::from(consumed)]
     }
 
@@ -133,7 +137,7 @@ impl IntRleDecoder {
         dst: Option<&mut [u32]>,
     ) -> Result<(), RleError> {
         let full_groups = take / 8;
-        let tail = take % 8;
+        let tail = (take % 8) as u8;
         let total_groups = full_groups + u32::from(tail > 0);
         let (packed, byte_len) = self.bit_packed_bytes(input, take)?;
         let full_values = full_groups as usize * 8;
@@ -147,13 +151,11 @@ impl IntRleDecoder {
                 );
             }
             if tail > 0 {
-                // `tail < 8`.
-                let consumed =
-                    self.unpack_tail_group(&packed[full_bytes..], u8::try_from(tail).unwrap_or(0));
-                buf[full_values..full_values + tail as usize].copy_from_slice(consumed);
+                let consumed = self.unpack_tail_group(&packed[full_bytes..], tail);
+                buf[full_values..full_values + usize::from(tail)].copy_from_slice(consumed);
             }
         } else if tail > 0 {
-            self.unpack_tail_group(&packed[full_bytes..], u8::try_from(tail).unwrap_or(0));
+            self.unpack_tail_group(&packed[full_bytes..], tail);
         }
         self.core.pos = self
             .core
@@ -179,11 +181,14 @@ impl IntRleDecoder {
         &mut self,
         input: &[u8],
         buf: &mut [u32],
-        max_count: usize,
+        max_count: u32,
         max_exclusive: u32,
     ) -> Result<RleChunk, RleError> {
         debug_assert!(max_count > 0);
         debug_assert_ne!(buf.len(), 0);
+        // The most values `buf` takes this call: a `buf` longer than `u32::MAX` holds
+        // every one of the `max_count`.
+        let unpack_count_max = u32::try_from(buf.len()).map_or(max_count, |len| len.min(max_count));
 
         // For `bit_width == 0`, an empty payload represents an unlimited stream of zeros
         // (e.g. a 1-entry dictionary where Parquet writes only the 1-byte `bit_width = 0`).
@@ -200,13 +205,19 @@ impl IntRleDecoder {
         // Drain leftover values from an already-unpacked partial 8-value group first.
         let buffered = self.buffered();
         if !buffered.is_empty() {
-            let take = max_count.min(buf.len()).min(buffered.len());
-            buf[..take].copy_from_slice(&buffered[..take]);
+            // At most `offset`, a partial group's buffered values (fewer than 8); a count
+            // past a `u8` takes all of them.
+            let take = u8::try_from(unpack_count_max)
+                .map_or(self.core.offset, |count| count.min(self.core.offset));
+            let take_index = usize::from(take);
+            buf[..take_index].copy_from_slice(&buffered[..take_index]);
             if !self.values_bounded_by_bit_width(max_exclusive) {
-                validate_indices(&buf[..take], max_exclusive)?;
+                validate_indices(&buf[..take_index], max_exclusive)?;
             }
-            self.core.offset -= u8::try_from(take).unwrap_or(0);
-            return Ok(RleChunk::Values { count: take });
+            self.core.offset -= take;
+            return Ok(RleChunk::Values {
+                count: u32::from(take),
+            });
         }
 
         if self.core.run_remaining == 0 {
@@ -221,22 +232,19 @@ impl IntRleDecoder {
                         max: max_exclusive.saturating_sub(1),
                     });
                 }
-                let take = max_count.min(self.core.run_remaining as usize);
-                self.core.run_remaining -= u32::try_from(take).unwrap_or(u32::MAX);
+                let take = max_count.min(self.core.run_remaining);
+                self.core.run_remaining -= take;
                 Ok(RleChunk::Repeated {
                     value: self.core.run_value,
                     count: take,
                 })
             }
             RunKind::BitPacked => {
-                let take = max_count
-                    .min(buf.len())
-                    .min(self.core.run_remaining as usize);
-                // `take <= run_remaining`, a `u32`.
-                let take_u32 = u32::try_from(take).ok().ok_or(RleError::HeaderOverflow)?;
-                self.step_bit_packed(input, take_u32, Some(&mut buf[..take]))?;
+                let take = unpack_count_max.min(self.core.run_remaining);
+                let take_index = take as usize;
+                self.step_bit_packed(input, take, Some(&mut buf[..take_index]))?;
                 if !self.values_bounded_by_bit_width(max_exclusive) {
-                    validate_indices(&buf[..take], max_exclusive)?;
+                    validate_indices(&buf[..take_index], max_exclusive)?;
                 }
                 Ok(RleChunk::Values { count: take })
             }
@@ -255,11 +263,12 @@ impl IntRleDecoder {
         }
         let mut remaining = count;
         while remaining > 0 {
-            let buffered = u32::from(self.core.offset);
+            let buffered = self.core.offset;
             if buffered > 0 {
-                let take = remaining.min(buffered);
-                self.core.offset -= u8::try_from(take).unwrap_or(0);
-                remaining -= take;
+                // A `remaining` past a `u8` takes every buffered value.
+                let take = u8::try_from(remaining).map_or(buffered, |left| left.min(buffered));
+                self.core.offset -= take;
+                remaining -= u32::from(take);
                 continue;
             }
             if self.core.run_remaining == 0 {

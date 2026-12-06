@@ -12,7 +12,6 @@
 use super::delta_binary_packed::{DeltaDecoder, DeltaValueType};
 use super::{DeltaValuesError, first_negative_length, sum_lengths};
 use crate::errors::DeltaByteArrayError;
-use crate::primitives::bounded_u32;
 
 mod fixed;
 
@@ -190,7 +189,7 @@ impl DeltaByteArrayDecoder {
             suffix_position = block_end;
             count_left -= block_count;
         }
-        self.suffixes_offset += bounded_u32(suffix_position);
+        self.suffixes_offset += suffix_position as u32;
         Ok(())
     }
 
@@ -337,8 +336,8 @@ pub(crate) fn check_pair(
 #[cold]
 pub(crate) fn prefix_too_long(prefix_size: usize, previous_size: usize) -> DeltaByteArrayError {
     DeltaByteArrayError::PrefixTooLong {
-        prefix_size: bounded_u32(prefix_size),
-        previous_size: u32::try_from(previous_size).unwrap_or(u32::MAX),
+        prefix_size: prefix_size as u32,
+        previous_size: previous_size as u32,
     }
 }
 

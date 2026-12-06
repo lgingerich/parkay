@@ -163,7 +163,7 @@ impl BitRleDecoder {
             .ok()
             .and_then(|bytes| self.pos.checked_add(bytes))
             .ok_or(RleError::HeaderOverflow)?;
-        self.bit_offset = u8::try_from(bit_advance & 7).unwrap_or(0);
+        self.bit_offset = (bit_advance & 7) as u8;
         Ok(())
     }
 

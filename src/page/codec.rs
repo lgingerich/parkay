@@ -386,8 +386,8 @@ fn decompress_gzip(
         };
         let member = &output[written..written + produced];
         written += produced;
-        // A trailer ends with the member's size modulo 2^32.
-        let member_size = u32::try_from(produced & 0xFFFF_FFFF).unwrap_or(u32::MAX);
+        // A trailer ends with the member's size modulo 2^32: its low 32 bits.
+        let member_size = (produced as u64 & 0xFFFF_FFFF) as u32;
         // Nearly every page is one member: it fills the output, and the input ends
         // with its size. Bytes after a member can only pass this check by ending with
         // that same size.

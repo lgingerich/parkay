@@ -1,5 +1,4 @@
-//! Fixed-block slack byte copies and checked `usize -> u32` narrowing helpers shared by
-//! spreading and variable-width decoders.
+//! Fixed-block slack byte copies shared by spreading and variable-width decoders.
 
 /// Fixed-block copy width for short strings and runs (covers up to 32 bytes with a single
 /// branch-free 2x128-bit load/store pair instead of calling `memmove`).
@@ -54,11 +53,4 @@ pub(crate) fn copy_prefix_within(
         return;
     }
     dst.copy_within(source_start..source_start + size, destination_start);
-}
-
-/// The `u32` of a count or size that a check before it bounded by a `u32`, a page's bytes
-/// or rows, or by `i32::MAX`, an Arrow offset.
-pub(crate) fn bounded_u32(value: usize) -> u32 {
-    debug_assert!(u32::try_from(value).is_ok());
-    u32::try_from(value).unwrap_or(u32::MAX)
 }

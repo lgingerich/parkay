@@ -194,6 +194,9 @@ impl ChunkFacts {
     /// Empties the storage and sizes it for `chunk_count` chunks of the requested
     /// groups. Nothing can be read from it until [`Self::complete`] is called, so a
     /// failed extraction leaves no facts behind, old or new.
+    ///
+    /// `chunk_count` is a `usize`: it only sizes the storage's vectors, and the caller
+    /// checked that it fits.
     fn prepare(&mut self, chunk_count: usize, want_location: bool, want_statistics: bool) {
         self.clear();
         // `resize` writes only the entries it adds. Every entry is overwritten when its
@@ -222,7 +225,8 @@ impl Metadata {
     /// # Errors
     ///
     /// Returns an error if the request names a row group or a column the file does not
-    /// have, or if the metadata of a requested column chunk is malformed, uses something
+    /// have, names more columns than a `u32` counts or more chunks than memory indexes,
+    /// or if the metadata of a requested column chunk is malformed, uses something
     /// unsupported, or places the chunk outside the file. `facts` then holds nothing.
     pub fn extract(
         &self,
@@ -248,22 +252,22 @@ impl Metadata {
                         count: self.column_count,
                     });
                 }
+                // Repeats are allowed, so the file's column count does not bound this.
                 let Ok(column_count) = u32::try_from(columns.len()) else {
-                    return Err(ExtractError::Column {
-                        column: u32::MAX,
-                        count: self.column_count,
+                    return Err(ExtractError::ColumnCount {
+                        count: columns.len() as u64,
                     });
                 };
                 column_count
             }
         };
         let row_group_count = row_groups.end - row_groups.start;
-        let chunk_count = (row_group_count as usize)
-            .checked_mul(column_count as usize)
-            .ok_or(ExtractError::Column {
-                column: u32::MAX,
-                count: self.column_count,
-            })?;
+        // A product of two `u32`s fits a `u64`; the facts are stored one per chunk, so
+        // the count must also fit memory's index type.
+        let chunk_count = u64::from(row_group_count) * u64::from(column_count);
+        let Ok(chunk_count) = usize::try_from(chunk_count) else {
+            return Err(ExtractError::ChunkCount { count: chunk_count });
+        };
         // `with_data_page_encodings` also asks for the location, so the encodings are
         // never wanted without it.
         debug_assert!(request.location || !request.data_page_encodings);
@@ -283,8 +287,8 @@ impl Metadata {
                     column,
                     positions[column as usize],
                     request.data_page_encodings,
-                    facts,
-                    index,
+                    facts.locations.get_mut(index),
+                    facts.statistics.get_mut(index),
                 )?;
                 index += 1;
             }
@@ -299,24 +303,20 @@ impl Metadata {
         column: u32,
         position: u32,
         want_data_page_encodings: bool,
-        facts: &mut ChunkFacts,
-        index: usize,
+        location: Option<&mut Location>,
+        statistics: Option<&mut Statistics>,
     ) -> Result<(), ExtractError> {
         let chunk = Chunk {
             footer: &self.footer,
             position,
             file_size: self.file_size,
         };
-        column_chunk_decode(
-            chunk,
-            facts.locations.get_mut(index),
-            facts.statistics.get_mut(index),
-            want_data_page_encodings,
+        column_chunk_decode(chunk, location, statistics, want_data_page_encodings).map_err(
+            |source| ExtractError::ColumnChunk {
+                row_group,
+                column,
+                source,
+            },
         )
-        .map_err(|source| ExtractError::ColumnChunk {
-            row_group,
-            column,
-            source,
-        })
     }
 }

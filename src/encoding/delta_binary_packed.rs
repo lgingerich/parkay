@@ -180,7 +180,7 @@ impl DeltaDecoder {
         if self.value_count_left > 0 {
             return Err(DeltaError::ValueCount {
                 value_count: self.value_count,
-                read: self.value_count - self.value_count_left,
+                read: (self.value_count - self.value_count_left) as u64,
             });
         }
         Ok(())
@@ -375,12 +375,9 @@ impl DeltaDecoder {
             Ok(count) if count <= self.value_count_left => Ok(count),
             Ok(_) | Err(_) => {
                 let read_before = self.value_count - self.value_count_left;
-                let read = u32::try_from(count)
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(read_before);
                 Err(DeltaError::ValueCount {
                     value_count: self.value_count,
-                    read,
+                    read: u64::from(read_before) + count as u64,
                 })
             }
         }
@@ -1169,13 +1166,14 @@ mod tests {
             }
             // A value past the last is missing.
             let mut one = vec![0_u8; size];
+            let read = u64::from(value_count) + 1;
             prop_assert_eq!(
                 decoder.decode(&encoded, &mut one),
-                Err(DeltaError::ValueCount { value_count, read: value_count + 1 })
+                Err(DeltaError::ValueCount { value_count, read })
             );
             prop_assert_eq!(
                 decoder.skip(&encoded, 1),
-                Err(DeltaError::ValueCount { value_count, read: value_count + 1 })
+                Err(DeltaError::ValueCount { value_count, read })
             );
         }
 
@@ -1500,6 +1498,23 @@ mod tests {
             Err(DeltaError::ValueCount {
                 value_count: 2,
                 read: 3
+            })
+        );
+    }
+
+    #[test]
+    fn a_value_count_error_reports_reads_past_a_u32() {
+        // One value read, then a skip of `u32::MAX` more: the read is one past a `u32`,
+        // which the error once saturated at `u32::MAX`.
+        let input = test_support::encode_i32_stream(&[1, 2, 3]);
+        let mut decoder = DeltaDecoder::new(&input, DeltaValueType::Int32).unwrap();
+        let mut first = [0_u8; 4];
+        decoder.decode(&input, &mut first).unwrap();
+        assert_eq!(
+            decoder.skip(&input, u32::MAX),
+            Err(DeltaError::ValueCount {
+                value_count: 3,
+                read: u64::from(u32::MAX) + 1
             })
         );
     }
