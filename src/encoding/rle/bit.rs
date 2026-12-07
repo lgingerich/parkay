@@ -47,23 +47,6 @@ impl BitRleDecoder {
         Self::default()
     }
 
-    /// A decoder at the first of `value_count` bits stored with no run header, least
-    /// significant bit first: deprecated `BIT_PACKED` levels put into this bit order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RleError::UnexpectedEof`] if `input` holds fewer than `value_count` bits.
-    pub(crate) fn headerless(input: &[u8], value_count: u32) -> Result<Self, RleError> {
-        if (input.len() as u64) < u64::from(value_count).div_ceil(8) {
-            return Err(RleError::UnexpectedEof);
-        }
-        Ok(Self {
-            run_kind: BitRunKind::BitPacked,
-            run_remaining: value_count,
-            ..Self::default()
-        })
-    }
-
     /// Reads up to the first run with values left and returns its `(value, count)` if it
     /// repeats one bit, so a caller can tell a page whose first run covers it.
     ///

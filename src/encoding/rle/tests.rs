@@ -233,21 +233,29 @@ fn bit_first_repeated_run_reads_past_empty_runs_and_stops_at_a_zero_header() {
 }
 
 #[test]
-fn headerless_bits_decode_in_pieces() {
+fn bit_packed_msb_decodes_one_bit_symbols_in_pieces() {
     assert_eq!(
-        BitRleDecoder::headerless(&[0xFF], 13),
+        BitPackedMsb::new(&[0xFF], 13, 1),
         Err(RleError::UnexpectedEof)
     );
-    let levels = [0b1010_0101, 0b0001_0110];
-    let mut decoder = BitRleDecoder::headerless(&levels, 13).unwrap();
-    // Read in pieces at a destination bit offset, then the rest passed over.
-    let mut validity = [0xFF_u8; 3];
-    assert_eq!(decoder.decode_bits(&levels, &mut validity, 3, 5), Ok(2));
-    assert_eq!(decoder.decode_bits(&levels, &mut validity, 8, 6), Ok(4));
-    assert_eq!(validity[0] >> 3, 0b0_0101);
-    assert_eq!(validity[1] & 0x3F, 0b11_0101);
-    assert_eq!(decoder.skip_bits(&levels, 2), Ok(1));
-    assert_eq!(decoder.size_read(), 2);
+    // MSB-first bits: 1,0,1,0,0,1,0,1, 0,1,1,0,1 (last 3 bits are padding).
+    let levels = [0b1010_0101, 0b0110_1000];
+    let mut decoder = BitPackedMsb::new(&levels, 13, 1).unwrap();
+    let mut out = Vec::new();
+    {
+        let mut collect = sink(|run| {
+            push_byte_run(&mut out, run);
+            Ok(())
+        });
+        decoder.walk_runs(&levels, 5, &mut collect).unwrap();
+        decoder.walk_runs(&levels, 6, &mut collect).unwrap();
+        decoder.walk_runs(&levels, 2, &mut collect).unwrap();
+        assert_eq!(
+            decoder.walk_runs(&levels, 1, &mut collect),
+            Err(RleError::UnexpectedEof)
+        );
+    }
+    assert_eq!(out, [1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1]);
 }
 
 #[test]
@@ -700,16 +708,14 @@ proptest! {
         count in 1_u32..256,
         bit_width in 0_u8..=33,
         symbol_width in 2_u8..=8,
+        msb_width in 1_u8..=8,
         max_exclusive in 0_u32..512,
     ) {
         let mut bits = vec![0_u8; (count as usize).div_ceil(8)];
         let _ = BitRleDecoder::new().decode_bits(&input, &mut bits, 0, count);
         let _ = BitRleDecoder::new().skip_bits(&input, count);
-        if let Ok(mut decoder) = BitRleDecoder::headerless(&input, count) {
-            let _ = decoder.decode_bits(&input, &mut bits, 0, count);
-        }
         let _ = walk_symbols(&mut ByteRleDecoder::new(symbol_width), &input, count, &mut Vec::new());
-        if let Ok(mut decoder) = BitPackedMsb::new(&input, count, symbol_width) {
+        if let Ok(mut decoder) = BitPackedMsb::new(&input, count, msb_width) {
             let _ = decoder.walk_runs(&input, count, &mut sink(|_| Ok(())));
         }
         if let Ok(mut dec) = IntRleDecoder::new(bit_width) {

@@ -2,7 +2,7 @@
 
 use crate::column::errors::DecodeError;
 use crate::column::layout::blocks::decode_nullable_bit_blocks;
-use crate::column::layout::{PageValues, RowValidity, Step, Target, values_size_error};
+use crate::column::layout::{PageValues, SlotValidity, Step, ValuesTarget, values_size_error};
 use crate::encoding::rle::BitRleDecoder;
 use crate::errors::RleError;
 use crate::primitives::BitsMut;
@@ -24,7 +24,7 @@ pub(in crate::column::page) struct RleBooleanCursor {
 
 impl RleBooleanCursor {
     /// A cursor at the first value of the stream in `values`, the raw values section of a
-    /// page of `page_value_count` rows holding `page_values`.
+    /// page of `page_entry_count` entries holding `page_values`.
     ///
     /// The 4-byte length prefix ahead of the stream is checked here: it must be the rest
     /// of the section exactly, because a writer gives the stream's length and nothing
@@ -34,7 +34,7 @@ impl RleBooleanCursor {
     pub(super) fn begin(
         values: &[u8],
         page_values: PageValues,
-        page_value_count: u32,
+        page_entry_count: u32,
     ) -> Result<Self, DecodeError> {
         let cursor = Self {
             decoder: BitRleDecoder::new(),
@@ -44,12 +44,12 @@ impl RleBooleanCursor {
         }
         let Some((length, stream)) = values.split_first_chunk::<4>() else {
             let expected = u64::from(RLE_BOOLEAN_LENGTH_PREFIX_SIZE);
-            return Err(values_size_error(page_value_count, expected, values));
+            return Err(values_size_error(page_entry_count, expected, values));
         };
         let length = u32::from_le_bytes(*length);
         if u64::from(length) != stream.len() as u64 {
             let expected = u64::from(length) + u64::from(RLE_BOOLEAN_LENGTH_PREFIX_SIZE);
-            return Err(values_size_error(page_value_count, expected, values));
+            return Err(values_size_error(page_entry_count, expected, values));
         }
         Ok(cursor)
     }
@@ -63,18 +63,18 @@ impl RleBooleanCursor {
             .unwrap_or(&[])
     }
 
-    /// Passes over `valid_count` values of `values`.
-    pub(super) fn skip(&mut self, values: &[u8], valid_count: u32) -> Result<(), DecodeError> {
-        self.decoder.skip_bits(Self::stream(values), valid_count)?;
+    /// Passes over `value_count` values of `values`.
+    pub(super) fn skip(&mut self, values: &[u8], value_count: u32) -> Result<(), DecodeError> {
+        self.decoder.skip_bits(Self::stream(values), value_count)?;
         Ok(())
     }
 
-    /// Checks, at the page's last row, that the run holding its last value ends the stream
-    /// inside `values`, the values section of a page of `page_value_count` rows.
+    /// Checks, at the page's last entry, that the run holding its last value ends the
+    /// stream inside `values`, the values section of a page of `page_entry_count` entries.
     pub(super) fn check_page_end(
         self,
         values: &[u8],
-        page_value_count: u32,
+        page_entry_count: u32,
     ) -> Result<(), DecodeError> {
         let stream = Self::stream(values);
         let size_read = self.decoder.size_read();
@@ -83,7 +83,7 @@ impl RleBooleanCursor {
             // one (an empty section with `size_read == 0` matched `stream.len() == 0`).
             let prefix = u64::from(RLE_BOOLEAN_LENGTH_PREFIX_SIZE);
             return Err(DecodeError::ValuesSize {
-                values: page_value_count,
+                values: page_entry_count,
                 expected: size_read + prefix,
                 found: u32::try_from(values.len()).unwrap_or(u32::MAX),
             });
@@ -91,32 +91,32 @@ impl RleBooleanCursor {
         Ok(())
     }
 
-    /// Decodes one step's rows from `values` into `target`, whose values are the bitmap
-    /// through the step's last row, and moves past the step's values. A row that is null
-    /// is left alone when the whole step is, and gets a `0` bit otherwise.
+    /// Decodes one step's slots from `values` into `target`, whose values are the bitmap
+    /// through the step's last slot, and moves past the step's values. A slot that is
+    /// null is left alone when the whole step is, and gets a `0` bit otherwise.
     pub(super) fn decode_step(
         &mut self,
         values: &[u8],
-        row_validity: RowValidity<'_>,
-        target: Target<'_, '_>,
+        slot_validity: SlotValidity<'_>,
+        target: ValuesTarget<'_>,
     ) -> Result<Step, DecodeError> {
         let stream = Self::stream(values);
-        let Target {
+        let ValuesTarget {
             values: bytes,
             bit_offset,
-            row_count,
+            slot_count,
             ..
         } = target;
         let dst = BitsMut { bytes, bit_offset };
-        decode_nullable_bit_blocks::<RleError>(row_validity, dst, row_count, |dense, count| {
+        decode_nullable_bit_blocks::<RleError>(slot_validity, dst, slot_count, |dense, count| {
             self.decoder
                 .decode_bits(stream, dense.bytes, dense.bit_offset, count)?;
             Ok(())
         })?;
         // A bitmap is handed whole to every step, so a step moves no values start.
         Ok(Step::whole(
-            row_count,
-            row_validity.valid_count(row_count),
+            slot_count,
+            slot_validity.value_count(slot_count),
             0,
         ))
     }

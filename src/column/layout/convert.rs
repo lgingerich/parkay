@@ -16,7 +16,7 @@
 
 use super::blocks::decode_nullable_fixed_blocks;
 use super::{
-    Conversion, DecimalWidth, RowValidity, advance_plain_fixed_values, truncated_byte_arrays,
+    Conversion, DecimalWidth, SlotValidity, advance_plain_fixed_values, truncated_byte_arrays,
 };
 use crate::column::errors::{DecimalByteArrayError, DecodeError};
 use crate::encoding::byte_stream_split::decode_byte_stream_split_width;
@@ -54,18 +54,18 @@ const SPLIT_CONVERT_BLOCK_VALUE_COUNT: usize = 128;
 /// decimals: 2 KiB.
 const DELTA_LENGTH_DECIMAL_BLOCK_COUNT: usize = 512;
 
-/// Decodes one step's PLAIN rows from `values`, the page's dense stored values, into
-/// `dst`, which holds exactly the step's rows of `conversion`'s output.
-pub(in crate::column) fn decode_plain_converted_rows(
+/// Decodes one step's PLAIN slots from `values`, the page's dense stored values, into
+/// `dst`, which holds exactly the step's slots of `conversion`'s output.
+pub(in crate::column) fn decode_plain_converted_slots(
     cursor: &mut u32,
     values: &[u8],
     conversion: Conversion,
-    row_validity: RowValidity<'_>,
+    slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
-    page_value_count: u32,
+    page_entry_count: u32,
 ) -> Result<(), DecodeError> {
-    decode_converted_rows(conversion.output_width(), row_validity, dst, |dense| {
-        convert_plain_values(cursor, values, conversion, dense, page_value_count)
+    decode_converted_slots(conversion.output_width(), slot_validity, dst, |dense| {
+        convert_plain_values(cursor, values, conversion, dense, page_entry_count)
     })
 }
 
@@ -77,9 +77,9 @@ pub(in crate::column) fn decode_plain_converted_rows(
 /// Kept out of line: the block it spreads from is on the stack, and inlined into the
 /// per-step page read that frame would be carried by every other step too.
 #[inline(never)]
-pub(in crate::column) fn decode_converted_rows(
+pub(in crate::column) fn decode_converted_slots(
     output_width: ValueWidth,
-    row_validity: RowValidity<'_>,
+    slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
     convert_next: impl FnMut(&mut [u8]) -> Result<(), DecodeError>,
 ) -> Result<(), DecodeError> {
@@ -87,13 +87,13 @@ pub(in crate::column) fn decode_converted_rows(
     // Spreading while converting (`spread_mapped` over `[u8; 12]`) was measured 62%
     // slower for `INT96`: its branch-free table converts every row, nulls too.
     match output_width.bytes() {
-        8 => decode_nullable_fixed_blocks::<8, _>(row_validity, dst, convert_next),
-        16 => decode_nullable_fixed_blocks::<16, _>(row_validity, dst, convert_next),
+        8 => decode_nullable_fixed_blocks::<8, _>(slot_validity, dst, convert_next),
+        16 => decode_nullable_fixed_blocks::<16, _>(slot_validity, dst, convert_next),
         output_width => {
             // Every width but 8 and 16 is read as 32 here, so a conversion to a new
             // width is caught, not silently read at the wrong one.
             assert_eq!(output_width, 32);
-            decode_nullable_fixed_blocks::<32, _>(row_validity, dst, convert_next)
+            decode_nullable_fixed_blocks::<32, _>(slot_validity, dst, convert_next)
         }
     }
 }
@@ -105,7 +105,7 @@ fn convert_plain_values(
     values: &[u8],
     conversion: Conversion,
     dst: &mut [u8],
-    page_value_count: u32,
+    page_entry_count: u32,
 ) -> Result<(), DecodeError> {
     let output_width = conversion.output_width();
     // The output widths are 8, 16, and 32 bytes: a shift, not a division.
@@ -115,7 +115,7 @@ fn convert_plain_values(
     match conversion {
         Conversion::Int96ToNanoseconds => {
             let range =
-                advance_plain_fixed_values(cursor, values, count, WIDTH_TWELVE, page_value_count)?;
+                advance_plain_fixed_values(cursor, values, count, WIDTH_TWELVE, page_entry_count)?;
             convert_int96_to_nanoseconds(&values[range], dst);
         }
         Conversion::DecimalFromFixed {
@@ -123,7 +123,7 @@ fn convert_plain_values(
             output,
         } => {
             let range =
-                advance_plain_fixed_values(cursor, values, count, stored_width, page_value_count)?;
+                advance_plain_fixed_values(cursor, values, count, stored_width, page_entry_count)?;
             convert_fixed_decimals(&values[range], stored_width, output, dst);
         }
         Conversion::DecimalFromByteArray { output } => {
@@ -135,7 +135,7 @@ fn convert_plain_values(
             };
             let size_read = converted.map_err(|error| match error {
                 DecimalByteArrayError::Truncated => {
-                    truncated_byte_arrays(page_value_count, values_size)
+                    truncated_byte_arrays(page_entry_count, values_size)
                 }
                 DecimalByteArrayError::TooWide { value_size } => DecodeError::DecimalTooWide {
                     value_size,

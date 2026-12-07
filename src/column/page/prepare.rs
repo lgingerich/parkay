@@ -2,20 +2,19 @@
 //! ([`StoredBody`]), decompressed, framed into levels and values through `crate::page`,
 //! and its levels classified and held to its values' size ([`PendingPage::prepare`]).
 
-use super::ReadyPage;
 use super::header::{PageEncoding, PageFormat, check_values_size};
-use super::values::DeltaByteArrayState;
+use super::values::ValuesState;
+use super::{ReaderBuffers, ReadyPage};
+use crate::column::chunk::ChunkPlan;
 use crate::column::errors::DecodeError;
-use crate::column::layout::{StoredForm, Target};
-use crate::column::levels::{LevelsEncoding, PageLevels};
+use crate::column::levels::PageLevels;
 use crate::column::output::{ChunkBytes, Stopped};
 use crate::encoding::rle::bit_width_for_max;
 use crate::errors::ReadError;
 use crate::page::{
-    Codec, Codecs, PageLayout, decompress_section, ensure_scratch, frame_v1_bit_packed_body,
-    frame_v1_nullable_body, verify_checksum,
+    Codec, LevelsEncoding, PageLayout, decompress_section, ensure_scratch, frame_v1_body,
+    frame_v2_body, verify_checksum,
 };
-use crate::primitives::fill_bits;
 
 /// Where a page's stored body is in the file, and the checksum it must match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,20 +60,6 @@ impl StoredBody {
     }
 }
 
-/// What a chunk's pages share, and the reader's reusable buffers for preparing and
-/// decoding one.
-pub(in crate::column) struct PrepareContext<'a> {
-    /// How the chunk's PLAIN pages store a value.
-    pub(in crate::column) stored_form: StoredForm,
-    /// Maximum definition level of the chunk (`0` for required or dictionary pages).
-    pub(in crate::column) definition_level_max: u8,
-    pub(in crate::column) codecs: &'a mut Codecs,
-    pub(in crate::column) scratch: &'a mut Vec<u8>,
-    /// A `DELTA_BYTE_ARRAY` page's decoder and the value before its next, which outlive
-    /// a page: a page that begins sets them.
-    pub(in crate::column) delta_byte_array: &'a mut DeltaByteArrayState,
-}
-
 /// What a data page's header says about its body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::column) struct PendingPage {
@@ -88,6 +73,9 @@ pub(in crate::column) struct PendingPage {
     pub(in crate::column) encoding: PageEncoding,
     /// On-disk body layout.
     pub(super) format: PageFormat,
+    /// How the page's definition levels are stored, or `None` for a page that has none:
+    /// a dictionary page, or a required column's.
+    pub(super) definition_levels: Option<LevelsEncoding>,
 }
 
 /// Outcome of [`PendingPage::prepare`].
@@ -114,243 +102,141 @@ impl PendingPage {
     pub(super) fn prepare(
         self,
         bytes: ChunkBytes<'_>,
-        value_count: u32,
-        context: &mut PrepareContext<'_>,
-        direct: Option<&mut Target<'_, '_>>,
+        entry_count: u32,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+        direct: Option<&mut [u8]>,
     ) -> Result<Prepared, ReadError> {
         let Some(body) = self.body.fetch_and_verify(bytes)? else {
             return Ok(Prepared::Missing(self.body.missing_bytes()));
         };
-        self.prepare_body(body, value_count, context, direct)
+        self.prepare_body(body, entry_count, plan, buffers, direct)
             .map_err(|err| err.into_read_error(self.body.page_offset))
     }
 
-    /// [`Self::prepare`] after the body is fetched and verified.
+    /// [`Self::prepare`] after the body is fetched and verified: one sequence for every
+    /// page version and level encoding. The body is decompressed if need be, framed into
+    /// levels and values, its levels classified and its values' size checked, and its
+    /// values cursor begun.
+    ///
+    /// Levels stored as they are (a V2 page's, or any page's when uncompressed) are framed
+    /// and classified before anything is decompressed, so a compressed all-valid PLAIN
+    /// page can decompress straight into `direct`, the one early exit. A compressed V1
+    /// page's levels are compressed with its values, so they are framed after.
     fn prepare_body(
         self,
         body: &[u8],
-        value_count: u32,
-        context: &mut PrepareContext<'_>,
-        direct: Option<&mut Target<'_, '_>>,
+        entry_count: u32,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+        direct: Option<&mut [u8]>,
     ) -> Result<Prepared, DecodeError> {
-        // A required page is values alone, and a V2 page stores its levels uncompressed
-        // ahead of its values. A V1 nullable page compresses both together.
-        // `parse_page_header` found a V2 page's levels to fit both of its sizes.
-        let (levels_start, levels_size, levels) = match self.format {
-            PageFormat::V1Nullable => {
-                return self.prepare_v1_nullable(body, value_count, context);
-            }
-            PageFormat::V1BitPackedNullable => {
-                return self.prepare_v1_bit_packed(body, value_count, context);
-            }
-            PageFormat::Required => (0, 0, PageLevels::AllValid),
-            PageFormat::V2Nullable {
-                rep_levels_size,
-                def_levels_size,
-            } => {
-                let levels_size = rep_levels_size + def_levels_size;
-                let levels = classify_levels(
-                    &body[rep_levels_size as usize..levels_size as usize],
-                    LevelsEncoding::Rle,
-                    context.definition_level_max,
-                    self.uncompressed_size - levels_size,
-                    value_count,
-                    context.stored_form,
-                    self.encoding,
-                )?;
-                (rep_levels_size, levels_size, levels)
-            }
+        // The bytes stored ahead of the compressed ones: a V2 page's levels.
+        let compressed_start = match self.format {
+            PageFormat::V1 => 0,
+            PageFormat::V2(sizes) => sizes.repetition_levels_size + sizes.definition_levels_size,
         };
-        let layout = PageLayout {
-            levels_start,
-            values_start: levels_size,
-            values_end: self.uncompressed_size,
+        let are_levels_compressed =
+            self.codec.is_some() && compressed_start == 0 && self.definition_levels.is_some();
+        let framed = if are_levels_compressed {
+            None
+        } else {
+            Some(self.frame(body, entry_count, plan)?)
         };
-        let Some(codec) = self.codec else {
-            return ReadyPage::new(
-                false,
-                layout,
-                levels,
-                self.encoding,
-                body,
-                value_count,
-                context.delta_byte_array,
-            )
-            .map(Prepared::Ready);
-        };
-        let (stored_levels, stored_values) = body.split_at(levels_size as usize);
-        if let Some(target) = direct
-            && self.encoding == PageEncoding::Plain
-            && matches!(levels, PageLevels::AllValid)
-        {
-            decompress_section(context.codecs, codec, stored_values, target.values)?;
-            if let Some(validity) = target.validity.as_deref_mut() {
-                fill_bits(validity, target.bit_offset, target.row_count, true);
+        let in_scratch = if let Some(codec) = self.codec {
+            let (stored_levels, compressed) = body.split_at(compressed_start as usize);
+            if let Some(direct_values) = direct
+                && self.encoding == PageEncoding::Plain
+                && matches!(framed, Some((_, PageLevels::AllValid)))
+            {
+                decompress_section(buffers.codecs, codec, compressed, direct_values)?;
+                return Ok(Prepared::Written);
             }
-            return Ok(Prepared::Written);
-        }
-        let scratch = ensure_scratch(context.scratch, self.uncompressed_size as usize);
-        let (scratch_levels, scratch_values) = scratch.split_at_mut(levels_size as usize);
-        scratch_levels.copy_from_slice(stored_levels);
-        decompress_section(context.codecs, codec, stored_values, scratch_values)?;
-        ReadyPage::new(
-            true,
-            layout,
-            levels,
-            self.encoding,
-            scratch,
-            value_count,
-            context.delta_byte_array,
-        )
-        .map(Prepared::Ready)
-    }
-
-    /// Prepares a V1 nullable page with `RLE` levels, which are found only once the body
-    /// is decompressed.
-    fn prepare_v1_nullable(
-        self,
-        body: &[u8],
-        value_count: u32,
-        context: &mut PrepareContext<'_>,
-    ) -> Result<Prepared, DecodeError> {
-        let buf: &[u8] = if let Some(codec) = self.codec {
-            let scratch = ensure_scratch(context.scratch, self.uncompressed_size as usize);
-            decompress_section(context.codecs, codec, body, scratch)?;
-            scratch
+            let scratch = ensure_scratch(buffers.scratch, self.uncompressed_size as usize);
+            let (scratch_levels, scratch_values) = scratch.split_at_mut(compressed_start as usize);
+            scratch_levels.copy_from_slice(stored_levels);
+            decompress_section(buffers.codecs, codec, compressed, scratch_values)?;
+            true
+        } else {
+            false
+        };
+        let buf = if in_scratch {
+            &buffers.scratch[..self.uncompressed_size as usize]
         } else {
             body
         };
-        let layout = frame_v1_nullable_body(buf)?;
-        let levels = classify_levels(
-            layout.slices(buf).0,
-            LevelsEncoding::Rle,
-            context.definition_level_max,
-            layout.values_bytes(),
-            value_count,
-            context.stored_form,
-            self.encoding,
-        )?;
-        let in_scratch = self.codec.is_some();
-        ReadyPage::new(
-            in_scratch,
-            layout,
-            levels,
-            self.encoding,
-            buf,
-            value_count,
-            context.delta_byte_array,
-        )
-        .map(Prepared::Ready)
-    }
-
-    /// Prepares a V1 nullable page whose definition levels are in the deprecated
-    /// `BIT_PACKED` encoding.
-    ///
-    /// For flat columns (`definition_level_max == 1`), the bits of each level byte are
-    /// reversed in place in the scratch buffer so the levels become a standard 1-bit
-    /// LSB-first bit-packed run. For nested columns (`definition_level_max >= 2`),
-    /// [`BitPackedMsb`](crate::encoding::rle::BitPackedMsb) reads the MSB-first stream
-    /// directly without copying uncompressed pages.
-    fn prepare_v1_bit_packed(
-        self,
-        body: &[u8],
-        value_count: u32,
-        context: &mut PrepareContext<'_>,
-    ) -> Result<Prepared, DecodeError> {
-        let definition_level_max = context.definition_level_max;
-        if definition_level_max == 1 {
-            let scratch = ensure_scratch(context.scratch, self.uncompressed_size as usize);
-            if let Some(codec) = self.codec {
-                decompress_section(context.codecs, codec, body, scratch)?;
-            } else {
-                // A page stored as it is has its two sizes equal (`parse_page_header`).
-                scratch.copy_from_slice(body);
-            }
-            let layout = frame_v1_bit_packed_body(scratch, value_count, 1)?;
-            for byte in &mut scratch[..layout.values_start as usize] {
-                *byte = byte.reverse_bits();
-            }
-            let levels = classify_levels(
-                layout.slices(scratch).0,
-                LevelsEncoding::BitPackedReversed,
-                1,
-                layout.values_bytes(),
-                value_count,
-                context.stored_form,
-                self.encoding,
-            )?;
-            return ReadyPage::new(
-                true,
-                layout,
-                levels,
-                self.encoding,
-                scratch,
-                value_count,
-                context.delta_byte_array,
-            )
-            .map(Prepared::Ready);
-        }
-        let buf: &[u8] = if let Some(codec) = self.codec {
-            let scratch = ensure_scratch(context.scratch, self.uncompressed_size as usize);
-            decompress_section(context.codecs, codec, body, scratch)?;
-            scratch
-        } else {
-            body
+        let (layout, levels) = match framed {
+            Some(framed) => framed,
+            None => self.frame(buf, entry_count, plan)?,
         };
-        let layout =
-            frame_v1_bit_packed_body(buf, value_count, bit_width_for_max(definition_level_max))?;
-        let levels = classify_levels(
-            layout.slices(buf).0,
-            LevelsEncoding::BitPackedMsb,
-            definition_level_max,
-            layout.values_bytes(),
-            value_count,
-            context.stored_form,
+        let values = ValuesState::begin(
             self.encoding,
+            layout.slices(buf).1,
+            levels.values(),
+            entry_count,
+            buffers.values.delta_byte_array,
         )?;
-        let in_scratch = self.codec.is_some();
-        ReadyPage::new(
+        Ok(Prepared::Ready(ReadyPage {
             in_scratch,
             layout,
             levels,
-            self.encoding,
-            buf,
-            value_count,
-            context.delta_byte_array,
-        )
-        .map(Prepared::Ready)
+            values,
+        }))
     }
-}
 
-/// Classifies a nullable page's definition levels and checks its `values_size` bytes of
-/// values against them.
-fn classify_levels(
-    levels: &[u8],
-    levels_encoding: LevelsEncoding,
-    definition_level_max: u8,
-    values_size: u32,
-    value_count: u32,
-    stored_form: StoredForm,
-    encoding: PageEncoding,
-) -> Result<PageLevels, DecodeError> {
-    let levels = PageLevels::classify(levels, levels_encoding, definition_level_max, value_count)?;
-    check_values_size(
-        levels.values(),
-        value_count,
-        stored_form,
-        encoding,
-        values_size,
-    )?;
-    Ok(levels)
+    /// Frames the page's body, of which `buf` holds at least the levels, and classifies
+    /// its definition levels, checking its values' size against them.
+    fn frame(
+        self,
+        buf: &[u8],
+        entry_count: u32,
+        plan: ChunkPlan,
+    ) -> Result<(PageLayout, PageLevels), DecodeError> {
+        let layout = match (self.format, self.definition_levels) {
+            (PageFormat::V1, Some(encoding)) => {
+                let bit_width = bit_width_for_max(plan.definition_level_max);
+                frame_v1_body(buf, encoding, entry_count, bit_width)?
+            }
+            (PageFormat::V1, None) => PageLayout::values_only(self.uncompressed_size),
+            (PageFormat::V2(sizes), _) => frame_v2_body(sizes, self.uncompressed_size),
+        };
+        let Some(encoding) = self.definition_levels else {
+            return Ok((layout, PageLevels::AllValid));
+        };
+        let levels = PageLevels::classify(
+            layout.definition_levels(buf),
+            encoding,
+            plan.definition_level_max,
+            entry_count,
+        )?;
+        check_values_size(
+            levels.values(),
+            entry_count,
+            plan.stored_form,
+            self.encoding,
+            layout.values_size(),
+        )?;
+        Ok((layout, levels))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::column::layout::PageValues;
-    use crate::column::layout::dictionary::DictionaryValues;
+    use crate::column::chunk::TypeEncodings;
+    use crate::column::layout::dictionary::{DictionaryBuffer, DictionaryValues};
+    use crate::column::layout::{PageValues, StoredForm, ValuesDecode};
+    use crate::column::page::values::{DeltaByteArrayState, ValuesBuffers};
     use crate::encoding::WIDTH_FOUR;
     use crate::errors::PageError;
+    use crate::page::{Codecs, V2LevelsSizes};
+
+    /// How a page's body is laid out, and its definition levels stored.
+    type Body = (PageFormat, Option<LevelsEncoding>);
+
+    const V1_REQUIRED: Body = (PageFormat::V1, None);
+    const V1_RLE: Body = (PageFormat::V1, Some(LevelsEncoding::Rle));
+    const V1_BIT_PACKED: Body = (PageFormat::V1, Some(LevelsEncoding::BitPacked));
 
     /// Where in the file the page's header is.
     const PAGE_OFFSET: u64 = 40;
@@ -361,6 +247,7 @@ mod tests {
     struct Buffers {
         codecs: Codecs,
         scratch: Vec<u8>,
+        dictionary: DictionaryBuffer,
         delta_byte_array: DeltaByteArrayState,
     }
 
@@ -369,30 +256,40 @@ mod tests {
             Self {
                 codecs: Codecs::new(),
                 scratch: Vec::new(),
+                dictionary: DictionaryBuffer::default(),
                 delta_byte_array: DeltaByteArrayState::default(),
             }
         }
 
         /// Prepares `page`, whose stored body `body` holds in full or in part, as a page of
-        /// `value_count` `INT32` rows of a chunk whose levels go up to
+        /// `entry_count` `INT32` entries of a chunk whose levels go up to
         /// `definition_level_max`.
         fn prepare(
             &mut self,
             page: PendingPage,
             body: &[u8],
-            value_count: u32,
+            entry_count: u32,
             definition_level_max: u8,
-            direct: Option<&mut Target<'_, '_>>,
+            direct: Option<&mut [u8]>,
         ) -> Result<Prepared, ReadError> {
-            let mut context = PrepareContext {
+            let plan = ChunkPlan {
                 stored_form: StoredForm::Fixed(WIDTH_FOUR),
+                values_decode: ValuesDecode::Fixed(WIDTH_FOUR),
+                codes: None,
+                type_encodings: TypeEncodings::None,
                 definition_level_max,
+                codec: page.codec,
+            };
+            let mut buffers = ReaderBuffers {
                 codecs: &mut self.codecs,
                 scratch: &mut self.scratch,
-                delta_byte_array: &mut self.delta_byte_array,
+                values: ValuesBuffers {
+                    dictionary: &self.dictionary,
+                    delta_byte_array: &mut self.delta_byte_array,
+                },
             };
             let bytes = ChunkBytes::new(body, BODY_OFFSET);
-            page.prepare(bytes, value_count, &mut context, direct)
+            page.prepare(bytes, entry_count, plan, &mut buffers, direct)
         }
     }
 
@@ -406,13 +303,18 @@ mod tests {
     }
 
     /// A page whose body of `size` bytes is stored as it is.
-    const fn page(size: u32, encoding: PageEncoding, format: PageFormat) -> PendingPage {
+    const fn page(
+        size: u32,
+        encoding: PageEncoding,
+        (format, definition_levels): Body,
+    ) -> PendingPage {
         PendingPage {
             body: stored(size, None),
             uncompressed_size: size,
             codec: None,
             encoding,
             format,
+            definition_levels,
         }
     }
 
@@ -489,13 +391,9 @@ mod tests {
     #[test]
     fn a_required_page_is_read_where_it_is_stored_unless_compressed() {
         let values = int32_bytes(&[1, 2, 3, 4]);
-        let stored_page = page(16, PageEncoding::Plain, PageFormat::Required);
+        let stored_page = page(16, PageEncoding::Plain, V1_REQUIRED);
         let mut buffers = Buffers::new();
-        let layout = PageLayout {
-            levels_start: 0,
-            values_start: 0,
-            values_end: 16,
-        };
+        let layout = PageLayout::values_only(16);
         assert_eq!(
             ready(&buffers.prepare(stored_page, &values, 4, 0, None)),
             ReadyPage::plain(false, layout, PageLevels::AllValid)
@@ -514,23 +412,12 @@ mod tests {
         );
         assert_eq!(buffers.scratch, values);
 
-        // ...or straight into a target that takes it whole, whose validity it fills.
+        // ...or straight into a caller values slice that takes it whole.
         let mut direct_buffers = Buffers::new();
         let mut output = [0_u8; 16];
-        let mut validity = [0_u8; 1];
-        let mut target = Target {
-            values: &mut output,
-            offsets: &mut [],
-            validity: Some(&mut validity),
-            ancestors: &mut [],
-            bit_offset: 2,
-            base_offset: 0,
-            row_count: 4,
-        };
-        let prepared = direct_buffers.prepare(compressed_page, &body, 4, 0, Some(&mut target));
+        let prepared = direct_buffers.prepare(compressed_page, &body, 4, 0, Some(&mut output));
         assert!(matches!(prepared, Ok(Prepared::Written)));
         assert_eq!(output[..], values[..]);
-        assert_eq!(validity, [0b0011_1100]);
         assert_eq!(direct_buffers.scratch, [0_u8; 0]);
     }
 
@@ -540,22 +427,16 @@ mod tests {
         // definition levels with rows 0 and 2 valid.
         let mut body = vec![0, 0, 0x03, 0b0000_0101];
         body.extend(int32_bytes(&[7, 9]));
-        let format = PageFormat::V2Nullable {
-            rep_levels_size: 2,
-            def_levels_size: 2,
+        let levels_sizes = V2LevelsSizes {
+            repetition_levels_size: 2,
+            definition_levels_size: 2,
         };
+        let format = (PageFormat::V2(levels_sizes), Some(LevelsEncoding::Rle));
         let v2_page = page(12, PageEncoding::Plain, format);
         let mut buffers = Buffers::new();
         let stored_ready = ready(&buffers.prepare(v2_page, &body, 8, 1, None));
         assert!(!stored_ready.in_scratch);
-        assert_eq!(
-            stored_ready.layout,
-            PageLayout {
-                levels_start: 2,
-                values_start: 4,
-                values_end: 12,
-            }
-        );
+        assert_eq!(stored_ready.layout, PageLayout::new(2..4, 4..12));
         assert_eq!(stored_ready.levels.values(), PageValues::Some);
 
         // A compressed page keeps its levels as stored, and decompresses its values only.
@@ -572,7 +453,7 @@ mod tests {
         assert!(compressed_ready.in_scratch);
         assert_eq!(buffers.scratch, body);
 
-        // Values that no count of the page's rows fills are an error at the page.
+        // Values that no count of the page's entries fills are an error at the page.
         let short_page = page(11, PageEncoding::Plain, format);
         assert_eq!(
             error(&buffers.prepare(short_page, &body[..11], 8, 1, None)),
@@ -589,12 +470,8 @@ mod tests {
     fn a_v1_page_frames_its_levels_once_decompressed() {
         let mut body = vec![2, 0, 0, 0, 0x03, 0b0000_0101];
         body.extend(int32_bytes(&[7, 9]));
-        let v1_page = page(14, PageEncoding::Plain, PageFormat::V1Nullable);
-        let layout = PageLayout {
-            levels_start: 4,
-            values_start: 6,
-            values_end: 14,
-        };
+        let v1_page = page(14, PageEncoding::Plain, V1_RLE);
+        let layout = PageLayout::new(4..6, 6..14);
         let mut buffers = Buffers::new();
         let stored_ready = ready(&buffers.prepare(v1_page, &body, 8, 1, None));
         assert!(!stored_ready.in_scratch);
@@ -624,35 +501,28 @@ mod tests {
 
     #[test]
     fn bit_packed_levels_are_read_most_significant_bit_first() {
-        // Flat levels are reversed into least-significant-bit-first order in the scratch:
-        // rows 0 and 2 valid.
+        // Both flat (1-bit) and nested (2-bit) `BIT_PACKED` levels are read in place
+        // through `BitPackedMsb` without copying uncompressed pages into scratch.
         let mut flat_body = vec![0b1010_0000];
         flat_body.extend(int32_bytes(&[7, 9]));
-        let flat_page = page(9, PageEncoding::Plain, PageFormat::V1BitPackedNullable);
+        let flat_page = page(9, PageEncoding::Plain, V1_BIT_PACKED);
         let mut flat_buffers = Buffers::new();
         let flat_ready = ready(&flat_buffers.prepare(flat_page, &flat_body, 8, 1, None));
-        assert!(flat_ready.in_scratch);
-        assert_eq!(flat_buffers.scratch[0], 0b0000_0101);
-        assert_eq!(flat_buffers.scratch[1..], flat_body[1..]);
+        assert!(!flat_ready.in_scratch);
+        assert_eq!(flat_buffers.scratch, [0_u8; 0]);
+        assert_eq!(flat_ready.layout, PageLayout::new(0..1, 1..9));
         assert_eq!(flat_ready.levels.values(), PageValues::Some);
 
-        // Nested levels are read where they are, 2 bits a row: levels 2, 0, 2, 1, 2, 2,
-        // 0, 0, four of them valid.
+        // Nested levels are read where they are, 2 bits an entry: levels 2, 0, 2, 1, 2,
+        // 2, 0, 0, four of them valid.
         let mut nested_body = vec![0b1000_1001, 0b1010_0000];
         nested_body.extend(int32_bytes(&[1, 2, 3, 4]));
-        let nested_page = page(18, PageEncoding::Plain, PageFormat::V1BitPackedNullable);
+        let nested_page = page(18, PageEncoding::Plain, V1_BIT_PACKED);
         let mut nested_buffers = Buffers::new();
         let nested_ready = ready(&nested_buffers.prepare(nested_page, &nested_body, 8, 2, None));
         assert!(!nested_ready.in_scratch);
         assert_eq!(nested_buffers.scratch, [0_u8; 0]);
-        assert_eq!(
-            nested_ready.layout,
-            PageLayout {
-                levels_start: 0,
-                values_start: 2,
-                values_end: 18,
-            }
-        );
+        assert_eq!(nested_ready.layout, PageLayout::new(0..2, 2..18));
         assert_eq!(nested_ready.levels.values(), PageValues::SomeOrNone);
     }
 
@@ -661,27 +531,13 @@ mod tests {
         let mut buffers = Buffers::new();
         // A dictionary-encoded page's 1-byte bit width stays inside the raw values slice.
         let dictionary = PageEncoding::Dictionary(DictionaryValues::Fixed(WIDTH_FOUR));
-        let dictionary_page = page(3, dictionary, PageFormat::Required);
+        let dictionary_page = page(3, dictionary, V1_REQUIRED);
         let dictionary_ready =
             ready(&buffers.prepare(dictionary_page, &[2, 0x02, 0b1110_0100], 4, 0, None));
-        assert_eq!(
-            dictionary_ready.layout,
-            PageLayout {
-                levels_start: 0,
-                values_start: 0,
-                values_end: 3,
-            }
-        );
+        assert_eq!(dictionary_ready.layout, PageLayout::values_only(3));
         // An `RLE` `BOOLEAN` page's 4-byte stream length stays inside the raw values slice.
-        let boolean_page = page(6, PageEncoding::RleBoolean, PageFormat::Required);
+        let boolean_page = page(6, PageEncoding::RleBoolean, V1_REQUIRED);
         let boolean_ready = ready(&buffers.prepare(boolean_page, &[2, 0, 0, 0, 16, 1], 8, 0, None));
-        assert_eq!(
-            boolean_ready.layout,
-            PageLayout {
-                levels_start: 0,
-                values_start: 0,
-                values_end: 6,
-            }
-        );
+        assert_eq!(boolean_ready.layout, PageLayout::values_only(6));
     }
 }

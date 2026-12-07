@@ -6,8 +6,10 @@
 //! every access in bounds to the compiler and drops per-element bounds checks in safe
 //! Rust.
 
-use super::byte_array::{ByteArrayOutput, byte_array_output_rows, decode_byte_array_rows};
-use super::{CodeWidth, CodesDecode, DenseByteArrays, PageValues, RowValidity, Step, Target};
+use super::byte_array::{ByteArrayOutput, byte_array_output_value_count, decode_byte_array_slots};
+use super::{
+    CodeWidth, CodesDecode, DenseByteArrays, PageValues, SlotValidity, Step, ValuesTarget,
+};
 use crate::column::errors::DecodeError;
 use crate::encoding::ValueWidth;
 use crate::encoding::rle::{IntRleDecoder, RleChunk};
@@ -75,13 +77,13 @@ impl DictionaryBuffer {
         self.offsets.clear();
     }
 
-    /// Prepares storage for `entry_count` fixed-width entries of `row_size` bytes each,
+    /// Prepares storage for `entry_count` fixed-width entries of `value_size` bytes each,
     /// padded with zeros up to a power-of-two entry count, and returns the slice to decode
     /// `entry_count` entries into.
     pub(in crate::column) fn prepare_fixed(
         &mut self,
         entry_count: u32,
-        row_size: u32,
+        value_size: u32,
     ) -> &mut [u8] {
         self.clear();
         let capacity = (entry_count as usize).max(1).next_power_of_two();
@@ -90,9 +92,9 @@ impl DictionaryBuffer {
         // in it: padding it to one entry would allocate a whole value, which for a
         // `FIXED_LEN_BYTE_ARRAY` the schema alone may make gigabytes wide.
         let entry_capacity = if entry_count == 0 { 0 } else { capacity };
-        self.values.resize(entry_capacity * row_size as usize, 0);
-        let values_size = entry_count as usize * row_size as usize;
-        &mut self.values[..values_size]
+        self.values.resize(entry_capacity * value_size as usize, 0);
+        let entries_size = entry_count as usize * value_size as usize;
+        &mut self.values[..entries_size]
     }
 
     /// Marks `entry_count` fixed-width entries as loaded.
@@ -435,41 +437,41 @@ pub(in crate::column) fn begin_dictionary_indices(
     Ok(IntRleDecoder::new(bit_width)?)
 }
 
-/// Decodes one step's rows from `indices`, a dictionary-encoded page's indices, into
+/// Decodes one step's slots from `indices`, a dictionary-encoded page's indices, into
 /// `target`: the one `match` a dictionary step on what it writes.
 pub(in crate::column) fn decode_dictionary_step(
     rle: &mut IntRleDecoder,
     indices: &[u8],
     dictionary: &DictionaryBuffer,
     output: DictionaryOutput,
-    row_validity: RowValidity<'_>,
-    target: Target<'_, '_>,
+    slot_validity: SlotValidity<'_>,
+    target: ValuesTarget<'_>,
 ) -> Result<Step, DecodeError> {
-    let row_count = target.row_count;
-    let valid_count = row_validity.valid_count(row_count);
+    let slot_count = target.slot_count;
+    let value_count = slot_validity.value_count(slot_count);
     match output {
         DictionaryOutput::Values(DictionaryValues::Fixed(value_width)) => {
             let dst = target.values;
-            decode_dict_fixed_rows(rle, indices, dictionary, value_width, row_validity, dst)?;
-            Ok(Step::whole(row_count, valid_count, dst.len()))
+            decode_dict_fixed_slots(rle, indices, dictionary, value_width, slot_validity, dst)?;
+            Ok(Step::whole(slot_count, value_count, dst.len()))
         }
         // A dictionary's entries were validated as UTF-8, if asked, when it was loaded.
         DictionaryOutput::Values(DictionaryValues::ByteArray) => {
-            decode_byte_array_rows(row_validity, target, false, |dense| {
+            decode_byte_array_slots(slot_validity, target, false, |dense| {
                 decode_dict_byte_arrays(rle, indices, dictionary, dense)
             })
         }
         DictionaryOutput::Codes(codes) => {
             let dst = target.values;
-            decode_dict_code_rows(
+            decode_dict_code_slots(
                 rle,
                 indices,
                 codes.dictionary_value_count,
                 codes.code_width,
-                row_validity,
+                slot_validity,
                 dst,
             )?;
-            Ok(Step::whole(row_count, valid_count, dst.len()))
+            Ok(Step::whole(slot_count, value_count, dst.len()))
         }
     }
 }
@@ -482,12 +484,12 @@ pub(in crate::column) fn decode_dictionary_step(
 /// carried by PLAIN steps too (`ActivePage::read` took 10.8 KiB of stack inlined, 2.6 KiB
 /// not; dictionary reads measured unchanged).
 #[inline(never)]
-fn decode_dict_fixed_rows(
+fn decode_dict_fixed_slots(
     rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dictionary: &DictionaryBuffer,
     value_width: ValueWidth,
-    row_validity: RowValidity<'_>,
+    slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
 ) -> Result<(), DecodeError> {
     let dict_len = dictionary.entry_count;
@@ -495,11 +497,11 @@ fn decode_dict_fixed_rows(
     match value_width.bytes() {
         4 => {
             let emit = FixedGather::<4>(values);
-            decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &emit)
+            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &emit)
         }
         8 => {
             let emit = FixedGather::<8>(values);
-            decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &emit)
+            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &emit)
         }
         // UUIDs, and decimals of up to 38 digits once converted: a constant width makes
         // each row two 8-byte moves instead of a copy of a run-time length.
@@ -507,33 +509,37 @@ fn decode_dict_fixed_rows(
         // block copy needs no call; a constant 32 is added if a benchmark shows it pays.
         16 => {
             let emit = FixedGather::<16>(values);
-            decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &emit)
+            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &emit)
         }
         _ => {
             let emit = FixedGatherWidth {
                 dictionary: values,
                 width: value_width.bytes_usize(),
             };
-            decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &emit)
+            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &emit)
         }
     }
 }
 
 /// Decodes one step's dictionary indices as narrow codes (`u8`/`u16`/`u32`) into `dst`,
 /// which holds exactly those rows.
-fn decode_dict_code_rows(
+fn decode_dict_code_slots(
     rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dict_len: u32,
     code_width: CodeWidth,
-    row_validity: RowValidity<'_>,
+    slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
 ) -> Result<(), DecodeError> {
     match code_width {
-        CodeWidth::One => decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &Codes::<1>),
-        CodeWidth::Two => decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &Codes::<2>),
+        CodeWidth::One => {
+            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &Codes::<1>)
+        }
+        CodeWidth::Two => {
+            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &Codes::<2>)
+        }
         CodeWidth::Four => {
-            decode_dict_emit(rle, rle_data, dict_len, row_validity, dst, &Codes::<4>)
+            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &Codes::<4>)
         }
     }
 }
@@ -549,17 +555,17 @@ fn decode_dict_emit<E: DenseEmit>(
     rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dict_len: u32,
-    row_validity: RowValidity<'_>,
+    slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
     emit: &E,
 ) -> Result<(), DecodeError> {
     let mut index_buf = IndexBuf([0_u32; INDEX_BLOCK_LEN]);
-    let window = match row_validity {
-        RowValidity::AllValid => {
+    let window = match slot_validity {
+        SlotValidity::AllValid => {
             return decode_dense(rle, rle_data, dict_len, dst, emit, &mut index_buf.0);
         }
-        RowValidity::AllNull => return Ok(()),
-        RowValidity::Mixed(window) => window,
+        SlotValidity::AllNull => return Ok(()),
+        SlotValidity::Mixed(window) => window,
     };
     let w = emit.width();
     let row_count = dst.len() / w;
@@ -891,7 +897,7 @@ struct ByteArrayGatherResult {
 /// # Panics
 ///
 /// Panics if `dict_entries.len()` is not a power of two, if `output` fails
-/// `byte_array_output_rows` invariants (including `base_offset + values.len() <= i32::MAX`),
+/// `byte_array_output_value_count` invariants (including `base_offset + values.len() <= i32::MAX`),
 /// or if `output.offsets.len() != indices.len() * 4`.
 #[must_use]
 #[inline(never)]
@@ -902,7 +908,7 @@ fn gather_byte_arrays(
     output: ByteArrayOutput<'_>,
 ) -> ByteArrayGatherResult {
     assert!(dict_entries.len().is_power_of_two());
-    let row_count = byte_array_output_rows(&output);
+    let row_count = byte_array_output_value_count(&output);
     assert_eq!(row_count, indices.len());
 
     let ByteArrayOutput {
@@ -944,7 +950,7 @@ fn gather_byte_arrays(
 /// # Panics
 ///
 /// Panics if `dict_entries.len()` is not a power of two or if `output` fails
-/// `byte_array_output_rows` invariants (including `base_offset + values.len() <= i32::MAX`).
+/// `byte_array_output_value_count` invariants (including `base_offset + values.len() <= i32::MAX`).
 #[must_use]
 #[inline(never)]
 fn gather_byte_arrays_repeated(
@@ -954,7 +960,7 @@ fn gather_byte_arrays_repeated(
     output: ByteArrayOutput<'_>,
 ) -> ByteArrayGatherResult {
     assert!(dict_entries.len().is_power_of_two());
-    let count = byte_array_output_rows(&output);
+    let count = byte_array_output_value_count(&output);
 
     let ByteArrayOutput {
         values: dst_values,
@@ -1000,7 +1006,7 @@ fn gather_byte_arrays_repeated(
 /// # Panics
 ///
 /// Panics if `short_slots.len()` is not a power of two, `short_slots.len() != short_lens.len()`,
-/// `output` fails `byte_array_output_rows` invariants (including
+/// `output` fails `byte_array_output_value_count` invariants (including
 /// `base_offset + values.len() <= i32::MAX`), or `output.offsets.len() != indices.len() * 4`.
 #[must_use]
 #[inline(never)]
@@ -1012,7 +1018,7 @@ fn gather_byte_arrays_short_slots(
 ) -> ByteArrayGatherResult {
     assert!(short_slots.len().is_power_of_two());
     assert_eq!(short_slots.len(), short_lens.len());
-    let row_count = byte_array_output_rows(&output);
+    let row_count = byte_array_output_value_count(&output);
     assert_eq!(row_count, indices.len());
 
     let ByteArrayOutput {

@@ -24,7 +24,6 @@ use std::ops::Range;
 use byte_array::ByteArrayDecoded;
 
 use super::errors::DecodeError;
-use super::output::AncestorValidity;
 use crate::encoding::delta_binary_packed::DeltaDecoder;
 use crate::encoding::plain::{plain_bits_start, plain_fixed_range};
 use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWELVE};
@@ -64,7 +63,7 @@ impl CodeWidth {
 /// stores an entry.
 ///
 /// This is the stored form. Page sizes are checked, and skipped values passed over, in
-/// it. What a read writes is the output form, which [`ValueForm`] says.
+/// it. What a read writes is the output form, which [`ValuesDecode`] says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StoredForm {
     /// Fixed-width values back to back (`INT32`, `FLOAT`, `INT64`, `DOUBLE`, `INT96`, and
@@ -132,7 +131,7 @@ impl DecimalWidth {
 /// How a read turns a stored value into an output form that differs from it.
 ///
 /// Every output form a conversion makes is fixed-width. A PLAIN page's values are
-/// converted as they are decoded, each written once to its row; a dictionary is converted
+/// converted as they are decoded, each written once to its slot; a dictionary is converted
 /// once as it is loaded, so its data pages gather converted entries as any fixed-width
 /// dictionary's do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,30 +174,6 @@ impl Conversion {
     }
 }
 
-/// What a read writes for a chunk's values: the stored form as it is, or a conversion of
-/// it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ValueForm {
-    /// The output form is the stored form, byte for byte.
-    AsStored(StoredForm),
-    /// The output form is fixed-width values that the conversion makes from the stored
-    /// ones.
-    Converted(Conversion),
-}
-
-impl ValueForm {
-    /// How the chunk's PLAIN and dictionary pages store a value.
-    pub(super) const fn stored_form(self) -> StoredForm {
-        match self {
-            Self::AsStored(stored_form) => stored_form,
-            Self::Converted(conversion) => match conversion.stored_width() {
-                Some(width) => StoredForm::Fixed(width),
-                None => StoredForm::ByteArray,
-            },
-        }
-    }
-}
-
 /// What a materialized read writes for a chunk's values, chosen once when the chunk
 /// begins: its PLAIN pages, the dictionary page among them, are decoded by it, and the
 /// header of every other page is resolved against it, so a decode step is never handed an
@@ -217,20 +192,6 @@ pub(super) enum ValuesDecode {
     ByteArray { validate_utf8: bool },
 }
 
-impl ValuesDecode {
-    /// The output form `value_form` says.
-    pub(super) const fn new(value_form: ValueForm, validate_utf8: bool) -> Self {
-        match value_form {
-            ValueForm::AsStored(StoredForm::Fixed(value_width)) => Self::Fixed(value_width),
-            ValueForm::AsStored(StoredForm::Bits) => Self::Bits,
-            ValueForm::AsStored(StoredForm::ByteArray) => Self::ByteArray { validate_utf8 },
-            // Every conversion's output is fixed-width, and never text, so UTF-8
-            // validation does not apply to a `BYTE_ARRAY` decimal.
-            ValueForm::Converted(conversion) => Self::Converted(conversion),
-        }
-    }
-}
-
 /// The dictionary indices a read writes in place of values, as narrow unsigned codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CodesDecode {
@@ -239,35 +200,33 @@ pub(super) struct CodesDecode {
     pub(super) code_width: CodeWidth,
 }
 
-/// The caller's buffers for the rows of one decode step.
-pub(super) struct Target<'a, 'b> {
-    /// For fixed-width values and codes, exactly the step's rows. For bits, whose rows
-    /// share bytes, the whole bitmap through the step's last row, its rows from bit
+/// The caller's value buffers for the slots of one decode step.
+///
+/// Used by `page/values/` and `layout/` only; validity and ancestor bitmaps live in
+/// [`LevelsTarget`](super::levels::LevelsTarget).
+pub(super) struct ValuesTarget<'a> {
+    /// For fixed-width values and codes, exactly the step's slots. For bits, whose slots
+    /// share bytes, the whole bitmap through the step's last slot, its slots from bit
     /// `bit_offset`. For byte arrays, all the room left for string bytes.
     pub(super) values: &'a mut [u8],
-    /// For byte arrays, four bytes per row of the step. Empty otherwise.
+    /// For byte arrays, four bytes per slot of the step. Empty otherwise.
     pub(super) offsets: &'a mut [u8],
-    /// The validity bitmap of a nullable column.
-    pub(super) validity: Option<&'a mut [u8]>,
-    /// The validity bitmaps of the column's optional ancestors the caller asked for,
-    /// filled from the same definition levels as `validity`. Empty for a required column
-    /// and a dictionary page.
-    pub(super) ancestors: &'a mut [AncestorValidity<'b>],
-    /// The step's first row in the batch: the bit of `validity` and of every ancestor's
-    /// bitmap, and for bits of `values`, that holds it.
+    /// The bit of the step's first slot in every bitmap the step writes: bitmap
+    /// `values`, and the validity and ancestor bitmaps its levels write.
     pub(super) bit_offset: usize,
     /// For byte arrays, the offset the first byte of `values` has.
     pub(super) base_offset: u32,
-    pub(super) row_count: u32,
+    pub(super) slot_count: u32,
 }
 
 /// How far one decode step got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Step {
-    /// Rows written, fewer than asked for only when byte arrays filled the values buffer.
-    pub(super) rows: u32,
-    /// How many of `rows` are not null.
-    pub(super) valid: u32,
+    /// Output slots written, fewer than asked for only when byte arrays filled the values
+    /// buffer.
+    pub(super) slots: u32,
+    /// How many of `slots` are non-null values stored in the page.
+    pub(super) values: u32,
     /// Bytes written at the front of the step's values, which the next step's values
     /// start after. A bitmap is handed whole to every step, so its steps write none
     /// here.
@@ -277,12 +236,12 @@ pub(super) struct Step {
 }
 
 impl Step {
-    /// A step that wrote every one of its `row_count` rows, `valid_count` of them not
-    /// null, in `bytes_written` bytes of its values.
-    pub(super) const fn whole(row_count: u32, valid_count: u32, bytes_written: usize) -> Self {
+    /// A step that wrote every one of its `slot_count` slots, `value_count` of them
+    /// non-null values, in `bytes_written` bytes of its values.
+    pub(super) const fn whole(slot_count: u32, value_count: u32, bytes_written: usize) -> Self {
         Self {
-            rows: row_count,
-            valid: valid_count,
+            slots: slot_count,
+            values: value_count,
             bytes_written,
             output_full_needed: None,
         }
@@ -319,42 +278,42 @@ impl DenseByteArrays {
             None => None,
         };
         Ok(Self {
-            count: decoded.rows,
+            count: decoded.value_count,
             bytes_written: decoded.dst_written,
             output_full_needed,
         })
     }
 }
 
-/// The validity of the rows of one decode step, after their levels were decoded into the
+/// The validity of the slots of one decode step, after their levels were decoded into the
 /// caller's bitmap.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum RowValidity<'a> {
+pub(super) enum SlotValidity<'a> {
     /// The page has no nulls.
     AllValid,
     /// The page has nothing but nulls.
     AllNull,
-    /// The page mixes both; the step's rows may still be all of one kind.
+    /// The page mixes both; the step's slots may still be all of one kind.
     Mixed(BitMaskSlice<'a>),
 }
 
-impl RowValidity<'_> {
-    /// How many of a step's `row_count` rows are not null.
-    pub(super) const fn valid_count(&self, row_count: u32) -> u32 {
+impl SlotValidity<'_> {
+    /// How many of a step's `slot_count` slots are non-null values.
+    pub(super) const fn value_count(&self, slot_count: u32) -> u32 {
         match self {
-            Self::AllValid => row_count,
+            Self::AllValid => slot_count,
             Self::AllNull => 0,
             Self::Mixed(window) => window.ones_count,
         }
     }
 }
 
-/// The rows of the page a step decodes from.
+/// The entries of the page a step decodes from.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PageRows {
-    /// Rows in the page.
+pub(super) struct PageEntries {
+    /// Entries in the page.
     pub(super) count: u32,
-    /// Rows not yet read or skipped, the step's included.
+    /// Entries not yet read or skipped, the step's included.
     pub(super) left: u32,
 }
 
@@ -362,75 +321,76 @@ pub(super) struct PageRows {
 /// page cursors hold a header's value count or a length prefix to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageValues {
-    /// Every row has a value.
+    /// Every entry has a value.
     All,
-    /// No row has a value.
+    /// No entry has a value.
     None,
-    /// A flat column's mixed levels: some rows have a value, at most every row.
+    /// A flat column's mixed levels: some entries have a value, at most every entry.
     Some,
     /// A nested column's mixed levels: levels below the maximum may be all there is, so
     /// the page may hold no value.
     SomeOrNone,
 }
 
-/// Checks, at a page's last row, that its rows read exactly `values`, the values section
-/// of a page of `page_value_count` rows, when they read `size_read` bytes of it.
+/// Checks, at a page's last entry, that its entries read exactly `values`, the values
+/// section of a page of `page_entry_count` entries, when they read `size_read` bytes of
+/// it.
 pub(super) fn check_values_read(
     size_read: u64,
     values: &[u8],
-    page_value_count: u32,
+    page_entry_count: u32,
 ) -> Result<(), DecodeError> {
     if size_read != values.len() as u64 {
-        return Err(values_size_error(page_value_count, size_read, values));
+        return Err(values_size_error(page_entry_count, size_read, values));
     }
     Ok(())
 }
 
 /// The decode error for a values section that is not `expected` bytes long.
 pub(super) fn values_size_error(
-    page_value_count: u32,
+    page_entry_count: u32,
     expected: u64,
     values: &[u8],
 ) -> DecodeError {
     DecodeError::ValuesSize {
-        values: page_value_count,
+        values: page_entry_count,
         expected,
         // A page's bytes fit a `u32`: its header counts them in one.
         found: u32::try_from(values.len()).unwrap_or(u32::MAX),
     }
 }
 
-/// Advances `cursor` past `valid` one-bit values and returns the bit of `values`, the
-/// page's dense bits, that the first of them is at.
+/// Advances `cursor` past `value_count` one-bit values and returns the bit of `values`,
+/// the page's dense bits, that the first of them is at.
 #[inline]
 pub(super) fn advance_plain_bits(
     cursor: &mut u32,
     values: &[u8],
-    valid: u32,
-    page_value_count: u32,
+    value_count: u32,
+    page_entry_count: u32,
 ) -> Result<usize, DecodeError> {
-    plain_bits_start(cursor, values, valid)
-        .map_err(|size| values_size_error(page_value_count, size, values))
+    plain_bits_start(cursor, values, value_count)
+        .map_err(|size| values_size_error(page_entry_count, size, values))
 }
 
-/// Advances `cursor` past `valid` fixed-width values and returns the bytes they take in
-/// `values`, the page's dense values.
+/// Advances `cursor` past `value_count` fixed-width values and returns the bytes they
+/// take in `values`, the page's dense values.
 #[inline]
 pub(super) fn advance_plain_fixed_values(
     cursor: &mut u32,
     values: &[u8],
-    valid: u32,
+    value_count: u32,
     value_width: ValueWidth,
-    page_value_count: u32,
+    page_entry_count: u32,
 ) -> Result<Range<usize>, DecodeError> {
-    plain_fixed_range(cursor, values, valid, value_width)
-        .map_err(|end| values_size_error(page_value_count, end, values))
+    plain_fixed_range(cursor, values, value_count, value_width)
+        .map_err(|end| values_size_error(page_entry_count, end, values))
 }
 
 /// The decode error for PLAIN byte arrays that end inside a value.
-pub(super) const fn truncated_byte_arrays(page_value_count: u32, values_size: u32) -> DecodeError {
+pub(super) const fn truncated_byte_arrays(page_entry_count: u32, values_size: u32) -> DecodeError {
     DecodeError::ValuesSize {
-        values: page_value_count,
+        values: page_entry_count,
         expected: values_size as u64 + 1,
         found: values_size,
     }
@@ -438,18 +398,18 @@ pub(super) const fn truncated_byte_arrays(page_value_count: u32, values_size: u3
 
 /// Checks a stream header's `value_count` (used by `DELTA_BINARY_PACKED`,
 /// `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `ALP`) against what `page_values`
-/// tells before decoding: every row, none, or at most the page's rows.
+/// tells before decoding: every entry, none, or at most the page's entries.
 pub(super) fn check_header_value_count(
     value_count: u32,
     page_values: PageValues,
-    page_value_count: u32,
+    page_entry_count: u32,
     make_err: impl FnOnce(u32, u64) -> DecodeError,
 ) -> Result<(), DecodeError> {
     let read = match page_values {
-        PageValues::All => Some(page_value_count),
+        PageValues::All => Some(page_entry_count),
         PageValues::None => Some(0),
         PageValues::Some | PageValues::SomeOrNone => {
-            (value_count > page_value_count).then_some(page_value_count)
+            (value_count > page_entry_count).then_some(page_entry_count)
         }
     };
     if let Some(read) = read
@@ -461,17 +421,17 @@ pub(super) fn check_header_value_count(
 }
 
 /// Checks the value count of `stream`'s header, the stream of a page's values or of its
-/// values' lengths, against what `page_values` tells of a page of `page_value_count`
-/// rows before they are read.
+/// values' lengths, against what `page_values` tells of a page of `page_entry_count`
+/// entries before they are read.
 pub(super) fn check_delta_header_value_count(
     stream: &DeltaDecoder,
     page_values: PageValues,
-    page_value_count: u32,
+    page_entry_count: u32,
 ) -> Result<(), DecodeError> {
     check_header_value_count(
         stream.value_count(),
         page_values,
-        page_value_count,
+        page_entry_count,
         |value_count, read| DecodeError::Delta(DeltaError::ValueCount { value_count, read }),
     )
 }
@@ -497,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn a_value_form_knows_its_stored_and_output_widths() {
+    fn conversions_and_stored_forms_know_their_widths() {
         for (precision, width) in [
             (-1, None),
             (0, None),
@@ -517,36 +477,18 @@ mod tests {
         let byte_array_decimal = Conversion::DecimalFromByteArray {
             output: DecimalWidth::ThirtyTwo,
         };
-        for (conversion, stored_form, output_width) in [
+        for (conversion, stored_width, output_width) in [
             (
                 Conversion::Int96ToNanoseconds,
-                StoredForm::Fixed(WIDTH_TWELVE),
+                Some(WIDTH_TWELVE),
                 WIDTH_EIGHT,
             ),
-            (fixed_decimal, StoredForm::Fixed(width_five), WIDTH_SIXTEEN),
-            (byte_array_decimal, StoredForm::ByteArray, WIDTH_THIRTY_TWO),
+            (fixed_decimal, Some(width_five), WIDTH_SIXTEEN),
+            (byte_array_decimal, None, WIDTH_THIRTY_TWO),
         ] {
-            assert_eq!(
-                ValueForm::Converted(conversion).stored_form(),
-                stored_form,
-                "{conversion:?}"
-            );
+            assert_eq!(conversion.stored_width(), stored_width, "{conversion:?}");
             assert_eq!(conversion.output_width(), output_width, "{conversion:?}");
-            // Every conversion's output is fixed-width, and never text.
-            assert_eq!(
-                ValuesDecode::new(ValueForm::Converted(conversion), true),
-                ValuesDecode::Converted(conversion)
-            );
         }
-        for stored_form in [StoredForm::Fixed(WIDTH_FOUR), StoredForm::Bits] {
-            assert_eq!(ValueForm::AsStored(stored_form).stored_form(), stored_form);
-        }
-        assert_eq!(
-            ValuesDecode::new(ValueForm::AsStored(StoredForm::ByteArray), true),
-            ValuesDecode::ByteArray {
-                validate_utf8: true
-            }
-        );
         assert!(!StoredForm::Bits.allows_dictionary());
         assert!(StoredForm::ByteArray.allows_dictionary());
         // A PLAIN cursor counts values, bits, or bytes, by the stored form.
@@ -581,7 +523,8 @@ mod tests {
         assert_eq!(check(7, PageValues::All), error(7, 8));
         assert_eq!(check(0, PageValues::None), Ok(()));
         assert_eq!(check(1, PageValues::None), error(1, 0));
-        // Mixed levels give a count of values only once they are read: at most a row each.
+        // Mixed levels give a count of values only once they are read: at most one an
+        // entry.
         for page_values in [PageValues::Some, PageValues::SomeOrNone] {
             assert_eq!(check(0, page_values), Ok(()));
             assert_eq!(check(8, page_values), Ok(()));
@@ -592,7 +535,7 @@ mod tests {
     #[test]
     fn a_full_values_buffer_asks_for_what_the_page_has_left() {
         let decoded = |next_value_size| ByteArrayDecoded {
-            rows: 3,
+            value_count: 3,
             src_consumed: 20,
             dst_written: 10,
             next_value_size,

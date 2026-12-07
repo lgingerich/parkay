@@ -13,8 +13,8 @@ pub(crate) mod header;
 mod wire;
 
 pub(crate) use body::{
-    PageLayout, decompress_section, ensure_scratch, frame_v1_bit_packed_body,
-    frame_v1_nullable_body, verify_checksum,
+    LevelsEncoding, PageLayout, V2LevelsSizes, decompress_section, ensure_scratch, frame_v1_body,
+    frame_v2_body, verify_checksum,
 };
 pub(crate) use codec::Codec;
 pub use codec::Codecs;

@@ -1,19 +1,18 @@
-//! A page header held to the chunk it is in: what every page of the chunk shares
-//! ([`ChunkShape`]), the encoding a page's values take ([`PageEncoding`]) and how its body
-//! is laid out ([`PageFormat`]), and the size checks a header and a page's levels allow
-//! before any value is read.
+//! A page header held to the chunk it is in: the encoding a page's values take
+//! ([`PageEncoding`]) and how its body is laid out ([`PageFormat`]), and the size checks
+//! a header and a page's levels allow before any value is read.
 
 use super::prepare::{PendingPage, StoredBody};
 use super::values::{DeltaByteArrayValues, DeltaLengthValues, SplitValues};
-use crate::column::chunk::TypeEncodings;
+use crate::column::chunk::{ChunkPlan, TypeEncodings};
 use crate::column::errors::DecodeError;
 use crate::column::layout::dictionary::DictionaryValues;
 use crate::column::layout::{Conversion, PageValues, StoredForm, ValuesDecode};
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
 use crate::errors::{ReadError, Unsupported};
-use crate::page::Codec;
 use crate::page::header::{PageHeader, PageKind};
+use crate::page::{LevelsEncoding, V2LevelsSizes};
 use crate::types::Encoding;
 
 /// How a data page's values section is encoded.
@@ -45,55 +44,16 @@ pub(in crate::column) enum PageEncoding {
     RleBoolean,
 }
 
-/// How a data page's body is laid out on disk.
+/// How a page's body is laid out on disk: its version. Whether it has levels, and how
+/// they are stored, is [`PendingPage::definition_levels`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::column) enum PageFormat {
-    /// Required column (`definition_level_max == 0`), or a dictionary page: the body is
-    /// values only.
-    Required,
-    /// Nullable V1 data page: decompressed body starts with a 4-byte little-endian
-    /// definition-levels length prefix, followed by RLE levels and dense values.
-    V1Nullable,
-    /// Nullable V1 data page whose definition levels are in the deprecated `BIT_PACKED`
-    /// encoding: the decompressed body starts with `bit_width` bits a row, packed from
-    /// the most significant bit of each byte down, in whole bytes and with no length
-    /// prefix, followed by dense values.
-    V1BitPackedNullable,
-    /// Nullable V2 data page: body starts with `rep_levels_size` uncompressed bytes of
-    /// repetition levels, passed over, then `def_levels_size` of RLE definition levels
-    /// (no length prefix), followed by dense values (which may be compressed
-    /// independently).
-    V2Nullable {
-        rep_levels_size: u32,
-        def_levels_size: u32,
-    },
-}
-
-/// What every page of a chunk shares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::column) struct ChunkShape {
-    /// How the chunk's PLAIN and dictionary pages store a value. A page's sizes are its
-    /// stored values', whatever a read converts them to.
-    pub(in crate::column) stored_form: StoredForm,
-    /// What a materialized read writes for the chunk's values. Which encodings a page of
-    /// the chunk may use, and what each decodes to, follow from it.
-    pub(in crate::column) values_decode: ValuesDecode,
-    /// Which type-specific encoding the chunk's physical type allows that the values
-    /// alone do not settle: 4 stored bytes are an `INT32`, a `FLOAT`, or a
-    /// `FIXED_LEN_BYTE_ARRAY(4)`.
-    pub(in crate::column) type_encodings: TypeEncodings,
-    /// Maximum definition level (`0` for required, `1` for flat optional, `>= 2` inside
-    /// optional structs).
-    pub(in crate::column) definition_level_max: u8,
-    /// How the chunk's pages are compressed, or `None` when they are stored as they are.
-    pub(in crate::column) codec: Option<Codec>,
-}
-
-impl ChunkShape {
-    /// Whether the chunk has definition levels (`definition_level_max > 0`).
-    pub(in crate::column) const fn nullable(self) -> bool {
-        self.definition_level_max > 0
-    }
+    /// A V1 data page or a dictionary page: the body is compressed as one block, any
+    /// levels inside it ahead of the values.
+    V1,
+    /// A V2 data page: level sections of the sizes its header gives, stored as they are
+    /// ahead of the values, which are compressed apart.
+    V2(V2LevelsSizes),
 }
 
 /// A page header, checked against the chunk it is in.
@@ -101,13 +61,13 @@ impl ChunkShape {
 pub(in crate::column) enum ParsedHeader {
     /// An index page (skipped).
     Index,
-    /// A dictionary page of `value_count` entries: a required PLAIN page.
-    Dictionary { value_count: u32, page: PendingPage },
-    /// A version 1 or version 2 data page of `value_count` rows.
-    Data { value_count: u32, page: PendingPage },
+    /// A dictionary page of `entry_count` entries: a required PLAIN page.
+    Dictionary { entry_count: u32, page: PendingPage },
+    /// A version 1 or version 2 data page of `entry_count` entries.
+    Data { entry_count: u32, page: PendingPage },
 }
 
-/// Checks a page header's kind, encoding, levels, and sizes against `shape`, and
+/// Checks a page header's kind, encoding, levels, and sizes against `plan`, and
 /// describes the page whose stored body is `body`.
 ///
 /// Inlined into the reader's `page_begin`, as it was when both were in one module: out of
@@ -117,12 +77,12 @@ pub(in crate::column) enum ParsedHeader {
 pub(in crate::column) fn parse_page_header(
     header: &PageHeader,
     body: StoredBody,
-    shape: ChunkShape,
+    plan: ChunkPlan,
 ) -> Result<ParsedHeader, ReadError> {
     let offset = body.page_offset;
     let unsupported = |feature| ReadError::Unsupported { offset, feature };
-    let stored_form = shape.stored_form;
-    let (value_count, raw_encoding, codec, format) = match header.kind {
+    let stored_form = plan.stored_form;
+    let (entry_count, raw_encoding, codec, format, definition_levels) = match header.kind {
         PageKind::Index => return Ok(ParsedHeader::Index),
         PageKind::Dictionary(_) if !stored_form.allows_dictionary() => {
             return Err(ReadError::UnexpectedDictionary { offset });
@@ -131,35 +91,45 @@ pub(in crate::column) fn parse_page_header(
             Encoding::Plain | Encoding::PlainDictionary => (
                 page.value_count,
                 Encoding::Plain,
-                shape.codec,
-                PageFormat::Required,
+                plan.codec,
+                PageFormat::V1,
+                None,
             ),
             other => return Err(unsupported(Unsupported::Encoding(other))),
         },
         PageKind::Data(page) => {
             // A required column's page has no level bytes, whatever encoding its header
             // gives them (old parquet-mr files say `BIT_PACKED`).
-            let format = if shape.nullable() {
-                match page.definition_level_encoding {
-                    Encoding::Rle => PageFormat::V1Nullable,
-                    Encoding::BitPacked => PageFormat::V1BitPackedNullable,
-                    // A page of no rows reads no levels.
+            let definition_levels = if plan.nullable() {
+                Some(match page.definition_level_encoding {
+                    Encoding::Rle => LevelsEncoding::Rle,
+                    Encoding::BitPacked => LevelsEncoding::BitPacked,
+                    // A page of no entries is never read, so its levels' encoding is not
+                    // either.
                     other => {
                         if page.value_count > 0 {
                             return Err(unsupported(Unsupported::Encoding(other)));
                         }
-                        PageFormat::V1Nullable
+                        LevelsEncoding::Rle
                     }
-                }
+                })
             } else {
-                PageFormat::Required
+                None
             };
-            (page.value_count, page.encoding, shape.codec, format)
+            (
+                page.value_count,
+                page.encoding,
+                plan.codec,
+                PageFormat::V1,
+                definition_levels,
+            )
         }
         PageKind::DataV2(page) => {
-            let rep_levels_size = page.repetition_levels_size;
-            let def_levels_size = page.definition_levels_size;
-            let format = if shape.nullable() {
+            let levels_sizes = V2LevelsSizes {
+                repetition_levels_size: page.repetition_levels_size,
+                definition_levels_size: page.definition_levels_size,
+            };
+            let definition_levels = if plan.nullable() {
                 // A non-repeated column has no repetition levels, but one writer stores 2
                 // bytes of them anyway (an empty run of bit width 0, in parquet-testing's
                 // `rle_boolean_encoding.parquet`), which arrow-rs passes over. So does
@@ -168,65 +138,66 @@ pub(in crate::column) fn parse_page_header(
                 let fits_page = |levels_size: u32| {
                     levels_size <= header.compressed_size && levels_size <= header.uncompressed_size
                 };
-                let levels_size = rep_levels_size.checked_add(def_levels_size);
+                let levels_size = levels_sizes
+                    .repetition_levels_size
+                    .checked_add(levels_sizes.definition_levels_size);
                 if !levels_size.is_some_and(fits_page)
                     || page.row_count != page.value_count
                     || page.null_count > page.value_count
                 {
                     return Err(ReadError::LevelsInvalid { offset });
                 }
-                PageFormat::V2Nullable {
-                    rep_levels_size,
-                    def_levels_size,
-                }
+                Some(LevelsEncoding::Rle)
             } else {
                 // Note: a required column's page must store no level bytes at all. The
                 // writer above would store 2 bytes of each kind in one, and no file from
-                // it with a required column is known. Passing over them would put a
-                // levels size on the format every required page has, on the path each of
-                // them takes; if such a file turns up, give it a format of its own.
-                let levels_size = def_levels_size != 0 || rep_levels_size != 0;
-                if levels_size || page.null_count != 0 || page.row_count != page.value_count {
+                // it with a required column is known. If such a file turns up, drop this
+                // zero-length check and let `frame_v2_body` skip them.
+                let has_levels = levels_sizes != V2LevelsSizes::default();
+                if has_levels || page.null_count != 0 || page.row_count != page.value_count {
                     return Err(ReadError::LevelsInvalid { offset });
                 }
-                PageFormat::Required
-            };
-            // A version 2 page says for itself whether its values are compressed.
-            let codec = if page.is_compressed {
-                shape.codec
-            } else {
                 None
             };
-            (page.value_count, page.encoding, codec, format)
+            // A version 2 page says for itself whether its values are compressed.
+            let codec = if page.is_compressed { plan.codec } else { None };
+            (
+                page.value_count,
+                page.encoding,
+                codec,
+                PageFormat::V2(levels_sizes),
+                definition_levels,
+            )
         }
     };
-    let encoding = page_encoding(raw_encoding, shape, offset)?;
+    let encoding = page_encoding(raw_encoding, plan, offset)?;
     let page = PendingPage {
         body,
         uncompressed_size: header.uncompressed_size,
         codec,
         encoding,
         format,
+        definition_levels,
     };
-    validate_header_sizes(header, value_count, &page, stored_form, offset)?;
+    validate_header_sizes(header, entry_count, &page, stored_form, offset)?;
     Ok(if matches!(header.kind, PageKind::Dictionary(_)) {
-        ParsedHeader::Dictionary { value_count, page }
+        ParsedHeader::Dictionary { entry_count, page }
     } else {
-        ParsedHeader::Data { value_count, page }
+        ParsedHeader::Data { entry_count, page }
     })
 }
 
 /// How the page whose header, at file offset `offset`, gives `encoding` for its values is
-/// decoded in a chunk of `shape`, and what it decodes to.
+/// decoded in a chunk of `plan`, and what it decodes to.
 ///
 /// `DELTA_BYTE_ARRAY` is allowed for `BYTE_ARRAY` and `FIXED_LEN_BYTE_ARRAY` (as stored
 /// or decimal). Fixed-width values as stored are the one form other types share.
-const fn delta_byte_array_encoding(shape: ChunkShape) -> Option<PageEncoding> {
-    match shape.values_decode {
+const fn delta_byte_array_encoding(plan: ChunkPlan) -> Option<PageEncoding> {
+    match plan.values_decode {
         ValuesDecode::ByteArray { validate_utf8 } => Some(PageEncoding::DeltaByteArray(
             DeltaByteArrayValues::ByteArray { validate_utf8 },
         )),
-        ValuesDecode::Fixed(value_width) => match shape.type_encodings {
+        ValuesDecode::Fixed(value_width) => match plan.type_encodings {
             TypeEncodings::DeltaByteArray => Some(PageEncoding::DeltaByteArray(
                 DeltaByteArrayValues::Fixed(value_width),
             )),
@@ -255,14 +226,14 @@ const fn delta_byte_array_encoding(shape: ChunkShape) -> Option<PageEncoding> {
 /// is handed values its encoding holds.
 const fn page_encoding(
     encoding: Encoding,
-    shape: ChunkShape,
+    plan: ChunkPlan,
     offset: u64,
 ) -> Result<PageEncoding, ReadError> {
     let allowed = match encoding {
         Encoding::Plain => Some(PageEncoding::Plain),
         // The dictionary holds its entries as a read writes them, converted ones at the
         // width the conversion made them. The format gives `BOOLEAN` no dictionary.
-        Encoding::RleDictionary | Encoding::PlainDictionary => match shape.values_decode {
+        Encoding::RleDictionary | Encoding::PlainDictionary => match plan.values_decode {
             ValuesDecode::Fixed(value_width) => Some(PageEncoding::Dictionary(
                 DictionaryValues::Fixed(value_width),
             )),
@@ -280,7 +251,7 @@ const fn page_encoding(
         // Every type whose values are fixed-width as a read writes them allows the
         // encoding, and of the converted types a decimal in a `FIXED_LEN_BYTE_ARRAY`
         // does; `INT96` does not.
-        Encoding::ByteStreamSplit => match shape.values_decode {
+        Encoding::ByteStreamSplit => match plan.values_decode {
             ValuesDecode::Fixed(value_width) => Some(PageEncoding::ByteStreamSplit(
                 SplitValues::AsStored(value_width),
             )),
@@ -297,7 +268,7 @@ const fn page_encoding(
             | ValuesDecode::Bits
             | ValuesDecode::ByteArray { .. } => None,
         },
-        Encoding::DeltaBinaryPacked => match shape.type_encodings {
+        Encoding::DeltaBinaryPacked => match plan.type_encodings {
             TypeEncodings::DeltaBinaryPacked(value_type) => {
                 Some(PageEncoding::DeltaBinaryPacked(value_type))
             }
@@ -305,7 +276,7 @@ const fn page_encoding(
         },
         // `DELTA_LENGTH_BYTE_ARRAY` is allowed for `BYTE_ARRAY` only (as stored or
         // decimal).
-        Encoding::DeltaLengthByteArray => match shape.values_decode {
+        Encoding::DeltaLengthByteArray => match plan.values_decode {
             ValuesDecode::ByteArray { validate_utf8 } => Some(PageEncoding::DeltaLengthByteArray(
                 DeltaLengthValues::ByteArray { validate_utf8 },
             )),
@@ -319,15 +290,15 @@ const fn page_encoding(
             | ValuesDecode::Bits => None,
         },
         // The one type that allows `RLE` values is `BOOLEAN`, the one type read as bits.
-        Encoding::Rle => match shape.values_decode {
+        Encoding::Rle => match plan.values_decode {
             ValuesDecode::Bits => Some(PageEncoding::RleBoolean),
             ValuesDecode::Fixed(_)
             | ValuesDecode::Converted(_)
             | ValuesDecode::ByteArray { .. } => None,
         },
-        Encoding::DeltaByteArray => delta_byte_array_encoding(shape),
+        Encoding::DeltaByteArray => delta_byte_array_encoding(plan),
         // `ALP` is allowed for `FLOAT` and `DOUBLE` only.
-        Encoding::Alp => match shape.type_encodings {
+        Encoding::Alp => match plan.type_encodings {
             TypeEncodings::Alp(value_type) => Some(PageEncoding::Alp(value_type)),
             TypeEncodings::DeltaBinaryPacked(_)
             | TypeEncodings::DeltaByteArray
@@ -347,12 +318,12 @@ const fn page_encoding(
 }
 
 /// Checks what a header alone tells of a page's sizes: they agree when the page is
-/// stored as it is, and a required page's values fill it exactly. A nullable page's
-/// values are checked once its levels are known (`prepare::classify_levels`).
+/// stored as it is, and the values of a page with no levels fill it exactly. A page with
+/// levels has its values checked once they are classified (`PendingPage::frame`).
 #[inline]
 fn validate_header_sizes(
     header: &PageHeader,
-    value_count: u32,
+    entry_count: u32,
     page: &PendingPage,
     stored_form: StoredForm,
     offset: u64,
@@ -364,40 +335,38 @@ fn validate_header_sizes(
             uncompressed: header.uncompressed_size,
         });
     }
-    match page.format {
-        PageFormat::Required => check_values_size(
+    if page.definition_levels.is_none() {
+        check_values_size(
             PageValues::All,
-            value_count,
+            entry_count,
             stored_form,
             page.encoding,
             header.uncompressed_size,
         )
-        .map_err(|err| err.into_read_error(offset)),
-        PageFormat::V1Nullable
-        | PageFormat::V1BitPackedNullable
-        | PageFormat::V2Nullable { .. } => Ok(()),
+        .map_err(|err| err.into_read_error(offset))?;
     }
+    Ok(())
 }
 
-/// Checks that `values_size` bytes can hold the values of a page of `value_count` rows
+/// Checks that `values_size` bytes can hold the values of a page of `entry_count` entries
 /// holding `page_values`, for the encodings whose size the count of values gives.
 ///
-/// Every row of an all-valid page has a value, so its PLAIN fixed-width values and bits
+/// Every entry of an all-valid page has a value, so its PLAIN fixed-width values and bits
 /// fill it exactly and its byte arrays take at least their length prefixes. An all-null
 /// PLAIN page has no values. A page that mixes the two holds no more fixed-width values
-/// or bits than rows, and its exact size is checked as its rows are decoded. A
+/// or bits than entries, and its exact size is checked as its entries are decoded. A
 /// dictionary-encoded page with a value to look up holds at least its indices' bit width.
 /// `BYTE_STREAM_SPLIT` values take the bytes PLAIN ones of their width do, only
 /// reordered, so they are checked alike: a mixed page's whole values are its streams'
-/// length, and its levels are held to that count as its rows are decoded.
+/// length, and its levels are held to that count as its entries are decoded.
 ///
 /// `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `ALP`, and
 /// `RLE` values are streams of no size their count gives. Each is checked by its own
 /// cursor: what its header or length prefix says when the page is prepared, and its end
-/// at the page's last row.
+/// at the page's last entry.
 pub(super) fn check_values_size(
     page_values: PageValues,
-    value_count: u32,
+    entry_count: u32,
     stored_form: StoredForm,
     encoding: PageEncoding,
     values_size: u32,
@@ -410,8 +379,8 @@ pub(super) fn check_values_size(
     let is_all_valid = page_values == PageValues::All;
     match encoding {
         PageEncoding::Dictionary(_) => {
-            if is_all_valid && value_count > 0 && values_size == 0 {
-                return Err(values_size_error(value_count, 1));
+            if is_all_valid && entry_count > 0 && values_size == 0 {
+                return Err(values_size_error(entry_count, 1));
             }
             return Ok(());
         }
@@ -429,39 +398,39 @@ pub(super) fn check_values_size(
             }
         }
         // In `u64`, so a wide value (any `FIXED_LEN_BYTE_ARRAY` width) times a page's
-        // value count cannot wrap.
+        // entry count cannot wrap.
         (PageValues::All, StoredForm::Fixed(value_width)) => {
-            let expected = u64::from(value_count) * u64::from(value_width.bytes());
+            let expected = u64::from(entry_count) * u64::from(value_width.bytes());
             if u64::from(values_size) != expected {
-                return Err(values_size_error(value_count, expected));
+                return Err(values_size_error(entry_count, expected));
             }
         }
         (PageValues::Some | PageValues::SomeOrNone, StoredForm::Fixed(value_width)) => {
             let width = value_width.bytes();
-            let size_max = u64::from(value_count) * u64::from(width);
+            let size_max = u64::from(entry_count) * u64::from(width);
             if !values_size.is_multiple_of(width) || u64::from(values_size) > size_max {
-                return Err(values_size_error(value_count, size_max));
+                return Err(values_size_error(entry_count, size_max));
             }
         }
         // Bits are packed into whole bytes, the last one padded.
         (PageValues::All, StoredForm::Bits) => {
-            let expected = u64::from(value_count.div_ceil(8));
+            let expected = u64::from(entry_count.div_ceil(8));
             if u64::from(values_size) != expected {
-                return Err(values_size_error(value_count, expected));
+                return Err(values_size_error(entry_count, expected));
             }
         }
         (PageValues::Some | PageValues::SomeOrNone, StoredForm::Bits) => {
-            let size_max = u64::from(value_count.div_ceil(8));
+            let size_max = u64::from(entry_count.div_ceil(8));
             if u64::from(values_size) > size_max {
-                return Err(values_size_error(value_count, size_max));
+                return Err(values_size_error(entry_count, size_max));
             }
         }
         (PageValues::All | PageValues::Some | PageValues::SomeOrNone, StoredForm::ByteArray) => {
-            // Every value has a 4-byte length prefix, and a page of no values no bytes.
-            let size_min = u64::from(value_count) * 4;
+            // Every value has a 4-byte length prefix, and a page of no entries no bytes.
+            let size_min = u64::from(entry_count) * 4;
             let is_short = is_all_valid && u64::from(values_size) < size_min;
-            if is_short || (value_count == 0 && values_size != 0) {
-                return Err(values_size_error(value_count, size_min));
+            if is_short || (entry_count == 0 && values_size != 0) {
+                return Err(values_size_error(entry_count, size_min));
             }
         }
     }
@@ -473,29 +442,31 @@ mod tests {
     use super::*;
     use crate::column::layout::DecimalWidth;
     use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_SIXTEEN, WIDTH_TWELVE};
+    use crate::page::Codec;
     use crate::page::header::{DataPage, DataPageV2, DictionaryPage};
 
     const PAGE_OFFSET: u64 = 100;
 
-    const INT32: ChunkShape = ChunkShape {
+    const INT32: ChunkPlan = ChunkPlan {
         stored_form: StoredForm::Fixed(WIDTH_FOUR),
         values_decode: ValuesDecode::Fixed(WIDTH_FOUR),
+        codes: None,
         type_encodings: TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32),
         definition_level_max: 0,
         codec: None,
     };
 
-    const BOOLEAN: ChunkShape = ChunkShape {
+    const BOOLEAN: ChunkPlan = ChunkPlan {
         stored_form: StoredForm::Bits,
         values_decode: ValuesDecode::Bits,
         type_encodings: TypeEncodings::None,
         ..INT32
     };
 
-    const fn with_levels(shape: ChunkShape, definition_level_max: u8) -> ChunkShape {
-        ChunkShape {
+    const fn with_levels(plan: ChunkPlan, definition_level_max: u8) -> ChunkPlan {
+        ChunkPlan {
             definition_level_max,
-            ..shape
+            ..plan
         }
     }
 
@@ -535,7 +506,7 @@ mod tests {
         kind: PageKind,
         compressed_size: u32,
         uncompressed_size: u32,
-        shape: ChunkShape,
+        plan: ChunkPlan,
     ) -> Result<ParsedHeader, ReadError> {
         let header = PageHeader {
             compressed_size,
@@ -543,12 +514,12 @@ mod tests {
             crc: None,
             kind,
         };
-        parse_page_header(&header, body(compressed_size), shape)
+        parse_page_header(&header, body(compressed_size), plan)
     }
 
     /// Parses a header of `kind` whose body is `size` bytes, stored as it is.
-    fn parse(kind: PageKind, size: u32, shape: ChunkShape) -> Result<ParsedHeader, ReadError> {
-        parse_sized(kind, size, size, shape)
+    fn parse(kind: PageKind, size: u32, plan: ChunkPlan) -> Result<ParsedHeader, ReadError> {
+        parse_sized(kind, size, size, plan)
     }
 
     /// The page a header that parsed as a data page describes.
@@ -569,13 +540,14 @@ mod tests {
             })
         };
         let expected = ParsedHeader::Dictionary {
-            value_count: 2,
+            entry_count: 2,
             page: PendingPage {
                 body: body(8),
                 uncompressed_size: 8,
                 codec: None,
                 encoding: PageEncoding::Plain,
-                format: PageFormat::Required,
+                format: PageFormat::V1,
+                definition_levels: None,
             },
         };
         // A dictionary page is a required PLAIN page, whatever the chunk's levels.
@@ -616,7 +588,8 @@ mod tests {
         // Old parquet-mr files give a required column's levels `BIT_PACKED`.
         for definition_level_encoding in [Encoding::Rle, Encoding::BitPacked] {
             let page = data_page(parse(v1(4, definition_level_encoding), 16, INT32));
-            assert_eq!(page.format, PageFormat::Required);
+            assert_eq!(page.format, PageFormat::V1);
+            assert_eq!(page.definition_levels, None);
             assert_eq!(page.encoding, PageEncoding::Plain);
         }
         assert_eq!(
@@ -629,7 +602,8 @@ mod tests {
             })
         );
         let v2_page = data_page(parse(PageKind::DataV2(v2(4, (0, 0), true)), 16, INT32));
-        assert_eq!(v2_page.format, PageFormat::Required);
+        assert_eq!(v2_page.format, PageFormat::V2(V2LevelsSizes::default()));
+        assert_eq!(v2_page.definition_levels, None);
         // A required version 2 page stores no levels, has no nulls, and a row a value.
         for page in [
             v2(4, (0, 2), true),
@@ -663,7 +637,7 @@ mod tests {
                 uncompressed: 16,
             })
         );
-        let snappy = ChunkShape {
+        let snappy = ChunkPlan {
             codec: Some(Codec::Snappy),
             ..INT32
         };
@@ -686,12 +660,19 @@ mod tests {
     #[test]
     fn a_nullable_page_takes_its_format_from_its_levels() {
         let shape = with_levels(INT32, 1);
-        let format =
-            |kind, size| parse(kind, size, shape).map(|parsed| data_page(Ok(parsed)).format);
-        assert_eq!(format(v1(4, Encoding::Rle), 10), Ok(PageFormat::V1Nullable));
+        let format = |kind, size| {
+            parse(kind, size, shape).map(|parsed| {
+                let page = data_page(Ok(parsed));
+                (page.format, page.definition_levels)
+            })
+        };
+        assert_eq!(
+            format(v1(4, Encoding::Rle), 10),
+            Ok((PageFormat::V1, Some(LevelsEncoding::Rle)))
+        );
         assert_eq!(
             format(v1(4, Encoding::BitPacked), 10),
-            Ok(PageFormat::V1BitPackedNullable)
+            Ok((PageFormat::V1, Some(LevelsEncoding::BitPacked)))
         );
         assert_eq!(
             format(v1(4, Encoding::DeltaBinaryPacked), 10),
@@ -700,18 +681,19 @@ mod tests {
                 feature: Unsupported::Encoding(Encoding::DeltaBinaryPacked),
             })
         );
-        // A page of no rows reads no levels, whatever their encoding.
+        // A page of no entries reads no levels, whatever their encoding.
         assert_eq!(
             format(v1(0, Encoding::DeltaBinaryPacked), 0),
-            Ok(PageFormat::V1Nullable)
+            Ok((PageFormat::V1, Some(LevelsEncoding::Rle)))
         );
         // Repetition levels are passed over, once they and the definition levels fit.
+        let levels_sizes = V2LevelsSizes {
+            repetition_levels_size: 2,
+            definition_levels_size: 3,
+        };
         assert_eq!(
             format(PageKind::DataV2(v2(4, (2, 3), true)), 10),
-            Ok(PageFormat::V2Nullable {
-                rep_levels_size: 2,
-                def_levels_size: 3,
-            })
+            Ok((PageFormat::V2(levels_sizes), Some(LevelsEncoding::Rle)))
         );
         let levels_invalid = ReadError::LevelsInvalid {
             offset: PAGE_OFFSET,
@@ -735,7 +717,7 @@ mod tests {
             );
         }
         // Levels that fit the stored body but not the decompressed one do not fit.
-        let snappy = ChunkShape {
+        let snappy = ChunkPlan {
             codec: Some(Codec::Snappy),
             ..shape
         };
@@ -745,7 +727,7 @@ mod tests {
         );
     }
 
-    const BYTE_ARRAY: ChunkShape = ChunkShape {
+    const BYTE_ARRAY: ChunkPlan = ChunkPlan {
         stored_form: StoredForm::ByteArray,
         values_decode: ValuesDecode::ByteArray {
             validate_utf8: true,
@@ -754,14 +736,14 @@ mod tests {
         ..INT32
     };
 
-    const INT96: ChunkShape = ChunkShape {
+    const INT96: ChunkPlan = ChunkPlan {
         stored_form: StoredForm::Fixed(WIDTH_TWELVE),
         values_decode: ValuesDecode::Converted(Conversion::Int96ToNanoseconds),
         type_encodings: TypeEncodings::None,
         ..INT32
     };
 
-    const FLBA16_DECIMAL: ChunkShape = ChunkShape {
+    const FLBA16_DECIMAL: ChunkPlan = ChunkPlan {
         stored_form: StoredForm::Fixed(WIDTH_SIXTEEN),
         values_decode: ValuesDecode::Converted(Conversion::DecimalFromFixed {
             stored_width: WIDTH_SIXTEEN,
@@ -771,7 +753,7 @@ mod tests {
         ..INT32
     };
 
-    const BYTE_ARRAY_DECIMAL: ChunkShape = ChunkShape {
+    const BYTE_ARRAY_DECIMAL: ChunkPlan = ChunkPlan {
         stored_form: StoredForm::ByteArray,
         values_decode: ValuesDecode::Converted(Conversion::DecimalFromByteArray {
             output: DecimalWidth::ThirtyTwo,
@@ -780,21 +762,21 @@ mod tests {
         ..INT32
     };
 
-    const FLBA4: ChunkShape = ChunkShape {
+    const FLBA4: ChunkPlan = ChunkPlan {
         type_encodings: TypeEncodings::DeltaByteArray,
         ..INT32
     };
 
-    const FLOAT: ChunkShape = ChunkShape {
+    const FLOAT: ChunkPlan = ChunkPlan {
         type_encodings: TypeEncodings::Alp(AlpValueType::Float),
         ..INT32
     };
 
-    /// Checks what each case's encoding decodes to in a chunk of its shape, `None` for an
+    /// Checks what each case's encoding decodes to in a chunk of its plan, `None` for an
     /// encoding the chunk's values do not allow.
-    fn assert_encodings(cases: &[(ChunkShape, Encoding, Option<PageEncoding>)]) {
-        for &(shape, encoding, expected) in cases {
-            let found = page_encoding(encoding, shape, PAGE_OFFSET);
+    fn assert_encodings(cases: &[(ChunkPlan, Encoding, Option<PageEncoding>)]) {
+        for &(plan, encoding, expected) in cases {
+            let found = page_encoding(encoding, plan, PAGE_OFFSET);
             match expected {
                 Some(page_encoding) => assert_eq!(found, Ok(page_encoding), "{encoding:?}"),
                 None => assert_eq!(
@@ -803,7 +785,7 @@ mod tests {
                         offset: PAGE_OFFSET,
                         encoding,
                     }),
-                    "{shape:?} {encoding:?}"
+                    "{plan:?} {encoding:?}"
                 ),
             }
         }

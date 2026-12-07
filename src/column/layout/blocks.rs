@@ -7,14 +7,14 @@
 //! - [`decode_nullable_fixed_blocks`]
 //! - [`decode_nullable_bit_blocks`]
 //!
-//! On `RowValidity::AllValid`, values decode straight into the caller's output with zero
-//! staging; on `RowValidity::AllNull`, nothing is decoded; on `RowValidity::Mixed`, an
+//! On `SlotValidity::AllValid`, values decode straight into the caller's output with zero
+//! staging; on `SlotValidity::AllNull`, nothing is decoded; on `SlotValidity::Mixed`, an
 //! out-of-line (`#[inline(never)]`) block loop stages dense values onto an L1-sized stack
 //! block and spreads them over the block's rows via `crate::primitives::{spread_values,
 //! spread_bits}`. Keeping the mixed-block loops out of line isolates the 16 KiB / 256 B
 //! stack frames so `ActivePage::read` does not carry them on required or PLAIN steps.
 
-use super::RowValidity;
+use super::SlotValidity;
 use crate::primitives::{BitMaskSlice, Bits, BitsMut, count_ones_bits, spread_bits, spread_values};
 
 /// Bytes of fixed-width output a step with nulls decodes at a time. The block is sized in
@@ -25,19 +25,19 @@ const DENSE_BLOCK_SIZE: usize = 16 << 10;
 /// The block is zeroed once a step, so it is kept small.
 const DENSE_BIT_BLOCK_SIZE: usize = 256;
 
-/// Decodes one step's `W`-byte fixed-width rows into `dst` according to `row_validity`:
+/// Decodes one step's `W`-byte fixed-width rows into `dst` according to `slot_validity`:
 /// straight into `dst` when all valid, a no-op when all null, and staged in L1-sized
 /// dense blocks spread over null rows when mixed.
 #[inline]
 pub(in crate::column) fn decode_nullable_fixed_blocks<const W: usize, E>(
-    row_validity: RowValidity<'_>,
+    slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
     mut decode_dense: impl FnMut(&mut [u8]) -> Result<(), E>,
 ) -> Result<(), E> {
-    match row_validity {
-        RowValidity::AllValid => decode_dense(dst),
-        RowValidity::AllNull => Ok(()),
-        RowValidity::Mixed(window) => {
+    match slot_validity {
+        SlotValidity::AllValid => decode_dense(dst),
+        SlotValidity::AllNull => Ok(()),
+        SlotValidity::Mixed(window) => {
             decode_mixed_fixed_blocks::<W, E, _>(window, dst, decode_dense)
         }
     }
@@ -94,19 +94,19 @@ where
 }
 
 /// Decodes one step's `row_count` one-bit rows into the bitmap `dst` according to
-/// `row_validity`: straight into `dst` when all valid, a no-op when all null, and staged
+/// `slot_validity`: straight into `dst` when all valid, a no-op when all null, and staged
 /// in 256-byte dense bit blocks deposited over null rows (which get `0` bits) when mixed.
 #[inline]
 pub(in crate::column) fn decode_nullable_bit_blocks<E>(
-    row_validity: RowValidity<'_>,
+    slot_validity: SlotValidity<'_>,
     mut dst: BitsMut<'_>,
     row_count: u32,
     mut decode_dense: impl FnMut(BitsMut<'_>, u32) -> Result<(), E>,
 ) -> Result<(), E> {
-    match row_validity {
-        RowValidity::AllValid => decode_dense(dst, row_count),
-        RowValidity::AllNull => Ok(()),
-        RowValidity::Mixed(window) => {
+    match slot_validity {
+        SlotValidity::AllValid => decode_dense(dst, row_count),
+        SlotValidity::AllNull => Ok(()),
+        SlotValidity::Mixed(window) => {
             decode_mixed_bit_blocks(window, &mut dst, row_count as usize, decode_dense)
         }
     }
@@ -204,11 +204,11 @@ mod tests {
         };
         let bit_offset = 3;
         let mask_bytes = mask(bit_offset, row_count, is_valid);
-        let row_validity = RowValidity::Mixed(window(&mask_bytes, bit_offset, row_count));
+        let slot_validity = SlotValidity::Mixed(window(&mask_bytes, bit_offset, row_count));
         let mut dst = vec![0xEE_u8; row_count * W];
         let mut calls = Vec::new();
         let mut next = 0_u32;
-        let decoded = decode_nullable_fixed_blocks::<W, ()>(row_validity, &mut dst, |dense| {
+        let decoded = decode_nullable_fixed_blocks::<W, ()>(slot_validity, &mut dst, |dense| {
             calls.push(dense.len() / W);
             for value in dense.as_chunks_mut::<W>().0 {
                 *value = next.to_le_bytes();
@@ -243,20 +243,20 @@ mod tests {
             Ok::<(), ()>(())
         };
         assert_eq!(
-            decode_nullable_fixed_blocks::<4, ()>(RowValidity::AllNull, &mut dst, &mut decode),
+            decode_nullable_fixed_blocks::<4, ()>(SlotValidity::AllNull, &mut dst, &mut decode),
             Ok(())
         );
         assert_eq!(dst, [0; 8]);
         assert_eq!(
-            decode_nullable_fixed_blocks::<4, ()>(RowValidity::AllValid, &mut dst, &mut decode),
+            decode_nullable_fixed_blocks::<4, ()>(SlotValidity::AllValid, &mut dst, &mut decode),
             Ok(())
         );
         assert_eq!(dst, [7; 8]);
         assert_eq!(calls, 1);
         // A decoder's error ends the step.
         let mask_bytes = [0b0000_0001];
-        let row_validity = RowValidity::Mixed(window(&mask_bytes, 0, 2));
-        let decoded = decode_nullable_fixed_blocks::<4, u8>(row_validity, &mut dst, |_| Err(9));
+        let slot_validity = SlotValidity::Mixed(window(&mask_bytes, 0, 2));
+        let decoded = decode_nullable_fixed_blocks::<4, u8>(slot_validity, &mut dst, |_| Err(9));
         assert_eq!(decoded, Err(9));
     }
 
@@ -271,7 +271,7 @@ mod tests {
         };
         let mask_offset = 6;
         let mask_bytes = mask(mask_offset, row_count, is_valid);
-        let row_validity = RowValidity::Mixed(window(&mask_bytes, mask_offset, row_count));
+        let slot_validity = SlotValidity::Mixed(window(&mask_bytes, mask_offset, row_count));
         // Every bit set, so a bit written outside the step's rows shows.
         let dst_offset = 5;
         let mut dst = vec![0xFF_u8; (dst_offset + row_count).div_ceil(8) + 1];
@@ -283,7 +283,7 @@ mod tests {
         };
         let row_count_u32 = u32::try_from(row_count).unwrap();
         let decoded =
-            decode_nullable_bit_blocks::<()>(row_validity, bits, row_count_u32, |dense, count| {
+            decode_nullable_bit_blocks::<()>(slot_validity, bits, row_count_u32, |dense, count| {
                 calls.push(count);
                 // Dense value `i` is `1` when `i` is even.
                 for index in 0..count as usize {
@@ -341,18 +341,18 @@ mod tests {
             Ok::<(), ()>(())
         };
         assert_eq!(
-            decode_nullable_bit_blocks(RowValidity::AllNull, bits(&mut dst), 10, &mut decode),
+            decode_nullable_bit_blocks(SlotValidity::AllNull, bits(&mut dst), 10, &mut decode),
             Ok(())
         );
         assert_eq!(
-            decode_nullable_bit_blocks(RowValidity::AllValid, bits(&mut dst), 10, &mut decode),
+            decode_nullable_bit_blocks(SlotValidity::AllValid, bits(&mut dst), 10, &mut decode),
             Ok(())
         );
         assert_eq!(calls, [(3, 10)]);
         let mask_bytes = [0b0000_0001, 0];
-        let row_validity = RowValidity::Mixed(window(&mask_bytes, 0, 10));
+        let slot_validity = SlotValidity::Mixed(window(&mask_bytes, 0, 10));
         let decoded =
-            decode_nullable_bit_blocks(row_validity, bits(&mut dst), 10, |_, _| Err(9_u8));
+            decode_nullable_bit_blocks(slot_validity, bits(&mut dst), 10, |_, _| Err(9_u8));
         assert_eq!(decoded, Err(9));
     }
 }

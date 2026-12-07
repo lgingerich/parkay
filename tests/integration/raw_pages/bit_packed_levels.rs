@@ -457,3 +457,87 @@ fn multi_bit_out_of_range_and_truncated_final_group_pages() {
     assert_eq!(val4[0] & 0x0F, 0b0000);
     assert_eq!(anc4[0] & 0x0F, 0b1010);
 }
+
+/// Reads the first `read` rows of the 13-row nullable chunk `chunk`, then skips the rest.
+fn read_then_skip(chunk: &[u8], values_kind: Values, read: u32) -> Result<(), ReadError> {
+    let spec = match values_kind {
+        Values::Int32 => ColumnSpec::int32(),
+        Values::Bits => ColumnSpec::boolean(),
+    }
+    .nullable(true)
+    .codec(CODEC_UNCOMPRESSED);
+    let raw = wrap_raw_chunk(chunk, 13, spec);
+    let mut reader = raw.reader(ReadOptions::new());
+    let bytes = raw.bytes();
+    let mut values = vec![0_u8; 13 * 4];
+    let mut validity = vec![0_u8; 2];
+    let mut output = ColumnOutput::new(&mut values).with_validity(&mut validity);
+    let progress = reader.read(bytes, &mut Codecs::new(), &mut output, read)?;
+    assert_eq!(progress.row_count(), read);
+    assert_eq!(reader.skip(bytes, 13 - read)?.row_count(), 13 - read);
+    Ok(())
+}
+
+/// `count` `INT32` values, PLAIN.
+fn plain_int32s(count: i32) -> Vec<u8> {
+    (0..count).flat_map(i32::to_le_bytes).collect()
+}
+
+#[test]
+fn all_valid_bit_packed_levels_hold_plain_values_to_every_row() {
+    // One value short of the thirteen rows is found when the page is prepared, before the
+    // five rows read, not left to a page end the skip never reaches.
+    let page = v1_bit_packed_page(13, PLAIN, &body(&[true; 13], &plain_int32s(12)), false);
+    let values_size = ReadError::ValuesSize {
+        offset: CHUNK_OFFSET,
+        values: 13,
+        expected: 52,
+        found: 48,
+    };
+    assert_eq!(read_then_skip(&page, Values::Int32, 5), Err(values_size));
+}
+
+#[test]
+fn all_null_bit_packed_levels_hold_no_values() {
+    let page = v1_bit_packed_page(13, PLAIN, &body(&[false; 13], &plain_int32s(1)), false);
+    let values_size = ReadError::ValuesSize {
+        offset: CHUNK_OFFSET,
+        values: 0,
+        expected: 0,
+        found: 4,
+    };
+    for read in [5, 13] {
+        assert_eq!(
+            read_then_skip(&page, Values::Int32, read),
+            Err(values_size),
+            "read {read}"
+        );
+    }
+}
+
+#[test]
+fn mixed_bit_packed_levels_over_rle_bits_need_the_length_prefix() {
+    let mixed: Vec<bool> = (0..13).map(|row| row % 3 != 1).collect();
+    let page = v1_bit_packed_page(13, RLE, &body(&mixed, &[]), false);
+    let values_size = ReadError::ValuesSize {
+        offset: CHUNK_OFFSET,
+        values: 13,
+        expected: 4,
+        found: 0,
+    };
+    assert_eq!(read_then_skip(&page, Values::Bits, 13), Err(values_size));
+}
+
+#[test]
+fn all_null_bit_packed_levels_ignore_a_dictionary_bit_width() {
+    // An all-null page looks no index up, so a bit width past any index's is not read.
+    let mut chunk = dict_page_header(1, 4, 4, PLAIN, None);
+    chunk.extend_from_slice(&7_i32.to_le_bytes());
+    chunk.extend(v1_bit_packed_page(
+        13,
+        RLE_DICTIONARY,
+        &body(&[false; 13], &[33]),
+        false,
+    ));
+    assert_eq!(read_then_skip(&chunk, Values::Int32, 13), Ok(()));
+}

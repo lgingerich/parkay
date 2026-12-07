@@ -5,12 +5,17 @@
 //! performs I/O or starts threads; [`Chunk::values_layout`] describes the output buffer
 //! layout, and unsupported format features return [`Unsupported`].
 //!
-//! - `chunk.rs`: [`Chunk`], [`ValuesLayout`], and once-per-chunk stored/output form selection.
+//! - `batch.rs`: `BatchTarget`, caller-buffer validation, per-step slicing, and commit
+//!   for one read call.
+//! - `chunk.rs`: [`Chunk`], [`ValuesLayout`], `ChunkPlan`, and once-per-chunk
+//!   stored/output form selection.
 //! - `errors.rs`: internal-only page preparation/decode error types (`DecodeError`,
 //!   `DecimalByteArrayError`) before file offsets are attached to form [`ReadError`].
-//! - `layout/`: Arrow physical-layout adapters (`Target`, `Step`, byte-array offsets + UTF-8
-//!   validation, INT96/decimal conversions, dictionary buffers/gather, nullable block staging).
-//! - `levels.rs`: page definition-level classification and leaf/ancestor validity bitmaps.
+//! - `layout/`: Arrow physical-layout adapters (`ValuesTarget`, `Step`, byte-array
+//!   offsets + UTF-8 validation, INT96/decimal conversions, dictionary buffers/gather,
+//!   nullable block staging).
+//! - `levels.rs`: page definition-level classification, leaf/ancestor validity bitmaps,
+//!   and `OutputFull` level rewind.
 //! - `options.rs`: [`ReadOptions`] (checksums, UTF-8 validation, dictionary codes).
 //! - `output.rs`: [`AncestorValidity`], [`ChunkBytes`], [`ColumnOutput`], [`Progress`], and [`Stopped`].
 //! - `page/`: one page read a step at a time: header validation against the chunk
@@ -21,6 +26,7 @@
 //! Public errors live in [`crate::errors`] (re-exported below). Lower layers live in `page`,
 //! `encoding`, and `primitives`; see `docs/subsystems/columns.md`.
 
+mod batch;
 mod chunk;
 mod errors;
 mod layout;

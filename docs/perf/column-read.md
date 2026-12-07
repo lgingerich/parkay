@@ -827,7 +827,7 @@ Run `conv-final` (unpaired, full) on the final tree, beside the reference saved 
 A review after the three increments reshaped what a read carries per step; the sections above describe each increment as it was built, and name types this pass removed.
 
 - **`Decode` is flat.** `Decode::{Fixed(ValueWidth), Converted(Conversion), Bits, Codes, ByteArray}` (`src/column/page.rs`): a conversion is its own variant, not an optional field of a `FixedDecode` (removed), so a step is one `match` and direct decompression is `Decode::Fixed` alone. `RowSize` is removed too: `Decode::values_layout` returns the public `ValuesLayout`, found once per call.
-- **Chosen once per chunk.** `ColumnReader::begin` records `Decode::of_values(..)` beside a `ChunkShape` that holds the `StoredForm`; nothing re-derives either per step or per page.
+- **Chosen once per chunk.** `ColumnReader::begin` records `Decode::of_values(..)` beside a `ChunkShape` that holds the `StoredForm`; nothing re-derives either per step or per page. (Both have since become one `ChunkPlan`, whose `ValuesDecode` is what `Decode` was: see "`src/column/` cleanup" below.)
 - **One page-end size check.** A PLAIN page's left-over bytes are checked in one place for every stored form (`StoredForm::plain_size_read`), where four copies were.
 - **PLAIN decoding has its own file.** The PLAIN decoders moved from `page.rs` to `src/column/plain.rs`, beside `conversion.rs`; `page.rs` keeps the page lifecycle and the per-step dispatch.
 - **Spread kernels share a signature.** `spread_values`, `spread_values_width`, and `spread_bits` all take a `ValidityWindow`.
@@ -855,7 +855,7 @@ Paired run `review-fix` (`.a` is the pre-review tree `review-base`, `.b` the rev
 | `int96_nullable_half/read` | 3.243 ms | 3.211 ms | -1.4% | faster |
 | `int96_nullable_half/read_wide` | 3.063 ms | 3.025 ms | -1.2% | faster |
 
-- **Skips are 6% faster**: a page header is parsed against a `ChunkShape` that holds the stored form, with nothing derived per page.
+- **Skips are 6% faster**: a page header is parsed against a `ChunkShape` (now `ChunkPlan`) that holds the stored form, with nothing derived per page.
 - **Nullable `INT32` is about 3% faster**, and nullable `INT96` about 1%.
 - **The two entries below did not move** (`bool/read` -0.3%, `int32_small_pages/read` -0.4%): the slimmer per-step path does not explain their earlier swings, which stay open.
 - **`int32_dict_pow2` materialized reads are 3.6% to 4.8% slower, and not located.** No kernel on its path changed: a profile of the reviewed tree puts 71.1% of the read in `gather_fixed::<4>` and 19.6% in `unpack_groups_u32`, both untouched, with 1.7% in `next_non_empty_run`, where the new zero-header check is. Its codes reads, through the same page loop and RLE decoder, moved 0.3%. The confirming run was not taken: the machine stayed busy (Spotlight indexing) through 15 minutes of retries. It is the first thing to measure when the dictionary path is next touched: `cargo xtask bench --bench column --entry int32_dict_pow2,int32_dict_large,int32_dict_nullable_half --workload read,read_wide,scan --against review-base --save NAME` (the snapshot `review-base` is kept for it).
@@ -1267,7 +1267,7 @@ A review of the increment found its decode correct (a differential harness of 52
 - **Kernel decoders.** `DeltaLengthByteArrayDecoder` and `DeltaByteArrayDecoder` are `Copy` cursors over a values section, as `DeltaDecoder` is over a stream, holding their streams' positions; the free functions, the two input and three result types, and the two-call skip protocol (`DeltaByteArraySkipBlock`) are gone. Every byte-array decoder takes one `ByteArrayOutput` and returns `ByteArrayDecoded`. `DELTA_BYTE_ARRAY`'s value before the next is handed to every call the same way, the reader's `Vec<u8>`; its kernel is a module of four files (the decoder, byte arrays, fixed-width values, decimals).
 - **One copy of the delta decode.** `decode_i32_values`, a line-for-line copy of `decode` writing `i32`s, is gone; `end_offset` shares the block-header read with the decode and checks its products for 32-bit targets.
 - **Errors.** One `DeltaByteArrayError` (thiserror, in `kernel/errors.rs`) for both encodings' values, surfaced as `ReadError::DeltaByteArray`; `DeltaError` holds only `DELTA_BINARY_PACKED`'s again. A decimal too wide carries its output's size, so no mapping guesses it.
-- **Page state.** `DELTA_LENGTH_BYTE_ARRAY`'s cursor is back in the page's values state (`ActivePage` 176 to 184 bytes); `DELTA_BYTE_ARRAY`'s decoder and value stay the reader's, and reach a step with the dictionary in one `ValuesBuffers`, which removed both `too_many_arguments` exceptions. The chunk carries one fact for the delta encodings its type allows (`Chunk::delta_encodings`), not two that could disagree.
+- **Page state.** `DELTA_LENGTH_BYTE_ARRAY`'s cursor is back in the page's values state (`ActivePage` 176 to 184 bytes); `DELTA_BYTE_ARRAY`'s decoder and value stay the reader's, and reach a step with the dictionary in one `ValuesBuffers` (since nested in `ReaderBuffers`, beside the codecs and scratch), which removed both `too_many_arguments` exceptions. The chunk carries one fact for the delta encodings its type allows (`Chunk::delta_encodings`), not two that could disagree.
 - **`OutputFull` for `DELTA_BYTE_ARRAY`** asks for every value byte left in the page, prefixes included (it gave the suffix bytes left, 330 bytes where 29.9 KB were needed in the review's case).
 - **Measurement.** A nullable 16-byte entry, `flba16_delta_prefix_nullable_half`, and a workload of skips inside pages, `read_sparse` (64 of every 1,024 rows read, the rest skipped), on `SPARSE_ENTRIES`. The tree with them and the increment's code is the snapshot `cleanup-harness`.
 
@@ -1559,3 +1559,21 @@ Paired 6-round A/B batches testing `#[repr(align(16384))] struct DenseBlock([u8;
 
 - Refreshed all 87 `column` entries (280 reference, decompression, scan, and `memcpy` floor benchmarks) sequentially across 13 batches under `9792c5053d` (`cargo xtask bench --reference --bench column`).
 - Verified `cargo xtask status`: `ref column: 280 current; saved 2026-12-04 15:14:21 to 2026-12-04 16:27:17` (`0` stale, `0` missing, `0` noisy, clearing the prior noisy ALP entries from `2026-12-02`). `ref meta` (`32 STALE`) and `ref thrift` (`32 STALE`) from `2026-11-23` remain out of scope.
+
+## `src/column/` cleanup (2026-12-07)
+
+A behaviour-preserving restructure of `src/column/` before Step 4b: named units (entry, slot, value, row), one `ChunkPlan` per chunk, a step split into levels (`LevelsTarget`, written only by `levels.rs`) and values (`ValuesTarget`), the caller's buffers checked and sliced in `batch.rs`, one page-prepare sequence, and deprecated 1-bit `BIT_PACKED` levels read by `BitPackedMsb`. Production lines in `src/column/` stayed level (7,100 to 7,101).
+
+**Measured.** Paired run `col-fix` (`.a` the pre-refactor snapshot `column-cleanup-base`,
+commit 34598b0; `.b` this tree; 6 rounds, scan drift up to 1.2%), from `cargo xtask
+report col-fix.a col-fix.b`: 15 faster, 9 slower, 215 `~`. Faster includes
+`int32_small_pages/read` -4.2% (1.995 ms -> 1.905 ms); every slower entry was +0.1% to
++1.0% (`bool_rle_runs/read` +1.0%, `decimal5_dict/read` +0.9%,
+`byte_array_delta_prefix_long/read_wide` +0.7%, `bool_nullable_half/read` and
+`/read_wide` +0.5%, `flba16_dict/read` +0.5%, `decimal16_dict/read` +0.4%,
+`int32_delta_sorted/read_wide` +0.2%, `decimal5_dict/read_wide_codes` +0.1%). The
+confirming run `col-fix-confirm` over those entries (6 rounds, scan drift up to 2.2%,
+`cargo xtask report col-fix-confirm.a col-fix-confirm.b`): 0 faster, 1 slower, 16 `~`;
+none of the nine repeated, and the one slower, `byte_array_delta_prefix_long/read`
++2.3% (5.958 ms -> 6.143 ms), was `~` in `col-fix`. Recorded and left alone (under the
+5% bar, no change targets it).

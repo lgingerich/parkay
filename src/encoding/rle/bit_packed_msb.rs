@@ -4,7 +4,7 @@ use super::byte::{ByteRun, ByteRunSink};
 use crate::errors::RleError;
 
 /// Stateful, borrow-free decoder of a deprecated `BIT_PACKED` stream of `bit_width`-bit
-/// symbols (`2..=8`), most significant bit first.
+/// symbols (`1..=8`), most significant bit first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BitPackedMsb {
     /// Byte holding the next unread bit.
@@ -14,7 +14,7 @@ pub(crate) struct BitPackedMsb {
     /// Bit offset of the next symbol in the byte at `pos`, counted from its most
     /// significant bit (`0..8`).
     bit_offset: u8,
-    /// Bits per symbol (`2..=8`).
+    /// Bits per symbol (`1..=8`).
     bit_width: u8,
 }
 
@@ -28,7 +28,7 @@ impl BitPackedMsb {
     /// Returns [`RleError::UnexpectedEof`] if `input` holds fewer than
     /// `value_count * bit_width` bits.
     pub(crate) fn new(input: &[u8], value_count: u32, bit_width: u8) -> Result<Self, RleError> {
-        debug_assert!((2..=8).contains(&bit_width));
+        debug_assert!((1..=8).contains(&bit_width));
         let needed_size = (u64::from(value_count) * u64::from(bit_width)).div_ceil(8);
         if (input.len() as u64) < needed_size {
             return Err(RleError::UnexpectedEof);
@@ -41,7 +41,7 @@ impl BitPackedMsb {
         })
     }
 
-    /// Bits per symbol (`2..=8`).
+    /// Bits per symbol (`1..=8`).
     #[must_use]
     pub(crate) const fn bit_width(&self) -> u8 {
         self.bit_width
@@ -97,7 +97,7 @@ impl BitPackedMsb {
         if end > input.len() {
             return Err(RleError::UnexpectedEof);
         }
-        // `bit_width` is `2..=8` (`new`), so a value is the low bits of a byte.
+        // `bit_width` is `1..=8` (`new`), so a value is the low bits of a byte.
         let value_mask = u8::MAX >> (8 - self.bit_width);
         let mut symbols = [0_u8; 64];
         let mut byte_index = start;

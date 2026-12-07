@@ -74,7 +74,7 @@ pub(crate) fn decode_byte_stream_split<const W: usize>(
 /// [`WordBlock`] on the stack.
 ///
 /// Kept out of line (`#[inline(never)]`) so stack realignment to 1,024 bytes stays isolated
-/// to this helper and cannot spill into `W <= 8` decoders, `decode_split_rows`, or
+/// to this helper and cannot spill into `W <= 8` decoders, `decode_split_slots`, or
 /// `ActivePage::read`.
 #[inline(never)]
 fn decode_byte_stream_split_words<const W: usize>(lanes: &[&[u8]; W], dst: &mut [[u8; W]]) {

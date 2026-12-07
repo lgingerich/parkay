@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::layout::{Conversion, DecimalWidth, StoredForm, ValueForm};
+use super::layout::{CodesDecode, Conversion, DecimalWidth, StoredForm, ValuesDecode};
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
 use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_FOUR};
@@ -11,8 +11,116 @@ use crate::metadata::{Encodings, Location, Node};
 use crate::page::Codec;
 use crate::types::{LogicalType, PhysicalType};
 
+/// What a read writes for a chunk's values: the stored form as it is, or a conversion of
+/// it. Kept private to `chunk.rs`; downstream code uses [`ChunkPlan`]'s `stored_form` and
+/// `values_decode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueForm {
+    /// The output form is the stored form, byte for byte.
+    AsStored(StoredForm),
+    /// The output form is fixed-width values that the conversion makes from the stored
+    /// ones.
+    Converted(Conversion),
+}
+
+impl ValueForm {
+    /// How the chunk's PLAIN and dictionary pages store a value.
+    const fn stored_form(self) -> StoredForm {
+        match self {
+            Self::AsStored(stored_form) => stored_form,
+            Self::Converted(conversion) => match conversion.stored_width() {
+                Some(width) => StoredForm::Fixed(width),
+                None => StoredForm::ByteArray,
+            },
+        }
+    }
+
+    /// The materialized output form for this chunk.
+    const fn values_decode(self, validate_utf8: bool) -> ValuesDecode {
+        match self {
+            Self::AsStored(StoredForm::Fixed(value_width)) => ValuesDecode::Fixed(value_width),
+            Self::AsStored(StoredForm::Bits) => ValuesDecode::Bits,
+            Self::AsStored(StoredForm::ByteArray) => ValuesDecode::ByteArray { validate_utf8 },
+            // Every conversion's output is fixed-width, and never text, so UTF-8
+            // validation does not apply to a `BYTE_ARRAY` decimal.
+            Self::Converted(conversion) => ValuesDecode::Converted(conversion),
+        }
+    }
+}
+
+/// What every page of a chunk shares, plus whether a read writes dictionary codes in
+/// place of values. Built once in [`ColumnReader::begin`](super::ColumnReader::begin) and
+/// passed by value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChunkPlan {
+    /// How the chunk's PLAIN and dictionary pages store a value. A page's sizes are its
+    /// stored values', whatever a read converts them to.
+    pub(super) stored_form: StoredForm,
+    /// What a materialized read writes for the chunk's values. Which encodings a page of
+    /// the chunk may use, and what each decodes to, follow from it.
+    pub(super) values_decode: ValuesDecode,
+    /// The codes a dictionary-encoded page's slots are written as, when the read asked
+    /// for them. The reader's `page_begin` turns away every other data page of such a
+    /// chunk. `None` for materialized reads and dictionary pages.
+    pub(super) codes: Option<CodesDecode>,
+    /// Which type-specific encoding the chunk's physical type allows that the values
+    /// alone do not settle: 4 stored bytes are an `INT32`, a `FLOAT`, or a
+    /// `FIXED_LEN_BYTE_ARRAY(4)`.
+    pub(super) type_encodings: TypeEncodings,
+    /// Maximum definition level (`0` for required or dictionary pages, `1` for flat
+    /// optional, `>= 2` inside optional structs).
+    pub(super) definition_level_max: u8,
+    /// How the chunk's pages are compressed, or `None` when they are stored as they are.
+    pub(super) codec: Option<Codec>,
+}
+
+impl ChunkPlan {
+    /// Whether the chunk has definition levels (`definition_level_max > 0`).
+    pub(super) const fn nullable(self) -> bool {
+        self.definition_level_max > 0
+    }
+
+    /// How the slots take up the values buffer, which decides the part of it each decode
+    /// step is handed.
+    pub(super) const fn values_layout(self) -> ValuesLayout {
+        match self.codes {
+            Some(codes) => ValuesLayout::Fixed {
+                value_size: codes.code_width.bytes(),
+            },
+            None => match self.values_decode {
+                ValuesDecode::Fixed(value_width) => ValuesLayout::Fixed {
+                    value_size: value_width.bytes(),
+                },
+                ValuesDecode::Converted(conversion) => ValuesLayout::Fixed {
+                    value_size: conversion.output_width().bytes(),
+                },
+                ValuesDecode::Bits => ValuesLayout::Bitmap,
+                ValuesDecode::ByteArray { .. } => ValuesLayout::Variable,
+            },
+        }
+    }
+
+    /// This plan emitting dictionary `codes` instead of materialized values.
+    pub(super) const fn with_codes(self, codes: CodesDecode) -> Self {
+        Self {
+            codes: Some(codes),
+            ..self
+        }
+    }
+
+    /// This plan for reading the chunk's dictionary page: required PLAIN values with no
+    /// levels and no code substitution.
+    pub(super) const fn dictionary_page(self) -> Self {
+        Self {
+            codes: None,
+            definition_level_max: 0,
+            ..self
+        }
+    }
+}
+
 /// The type-specific encodings a chunk's physical type allows beyond what its value form
-/// settles ([`Chunk::type_encodings`]).
+/// settles.
 ///
 /// A stored width of 4 bytes is an `INT32` (`DELTA_BINARY_PACKED`), a `FLOAT` (`ALP`),
 /// or a `FIXED_LEN_BYTE_ARRAY(4)` (`DELTA_BYTE_ARRAY`), and 8 bytes analogously. These
@@ -124,14 +232,16 @@ impl Chunk {
         })
     }
 
-    /// How the chunk's pages are compressed, or `None` when they are stored as they are.
-    pub(super) const fn codec(&self) -> Option<Codec> {
-        self.codec
-    }
-
-    /// How this chunk's values are stored, and what a read writes for them.
-    pub(super) const fn value_form(&self) -> ValueForm {
-        self.value_form
+    /// Builds the chunk's decoding plan once when a read begins.
+    pub(super) const fn plan(&self, validate_utf8: bool) -> ChunkPlan {
+        ChunkPlan {
+            stored_form: self.value_form.stored_form(),
+            values_decode: self.value_form.values_decode(validate_utf8),
+            codes: None,
+            type_encodings: self.type_encodings(),
+            definition_level_max: self.definition_level_max,
+            codec: self.codec,
+        }
     }
 
     /// Which of the type-specific encodings whose types the chunk's value form does not
@@ -139,7 +249,7 @@ impl Chunk {
     ///
     /// Chosen here once from the physical type, so nothing past the chunk inspects a
     /// physical type again.
-    pub(super) const fn type_encodings(&self) -> TypeEncodings {
+    const fn type_encodings(&self) -> TypeEncodings {
         match self.physical_type {
             PhysicalType::Int32 => TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32),
             PhysicalType::Int64 => TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int64),
@@ -177,16 +287,8 @@ impl Chunk {
     /// it.
     #[must_use]
     pub const fn values_layout(&self) -> ValuesLayout {
-        match self.value_form {
-            ValueForm::AsStored(StoredForm::Fixed(width)) => ValuesLayout::Fixed {
-                value_size: width.bytes(),
-            },
-            ValueForm::AsStored(StoredForm::Bits) => ValuesLayout::Bitmap,
-            ValueForm::AsStored(StoredForm::ByteArray) => ValuesLayout::Variable,
-            ValueForm::Converted(conversion) => ValuesLayout::Fixed {
-                value_size: conversion.output_width().bytes(),
-            },
-        }
+        // Validating UTF-8 changes no layout.
+        self.plan(false).values_layout()
     }
 
     /// The column's maximum definition level: `0` for a required column with no optional
@@ -390,9 +492,21 @@ mod tests {
         let int96 = only_chunk(&minimal_file(3, 0, &[]));
         assert_eq!(int96.values_layout(), ValuesLayout::Fixed { value_size: 8 });
         assert_eq!(
-            int96.value_form().stored_form(),
+            int96.plan(false).stored_form,
             StoredForm::Fixed(WIDTH_TWELVE)
         );
+        // Every conversion's output is fixed-width, and never text.
+        assert_eq!(
+            int96.plan(true).values_decode,
+            ValuesDecode::Converted(Conversion::Int96ToNanoseconds)
+        );
+        // Byte arrays as stored are validated as UTF-8 when a read asks.
+        for validate_utf8 in [false, true] {
+            assert_eq!(
+                ValueForm::AsStored(StoredForm::ByteArray).values_decode(validate_utf8),
+                ValuesDecode::ByteArray { validate_utf8 }
+            );
+        }
         // A `DECIMAL` converted type, with a precision and without one.
         let decimal = |type_code, precision: Option<i32>| {
             let mut fields = vec![(2, Value::I32(5)), (6, Value::I32(5)), (7, Value::I32(0))];
