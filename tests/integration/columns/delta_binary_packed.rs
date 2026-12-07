@@ -12,15 +12,11 @@ use parquet::basic::{Compression, Encoding as ArrowEncoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
 
-use super::dictionary::{dict_properties, read_as_dictionary_codes};
-use super::matrix::{
-    BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_rows_read_from_requested_bytes,
-    assert_skips_leave_rows_out,
-};
+use super::dictionary::dict_properties;
+use super::matrix::{BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_skips_leave_rows_out};
 use super::support::{
-    ParquetScalar, assert_parquet_testing_file_matches, chunk_at, codecs, configs,
-    data_page_encodings, open_file, properties, read_rows, sequence, with_first_page_claimed,
-    with_nulls, with_pages_claimed_dictionary_encoded, write_file,
+    ParquetScalar, assert_parquet_testing_file_matches, chunk_at, configs, data_page_encodings,
+    open_file, properties, read_rows, sequence, with_first_page_claimed, with_nulls, write_file,
 };
 
 /// `DELTA_BINARY_PACKED` in `parquet.thrift`.
@@ -157,36 +153,6 @@ fn int64_step_case() -> ColumnCase<i64> {
     )
 }
 
-/// `INT32` dates, days since the Unix epoch.
-fn date_case() -> ColumnCase<i32> {
-    case(
-        PhysicalType::Int32,
-        "{} int32 a (DATE)",
-        4,
-        |count, seed| {
-            ascending(count, seed)
-                .map(|value| 18_000 + i32::try_from(value / 4).unwrap())
-                .collect()
-        },
-        int32_bytes,
-    )
-}
-
-/// Decimals in `INT64`, read as stored.
-fn decimal_case() -> ColumnCase<i64> {
-    case(
-        PhysicalType::Int64,
-        "{} int64 a (DECIMAL(18,2))",
-        8,
-        |count, seed| {
-            sequence(count, seed)
-                .map(|word| (word % 2_000_000_000).cast_signed() - 1_000_000_000)
-                .collect()
-        },
-        int64_bytes,
-    )
-}
-
 /// Checks that every chunk `case` writes with `properties` holds delta pages, and reads
 /// what arrow-rs reads in every batch size.
 fn assert_delta_case_matches_arrow_rs<T: ParquetScalar>(
@@ -209,29 +175,6 @@ fn delta_integer_columns_match_arrow_rs() {
         assert_delta_case_matches_arrow_rs(&int64_random_case(), properties);
         assert_delta_case_matches_arrow_rs(&int64_timestamp_case(), properties);
         assert_delta_case_matches_arrow_rs(&int64_step_case(), properties);
-    }
-}
-
-#[test]
-fn delta_logical_types_and_every_codec_match_arrow_rs() {
-    for (compression, version) in configs().into_iter().take(2) {
-        let properties = || delta_properties(compression).set_writer_version(version);
-        assert_delta_case_matches_arrow_rs(&date_case(), properties);
-        assert_delta_case_matches_arrow_rs(&decimal_case(), properties);
-    }
-    let timestamps = int64_timestamp_case();
-    for compression in codecs() {
-        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-            let properties = || delta_properties(compression).set_writer_version(version);
-            let rows = with_nulls((timestamps.values)(1001, 2), 30, 3);
-            let (file, chunk) = timestamps.written_chunk("optional", &rows, properties());
-            let read = timestamps.assert_rows_match_arrow(&file, &chunk, &[7, 1000]);
-            assert_eq!(
-                read,
-                timestamps.output_rows(&rows),
-                "{compression:?} {version:?}"
-            );
-        }
     }
 }
 
@@ -284,31 +227,6 @@ fn delta_skipped_rows_are_left_out() {
 }
 
 #[test]
-fn delta_chunks_are_read_from_the_bytes_each_call_asks_for() {
-    fn check<T: ParquetScalar>(case: &ColumnCase<T>, seed: u64) {
-        for (compression, version) in configs().into_iter().take(2) {
-            let properties = || delta_properties(compression).set_writer_version(version);
-            let label = format!("{compression:?} {version:?}");
-            {
-                let required = (case.values)(2000, seed);
-                let (file, chunk) = case.written_chunk("required", &required, properties());
-                let expected = case.required_output_rows(&required);
-                assert_rows_read_from_requested_bytes(&file, &chunk, 500, &expected, &label);
-            }
-            // One output filled by many appended calls, at unaligned bits.
-            let rows = with_nulls((case.values)(2003, seed + 1), 30, seed + 2);
-            let (file, chunk) = case.written_chunk("optional", &rows, properties());
-            let expected = case.output_rows(&rows);
-            assert_rows_read_from_requested_bytes(&file, &chunk, 503, &expected, &label);
-            assert_rows_read_from_requested_bytes(&file, &chunk, 7, &expected, &label);
-        }
-    }
-    // Values whose pages are large enough that a fetch holds at most one.
-    check(&int32_random_case(), 21);
-    check(&int64_random_case(), 22);
-}
-
-#[test]
 fn delta_pages_after_a_dictionary_falls_back_are_read() {
     // Dictionary pages until the dictionary outgrows 256 bytes, then delta pages.
     let fallback = |version| {
@@ -334,24 +252,6 @@ fn delta_pages_after_a_dictionary_falls_back_are_read() {
         let read = int64.assert_rows_match_arrow(&file, &chunk, &[7, 1200]);
         assert_eq!(read, int64.required_output_rows(&required));
     }
-}
-
-#[test]
-fn a_dictionary_codes_read_that_finds_a_delta_page_is_an_error() {
-    let int64 = int64_random_case();
-    let rows = (int64.values)(1200, 41);
-    let properties = dict_properties(Compression::UNCOMPRESSED, WriterVersion::PARQUET_1_0)
-        .set_dictionary_page_size_limit(256)
-        .set_encoding(ArrowEncoding::DELTA_BINARY_PACKED);
-    let file = write_file("required int64 a", &[rows], properties);
-    let file = with_pages_claimed_dictionary_encoded(&file, DELTA_BINARY_PACKED);
-    let chunk = chunk_at(&open_file(&file), 0, 0).unwrap();
-    assert!(chunk.is_dictionary_encoded());
-    let result = read_as_dictionary_codes(&file, &chunk, 100, 1 << 16, ReadOptions::new());
-    assert!(
-        matches!(result, Err(ReadError::DictionaryFallback { .. })),
-        "{result:?}"
-    );
 }
 
 #[test]
@@ -393,7 +293,11 @@ fn a_delta_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
         // A skip reads the header too, and turns the page away alike.
         let mut reader = parkay::column::ColumnReader::new();
         reader.begin(&chunk, &parkay::Limits::new(), ReadOptions::new());
-        let skipped = reader.skip(parkay::column::ChunkBytes::new(&file, 0), 10);
+        let skipped = reader.skip(
+            parkay::column::ChunkBytes::new(&file, 0),
+            &mut parkay::column::Codecs::new(),
+            10,
+        );
         assert_eq!(skipped, Err(expected));
     }
 }

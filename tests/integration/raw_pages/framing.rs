@@ -137,7 +137,9 @@ fn malformed_rle_definition_levels_return_read_error_rle() {
     let raw = wrap_raw_chunk(&mixed_truncated, 4, ColumnSpec::int32().nullable(true));
     let mut skip_reader = raw.reader(ReadOptions::new());
     let mut codecs = Codecs::new();
-    let skipped = skip_reader.skip(raw.bytes(), 3).unwrap();
+    let skipped = skip_reader
+        .skip(raw.bytes(), &mut Codecs::new(), 3)
+        .unwrap();
     assert_eq!((skipped.row_count(), skipped.stopped()), (3, Stopped::Done));
     let mut batch = [0_u8; 4];
     let mut validity = [0_u8; 1];

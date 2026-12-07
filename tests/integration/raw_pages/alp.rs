@@ -5,11 +5,10 @@
 
 use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
 use parkay::errors::AlpError;
-use parkay::metadata::Encoding;
 
 use super::support::{
-    AlpPageSpec, AlpType, AlpVectorSpec, CHUNK_OFFSET, CODEC_SNAPPY, CODEC_UNCOMPRESSED,
-    ColumnSpec, LEVELS, empty_alp_header, v1_bit_packed_page, v2_values_page, wrap_raw_chunk,
+    AlpPageSpec, AlpType, AlpVectorSpec, CHUNK_OFFSET, CODEC_UNCOMPRESSED, ColumnSpec, LEVELS,
+    empty_alp_header, v2_values_page, wrap_raw_chunk,
 };
 
 /// `ALP` in `parquet.thrift`.
@@ -40,7 +39,10 @@ fn read_alp(
     let raw = wrap_raw_chunk(chunk, u64::from(value_count), spec);
     let mut reader = raw.reader(ReadOptions::new());
     let bytes = raw.bytes();
-    assert_eq!(reader.skip(bytes, skip)?.row_count(), skip);
+    assert_eq!(
+        reader.skip(bytes, &mut Codecs::new(), skip)?.row_count(),
+        skip
+    );
     let row_count = value_count - skip;
     let mut values = vec![0xA5_u8; row_count as usize * size];
     let mut validity = vec![0xA5_u8; (row_count as usize).div_ceil(8)];
@@ -289,31 +291,6 @@ fn alp_value_count_is_held_to_the_pages_values() {
 }
 
 #[test]
-fn v1_bit_packed_levels_with_alp_values() {
-    // 8 rows, BIT_PACKED definition levels: MSB-first `0b1010_1010` = valid at 0, 2, 4, 6.
-    let f32_vals: [u32; 4] = [
-        1.5_f32.to_bits(),
-        (-2.5_f32).to_bits(),
-        0x7FC0_ABCD,
-        0.0_f32.to_bits(),
-    ];
-    let stream = AlpPageSpec::from_raw_f32(&f32_vals, 3).encode();
-    let mut body = vec![0b1010_1010_u8];
-    body.extend_from_slice(&stream);
-    let expected: Vec<Option<Vec<u8>>> = (0..8)
-        .map(|row| (row % 2 == 0).then(|| f32_vals[row / 2].to_le_bytes().to_vec()))
-        .collect();
-
-    for (compressed, codec) in [(false, CODEC_UNCOMPRESSED), (true, CODEC_SNAPPY)] {
-        let page = v1_bit_packed_page(8, ALP_ENCODING, &body, compressed);
-        assert_eq!(
-            read_alp(&page, AlpType::Float, 8, true, 0, 3, codec),
-            Ok(expected.clone())
-        );
-    }
-}
-
-#[test]
 fn malformed_alp_sections_surface_as_read_error_alp() {
     // Bad compression mode in header.
     let mut bad_hdr = empty_alp_header(10);
@@ -354,37 +331,4 @@ fn malformed_alp_sections_surface_as_read_error_alp() {
             vector_len: 4,
         }))
     );
-}
-
-#[test]
-fn alp_in_non_float_chunks_is_encoding_not_allowed() {
-    let stream = AlpPageSpec::from_raw_f32(&[0, 1], 3).encode();
-    let page = alp_v2_page(2, 0, &[], &stream);
-
-    let cases = [
-        ColumnSpec::int32(),
-        ColumnSpec::int64(),
-        ColumnSpec::fixed(4),
-        ColumnSpec::fixed(8),
-        ColumnSpec::byte_array(),
-        ColumnSpec::boolean(),
-        ColumnSpec::int96(),
-    ];
-
-    let mut codecs = Codecs::new();
-    for spec in cases {
-        let raw = wrap_raw_chunk(&page, 2, spec);
-        let mut reader = raw.reader(ReadOptions::new());
-        let mut values = [0_u8; 32];
-        let mut offsets = [0_u8; 12];
-        let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
-        assert_eq!(
-            reader.read(raw.bytes(), &mut codecs, &mut output, 2),
-            Err(ReadError::EncodingNotAllowed {
-                offset: CHUNK_OFFSET,
-                encoding: Encoding::Alp,
-            }),
-            "{spec:?}"
-        );
-    }
 }

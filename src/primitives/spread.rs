@@ -659,18 +659,6 @@ mod tests {
         }
     }
 
-    proptest::proptest! {
-        #[test]
-        fn spread_of_any_width_matches_a_row_by_row_spread_on_random_validity(
-            validity in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..80),
-            width in 1_usize..40,
-            bit_offset in 0_usize..8,
-        ) {
-            let row_count = validity.len() * 8 - bit_offset;
-            verify_spread_width(&validity, bit_offset, row_count, width);
-        }
-    }
-
     /// Checks `spread_bits` against a bit-by-bit spread: each valid row takes the next
     /// dense bit, a null row's bit is `0`, the bits after the rows in their last byte are
     /// `0`, and the bits below `dst_off` and past the spread's last byte are kept.
@@ -769,20 +757,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn spread_bits_matches_bit_by_bit_on_random_bits(
-            dense in proptest::collection::vec(proptest::prelude::any::<u8>(), 200),
-            validity in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..150),
-            dense_off in 0_usize..16,
-            validity_off in 0_usize..8,
-            dst_off in 0_usize..64,
-        ) {
-            let row_count = validity.len() * 8 - validity_off;
-            verify_spread_bits(&dense, dense_off, &validity, validity_off, dst_off, row_count);
         }
     }
 

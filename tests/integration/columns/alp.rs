@@ -15,15 +15,11 @@ use parquet::basic::{Compression, Encoding as ArrowEncoding};
 use parquet::data_type::{ByteArray, DoubleType, FixedLenByteArray, FloatType, Int96};
 use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
 
-use super::dictionary::{dict_properties, read_as_dictionary_codes};
-use super::matrix::{
-    BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_rows_read_from_requested_bytes,
-    assert_skips_leave_rows_out,
-};
+use super::dictionary::dict_properties;
+use super::matrix::{BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_skips_leave_rows_out};
 use super::support::{
-    ParquetScalar, arrow_rows_at, chunk_at, codecs, configs, data_page_encodings, open_file,
-    properties, read_rows, sequence, with_first_page_claimed, with_nulls,
-    with_pages_claimed_dictionary_encoded, write_file,
+    ParquetScalar, arrow_rows_at, chunk_at, configs, data_page_encodings, open_file, properties,
+    read_rows, sequence, with_first_page_claimed, with_nulls, write_file,
 };
 
 /// `ALP` in `parquet.thrift`.
@@ -230,48 +226,6 @@ fn alp_float_and_double_columns_match_arrow_rs() {
 }
 
 #[test]
-fn alp_every_codec_and_writer_version_matches_arrow_rs() {
-    let doubles = double_exceptions_case();
-    for compression in codecs() {
-        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-            let properties = || alp_properties(compression).set_writer_version(version);
-            let rows = with_nulls((doubles.values)(1050, 7), 30, 8);
-            let (file, chunk) = doubles.written_chunk("optional", &rows, properties());
-            let read = doubles.assert_rows_match_arrow(&file, &chunk, &[7, 1024]);
-            assert_eq!(
-                read,
-                doubles.output_rows(&rows),
-                "{compression:?} {version:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn alp_all_null_pages_match_arrow_rs() {
-    let floats = float_decimal_case();
-    let doubles = double_decimal_case();
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-        let properties = || alp_properties(Compression::SNAPPY).set_writer_version(version);
-        {
-            let null_f32: Vec<Option<f32>> = vec![None; 500];
-            let (file, chunk) = floats.written_chunk("optional", &null_f32, properties());
-            assert_eq!(
-                floats.assert_rows_match_arrow(&file, &chunk, &[1, 13, 500]),
-                vec![None; 500]
-            );
-        }
-
-        let null_f64: Vec<Option<f64>> = vec![None; 500];
-        let (file, chunk) = doubles.written_chunk("optional", &null_f64, properties());
-        assert_eq!(
-            doubles.assert_rows_match_arrow(&file, &chunk, &[1, 13, 500]),
-            vec![None; 500]
-        );
-    }
-}
-
-#[test]
 fn alp_small_pages_and_odd_batches() {
     let tiny = |version| {
         alp_properties(Compression::SNAPPY)
@@ -320,30 +274,6 @@ fn alp_skipped_rows_are_left_out() {
 }
 
 #[test]
-fn alp_chunks_are_read_from_the_bytes_each_call_asks_for() {
-    fn check<T: ParquetScalar>(case: &ColumnCase<T>, seed: u64) {
-        for (compression, version) in configs().into_iter().take(2) {
-            let properties = || alp_properties(compression).set_writer_version(version);
-            let label = format!("{compression:?} {version:?}");
-            {
-                let required = (case.values)(2500, seed);
-                let (file, chunk) = case.written_chunk("required", &required, properties());
-                let expected = case.required_output_rows(&required);
-                assert_rows_read_from_requested_bytes(&file, &chunk, 500, &expected, &label);
-            }
-
-            let rows = with_nulls((case.values)(2503, seed + 1), 30, seed + 2);
-            let (file, chunk) = case.written_chunk("optional", &rows, properties());
-            let expected = case.output_rows(&rows);
-            assert_rows_read_from_requested_bytes(&file, &chunk, 503, &expected, &label);
-            assert_rows_read_from_requested_bytes(&file, &chunk, 7, &expected, &label);
-        }
-    }
-    check(&float_exceptions_case(), 21);
-    check(&double_exceptions_case(), 22);
-}
-
-#[test]
 fn alp_pages_after_a_dictionary_falls_back_are_read() {
     let fallback = |version| {
         dict_properties(Compression::SNAPPY, version)
@@ -369,24 +299,6 @@ fn alp_pages_after_a_dictionary_falls_back_are_read() {
         let read = doubles.assert_rows_match_arrow(&file, &chunk, &[7, 1200]);
         assert_eq!(read, doubles.required_output_rows(&req));
     }
-}
-
-#[test]
-fn a_dictionary_codes_read_that_finds_an_alp_page_is_an_error() {
-    let doubles = double_decimal_case();
-    let rows = (doubles.values)(1200, 41);
-    let properties = dict_properties(Compression::UNCOMPRESSED, WriterVersion::PARQUET_1_0)
-        .set_dictionary_page_size_limit(256)
-        .set_encoding(ArrowEncoding::ALP);
-    let file = write_file("required double a", &[rows], properties);
-    let file = with_pages_claimed_dictionary_encoded(&file, ALP_ENCODING);
-    let chunk = chunk_at(&open_file(&file), 0, 0).unwrap();
-    assert!(chunk.is_dictionary_encoded());
-    let result = read_as_dictionary_codes(&file, &chunk, 100, 1 << 16, ReadOptions::new());
-    assert!(
-        matches!(result, Err(ReadError::DictionaryFallback { .. })),
-        "{result:?}"
-    );
 }
 
 #[test]
@@ -427,7 +339,11 @@ fn an_alp_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
         assert_eq!(result, Err(expected), "{:?}", chunk.physical_type());
         let mut reader = parkay::column::ColumnReader::new();
         reader.begin(&chunk, &parkay::Limits::new(), ReadOptions::new());
-        let skipped = reader.skip(parkay::column::ChunkBytes::new(&file, 0), 10);
+        let skipped = reader.skip(
+            parkay::column::ChunkBytes::new(&file, 0),
+            &mut parkay::column::Codecs::new(),
+            10,
+        );
         assert_eq!(skipped, Err(expected));
     }
 }

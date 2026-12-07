@@ -17,7 +17,8 @@
 //! - `levels.rs`: page definition-level classification, leaf/ancestor validity bitmaps,
 //!   and `OutputFull` level rewind.
 //! - `options.rs`: [`ReadOptions`] (checksums, UTF-8 validation, dictionary codes).
-//! - `output.rs`: [`AncestorValidity`], [`ChunkBytes`], [`ColumnOutput`], [`Progress`], and [`Stopped`].
+//! - `output.rs`: [`AncestorOutput`], [`ChunkBytes`], [`ColumnOutput`], [`Progress`], and
+//!   [`Stopped`].
 //! - `page/`: one page read a step at a time: header validation against the chunk
 //!   (`header.rs`), body preparation (`prepare.rs`), the per-encoding values cursors and
 //!   step dispatch (`values/`), and the active page with lazy dictionary loading (`mod.rs`).
@@ -35,10 +36,14 @@ mod options;
 mod output;
 mod page;
 mod reader;
+mod repeated;
 
 pub use chunk::{Chunk, ValuesLayout};
 pub use options::ReadOptions;
-pub use output::{AncestorValidity, ChunkBytes, ColumnOutput, Progress, Stopped};
+pub use output::{
+    AncestorOutput, AncestorState, ChunkBytes, ColumnOutput, OutputBuffer, OutputState, Progress,
+    Stopped,
+};
 pub use reader::ColumnReader;
 
 // A read takes the decompressors and can fail with chunk, read, page, RLE, delta, or ALP

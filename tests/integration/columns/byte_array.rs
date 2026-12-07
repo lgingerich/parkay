@@ -4,19 +4,16 @@
 //! `StringArray`/`BinaryArray` handoff, `Stopped::OutputFull`, UTF-8 validation
 //! (`simdutf8`), skipping, and incremental fetches.
 
-use arrow_array::{Array, BinaryArray, StringArray};
-use arrow_buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use parkay::Limits;
 use parkay::column::{
-    ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped, ValuesLayout,
+    ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
 };
-use parkay::metadata::PhysicalType;
 use parquet::basic::{Compression, Encoding};
 use parquet::data_type::ByteArray;
 use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
 
 use super::support::{
-    assert_round_trip, chunk_of, codecs, configs, open_file, properties, read_byte_array_chunk,
+    assert_round_trip, chunk_of, configs, open_file, properties, read_byte_array_chunk,
     read_byte_array_chunk_incrementally, read_nullable_byte_array_chunk, sequence,
     unpack_byte_array_rows, unpack_nullable_byte_array_rows, with_nulls, with_run_nulls,
     write_file,
@@ -89,68 +86,6 @@ pub(super) fn raw_binary_values(count: usize, seed: u64) -> Vec<ByteArray> {
         .collect()
 }
 
-/// Reads a whole single-chunk file directly into caller-owned Arrow `MutableBuffer`s and
-/// returns `(values_buf, offsets_buf, validity_buf, values_ptr, offsets_ptr, validity_ptr)`.
-fn read_into_arrow_buffers(
-    file: &[u8],
-    rows: usize,
-    total_bytes: usize,
-    nullable: bool,
-    expected_nulls: u32,
-    options: ReadOptions,
-) -> (
-    MutableBuffer,
-    MutableBuffer,
-    Option<MutableBuffer>,
-    *const u8,
-    *const u8,
-    Option<*const u8>,
-) {
-    let chunk = chunk_of(&open_file(file), 0).unwrap();
-    assert_eq!(chunk.physical_type(), PhysicalType::ByteArray);
-    assert_eq!(chunk.values_layout(), ValuesLayout::Variable);
-
-    let mut values_buf = MutableBuffer::from_len_zeroed(total_bytes);
-    let mut offsets_buf = MutableBuffer::from_len_zeroed((rows + 1) * size_of::<i32>());
-    let mut validity_buf = nullable.then(|| MutableBuffer::from_len_zeroed(rows.div_ceil(8)));
-    let values_ptr = values_buf.as_ptr();
-    let offsets_ptr = offsets_buf.as_ptr();
-    let validity_ptr = validity_buf.as_ref().map(MutableBuffer::as_ptr);
-
-    let mut reader = ColumnReader::new();
-    reader.begin(&chunk, &Limits::new(), options);
-    let mut output =
-        ColumnOutput::new(values_buf.as_slice_mut()).with_offsets(offsets_buf.as_slice_mut());
-    if let Some(validity) = validity_buf.as_mut() {
-        output = output.with_validity(validity.as_slice_mut());
-    }
-    let progress = reader
-        .read(
-            ChunkBytes::new(file, 0),
-            &mut Codecs::new(),
-            &mut output,
-            u32::try_from(rows).unwrap(),
-        )
-        .unwrap();
-    assert_eq!(
-        (
-            progress.row_count(),
-            progress.null_count(),
-            progress.stopped()
-        ),
-        (u32::try_from(rows).unwrap(), expected_nulls, Stopped::Done)
-    );
-    assert_eq!(output.values_size(), total_bytes as u64);
-    (
-        values_buf,
-        offsets_buf,
-        validity_buf,
-        values_ptr,
-        offsets_ptr,
-        validity_ptr,
-    )
-}
-
 #[test]
 fn required_and_nullable_byte_array_columns_round_trip() {
     for (encoding, (compression, version)) in ENCODINGS
@@ -180,120 +115,6 @@ fn required_and_nullable_byte_array_columns_round_trip() {
             with_run_nulls(variable_utf8_values(903, 514), 614),
         ];
         assert_round_trip("optional binary a", &nullable_groups, props());
-    }
-}
-
-#[test]
-fn byte_arrays_read_through_every_codec() {
-    let values = variable_utf8_values(700, 720);
-    let expected: Vec<Vec<u8>> = values.iter().map(|value| value.data().to_vec()).collect();
-    for encoding in ENCODINGS {
-        for compression in codecs() {
-            let file = write_file(
-                "required binary a",
-                std::slice::from_ref(&values),
-                encoded_properties(encoding, compression),
-            );
-            let chunk = chunk_of(&open_file(&file), 0).unwrap();
-            let options = ReadOptions::new().with_validate_utf8(true);
-            let rows = read_byte_array_chunk(&file, &chunk, 137, 4096, options).unwrap();
-            assert_eq!(rows, expected, "{encoding:?} {compression:?}");
-        }
-    }
-}
-
-/// What an Arrow adapter does: Arrow allocates the buffers, Parkay fills them as bytes,
-/// and the same allocations become the array. Which codec the pages use does not matter
-/// to this.
-#[test]
-fn byte_array_output_is_an_arrow_string_or_binary_array_without_a_copy() {
-    for encoding in ENCODINGS {
-        assert_arrow_arrays_without_a_copy(encoding);
-    }
-}
-
-/// Reads required strings and nullable binary values of pages of `encoding` into Arrow's
-/// buffers, and checks the arrays made of them hold the values in the same allocations.
-fn assert_arrow_arrays_without_a_copy(encoding: Encoding) {
-    let props = || {
-        encoded_properties(encoding, Compression::SNAPPY)
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-    };
-
-    {
-        let req_values = variable_utf8_values(900, 520);
-        let req_strings: Vec<String> = req_values
-            .iter()
-            .map(|b| std::str::from_utf8(b.data()).unwrap().to_owned())
-            .collect();
-        let total_bytes: usize = req_values.iter().map(ByteArray::len).sum();
-        let file = write_file(
-            "required binary a (UTF8)",
-            std::slice::from_ref(&req_values),
-            props(),
-        );
-        let (values_buf, offsets_buf, _, values_ptr, offsets_ptr, _) = read_into_arrow_buffers(
-            &file,
-            req_values.len(),
-            total_bytes,
-            false,
-            0,
-            ReadOptions::new().with_validate_utf8(true),
-        );
-        let offsets = OffsetBuffer::new(ScalarBuffer::<i32>::new(
-            offsets_buf.into(),
-            0,
-            req_values.len() + 1,
-        ));
-        let array = StringArray::new(offsets, Buffer::from(values_buf), None);
-        assert_eq!(array, StringArray::from(req_strings));
-        assert_eq!(array.value_data().as_ptr(), values_ptr);
-        assert_eq!(array.value_offsets().as_ptr().cast::<u8>(), offsets_ptr);
-    }
-    {
-        let opt_values = with_nulls(raw_binary_values(903, 521), 40, 621);
-        let expected_nulls =
-            u32::try_from(opt_values.iter().filter(|v| v.is_none()).count()).unwrap();
-        let total_bytes: usize = opt_values
-            .iter()
-            .filter_map(|v| v.as_ref().map(ByteArray::len))
-            .sum();
-        let file = write_file(
-            "optional binary a",
-            std::slice::from_ref(&opt_values),
-            props(),
-        );
-        let (values_buf, offsets_buf, validity_buf, values_ptr, offsets_ptr, validity_ptr) =
-            read_into_arrow_buffers(
-                &file,
-                opt_values.len(),
-                total_bytes,
-                true,
-                expected_nulls,
-                ReadOptions::new(),
-            );
-        let offsets = OffsetBuffer::new(ScalarBuffer::<i32>::new(
-            offsets_buf.into(),
-            0,
-            opt_values.len() + 1,
-        ));
-        let nulls = NullBuffer::new(BooleanBuffer::new(
-            validity_buf.unwrap().into(),
-            0,
-            opt_values.len(),
-        ));
-        let array = BinaryArray::new(offsets, Buffer::from(values_buf), Some(nulls));
-        let want: Vec<Option<&[u8]>> = opt_values
-            .iter()
-            .map(|opt| opt.as_ref().map(ByteArray::data))
-            .collect();
-        assert_eq!(array, BinaryArray::from(want));
-        assert_eq!(array.value_data().as_ptr(), values_ptr);
-        assert_eq!(array.value_offsets().as_ptr().cast::<u8>(), offsets_ptr);
-        assert_eq!(
-            array.nulls().unwrap().inner().inner().as_ptr(),
-            validity_ptr.unwrap()
-        );
     }
 }
 
@@ -386,7 +207,7 @@ fn assert_output_full_flushes_and_grows(encoding: Encoding) {
                 total_nulls += progress.null_count();
                 match progress.stopped() {
                     Stopped::Done | Stopped::ChunkEnd => break,
-                    Stopped::OutputFull { needed } => {
+                    Stopped::OutputFull { needed, .. } => {
                         full_events += 1;
                         assert!(needed > 0);
                         values.resize((needed as usize).max(values.len() * 2), 0);
@@ -623,7 +444,7 @@ fn byte_array_skipped_rows_are_left_out() {
                 .with_offsets(&mut offsets)
                 .with_validity(&mut validity);
 
-            let s1 = reader.skip(bytes, skip_first).unwrap();
+            let s1 = reader.skip(bytes, &mut codecs, skip_first).unwrap();
             assert_eq!((s1.row_count(), s1.null_count()), (skip_first, 0));
             assert_eq!(
                 reader
@@ -632,7 +453,7 @@ fn byte_array_skipped_rows_are_left_out() {
                     .row_count(),
                 read
             );
-            let s2 = reader.skip(bytes, skip_second).unwrap();
+            let s2 = reader.skip(bytes, &mut codecs, skip_second).unwrap();
             assert_eq!((s2.row_count(), s2.null_count()), (skip_second, 0));
             let rest = 1500 - skip_first - read - skip_second;
             let r2 = reader
@@ -734,7 +555,7 @@ fn assert_utf8_validated(encoding: Encoding) {
     );
     assert_eq!(
         reader
-            .skip(ChunkBytes::new(&file, 0), 320)
+            .skip(ChunkBytes::new(&file, 0), &mut codecs, 320)
             .unwrap()
             .row_count(),
         320

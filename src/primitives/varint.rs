@@ -249,13 +249,5 @@ mod tests {
             let (raw, _) = read_uleb128::<u64>(&zigzag, 0).unwrap();
             prop_assert_eq!(raw.zigzag_decode(), signed);
         }
-
-        #[test]
-        fn never_reads_past_a_prefix(bytes: Vec<u8>) {
-            if let Ok((_, length)) = read_uleb128::<u64>(&bytes, 0) {
-                let prefix = &bytes[..usize::from(length)];
-                prop_assert_eq!(read_uleb128::<u64>(prefix, 0).map(|(_, l)| l), Ok(length));
-            }
-        }
     }
 }

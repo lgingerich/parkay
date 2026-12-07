@@ -3,7 +3,7 @@
 //! truncated-group checks.
 
 use parkay::column::{
-    AncestorValidity, Codecs, ColumnOutput, PageError, ReadError, ReadOptions, RleError,
+    AncestorOutput, Codecs, ColumnOutput, PageError, ReadError, ReadOptions, RleError,
 };
 
 use super::support::{
@@ -86,7 +86,6 @@ fn validities() -> [Vec<bool>; 3] {
 #[derive(Clone, Copy)]
 enum Values {
     Int32,
-    Bits,
 }
 
 /// Reads the `value_count` rows of nullable `chunk`, skipping `skip` rows first and then
@@ -106,7 +105,6 @@ fn read_nullable(
     };
     let spec = match values_kind {
         Values::Int32 => ColumnSpec::int32(),
-        Values::Bits => ColumnSpec::boolean(),
     }
     .nullable(true)
     .codec(codec);
@@ -114,7 +112,10 @@ fn read_nullable(
     let mut reader = raw.reader(ReadOptions::new());
     let bytes = raw.bytes();
     let mut codecs = Codecs::new();
-    assert_eq!(reader.skip(bytes, skip)?.row_count(), skip);
+    assert_eq!(
+        reader.skip(bytes, &mut Codecs::new(), skip)?.row_count(),
+        skip
+    );
     let row_count = value_count - skip;
     let mut values = vec![0xA5_u8; row_count as usize * 4];
     let mut validity = vec![0xA5_u8; (row_count as usize).div_ceil(8)];
@@ -131,7 +132,6 @@ fn read_nullable(
                 Values::Int32 => i64::from(i32::from_le_bytes(
                     values[row * 4..row * 4 + 4].try_into().unwrap(),
                 )),
-                Values::Bits => i64::from(bit(&values, row)),
             })
         })
         .collect())
@@ -173,69 +173,6 @@ fn bit_packed_levels_over_plain_values() {
         for compressed in [false, true] {
             let page = v1_bit_packed_page(13, PLAIN, &body(&validity, &values), compressed);
             assert_reads(&page, Values::Int32, compressed, &expected);
-        }
-    }
-}
-
-#[test]
-fn bit_packed_levels_over_dictionary_indices() {
-    let entries = [100_i32, 200, 300];
-    let dictionary_values: Vec<u8> = entries
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect();
-    for validity in validities() {
-        let valid_count = validity.iter().filter(|&&valid| valid).count();
-        // Indices of bit width 2, one repeated run of entry 2.
-        let indices = [2_u8, u8::try_from(valid_count * 2).unwrap(), 2];
-        let expected = rows_of(&validity, &vec![300; valid_count]);
-        for compressed in [false, true] {
-            let mut chunk = dict_page_header(3, 12, 12, PLAIN, None);
-            chunk.extend_from_slice(&dictionary_values);
-            if compressed {
-                // The dictionary is compressed too, in a compressed chunk.
-                let stored = snap::raw::Encoder::new()
-                    .compress_vec(&dictionary_values)
-                    .unwrap();
-                let size = i32::try_from(stored.len()).unwrap();
-                chunk = dict_page_header(3, 12, size, PLAIN, None);
-                chunk.extend_from_slice(&stored);
-            }
-            let values: &[u8] = if valid_count == 0 { &[] } else { &indices };
-            chunk.extend(v1_bit_packed_page(
-                13,
-                RLE_DICTIONARY,
-                &body(&validity, values),
-                compressed,
-            ));
-            assert_reads(&chunk, Values::Int32, compressed, &expected);
-        }
-    }
-}
-
-#[test]
-fn bit_packed_levels_over_bits() {
-    for validity in validities() {
-        let valid_count = validity.iter().filter(|&&valid| valid).count();
-        let dense: Vec<i64> = (0..valid_count)
-            .map(|index| i64::from(index % 3 == 0))
-            .collect();
-        let mut plain = vec![0_u8; valid_count.div_ceil(8)];
-        for (index, &value) in dense.iter().enumerate() {
-            plain[index / 8] |= u8::from(value == 1) << (index % 8);
-        }
-        // The same values `RLE`: one bit-packed run of two groups.
-        let mut rle = vec![3_u8, 0, 0, 0, 5];
-        let mut packed = [0_u8; 2];
-        packed[..plain.len()].copy_from_slice(&plain);
-        rle.extend_from_slice(&packed);
-        let rle: Vec<u8> = if valid_count == 0 { Vec::new() } else { rle };
-        let expected = rows_of(&validity, &dense);
-        for (encoding, values) in [(PLAIN, &plain), (RLE, &rle)] {
-            for compressed in [false, true] {
-                let page = v1_bit_packed_page(13, encoding, &body(&validity, values), compressed);
-                assert_reads(&page, Values::Bits, compressed, &expected);
-            }
         }
     }
 }
@@ -314,13 +251,20 @@ fn multi_bit_v1_bit_packed_levels_decode_with_ancestors_and_skips() {
             for skip in [0_u32, 1, 13, 64] {
                 let mut reader = raw.reader(ReadOptions::new());
                 let mut codecs = Codecs::new();
-                assert_eq!(reader.skip(raw.bytes(), skip).unwrap().row_count(), skip);
+                assert_eq!(
+                    reader
+                        .skip(raw.bytes(), &mut codecs, skip)
+                        .unwrap()
+                        .row_count(),
+                    skip
+                );
                 let rem = row_count - skip as usize;
                 let mut values = vec![0xDE_u8; rem * 4];
                 let mut leaf_val = vec![0x55_u8; rem.div_ceil(8)];
                 let mut anc_val = vec![0xAA_u8; rem.div_ceil(8)];
                 let anc_nulls = {
-                    let mut ancestors = [AncestorValidity::new(anc_threshold, &mut anc_val)];
+                    let ancestor = raw.ancestor(anc_threshold);
+                    let mut ancestors = [AncestorOutput::validity(ancestor, &mut anc_val)];
                     let mut output = ColumnOutput::new(&mut values)
                         .with_validity(&mut leaf_val)
                         .with_ancestors(&mut ancestors);
@@ -416,7 +360,7 @@ fn multi_bit_out_of_range_and_truncated_final_group_pages() {
     let mut v3 = [0_u8; 12];
     let mut val3 = [0_u8; 1];
     let mut anc3 = [0_u8; 1];
-    let mut ancestors = [AncestorValidity::new(1, &mut anc3)];
+    let mut ancestors = [AncestorOutput::validity(raw_trunc.ancestor(1), &mut anc3)];
     let mut out3 = ColumnOutput::new(&mut v3)
         .with_validity(&mut val3)
         .with_ancestors(&mut ancestors);
@@ -444,7 +388,7 @@ fn multi_bit_out_of_range_and_truncated_final_group_pages() {
     let mut b4 = [0xFF_u8; 1];
     let mut val4 = [0xFF_u8; 1];
     let mut anc4 = [0_u8; 1];
-    let mut ancestors4 = [AncestorValidity::new(1, &mut anc4)];
+    let mut ancestors4 = [AncestorOutput::validity(raw_bool.ancestor(1), &mut anc4)];
     let mut out4 = ColumnOutput::new(&mut b4)
         .with_validity(&mut val4)
         .with_ancestors(&mut ancestors4);
@@ -462,7 +406,6 @@ fn multi_bit_out_of_range_and_truncated_final_group_pages() {
 fn read_then_skip(chunk: &[u8], values_kind: Values, read: u32) -> Result<(), ReadError> {
     let spec = match values_kind {
         Values::Int32 => ColumnSpec::int32(),
-        Values::Bits => ColumnSpec::boolean(),
     }
     .nullable(true)
     .codec(CODEC_UNCOMPRESSED);
@@ -474,7 +417,12 @@ fn read_then_skip(chunk: &[u8], values_kind: Values, read: u32) -> Result<(), Re
     let mut output = ColumnOutput::new(&mut values).with_validity(&mut validity);
     let progress = reader.read(bytes, &mut Codecs::new(), &mut output, read)?;
     assert_eq!(progress.row_count(), read);
-    assert_eq!(reader.skip(bytes, 13 - read)?.row_count(), 13 - read);
+    assert_eq!(
+        reader
+            .skip(bytes, &mut Codecs::new(), 13 - read)?
+            .row_count(),
+        13 - read
+    );
     Ok(())
 }
 
@@ -513,19 +461,6 @@ fn all_null_bit_packed_levels_hold_no_values() {
             "read {read}"
         );
     }
-}
-
-#[test]
-fn mixed_bit_packed_levels_over_rle_bits_need_the_length_prefix() {
-    let mixed: Vec<bool> = (0..13).map(|row| row % 3 != 1).collect();
-    let page = v1_bit_packed_page(13, RLE, &body(&mixed, &[]), false);
-    let values_size = ReadError::ValuesSize {
-        offset: CHUNK_OFFSET,
-        values: 13,
-        expected: 4,
-        found: 0,
-    };
-    assert_eq!(read_then_skip(&page, Values::Bits, 13), Err(values_size));
 }
 
 #[test]

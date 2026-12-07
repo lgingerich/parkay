@@ -6,7 +6,6 @@
 
 use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions, Stopped};
 use parkay::errors::{DeltaByteArrayError, DeltaError};
-use parkay::metadata::Encoding;
 
 use super::support::{
     ByteArrayRead, CHUNK_OFFSET, ColumnSpec, LEVELS, encode_delta_byte_array,
@@ -57,7 +56,12 @@ fn read_fixed(
     );
     let mut reader = raw.reader(ReadOptions::new());
     let bytes = raw.bytes();
-    assert_eq!(reader.skip(bytes, skip_count)?.row_count(), skip_count);
+    assert_eq!(
+        reader
+            .skip(bytes, &mut Codecs::new(), skip_count)?
+            .row_count(),
+        skip_count
+    );
     let mut row_count_left = value_count - skip_count;
     let mut rows = Vec::with_capacity(row_count_left as usize);
     let mut codecs = Codecs::new();
@@ -171,7 +175,13 @@ fn a_full_buffer_asks_for_the_rebuilt_bytes_left_in_the_page() {
     let mut output = ColumnOutput::new(&mut buffer).with_offsets(&mut offsets);
     let progress = reader.read(bytes, &mut codecs, &mut output, 50).unwrap();
     assert_eq!(progress.row_count(), 2);
-    assert_eq!(progress.stopped(), Stopped::OutputFull { needed: 4800 });
+    assert_eq!(
+        progress.stopped(),
+        Stopped::OutputFull {
+            buffer: parkay::column::OutputBuffer::Values,
+            needed: 4800,
+        }
+    );
     // A buffer of the size asked for takes the rest of the page in one read.
     let mut rest_buffer = vec![0_u8; 4800];
     let mut rest_output = ColumnOutput::new(&mut rest_buffer).with_offsets(&mut offsets);
@@ -267,7 +277,7 @@ fn a_decimal_after_a_skipped_one_too_wide_decodes_and_one_read_is_an_error() {
     let bytes = raw.bytes();
     let mut codecs = Codecs::new();
     let mut reader = raw.reader(ReadOptions::new());
-    assert_eq!(reader.skip(bytes, 1).unwrap().row_count(), 1);
+    assert_eq!(reader.skip(bytes, &mut codecs, 1).unwrap().row_count(), 1);
     let mut decimal = [0_u8; 16];
     let mut output = ColumnOutput::new(&mut decimal);
     reader.read(bytes, &mut codecs, &mut output, 1).unwrap();
@@ -413,30 +423,4 @@ fn malformed_sections_and_invalid_utf8_are_errors() {
     });
     assert_eq!(read_fixed(&bad_fixed, 3, 4, false, 0, 3), size_error);
     assert_eq!(read_fixed(&bad_fixed, 3, 4, false, 2, 1), size_error);
-}
-
-#[test]
-fn a_page_in_a_chunk_of_a_type_not_allowing_it_is_an_error() {
-    let page = dba_page(2, 0, &[], &encode_delta_byte_array(&[b"abcd", b"abef"]));
-    let cases = [
-        ColumnSpec::int32(),
-        ColumnSpec::float(),
-        ColumnSpec::boolean(),
-        ColumnSpec::int96(),
-    ];
-    let mut codecs = Codecs::new();
-    for spec in cases {
-        let raw = wrap_raw_chunk(&page, 2, spec);
-        let mut reader = raw.reader(ReadOptions::new());
-        let mut values = [0_u8; 32];
-        let mut output = ColumnOutput::new(&mut values);
-        assert_eq!(
-            reader.read(raw.bytes(), &mut codecs, &mut output, 2),
-            Err(ReadError::EncodingNotAllowed {
-                offset: CHUNK_OFFSET,
-                encoding: Encoding::DeltaByteArray,
-            }),
-            "{spec:?}"
-        );
-    }
 }

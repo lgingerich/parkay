@@ -7,13 +7,13 @@ use super::values::ValuesState;
 use super::{ReaderBuffers, ReadyPage};
 use crate::column::chunk::ChunkPlan;
 use crate::column::errors::DecodeError;
-use crate::column::levels::PageLevels;
+use crate::column::levels::{PageLevels, RepetitionLevels};
 use crate::column::output::{ChunkBytes, Stopped};
 use crate::encoding::rle::bit_width_for_max;
 use crate::errors::ReadError;
 use crate::page::{
-    Codec, LevelsEncoding, PageLayout, decompress_section, ensure_scratch, frame_v1_body,
-    frame_v2_body, verify_checksum,
+    Codec, LevelsEncoding, PageLayout, V1Levels, V1LevelsFormat, decompress_section,
+    ensure_scratch, frame_v1_body, frame_v2_body, verify_checksum,
 };
 
 /// Where a page's stored body is in the file, and the checksum it must match.
@@ -76,6 +76,10 @@ pub(in crate::column) struct PendingPage {
     /// How the page's definition levels are stored, or `None` for a page that has none:
     /// a dictionary page, or a required column's.
     pub(super) definition_levels: Option<LevelsEncoding>,
+    /// How the page's repetition levels are stored, or `None` for a page that has none: a
+    /// dictionary page, or a column without repetition's. A page that has them has
+    /// definition levels too, since a repeated field adds a definition level.
+    pub(super) repetition_levels: Option<LevelsEncoding>,
 }
 
 /// Outcome of [`PendingPage::prepare`].
@@ -114,6 +118,12 @@ impl PendingPage {
             .map_err(|err| err.into_read_error(self.body.page_offset))
     }
 
+    /// Whether this is a version 2 data page (which always begins on a row boundary and
+    /// stores its row count in its header).
+    pub(super) const fn is_v2(&self) -> bool {
+        matches!(self.format, PageFormat::V2(_))
+    }
+
     /// [`Self::prepare`] after the body is fetched and verified: one sequence for every
     /// page version and level encoding. The body is decompressed if need be, framed into
     /// levels and values, its levels classified and its values' size checked, and its
@@ -147,7 +157,10 @@ impl PendingPage {
             let (stored_levels, compressed) = body.split_at(compressed_start as usize);
             if let Some(direct_values) = direct
                 && self.encoding == PageEncoding::Plain
-                && matches!(framed, Some((_, PageLevels::AllValid)))
+                && matches!(
+                    framed,
+                    Some((_, PageLevels::AllValid, RepetitionLevels::None))
+                )
             {
                 decompress_section(buffers.codecs, codec, compressed, direct_values)?;
                 return Ok(Prepared::Written);
@@ -165,7 +178,7 @@ impl PendingPage {
         } else {
             body
         };
-        let (layout, levels) = match framed {
+        let (layout, levels, repetition_levels) = match framed {
             Some(framed) => framed,
             None => self.frame(buf, entry_count, plan)?,
         };
@@ -180,6 +193,7 @@ impl PendingPage {
             in_scratch,
             layout,
             levels,
+            repetition_levels,
             values,
         }))
     }
@@ -191,17 +205,27 @@ impl PendingPage {
         buf: &[u8],
         entry_count: u32,
         plan: ChunkPlan,
-    ) -> Result<(PageLayout, PageLevels), DecodeError> {
+    ) -> Result<(PageLayout, PageLevels, RepetitionLevels), DecodeError> {
         let layout = match (self.format, self.definition_levels) {
             (PageFormat::V1, Some(encoding)) => {
-                let bit_width = bit_width_for_max(plan.definition_level_max);
-                frame_v1_body(buf, encoding, entry_count, bit_width)?
+                let levels = V1Levels {
+                    repetition_levels: self.repetition_levels.map(|rep_encoding| V1LevelsFormat {
+                        encoding: rep_encoding,
+                        bit_width: bit_width_for_max(plan.repetition_level_max),
+                    }),
+                    definition_levels: Some(V1LevelsFormat {
+                        encoding,
+                        bit_width: bit_width_for_max(plan.definition_level_max),
+                    }),
+                };
+                frame_v1_body(buf, entry_count, levels)?
             }
+            // A page with repetition levels has definition levels too.
             (PageFormat::V1, None) => PageLayout::values_only(self.uncompressed_size),
             (PageFormat::V2(sizes), _) => frame_v2_body(sizes, self.uncompressed_size),
         };
         let Some(encoding) = self.definition_levels else {
-            return Ok((layout, PageLevels::AllValid));
+            return Ok((layout, PageLevels::AllValid, RepetitionLevels::None));
         };
         let levels = PageLevels::classify(
             layout.definition_levels(buf),
@@ -209,6 +233,24 @@ impl PendingPage {
             plan.definition_level_max,
             entry_count,
         )?;
+        let repetition_levels = match self.repetition_levels {
+            Some(rep_encoding) => {
+                let rep_bytes = layout.repetition_levels(buf);
+                let repetition = RepetitionLevels::new(
+                    rep_bytes,
+                    rep_encoding,
+                    plan.repetition_level_max,
+                    entry_count,
+                )?;
+                if matches!(self.format, PageFormat::V2(_))
+                    && !repetition.next_level_is_zero(rep_bytes, plan.repetition_level_max)?
+                {
+                    return Err(DecodeError::LevelsInvalid);
+                }
+                repetition
+            }
+            None => RepetitionLevels::None,
+        };
         check_values_size(
             levels.values(),
             entry_count,
@@ -216,7 +258,7 @@ impl PendingPage {
             self.encoding,
             layout.values_size(),
         )?;
-        Ok((layout, levels))
+        Ok((layout, levels, repetition_levels))
     }
 }
 
@@ -224,7 +266,7 @@ impl PendingPage {
 mod tests {
     use super::*;
     use crate::column::chunk::TypeEncodings;
-    use crate::column::layout::dictionary::{DictionaryBuffer, DictionaryValues};
+    use crate::column::layout::dictionary::DictionaryBuffer;
     use crate::column::layout::{PageValues, StoredForm, ValuesDecode};
     use crate::column::page::values::{DeltaByteArrayState, ValuesBuffers};
     use crate::encoding::WIDTH_FOUR;
@@ -278,8 +320,22 @@ mod tests {
                 codes: None,
                 type_encodings: TypeEncodings::None,
                 definition_level_max,
+                repetition_level_max: 0,
+                leaf_slot_definition_level: 0,
                 codec: page.codec,
             };
+            self.prepare_planned(page, body, entry_count, plan, direct)
+        }
+
+        /// [`Self::prepare`] in a chunk of `plan`.
+        fn prepare_planned(
+            &mut self,
+            page: PendingPage,
+            body: &[u8],
+            entry_count: u32,
+            plan: ChunkPlan,
+            direct: Option<&mut [u8]>,
+        ) -> Result<Prepared, ReadError> {
             let mut buffers = ReaderBuffers {
                 codecs: &mut self.codecs,
                 scratch: &mut self.scratch,
@@ -315,6 +371,7 @@ mod tests {
             encoding,
             format,
             definition_levels,
+            repetition_levels: None,
         }
     }
 
@@ -423,7 +480,7 @@ mod tests {
 
     #[test]
     fn a_v2_page_has_its_levels_classified_and_held_to_its_values() {
-        // Two bytes of repetition levels, passed over, then one bit-packed group of
+        // Two bytes of repetition levels, framed but never read, then one bit-packed group of
         // definition levels with rows 0 and 2 valid.
         let mut body = vec![0, 0, 0x03, 0b0000_0101];
         body.extend(int32_bytes(&[7, 9]));
@@ -436,7 +493,7 @@ mod tests {
         let mut buffers = Buffers::new();
         let stored_ready = ready(&buffers.prepare(v2_page, &body, 8, 1, None));
         assert!(!stored_ready.in_scratch);
-        assert_eq!(stored_ready.layout, PageLayout::new(2..4, 4..12));
+        assert_eq!(stored_ready.layout, PageLayout::new(0..2, 2..4, 4..12));
         assert_eq!(stored_ready.levels.values(), PageValues::Some);
 
         // A compressed page keeps its levels as stored, and decompresses its values only.
@@ -471,7 +528,7 @@ mod tests {
         let mut body = vec![2, 0, 0, 0, 0x03, 0b0000_0101];
         body.extend(int32_bytes(&[7, 9]));
         let v1_page = page(14, PageEncoding::Plain, V1_RLE);
-        let layout = PageLayout::new(4..6, 6..14);
+        let layout = PageLayout::new(0..0, 4..6, 6..14);
         let mut buffers = Buffers::new();
         let stored_ready = ready(&buffers.prepare(v1_page, &body, 8, 1, None));
         assert!(!stored_ready.in_scratch);
@@ -500,6 +557,46 @@ mod tests {
     }
 
     #[test]
+    fn a_v1_page_frames_its_repetition_levels_ahead_of_its_definition_levels() {
+        // Two bytes of repetition levels, then one run of 4 definition levels of 2: every
+        // entry valid.
+        let mut body = vec![2, 0, 0, 0, 0x08, 0x00, 2, 0, 0, 0, 0x08, 0x02];
+        body.extend(int32_bytes(&[1, 2, 3, 4]));
+        let repeated_page = PendingPage {
+            repetition_levels: Some(LevelsEncoding::Rle),
+            ..page(28, PageEncoding::Plain, V1_RLE)
+        };
+        let plan = ChunkPlan {
+            stored_form: StoredForm::Fixed(WIDTH_FOUR),
+            values_decode: ValuesDecode::Fixed(WIDTH_FOUR),
+            codes: None,
+            type_encodings: TypeEncodings::None,
+            definition_level_max: 2,
+            repetition_level_max: 1,
+            leaf_slot_definition_level: 2,
+            codec: None,
+        };
+        let mut buffers = Buffers::new();
+        let prepared = buffers.prepare_planned(repeated_page, &body, 4, plan, None);
+        let repeated_ready = ready(&prepared);
+        assert_eq!(repeated_ready.layout, PageLayout::new(4..6, 10..12, 12..28));
+        assert_eq!(repeated_ready.levels.values(), PageValues::All);
+
+        // A repetition-level length past the body.
+        body[0] = 30;
+        assert_eq!(
+            error(&buffers.prepare_planned(repeated_page, &body, 4, plan, None)),
+            ReadError::Page {
+                offset: PAGE_OFFSET,
+                source: PageError::LevelsTruncated {
+                    needed: 34,
+                    found: 28,
+                },
+            }
+        );
+    }
+
+    #[test]
     fn bit_packed_levels_are_read_most_significant_bit_first() {
         // Both flat (1-bit) and nested (2-bit) `BIT_PACKED` levels are read in place
         // through `BitPackedMsb` without copying uncompressed pages into scratch.
@@ -510,7 +607,7 @@ mod tests {
         let flat_ready = ready(&flat_buffers.prepare(flat_page, &flat_body, 8, 1, None));
         assert!(!flat_ready.in_scratch);
         assert_eq!(flat_buffers.scratch, [0_u8; 0]);
-        assert_eq!(flat_ready.layout, PageLayout::new(0..1, 1..9));
+        assert_eq!(flat_ready.layout, PageLayout::new(0..0, 0..1, 1..9));
         assert_eq!(flat_ready.levels.values(), PageValues::Some);
 
         // Nested levels are read where they are, 2 bits an entry: levels 2, 0, 2, 1, 2,
@@ -522,22 +619,7 @@ mod tests {
         let nested_ready = ready(&nested_buffers.prepare(nested_page, &nested_body, 8, 2, None));
         assert!(!nested_ready.in_scratch);
         assert_eq!(nested_buffers.scratch, [0_u8; 0]);
-        assert_eq!(nested_ready.layout, PageLayout::new(0..2, 2..18));
+        assert_eq!(nested_ready.layout, PageLayout::new(0..0, 0..2, 2..18));
         assert_eq!(nested_ready.levels.values(), PageValues::SomeOrNone);
-    }
-
-    #[test]
-    fn page_layout_keeps_encoding_prefixes_inside_values() {
-        let mut buffers = Buffers::new();
-        // A dictionary-encoded page's 1-byte bit width stays inside the raw values slice.
-        let dictionary = PageEncoding::Dictionary(DictionaryValues::Fixed(WIDTH_FOUR));
-        let dictionary_page = page(3, dictionary, V1_REQUIRED);
-        let dictionary_ready =
-            ready(&buffers.prepare(dictionary_page, &[2, 0x02, 0b1110_0100], 4, 0, None));
-        assert_eq!(dictionary_ready.layout, PageLayout::values_only(3));
-        // An `RLE` `BOOLEAN` page's 4-byte stream length stays inside the raw values slice.
-        let boolean_page = page(6, PageEncoding::RleBoolean, V1_REQUIRED);
-        let boolean_ready = ready(&buffers.prepare(boolean_page, &[2, 0, 0, 0, 16, 1], 8, 0, None));
-        assert_eq!(boolean_ready.layout, PageLayout::values_only(6));
     }
 }

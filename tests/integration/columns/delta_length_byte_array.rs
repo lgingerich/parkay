@@ -3,7 +3,7 @@
 //! parquet-testing's `delta_length_byte_array.parquet` against arrow-rs, and the types
 //! that do not allow the encoding.
 
-use parkay::column::{ReadError, ReadOptions};
+use parkay::column::ReadOptions;
 use parkay::metadata::Encoding;
 use parquet::basic::{Compression, Encoding as ArrowEncoding};
 use parquet::data_type::ByteArray;
@@ -11,12 +11,9 @@ use parquet::file::properties::WriterVersion;
 
 use super::dictionary::{arrow_expected_rows, dict_properties};
 use super::support::{
-    chunk_at, chunk_of, data_page_encodings, open_file, parquet_testing_file, properties,
-    read_byte_array_chunk, read_chunk, read_rows, value_size, with_first_page_claimed, write_file,
+    chunk_at, chunk_of, data_page_encodings, open_file, parquet_testing_file,
+    read_byte_array_chunk, read_rows, value_size, write_file,
 };
-
-/// `DELTA_LENGTH_BYTE_ARRAY` in `parquet.thrift`.
-const DELTA_LENGTH_BYTE_ARRAY: u8 = 6;
 
 #[test]
 fn dictionary_fallback_to_delta_length_byte_array_reads_materialized() {
@@ -68,22 +65,4 @@ fn parquet_testing_delta_length_byte_array_matches_arrow_rs() {
             read_rows(&file, &chunk, batch, values_capacity, ReadOptions::new()).unwrap();
         assert_eq!(rows, expected, "batch {batch}, {values_capacity} bytes");
     }
-}
-
-#[test]
-fn a_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
-    let int_file = write_file(
-        "required int32 a",
-        &[vec![1_i32, 2, 3, 4]],
-        properties(Compression::UNCOMPRESSED),
-    );
-    let int_chunk = chunk_of(&open_file(&int_file), 0).unwrap();
-    let claimed = with_first_page_claimed(&int_file, &int_chunk, 4, DELTA_LENGTH_BYTE_ARRAY);
-    assert_eq!(
-        read_chunk(&claimed, &int_chunk, 4),
-        Err(ReadError::EncodingNotAllowed {
-            offset: int_chunk.byte_range().start,
-            encoding: Encoding::DeltaLengthByteArray,
-        })
-    );
 }

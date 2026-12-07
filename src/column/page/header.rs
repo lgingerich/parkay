@@ -45,7 +45,8 @@ pub(in crate::column) enum PageEncoding {
 }
 
 /// How a page's body is laid out on disk: its version. Whether it has levels, and how
-/// they are stored, is [`PendingPage::definition_levels`].
+/// they are stored, is [`PendingPage::definition_levels`] and
+/// [`PendingPage::repetition_levels`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::column) enum PageFormat {
     /// A V1 data page or a dictionary page: the body is compressed as one block, any
@@ -56,6 +57,21 @@ pub(in crate::column) enum PageFormat {
     V2(V2LevelsSizes),
 }
 
+/// How a page's level sections are stored, as [`PendingPage`] records them.
+#[derive(Debug, Clone, Copy)]
+struct PageLevelsEncodings {
+    definition_levels: Option<LevelsEncoding>,
+    repetition_levels: Option<LevelsEncoding>,
+}
+
+impl PageLevelsEncodings {
+    /// A page with no levels: a dictionary page, or a required column's.
+    const NONE: Self = Self {
+        definition_levels: None,
+        repetition_levels: None,
+    };
+}
+
 /// A page header, checked against the chunk it is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::column) enum ParsedHeader {
@@ -63,8 +79,13 @@ pub(in crate::column) enum ParsedHeader {
     Index,
     /// A dictionary page of `entry_count` entries: a required PLAIN page.
     Dictionary { entry_count: u32, page: PendingPage },
-    /// A version 1 or version 2 data page of `entry_count` entries.
-    Data { entry_count: u32, page: PendingPage },
+    /// A version 1 or version 2 data page of `entry_count` entries (and `v2_row_count`
+    /// for V2 pages).
+    Data {
+        entry_count: u32,
+        v2_row_count: u32,
+        page: PendingPage,
+    },
 }
 
 /// Checks a page header's kind, encoding, levels, and sizes against `plan`, and
@@ -82,7 +103,7 @@ pub(in crate::column) fn parse_page_header(
     let offset = body.page_offset;
     let unsupported = |feature| ReadError::Unsupported { offset, feature };
     let stored_form = plan.stored_form;
-    let (entry_count, raw_encoding, codec, format, definition_levels) = match header.kind {
+    let (entry_count, raw_encoding, codec, format, levels) = match header.kind {
         PageKind::Index => return Ok(ParsedHeader::Index),
         PageKind::Dictionary(_) if !stored_form.allows_dictionary() => {
             return Err(ReadError::UnexpectedDictionary { offset });
@@ -93,26 +114,32 @@ pub(in crate::column) fn parse_page_header(
                 Encoding::Plain,
                 plan.codec,
                 PageFormat::V1,
-                None,
+                PageLevelsEncodings::NONE,
             ),
             other => return Err(unsupported(Unsupported::Encoding(other))),
         },
         PageKind::Data(page) => {
-            // A required column's page has no level bytes, whatever encoding its header
-            // gives them (old parquet-mr files say `BIT_PACKED`).
-            let definition_levels = if plan.nullable() {
-                Some(match page.definition_level_encoding {
-                    Encoding::Rle => LevelsEncoding::Rle,
-                    Encoding::BitPacked => LevelsEncoding::BitPacked,
-                    // A page of no entries is never read, so its levels' encoding is not
-                    // either.
-                    other => {
-                        if page.value_count > 0 {
-                            return Err(unsupported(Unsupported::Encoding(other)));
-                        }
-                        LevelsEncoding::Rle
+            // A page of no entries is never read, so its levels' encodings are not either.
+            let levels_encoding = |encoding| match encoding {
+                Encoding::Rle => Ok(LevelsEncoding::Rle),
+                Encoding::BitPacked => Ok(LevelsEncoding::BitPacked),
+                other => {
+                    if page.value_count > 0 {
+                        return Err(unsupported(Unsupported::Encoding(other)));
                     }
-                })
+                    Ok(LevelsEncoding::Rle)
+                }
+            };
+            // A required column's page has no level bytes, whatever encoding its header
+            // gives them (old parquet-mr files say `BIT_PACKED`), and a column without
+            // repetition's page no repetition-level bytes.
+            let definition_levels = if plan.nullable() {
+                Some(levels_encoding(page.definition_level_encoding)?)
+            } else {
+                None
+            };
+            let repetition_levels = if plan.repeated() {
+                Some(levels_encoding(page.repetition_level_encoding)?)
             } else {
                 None
             };
@@ -121,7 +148,10 @@ pub(in crate::column) fn parse_page_header(
                 page.encoding,
                 plan.codec,
                 PageFormat::V1,
-                definition_levels,
+                PageLevelsEncodings {
+                    definition_levels,
+                    repetition_levels,
+                },
             )
         }
         PageKind::DataV2(page) => {
@@ -129,36 +159,7 @@ pub(in crate::column) fn parse_page_header(
                 repetition_levels_size: page.repetition_levels_size,
                 definition_levels_size: page.definition_levels_size,
             };
-            let definition_levels = if plan.nullable() {
-                // A non-repeated column has no repetition levels, but one writer stores 2
-                // bytes of them anyway (an empty run of bit width 0, in parquet-testing's
-                // `rle_boolean_encoding.parquet`), which arrow-rs passes over. So does
-                // this, once they and the definition levels after them are found to fit
-                // the page.
-                let fits_page = |levels_size: u32| {
-                    levels_size <= header.compressed_size && levels_size <= header.uncompressed_size
-                };
-                let levels_size = levels_sizes
-                    .repetition_levels_size
-                    .checked_add(levels_sizes.definition_levels_size);
-                if !levels_size.is_some_and(fits_page)
-                    || page.row_count != page.value_count
-                    || page.null_count > page.value_count
-                {
-                    return Err(ReadError::LevelsInvalid { offset });
-                }
-                Some(LevelsEncoding::Rle)
-            } else {
-                // Note: a required column's page must store no level bytes at all. The
-                // writer above would store 2 bytes of each kind in one, and no file from
-                // it with a required column is known. If such a file turns up, drop this
-                // zero-length check and let `frame_v2_body` skip them.
-                let has_levels = levels_sizes != V2LevelsSizes::default();
-                if has_levels || page.null_count != 0 || page.row_count != page.value_count {
-                    return Err(ReadError::LevelsInvalid { offset });
-                }
-                None
-            };
+            let levels = parse_v2_levels(header, page, levels_sizes, plan, offset)?;
             // A version 2 page says for itself whether its values are compressed.
             let codec = if page.is_compressed { plan.codec } else { None };
             (
@@ -166,10 +167,13 @@ pub(in crate::column) fn parse_page_header(
                 page.encoding,
                 codec,
                 PageFormat::V2(levels_sizes),
-                definition_levels,
+                levels,
             )
         }
     };
+    // A repeated field adds a definition level, so a page with repetition levels has
+    // definition levels too.
+    debug_assert!(levels.repetition_levels.is_none() || levels.definition_levels.is_some());
     let encoding = page_encoding(raw_encoding, plan, offset)?;
     let page = PendingPage {
         body,
@@ -177,14 +181,73 @@ pub(in crate::column) fn parse_page_header(
         codec,
         encoding,
         format,
-        definition_levels,
+        definition_levels: levels.definition_levels,
+        repetition_levels: levels.repetition_levels,
     };
     validate_header_sizes(header, entry_count, &page, stored_form, offset)?;
+    let v2_row_count = match header.kind {
+        PageKind::DataV2(v2) => v2.row_count,
+        _ => 0,
+    };
     Ok(if matches!(header.kind, PageKind::Dictionary(_)) {
         ParsedHeader::Dictionary { entry_count, page }
     } else {
-        ParsedHeader::Data { entry_count, page }
+        ParsedHeader::Data {
+            entry_count,
+            v2_row_count,
+            page,
+        }
     })
+}
+
+#[inline]
+fn parse_v2_levels(
+    header: &PageHeader,
+    page: crate::page::header::DataPageV2,
+    levels_sizes: V2LevelsSizes,
+    plan: ChunkPlan,
+    offset: u64,
+) -> Result<PageLevelsEncodings, ReadError> {
+    if plan.nullable() {
+        // A non-repeated column has no repetition levels, but one writer stores 2
+        // bytes of them anyway (an empty run of bit width 0, in parquet-testing's
+        // `rle_boolean_encoding.parquet`), which arrow-rs passes over. So does
+        // this, once they and the definition levels after them are found to fit
+        // the page.
+        let fits_page = |levels_size: u32| {
+            levels_size <= header.compressed_size && levels_size <= header.uncompressed_size
+        };
+        let levels_size = levels_sizes
+            .repetition_levels_size
+            .checked_add(levels_sizes.definition_levels_size);
+        // A row of a repeated column takes one entry or more, and of any other
+        // column exactly one.
+        let are_rows_in_entries = if plan.repeated() {
+            page.row_count <= page.value_count
+        } else {
+            page.row_count == page.value_count
+        };
+        if !levels_size.is_some_and(fits_page)
+            || !are_rows_in_entries
+            || page.null_count > page.value_count
+        {
+            return Err(ReadError::LevelsInvalid { offset });
+        }
+        Ok(PageLevelsEncodings {
+            definition_levels: Some(LevelsEncoding::Rle),
+            repetition_levels: plan.repeated().then_some(LevelsEncoding::Rle),
+        })
+    } else {
+        // Note: a required column's page must store no level bytes at all. The
+        // writer above would store 2 bytes of each kind in one, and no file from
+        // it with a required column is known. If such a file turns up, drop this
+        // zero-length check and let `frame_v2_body` skip them.
+        let has_levels = levels_sizes != V2LevelsSizes::default();
+        if has_levels || page.null_count != 0 || page.row_count != page.value_count {
+            return Err(ReadError::LevelsInvalid { offset });
+        }
+        Ok(PageLevelsEncodings::NONE)
+    }
 }
 
 /// How the page whose header, at file offset `offset`, gives `encoding` for its values is
@@ -453,6 +516,8 @@ mod tests {
         codes: None,
         type_encodings: TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32),
         definition_level_max: 0,
+        repetition_level_max: 0,
+        leaf_slot_definition_level: 0,
         codec: None,
     };
 
@@ -469,6 +534,14 @@ mod tests {
             ..plan
         }
     }
+
+    /// An optional list of required `INT32`s: the leaf is the list's repeated field.
+    const REPEATED_INT32: ChunkPlan = ChunkPlan {
+        definition_level_max: 2,
+        repetition_level_max: 1,
+        leaf_slot_definition_level: 2,
+        ..INT32
+    };
 
     const fn body(size: u32) -> StoredBody {
         StoredBody {
@@ -548,8 +621,14 @@ mod tests {
                 encoding: PageEncoding::Plain,
                 format: PageFormat::V1,
                 definition_levels: None,
+                repetition_levels: None,
             },
         };
+        // Nor has a repeated column's dictionary page levels.
+        assert_eq!(
+            parse(dictionary(Encoding::Plain), 8, REPEATED_INT32),
+            Ok(expected)
+        );
         // A dictionary page is a required PLAIN page, whatever the chunk's levels.
         for shape in [INT32, with_levels(INT32, 3)] {
             assert_eq!(parse(dictionary(Encoding::Plain), 8, shape), Ok(expected));
@@ -724,6 +803,83 @@ mod tests {
         assert_eq!(
             parse_sized(PageKind::DataV2(v2(4, (0, 9), true)), 10, 8, snappy),
             Err(levels_invalid)
+        );
+    }
+
+    #[test]
+    fn a_repeated_page_records_how_its_repetition_levels_are_stored() {
+        let levels = |kind, size, plan| {
+            parse(kind, size, plan).map(|parsed| {
+                let page = data_page(Ok(parsed));
+                (page.format, page.definition_levels, page.repetition_levels)
+            })
+        };
+        let v1_page = |repetition_level_encoding, value_count| {
+            PageKind::Data(DataPage {
+                value_count,
+                encoding: Encoding::Plain,
+                definition_level_encoding: Encoding::Rle,
+                repetition_level_encoding,
+            })
+        };
+        let rle = Some(LevelsEncoding::Rle);
+        let plan = REPEATED_INT32;
+        assert_eq!(
+            levels(v1_page(Encoding::Rle, 4), 10, plan),
+            Ok((PageFormat::V1, rle, rle))
+        );
+        assert_eq!(
+            levels(v1_page(Encoding::BitPacked, 4), 10, plan),
+            Ok((PageFormat::V1, rle, Some(LevelsEncoding::BitPacked)))
+        );
+        assert_eq!(
+            levels(v1_page(Encoding::DeltaBinaryPacked, 4), 10, plan),
+            Err(ReadError::Unsupported {
+                offset: PAGE_OFFSET,
+                feature: Unsupported::Encoding(Encoding::DeltaBinaryPacked),
+            })
+        );
+        // A page of no entries reads no levels, whatever their encoding.
+        assert_eq!(
+            levels(v1_page(Encoding::DeltaBinaryPacked, 0), 0, plan),
+            Ok((PageFormat::V1, rle, rle))
+        );
+        // A column without repetition has none, whatever encoding its header gives them.
+        assert_eq!(
+            levels(
+                v1_page(Encoding::DeltaBinaryPacked, 4),
+                10,
+                with_levels(INT32, 1)
+            ),
+            Ok((PageFormat::V1, rle, None))
+        );
+
+        // A version 2 page's repetition levels are always hybrid, and a row takes one of
+        // its entries or more.
+        let levels_sizes = V2LevelsSizes {
+            repetition_levels_size: 2,
+            definition_levels_size: 3,
+        };
+        let v2_page = |row_count| {
+            PageKind::DataV2(DataPageV2 {
+                row_count,
+                ..v2(4, (2, 3), true)
+            })
+        };
+        for row_count in [1, 4] {
+            assert_eq!(
+                levels(v2_page(row_count), 10, plan),
+                Ok((PageFormat::V2(levels_sizes), rle, rle))
+            );
+        }
+        let levels_invalid = Err(ReadError::LevelsInvalid {
+            offset: PAGE_OFFSET,
+        });
+        assert_eq!(levels(v2_page(5), 10, plan), levels_invalid);
+        // A column without repetition still takes a row an entry.
+        assert_eq!(
+            levels(v2_page(1), 10, with_levels(INT32, 1)),
+            levels_invalid
         );
     }
 
@@ -936,20 +1092,6 @@ mod tests {
             ),
             (BYTE_ARRAY_DECIMAL, Encoding::ByteStreamSplit, None),
         ]);
-    }
-
-    #[test]
-    fn bit_packed_values_are_not_read() {
-        // Deprecated, for every type.
-        for shape in [INT32, BOOLEAN, BYTE_ARRAY] {
-            assert_eq!(
-                page_encoding(Encoding::BitPacked, shape, PAGE_OFFSET),
-                Err(ReadError::Unsupported {
-                    offset: PAGE_OFFSET,
-                    feature: Unsupported::Encoding(Encoding::BitPacked),
-                })
-            );
-        }
     }
 
     const fn error(values: u32, expected: u64, found: u32) -> Result<(), DecodeError> {

@@ -11,7 +11,9 @@ use parkay::column::{
     Chunk, ChunkBytes, ChunkError, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions,
     Stopped, ValuesLayout,
 };
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Metadata, Opened, Request, Schema, open};
+use parkay::metadata::{
+    ChunkFacts, ChunkSlot, Columns, Metadata, Node, Opened, Request, Schema, open,
+};
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::column::reader::get_typed_column_reader;
 use parquet::column::writer::ColumnWriterImpl;
@@ -597,6 +599,29 @@ pub(super) fn chunk_at(
     )
 }
 
+/// The leaf column of `file` that `chunk` is a chunk of.
+pub(super) fn leaf_of<'a>(file: &'a OpenedFile, chunk: &Chunk) -> Node<'a> {
+    for row_group in 0..file.metadata.row_group_count() {
+        for column in 0..file.schema.column_count() {
+            if chunk_at(file, row_group, column).ok().as_ref() == Some(chunk) {
+                return file.schema.column(column).unwrap();
+            }
+        }
+    }
+    panic!("the chunk is not in the file");
+}
+
+/// The node on `leaf`'s path, `leaf` included, whose definition level is `threshold`. In
+/// a column without repetition every level `1..=definition_level_max` is one optional
+/// node's.
+pub(super) fn ancestor_at(leaf: Node<'_>, threshold: u8) -> Node<'_> {
+    let mut node = leaf;
+    while node.definition_level_max() != threshold {
+        node = node.parent().expect("a node on the path has the threshold");
+    }
+    node
+}
+
 /// The bytes one row of `chunk` takes in the output, or `None` for byte arrays, whose
 /// rows vary.
 pub(super) fn value_size(chunk: &Chunk) -> Option<usize> {
@@ -637,35 +662,6 @@ pub(super) fn data_page_encodings(file: &[u8], column: u32) -> parkay::metadata:
         column,
     };
     facts.location(slot).unwrap().data_page_encodings().unwrap()
-}
-
-/// `file` with the footer's page encoding statistics changed to say that its data pages
-/// in `encoding` (its value in `parquet.thrift`, below 64) are dictionary-encoded, as a
-/// broken writer might.
-pub(super) fn with_pages_claimed_dictionary_encoded(file: &[u8], encoding: u8) -> Vec<u8> {
-    let mut file = file.to_vec();
-    let footer_size = u32::from_le_bytes(file[file.len() - 8..file.len() - 4].try_into().unwrap());
-    let footer_end = file.len() - 8;
-    let footer_start = footer_end - footer_size as usize;
-    // A `PageEncodingStats` of a version 1 or 2 data page (`page_type` 0 or 3, zigzag 0
-    // or 6) in `encoding`: fields 1 and 2 as compact `i32`s.
-    let mut patched = 0;
-    for index in footer_start..footer_end - 4 {
-        let window = &file[index..index + 4];
-        if window[0] == 0x15
-            && matches!(window[1], 0x00 | 0x06)
-            && window[2..] == [0x15, encoding << 1]
-        {
-            // `RLE_DICTIONARY` is 8, zigzag 16.
-            file[index + 3] = 0x10;
-            patched += 1;
-        }
-    }
-    assert!(
-        patched > 0,
-        "no page of {encoding} in the encoding statistics"
-    );
-    file
 }
 
 /// `file`, written by arrow-rs with one PLAIN chunk, with its first data page's header
@@ -840,7 +836,7 @@ pub(super) fn read_rows(
             Stopped::Done => {}
             Stopped::ChunkEnd => return Ok((decoded, total_nulls)),
             Stopped::MissingBytes { .. } => panic!("the whole file was given"),
-            Stopped::OutputFull { needed } => {
+            Stopped::OutputFull { needed, .. } => {
                 assert_eq!(
                     buffers.layout,
                     ValuesLayout::Variable,

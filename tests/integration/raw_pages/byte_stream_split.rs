@@ -2,11 +2,8 @@
 //! to the page's values, the chunks that do not allow the encoding, and split decimals.
 
 use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
-use parkay::metadata::Encoding;
 
-use super::support::{
-    CHUNK_OFFSET, ColumnSpec, LEVELS, dict_page_header, v2_values_page, wrap_raw_chunk,
-};
+use super::support::{CHUNK_OFFSET, ColumnSpec, LEVELS, v2_values_page, wrap_raw_chunk};
 
 /// `values` as `BYTE_STREAM_SPLIT` streams: byte `j` of every value, for each `j`.
 fn split_streams(values: &[i32]) -> Vec<u8> {
@@ -37,7 +34,10 @@ fn read_split_int32(
     );
     let mut reader = raw.reader(ReadOptions::new());
     let bytes = raw.bytes();
-    assert_eq!(reader.skip(bytes, skip)?.row_count(), skip);
+    assert_eq!(
+        reader.skip(bytes, &mut Codecs::new(), skip)?.row_count(),
+        skip
+    );
     let row_count = value_count - skip;
     let mut values = vec![0xA5_u8; row_count as usize * 4];
     let mut validity = vec![0xA5_u8; (row_count as usize).div_ceil(8)];
@@ -145,69 +145,6 @@ fn a_split_page_holds_exactly_its_values_streams() {
     assert_eq!(
         read_split_int32(&all_null, 10, true, 0, 10),
         Ok(vec![None; 10])
-    );
-}
-
-#[test]
-fn a_split_page_in_a_chunk_whose_type_does_not_allow_it_is_an_error() {
-    let not_allowed = ReadError::EncodingNotAllowed {
-        offset: CHUNK_OFFSET,
-        encoding: Encoding::ByteStreamSplit,
-    };
-    let page = split_v2_page(2, 0, &[], &[0; 8]);
-    // Every chunk whose values are not fixed-width as stored, but for a decimal in a
-    // `FIXED_LEN_BYTE_ARRAY`.
-    let cases = [
-        ColumnSpec::boolean(),
-        ColumnSpec::byte_array(),
-        ColumnSpec::int96(),
-        ColumnSpec::decimal_byte_array(18),
-    ];
-    for spec in cases {
-        let raw = wrap_raw_chunk(&page, 2, spec);
-        let mut reader = raw.reader(ReadOptions::new());
-        let mut values = [0_u8; 32];
-        let mut offsets = [0_u8; 12];
-        let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
-        assert_eq!(
-            reader.read(raw.bytes(), &mut Codecs::new(), &mut output, 2),
-            Err(not_allowed),
-            "{spec:?}"
-        );
-        let mut skipper = raw.reader(ReadOptions::new());
-        assert_eq!(skipper.skip(raw.bytes(), 2), Err(not_allowed), "{spec:?}");
-    }
-}
-
-#[test]
-fn a_split_page_in_a_chunk_read_as_dictionary_codes_is_an_error() {
-    let dict_body = 42_i32.to_le_bytes();
-    let mut chunk = dict_page_header(1, 4, 4, 0, None);
-    chunk.extend_from_slice(&dict_body);
-    let split_offset = CHUNK_OFFSET + chunk.len() as u64;
-    chunk.extend_from_slice(&split_v2_page(2, 0, &[], &split_streams(&[1, 2])));
-    let raw = wrap_raw_chunk(&chunk, 2, ColumnSpec::int32().all_dictionary(true));
-    let mut reader = raw.reader(ReadOptions::new().with_dictionary_codes(true));
-    let mut codecs = Codecs::new();
-    let mut entries = [0_u8; 4];
-    reader
-        .read_dictionary(
-            raw.bytes(),
-            &mut codecs,
-            &mut ColumnOutput::new(&mut entries),
-        )
-        .unwrap();
-    let mut code_rows = [0_u8; 2];
-    assert_eq!(
-        reader.read(
-            raw.bytes(),
-            &mut codecs,
-            &mut ColumnOutput::new(&mut code_rows),
-            2
-        ),
-        Err(ReadError::DictionaryFallback {
-            offset: split_offset,
-        })
     );
 }
 

@@ -64,6 +64,8 @@ pub(super) enum DecodeError {
     },
     /// A page has nulls and the output has no validity buffer for them.
     ValidityMissing,
+    /// A 32-bit Arrow offsets buffer reached `i32::MAX` while decoding a repeated step.
+    OffsetsBeyondLimit,
 }
 
 impl From<PageError> for DecodeError {
@@ -136,6 +138,7 @@ impl DecodeError {
                 value_size_max,
             },
             Self::ValidityMissing => ReadError::ValidityMissing,
+            Self::OffsetsBeyondLimit => ReadError::OffsetsBeyondLimit,
         }
     }
 }

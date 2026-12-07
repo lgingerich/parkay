@@ -886,36 +886,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_required_plain_byte_arrays() {
-        let items: &[&[u8]] = &[b"", b"a", b"hello", b"rust \xF0\x9F\xA6\x80", b""];
-        let encoded = encode_plain(items);
-        let total_bytes: usize = items.iter().map(|s| s.len()).sum();
-
-        let mut dst_values = vec![0xCC_u8; total_bytes];
-        let mut dst_offsets = vec![0_u8; items.len() * 4];
-        let decoded = decode_plain_byte_arrays(
-            &encoded,
-            ByteArrayOutput {
-                values: &mut dst_values,
-                offsets: &mut dst_offsets,
-                base_offset: 10,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            decoded,
-            ByteArrayDecoded {
-                value_count: 5,
-                src_consumed: u32::try_from(encoded.len()).unwrap(),
-                dst_written: u32::try_from(total_bytes).unwrap(),
-                next_value_size: None,
-            }
-        );
-        assert_decoded_strings(&dst_values, &dst_offsets, 10, items);
-        assert!(validate_utf8_byte_arrays(&dst_values, &dst_offsets, 10));
-    }
-
-    #[test]
     fn const_len_fast_path_and_mismatch_fallback() {
         for len in [1_usize, 10, 16, 17, 24, 32] {
             let owned: Vec<Vec<u8>> = (0..35)

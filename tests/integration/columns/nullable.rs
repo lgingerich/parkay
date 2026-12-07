@@ -236,14 +236,14 @@ fn nullable_skipped_rows_are_left_out() {
             let mut batch = vec![0xDE_u8; 2000 * 4];
             let mut validity = vec![0xAA_u8; 2000_usize.div_ceil(8)];
             let mut output = ColumnOutput::new(&mut batch).with_validity(&mut validity);
-            let skipped_first = reader.skip(bytes, skip_first).unwrap();
+            let skipped_first = reader.skip(bytes, &mut codecs, skip_first).unwrap();
             assert_eq!(
                 (skipped_first.row_count(), skipped_first.null_count()),
                 (skip_first, 0)
             );
             let first = reader.read(bytes, &mut codecs, &mut output, read).unwrap();
             assert_eq!(first.row_count(), read);
-            let skipped_second = reader.skip(bytes, skip_second).unwrap();
+            let skipped_second = reader.skip(bytes, &mut codecs, skip_second).unwrap();
             assert_eq!(
                 (skipped_second.row_count(), skipped_second.null_count()),
                 (skip_second, 0)
@@ -269,7 +269,7 @@ fn nullable_skipped_rows_are_left_out() {
         // Skipping past the end stops at the end.
         let mut reader = ColumnReader::new();
         reader.begin(&chunk, &Limits::new(), ReadOptions::new());
-        let progress = reader.skip(bytes, 5000).unwrap();
+        let progress = reader.skip(bytes, &mut codecs, 5000).unwrap();
         assert_eq!(
             (
                 progress.row_count(),

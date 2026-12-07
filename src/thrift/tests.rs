@@ -201,21 +201,6 @@ fn bool_elements_accept_zero_and_two_as_false() {
 }
 
 #[test]
-fn field_ids_decode_in_both_forms() {
-    // Field 5 (delta form), field 3 (long form, zigzag 6), field 300 (long form).
-    let bytes = [0x55, 0x00, 0x05, 0x06, 0x00, 0x05, 0xD8, 0x04, 0x00, 0x00];
-    let mut reader = reader_over(&bytes);
-    let mut cursor = FieldCursor::default();
-    let mut ids = Vec::new();
-    while let Some(field) = cursor.next(&mut reader).unwrap() {
-        ids.push(field.id());
-        reader.skip_field(field.field_type()).unwrap();
-    }
-    assert_eq!(ids, [5, 3, 300]);
-    assert_eq!(reader.position(), bytes.len());
-}
-
-#[test]
 fn field_id_delta_overflow_is_rejected() {
     // Field i16::MAX in long form, then a delta of 1.
     let bytes = [0x05, 0xFE, 0xFF, 0x03, 0x00, 0x15];

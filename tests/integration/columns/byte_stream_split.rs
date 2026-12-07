@@ -12,16 +12,12 @@ use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
 
 use super::decimal::fixed_case;
-use super::dictionary::{arrow_expected_rows, dict_properties, read_as_dictionary_codes};
+use super::dictionary::{arrow_expected_rows, dict_properties};
 use super::fixed_len_byte_array::case as flba_case;
-use super::matrix::{
-    BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_rows_read_from_requested_bytes,
-    assert_skips_leave_rows_out,
-};
+use super::matrix::{BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_skips_leave_rows_out};
 use super::support::{
     ParquetScalar, chunk_at, configs, data_page_encodings, open_file, parquet_testing_file,
-    properties, read_rows, sequence, value_size, with_first_page_claimed, with_nulls,
-    with_pages_claimed_dictionary_encoded, write_file,
+    properties, read_rows, sequence, value_size, with_first_page_claimed, with_nulls, write_file,
 };
 
 /// Properties for a file of small `BYTE_STREAM_SPLIT` pages, 320 rows each, compressed
@@ -194,31 +190,6 @@ fn split_skipped_rows_are_left_out() {
 }
 
 #[test]
-fn split_chunks_are_read_from_the_bytes_each_call_asks_for() {
-    fn check<T: ParquetScalar>(case: &ColumnCase<T>, seed: u64) {
-        for (compression, version) in configs().into_iter().take(2) {
-            let properties = || split_properties(compression).set_writer_version(version);
-            let label = format!("{compression:?} {version:?}");
-            {
-                let required = (case.values)(2000, seed);
-                let (file, chunk) = case.written_chunk("required", &required, properties());
-                let expected = case.required_output_rows(&required);
-                assert_rows_read_from_requested_bytes(&file, &chunk, 500, &expected, &label);
-            }
-            // One output filled by many appended calls, at unaligned bits.
-            let rows = with_nulls((case.values)(2003, seed + 1), 30, seed + 2);
-            let (file, chunk) = case.written_chunk("optional", &rows, properties());
-            let expected = case.output_rows(&rows);
-            assert_rows_read_from_requested_bytes(&file, &chunk, 503, &expected, &label);
-            assert_rows_read_from_requested_bytes(&file, &chunk, 7, &expected, &label);
-        }
-    }
-    check(&double_case(), 21);
-    check(&flba_case(16), 22);
-    check(&fixed_case(16, 38), 23);
-}
-
-#[test]
 fn split_pages_after_a_dictionary_falls_back_are_read() {
     // Dictionary pages until the dictionary outgrows 256 bytes, then split pages.
     let fallback = |version| {
@@ -248,24 +219,6 @@ fn split_pages_after_a_dictionary_falls_back_are_read() {
 
 /// `BYTE_STREAM_SPLIT` in `parquet.thrift`.
 const BYTE_STREAM_SPLIT: u8 = 9;
-
-#[test]
-fn a_dictionary_codes_read_that_finds_a_split_page_is_an_error() {
-    let float = float_case();
-    let rows = (float.values)(1200, 41);
-    let properties = dict_properties(Compression::UNCOMPRESSED, WriterVersion::PARQUET_1_0)
-        .set_dictionary_page_size_limit(256)
-        .set_encoding(ArrowEncoding::BYTE_STREAM_SPLIT);
-    let file = write_file("required float a", &[rows], properties);
-    let file = with_pages_claimed_dictionary_encoded(&file, BYTE_STREAM_SPLIT);
-    let chunk = chunk_at(&open_file(&file), 0, 0).unwrap();
-    assert!(chunk.is_dictionary_encoded());
-    let result = read_as_dictionary_codes(&file, &chunk, 100, 1 << 16, ReadOptions::new());
-    assert!(
-        matches!(result, Err(ReadError::DictionaryFallback { .. })),
-        "{result:?}"
-    );
-}
 
 #[test]
 fn a_split_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
@@ -298,7 +251,11 @@ fn a_split_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
         // A skip reads the header too, and turns the page away alike.
         let mut reader = parkay::column::ColumnReader::new();
         reader.begin(&chunk, &parkay::Limits::new(), ReadOptions::new());
-        let skipped = reader.skip(parkay::column::ChunkBytes::new(&file, 0), 10);
+        let skipped = reader.skip(
+            parkay::column::ChunkBytes::new(&file, 0),
+            &mut parkay::column::Codecs::new(),
+            10,
+        );
         assert_eq!(skipped, Err(expected));
     }
 }

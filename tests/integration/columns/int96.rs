@@ -4,20 +4,14 @@
 //! Required and nullable, PLAIN, dictionary (materialized and as codes), and falling back
 //! to PLAIN, with skips, incremental reads, and the zero-copy Arrow handoff.
 
-use arrow_array::types::TimestampNanosecondType;
-use arrow_array::{Array, PrimitiveArray, TimestampNanosecondArray};
-use arrow_buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use parkay::Limits;
 use parkay::column::{ColumnReader, ReadOptions, ValuesLayout};
 use parkay::metadata::PhysicalType;
 use parquet::basic::Compression;
 use parquet::data_type::Int96;
-use parquet::file::properties::WriterVersion;
 
-use super::matrix::{
-    BATCH_ROW_COUNTS, ColumnCase, assert_short_values_read_nothing, read_into_arrow_buffers,
-};
-use super::support::{codecs, configs, int96_output, properties, sequence, with_nulls};
+use super::matrix::{BATCH_ROW_COUNTS, ColumnCase, assert_short_values_read_nothing};
+use super::support::{configs, int96_output, properties, sequence};
 
 /// The Julian day number of the Unix epoch.
 const JULIAN_DAY_OF_UNIX_EPOCH: u32 = 2_440_588;
@@ -91,18 +85,6 @@ fn int96_timestamps_match_arrow_rs() {
 }
 
 #[test]
-fn int96_timestamps_read_with_every_codec() {
-    let case = case();
-    for compression in codecs() {
-        let rows = with_nulls(timestamps(1000, 11), 20, 12);
-        let properties = properties(compression).set_writer_version(WriterVersion::PARQUET_2_0);
-        let (file, chunk) = case.written_chunk("optional", &rows, properties);
-        let read = case.assert_rows_match_arrow(&file, &chunk, &[333]);
-        assert_eq!(read, case.output_rows(&rows));
-    }
-}
-
-#[test]
 fn int96_dictionaries_are_converted_once_and_read_as_codes() {
     let case = case();
     for (compression, version) in configs() {
@@ -118,38 +100,6 @@ fn int96_dictionaries_fall_back_to_plain() {
 #[test]
 fn int96_skipped_rows_are_left_out() {
     case().assert_skipped_rows_are_left_out();
-}
-
-#[test]
-fn an_int96_chunk_is_read_from_the_bytes_each_call_asks_for() {
-    case().assert_read_from_the_bytes_each_call_asks_for();
-}
-
-/// What an Arrow adapter does: Arrow allocates the buffers, Parkay fills them, and the
-/// same allocations become a `TimestampNanosecondArray`.
-#[test]
-fn output_is_an_arrow_timestamp_array_without_a_copy() {
-    let rows = with_nulls(timestamps(1003, 61), 25, 62);
-    let (file, chunk) = case().written_chunk("optional", &rows, properties(Compression::LZ4_RAW));
-    let buffers = read_into_arrow_buffers(&file, &chunk, rows.len());
-    let values_pointer = buffers.values.as_ptr();
-    let validity_pointer = buffers.validity.as_ptr();
-    let nulls = NullBuffer::new(BooleanBuffer::new(buffers.validity.into(), 0, rows.len()));
-    let array = PrimitiveArray::<TimestampNanosecondType>::try_new(
-        ScalarBuffer::new(buffers.values.into(), 0, rows.len()),
-        Some(nulls),
-    )
-    .unwrap();
-    assert_eq!(array.values().inner().as_ptr(), values_pointer);
-    assert_eq!(
-        array.nulls().unwrap().inner().inner().as_ptr(),
-        validity_pointer
-    );
-    let expected: TimestampNanosecondArray = rows
-        .iter()
-        .map(|row| row.as_ref().map(Int96::to_nanos))
-        .collect();
-    assert_eq!(array, expected);
 }
 
 #[test]

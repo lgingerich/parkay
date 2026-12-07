@@ -1,6 +1,10 @@
 //! What a read takes and gives back: the chunk's bytes, the caller's buffers, and how
 //! far a call got.
 
+use super::chunk::repeated_definition_level;
+use crate::metadata::Node;
+use crate::types::Repetition;
+
 /// Some bytes of the file, and where in the file they start.
 ///
 /// A caller usually fetches a column chunk's whole range and passes it to every call.
@@ -30,48 +34,218 @@ impl<'a> ChunkBytes<'a> {
     }
 }
 
-/// One optional ancestor struct's validity bitmap filled in the same pass as a leaf
-/// column's definition levels when attached to [`ColumnOutput`] via
-/// [`ColumnOutput::with_ancestors`].
-///
-/// Bit `i` (LSB-first) is `1` when row `i`'s definition level is at least
-/// [`threshold`](Self::threshold), and `0` otherwise. For an optional struct group in
-/// the schema, its threshold is that group node's
-/// [`Node::definition_level_max`](crate::metadata::Node::definition_level_max) (in
-/// `1..=chunk.definition_level_max()`).
-///
-/// Each [`ColumnReader::read`](super::ColumnReader::read) call appends at the leaf
-/// [`ColumnOutput::row_count`] and accumulates [`null_count`](Self::null_count) across
-/// calls into the same batch.
-#[derive(Debug)]
-pub struct AncestorValidity<'a> {
-    pub(super) threshold: u8,
-    pub(super) bitmap: &'a mut [u8],
-    pub(super) null_count: u32,
+/// Which buffer an [`AncestorOutput`] fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AncestorBuffer {
+    /// The validity bitmap of an optional group.
+    Validity,
+    /// The 32-bit offsets of a repeated field.
+    Offsets,
 }
 
-impl<'a> AncestorValidity<'a> {
-    /// Creates an ancestor validity output for optional ancestor threshold `threshold`
-    /// (`1..=chunk.definition_level_max()`), writing into `bitmap`.
+/// Saved counts of an [`AncestorOutput`], used to resume a batch after dropping the
+/// buffer borrow to grow a [`Vec<u8>`] on [`Stopped::OutputFull`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "every field counts something, and the qualifier goes last in a name"
+)]
+pub struct AncestorState {
+    slot_count: u32,
+    null_count: u32,
+    child_count: u32,
+}
+
+impl AncestorState {
+    /// The slots written to this ancestor buffer so far.
     #[must_use]
-    pub const fn new(threshold: u8, bitmap: &'a mut [u8]) -> Self {
+    pub const fn slot_count(self) -> u32 {
+        self.slot_count
+    }
+
+    /// The null slots written to this ancestor buffer so far. Always `0` for offsets.
+    #[must_use]
+    pub const fn null_count(self) -> u32 {
+        self.null_count
+    }
+}
+
+/// The buffer one of a leaf's ancestors in the schema owns, filled in the same pass as
+/// the leaf's levels when attached to [`ColumnOutput`] via
+/// [`ColumnOutput::with_ancestors`].
+///
+/// Both constructors take the ancestor's schema [`Node`] and read its levels from it, so
+/// no level can be given for the wrong node. The reader cannot check that the node is an
+/// ancestor of the leaf being read (or the leaf itself); a node that is not gives wrong
+/// but in-bounds output. Its levels are checked against the chunk's
+/// ([`ReadError::InvalidAncestor`](crate::errors::ReadError::InvalidAncestor)).
+///
+/// - [`validity`](Self::validity): an optional group's validity bitmap, one bit a slot
+///   at the group's depth, least significant bit first. Bit `i` is `1` when slot `i`'s
+///   definition level is at least the group's
+///   [`Node::definition_level_max`](crate::metadata::Node::definition_level_max). For a
+///   column without repetition a slot is a row.
+/// - [`offsets`](Self::offsets): a repeated field's 32-bit little-endian offsets, one a
+///   slot of the depth above it, plus one. Not read yet: every column Parkay reads has
+///   no repetition, so an offsets buffer is turned away.
+///
+/// Each [`ColumnReader::read`](super::ColumnReader::read) call appends after the slots
+/// already written and accumulates [`slot_count`](Self::slot_count) and
+/// [`null_count`](Self::null_count) across calls into the same batch.
+#[derive(Debug)]
+pub struct AncestorOutput<'a> {
+    pub(super) buffer: &'a mut [u8],
+    /// The definition level at or above which a slot is valid (validity), or opens a slot
+    /// of the repeated field (offsets): the node's `definition_level_max()`.
+    pub(super) threshold: u8,
+    pub(super) kind: AncestorBuffer,
+    /// The node's depth: the repeated fields on its path, itself included. The slots a
+    /// validity buffer is indexed by are at this depth, and an offsets buffer's at the
+    /// one above. An offsets buffer for a node that is not repeated has no depth it could
+    /// be indexed by and is given 0, which no chunk accepts for offsets.
+    pub(super) depth: u8,
+    /// The definition level at which an entry opens a slot of the depth the buffer is
+    /// indexed by (`D_j`): that of the nearest repeated field there, `0` at depth 0.
+    pub(super) slot_definition_level: u8,
+    pub(super) slot_count: u32,
+    pub(super) null_count: u32,
+    /// Child slots counted so far by an offsets buffer (its trailing offset). Always `0`
+    /// for validity bitmaps.
+    pub(super) child_count: u32,
+}
+
+impl<'a> AncestorOutput<'a> {
+    /// The validity bitmap of the optional group `node`, at any depth, written into
+    /// `bitmap`.
+    #[must_use]
+    pub fn validity(node: Node<'_>, bitmap: &'a mut [u8]) -> Self {
         Self {
-            threshold,
-            bitmap,
+            buffer: bitmap,
+            threshold: node.definition_level_max(),
+            kind: AncestorBuffer::Validity,
+            depth: node.repetition_level_max(),
+            slot_definition_level: repeated_definition_level(node),
+            slot_count: 0,
             null_count: 0,
+            child_count: 0,
         }
     }
 
-    /// The definition-level threshold at or above which a row is valid for this ancestor.
+    /// The offsets of the repeated field `node`, which may be the leaf itself, written
+    /// into `offsets`.
     #[must_use]
-    pub const fn threshold(&self) -> u8 {
-        self.threshold
+    pub fn offsets(node: Node<'_>, offsets: &'a mut [u8]) -> Self {
+        let depth = if node.repetition() == Some(Repetition::Repeated) {
+            node.repetition_level_max()
+        } else {
+            0
+        };
+        Self {
+            buffer: offsets,
+            threshold: node.definition_level_max(),
+            kind: AncestorBuffer::Offsets,
+            depth,
+            // The slots of the depth above: those of the repeated field above this one.
+            slot_definition_level: node.parent().map_or(0, repeated_definition_level),
+            slot_count: 0,
+            null_count: 0,
+            child_count: 0,
+        }
     }
 
-    /// The number of null rows (`definition_level < threshold`) written so far.
+    /// A validity bitmap at depth 0 with `threshold`, for unit tests that have no schema.
+    #[cfg(test)]
+    pub(super) const fn validity_at(threshold: u8, bitmap: &'a mut [u8]) -> Self {
+        Self {
+            buffer: bitmap,
+            threshold,
+            kind: AncestorBuffer::Validity,
+            depth: 0,
+            slot_definition_level: 0,
+            slot_count: 0,
+            null_count: 0,
+            child_count: 0,
+        }
+    }
+
+    /// Whether this buffer is indexed by top-level rows (depth 0): a depth-0 validity
+    /// bitmap, or the offsets of a depth-1 repeated node.
+    pub(super) const fn is_row_indexed(&self) -> bool {
+        match self.kind {
+            AncestorBuffer::Validity => self.depth == 0,
+            AncestorBuffer::Offsets => self.depth == 1,
+        }
+    }
+
+    /// The slots written to this buffer so far: bits of a validity bitmap, or offsets
+    /// after the leading one.
+    #[must_use]
+    pub const fn slot_count(&self) -> u32 {
+        self.slot_count
+    }
+
+    /// The null slots (definition level below the node's) written so far. Always `0` for
+    /// offsets.
     #[must_use]
     pub const fn null_count(&self) -> u32 {
         self.null_count
+    }
+
+    /// Captures the counts written to this ancestor buffer so the caller can drop the
+    /// borrow, grow its backing buffer, and resume with [`with_state`](Self::with_state).
+    #[must_use]
+    pub const fn state(&self) -> AncestorState {
+        AncestorState {
+            slot_count: self.slot_count,
+            null_count: self.null_count,
+            child_count: self.child_count,
+        }
+    }
+
+    /// Restores counts captured by [`state`](Self::state) onto a grown buffer holding the
+    /// previously written bytes.
+    #[must_use]
+    pub const fn with_state(mut self, state: AncestorState) -> Self {
+        self.slot_count = state.slot_count;
+        self.null_count = state.null_count;
+        self.child_count = state.child_count;
+        self
+    }
+}
+
+/// Saved counts of a [`ColumnOutput`], used to resume a batch after dropping the buffer
+/// borrows to grow a [`Vec<u8>`] on [`Stopped::OutputFull`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutputState {
+    row_count: u32,
+    slot_count: u32,
+    null_count: u32,
+    values_size: u64,
+}
+
+impl OutputState {
+    /// Whole rows written so far.
+    #[must_use]
+    pub const fn row_count(self) -> u32 {
+        self.row_count
+    }
+
+    /// Leaf slots written so far.
+    #[must_use]
+    pub const fn slot_count(self) -> u32 {
+        self.slot_count
+    }
+
+    /// Null leaf slots written so far.
+    #[must_use]
+    pub const fn null_count(self) -> u32 {
+        self.null_count
+    }
+
+    /// Value bytes written so far.
+    #[must_use]
+    pub const fn values_size(self) -> u64 {
+        self.values_size
     }
 }
 
@@ -91,9 +265,8 @@ impl<'a> AncestorValidity<'a> {
 ///   batch holds at most `i32::MAX` bytes of string data.
 /// - Validity, when provided via [`with_validity`](Self::with_validity), is one bit per
 ///   row, least significant bit first (`1` = present, `0` = null).
-/// - Optional ancestor struct validity bitmaps, when attached via
-///   [`with_ancestors`](Self::with_ancestors), are filled in the same pass over
-///   definition levels.
+/// - Ancestors' buffers, when attached via [`with_ancestors`](Self::with_ancestors), are
+///   filled in the same pass over the levels.
 ///
 /// Each read appends after the rows already written, so one batch can be filled from
 /// several pages, calls, or column chunks.
@@ -102,20 +275,21 @@ pub struct ColumnOutput<'a, 'b> {
     pub(super) values: &'a mut [u8],
     pub(super) offsets: Option<&'a mut [u8]>,
     pub(super) validity: Option<&'a mut [u8]>,
-    pub(super) ancestors: &'a mut [AncestorValidity<'b>],
+    pub(super) ancestors: &'a mut [AncestorOutput<'b>],
     pub(super) row_count: u32,
+    pub(super) slot_count: u32,
     pub(super) null_count: u32,
     pub(super) values_size: u64,
 }
 
 impl<'a> ColumnOutput<'a, 'static> {
     /// An empty batch that writes values into `values`, with no offsets, validity, or
-    /// ancestor validity buffers.
+    /// ancestor buffers.
     ///
     /// For a variable-width (`BYTE_ARRAY`) column, attach a 32-bit offsets buffer with
     /// [`with_offsets`](Self::with_offsets). For a nullable column, attach a validity
-    /// buffer with [`with_validity`](Self::with_validity). For optional ancestor structs,
-    /// attach ancestor validity bitmaps with [`with_ancestors`](Self::with_ancestors).
+    /// buffer with [`with_validity`](Self::with_validity). For a leaf inside optional
+    /// groups, attach their validity bitmaps with [`with_ancestors`](Self::with_ancestors).
     #[must_use]
     pub const fn new(values: &'a mut [u8]) -> Self {
         Self {
@@ -124,6 +298,7 @@ impl<'a> ColumnOutput<'a, 'static> {
             validity: None,
             ancestors: &mut [],
             row_count: 0,
+            slot_count: 0,
             null_count: 0,
             values_size: 0,
         }
@@ -152,15 +327,15 @@ impl<'a, 'b> ColumnOutput<'a, 'b> {
         self
     }
 
-    /// Attaches optional ancestor struct validity outputs filled in the same pass over
-    /// definition levels as the leaf column.
+    /// Attaches the buffers of the leaf's ancestors, filled in the same pass over the
+    /// levels as the leaf.
     ///
-    /// Every entry's threshold must be in `1..=chunk.definition_level_max()`, and every
-    /// bitmap must hold `row_count() + requested_rows` bits.
+    /// Every entry's levels must be within the chunk's, and every bitmap must hold
+    /// `row_count() + requested_rows` bits.
     #[must_use]
     pub const fn with_ancestors<'c>(
         self,
-        ancestors: &'a mut [AncestorValidity<'c>],
+        ancestors: &'a mut [AncestorOutput<'c>],
     ) -> ColumnOutput<'a, 'c> {
         ColumnOutput {
             values: self.values,
@@ -168,21 +343,30 @@ impl<'a, 'b> ColumnOutput<'a, 'b> {
             validity: self.validity,
             ancestors,
             row_count: self.row_count,
+            slot_count: self.slot_count,
             null_count: self.null_count,
             values_size: self.values_size,
         }
     }
 
-    /// The attached optional ancestor validity outputs.
+    /// The attached ancestors' buffers.
     #[must_use]
-    pub const fn ancestors(&self) -> &[AncestorValidity<'b>] {
+    pub const fn ancestors(&self) -> &[AncestorOutput<'b>] {
         self.ancestors
     }
 
-    /// The number of rows written so far.
+    /// The number of whole rows written so far.
     #[must_use]
     pub const fn row_count(&self) -> u32 {
         self.row_count
+    }
+
+    /// The number of leaf slots written so far: the length of the values, the leaf
+    /// validity, and a string leaf's offsets. For a column without repetition every slot
+    /// is a row, and this is [`row_count`](Self::row_count).
+    #[must_use]
+    pub const fn slot_count(&self) -> u32 {
+        self.slot_count
     }
 
     /// The number of null rows written so far.
@@ -198,6 +382,30 @@ impl<'a, 'b> ColumnOutput<'a, 'b> {
     #[must_use]
     pub const fn values_size(&self) -> u64 {
         self.values_size
+    }
+
+    /// Captures the counts written to this batch so the caller can drop the buffer
+    /// borrows, grow a backing buffer on [`Stopped::OutputFull`], and resume with
+    /// [`with_state`](Self::with_state).
+    #[must_use]
+    pub const fn state(&self) -> OutputState {
+        OutputState {
+            row_count: self.row_count,
+            slot_count: self.slot_count,
+            null_count: self.null_count,
+            values_size: self.values_size,
+        }
+    }
+
+    /// Restores counts captured by [`state`](Self::state) onto grown buffers holding the
+    /// previously written bytes.
+    #[must_use]
+    pub const fn with_state(mut self, state: OutputState) -> Self {
+        self.row_count = state.row_count;
+        self.slot_count = state.slot_count;
+        self.null_count = state.null_count;
+        self.values_size = state.values_size;
+        self
     }
 }
 
@@ -239,6 +447,24 @@ impl Progress {
     }
 }
 
+/// Which caller buffer ran out of space on [`Stopped::OutputFull`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputBuffer {
+    /// The leaf's values buffer (`ColumnOutput::new`).
+    Values,
+    /// The leaf's 32-bit offsets buffer (`ColumnOutput::with_offsets`, for variable-width
+    /// `BYTE_ARRAY` leaves).
+    Offsets,
+    /// The leaf's validity bitmap (`ColumnOutput::with_validity`).
+    Validity,
+    /// An attached ancestor's buffer (`ColumnOutput::with_ancestors`), by its index in the
+    /// slice.
+    Ancestor {
+        /// Index of the entry in the caller's ancestor slice.
+        index: u32,
+    },
+}
+
 /// Why a call returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {
@@ -255,17 +481,19 @@ pub enum Stopped {
         /// Offset in the file of the byte after the last one needed.
         end: u64,
     },
-    /// The variable-width `values` buffer has no room for the next string bytes (or
-    /// appending them would exceed the 32-bit offset limit of `i32::MAX` bytes).
+    /// A caller buffer has no room for the next slot or string bytes.
     ///
-    /// Any rows already written in this call are kept. Flush the batch into a fresh
-    /// buffer—or grow the `values` buffer if [`ColumnOutput::values_size`] plus `needed`
-    /// stays within `i32::MAX`—and call again.
+    /// Everything already written in this call stays written. For a non-repeated column,
+    /// only [`OutputBuffer::Values`] on variable-width `BYTE_ARRAY` columns can fill:
+    /// flush the batch into a fresh buffer or grow `values` and call again. For a
+    /// repeated column, a read may stop with a row open; grow the named buffer by at
+    /// least `needed` bytes and call again with the same [`ColumnOutput`].
     OutputFull {
-        /// Value bytes needed for the unread rows remaining in the current page, always
-        /// at least the next value's byte length and at most `i32::MAX`. A
-        /// dictionary-encoded page gives only the next value's length: its rows' lengths
-        /// are found only by looking each one up.
+        /// Which buffer ran out of room.
+        buffer: OutputBuffer,
+        /// Additional bytes needed for the unread entries remaining in the current page
+        /// (an upper bound, always at least enough for the next slot or value). A
+        /// dictionary-encoded byte-array page gives only the next value's length.
         needed: u32,
     },
 }

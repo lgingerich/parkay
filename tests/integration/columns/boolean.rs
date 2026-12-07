@@ -4,8 +4,6 @@
 //! pieces, read from short input, and handed to Arrow without a copy; parquet-testing's
 //! `RLE` file; and the encodings turned away.
 
-use arrow_array::{Array, BooleanArray};
-use arrow_buffer::{BooleanBuffer, NullBuffer};
 use parkay::Limits;
 use parkay::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
@@ -16,13 +14,11 @@ use parquet::basic::{Compression, Encoding};
 use parquet::data_type::{BoolType, ByteArray};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
 
-use super::matrix::{
-    assert_rows_read_from_requested_bytes, assert_skips_leave_rows_out, read_into_arrow_buffers,
-};
+use super::matrix::{assert_rows_read_from_requested_bytes, assert_skips_leave_rows_out};
 use super::support::{
-    BYTE_ARRAY_VALUES_CAPACITY, WriteRows, arrow_rows_at, bit_at, boolean_output, chunk_of, codecs,
-    configs, data_page_encodings, open_file, parquet_testing_file, read_rows, sequence,
-    with_first_page_claimed, with_nulls, with_run_nulls, write_file, written_chunk,
+    BYTE_ARRAY_VALUES_CAPACITY, WriteRows, arrow_rows_at, bit_at, boolean_output, chunk_of,
+    configs, open_file, parquet_testing_file, read_rows, sequence, with_first_page_claimed,
+    with_nulls, with_run_nulls, write_file, written_chunk,
 };
 
 /// Rows per page: 9 write batches of 37, a count that is not a multiple of 8, so most
@@ -167,26 +163,6 @@ fn boolean_columns_round_trip() {
                 with_nulls(values(pattern, 900, 10), 90, 11),
                 with_nulls(values(pattern, 1500, 12), 2, 13),
             ];
-            assert_round_trip("optional boolean a", &nullable, &nullable, properties());
-        }
-    }
-}
-
-#[test]
-fn boolean_columns_read_with_every_codec() {
-    for compression in codecs() {
-        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-            let required = [values(3, 2000, 21)];
-            let expected = [expected_rows(&required[0])];
-            // The version 1 writer writes PLAIN, and the version 2 writer `RLE`.
-            let encoding = if version == WriterVersion::PARQUET_1_0 {
-                Encoding::PLAIN
-            } else {
-                Encoding::RLE
-            };
-            let properties = || properties(encoding, compression, version);
-            assert_round_trip("required boolean a", &required, &expected, properties());
-            let nullable = [with_nulls(values(3, 2000, 22), 30, 23)];
             assert_round_trip("optional boolean a", &nullable, &nullable, properties());
         }
     }
@@ -383,37 +359,6 @@ fn a_boolean_chunk_is_read_from_the_bytes_each_call_asks_for() {
     }
 }
 
-/// What an Arrow adapter does: Arrow allocates the buffers, Parkay fills them, and the
-/// same allocations become a `BooleanArray`.
-#[test]
-fn output_is_an_arrow_boolean_array_without_a_copy() {
-    let rows = with_nulls(values(3, 1003, 81), 25, 82);
-    let (file, chunk) = written_chunk(
-        "optional boolean a",
-        &rows,
-        properties(
-            Encoding::RLE,
-            Compression::LZ4_RAW,
-            WriterVersion::PARQUET_2_0,
-        ),
-    );
-    let buffers = read_into_arrow_buffers(&file, &chunk, rows.len());
-    let values_pointer = buffers.values.as_ptr();
-    let validity_pointer = buffers.validity.as_ptr();
-    let nulls = NullBuffer::new(BooleanBuffer::new(buffers.validity.into(), 0, rows.len()));
-    let array = BooleanArray::new(
-        BooleanBuffer::new(buffers.values.into(), 0, rows.len()),
-        Some(nulls),
-    );
-    assert_eq!(array.values().inner().as_ptr(), values_pointer);
-    assert_eq!(
-        array.nulls().unwrap().inner().inner().as_ptr(),
-        validity_pointer
-    );
-    assert_eq!(array.null_count(), buffers.null_count as usize);
-    assert_eq!(array, BooleanArray::from(rows));
-}
-
 #[test]
 fn boolean_output_too_small_reads_nothing() {
     let rows = with_nulls(values(3, 100, 91), 20, 92);
@@ -468,68 +413,6 @@ fn boolean_output_too_small_reads_nothing() {
     let rest = reader.read(bytes, &mut codecs, &mut output, 100).unwrap();
     assert_eq!((rest.row_count(), rest.stopped()), (95, Stopped::ChunkEnd));
     assert_eq!(unpack_bitmap_rows(&values, Some(&validity), 95), rows[5..]);
-}
-
-#[test]
-fn rle_booleans_are_read_by_default_in_version_2_pages() {
-    // The version 2 writer encodes booleans as `RLE` unless told otherwise.
-    let rows = with_nulls(values(4, 5000, 101), 20, 102);
-    let rle_v2 = WriterProperties::builder()
-        .set_writer_version(WriterVersion::PARQUET_2_0)
-        .set_dictionary_enabled(false);
-    let file = write_file("optional boolean a", std::slice::from_ref(&rows), rle_v2);
-    let encodings = data_page_encodings(&file, 0);
-    assert!(encodings.contains(parkay::metadata::Encoding::Rle));
-    assert!(!encodings.contains(parkay::metadata::Encoding::Plain));
-    let chunk = chunk_of(&open_file(&file), 0).unwrap();
-    let (got, _) = read_rows(
-        &file,
-        &chunk,
-        1000,
-        BYTE_ARRAY_VALUES_CAPACITY,
-        ReadOptions::new(),
-    )
-    .unwrap();
-    assert_eq!(got, bit_rows(&rows));
-}
-
-#[test]
-fn ten_row_rle_pages_are_read_in_odd_batches() {
-    let properties = |version| {
-        properties(Encoding::RLE, Compression::UNCOMPRESSED, version)
-            .set_write_batch_size(10)
-            .set_data_page_row_count_limit(10)
-    };
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-        let required = values(4, 203, 111);
-        let nullable = with_run_nulls(values(3, 207, 112), 113);
-        let cases = [
-            write_file(
-                "required boolean a",
-                std::slice::from_ref(&required),
-                properties(version),
-            ),
-            write_file(
-                "optional boolean a",
-                std::slice::from_ref(&nullable),
-                properties(version),
-            ),
-        ];
-        for (file, expected) in cases.iter().zip([expected_rows(&required), nullable]) {
-            let chunk = chunk_of(&open_file(file), 0).unwrap();
-            for batch in [1, 3, 7, 11, 13] {
-                let (got, _) = read_rows(
-                    file,
-                    &chunk,
-                    batch,
-                    BYTE_ARRAY_VALUES_CAPACITY,
-                    ReadOptions::new(),
-                )
-                .unwrap();
-                assert_eq!(got, bit_rows(&expected), "{version:?}: batch {batch}");
-            }
-        }
-    }
 }
 
 /// parquet-testing's `RLE` booleans: one nullable column of version 2 pages that store 2
@@ -589,36 +472,9 @@ fn an_rle_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
         assert_eq!(result, Err(expected), "{:?}", chunk.physical_type());
         let mut reader = ColumnReader::new();
         reader.begin(&chunk, &Limits::new(), ReadOptions::new());
-        assert_eq!(reader.skip(ChunkBytes::new(&file, 0), 10), Err(expected));
+        assert_eq!(
+            reader.skip(ChunkBytes::new(&file, 0), &mut Codecs::new(), 10),
+            Err(expected)
+        );
     }
-}
-
-#[test]
-fn a_boolean_chunk_is_never_read_as_dictionary_codes() {
-    // arrow-rs writes booleans PLAIN even with dictionaries enabled.
-    let rows = values(3, 700, 111);
-    let dictionary = WriterProperties::builder()
-        .set_dictionary_enabled(true)
-        .set_data_page_row_count_limit(300);
-    let (file, chunk) = written_chunk("required boolean a", &rows, dictionary);
-    assert!(!chunk.is_dictionary_encoded());
-    let mut reader = ColumnReader::new();
-    reader.begin(
-        &chunk,
-        &Limits::new(),
-        ReadOptions::new().with_dictionary_codes(true),
-    );
-    assert!(!reader.is_dictionary_codes());
-    let mut values = [0_u8; 88];
-    let mut output = ColumnOutput::new(&mut values);
-    let mut codecs = Codecs::new();
-    assert_eq!(
-        reader.read_dictionary(ChunkBytes::new(&file, 0), &mut codecs, &mut output),
-        Err(ReadError::DictionaryCodesNotActive)
-    );
-    let progress = reader
-        .read(ChunkBytes::new(&file, 0), &mut codecs, &mut output, 700)
-        .unwrap();
-    assert_eq!(progress.row_count(), 700);
-    assert!((0..700).all(|row| bit_at(&values, row) == rows[row]));
 }

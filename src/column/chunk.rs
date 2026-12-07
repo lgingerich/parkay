@@ -9,7 +9,7 @@ use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_FOUR};
 use crate::errors::{ChunkError, Unsupported};
 use crate::metadata::{Encodings, Location, Node};
 use crate::page::Codec;
-use crate::types::{LogicalType, PhysicalType};
+use crate::types::{LogicalType, PhysicalType, Repetition};
 
 /// What a read writes for a chunk's values: the stored form as it is, or a conversion of
 /// it. Kept private to `chunk.rs`; downstream code uses [`ChunkPlan`]'s `stored_form` and
@@ -68,8 +68,14 @@ pub(super) struct ChunkPlan {
     /// `FIXED_LEN_BYTE_ARRAY(4)`.
     pub(super) type_encodings: TypeEncodings,
     /// Maximum definition level (`0` for required or dictionary pages, `1` for flat
-    /// optional, `>= 2` inside optional structs).
+    /// optional, `>= 2` inside optional structs or under a repeated field).
     pub(super) definition_level_max: u8,
+    /// Maximum repetition level, `R`: the repeated fields on the leaf's path, the leaf
+    /// included. `0` for a column without repetition and for dictionary pages.
+    pub(super) repetition_level_max: u8,
+    /// The definition level at which an entry opens a leaf slot, `D_R`: that of the
+    /// leaf's innermost repeated field, the leaf included. `0` when `R` is.
+    pub(super) leaf_slot_definition_level: u8,
     /// How the chunk's pages are compressed, or `None` when they are stored as they are.
     pub(super) codec: Option<Codec>,
 }
@@ -78,6 +84,21 @@ impl ChunkPlan {
     /// Whether the chunk has definition levels (`definition_level_max > 0`).
     pub(super) const fn nullable(self) -> bool {
         self.definition_level_max > 0
+    }
+
+    /// Whether the leaf itself can hold null slots (`definition_level_max > D_R`).
+    ///
+    /// For a column without repetition `D_R == 0`, so this matches [`Self::nullable`].
+    /// For a repeated column whose leaf element is required (e.g. `list<required int32>`
+    /// or a bare `repeated int32`), every leaf slot is non-null even though the page has
+    /// definition levels.
+    pub(super) const fn leaf_nullable(self) -> bool {
+        self.definition_level_max > self.leaf_slot_definition_level
+    }
+
+    /// Whether the chunk has repetition levels (`repetition_level_max > 0`).
+    pub(super) const fn repeated(self) -> bool {
+        self.repetition_level_max > 0
     }
 
     /// How the slots take up the values buffer, which decides the part of it each decode
@@ -114,6 +135,8 @@ impl ChunkPlan {
         Self {
             codes: None,
             definition_level_max: 0,
+            repetition_level_max: 0,
+            leaf_slot_definition_level: 0,
             ..self
         }
     }
@@ -186,6 +209,8 @@ pub struct Chunk {
     physical_type: PhysicalType,
     value_form: ValueForm,
     definition_level_max: u8,
+    repetition_level_max: u8,
+    leaf_slot_definition_level: u8,
     all_dictionary: bool,
     codec: Option<Codec>,
 }
@@ -207,9 +232,6 @@ impl Chunk {
         let Some(physical_type) = column.physical_type() else {
             return Err(ChunkError::NotAColumn);
         };
-        if column.repetition_level_max() > 0 {
-            return Err(ChunkError::Unsupported(Unsupported::Nested));
-        }
         let value_form = value_form(column, physical_type)?;
         let codec = Codec::of(location.codec())
             .map_err(|codec| ChunkError::Unsupported(Unsupported::Codec(codec)))?;
@@ -227,6 +249,8 @@ impl Chunk {
             physical_type,
             value_form,
             definition_level_max: column.definition_level_max(),
+            repetition_level_max: column.repetition_level_max(),
+            leaf_slot_definition_level: repeated_definition_level(column),
             all_dictionary,
             codec,
         })
@@ -240,6 +264,8 @@ impl Chunk {
             codes: None,
             type_encodings: self.type_encodings(),
             definition_level_max: self.definition_level_max,
+            repetition_level_max: self.repetition_level_max,
+            leaf_slot_definition_level: self.leaf_slot_definition_level,
             codec: self.codec,
         }
     }
@@ -299,6 +325,13 @@ impl Chunk {
         self.definition_level_max
     }
 
+    /// The column's maximum repetition level: the number of repeated fields on its path,
+    /// itself included. `0` for a column without repetition.
+    #[must_use]
+    pub const fn repetition_level_max(&self) -> u8 {
+        self.repetition_level_max
+    }
+
     /// Whether the footer's `encoding_stats` prove every data page in this chunk is
     /// dictionary-encoded.
     ///
@@ -312,6 +345,21 @@ impl Chunk {
     pub const fn is_dictionary_encoded(&self) -> bool {
         self.all_dictionary
     }
+}
+
+/// The definition level of the nearest repeated field at or above `node`, `node`
+/// included, or `0` when no field on its path is repeated: the level at which an entry
+/// opens a slot at `node`'s depth (`D_j` for `j = node.repetition_level_max()`).
+pub(super) fn repeated_definition_level(node: Node<'_>) -> u8 {
+    let mut current = Some(node);
+    // Bounded: a parent's index is below its child's, so the walk ends at the root.
+    while let Some(field) = current {
+        if field.repetition() == Some(Repetition::Repeated) {
+            return field.definition_level_max();
+        }
+        current = field.parent();
+    }
+    0
 }
 
 /// How the leaf `column`, of `physical_type`, stores its values, and what a read writes
@@ -378,6 +426,7 @@ fn decimal_output(column: Node<'_>) -> Result<Option<(LogicalType, DecimalWidth)
 mod tests {
     use super::*;
     use crate::Limits;
+    use crate::column::output::{AncestorBuffer, AncestorOutput};
     use crate::encoding::WIDTH_TWELVE;
     use crate::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
     use crate::thrift::ElementType;
@@ -537,6 +586,128 @@ mod tests {
                 "{type_code} {precision:?}"
             );
         }
+    }
+
+    /// A schema of an optional `INT32` beside an optional group holding a list of
+    /// optional structs, each with a repeated `INT32` and an optional `INT32`:
+    ///
+    /// ```text
+    /// 0 schema
+    /// 1   optional int32 flat                  D 1, R 0
+    /// 2   optional group outer                 D 1, R 0
+    /// 3     repeated group list                D 2, R 1
+    /// 4       optional group element           D 3, R 1
+    /// 5         repeated int32 values          D 4, R 2
+    /// 6         optional int32 item            D 4, R 1
+    /// ```
+    fn nested_schema_file() -> Vec<u8> {
+        let element = |repetition: i32, name: &[u8], children: Option<i32>| {
+            let mut fields = Vec::new();
+            if children.is_none() {
+                fields.push((1, Value::I32(1))); // INT32
+            }
+            fields.push((3, Value::I32(repetition)));
+            fields.push((4, Value::Binary(name.to_vec())));
+            fields.extend(children.map(|count| (5, Value::I32(count))));
+            Value::Struct(fields)
+        };
+        let (optional, repeated) = (1, 2);
+        let root = Value::Struct(vec![
+            (4, Value::Binary(b"schema".to_vec())),
+            (5, Value::I32(2)),
+        ]);
+        let schema = vec![
+            root,
+            element(optional, b"flat", None),
+            element(optional, b"outer", Some(1)),
+            element(repeated, b"list", Some(1)),
+            element(optional, b"element", Some(2)),
+            element(repeated, b"values", None),
+            element(optional, b"item", None),
+        ];
+        let footer = encoded(&Value::Struct(vec![
+            (1, Value::I32(2)),
+            (2, Value::List(ElementType::Struct, schema)),
+            (3, Value::I64(0)),
+            (4, Value::List(ElementType::Struct, Vec::new())),
+        ]));
+        let mut file = Vec::new();
+        file.extend_from_slice(b"PAR1");
+        file.extend_from_slice(&footer);
+        file.extend_from_slice(&u32::try_from(footer.len()).unwrap().to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    }
+
+    #[test]
+    fn a_slot_opens_at_the_definition_level_of_the_innermost_repeated_field() {
+        let file = nested_schema_file();
+        let Opened::File { schema, .. } =
+            open(&file, file.len() as u64, &Limits::new(), None).unwrap()
+        else {
+            panic!("the whole file was given");
+        };
+        let schema = schema.unwrap();
+        let node = |index| schema.node(index).unwrap();
+        // The leaf's own repetition counts: `values` is its innermost repeated field.
+        let levels: Vec<(u8, u8, u8)> = (0..7)
+            .map(|index| {
+                let field = node(index);
+                (
+                    field.definition_level_max(),
+                    field.repetition_level_max(),
+                    repeated_definition_level(field),
+                )
+            })
+            .collect();
+        assert_eq!(
+            levels,
+            [
+                (0, 0, 0),
+                (1, 0, 0),
+                (1, 0, 0),
+                (2, 1, 2),
+                (3, 1, 2),
+                (4, 2, 4),
+                (4, 1, 2)
+            ]
+        );
+
+        // A validity buffer's slots are at its group's depth; an offsets buffer's at the
+        // depth above its repeated field, opened by the repeated field above that.
+        let mut buffer = [0_u8; 4];
+        let outer = AncestorOutput::validity(node(2), &mut buffer);
+        assert_eq!(
+            (outer.threshold, outer.depth, outer.slot_definition_level),
+            (1, 0, 0)
+        );
+        let element = AncestorOutput::validity(node(4), &mut buffer);
+        assert_eq!(
+            (
+                element.threshold,
+                element.depth,
+                element.slot_definition_level
+            ),
+            (3, 1, 2)
+        );
+        let list = AncestorOutput::offsets(node(3), &mut buffer);
+        assert_eq!(
+            (list.threshold, list.depth, list.slot_definition_level),
+            (2, 1, 0)
+        );
+        let values = AncestorOutput::offsets(node(5), &mut buffer);
+        assert_eq!(
+            (values.threshold, values.depth, values.slot_definition_level),
+            (4, 2, 2)
+        );
+        // A field that is not repeated has no depth offsets are indexed by.
+        let not_repeated = AncestorOutput::offsets(node(4), &mut buffer);
+        assert_eq!(not_repeated.depth, 0);
+        assert_eq!(not_repeated.kind, AncestorBuffer::Offsets);
+        assert_eq!(
+            (not_repeated.slot_count(), not_repeated.null_count()),
+            (0, 0)
+        );
     }
 
     #[test]

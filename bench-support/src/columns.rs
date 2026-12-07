@@ -261,6 +261,7 @@ pub fn column_fixtures() -> Vec<ColumnFixture> {
     .chain(alp_column_fixtures())
     .chain(delta_length_byte_array_column_fixtures())
     .chain(delta_byte_array_column_fixtures())
+    .chain(repeated_column_fixtures())
     .collect()
 }
 
@@ -2011,4 +2012,268 @@ fn alp_double_values(exception_every: usize) -> Vec<f64> {
             }
         })
         .collect()
+}
+
+/// Repeated-column benchmark entries (Step 4b), each decoding [`VALUES_SIZE`] bytes of
+/// leaf values across [`ROW_GROUP_COUNT`] row groups.
+fn repeated_column_fixtures() -> [ColumnFixture; 6] {
+    const LIST_OPT_I32: &str = "message m { optional group items (LIST) { repeated group list { optional int32 element; } } }";
+    const LIST_REQ_I32: &str = "message m { optional group items (LIST) { repeated group list { required int32 element; } } }";
+    const LIST_OPT_STR: &str = "message m { optional group items (LIST) { repeated group list { optional binary element (UTF8); } } }";
+    const LIST_LIST_I32: &str = "message m { optional group outer (LIST) { repeated group list { \
+        optional group inner (LIST) { repeated group list { optional int32 element; } } } } }";
+
+    [
+        fixture(
+            "list_int32_short",
+            FixtureCodec::Uncompressed,
+            false,
+            || write_list_int32_short(LIST_OPT_I32, properties()),
+        ),
+        fixture("list_int32_long", FixtureCodec::Uncompressed, false, || {
+            write_list_int32_long(LIST_REQ_I32, properties())
+        }),
+        fixture(
+            "list_int32_null_runs",
+            FixtureCodec::Uncompressed,
+            false,
+            || write_list_int32_null_runs(LIST_OPT_I32, properties()),
+        ),
+        fixture(
+            "list_byte_array_short",
+            FixtureCodec::Uncompressed,
+            false,
+            || write_list_byte_array_short(LIST_OPT_STR, properties()),
+        ),
+        fixture("list_list_int32", FixtureCodec::Uncompressed, false, || {
+            write_list_list_int32(LIST_LIST_I32, properties())
+        }),
+        fixture(
+            "list_int32_short_v2_lz4_raw",
+            FixtureCodec::Lz4Raw,
+            false,
+            || {
+                write_list_int32_short(
+                    LIST_OPT_I32,
+                    properties()
+                        .set_writer_version(WriterVersion::PARQUET_2_0)
+                        .set_compression(Compression::LZ4_RAW),
+                )
+            },
+        ),
+    ]
+}
+
+#[expect(clippy::expect_used, reason = "benchmark fixture writer")]
+fn write_repeated_with_schema<T: DataType>(
+    schema_text: &str,
+    values: &[T::T],
+    def_levels: &[i16],
+    rep_levels: &[i16],
+    props: WriterPropertiesBuilder,
+) -> Vec<u8> {
+    let schema = Arc::new(parse_message_type(schema_text).expect("valid fixture schema"));
+    let mut file = Vec::new();
+    let mut writer =
+        SerializedFileWriter::new(&mut file, schema, Arc::new(props.build())).expect("writer");
+    let total_entries = rep_levels.len();
+    // Split on row boundaries (`rep == 0`) across `ROW_GROUP_COUNT` row groups.
+    let target_per_rg = total_entries.div_ceil(ROW_GROUP_COUNT);
+    let mut entry_start = 0_usize;
+    let mut val_start = 0_usize;
+    let def_max = def_levels.iter().copied().max().unwrap_or(0);
+    for rg in 0..ROW_GROUP_COUNT {
+        let mut entry_end = if rg + 1 == ROW_GROUP_COUNT {
+            total_entries
+        } else {
+            (entry_start + target_per_rg).min(total_entries)
+        };
+        while entry_end < total_entries && rep_levels[entry_end] != 0 {
+            entry_end += 1;
+        }
+        if entry_start >= entry_end {
+            break;
+        }
+        let val_count = def_levels[entry_start..entry_end]
+            .iter()
+            .filter(|&&d| d == def_max)
+            .count();
+        let mut row_group = writer.next_row_group().expect("row group");
+        let mut col = row_group
+            .next_column()
+            .expect("next column")
+            .expect("column");
+        col.typed::<T>()
+            .write_batch(
+                &values[val_start..val_start + val_count],
+                Some(&def_levels[entry_start..entry_end]),
+                Some(&rep_levels[entry_start..entry_end]),
+            )
+            .expect("write batch");
+        col.close().expect("close column");
+        row_group.close().expect("close row group");
+        entry_start = entry_end;
+        val_start += val_count;
+    }
+    writer.close().expect("close writer");
+    file
+}
+
+fn write_list_int32_short(schema: &str, props: WriterPropertiesBuilder) -> Vec<u8> {
+    let target_slots = VALUES_SIZE / 4;
+    let mut reps = Vec::with_capacity(target_slots + target_slots / 4);
+    let mut defs = Vec::with_capacity(target_slots + target_slots / 4);
+    let mut vals = Vec::with_capacity(target_slots);
+    let mut slots = 0_usize;
+    let mut rng = lcg_sequence(usize::MAX, 0x4B01_1234_5678_9ABC);
+    while slots < target_slots {
+        let r = rng.next().unwrap_or(0);
+        match r % 10 {
+            0 => {
+                reps.push(0);
+                defs.push(0);
+            }
+            1 => {
+                reps.push(0);
+                defs.push(1);
+            }
+            _ => {
+                let len = usize::try_from((r >> 4) % 7 + 1)
+                    .unwrap_or(1)
+                    .min(target_slots - slots);
+                for i in 0..len {
+                    reps.push(i16::from(i != 0));
+                    let v = rng.next().unwrap_or(0);
+                    if v.is_multiple_of(10) {
+                        defs.push(2);
+                    } else {
+                        defs.push(3);
+                        vals.push(i32::try_from(v & 0x7FFF_FFFF).unwrap_or(0));
+                    }
+                    slots += 1;
+                }
+            }
+        }
+    }
+    write_repeated_with_schema::<Int32Type>(schema, &vals, &defs, &reps, props)
+}
+
+fn write_list_int32_long(schema: &str, props: WriterPropertiesBuilder) -> Vec<u8> {
+    let target_slots = VALUES_SIZE / 4;
+    let list_len = 256_usize;
+    let mut reps = Vec::with_capacity(target_slots);
+    let defs = vec![2_i16; target_slots];
+    let vals: Vec<i32> = lcg_sequence(target_slots, 0x4B02_1234_5678_9ABC)
+        .map(|w| i32::try_from(w & 0x7FFF_FFFF).unwrap_or(0))
+        .collect();
+    for i in 0..target_slots {
+        reps.push(i16::from(i % list_len != 0));
+    }
+    write_repeated_with_schema::<Int32Type>(schema, &vals, &defs, &reps, props)
+}
+
+fn write_list_int32_null_runs(schema: &str, props: WriterPropertiesBuilder) -> Vec<u8> {
+    let target_entries = VALUES_SIZE / 4;
+    let mut reps = Vec::with_capacity(target_entries);
+    let mut defs = Vec::with_capacity(target_entries);
+    let mut vals = Vec::new();
+    let mut rng = lcg_sequence(usize::MAX, 0x4B03_1234_5678_9ABC);
+    while reps.len() < target_entries {
+        let r = rng.next().unwrap_or(0);
+        let rem = target_entries - reps.len();
+        match r % 10 {
+            0..=4 => {
+                let run = 64_usize.min(rem);
+                reps.extend(std::iter::repeat_n(0_i16, run));
+                defs.extend(std::iter::repeat_n(0_i16, run));
+            }
+            5..=8 => {
+                let run = 64_usize.min(rem);
+                reps.extend(std::iter::repeat_n(0_i16, run));
+                defs.extend(std::iter::repeat_n(1_i16, run));
+            }
+            _ => {
+                let len = 4_usize.min(rem);
+                for i in 0..len {
+                    reps.push(i16::from(i != 0));
+                    defs.push(3);
+                    vals.push(i32::try_from(rng.next().unwrap_or(0) & 0x7FFF_FFFF).unwrap_or(0));
+                }
+            }
+        }
+    }
+    write_repeated_with_schema::<Int32Type>(schema, &vals, &defs, &reps, props)
+}
+
+fn write_list_byte_array_short(schema: &str, props: WriterPropertiesBuilder) -> Vec<u8> {
+    let mut reps = Vec::new();
+    let mut defs = Vec::new();
+    let mut vals = Vec::new();
+    let mut bytes_written = 0_usize;
+    let mut rng = lcg_sequence(usize::MAX, 0x4B04_1234_5678_9ABC);
+    while bytes_written < VALUES_SIZE {
+        let r = rng.next().unwrap_or(0);
+        match r % 10 {
+            0 => {
+                reps.push(0);
+                defs.push(0);
+            }
+            1 => {
+                reps.push(0);
+                defs.push(1);
+            }
+            _ => {
+                let len = usize::try_from((r >> 4) % 6 + 1).unwrap_or(1);
+                for i in 0..len {
+                    reps.push(i16::from(i != 0));
+                    let v = rng.next().unwrap_or(0);
+                    if v.is_multiple_of(10) {
+                        defs.push(2);
+                    } else {
+                        defs.push(3);
+                        let slen = usize::try_from((v >> 8) % 13 + 4).unwrap_or(4);
+                        let s = vec![b'a' + u8::try_from(v % 26).unwrap_or(0); slen];
+                        bytes_written += slen;
+                        vals.push(ByteArray::from(s));
+                    }
+                }
+            }
+        }
+    }
+    write_repeated_with_schema::<ByteArrayType>(schema, &vals, &defs, &reps, props)
+}
+
+fn write_list_list_int32(schema: &str, props: WriterPropertiesBuilder) -> Vec<u8> {
+    let target_slots = VALUES_SIZE / 4;
+    let mut reps = Vec::with_capacity(target_slots + target_slots / 4);
+    let mut defs = Vec::with_capacity(target_slots + target_slots / 4);
+    let mut vals = Vec::with_capacity(target_slots);
+    let mut slots = 0_usize;
+    let mut rng = lcg_sequence(usize::MAX, 0x4B05_1234_5678_9ABC);
+    while slots < target_slots {
+        let r = rng.next().unwrap_or(0);
+        let outer_len = usize::try_from((r >> 4) % 4 + 1).unwrap_or(1);
+        for o in 0..outer_len {
+            if slots >= target_slots {
+                break;
+            }
+            let inner_len = usize::try_from((rng.next().unwrap_or(0) >> 4) % 4 + 1)
+                .unwrap_or(1)
+                .min(target_slots - slots);
+            for i in 0..inner_len {
+                let rep = if o == 0 && i == 0 {
+                    0
+                } else if i == 0 {
+                    1
+                } else {
+                    2
+                };
+                reps.push(rep);
+                defs.push(5);
+                vals.push(i32::try_from(rng.next().unwrap_or(0) & 0x7FFF_FFFF).unwrap_or(0));
+                slots += 1;
+            }
+        }
+    }
+    write_repeated_with_schema::<Int32Type>(schema, &vals, &defs, &reps, props)
 }

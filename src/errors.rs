@@ -682,8 +682,6 @@ const _: () = assert!(size_of::<AlpError>() <= 16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unsupported {
-    /// A column inside a repeated group.
-    Nested,
     /// A physical type.
     PhysicalType(PhysicalType),
     /// A logical type of a physical type that is read, whose values need a conversion
@@ -700,7 +698,6 @@ pub enum Unsupported {
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Nested => f.write_str("a nested column"),
             Self::PhysicalType(physical_type) => write!(f, "the physical type {physical_type:?}"),
             Self::LogicalType(logical_type) => write!(f, "the logical type {logical_type:?}"),
             Self::Codec(codec) => write!(f, "the codec {codec:?}"),
@@ -929,6 +926,10 @@ pub enum ReadError {
         /// Value bytes the output holds.
         values_size: u64,
     },
+    /// A 32-bit Arrow offsets buffer reached `i32::MAX` (an ancestor list's child count,
+    /// or a repeated variable-width column's value bytes inside an open row).
+    #[error("a 32-bit offsets buffer reached the {} limit", i32::MAX)]
+    OffsetsBeyondLimit,
     /// The output's offsets buffer cannot hold the rows asked for.
     #[error("the offsets buffer holds {found} bytes, and the rows asked for need {needed}")]
     OffsetsTooSmall {
@@ -951,36 +952,36 @@ pub enum ReadError {
         /// Bytes the validity buffer holds.
         found: u64,
     },
-    /// An [`AncestorValidity`](crate::column::AncestorValidity) bitmap cannot hold the
-    /// rows asked for.
-    #[error(
-        "ancestor validity buffer {index} (threshold {threshold}) holds {found} bytes, \
-         and the rows asked for need {needed}"
-    )]
-    AncestorValidityTooSmall {
-        /// Index of the invalid entry in the caller's ancestor slice, which has no bound.
+    /// An [`AncestorOutput`](crate::column::AncestorOutput) buffer indexed by rows cannot
+    /// hold the rows asked for.
+    #[error("ancestor buffer {index} holds {found} bytes, and the rows asked for need {needed}")]
+    AncestorTooSmall {
+        /// Index of the entry in the caller's ancestor slice, which has no bound.
         index: u64,
-        /// The ancestor entry's definition-level threshold.
-        threshold: u8,
-        /// Bytes the bitmap must hold for the rows already in it and the rows asked for
-        /// (`rows.div_ceil(8)`).
+        /// Bytes the buffer must hold for the rows already in it and the rows asked for
+        /// (`rows.div_ceil(8)` for a bitmap).
         needed: u64,
-        /// Bytes the bitmap holds.
+        /// Bytes the buffer holds.
         found: u64,
     },
-    /// An [`AncestorValidity`](crate::column::AncestorValidity) threshold is `0` or
-    /// exceeds the chunk's maximum definition level.
+    /// An [`AncestorOutput`](crate::column::AncestorOutput)'s levels are outside the
+    /// chunk's: its node's depth is above the chunk's
+    /// [`repetition_level_max`](crate::column::Chunk::repetition_level_max) (or, for
+    /// offsets, is not that of a repeated field at all), or its threshold is `0` or above
+    /// the chunk's [`definition_level_max`](crate::column::Chunk::definition_level_max).
+    /// The node is not an ancestor of the column read.
     #[error(
-        "ancestor validity entry {index} has threshold {threshold}, invalid for definition \
-         level maximum {max}"
+        "ancestor buffer {index} (depth {depth}, threshold {threshold}) is outside the \
+         column chunk's levels"
     )]
-    InvalidAncestorThreshold {
-        /// Index of the invalid entry in the caller's ancestor slice, which has no bound.
+    InvalidAncestor {
+        /// Index of the entry in the caller's ancestor slice, which has no bound.
         index: u64,
-        /// The invalid threshold supplied by the caller.
+        /// The repeated fields on the node's path, itself included; `0` for an offsets
+        /// buffer of a node that is not repeated.
+        depth: u8,
+        /// The node's definition level.
         threshold: u8,
-        /// The chunk's maximum definition level.
-        max: u8,
     },
     /// [`ColumnReader::read_dictionary`](crate::column::ColumnReader::read_dictionary) was
     /// called on a chunk that is not being read as dictionary codes.

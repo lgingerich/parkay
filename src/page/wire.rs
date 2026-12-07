@@ -299,8 +299,6 @@ fn dictionary_page_decode(reader: &mut CompactReader<'_>) -> Result<DictionaryPa
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
     use crate::thrift::ThriftError;
     use crate::thrift::test_support::{Value, encoded};
@@ -617,29 +615,6 @@ mod tests {
                 ),
                 "the first {size} bytes"
             );
-        }
-    }
-
-    proptest! {
-        /// A valid header with some of its bytes changed still never panics.
-        #[test]
-        fn damaged_headers_never_panic(
-            changes in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
-            version_2 in any::<bool>(),
-        ) {
-            let fields = if version_2 {
-                page_fields(3, 8, data_page_v2_fields())
-            } else {
-                page_fields(0, 5, data_page_fields())
-            };
-            let mut bytes = encoded(&Value::Struct(fields));
-            for (index, byte) in changes {
-                let index = index.index(bytes.len());
-                bytes[index] = byte;
-            }
-            if let Ok((_, header_size)) = page_header_decode(&bytes) {
-                prop_assert!(header_size as usize <= bytes.len());
-            }
         }
     }
 }

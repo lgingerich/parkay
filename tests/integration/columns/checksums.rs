@@ -93,7 +93,7 @@ fn skipping_a_corrupt_checksum_page_reads_the_valid_sibling_page() {
     // Skipping only part of the corrupt page of `a` still catches the bad CRC when
     // reading the rest of that page.
     reader.begin(&col_a, &Limits::new(), ReadOptions::new());
-    let partial = reader.skip(bytes, 1000).unwrap();
+    let partial = reader.skip(bytes, &mut codecs, 1000).unwrap();
     assert_eq!(
         (partial.row_count(), partial.stopped()),
         (1000, Stopped::Done)
@@ -111,7 +111,7 @@ fn skipping_a_corrupt_checksum_page_reads_the_valid_sibling_page() {
     // Skipping the whole corrupt page of `a` and reading the valid second page succeeds
     // with checksum verification still enabled.
     reader.begin(&col_a, &Limits::new(), ReadOptions::new());
-    let skip_a = reader.skip(bytes, PAGE_ROWS).unwrap();
+    let skip_a = reader.skip(bytes, &mut codecs, PAGE_ROWS).unwrap();
     assert_eq!(
         (skip_a.row_count(), skip_a.stopped()),
         (PAGE_ROWS, Stopped::Done)
@@ -139,7 +139,7 @@ fn skipping_a_corrupt_checksum_page_reads_the_valid_sibling_page() {
         (PAGE_ROWS, Stopped::Done)
     );
     assert_eq!(head, b_all[..PAGE_ROWS as usize * 4]);
-    let skip_b = reader.skip(bytes, u32::MAX).unwrap();
+    let skip_b = reader.skip(bytes, &mut codecs, u32::MAX).unwrap();
     assert_eq!(
         (skip_b.row_count(), skip_b.stopped()),
         (PAGE_ROWS, Stopped::ChunkEnd)

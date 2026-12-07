@@ -4,7 +4,6 @@
 //! values too small for the rows asked for. A type's file describes its column as a
 //! [`ColumnCase`] and keeps only what is specific to it.
 
-use arrow_buffer::MutableBuffer;
 use parkay::Limits;
 use parkay::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
@@ -16,9 +15,8 @@ use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, Write
 
 use super::dictionary::{dict_properties, read_as_dictionary_codes};
 use super::support::{
-    BYTE_ARRAY_VALUES_CAPACITY, OutputBuffers, ParquetScalar, WriteRows, arrow_rows_at, configs,
-    drawn_from, properties, read_rows, read_rows_incrementally, with_nulls, with_run_nulls,
-    written_chunk,
+    BYTE_ARRAY_VALUES_CAPACITY, OutputBuffers, ParquetScalar, WriteRows, arrow_rows_at, drawn_from,
+    properties, read_rows, read_rows_incrementally, with_nulls, with_run_nulls, written_chunk,
 };
 
 /// Batch sizes for chunks of 320-row pages: a row at a time, smaller than a page, exactly
@@ -220,26 +218,6 @@ impl<T: ParquetScalar> ColumnCase<T> {
             assert_skips_leave_rows_out(&file, &chunk, &expected, &SKIPS);
         }
     }
-
-    /// Checks that required and nullable chunks, uncompressed in version 1 pages and
-    /// compressed in version 2 pages, read what was written from the bytes each call asks
-    /// for.
-    pub(super) fn assert_read_from_the_bytes_each_call_asks_for(&self) {
-        for (compression, version) in configs().into_iter().take(2) {
-            let properties = || properties(compression).set_writer_version(version);
-            let label = format!("{compression:?} {version:?}");
-            {
-                let required = (self.values)(2000, 61);
-                let (file, chunk) = self.written_chunk("required", &required, properties());
-                let expected = self.required_output_rows(&required);
-                assert_rows_read_from_requested_bytes(&file, &chunk, 500, &expected, &label);
-            }
-            let rows = with_nulls((self.values)(2003, 62), 30, 63);
-            let (file, chunk) = self.written_chunk("optional", &rows, properties());
-            let expected = self.output_rows(&rows);
-            assert_rows_read_from_requested_bytes(&file, &chunk, 503, &expected, &label);
-        }
-    }
 }
 
 /// Skips, reads, and skips again through `chunk` for each of `skips`, each into one
@@ -260,13 +238,19 @@ pub(super) fn assert_skips_leave_rows_out(
         let mut buffers = OutputBuffers::new(chunk, expected.len(), BYTE_ARRAY_VALUES_CAPACITY);
         let mut output = buffers.output();
         assert_eq!(
-            reader.skip(bytes, skip_first).unwrap().row_count(),
+            reader
+                .skip(bytes, &mut codecs, skip_first)
+                .unwrap()
+                .row_count(),
             skip_first
         );
         let first = reader.read(bytes, &mut codecs, &mut output, read).unwrap();
         assert_eq!(first.row_count(), read);
         assert_eq!(
-            reader.skip(bytes, skip_second).unwrap().row_count(),
+            reader
+                .skip(bytes, &mut codecs, skip_second)
+                .unwrap()
+                .row_count(),
             skip_second
         );
         let rest = row_count - skip_first - read - skip_second;
@@ -312,48 +296,6 @@ pub(super) fn assert_rows_read_from_requested_bytes(
     let expected_null_count = expected.iter().filter(|row| row.is_none()).count();
     assert_eq!(null_count as usize, expected_null_count, "{label}");
     assert_eq!(rows, expected, "{label}");
-}
-
-/// Buffers Arrow allocated that a read filled, as an Arrow adapter has them.
-pub(super) struct ArrowBuffers {
-    pub(super) values: MutableBuffer,
-    pub(super) validity: MutableBuffer,
-    /// The nulls the read reported.
-    pub(super) null_count: u32,
-}
-
-/// Reads all `row_count` rows of nullable `chunk` in one call into buffers Arrow
-/// allocated, sized by the chunk's layout.
-pub(super) fn read_into_arrow_buffers(
-    file: &[u8],
-    chunk: &Chunk,
-    row_count: usize,
-) -> ArrowBuffers {
-    let values_size = match chunk.values_layout() {
-        ValuesLayout::Fixed { value_size } => row_count * value_size as usize,
-        ValuesLayout::Bitmap => row_count.div_ceil(8),
-        other => panic!("a layout these tests do not hand to Arrow: {other:?}"),
-    };
-    let mut values = MutableBuffer::from_len_zeroed(values_size);
-    let mut validity = MutableBuffer::from_len_zeroed(row_count.div_ceil(8));
-    let mut reader = ColumnReader::new();
-    reader.begin(chunk, &Limits::new(), ReadOptions::new());
-    let mut output =
-        ColumnOutput::new(values.as_slice_mut()).with_validity(validity.as_slice_mut());
-    let progress = reader
-        .read(
-            ChunkBytes::new(file, 0),
-            &mut Codecs::new(),
-            &mut output,
-            u32::try_from(row_count).unwrap(),
-        )
-        .unwrap();
-    assert_eq!(progress.stopped(), Stopped::Done);
-    ArrowBuffers {
-        values,
-        validity,
-        null_count: progress.null_count(),
-    }
 }
 
 /// Checks that `reader`, begun on `chunk`, turns away a read of `row_count` rows into

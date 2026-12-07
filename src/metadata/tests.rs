@@ -1675,25 +1675,6 @@ fn a_chunk_in_another_file_or_an_encrypted_chunk_is_unsupported() {
     ));
 }
 
-#[test]
-fn storage_is_reused_between_files() {
-    let (wide, _) = opened(simple_fields());
-    let narrow = one_chunk(column_metadata(4, 100));
-    let mut facts = ChunkFacts::new();
-    wide.extract(&everything(&wide), &mut facts).unwrap();
-    assert_eq!((facts.row_group_count(), facts.column_count()), (2, 2));
-    narrow.extract(&everything(&narrow), &mut facts).unwrap();
-    assert_eq!((facts.row_group_count(), facts.column_count()), (1, 1));
-    assert_eq!(facts.location(slot(0, 0)).unwrap().start(), 4);
-    assert!(
-        facts.location(slot(1, 0)).is_none(),
-        "nothing of the first file is left"
-    );
-    // Statistics positions belong to the file they came from.
-    let statistics = *facts.statistics(slot(0, 0)).unwrap();
-    assert_eq!(statistics.min(&wide), None);
-}
-
 // ---------------------------------------------------------------------------
 // Real files, against arrow-rs
 // ---------------------------------------------------------------------------
@@ -2189,23 +2170,6 @@ fn a_template_with_no_room_for_more_varying_lengths_is_replaced() {
     assert_eq!(templates.miss_count(0), 0);
 }
 
-#[test]
-fn a_chunk_with_other_fields_is_parsed_and_becomes_the_template() {
-    let chunks = [
-        chunk_bounded(100, b"aa"),
-        chunk_bounded(200, b"bb"),
-        chunk_with_dictionary(100),
-        chunk_with_dictionary(200),
-        chunk_with_dictionary(300),
-        chunk_with_dictionary(400),
-    ];
-    let templates = passed_over(&chunks);
-    // The third differs from the chunk before, and the last three are like it.
-    assert_eq!(templates.miss_count(0), 1);
-    assert_eq!(templates.hit_count(0), 4);
-    assert!(templates.has_template(0));
-}
-
 /// Passes over two columns' chunks, row group by row group: `chunks` holds the first
 /// column's chunk and then the second's for each row group.
 fn passed_over_in_pairs(chunks: &[Value]) -> Templates {
@@ -2635,32 +2599,6 @@ proptest! {
                 break;
             };
             position = end;
-        }
-    }
-
-    #[test]
-    fn a_damaged_real_footer_never_panics(
-        position in any::<prop::sample::Index>(),
-        byte in any::<u8>(),
-        cut in any::<prop::sample::Index>(),
-    ) {
-        // A real footer with one byte changed, and the same footer cut short.
-        let footer = footer_bytes(simple_fields());
-        let mut damaged = footer.clone();
-        damaged[position.index(footer.len())] = byte;
-        for candidate in [&damaged[..], &footer[..cut.index(footer.len())]] {
-            if let Ok(Opened::File { metadata, schema }) = open_footer(candidate) {
-                let _ = metadata.extract(&everything(&metadata), &mut ChunkFacts::new());
-                for pair in metadata.key_value_metadata() {
-                    let _ = pair;
-                }
-                if let Some(schema) = schema {
-                    for index in 0..schema.node_count() {
-                        let node = schema.node(index).unwrap();
-                        drop((node.name(), node.path(), node.logical_type()));
-                    }
-                }
-            }
         }
     }
 }

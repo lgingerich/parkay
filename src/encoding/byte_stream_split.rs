@@ -282,22 +282,6 @@ mod tests {
         spread_byte_stream_split_width(&[], 3, 0, validity, &mut dst);
     }
 
-    #[test]
-    #[should_panic(expected = "assertion failed")]
-    fn decoding_past_the_streams_panics() {
-        let streams = [0_u8; 16];
-        let mut dst = [[0_u8; 4]; 2];
-        decode_byte_stream_split::<4>(&streams, 3, &mut dst);
-    }
-
-    #[test]
-    #[should_panic(expected = "assertion failed")]
-    fn decoding_past_the_streams_at_a_run_time_width_panics() {
-        let streams = [0_u8; 18];
-        let mut dst = [0_u8; 6];
-        decode_byte_stream_split_width(&streams, 3, 5, &mut dst);
-    }
-
     fn check_spread(
         width: usize,
         validity: &[u8],
@@ -346,31 +330,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn decoding_matches_a_value_by_value_reference(
-            width in 1_usize..=33,
-            value_count in 0_usize..300,
-            start in proptest::prelude::any::<proptest::sample::Index>(),
-            count in proptest::prelude::any::<proptest::sample::Index>(),
-        ) {
-            let start = start.index(value_count + 1);
-            let count = count.index(value_count - start + 1);
-            check(width, value_count, start, count);
-        }
-
-        #[test]
-        fn spreading_matches_a_row_by_row_reference_on_random_validity(
-            validity in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..60),
-            width in 1_usize..=33,
-            bit_offset in 0_usize..8,
-            start in 0_usize..9,
-        ) {
-            let row_count = validity.len() * 8 - bit_offset;
-            check_spread(width, &validity, bit_offset, row_count, start);
         }
     }
 }

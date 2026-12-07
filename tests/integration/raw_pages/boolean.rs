@@ -126,7 +126,10 @@ fn a_dictionary_in_a_boolean_chunk_is_an_error() {
     assert_eq!(read_boolean_page(&dictionary, 8, false), Err(unexpected));
     let raw = wrap_raw_chunk(&dictionary, 8, ColumnSpec::boolean());
     let mut skipper = raw.reader(ReadOptions::new());
-    assert_eq!(skipper.skip(raw.bytes(), 8), Err(unexpected));
+    assert_eq!(
+        skipper.skip(raw.bytes(), &mut Codecs::new(), 8),
+        Err(unexpected)
+    );
 
     // Nor does the format allow a dictionary-encoded data page in a chunk of bits.
     let mut encoded = v2_encoded_page_header(&V2HeaderSpec {

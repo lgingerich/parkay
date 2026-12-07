@@ -11,8 +11,8 @@ pub(crate) mod spread;
 pub(crate) mod varint;
 
 pub(crate) use bitmap::{
-    BitCursor, BitMaskSlice, Bits, BitsMut, bytes_ge_mask_64, bytes_ge_mask_tail, copy_bits,
-    count_ones_bits, fill_bits, write_word_bits,
+    BitCursor, BitMaskSlice, Bits, BitsMut, bytes_ge_mask_64, bytes_ge_mask_tail, compress_bits,
+    copy_bits, count_ones_bits, fill_bits, select_bit, write_word_bits,
 };
 #[cfg(test)]
 pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};

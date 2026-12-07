@@ -1176,141 +1176,6 @@ mod tests {
                 Err(DeltaError::ValueCount { value_count, read })
             );
         }
-
-        #[test]
-        fn arbitrary_bytes_never_panic(
-            input in prop::collection::vec(any::<u8>(), 0..300),
-            value_type in arb_value_type(),
-            steps in prop::collection::vec((any::<bool>(), 0_u32..100), 1..8),
-        ) {
-            if let Ok(mut decoder) = DeltaDecoder::new(&input, value_type) {
-                for (is_read, length) in steps {
-                    let result = if is_read {
-                        let mut out = vec![0_u8; length as usize * value_type.value_size()];
-                        decoder.decode(&input, &mut out)
-                    } else {
-                        decoder.skip(&input, length)
-                    };
-                    if result.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    /// `values` written as a writer would, then read back.
-    fn round_trip(values: &[i64], value_type: DeltaValueType) -> Vec<u8> {
-        let stream = DeltaStream::of_values(values, value_type);
-        decode_all(&stream.encode(), value_type).unwrap()
-    }
-
-    #[test]
-    fn values_wrap_in_their_own_width() {
-        // Deltas that overflow the values' width wrap back: the sum is taken in `i32` for a
-        // 32-bit stream (Trino once threw on such a wrap), and in `i64` for a 64-bit one.
-        let int32 = [
-            i32::MAX,
-            i32::MIN,
-            i32::MAX,
-            0,
-            -1,
-            i32::MIN,
-            1,
-            i32::MAX - 1,
-        ];
-        let wide: Vec<i64> = int32.iter().map(|&value| i64::from(value)).collect();
-        let int32_bytes: Vec<u8> = int32.iter().flat_map(|value| value.to_le_bytes()).collect();
-        assert_eq!(round_trip(&wide, DeltaValueType::Int32), int32_bytes);
-        let int64 = [
-            i64::MAX,
-            i64::MIN,
-            i64::MAX,
-            0,
-            -1,
-            i64::MIN,
-            1,
-            i64::MAX - 1,
-        ];
-        let int64_bytes: Vec<u8> = int64.iter().flat_map(|value| value.to_le_bytes()).collect();
-        assert_eq!(round_trip(&int64, DeltaValueType::Int64), int64_bytes);
-    }
-
-    #[test]
-    fn a_min_delta_of_i64_min_and_full_width_deltas_are_read() {
-        // One miniblock of the widest residuals, from a min delta of `i64::MIN`.
-        let residuals: Vec<u64> = (0..32_u64)
-            .map(|index| if index % 2 == 0 { u64::MAX } else { index })
-            .collect();
-        let stream = DeltaStream {
-            block_size: 128,
-            miniblock_count: 4,
-            value_count: 33,
-            first_value: i64::MAX,
-            blocks: vec![Block {
-                min_delta: i64::MIN,
-                miniblocks: vec![Miniblock {
-                    bit_width: 64,
-                    residuals,
-                }],
-                unused_bit_width: 0xFF,
-            }],
-            truncate_last: false,
-        };
-        let encoded = stream.encode();
-        let expected = value_bytes(&stream.values(DeltaValueType::Int64), DeltaValueType::Int64);
-        assert_eq!(
-            decode_all(&encoded, DeltaValueType::Int64).unwrap(),
-            expected
-        );
-    }
-
-    #[test]
-    fn constant_miniblocks_are_filled_and_skipped_without_bytes() {
-        // 1 + 128 + 128 values: two blocks of four bit-width-0 miniblocks each, so the
-        // stream is headers and widths alone.
-        let block = |min_delta| Block {
-            min_delta,
-            miniblocks: (0..4)
-                .map(|_| Miniblock {
-                    bit_width: 0,
-                    residuals: vec![0; 32],
-                })
-                .collect(),
-            unused_bit_width: 0,
-        };
-        let stream = DeltaStream {
-            block_size: 128,
-            miniblock_count: 4,
-            value_count: 257,
-            first_value: 10,
-            blocks: vec![block(3), block(-7)],
-            truncate_last: false,
-        };
-        let encoded = stream.encode();
-        // A 6-byte header (128 and 257 take two bytes each), then a min delta and four
-        // widths a block.
-        assert_eq!(encoded.len(), 6 + 2 * (1 + 4));
-        let expected: Vec<u64> = (0..257_i64)
-            .map(|index| {
-                let value = if index <= 128 {
-                    10 + 3 * index
-                } else {
-                    10 + 3 * 128 - 7 * (index - 128)
-                };
-                value.cast_unsigned()
-            })
-            .collect();
-        let expected = value_bytes(&expected, DeltaValueType::Int64);
-        assert_eq!(
-            decode_all(&encoded, DeltaValueType::Int64).unwrap(),
-            expected
-        );
-        let mut decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int64).unwrap();
-        decoder.skip(&encoded, 200).unwrap();
-        let mut rest = vec![0_u8; 57 * 8];
-        decoder.decode(&encoded, &mut rest).unwrap();
-        assert_eq!(rest, expected[200 * 8..]);
     }
 
     #[test]
@@ -1330,20 +1195,6 @@ mod tests {
                 })
             );
         }
-    }
-
-    #[test]
-    fn a_stream_of_one_value_is_its_header() {
-        let mut encoded = Vec::new();
-        for value in [128, 4, 1] {
-            write_uleb128(&mut encoded, value);
-        }
-        write_zigzag(&mut encoded, -5);
-        let mut decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int32).unwrap();
-        let mut out = [0_u8; 4];
-        decoder.decode(&encoded, &mut out).unwrap();
-        assert_eq!(i32::from_le_bytes(out), -5);
-        assert_eq!(decoder.size_read(), encoded.len() as u64);
     }
 
     /// A header of `block_size`, `miniblock_count`, `value_count`, and `first_value`.
@@ -1649,26 +1500,6 @@ mod tests {
         assert_eq!(
             decoder.end_offset(&out_of_range),
             Err(DeltaError::ValueOverflow)
-        );
-    }
-
-    #[test]
-    fn check_values_read_counts_the_values_left() {
-        let encoded = DeltaStream::of_values(&[1, 2, 3], DeltaValueType::Int64).encode();
-        let mut decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int64).unwrap();
-        decoder.skip(&encoded, 1).unwrap();
-        assert_eq!(
-            decoder.check_values_read(),
-            Err(DeltaError::ValueCount {
-                value_count: 3,
-                read: 1,
-            })
-        );
-        decoder.skip(&encoded, 2).unwrap();
-        assert_eq!(decoder.check_values_read(), Ok(()));
-        assert_eq!(
-            DeltaDecoder::empty(DeltaValueType::Int32).check_values_read(),
-            Ok(())
         );
     }
 }

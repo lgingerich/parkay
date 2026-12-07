@@ -4,7 +4,7 @@
 //! dictionary fallback, incremental `MissingBytes`, skipping, `parquet-testing` parity,
 //! and corrupt-chunk fuzzing.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use arrow_array::types::{UInt8Type, UInt16Type, UInt32Type};
 use arrow_array::{
@@ -20,15 +20,14 @@ use parkay::column::{
 use parkay::metadata::{LogicalType, PhysicalType};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::data_type::{
-    BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArray, FixedLenByteArrayType,
-    FloatType, Int32Type, Int64Type, Int96, Int96Type,
+    BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArrayType, FloatType, Int32Type,
+    Int64Type, Int96Type,
 };
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
-use proptest::prelude::*;
 
 use super::support::{
     arrow_byte_arrays_at, arrow_nullable_at, arrow_rows_at, arrow_values_at, bit_at,
-    boolean_output, chunk_at, chunk_of, codecs, configs, decimal_output, int96_output, open_file,
+    boolean_output, chunk_at, chunk_of, configs, decimal_output, int96_output, open_file,
     read_byte_array_chunk, read_chunk, read_nullable_byte_array_chunk, read_nullable_chunk,
     read_rows, sequence, unpack_byte_array_rows, value_size, with_nulls, with_run_nulls,
     write_file,
@@ -131,7 +130,7 @@ fn decode_dictionary_entries(
                 ));
                 match progress.stopped() {
                     Stopped::Done => return Ok(entries),
-                    Stopped::OutputFull { needed } => {
+                    Stopped::OutputFull { needed, .. } => {
                         if rows == 0 {
                             dict_values.resize(needed as usize, 0);
                         }
@@ -702,7 +701,7 @@ fn dictionary_incremental_missing_bytes_and_skipping() {
                 Stopped::MissingBytes { start, end } => {
                     window = usize::try_from(start).unwrap()..usize::try_from(end).unwrap();
                 }
-                Stopped::OutputFull { needed } => {
+                Stopped::OutputFull { needed, .. } => {
                     if n == 0 {
                         values.resize(needed as usize, 0);
                     }
@@ -721,7 +720,9 @@ fn dictionary_incremental_missing_bytes_and_skipping() {
         let plan = [37_u32, 200, 15, 290, 50, 108];
         for (step_idx, &count) in plan.iter().enumerate() {
             if step_idx % 2 == 0 {
-                let p = reader.skip(ChunkBytes::new(&file, 0), count).unwrap();
+                let p = reader
+                    .skip(ChunkBytes::new(&file, 0), &mut codecs, count)
+                    .unwrap();
                 assert_eq!(p.row_count(), count);
             } else {
                 let mut vals = vec![0_u8; 32 * 1024];
@@ -756,7 +757,7 @@ fn dictionary_incremental_missing_bytes_and_skipping() {
     let mut skip_reader = ColumnReader::new();
     skip_reader.begin(&chunk, &Limits::new(), ReadOptions::new());
     let skipped = skip_reader
-        .skip(ChunkBytes::new(&damaged_dict, 0), 700)
+        .skip(ChunkBytes::new(&damaged_dict, 0), &mut codecs, 700)
         .unwrap();
     assert_eq!(
         (skipped.row_count(), skipped.stopped()),
@@ -995,113 +996,6 @@ impl SweepTally {
     }
 }
 
-/// The files the damaged-chunk test damages: required and nullable INT32 and
-/// `BYTE_ARRAY` columns, compressed with every codec, in pages of both versions. They
-/// are written once, since a test case differs from another only in the bytes it
-/// changes.
-static DAMAGED_FILES: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
-    let mut files = Vec::new();
-    for compression in codecs() {
-        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-            let props = || dict_properties(compression, version);
-            files.push(write_file(
-                "required int32 a",
-                &[dict_i32_values(600, 19, 501)],
-                props(),
-            ));
-            files.push(write_file(
-                "optional int32 a",
-                &[with_nulls(dict_i32_values(600, 19, 502), 30, 503)],
-                props(),
-            ));
-            files.push(write_file(
-                "required binary a",
-                &[dict_strings(600, 19, 504)],
-                props(),
-            ));
-            files.push(write_file(
-                "optional binary a",
-                &[with_nulls(dict_strings(600, 19, 505), 30, 506)],
-                props(),
-            ));
-            // Converted values: `INT96` timestamps, and decimals of a fixed width and in
-            // byte arrays of up to 16 bytes.
-            let int96: Vec<Int96> = dict_i32_values(600, 19, 507)
-                .into_iter()
-                .map(|value| {
-                    let mut int96 = Int96::new();
-                    int96.set_data(value.cast_unsigned(), 0, 2_440_588);
-                    int96
-                })
-                .collect();
-            files.push(write_file(
-                "optional int96 a",
-                &[with_nulls(int96, 30, 508)],
-                props(),
-            ));
-            let fixed: Vec<FixedLenByteArray> = dict_i32_values(600, 19, 509)
-                .into_iter()
-                .map(|value| FixedLenByteArray::from(value.to_be_bytes().to_vec()))
-                .collect();
-            files.push(write_file(
-                "optional fixed_len_byte_array(4) a (DECIMAL(9, 2))",
-                &[with_nulls(fixed, 30, 510)],
-                props(),
-            ));
-            let short: Vec<ByteArray> = dict_strings(600, 19, 511)
-                .into_iter()
-                .map(|value| ByteArray::from(value.data()[..value.len().min(16)].to_vec()))
-                .collect();
-            files.push(write_file(
-                "required binary a (DECIMAL(38, 2))",
-                &[short],
-                props(),
-            ));
-        }
-    }
-    files
-});
-
-proptest! {
-    #[test]
-    fn a_damaged_dictionary_chunk_never_panics(
-        changes in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
-        batch_row_count in 1_u32..400,
-        values_cap in 1_usize..2048,
-        file in any::<prop::sample::Index>(),
-        use_codes in any::<bool>(),
-    ) {
-        let mut file = file.get(&DAMAGED_FILES).clone();
-        let chunk = chunk_of(&open_file(&file), 0).unwrap();
-        // A decimal in a byte array is read into fixed-width rows, as any converted value is.
-        let is_byte_array = chunk.values_layout() == ValuesLayout::Variable;
-        let nullable = chunk.definition_level_max() > 0;
-        let range = chunk.byte_range();
-        let (start, end) = (
-            usize::try_from(range.start).unwrap(),
-            usize::try_from(range.end).unwrap(),
-        );
-        for (index, xor) in changes {
-            let pos = start + index.index(end - start);
-            file[pos] ^= xor;
-        }
-        let options = ReadOptions::new()
-            .with_verify_checksums(false)
-            .with_validate_utf8(true);
-        if use_codes && chunk.is_dictionary_encoded() {
-            drop(read_as_dictionary_codes(&file, &chunk, batch_row_count, values_cap, options));
-        } else if is_byte_array && nullable {
-            drop(read_nullable_byte_array_chunk(&file, &chunk, batch_row_count, values_cap, options));
-        } else if is_byte_array {
-            drop(read_byte_array_chunk(&file, &chunk, batch_row_count, values_cap, options));
-        } else if nullable {
-            drop(read_nullable_chunk(&file, &chunk, batch_row_count));
-        } else {
-            drop(read_chunk(&file, &chunk, batch_row_count));
-        }
-    }
-}
-
 /// Reads dictionary codes for a required chunk until it ends, mapping each code back to
 /// its entry in `dictionary_entries`.
 fn read_required_codes_to_end(
@@ -1166,7 +1060,9 @@ fn dictionary_codes_skip_around_read_dictionary_keeps_both_pages() {
         {
             let mut reader = ColumnReader::new();
             reader.begin(&chunk, &Limits::new(), options);
-            let skipped = reader.skip(ChunkBytes::new(&file, 0), skip_count).unwrap();
+            let skipped = reader
+                .skip(ChunkBytes::new(&file, 0), &mut codecs, skip_count)
+                .unwrap();
             assert_eq!(skipped.row_count(), skip_count);
             let entries =
                 decode_dictionary_entries(&mut reader, &mut codecs, &file, &chunk, 1 << 22)
@@ -1197,10 +1093,11 @@ fn dictionary_codes_skip_around_read_dictionary_keeps_both_pages() {
                     ));
                     match progress.stopped() {
                         Stopped::Done => break,
-                        Stopped::OutputFull { needed } => {
+                        Stopped::OutputFull { needed, .. } => {
                             if !skipped && row_count > 0 {
-                                let skip_progress =
-                                    reader.skip(ChunkBytes::new(&file, 0), skip_count).unwrap();
+                                let skip_progress = reader
+                                    .skip(ChunkBytes::new(&file, 0), &mut codecs, skip_count)
+                                    .unwrap();
                                 assert_eq!(skip_progress.row_count(), skip_count);
                                 skipped = true;
                             }

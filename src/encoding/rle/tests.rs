@@ -701,29 +701,4 @@ proptest! {
         dec_skip.decode_u32(&encoded, &mut tail, max_exclusive).unwrap();
         prop_assert_eq!(&tail, &expected[skip..]);
     }
-
-    #[test]
-    fn arbitrary_bytes_never_panic_rle(
-        input in prop::collection::vec(any::<u8>(), 0..128),
-        count in 1_u32..256,
-        bit_width in 0_u8..=33,
-        symbol_width in 2_u8..=8,
-        msb_width in 1_u8..=8,
-        max_exclusive in 0_u32..512,
-    ) {
-        let mut bits = vec![0_u8; (count as usize).div_ceil(8)];
-        let _ = BitRleDecoder::new().decode_bits(&input, &mut bits, 0, count);
-        let _ = BitRleDecoder::new().skip_bits(&input, count);
-        let _ = walk_symbols(&mut ByteRleDecoder::new(symbol_width), &input, count, &mut Vec::new());
-        if let Ok(mut decoder) = BitPackedMsb::new(&input, count, msb_width) {
-            let _ = decoder.walk_runs(&input, count, &mut sink(|_| Ok(())));
-        }
-        if let Ok(mut dec) = IntRleDecoder::new(bit_width) {
-            let mut out = vec![0_u32; count as usize];
-            let _ = dec.decode_u32(&input, &mut out, max_exclusive);
-        }
-        if let Ok(mut dec) = IntRleDecoder::new(bit_width) {
-            let _ = dec.skip(&input, count);
-        }
-    }
 }

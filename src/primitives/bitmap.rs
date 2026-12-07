@@ -457,6 +457,70 @@ pub(crate) fn bytes_ge_mask_tail(values: &[u8], threshold: u8) -> u64 {
     u64::from_le_bytes(mask_bytes)
 }
 
+/// The position of the set bit of `mask` with exactly `rank` set bits below it (the
+/// `rank`-th set bit, counted from 0 at the least significant end), or 64 when `mask` has
+/// `rank` or fewer set bits.
+///
+/// With one set bit an item and room for `rank` more items, the result is where to cut:
+/// the bits below it are the items that fit, at most `rank` of them, and 64 means every
+/// set bit fits.
+#[inline]
+#[must_use]
+pub(crate) fn select_bit(mask: u64, rank: u32) -> u32 {
+    if rank >= mask.count_ones() {
+        return 64;
+    }
+    // A binary search on the set bits of the low half of a window that halves each pass:
+    // six passes whatever the mask, where clearing the lowest set bit `rank` times would
+    // loop up to 63 times on a dense mask.
+    // Note: under a profile, try BMI2 `pdep(1 << rank, mask).trailing_zeros()` where the
+    // target has a fast `pdep`, or a byte-wise popcount prefix (a multiply) followed by a
+    // select inside one byte.
+    let mut rank_left = rank;
+    let mut position = 0_u32;
+    let mut width = 32_u32;
+    // Bounded: `width` halves from 32 to 1, six passes. The window `position..position +
+    // 2 * width` always holds the bit sought and stays inside the word.
+    while width > 0 {
+        let low_count = ((mask >> position) & ((1_u64 << width) - 1)).count_ones();
+        if rank_left >= low_count {
+            rank_left -= low_count;
+            position += width;
+        }
+        width >>= 1;
+    }
+    debug_assert_eq!(rank_left, 0);
+    debug_assert!(position < 64);
+    position
+}
+
+/// The bits of `bits` at the positions set in `mask`, packed together from bit 0 in
+/// order: a branch-free software `pext` (Hacker's Delight 7-4). Bits of the result at and
+/// above `mask.count_ones()` are 0.
+#[inline]
+#[must_use]
+pub(crate) fn compress_bits(bits: u64, mut mask: u64) -> u64 {
+    if mask == u64::MAX {
+        return bits;
+    }
+    let mut x = bits & mask;
+    let mut mk = !mask << 1;
+    for i in 0_u32..6 {
+        let mut mp = mk ^ (mk << 1);
+        mp ^= mp << 2;
+        mp ^= mp << 4;
+        mp ^= mp << 8;
+        mp ^= mp << 16;
+        mp ^= mp << 32;
+        let mv = mp & mask;
+        mask = (mask ^ mv) | (mv >> (1_u32 << i));
+        let t = x & mv;
+        x = (x ^ t) | (t >> (1_u32 << i));
+        mk &= !mp;
+    }
+    x
+}
+
 /// Counts the number of set (`1`) bits in `bytes` using 8-byte chunks.
 #[must_use]
 fn count_ones_bytes(bytes: &[u8]) -> u32 {
@@ -743,7 +807,83 @@ mod tests {
         }
     }
 
+    /// `select_bit` one bit at a time.
+    fn select_bit_naive(mask: u64, rank: u32) -> u32 {
+        let mut seen = 0_u32;
+        for position in 0_u32..64 {
+            if (mask >> position) & 1 == 1 {
+                if seen == rank {
+                    return position;
+                }
+                seen += 1;
+            }
+        }
+        64
+    }
+
+    /// `compress_bits` one bit at a time.
+    fn compress_bits_naive(bits: u64, mask: u64) -> u64 {
+        let mut packed = 0_u64;
+        let mut packed_count = 0_u32;
+        for position in 0_u32..64 {
+            if (mask >> position) & 1 == 1 {
+                packed |= ((bits >> position) & 1) << packed_count;
+                packed_count += 1;
+            }
+        }
+        packed
+    }
+
+    #[test]
+    fn compress_bits_packs_the_masked_bits_in_order() {
+        let bits = 0xF0F0_1234_5678_9ABC_u64;
+        assert_eq!(compress_bits(bits, u64::MAX), bits);
+        assert_eq!(compress_bits(bits, 0), 0);
+        assert_eq!(compress_bits(0b1010, 0b1110), 0b101);
+        assert_eq!(compress_bits(u64::MAX, 1 << 63), 1);
+        assert_eq!(compress_bits(1 << 63, 1 << 63), 1);
+        // A hole at either end, and one in the middle.
+        assert_eq!(compress_bits(bits, u64::MAX - 1), bits >> 1);
+        assert_eq!(compress_bits(bits, u64::MAX >> 1), bits & (u64::MAX >> 1));
+        let holed = !(1_u64 << 20);
+        assert_eq!(compress_bits(bits, holed), compress_bits_naive(bits, holed));
+        // Every other bit: 32 runs, the most a word has.
+        let alternate = 0x5555_5555_5555_5555;
+        assert_eq!(
+            compress_bits(bits, alternate),
+            compress_bits_naive(bits, alternate)
+        );
+    }
+
     proptest::proptest! {
+        #[test]
+        fn select_bit_matches_a_bit_by_bit_search(
+            random in proptest::prelude::any::<u64>(),
+            sparse_mask in proptest::prelude::any::<[u64; 3]>(),
+            rank in 0_u32..70,
+        ) {
+            let sparse = sparse_mask[0] & sparse_mask[1] & sparse_mask[2];
+            for mask in [random, sparse, !sparse] {
+                proptest::prop_assert_eq!(select_bit(mask, rank), select_bit_naive(mask, rank));
+            }
+        }
+
+        #[test]
+        fn compress_bits_matches_a_bit_by_bit_pack(
+            bits in proptest::prelude::any::<u64>(),
+            random in proptest::prelude::any::<u64>(),
+            sparse_mask in proptest::prelude::any::<[u64; 3]>(),
+        ) {
+            let sparse = sparse_mask[0] & sparse_mask[1] & sparse_mask[2];
+            // Random, few set bits, and nearly all ones with a few holes.
+            for mask in [random, sparse, !sparse] {
+                proptest::prop_assert_eq!(
+                    compress_bits(bits, mask),
+                    compress_bits_naive(bits, mask)
+                );
+            }
+        }
+
         #[test]
         fn copy_bits_matches_bit_by_bit_on_random_bits(
             src in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..200),

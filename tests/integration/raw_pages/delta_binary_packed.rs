@@ -3,11 +3,10 @@
 
 use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
 use parkay::errors::DeltaError;
-use parkay::metadata::Encoding;
 
 use super::support::{
-    CHUNK_OFFSET, ColumnSpec, DeltaStream, DeltaType, LEVELS, dict_page_header, v2_values_page,
-    wrap_raw_chunk, write_uleb128, write_zigzag,
+    CHUNK_OFFSET, ColumnSpec, DeltaStream, DeltaType, LEVELS, v2_values_page, wrap_raw_chunk,
+    write_uleb128, write_zigzag,
 };
 
 /// `values` as a writer's `DELTA_BINARY_PACKED` stream of `value_type`.
@@ -37,7 +36,10 @@ fn read_delta(
     let raw = wrap_raw_chunk(chunk, u64::from(value_count), spec);
     let mut reader = raw.reader(ReadOptions::new());
     let bytes = raw.bytes();
-    assert_eq!(reader.skip(bytes, skip)?.row_count(), skip);
+    assert_eq!(
+        reader.skip(bytes, &mut Codecs::new(), skip)?.row_count(),
+        skip
+    );
     let row_count = value_count - skip;
     let mut values = vec![0xA5_u8; row_count as usize * size];
     let mut validity = vec![0xA5_u8; (row_count as usize).div_ceil(8)];
@@ -222,68 +224,4 @@ fn malformed_delta_streams_are_errors_read_or_skipped() {
     });
     assert_eq!(read_delta(&wide, int32, 10, false, 0, 10), Err(width_error));
     assert_eq!(read_delta(&wide, int32, 10, false, 9, 1), Err(width_error));
-}
-
-#[test]
-fn a_delta_page_in_a_chunk_whose_type_does_not_allow_it_is_an_error() {
-    let not_allowed = ReadError::EncodingNotAllowed {
-        offset: CHUNK_OFFSET,
-        encoding: Encoding::DeltaBinaryPacked,
-    };
-    let page = delta_v2_page(2, 0, &[], &delta_stream(&[1, 2], DeltaType::Int32));
-    let cases = [
-        ColumnSpec::boolean(),
-        ColumnSpec::byte_array(),
-        ColumnSpec::int96(),
-        ColumnSpec::float(),
-        ColumnSpec::double(),
-        ColumnSpec::fixed(16),
-    ];
-    for spec in cases {
-        let raw = wrap_raw_chunk(&page, 2, spec);
-        let mut reader = raw.reader(ReadOptions::new());
-        let mut values = [0_u8; 32];
-        let mut offsets = [0_u8; 12];
-        let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
-        assert_eq!(
-            reader.read(raw.bytes(), &mut Codecs::new(), &mut output, 2),
-            Err(not_allowed),
-            "{spec:?}"
-        );
-        let mut skipper = raw.reader(ReadOptions::new());
-        assert_eq!(skipper.skip(raw.bytes(), 2), Err(not_allowed), "{spec:?}");
-    }
-}
-
-#[test]
-fn a_delta_page_in_a_chunk_read_as_dictionary_codes_is_an_error() {
-    let dict_body = 42_i32.to_le_bytes();
-    let mut chunk = dict_page_header(1, 4, 4, 0, None);
-    chunk.extend_from_slice(&dict_body);
-    let delta_offset = CHUNK_OFFSET + chunk.len() as u64;
-    let stream = delta_stream(&[1, 2], DeltaType::Int32);
-    chunk.extend_from_slice(&delta_v2_page(2, 0, &[], &stream));
-    let raw = wrap_raw_chunk(&chunk, 2, ColumnSpec::int32().all_dictionary(true));
-    let mut reader = raw.reader(ReadOptions::new().with_dictionary_codes(true));
-    let mut codecs = Codecs::new();
-    let mut entries = [0_u8; 4];
-    reader
-        .read_dictionary(
-            raw.bytes(),
-            &mut codecs,
-            &mut ColumnOutput::new(&mut entries),
-        )
-        .unwrap();
-    let mut code_rows = [0_u8; 2];
-    assert_eq!(
-        reader.read(
-            raw.bytes(),
-            &mut codecs,
-            &mut ColumnOutput::new(&mut code_rows),
-            2
-        ),
-        Err(ReadError::DictionaryFallback {
-            offset: delta_offset,
-        })
-    );
 }

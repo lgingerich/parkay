@@ -5,7 +5,7 @@ use parkay::Limits;
 use parkay::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
 };
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
+use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Node, Opened, Request, Schema, open};
 
 /// Byte offset in a synthetic Parquet file where the single column chunk begins (right
 /// after the 4-byte `PAR1` magic header).
@@ -139,6 +139,7 @@ pub(super) struct ColumnSpec {
     pub(super) decimal_precision: Option<i32>,
     pub(super) nullable: bool,
     pub(super) optional_ancestors: u8,
+    pub(super) repeated_ancestors: u8,
     pub(super) codec: i32,
     pub(super) all_dictionary: bool,
 }
@@ -151,6 +152,7 @@ impl ColumnSpec {
             decimal_precision: None,
             nullable: false,
             optional_ancestors: 0,
+            repeated_ancestors: 0,
             codec: CODEC_UNCOMPRESSED,
             all_dictionary: false,
         }
@@ -162,14 +164,6 @@ impl ColumnSpec {
 
     pub(super) const fn int64() -> Self {
         Self::new(TYPE_INT64)
-    }
-
-    pub(super) const fn float() -> Self {
-        Self::new(TYPE_FLOAT)
-    }
-
-    pub(super) const fn double() -> Self {
-        Self::new(TYPE_DOUBLE)
     }
 
     pub(super) const fn boolean() -> Self {
@@ -216,6 +210,11 @@ impl ColumnSpec {
         self
     }
 
+    pub(super) const fn repeated_ancestors(mut self, count: u8) -> Self {
+        self.repeated_ancestors = count;
+        self
+    }
+
     pub(super) const fn codec(mut self, codec: i32) -> Self {
         self.codec = codec;
         self
@@ -232,9 +231,20 @@ impl ColumnSpec {
 pub(super) struct RawChunk {
     pub(super) file: Vec<u8>,
     pub(super) chunk: Chunk,
+    schema: Schema,
 }
 
 impl RawChunk {
+    /// The node on the column's path whose definition level is `threshold`: one of its
+    /// optional groups, or the leaf.
+    pub(super) fn ancestor(&self, threshold: u8) -> Node<'_> {
+        let mut node = self.schema.column(0).unwrap();
+        while node.definition_level_max() != threshold {
+            node = node.parent().expect("a node on the path has the threshold");
+        }
+        node
+    }
+
     pub(super) fn bytes(&self) -> ChunkBytes<'_> {
         ChunkBytes::new(&self.file, 0)
     }
@@ -254,15 +264,22 @@ pub(super) fn wrap_raw_chunk(chunk_bytes: &[u8], value_count: u64, spec: ColumnS
         (5, Value::I32(1)),
     ]);
     let mut schema_elements = vec![root];
-    let mut path = Vec::with_capacity(usize::from(spec.optional_ancestors) + 1);
-    for depth in 0..spec.optional_ancestors {
-        let name = format!("g{depth}").into_bytes();
-        schema_elements.push(Value::Struct(vec![
-            (3, Value::I32(1)), // OPTIONAL
-            (4, Value::Binary(name.clone())),
-            (5, Value::I32(1)),
-        ]));
-        path.push(Value::Binary(name));
+    let mut path = Vec::with_capacity(
+        usize::from(spec.optional_ancestors) + usize::from(spec.repeated_ancestors) + 1,
+    );
+    for (prefix, rep, count) in [
+        ("g", 1_i32, spec.optional_ancestors),
+        ("r", 2_i32, spec.repeated_ancestors),
+    ] {
+        for depth in 0..count {
+            let name = format!("{prefix}{depth}").into_bytes();
+            schema_elements.push(Value::Struct(vec![
+                (3, Value::I32(rep)),
+                (4, Value::Binary(name.clone())),
+                (5, Value::I32(1)),
+            ]));
+            path.push(Value::Binary(name));
+        }
     }
     let mut leaf = vec![
         (1, Value::I32(spec.physical_type)),
@@ -338,7 +355,11 @@ pub(super) fn wrap_raw_chunk(chunk_bytes: &[u8], value_count: u64, spec: ColumnS
     };
     let chunk = Chunk::new(schema.column(0).unwrap(), facts.location(slot).unwrap()).unwrap();
     assert_eq!(chunk.byte_range().start, CHUNK_OFFSET);
-    RawChunk { file, chunk }
+    RawChunk {
+        file,
+        chunk,
+        schema,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -518,13 +539,15 @@ pub(super) fn read_byte_arrays(
     );
     let mut reader = raw.reader(ReadOptions::new().with_validate_utf8(read.validate_utf8));
     let bytes = raw.bytes();
+    let mut codecs = Codecs::new();
     assert_eq!(
-        reader.skip(bytes, read.skip_count)?.row_count(),
+        reader
+            .skip(bytes, &mut codecs, read.skip_count)?
+            .row_count(),
         read.skip_count
     );
     let mut row_count_left = value_count - read.skip_count;
     let mut rows = Vec::with_capacity(row_count_left as usize);
-    let mut codecs = Codecs::new();
     let mut values = vec![0_u8; read.values_size];
     while row_count_left > 0 {
         let asked = read.batch_row_count.min(row_count_left);
@@ -544,7 +567,7 @@ pub(super) fn read_byte_arrays(
             rows.push(valid.then(|| values[start..end].to_vec()));
         }
         row_count_left -= progress.row_count();
-        if let Stopped::OutputFull { needed } = progress.stopped()
+        if let Stopped::OutputFull { needed, .. } = progress.stopped()
             && read_count == 0
         {
             values.resize(needed as usize, 0);

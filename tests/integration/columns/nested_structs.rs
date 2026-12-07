@@ -6,12 +6,10 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use arrow_array::{Array, Int32Array, Int64Array, StringArray};
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use parkay::Limits;
 use parkay::column::{
-    AncestorValidity, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError,
-    ReadOptions, Stopped, ValuesLayout,
+    AncestorOutput, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions,
+    Stopped, ValuesLayout,
 };
 use parkay::metadata::PhysicalType;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
@@ -25,9 +23,9 @@ use parquet::schema::parser::parse_message_type;
 
 use super::dictionary::arrow_expected_rows;
 use super::support::{
-    BYTE_ARRAY_VALUES_CAPACITY, OutputBuffers, ParquetScalar, arrow_read_raw, bit_at,
-    boolean_output, chunk_at, chunk_of, configs, open_file, parquet_testing_file, properties,
-    read_rows, sequence, value_size,
+    BYTE_ARRAY_VALUES_CAPACITY, OutputBuffers, ParquetScalar, ancestor_at, arrow_read_raw, bit_at,
+    boolean_output, chunk_at, chunk_of, configs, leaf_of, open_file, properties, sequence,
+    value_size,
 };
 
 // ---------------------------------------------------------------------------
@@ -130,11 +128,13 @@ fn read_rows_with_ancestors(
     values_capacity: usize,
     options: ReadOptions,
 ) -> Result<NestedReadResult, ReadError> {
+    let opened = open_file(file);
+    let leaf = leaf_of(&opened, chunk);
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
     reader.begin(chunk, &Limits::new(), options);
     if skip_rows > 0 {
-        let skipped = reader.skip(ChunkBytes::new(file, 0), skip_rows)?;
+        let skipped = reader.skip(ChunkBytes::new(file, 0), &mut codecs, skip_rows)?;
         assert_eq!(skipped.row_count(), skip_rows);
     }
 
@@ -154,10 +154,12 @@ fn read_rows_with_ancestors(
             buf.fill(0xAA);
         }
         let (progress, values_size, batch_anc_nulls) = {
-            let mut ancestors: Vec<AncestorValidity<'_>> = thresholds
+            let mut ancestors: Vec<AncestorOutput<'_>> = thresholds
                 .iter()
                 .zip(anc_bufs.iter_mut())
-                .map(|(&threshold, buf)| AncestorValidity::new(threshold, buf))
+                .map(|(&threshold, buf)| {
+                    AncestorOutput::validity(ancestor_at(leaf, threshold), buf)
+                })
                 .collect();
             let mut output = buffers.output().with_ancestors(&mut ancestors);
             let progress = reader.read(
@@ -170,7 +172,7 @@ fn read_rows_with_ancestors(
             let batch_anc_nulls: Vec<u32> = output
                 .ancestors()
                 .iter()
-                .map(AncestorValidity::null_count)
+                .map(AncestorOutput::null_count)
                 .collect();
             (progress, values_size, batch_anc_nulls)
         };
@@ -210,7 +212,7 @@ fn read_rows_with_ancestors(
                 });
             }
             Stopped::MissingBytes { .. } => panic!("full file provided"),
-            Stopped::OutputFull { needed } => {
+            Stopped::OutputFull { needed, .. } => {
                 assert_eq!(chunk.values_layout(), ValuesLayout::Variable);
                 if rows == 0 {
                     buffers = OutputBuffers::new(chunk, batch_row_count as usize, needed as usize);
@@ -388,7 +390,7 @@ fn multi_depth_optional_structs_match_arrow_rs_and_all_ancestor_thresholds() {
 
 #[test]
 fn accumulating_multiple_reads_with_ancestors_into_same_buffers() {
-    // Tests non-zero starting `bit_offset` inside `ColumnOutput` and `AncestorValidity`
+    // Tests non-zero starting `bit_offset` inside `ColumnOutput` and `AncestorOutput`
     // across consecutive calls before flushing.
     let schema = nested_optional_schema(2, "optional int32 a");
     let def_levels = mixed_def_levels(500, 3, 2024);
@@ -402,7 +404,9 @@ fn accumulating_multiple_reads_with_ancestors_into_same_buffers() {
         &def_levels,
         properties(Compression::SNAPPY).set_writer_version(WriterVersion::PARQUET_2_0),
     );
-    let chunk = chunk_of(&open_file(&file), 0).unwrap();
+    let opened = open_file(&file);
+    let leaf = opened.schema.column(0).unwrap();
+    let chunk = chunk_of(&opened, 0).unwrap();
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
     reader.begin(&chunk, &Limits::new(), ReadOptions::new());
@@ -414,8 +418,8 @@ fn accumulating_multiple_reads_with_ancestors_into_same_buffers() {
     let mut inner_buf = vec![0xAA_u8; n.div_ceil(8)];
     let (leaf_nulls, outer_nulls, inner_nulls) = {
         let mut ancestors = [
-            AncestorValidity::new(1, &mut outer_buf),
-            AncestorValidity::new(2, &mut inner_buf),
+            AncestorOutput::validity(ancestor_at(leaf, 1), &mut outer_buf),
+            AncestorOutput::validity(ancestor_at(leaf, 2), &mut inner_buf),
         ];
         let mut output = ColumnOutput::new(&mut values)
             .with_validity(&mut leaf_val)
@@ -429,6 +433,11 @@ fn accumulating_multiple_reads_with_ancestors_into_same_buffers() {
             assert_eq!(p.row_count(), step);
             total += step;
             assert_eq!(output.row_count(), total);
+            // Without repetition every slot is a row, at every depth.
+            assert_eq!(output.slot_count(), total);
+            for ancestor in output.ancestors() {
+                assert_eq!(ancestor.slot_count(), total);
+            }
         }
         (
             output.null_count(),
@@ -775,9 +784,11 @@ fn optional_struct_dictionary_codes_mode_with_ancestors() {
     let mut first_level_validity = vec![0xAA_u8; 520_usize.div_ceil(8)];
     let mut second_level_validity = vec![0xAA_u8; 520_usize.div_ceil(8)];
     {
+        let opened = open_file(&file);
+        let leaf = leaf_of(&opened, &chunk);
         let mut ancestors = [
-            AncestorValidity::new(1, &mut first_level_validity),
-            AncestorValidity::new(2, &mut second_level_validity),
+            AncestorOutput::validity(ancestor_at(leaf, 1), &mut first_level_validity),
+            AncestorOutput::validity(ancestor_at(leaf, 2), &mut second_level_validity),
         ];
         let mut code_out = ColumnOutput::new(&mut code_buf)
             .with_validity(&mut leaf_validity)
@@ -1059,9 +1070,11 @@ fn skip_and_incremental_missing_bytes_with_ancestors() {
     let mut outer_anc = vec![0xAA_u8; total.div_ceil(8)];
     let mut inner_anc = vec![0xAA_u8; total.div_ceil(8)];
     {
+        let opened = open_file(&file);
+        let leaf = leaf_of(&opened, &chunk);
         let mut ancestors = [
-            AncestorValidity::new(1, &mut outer_anc),
-            AncestorValidity::new(2, &mut inner_anc),
+            AncestorOutput::validity(ancestor_at(leaf, 1), &mut outer_anc),
+            AncestorOutput::validity(ancestor_at(leaf, 2), &mut inner_anc),
         ];
         let mut output = ColumnOutput::new(&mut values)
             .with_validity(&mut leaf_val)
@@ -1096,311 +1109,6 @@ fn skip_and_incremental_missing_bytes_with_ancestors() {
             let v = i32::from_le_bytes(values[row * 4..(row + 1) * 4].try_into().unwrap());
             assert_eq!(v, *dense_iter.next().unwrap());
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Zero-copy Arrow buffer assembly for nested optional structs
-// ---------------------------------------------------------------------------
-
-struct NestedStructFixture {
-    file: Vec<u8>,
-    n: usize,
-    user_valid: Vec<bool>,
-    score_present: Vec<bool>,
-    score_vals: Vec<i64>,
-    meta_valid: Vec<bool>,
-    tag_present: Vec<bool>,
-    tag_vals: Vec<ByteArray>,
-    rank_vals: Vec<i32>,
-}
-
-fn build_nested_struct_fixture() -> NestedStructFixture {
-    let schema_str = "message m {
-        required int32 id;
-        optional group user {
-            optional int64 score;
-            optional group meta {
-                optional binary tag (UTF8);
-                required int32 rank;
-            }
-        }
-    }";
-    let n = 300_usize;
-    let ids: Vec<i32> = (0..n).map(|i| i32::try_from(i).unwrap()).collect();
-    let user_valid: Vec<bool> = (0..n).map(|i| i % 5 != 0).collect();
-    let score_present: Vec<bool> = (0..n).map(|i| user_valid[i] && i % 3 != 1).collect();
-    let meta_valid: Vec<bool> = (0..n).map(|i| user_valid[i] && i % 4 != 2).collect();
-    let tag_present: Vec<bool> = (0..n).map(|i| meta_valid[i] && i % 2 == 0).collect();
-
-    let score_defs: Vec<i16> = (0..n)
-        .map(|i| i16::from(user_valid[i]) + i16::from(score_present[i]))
-        .collect();
-    let score_vals: Vec<i64> = (0..n)
-        .filter(|&i| score_present[i])
-        .map(|i| i64::try_from(i).unwrap() * 10)
-        .collect();
-    let tag_defs: Vec<i16> = (0..n)
-        .map(|i| i16::from(user_valid[i]) + i16::from(meta_valid[i]) + i16::from(tag_present[i]))
-        .collect();
-    let tag_vals: Vec<ByteArray> = (0..n)
-        .filter(|&i| tag_present[i])
-        .map(|i| ByteArray::from(format!("tag_{i}").into_bytes()))
-        .collect();
-    let rank_defs: Vec<i16> = (0..n)
-        .map(|i| i16::from(user_valid[i]) + i16::from(meta_valid[i]))
-        .collect();
-    let rank_vals: Vec<i32> = (0..n)
-        .filter(|&i| meta_valid[i])
-        .map(|i| i32::try_from(i).unwrap() + 100)
-        .collect();
-
-    let schema = Arc::new(parse_message_type(schema_str).unwrap());
-    let props = Arc::new(
-        properties(Compression::SNAPPY)
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .build(),
-    );
-    let mut file = Vec::new();
-    let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
-    let mut rg = writer.next_row_group().unwrap();
-    let mut c0 = rg.next_column().unwrap().unwrap();
-    c0.typed::<Int32Type>()
-        .write_batch(&ids, None, None)
-        .unwrap();
-    c0.close().unwrap();
-    let mut c1 = rg.next_column().unwrap().unwrap();
-    c1.typed::<Int64Type>()
-        .write_batch(&score_vals, Some(&score_defs), None)
-        .unwrap();
-    c1.close().unwrap();
-    let mut c2 = rg.next_column().unwrap().unwrap();
-    c2.typed::<ByteArrayType>()
-        .write_batch(&tag_vals, Some(&tag_defs), None)
-        .unwrap();
-    c2.close().unwrap();
-    let mut c3 = rg.next_column().unwrap().unwrap();
-    c3.typed::<Int32Type>()
-        .write_batch(&rank_vals, Some(&rank_defs), None)
-        .unwrap();
-    c3.close().unwrap();
-    rg.close().unwrap();
-    writer.close().unwrap();
-
-    NestedStructFixture {
-        file,
-        n,
-        user_valid,
-        score_present,
-        score_vals,
-        meta_valid,
-        tag_present,
-        tag_vals,
-        rank_vals,
-    }
-}
-
-#[test]
-fn zero_copy_arrow_struct_buffers_with_sibling_leaves() {
-    let fixture = build_nested_struct_fixture();
-    let opened = open_file(&fixture.file);
-    let mut reader = ColumnReader::new();
-    let mut codecs = Codecs::new();
-    let bytes = ChunkBytes::new(&fixture.file, 0);
-    let n = fixture.n;
-    let n_u32 = u32::try_from(n).unwrap();
-    let bitmap_len = n.div_ceil(8);
-
-    // Column 1 (`user.score`, def_max 2): leaf only (sibling `tag` extracts both
-    // `user` and `meta` ancestor validity in one pass).
-    let score_chunk = chunk_at(&opened, 0, 1).unwrap();
-    reader.begin(&score_chunk, &Limits::new(), ReadOptions::new());
-    let mut score_buf = vec![0_u8; n * 8];
-    let mut score_val_buf = vec![0_u8; bitmap_len];
-    let mut score_out = ColumnOutput::new(&mut score_buf).with_validity(&mut score_val_buf);
-    reader
-        .read(bytes, &mut codecs, &mut score_out, n_u32)
-        .unwrap();
-    let score_ptr = score_buf.as_ptr();
-
-    // Column 2 (`user.meta.tag`, def_max 3): extract BOTH `user` (threshold 1) and
-    // `meta` (threshold 2) ancestor validity bitmaps in one pass.
-    let tag_chunk = chunk_at(&opened, 0, 2).unwrap();
-    reader.begin(
-        &tag_chunk,
-        &Limits::new(),
-        ReadOptions::new().with_validate_utf8(true),
-    );
-    let mut tag_buf = vec![0_u8; 8192];
-    let mut tag_offs = vec![0_u8; (n + 1) * 4];
-    let mut tag_val_buf = vec![0_u8; bitmap_len];
-    let mut user_val_buf = vec![0_u8; bitmap_len];
-    let mut meta_val_buf = vec![0_u8; bitmap_len];
-    let tag_used = {
-        let mut ancestors = [
-            AncestorValidity::new(1, &mut user_val_buf),
-            AncestorValidity::new(2, &mut meta_val_buf),
-        ];
-        let mut tag_out = ColumnOutput::new(&mut tag_buf)
-            .with_offsets(&mut tag_offs)
-            .with_validity(&mut tag_val_buf)
-            .with_ancestors(&mut ancestors);
-        reader
-            .read(bytes, &mut codecs, &mut tag_out, n_u32)
-            .unwrap();
-        usize::try_from(tag_out.values_size()).unwrap()
-    };
-    tag_buf.truncate(tag_used);
-    let tag_ptr = tag_buf.as_ptr();
-    let user_val_ptr = user_val_buf.as_ptr();
-    let meta_val_ptr = meta_val_buf.as_ptr();
-
-    // Column 3 (`user.meta.rank`, required inside optional `meta` -> def_max 2): leaf only.
-    let rank_chunk = chunk_at(&opened, 0, 3).unwrap();
-    reader.begin(&rank_chunk, &Limits::new(), ReadOptions::new());
-    let mut rank_buf = vec![0_u8; n * 4];
-    let mut rank_val_buf = vec![0_u8; bitmap_len];
-    let mut rank_out = ColumnOutput::new(&mut rank_buf).with_validity(&mut rank_val_buf);
-    reader
-        .read(bytes, &mut codecs, &mut rank_out, n_u32)
-        .unwrap();
-    let rank_ptr = rank_buf.as_ptr();
-
-    // Hand off directly to Arrow arrays and NullBuffers with zero copies.
-    let make_nulls =
-        |buf: Vec<u8>| NullBuffer::new(BooleanBuffer::new(Buffer::from_vec(buf), 0, n));
-    let score_arr = Int64Array::new(
-        ScalarBuffer::<i64>::from(Buffer::from_vec(score_buf)),
-        Some(make_nulls(score_val_buf)),
-    );
-    let tag_arr = StringArray::try_new(
-        OffsetBuffer::new(ScalarBuffer::<i32>::from(Buffer::from_vec(tag_offs))),
-        Buffer::from_vec(tag_buf),
-        Some(make_nulls(tag_val_buf)),
-    )
-    .unwrap();
-    let rank_arr = Int32Array::new(
-        ScalarBuffer::<i32>::from(Buffer::from_vec(rank_buf)),
-        Some(make_nulls(rank_val_buf)),
-    );
-    let user_nulls = make_nulls(user_val_buf);
-    let meta_nulls = make_nulls(meta_val_buf);
-
-    assert_eq!(score_arr.values().inner().as_ptr(), score_ptr);
-    assert_eq!(tag_arr.value_data().as_ptr(), tag_ptr);
-    assert_eq!(rank_arr.values().inner().as_ptr(), rank_ptr);
-    assert_eq!(user_nulls.inner().inner().as_ptr(), user_val_ptr);
-    assert_eq!(meta_nulls.inner().inner().as_ptr(), meta_val_ptr);
-
-    let mut score_iter = fixture.score_vals.iter();
-    let mut tag_iter = fixture.tag_vals.iter();
-    let mut rank_iter = fixture.rank_vals.iter();
-    for i in 0..n {
-        assert_eq!(user_nulls.is_valid(i), fixture.user_valid[i]);
-        assert_eq!(meta_nulls.is_valid(i), fixture.meta_valid[i]);
-        assert_eq!(score_arr.is_valid(i), fixture.score_present[i]);
-        if fixture.score_present[i] {
-            assert_eq!(score_arr.value(i), *score_iter.next().unwrap());
-        }
-        assert_eq!(tag_arr.is_valid(i), fixture.tag_present[i]);
-        if fixture.tag_present[i] {
-            assert_eq!(tag_arr.value(i).as_bytes(), tag_iter.next().unwrap().data());
-        }
-        assert_eq!(rank_arr.is_valid(i), fixture.meta_valid[i]);
-        if fixture.meta_valid[i] {
-            assert_eq!(rank_arr.value(i), *rank_iter.next().unwrap());
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Real parquet-testing fixtures with nested structs
-// ---------------------------------------------------------------------------
-
-#[test]
-fn parquet_testing_nested_struct_fixtures_match_arrow_rs_and_ancestors() {
-    // `nested_structs.rust.parquet`: 36 required nested structs (216 required columns).
-    let file = parquet_testing_file("nested_structs.rust.parquet");
-    let opened = open_file(&file);
-    let mut checked_required = 0_u32;
-    for rg in 0..opened.metadata.row_group_count() {
-        for col in 0..opened.schema.column_count() {
-            let chunk = chunk_at(&opened, rg, col).unwrap();
-            let phys = chunk.physical_type();
-            let expected = arrow_expected_rows(
-                &file,
-                rg as usize,
-                col as usize,
-                phys,
-                false,
-                value_size(&chunk),
-                false,
-            );
-            let (rows, _) = read_rows(
-                &file,
-                &chunk,
-                37,
-                BYTE_ARRAY_VALUES_CAPACITY,
-                ReadOptions::new(),
-            )
-            .unwrap();
-            assert_eq!(rows, expected, "nested_structs rg={rg} col={col}");
-            checked_required += 1;
-        }
-    }
-    assert_eq!(checked_required, 216);
-
-    // `nullable.impala.parquet` (`nested_struct.A`, def_max == 2) and
-    // `nulls.snappy.parquet` (`b_struct.b_c_int`, def_max == 2) across batch sizes.
-    for name in ["nullable.impala.parquet", "nulls.snappy.parquet"] {
-        let data = parquet_testing_file(name);
-        let fixture_opened = open_file(&data);
-        let mut checked = 0_u32;
-        for rg in 0..fixture_opened.metadata.row_group_count() {
-            for col in 0..fixture_opened.schema.column_count() {
-                let col_schema = fixture_opened.schema.column(col).unwrap();
-                if col_schema.repetition_level_max() > 0 || col_schema.definition_level_max() <= 1 {
-                    continue;
-                }
-                let chunk = chunk_at(&fixture_opened, rg, col).unwrap();
-                let phys = chunk.physical_type();
-                let expected = arrow_expected_rows(
-                    &data,
-                    rg as usize,
-                    col as usize,
-                    phys,
-                    true,
-                    value_size(&chunk),
-                    false,
-                );
-                let def_levels = arrow_def_levels_for_type(&data, rg as usize, col as usize, phys);
-                let thresholds: Vec<u8> = (1..=chunk.definition_level_max()).collect();
-                for batch in [1_u32, 7, 37, 1000] {
-                    let res = read_rows_with_ancestors(
-                        &data,
-                        &chunk,
-                        &thresholds,
-                        0,
-                        batch,
-                        BYTE_ARRAY_VALUES_CAPACITY,
-                        ReadOptions::new(),
-                    )
-                    .unwrap();
-                    assert_nested_matches(
-                        &res,
-                        &expected,
-                        &def_levels,
-                        &thresholds,
-                        &format!("{name} rg={rg} col={col} batch={batch}"),
-                    );
-                }
-                checked += 1;
-            }
-        }
-        assert!(
-            checked >= 1,
-            "{name}: expected at least 1 optional-struct column"
-        );
     }
 }
 

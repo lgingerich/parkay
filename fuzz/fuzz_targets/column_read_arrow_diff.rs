@@ -22,11 +22,12 @@ use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
 use parkay::column::{
-    AncestorValidity, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError,
+    AncestorOutput, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError,
     ReadOptions, Stopped, ValuesLayout,
 };
 use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, Encoding, LogicalType, Opened, PhysicalType, Request, open,
+    ChunkFacts, ChunkSlot, Columns, Encoding, LogicalType, Node, Opened, PhysicalType, Request,
+    open,
 };
 use parkay::page::{PageKind, page_header_decode};
 use parkay::thrift::{CompactReader, ElementType};
@@ -121,16 +122,16 @@ struct ValidityAccum {
 }
 
 impl ValidityAccum {
-    fn new(nullable: bool, bitmap_len: usize, total_rows: usize, thresholds: &[u8]) -> Self {
+    fn new(nullable: bool, bitmap_len: usize, total_rows: usize, ancestors: &[Node<'_>]) -> Self {
         Self {
             nullable,
             validity_buf: vec![0xAA_u8; if nullable { bitmap_len } else { 0 }],
-            anc_bufs: thresholds
+            anc_bufs: ancestors
                 .iter()
                 .map(|_| vec![0xAA_u8; bitmap_len])
                 .collect(),
             out_validity: Vec::with_capacity(total_rows),
-            out_ancestors: thresholds
+            out_ancestors: ancestors
                 .iter()
                 .map(|_| Vec::with_capacity(total_rows))
                 .collect(),
@@ -158,12 +159,24 @@ impl ValidityAccum {
     }
 }
 
-fn make_ancestors<'a>(thresholds: &[u8], anc_bufs: &'a mut [Vec<u8>]) -> Vec<AncestorValidity<'a>> {
-    thresholds
+fn make_ancestors<'a>(nodes: &[Node<'_>], anc_bufs: &'a mut [Vec<u8>]) -> Vec<AncestorOutput<'a>> {
+    nodes
         .iter()
         .zip(anc_bufs.iter_mut())
-        .map(|(&threshold, buf)| AncestorValidity::new(threshold, buf))
+        .map(|(&node, buf)| AncestorOutput::validity(node, buf))
         .collect()
+}
+
+/// The nearest node on the path from `leaf` to the root whose definition level is
+/// `threshold`; every level up to the leaf's maximum belongs to one.
+fn ancestor_at(leaf: Node<'_>, threshold: u8) -> Node<'_> {
+    let mut node = leaf;
+    while node.definition_level_max() != threshold {
+        node = node
+            .parent()
+            .expect("a node on the path has the threshold");
+    }
+    node
 }
 
 fn append_byte_array_offsets(
@@ -191,13 +204,14 @@ fn begin_after_skip(
     chunk: &Chunk,
     limits: &Limits,
     reader: &mut ColumnReader,
+    codecs: &mut Codecs,
     skip_count: u32,
 ) -> bool {
     reader.begin(chunk, limits, ReadOptions::new());
     let mut count_left = skip_count;
     // Bounded: every call skips a row or stops.
     while count_left > 0 {
-        let Ok(progress) = reader.skip(bytes, count_left) else {
+        let Ok(progress) = reader.skip(bytes, codecs, count_left) else {
             return false;
         };
         count_left -= progress.row_count();
@@ -220,7 +234,7 @@ fn parkay_read_fixed(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
     skip_count: u32,
-    thresholds: &[u8],
+    ancestor_nodes: &[Node<'_>],
 ) -> ReadOutcome {
     let width = value_size(chunk).expect("fixed chunk has a value size");
     let nullable = chunk.definition_level_max() > 0;
@@ -233,17 +247,17 @@ fn parkay_read_fixed(
         return ReadOutcome::SkippedBudget;
     }
 
-    if !begin_after_skip(bytes, chunk, limits, reader, skip_count) {
+    if !begin_after_skip(bytes, chunk, limits, reader, codecs, skip_count) {
         return ReadOutcome::Err;
     }
     let bitmap_len = (BATCH_ROWS as usize).div_ceil(8);
     let mut batch = vec![0xDE_u8; BATCH_ROWS as usize * width];
-    let mut accum = ValidityAccum::new(nullable, bitmap_len, total_rows, thresholds);
+    let mut accum = ValidityAccum::new(nullable, bitmap_len, total_rows, ancestor_nodes);
     let mut out_bytes = Vec::with_capacity(total_rows * width);
 
     loop {
         let (progress, out_row_count, out_null_count, anc_nulls) = {
-            let mut ancestors = make_ancestors(thresholds, &mut accum.anc_bufs);
+            let mut ancestors = make_ancestors(ancestor_nodes, &mut accum.anc_bufs);
             let mut output = ColumnOutput::new(&mut batch);
             if nullable {
                 output = output.with_validity(&mut accum.validity_buf);
@@ -296,25 +310,25 @@ fn parkay_read_byte_array(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
     skip_count: u32,
-    thresholds: &[u8],
+    ancestor_nodes: &[Node<'_>],
 ) -> ReadOutcome {
     let nullable = chunk.definition_level_max() > 0;
     let total_rows = rows_after_skip(chunk, skip_count);
-    if !begin_after_skip(bytes, chunk, limits, reader, skip_count) {
+    if !begin_after_skip(bytes, chunk, limits, reader, codecs, skip_count) {
         return ReadOutcome::Err;
     }
 
     let bitmap_len = (BATCH_ROWS as usize).div_ceil(8);
     let mut values_buf = vec![0xDE_u8; 1024];
     let mut offsets_buf = vec![0xAA_u8; (BATCH_ROWS as usize + 1) * 4];
-    let mut accum = ValidityAccum::new(nullable, bitmap_len, total_rows, thresholds);
+    let mut accum = ValidityAccum::new(nullable, bitmap_len, total_rows, ancestor_nodes);
     let mut out_values = Vec::new();
     let mut out_offsets = Vec::with_capacity(total_rows + 1);
     out_offsets.push(0_i32);
 
     loop {
         let (progress, out_row_count, out_null_count, values_size, anc_nulls) = {
-            let mut ancestors = make_ancestors(thresholds, &mut accum.anc_bufs);
+            let mut ancestors = make_ancestors(ancestor_nodes, &mut accum.anc_bufs);
             let mut output = ColumnOutput::new(&mut values_buf).with_offsets(&mut offsets_buf);
             if nullable {
                 output = output.with_validity(&mut accum.validity_buf);
@@ -401,24 +415,24 @@ fn parkay_read_bitmap(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
     skip_count: u32,
-    thresholds: &[u8],
+    ancestor_nodes: &[Node<'_>],
 ) -> ReadOutcome {
     const APPENDED_ROWS: [u32; 4] = [1, 7, 65, 13];
     let nullable = chunk.definition_level_max() > 0;
     let total_rows = rows_after_skip(chunk, skip_count);
-    if !begin_after_skip(bytes, chunk, limits, reader, skip_count) {
+    if !begin_after_skip(bytes, chunk, limits, reader, codecs, skip_count) {
         return ReadOutcome::Err;
     }
     // One batch of `BATCH_ROWS`, then appended rows, then the next batch.
     let capacity = BATCH_ROWS as usize + APPENDED_ROWS.iter().sum::<u32>() as usize;
     let bitmap_len = capacity.div_ceil(8);
     let mut values_buf = vec![0xDE_u8; bitmap_len];
-    let mut accum = ValidityAccum::new(nullable, bitmap_len, total_rows, thresholds);
+    let mut accum = ValidityAccum::new(nullable, bitmap_len, total_rows, ancestor_nodes);
     let mut out_bits = Vec::with_capacity(total_rows);
 
     loop {
         let (stopped, rows, nulls, values_size, anc_nulls) = {
-            let mut ancestors = make_ancestors(thresholds, &mut accum.anc_bufs);
+            let mut ancestors = make_ancestors(ancestor_nodes, &mut accum.anc_bufs);
             let mut output = ColumnOutput::new(&mut values_buf);
             if nullable {
                 output = output.with_validity(&mut accum.validity_buf);
@@ -482,16 +496,18 @@ fn parkay_read_materialized(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
     skip_count: u32,
-    thresholds: &[u8],
+    ancestor_nodes: &[Node<'_>],
 ) -> ReadOutcome {
     match chunk.values_layout() {
         ValuesLayout::Fixed { .. } => {
-            parkay_read_fixed(bytes, chunk, limits, reader, codecs, skip_count, thresholds)
+            parkay_read_fixed(bytes, chunk, limits, reader, codecs, skip_count, ancestor_nodes)
         }
         ValuesLayout::Bitmap => {
-            parkay_read_bitmap(bytes, chunk, limits, reader, codecs, skip_count, thresholds)
+            parkay_read_bitmap(bytes, chunk, limits, reader, codecs, skip_count, ancestor_nodes)
         }
-        _ => parkay_read_byte_array(bytes, chunk, limits, reader, codecs, skip_count, thresholds),
+        _ => {
+            parkay_read_byte_array(bytes, chunk, limits, reader, codecs, skip_count, ancestor_nodes)
+        }
     }
 }
 
@@ -532,11 +548,12 @@ fn parkay_skip_all(
     chunk: &Chunk,
     limits: &Limits,
     reader: &mut ColumnReader,
+    codecs: &mut Codecs,
 ) -> Option<u64> {
     reader.begin(chunk, limits, ReadOptions::new());
     let mut skipped = 0_u64;
     loop {
-        let progress = reader.skip(bytes, BATCH_ROWS).ok()?;
+        let progress = reader.skip(bytes, codecs, BATCH_ROWS).ok()?;
         skipped += u64::from(progress.row_count());
         match progress.stopped() {
             Stopped::Done => {}
@@ -1144,9 +1161,10 @@ fn smoke_huge_chunk(
     chunk: &Chunk,
     limits: &Limits,
     reader: &mut ColumnReader,
+    codecs: &mut Codecs,
 ) {
     reader.begin(chunk, limits, ReadOptions::new());
-    let _ = reader.skip(bytes, 64);
+    let _ = reader.skip(bytes, codecs, 64);
 }
 
 /// Whether every page header in `fetched` satisfies the Thrift rules arrow-rs assumes
@@ -1279,13 +1297,13 @@ fuzz_target!(|data: &[u8]| {
             let bytes = ChunkBytes::new(fetched, range.start);
 
             if chunk.value_count() > MAX_ROWS_COMPARE {
-                smoke_huge_chunk(bytes, &chunk, &limits, &mut reader);
+                smoke_huge_chunk(bytes, &chunk, &limits, &mut reader, &mut codecs);
                 continue;
             }
 
             let mat =
                 parkay_read_materialized(bytes, &chunk, &limits, &mut reader, &mut codecs, 0, &[]);
-            let skip_res = parkay_skip_all(bytes, &chunk, &limits, &mut reader);
+            let skip_res = parkay_skip_all(bytes, &chunk, &limits, &mut reader, &mut codecs);
 
             if let ReadOutcome::Ok(decoded, _) = mat {
                 assert_eq!(
@@ -1294,6 +1312,10 @@ fuzz_target!(|data: &[u8]| {
                     "skip must succeed with full value_count whenever read succeeded"
                 );
                 let thresholds = ancestor_thresholds(chunk.definition_level_max());
+                let ancestor_nodes: Vec<Node<'_>> = thresholds
+                    .iter()
+                    .map(|&threshold| ancestor_at(node, threshold))
+                    .collect();
                 let parkay_ancestors = if thresholds.is_empty() {
                     Vec::new()
                 } else {
@@ -1304,7 +1326,7 @@ fuzz_target!(|data: &[u8]| {
                         &mut reader,
                         &mut codecs,
                         0,
-                        &thresholds,
+                        &ancestor_nodes,
                     ) {
                         ReadOutcome::Ok(with_anc, anc_bits) => {
                             assert_columns_equal(
@@ -1335,7 +1357,7 @@ fuzz_target!(|data: &[u8]| {
                         if parkay_ancestors.is_empty() {
                             &[]
                         } else {
-                            &thresholds
+                            &ancestor_nodes
                         },
                     );
                     match rest {

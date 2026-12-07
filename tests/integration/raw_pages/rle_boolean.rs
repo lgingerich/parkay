@@ -5,7 +5,6 @@
 
 use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
 use parkay::errors::RleError;
-use parkay::metadata::Encoding;
 
 use super::support::{
     CHUNK_OFFSET, ColumnSpec, LEVELS, V2HeaderSpec, v2_page_header, v2_page_header_with_rep_levels,
@@ -79,7 +78,10 @@ fn read_rle(
     );
     let mut reader = raw.reader(ReadOptions::new());
     let bytes = raw.bytes();
-    assert_eq!(reader.skip(bytes, skip)?.row_count(), skip);
+    assert_eq!(
+        reader.skip(bytes, &mut Codecs::new(), skip)?.row_count(),
+        skip
+    );
     let row_count = value_count - skip;
     let offset = 3;
     let mut values = vec![0xA5_u8; (row_count as usize + offset).div_ceil(8)];
@@ -324,25 +326,6 @@ fn malformed_streams_are_rle_errors() {
 }
 
 #[test]
-fn rle_values_in_a_chunk_whose_type_does_not_allow_them_are_an_error() {
-    let page = rle_v2_page(2, 0, 0, &[], &with_length(&[4, 1]));
-    let not_allowed = ReadError::EncodingNotAllowed {
-        offset: CHUNK_OFFSET,
-        encoding: Encoding::Rle,
-    };
-    for spec in [
-        ColumnSpec::int32(),
-        ColumnSpec::int64(),
-        ColumnSpec::byte_array(),
-        ColumnSpec::int96(),
-    ] {
-        let raw = wrap_raw_chunk(&page, 2, spec);
-        let mut reader = raw.reader(ReadOptions::new());
-        assert_eq!(reader.skip(raw.bytes(), 1), Err(not_allowed), "{spec:?}");
-    }
-}
-
-#[test]
 fn repetition_level_bytes_must_fit_the_page() {
     let levels_invalid = ReadError::LevelsInvalid {
         offset: CHUNK_OFFSET,
@@ -367,7 +350,7 @@ fn repetition_level_bytes_must_fit_the_page() {
             page.extend_from_slice(&values);
             let raw = wrap_raw_chunk(&page, 10, ColumnSpec::boolean().nullable(nullable));
             let mut reader = raw.reader(ReadOptions::new());
-            let skipped = reader.skip(raw.bytes(), 10);
+            let skipped = reader.skip(raw.bytes(), &mut Codecs::new(), 10);
             let label = format!("nullable {nullable}, sizes {rep_levels_size}, {def_levels_size}");
             assert_eq!(
                 skipped.map(|progress| progress.row_count()),

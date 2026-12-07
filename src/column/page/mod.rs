@@ -20,11 +20,13 @@ pub(super) use values::{DeltaByteArrayState, ValuesBuffers};
 use super::chunk::{ChunkPlan, ValuesLayout};
 use super::errors::DecodeError;
 use super::layout::dictionary::DictionaryBuffer;
-use super::layout::{PageEntries, Step, ValuesDecode, ValuesTarget};
-use super::levels::{LevelsTarget, PageLevels};
+use super::layout::{PageEntries, SlotValidity, Step, ValuesDecode, ValuesTarget};
+use super::levels::{LevelsTarget, PageLevels, RepeatedLevelsInput, RepetitionLevels};
 use super::output::{ChunkBytes, Stopped};
+use super::repeated::{LeafLevels, SlotLevel, WalkBudget, WalkStop};
 use crate::errors::ReadError;
 use crate::page::{Codecs, PageLayout};
+use crate::primitives::BitMaskSlice;
 use prepare::Prepared;
 use values::ValuesState;
 
@@ -43,6 +45,20 @@ pub(super) struct StepTarget<'a, 'b> {
     pub(super) values: ValuesTarget<'a>,
 }
 
+/// What one repeated decode step consumed and wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RepeatedStep {
+    /// Page entries consumed from both level streams.
+    pub(super) entries: u32,
+    /// Row starts (`rep == 0`) among those entries.
+    pub(super) row_starts: u32,
+    /// Leaf slots, values, and value bytes written (and `output_full_needed` if variable
+    /// string bytes filled).
+    pub(super) step: Step,
+    /// Why the level walk stopped.
+    pub(super) walk_stop: WalkStop,
+}
+
 /// A data page whose checksum is verified, levels classified, and bytes ready to decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReadyPage {
@@ -51,6 +67,7 @@ struct ReadyPage {
     in_scratch: bool,
     layout: PageLayout,
     levels: PageLevels,
+    repetition_levels: RepetitionLevels,
     values: ValuesState,
 }
 
@@ -61,6 +78,7 @@ impl ReadyPage {
             in_scratch,
             layout,
             levels,
+            repetition_levels: RepetitionLevels::None,
             values: ValuesState::plain(),
         }
     }
@@ -120,8 +138,138 @@ impl ReadyPage {
         Ok(step)
     }
 
+    /// Decodes one step of a repeated page from `buf`: walks both level streams up to the
+    /// row, leaf-slot, and ancestor budgets, decodes the leaf values for the slots opened,
+    /// and re-walks to `step.slots` if variable-width string bytes filled partway through.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal page step passing page body, plan, targets, buffers, and budgets"
+    )]
+    fn decode_repeated_step(
+        &mut self,
+        buf: &[u8],
+        plan: ChunkPlan,
+        target: StepTarget<'_, '_>,
+        values_buffers: &mut ValuesBuffers<'_>,
+        page: PageEntries,
+        row_start_budget: u32,
+        must_start_row: bool,
+    ) -> Result<RepeatedStep, DecodeError> {
+        let StepTarget {
+            levels: mut levels_target,
+            values: mut values_target,
+        } = target;
+        let rep_bytes = self.layout.repetition_levels(buf);
+        let (def_bytes, values) = self.layout.slices(buf);
+        if must_start_row
+            && !self
+                .repetition_levels
+                .next_level_is_zero(rep_bytes, plan.repetition_level_max)?
+        {
+            return Err(DecodeError::LevelsInvalid);
+        }
+        let bit_offset = values_target.bit_offset;
+        let levels_input = RepeatedLevelsInput {
+            rep_bytes,
+            def_bytes,
+            leaf: LeafLevels {
+                slot: SlotLevel {
+                    depth: plan.repetition_level_max,
+                    definition_level: plan.leaf_slot_definition_level,
+                },
+                definition_level_max: plan.definition_level_max,
+            },
+            leaf_nullable: plan.leaf_nullable(),
+            bit_offset: u32::try_from(bit_offset).unwrap_or(u32::MAX),
+            budget: WalkBudget {
+                entry_count: page.left,
+                row_start_count: row_start_budget,
+                leaf_slot_count: values_target.slot_count,
+            },
+        };
+        let (rep_before, def_before) = (self.repetition_levels, self.levels);
+        let saved_ancestors = matches!(plan.values_layout(), ValuesLayout::Variable)
+            .then(|| AncestorSnapshot::capture(levels_target.ancestors));
+        let mut walk = self.levels.decode_repeated(
+            &mut self.repetition_levels,
+            levels_input,
+            &mut levels_target,
+        )?;
+        if matches!(walk.stop, WalkStop::OffsetsLimit { .. }) {
+            return Err(DecodeError::OffsetsBeyondLimit);
+        }
+        let step = if walk.leaf_slot_count > 0 {
+            let slot_validity = repeated_slot_validity(
+                walk.leaf_slot_count,
+                walk.value_count,
+                levels_target.leaf.as_deref(),
+                bit_offset,
+            )?;
+            narrow_values_target(
+                &mut values_target,
+                plan.values_layout(),
+                walk.leaf_slot_count,
+            );
+            let step_page = PageEntries {
+                count: page.count,
+                left: walk.leaf_slot_count,
+            };
+            let step = self.values.decode_step(
+                values,
+                plan,
+                slot_validity,
+                values_target,
+                values_buffers,
+                step_page,
+            )?;
+            if step.slots < walk.leaf_slot_count {
+                self.repetition_levels = rep_before;
+                self.levels = def_before;
+                if let Some(snapshot) = saved_ancestors {
+                    snapshot.restore(levels_target.ancestors);
+                }
+                let rewalk_budget = WalkBudget {
+                    entry_count: walk.entry_count,
+                    row_start_count: row_start_budget,
+                    leaf_slot_count: step.slots,
+                };
+                walk = self.levels.decode_repeated(
+                    &mut self.repetition_levels,
+                    RepeatedLevelsInput {
+                        budget: rewalk_budget,
+                        ..levels_input
+                    },
+                    &mut levels_target,
+                )?;
+                debug_assert_eq!(walk.leaf_slot_count, step.slots);
+                debug_assert_eq!(walk.value_count, step.values);
+            }
+            step
+        } else {
+            Step::whole(0, 0, 0)
+        };
+        if walk.entry_count == page.left {
+            self.values.check_page_end(
+                plan.stored_form,
+                values,
+                page.count,
+                values_buffers.delta_byte_array,
+            )?;
+        }
+        Ok(RepeatedStep {
+            entries: walk.entry_count,
+            row_starts: walk.row_start_count,
+            step,
+            walk_stop: walk.stop,
+        })
+    }
+
     /// Passes over `count` entries of `buf`, the page's body, fewer than the page has
-    /// left, advancing the levels and values cursors without writing anything.
+    /// left, advancing the definition levels and values cursors without writing anything.
+    ///
+    /// Repetition levels are never deferred in `skip_pending`: on a repeated page,
+    /// `skip_repeated` advances `repetition_levels` immediately and only defers definition
+    /// levels and values.
     fn skip_entries(
         &mut self,
         buf: &[u8],
@@ -139,6 +287,95 @@ impl ReadyPage {
             page_entry_count,
             delta_byte_array,
         )
+    }
+}
+
+/// Builds the [`SlotValidity`] view for `leaf_slot_count` (`> 0`) leaf slots opened by a
+/// repeated walk, of which `value_count` hold non-null values.
+#[inline]
+fn repeated_slot_validity(
+    leaf_slot_count: u32,
+    value_count: u32,
+    leaf_bitmap: Option<&[u8]>,
+    bit_offset: usize,
+) -> Result<SlotValidity<'_>, DecodeError> {
+    if value_count == leaf_slot_count {
+        Ok(SlotValidity::AllValid)
+    } else if value_count == 0 {
+        Ok(SlotValidity::AllNull)
+    } else {
+        let Some(bytes) = leaf_bitmap else {
+            return Err(DecodeError::ValidityMissing);
+        };
+        Ok(SlotValidity::Mixed(BitMaskSlice {
+            bytes,
+            bit_offset,
+            ones_count: value_count,
+        }))
+    }
+}
+
+/// Narrows `target` from its full available leaf-slot room down to the `slot_count` slots
+/// that the repeated level walk actually opened.
+#[inline]
+fn narrow_values_target(target: &mut ValuesTarget<'_>, layout: ValuesLayout, slot_count: u32) {
+    match layout {
+        ValuesLayout::Fixed { value_size } => {
+            let bytes = slot_count as usize * value_size as usize;
+            let values = std::mem::take(&mut target.values);
+            target.values = &mut values[..bytes];
+        }
+        ValuesLayout::Bitmap => {}
+        ValuesLayout::Variable => {
+            let bytes = slot_count as usize * 4;
+            let offsets = std::mem::take(&mut target.offsets);
+            target.offsets = &mut offsets[..bytes];
+        }
+    }
+    target.slot_count = slot_count;
+}
+
+/// Snapshot of attached ancestors' counts before a variable-width repeated step, so an
+/// `OutputFull` rollback can restore them without heap allocation in the common case.
+enum AncestorSnapshot {
+    Inline {
+        counts: [(u32, u32, u32); 8],
+        len: usize,
+    },
+    Heap(Vec<(u32, u32, u32)>),
+}
+
+impl AncestorSnapshot {
+    fn capture(ancestors: &[super::output::AncestorOutput<'_>]) -> Self {
+        if ancestors.len() <= 8 {
+            let mut counts = [(0, 0, 0); 8];
+            for (dst, src) in counts.iter_mut().zip(ancestors) {
+                *dst = (src.slot_count, src.null_count, src.child_count);
+            }
+            Self::Inline {
+                counts,
+                len: ancestors.len(),
+            }
+        } else {
+            Self::Heap(
+                ancestors
+                    .iter()
+                    .map(|src| (src.slot_count, src.null_count, src.child_count))
+                    .collect(),
+            )
+        }
+    }
+
+    fn restore(self, ancestors: &mut [super::output::AncestorOutput<'_>]) {
+        let slice = match &self {
+            Self::Inline { counts, len } => &counts[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        };
+        for (dst, &(slot_count, null_count, child_count)) in ancestors.iter_mut().zip(slice) {
+            dst.slot_count = slot_count;
+            dst.null_count = null_count;
+            dst.child_count = child_count;
+        }
     }
 }
 
@@ -160,6 +397,10 @@ pub(super) struct ActivePage {
     /// next needs it, so a page that is skipped through in pieces is never fetched,
     /// checksummed, or decompressed.
     skip_pending: u32,
+    /// Header `row_count` for a version 2 data page (used for header-only whole-page
+    /// skips); `0` for V1 and dictionary pages. Sits in the 4-byte padding ahead of
+    /// `pending` so `ActivePage` stays 208 bytes.
+    v2_row_count: u32,
     /// What the page header says about the body.
     pending: PendingPage,
     /// `None` until a read needs the body: then it is fetched, checksummed, and prepared
@@ -171,13 +412,18 @@ pub(super) struct ActivePage {
 // largest values state is a `DELTA_LENGTH_BYTE_ARRAY` section's decoder, a delta stream's
 // and the offset of its next value, which took it from 176 bytes to 184. A
 // `DELTA_BYTE_ARRAY` section's two streams would take it past 240, so that decoder is the
-// reader's (`DeltaByteArrayState`).
-const _: () = assert!(size_of::<ActivePage>() <= 184);
+// reader's (`DeltaByteArrayState`). Repeated data keeps both of its own in the page: the
+// repetition levels' section in `PageLayout`, which took it to 192 bytes, and their
+// decoder in `ReadyPage`, which takes it to 208. Growing a page start by those 24 bytes
+// measured as noise on every regression entry, `int32_small_pages` included ("Decision
+// 4" in `docs/subsystems/columns.md`). The bound is the size now, and moves to 208 with
+// the decoder.
+const _: () = assert!(size_of::<ActivePage>() <= 208);
 
 impl ActivePage {
     /// A page of `entry_count` entries, none read yet. Only a dictionary page may have
     /// none.
-    pub(super) const fn new(entry_count: u32, pending: PendingPage) -> Self {
+    pub(super) const fn new(entry_count: u32, v2_row_count: u32, pending: PendingPage) -> Self {
         // A PLAIN page with no levels and nothing to verify or decompress is its values as
         // stored, so it starts ready without a call to prepare it (measured at 12–17% of
         // `int32_small_pages` reads; `docs/perf/column-read.md`).
@@ -195,6 +441,7 @@ impl ActivePage {
             entry_count,
             entry_count_left: entry_count,
             skip_pending: 0,
+            v2_row_count,
             pending,
             ready,
         }
@@ -208,6 +455,24 @@ impl ActivePage {
     /// Entries not yet read or skipped.
     pub(super) const fn entries_left(&self) -> u32 {
         self.entry_count_left
+    }
+
+    /// Whether this is a version 2 data page.
+    pub(super) const fn is_v2(&self) -> bool {
+        self.pending.is_v2()
+    }
+
+    /// The header's `row_count` when this is an untouched version 2 data page that can be
+    /// skipped whole from its header alone.
+    pub(super) const fn v2_whole_row_count(&self) -> Option<u32> {
+        if self.pending.is_v2()
+            && self.entry_count_left == self.entry_count
+            && self.skip_pending == 0
+        {
+            Some(self.v2_row_count)
+        } else {
+            None
+        }
     }
 
     /// Passes over `count` entries (`<= entries_left`) without touching the page's body.
@@ -328,6 +593,142 @@ impl ActivePage {
         Ok(Ok(step))
     }
 
+    /// Decodes one step of a repeated page into `target`, preparing the page first if
+    /// needed.
+    ///
+    /// `target.values.slot_count` is the caller's available leaf-slot room. Returns
+    /// `Ok(Err(stop))` when `bytes` does not hold the page's body.
+    pub(super) fn read_repeated(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+        target: StepTarget<'_, '_>,
+        row_start_budget: u32,
+        must_start_row: bool,
+    ) -> Result<Result<RepeatedStep, Stopped>, ReadError> {
+        debug_assert!(plan.repeated());
+        debug_assert!(self.entry_count_left > 0);
+        let page_offset = self.pending.body.page_offset;
+        let ready = if let Some(ready) = &mut self.ready {
+            ready
+        } else {
+            match self
+                .pending
+                .prepare(bytes, self.entry_count, plan, buffers, None)?
+            {
+                Prepared::Ready(ready) => self.ready.insert(ready),
+                Prepared::Written => unreachable!("repeated pages never decompress directly"),
+                Prepared::Missing(stop) => return Ok(Err(stop)),
+            }
+        };
+        let ReaderBuffers {
+            scratch,
+            values: values_buffers,
+            ..
+        } = buffers;
+        let buf = if ready.in_scratch {
+            scratch.as_slice()
+        } else {
+            match self.pending.body.fetch(bytes) {
+                Some(body) => body,
+                None => return Ok(Err(self.pending.body.missing_bytes())),
+            }
+        };
+        if self.skip_pending > 0 {
+            ready
+                .skip_entries(
+                    buf,
+                    self.skip_pending,
+                    plan,
+                    self.entry_count,
+                    values_buffers.delta_byte_array,
+                )
+                .map_err(|err| err.into_read_error(page_offset))?;
+            self.skip_pending = 0;
+        }
+        let page = PageEntries {
+            count: self.entry_count,
+            left: self.entry_count_left,
+        };
+        let repeated = ready
+            .decode_repeated_step(
+                buf,
+                plan,
+                target,
+                values_buffers,
+                page,
+                row_start_budget,
+                must_start_row,
+            )
+            .map_err(|err| err.into_read_error(page_offset))?;
+        self.entry_count_left -= repeated.entries;
+        Ok(Ok(repeated))
+    }
+
+    /// Walks only the repetition levels of this repeated page to skip up to
+    /// `row_start_budget` row starts (stopping right before the next row start).
+    ///
+    /// Definition levels and values are not decoded here: the skipped entry count is
+    /// recorded in `skip_pending` and caught up lazily if a later `read` needs the rest of
+    /// this page. Returns `Ok(Ok((entries_consumed, row_starts_consumed, hit_row_budget)))`,
+    /// or `Ok(Err(stop))` when `bytes` does not hold the page's body.
+    pub(super) fn skip_repeated(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+        row_start_budget: u32,
+        must_start_row: bool,
+    ) -> Result<Result<(u32, u32, bool), Stopped>, ReadError> {
+        debug_assert!(plan.repeated());
+        debug_assert!(self.entry_count_left > 0);
+        let page_offset = self.pending.body.page_offset;
+        let ready = if let Some(ready) = &mut self.ready {
+            ready
+        } else {
+            match self
+                .pending
+                .prepare(bytes, self.entry_count, plan, buffers, None)?
+            {
+                Prepared::Ready(ready) => self.ready.insert(ready),
+                Prepared::Written => unreachable!("repeated pages never decompress directly"),
+                Prepared::Missing(stop) => return Ok(Err(stop)),
+            }
+        };
+        let buf = if ready.in_scratch {
+            buffers.scratch.as_slice()
+        } else {
+            match self.pending.body.fetch(bytes) {
+                Some(body) => body,
+                None => return Ok(Err(self.pending.body.missing_bytes())),
+            }
+        };
+        let rep_bytes = ready.layout.repetition_levels(buf);
+        if must_start_row
+            && !ready
+                .repetition_levels
+                .next_level_is_zero(rep_bytes, plan.repetition_level_max)
+                .map_err(|err| err.into_read_error(page_offset))?
+        {
+            return Err(ReadError::LevelsInvalid {
+                offset: page_offset,
+            });
+        }
+        let (entries, row_starts, hit_budget) = ready
+            .repetition_levels
+            .skip_rows(
+                rep_bytes,
+                plan.repetition_level_max,
+                self.entry_count_left,
+                row_start_budget,
+            )
+            .map_err(|err| err.into_read_error(page_offset))?;
+        self.entry_count_left -= entries;
+        self.skip_pending += entries;
+        Ok(Ok((entries, row_starts, hit_budget)))
+    }
+
     /// Reads this dictionary page into `dictionary`, as the required PLAIN page it is,
     /// through the same [`Self::read`] as a data page, all its entries in one step.
     ///
@@ -415,6 +816,10 @@ impl ActivePage {
 
 /// Lifecycle state of the chunk's dictionary page on [`ColumnReader`](super::ColumnReader).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "ActivePage is 208 bytes on the reader, held once per chunk"
+)]
 pub(super) enum DictionaryState {
     /// No dictionary page has been seen in this chunk yet.
     #[default]
@@ -444,7 +849,7 @@ mod tests {
     use super::*;
     use crate::column::chunk::TypeEncodings;
     use crate::column::layout::StoredForm;
-    use crate::column::output::AncestorValidity;
+    use crate::column::output::AncestorOutput;
     use crate::page::{LevelsEncoding, V2LevelsSizes};
     use header::PageFormat;
 
@@ -472,8 +877,9 @@ mod tests {
                 definition_levels_size: 2,
             }),
             definition_levels: Some(LevelsEncoding::Rle),
+            repetition_levels: None,
         };
-        let mut page = ActivePage::new(8, pending);
+        let mut page = ActivePage::new(8, 8, pending);
         let bytes = ChunkBytes::new(&body, 0);
         let (mut codecs, mut scratch) = (Codecs::new(), Vec::new());
         let dictionary = DictionaryBuffer::default();
@@ -494,16 +900,16 @@ mod tests {
             codes: None,
             type_encodings: TypeEncodings::DeltaByteArray,
             definition_level_max: 1,
+            repetition_level_max: 0,
+            leaf_slot_definition_level: 0,
             codec: None,
         };
-        let mut validity = [0_u8; 1];
-        let mut ancestor_bitmap = [0_u8; 1];
-        let mut ancestors = [AncestorValidity::new(1, &mut ancestor_bitmap)];
+        let (mut validity, mut ancestor_bitmap) = ([0_u8; 1], [0_u8; 1]);
+        let mut ancestors = [AncestorOutput::validity_at(1, &mut ancestor_bitmap)];
 
         // Room for the first value only: the step ends at slot 2, and the null slot before
         // it is all the ancestor keeps of the levels decoded past it.
-        let mut first_values = [0_u8; 3];
-        let mut first_offsets = [0_u8; 32];
+        let (mut first_values, mut first_offsets) = ([0_u8; 3], [0_u8; 32]);
         let first_step = StepTarget {
             levels: LevelsTarget {
                 leaf: Some(&mut validity),
@@ -534,8 +940,7 @@ mod tests {
         // Passing over entry 2 moves the levels and values past it when the page is next
         // read, which runs to the page's end and checks every value byte was read.
         page.skip(1);
-        let mut last_values = [0_u8; 16];
-        let mut last_offsets = [0_u8; 20];
+        let (mut last_values, mut last_offsets) = ([0_u8; 16], [0_u8; 20]);
         let last_step = StepTarget {
             levels: LevelsTarget {
                 leaf: Some(&mut validity),

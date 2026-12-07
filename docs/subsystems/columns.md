@@ -1,6 +1,6 @@
 # Column reads (`src/primitives/`, `src/page/`, `src/encoding/`, `src/column/`)
 
-> **Status: Steps 2, 3 (3a–3d), and 4a complete (2026-11-28 through 2026-12-02).** Step 2 (page framing and the first column slice), all of Step 3 (remaining physical types, numeric encodings, byte-array delta encodings, and `ALP`), and Step 4a (optional structs: definition levels above 1 without repetition, per-leaf ancestor validity thresholds) of the order of work in `docs/design.md` are built, benchmarked, and differentially fuzzed against `arrow-rs`. The cost sketches and all measurements are in [`docs/perf/column-read.md`](../perf/column-read.md). Repeated data (Step 4b: lists, maps, repetition levels) is next.
+> **Status: Steps 2, 3 (3a–3d), and 4a complete (2026-11-28 through 2026-12-02).** Step 2 (page framing and the first column slice), all of Step 3 (remaining physical types, numeric encodings, byte-array delta encodings, and `ALP`), and Step 4a (optional structs: definition levels above 1 without repetition, per-leaf ancestor validity thresholds) of the order of work in `docs/design.md` are built, benchmarked, and differentially fuzzed against `arrow-rs`. The cost sketches and all measurements are in [`docs/perf/column-read.md`](../perf/column-read.md). Repeated data (Step 4b: lists, maps, repetition levels) is next: its design is proposed in "Repeated data (Step 4b): design" below and awaits review.
 
 What this phase adds: given the bytes of one column chunk, the core splits them into pages, verifies and decompresses them, and decodes flat and optional-struct columns of every physical type into buffers the caller owns. The one canonical read path is the point of the phase; the public API below is the thinnest surface that exposes it.
 
@@ -138,7 +138,7 @@ Behaviours worth stating:
   - Step 3b: `ReadError::EncodingNotAllowed { offset, encoding }`, for a data page whose values are in an encoding the format restricts to other physical types (`BYTE_STREAM_SPLIT` outside `INT32`, `INT64`, `FLOAT`, `DOUBLE`, and `FIXED_LEN_BYTE_ARRAY`; `DELTA_BINARY_PACKED` outside `INT32` and `INT64`; `RLE` values outside `BOOLEAN`; a dictionary encoding in `BOOLEAN`): a malformed page, not an unsupported one, reported when its header is read, by `read` or `skip`. `ReadError::Delta { offset, source }` with `DeltaError`, for a malformed `DELTA_BINARY_PACKED` stream or one whose value count disagrees with its page. `ReadError::DictionaryFallback` covers every page that is not dictionary-encoded in a chunk read as codes, not only PLAIN ones. Malformed `RLE` boolean values are `ReadError::Rle`, as malformed levels are.
   - Step 3c: `ReadError::EncodingNotAllowed` also covers `DELTA_LENGTH_BYTE_ARRAY` outside `BYTE_ARRAY` and `DELTA_BYTE_ARRAY` outside `BYTE_ARRAY` and `FIXED_LEN_BYTE_ARRAY`. `DeltaByteArrayError` holds what is wrong with either encoding's values against their lengths: `LengthCounts { prefix_count, suffix_count }`, `NegativeLength { length }`, `PrefixTooLong { prefix_size, previous_size }`, `FixedValueSize { expected, found }`, and `Truncated`, surfaced through `ReadError::DeltaByteArray`. A malformed length stream is a `DeltaError` (`ReadError::Delta`), as any `DELTA_BINARY_PACKED` stream's is, and a decimal too wide is `ReadError::DecimalTooWide`, as a PLAIN one's is.
   - Step 3d: `ReadError::EncodingNotAllowed` also covers `ALP` outside `FLOAT` and `DOUBLE`. `AlpError` (`<= 12` bytes) holds malformed header, offset-table, vector-size, exponent/factor, bit-width, exception-bounds, and value-count errors, surfaced through `ReadError::Alp`.
-  - Step 4a: `ReadError::InvalidAncestorThreshold { index, threshold, max }` when an `AncestorValidity` entry has `threshold == 0` or `threshold > max`, and `ReadError::AncestorValidityTooSmall { index, threshold, needed, found }` when an ancestor bitmap cannot hold `row_count + rows` bits. Both name the offending ancestor index and fail before reading any rows. Out-of-range definition levels (`level > definition_level_max`) fail with `ReadError::LevelsInvalid`.
+  - Step 4a: `ReadError::InvalidAncestorThreshold { index, threshold, max }` when an `AncestorValidity` entry has `threshold == 0` or `threshold > max`, and `ReadError::AncestorValidityTooSmall { index, threshold, needed, found }` when an ancestor bitmap cannot hold `row_count + rows` bits. Both name the offending ancestor index and fail before reading any rows. Out-of-range definition levels (`level > definition_level_max`) fail with `ReadError::Rle` (`RleError::ValueOutOfRange`).
 
 ## Module layout
 
@@ -177,7 +177,7 @@ Behaviours worth stating:
 - **Definition levels (maximum 1).** Decoded by the 1-bit `BitRleDecoder` (`PageLevels::Flat`) that also decodes `RLE` boolean values. A bit-packed group is already validity bits: it is copied with a shift and counted with a popcount. A repeated run is a fill. A page whose levels are one repeated run of 1 is known to have no nulls from its first run header (`PageLevels::AllValid`); one repeated run of 0 is `PageLevels::AllNull { level: 0 }`. The footer's `null_count` is never used to skip levels.
 - **Multi-bit definition levels and optional structs (maximum `2..=255`, Step 4a).** Walked by `ByteRleDecoder` (`src/encoding/rle/byte.rs`, 12 bytes, `Copy`; `PageLevels` stays 16 bytes) for bit widths `2..=8` (`bit_width_for_max`) as `ByteRun`s (`Repeated`, `BitPlanes2`, `Symbols`), which `src/column/levels.rs` checks and turns into validity in a closure inlined into the walk.
   - *Single-run page classification:* if the first RLE run covers the whole page, `PageLevels::classify` short-circuits to `PageLevels::AllValid` (if `value == max_level`) or `PageLevels::AllNull { level }` (if `value < max_level`, retaining `level` so ancestors with `threshold <= level` are filled as all-valid while deeper ancestors and the leaf are filled as all-null).
-  - *Validation:* every decoded level (repeated or bit-packed) is validated `<= max_level`, failing with `ReadError::LevelsInvalid` on any out-of-range level. When `max_level == (1 << bit_width) - 1` (e.g. `max_level == 3` at 2 bits), every representable value is in range and the per-block check is skipped.
+  - *Validation:* every decoded level (repeated or bit-packed) is validated `<= max_level`, failing with `ReadError::Rle` (`RleError::ValueOutOfRange`) on any out-of-range level. When `max_level == (1 << bit_width) - 1` (e.g. `max_level == 3` at 2 bits), every representable value is in range and the per-block check is skipped.
   - *Single-pass leaf + ancestor decoding:* `decode_nested` (`src/column/levels.rs`) decodes leaf validity and every attached `AncestorValidity` bitmap in one walk of the level stream, streaming up to 8 ancestors through stack-allocated 24-byte `BitCursor`s (`src/primitives/bitmap.rs`) so bit-level writes never reopen a cursor per block (more than 8 ancestors fall back to `fill_bits`/`write_word_bits`).
   - *Fast paths (all measured in [`column-read.md`](../perf/column-read.md)):*
     - For `bit_width == 2` (`max_level` 2 or 3, the common 1- or 2-level optional struct case), `ByteRleDecoder` reads raw 64-bit little-endian words directly into even/odd bit-planes via `compact_even_bits` without unpacking to `[u8; 64]`, and `ByteRun::BitPlanes2 { bit0, bit1, count }` lets the leaf and every threshold `1..=3` compute its 64-row validity word in one bitwise op (`bit0 | bit1`, `bit1`, `bit0 & bit1`).
@@ -230,12 +230,248 @@ nothing below `column/` changes except level framing:
 |---|---|
 | A maximum repetition level per chunk | `ChunkPlan` |
 | How a page's repetition levels are stored | `PendingPage`, beside `definition_levels`, set in `parse_page_header` |
-| Repetition-level bytes in a page | `PageLayout` and `page/body.rs` framing. A V2 page's are framed already, and passed over. `PageLayout` is three `u32`s so that `ActivePage` stays within its `<= 184`-byte assertion: a fourth offset for a repetition section is a size risk, to be measured against `int32_small_pages`. |
+| Repetition-level bytes in a page | `PageLayout` and `page/body.rs` framing. A V2 page's are framed already, and passed over. `PageLayout` is three `u32`s and `ActivePage` 184 bytes; growing the page to 208 bytes for a repetition section and decoder measured as noise on `int32_small_pages` ("Decision 4" below). |
 | Entries and slots that differ | Every place that now reads a step's entry count off its slot count, each commented so: `ActivePage::read` (and its direct-decompress exit), `ReadyPage::decode_step` (the levels decoded, and the `rewind_step` range of dropped entries), `PageLevels::rewind_step` (which subtracts nulls by entry from the step's bit offset), and `read_pages` (a step's slot count from the page's entries left) |
 | Offsets and validity per nesting depth, each with its own length | `LevelsTarget` and `levels.rs` for the writes; `BatchTarget::reserve` and `BatchTarget::step` for checking and slicing the caller's per-depth buffers |
 | Buffers that fill at an unknown row; rows that span pages | `batch.rs` and `read_pages` |
 | Skipping rows by reading repetition levels | `ColumnReader::skip` and `PageLevels::skip` |
 | Values under lists | Nothing: `page/values/` and `layout/` still take slots and a mask |
+
+## Repeated data (Step 4b): design
+
+> **Status: approved 2026-12-07, being built.** All four decisions were settled by the user that day.
+
+### Terms
+
+- **Entry.** One (repetition level, definition level) pair of a page. A page header's `num_values` and a chunk's `value_count` count entries.
+- **Row.** A top-level record. It begins at an entry whose repetition level is 0 and takes every entry up to the next such entry.
+- **Depth.** How many repeated nodes are on the path from the root to a schema node, the node included: `Node::repetition_level_max()`. Depth 0 is the rows; the leaf's depth is `R`, the chunk's maximum repetition level.
+- **Slot.** One position of an array at some depth. Depth 0 has a slot a row. A leaf's values and validity have a slot per leaf slot (depth `R`).
+- **`D_j`.** The definition level of the `j`-th repeated node on the leaf's path (its `Node::definition_level_max()`), with `D_0 = 0`.
+
+One rule gives every array's length, and everything below follows from it:
+
+> An entry opens a slot at depth `j` when its repetition level is `<= j` and its definition level is `>= D_j`.
+
+A column without repetition is the case `R = 0`: every entry opens a row, which is why entries, slots, and rows were equal until now.
+
+### What the core writes
+
+Arrow's layout for nested lists, as buffers per schema node, each with its own length:
+
+| Buffer | Indexed by | Contents |
+|---|---|---|
+| Offsets of a repeated node at depth `k` | Slots of depth `k - 1`, plus one | 32-bit little-endian. Entry `i` is how many depth-`k` slots come before slot `i` of depth `k - 1`; the last is the count so far. |
+| Validity of an optional group at depth `j`, threshold `T` | Slots of depth `j` | Bit set when the slot's entry has a definition level `>= T`. An optional list's own group is such a node, one depth above its repeated child: its bit tells a null list from an empty one. |
+| Leaf values and leaf validity | Leaf slots (depth `R`) | As today. An empty or null list has no leaf slot. |
+
+- **Per-leaf thresholds, no record assembly.** Every buffer is a function of one leaf's two level streams and two or three numbers of its node. Sibling leaves produce identical offsets and validity for a shared ancestor, so a caller nominates one leaf per ancestor, as it does for optional structs today.
+- **The core does not read list annotations (confirmed).** A repeated node gets offsets whatever is around it: a three-level `LIST`, a two-level legacy list (`repeated int32 element` under the group), a bare `repeated` field with no group, a legacy `array` or `_tuple` wrapper, a `MAP` or `MAP_KEY_VALUE`. These differ only in which schema node Arrow calls the element and whether a wrapper struct exists, which is a reading of the schema, not of the levels. That reading is the Arrow layer's (Step 6). The one fact the levels do carry, null against empty, is the validity of the optional group above the repeated node, and a bare repeated field simply has no such group. I looked for a legacy layout that needs a different level rule and found none.
+
+### Public API
+
+```rust
+// A repeated column is no longer turned away. `Unsupported::Nested` goes.
+let chunk = Chunk::new(schema.column(index)?, facts.location(slot)?)?;
+chunk.repetition_level_max();   // new: 0 for a column without repetition
+
+// One type for every buffer an ancestor has. Replaces `AncestorValidity`.
+let mut ancestors = [
+    AncestorOutput::validity(list_group, &mut list_validity),   // an optional group
+    AncestorOutput::offsets(repeated_node, &mut list_offsets),  // a repeated node
+];
+let mut output = ColumnOutput::new(&mut values)
+    .with_validity(&mut leaf_validity)
+    .with_ancestors(&mut ancestors);
+
+// Same signature. `row_count` counts whole rows.
+let progress = reader.read(bytes, &mut codecs, &mut output, row_count)?;
+
+// New parameter: `codecs`.
+let progress = reader.skip(bytes, &mut codecs, row_count)?;
+```
+
+- **`AncestorOutput<'a>`** replaces `AncestorValidity<'a>`. Both constructors take the ancestor's `Node` and read its levels themselves, so a caller cannot pass a threshold that belongs to another node. `validity(node, bitmap)` is for an optional group at any depth; `offsets(node, offsets)` is for a repeated node, which may be the leaf itself. Accessors: `slot_count()` (slots written to this buffer) and `null_count()`. An offsets buffer holds `slot_count() + 1` offsets.
+- **`ColumnOutput`** gains `slot_count()`, the leaf slots written: the length of the values, the leaf validity, and a string leaf's offsets. `row_count()` stays the whole rows written. For a column without repetition the two are equal.
+- **`Progress::row_count()`** is the rows the call completed. `null_count()` is the null leaf slots it wrote.
+- **`Stopped::OutputFull { buffer, needed }`** gains `buffer`, naming which buffer ran out: `OutputBuffer::{Values, Offsets, Validity, Ancestor { index }}`. `needed` is the room that buffer needs for the rest of the page, an upper bound: for string bytes what it is today, and for a slot-indexed buffer the page's entries left times a slot's size, since an entry opens at most one slot at any depth.
+- **Buffer sizing.** A buffer indexed by rows (every buffer of a column without repetition, and depth-0 ancestors of a repeated one) is checked before anything is read, and a short one is the error it is today. A buffer indexed by slots under a list fills at a row nobody can know ahead, so it is never an error: the read stops with `OutputFull`.
+- **Nothing else changes.** `read_dictionary`, dictionary codes, `ReadOptions`, `ChunkBytes`, and `ValuesLayout` are as they are. A 4a caller changes `AncestorValidity::new(threshold, bitmap)` to `AncestorOutput::validity(node, bitmap)`.
+
+### Decision 1: a buffer fills partway through a row
+
+*Decided 2026-12-07: do what other Parquet readers do. A read may stop with a row open, and that is the only path.*
+
+- **What happens.** When a slot-indexed buffer or the string bytes fill, the read stops with `OutputFull` at the entry that did not fit. Everything written stays, including the open row's slots. `row_count` reports whole rows only. The caller grows the named buffer and calls again with the same output; the reader carries one fact across calls, that a row is open. The same state serves `MissingBytes` in the middle of a row, and a row that runs over a page boundary.
+- **Why this and not a rewind to the row's start.** A rewind cannot be the only path: a row may have begun in an earlier page whose decompressed bytes the scratch no longer holds, and one row may be larger than any buffer. So stop-and-grow must exist, and once it does a rewind is a second way to end a read, with a saved decoder state per row start to maintain.
+- **What it costs a caller who wants to flush instead of grow.**
+  - *It cannot flush in the middle of a row.* It flushes at the row boundaries a read returns at, so it picks its own high-water mark: read in modest row counts, flush once the buffers pass the mark, and grow only when one call's rows overflow the slack. Its batch memory is bounded by the mark plus one row, not by a fixed size.
+  - *The 32-bit offset limit inside an open row is an error, not a flush.* Today a flat string batch that reaches `i32::MAX` bytes stops and the caller flushes. With a row open there is nothing consistent to flush, so that becomes `ReadError::OffsetsBeyondLimit`. A caller stays clear of it by flushing well before 2 GiB. This is a ceiling, to be marked in the code.
+  - *Upgrade path if a consumer needs exact flush-on-full:* a helper that moves an open row's partial slots (values, shifted validity bits, rebased offsets) into a fresh output. It is about 100 lines over existing primitives and changes nothing else, so it is left until a consumer asks.
+- **This is what other readers do** (the user's rule for this decision, 2026-12-07). arrow-rs 60.2.0 reads whole records only into buffers it grows, reads a row on into the next page, has no flush inside a row, and returns an error when 32-bit offsets overflow. Parquet C++'s `RecordReader` grows its buffers the same way. Parkay differs only in who grows the buffer: the caller, after `OutputFull`.
+- **Columns without repetition keep today's behaviour**: the entry that did not fit is taken back, and no row is ever open.
+
+### Decision 2: skipping rows of a repeated column
+
+*Decided 2026-12-07: `skip(bytes, &mut codecs, row_count)`, one signature for every column. arrow-rs's `skip_records` does the same work: a page's row count where its header has one, and repetition levels otherwise.*
+
+- **Why the signature must change.** In a V1 page the row boundaries are in the repetition levels, which are inside the compressed body. Skipping rows there means fetching, checksumming, and decompressing the page, then walking its repetition levels. Definition levels and values are still not decoded: they catch up lazily, as today, and never if the rest of the page is skipped too.
+- **What stays header-only.** Every column without repetition, exactly as now: `codecs` is passed and not touched. A V2 page skipped whole, by its header's `num_rows`. A V2 page skipped in part reads its repetition levels where they are stored, uncompressed.
+- **Rejected: deferring the work to the next `read`.** `skip` would return a row count it has not established, and could not report the chunk's end.
+- **Rejected: a second skip method for repeated columns.** Two ways to do one thing.
+- **A row that a skip leaves open.** If the last skipped row ends exactly at a V1 page's end, only the next page's first level says whether it continues. `skip` does not fetch that page to find out. It returns, and the reader remembers that an open row is being skipped; the next `read` or `skip` passes over its continuation first. So the reader's cross-call state is three-valued: no row open, a row open and being read, a row open and being skipped.
+- **Consequences to state in the docs.** For repeated V1 pages a skip can return `MissingBytes` for a page body, and reports a malformed or corrupt page itself.
+
+### Decision 3: the public output
+
+*Decided 2026-12-07: replace `AncestorValidity` with `AncestorOutput`, as in "Public API" above.*
+
+- **One read method, one attachment point.** Offsets and validity are both "a buffer an ancestor owns, with its own length", so they are one type and travel on `ColumnOutput::with_ancestors`, as ancestor validity does now.
+- **Constructors take a `Node`.** An ancestor's buffer needs three levels (its depth, the definition level that opens a slot at that depth, and its own threshold). Three interchangeable `u8` parameters would be a trap; the node carries all three, and `column/` already consumes `metadata`'s public API.
+- **What the reader cannot check** is that the node really is an ancestor of the leaf: `Chunk` does not keep the path. A wrong node gives wrong but in-bounds output, as a wrong threshold does today. Its levels are checked against the chunk's ranges (`ReadError::InvalidAncestor { index, .. }`, replacing `InvalidAncestorThreshold`).
+- **Rejected: extending `AncestorValidity` with an optional offsets buffer.** A repeated node has offsets and no validity; an optional group has validity and no offsets. One struct with two optional halves would always be half empty.
+
+### Decision 4: repetition levels in `PageLayout`
+
+*Measured and decided 2026-12-07: put both in the page. `PageLayout` gains the repetition section and `ReadyPage` a repetition-level decoder; `ActivePage` grows from 184 to 208 bytes and its size assertion moves with it.*
+
+`ActivePage` is 184 bytes today (`PendingPage` 64, `ReadyPage` 104 with 3 bytes spare). A repeated page needs two things a flat one does not: where its repetition levels are, and a decoder for them.
+
+- A V1 page's repetition levels do not end where its definition levels start (the definition levels' 4-byte length sits between), so the section is two more offsets: `PageLayout` goes from 12 to 20 bytes and `ActivePage` to 192.
+- A repetition-level decoder beside the definition-level one is 16 bytes more: 208.
+
+**The measurement.** The full growth to 208 bytes was modelled with fields that every page start writes (two `u32`s in `PageLayout`, a second `PageLevels` in `ReadyPage`), with no feature code, and run against the tree before it (`step4b-base`, `d5eef7063d`): 6 paired rounds, scan drift up to 0.8%. Copied from `cargo xtask report step4b_page208.a step4b_page208.b`:
+
+| Benchmark | 184 bytes (`step4b-base`) | 208 bytes | Change | Verdict |
+|---|---|---|---|---|
+| `column_int32_small_pages/read` | 1.919 ms ± 1.4% 32.57 GiB/s | 1.926 ms ± 2.0% 32.45 GiB/s | +0.3% | `~` |
+| `column_int32_small_pages/read_wide` | 2.209 ms ± 1.7% 28.29 GiB/s | 2.192 ms ± 2.0% 28.52 GiB/s | -0.4% | `~` |
+| `column_int32_small_pages/skip` | 513.38 µs ± 0.9% 121.74 GiB/s | 516.55 µs ± 0.5% 120.99 GiB/s | +0.6% | `~` |
+| `column_int32/read` | 1.068 ms ± 2.0% 58.53 GiB/s | 1.056 ms ± 2.0% 59.17 GiB/s | +0.0% | `~` |
+| `column_int32/skip` | 28.80 µs ± 1.4% 2169.91 GiB/s | 28.94 µs ± 0.9% 2159.35 GiB/s | +0.5% | `~` |
+| `column_bool/read` | 673.54 µs ± 1.3% 11.60 GiB/s | 675.99 µs ± 0.9% 11.56 GiB/s | +0.1% | `~` |
+| `column_int32_nullable_half/read` | 3.476 ms ± 2.0% 17.98 GiB/s | 3.439 ms ± 3.3% 18.17 GiB/s | -0.8% | `~` |
+| `column_int32_nullable_half/skip` | 27.70 µs ± 1.0% 2256.56 GiB/s | 27.95 µs ± 0.5% 2236.51 GiB/s | +0.7% | `~` |
+
+All 11 measured workloads were noise (0 faster, 0 slower), `int32_small_pages` included, so 24 more bytes a page start cost nothing that can be measured.
+
+- **Why the simple form.** A page's layout describes itself, and its repetition decoder sits beside its definition decoder, where the step that walks both finds them.
+- **Rejected, since the growth is free:** keeping `ActivePage` at 184 by moving the repetition decoder into the reader's storage (as `DeltaByteArrayState` was) and deriving the repetition section from the definition levels' start and the two length-prefix sizes. It would put a decoder apart from the page it belongs to and make the layout depend on the page's encodings.
+- **What the model does not show** is what the real decoder costs on a repeated page; that is measured with the feature, on the new list entries.
+
+### Levels to offsets, in bulk
+
+A step never looks at one entry at a time. It walks both level streams in blocks of up to 64 entries and turns each block into 64-bit masks, one bit an entry.
+
+1. **A block answers one question.** Each stream hands the next `n <= 64` levels as a `LevelBlock`, which answers `ge_mask(t)`: the entries whose level is `>= t`. A repeated run answers with all ones or zero. Unpacked bytes answer through `bytes_ge_mask_64`, the SWAR compare 4a added. The forms 4a already has for definition levels (one-bit streams as bits, two-bit streams as bit-planes) answer in one bitwise operation, and are added for repetition levels only where a profile asks. The decoders gain a pull form of the walk they have (the current run if it repeats, or the next `n` symbols into a byte block); they still know nothing of what a level means.
+2. **Slot masks.** For each depth `j` that a buffer needs: `starts_j = !repetition.ge_mask(j + 1)` and `slots_j = starts_j & definition.ge_mask(D_j)`. `starts_0` is the row starts; `slots_R` is the leaf slots, where `starts_R` is all ones.
+3. **Validity** of a node at depth `j` with threshold `T`: the bits of `definition.ge_mask(T)` at the positions set in `slots_j`, packed together and appended (`popcount(slots_j)` bits). When `slots_j` is all ones, which is every block with no empty or null list, the mask is appended as it is.
+4. **Offsets** of a repeated node at depth `k`: for each set bit `p` of `slots_{k-1}`, append `base + popcount(slots_k & below(p))`, then add `popcount(slots_k)` to `base`. That is one store a list, not a value, and nothing at all for a block inside one long list. The offset after the last slot is `base`, written when the step ends.
+5. **The leaf.** Its validity is item 3 at depth `R` with the chunk's maximum definition level. The values then decode exactly as now, into `popcount(slots_R)` slots under that validity mask: `page/values/` and `layout/` do not change.
+6. **Where a step ends.** Three limits, all applied to the block's masks: the rows the call still owes (cut before the row start after the last owed row, a select on `starts_0`), the page's entries, and each slot-indexed buffer's room (cut before the entry whose slot does not fit, a select on that buffer's slot mask). A cut happens at most once a call. The decoders are then put back to the block's start, a 12-byte copy each, and moved forward to the cut.
+7. **Taking a step back.** When string bytes run out after the levels were decoded, each output's counts are restored to the step's start and the levels are decoded again up to the leaf slot that fit. This replaces today's `rewind_step`, which counts nulls back out of the bitmaps, for flat columns too: one way to take a step back.
+
+- **Per-block cost** is a few word operations per attached buffer, whatever the nesting. Nothing is sized by `R`: the reader holds `R` and `D_R`, and each attached buffer brings its own levels.
+- **Runs.** When both streams are inside repeated runs, a stretch of any length is one constant (repetition, definition) pair: every buffer takes a fill, an arithmetic sequence, or nothing. This is how a page of null lists, or one long list of valid values, is stored. It is the first optimization candidate, built only if the profile of the fixtures below shows the block path far from its floor.
+- **Where it lands.** The repeated walk is one more arm of `PageLevels::decode`, beside the flat and nested arms, which are not touched. The page loop, the step, page preparation, and the values are the ones every column uses. The one structural change to shared code is that a step's values are narrowed to its slots after its levels are decoded, not before, since for a repeated column the levels are what say how many slots there are.
+
+### Rows across pages
+
+- **A row closes** when the next entry has repetition level 0, when the chunk's entries end, or when the next page is V2 (which must start a row). Until one of those, a read that owes that row keeps going into the next page.
+- **`read` resolves; `skip` defers** (Decision 2).
+- **No row count is needed from the page.** A V1 header has none. A V2 header's `num_rows` is used only to skip the page whole.
+- **Offset index.** Step 4b does not read it. A caller that has one (Step 5a) can seek to a page that starts a row; the reader handles the general case without it.
+
+### Error cases
+
+| Case | Result |
+|---|---|
+| A repetition or definition level above its maximum | `ReadError::Rle` (`RleError::ValueOutOfRange`), as now |
+| A malformed or truncated repetition-level stream | `ReadError::Rle` |
+| A V1 page whose repetition-level length runs past its body | `ReadError::Page` (`PageError::LevelsTruncated`) |
+| A repetition-level encoding other than `RLE` or `BIT_PACKED` | `ReadError::Unsupported` |
+| The chunk's first entry, or a V2 page's first entry, has a repetition level above 0 | `ReadError::LevelsInvalid` |
+| A V2 header with more rows than values | `ReadError::LevelsInvalid` |
+| An `AncestorOutput` whose levels are outside the chunk's | `ReadError::InvalidAncestor { index, .. }`, before anything is read |
+| A row-indexed ancestor buffer too small for the rows asked for | `ReadError::AncestorTooSmall { index, needed, found }`, before anything is read |
+| 32-bit offsets run out inside an open row | `ReadError::OffsetsBeyondLimit` (Decision 1) |
+| A slot-indexed buffer fills | Not an error: `Stopped::OutputFull` |
+| The chunk ends inside a row | Not an error: the row is complete |
+
+- **Deprecated `BIT_PACKED` repetition levels** in V1 pages are read, through the `BitPackedMsb` that reads such definition levels. No current writer emits them.
+- **Accepted, not checked (decided 2026-12-07, as arrow-rs does): level sequences no writer produces that still give valid arrays.** An entry that continues a list (repetition level `r > 0`) while its definition level says the list is absent gets no slot at that depth, and an element that follows a null list is counted into the list before it. The output is in bounds and its offsets are monotonic, and arrow-rs reads such pages without complaint. Rejecting them would need a carried bit a depth across blocks. A `// Note:` will mark it.
+
+### Cost sketch
+
+Per entry, a repeated column stores a repetition level beside its definition level, 1 to 3 bits each for ordinary schemas, and the reader must look at both to find a row.
+
+| Stage | Expected cost | Why |
+|---|---|---|
+| Decoding the second level stream | About what the definition levels cost today | The same decoders, a second time. |
+| Masks, a block | A few word operations per attached buffer per 64 entries | Compares on bytes or bit-planes, ANDs, popcounts. |
+| Validity under a list | Near the 4a rate where lists are rarely empty; a pack per block where they often are | The pack is skipped when every entry of a block has a slot. |
+| Offsets | One 4-byte store a list | Short lists are bound by it; long lists pay almost nothing. |
+| Values | Unchanged | Same slots and mask as a nullable column's. |
+| Ending a step | Constant, once a call | Two selects and a short re-walk of one block. |
+| Skip, V1 | Decompression plus the repetition levels | Definition levels and values are not decoded. |
+| Skip, V2 whole page | A header | `num_rows`. |
+| Flat and optional-struct columns | Unchanged | One predictable branch a step on `R > 0`, and a values slice narrowed after the levels. Both are on the regression run. |
+
+Floors and references to measure against:
+
+- **`memcpy` of the output**: values, offsets, and validity bytes together.
+- **The flat twin**: the same leaf values with the same definition-level pattern in a column without repetition, read by today's reader. The gap between a list read and its twin is what repetition costs, and it is the number to drive down.
+- **arrow-rs, least work**: its column reader filling raw level and value buffers, building no offsets. Parkay builds offsets and validity and should still be faster.
+- **arrow-rs, like for like**: its list array reader.
+
+Expectations, as relations: long lists and null-run lists near their flat twin; short lists (a few elements) within a small factor of it, with the factor explained by a profile; ahead of both arrow-rs references on every entry.
+
+### Test plan
+
+- **arrow-rs written fixtures** (`tests/integration/columns/lists.rs`, `maps.rs`): required and optional lists of required and optional elements; lists of every physical type and encoding through the existing matrix; lists of strings; lists of lists; lists of structs and structs of lists; maps. V1 and V2 pages, codecs, small pages. Each is compared with arrow-rs's arrays buffer by buffer, read in odd batch sizes, with slot buffers deliberately too small so that reads stop and continue mid-row at every depth, with skips, and from short input. The buffers are wrapped as Arrow `ListArray` and `MapArray` without a copy.
+- **parquet-testing**: `list_columns`, `nested_lists.snappy`, `nested_maps.snappy`, `null_list`, `old_list_structure`, `repeated_no_annotation`, `repeated_primitive_no_list`, `map_no_value`, `incorrect_map_schema`, `large_string_map.brotli`, `nullable.impala`, `nonnullable.impala`, and a sweep over every repeated column in `data/`. The legacy files are where "the core ignores annotations" is tested: offsets per repeated node, compared with what arrow-rs's reading of the same schema yields.
+- **Hand-built raw pages** (`tests/integration/raw_pages/repetition.rs`), for what no current writer emits. arrow-rs ends pages on row boundaries, so every row that spans pages is hand-built: a row over two and three V1 pages; a row larger than a page; a page that is all continuation; a chunk that ends inside a row; a skip that ends at a page boundary with the row continuing, then a read and then a skip; `MissingBytes` mid-row; each buffer kind filling mid-row; string bytes filling mid-row; `BIT_PACKED` repetition levels; and every row of the error table.
+- **Unit and property tests**: the block walk against a per-entry reference over random levels, attached buffers, row budgets, and buffer sizes; the new bit primitives; each `LevelBlock` form's `ge_mask`.
+
+### Fuzz plan
+
+`column_read_arrow_diff` stops turning repeated leaves away.
+
+- **Oracle.** arrow-rs's column reader gives the raw (repetition, definition, value) triples. A per-entry reference in the harness applies the slot rule to them and builds every ancestor's offsets and validity. It shares no code with the bulk walk.
+- **What is compared.** Leaf values and validity, and every optional and repeated ancestor's buffer, across random batch sizes, with slot buffers that start too small and grow on `OutputFull`. Each chunk is read again after a skip of rows into it, which must give the same rows from there on.
+- **Not compared.** Pages with `BIT_PACKED` repetition levels, which arrow-rs reads in the other bit order, as for definition levels. A first repetition level above 0 must be an error from Parkay.
+- **Seeds.** `examples/fuzz_corpus.rs` adds small written list, map, and nested-list files (V1 and V2, PLAIN and dictionary, strings) and parquet-testing's nested files.
+
+### Benchmark entries
+
+Each decodes 64 MiB of leaf values, as the corpus does.
+
+| Entry | Shape | Shows |
+|---|---|---|
+| `list_int32_short` | Optional list of optional `INT32`, 0 to 7 elements, some null lists and elements | Offsets and packed validity, the common case |
+| `list_int32_long` | Lists of hundreds of elements, no nulls | Runs: should sit near its flat twin |
+| `list_int32_null_runs` | Mostly null and empty lists, in long runs | Constant stretches |
+| `list_byte_array_short` | Optional list of strings | Strings under a list, `OutputFull` mid-row |
+| `list_list_int32` | Two levels of lists | `R = 2`, two offsets buffers |
+| `map_byte_array_int32` | A map, key leaf and value leaf read apart | Sibling leaves, offsets from the nominated one |
+| `list_int32_short_v2_lz4_raw` | The first entry as compressed V2 pages | Header-only skips |
+
+- **Workloads**: `read` (leaf and every ancestor buffer), `read_values` (leaf only, no ancestors: what rows alone cost), `skip` on `list_int32_short` (V1, through the levels) and its V2 twin (headers), and `read_sparse` on `list_int32_short`.
+- **Flat twins** of `list_int32_short` and `list_int32_long`, as floors.
+- **References**: both arrow-rs forms above, per entry.
+- **Regression set**, run when an increment changes code they go through: `int32`, `int32_small_pages`, `bool`, the nullable and optional-struct entries, and `byte_array_nullable_half`.
+
+### Size and increments
+
+About 1,400 to 1,750 lines of production code: the walk and kernels in `levels.rs` are roughly a third, then `batch.rs`, `reader.rs`, `output.rs`, framing, and the decoders' pull form. That is at the top of the expected range and inside it. There is no second read path.
+
+1. Shared plumbing with repeated columns still turned away: repetition-level framing, `AncestorOutput` in place of `AncestorValidity`, `skip` taking `codecs`, a step's values narrowed after its levels, one way to take a step back. No behaviour changes; regression run.
+2. The block walk and its primitives in `levels.rs`, tested against the per-entry reference. Not yet reachable from `read`.
+3. Reading repeated fixed-width leaves: slot-indexed buffers, rows across pages, the open row. Fixtures, references, first profile.
+4. Strings, bits, and dictionary codes under lists, and string bytes filling mid-row.
+5. Skips.
+6. Optimization, by profile.
+7. Once: the fuzz run, the full check, the full paired bench, the doc pass.
 
 ## Decided (2026-11-25, updated 2026-12-02)
 

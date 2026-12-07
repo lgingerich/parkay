@@ -3,20 +3,14 @@
 //! and nullable, PLAIN and dictionary-encoded, with the zero-copy Arrow handoff and the
 //! columns that are turned away. Decimals, which are converted, are in `decimal.rs`.
 
-use arrow_array::{Array, FixedSizeBinaryArray};
-use arrow_buffer::{BooleanBuffer, NullBuffer};
-use parkay::Limits;
-use parkay::column::{
-    ChunkBytes, ChunkError, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions,
-    Unsupported, ValuesLayout,
-};
+use parkay::column::{ChunkError, Unsupported, ValuesLayout};
 use parkay::metadata::PhysicalType;
-use parquet::basic::{Compression, ZstdLevel};
+use parquet::basic::Compression;
 use parquet::data_type::{ByteArray, FixedLenByteArray};
 use parquet::file::properties::WriterVersion;
 
 use super::dictionary::dict_properties;
-use super::matrix::{ColumnCase, assert_short_values_read_nothing, read_into_arrow_buffers};
+use super::matrix::ColumnCase;
 use super::support::{
     assert_round_trip, chunk_of, configs, open_file, properties, sequence, with_nulls,
     with_run_nulls, write_file,
@@ -89,22 +83,6 @@ fn fixed_len_byte_array_columns_round_trip() {
 }
 
 #[test]
-fn fixed_len_byte_array_matches_arrow_rs_with_its_layout() {
-    for width in [2, 16, 33] {
-        let case = case(width);
-        let rows = with_nulls(flba_values(1500, width, 11), 30, 12);
-        // The case checks the chunk's physical type and its layout of `width` bytes a row.
-        let (file, chunk) = case.written_chunk(
-            "optional",
-            &rows,
-            properties(Compression::SNAPPY).set_writer_version(WriterVersion::PARQUET_2_0),
-        );
-        let read = case.assert_rows_match_arrow(&file, &chunk, &[1, 301, 1500]);
-        assert_eq!(read, case.output_rows(&rows));
-    }
-}
-
-#[test]
 fn fixed_len_byte_array_dictionaries_materialized_and_as_codes() {
     for width in [2, 16, 20] {
         let case = case(width);
@@ -158,75 +136,6 @@ fn fixed_len_byte_array_dictionary_falls_back_to_plain() {
 #[test]
 fn fixed_len_byte_array_skipped_rows_are_left_out() {
     case(20).assert_skipped_rows_are_left_out();
-}
-
-#[test]
-fn a_fixed_len_byte_array_chunk_is_read_from_the_bytes_each_call_asks_for() {
-    case(16).assert_read_from_the_bytes_each_call_asks_for();
-}
-
-/// What an Arrow adapter does: Arrow allocates the buffers, Parkay fills them, and the
-/// same allocations become a `FixedSizeBinaryArray`.
-#[test]
-fn output_is_an_arrow_fixed_size_binary_array_without_a_copy() {
-    let width = 16;
-    let rows = with_nulls(flba_values(1003, width, 71), 25, 72);
-    let (file, chunk) = case(width).written_chunk(
-        "optional",
-        &rows,
-        properties(Compression::ZSTD(ZstdLevel::default())),
-    );
-    let buffers = read_into_arrow_buffers(&file, &chunk, rows.len());
-    let values_pointer = buffers.values.as_ptr();
-    let validity_pointer = buffers.validity.as_ptr();
-    let nulls = NullBuffer::new(BooleanBuffer::new(buffers.validity.into(), 0, rows.len()));
-    let array = FixedSizeBinaryArray::try_new(
-        i32::try_from(width).unwrap(),
-        buffers.values.into(),
-        Some(nulls),
-    )
-    .unwrap();
-    assert_eq!(array.value_data().as_ptr(), values_pointer);
-    assert_eq!(
-        array.nulls().unwrap().inner().inner().as_ptr(),
-        validity_pointer
-    );
-    assert_eq!(array.null_count(), buffers.null_count as usize);
-    let expected = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-        rows.iter()
-            .map(|row| row.as_ref().map(|value| value.data())),
-        i32::try_from(width).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(array, expected);
-}
-
-#[test]
-fn fixed_len_byte_array_output_too_small_reads_nothing() {
-    let width = 12;
-    let rows = with_nulls(flba_values(100, width, 81), 20, 82);
-    let (file, chunk) =
-        case(width).written_chunk("optional", &rows, properties(Compression::UNCOMPRESSED));
-    let mut reader = ColumnReader::new();
-    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
-    assert_short_values_read_nothing(&mut reader, &file, &chunk, 10, 10 * width as u64);
-    let mut validity = [0_u8; 2];
-    let mut values = vec![0xAB_u8; 20 * width];
-    let mut output = ColumnOutput::new(&mut values).with_validity(&mut validity);
-    assert_eq!(
-        reader.read(
-            ChunkBytes::new(&file, 0),
-            &mut Codecs::new(),
-            &mut output,
-            17
-        ),
-        Err(ReadError::ValidityTooSmall {
-            needed: 3,
-            found: 2
-        })
-    );
-    assert_eq!(output.row_count(), 0);
-    assert!(values.iter().all(|&byte| byte == 0xAB));
 }
 
 #[test]

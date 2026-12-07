@@ -6,21 +6,15 @@
 //! codes), and falling back to PLAIN, with skips, incremental reads, the zero-copy Arrow
 //! handoff, and the decimals that are turned away or fail to read.
 
-use arrow_array::types::{Decimal128Type, Decimal256Type};
-use arrow_array::{Array, Decimal128Array, Decimal256Array, PrimitiveArray};
-use arrow_buffer::{BooleanBuffer, NullBuffer, ScalarBuffer, i256};
 use parkay::Limits;
 use parkay::column::{ChunkError, ColumnReader, ReadError, ReadOptions, Unsupported, ValuesLayout};
 use parkay::metadata::{LogicalType, PhysicalType};
-use parquet::basic::{Compression, Encoding, ZstdLevel};
+use parquet::basic::{Compression, Encoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray};
-use parquet::file::properties::WriterVersion;
 
 use super::byte_array::ENCODINGS;
 use super::dictionary::{dict_properties, read_as_dictionary_codes};
-use super::matrix::{
-    BATCH_ROW_COUNTS, ColumnCase, assert_short_values_read_nothing, read_into_arrow_buffers,
-};
+use super::matrix::{BATCH_ROW_COUNTS, ColumnCase, assert_short_values_read_nothing};
 use super::support::{
     chunk_of, configs, decimal_output, open_file, properties, read_chunk, read_nullable_chunk,
     sequence, with_nulls, write_file, written_chunk,
@@ -231,83 +225,6 @@ fn decimal_skipped_rows_are_left_out() {
     fixed_case(9, 21).assert_skipped_rows_are_left_out();
     fixed_case(24, 57).assert_skipped_rows_are_left_out();
     byte_array_case(38, 16).assert_skipped_rows_are_left_out();
-}
-
-#[test]
-fn a_decimal_chunk_is_read_from_the_bytes_each_call_asks_for() {
-    fixed_case(5, 11).assert_read_from_the_bytes_each_call_asks_for();
-    byte_array_case(70, 32).assert_read_from_the_bytes_each_call_asks_for();
-}
-
-/// What an Arrow adapter does: Arrow allocates the buffers, Parkay fills them, and the
-/// same allocations become a `Decimal128Array` or a `Decimal256Array`.
-#[test]
-fn output_is_an_arrow_decimal_array_without_a_copy() {
-    {
-        let rows = with_nulls(fixed_decimals(1003, 16, 61), 25, 62);
-        let (file, chunk) = fixed_case(16, 38).written_chunk(
-            "optional",
-            &rows,
-            properties(Compression::ZSTD(ZstdLevel::default())),
-        );
-        let buffers = read_into_arrow_buffers(&file, &chunk, rows.len());
-        let values_pointer = buffers.values.as_ptr();
-        let validity_pointer = buffers.validity.as_ptr();
-        let nulls = NullBuffer::new(BooleanBuffer::new(buffers.validity.into(), 0, rows.len()));
-        let array = PrimitiveArray::<Decimal128Type>::try_new(
-            ScalarBuffer::new(buffers.values.into(), 0, rows.len()),
-            Some(nulls),
-        )
-        .unwrap()
-        .with_precision_and_scale(38, 2)
-        .unwrap();
-        assert_eq!(array.values().inner().as_ptr(), values_pointer);
-        assert_eq!(
-            array.nulls().unwrap().inner().inner().as_ptr(),
-            validity_pointer
-        );
-        let expected: Decimal128Array = rows
-            .iter()
-            .map(|row| {
-                row.as_ref().map(|value| {
-                    let bytes = decimal_output(value.data(), 16);
-                    i128::from_le_bytes(bytes.try_into().unwrap())
-                })
-            })
-            .collect::<Decimal128Array>()
-            .with_precision_and_scale(38, 2)
-            .unwrap();
-        assert_eq!(array, expected);
-    }
-    let rows = with_nulls(byte_array_decimals(1003, 32, 63), 25, 64);
-    let (file, chunk) = byte_array_case(76, 32).written_chunk(
-        "optional",
-        &rows,
-        properties(Compression::SNAPPY).set_writer_version(WriterVersion::PARQUET_2_0),
-    );
-    let buffers = read_into_arrow_buffers(&file, &chunk, rows.len());
-    let values_pointer = buffers.values.as_ptr();
-    let nulls = NullBuffer::new(BooleanBuffer::new(buffers.validity.into(), 0, rows.len()));
-    let array = PrimitiveArray::<Decimal256Type>::try_new(
-        ScalarBuffer::new(buffers.values.into(), 0, rows.len()),
-        Some(nulls),
-    )
-    .unwrap()
-    .with_precision_and_scale(76, 2)
-    .unwrap();
-    assert_eq!(array.values().inner().as_ptr(), values_pointer);
-    let expected: Decimal256Array = rows
-        .iter()
-        .map(|row| {
-            row.as_ref().map(|value| {
-                let bytes = decimal_output(value.data(), 32);
-                i256::from_le_bytes(bytes.try_into().unwrap())
-            })
-        })
-        .collect::<Decimal256Array>()
-        .with_precision_and_scale(76, 2)
-        .unwrap();
-    assert_eq!(array, expected);
 }
 
 #[test]

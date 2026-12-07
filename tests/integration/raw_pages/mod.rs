@@ -9,5 +9,6 @@ mod delta_binary_packed;
 mod delta_byte_array;
 mod delta_length_byte_array;
 mod framing;
+mod repetition;
 mod rle_boolean;
 mod support;

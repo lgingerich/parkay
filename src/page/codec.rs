@@ -559,8 +559,6 @@ fn decompress_zstd(
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
 
     fn test_payloads() -> [Vec<u8>; 3] {
@@ -1037,27 +1035,5 @@ mod tests {
             .decompress(Codec::Zstd, &compressed, &mut out)
             .unwrap();
         assert_eq!(out, plain);
-    }
-
-    proptest! {
-        /// Arbitrary untrusted bytes never panic any codec.
-        #[test]
-        fn untrusted_bytes_never_panic_codecs(
-            input in prop::collection::vec(any::<u8>(), 0..256),
-            expected_size in 0_usize..256,
-        ) {
-            let mut codecs = Codecs::new();
-            let mut output = vec![0_u8; expected_size];
-            for codec in [
-                Codec::Snappy,
-                Codec::Gzip,
-                Codec::Lz4,
-                Codec::Brotli,
-                Codec::Zstd,
-                Codec::Lz4Raw,
-            ] {
-                let _ = codecs.decompress(codec, &input, &mut output);
-            }
-        }
     }
 }

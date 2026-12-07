@@ -121,7 +121,13 @@ fn a_full_buffer_asks_for_the_bytes_left_in_the_page() {
         .read(raw.bytes(), &mut Codecs::new(), &mut output, 4)
         .unwrap();
     assert_eq!(progress.row_count(), 1);
-    assert_eq!(progress.stopped(), Stopped::OutputFull { needed: 12 });
+    assert_eq!(
+        progress.stopped(),
+        Stopped::OutputFull {
+            buffer: parkay::column::OutputBuffer::Values,
+            needed: 12,
+        }
+    );
 }
 
 #[test]
@@ -400,7 +406,11 @@ fn a_page_in_a_chunk_not_of_byte_arrays_or_read_as_codes_is_an_error() {
             "{spec:?}"
         );
         let mut skipper = raw.reader(ReadOptions::new());
-        assert_eq!(skipper.skip(raw.bytes(), 2), Err(not_allowed), "{spec:?}");
+        assert_eq!(
+            skipper.skip(raw.bytes(), &mut Codecs::new(), 2),
+            Err(not_allowed),
+            "{spec:?}"
+        );
     }
 
     // A chunk read as dictionary codes turns away a page that is not dictionary-encoded.

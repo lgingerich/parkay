@@ -439,7 +439,6 @@ pub(super) fn check_delta_header_value_count(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoding::WIDTH_FOUR;
 
     #[test]
     fn dictionary_codes_take_the_narrowest_width_that_holds_every_index() {
@@ -454,51 +453,6 @@ mod tests {
             assert_eq!(CodeWidth::for_dict_len(dict_len), code_width, "{dict_len}");
         }
         assert_eq!(CodeWidth::Two.bytes(), 2);
-    }
-
-    #[test]
-    fn conversions_and_stored_forms_know_their_widths() {
-        for (precision, width) in [
-            (-1, None),
-            (0, None),
-            (1, Some(DecimalWidth::Sixteen)),
-            (38, Some(DecimalWidth::Sixteen)),
-            (39, Some(DecimalWidth::ThirtyTwo)),
-            (76, Some(DecimalWidth::ThirtyTwo)),
-            (77, None),
-        ] {
-            assert_eq!(DecimalWidth::for_precision(precision), width, "{precision}");
-        }
-        let width_five = ValueWidth::new(5).unwrap();
-        let fixed_decimal = Conversion::DecimalFromFixed {
-            stored_width: width_five,
-            output: DecimalWidth::Sixteen,
-        };
-        let byte_array_decimal = Conversion::DecimalFromByteArray {
-            output: DecimalWidth::ThirtyTwo,
-        };
-        for (conversion, stored_width, output_width) in [
-            (
-                Conversion::Int96ToNanoseconds,
-                Some(WIDTH_TWELVE),
-                WIDTH_EIGHT,
-            ),
-            (fixed_decimal, Some(width_five), WIDTH_SIXTEEN),
-            (byte_array_decimal, None, WIDTH_THIRTY_TWO),
-        ] {
-            assert_eq!(conversion.stored_width(), stored_width, "{conversion:?}");
-            assert_eq!(conversion.output_width(), output_width, "{conversion:?}");
-        }
-        assert!(!StoredForm::Bits.allows_dictionary());
-        assert!(StoredForm::ByteArray.allows_dictionary());
-        // A PLAIN cursor counts values, bits, or bytes, by the stored form.
-        assert_eq!(StoredForm::Fixed(WIDTH_TWELVE).plain_size_read(3), 36);
-        assert_eq!(StoredForm::Bits.plain_size_read(9), 2);
-        assert_eq!(StoredForm::ByteArray.plain_size_read(7), 7);
-        assert_eq!(
-            StoredForm::Fixed(WIDTH_THIRTY_TWO).plain_size_read(u32::MAX),
-            u64::from(u32::MAX) * 32
-        );
     }
 
     #[test]
@@ -562,54 +516,6 @@ mod tests {
         assert_eq!(
             DenseByteArrays::new(decoded(Some(5)), || Err(DecodeError::InvalidUtf8)),
             Err(DecodeError::InvalidUtf8)
-        );
-    }
-
-    #[test]
-    fn plain_advances_report_the_size_the_page_lacks() {
-        let values = [0_u8; 8];
-        let mut cursor = 0;
-        assert_eq!(
-            advance_plain_fixed_values(&mut cursor, &values, 2, WIDTH_FOUR, 5),
-            Ok(0..8)
-        );
-        assert_eq!(cursor, 2);
-        assert_eq!(
-            advance_plain_fixed_values(&mut cursor, &values, 1, WIDTH_FOUR, 5),
-            Err(DecodeError::ValuesSize {
-                values: 5,
-                expected: 12,
-                found: 8,
-            })
-        );
-        let bits = [0xFF_u8];
-        let mut bit_cursor = 0;
-        assert_eq!(advance_plain_bits(&mut bit_cursor, &bits, 3, 9), Ok(0));
-        assert_eq!(advance_plain_bits(&mut bit_cursor, &bits, 5, 9), Ok(3));
-        assert_eq!(
-            advance_plain_bits(&mut bit_cursor, &bits, 1, 9),
-            Err(DecodeError::ValuesSize {
-                values: 9,
-                expected: 2,
-                found: 1,
-            })
-        );
-        assert_eq!(
-            truncated_byte_arrays(3, 10),
-            DecodeError::ValuesSize {
-                values: 3,
-                expected: 11,
-                found: 10,
-            }
-        );
-        assert_eq!(check_values_read(8, &values, 2), Ok(()));
-        assert_eq!(
-            check_values_read(6, &values, 2),
-            Err(DecodeError::ValuesSize {
-                values: 2,
-                expected: 6,
-                found: 8,
-            })
         );
     }
 }

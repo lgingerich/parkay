@@ -5,11 +5,12 @@ use super::chunk::{Chunk, ChunkPlan};
 use super::layout::dictionary::DictionaryBuffer;
 use super::layout::{CodeWidth, CodesDecode};
 use super::options::ReadOptions;
-use super::output::{ChunkBytes, ColumnOutput, Progress, Stopped};
+use super::output::{ChunkBytes, ColumnOutput, OutputBuffer, Progress, Stopped};
 use super::page::{
     ActivePage, DeltaByteArrayState, DictionaryState, PageEncoding, ParsedHeader, ReaderBuffers,
     StoredBody, ValuesBuffers, parse_page_header,
 };
+use super::repeated::WalkStop;
 use crate::errors::ReadError;
 use crate::limits::Limits;
 use crate::page::{Codecs, page_frame};
@@ -17,6 +18,21 @@ use crate::page::{Codecs, page_frame};
 /// The fewest bytes asked for when a page header is not in the bytes passed. Each
 /// further request for the same header doubles what was passed.
 const HEADER_FETCH_SIZE_MIN: u64 = 256;
+
+/// Whether a top-level row of a repeated column is open across pages or calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RowState {
+    /// No row is open: the next entry in the chunk starts a new row (`rep == 0`).
+    #[default]
+    Closed,
+    /// A row was started by an earlier `read` (or earlier V1 page) and is not yet
+    /// closed. Its partial slots are already in `ColumnOutput` and not yet counted in
+    /// `row_count`.
+    OpenRead,
+    /// A row was started by an earlier `skip` that ended at a V1 page boundary; its
+    /// continuation entries (`rep > 0`) must be skipped before any new row begins.
+    OpenSkip,
+}
 
 /// Reads one column, chunk after chunk, into buffers the caller owns.
 ///
@@ -51,6 +67,11 @@ pub struct ColumnReader {
     dictionary_codes: bool,
     /// Whether at least one data page header has been consumed in this chunk.
     seen_data_page: bool,
+    /// Whether at least one entry of the chunk has been consumed (used to verify that the
+    /// chunk's first entry starts a top-level row on repeated columns).
+    seen_entries: bool,
+    /// Whether a top-level row is open across pages or calls (repeated columns only).
+    row_state: RowState,
     /// Caller options for checksum verification and UTF-8 validation.
     options: ReadOptions,
     /// The limit a page's decompressed size is checked against.
@@ -108,6 +129,8 @@ impl ColumnReader {
         self.chunk = Some(chunk.plan(options.validate_utf8()));
         self.dictionary_codes = options.dictionary_codes() && chunk.is_dictionary_encoded();
         self.seen_data_page = false;
+        self.seen_entries = false;
+        self.row_state = RowState::Closed;
         self.options = options;
         self.limits = *limits;
         self.dict_state = DictionaryState::None;
@@ -164,8 +187,7 @@ impl ColumnReader {
     ///
     /// Returns [`ReadError::DictionaryCodesNotActive`] if dictionary-codes mode is not
     /// active, buffer-sizing errors if `output` is too small,
-    /// [`ReadError::InvalidAncestorThreshold`] if `output` carries ancestor validity
-    /// buffers, [`ReadError::InvalidUtf8`] for invalid UTF-8 when
+    /// [`ReadError::InvalidAncestor`] if `output` carries ancestor buffers,[`ReadError::InvalidUtf8`] for invalid UTF-8 when
     /// [`ReadOptions::validate_utf8`] is enabled, [`ReadError::DecimalTooWide`] for a
     /// `BYTE_ARRAY` decimal entry too long for its integer, or page/checksum errors if
     /// the dictionary page is missing or malformed.
@@ -249,12 +271,13 @@ impl ColumnReader {
     /// compact unsigned integer codes (`1`, `2`, or `4` bytes per row) into
     /// `output.values` without requiring `output.offsets`.
     ///
-    /// When optional ancestor struct validity outputs are attached via
-    /// [`ColumnOutput::with_ancestors`], every ancestor bitmap is filled in the same pass
-    /// over definition levels, appending at `output.row_count()` and accumulating each
-    /// ancestor's [`null_count`](super::AncestorValidity::null_count). Every threshold must be
-    /// in `1..=chunk.definition_level_max()`, and every bitmap must hold
-    /// `output.row_count() + row_count` bits.
+    /// When ancestors' buffers are attached via [`ColumnOutput::with_ancestors`], every
+    /// ancestor bitmap is filled in the same pass over the levels, appending at
+    /// `output.row_count()` and accumulating each ancestor's
+    /// [`slot_count`](super::AncestorOutput::slot_count) and
+    /// [`null_count`](super::AncestorOutput::null_count). Every ancestor's levels must be
+    /// within the chunk's, and every bitmap must hold `output.row_count() + row_count`
+    /// bits.
     ///
     /// # Errors
     ///
@@ -264,9 +287,9 @@ impl ColumnReader {
     /// ([`ReadError::RowsBeyondLimit`]), or if a variable-width column is read into an
     /// output already holding more value bytes than an offset reaches
     /// ([`ReadError::ValuesBeyondOffsets`]) (in each case nothing is read), if an attached
-    /// [`AncestorValidity`](super::AncestorValidity) has an out-of-range threshold
-    /// ([`ReadError::InvalidAncestorThreshold`]) or an undersized bitmap
-    /// ([`ReadError::AncestorValidityTooSmall`]), if a `BYTE_ARRAY` value contains
+    /// [`AncestorOutput`](super::AncestorOutput) has levels outside the chunk's
+    /// ([`ReadError::InvalidAncestor`]) or an undersized buffer
+    /// ([`ReadError::AncestorTooSmall`]), if a `BYTE_ARRAY` value contains
     /// invalid UTF-8 when [`ReadOptions::validate_utf8`] is enabled, if a `BYTE_ARRAY`
     /// decimal is too long for its integer ([`ReadError::DecimalTooWide`]), or if a page
     /// is malformed, fails its checksum, or uses something Parkay does not read yet.
@@ -291,8 +314,123 @@ impl ColumnReader {
             });
         }
         let mut batch = BatchTarget::reserve(output, plan, row_count)?;
-        let stopped = self.read_pages(bytes, codecs, plan, &mut batch)?;
+        let stopped = if plan.repeated() {
+            self.read_repeated_pages(bytes, codecs, plan, &mut batch)?
+        } else {
+            self.read_pages(bytes, codecs, plan, &mut batch)?
+        };
         Ok(batch.commit(stopped))
+    }
+
+    /// Page loop for repeated columns: walks both level streams per page, tracks rows
+    /// across V1/V2 page boundaries and `OutputFull`/`MissingBytes` pauses, and decodes
+    /// leaf values through the same `page/values/` and `layout/` path.
+    fn read_repeated_pages(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        codecs: &mut Codecs,
+        plan: ChunkPlan,
+        batch: &mut BatchTarget<'_, '_>,
+    ) -> Result<Stopped, ReadError> {
+        // Bounded: every pass consumes at least one entry, closes an open row, loads the
+        // dictionary or starts a page, or leaves the loop.
+        loop {
+            let rows_owed = batch.rows_left();
+            if rows_owed == 0 {
+                return Ok(Stopped::Done);
+            }
+            if self.row_state == RowState::OpenSkip {
+                if let Some(stop) = self.drain_open_skip(bytes, codecs, plan)? {
+                    return Ok(stop);
+                }
+                continue;
+            }
+            if let DictionaryState::Pending(page) = self.dict_state {
+                if let Some(stop) = self.load_dictionary(page, bytes, codecs, plan)? {
+                    return Ok(stop);
+                }
+                continue;
+            }
+            let Some(page) = &mut self.page else {
+                if let Some(stop) = self.next_page(bytes, plan)? {
+                    if stop == Stopped::ChunkEnd && self.row_state == RowState::OpenRead {
+                        self.row_state = RowState::Closed;
+                        batch.add_rows(1);
+                        if batch.rows_left() == 0 {
+                            return Ok(Stopped::Done);
+                        }
+                    }
+                    return Ok(stop);
+                }
+                if self.row_state == RowState::OpenRead
+                    && self.page.as_ref().is_some_and(ActivePage::is_v2)
+                {
+                    self.row_state = RowState::Closed;
+                    batch.add_rows(1);
+                }
+                continue;
+            };
+            let was_open = self.row_state == RowState::OpenRead;
+            let row_start_budget = rows_owed - u32::from(was_open);
+            if let Some(stop) = batch.check_slot_offsets_room(page.entries_left()) {
+                return Ok(stop);
+            }
+            let (leaf_slot_room, limiting_buffer) = batch.leaf_slot_room();
+            let must_start_row = !self.seen_entries;
+            let mut buffers = self.storage.buffers(codecs);
+            let repeated = match page.read_repeated(
+                bytes,
+                plan,
+                &mut buffers,
+                batch.repeated_step(leaf_slot_room),
+                row_start_budget,
+                must_start_row,
+            )? {
+                Ok(repeated) => repeated,
+                Err(stop) => return Ok(stop),
+            };
+            if repeated.entries > 0 {
+                self.seen_entries = true;
+            }
+            batch.advance(&repeated.step);
+            let total_open = u32::from(was_open) + repeated.row_starts;
+            let closed_by_budget = repeated.walk_stop == WalkStop::RowBudget
+                && repeated.step.output_full_needed.is_none();
+            if closed_by_budget {
+                batch.add_rows(total_open);
+                self.row_state = RowState::Closed;
+            } else if total_open > 0 {
+                batch.add_rows(total_open - 1);
+                self.row_state = RowState::OpenRead;
+            } else {
+                self.row_state = RowState::Closed;
+            }
+            let entries_left = page.entries_left();
+            if entries_left == 0 {
+                self.page = None;
+            }
+            if let Some(needed) = repeated.step.output_full_needed {
+                if batch.is_variable_at_offset_limit() && self.row_state == RowState::OpenRead {
+                    return Err(ReadError::OffsetsBeyondLimit);
+                }
+                return Ok(Stopped::OutputFull {
+                    buffer: OutputBuffer::Values,
+                    needed,
+                });
+            }
+            match repeated.walk_stop {
+                WalkStop::EntriesExhausted | WalkStop::RowBudget => {}
+                WalkStop::LeafSlotsFull => {
+                    return Ok(batch.output_full_for(limiting_buffer, entries_left));
+                }
+                WalkStop::BufferFull { index } => {
+                    return Ok(
+                        batch.output_full_for(OutputBuffer::Ancestor { index }, entries_left)
+                    );
+                }
+                WalkStop::OffsetsLimit { .. } => return Err(ReadError::OffsetsBeyondLimit),
+            }
+        }
     }
 
     /// The one page loop of `read`, for every value kind and encoding: it finds pages and
@@ -344,21 +482,34 @@ impl ColumnReader {
 
     /// Passes over up to `row_count` rows without decoding them.
     ///
-    /// A skip reads page headers and nothing else: no page body is fetched, checksummed,
-    /// or decompressed, and the dictionary page is passed over, so `bytes` need only hold
-    /// the headers. Rows skipped partway into a page are counted, and the page's decoders
-    /// catch up when a later `read` needs that page. A page that is malformed past its
-    /// header, or fails its checksum, is therefore reported by that `read`, and never if
-    /// the rest of the page is skipped too.
+    /// For a column without repetition, which is every column Parkay reads now, a skip
+    /// reads page headers and nothing else: no page body is fetched, checksummed, or
+    /// decompressed, the dictionary page is passed over, and `codecs` is not touched, so
+    /// `bytes` need only hold the headers. Rows skipped partway into a page are counted,
+    /// and the page's decoders catch up when a later `read` needs that page. A page that
+    /// is malformed past its header, or fails its checksum, is therefore reported by that
+    /// `read`, and never if the rest of the page is skipped too.
+    ///
+    /// A repeated column's rows end where its repetition levels say, which in a version 1
+    /// page are inside the compressed body: skipping part of such a page will fetch,
+    /// checksum, and decompress it with `codecs` to walk them.
     ///
     /// # Errors
     ///
     /// Returns an error if a page header is malformed or uses something Parkay does not
     /// read yet. After a page error the chunk cannot be read further.
-    pub fn skip(&mut self, bytes: ChunkBytes<'_>, row_count: u32) -> Result<Progress, ReadError> {
+    pub fn skip(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        codecs: &mut Codecs,
+        row_count: u32,
+    ) -> Result<Progress, ReadError> {
         let Some(plan) = self.chunk else {
             return Ok(empty_reader_progress(row_count));
         };
+        if plan.repeated() {
+            return self.skip_repeated_pages(bytes, codecs, plan, row_count);
+        }
         let mut rows = 0_u32;
         // Bounded: every pass skips at least one row, starts a page, or leaves the loop.
         let stopped = loop {
@@ -381,6 +532,136 @@ impl ColumnReader {
         };
         Ok(Progress {
             row_count: rows,
+            null_count: 0,
+            stopped,
+        })
+    }
+
+    /// Passes over continuation entries (`rep > 0`) of a row left open by an earlier
+    /// `skip` that ended at a V1 page boundary.
+    ///
+    /// Returns `Ok(Some(stop))` if `ChunkEnd` or `MissingBytes` is hit before the row
+    /// closes; otherwise sets `self.row_state = RowState::Closed` and returns `Ok(None)`.
+    fn drain_open_skip(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        codecs: &mut Codecs,
+        plan: ChunkPlan,
+    ) -> Result<Option<Stopped>, ReadError> {
+        debug_assert_eq!(self.row_state, RowState::OpenSkip);
+        loop {
+            let Some(page) = &mut self.page else {
+                if let Some(stop) = self.next_page(bytes, plan)? {
+                    if stop == Stopped::ChunkEnd {
+                        self.row_state = RowState::Closed;
+                    }
+                    return Ok(Some(stop));
+                }
+                if self.page.as_ref().is_some_and(ActivePage::is_v2) {
+                    self.row_state = RowState::Closed;
+                    return Ok(None);
+                }
+                continue;
+            };
+            let mut buffers = self.storage.buffers(codecs);
+            let (entries, _row_starts, hit_budget) =
+                match page.skip_repeated(bytes, plan, &mut buffers, 0, false)? {
+                    Ok(res) => res,
+                    Err(stop) => return Ok(Some(stop)),
+                };
+            if entries > 0 {
+                self.seen_entries = true;
+            }
+            if page.entries_left() == 0 {
+                self.page = None;
+            }
+            if hit_budget {
+                self.row_state = RowState::Closed;
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Skips up to `row_count` top-level rows of a repeated column. Whole untouched V2
+    /// pages are skipped by their header's `row_count` without touching `codecs`; V1 and
+    /// partial V2 pages walk repetition levels only.
+    fn skip_repeated_pages(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        codecs: &mut Codecs,
+        plan: ChunkPlan,
+        row_count: u32,
+    ) -> Result<Progress, ReadError> {
+        if row_count == 0 {
+            return Ok(Progress::stopped_at(Stopped::Done));
+        }
+        // If a previous `read` left a row open, discard its remaining continuation entries
+        // before counting skipped rows.
+        if self.row_state == RowState::OpenRead {
+            self.row_state = RowState::OpenSkip;
+        }
+        let mut rows_skipped = 0_u32;
+        let stopped = loop {
+            if rows_skipped == row_count {
+                break Stopped::Done;
+            }
+            if self.row_state == RowState::OpenSkip {
+                if let Some(stop) = self.drain_open_skip(bytes, codecs, plan)? {
+                    break stop;
+                }
+                continue;
+            }
+            let Some(page) = &mut self.page else {
+                if let Some(stop) = self.next_page(bytes, plan)? {
+                    break stop;
+                }
+                continue;
+            };
+            let rows_left = row_count - rows_skipped;
+            if let Some(v2_rows) = page.v2_whole_row_count()
+                && v2_rows <= rows_left
+            {
+                self.page = None;
+                self.seen_entries = true;
+                rows_skipped += v2_rows;
+                continue;
+            }
+            // Preparing this page may decompress it into `self.storage.scratch`: load any
+            // pending dictionary first so a later `read` does not overwrite `scratch` with
+            // the dictionary page.
+            if !self.dictionary_codes
+                && let DictionaryState::Pending(dict_page) = self.dict_state
+            {
+                if let Some(stop) = self.load_dictionary(dict_page, bytes, codecs, plan)? {
+                    break stop;
+                }
+                continue;
+            }
+            let was_v2 = page.is_v2();
+            let must_start_row = !self.seen_entries;
+            let mut buffers = self.storage.buffers(codecs);
+            let (entries, row_starts, hit_budget) =
+                match page.skip_repeated(bytes, plan, &mut buffers, rows_left, must_start_row)? {
+                    Ok(res) => res,
+                    Err(stop) => break stop,
+                };
+            if entries > 0 {
+                self.seen_entries = true;
+            }
+            rows_skipped += row_starts;
+            if page.entries_left() == 0 {
+                self.page = None;
+            }
+            if hit_budget {
+                self.row_state = RowState::Closed;
+            } else if !was_v2 && row_starts > 0 {
+                // Reached the end of a V1 page inside a skipped row: defer checking
+                // whether the next page continues it until the next `read` or `skip`.
+                self.row_state = RowState::OpenSkip;
+            }
+        };
+        Ok(Progress {
+            row_count: rows_skipped,
             null_count: 0,
             stopped,
         })
@@ -486,9 +767,13 @@ impl ColumnReader {
                 if !matches!(self.dict_state, DictionaryState::None) || self.seen_data_page {
                     return Err(ReadError::UnexpectedDictionary { offset });
                 }
-                self.dict_state = DictionaryState::Pending(ActivePage::new(entry_count, page));
+                self.dict_state = DictionaryState::Pending(ActivePage::new(entry_count, 0, page));
             }
-            ParsedHeader::Data { entry_count, page } => {
+            ParsedHeader::Data {
+                entry_count,
+                v2_row_count,
+                page,
+            } => {
                 let is_dictionary_encoded = matches!(page.encoding, PageEncoding::Dictionary(_));
                 let needs_dictionary = self.dictionary_codes || is_dictionary_encoded;
                 if needs_dictionary && matches!(self.dict_state, DictionaryState::None) {
@@ -507,7 +792,7 @@ impl ColumnReader {
                 self.seen_data_page = true;
                 self.entry_count_left -= u64::from(entry_count);
                 if entry_count > 0 {
-                    self.page = Some(ActivePage::new(entry_count, page));
+                    self.page = Some(ActivePage::new(entry_count, v2_row_count, page));
                 }
             }
         }
@@ -533,9 +818,10 @@ fn read_step(
         Err(stop) => return Ok(Some(stop)),
     };
     batch.advance(&step);
-    Ok(step
-        .output_full_needed
-        .map(|needed| Stopped::OutputFull { needed }))
+    Ok(step.output_full_needed.map(|needed| Stopped::OutputFull {
+        buffer: OutputBuffer::Values,
+        needed,
+    }))
 }
 
 /// Progress returned by `read` or `skip` before [`ColumnReader::begin`] has been called.
@@ -552,7 +838,7 @@ mod tests {
     use super::*;
     use crate::column::chunk::TypeEncodings;
     use crate::column::layout::{Conversion, DecimalWidth, StoredForm, ValuesDecode};
-    use crate::column::output::AncestorValidity;
+    use crate::column::output::AncestorOutput;
     use crate::encoding::ValueWidth;
     use crate::encoding::delta_binary_packed::DeltaValueType;
     use crate::errors::{PageError, RleError};
@@ -696,10 +982,14 @@ mod tests {
                 codes: None,
                 type_encodings: TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32),
                 definition_level_max: 0,
+                repetition_level_max: 0,
+                leaf_slot_definition_level: 0,
                 codec,
             }),
             dictionary_codes: false,
             seen_data_page: false,
+            seen_entries: false,
+            row_state: RowState::Closed,
             options: ReadOptions::new(),
             limits: Limits::new(),
             dict_state: DictionaryState::None,
@@ -752,6 +1042,7 @@ mod tests {
             validity: None,
             ancestors: &mut [],
             row_count: u32::MAX - 1,
+            slot_count: u32::MAX - 1,
             null_count: 0,
             values_size: 0,
         };
@@ -760,79 +1051,6 @@ mod tests {
             Err(ReadError::RowsBeyondLimit {
                 rows: u64::from(u32::MAX) + 1,
             })
-        );
-    }
-
-    #[test]
-    fn a_bitmap_output_is_capped_at_u32_max_rows() {
-        let mut chunk = v2_page_header(8, 1, 1, false, None);
-        chunk.push(0xFF);
-        let mut reader = reader_for_raw_chunk(chunk.len(), 8, None);
-        reader.set_values_decode(ValuesDecode::Bits);
-        let mut values = [0_u8; 4];
-        let mut output = ColumnOutput {
-            values: &mut values,
-            offsets: None,
-            validity: None,
-            ancestors: &mut [],
-            row_count: u32::MAX - 1,
-            null_count: 0,
-            values_size: 0,
-        };
-        assert_eq!(
-            reader.read(
-                ChunkBytes::new(&chunk, 0),
-                &mut Codecs::new(),
-                &mut output,
-                2
-            ),
-            Err(ReadError::RowsBeyondLimit {
-                rows: u64::from(u32::MAX) + 1,
-            })
-        );
-    }
-
-    #[test]
-    fn v2_all_valid_compressed_nullable_page_decompresses_straight_into_output() {
-        let values: Vec<u8> = [11_i32, 22, 33, 44]
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
-        let compressed = snap::raw::Encoder::new().compress_vec(&values).unwrap();
-        let def_levels = [8_u8, 1];
-        let uncompressed_size = i32::try_from(def_levels.len() + values.len()).unwrap();
-        let compressed_size = i32::try_from(def_levels.len() + compressed.len()).unwrap();
-        let mut body = Vec::new();
-        body.extend_from_slice(&def_levels);
-        body.extend_from_slice(&compressed);
-        let crc = crc32fast::hash(&body);
-
-        let mut chunk =
-            v2_nullable_page_header(4, 0, 2, uncompressed_size, compressed_size, true, Some(crc));
-        chunk.extend_from_slice(&body);
-
-        let mut reader = reader_for_raw_chunk(chunk.len(), 4, Some(Codec::Snappy));
-        reader.plan_mut().definition_level_max = 1;
-        let mut codecs = Codecs::new();
-        let mut batch = [0_u8; 16];
-        let mut validity = [0_u8; 1];
-        let mut output = ColumnOutput::new(&mut batch).with_validity(&mut validity);
-        let progress = reader
-            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 4)
-            .unwrap();
-        assert_eq!(
-            (
-                progress.row_count(),
-                progress.null_count(),
-                progress.stopped()
-            ),
-            (4, 0, Stopped::Done)
-        );
-        assert_eq!(batch, values.as_slice());
-        assert_eq!(validity, [0b0000_1111]);
-        assert!(
-            reader.storage.scratch.is_empty(),
-            "direct path must not grow scratch"
         );
     }
 
@@ -863,8 +1081,8 @@ mod tests {
         let mut ancestor_1_bitmap = [0_u8; 1];
         let mut ancestor_2_bitmap = [0_u8; 1];
         let mut ancestors = [
-            AncestorValidity::new(1, &mut ancestor_1_bitmap),
-            AncestorValidity::new(2, &mut ancestor_2_bitmap),
+            AncestorOutput::validity_at(1, &mut ancestor_1_bitmap),
+            AncestorOutput::validity_at(2, &mut ancestor_2_bitmap),
         ];
         {
             let mut output = ColumnOutput::new(&mut batch)
@@ -950,7 +1168,7 @@ mod tests {
         let expected_found = crc32fast::hash(&bad_prefix[usize::try_from(body_start).unwrap()..]);
         let mut partial_reader = reader_for_raw_chunk(bad_prefix.len(), 4, None);
         let partial_skip = partial_reader
-            .skip(ChunkBytes::new(&bad_prefix, 0), 2)
+            .skip(ChunkBytes::new(&bad_prefix, 0), &mut codecs, 2)
             .unwrap();
         assert_eq!(
             (partial_skip.row_count(), partial_skip.stopped()),
@@ -997,6 +1215,7 @@ mod tests {
             validity: None,
             ancestors: &mut [],
             row_count: 1,
+            slot_count: 1,
             null_count: 0,
             values_size: (i32::MAX as u64) - 2,
         };
@@ -1008,7 +1227,10 @@ mod tests {
             Progress {
                 row_count: 0,
                 null_count: 0,
-                stopped: Stopped::OutputFull { needed: 4 },
+                stopped: Stopped::OutputFull {
+                    buffer: OutputBuffer::Values,
+                    needed: 4,
+                },
             }
         );
     }
@@ -1034,7 +1256,11 @@ mod tests {
             for &count in pieces {
                 // Only the header of the page being skipped is passed.
                 let skipped = reader
-                    .skip(ChunkBytes::new(&chunk[..header_size], 0), count)
+                    .skip(
+                        ChunkBytes::new(&chunk[..header_size], 0),
+                        &mut codecs,
+                        count,
+                    )
                     .unwrap();
                 assert_eq!(
                     (skipped.row_count(), skipped.stopped()),

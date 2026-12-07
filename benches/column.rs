@@ -67,11 +67,12 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
 use parkay::column::{
-    AncestorValidity, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError,
-    ReadOptions, Stopped, ValuesLayout,
+    AncestorOutput, AncestorState, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
+    OutputBuffer, OutputState, ReadError, ReadOptions, Stopped, ValuesLayout,
 };
 use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, LogicalType, Opened, PhysicalType, Request, open,
+    ChunkFacts, ChunkSlot, Columns, LogicalType, Node, Opened, PhysicalType, Repetition, Request,
+    Schema, open,
 };
 use parquet::column::page::Page;
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
@@ -93,7 +94,7 @@ const BATCH_ROW_COUNT_WIDE: u32 = 65_536;
 /// they carry, not on the values. One entry stands for each kind: pages of the default
 /// size, small pages, compressed pages (which a skip must not decompress), V1 and V2
 /// pages with levels, variable-width values, and a chunk that starts with a dictionary.
-const SKIP_ENTRIES: [&str; 7] = [
+const SKIP_ENTRIES: [&str; 9] = [
     "int32",
     "int32_small_pages",
     "int32_lz4_raw",
@@ -101,6 +102,8 @@ const SKIP_ENTRIES: [&str; 7] = [
     "int32_nullable_v2_lz4_raw",
     "byte_array_short",
     "byte_array_dict_short",
+    "list_int32_short",
+    "list_int32_short_v2_lz4_raw",
 ];
 
 /// Rows `read_sparse` reads at the start of each stride.
@@ -172,6 +175,8 @@ struct DictCodeBuffers {
 struct Case<'a> {
     /// The whole file.
     file: &'a [u8],
+    /// The file's schema, whose nodes ancestor buffers are attached for.
+    schema: Schema,
     /// The one column's chunk in every row group.
     chunks: Vec<Chunk>,
     /// Physical type of the column.
@@ -185,6 +190,8 @@ struct Case<'a> {
     byte_array_bytes_per_row: usize,
     /// Whether the column is nullable (`definition_level_max >= 1`).
     is_nullable: bool,
+    /// Whether the column is repeated (`repetition_level_max >= 1`).
+    is_repeated: bool,
     /// The decoded bytes of every chunk, back to back: what `memcpy` copies.
     values: Vec<u8>,
     arrow: SerializedFileReader<Bytes>,
@@ -219,18 +226,21 @@ impl<'a> Case<'a> {
         );
         let layout = chunks[0].values_layout();
         let is_nullable = chunks[0].definition_level_max() > 0;
+        let is_repeated = chunks[0].repetition_level_max() > 0;
         let total_rows: u64 = chunks.iter().map(Chunk::value_count).sum();
         let avg_bytes_per_row =
             usize::try_from((decoded_size as u64).div_ceil(total_rows.max(1))).unwrap();
         let byte_array_bytes_per_row = (avg_bytes_per_row + 8).saturating_mul(3);
         let mut case = Self {
             file,
+            schema,
             chunks,
             physical_type,
             is_decimal,
             layout,
             byte_array_bytes_per_row,
             is_nullable,
+            is_repeated,
             values: Vec::new(),
             arrow: SerializedFileReader::new(Bytes::copy_from_slice(file)).unwrap(),
         };
@@ -246,7 +256,11 @@ impl<'a> Case<'a> {
             &[],
             |decoded, _, _, _| decoded_bytes.extend_from_slice(decoded),
         );
-        assert_eq!(decoded_bytes.len(), decoded_size);
+        if case.is_repeated {
+            assert_ne!(decoded_bytes.len(), 0);
+        } else {
+            assert_eq!(decoded_bytes.len(), decoded_size);
+        }
         case.values = decoded_bytes;
         case
     }
@@ -257,28 +271,42 @@ impl<'a> Case<'a> {
     }
 
     /// Reusable buffers for one batch of `row_count` rows and `ancestor_count` ancestor
-    /// validity bitmaps.
+    /// validity/offsets buffers.
     fn buffers_with_ancestors(&self, row_count: u32, ancestor_count: usize) -> BatchBuffers {
         let rows = row_count as usize;
+        let slot_est = if self.is_repeated { rows * 4 } else { rows };
         let values_len = match self.layout {
-            ValuesLayout::Fixed { value_size } => rows * value_size as usize,
-            ValuesLayout::Bitmap => rows.div_ceil(8),
-            ValuesLayout::Variable => (rows * self.byte_array_bytes_per_row).max(256 << 10),
+            ValuesLayout::Fixed { value_size } => slot_est * value_size as usize,
+            ValuesLayout::Bitmap => slot_est.div_ceil(8),
+            ValuesLayout::Variable => (slot_est * self.byte_array_bytes_per_row).max(256 << 10),
             other => panic!("unexpected benchmark values layout {other:?}"),
         };
         let offsets_len = if self.is_variable() {
-            (rows + 1) * 4
+            (slot_est + 1) * 4
         } else {
             0
         };
         let validity_len = if self.is_nullable {
-            rows.div_ceil(8)
+            slot_est.div_ceil(8)
         } else {
             0
         };
-        let ancestors = (0..ancestor_count)
-            .map(|_| vec![0_u8; rows.div_ceil(8)])
-            .collect();
+        let ancestors = if self.is_repeated {
+            self.repeated_ancestors()
+                .iter()
+                .map(|(_, is_offsets)| {
+                    if *is_offsets {
+                        vec![0_u8; (slot_est + 1) * 4]
+                    } else {
+                        vec![0_u8; slot_est.div_ceil(8)]
+                    }
+                })
+                .collect()
+        } else {
+            (0..ancestor_count)
+                .map(|_| vec![0_u8; rows.div_ceil(8)])
+                .collect()
+        };
         BatchBuffers {
             row_count,
             values: vec![0; values_len],
@@ -286,6 +314,28 @@ impl<'a> Case<'a> {
             validity: vec![0; validity_len],
             ancestors,
         }
+    }
+
+    /// Every optional group and repeated node on column 0's path (excluding root), with
+    /// `true` for offsets and `false` for validity.
+    fn repeated_ancestors(&self) -> Vec<(Node<'_>, bool)> {
+        let mut chain = Vec::new();
+        let mut cur = Some(self.schema.column(0).unwrap());
+        while let Some(node) = cur {
+            if node.parent().is_some() {
+                chain.push(node);
+            }
+            cur = node.parent();
+        }
+        chain.reverse();
+        chain
+            .into_iter()
+            .filter_map(|node| match node.repetition() {
+                Some(Repetition::Repeated) => Some((node, true)),
+                Some(Repetition::Optional) if node.physical_type().is_none() => Some((node, false)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Whether the column's rows are variable-width, with offsets.
@@ -347,6 +397,22 @@ impl<'a> Case<'a> {
         payloads
     }
 
+    /// Finds the optional groups on column 0's path whose definition levels match
+    /// `ancestor_thresholds`.
+    fn ancestor_nodes(&self, ancestor_thresholds: &[u8]) -> Vec<Node<'_>> {
+        let leaf = self.schema.column(0).unwrap();
+        ancestor_thresholds
+            .iter()
+            .map(|&threshold| {
+                let mut node = leaf;
+                while node.definition_level_max() != threshold {
+                    node = node.parent().unwrap();
+                }
+                node
+            })
+            .collect()
+    }
+
     /// Reads every chunk in batches into `buffers`, handing each batch's values, offsets
     /// (for `BYTE_ARRAY`), validity slice, and null count to `seen`. When
     /// `ancestor_thresholds` is non-empty, extracts those ancestor validity bitmaps in
@@ -360,8 +426,13 @@ impl<'a> Case<'a> {
         ancestor_thresholds: &[u8],
         mut seen: impl FnMut(&[u8], &[u8], &[u8], u32),
     ) {
+        if self.is_repeated {
+            self.read_repeated(reader, codecs, buffers, options, &mut seen);
+            return;
+        }
         let bytes = ChunkBytes::new(self.file, 0);
         let batch_row_count = buffers.row_count;
+        let ancestor_nodes = self.ancestor_nodes(ancestor_thresholds);
         for chunk in &self.chunks {
             reader.begin(chunk, &Limits::new(), options);
             loop {
@@ -372,15 +443,16 @@ impl<'a> Case<'a> {
                 if self.is_nullable {
                     output = output.with_validity(&mut buffers.validity);
                 }
-                let (progress, values_size) = match ancestor_thresholds {
+                let (progress, values_size) = match *ancestor_nodes.as_slice() {
                     [] => {
                         let progress = reader
                             .read(bytes, codecs, &mut output, batch_row_count)
                             .unwrap();
                         (progress, output.values_size())
                     }
-                    &[t0] => {
-                        let mut ancestors = [AncestorValidity::new(t0, &mut buffers.ancestors[0])];
+                    [node0] => {
+                        let mut ancestors =
+                            [AncestorOutput::validity(node0, &mut buffers.ancestors[0])];
                         let mut output = output.with_ancestors(&mut ancestors);
                         let progress = reader
                             .read(bytes, codecs, &mut output, batch_row_count)
@@ -391,13 +463,13 @@ impl<'a> Case<'a> {
                         black_box((&buffers.ancestors[0][..valid_len], anc_nulls));
                         (progress, values_size)
                     }
-                    &[t0, t1] => {
+                    [node0, node1] => {
                         let [buf0, buf1] = buffers.ancestors.as_mut_slice() else {
                             panic!("expected 2 ancestor buffers");
                         };
                         let mut ancestors = [
-                            AncestorValidity::new(t0, buf0),
-                            AncestorValidity::new(t1, buf1),
+                            AncestorOutput::validity(node0, buf0),
+                            AncestorOutput::validity(node1, buf1),
                         ];
                         let mut output = output.with_ancestors(&mut ancestors);
                         let progress = reader
@@ -415,7 +487,7 @@ impl<'a> Case<'a> {
                         ));
                         (progress, values_size)
                     }
-                    other => panic!("unsupported benchmark ancestor count {}", other.len()),
+                    ref other => panic!("unsupported benchmark ancestor count {}", other.len()),
                 };
                 let rows = progress.row_count() as usize;
                 let values_len = usize::try_from(values_size).unwrap();
@@ -437,7 +509,7 @@ impl<'a> Case<'a> {
                 );
                 match progress.stopped() {
                     Stopped::Done => {}
-                    Stopped::OutputFull { needed } => {
+                    Stopped::OutputFull { needed, .. } => {
                         let needed = needed as usize;
                         if buffers.values.len() < needed {
                             buffers.values.resize(needed, 0);
@@ -445,6 +517,111 @@ impl<'a> Case<'a> {
                     }
                     Stopped::ChunkEnd => break,
                     Stopped::MissingBytes { .. } => panic!("the whole file was given"),
+                }
+            }
+        }
+    }
+
+    /// Reads every chunk of a repeated column in batches of `buffers.row_count` whole
+    /// rows, building all ancestor offsets and validity buffers in the same pass and
+    /// growing slot-indexed buffers once to high-water mark on `OutputFull`.
+    fn read_repeated(
+        &self,
+        reader: &mut ColumnReader,
+        codecs: &mut Codecs,
+        buffers: &mut BatchBuffers,
+        options: ReadOptions,
+        seen: &mut impl FnMut(&[u8], &[u8], &[u8], u32),
+    ) {
+        let bytes = ChunkBytes::new(self.file, 0);
+        let batch_row_count = buffers.row_count;
+        let anc_specs = self.repeated_ancestors();
+        let mut anc_states = vec![AncestorState::default(); anc_specs.len()];
+        for chunk in &self.chunks {
+            reader.begin(chunk, &Limits::new(), options);
+            loop {
+                let mut state = OutputState::default();
+                anc_states.fill(AncestorState::default());
+                let chunk_ended = loop {
+                    let remaining = batch_row_count - state.row_count();
+                    if remaining == 0 {
+                        break false;
+                    }
+                    let progress = {
+                        let mut anc_outs: Vec<AncestorOutput<'_>> = anc_specs
+                            .iter()
+                            .zip(buffers.ancestors.iter_mut())
+                            .zip(anc_states.iter())
+                            .map(|(((node, is_offsets), buf), &ast)| {
+                                if *is_offsets {
+                                    AncestorOutput::offsets(*node, buf).with_state(ast)
+                                } else {
+                                    AncestorOutput::validity(*node, buf).with_state(ast)
+                                }
+                            })
+                            .collect();
+                        let mut out = ColumnOutput::new(&mut buffers.values);
+                        if self.is_variable() {
+                            out = out.with_offsets(&mut buffers.offsets);
+                        }
+                        if self.is_nullable {
+                            out = out.with_validity(&mut buffers.validity);
+                        }
+                        let mut out = out.with_ancestors(&mut anc_outs).with_state(state);
+                        let p = reader.read(bytes, codecs, &mut out, remaining).unwrap();
+                        state = out.state();
+                        for (dst, src) in anc_states.iter_mut().zip(out.ancestors()) {
+                            *dst = src.state();
+                        }
+                        p
+                    };
+                    match progress.stopped() {
+                        Stopped::Done => break false,
+                        Stopped::ChunkEnd => break true,
+                        Stopped::OutputFull { buffer, needed } => {
+                            let grow = (needed as usize).max(1);
+                            match buffer {
+                                OutputBuffer::Values => {
+                                    buffers.values.resize(buffers.values.len() + grow, 0);
+                                }
+                                OutputBuffer::Offsets => {
+                                    buffers.offsets.resize(buffers.offsets.len() + grow, 0);
+                                }
+                                OutputBuffer::Validity => {
+                                    buffers.validity.resize(buffers.validity.len() + grow, 0);
+                                }
+                                OutputBuffer::Ancestor { index } => {
+                                    let buf = &mut buffers.ancestors[index as usize];
+                                    buf.resize(buf.len() + grow, 0);
+                                }
+                            }
+                        }
+                        Stopped::MissingBytes { .. } => panic!("the whole file was given"),
+                    }
+                };
+                let slots = state.slot_count() as usize;
+                let values_len = usize::try_from(state.values_size()).unwrap();
+                let offsets_len = if self.is_variable() && slots > 0 {
+                    (slots + 1) * 4
+                } else {
+                    0
+                };
+                let valid_len = if self.is_nullable {
+                    slots.div_ceil(8)
+                } else {
+                    0
+                };
+                for (buf, &ast) in buffers.ancestors.iter().zip(&anc_states) {
+                    black_box((buf.as_slice(), ast.slot_count(), ast.null_count()));
+                }
+                seen(
+                    &buffers.values[..values_len],
+                    &buffers.offsets[..offsets_len],
+                    &buffers.validity[..valid_len],
+                    state.null_count(),
+                );
+                if chunk_ended {
+                    break;
                 }
             }
         }
@@ -476,7 +653,7 @@ impl<'a> Case<'a> {
                         black_box((&buffers.dict_values[..vals_len], progress.row_count()));
                         match progress.stopped() {
                             Stopped::Done => break,
-                            Stopped::OutputFull { needed } => {
+                            Stopped::OutputFull { needed, .. } => {
                                 let needed = needed as usize;
                                 if buffers.dict_values.len() < needed {
                                     buffers.dict_values.resize(needed, 0);
@@ -557,7 +734,11 @@ impl<'a> Case<'a> {
                     other => panic!("a batch of {SPARSE_READ_ROW_COUNT} rows stopped: {other:?}"),
                 }
                 let skipped = reader
-                    .skip(bytes, SPARSE_STRIDE_ROW_COUNT - SPARSE_READ_ROW_COUNT)
+                    .skip(
+                        bytes,
+                        codecs,
+                        SPARSE_STRIDE_ROW_COUNT - SPARSE_READ_ROW_COUNT,
+                    )
                     .unwrap();
                 if skipped.stopped() == Stopped::ChunkEnd {
                     break;
@@ -568,13 +749,13 @@ impl<'a> Case<'a> {
     }
 
     /// Skips every row of every chunk, and returns how many rows that was.
-    fn skip(&self, reader: &mut ColumnReader) -> u64 {
+    fn skip(&self, reader: &mut ColumnReader, codecs: &mut Codecs) -> u64 {
         let bytes = ChunkBytes::new(self.file, 0);
         let mut row_count = 0;
         for chunk in &self.chunks {
             reader.begin(chunk, &Limits::new(), ReadOptions::new());
             loop {
-                let progress = reader.skip(bytes, u32::MAX).unwrap();
+                let progress = reader.skip(bytes, codecs, u32::MAX).unwrap();
                 row_count += u64::from(progress.row_count());
                 if progress.stopped() == Stopped::ChunkEnd {
                     break;
@@ -602,6 +783,7 @@ impl<'a> Case<'a> {
         def_levels: &mut Vec<i16>,
         batch_row_count: u32,
     ) {
+        let mut rep_levels = Vec::new();
         for row_group in 0..self.chunks.len() {
             let mut column = get_typed_column_reader::<T>(self.arrow_column(row_group));
             loop {
@@ -610,10 +792,14 @@ impl<'a> Case<'a> {
                     def_levels.clear();
                     &mut *def_levels
                 });
+                let reps = self.is_repeated.then(|| {
+                    rep_levels.clear();
+                    &mut rep_levels
+                });
                 let (records, _, _) = column
-                    .read_records(batch_row_count as usize, defs, None, values)
+                    .read_records(batch_row_count as usize, defs, reps, values)
                     .unwrap();
-                black_box((&*values, &*def_levels));
+                black_box((&*values, &*def_levels, &rep_levels));
                 if records == 0 {
                     break;
                 }
@@ -862,7 +1048,8 @@ fn bench_skip_and_sparse<'a>(
         group.bench_function("skip", |b| {
             let case = case();
             let mut reader = ColumnReader::new();
-            b.iter(|| black_box(case.skip(&mut reader)));
+            let mut codecs = Codecs::new();
+            b.iter(|| black_box(case.skip(&mut reader, &mut codecs)));
         });
         group.bench_function("arrow_skip", |b| {
             let case = case();
