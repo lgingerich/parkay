@@ -45,7 +45,7 @@ const ENCODING_BASE: &[&str] = &[
 /// prefix and suffix lengths as `DELTA_BINARY_PACKED`, so those encodings compose it.
 const ENCODING_DELTA_LENGTHS: &[&str] = &["encoding::delta_binary_packed::**"];
 
-/// The layer matrix from `docs/architecture-cleanup-plan.md` (Section 2.2). A file belongs
+/// The 4-layer DAG import matrix (`ARCHITECTURE.md`). A file belongs
 /// to the rule with the longest matching `unit`; anything inside its own unit is allowed.
 const RULES: &[Rule] = &[
     // Layer 0: vocabulary, bounds, and public errors.
@@ -142,7 +142,7 @@ const ROOT_REEXPORTS: &[(&str, &str)] = &[
     ("SCHEMA_DEPTH_MAX_DEFAULT", "limits"),
 ];
 
-/// Historical allowlist from `docs/architecture-cleanup-plan.md`, now empty: every layer
+/// Historical allowlist from the layer-DAG cleanup, now empty: every layer
 /// rule is enforced unconditionally, and no new exceptions may be added.
 const KNOWN_VIOLATIONS: &[&str] = &[];
 

@@ -907,6 +907,10 @@ fn parquet_testing_all_supported_columns_match_arrow_rs() {
                 let Ok(chunk) = chunk_at(&opened, rg, col) else {
                     continue;
                 };
+                if chunk.repetition_level_max() > 0 {
+                    // Repeated columns are swept against arrow-rs in `columns::lists`.
+                    continue;
+                }
                 let nullable = chunk.definition_level_max() > 0;
                 let phys = node.physical_type().unwrap();
                 if chunk.values_layout() == ValuesLayout::Bitmap {

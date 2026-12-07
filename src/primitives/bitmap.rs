@@ -369,7 +369,7 @@ impl BitCursor {
 ///
 /// Panics if `count` is outside `1..=64` or `dst` does not hold
 /// `(dst_bit_offset + count as usize).div_ceil(8)` bytes.
-#[inline]
+#[inline(always)]
 pub(crate) fn write_word_bits(dst: &mut [u8], dst_bit_offset: usize, bits: u64, count: u32) {
     debug_assert!((1..=64).contains(&count));
     debug_assert!((dst_bit_offset + count as usize).div_ceil(8) <= dst.len());

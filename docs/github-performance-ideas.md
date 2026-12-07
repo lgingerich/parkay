@@ -62,10 +62,10 @@ ranked by three things, in this order:
    generic consumer. An idea that conflicts with a decision is marked
    **Conflicts**, and the entry says which decision.
 
-"In design" means design.md, or the working notes in `docs/design-notes.md`,
-already takes the idea; the entry stays for its technique or its numbers.
-"Partly" means the design names the idea but not the form given here. Within
-each section, the most useful idea comes first.
+"In design" means `docs/design.md` or the subsystem docs in `docs/subsystems/`
+(formerly `docs/design-notes.md`) already take the idea; the entry stays for its
+technique or its numbers. "Partly" means the design names the idea but not the
+form given here. Within each section, the most useful idea comes first.
 
 The list was pruned on 2026-11-23. Removed: what M2 already built, entries with
 nothing to adopt, ideas outside the closed predicate set or the pinned format,
@@ -1017,14 +1017,13 @@ for.
   instructions. ([clickhouse#117627][ch-117627],
   [arrow-rs#12017][arrow-rs-12017])
 
-  *Outcome (Step 4a, 2026-12-02).* Adopted for optional-struct validity: leaf
-  validity, every attached `AncestorValidity` bitmap, and all null counts are
-  produced in one pass over the definition-level stream (`decode_multi_levels`,
-  using direct 2-bit bit-planes for `max_level` 2–3, exact 8-lane SWAR
-  `levels_ge_mask_64` for 3–8 bits, and stack-streamed `BitCursor`s), cutting
-  mixed struct reads by -55.2% to -64.5% to 1.02–1.29x `arrow-rs`
-  (`docs/perf/column-read.md`, "Optional structs"). List offset production
-  remains for Step 4b.
+  *Outcome (Steps 4a–4b, 2026-12-02 / 2026-12-07).* Adopted for optional-struct
+  validity in Step 4a (one pass over definition levels via `decode_nested`,
+  direct 2-bit bit-planes, SWAR `bytes_ge_mask_64`, and stack-streamed
+  `BitCursor`s, cutting mixed struct reads by -55.2% to -64.5% to 1.02–1.29x
+  `arrow-rs` in `docs/perf/column-read.md`), and extended to repeated data in
+  Step 4b (`src/column/repeated.rs`: bulk 64-entry level-to-offset and validity
+  walk writing `AncestorOutput::{validity, offsets}` in one pass).
 - **Read only levels for COUNT and array sizes.** ClickHouse picks the
   cheapest fixed-width leaf under an array that no other column reads, and
   decodes only its levels. ([clickhouse#86144][ch-86144],
@@ -1046,8 +1045,9 @@ for.
   last row that is unfinished or skipped.
   ([trino/NestedColumnReader.java][trino-nested])
 
-  *Assessment.* In design: records can span pages when there is no offset
-  index. These flags are the concrete state.
+  *Outcome (Step 4b, 2026-12-07).* Adopted in `ColumnReader`: explicit
+  three-valued open-row state across calls and page boundaries (no row open,
+  row open and being read, row open and being skipped).
 
 ---
 

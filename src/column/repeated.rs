@@ -12,10 +12,7 @@
 //! [`LevelSource`] fills one from a decoder, [`LevelBlocks`] derives row starts and slot
 //! masks, [`append_validity`] and [`append_offsets`] write one buffer's share of a block,
 //! [`Cut`] ends a block early at a budget, and [`walk_levels`] ties them together over a
-//! run of entries.
-//!
-//! Not yet reached from `read`: the next increment maps `AncestorOutput` onto
-//! [`SlotBuffer`] and calls [`walk_levels`] from the page's level decoding.
+//! run of entries, called from [`super::levels::PageLevels::decode_repeated`].
 
 use super::output::{AncestorBuffer, AncestorOutput};
 use crate::encoding::rle::{
@@ -83,7 +80,7 @@ impl LevelBlock {
 
     /// Bit `i` set when entry `i`'s level is `>= threshold`; bits at and above
     /// [`Self::count`] are zero.
-    #[inline]
+    #[inline(always)]
     pub(super) fn ge_mask(&self, threshold: u8) -> u64 {
         if threshold == 0 {
             return below(self.count);
@@ -109,10 +106,16 @@ impl LevelBlock {
                 3 => bit0 & bit1,
                 _ => 0,
             },
-            // Stale bytes past `count` are masked off, so the fixed 64-byte compare serves
-            // a short block too.
-            LevelForm::Bytes => bytes_ge_mask_64(&self.bytes, threshold) & below(self.count),
+            LevelForm::Bytes => self.ge_mask_bytes(threshold),
         }
+    }
+
+    /// Cold path for 3..=8-bit unpacked byte blocks, kept out of line so [`Self::ge_mask`]
+    /// inlines into the repeated walk as a handful of register operations.
+    #[cold]
+    #[inline(never)]
+    fn ge_mask_bytes(&self, threshold: u8) -> u64 {
+        bytes_ge_mask_64(&self.bytes, threshold) & below(self.count)
     }
 
     /// Empties the block for the next fill.
@@ -286,17 +289,18 @@ impl LevelBlock {
     }
 
     /// Replaces the block with `count` one-bit levels, entry `i`'s being bit `i` of
-    /// `bits`, of which `ones_count` are set.
+    /// `bits` (bits at and above `count` are zero).
     #[inline]
-    fn set_bits(&mut self, bits: u64, ones_count: u32, count: u32) {
+    fn set_bits(&mut self, bits: u64, count: u32) {
         debug_assert!(count <= BLOCK_ENTRY_COUNT_MAX);
         self.count = count;
-        if ones_count == count {
-            self.form = LevelForm::Repeated(1);
-        } else if ones_count == 0 {
+        let masked = bits & below(count);
+        if masked == 0 {
             self.form = LevelForm::Repeated(0);
+        } else if masked == below(count) {
+            self.form = LevelForm::Repeated(1);
         } else {
-            self.form = LevelForm::Bits1(bits & below(count));
+            self.form = LevelForm::Bits1(masked);
         }
     }
 }
@@ -420,9 +424,8 @@ impl LevelSource for BitRleDecoder {
         if count == 0 {
             return Ok(());
         }
-        let mut bits = [0_u8; 8];
-        let ones_count = self.decode_bits(input, &mut bits, 0, count)?;
-        block.set_bits(u64::from_le_bytes(bits), ones_count, count);
+        let word = self.decode_word(input, count)?;
+        block.set_bits(word, count);
         Ok(())
     }
 }
@@ -587,7 +590,7 @@ pub(super) fn append_offsets(
     let mut index = start;
     // Bounded: each pass clears one of at most 64 set bits.
     while parents_left != 0 {
-        let low_bit = parents_left & parents_left.wrapping_neg();
+        let low_bit = parents_left.isolate_lowest_one();
         let children_before = (masks.children & (low_bit - 1)).count_ones();
         write_offset(offsets, index, counts.child_count + children_before);
         index += 1;
@@ -2126,11 +2129,11 @@ mod tests {
         assert_eq!(block.ge_mask(0), 0b111);
         assert_eq!(block.ge_mask(1), 0b101);
         // One-bit levels: all ones and all zeros stay repeated.
-        block.set_bits(below(10), 10, 10);
+        block.set_bits(below(10), 10);
         assert_eq!(block.form, LevelForm::Repeated(1));
-        block.set_bits(0, 0, 10);
+        block.set_bits(0, 10);
         assert_eq!(block.form, LevelForm::Repeated(0));
-        block.set_bits(0b1001, 2, 5);
+        block.set_bits(0b1001, 5);
         assert_eq!(block.form, LevelForm::Bits1(0b1001));
         assert_eq!(block.ge_mask(1), 0b1001);
         assert_eq!(block.ge_mask(0), below(5));

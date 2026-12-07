@@ -48,7 +48,7 @@ Reads of milliseconds are as steady at the shorter times. Skips of tens of micro
 ## Measurement logs (current corpus)
 
 - [`data-page-encodings.md`](data-page-encodings.md) — What `Request::with_data_page_encodings` costs, why it is a request of its own, and the decoder's fast path.
-- [`column-read.md`](column-read.md) — Reading a column chunk: the cost sketch written before the code (page framing, decompression, levels, values), then the measurements of each piece as it was built (fixed-width, `BYTE_ARRAY`, nullable, dictionaries, codecs, checksums) and of each later simplification.
+- [`column-read.md`](column-read.md) — Reading a column chunk: the cost sketch written before the code (page framing, decompression, levels, values), then the measurements of each piece as it was built through Step 4a (flat types, codecs, checksums, dictionaries, numeric/string/ALP encodings, optional structs), the stack staging buffer alignment audit, and the pre-4b `src/column/` cleanup.
 
 ## Crate evaluations
 

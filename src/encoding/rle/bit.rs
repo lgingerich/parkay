@@ -197,6 +197,45 @@ impl BitRleDecoder {
         Ok(ones)
     }
 
+    /// Decodes `count` (`1..=64`) 1-bit values into the low `count` bits of a `u64`
+    /// (bits at and above `count` are zero).
+    ///
+    /// Fast-paths the common cases where the current run covers all `count` values (a
+    /// single register fill for repeated runs, or one 8-byte load for an aligned 64-bit
+    /// bit-packed chunk) without constructing a [`BitCursor`].
+    #[inline]
+    pub(crate) fn decode_word(&mut self, input: &[u8], count: u32) -> Result<u64, RleError> {
+        debug_assert!(count > 0 && count <= 64);
+        if self.run_remaining == 0 {
+            self.next_non_empty_run(input)?;
+        }
+        if self.run_remaining >= count {
+            match self.run_kind {
+                BitRunKind::Zeros => {
+                    self.run_remaining -= count;
+                    return Ok(0);
+                }
+                BitRunKind::Ones => {
+                    self.run_remaining -= count;
+                    return Ok(u64::MAX >> (64 - count));
+                }
+                BitRunKind::BitPacked if self.bit_offset == 0 && count == 64 => {
+                    let start = self.pos as usize;
+                    if let Some(chunk) = input.get(start..start + 8) {
+                        let bytes: [u8; 8] = chunk.try_into().unwrap_or([0; 8]);
+                        self.pos += 8;
+                        self.run_remaining -= 64;
+                        return Ok(u64::from_le_bytes(bytes));
+                    }
+                }
+                BitRunKind::BitPacked => {}
+            }
+        }
+        let mut bits = [0_u8; 8];
+        let _ = self.decode_bits(input, &mut bits, 0, count)?;
+        Ok(u64::from_le_bytes(bits))
+    }
+
     /// Decodes the next `count` bits of `input` into the bitmap `dst` from
     /// `dst_bit_offset`, returning how many are `1`.
     ///

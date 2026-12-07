@@ -789,8 +789,7 @@ fn list_of_booleans_and_fixed_types() {
     check_file_column(&f64_file, 0, 2);
 }
 
-#[test]
-fn map_column_zero_copy_arrow_map_array_handoff() {
+fn write_sample_map_file() -> Vec<u8> {
     let schema = Arc::new(
         parse_message_type(
             "message m { \
@@ -835,7 +834,12 @@ fn map_column_zero_copy_arrow_map_array_handoff() {
     col1.close().unwrap();
     rg.close().unwrap();
     writer.close().unwrap();
+    file
+}
 
+#[test]
+fn map_column_zero_copy_arrow_map_array_handoff() {
+    let file = write_sample_map_file();
     let opened = open_file(&file);
     let key_chunk = chunk_at(&opened, 0, 0).unwrap();
     let val_chunk = chunk_at(&opened, 0, 1).unwrap();

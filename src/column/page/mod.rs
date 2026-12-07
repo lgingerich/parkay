@@ -169,24 +169,17 @@ impl ReadyPage {
             return Err(DecodeError::LevelsInvalid);
         }
         let bit_offset = values_target.bit_offset;
-        let levels_input = RepeatedLevelsInput {
+        let levels_input = repeated_levels_input(
             rep_bytes,
             def_bytes,
-            leaf: LeafLevels {
-                slot: SlotLevel {
-                    depth: plan.repetition_level_max,
-                    definition_level: plan.leaf_slot_definition_level,
-                },
-                definition_level_max: plan.definition_level_max,
-            },
-            leaf_nullable: plan.leaf_nullable(),
-            bit_offset: u32::try_from(bit_offset).unwrap_or(u32::MAX),
-            budget: WalkBudget {
+            plan,
+            bit_offset,
+            WalkBudget {
                 entry_count: page.left,
                 row_start_count: row_start_budget,
                 leaf_slot_count: values_target.slot_count,
             },
-        };
+        );
         let (rep_before, def_before) = (self.repetition_levels, self.levels);
         let saved_ancestors = matches!(plan.values_layout(), ValuesLayout::Variable)
             .then(|| AncestorSnapshot::capture(levels_target.ancestors));
@@ -223,22 +216,14 @@ impl ReadyPage {
                 step_page,
             )?;
             if step.slots < walk.leaf_slot_count {
-                self.repetition_levels = rep_before;
-                self.levels = def_before;
-                if let Some(snapshot) = saved_ancestors {
-                    snapshot.restore(levels_target.ancestors);
-                }
-                let rewalk_budget = WalkBudget {
-                    entry_count: walk.entry_count,
-                    row_start_count: row_start_budget,
-                    leaf_slot_count: step.slots,
-                };
-                walk = self.levels.decode_repeated(
-                    &mut self.repetition_levels,
-                    RepeatedLevelsInput {
-                        budget: rewalk_budget,
-                        ..levels_input
-                    },
+                walk = self.rewalk_repeated_step(
+                    rep_before,
+                    def_before,
+                    saved_ancestors,
+                    levels_input,
+                    walk.entry_count,
+                    row_start_budget,
+                    step.slots,
                     &mut levels_target,
                 )?;
                 debug_assert_eq!(walk.leaf_slot_count, step.slots);
@@ -264,6 +249,45 @@ impl ReadyPage {
         })
     }
 
+    /// Cold rollback for variable-width string `OutputFull` mid-step: restores the level
+    /// decoders and ancestor counts, then re-walks to the exact leaf slot `kept_slots`.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold rollback restoring pre-step decoders and ancestor counts"
+    )]
+    fn rewalk_repeated_step(
+        &mut self,
+        rep_before: RepetitionLevels,
+        def_before: PageLevels,
+        saved_ancestors: Option<AncestorSnapshot>,
+        levels_input: RepeatedLevelsInput<'_>,
+        entry_count: u32,
+        row_start_budget: u32,
+        kept_slots: u32,
+        levels_target: &mut LevelsTarget<'_, '_>,
+    ) -> Result<super::repeated::WalkProgress, DecodeError> {
+        self.repetition_levels = rep_before;
+        self.levels = def_before;
+        if let Some(snapshot) = saved_ancestors {
+            snapshot.restore(levels_target.ancestors);
+        }
+        let rewalk_budget = WalkBudget {
+            entry_count,
+            row_start_count: row_start_budget,
+            leaf_slot_count: kept_slots,
+        };
+        self.levels.decode_repeated(
+            &mut self.repetition_levels,
+            RepeatedLevelsInput {
+                budget: rewalk_budget,
+                ..levels_input
+            },
+            levels_target,
+        )
+    }
+
     /// Passes over `count` entries of `buf`, the page's body, fewer than the page has
     /// left, advancing the definition levels and values cursors without writing anything.
     ///
@@ -287,6 +311,31 @@ impl ReadyPage {
             page_entry_count,
             delta_byte_array,
         )
+    }
+}
+
+/// Builds the [`RepeatedLevelsInput`] for one repeated-page step.
+#[inline]
+fn repeated_levels_input<'a>(
+    rep_bytes: &'a [u8],
+    def_bytes: &'a [u8],
+    plan: ChunkPlan,
+    bit_offset: usize,
+    budget: WalkBudget,
+) -> RepeatedLevelsInput<'a> {
+    RepeatedLevelsInput {
+        rep_bytes,
+        def_bytes,
+        leaf: LeafLevels {
+            slot: SlotLevel {
+                depth: plan.repetition_level_max,
+                definition_level: plan.leaf_slot_definition_level,
+            },
+            definition_level_max: plan.definition_level_max,
+        },
+        leaf_nullable: plan.leaf_nullable(),
+        bit_offset: u32::try_from(bit_offset).unwrap_or(u32::MAX),
+        budget,
     }
 }
 

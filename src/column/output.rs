@@ -86,8 +86,7 @@ impl AncestorState {
 ///   [`Node::definition_level_max`](crate::metadata::Node::definition_level_max). For a
 ///   column without repetition a slot is a row.
 /// - [`offsets`](Self::offsets): a repeated field's 32-bit little-endian offsets, one a
-///   slot of the depth above it, plus one. Not read yet: every column Parkay reads has
-///   no repetition, so an offsets buffer is turned away.
+///   slot of the depth above it, plus one.
 ///
 /// Each [`ColumnReader::read`](super::ColumnReader::read) call appends after the slots
 /// already written and accumulates [`slot_count`](Self::slot_count) and

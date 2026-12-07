@@ -22,12 +22,12 @@ use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use parkay::Limits;
 use parkay::column::{
-    AncestorOutput, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError,
-    ReadOptions, Stopped, ValuesLayout,
+    AncestorOutput, AncestorState, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
+    OutputBuffer, OutputState, ReadError, ReadOptions, Stopped, ValuesLayout,
 };
 use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, Encoding, LogicalType, Node, Opened, PhysicalType, Request,
-    open,
+    ChunkFacts, ChunkSlot, Columns, Encoding, LogicalType, Node, Opened, PhysicalType, Repetition,
+    Request, open,
 };
 use parkay::page::{PageKind, page_header_decode};
 use parkay::thrift::{CompactReader, ElementType};
@@ -172,9 +172,7 @@ fn make_ancestors<'a>(nodes: &[Node<'_>], anc_bufs: &'a mut [Vec<u8>]) -> Vec<An
 fn ancestor_at(leaf: Node<'_>, threshold: u8) -> Node<'_> {
     let mut node = leaf;
     while node.definition_level_max() != threshold {
-        node = node
-            .parent()
-            .expect("a node on the path has the threshold");
+        node = node.parent().expect("a node on the path has the threshold");
     }
     node
 }
@@ -391,7 +389,7 @@ fn parkay_read_byte_array(
                     accum.out_ancestors,
                 );
             }
-            Stopped::OutputFull { needed } => {
+            Stopped::OutputFull { needed, .. } => {
                 if rows == 0 {
                     let next_len = (needed as usize).max(values_buf.len().saturating_mul(2));
                     if next_len > MAX_BYTES_OUT {
@@ -499,15 +497,33 @@ fn parkay_read_materialized(
     ancestor_nodes: &[Node<'_>],
 ) -> ReadOutcome {
     match chunk.values_layout() {
-        ValuesLayout::Fixed { .. } => {
-            parkay_read_fixed(bytes, chunk, limits, reader, codecs, skip_count, ancestor_nodes)
-        }
-        ValuesLayout::Bitmap => {
-            parkay_read_bitmap(bytes, chunk, limits, reader, codecs, skip_count, ancestor_nodes)
-        }
-        _ => {
-            parkay_read_byte_array(bytes, chunk, limits, reader, codecs, skip_count, ancestor_nodes)
-        }
+        ValuesLayout::Fixed { .. } => parkay_read_fixed(
+            bytes,
+            chunk,
+            limits,
+            reader,
+            codecs,
+            skip_count,
+            ancestor_nodes,
+        ),
+        ValuesLayout::Bitmap => parkay_read_bitmap(
+            bytes,
+            chunk,
+            limits,
+            reader,
+            codecs,
+            skip_count,
+            ancestor_nodes,
+        ),
+        _ => parkay_read_byte_array(
+            bytes,
+            chunk,
+            limits,
+            reader,
+            codecs,
+            skip_count,
+            ancestor_nodes,
+        ),
     }
 }
 
@@ -620,7 +636,7 @@ fn read_dictionary_buffer(
                 dict_values.truncate(used_bytes);
                 break progress.row_count() as usize;
             }
-            Stopped::OutputFull { needed } => {
+            Stopped::OutputFull { needed, .. } => {
                 let next_len = (needed as usize).max(dict_values.len().saturating_mul(2));
                 if next_len > MAX_BYTES_OUT {
                     return None;
@@ -1238,6 +1254,135 @@ type DecodedEntry = (
     Vec<Vec<bool>>,
 );
 
+fn collect_repeated_ancestors(leaf: Node<'_>) -> Vec<(Node<'_>, bool)> {
+    let mut anc_nodes = Vec::new();
+    let mut cur = Some(leaf);
+    while let Some(node) = cur {
+        if node.parent().is_some() {
+            match node.repetition() {
+                Some(Repetition::Repeated) => anc_nodes.push((node, true)),
+                Some(Repetition::Optional) if node.physical_type().is_none() => {
+                    anc_nodes.push((node, false));
+                }
+                _ => {}
+            }
+        }
+        cur = node.parent();
+    }
+    anc_nodes.reverse();
+    anc_nodes
+}
+
+/// Fuzzes a repeated column chunk: reads all rows with every optional/repeated ancestor
+/// attached (growing slot-indexed buffers on `Stopped::OutputFull`), verifies full `skip`
+/// agrees on total row count, and verifies `skip` partway + `read` never fails when the
+/// whole read succeeded.
+fn fuzz_repeated_chunk(
+    bytes: ChunkBytes<'_>,
+    chunk: &Chunk,
+    leaf: Node<'_>,
+    limits: &Limits,
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+) {
+    let anc_nodes = collect_repeated_ancestors(leaf);
+    let layout = chunk.values_layout();
+    reader.begin(chunk, limits, ReadOptions::new());
+    let (mut values, mut offsets, mut validity) = (vec![0_u8; 64], vec![0_u8; 64], vec![0_u8; 16]);
+    let mut anc_bufs: Vec<Vec<u8>> = anc_nodes
+        .iter()
+        .map(
+            |&(node, is_offsets)| match (is_offsets, node.repetition_level_max()) {
+                (true, 1) => vec![0_u8; (BATCH_ROWS as usize + 1) * 4],
+                (false, 0) => vec![0_u8; (BATCH_ROWS as usize).div_ceil(8)],
+                _ => vec![0_u8; 16],
+            },
+        )
+        .collect();
+    let mut anc_states = vec![AncestorState::default(); anc_nodes.len()];
+    let mut total_rows = 0_u64;
+    loop {
+        let mut state = OutputState::default();
+        anc_states.fill(AncestorState::default());
+        let chunk_ended = loop {
+            let remaining = BATCH_ROWS - state.row_count();
+            if remaining == 0 {
+                break false;
+            }
+            let step = {
+                let mut anc_outs: Vec<AncestorOutput<'_>> = anc_nodes
+                    .iter()
+                    .zip(anc_bufs.iter_mut())
+                    .zip(anc_states.iter())
+                    .map(|((&(node, is_offsets), buf), &ast)| {
+                        let out = if is_offsets {
+                            AncestorOutput::offsets(node, buf)
+                        } else {
+                            AncestorOutput::validity(node, buf)
+                        };
+                        out.with_state(ast)
+                    })
+                    .collect();
+                let mut out = ColumnOutput::new(&mut values).with_validity(&mut validity);
+                if matches!(layout, ValuesLayout::Variable) {
+                    out = out.with_offsets(&mut offsets);
+                }
+                let mut out = out.with_ancestors(&mut anc_outs).with_state(state);
+                let res = reader.read(bytes, codecs, &mut out, remaining);
+                state = out.state();
+                for (dst, src) in anc_states.iter_mut().zip(out.ancestors()) {
+                    *dst = src.state();
+                }
+                res
+            };
+            let Ok(progress) = step else {
+                return;
+            };
+            match progress.stopped() {
+                Stopped::Done => break false,
+                Stopped::ChunkEnd => break true,
+                Stopped::OutputFull { buffer, needed } => {
+                    let grow = (needed as usize).max(1);
+                    let target = match buffer {
+                        OutputBuffer::Values => &mut values,
+                        OutputBuffer::Offsets => &mut offsets,
+                        OutputBuffer::Validity => &mut validity,
+                        OutputBuffer::Ancestor { index } => &mut anc_bufs[index as usize],
+                    };
+                    if target.len().saturating_add(grow) > MAX_BYTES_OUT {
+                        return;
+                    }
+                    target.resize(target.len() + grow, 0);
+                }
+                Stopped::MissingBytes { .. } => return,
+            }
+        };
+        total_rows += u64::from(state.row_count());
+        if chunk_ended {
+            break;
+        }
+    }
+
+    // Full skip must agree on total row count whenever full read succeeded.
+    reader.begin(chunk, limits, ReadOptions::new());
+    let mut skipped_total = 0_u64;
+    loop {
+        let Ok(p) = reader.skip(bytes, codecs, u32::MAX) else {
+            panic!("repeated skip failed where full read succeeded");
+        };
+        skipped_total += u64::from(p.row_count());
+        match p.stopped() {
+            Stopped::ChunkEnd => break,
+            Stopped::Done => {}
+            other => panic!("unexpected stop in repeated full skip: {other:?}"),
+        }
+    }
+    assert_eq!(
+        skipped_total, total_rows,
+        "repeated full skip row count must equal full read row count"
+    );
+}
+
 fuzz_target!(|data: &[u8]| {
     if data.len() > MAX_INPUT_BYTES {
         return;
@@ -1296,6 +1441,12 @@ fuzz_target!(|data: &[u8]| {
             };
             let bytes = ChunkBytes::new(fetched, range.start);
 
+            if chunk.repetition_level_max() > 0 {
+                if chunk.value_count() <= MAX_ROWS_COMPARE {
+                    fuzz_repeated_chunk(bytes, &chunk, node, &limits, &mut reader, &mut codecs);
+                }
+                continue;
+            }
             if chunk.value_count() > MAX_ROWS_COMPARE {
                 smoke_huge_chunk(bytes, &chunk, &limits, &mut reader, &mut codecs);
                 continue;
