@@ -43,6 +43,8 @@ Parquet suits this kind of work because reading and writing it are stateless: by
   - Need to investigate more if we would have the necessary stats to point to exact byte-level offsets for individual row access. We probably don't, but maybe there's something I can build which is still compliant with the Parquet spec.
   - **MOTIVATION**: O(1) random access is a significant benefit of alternative file formats like Vortex and Lance. If Parquet could offer something similar, in many cases, it would be worth losing a bit of compression in return for significantly faster data reads (decoding) and lower memory overhead. This would likely need to be paired with predicate filtering pushed down into encoded data pages (i.e. filter data from WHERE clause before decoding).
   - Good blog to consider about using custom Parquet indexes: https://datafusion.apache.org/blog/2025/07/14/user-defined-parquet-indexes/
+    - I can put a btree index in this custom index. Lance has Btree support. Also review zone maps.
+    - Then in this parkay reader, I just need add a read/write API for customm indexes.
 
 ## Setup
 
