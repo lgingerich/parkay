@@ -530,8 +530,9 @@ fn assert_utf8_validated(encoding: Encoding) {
         .unwrap_err();
         assert_eq!(
             err,
-            ReadError::InvalidUtf8 {
-                offset: chunk.byte_range().start
+            ReadError::Page {
+                offset: chunk.byte_range().start,
+                source: parkay::column::PageReadError::InvalidUtf8,
             },
             "{encoding:?} {label}"
         );

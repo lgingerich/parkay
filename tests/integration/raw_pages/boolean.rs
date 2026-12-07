@@ -54,11 +54,13 @@ fn a_required_boolean_page_holds_exactly_its_bytes_of_bits() {
     for (body, found) in [(&bits[..2], 2), (&[0, 0, 0, 0][..], 4)] {
         assert_eq!(
             read_boolean_page(&boolean_v2_page(20, body), 20, false),
-            Err(ReadError::ValuesSize {
+            Err(ReadError::Page {
                 offset: CHUNK_OFFSET,
-                values: 20,
-                expected: 3,
-                found,
+                source: parkay::column::PageReadError::ValuesSize {
+                    values: 20,
+                    expected: 3,
+                    found,
+                },
             })
         );
     }
@@ -80,11 +82,13 @@ fn a_nullable_boolean_page_holds_no_more_than_its_values_bits() {
     assert_eq!(values[..2], [0b0001_0100, 0b0000_0001]);
     assert_eq!(validity[..2], [0x55, 0x01]);
     let size_error = |expected, found| {
-        Err(ReadError::ValuesSize {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            values: 10,
-            expected,
-            found,
+            source: parkay::column::PageReadError::ValuesSize {
+                values: 10,
+                expected,
+                found,
+            },
         })
     };
     // A byte past the five values' one is found at the page's last row; more bytes
@@ -106,11 +110,13 @@ fn a_nullable_boolean_page_holds_no_more_than_its_values_bits() {
     all_null.push(0xFF);
     assert_eq!(
         read_boolean_page(&all_null, 10, true),
-        Err(ReadError::ValuesSize {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            values: 0,
-            expected: 0,
-            found: 1,
+            source: parkay::column::PageReadError::ValuesSize {
+                values: 0,
+                expected: 0,
+                found: 1,
+            },
         })
     );
 }
@@ -120,8 +126,9 @@ fn a_dictionary_in_a_boolean_chunk_is_an_error() {
     let mut dictionary = dict_page_header(1, 1, 1, 0, None);
     dictionary.push(1);
     dictionary.extend_from_slice(&boolean_v2_page(8, &[0xFF]));
-    let unexpected = ReadError::UnexpectedDictionary {
+    let unexpected = ReadError::Page {
         offset: CHUNK_OFFSET,
+        source: parkay::column::PageReadError::UnexpectedDictionary,
     };
     assert_eq!(read_boolean_page(&dictionary, 8, false), Err(unexpected));
     let raw = wrap_raw_chunk(&dictionary, 8, ColumnSpec::boolean());
@@ -145,9 +152,11 @@ fn a_dictionary_in_a_boolean_chunk_is_an_error() {
     encoded.extend_from_slice(&[0, 16, 0]);
     assert_eq!(
         read_boolean_page(&encoded, 8, false),
-        Err(ReadError::EncodingNotAllowed {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            encoding: Encoding::RleDictionary,
+            source: parkay::column::PageReadError::EncodingNotAllowed {
+                encoding: Encoding::RleDictionary,
+            },
         })
     );
 }

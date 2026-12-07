@@ -10,9 +10,9 @@ use super::byte_array::{ByteArrayOutput, byte_array_output_value_count, decode_b
 use super::{
     CodeWidth, CodesDecode, DenseByteArrays, PageValues, SlotValidity, Step, ValuesTarget,
 };
-use crate::column::errors::DecodeError;
 use crate::encoding::ValueWidth;
 use crate::encoding::rle::{IntRleDecoder, RleChunk};
+use crate::errors::PageReadError;
 use crate::primitives::{
     BitMaskSlice, copy_bytes_slack, count_ones_bits, for_each_set_run, spread_mapped, spread_values,
 };
@@ -332,7 +332,7 @@ fn decode_dense<E: DenseEmit>(
     dst: &mut [u8],
     emit: &E,
     index_buf: &mut [u32; INDEX_BLOCK_LEN],
-) -> Result<(), DecodeError> {
+) -> Result<(), PageReadError> {
     let w = emit.width();
     let count = dst.len() / w;
     let mut done = 0_usize;
@@ -362,7 +362,7 @@ fn decode_indices_into(
     rle_data: &[u8],
     dict_len: u32,
     dst: &mut [u32],
-) -> Result<Option<u32>, DecodeError> {
+) -> Result<Option<u32>, PageReadError> {
     let count = dst.len();
     let mut done = 0_usize;
     while done < count {
@@ -423,7 +423,7 @@ impl DictionaryOutput {
 pub(in crate::column) fn begin_dictionary_indices(
     values: &[u8],
     page_values: PageValues,
-) -> Result<IntRleDecoder, DecodeError> {
+) -> Result<IntRleDecoder, PageReadError> {
     let bit_width = match (page_values, values.first()) {
         // A page of nothing but nulls reads no index, and may or may not store a bit
         // width. A page with no values section has no index to read either, which its
@@ -446,7 +446,7 @@ pub(in crate::column) fn decode_dictionary_step(
     output: DictionaryOutput,
     slot_validity: SlotValidity<'_>,
     target: ValuesTarget<'_>,
-) -> Result<Step, DecodeError> {
+) -> Result<Step, PageReadError> {
     let slot_count = target.slot_count;
     let value_count = slot_validity.value_count(slot_count);
     match output {
@@ -491,7 +491,7 @@ fn decode_dict_fixed_slots(
     value_width: ValueWidth,
     slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
-) -> Result<(), DecodeError> {
+) -> Result<(), PageReadError> {
     let dict_len = dictionary.entry_count;
     let values = dictionary.values.as_slice();
     match value_width.bytes() {
@@ -530,7 +530,7 @@ fn decode_dict_code_slots(
     code_width: CodeWidth,
     slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
-) -> Result<(), DecodeError> {
+) -> Result<(), PageReadError> {
     match code_width {
         CodeWidth::One => {
             decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &Codes::<1>)
@@ -558,7 +558,7 @@ fn decode_dict_emit<E: DenseEmit>(
     slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
     emit: &E,
-) -> Result<(), DecodeError> {
+) -> Result<(), PageReadError> {
     let mut index_buf = IndexBuf([0_u32; INDEX_BLOCK_LEN]);
     let window = match slot_validity {
         SlotValidity::AllValid => {
@@ -613,7 +613,7 @@ fn decode_dict_byte_arrays(
     rle_data: &[u8],
     dictionary: &DictionaryBuffer,
     output: ByteArrayOutput<'_>,
-) -> Result<DenseByteArrays, DecodeError> {
+) -> Result<DenseByteArrays, PageReadError> {
     let ByteArrayOutput {
         values: mut dst_values,
         offsets: mut dst_offsets,

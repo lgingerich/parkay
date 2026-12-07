@@ -11,7 +11,7 @@ use super::page::{
     StoredBody, ValuesBuffers, parse_page_header,
 };
 use super::repeated::WalkStop;
-use crate::errors::ReadError;
+use crate::errors::{PageReadError, ReadError};
 use crate::limits::Limits;
 use crate::page::{Codecs, page_frame};
 
@@ -187,8 +187,9 @@ impl ColumnReader {
     ///
     /// Returns [`ReadError::DictionaryCodesNotActive`] if dictionary-codes mode is not
     /// active, buffer-sizing errors if `output` is too small,
-    /// [`ReadError::InvalidAncestor`] if `output` carries ancestor buffers,[`ReadError::InvalidUtf8`] for invalid UTF-8 when
-    /// [`ReadOptions::validate_utf8`] is enabled, [`ReadError::DecimalTooWide`] for a
+    /// [`ReadError::InvalidAncestor`] if `output` carries ancestor buffers,
+    /// [`PageReadError::InvalidUtf8`] for invalid UTF-8 when
+    /// [`ReadOptions::validate_utf8`] is enabled, [`PageReadError::DecimalTooWide`] for a
     /// `BYTE_ARRAY` decimal entry too long for its integer, or page/checksum errors if
     /// the dictionary page is missing or malformed.
     pub fn read_dictionary(
@@ -209,9 +210,10 @@ impl ColumnReader {
             match self.dict_state {
                 DictionaryState::None => {
                     if self.position == self.chunk_end {
-                        return Err(ReadError::DictionaryMissing {
-                            offset: self.position,
-                        });
+                        return Err(ReadError::page(
+                            self.position,
+                            PageReadError::DictionaryMissing,
+                        ));
                     }
                     if let Some(stop) = self.page_begin(bytes, plan)? {
                         return Ok(Progress::stopped_at(stop));
@@ -291,7 +293,7 @@ impl ColumnReader {
     /// ([`ReadError::InvalidAncestor`]) or an undersized buffer
     /// ([`ReadError::AncestorTooSmall`]), if a `BYTE_ARRAY` value contains
     /// invalid UTF-8 when [`ReadOptions::validate_utf8`] is enabled, if a `BYTE_ARRAY`
-    /// decimal is too long for its integer ([`ReadError::DecimalTooWide`]), or if a page
+    /// decimal is too long for its integer ([`PageReadError::DecimalTooWide`]), or if a page
     /// is malformed, fails its checksum, or uses something Parkay does not read yet.
     /// After a page error the chunk cannot be read further.
     pub fn read(
@@ -739,7 +741,7 @@ impl ColumnReader {
         }
         let input = bytes.from(self.position);
         let Some(frame) = page_frame(input, chunk_size_left, &self.limits)
-            .map_err(|source| ReadError::Page { offset, source })?
+            .map_err(|source| ReadError::page(offset, source))?
         else {
             let fetch_size = HEADER_FETCH_SIZE_MIN.max((input.len() as u64).saturating_mul(2));
             return Ok(Some(Stopped::MissingBytes {
@@ -761,11 +763,13 @@ impl ColumnReader {
         let next_page_offset = body.offset + u64::from(body.size);
         debug_assert!(next_page_offset <= self.chunk_end);
 
-        match parse_page_header(&header, body, plan)? {
+        match parse_page_header(&header, body, plan)
+            .map_err(|source| ReadError::page(offset, source))?
+        {
             ParsedHeader::Index => {}
             ParsedHeader::Dictionary { entry_count, page } => {
                 if !matches!(self.dict_state, DictionaryState::None) || self.seen_data_page {
-                    return Err(ReadError::UnexpectedDictionary { offset });
+                    return Err(ReadError::page(offset, PageReadError::UnexpectedDictionary));
                 }
                 self.dict_state = DictionaryState::Pending(ActivePage::new(entry_count, 0, page));
             }
@@ -777,17 +781,19 @@ impl ColumnReader {
                 let is_dictionary_encoded = matches!(page.encoding, PageEncoding::Dictionary(_));
                 let needs_dictionary = self.dictionary_codes || is_dictionary_encoded;
                 if needs_dictionary && matches!(self.dict_state, DictionaryState::None) {
-                    return Err(ReadError::DictionaryMissing { offset });
+                    return Err(ReadError::page(offset, PageReadError::DictionaryMissing));
                 }
                 if self.dictionary_codes && !is_dictionary_encoded {
-                    return Err(ReadError::DictionaryFallback { offset });
+                    return Err(ReadError::page(offset, PageReadError::DictionaryFallback));
                 }
                 if u64::from(entry_count) > self.entry_count_left {
-                    return Err(ReadError::ValueCount {
+                    return Err(ReadError::page(
                         offset,
-                        found: entry_count,
-                        left: self.entry_count_left,
-                    });
+                        PageReadError::ValueCount {
+                            found: entry_count,
+                            left: self.entry_count_left,
+                        },
+                    ));
                 }
                 self.seen_data_page = true;
                 self.entry_count_left -= u64::from(entry_count);
@@ -841,7 +847,7 @@ mod tests {
     use crate::column::output::AncestorOutput;
     use crate::encoding::ValueWidth;
     use crate::encoding::delta_binary_packed::DeltaValueType;
-    use crate::errors::{PageError, RleError};
+    use crate::errors::RleError;
     use crate::page::Codec;
     use crate::thrift::test_support::{Value, encoded};
 
@@ -998,10 +1004,6 @@ mod tests {
         }
     }
 
-    fn header_plus(header_len: u64, extra: usize) -> usize {
-        usize::try_from(header_len).unwrap() + extra
-    }
-
     #[test]
     fn v2_page_with_is_compressed_false_in_snappy_chunk_is_read_in_place() {
         let values = [10_i32, -20, 30, 40];
@@ -1112,86 +1114,6 @@ mod tests {
             reader.storage.scratch.is_empty(),
             "direct path must not grow scratch"
         );
-    }
-
-    #[test]
-    fn stored_page_crc_requires_full_page_and_checks_after_partial_skip() {
-        let plain: Vec<u8> = [10_i32, 20, 30, 40]
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
-        let good_crc = crc32fast::hash(&plain);
-        let header = v2_page_header(4, 16, 16, false, Some(good_crc));
-        let body_start = header.len() as u64;
-        let mut chunk = header;
-        chunk.extend_from_slice(&plain);
-
-        let mut reader = reader_for_raw_chunk(chunk.len(), 4, None);
-        let mut codecs = Codecs::new();
-        let mut batch = [0xCC_u8; 8];
-        let mut output = ColumnOutput::new(&mut batch);
-        let short = &chunk[..header_plus(body_start, 8)];
-        let progress = reader
-            .read(ChunkBytes::new(short, 0), &mut codecs, &mut output, 2)
-            .unwrap();
-        assert_eq!(
-            (progress.row_count(), progress.stopped()),
-            (
-                0,
-                Stopped::MissingBytes {
-                    start: body_start,
-                    end: body_start + 16,
-                }
-            )
-        );
-        assert_eq!(batch, [0xCC_u8; 8]);
-
-        let mut output1 = ColumnOutput::new(&mut batch);
-        let p1 = reader
-            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output1, 2)
-            .unwrap();
-        assert_eq!((p1.row_count(), p1.stopped()), (2, Stopped::Done));
-        assert_eq!(&batch, &plain[..8]);
-        assert!(reader.page.is_some_and(|page| page.entries_left() == 2));
-
-        let mut batch2 = [0_u8; 8];
-        let mut output2 = ColumnOutput::new(&mut batch2);
-        let p2 = reader
-            .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output2, 2)
-            .unwrap();
-        assert_eq!((p2.row_count(), p2.stopped()), (2, Stopped::Done));
-        assert_eq!(&batch2, &plain[8..]);
-        assert_eq!(reader.page, None);
-
-        let mut bad_prefix = chunk.clone();
-        bad_prefix[usize::try_from(body_start).unwrap()] ^= 0x01;
-        let expected_found = crc32fast::hash(&bad_prefix[usize::try_from(body_start).unwrap()..]);
-        let mut partial_reader = reader_for_raw_chunk(bad_prefix.len(), 4, None);
-        let partial_skip = partial_reader
-            .skip(ChunkBytes::new(&bad_prefix, 0), &mut codecs, 2)
-            .unwrap();
-        assert_eq!(
-            (partial_skip.row_count(), partial_skip.stopped()),
-            (2, Stopped::Done)
-        );
-        let mut tail = [0xBB_u8; 8];
-        let mut tail_out = ColumnOutput::new(&mut tail);
-        assert_eq!(
-            partial_reader.read(
-                ChunkBytes::new(&bad_prefix, 0),
-                &mut codecs,
-                &mut tail_out,
-                2
-            ),
-            Err(ReadError::Page {
-                offset: 0,
-                source: PageError::Checksum {
-                    expected: good_crc,
-                    found: expected_found,
-                },
-            })
-        );
-        assert_eq!(tail, [0xBB_u8; 8]);
     }
 
     #[test]
@@ -1310,10 +1232,10 @@ mod tests {
                 &mut output,
                 1
             ),
-            Err(ReadError::Rle {
-                offset: data_page_offset,
-                source: RleError::ValueOutOfRange { value: 0, max: 0 },
-            })
+            Err(ReadError::page(
+                data_page_offset,
+                RleError::ValueOutOfRange { value: 0, max: 0 },
+            ))
         );
         assert_eq!(reader.storage.dictionary.values_capacity(), 0);
     }

@@ -3,6 +3,33 @@
 
 use super::{CompactReader, ThriftError};
 
+/// Decodes the fields of one Thrift struct from `$reader`, marking each matched field id
+/// in `$seen` and skipping any unknown or mismatched-type field.
+macro_rules! decode_struct {
+    (
+        $reader:expr,
+        $seen:expr,
+        {
+            $( $id:literal : $ty:pat => $body:expr ),* $(,)?
+        }
+    ) => {{
+        let mut cursor = $crate::thrift::FieldCursor::default();
+        while let Some(field) = cursor.next($reader)? {
+            match (field.id(), field.field_type()) {
+                $(
+                    ($id, $ty) => {
+                        $seen.mark($id, $reader)?;
+                        $body
+                    }
+                )*
+                (_, field_type) => $reader.skip_field(field_type)?,
+            }
+        }
+    }};
+}
+
+pub(crate) use decode_struct;
+
 /// The highest field id [`Seen`] can record. Every Parquet Thrift struct Parkay decodes
 /// has fewer fields than this.
 const FIELD_ID_MAX: u8 = 31;

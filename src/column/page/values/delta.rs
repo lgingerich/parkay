@@ -2,7 +2,6 @@
 //! arrays after a stream of their lengths, and `DELTA_BYTE_ARRAY` prefix-encoded byte
 //! arrays.
 
-use crate::column::errors::DecodeError;
 use crate::column::layout::blocks::decode_nullable_fixed_blocks;
 use crate::column::layout::byte_array::{
     decode_byte_array_slots, decode_delta_byte_arrays, decode_delta_length_byte_arrays,
@@ -21,6 +20,7 @@ use crate::encoding::delta_byte_array::DeltaByteArrayDecoder;
 use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
 use crate::encoding::{DeltaValuesError, ValueWidth};
 use crate::errors::DeltaError;
+use crate::errors::PageReadError;
 use crate::primitives::spread_values_width_in_place;
 
 /// Where a `DELTA_BINARY_PACKED` page's reads are in its values section: the stream's
@@ -41,14 +41,14 @@ impl DeltaCursor {
         value_type: DeltaValueType,
         page_values: PageValues,
         page_entry_count: u32,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<Self, PageReadError> {
         let decoder = DeltaDecoder::new(stream, value_type)?;
         check_delta_header_value_count(&decoder, page_values, page_entry_count)?;
         Ok(Self { decoder })
     }
 
     /// Passes over `value_count` values of `stream`, the page's values section.
-    pub(super) fn skip(&mut self, stream: &[u8], value_count: u32) -> Result<(), DecodeError> {
+    pub(super) fn skip(&mut self, stream: &[u8], value_count: u32) -> Result<(), PageReadError> {
         self.decoder.skip(stream, value_count)?;
         Ok(())
     }
@@ -63,7 +63,7 @@ impl DeltaCursor {
         self,
         stream: &[u8],
         page_entry_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         self.decoder.check_values_read()?;
         let size_read = self.decoder.size_read();
         if size_read < stream.len() as u64 {
@@ -80,7 +80,7 @@ impl DeltaCursor {
         stream: &[u8],
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
-    ) -> Result<Step, DecodeError> {
+    ) -> Result<Step, PageReadError> {
         let slot_count = target.slot_count;
         let dst = target.values;
         debug_assert_eq!(
@@ -134,14 +134,14 @@ impl DeltaLengthCursor {
         values: DeltaLengthValues,
         page_values: PageValues,
         page_entry_count: u32,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<Self, PageReadError> {
         let decoder = DeltaLengthByteArrayDecoder::new(section)?;
         check_delta_header_value_count(decoder.lengths(), page_values, page_entry_count)?;
         Ok(Self { decoder, values })
     }
 
     /// Passes over `value_count` values of `section` without reading their bytes.
-    pub(super) fn skip(&mut self, section: &[u8], value_count: u32) -> Result<(), DecodeError> {
+    pub(super) fn skip(&mut self, section: &[u8], value_count: u32) -> Result<(), PageReadError> {
         self.decoder.skip(section, value_count)?;
         Ok(())
     }
@@ -153,7 +153,7 @@ impl DeltaLengthCursor {
         self,
         section: &[u8],
         page_entry_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         self.decoder.lengths().check_values_read()?;
         let size_read = u64::from(self.decoder.size_read());
         check_values_read(size_read, section, page_entry_count)
@@ -165,7 +165,7 @@ impl DeltaLengthCursor {
         section: &[u8],
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
-    ) -> Result<Step, DecodeError> {
+    ) -> Result<Step, PageReadError> {
         match self.values {
             DeltaLengthValues::ByteArray { validate_utf8 } => {
                 decode_byte_array_slots(slot_validity, target, validate_utf8, |output| {
@@ -252,7 +252,7 @@ impl DeltaByteArrayState {
         section: &[u8],
         page_values: PageValues,
         page_entry_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         let decoder = DeltaByteArrayDecoder::new(section)?;
         check_delta_header_value_count(decoder.prefix_lengths(), page_values, page_entry_count)?;
         self.decoder = decoder;
@@ -267,7 +267,7 @@ impl DeltaByteArrayState {
         section: &[u8],
         values: DeltaByteArrayValues,
         value_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         let fixed_width = values.fixed_width();
         self.decoder
             .skip(section, &mut self.previous, fixed_width, value_count)?;
@@ -281,7 +281,7 @@ impl DeltaByteArrayState {
         &self,
         section: &[u8],
         page_entry_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         // The suffix lengths are read with the prefix lengths, a value at a time, and
         // their counts are the same.
         self.decoder.prefix_lengths().check_values_read()?;
@@ -297,7 +297,7 @@ impl DeltaByteArrayState {
         values: DeltaByteArrayValues,
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
-    ) -> Result<Step, DecodeError> {
+    ) -> Result<Step, PageReadError> {
         match values {
             DeltaByteArrayValues::ByteArray { validate_utf8 } => {
                 decode_byte_array_slots(slot_validity, target, validate_utf8, |output| {
@@ -346,7 +346,7 @@ impl DeltaByteArrayState {
         value_width: ValueWidth,
         slot_validity: SlotValidity<'_>,
         dst: &mut [u8],
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         let width = value_width.bytes_usize();
         if width == 16 {
             decode_nullable_fixed_blocks::<16, DeltaValuesError>(slot_validity, dst, |dense| {
@@ -381,7 +381,7 @@ impl DeltaByteArrayState {
         fixed_width: Option<u32>,
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
-    ) -> Result<Step, DecodeError> {
+    ) -> Result<Step, PageReadError> {
         let slot_count = target.slot_count;
         let dst = target.values;
         let previous = &mut self.previous;

@@ -5,7 +5,7 @@ use super::statistics::statistics_decode;
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::metadata::types::{Location, Statistics};
 use crate::metadata::utils::{Seen, invalid_value, offset, read_enum, read_u32, read_u64};
-use crate::thrift::{CompactReader, ElementType, FieldCursor, FieldType};
+use crate::thrift::{CompactReader, ElementType, FieldCursor, FieldType, decode_struct};
 use crate::types::{CompressionCodec, ENCODINGS_ALL, Encodings};
 
 /// Encodings, codec, value count, both sizes, and the data page offset.
@@ -53,7 +53,7 @@ pub(in crate::metadata) fn column_chunk_decode(
         *statistics = Statistics::EMPTY;
     }
     let mut reader = CompactReader::new(chunk.footer, chunk.position as usize);
-    let mut seen = Seen::new();
+    let mut seen = Seen::new(STRUCTURE);
     let mut cursor = FieldCursor::default();
     while let Some(field) = cursor.next(&mut reader)? {
         match (field.id(), field.field_type()) {
@@ -61,7 +61,7 @@ pub(in crate::metadata) fn column_chunk_decode(
                 return Err(unsupported(Unsupported::ExternalFile, offset(&reader)));
             }
             (3, FieldType::Struct) => {
-                seen.mark(STRUCTURE, 3, &reader)?;
+                seen.mark(3, &reader)?;
                 if column_metadata_decode(
                     &mut reader,
                     location.as_deref_mut(),
@@ -78,7 +78,7 @@ pub(in crate::metadata) fn column_chunk_decode(
             (_, field_type) => reader.skip_field(field_type)?,
         }
     }
-    seen.require(STRUCTURE, 3)?;
+    seen.require(&[3])?;
     if let Some(location) = location {
         location_check(location, chunk)?;
     }
@@ -109,47 +109,47 @@ fn column_metadata_decode(
     } else {
         0
     });
-    let mut seen = Seen::new();
+    let mut seen = Seen::new(STRUCTURE);
     let mut cursor = FieldCursor::default();
     while let Some(field) = cursor.next(reader)? {
         match (field.id(), field.field_type()) {
             (2, FieldType::List) if let Some(location) = location.as_deref_mut() => {
-                seen.mark(STRUCTURE, 2, reader)?;
+                seen.mark(2, reader)?;
                 location.encodings = encodings_decode(reader)?;
             }
             (4, FieldType::I32) if let Some(location) = location.as_deref_mut() => {
-                seen.mark(STRUCTURE, 4, reader)?;
+                seen.mark(4, reader)?;
                 location.codec = read_enum(reader, STRUCTURE, 4, CompressionCodec::from_code)?;
             }
             (5, FieldType::I64) if let Some(location) = location.as_deref_mut() => {
-                seen.mark(STRUCTURE, 5, reader)?;
+                seen.mark(5, reader)?;
                 location.value_count = read_u64(reader, STRUCTURE, 5)?;
             }
             (6, FieldType::I64) if let Some(location) = location.as_deref_mut() => {
-                seen.mark(STRUCTURE, 6, reader)?;
+                seen.mark(6, reader)?;
                 location.uncompressed_size = read_u64(reader, STRUCTURE, 6)?;
             }
             (7, FieldType::I64) if let Some(location) = location.as_deref_mut() => {
-                seen.mark(STRUCTURE, 7, reader)?;
+                seen.mark(7, reader)?;
                 location.compressed_size = read_u64(reader, STRUCTURE, 7)?;
             }
             (9, FieldType::I64) if let Some(location) = location.as_deref_mut() => {
-                seen.mark(STRUCTURE, 9, reader)?;
+                seen.mark(9, reader)?;
                 location.data_page_offset = read_u64(reader, STRUCTURE, 9)?;
             }
             (11, FieldType::I64) if let Some(location) = location.as_deref_mut() => {
-                seen.mark(STRUCTURE, 11, reader)?;
+                seen.mark(11, reader)?;
                 location.dictionary_page_offset = read_u64(reader, STRUCTURE, 11)?;
                 location.has_dictionary_page_offset = true;
             }
             (12, FieldType::Struct) if let Some(statistics) = statistics.as_deref_mut() => {
-                seen.mark(STRUCTURE, 12, reader)?;
+                seen.mark(12, reader)?;
                 statistics_decode(reader, statistics)?;
             }
             (13, FieldType::List)
                 if want_data_page_encodings && let Some(location) = location.as_deref_mut() =>
             {
-                seen.mark(STRUCTURE, 13, reader)?;
+                seen.mark(13, reader)?;
                 location.data_page_encodings = data_page_encodings_decode(reader)?;
                 location.has_data_page_encodings = true;
             }
@@ -163,9 +163,7 @@ fn column_metadata_decode(
         }
     }
     if location.is_some() && !seen.contains_all(LOCATION_REQUIRED) {
-        for field in [2, 4, 5, 6, 7, 9] {
-            seen.require(STRUCTURE, field)?;
-        }
+        seen.require(&[2, 4, 5, 6, 7, 9])?;
     }
     Ok(false)
 }
@@ -219,37 +217,28 @@ fn page_encoding_stats_decode(reader: &mut CompactReader<'_>) -> Result<u16, Foo
     const STRUCTURE: Structure = Structure::PageEncodingStats;
     let mut page_type = 0_i32;
     let mut encoding = 0_u16;
-    let mut seen = Seen::new();
-    let mut cursor = FieldCursor::default();
-    while let Some(field) = cursor.next(reader)? {
-        match (field.id(), field.field_type()) {
-            (1, FieldType::I32) => {
-                seen.mark(STRUCTURE, 1, reader)?;
-                let value_offset = offset(reader);
-                page_type = reader.read_i32()?;
-                if !(0..=PAGE_TYPE_MAX).contains(&page_type) {
-                    return Err(invalid_value(STRUCTURE, 1, value_offset));
-                }
+    let mut seen = Seen::new(STRUCTURE);
+    decode_struct!(reader, seen, {
+        1: FieldType::I32 => {
+            let value_offset = offset(reader);
+            page_type = reader.read_i32()?;
+            if !(0..=PAGE_TYPE_MAX).contains(&page_type) {
+                return Err(invalid_value(STRUCTURE, 1, value_offset));
             }
-            (2, FieldType::I32) => {
-                seen.mark(STRUCTURE, 2, reader)?;
-                let value_offset = offset(reader);
-                let code = reader.read_i32()?.cast_unsigned();
-                encoding = 1_u16.checked_shl(code).unwrap_or(0) & ENCODINGS_ALL;
-                if encoding == 0 {
-                    return Err(invalid_value(STRUCTURE, 2, value_offset));
-                }
+        },
+        2: FieldType::I32 => {
+            let value_offset = offset(reader);
+            let code = reader.read_i32()?.cast_unsigned();
+            encoding = 1_u16.checked_shl(code).unwrap_or(0) & ENCODINGS_ALL;
+            if encoding == 0 {
+                return Err(invalid_value(STRUCTURE, 2, value_offset));
             }
-            (3, FieldType::I32) => {
-                seen.mark(STRUCTURE, 3, reader)?;
-                read_u32(reader, STRUCTURE, 3)?;
-            }
-            (_, field_type) => reader.skip_field(field_type)?,
-        }
-    }
-    for field in [1, 2, 3] {
-        seen.require(STRUCTURE, field)?;
-    }
+        },
+        3: FieldType::I32 => {
+            read_u32(reader, STRUCTURE, 3)?;
+        },
+    });
+    seen.require(&[1, 2, 3])?;
     if page_type == PAGE_TYPE_DATA || page_type == PAGE_TYPE_DATA_V2 {
         Ok(encoding)
     } else {

@@ -1,12 +1,12 @@
 //! `ALP` `FLOAT` and `DOUBLE` values.
 
-use crate::column::errors::DecodeError;
 use crate::column::layout::blocks::decode_nullable_fixed_blocks;
 use crate::column::layout::{
     PageValues, SlotValidity, Step, ValuesTarget, check_header_value_count, values_size_error,
 };
 use crate::encoding::alp::{AlpDecoder, AlpValueType};
 use crate::errors::AlpError;
+use crate::errors::PageReadError;
 
 /// Where an `ALP` page's reads are in its values section: the section's decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,19 +26,19 @@ impl AlpCursor {
         value_type: AlpValueType,
         page_values: PageValues,
         page_entry_count: u32,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<Self, PageReadError> {
         let decoder = AlpDecoder::new(stream, value_type)?;
         check_header_value_count(
             decoder.value_count(),
             page_values,
             page_entry_count,
-            |value_count, read| DecodeError::Alp(AlpError::ValueCount { value_count, read }),
+            |value_count, read| PageReadError::Alp(AlpError::ValueCount { value_count, read }),
         )?;
         Ok(Self { decoder })
     }
 
     /// Passes over `value_count` values of `stream`, the page's values section.
-    pub(super) fn skip(&mut self, stream: &[u8], value_count: u32) -> Result<(), DecodeError> {
+    pub(super) fn skip(&mut self, stream: &[u8], value_count: u32) -> Result<(), PageReadError> {
         self.decoder.skip(stream, value_count)?;
         Ok(())
     }
@@ -50,7 +50,7 @@ impl AlpCursor {
         self,
         stream: &[u8],
         page_entry_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         self.decoder.check_values_read()?;
         let size_read = self.decoder.size_read();
         if size_read < stream.len() as u64 {
@@ -67,7 +67,7 @@ impl AlpCursor {
         stream: &[u8],
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
-    ) -> Result<Step, DecodeError> {
+    ) -> Result<Step, PageReadError> {
         let slot_count = target.slot_count;
         let dst = target.values;
         debug_assert_eq!(

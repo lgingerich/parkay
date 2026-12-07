@@ -718,39 +718,24 @@ pub enum ChunkError {
     Unsupported(Unsupported),
 }
 
-/// What went wrong reading a column chunk.
+/// What went wrong framing, validating, or decoding one page of a column chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
-pub enum ReadError {
+pub enum PageReadError {
     /// A page's framing, header, checksum, or decompression failed.
-    #[error("the page at byte {offset} of the file: {source}")]
-    Page {
-        /// Offset in the file of the page's header.
-        offset: u64,
-        /// What is wrong with the page.
-        source: PageError,
-    },
+    #[error(transparent)]
+    Framing(#[from] PageError),
     /// A page holds more values than its column chunk has left.
-    #[error(
-        "the page at byte {offset} of the file: a page of {found} values follows a column chunk \
-         with {left} left"
-    )]
+    #[error("a page of {found} values follows a column chunk with {left} left")]
     ValueCount {
-        /// Offset in the file of the page's header.
-        offset: u64,
         /// Values the page's header gives.
         found: u32,
         /// Values the chunk had left before the page.
         left: u64,
     },
     /// A page's values do not take the bytes their count and type call for.
-    #[error(
-        "the page at byte {offset} of the file: {values} values take {expected} bytes, and the \
-         page holds {found}"
-    )]
+    #[error("{values} values take {expected} bytes, and the page holds {found}")]
     ValuesSize {
-        /// Offset in the file of the page's header.
-        offset: u64,
         /// Values the page's header gives.
         values: u32,
         /// Bytes those values take.
@@ -759,13 +744,8 @@ pub enum ReadError {
         found: u32,
     },
     /// A page's two sizes differ although the column chunk is not compressed.
-    #[error(
-        "the page at byte {offset} of the file: an uncompressed page gives {compressed} bytes \
-         stored and {uncompressed} decompressed"
-    )]
+    #[error("an uncompressed page gives {compressed} bytes stored and {uncompressed} decompressed")]
     SizesDiffer {
-        /// Offset in the file of the page's header.
-        offset: u64,
         /// The size in the file.
         compressed: u32,
         /// The size once decompressed.
@@ -773,121 +753,83 @@ pub enum ReadError {
     },
     /// A data page's level byte lengths, null count, or row count do not fit the page or
     /// the column.
-    #[error(
-        "the page at byte {offset} of the file: a data page's levels or counts do not fit the page"
-    )]
-    LevelsInvalid {
-        /// Offset in the file of the page's header.
-        offset: u64,
-    },
+    #[error("a data page's levels or counts do not fit the page")]
+    LevelsInvalid,
     /// A dictionary-encoded data page (or `read_dictionary`) appeared without a preceding
     /// dictionary page.
-    #[error(
-        "the page at byte {offset} of the file: a dictionary-encoded data page appeared without a \
-         dictionary page"
-    )]
-    DictionaryMissing {
-        /// Offset in the file of the page's header.
-        offset: u64,
-    },
+    #[error("a dictionary-encoded data page appeared without a dictionary page")]
+    DictionaryMissing,
     /// A dictionary page appeared after a dictionary or data page in the same chunk, or
     /// in a chunk of values that have no dictionary (`BOOLEAN`).
-    #[error(
-        "the page at byte {offset} of the file: a dictionary page appeared where the column chunk \
-         allows none"
-    )]
-    UnexpectedDictionary {
-        /// Offset in the file of the page's header.
-        offset: u64,
-    },
+    #[error("a dictionary page appeared where the column chunk allows none")]
+    UnexpectedDictionary,
     /// A data page that is not dictionary-encoded appeared in a chunk being read as
     /// dictionary codes.
     #[error(
-        "the page at byte {offset} of the file: a data page that is not dictionary-encoded \
-         appeared in a chunk read as dictionary codes"
+        "a data page that is not dictionary-encoded appeared in a chunk read as dictionary codes"
     )]
-    DictionaryFallback {
-        /// Offset in the file of the page's header.
-        offset: u64,
-    },
+    DictionaryFallback,
     /// A data page's values are in an encoding the format does not allow for the column's
     /// physical type, such as `BYTE_STREAM_SPLIT` values in a `BOOLEAN` column.
     #[error(
-        "the page at byte {offset} of the file: a data page's values are in the encoding \
-         {encoding:?}, which the column's physical type does not allow"
+        "a data page's values are in the encoding {encoding:?}, which the column's physical \
+         type does not allow"
     )]
     EncodingNotAllowed {
-        /// Offset in the file of the page's header.
-        offset: u64,
         /// The encoding the page's header gives.
         encoding: Encoding,
     },
     /// A page's RLE/bit-packed hybrid stream is malformed: its levels, its dictionary
     /// indices, or its `RLE` `BOOLEAN` values.
-    #[error("the page at byte {offset} of the file: {source}")]
-    Rle {
-        /// Offset in the file of the page's header.
-        offset: u64,
-        /// What is wrong with the RLE stream.
-        source: RleError,
-    },
+    #[error(transparent)]
+    Rle(#[from] RleError),
     /// A page's `DELTA_BINARY_PACKED` stream is malformed, or its count of values
     /// disagrees with the page's: its values', or the lengths of its
     /// `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` values.
-    #[error("the page at byte {offset} of the file: {source}")]
-    Delta {
-        /// Offset in the file of the page's header.
-        offset: u64,
-        /// What is wrong with the stream.
-        source: DeltaError,
-    },
+    #[error(transparent)]
+    Delta(#[from] DeltaError),
     /// A page's `DELTA_LENGTH_BYTE_ARRAY` or `DELTA_BYTE_ARRAY` values disagree with
     /// their lengths: a length is negative or out of range, or the values end before
     /// their lengths do.
-    #[error("the page at byte {offset} of the file: {source}")]
-    DeltaByteArray {
-        /// Offset in the file of the page's header.
-        offset: u64,
-        /// What is wrong with the values.
-        source: DeltaByteArrayError,
-    },
+    #[error(transparent)]
+    DeltaByteArray(#[from] DeltaByteArrayError),
     /// A page's `ALP` values section is malformed, or its element count disagrees with
     /// the page's.
-    #[error("the page at byte {offset} of the file: {source}")]
-    Alp {
-        /// Offset in the file of the page's header.
-        offset: u64,
-        /// What is wrong with the ALP values section.
-        source: AlpError,
-    },
+    #[error(transparent)]
+    Alp(#[from] AlpError),
     /// A `BYTE_ARRAY` page contains invalid UTF-8 when
     /// [`ReadOptions::validate_utf8`](crate::column::ReadOptions::validate_utf8) is enabled.
-    #[error("the page at byte {offset} of the file contains invalid UTF-8")]
-    InvalidUtf8 {
-        /// Offset in the file of the page's header.
-        offset: u64,
-    },
+    #[error("contains invalid UTF-8")]
+    InvalidUtf8,
     /// A `BYTE_ARRAY` decimal is longer than the integer its column's precision converts
     /// it to (16 bytes up to 38 digits, 32 up to 76), so it does not fit.
-    #[error(
-        "the page at byte {offset} of the file holds a decimal of {value_size} bytes, \
-         wider than its {value_size_max}-byte integer"
-    )]
+    #[error("holds a decimal of {value_size} bytes, wider than its {value_size_max}-byte integer")]
     DecimalTooWide {
-        /// Offset in the file of the page's header.
-        offset: u64,
         /// The value's length in bytes.
         value_size: u32,
         /// The longest value the column's integer holds.
         value_size_max: u32,
     },
     /// A page uses something Parkay does not read yet.
-    #[error("the page at byte {offset} of the file uses {feature}, which is not supported")]
-    Unsupported {
+    #[error("uses {0}, which is not supported")]
+    Unsupported(Unsupported),
+}
+
+// Returned along page decode paths; keep it compact so `Result<T, PageReadError>` stays
+// in registers.
+const _: () = assert!(size_of::<PageReadError>() <= 24);
+
+/// What went wrong reading a column chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum ReadError {
+    /// A page failed to frame, validate, or decode.
+    #[error("the page at byte {offset} of the file: {source}")]
+    Page {
         /// Offset in the file of the page's header.
         offset: u64,
-        /// What is not supported.
-        feature: Unsupported,
+        /// What is wrong with the page.
+        source: PageReadError,
     },
     /// The chunk's pages end before they have held every value its footer counts.
     #[error("the column chunk ends with {left} of its values missing")]
@@ -993,4 +935,15 @@ pub enum ReadError {
     /// finished reading the dictionary page.
     #[error("the chunk's dictionary must be read with read_dictionary before reading codes")]
     DictionaryNotRead,
+}
+
+impl ReadError {
+    /// Attaches a page's file `offset` to a [`PageReadError`].
+    #[inline]
+    pub(crate) fn page(offset: u64, source: impl Into<PageReadError>) -> Self {
+        Self::Page {
+            offset,
+            source: source.into(),
+        }
+    }
 }

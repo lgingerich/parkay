@@ -1155,7 +1155,10 @@ fn verify_parquet_testing_optional_structs(name: &str, file: &[u8]) -> u32 {
                 ReadOptions::new(),
             ) {
                 Ok(res) => res,
-                Err(ReadError::Unsupported { .. }) => continue,
+                Err(ReadError::Page {
+                    source: parkay::column::PageReadError::Unsupported(_),
+                    ..
+                }) => continue,
                 Err(other) => panic!("{name} rg={rg} col={col}: unexpected {other:?}"),
             };
             let expected = if phys == PhysicalType::Boolean {

@@ -186,10 +186,10 @@ fn a_page_too_short_for_its_bit_packed_levels_is_an_error() {
             read_nullable(&page, 20, Values::Int32, compressed, 0, 20),
             Err(ReadError::Page {
                 offset: CHUNK_OFFSET,
-                source: PageError::LevelsTruncated {
+                source: parkay::column::PageReadError::Framing(PageError::LevelsTruncated {
                     needed: 3,
                     found: 2,
-                },
+                }),
             })
         );
     }
@@ -317,9 +317,12 @@ fn multi_bit_out_of_range_and_truncated_final_group_pages() {
     let mut out = ColumnOutput::new(&mut values).with_validity(&mut validity);
     assert_eq!(
         reader.read(raw_bad.bytes(), &mut Codecs::new(), &mut out, 5),
-        Err(ReadError::Rle {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: RleError::ValueOutOfRange { value: 3, max: 2 },
+            source: parkay::column::PageReadError::Rle(RleError::ValueOutOfRange {
+                value: 3,
+                max: 2,
+            }),
         })
     );
 
@@ -337,9 +340,12 @@ fn multi_bit_out_of_range_and_truncated_final_group_pages() {
     let mut out2 = ColumnOutput::new(&mut values).with_validity(&mut validity);
     assert_eq!(
         reader2.read(raw_v2.bytes(), &mut Codecs::new(), &mut out2, 4),
-        Err(ReadError::Rle {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: RleError::ValueOutOfRange { value: 3, max: 2 },
+            source: parkay::column::PageReadError::Rle(RleError::ValueOutOfRange {
+                value: 3,
+                max: 2,
+            }),
         })
     );
 
@@ -436,11 +442,13 @@ fn all_valid_bit_packed_levels_hold_plain_values_to_every_row() {
     // One value short of the thirteen rows is found when the page is prepared, before the
     // five rows read, not left to a page end the skip never reaches.
     let page = v1_bit_packed_page(13, PLAIN, &body(&[true; 13], &plain_int32s(12)), false);
-    let values_size = ReadError::ValuesSize {
+    let values_size = ReadError::Page {
         offset: CHUNK_OFFSET,
-        values: 13,
-        expected: 52,
-        found: 48,
+        source: parkay::column::PageReadError::ValuesSize {
+            values: 13,
+            expected: 52,
+            found: 48,
+        },
     };
     assert_eq!(read_then_skip(&page, Values::Int32, 5), Err(values_size));
 }
@@ -448,11 +456,13 @@ fn all_valid_bit_packed_levels_hold_plain_values_to_every_row() {
 #[test]
 fn all_null_bit_packed_levels_hold_no_values() {
     let page = v1_bit_packed_page(13, PLAIN, &body(&[false; 13], &plain_int32s(1)), false);
-    let values_size = ReadError::ValuesSize {
+    let values_size = ReadError::Page {
         offset: CHUNK_OFFSET,
-        values: 0,
-        expected: 0,
-        found: 4,
+        source: parkay::column::PageReadError::ValuesSize {
+            values: 0,
+            expected: 0,
+            found: 4,
+        },
     };
     for read in [5, 13] {
         assert_eq!(

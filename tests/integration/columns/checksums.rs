@@ -51,7 +51,10 @@ fn corrupt_page_checksums_are_rejected_unless_disabled() {
                 read_chunk(&file, &col_a, batch_row_count),
                 Err(ReadError::Page {
                     offset,
-                    source: PageError::Checksum { expected, found }
+                    source: parkay::column::PageReadError::Framing(PageError::Checksum {
+                        expected,
+                        found,
+                    }),
                 }) if offset == col_a.byte_range().start && expected != found
             ),
             "column a should fail CRC on page 0 (batch {batch_row_count})"
@@ -61,7 +64,10 @@ fn corrupt_page_checksums_are_rejected_unless_disabled() {
                 read_chunk(&file, &col_b, batch_row_count),
                 Err(ReadError::Page {
                     offset,
-                    source: PageError::Checksum { expected, found }
+                    source: parkay::column::PageReadError::Framing(PageError::Checksum {
+                        expected,
+                        found,
+                    }),
                 }) if offset > col_b.byte_range().start && expected != found
             ),
             "column b should fail CRC on page 1 (batch {batch_row_count})"
@@ -104,7 +110,7 @@ fn skipping_a_corrupt_checksum_page_reads_the_valid_sibling_page() {
         reader.read(bytes, &mut codecs, &mut partial_out, 10),
         Err(ReadError::Page {
             offset,
-            source: PageError::Checksum { .. }
+            source: parkay::column::PageReadError::Framing(PageError::Checksum { .. })
         }) if offset == col_a.byte_range().start
     ));
 

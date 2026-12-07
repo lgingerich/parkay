@@ -3,7 +3,6 @@
 //! for PLAIN, `DELTA_LENGTH_BYTE_ARRAY`, and `DELTA_BYTE_ARRAY`.
 
 use super::{DenseByteArrays, SlotValidity, Step, ValuesTarget};
-use crate::column::errors::DecodeError;
 use crate::encoding::delta_byte_array::{
     DeltaByteArrayDecoder, LENGTH_BLOCK_COUNT, LengthBlocks, LengthPair, LengthPairs, check_pair,
     prefix_too_long,
@@ -12,6 +11,7 @@ use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
 use crate::encoding::plain::next_plain_value;
 use crate::encoding::{ByteArrayTruncated, sum_lengths};
 use crate::errors::DeltaByteArrayError;
+use crate::errors::PageReadError;
 use crate::primitives::{
     BitMaskSlice, FIXED_COPY_LEN, SPREAD_PACKED, copy_bytes_slack, copy_prefix_within, valid_below,
     valid_in_byte,
@@ -80,8 +80,8 @@ pub(in crate::column) fn decode_byte_array_slots(
     slot_validity: SlotValidity<'_>,
     target: ValuesTarget<'_>,
     validate_utf8: bool,
-    decode_dense: impl FnOnce(ByteArrayOutput<'_>) -> Result<DenseByteArrays, DecodeError>,
-) -> Result<Step, DecodeError> {
+    decode_dense: impl FnOnce(ByteArrayOutput<'_>) -> Result<DenseByteArrays, PageReadError>,
+) -> Result<Step, PageReadError> {
     let ValuesTarget {
         values: dst_values,
         offsets: dst_offsets,
@@ -101,7 +101,7 @@ pub(in crate::column) fn decode_byte_array_slots(
         let dense_end = dense_start + dense.count as usize * 4;
         let values = &dst_values[..dense.bytes_written as usize];
         if !validate_utf8_byte_arrays(values, &dst_offsets[dense_start..dense_end], base_offset) {
-            return Err(DecodeError::InvalidUtf8);
+            return Err(PageReadError::InvalidUtf8);
         }
     }
     let slots = match slot_validity {
@@ -287,7 +287,7 @@ pub(in crate::column) fn decode_delta_length_byte_arrays(
     decoder: &mut DeltaLengthByteArrayDecoder,
     section: &[u8],
     output: ByteArrayOutput<'_>,
-) -> Result<ByteArrayDecoded, DecodeError> {
+) -> Result<ByteArrayDecoded, PageReadError> {
     let row_count = byte_array_output_value_count(&output);
     let ByteArrayOutput {
         values: dst_values,
@@ -421,7 +421,7 @@ pub(in crate::column) fn decode_delta_byte_arrays(
     section: &[u8],
     previous: &mut Vec<u8>,
     output: ByteArrayOutput<'_>,
-) -> Result<ByteArrayDecoded, DecodeError> {
+) -> Result<ByteArrayDecoded, PageReadError> {
     let row_count = byte_array_output_value_count(&output);
     let ByteArrayOutput {
         values,
@@ -849,8 +849,7 @@ mod tests {
 
     use super::*;
     use crate::encoding::delta_binary_packed::test_support::{
-        encode_delta_byte_array, encode_delta_byte_array_lengths, encode_delta_length_byte_array,
-        encode_i32_stream,
+        encode_delta_byte_array, encode_delta_length_byte_array,
     };
     use crate::primitives::count_ones_bits;
 
@@ -923,29 +922,6 @@ mod tests {
     }
 
     #[test]
-    fn truncated_and_negative_length_plain_inputs_error() {
-        let mut dst = [0_u8; 16];
-        let mut offsets = [0_u8; 4];
-        for bad in [
-            &[1_u8, 0, 0][..],
-            &[5, 0, 0, 0, b'a', b'b'],
-            &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0],
-        ] {
-            assert_eq!(
-                decode_plain_byte_arrays(
-                    bad,
-                    ByteArrayOutput {
-                        values: &mut dst,
-                        offsets: &mut offsets,
-                        base_offset: 0,
-                    },
-                ),
-                Err(ByteArrayTruncated)
-            );
-        }
-    }
-
-    #[test]
     fn utf8_validation_catches_split_multibyte_sequences_across_boundaries() {
         let check = |strings: &[&[u8]], base: u32| {
             let encoded = encode_plain(strings);
@@ -986,7 +962,7 @@ mod tests {
         section: &[u8],
         values: &mut [u8],
         row_count: usize,
-    ) -> Result<(ByteArrayDecoded, Vec<u8>), DecodeError> {
+    ) -> Result<(ByteArrayDecoded, Vec<u8>), PageReadError> {
         let mut offsets = vec![0_u8; row_count * 4];
         let output = ByteArrayOutput {
             values,
@@ -1001,7 +977,7 @@ mod tests {
         section: &[u8],
         values_size: usize,
         batch_row_count: u32,
-    ) -> Result<Vec<Vec<u8>>, DecodeError> {
+    ) -> Result<Vec<Vec<u8>>, PageReadError> {
         let mut decoder = DeltaLengthByteArrayDecoder::new(section)?;
         let mut count_left = decoder.lengths().value_count();
         let mut strings = Vec::with_capacity(count_left as usize);
@@ -1031,79 +1007,6 @@ mod tests {
         Ok(strings)
     }
 
-    #[test]
-    fn delta_length_strings_round_trip_through_full_buffers_and_skips() {
-        let owned: Vec<Vec<u8>> = (0..300)
-            .map(|index| {
-                let byte = b'a' + u8::try_from(index % 26).unwrap();
-                vec![byte; (index * 13) % 29]
-            })
-            .collect();
-        let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-        let section = encode_delta_length_byte_array(&slices);
-        for values_size in [1, 7, 32, 200, 10_000] {
-            for batch_row_count in [1, 17, 128, 300] {
-                let strings =
-                    decode_delta_length_all(&section, values_size, batch_row_count).unwrap();
-                assert_eq!(
-                    strings, owned,
-                    "{values_size} bytes, {batch_row_count} rows"
-                );
-            }
-        }
-        for skip_count in [0_u32, 1, 31, 128, 250, 300] {
-            let mut decoder = DeltaLengthByteArrayDecoder::new(&section).unwrap();
-            decoder.skip(&section, skip_count).unwrap();
-            let rest: Vec<u8> = owned[skip_count as usize..].concat();
-            assert_eq!(decoder.value_size_left(&section), rest.len() as u64);
-            let mut buffer = vec![0_u8; rest.len()];
-            let row_count = 300 - skip_count as usize;
-            let (outcome, _) =
-                decode_delta_length_values(&mut decoder, &section, &mut buffer, row_count).unwrap();
-            assert_eq!(outcome.value_count as usize, row_count);
-            assert_eq!(outcome.next_value_size, None);
-            assert_eq!(buffer, rest, "skip {skip_count}");
-            assert_eq!(decoder.size_read() as usize, section.len());
-        }
-    }
-
-    #[test]
-    fn delta_length_full_buffer_and_errors() {
-        let section = encode_delta_length_byte_array(&[b"ab", b"cdef", b"ghijkl"]);
-        let mut decoder = DeltaLengthByteArrayDecoder::new(&section).unwrap();
-        let mut buffer = [0_u8; 3];
-        let (outcome, _) =
-            decode_delta_length_values(&mut decoder, &section, &mut buffer, 3).unwrap();
-        assert_eq!(outcome.value_count, 1);
-        assert_eq!(outcome.next_value_size, Some(4));
-        assert_eq!(decoder.value_size_left(&section), 10);
-
-        let mut negative = encode_i32_stream(&[3, -1, 2]);
-        negative.extend_from_slice(b"abcde");
-        let mut dec = DeltaLengthByteArrayDecoder::new(&negative).unwrap();
-        let mut buf = [0_u8; 64];
-        assert_eq!(
-            decode_delta_length_values(&mut dec, &negative, &mut buf, 2).map(|_| ()),
-            Err(DecodeError::DeltaByteArray(
-                DeltaByteArrayError::NegativeLength { length: -1 }
-            ))
-        );
-
-        let mut truncated = encode_i32_stream(&[3, 4]);
-        truncated.extend_from_slice(b"abcdef");
-        let mut trunc_dec = DeltaLengthByteArrayDecoder::new(&truncated).unwrap();
-        assert_eq!(
-            decode_delta_length_values(&mut trunc_dec, &truncated, &mut buf, 2).map(|_| ()),
-            Err(DecodeError::DeltaByteArray(DeltaByteArrayError::Truncated))
-        );
-
-        let empty: &[u8] = &[];
-        assert_eq!(
-            decode_delta_length_values(&mut decoder.clone(), empty, &mut buf[..16], 2).map(|_| ()),
-            Err(DecodeError::DeltaByteArray(DeltaByteArrayError::Truncated))
-        );
-    }
-
     fn split_strings(buffer: &[u8], offsets: &[u8]) -> Vec<Vec<u8>> {
         let mut start = 0_usize;
         offsets
@@ -1125,7 +1028,7 @@ mod tests {
         previous: &mut Vec<u8>,
         buffer: &mut [u8],
         row_count: usize,
-    ) -> Result<(ByteArrayDecoded, Vec<u8>), DecodeError> {
+    ) -> Result<(ByteArrayDecoded, Vec<u8>), PageReadError> {
         let mut offsets = vec![0_u8; row_count * 4];
         let output = ByteArrayOutput {
             values: buffer,
@@ -1141,7 +1044,7 @@ mod tests {
         skip_count: u32,
         values_size: usize,
         batch_row_count: u32,
-    ) -> Result<Vec<Vec<u8>>, DecodeError> {
+    ) -> Result<Vec<Vec<u8>>, PageReadError> {
         let mut decoder = DeltaByteArrayDecoder::new(section)?;
         let mut previous = Vec::new();
         decoder.skip(section, &mut previous, None, skip_count)?;
@@ -1177,129 +1080,6 @@ mod tests {
         assert_eq!(decoder.size_read() as usize, section.len());
         decoder.prefix_lengths().check_values_read()?;
         Ok(strings)
-    }
-
-    fn mixed_strings() -> Vec<Vec<u8>> {
-        let mut strings: Vec<Vec<u8>> = Vec::with_capacity(700);
-        for index in 0..700_usize {
-            let string = match index % 7 {
-                0 => format!("https://example.com/api/v1/items/{index:06}"),
-                1 => {
-                    format!("https://example.com/api/v1/items/{index:06}/details/extra-long-suffix")
-                }
-                2 => strings
-                    .last()
-                    .map_or_else(String::new, |last| String::from_utf8(last.clone()).unwrap()),
-                3 => String::new(),
-                4 => format!("prefix_{:04}", index / 10),
-                5 => format!("prefix_{:04}_tail_{index}", index / 10),
-                _ => format!("z{index}"),
-            };
-            strings.push(string.into_bytes());
-        }
-        strings
-    }
-
-    #[test]
-    fn delta_byte_array_strings_round_trip_through_full_buffers_and_skips() {
-        let owned = mixed_strings();
-        let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-        let section = encode_delta_byte_array(&slices);
-        for values_size in [1, 7, 32, 200, 100_000] {
-            for batch_row_count in [1, 17, 512, 700] {
-                let strings =
-                    decode_delta_byte_array_all(&section, 0, values_size, batch_row_count).unwrap();
-                assert_eq!(
-                    strings, owned,
-                    "{values_size} bytes, {batch_row_count} rows"
-                );
-            }
-        }
-        for skip_count in [1_u32, 2, 31, 511, 512, 513, 699, 700] {
-            let strings = decode_delta_byte_array_all(&section, skip_count, 100_000, 700).unwrap();
-            assert_eq!(strings, owned[skip_count as usize..], "skip {skip_count}");
-        }
-    }
-
-    #[test]
-    fn delta_byte_array_full_buffer_and_errors() {
-        let owned: Vec<Vec<u8>> = (0..300_u32)
-            .map(|index| {
-                let mut value = vec![b'p'; 90];
-                value.extend_from_slice(format!("{index:010}").as_bytes());
-                value
-            })
-            .collect();
-        let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-        let section = encode_delta_byte_array(&slices);
-        let mut decoder = DeltaByteArrayDecoder::new(&section).unwrap();
-        let mut previous = Vec::new();
-        let mut buffer = [0_u8; 250];
-        let (outcome, _) =
-            decode_delta_byte_array_values(&mut decoder, &section, &mut previous, &mut buffer, 300)
-                .unwrap();
-        assert_eq!(outcome.value_count, 2);
-        assert_eq!(outcome.next_value_size, Some(100));
-        assert_eq!(decoder.value_size_left(&section), Ok(298 * 100));
-
-        let cases = [
-            (
-                encode_delta_byte_array_lengths(&[1, 0], &[2, 2], b"abcd"),
-                DeltaByteArrayError::PrefixTooLong {
-                    prefix_size: 1,
-                    previous_size: 0,
-                },
-            ),
-            (
-                encode_delta_byte_array_lengths(&[0, 3], &[2, 1], b"abc"),
-                DeltaByteArrayError::PrefixTooLong {
-                    prefix_size: 3,
-                    previous_size: 2,
-                },
-            ),
-            (
-                encode_delta_byte_array_lengths(&[0, -2], &[2, 1], b"abc"),
-                DeltaByteArrayError::NegativeLength { length: -2 },
-            ),
-            (
-                encode_delta_byte_array_lengths(&[0, 0], &[2, -1], b"abc"),
-                DeltaByteArrayError::NegativeLength { length: -1 },
-            ),
-            (
-                encode_delta_byte_array_lengths(&[0, 1], &[3, 4], b"abcdef"),
-                DeltaByteArrayError::Truncated,
-            ),
-        ];
-        for (bad_section, error) in cases {
-            let mut dec = DeltaByteArrayDecoder::new(&bad_section).unwrap();
-            let mut buf = [0_u8; 64];
-            assert_eq!(
-                decode_delta_byte_array_values(
-                    &mut dec,
-                    &bad_section,
-                    &mut Vec::new(),
-                    &mut buf,
-                    2
-                )
-                .map(|_| ()),
-                Err(DecodeError::DeltaByteArray(error)),
-                "{error:?}"
-            );
-        }
-
-        let empty: &[u8] = &[];
-        let mut buf = [0_u8; 16];
-        assert_eq!(
-            decode_delta_byte_array_values(
-                &mut decoder.clone(),
-                empty,
-                &mut Vec::new(),
-                &mut buf,
-                2
-            )
-            .map(|_| ()),
-            Err(DecodeError::DeltaByteArray(DeltaByteArrayError::Truncated))
-        );
     }
 
     proptest! {

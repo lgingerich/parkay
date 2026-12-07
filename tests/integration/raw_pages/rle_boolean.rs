@@ -104,9 +104,9 @@ fn read_rle(
 }
 
 const fn rle_error(source: RleError) -> ReadError {
-    ReadError::Rle {
+    ReadError::Page {
         offset: CHUNK_OFFSET,
-        source,
+        source: parkay::column::PageReadError::Rle(source),
     }
 }
 
@@ -145,8 +145,9 @@ fn rle_pages_read_and_skip_from_any_row() {
                 let required_rows = if rep_levels_size == 0 {
                     Ok(expected)
                 } else {
-                    Err(ReadError::LevelsInvalid {
+                    Err(ReadError::Page {
                         offset: CHUNK_OFFSET,
+                        source: parkay::column::PageReadError::LevelsInvalid,
                     })
                 };
                 assert_eq!(
@@ -183,19 +184,23 @@ fn a_page_of_nulls_stores_no_stream_or_an_empty_one() {
     let no_stream = rle_v2_page(10, 10, 0, &packed_nulls, &[]);
     assert_eq!(
         read_rle(&no_stream, 10, true, 0, 4),
-        Err(ReadError::ValuesSize {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            values: 10,
-            expected: 4,
-            found: 0,
+            source: parkay::column::PageReadError::ValuesSize {
+                values: 10,
+                expected: 4,
+                found: 0,
+            },
         })
     );
     // A stream that holds anything, or a section that is not an empty stream's length.
-    let size_error = |expected, found| ReadError::ValuesSize {
+    let size_error = |expected, found| ReadError::Page {
         offset: CHUNK_OFFSET,
-        values: 10,
-        expected,
-        found,
+        source: parkay::column::PageReadError::ValuesSize {
+            values: 10,
+            expected,
+            found,
+        },
     };
     for (values, error) in [
         (&[0_u8, 0, 0][..], size_error(4, 3)),
@@ -208,22 +213,26 @@ fn a_page_of_nulls_stores_no_stream_or_an_empty_one() {
     let page = rle_v2_page(10, 10, 0, &all_null, &[1, 0, 0, 0]);
     assert_eq!(
         read_rle(&page, 10, true, 0, 10),
-        Err(ReadError::ValuesSize {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            values: 10,
-            expected: 5,
-            found: 4,
+            source: parkay::column::PageReadError::ValuesSize {
+                values: 10,
+                expected: 5,
+                found: 4,
+            },
         })
     );
 }
 
 #[test]
 fn the_length_prefix_is_the_rest_of_the_section() {
-    let size_error = |expected, found| ReadError::ValuesSize {
+    let size_error = |expected, found| ReadError::Page {
         offset: CHUNK_OFFSET,
-        values: 10,
-        expected,
-        found,
+        source: parkay::column::PageReadError::ValuesSize {
+            values: 10,
+            expected,
+            found,
+        },
     };
     let mut longer = with_length(&TEN_VALUES);
     longer[0] = 5;
@@ -266,11 +275,13 @@ fn the_run_of_the_last_value_ends_the_stream() {
         stream.extend_from_slice(trailing);
         let trailing_page = rle_v2_page(10, 0, 0, &[], &with_length(&stream));
         let section = u32::try_from(stream.len() + 4).unwrap();
-        let error = ReadError::ValuesSize {
+        let error = ReadError::Page {
             offset: CHUNK_OFFSET,
-            values: 10,
-            expected: 8,
-            found: section,
+            source: parkay::column::PageReadError::ValuesSize {
+                values: 10,
+                expected: 8,
+                found: section,
+            },
         };
         let read = read_rle(&trailing_page, 10, false, 0, 10);
         assert_eq!(read, Err(error), "{trailing:?}");
@@ -283,11 +294,13 @@ fn the_run_of_the_last_value_ends_the_stream() {
     let eight_values = rle_v2_page(8, 0, 0, &[], &with_length(&short_run));
     assert_eq!(
         read_rle(&eight_values, 8, false, 0, 8),
-        Err(ReadError::ValuesSize {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            values: 8,
-            expected: 7,
-            found: 6,
+            source: parkay::column::PageReadError::ValuesSize {
+                values: 8,
+                expected: 7,
+                found: 6,
+            },
         })
     );
     // A ninth value is not in the stream at all.
@@ -327,8 +340,9 @@ fn malformed_streams_are_rle_errors() {
 
 #[test]
 fn repetition_level_bytes_must_fit_the_page() {
-    let levels_invalid = ReadError::LevelsInvalid {
+    let levels_invalid = ReadError::Page {
         offset: CHUNK_OFFSET,
+        source: parkay::column::PageReadError::LevelsInvalid,
     };
     let values = with_length(&TEN_VALUES);
     let size = i32::try_from(values.len()).unwrap();

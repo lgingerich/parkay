@@ -374,7 +374,10 @@ fn repeated_error_cases_first_entry_nonzero_and_out_of_range() {
     let mut out = ColumnOutput::new(&mut values);
     assert!(matches!(
         reader.read(raw_v1.bytes(), &mut codecs, &mut out, 2),
-        Err(ReadError::LevelsInvalid { .. })
+        Err(ReadError::Page {
+            source: parkay::column::PageReadError::LevelsInvalid,
+            ..
+        })
     ));
 
     // 2. V2 page's first entry has rep == 1 (> 0) -> ReadError::LevelsInvalid.
@@ -384,7 +387,10 @@ fn repeated_error_cases_first_entry_nonzero_and_out_of_range() {
     let mut out_v2 = ColumnOutput::new(&mut values);
     assert!(matches!(
         reader_v2.read(raw_v2.bytes(), &mut codecs, &mut out_v2, 2),
-        Err(ReadError::LevelsInvalid { .. })
+        Err(ReadError::Page {
+            source: parkay::column::PageReadError::LevelsInvalid,
+            ..
+        })
     ));
 
     // 3. Repetition level > R (RLE repeated run of value 2 when R == 1) -> RleError::ValueOutOfRange.
@@ -416,8 +422,11 @@ fn repeated_error_cases_first_entry_nonzero_and_out_of_range() {
     let mut out_oob = ColumnOutput::new(&mut values);
     assert!(matches!(
         reader_oob.read(raw_oob.bytes(), &mut codecs, &mut out_oob, 2),
-        Err(ReadError::Rle {
-            source: RleError::ValueOutOfRange { value: 2, max: 1 },
+        Err(ReadError::Page {
+            source: parkay::column::PageReadError::Rle(RleError::ValueOutOfRange {
+                value: 2,
+                max: 1,
+            }),
             ..
         })
     ));

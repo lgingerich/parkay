@@ -243,7 +243,13 @@ fn decimal_output_too_small_reads_nothing() {
 fn is_too_wide<T>(result: &Result<T, ReadError>, value_size: u32, value_size_max: u32) -> bool {
     matches!(
         result,
-        Err(ReadError::DecimalTooWide { value_size: found, value_size_max: max, .. })
+        Err(ReadError::Page {
+            source: parkay::column::PageReadError::DecimalTooWide {
+                value_size: found,
+                value_size_max: max,
+            },
+            ..
+        })
             if *found == value_size && *max == value_size_max
     )
 }

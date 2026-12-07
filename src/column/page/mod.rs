@@ -18,13 +18,12 @@ pub(super) use prepare::{PendingPage, StoredBody};
 pub(super) use values::{DeltaByteArrayState, ValuesBuffers};
 
 use super::chunk::{ChunkPlan, ValuesLayout};
-use super::errors::DecodeError;
 use super::layout::dictionary::DictionaryBuffer;
 use super::layout::{PageEntries, SlotValidity, Step, ValuesDecode, ValuesTarget};
 use super::levels::{LevelsTarget, PageLevels, RepeatedLevelsInput, RepetitionLevels};
 use super::output::{ChunkBytes, Stopped};
 use super::repeated::{LeafLevels, SlotLevel, WalkBudget, WalkStop};
-use crate::errors::ReadError;
+use crate::errors::{PageReadError, ReadError};
 use crate::page::{Codecs, PageLayout};
 use crate::primitives::BitMaskSlice;
 use prepare::Prepared;
@@ -92,7 +91,8 @@ impl ReadyPage {
         target: StepTarget<'_, '_>,
         values_buffers: &mut ValuesBuffers<'_>,
         page: PageEntries,
-    ) -> Result<Step, DecodeError> {
+        page_offset: u64,
+    ) -> Result<Step, ReadError> {
         let StepTarget {
             levels: mut levels_target,
             values: values_target,
@@ -102,38 +102,49 @@ impl ReadyPage {
         let bit_offset = values_target.bit_offset;
         let (levels, values) = self.layout.slices(buf);
         let levels_before = self.levels;
-        let slot_validity =
-            self.levels
-                .decode(levels, &mut levels_target, bit_offset, entry_count)?;
-        let step = self.values.decode_step(
-            values,
-            plan,
-            slot_validity,
-            values_target,
-            values_buffers,
-            page,
+        let slot_validity = self.levels.decode(
+            levels,
+            &mut levels_target,
+            bit_offset,
+            entry_count,
+            page_offset,
         )?;
+        let step = self
+            .values
+            .decode_step(
+                values,
+                plan,
+                slot_validity,
+                values_target,
+                values_buffers,
+                page,
+            )
+            .map_err(|source| ReadError::page(page_offset, source))?;
         if step.slots < entry_count {
             // Byte arrays filled the values buffer: rewind levels and ancestor null counts
             // to the slot that did not fit, where the next read resumes.
-            self.levels.rewind_step(
-                levels_before,
-                levels,
-                &mut levels_target,
-                bit_offset,
-                step.slots..entry_count,
-            )?;
+            self.levels
+                .rewind_step(
+                    levels_before,
+                    levels,
+                    &mut levels_target,
+                    bit_offset,
+                    step.slots..entry_count,
+                )
+                .map_err(|source| ReadError::page(page_offset, source))?;
         }
         // The page's last entry ends its values: bytes or delta values left over are an
         // error, and for split values, levels that disagree with the streams' length. This
         // is the one place that is checked, for every stored form and encoding.
         if step.slots == page.left {
-            self.values.check_page_end(
-                plan.stored_form,
-                values,
-                page.count,
-                values_buffers.delta_byte_array,
-            )?;
+            self.values
+                .check_page_end(
+                    plan.stored_form,
+                    values,
+                    page.count,
+                    values_buffers.delta_byte_array,
+                )
+                .map_err(|source| ReadError::page(page_offset, source))?;
         }
         Ok(step)
     }
@@ -154,42 +165,43 @@ impl ReadyPage {
         page: PageEntries,
         row_start_budget: u32,
         must_start_row: bool,
-    ) -> Result<RepeatedStep, DecodeError> {
+        page_offset: u64,
+    ) -> Result<RepeatedStep, ReadError> {
         let StepTarget {
             levels: mut levels_target,
             values: mut values_target,
         } = target;
+        let at_page = |source| ReadError::page(page_offset, source);
         let rep_bytes = self.layout.repetition_levels(buf);
         let (def_bytes, values) = self.layout.slices(buf);
         if must_start_row
             && !self
                 .repetition_levels
-                .next_level_is_zero(rep_bytes, plan.repetition_level_max)?
+                .next_level_is_zero(rep_bytes, plan.repetition_level_max)
+                .map_err(at_page)?
         {
-            return Err(DecodeError::LevelsInvalid);
+            return Err(at_page(PageReadError::LevelsInvalid));
         }
         let bit_offset = values_target.bit_offset;
-        let levels_input = repeated_levels_input(
-            rep_bytes,
-            def_bytes,
-            plan,
-            bit_offset,
-            WalkBudget {
-                entry_count: page.left,
-                row_start_count: row_start_budget,
-                leaf_slot_count: values_target.slot_count,
-            },
-        );
+        let budget = WalkBudget {
+            entry_count: page.left,
+            row_start_count: row_start_budget,
+            leaf_slot_count: values_target.slot_count,
+        };
+        let levels_input = repeated_levels_input(rep_bytes, def_bytes, plan, bit_offset, budget);
         let (rep_before, def_before) = (self.repetition_levels, self.levels);
         let saved_ancestors = matches!(plan.values_layout(), ValuesLayout::Variable)
             .then(|| AncestorSnapshot::capture(levels_target.ancestors));
-        let mut walk = self.levels.decode_repeated(
-            &mut self.repetition_levels,
-            levels_input,
-            &mut levels_target,
-        )?;
+        let mut walk = self
+            .levels
+            .decode_repeated(
+                &mut self.repetition_levels,
+                levels_input,
+                &mut levels_target,
+            )
+            .map_err(at_page)?;
         if matches!(walk.stop, WalkStop::OffsetsLimit { .. }) {
-            return Err(DecodeError::OffsetsBeyondLimit);
+            return Err(ReadError::OffsetsBeyondLimit);
         }
         let step = if walk.leaf_slot_count > 0 {
             let slot_validity = repeated_slot_validity(
@@ -207,25 +219,30 @@ impl ReadyPage {
                 count: page.count,
                 left: walk.leaf_slot_count,
             };
-            let step = self.values.decode_step(
-                values,
-                plan,
-                slot_validity,
-                values_target,
-                values_buffers,
-                step_page,
-            )?;
+            let step = self
+                .values
+                .decode_step(
+                    values,
+                    plan,
+                    slot_validity,
+                    values_target,
+                    values_buffers,
+                    step_page,
+                )
+                .map_err(at_page)?;
             if step.slots < walk.leaf_slot_count {
-                walk = self.rewalk_repeated_step(
-                    rep_before,
-                    def_before,
-                    saved_ancestors,
-                    levels_input,
-                    walk.entry_count,
-                    row_start_budget,
-                    step.slots,
-                    &mut levels_target,
-                )?;
+                walk = self
+                    .rewalk_repeated_step(
+                        rep_before,
+                        def_before,
+                        saved_ancestors,
+                        levels_input,
+                        walk.entry_count,
+                        row_start_budget,
+                        step.slots,
+                        &mut levels_target,
+                    )
+                    .map_err(at_page)?;
                 debug_assert_eq!(walk.leaf_slot_count, step.slots);
                 debug_assert_eq!(walk.value_count, step.values);
             }
@@ -234,12 +251,14 @@ impl ReadyPage {
             Step::whole(0, 0, 0)
         };
         if walk.entry_count == page.left {
-            self.values.check_page_end(
-                plan.stored_form,
-                values,
-                page.count,
-                values_buffers.delta_byte_array,
-            )?;
+            self.values
+                .check_page_end(
+                    plan.stored_form,
+                    values,
+                    page.count,
+                    values_buffers.delta_byte_array,
+                )
+                .map_err(at_page)?;
         }
         Ok(RepeatedStep {
             entries: walk.entry_count,
@@ -267,7 +286,7 @@ impl ReadyPage {
         row_start_budget: u32,
         kept_slots: u32,
         levels_target: &mut LevelsTarget<'_, '_>,
-    ) -> Result<super::repeated::WalkProgress, DecodeError> {
+    ) -> Result<super::repeated::WalkProgress, PageReadError> {
         self.repetition_levels = rep_before;
         self.levels = def_before;
         if let Some(snapshot) = saved_ancestors {
@@ -301,7 +320,7 @@ impl ReadyPage {
         plan: ChunkPlan,
         page_entry_count: u32,
         delta_byte_array: &mut DeltaByteArrayState,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         let (levels, values) = self.layout.slices(buf);
         let value_count = self.levels.skip(levels, count)?;
         self.values.skip(
@@ -347,14 +366,14 @@ fn repeated_slot_validity(
     value_count: u32,
     leaf_bitmap: Option<&[u8]>,
     bit_offset: usize,
-) -> Result<SlotValidity<'_>, DecodeError> {
+) -> Result<SlotValidity<'_>, ReadError> {
     if value_count == leaf_slot_count {
         Ok(SlotValidity::AllValid)
     } else if value_count == 0 {
         Ok(SlotValidity::AllNull)
     } else {
         let Some(bytes) = leaf_bitmap else {
-            return Err(DecodeError::ValidityMissing);
+            return Err(ReadError::ValidityMissing);
         };
         Ok(SlotValidity::Mixed(BitMaskSlice {
             bytes,
@@ -627,16 +646,14 @@ impl ActivePage {
                     self.entry_count,
                     values_buffers.delta_byte_array,
                 )
-                .map_err(|err| err.into_read_error(page_offset))?;
+                .map_err(|source| ReadError::page(page_offset, source))?;
             self.skip_pending = 0;
         }
         let page = PageEntries {
             count: self.entry_count,
             left: self.entry_count_left,
         };
-        let step = ready
-            .decode_step(buf, plan, target, values_buffers, page)
-            .map_err(|err| err.into_read_error(page_offset))?;
+        let step = ready.decode_step(buf, plan, target, values_buffers, page, page_offset)?;
         // A step's slots are as many of the page's entries.
         self.entry_count_left -= step.slots;
         Ok(Ok(step))
@@ -693,24 +710,23 @@ impl ActivePage {
                     self.entry_count,
                     values_buffers.delta_byte_array,
                 )
-                .map_err(|err| err.into_read_error(page_offset))?;
+                .map_err(|source| ReadError::page(page_offset, source))?;
             self.skip_pending = 0;
         }
         let page = PageEntries {
             count: self.entry_count,
             left: self.entry_count_left,
         };
-        let repeated = ready
-            .decode_repeated_step(
-                buf,
-                plan,
-                target,
-                values_buffers,
-                page,
-                row_start_budget,
-                must_start_row,
-            )
-            .map_err(|err| err.into_read_error(page_offset))?;
+        let repeated = ready.decode_repeated_step(
+            buf,
+            plan,
+            target,
+            values_buffers,
+            page,
+            row_start_budget,
+            must_start_row,
+            page_offset,
+        )?;
         self.entry_count_left -= repeated.entries;
         Ok(Ok(repeated))
     }
@@ -758,11 +774,9 @@ impl ActivePage {
             && !ready
                 .repetition_levels
                 .next_level_is_zero(rep_bytes, plan.repetition_level_max)
-                .map_err(|err| err.into_read_error(page_offset))?
+                .map_err(|source| ReadError::page(page_offset, source))?
         {
-            return Err(ReadError::LevelsInvalid {
-                offset: page_offset,
-            });
+            return Err(ReadError::page(page_offset, PageReadError::LevelsInvalid));
         }
         let (entries, row_starts, hit_budget) = ready
             .repetition_levels
@@ -772,7 +786,7 @@ impl ActivePage {
                 self.entry_count_left,
                 row_start_budget,
             )
-            .map_err(|err| err.into_read_error(page_offset))?;
+            .map_err(|source| ReadError::page(page_offset, source))?;
         self.entry_count_left -= entries;
         self.skip_pending += entries;
         Ok(Ok((entries, row_starts, hit_budget)))
@@ -822,9 +836,10 @@ impl ActivePage {
             // `parse_page_header` turns away a dictionary page in a chunk of bits, so this
             // is not reached; it is the same error, not a panic.
             ValuesLayout::Bitmap => {
-                return Err(ReadError::UnexpectedDictionary {
-                    offset: self.pending.body.page_offset,
-                });
+                return Err(ReadError::page(
+                    self.pending.body.page_offset,
+                    PageReadError::UnexpectedDictionary,
+                ));
             }
         };
         let (values, offsets) = match value_size {

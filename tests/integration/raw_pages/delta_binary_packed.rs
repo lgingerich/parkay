@@ -68,9 +68,9 @@ fn read_delta(
 }
 
 const fn delta_error(source: DeltaError) -> ReadError {
-    ReadError::Delta {
+    ReadError::Page {
         offset: CHUNK_OFFSET,
-        source,
+        source: parkay::column::PageReadError::Delta(source),
     }
 }
 
@@ -173,11 +173,13 @@ fn a_delta_stream_ends_with_its_pages_values() {
     let trailing = delta_v2_page(10, 0, &[], &[&stream[..], &[0]].concat());
     let size = u64::try_from(stream.len()).unwrap();
     let found = u32::try_from(stream.len() + 1).unwrap();
-    let size_error = Err(ReadError::ValuesSize {
+    let size_error = Err(ReadError::Page {
         offset: CHUNK_OFFSET,
-        values: 10,
-        expected: size,
-        found,
+        source: parkay::column::PageReadError::ValuesSize {
+            values: 10,
+            expected: size,
+            found,
+        },
     });
     assert_eq!(read_delta(&trailing, int64, 10, false, 0, 10), size_error);
     assert_eq!(read_delta(&trailing, int64, 10, false, 9, 1), size_error);

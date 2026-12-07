@@ -1,9 +1,9 @@
 //! `RLE` `BOOLEAN` values: a 4-byte length, then a hybrid stream of bit width 1.
 
-use crate::column::errors::DecodeError;
 use crate::column::layout::blocks::decode_nullable_bit_blocks;
 use crate::column::layout::{PageValues, SlotValidity, Step, ValuesTarget, values_size_error};
 use crate::encoding::rle::BitRleDecoder;
+use crate::errors::PageReadError;
 use crate::errors::RleError;
 use crate::primitives::BitsMut;
 
@@ -35,7 +35,7 @@ impl RleBooleanCursor {
         values: &[u8],
         page_values: PageValues,
         page_entry_count: u32,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<Self, PageReadError> {
         let cursor = Self {
             decoder: BitRleDecoder::new(),
         };
@@ -64,7 +64,7 @@ impl RleBooleanCursor {
     }
 
     /// Passes over `value_count` values of `values`.
-    pub(super) fn skip(&mut self, values: &[u8], value_count: u32) -> Result<(), DecodeError> {
+    pub(super) fn skip(&mut self, values: &[u8], value_count: u32) -> Result<(), PageReadError> {
         self.decoder.skip_bits(Self::stream(values), value_count)?;
         Ok(())
     }
@@ -75,14 +75,14 @@ impl RleBooleanCursor {
         self,
         values: &[u8],
         page_entry_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         let stream = Self::stream(values);
         let size_read = self.decoder.size_read();
         if size_read != stream.len() as u64 {
             // The sizes are the section's, prefix included: a stream that was read has
             // one (an empty section with `size_read == 0` matched `stream.len() == 0`).
             let prefix = u64::from(RLE_BOOLEAN_LENGTH_PREFIX_SIZE);
-            return Err(DecodeError::ValuesSize {
+            return Err(PageReadError::ValuesSize {
                 values: page_entry_count,
                 expected: size_read + prefix,
                 found: u32::try_from(values.len()).unwrap_or(u32::MAX),
@@ -99,7 +99,7 @@ impl RleBooleanCursor {
         values: &[u8],
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
-    ) -> Result<Step, DecodeError> {
+    ) -> Result<Step, PageReadError> {
         let stream = Self::stream(values);
         let ValuesTarget {
             values: bytes,
@@ -119,50 +119,5 @@ impl RleBooleanCursor {
             slot_validity.value_count(slot_count),
             0,
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_length_prefix_is_the_rest_of_the_section() {
-        let begin = |values: &[u8], page_values: PageValues| {
-            RleBooleanCursor::begin(values, page_values, 8)
-        };
-        let valid_section = [2_u8, 0, 0, 0, 16, 1];
-        let mut cursor = begin(&valid_section, PageValues::All).unwrap();
-        cursor.skip(&valid_section, 8).unwrap();
-        cursor.check_page_end(&valid_section, 8).unwrap();
-
-        let size_error = |expected, found| DecodeError::ValuesSize {
-            values: 8,
-            expected,
-            found,
-        };
-        for (values, expected) in [
-            (&[3_u8, 0, 0, 0, 16, 1][..], 7),
-            (&[1, 0, 0, 0, 16, 1], 5),
-            (&[0xFF, 0xFF, 0xFF, 0xFF, 16, 1], u64::from(u32::MAX) + 4),
-            (&[2, 0, 0], 4),
-            (&[], 4),
-        ] {
-            let found = u32::try_from(values.len()).unwrap();
-            assert_eq!(
-                begin(values, PageValues::All),
-                Err(size_error(expected, found)),
-                "{values:?}"
-            );
-        }
-        // A page of nulls (or mixed nested levels with zero valid values) may store no
-        // stream, or an empty one.
-        let empty = begin(&[], PageValues::None).unwrap();
-        empty.check_page_end(&[], 8).unwrap();
-        let zero_len = begin(&[0, 0, 0, 0], PageValues::None).unwrap();
-        zero_len.check_page_end(&[0, 0, 0, 0], 8).unwrap();
-        begin(&[], PageValues::SomeOrNone).unwrap();
-        // A flat page with mixed levels has values, so its prefix must be there.
-        assert_eq!(begin(&[], PageValues::Some), Err(size_error(4, 0)));
     }
 }

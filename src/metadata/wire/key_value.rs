@@ -3,7 +3,7 @@
 use crate::errors::{FooterError, Structure};
 use crate::metadata::types::KeyValue;
 use crate::metadata::utils::{Seen, read_str};
-use crate::thrift::{CompactReader, FieldCursor, FieldType};
+use crate::thrift::{CompactReader, FieldType, decode_struct};
 
 /// Decodes one `KeyValue`.
 pub(in crate::metadata) fn key_value_decode<'a>(
@@ -14,21 +14,11 @@ pub(in crate::metadata) fn key_value_decode<'a>(
         key: "",
         value: None,
     };
-    let mut seen = Seen::new();
-    let mut cursor = FieldCursor::default();
-    while let Some(field) = cursor.next(reader)? {
-        match (field.id(), field.field_type()) {
-            (1, FieldType::Binary) => {
-                seen.mark(STRUCTURE, 1, reader)?;
-                pair.key = read_str(reader, STRUCTURE, 1)?;
-            }
-            (2, FieldType::Binary) => {
-                seen.mark(STRUCTURE, 2, reader)?;
-                pair.value = Some(read_str(reader, STRUCTURE, 2)?);
-            }
-            (_, field_type) => reader.skip_field(field_type)?,
-        }
-    }
-    seen.require(STRUCTURE, 1)?;
+    let mut seen = Seen::new(STRUCTURE);
+    decode_struct!(reader, seen, {
+        1: FieldType::Binary => pair.key = read_str(reader, STRUCTURE, 1)?,
+        2: FieldType::Binary => pair.value = Some(read_str(reader, STRUCTURE, 2)?),
+    });
+    seen.require(&[1])?;
     Ok(pair)
 }

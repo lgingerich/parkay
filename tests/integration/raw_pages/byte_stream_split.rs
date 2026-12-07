@@ -90,11 +90,13 @@ fn split_pages_read_and_skip_from_any_row() {
 #[test]
 fn a_split_page_holds_exactly_its_values_streams() {
     let size_error = |values, expected, found| {
-        Err(ReadError::ValuesSize {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            values,
-            expected,
-            found,
+            source: parkay::column::PageReadError::ValuesSize {
+                values,
+                expected,
+                found,
+            },
         })
     };
     // A required page's streams are its rows' values exactly, checked from its header.

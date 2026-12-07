@@ -284,9 +284,11 @@ fn a_delta_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
     for written in files {
         let chunk = chunk_at(&open_file(&written), 0, 0).unwrap();
         let file = with_first_page_claimed(&written, &chunk, 100, DELTA_BINARY_PACKED);
-        let expected = ReadError::EncodingNotAllowed {
+        let expected = ReadError::Page {
             offset: chunk.byte_range().start,
-            encoding: Encoding::DeltaBinaryPacked,
+            source: parkay::column::PageReadError::EncodingNotAllowed {
+                encoding: Encoding::DeltaBinaryPacked,
+            },
         };
         let result = read_rows(&file, &chunk, 10, 1 << 16, ReadOptions::new());
         assert_eq!(result, Err(expected), "{:?}", chunk.physical_type());

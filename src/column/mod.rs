@@ -9,8 +9,6 @@
 //!   for one read call.
 //! - `chunk.rs`: [`Chunk`], [`ValuesLayout`], `ChunkPlan`, and once-per-chunk
 //!   stored/output form selection.
-//! - `errors.rs`: internal-only page preparation/decode error types (`DecodeError`,
-//!   `DecimalByteArrayError`) before file offsets are attached to form [`ReadError`].
 //! - `layout/`: Arrow physical-layout adapters (`ValuesTarget`, `Step`, byte-array
 //!   offsets + UTF-8 validation, INT96/decimal conversions, dictionary buffers/gather,
 //!   nullable block staging).
@@ -29,7 +27,6 @@
 
 mod batch;
 mod chunk;
-mod errors;
 mod layout;
 mod levels;
 mod options;
@@ -49,7 +46,16 @@ pub use reader::ColumnReader;
 // A read takes the decompressors and can fail with chunk, read, page, RLE, delta, or ALP
 // errors, so those types are part of this module's API.
 pub use crate::errors::{
-    AlpError, ChunkError, DeltaByteArrayError, DeltaError, PageError, PageStructure, ReadError,
-    RleError, Unsupported,
+    AlpError, ChunkError, DeltaByteArrayError, DeltaError, PageError, PageReadError, PageStructure,
+    ReadError, RleError, Unsupported,
 };
 pub use crate::page::Codecs;
+
+impl From<crate::encoding::DeltaValuesError> for PageReadError {
+    fn from(error: crate::encoding::DeltaValuesError) -> Self {
+        match error {
+            crate::encoding::DeltaValuesError::Delta(error) => Self::Delta(error),
+            crate::encoding::DeltaValuesError::ByteArray(error) => Self::DeltaByteArray(error),
+        }
+    }
+}

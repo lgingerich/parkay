@@ -31,6 +31,7 @@ pub use reader::{CompactReader, FieldCursor};
 #[cfg(feature = "internals")]
 pub use types::ListHeader;
 pub use types::{ElementType, Field, FieldType};
+pub(crate) use wire::decode_struct;
 pub use wire::{Seen, read_enum, read_non_negative_i32, read_non_negative_i64, reader_offset};
 
 /// Maximum container nesting that [`CompactReader::skip`] descends into.

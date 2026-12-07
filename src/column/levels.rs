@@ -7,18 +7,17 @@
 
 use std::ops::Range;
 
-use super::errors::DecodeError;
 use super::layout::{PageValues, SlotValidity};
 use super::output::AncestorOutput;
 use super::repeated::{
-    LeafLevels, LevelBlock, LevelSource, LevelStream as RepeatedLevelStream, LevelStreams,
-    SlotBuffer, SlotCounts, WalkBudget, WalkProgress, walk_levels_with,
+    LeafLevels, LevelBlock, LevelSource, LevelStream, LevelStreams, SlotBuffer, SlotCounts,
+    WalkBudget, WalkProgress, walk_levels_with,
 };
 use crate::encoding::rle::{
     BitPackedMsb, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, bit_width_for_max,
     compact_plane,
 };
-use crate::errors::RleError;
+use crate::errors::{PageReadError, ReadError, RleError};
 use crate::page::LevelsEncoding;
 use crate::primitives::{
     BitCursor, BitMaskSlice, Bits, BitsMut, bytes_ge_mask_64, bytes_ge_mask_tail, copy_bits,
@@ -107,10 +106,10 @@ impl RepetitionLevels {
         encoding: LevelsEncoding,
         repetition_level_max: u8,
         entry_count: u32,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<Self, PageReadError> {
         debug_assert!(entry_count > 0);
         if repetition_level_max == 0 {
-            return Err(DecodeError::LevelsInvalid);
+            return Err(PageReadError::LevelsInvalid);
         }
         Ok(match (encoding, repetition_level_max) {
             (LevelsEncoding::Rle, 1) => Self::OneBit(BitRleDecoder::new()),
@@ -137,7 +136,7 @@ impl RepetitionLevels {
         self,
         levels: &[u8],
         repetition_level_max: u8,
-    ) -> Result<bool, DecodeError> {
+    ) -> Result<bool, PageReadError> {
         let mut copy = self;
         let mut block = LevelBlock::default();
         copy.fill_block(levels, 1, repetition_level_max, &mut block)?;
@@ -154,7 +153,7 @@ impl RepetitionLevels {
         repetition_level_max: u8,
         entry_budget: u32,
         row_start_budget: u32,
-    ) -> Result<(u32, u32, bool), DecodeError> {
+    ) -> Result<(u32, u32, bool), PageReadError> {
         let mut block = LevelBlock::default();
         let mut entries = 0_u32;
         let mut row_starts = 0_u32;
@@ -186,7 +185,7 @@ impl RepetitionLevels {
     /// Passes over `entry_count` repetition levels without writing anything.
     #[cfg(test)]
     #[expect(dead_code, reason = "retained for unit testing if needed")]
-    pub(super) fn skip(&mut self, levels: &[u8], entry_count: u32) -> Result<(), DecodeError> {
+    pub(super) fn skip(&mut self, levels: &[u8], entry_count: u32) -> Result<(), PageReadError> {
         match self {
             Self::None => Ok(()),
             Self::OneBit(decoder) => {
@@ -262,7 +261,7 @@ impl PageLevels {
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::LevelsInvalid`] if `definition_level_max == 0`, and
+    /// Returns [`PageReadError::LevelsInvalid`] if `definition_level_max == 0`, and
     /// [`RleError`] if the first run is malformed, truncated, or holds a level above
     /// `definition_level_max`.
     pub(super) fn classify(
@@ -270,10 +269,10 @@ impl PageLevels {
         levels_encoding: LevelsEncoding,
         definition_level_max: u8,
         entry_count: u32,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<Self, PageReadError> {
         debug_assert!(entry_count > 0);
         if definition_level_max == 0 {
-            return Err(DecodeError::LevelsInvalid);
+            return Err(PageReadError::LevelsInvalid);
         }
         Ok(match (levels_encoding, definition_level_max) {
             (LevelsEncoding::Rle, 1) => classify_flat(levels, entry_count)?,
@@ -331,7 +330,8 @@ impl PageLevels {
         target: &'a mut LevelsTarget<'_, '_>,
         bit_offset: usize,
         entry_count: u32,
-    ) -> Result<SlotValidity<'a>, DecodeError> {
+        page_offset: u64,
+    ) -> Result<SlotValidity<'a>, ReadError> {
         Ok(match self {
             Self::AllValid => {
                 Self::fill_all_valid(target, bit_offset, entry_count);
@@ -355,9 +355,11 @@ impl PageLevels {
                 // nullable column a bitmap, so this is not reached; it is an error, not a
                 // panic.
                 let Some(validity) = target.leaf.as_deref_mut() else {
-                    return Err(DecodeError::ValidityMissing);
+                    return Err(ReadError::ValidityMissing);
                 };
-                let value_count = decoder.decode_bits(levels, validity, bit_offset, entry_count)?;
+                let value_count = decoder
+                    .decode_bits(levels, validity, bit_offset, entry_count)
+                    .map_err(|err| ReadError::page(page_offset, err))?;
                 if !target.ancestors.is_empty() {
                     // `definition_level_max == 1`, so every validated ancestor has
                     // `threshold == 1`, matching the leaf validity bits identically.
@@ -383,12 +385,24 @@ impl PageLevels {
                     ones_count: value_count,
                 })
             }
-            Self::Nested { decoder, max_level } => {
-                decode_nested(decoder, *max_level, levels, target, bit_offset, entry_count)?
-            }
-            Self::BitPackedMsb { decoder, max_level } => {
-                decode_nested(decoder, *max_level, levels, target, bit_offset, entry_count)?
-            }
+            Self::Nested { decoder, max_level } => decode_nested(
+                decoder,
+                *max_level,
+                levels,
+                target,
+                bit_offset,
+                entry_count,
+                page_offset,
+            )?,
+            Self::BitPackedMsb { decoder, max_level } => decode_nested(
+                decoder,
+                *max_level,
+                levels,
+                target,
+                bit_offset,
+                entry_count,
+                page_offset,
+            )?,
         })
     }
 
@@ -409,7 +423,7 @@ impl PageLevels {
         target: &mut LevelsTarget<'_, '_>,
         bit_offset: usize,
         dropped: Range<u32>,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         debug_assert!(dropped.start < dropped.end);
         *self = before;
         self.skip(levels, dropped.start)?;
@@ -446,7 +460,7 @@ impl PageLevels {
         repetition: &mut RepetitionLevels,
         input: RepeatedLevelsInput<'_>,
         target: &mut LevelsTarget<'_, '_>,
-    ) -> Result<WalkProgress, DecodeError> {
+    ) -> Result<WalkProgress, PageReadError> {
         let leaf_validity = if input.leaf_nullable {
             target.leaf.as_deref_mut().map(|bitmap| {
                 SlotBuffer::validity(
@@ -464,11 +478,11 @@ impl PageLevels {
             None
         };
         let mut streams = LevelStreams {
-            repetition: RepeatedLevelStream {
+            repetition: LevelStream {
                 decoder: *repetition,
                 input: input.rep_bytes,
             },
-            definition: RepeatedLevelStream {
+            definition: LevelStream {
                 decoder: *self,
                 input: input.def_bytes,
             },
@@ -489,7 +503,7 @@ impl PageLevels {
 impl PageLevels {
     /// Passes over the levels of the next `entry_count` entries, returning how many are
     /// non-null values.
-    pub(super) fn skip(&mut self, levels: &[u8], entry_count: u32) -> Result<u32, DecodeError> {
+    pub(super) fn skip(&mut self, levels: &[u8], entry_count: u32) -> Result<u32, PageReadError> {
         match self {
             Self::AllValid => Ok(entry_count),
             Self::AllNull { .. } => Ok(0),
@@ -554,7 +568,7 @@ fn classify_nested(levels: &[u8], entry_count: u32, max_level: u8) -> Result<Pag
 }
 
 /// A stream of nested levels walked as [`ByteRun`]s: hybrid, or deprecated MSB-first.
-trait LevelStream {
+pub(super) trait ByteRunStream: Copy {
     /// Bits per level.
     fn bit_width(&self) -> u8;
 
@@ -567,7 +581,7 @@ trait LevelStream {
     ) -> Result<(), RleError>;
 }
 
-impl LevelStream for ByteRleDecoder {
+impl ByteRunStream for ByteRleDecoder {
     fn bit_width(&self) -> u8 {
         Self::bit_width(self)
     }
@@ -583,7 +597,7 @@ impl LevelStream for ByteRleDecoder {
     }
 }
 
-impl LevelStream for BitPackedMsb {
+impl ByteRunStream for BitPackedMsb {
     fn bit_width(&self) -> u8 {
         Self::bit_width(self)
     }
@@ -600,7 +614,7 @@ impl LevelStream for BitPackedMsb {
 
 /// Checks a level is at most `max_level`.
 #[inline]
-fn check_level(level: u8, max_level: u8) -> Result<(), RleError> {
+pub(super) fn check_level(level: u8, max_level: u8) -> Result<(), RleError> {
     if level > max_level {
         return Err(RleError::ValueOutOfRange {
             value: u32::from(level),
@@ -613,7 +627,7 @@ fn check_level(level: u8, max_level: u8) -> Result<(), RleError> {
 /// Checks every level in `levels` is at most `max_level`, folding the maximum so the
 /// loop auto-vectorizes and branches once per chunk.
 #[inline]
-fn check_levels(levels: &[u8], max_level: u8) -> Result<(), RleError> {
+pub(super) fn check_levels(levels: &[u8], max_level: u8) -> Result<(), RleError> {
     check_level(levels.iter().copied().fold(0_u8, u8::max), max_level)
 }
 
@@ -776,15 +790,16 @@ impl ByteRunSink for CountSink {
 /// the per-step page read for flat columns.
 #[inline(never)]
 fn decode_nested<'a>(
-    decoder: &mut impl LevelStream,
+    decoder: &mut impl ByteRunStream,
     max_level: u8,
     levels: &[u8],
     target: &'a mut LevelsTarget<'_, '_>,
     bit_offset: usize,
     entry_count: u32,
-) -> Result<SlotValidity<'a>, DecodeError> {
+    page_offset: u64,
+) -> Result<SlotValidity<'a>, ReadError> {
     let Some(validity) = target.leaf.as_deref_mut() else {
-        return Err(DecodeError::ValidityMissing);
+        return Err(ReadError::ValidityMissing);
     };
     let ancestors = &mut *target.ancestors;
     assert!((bit_offset + entry_count as usize).div_ceil(8) <= validity.len());
@@ -796,7 +811,9 @@ fn decode_nested<'a>(
         valid_count: 0,
     };
     if ancestors.is_empty() {
-        decoder.walk(levels, entry_count, &mut leaf)?;
+        decoder
+            .walk(levels, entry_count, &mut leaf)
+            .map_err(|err| ReadError::page(page_offset, err))?;
     } else {
         let inline_count = ancestors.len().min(INLINE_ANCESTOR_CURSORS);
         let mut cursors = [BitCursor::default(); INLINE_ANCESTOR_CURSORS];
@@ -809,7 +826,9 @@ fn decode_nested<'a>(
             cursors: &mut cursors[..inline_count],
             bit_offset,
         };
-        decoder.walk(levels, entry_count, &mut sink)?;
+        decoder
+            .walk(levels, entry_count, &mut sink)
+            .map_err(|err| ReadError::page(page_offset, err))?;
         leaf = sink.leaf;
         for (cursor, ancestor) in cursors[..inline_count].iter().zip(ancestors.iter_mut()) {
             cursor.finish(ancestor.buffer);
@@ -832,7 +851,7 @@ fn decode_nested<'a>(
 /// Passes over the next `entry_count` nested levels, checking them, and returns how many
 /// entries are non-null values.
 fn skip_nested(
-    decoder: &mut impl LevelStream,
+    decoder: &mut impl ByteRunStream,
     max_level: u8,
     levels: &[u8],
     entry_count: u32,
@@ -941,7 +960,7 @@ mod tests {
         levels: &[u8],
         definition_level_max: u8,
         value_count: u32,
-    ) -> Result<PageLevels, DecodeError> {
+    ) -> Result<PageLevels, PageReadError> {
         PageLevels::classify(
             levels,
             LevelsEncoding::Rle,
@@ -956,13 +975,18 @@ mod tests {
         page: &mut PageLevels,
         levels: &[u8],
         entry_count: u32,
-    ) -> Result<(Vec<u8>, u32), DecodeError> {
+    ) -> Result<(Vec<u8>, u32), PageReadError> {
         let mut validity = vec![0_u8; (entry_count as usize).div_ceil(8)];
         let mut target = LevelsTarget {
             leaf: Some(&mut validity),
             ancestors: &mut [],
         };
-        let valid = match page.decode(levels, &mut target, 0, entry_count)? {
+        let valid = match page
+            .decode(levels, &mut target, 0, entry_count, 0)
+            .map_err(|err| match err {
+                ReadError::Page { source, .. } => source,
+                other => panic!("unexpected non-page error: {other:?}"),
+            })? {
             SlotValidity::AllValid => entry_count,
             SlotValidity::AllNull => 0,
             SlotValidity::Mixed(mask) => mask.ones_count,
@@ -987,64 +1011,9 @@ mod tests {
         ));
         assert_eq!(
             rle(&[0x80], 1, 1),
-            Err(DecodeError::Rle(RleError::UnexpectedEof))
+            Err(PageReadError::Rle(RleError::UnexpectedEof))
         );
-        assert_eq!(rle(&[], 0, 1), Err(DecodeError::LevelsInvalid));
-    }
-
-    #[test]
-    fn bit_packed_flat_levels_decode_msb_first_without_reversing() {
-        let bit_packed =
-            |levels: &[u8]| PageLevels::classify(levels, LevelsEncoding::BitPacked, 1, 13);
-        assert_eq!(
-            bit_packed(&[0xFF]),
-            Err(DecodeError::Rle(RleError::UnexpectedEof))
-        );
-        assert_eq!(
-            PageLevels::classify(&[0xFF, 0xFF], LevelsEncoding::BitPacked, 0, 13),
-            Err(DecodeError::LevelsInvalid)
-        );
-        // MSB-first 1-bit levels: 1,0,1,0,0,1,0,1, 0,1,1,0,1, then 3 bits of padding,
-        // which are set and must count for nothing.
-        let input = [0b1010_0101, 0b0110_1111];
-        let mut page = bit_packed(&input).unwrap();
-        assert_eq!(page.values(), PageValues::Some);
-        let (validity, valid) = decode_leaf(&mut page, &input, 13).unwrap();
-        assert_eq!(valid, 7);
-        // Decoded LSB-first bitmap: bits 0,2,5,7 in byte 0, bits 1,2,4 in byte 1.
-        assert_eq!(validity, [0b1010_0101, 0b0001_0110]);
-        // Levels of one kind are classified by counting them, padding aside.
-        assert_eq!(bit_packed(&[0xFF, 0xF8]), Ok(PageLevels::AllValid));
-        assert_eq!(bit_packed(&[0xFF, 0xFF]), Ok(PageLevels::AllValid));
-        assert_eq!(bit_packed(&[0, 0x07]), Ok(PageLevels::AllNull { level: 0 }));
-    }
-
-    #[test]
-    fn bit_packed_flat_levels_decode_in_pieces_at_a_bit_offset() {
-        let input = [0b1010_0101, 0b0110_1000];
-        let mut page = PageLevels::classify(&input, LevelsEncoding::BitPacked, 1, 13).unwrap();
-        // Five entries from bit 3, six from bit 8, then the rest passed over.
-        let mut validity = [0xFF_u8; 3];
-        for (bit_offset, entry_count, value_count) in [(3, 5, 2), (8, 6, 4)] {
-            let mut target = LevelsTarget {
-                leaf: Some(&mut validity),
-                ancestors: &mut [],
-            };
-            let SlotValidity::Mixed(mask) = page
-                .decode(&input, &mut target, bit_offset, entry_count)
-                .unwrap()
-            else {
-                panic!("mixed levels");
-            };
-            assert_eq!(mask.ones_count, value_count);
-        }
-        assert_eq!(validity[0] >> 3, 0b0_0101);
-        assert_eq!(validity[1] & 0x3F, 0b11_0101);
-        assert_eq!(page.skip(&input, 2), Ok(1));
-        assert_eq!(
-            page.skip(&input, 1),
-            Err(DecodeError::Rle(RleError::UnexpectedEof))
-        );
+        assert_eq!(rle(&[], 0, 1), Err(PageReadError::LevelsInvalid));
     }
 
     #[test]
@@ -1065,7 +1034,7 @@ mod tests {
             Ok(PageLevels::AllNull { level: 2 })
         );
         // A level above the maximum is an error even in a run shorter than the page.
-        let out_of_range = Err(DecodeError::Rle(RleError::ValueOutOfRange {
+        let out_of_range = Err(PageReadError::Rle(RleError::ValueOutOfRange {
             value: 3,
             max: 2,
         }));
@@ -1077,13 +1046,13 @@ mod tests {
         ));
         assert_eq!(
             PageLevels::classify(&[0], LevelsEncoding::BitPacked, 0, 1),
-            Err(DecodeError::LevelsInvalid)
+            Err(PageReadError::LevelsInvalid)
         );
     }
 
     #[test]
     fn nested_levels_out_of_range_are_errors_in_every_form() {
-        let out_of_range = Err(DecodeError::Rle(RleError::ValueOutOfRange {
+        let out_of_range = Err(PageReadError::Rle(RleError::ValueOutOfRange {
             value: 3,
             max: 2,
         }));
@@ -1113,7 +1082,7 @@ mod tests {
         );
         assert_eq!(
             decode_leaf(&mut rle(&wide, 4, 8).unwrap(), &wide, 8).map(|_| ()),
-            Err(DecodeError::Rle(RleError::ValueOutOfRange {
+            Err(PageReadError::Rle(RleError::ValueOutOfRange {
                 value: 5,
                 max: 4
             }))
@@ -1161,7 +1130,7 @@ mod tests {
                     ancestors: &mut [],
                 };
                 let SlotValidity::Mixed(mask) =
-                    page.decode(&encoded, &mut target, start, count).unwrap()
+                    page.decode(&encoded, &mut target, start, count, 0).unwrap()
                 else {
                     panic!("mixed levels");
                 };
@@ -1183,30 +1152,8 @@ mod tests {
                     past_end
                 )
                 .map(|_| ()),
-                Err(DecodeError::Rle(RleError::UnexpectedEof)),
+                Err(PageReadError::Rle(RleError::UnexpectedEof)),
                 "max_level {max_level}"
-            );
-        }
-    }
-
-    #[test]
-    fn msb_levels_decode_for_every_bit_width_and_end_with_the_page() {
-        for max_level in [1_u8, 2, 3, 5, 7, 12, 15, 25, 63, 100, 128, 255] {
-            let levels: Vec<u8> = (0_usize..137)
-                .map(|i| u8::try_from((i * 11 + 3) % (usize::from(max_level) + 1)).unwrap())
-                .collect();
-            let packed = pack_msb_u8(&levels, bit_width_for_max(max_level));
-            let count = u32::try_from(levels.len()).unwrap();
-            let mut page =
-                PageLevels::classify(&packed, LevelsEncoding::BitPacked, max_level, count).unwrap();
-            let (validity, valid) = decode_leaf(&mut page, &packed, count).unwrap();
-            assert_eq!(valid, count_eq(&levels, max_level), "max_level {max_level}");
-            for (i, &level) in levels.iter().enumerate() {
-                assert_eq!(bit_at(&validity, i), level == max_level);
-            }
-            assert_eq!(
-                page.skip(&packed, 1),
-                Err(DecodeError::Rle(RleError::UnexpectedEof))
             );
         }
     }
@@ -1276,7 +1223,7 @@ mod tests {
                     ancestors: &mut ancestors,
                 };
                 valid += match page
-                    .decode(&encoded, &mut target, init_offset + done, take_u32)
+                    .decode(&encoded, &mut target, init_offset + done, take_u32, 0)
                     .unwrap()
                 {
                     SlotValidity::AllValid => take_u32,
@@ -1306,93 +1253,6 @@ mod tests {
     }
 
     #[test]
-    fn all_null_levels_fill_each_ancestor_by_its_threshold() {
-        // Slots 3..13 of bitmaps whose other bits are set, so a fill that strays ahead of
-        // the slots shows. The rest of the last slot's byte is cleared, as every bitmap
-        // write leaves it (`BitCursor`).
-        let mut validity = [0xFF_u8; 2];
-        let mut bitmaps = [[0xFF_u8; 2]; 3];
-        let [first, second, third] = &mut bitmaps;
-        let mut ancestors = [
-            AncestorOutput::validity_at(1, first),
-            AncestorOutput::validity_at(2, second),
-            AncestorOutput::validity_at(3, third),
-        ];
-        let mut page = PageLevels::AllNull { level: 2 };
-        assert_eq!(page.values(), PageValues::None);
-        let mut target = LevelsTarget {
-            leaf: Some(&mut validity),
-            ancestors: &mut ancestors,
-        };
-        let step = page.decode(&[], &mut target, 3, 10);
-        assert!(matches!(step, Ok(SlotValidity::AllNull)));
-        let nulls: Vec<u32> = ancestors.iter().map(AncestorOutput::null_count).collect();
-        // An ancestor whose threshold the page's one level reaches is valid throughout.
-        assert_eq!(nulls, [0, 0, 10]);
-        assert_eq!(validity, [0b0000_0111, 0]);
-        assert_eq!(bitmaps[..2], [[0xFF, 0b0001_1111]; 2]);
-        assert_eq!(bitmaps[2], [0b0000_0111, 0]);
-        assert_eq!(page.skip(&[], 4), Ok(0));
-    }
-
-    #[test]
-    fn all_valid_levels_fill_the_leaf_and_every_ancestor() {
-        let mut validity = [0_u8; 2];
-        let mut bitmap = [0_u8; 2];
-        let mut ancestors = [AncestorOutput::validity_at(1, &mut bitmap)];
-        let mut page = PageLevels::AllValid;
-        assert_eq!(page.values(), PageValues::All);
-        let mut target = LevelsTarget {
-            leaf: Some(&mut validity),
-            ancestors: &mut ancestors,
-        };
-        let step = page.decode(&[], &mut target, 3, 10);
-        assert!(matches!(step, Ok(SlotValidity::AllValid)));
-        assert_eq!(ancestors[0].null_count(), 0);
-        assert_eq!(validity, [0b1111_1000, 0b0001_1111]);
-        assert_eq!(bitmap, validity);
-        assert_eq!(page.skip(&[], 4), Ok(4));
-        // A required column's page fills no validity of its own.
-        assert!(matches!(
-            page.decode(&[], &mut LevelsTarget::empty(), 0, 10),
-            Ok(SlotValidity::AllValid)
-        ));
-    }
-
-    #[test]
-    fn flat_levels_are_every_ancestor_s_validity_too() {
-        // One bit-packed group: entries 0, 2, 4, and 5 valid.
-        let levels = [0x03, 0b0011_0101];
-        let mut page = rle(&levels, 1, 8).unwrap();
-        assert_eq!(page.values(), PageValues::Some);
-        let mut validity = [0_u8; 1];
-        let mut bitmaps = [[0_u8; 1]; 2];
-        let [first, second] = &mut bitmaps;
-        let mut ancestors = [
-            AncestorOutput::validity_at(1, first),
-            AncestorOutput::validity_at(1, second),
-        ];
-        let mut target = LevelsTarget {
-            leaf: Some(&mut validity),
-            ancestors: &mut ancestors,
-        };
-        let SlotValidity::Mixed(mask) = page.decode(&levels, &mut target, 0, 8).unwrap() else {
-            panic!("mixed levels");
-        };
-        assert_eq!(mask.ones_count, 4);
-        assert_eq!(ancestors[0].null_count(), 4);
-        assert_eq!(ancestors[1].null_count(), 4);
-        assert_eq!(validity, [0b0011_0101]);
-        assert_eq!(bitmaps, [[0b0011_0101]; 2]);
-        // Mixed levels need a bitmap to decode into.
-        let mut unread_page = rle(&levels, 1, 8).unwrap();
-        assert!(matches!(
-            unread_page.decode(&levels, &mut LevelsTarget::empty(), 0, 8),
-            Err(DecodeError::ValidityMissing)
-        ));
-    }
-
-    #[test]
     fn rewind_step_restores_levels_and_ancestor_null_counts() {
         // Entries 0, 2, 4, 5 valid; 1, 3, 6, 7 null.
         let levels = [0x03, 0b0011_0101];
@@ -1405,7 +1265,7 @@ mod tests {
             leaf: Some(&mut validity),
             ancestors: &mut ancestors,
         };
-        page.decode(&levels, &mut target, 0, 8).unwrap();
+        page.decode(&levels, &mut target, 0, 8, 0).unwrap();
         assert_eq!(target.ancestors[0].null_count(), 4);
         // Keep only the first 2 slots (1 valid, 1 null).
         assert_eq!(

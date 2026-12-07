@@ -452,7 +452,10 @@ fn dictionary_byte_array_invalid_utf8_rejected_on_load() {
             64,
             ReadOptions::new().with_validate_utf8(true),
         ),
-        Err(ReadError::InvalidUtf8 { .. })
+        Err(ReadError::Page {
+            source: parkay::column::PageReadError::InvalidUtf8,
+            ..
+        })
     ));
     assert!(matches!(
         read_as_dictionary_codes(
@@ -462,7 +465,10 @@ fn dictionary_byte_array_invalid_utf8_rejected_on_load() {
             64,
             ReadOptions::new().with_validate_utf8(true),
         ),
-        Err(ReadError::InvalidUtf8 { .. })
+        Err(ReadError::Page {
+            source: parkay::column::PageReadError::InvalidUtf8,
+            ..
+        })
     ));
 }
 
@@ -863,8 +869,8 @@ fn booleans_match_arrow_rs(
             assert_eq!(got, expected, "{label}");
             true
         }
-        Err(ReadError::Unsupported {
-            feature: Unsupported::Encoding(_),
+        Err(ReadError::Page {
+            source: parkay::column::PageReadError::Unsupported(Unsupported::Encoding(_)),
             ..
         }) => false,
         Err(other) => panic!("{label}: unexpected {other:?}"),
@@ -922,8 +928,8 @@ fn parquet_testing_all_supported_columns_match_arrow_rs() {
                 }
                 let got = match read_rows(&file, &chunk, 37, 64, ReadOptions::new()) {
                     Ok((got, _)) => got,
-                    Err(ReadError::Unsupported {
-                        feature: Unsupported::Encoding(_),
+                    Err(ReadError::Page {
+                        source: parkay::column::PageReadError::Unsupported(Unsupported::Encoding(_)),
                         ..
                     }) => continue,
                     Err(other) => panic!("{name}: rg {rg} col {col} unexpected {other:?}"),

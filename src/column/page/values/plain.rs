@@ -1,6 +1,5 @@
 //! PLAIN values: fixed-width values and bits back to back, or length-prefixed byte arrays.
 
-use crate::column::errors::DecodeError;
 use crate::column::layout::byte_array::{
     ByteArrayOutput, decode_byte_array_slots, decode_plain_byte_arrays,
 };
@@ -11,6 +10,7 @@ use crate::column::layout::{
 };
 use crate::encoding::plain::skip_plain_byte_arrays;
 use crate::encoding::{ByteArrayTruncated, ValueWidth};
+use crate::errors::PageReadError;
 use crate::primitives::{
     Bits, BitsMut, copy_bits, spread_bits, spread_values, spread_values_width,
 };
@@ -39,7 +39,7 @@ impl PlainCursor {
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
         page: PageEntries,
-    ) -> Result<Step, DecodeError> {
+    ) -> Result<Step, PageReadError> {
         let cursor = &mut self.cursor;
         let slot_count = target.slot_count;
         let value_count = slot_validity.value_count(slot_count);
@@ -95,7 +95,7 @@ impl PlainCursor {
         value_count: u32,
         stored_form: StoredForm,
         page_entry_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         let cursor = &mut self.cursor;
         match stored_form {
             StoredForm::Fixed(value_width) => {
@@ -131,7 +131,7 @@ impl PlainCursor {
         stored_form: StoredForm,
         values: &[u8],
         page_entry_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         check_values_read(
             stored_form.plain_size_read(self.cursor),
             values,
@@ -154,7 +154,7 @@ fn decode_plain_fixed_slots(
     dst: &mut [u8],
     page_entry_count: u32,
     slot_count: u32,
-) -> Result<(), DecodeError> {
+) -> Result<(), PageReadError> {
     debug_assert_eq!(dst.len(), slot_count as usize * value_width.bytes_usize());
     let value_count = slot_validity.value_count(slot_count);
     let dense_range =
@@ -189,7 +189,7 @@ fn decode_plain_bit_slots(
     dst: BitsMut<'_>,
     page_entry_count: u32,
     slot_count: u32,
-) -> Result<(), DecodeError> {
+) -> Result<(), PageReadError> {
     let value_count = slot_validity.value_count(slot_count);
     let dense_bit_offset = advance_plain_bits(cursor, values, value_count, page_entry_count)?;
     let dense = Bits {
@@ -213,7 +213,7 @@ fn decode_plain_dense_byte_arrays(
     output: ByteArrayOutput<'_>,
     slot_validity: SlotValidity<'_>,
     page: PageEntries,
-) -> Result<DenseByteArrays, DecodeError> {
+) -> Result<DenseByteArrays, PageReadError> {
     let value_count = u32::try_from(output.offsets.len() / 4).unwrap_or(u32::MAX);
     let values_size = u32::try_from(values.len()).unwrap_or(u32::MAX);
     let decoded = decode_plain_byte_arrays(&values[*cursor as usize..], output)

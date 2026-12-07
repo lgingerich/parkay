@@ -162,9 +162,12 @@ fn bit_packed_levels_decode() {
 fn the_value_count_and_section_end_are_held_to_the_page() {
     let values: [&[u8]; 6] = [b"a", b"bb", b"ccc", b"dddd", b"e", b"ff"];
     let count_error = |value_count, read| {
-        Err(ReadError::Delta {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: DeltaError::ValueCount { value_count, read },
+            source: parkay::column::PageReadError::Delta(DeltaError::ValueCount {
+                value_count,
+                read,
+            }),
         })
     };
     // A required page's count, checked when it is prepared.
@@ -225,11 +228,13 @@ fn the_value_count_and_section_end_are_held_to_the_page() {
     let size_read = section.len() as u64;
     section.push(0x99);
     let trailing = dlba_page(2, 0, &[], &section);
-    let size_error = Err(ReadError::ValuesSize {
+    let size_error = Err(ReadError::Page {
         offset: CHUNK_OFFSET,
-        values: 2,
-        expected: size_read,
-        found: u32::try_from(section.len()).unwrap(),
+        source: parkay::column::PageReadError::ValuesSize {
+            values: 2,
+            expected: size_read,
+            found: u32::try_from(section.len()).unwrap(),
+        },
     });
     assert_eq!(
         read_byte_arrays(&trailing, 2, read(false, 0, 2, 64)),
@@ -244,9 +249,9 @@ fn the_value_count_and_section_end_are_held_to_the_page() {
 #[test]
 fn malformed_sections_and_invalid_utf8_are_errors() {
     let values_error = |source| {
-        Err(ReadError::DeltaByteArray {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source,
+            source: parkay::column::PageReadError::DeltaByteArray(source),
         })
     };
     // A negative length, read and skipped.
@@ -286,12 +291,12 @@ fn malformed_sections_and_invalid_utf8_are_errors() {
     let bad_shape = dlba_page(2, 0, &[], &bad_header);
     assert_eq!(
         read_byte_arrays(&bad_shape, 2, read(false, 0, 2, 64)),
-        Err(ReadError::Delta {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: DeltaError::InvalidBlockShape {
+            source: parkay::column::PageReadError::Delta(DeltaError::InvalidBlockShape {
                 block_size: 128,
                 miniblock_count: 8,
-            },
+            }),
         })
     );
 
@@ -304,8 +309,9 @@ fn malformed_sections_and_invalid_utf8_are_errors() {
     );
     assert_eq!(
         read_byte_arrays(&bad_utf8, 2, read(false, 0, 2, 64)),
-        Err(ReadError::InvalidUtf8 {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
+            source: parkay::column::PageReadError::InvalidUtf8,
         })
     );
     let unvalidated = ByteArrayRead {
@@ -362,10 +368,12 @@ fn decimals_convert_and_one_too_wide_is_an_error() {
     let wide = dlba_page(1, 0, &[], &encode_delta_length_byte_array(&[&[0x01; 17]]));
     assert_eq!(
         read_decimals(&wide, 1, false),
-        Err(ReadError::DecimalTooWide {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            value_size: 17,
-            value_size_max: 16,
+            source: parkay::column::PageReadError::DecimalTooWide {
+                value_size: 17,
+                value_size_max: 16,
+            },
         })
     );
     let mut truncated = encode_i32_stream(&[2, 4]);
@@ -373,18 +381,20 @@ fn decimals_convert_and_one_too_wide_is_an_error() {
     let truncated_page = dlba_page(2, 0, &[], &truncated);
     assert_eq!(
         read_decimals(&truncated_page, 2, false),
-        Err(ReadError::DeltaByteArray {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: DeltaByteArrayError::Truncated,
+            source: parkay::column::PageReadError::DeltaByteArray(DeltaByteArrayError::Truncated),
         })
     );
 }
 
 #[test]
 fn a_page_in_a_chunk_not_of_byte_arrays_or_read_as_codes_is_an_error() {
-    let not_allowed = ReadError::EncodingNotAllowed {
+    let not_allowed = ReadError::Page {
         offset: CHUNK_OFFSET,
-        encoding: Encoding::DeltaLengthByteArray,
+        source: parkay::column::PageReadError::EncodingNotAllowed {
+            encoding: Encoding::DeltaLengthByteArray,
+        },
     };
     let page = dlba_page(2, 0, &[], &encode_delta_length_byte_array(&[b"ab", b"cd"]));
     let cases = [
@@ -437,8 +447,9 @@ fn a_page_in_a_chunk_not_of_byte_arrays_or_read_as_codes_is_an_error() {
             &mut ColumnOutput::new(&mut code_rows),
             2
         ),
-        Err(ReadError::DictionaryFallback {
+        Err(ReadError::Page {
             offset: page_offset,
+            source: parkay::column::PageReadError::DictionaryFallback,
         })
     );
 }

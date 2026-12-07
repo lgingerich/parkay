@@ -2,7 +2,6 @@
 
 use std::convert::Infallible;
 
-use crate::column::errors::DecodeError;
 use crate::column::layout::blocks::decode_nullable_fixed_blocks;
 use crate::column::layout::convert::{convert_split_decimals, decode_converted_slots};
 use crate::column::layout::{
@@ -12,6 +11,7 @@ use crate::encoding::ValueWidth;
 use crate::encoding::byte_stream_split::{
     decode_byte_stream_split, decode_byte_stream_split_width, spread_byte_stream_split_width,
 };
+use crate::errors::PageReadError;
 
 /// What a read writes for a `BYTE_STREAM_SPLIT` page's values, settled from the chunk's
 /// values when the page's header is parsed: only fixed-width values are stored split.
@@ -60,7 +60,7 @@ impl SplitCursor {
         streams: &[u8],
         value_count: u32,
         page_entry_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         let stored_width = self.values.stored_width();
         let cursor = &mut self.cursor;
         advance_plain_fixed_values(cursor, streams, value_count, stored_width, page_entry_count)?;
@@ -80,7 +80,7 @@ impl SplitCursor {
         self,
         streams: &[u8],
         page_entry_count: u32,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         let size_read = u64::from(self.cursor) * u64::from(self.values.stored_width().bytes());
         if size_read != streams.len() as u64 {
             return Err(values_size_error(page_entry_count, size_read, streams));
@@ -96,7 +96,7 @@ impl SplitCursor {
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
         page_entry_count: u32,
-    ) -> Result<Step, DecodeError> {
+    ) -> Result<Step, PageReadError> {
         let slot_count = target.slot_count;
         let value_count = slot_validity.value_count(slot_count);
         let dst = target.values;

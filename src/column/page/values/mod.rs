@@ -17,7 +17,6 @@ pub(in crate::column) use split::SplitValues;
 
 use super::header::PageEncoding;
 use crate::column::chunk::ChunkPlan;
-use crate::column::errors::DecodeError;
 use crate::column::layout::dictionary::{
     DictionaryBuffer, DictionaryOutput, DictionaryValues, begin_dictionary_indices,
     decode_dictionary_step,
@@ -26,6 +25,7 @@ use crate::column::layout::{
     PageEntries, PageValues, SlotValidity, Step, StoredForm, ValuesTarget,
 };
 use crate::encoding::rle::IntRleDecoder;
+use crate::errors::PageReadError;
 use alp::AlpCursor;
 use delta::{DeltaCursor, DeltaLengthCursor};
 use plain::PlainCursor;
@@ -94,7 +94,7 @@ impl ValuesState {
         page_values: PageValues,
         page_entry_count: u32,
         delta_byte_array: &mut DeltaByteArrayState,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<Self, PageReadError> {
         match encoding {
             PageEncoding::Plain => Ok(Self::plain()),
             PageEncoding::Dictionary(dictionary_values) => {
@@ -152,7 +152,7 @@ impl ValuesState {
         target: ValuesTarget<'_>,
         buffers: &mut ValuesBuffers<'_>,
         page: PageEntries,
-    ) -> Result<Step, DecodeError> {
+    ) -> Result<Step, PageReadError> {
         // Only a dictionary-encoded page is read as codes: the reader's `page_begin` turns
         // away every other data page of a chunk read as them.
         debug_assert!(plan.codes.is_none() || matches!(self, Self::Dictionary { .. }));
@@ -203,7 +203,7 @@ impl ValuesState {
         stored_form: StoredForm,
         page_entry_count: u32,
         delta_byte_array: &mut DeltaByteArrayState,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         match self {
             Self::Plain(plain) => plain.skip(values, value_count, stored_form, page_entry_count),
             Self::Dictionary { rle, .. } => Ok(rle.skip(dictionary_indices(values), value_count)?),
@@ -227,7 +227,7 @@ impl ValuesState {
         values: &[u8],
         page_entry_count: u32,
         delta_byte_array: &DeltaByteArrayState,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), PageReadError> {
         match self {
             Self::Plain(plain) => plain.check_page_end(stored_form, values, page_entry_count),
             Self::Dictionary { .. } => Ok(()),

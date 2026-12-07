@@ -10,18 +10,27 @@ use crate::thrift::{
 /// Records which fields of one footer structure have been decoded, turning duplicate or
 /// missing required fields into [`FooterError`].
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Seen(RawSeen);
+pub(super) struct Seen {
+    fields: RawSeen,
+    structure: Structure,
+}
 
 impl Seen {
     /// Nothing decoded yet.
-    pub(super) const fn new() -> Self {
-        Self(RawSeen::new())
+    pub(super) const fn new(structure: Structure) -> Self {
+        Self {
+            fields: RawSeen::new(),
+            structure,
+        }
     }
 
     /// The given fields decoded, for a structure whose first fields were taken from
     /// somewhere else.
-    pub(super) fn of(fields: &[u8]) -> Self {
-        Self(RawSeen::of(fields))
+    pub(super) fn of(structure: Structure, fields: &[u8]) -> Self {
+        Self {
+            fields: RawSeen::of(fields),
+            structure,
+        }
     }
 
     /// Records that `field` is being decoded.
@@ -31,12 +40,11 @@ impl Seen {
     #[inline]
     pub(super) fn mark(
         &mut self,
-        structure: Structure,
         field: u8,
         reader: &CompactReader<'_>,
     ) -> Result<(), FooterError> {
-        if !self.0.insert(field) {
-            return Err(duplicate_field(structure, field, offset(reader)));
+        if !self.fields.insert(field) {
+            return Err(duplicate_field(self.structure, field, offset(reader)));
         }
         Ok(())
     }
@@ -44,23 +52,22 @@ impl Seen {
     /// Whether `field` was decoded.
     #[inline]
     pub(super) const fn contains(self, field: u8) -> bool {
-        self.0.contains(field)
+        self.fields.contains(field)
     }
 
     /// Whether every field in `mask`, a set of bits numbered by field id, was decoded.
     #[inline]
     pub(super) const fn contains_all(self, mask: u32) -> bool {
-        self.0.contains_all(mask)
+        self.fields.contains_all(mask)
     }
 
-    /// Reports `field` as missing unless it was decoded.
+    /// Reports the first of `fields` that was not decoded.
     #[inline]
-    pub(super) const fn require(self, structure: Structure, field: u8) -> Result<(), FooterError> {
-        if self.contains(field) {
-            Ok(())
-        } else {
-            Err(missing_field(structure, field))
+    pub(super) fn require(self, fields: &[u8]) -> Result<(), FooterError> {
+        if let Some(field) = self.fields.first_missing(fields) {
+            return Err(missing_field(self.structure, field));
         }
+        Ok(())
     }
 }
 

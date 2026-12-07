@@ -42,7 +42,7 @@ impl ReadOptions {
     ///
     /// Off by default (raw binary). Turn this on when reading `UTF8` / `STRING` columns
     /// so every decoded non-null value is checked with `simdutf8` and invalid UTF-8 fails
-    /// with [`ReadError::InvalidUtf8`](super::ReadError::InvalidUtf8). For dictionary
+    /// with [`PageReadError::InvalidUtf8`](super::PageReadError::InvalidUtf8). For dictionary
     /// chunks, validation runs once on the dictionary page rather than per output row.
     /// Ignored for fixed-width columns.
     #[must_use]

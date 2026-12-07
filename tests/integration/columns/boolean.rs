@@ -464,9 +464,11 @@ fn an_rle_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
         let chunk = chunk_of(&open_file(&written), 0).unwrap();
         // `RLE` is 3 in `parquet.thrift`.
         let file = with_first_page_claimed(&written, &chunk, 100, 3);
-        let expected = ReadError::EncodingNotAllowed {
+        let expected = ReadError::Page {
             offset: chunk.byte_range().start,
-            encoding: parkay::metadata::Encoding::Rle,
+            source: parkay::column::PageReadError::EncodingNotAllowed {
+                encoding: parkay::metadata::Encoding::Rle,
+            },
         };
         let result = read_rows(&file, &chunk, 10, 1 << 16, ReadOptions::new());
         assert_eq!(result, Err(expected), "{:?}", chunk.physical_type());

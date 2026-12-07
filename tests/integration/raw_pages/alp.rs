@@ -65,9 +65,9 @@ fn read_alp(
 }
 
 const fn alp_error(source: AlpError) -> ReadError {
-    ReadError::Alp {
+    ReadError::Page {
         offset: CHUNK_OFFSET,
-        source,
+        source: parkay::column::PageReadError::Alp(source),
     }
 }
 
@@ -206,11 +206,13 @@ fn all_null_pages_accept_empty_and_zero_header_and_reject_trailing_bytes() {
                 6,
                 CODEC_UNCOMPRESSED
             ),
-            Err(ReadError::ValuesSize {
+            Err(ReadError::Page {
                 offset: CHUNK_OFFSET,
-                values: 6,
-                expected: 7,
-                found: 8,
+                source: parkay::column::PageReadError::ValuesSize {
+                    values: 6,
+                    expected: 7,
+                    found: 8,
+                },
             })
         );
     }

@@ -361,9 +361,11 @@ fn what_is_not_read_yet_is_reported_as_unsupported() {
     let bit_packed = with_first_page_claimed(&written, &chunk, 100, 4);
     assert_eq!(
         read_chunk(&bit_packed, &chunk, 10),
-        Err(ReadError::Unsupported {
+        Err(ReadError::Page {
             offset: chunk.byte_range().start,
-            feature: Unsupported::Encoding(parkay::metadata::Encoding::BitPacked),
+            source: parkay::column::PageReadError::Unsupported(Unsupported::Encoding(
+                parkay::metadata::Encoding::BitPacked,
+            )),
         })
     );
 }
@@ -403,7 +405,9 @@ fn a_page_that_does_not_decompress_is_an_error() {
                 read_chunk(&file, &chunk, batch_row_count),
                 Err(ReadError::Page {
                     offset: range.start,
-                    source: PageError::Decompression { codec }
+                    source: parkay::column::PageReadError::Framing(PageError::Decompression {
+                        codec,
+                    }),
                 }),
                 "{codec:?} in batches of {batch_row_count}"
             );
@@ -434,10 +438,10 @@ fn a_page_whose_decompressed_size_disagrees_with_its_header_is_an_error() {
             read_chunk(&file, &chunk, batch_row_count),
             Err(ReadError::Page {
                 offset: range.start,
-                source: PageError::DecompressedSize {
+                source: parkay::column::PageReadError::Framing(PageError::DecompressedSize {
                     expected: 1280,
                     found: 1281,
-                }
+                }),
             }),
             "in batches of {batch_row_count}"
         );

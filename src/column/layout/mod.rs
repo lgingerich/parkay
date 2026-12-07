@@ -23,11 +23,11 @@ use std::ops::Range;
 
 use byte_array::ByteArrayDecoded;
 
-use super::errors::DecodeError;
 use crate::encoding::delta_binary_packed::DeltaDecoder;
 use crate::encoding::plain::{plain_bits_start, plain_fixed_range};
 use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWELVE};
 use crate::errors::DeltaError;
+use crate::errors::PageReadError;
 use crate::primitives::BitMaskSlice;
 
 /// Narrow unsigned integer width for dictionary codes (`u8`, `u16`, or `u32`).
@@ -265,8 +265,8 @@ impl DenseByteArrays {
     /// at least the next value's and at most an Arrow offset's reach.
     pub(super) fn new(
         decoded: ByteArrayDecoded,
-        value_size_left: impl FnOnce() -> Result<u64, DecodeError>,
-    ) -> Result<Self, DecodeError> {
+        value_size_left: impl FnOnce() -> Result<u64, PageReadError>,
+    ) -> Result<Self, PageReadError> {
         let output_full_needed = match decoded.next_value_size {
             Some(next_value_size) => {
                 let needed = value_size_left()?
@@ -339,7 +339,7 @@ pub(super) fn check_values_read(
     size_read: u64,
     values: &[u8],
     page_entry_count: u32,
-) -> Result<(), DecodeError> {
+) -> Result<(), PageReadError> {
     if size_read != values.len() as u64 {
         return Err(values_size_error(page_entry_count, size_read, values));
     }
@@ -351,8 +351,8 @@ pub(super) fn values_size_error(
     page_entry_count: u32,
     expected: u64,
     values: &[u8],
-) -> DecodeError {
-    DecodeError::ValuesSize {
+) -> PageReadError {
+    PageReadError::ValuesSize {
         values: page_entry_count,
         expected,
         // A page's bytes fit a `u32`: its header counts them in one.
@@ -368,7 +368,7 @@ pub(super) fn advance_plain_bits(
     values: &[u8],
     value_count: u32,
     page_entry_count: u32,
-) -> Result<usize, DecodeError> {
+) -> Result<usize, PageReadError> {
     plain_bits_start(cursor, values, value_count)
         .map_err(|size| values_size_error(page_entry_count, size, values))
 }
@@ -382,14 +382,17 @@ pub(super) fn advance_plain_fixed_values(
     value_count: u32,
     value_width: ValueWidth,
     page_entry_count: u32,
-) -> Result<Range<usize>, DecodeError> {
+) -> Result<Range<usize>, PageReadError> {
     plain_fixed_range(cursor, values, value_count, value_width)
         .map_err(|end| values_size_error(page_entry_count, end, values))
 }
 
 /// The decode error for PLAIN byte arrays that end inside a value.
-pub(super) const fn truncated_byte_arrays(page_entry_count: u32, values_size: u32) -> DecodeError {
-    DecodeError::ValuesSize {
+pub(super) const fn truncated_byte_arrays(
+    page_entry_count: u32,
+    values_size: u32,
+) -> PageReadError {
+    PageReadError::ValuesSize {
         values: page_entry_count,
         expected: values_size as u64 + 1,
         found: values_size,
@@ -403,8 +406,8 @@ pub(super) fn check_header_value_count(
     value_count: u32,
     page_values: PageValues,
     page_entry_count: u32,
-    make_err: impl FnOnce(u32, u64) -> DecodeError,
-) -> Result<(), DecodeError> {
+    make_err: impl FnOnce(u32, u64) -> PageReadError,
+) -> Result<(), PageReadError> {
     let read = match page_values {
         PageValues::All => Some(page_entry_count),
         PageValues::None => Some(0),
@@ -427,12 +430,12 @@ pub(super) fn check_delta_header_value_count(
     stream: &DeltaDecoder,
     page_values: PageValues,
     page_entry_count: u32,
-) -> Result<(), DecodeError> {
+) -> Result<(), PageReadError> {
     check_header_value_count(
         stream.value_count(),
         page_values,
         page_entry_count,
-        |value_count, read| DecodeError::Delta(DeltaError::ValueCount { value_count, read }),
+        |value_count, read| PageReadError::Delta(DeltaError::ValueCount { value_count, read }),
     )
 }
 
@@ -459,7 +462,7 @@ mod tests {
     fn a_stream_header_s_value_count_is_held_to_the_page_s_levels() {
         let check = |value_count, page_values| {
             check_header_value_count(value_count, page_values, 8, |value_count, read| {
-                DecodeError::ValuesSize {
+                PageReadError::ValuesSize {
                     values: value_count,
                     expected: read,
                     found: 0,
@@ -467,7 +470,7 @@ mod tests {
             })
         };
         let error = |value_count, read| {
-            Err(DecodeError::ValuesSize {
+            Err(PageReadError::ValuesSize {
                 values: value_count,
                 expected: read,
                 found: 0,
@@ -514,8 +517,8 @@ mod tests {
         assert_eq!(needed(5, u64::MAX), Ok(Some(offset_max)));
         assert_eq!(needed(u32::MAX, 0), Ok(Some(offset_max)));
         assert_eq!(
-            DenseByteArrays::new(decoded(Some(5)), || Err(DecodeError::InvalidUtf8)),
-            Err(DecodeError::InvalidUtf8)
+            DenseByteArrays::new(decoded(Some(5)), || Err(PageReadError::InvalidUtf8)),
+            Err(PageReadError::InvalidUtf8)
         );
     }
 }

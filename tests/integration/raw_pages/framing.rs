@@ -21,10 +21,12 @@ fn v2_uncompressed_page_with_mismatched_sizes_in_snappy_chunk_is_rejected() {
     let mut output = ColumnOutput::new(&mut batch);
     assert_eq!(
         reader.read(raw.bytes(), &mut codecs, &mut output, 4),
-        Err(ReadError::SizesDiffer {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            compressed: 12,
-            uncompressed: 16,
+            source: parkay::column::PageReadError::SizesDiffer {
+                compressed: 12,
+                uncompressed: 16,
+            },
         })
     );
 }
@@ -108,27 +110,30 @@ fn malformed_rle_definition_levels_return_read_error_rle() {
     let out_of_range = make_v2_chunk(&[8, 2], 16);
     assert_eq!(
         read_v2(&out_of_range),
-        Err(ReadError::Rle {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: RleError::ValueOutOfRange { value: 2, max: 1 },
+            source: parkay::column::PageReadError::Rle(RleError::ValueOutOfRange {
+                value: 2,
+                max: 1,
+            }),
         })
     );
 
     let truncated = make_v2_chunk(&[0x80], 16);
     assert_eq!(
         read_v2(&truncated),
-        Err(ReadError::Rle {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: RleError::UnexpectedEof,
+            source: parkay::column::PageReadError::Rle(RleError::UnexpectedEof),
         })
     );
 
     let mixed_truncated = make_v2_chunk(&[4, 1, 0x80], 8);
     assert_eq!(
         read_v2(&mixed_truncated),
-        Err(ReadError::Rle {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: RleError::UnexpectedEof,
+            source: parkay::column::PageReadError::Rle(RleError::UnexpectedEof),
         })
     );
 
@@ -146,9 +151,9 @@ fn malformed_rle_definition_levels_return_read_error_rle() {
     let mut output = ColumnOutput::new(&mut batch).with_validity(&mut validity);
     assert_eq!(
         skip_reader.read(raw.bytes(), &mut codecs, &mut output, 1),
-        Err(ReadError::Rle {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: RleError::UnexpectedEof,
+            source: parkay::column::PageReadError::Rle(RleError::UnexpectedEof),
         })
     );
 }
@@ -177,10 +182,10 @@ fn compressed_page_verifies_crc_before_decompressing_or_writing() {
         reader.read(raw.bytes(), &mut codecs, &mut output, 4),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: PageError::Checksum {
+            source: parkay::column::PageReadError::Framing(PageError::Checksum {
                 expected: bad_crc,
                 found: corrupt_found,
-            },
+            }),
         })
     );
     assert_eq!(batch, [0xAA_u8; 16]);
@@ -200,11 +205,13 @@ fn byte_array_trailing_bytes_in_page_are_rejected() {
     let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
     assert_eq!(
         reader.read(raw.bytes(), &mut codecs, &mut output, 2),
-        Err(ReadError::ValuesSize {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            values: 2,
-            expected: 8,
-            found: 12,
+            source: parkay::column::PageReadError::ValuesSize {
+                values: 2,
+                expected: 8,
+                found: 12,
+            },
         })
     );
 }
@@ -231,8 +238,9 @@ fn dictionary_framing_errors_are_reported_cleanly() {
     let mut output = ColumnOutput::new(&mut batch);
     assert_eq!(
         reader.read(raw.bytes(), &mut codecs, &mut output, 2),
-        Err(ReadError::DictionaryMissing {
+        Err(ReadError::Page {
             offset: CHUNK_OFFSET,
+            source: parkay::column::PageReadError::DictionaryMissing,
         })
     );
 
@@ -250,8 +258,9 @@ fn dictionary_framing_errors_are_reported_cleanly() {
     let mut dup_output = ColumnOutput::new(&mut batch);
     assert_eq!(
         dup_reader.read(dup_raw.bytes(), &mut codecs, &mut dup_output, 2),
-        Err(ReadError::UnexpectedDictionary {
+        Err(ReadError::Page {
             offset: second_offset,
+            source: parkay::column::PageReadError::UnexpectedDictionary,
         })
     );
 
@@ -273,8 +282,9 @@ fn dictionary_framing_errors_are_reported_cleanly() {
     let mut codes_out = ColumnOutput::new(&mut codes_buf);
     assert_eq!(
         fallback_reader.read(fallback_raw.bytes(), &mut codecs, &mut codes_out, 2),
-        Err(ReadError::DictionaryFallback {
+        Err(ReadError::Page {
             offset: plain_offset,
+            source: parkay::column::PageReadError::DictionaryFallback,
         })
     );
 }

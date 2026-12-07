@@ -720,7 +720,9 @@ with validity attached in rows: one of the two definitions
   *Assessment.* Views are deferred by decision until a benchmark asks for
   them (step 12). When they come, the 16-byte cut replaces a copy of varying
   length with one load and a mask per short string. The three-quarters rule is
-  Polars's answer to the waste of retaining page buffers.
+  Polars's answer to the waste of retaining page buffers. `par1` also reports
+  zero-copy `Utf8View`/`BinaryView` decoding from pooled page buffers as a key
+  driver of its ClickBench speedups over `arrow-rs`. ([par1][par1-repo])
 
 - **Enable `simdutf8`'s `std` feature.** Without it, generic x86 builds have no
   runtime dispatch and validate in scalar code.
@@ -908,6 +910,18 @@ for.
   payload column's pages after the filter columns run is a second round of
   fetches, which is the trade-off DataFusion measured (section 5.2).
 
+- **Tiled / prefix-bounded streaming decompression.** `par1` decompresses
+  `SNAPPY`, `LZ4_RAW`, and `ZSTD` pages in resumable L1/L2-hot tiles (32 KiB
+  for LZ77 codecs, 128 KiB for Zstd), allowing selective scans to stop
+  decompressing once the last surviving row in a page has been decoded
+  ("dead-tail skipping") and keeping decompressed bytes cache-resident.
+  ([par1/stream.rs][par1-stream])
+
+  *Assessment.* Worth revisiting in step 5b (selection-aware decode) if full-page
+  decompression shows up on selective filters. Requires resumable codec state
+  (straightforward for Zstd; needs custom or streaming decoders for Snappy/LZ4,
+  and interacts with page CRC verification if checksums are checked up front).
+
 ### 6.2 Predicates on encoded values
 
 - **Evaluate a predicate inside the decode loop, straight into a bitmap.**
@@ -1075,6 +1089,22 @@ and for the deferred skip work.
   must stay linear in the number of leaves. The wide-schema benchmarks are
   where it would show.
 
+- **Untrusted-input amplification bounds on page indexes and schema paths.**
+  `par1` rejects overlapping page-index byte ranges in a file so each byte is
+  decoded at most once, and bounds schema leaf path expansion relative to
+  footer size (64× cap). ([par1/metadata/read/mod.rs][par1-meta-read])
+
+  *Assessment.* Good safety check to include when building page-index decoding
+  (step 5a) alongside `parkay`'s existing `Limits`.
+
+- **Opt-in `parquet`-crate compatibility bridge (`par1-compat`).** `par1`
+  provides a feature-gated bidirectional type bridge to `arrow-rs`'s `parquet`
+  crate so existing callers can adopt it incrementally without rewriting
+  metadata/properties plumbing. ([par1][par1-repo])
+
+  *Assessment.* Useful adoption pattern to keep in mind for step 6/10 (Arrow
+  and DataFusion integrations) without leaking `parquet` types into core.
+
 ---
 
 ## Tier 9. Writer (step 11)
@@ -1193,6 +1223,9 @@ and for the deferred skip work.
 [doris-kernels]: https://github.com/apache/doris/blob/f6b5f3da1649d46cf7e24a2d020bbd6e64f04354/be/src/util/simd/parquet_kernels.cpp
 [doris-scan]: https://github.com/apache/doris/blob/f6b5f3da1649d46cf7e24a2d020bbd6e64f04354/be/src/format_v2/parquet/parquet_scan.cpp
 [doris-selvec]: https://github.com/apache/doris/blob/f6b5f3da1649d46cf7e24a2d020bbd6e64f04354/be/src/format_v2/parquet/selection_vector.h
+[par1-repo]: https://github.com/yshcz/par1
+[par1-stream]: https://github.com/yshcz/par1/blob/main/crates/par1-compress/src/decompress/stream.rs
+[par1-meta-read]: https://github.com/yshcz/par1/blob/main/crates/par1-format/src/metadata/read/mod.rs
 [polars-binview]: https://github.com/pola-rs/polars/blob/7ff0ffa2840489623c98a3d119d018543cd4b1a3/crates/polars-parquet/src/arrow/read/deserialize/binview/mod.rs
 [polars-bp-decode]: https://github.com/pola-rs/polars/blob/7ff0ffa2840489623c98a3d119d018543cd4b1a3/crates/polars-parquet/src/parquet/encoding/bitpacked/decode.rs
 [polars-comp]: https://github.com/pola-rs/polars/blob/7ff0ffa2840489623c98a3d119d018543cd4b1a3/crates/polars-parquet/src/parquet/compression.rs

@@ -14,10 +14,9 @@
 //! [`Cut`] ends a block early at a budget, and [`walk_levels`] ties them together over a
 //! run of entries, called from [`super::levels::PageLevels::decode_repeated`].
 
+use super::levels::{ByteRunStream, check_level, check_levels};
 use super::output::{AncestorBuffer, AncestorOutput};
-use crate::encoding::rle::{
-    BitPackedMsb, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, compact_plane,
-};
+use crate::encoding::rle::{BitRleDecoder, ByteRun, ByteRunSink, compact_plane};
 use crate::errors::RleError;
 use crate::primitives::{bytes_ge_mask_64, compress_bits, select_bit, write_word_bits};
 
@@ -305,18 +304,6 @@ impl LevelBlock {
     }
 }
 
-/// Returns an error for the first level above `level_max`, or none.
-#[inline]
-fn check_level(level: u8, level_max: u8) -> Result<(), RleError> {
-    if level > level_max {
-        return Err(RleError::ValueOutOfRange {
-            value: u32::from(level),
-            max: u32::from(level_max),
-        });
-    }
-    Ok(())
-}
-
 /// Fills a [`LevelBlock`] from the [`ByteRun`]s of a decoder's walk, checking every level.
 struct BlockSink<'a> {
     block: &'a mut LevelBlock,
@@ -350,8 +337,7 @@ impl ByteRunSink for BlockSink<'_> {
                 self.block.push_bit_pair(bit0, bit1, count);
             }
             ByteRun::Symbols(levels) => {
-                // The maximum folded first, so the loop vectorizes and branches once.
-                check_level(levels.iter().copied().fold(0, u8::max), self.level_max)?;
+                check_levels(levels, self.level_max)?;
                 self.block.push_symbols(levels);
             }
         }
@@ -378,7 +364,7 @@ pub(super) trait LevelSource: Copy {
     ) -> Result<(), RleError>;
 }
 
-impl LevelSource for ByteRleDecoder {
+impl<T: ByteRunStream> LevelSource for T {
     #[inline]
     fn fill_block(
         &mut self,
@@ -389,21 +375,7 @@ impl LevelSource for ByteRleDecoder {
     ) -> Result<(), RleError> {
         debug_assert!(count <= BLOCK_ENTRY_COUNT_MAX);
         block.clear();
-        self.walk_runs(input, count, &mut BlockSink { block, level_max })
-    }
-}
-
-impl LevelSource for BitPackedMsb {
-    fn fill_block(
-        &mut self,
-        input: &[u8],
-        count: u32,
-        level_max: u8,
-        block: &mut LevelBlock,
-    ) -> Result<(), RleError> {
-        debug_assert!(count <= BLOCK_ENTRY_COUNT_MAX);
-        block.clear();
-        self.walk_runs(input, count, &mut BlockSink { block, level_max })
+        self.walk(input, count, &mut BlockSink { block, level_max })
     }
 }
 
@@ -1151,8 +1123,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::encoding::rle::bit_width_for_max;
     use crate::encoding::rle::tests::{GeneralTestRun, pack_msb_u8, serialize_general_runs};
+    use crate::encoding::rle::{BitPackedMsb, ByteRleDecoder, bit_width_for_max};
 
     /// A leaf's schema as levels: `D_j` for each depth `j` in `0..=R`, and the maximum
     /// definition level.
@@ -1660,309 +1632,11 @@ mod tests {
         }
     }
 
-    /// The buffers of a worked example's `R = 1` schema with an optional list: the list's
-    /// validity, its offsets, and the leaf's validity.
-    fn list_buffers(schema: &Schema) -> Vec<(SlotLevel, SlotBufferKind, u32)> {
-        vec![
-            (schema.slot(0), SlotBufferKind::Validity { threshold: 1 }, 0),
-            (
-                schema.slot(0),
-                SlotBufferKind::Offsets {
-                    child: schema.slot(1),
-                },
-                0,
-            ),
-            (
-                schema.slot(1),
-                SlotBufferKind::Validity {
-                    threshold: schema.definition_level_max,
-                },
-                0,
-            ),
-        ]
-    }
-
-    fn unlimited() -> CallBudget {
-        CallBudget {
-            row_start_count: u32::MAX,
-            leaf_slot_count: u32::MAX,
-            extra_slots: u64::MAX,
-        }
-    }
-
     const STREAM_FORMS: [StreamForm; 2] = [StreamForm::Hybrid, StreamForm::BitPacked];
 
     /// The worked example: `optional group a (LIST) { repeated group list { optional
     /// int32 element } }`, rows `[1, null]`, `null`, `[]`, `[2]`.
     const EXAMPLE_LEVELS: [(u8, u8); 5] = [(0, 3), (1, 2), (0, 0), (0, 1), (0, 3)];
-
-    /// Walks the worked example once in every stream form, unlimited, returning what
-    /// the walk wrote: progress, list validity, offsets, leaf validity.
-    fn walk_example<Repetition: TestSource, Definition: TestSource>(
-        repetition_form: StreamForm,
-        definition_form: StreamForm,
-    ) -> (WalkProgress, u8, [u32; 5], u8, [SlotCounts; 3]) {
-        let schema = Schema::new(&[true], true);
-        let repetition: Vec<u8> = EXAMPLE_LEVELS.iter().map(|entry| entry.0).collect();
-        let definition: Vec<u8> = EXAMPLE_LEVELS.iter().map(|entry| entry.1).collect();
-        let repetition_input = encode(&repetition, 1, repetition_form, false);
-        let definition_input = encode(&definition, 2, definition_form, false);
-        let mut streams = LevelStreams {
-            repetition: LevelStream {
-                decoder: Repetition::open(&repetition_input, 5, 1),
-                input: &repetition_input[..],
-            },
-            definition: LevelStream {
-                decoder: Definition::open(&definition_input, 5, 2),
-                input: &definition_input[..],
-            },
-        };
-        let mut list_validity = [0_u8; 1];
-        let mut offsets = [0_u8; 20];
-        let mut leaf_validity = [0_u8; 1];
-        let mut buffers = [
-            SlotBuffer::validity(schema.slot(0), 1, &mut list_validity, SlotCounts::default()),
-            SlotBuffer::offsets(schema.slot(0), 2, &mut offsets, SlotCounts::default()),
-            SlotBuffer::validity(schema.slot(1), 3, &mut leaf_validity, SlotCounts::default()),
-        ];
-        let budget = WalkBudget {
-            entry_count: 5,
-            row_start_count: u32::MAX,
-            leaf_slot_count: u32::MAX,
-        };
-        let progress = walk_levels(&mut streams, schema.leaf(), budget, &mut buffers).unwrap();
-        let counts = [
-            buffers[0].counts(),
-            buffers[1].counts(),
-            buffers[2].counts(),
-        ];
-        let offsets: [u32; 5] = std::array::from_fn(|index| {
-            u32::from_le_bytes(offsets[index * 4..][..4].try_into().unwrap())
-        });
-        (
-            progress,
-            list_validity[0],
-            offsets,
-            leaf_validity[0],
-            counts,
-        )
-    }
-
-    #[test]
-    fn worked_example_gives_offsets_and_validity_in_every_stream_form() {
-        use StreamForm::{BitPacked, Hybrid};
-        let expected = (
-            WalkProgress {
-                entry_count: 5,
-                row_start_count: 4,
-                leaf_slot_count: 3,
-                value_count: 2,
-                stop: WalkStop::EntriesExhausted,
-            },
-            // List validity 1, 0, 1, 1; offsets 0, 2, 2, 2 and the trailing 3; leaf
-            // validity 1, 0, 1.
-            0b1101,
-            [0, 2, 2, 2, 3],
-            0b101,
-            [
-                SlotCounts {
-                    slot_count: 4,
-                    null_count: 1,
-                    child_count: 0,
-                },
-                SlotCounts {
-                    slot_count: 4,
-                    null_count: 0,
-                    child_count: 3,
-                },
-                SlotCounts {
-                    slot_count: 3,
-                    null_count: 1,
-                    child_count: 0,
-                },
-            ],
-        );
-        assert_eq!(
-            walk_example::<BitRleDecoder, ByteRleDecoder>(Hybrid, Hybrid),
-            expected
-        );
-        assert_eq!(
-            walk_example::<BitPackedMsb, ByteRleDecoder>(BitPacked, Hybrid),
-            expected
-        );
-        assert_eq!(
-            walk_example::<BitRleDecoder, BitPackedMsb>(Hybrid, BitPacked),
-            expected
-        );
-        assert_eq!(
-            walk_example::<BitPackedMsb, BitPackedMsb>(BitPacked, BitPacked),
-            expected
-        );
-    }
-
-    #[test]
-    fn an_empty_walk_takes_nothing_and_writes_the_first_offset() {
-        let schema = Schema::new(&[true], true);
-        let mut streams = LevelStreams {
-            repetition: LevelStream {
-                decoder: BitRleDecoder::new(),
-                input: &[][..],
-            },
-            definition: LevelStream {
-                decoder: ByteRleDecoder::new(2),
-                input: &[][..],
-            },
-        };
-        let mut offsets = [0xFF_u8; 4];
-        let mut buffers = [SlotBuffer::offsets(
-            schema.slot(0),
-            2,
-            &mut offsets,
-            SlotCounts::default(),
-        )];
-        let budget = WalkBudget {
-            entry_count: 0,
-            row_start_count: 0,
-            leaf_slot_count: 0,
-        };
-        let progress = walk_levels(&mut streams, schema.leaf(), budget, &mut buffers).unwrap();
-        assert_eq!(
-            progress,
-            WalkProgress {
-                entry_count: 0,
-                row_start_count: 0,
-                leaf_slot_count: 0,
-                value_count: 0,
-                stop: WalkStop::EntriesExhausted,
-            }
-        );
-        assert_eq!(buffers[0].counts(), SlotCounts::default());
-        assert_eq!(offsets, [0; 4]);
-    }
-
-    #[test]
-    fn one_long_list_writes_one_offset_and_spans_blocks() {
-        // One row of a 200-element list of valid elements: no row start after the first.
-        let schema = Schema::new(&[true], true);
-        let mut levels = vec![(0_u8, 3_u8)];
-        levels.extend(std::iter::repeat_n((1, 3), 199));
-        for repetition_form in STREAM_FORMS {
-            for definition_form in STREAM_FORMS {
-                for packed_only in [false, true] {
-                    run_case(&WalkCase {
-                        buffers: list_buffers(&schema),
-                        schema: schema.clone(),
-                        levels: levels.clone(),
-                        repetition_form,
-                        definition_form,
-                        packed_only,
-                        calls: vec![unlimited()],
-                    });
-                }
-            }
-        }
-        // And by hand: offsets 0 and 200, all from the first block's one parent.
-        let repetition_input = encode_hybrid(
-            &levels.iter().map(|entry| entry.0).collect::<Vec<_>>(),
-            1,
-            false,
-        );
-        let definition_input = encode_hybrid(
-            &levels.iter().map(|entry| entry.1).collect::<Vec<_>>(),
-            2,
-            false,
-        );
-        let mut streams = LevelStreams {
-            repetition: LevelStream {
-                decoder: BitRleDecoder::new(),
-                input: &repetition_input[..],
-            },
-            definition: LevelStream {
-                decoder: ByteRleDecoder::new(2),
-                input: &definition_input[..],
-            },
-        };
-        let mut offsets = [0_u8; 8];
-        let mut buffers = [SlotBuffer::offsets(
-            schema.slot(0),
-            2,
-            &mut offsets,
-            SlotCounts::default(),
-        )];
-        let budget = WalkBudget {
-            entry_count: 200,
-            row_start_count: 1,
-            leaf_slot_count: u32::MAX,
-        };
-        let progress = walk_levels(&mut streams, schema.leaf(), budget, &mut buffers).unwrap();
-        assert_eq!(progress.row_start_count, 1);
-        assert_eq!(progress.leaf_slot_count, 200);
-        assert_eq!(progress.stop, WalkStop::EntriesExhausted);
-        assert_eq!(offsets, [0, 0, 0, 0, 200, 0, 0, 0]);
-    }
-
-    #[test]
-    fn cuts_land_at_entry_zero_mid_block_and_at_a_block_end() {
-        // Flat-looking rows of one valid element each: 128 entries, all row starts.
-        let schema = Schema::new(&[false], false);
-        let levels = vec![(0_u8, 1_u8); 128];
-        let repetition_input = encode_hybrid(&[0; 128], 1, false);
-        let definition_input = encode_hybrid(&[1; 128], 1, false);
-        let walk = |row_start_count: u32, leaf_slot_count: u32| {
-            let mut streams = LevelStreams {
-                repetition: LevelStream {
-                    decoder: BitRleDecoder::new(),
-                    input: &repetition_input[..],
-                },
-                definition: LevelStream {
-                    decoder: BitRleDecoder::new(),
-                    input: &definition_input[..],
-                },
-            };
-            let budget = WalkBudget {
-                entry_count: 128,
-                row_start_count,
-                leaf_slot_count,
-            };
-            let progress = walk_levels(&mut streams, schema.leaf(), budget, &mut []).unwrap();
-            let mut skipped = BitRleDecoder::new();
-            skipped
-                .skip_bits(&repetition_input, progress.entry_count)
-                .unwrap();
-            assert_eq!(streams.repetition.decoder, skipped);
-            (progress.entry_count, progress.stop)
-        };
-        assert_eq!(walk(0, u32::MAX), (0, WalkStop::RowBudget));
-        assert_eq!(walk(u32::MAX, 0), (0, WalkStop::LeafSlotsFull));
-        assert_eq!(walk(37, u32::MAX), (37, WalkStop::RowBudget));
-        assert_eq!(walk(u32::MAX, 100), (100, WalkStop::LeafSlotsFull));
-        // A budget that ends with the first block: the second is cut at its entry 0.
-        assert_eq!(walk(64, u32::MAX), (64, WalkStop::RowBudget));
-        // Rows tie with leaf slots: the row budget names the stop.
-        assert_eq!(walk(64, 64), (64, WalkStop::RowBudget));
-        assert_eq!(walk(u32::MAX, u32::MAX), (128, WalkStop::EntriesExhausted));
-        for row_start_count in [0, 1, 37, 63, 64, 65, 127, 128] {
-            run_case(&WalkCase {
-                schema: schema.clone(),
-                levels: levels.clone(),
-                repetition_form: StreamForm::Hybrid,
-                definition_form: StreamForm::Hybrid,
-                packed_only: false,
-                buffers: vec![(
-                    schema.slot(0),
-                    SlotBufferKind::Offsets {
-                        child: schema.slot(1),
-                    },
-                    0,
-                )],
-                calls: vec![CallBudget {
-                    row_start_count,
-                    leaf_slot_count: u32::MAX,
-                    extra_slots: u64::MAX,
-                }],
-            });
-        }
-    }
 
     #[test]
     fn a_full_buffer_and_the_offset_limit_stop_the_walk() {
@@ -2140,70 +1814,6 @@ mod tests {
         // An empty block answers zero.
         block.clear();
         assert_eq!(block.ge_mask(0), 0);
-    }
-
-    #[test]
-    fn validity_and_offsets_append_at_any_bit_offset() {
-        // Slots 0..64 whole: the valid mask goes in as it is, after 3 bits already held.
-        let mut bitmap = [0b101_u8; 9];
-        let held = SlotCounts {
-            slot_count: 3,
-            ..SlotCounts::default()
-        };
-        let valid = 0x0F0F_0F0F_0F0F_0F0F_u64;
-        let whole = append_validity(
-            &mut bitmap,
-            held,
-            ValidityMasks {
-                slots: u64::MAX,
-                valid,
-            },
-        );
-        assert_eq!(whole.slot_count, 67);
-        assert_eq!(whole.null_count, 32);
-        assert_eq!(bitmap[0], 0b0111_1101);
-        // Slots with holes are packed: slots at 1, 2, 5 of valid bits 0b100100.
-        let counts = append_validity(
-            &mut bitmap,
-            SlotCounts::default(),
-            ValidityMasks {
-                slots: 0b10_0110,
-                valid: 0b10_0100,
-            },
-        );
-        assert_eq!(counts.slot_count, 3);
-        assert_eq!(counts.null_count, 1);
-        assert_eq!(bitmap[0], 0b110);
-        // No slots, nothing written.
-        assert_eq!(
-            append_validity(
-                &mut [],
-                counts,
-                ValidityMasks {
-                    slots: 0,
-                    valid: u64::MAX
-                }
-            ),
-            counts
-        );
-        // Offsets: parents at 0, 3, 4 over children at 1, 2, 4, 5, from 2 children held.
-        let mut offsets = [0_u8; 20];
-        let offset_counts = append_offsets(
-            &mut offsets,
-            SlotCounts {
-                slot_count: 1,
-                child_count: 2,
-                ..SlotCounts::default()
-            },
-            OffsetMasks {
-                parents: 0b1_1001,
-                children: 0b11_0110,
-            },
-        );
-        assert_eq!(offset_counts.slot_count, 4);
-        assert_eq!(offset_counts.child_count, 6);
-        write_trailing_offset(&mut offsets, offset_counts);
-        assert_eq!(read_offsets(&offsets), [0, 2, 4, 4, 6]);
     }
 
     /// Repetition and definition levels: `consistent` ones as a writer stores nested

@@ -11,7 +11,7 @@ use crate::limits::Limits;
 use crate::metadata::schema::Schema;
 use crate::metadata::template::{Templates, chunks_parse};
 use crate::metadata::utils::{Seen, invalid_value, missing_field, offset, read_str, read_u64};
-use crate::thrift::{CompactReader, ElementType, Field, FieldCursor, FieldType};
+use crate::thrift::{CompactReader, ElementType, Field, FieldCursor, FieldType, decode_struct};
 use crate::types::ColumnOrder;
 
 /// What the footer says about one row group as a whole.
@@ -104,7 +104,7 @@ impl<'a> Pass<'a> {
             footer,
             reader: CompactReader::new(footer, 0),
             limits,
-            seen: Seen::new(),
+            seen: Seen::new(Self::STRUCTURE),
             field_count: 0,
             version: 0,
             row_count: 0,
@@ -143,7 +143,7 @@ impl<'a> Pass<'a> {
         // A prefix is recorded only for a footer that begins with its version, field 1,
         // and then its schema, field 2.
         self.reader = CompactReader::new(self.footer, footer_prefix.len());
-        self.seen = Seen::of(&[1, 2]);
+        self.seen = Seen::of(Self::STRUCTURE, &[1, 2]);
         self.field_count = 2;
         self.version = version;
         self.chunk_count = Some(schema.column_count());
@@ -155,28 +155,28 @@ impl<'a> Pass<'a> {
         const STRUCTURE: Structure = Pass::STRUCTURE;
         match (field.id(), field.field_type()) {
             (1, FieldType::I32) => {
-                self.seen.mark(STRUCTURE, 1, &self.reader)?;
+                self.seen.mark(1, &self.reader)?;
                 self.version = self.reader.read_i32()?;
             }
             (2, FieldType::List) => {
-                self.seen.mark(STRUCTURE, 2, &self.reader)?;
+                self.seen.mark(2, &self.reader)?;
                 self.schema_decode()?;
             }
             (3, FieldType::I64) => {
-                self.seen.mark(STRUCTURE, 3, &self.reader)?;
+                self.seen.mark(3, &self.reader)?;
                 self.row_count = read_u64(&mut self.reader, STRUCTURE, 3)?;
             }
             (4, FieldType::List) => {
-                self.seen.mark(STRUCTURE, 4, &self.reader)?;
+                self.seen.mark(4, &self.reader)?;
                 self.row_groups_decode()?;
             }
             (5, FieldType::List) => {
-                self.seen.mark(STRUCTURE, 5, &self.reader)?;
+                self.seen.mark(5, &self.reader)?;
                 self.key_value_metadata = Some(offset(&self.reader));
                 self.reader.skip(ElementType::List)?;
             }
             (6, FieldType::Binary) => {
-                self.seen.mark(STRUCTURE, 6, &self.reader)?;
+                self.seen.mark(6, &self.reader)?;
                 // Note: the writer's name, the column orders, and the key-value pairs
                 // are located here and decoded only when a caller asks, from the footer
                 // bytes the metadata keeps. Nothing on the path to a scan needs them
@@ -188,7 +188,7 @@ impl<'a> Pass<'a> {
                 self.reader.skip(ElementType::Binary)?;
             }
             (7, FieldType::List) => {
-                self.seen.mark(STRUCTURE, 7, &self.reader)?;
+                self.seen.mark(7, &self.reader)?;
                 self.column_orders = Some(offset(&self.reader));
                 self.reader.skip(ElementType::List)?;
             }
@@ -253,28 +253,13 @@ impl<'a> Pass<'a> {
     fn row_group_decode(&mut self, index: u32) -> Result<(), FooterError> {
         const STRUCTURE: Structure = Structure::RowGroup;
         let mut row_group = RowGroup::default();
-        let mut seen = Seen::new();
-        let mut cursor = FieldCursor::default();
-        while let Some(field) = cursor.next(&mut self.reader)? {
-            match (field.id(), field.field_type()) {
-                (1, FieldType::List) => {
-                    seen.mark(STRUCTURE, 1, &self.reader)?;
-                    self.column_chunks_locate(index)?;
-                }
-                (2, FieldType::I64) => {
-                    seen.mark(STRUCTURE, 2, &self.reader)?;
-                    row_group.total_byte_size = read_u64(&mut self.reader, STRUCTURE, 2)?;
-                }
-                (3, FieldType::I64) => {
-                    seen.mark(STRUCTURE, 3, &self.reader)?;
-                    row_group.row_count = read_u64(&mut self.reader, STRUCTURE, 3)?;
-                }
-                (_, field_type) => self.reader.skip_field(field_type)?,
-            }
-        }
-        seen.require(STRUCTURE, 1)?;
-        seen.require(STRUCTURE, 2)?;
-        seen.require(STRUCTURE, 3)?;
+        let mut seen = Seen::new(STRUCTURE);
+        decode_struct!(&mut self.reader, seen, {
+            1: FieldType::List => self.column_chunks_locate(index)?,
+            2: FieldType::I64 => row_group.total_byte_size = read_u64(&mut self.reader, STRUCTURE, 2)?,
+            3: FieldType::I64 => row_group.row_count = read_u64(&mut self.reader, STRUCTURE, 3)?,
+        });
+        seen.require(&[1, 2, 3])?;
         self.row_groups.push(row_group);
         Ok(())
     }
@@ -314,10 +299,7 @@ impl<'a> Pass<'a> {
     /// Checks what can only be checked once the whole footer has been read.
     fn finish(self, schema_shared: Option<&Schema>) -> Result<Footer, FooterError> {
         const STRUCTURE: Structure = Pass::STRUCTURE;
-        self.seen.require(STRUCTURE, 1)?;
-        self.seen.require(STRUCTURE, 2)?;
-        self.seen.require(STRUCTURE, 3)?;
-        self.seen.require(STRUCTURE, 4)?;
+        self.seen.require(&[1, 2, 3, 4])?;
         let column_count = match (&self.schema, schema_shared) {
             (Some(schema), _) => schema.column_count(),
             (None, Some(schema)) => {
