@@ -47,7 +47,7 @@ Ranked by **Impact-to-Effort** (highest leverage first):
 | 15 | **Done** | **Flow (Repeated)** | Redundant Passes | Per-64-entry `BitCursor` churn & duplicate `ge_mask`/`slots` computation in `walk_levels_with`, missing bulk-run paths in `walk_levels_with`/`skip_rows`, and per-parent bounds checks in `append_offsets` | **M** | **M** | `src/column/repeated.rs:484-576, 1033-1114`, `src/column/levels.rs:150-183` |
 | 16 | **Done** | **Systemic** | ABI & Boundary Overhead | Redundant `ValidityMissing` checks thread 32+ byte `ReadError` & `page_offset: u64` through hot inner decode calls (`#[inline(never)] decode_nested`, `ReadyPage::decode_*`); per-run `assert!`s in dict byte arrays | **M** | **M** | `src/column/levels.rs:327-359, 792-803`, `src/column/page/mod.rs:87-169`, `src/column/layout/dictionary.rs:633-650` |
 | 17 | **Done** | **Flow (Values)** | Redundant Work | Repeated runtime integer divisions per RLE run/block in `FixedGatherWidth` + missing `W = 2` specialization; per-vector/block stack re-zeroing in `AlpDecoder::decode_range` & delta decimals | **L–M** | **L** | `src/column/layout/dictionary.rs:271-294, 497-521, 725-731`, `src/encoding/alp.rs:874`, `src/column/layout/convert.rs:226, 319` |
-| 18 | **Partial** | **Flow (Metadata & Primitives)** | Allocations / Code Size | `Templates` leaves `Marks` at capacity 0 on RG 0; `column_orders` pays `2 × column_count` recursive `skip_struct` calls on `open`; 103 monomorphized `unpack_groups_*` loops in `bitpack.rs` *(Remaining: benchmark & evaluate removing `unpack_groups_widened`)* | **L–M** | **L–M** | `src/metadata/template/mod.rs:182-196`, `src/metadata/wire/file_metadata.rs:190-194`, `src/primitives/bitpack.rs:17-347` |
+| 18 | **Done** | **Flow (Metadata & Primitives)** | Allocations / Code Size | `Templates` leaves `Marks` at capacity 0 on RG 0; `column_orders` pays `2 × column_count` recursive `skip_struct` calls on `open`; 103 monomorphized `unpack_groups_*` loops in `bitpack.rs` *(A/B bench proved `unpack_groups_widened` must be retained: staging was 17–49% slower)* | **L–M** | **L–M** | `src/metadata/template/mod.rs:182-196`, `src/metadata/wire/file_metadata.rs:190-194`, `src/primitives/bitpack.rs:17-347` |
 
 ---
 
@@ -300,7 +300,7 @@ Ranked by **Impact-to-Effort** (highest leverage first):
 
 ---
 
-#### [PARTIAL] Finding #18 (Metadata & Primitives): Unreserved `Marks` on RG 0, Recursive `column_orders` Skip & `bitpack.rs` Monomorphization Bloat
+#### [DONE] Finding #18 (Metadata & Primitives): Unreserved `Marks` on RG 0, Recursive `column_orders` Skip & `bitpack.rs` Monomorphization Bloat
 - **Category:** Allocations / Code Size *(Tracks 1, 6)*
 - **Evidence & Call Chain:**
   - `Templates::new` (`src/metadata/template/mod.rs:182-196`) leaves `marks.mask` and `marks.binaries` at capacity 0 despite reserving `self.columns` on RG 0 (`mod.rs:255-260`), causing ~15–20 geometric reallocations on wide multi-RG tables.
@@ -336,6 +336,6 @@ Ranked by **Impact-to-Effort** (highest leverage first):
   - [x] Bulk repeated-run fast path inside `walk_levels_with` (`src/column/repeated.rs`) when both rep and def streams are in long repeated runs.
 - [x] **Finding #12 & #13** (`metadata/`): Strip dead schema prefix from `Metadata::footer`, promote matching `alternate` templates in `Run::pass`, and drive `stepped_end` over `template.variables()`.
 - [x] **Finding #14 & #16** (`convert.rs`, `levels.rs`, `page/mod.rs`): Fused/SIMD `BYTE_STREAM_SPLIT` decimals + hoisted fixed-width `convert_decimals`; narrow inner decode error types (`RleError`/`PageReadError`) to stop threading `ReadError` + `page_offset: u64` through hot inner functions.
-- [ ] **Finding #18** (`metadata/`, `primitives/bitpack.rs`):
+- [x] **Finding #18** (`metadata/`, `primitives/bitpack.rs`):
   - [x] Pre-reserve `Marks` on RG 0, canonical `column_orders` fast-skip, and unify `extract_lane`/`extract_lane_u64`.
-  - [ ] Benchmark `delta_i64` / `alp_f64` to evaluate replacing `unpack_groups_widened::<1..=32>` with `[u32; 64]` staging through `unpack_groups_u32`.
+  - [x] Benchmarked `[u32; 128]` staging vs `unpack_groups_widened::<1..=32>` (`audit-fix-18-bitpack` against `66664ef`, 6 paired rounds, scan drift ≤ 0.3%): **0 faster, 14 slower** (`double_alp/read` +45.1%, `double_alp_exceptions/read` +39.8%, `int64_delta_sorted/read` +49.1%, `int64_delta_nullable_half/read` +18.8%). Reverted staging and retained `unpack_groups_widened`.
