@@ -47,7 +47,7 @@ pub(in crate::column) enum PageEncoding {
 /// they are stored, is [`PendingPage::definition_levels`] and
 /// [`PendingPage::repetition_levels`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::column) enum PageFormat {
+pub(super) enum PageFormat {
     /// A V1 data page or a dictionary page: the body is compressed as one block, any
     /// levels inside it ahead of the values.
     V1,
@@ -246,9 +246,6 @@ fn parse_v2_levels(
     }
 }
 
-/// How the page whose header, at file offset `offset`, gives `encoding` for its values is
-/// decoded in a chunk of `plan`, and what it decodes to.
-///
 /// `DELTA_BYTE_ARRAY` is allowed for `BYTE_ARRAY` and `FIXED_LEN_BYTE_ARRAY` (as stored
 /// or decimal). Fixed-width values as stored are the one form other types share.
 const fn delta_byte_array_encoding(plan: ChunkPlan) -> Option<PageEncoding> {

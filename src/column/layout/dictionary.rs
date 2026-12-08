@@ -1291,28 +1291,6 @@ fn fill_repeated_byte_array(entry: &[u8], output: ByteArrayOutput<'_>) -> ByteAr
     }
 }
 
-/// Repeats the single `BYTE_ARRAY` dictionary entry at `index` once per offset slot in
-/// `output`, stopping cleanly if `output.values` fills up.
-///
-/// # Panics
-///
-/// Panics if `dict_entries.len()` is not a power of two or if `output` fails
-/// `byte_array_output_value_count` invariants (including `base_offset + values.len() <= i32::MAX`).
-#[cfg(test)]
-#[must_use]
-fn gather_byte_arrays_repeated(
-    dict_values: &[u8],
-    dict_entries: &[[u32; 2]],
-    index: u32,
-    output: ByteArrayOutput<'_>,
-) -> ByteArrayGatherResult {
-    assert!(dict_entries.len().is_power_of_two());
-    let [start_u32, len_u32] = dict_entries[(index as usize) & (dict_entries.len() - 1)];
-    let start = start_u32 as usize;
-    let entry = &dict_values[start..start + len_u32 as usize];
-    fill_repeated_byte_array(entry, output)
-}
-
 /// Gathers `BYTE_ARRAY` strings for validated `indices` from power-of-two fixed 32-byte
 /// slots (`short_slots`) and lengths (`short_lens`, each `<= 32`) into `output`,
 /// eliminating the `[start, len]` indirection and per-entry length branch of
@@ -1562,10 +1540,8 @@ mod tests {
         // Repeated gather hitting OutputFull.
         let mut rep_values = vec![0_u8; 12];
         let mut rep_offsets = vec![0_u8; 4 * 4];
-        let rep = gather_byte_arrays_repeated(
-            &values,
-            &entries,
-            1,
+        let rep = fill_repeated_byte_array(
+            b"alpha",
             ByteArrayOutput {
                 values: &mut rep_values,
                 offsets: &mut rep_offsets,

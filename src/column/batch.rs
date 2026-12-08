@@ -209,8 +209,8 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         }
     }
 
-    /// Checks that every slot-indexed offsets buffer (including the leaf's for variable
-    /// strings) has at least 4 bytes for its trailing/leading `0` offset before stepping.
+    /// Checks that every ancestor offsets buffer has at least 4 bytes for its trailing
+    /// offset before stepping.
     pub(super) fn check_slot_offsets_room(&self, entries_left: u32) -> Option<Stopped> {
         for (index, ancestor) in self.ancestors.iter().enumerate() {
             if ancestor.kind == AncestorBuffer::Offsets

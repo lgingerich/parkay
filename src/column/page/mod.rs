@@ -15,7 +15,7 @@ mod prepare;
 mod values;
 
 pub(super) use header::{PageEncoding, ParsedHeader, parse_page_header};
-pub(super) use prepare::{PendingPage, StoredBody};
+pub(super) use prepare::StoredBody;
 pub(super) use values::{DeltaByteArrayState, ValuesBuffers};
 
 use super::chunk::{ChunkPlan, ValuesLayout};
@@ -28,7 +28,7 @@ use crate::errors::{PageReadError, ReadError};
 use crate::page::{Codecs, LevelsEncoding, PageLayout};
 use crate::primitives::BitMaskSlice;
 use header::PageFormat;
-use prepare::Prepared;
+use prepare::{PendingPage, Prepared};
 use values::ValuesState;
 
 /// The reader's reusable buffers borrowed once per call for preparing and decoding pages.
@@ -62,7 +62,7 @@ pub(super) struct RepeatedStep {
 
 /// Where a prepared page's body sections live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BodyStorage {
+enum BodyStorage {
     /// Both levels and values are read straight from the caller's stored bytes.
     Stored,
     /// The whole body (a compressed V1 page, or a compressed V2 page with no stored
@@ -495,7 +495,7 @@ pub(super) struct ActivePage {
     entry_count: u32,
     /// Entries not yet read or skipped (`1..=entry_count` between calls).
     entry_count_left: u32,
-    /// Entries skipped that `ready`'s cursors have not been moved past yet.
+    /// Entries skipped that `state`'s cursors have not been moved past yet.
     ///
     /// A skip only counts. The page is prepared, and its cursors catch up, when a read
     /// next needs it, so a page that is skipped through in pieces is never fetched,
@@ -520,8 +520,7 @@ pub(super) struct ActivePage {
 // repetition levels' section in `PageLayout`, which took it to 192 bytes, and their
 // decoder in `ReadyPage`, which takes it to 208. Growing a page start by those 24 bytes
 // measured as noise on every regression entry, `int32_small_pages` included ("Decision
-// 4" in `docs/subsystems/columns.md`). The bound is the size now, and moves to 208 with
-// the decoder.
+// 4" in `docs/subsystems/columns.md`).
 const _: () = assert!(size_of::<ActivePage>() <= 208);
 
 impl ActivePage {
@@ -600,6 +599,7 @@ impl ActivePage {
     /// anything by it.
     ///
     /// Returns `Ok(Some(stop))` when `bytes` does not hold the page's body.
+    #[inline]
     fn prepare(
         &mut self,
         bytes: ChunkBytes<'_>,
@@ -639,17 +639,8 @@ impl ActivePage {
         Result<(&'s mut ReadyPage, BodySlices<'b>, &'b mut ValuesBuffers<'c>), Stopped>,
         ReadError,
     > {
-        if !matches!(self.state, PageState::Ready(_)) {
-            let Some(mut ready) =
-                self.pending
-                    .prepare_ready(bytes, self.entry_count, plan, buffers)?
-            else {
-                return Ok(Err(self.pending.body.missing_bytes()));
-            };
-            if let PageState::V2RepetitionOnly(rep_levels) = self.state {
-                ready.repetition_levels = rep_levels;
-            }
-            self.state = PageState::Ready(ready);
+        if let Some(stop) = self.prepare(bytes, plan, buffers)? {
+            return Ok(Err(stop));
         }
         let PageState::Ready(ready) = &mut self.state else {
             return Ok(Err(self.pending.body.missing_bytes()));
@@ -848,7 +839,6 @@ impl ActivePage {
                     rep_encoding,
                     plan,
                     row_start_budget,
-                    must_start_row,
                 ),
             (
                 PageState::V2RepetitionOnly(rep_levels),
@@ -861,7 +851,6 @@ impl ActivePage {
                 rep_encoding,
                 plan,
                 row_start_budget,
-                must_start_row,
             ),
             _ => {
                 let page_offset = self.pending.body.page_offset;
@@ -900,10 +889,6 @@ impl ActivePage {
     /// Walks only the uncompressed repetition levels of an unprepared V2 repeated page
     /// directly from stored `bytes`, without verifying CRC, decompressing values, or
     /// touching `scratch` or `codecs`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal V2 lazy skip passing state, bytes, framing sizes, plan, and budget"
-    )]
     fn skip_v2_repetition_only(
         &mut self,
         existing: Option<RepetitionLevels>,
@@ -912,7 +897,6 @@ impl ActivePage {
         rep_encoding: LevelsEncoding,
         plan: ChunkPlan,
         row_start_budget: u32,
-        must_start_row: bool,
     ) -> Result<Result<(u32, u32, bool), Stopped>, ReadError> {
         let body_offset = self.pending.body.offset;
         let Some(rep_bytes) = bytes.from(body_offset).get(..rep_size as usize) else {
@@ -924,14 +908,6 @@ impl ActivePage {
         let page_offset = self.pending.body.page_offset;
         let at_page = |source| ReadError::page(page_offset, source);
         let mut rep_levels = if let Some(repetition) = existing {
-            if must_start_row
-                && self.entry_count_left < self.entry_count
-                && !repetition
-                    .next_level_is_zero(rep_bytes, plan.repetition_level_max)
-                    .map_err(at_page)?
-            {
-                return Err(at_page(PageReadError::LevelsInvalid));
-            }
             repetition
         } else {
             let repetition = RepetitionLevels::new(
@@ -1075,8 +1051,8 @@ pub(super) enum DictionaryState {
     /// data page, and `read_dictionary` reads its entries out, as a required PLAIN page,
     /// across calls.
     Pending(ActivePage),
-    /// The dictionary is loaded into `ColumnReader::dictionary`, or in dictionary-codes
-    /// mode was read out by `read_dictionary`.
+    /// The dictionary is loaded into `ColumnReader::storage.dictionary`, or in
+    /// dictionary-codes mode was read out by `read_dictionary`.
     Ready { entry_count: u32 },
 }
 

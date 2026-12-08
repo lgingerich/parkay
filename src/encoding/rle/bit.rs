@@ -77,20 +77,6 @@ impl BitRleDecoder {
         self.run_remaining -= count;
     }
 
-    /// Reads up to the first run with values left and returns its `(value, count)` if it
-    /// repeats one bit, so a caller can tell a page whose first run covers it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RleError`] if the run header is malformed or truncated, or its repeated
-    /// value is above `1`.
-    pub(crate) fn first_repeated_run(
-        &mut self,
-        input: &[u8],
-    ) -> Result<Option<(bool, u32)>, RleError> {
-        self.peek_repeated_run(input)
-    }
-
     /// The bytes of `input` up to the end of the run the decoder is in: past every run
     /// read, and the bits of the current bit-packed run, its values read or not. A run of
     /// `count` bit-packed values covers `count / 8` bytes, its last group padded.

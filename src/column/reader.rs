@@ -498,7 +498,7 @@ impl ColumnReader {
 
     /// Passes over up to `row_count` rows without decoding them.
     ///
-    /// For a column without repetition, which is every column Parkay reads now, a skip
+    /// For a column without repetition, a skip
     /// reads page headers and nothing else: no page body is fetched, checksummed, or
     /// decompressed, the dictionary page is passed over, and `codecs` is not touched, so
     /// `bytes` need only hold the headers. Rows skipped partway into a page are counted,

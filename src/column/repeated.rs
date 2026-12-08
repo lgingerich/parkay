@@ -25,10 +25,10 @@ use crate::primitives::{
 };
 
 /// Entries in a full block: one bit each in a `u64` mask.
-pub(super) const BLOCK_ENTRY_COUNT_MAX: u32 = 64;
+const BLOCK_ENTRY_COUNT_MAX: u32 = 64;
 
 /// The largest offset a 32-bit Arrow offsets buffer holds.
-pub(super) const OFFSET_MAX: u32 = i32::MAX.cast_unsigned();
+const OFFSET_MAX: u32 = i32::MAX.cast_unsigned();
 
 /// The low `count` (`0..=64`) bits set: the entries of a block below entry `count`.
 #[inline]
@@ -77,7 +77,7 @@ impl Default for LevelBlock {
 
 impl LevelBlock {
     /// Entries in the block (`0..=64`).
-    pub(super) const fn count(&self) -> u32 {
+    const fn count(&self) -> u32 {
         self.count
     }
 
@@ -502,21 +502,21 @@ pub(super) struct SlotLevel {
 impl SlotLevel {
     /// Whether an entry with `(repetition, definition)` opens a slot at this level.
     #[inline]
-    pub(super) const fn opens(self, repetition: u8, definition: u8) -> bool {
+    const fn opens(self, repetition: u8, definition: u8) -> bool {
         repetition <= self.depth && definition >= self.definition_level
     }
 }
 
 /// The repetition and definition levels of the same entries.
 #[derive(Debug, Clone, Default)]
-pub(super) struct LevelBlocks {
-    pub(super) repetition: LevelBlock,
-    pub(super) definition: LevelBlock,
+struct LevelBlocks {
+    repetition: LevelBlock,
+    definition: LevelBlock,
 }
 
 impl LevelBlocks {
     /// Entries in the blocks.
-    pub(super) fn count(&self) -> u32 {
+    fn count(&self) -> u32 {
         debug_assert_eq!(self.repetition.count(), self.definition.count());
         self.repetition.count()
     }
@@ -524,7 +524,7 @@ impl LevelBlocks {
     /// The entries that start a new element at `depth` or above: repetition level
     /// `<= depth`. At depth 0 these are the row starts.
     #[inline]
-    pub(super) fn starts(&self, depth: u8) -> u64 {
+    fn starts(&self, depth: u8) -> u64 {
         match depth.checked_add(1) {
             Some(threshold) => !self.repetition.ge_mask(threshold) & below(self.count()),
             // Every level is at most 255: every entry starts one.
@@ -540,7 +540,7 @@ impl LevelBlocks {
     /// with monotonic offsets. Rejecting it would need a bit a depth carried across
     /// blocks, whether the last entry left that depth's list open.
     #[inline]
-    pub(super) fn slots(&self, slot: SlotLevel) -> u64 {
+    fn slots(&self, slot: SlotLevel) -> u64 {
         self.starts(slot.depth) & self.definition.ge_mask(slot.definition_level)
     }
 }
@@ -552,22 +552,22 @@ impl LevelBlocks {
     clippy::struct_field_names,
     reason = "every field counts something, and the qualifier goes last in a name"
 )]
-pub(super) struct SlotCounts {
+struct SlotCounts {
     /// Slots written: bits of a validity bitmap, or offsets before the trailing one.
-    pub(super) slot_count: u32,
+    slot_count: u32,
     /// Null slots written to a validity bitmap.
-    pub(super) null_count: u32,
+    null_count: u32,
     /// Child slots counted by an offsets buffer: its trailing offset.
-    pub(super) child_count: u32,
+    child_count: u32,
 }
 
 /// One block's masks for a validity bitmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ValidityMasks {
+struct ValidityMasks {
     /// The entries that open a slot at the bitmap's depth.
-    pub(super) slots: u64,
+    slots: u64,
     /// The entries valid for the bitmap's node: definition level `>=` its threshold.
-    pub(super) valid: u64,
+    valid: u64,
 }
 
 /// Packs the validity bits at the set positions of `masks.slots` into the low
@@ -589,11 +589,7 @@ fn pack_validity_bits(masks: ValidityMasks) -> u64 {
 ///
 /// `bitmap` must hold `counts.slot_count + masks.slots.count_ones()` bits.
 #[inline]
-pub(super) fn append_validity(
-    bitmap: &mut [u8],
-    counts: SlotCounts,
-    masks: ValidityMasks,
-) -> SlotCounts {
+fn append_validity(bitmap: &mut [u8], counts: SlotCounts, masks: ValidityMasks) -> SlotCounts {
     let slot_count = masks.slots.count_ones();
     if slot_count == 0 {
         return counts;
@@ -631,11 +627,11 @@ fn append_validity_cursor(
 
 /// One block's masks for an offsets buffer of a repeated node at depth `k`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct OffsetMasks {
+struct OffsetMasks {
     /// The entries that open a slot at depth `k - 1`: one offset each.
-    pub(super) parents: u64,
+    parents: u64,
     /// The entries that open a slot at depth `k`: the elements counted.
-    pub(super) children: u64,
+    children: u64,
 }
 
 /// Writes offset `index` of `offsets` as 32-bit little endian.
@@ -655,11 +651,7 @@ fn write_offset(offsets: &mut [u8], index: usize, offset: u32) {
 /// masks.parents.count_ones()` offsets, and the children must keep `child_count` at most
 /// [`OFFSET_MAX`].
 #[inline]
-pub(super) fn append_offsets(
-    offsets: &mut [u8],
-    counts: SlotCounts,
-    masks: OffsetMasks,
-) -> SlotCounts {
+fn append_offsets(offsets: &mut [u8], counts: SlotCounts, masks: OffsetMasks) -> SlotCounts {
     let parent_count = masks.parents.count_ones();
     let child_count = masks.children.count_ones();
     if parent_count == 0 {
@@ -718,7 +710,7 @@ pub(super) fn append_offsets(
 /// Writes the offset after the last parent slot of `counts`: the child slots so far.
 /// `offsets` must hold `counts.slot_count + 1` offsets.
 #[inline]
-pub(super) fn write_trailing_offset(offsets: &mut [u8], counts: SlotCounts) {
+fn write_trailing_offset(offsets: &mut [u8], counts: SlotCounts) {
     write_offset(offsets, counts.slot_count as usize, counts.child_count);
 }
 
@@ -740,21 +732,21 @@ pub(super) enum WalkStop {
 
 /// One limit on a block: one item for each set bit of `slots`, and room for `room` more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CutLimit {
-    pub(super) slots: u64,
-    pub(super) room: u32,
+struct CutLimit {
+    slots: u64,
+    room: u32,
 }
 
 /// Where a block ends: its entries, cut before the first entry that does not fit a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Cut {
+struct Cut {
     entry_count: u32,
     stop: Option<WalkStop>,
 }
 
 impl Cut {
     /// A block of `entry_count` (`<= 64`) entries, none cut yet.
-    pub(super) const fn new(entry_count: u32) -> Self {
+    const fn new(entry_count: u32) -> Self {
         debug_assert!(entry_count <= BLOCK_ENTRY_COUNT_MAX);
         Self {
             entry_count,
@@ -763,19 +755,19 @@ impl Cut {
     }
 
     /// The entries kept: every bit at and above this is masked off.
-    pub(super) const fn entry_count(&self) -> u32 {
+    const fn entry_count(&self) -> u32 {
         self.entry_count
     }
 
     /// Why the block was cut, if it was.
-    pub(super) const fn stop(&self) -> Option<WalkStop> {
+    const fn stop(&self) -> Option<WalkStop> {
         self.stop
     }
 
     /// Cuts before the entry whose item does not fit `limit`, if that is before the cut
     /// so far. A limit applied earlier wins a tie: it names the stop.
     #[inline]
-    pub(super) fn limit(&mut self, limit: CutLimit, stop: WalkStop) {
+    fn limit(&mut self, limit: CutLimit, stop: WalkStop) {
         let position = select_bit(limit.slots, limit.room);
         if position < self.entry_count {
             self.entry_count = position;
@@ -1037,23 +1029,6 @@ impl AncestorOutput<'_> {
     }
 }
 
-/// Walks both level streams in blocks of up to 64 entries, writing every buffer of
-/// `buffers` for the entries it takes, until the budget's entries are taken or a limit
-/// stops it: the row budget, the leaf slots' room, or a buffer's room.
-///
-/// A block cut short puts both decoders back to the block's start and moves them to the
-/// cut, so they stand at the first entry not taken. Each offsets buffer's trailing offset
-/// is written at the end.
-#[cfg(test)]
-pub(super) fn walk_levels<Repetition: LevelSource, Definition: LevelSource>(
-    streams: &mut LevelStreams<'_, Repetition, Definition>,
-    leaf: LeafLevels,
-    budget: WalkBudget,
-    buffers: &mut [AncestorOutput<'_>],
-) -> Result<WalkProgress, RleError> {
-    walk_levels_with(streams, leaf, budget, None, buffers)
-}
-
 /// Persistent [`BitCursor`]s held across a [`walk_levels_with`] call for the optional leaf
 /// validity bitmap and up to [`INLINE_ANCESTOR_CURSORS`] validity ancestor buffers.
 struct ValidityCursors {
@@ -1167,9 +1142,9 @@ impl ValidityCursors {
     }
 }
 
-/// Core block walk shared by [`walk_levels`] and the column reader's repeated step:
-/// writes optional `leaf_validity` (already bounded by `budget.leaf_slot_count`) and
-/// every buffer in `buffers`.
+/// Walks both level streams in blocks of up to 64 entries (or bulk repeated runs),
+/// writing optional `leaf_validity` (already bounded by `budget.leaf_slot_count`) and
+/// every buffer in `buffers` until the budget's entries are taken or a limit stops it.
 pub(super) fn walk_levels_with<Repetition: LevelSource, Definition: LevelSource>(
     streams: &mut LevelStreams<'_, Repetition, Definition>,
     leaf: LeafLevels,
@@ -1466,6 +1441,16 @@ mod tests {
     use super::*;
     use crate::encoding::rle::tests::{GeneralTestRun, pack_msb_u8, serialize_general_runs};
     use crate::encoding::rle::{BitPackedMsb, ByteRleDecoder, bit_width_for_max};
+
+    /// Test wrapper over [`walk_levels_with`] without a separate leaf-validity bitmap.
+    fn walk_levels<Repetition: LevelSource, Definition: LevelSource>(
+        streams: &mut LevelStreams<'_, Repetition, Definition>,
+        leaf: LeafLevels,
+        budget: WalkBudget,
+        buffers: &mut [AncestorOutput<'_>],
+    ) -> Result<WalkProgress, RleError> {
+        walk_levels_with(streams, leaf, budget, None, buffers)
+    }
 
     /// A leaf's schema as levels: `D_j` for each depth `j` in `0..=R`, and the maximum
     /// definition level.
@@ -2178,7 +2163,8 @@ mod tests {
         assert_eq!(block.ge_mask(0), below(40));
         assert_eq!(block.ge_mask(2), below(40));
         assert_eq!(block.ge_mask(3), 0);
-        // The same level again stays one repeated level; another moves it to bytes.
+        // The same level again stays one repeated level; another level `<= 3` moves it
+        // to `BitPlanes2`.
         block.push_repeated(2, 4);
         assert_eq!(block.form, LevelForm::Repeated(2));
         block.push_repeated(1, 4);

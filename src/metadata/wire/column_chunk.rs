@@ -120,7 +120,9 @@ fn column_metadata_decode(
                 seen.mark(2, reader)?;
                 location.encodings = encodings_decode(reader)?;
                 // A chunk without dictionary encodings has no dictionary page, so stop
-                // waiting for the optional `dictionary_page_offset` (field 11).
+                // waiting for the optional `dictionary_page_offset` (field 11). (Ceiling:
+                // a writer that emits a `PLAIN` dictionary page yet falls back on every
+                // data page without listing a dictionary encoding would not scan field 11.)
                 let has_dictionary = location.encodings.contains(Encoding::RleDictionary)
                     || location.encodings.contains(Encoding::PlainDictionary);
                 if !has_dictionary {

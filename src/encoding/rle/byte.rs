@@ -148,19 +148,6 @@ impl ByteRleDecoder {
         self.core.run_remaining -= count;
     }
 
-    /// Reads up to the first run with values left and returns its `(value, count)` if it
-    /// repeats one symbol, so a caller can tell a page whose first run covers it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RleError`] if the run header is malformed or truncated.
-    pub(crate) fn first_repeated_run(
-        &mut self,
-        input: &[u8],
-    ) -> Result<Option<(u8, u32)>, RleError> {
-        self.peek_repeated_run(input)
-    }
-
     /// The bytes `input[pos..pos + size]` of a bit-packed span of `size` bytes.
     fn packed_span<'a>(&self, input: &'a [u8], size: u64) -> Result<&'a [u8], RleError> {
         let Ok(start) = usize::try_from(self.core.pos) else {

@@ -1,6 +1,7 @@
 //! Zero-allocation Thrift compact-protocol reader for Parquet footers and page headers.
 //!
-//! Format-agnostic and self-contained (imports nothing else from `parkay`). Every returned
+//! Format-agnostic and self-contained (imports nothing else from `parkay` except
+//! `crate::primitives::varint`). Every returned
 //! length is checked against remaining input; unknown container nesting in
 //! [`CompactReader::skip`] is bounded by [`SKIP_DEPTH_MAX`]. Only
 //! [`CompactReader::skip_marking`] grows caller-owned [`Marks`].

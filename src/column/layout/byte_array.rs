@@ -110,10 +110,8 @@ pub(in crate::column) fn decode_byte_array_slots(
     }
     let slots = match slot_validity {
         SlotValidity::AllValid => dense.count,
-        SlotValidity::AllNull => {
-            fill_offsets(dst_offsets, base_offset);
-            slot_count
-        }
+        // `value_count == 0` returned early above.
+        SlotValidity::AllNull => slot_count,
         SlotValidity::Mixed(window) => {
             spread_offsets_in_place(dst_offsets, window, dense.count, base_offset)
         }
@@ -671,7 +669,7 @@ fn spread_offsets_scalar(
 /// Panics if `offsets.len()` is not a multiple of 4, if `validity` does not hold a bit for
 /// every row, or if `dense_count > validity.ones_count` or `validity.ones_count` exceeds
 /// the row count.
-pub(super) fn spread_offsets_in_place(
+fn spread_offsets_in_place(
     offsets: &mut [u8],
     validity: BitMaskSlice<'_>,
     dense_count: u32,
@@ -796,7 +794,7 @@ fn spread_offsets(
 /// # Panics
 ///
 /// Panics if `dst_offsets.len()` is not a multiple of 4.
-pub(super) fn fill_offsets(dst_offsets: &mut [u8], offset: u32) {
+fn fill_offsets(dst_offsets: &mut [u8], offset: u32) {
     assert!(dst_offsets.len().is_multiple_of(4));
     let (chunks, _) = dst_offsets.as_chunks_mut::<4>();
     chunks.fill(offset.to_le_bytes());
@@ -853,7 +851,7 @@ fn validate_utf8_buffer(values: &[u8]) -> Result<Option<usize>, ()> {
 ///
 /// Panics if `offsets.len()` is not a multiple of 4.
 #[must_use]
-pub(super) fn validate_utf8_byte_arrays(values: &[u8], offsets: &[u8], base_offset: u32) -> bool {
+fn validate_utf8_byte_arrays(values: &[u8], offsets: &[u8], base_offset: u32) -> bool {
     assert!(offsets.len().is_multiple_of(4));
     let non_ascii_start = match validate_utf8_buffer(values) {
         Ok(None) => return true,

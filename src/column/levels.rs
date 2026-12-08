@@ -84,15 +84,9 @@ pub(super) enum RepetitionLevels {
     /// `repetition_level_max == 1`, RLE/bit-packed hybrid.
     OneBit(BitRleDecoder),
     /// `repetition_level_max >= 2`, RLE/bit-packed hybrid.
-    MultiBit {
-        decoder: ByteRleDecoder,
-        max_level: u8,
-    },
+    MultiBit(ByteRleDecoder),
     /// Deprecated V1 `BIT_PACKED` repetition levels, MSB-first (`1..=8` bits).
-    BitPackedMsb {
-        decoder: BitPackedMsb,
-        max_level: u8,
-    },
+    BitPackedMsb(BitPackedMsb),
 }
 
 // `RepetitionLevels` sits beside `PageLevels` in `ReadyPage`; keep it 16 bytes.
@@ -113,18 +107,14 @@ impl RepetitionLevels {
         }
         Ok(match (encoding, repetition_level_max) {
             (LevelsEncoding::Rle, 1) => Self::OneBit(BitRleDecoder::new()),
-            (LevelsEncoding::Rle, _) => Self::MultiBit {
-                decoder: ByteRleDecoder::new(bit_width_for_max(repetition_level_max)),
-                max_level: repetition_level_max,
-            },
-            (LevelsEncoding::BitPacked, _) => Self::BitPackedMsb {
-                decoder: BitPackedMsb::new(
-                    levels,
-                    entry_count,
-                    bit_width_for_max(repetition_level_max),
-                )?,
-                max_level: repetition_level_max,
-            },
+            (LevelsEncoding::Rle, _) => {
+                Self::MultiBit(ByteRleDecoder::new(bit_width_for_max(repetition_level_max)))
+            }
+            (LevelsEncoding::BitPacked, _) => Self::BitPackedMsb(BitPackedMsb::new(
+                levels,
+                entry_count,
+                bit_width_for_max(repetition_level_max),
+            )?),
         })
     }
 
@@ -141,32 +131,6 @@ impl RepetitionLevels {
         let mut block = LevelBlock::default();
         copy.fill_block(levels, 1, repetition_level_max, &mut block)?;
         Ok(block.ge_mask(1) == 0)
-    }
-
-    /// If the current (or next non-empty) run is a repeated run, returns
-    /// `Some((value, remaining))` without consuming any entries.
-    #[inline]
-    fn peek_repeated_run(&mut self, levels: &[u8]) -> Result<Option<(u8, u32)>, RleError> {
-        match self {
-            Self::None => Err(RleError::UnexpectedEof),
-            Self::OneBit(decoder) => Ok(decoder
-                .peek_repeated_run(levels)?
-                .map(|(bit, count)| (u8::from(bit), count))),
-            Self::MultiBit { decoder, .. } => decoder.peek_repeated_run(levels),
-            Self::BitPackedMsb { .. } => Ok(None),
-        }
-    }
-
-    /// Consumes `count` entries from the current repeated run.
-    #[inline]
-    fn consume_repeated(&mut self, count: u32) {
-        match self {
-            Self::OneBit(decoder) => decoder.consume_repeated(count),
-            Self::MultiBit { decoder, .. } => decoder.consume_repeated(count),
-            Self::None | Self::BitPackedMsb { .. } => {
-                debug_assert!(false, "consume_repeated on non-hybrid repetition levels");
-            }
-        }
     }
 
     /// Walks repetition levels only (up to `entry_budget` entries and `row_start_budget`
@@ -187,17 +151,18 @@ impl RepetitionLevels {
         // `entry_budget`, or stops at the row budget.
         while entries < entry_budget {
             let entries_left = entry_budget - entries;
-            if let Some((rep, run_remaining)) = self.peek_repeated_run(levels)? {
-                check_level(rep, repetition_level_max)?;
+            if let Some((rep, run_remaining)) =
+                LevelSource::peek_repeated_run(self, levels, repetition_level_max)?
+            {
                 if rep > 0 {
                     let take = run_remaining.min(entries_left);
-                    self.consume_repeated(take);
+                    LevelSource::consume_repeated(self, take);
                     entries += take;
                 } else {
                     let room = row_start_budget - row_starts;
                     let take = run_remaining.min(room).min(entries_left);
                     if take > 0 {
-                        self.consume_repeated(take);
+                        LevelSource::consume_repeated(self, take);
                         entries += take;
                         row_starts += take;
                     }
@@ -233,27 +198,6 @@ impl RepetitionLevels {
         }
         Ok((entries, row_starts, false))
     }
-
-    /// Passes over `entry_count` repetition levels without writing anything.
-    #[cfg(test)]
-    #[expect(dead_code, reason = "retained for unit testing if needed")]
-    pub(super) fn skip(&mut self, levels: &[u8], entry_count: u32) -> Result<(), PageReadError> {
-        match self {
-            Self::None => Ok(()),
-            Self::OneBit(decoder) => {
-                decoder.skip_bits(levels, entry_count)?;
-                Ok(())
-            }
-            Self::MultiBit { decoder, max_level } => {
-                skip_nested(decoder, *max_level, levels, entry_count)?;
-                Ok(())
-            }
-            Self::BitPackedMsb { decoder, max_level } => {
-                skip_nested(decoder, *max_level, levels, entry_count)?;
-                Ok(())
-            }
-        }
-    }
 }
 
 impl LevelSource for RepetitionLevels {
@@ -268,18 +212,16 @@ impl LevelSource for RepetitionLevels {
         match self {
             Self::None => Err(RleError::UnexpectedEof),
             Self::OneBit(decoder) => decoder.fill_block(input, count, level_max, block),
-            Self::MultiBit { decoder, .. } => decoder.fill_block(input, count, level_max, block),
-            Self::BitPackedMsb { decoder, .. } => {
-                decoder.fill_block(input, count, level_max, block)
-            }
+            Self::MultiBit(decoder) => decoder.fill_block(input, count, level_max, block),
+            Self::BitPackedMsb(decoder) => decoder.fill_block(input, count, level_max, block),
         }
     }
 
     #[inline]
     fn bit_packed_align_hint(&self) -> u32 {
         match self {
-            Self::MultiBit { decoder, .. } => decoder.bit_packed_align_hint(),
-            Self::None | Self::OneBit(_) | Self::BitPackedMsb { .. } => 0,
+            Self::MultiBit(decoder) => decoder.bit_packed_align_hint(),
+            Self::None | Self::OneBit(_) | Self::BitPackedMsb(_) => 0,
         }
     }
 
@@ -289,7 +231,15 @@ impl LevelSource for RepetitionLevels {
         input: &[u8],
         level_max: u8,
     ) -> Result<Option<(u8, u32)>, RleError> {
-        if let Some((value, remaining)) = Self::peek_repeated_run(self, input)? {
+        let run = match self {
+            Self::None => return Err(RleError::UnexpectedEof),
+            Self::OneBit(decoder) => decoder
+                .peek_repeated_run(input)?
+                .map(|(bit, count)| (u8::from(bit), count)),
+            Self::MultiBit(decoder) => decoder.peek_repeated_run(input)?,
+            Self::BitPackedMsb(_) => None,
+        };
+        if let Some((value, remaining)) = run {
             check_level(value, level_max)?;
             Ok(Some((value, remaining)))
         } else {
@@ -299,7 +249,13 @@ impl LevelSource for RepetitionLevels {
 
     #[inline]
     fn consume_repeated(&mut self, count: u32) {
-        Self::consume_repeated(self, count);
+        match self {
+            Self::OneBit(decoder) => decoder.consume_repeated(count),
+            Self::MultiBit(decoder) => decoder.consume_repeated(count),
+            Self::None | Self::BitPackedMsb(_) => {
+                debug_assert!(false, "consume_repeated on non-hybrid repetition levels");
+            }
+        }
     }
 }
 
@@ -623,7 +579,7 @@ impl PageLevels {
 /// Classifies the RLE/bit-packed hybrid levels of a flat page by their first run.
 fn classify_flat(levels: &[u8], entry_count: u32) -> Result<PageLevels, RleError> {
     let mut decoder = BitRleDecoder::new();
-    Ok(match decoder.first_repeated_run(levels)? {
+    Ok(match decoder.peek_repeated_run(levels)? {
         Some((true, count)) if count >= entry_count => PageLevels::AllValid,
         Some((false, count)) if count >= entry_count => PageLevels::AllNull { level: 0 },
         Some(_) | None => PageLevels::Flat(decoder),
@@ -657,7 +613,7 @@ fn classify_bit_packed_flat(levels: &[u8], entry_count: u32) -> Result<PageLevel
 /// `max_level` (`>= 2`), by their first run.
 fn classify_nested(levels: &[u8], entry_count: u32, max_level: u8) -> Result<PageLevels, RleError> {
     let mut decoder = ByteRleDecoder::new(bit_width_for_max(max_level));
-    if let Some((level, count)) = decoder.first_repeated_run(levels)? {
+    if let Some((level, count)) = decoder.peek_repeated_run(levels)? {
         check_level(level, max_level)?;
         if count >= entry_count {
             if level == max_level {
@@ -1003,15 +959,14 @@ fn skip_nested(
 
 /// Applies one checked stretch of levels to `ancestors` from bit `bit_offset`, streaming
 /// the first `cursors.len()` ancestors through persistent [`BitCursor`]s and falling back
-/// to direct bit writes for any beyond [`INLINE_ANCESTOR_CURSORS`]. Returns the
-/// stretch's entry count.
+/// to direct bit writes for any beyond [`INLINE_ANCESTOR_CURSORS`].
 #[inline]
 fn apply_run_to_ancestors(
     ancestors: &mut [AncestorOutput<'_>],
     cursors: &mut [BitCursor],
     bit_offset: usize,
     run: ByteRun<'_>,
-) -> u32 {
+) {
     let (inline, overflow) = ancestors.split_at_mut(cursors.len());
     match run {
         ByteRun::Repeated { value, count } => {
@@ -1029,7 +984,6 @@ fn apply_run_to_ancestors(
                     ancestor.null_count += count;
                 }
             }
-            count
         }
         ByteRun::BitPlanes2 { bit0, bit1, count } => {
             // `BatchTarget::reserve` holds `1 <= threshold <= max_level <= 3` for 2-bit
@@ -1050,7 +1004,6 @@ fn apply_run_to_ancestors(
                 write_word_bits(ancestor.buffer, bit_offset, mask, count);
                 ancestor.null_count += count - mask.count_ones();
             }
-            count
         }
         ByteRun::Symbols(levels) => {
             debug_assert!((1..=64).contains(&levels.len()));
@@ -1071,7 +1024,6 @@ fn apply_run_to_ancestors(
                 write_word_bits(ancestor.buffer, bit_offset, mask, count);
                 ancestor.null_count += count - mask.count_ones();
             }
-            count
         }
     }
 }

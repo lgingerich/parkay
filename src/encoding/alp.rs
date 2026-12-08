@@ -161,7 +161,7 @@ const _: () = assert!(size_of::<AlpDecoder>() <= 56);
 impl AlpDecoder {
     /// A decoder for an empty (0-byte) values section holding no elements.
     #[must_use]
-    pub(crate) const fn empty(value_type: AlpValueType) -> Self {
+    const fn empty(value_type: AlpValueType) -> Self {
         Self {
             num_elements: 0,
             elements_read: 0,

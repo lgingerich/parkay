@@ -9,16 +9,23 @@
 //! of the input, where that load would pass its end, are copied into a stack word first,
 //! so no input needs padding.
 //!
-//! Rows with nulls are converted a block at a time onto the stack and spread via
-//! [`super::blocks::decode_nullable_fixed_blocks`]. The dictionary of such a chunk is a
-//! PLAIN page read through here once, so its data pages gather converted entries in
-//! [`super::dictionary`] and never come here.
+//! Rows with nulls are converted a block at a time into the reader's reusable
+//! `dense_staging` buffer and spread via [`super::blocks::decode_nullable_fixed_blocks`].
+//! The dictionary of such a chunk is a PLAIN page read through here once, so its data
+//! pages gather converted entries in [`super::dictionary`] and never come here.
 
 use super::blocks::decode_nullable_fixed_blocks;
 use super::{
     Conversion, DecimalWidth, SlotValidity, advance_plain_fixed_values, truncated_byte_arrays,
 };
-use crate::errors::PageReadError;
+use crate::encoding::delta_byte_array::{
+    DeltaByteArrayDecoder, LENGTH_BLOCK_COUNT as DELTA_BYTE_ARRAY_LENGTH_BLOCK_COUNT, LengthBlocks,
+    check_fixed_size, check_pair,
+};
+use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
+use crate::encoding::plain::next_plain_value;
+use crate::encoding::{ByteArrayTruncated, ValueWidth, WIDTH_TWELVE};
+use crate::errors::{DeltaByteArrayError, PageReadError};
 
 /// What went wrong converting PLAIN `BYTE_ARRAY` decimals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,17 +39,9 @@ enum DecimalByteArrayError {
         value_size: u32,
     },
 }
-use crate::encoding::delta_byte_array::{
-    DeltaByteArrayDecoder, LENGTH_BLOCK_COUNT as DELTA_BYTE_ARRAY_LENGTH_BLOCK_COUNT, LengthBlocks,
-    check_fixed_size, check_pair,
-};
-use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
-use crate::encoding::plain::next_plain_value;
-use crate::encoding::{ByteArrayTruncated, ValueWidth, WIDTH_TWELVE};
-use crate::errors::DeltaByteArrayError;
 
 /// Bytes of an `INT96` value: 8 of nanoseconds within the day, then 4 of Julian day.
-pub(super) const INT96_SIZE: usize = 12;
+const INT96_SIZE: usize = 12;
 
 const _: () = assert!(WIDTH_TWELVE.bytes_usize() == INT96_SIZE);
 
@@ -462,7 +461,7 @@ fn decode_delta_byte_array_decimals<const SIZE: usize>(
 
 /// Converts `stored`, back-to-back big-endian decimals of `stored_width` bytes, into
 /// `dst`, `output` bytes each.
-pub(super) fn convert_fixed_decimals(
+fn convert_fixed_decimals(
     stored: &[u8],
     stored_width: ValueWidth,
     output: DecimalWidth,
@@ -486,7 +485,7 @@ pub(super) fn convert_fixed_decimals(
 ///
 /// Panics if `src` is not a whole number of `INT96` values, or `dst` does not hold 8 bytes
 /// for each.
-pub(super) fn convert_int96_to_nanoseconds(src: &[u8], dst: &mut [u8]) {
+fn convert_int96_to_nanoseconds(src: &[u8], dst: &mut [u8]) {
     let (values, src_rest) = src.as_chunks::<INT96_SIZE>();
     let (outputs, dst_rest) = dst.as_chunks_mut::<8>();
     assert_eq!(src_rest.len(), 0);
@@ -519,7 +518,7 @@ fn int96_nanoseconds(value: &[u8; INT96_SIZE]) -> i64 {
 ///
 /// Panics if `value_size` is not in `1..=16`, or `src` and `dst` do not hold the same
 /// number of values.
-pub(super) fn convert_decimals_to_128(src: &[u8], value_size: usize, dst: &mut [u8]) {
+fn convert_decimals_to_128(src: &[u8], value_size: usize, dst: &mut [u8]) {
     assert!((1..=DECIMAL128_SIZE).contains(&value_size));
     if value_size <= 8 {
         let shift = ((8 - value_size) * 8) as u32;
@@ -541,7 +540,7 @@ pub(super) fn convert_decimals_to_128(src: &[u8], value_size: usize, dst: &mut [
 ///
 /// Panics if `value_size` is not in `1..=32`, or `src` and `dst` do not hold the same
 /// number of values.
-pub(super) fn convert_decimals_to_256(src: &[u8], value_size: usize, dst: &mut [u8]) {
+fn convert_decimals_to_256(src: &[u8], value_size: usize, dst: &mut [u8]) {
     assert!((1..=DECIMAL256_SIZE).contains(&value_size));
     if value_size <= 16 {
         let shift = ((16 - value_size) * 8) as u32;
@@ -598,14 +597,14 @@ fn convert_byte_array_decimals_to_256(
 /// Converts the big-endian two's-complement decimal at `src[start..start + value_size]`
 /// (`value_size <= 16`) into a 16-byte little-endian integer. An empty slice is `0`.
 #[inline]
-pub(super) fn convert_decimal_at_128(src: &[u8], start: usize, value_size: usize) -> [u8; 16] {
+fn convert_decimal_at_128(src: &[u8], start: usize, value_size: usize) -> [u8; 16] {
     convert_decimal_at::<DECIMAL128_SIZE>(src, start, value_size, decimal128_from_word)
 }
 
 /// Converts the big-endian two's-complement decimal at `src[start..start + value_size]`
 /// (`value_size <= 32`) into a 32-byte little-endian integer. An empty slice is `0`.
 #[inline]
-pub(super) fn convert_decimal_at_256(src: &[u8], start: usize, value_size: usize) -> [u8; 32] {
+fn convert_decimal_at_256(src: &[u8], start: usize, value_size: usize) -> [u8; 32] {
     convert_decimal_at::<DECIMAL256_SIZE>(src, start, value_size, decimal256_from_word)
 }
 
