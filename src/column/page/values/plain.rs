@@ -39,6 +39,7 @@ impl PlainCursor {
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
         page: PageEntries,
+        dense_staging: &mut Vec<u8>,
     ) -> Result<Step, PageReadError> {
         let cursor = &mut self.cursor;
         let slot_count = target.slot_count;
@@ -67,6 +68,7 @@ impl PlainCursor {
                     slot_validity,
                     dst,
                     page.count,
+                    dense_staging,
                 )?;
                 Ok(Step::whole(slot_count, value_count, dst.len()))
             }
@@ -81,7 +83,7 @@ impl PlainCursor {
             }
             ValuesDecode::ByteArray { validate_utf8 } => {
                 decode_byte_array_slots(slot_validity, target, validate_utf8, |output| {
-                    decode_plain_dense_byte_arrays(cursor, values, output, slot_validity, page)
+                    decode_plain_dense_byte_arrays(cursor, values, output, page)
                 })
             }
         }
@@ -211,7 +213,6 @@ fn decode_plain_dense_byte_arrays(
     cursor: &mut u32,
     values: &[u8],
     output: ByteArrayOutput<'_>,
-    slot_validity: SlotValidity<'_>,
     page: PageEntries,
 ) -> Result<DenseByteArrays, PageReadError> {
     let value_count = u32::try_from(output.offsets.len() / 4).unwrap_or(u32::MAX);
@@ -220,10 +221,13 @@ fn decode_plain_dense_byte_arrays(
         .map_err(|ByteArrayTruncated| truncated_byte_arrays(page.count, values_size))?;
     *cursor += decoded.src_consumed;
     // The values still to come in the page, as far as this step knows: the hint for a
-    // full buffer takes their length prefixes off the bytes left.
-    let values_left_min = match slot_validity {
-        SlotValidity::AllValid => page.left,
-        SlotValidity::AllNull | SlotValidity::Mixed(_) => value_count,
+    // full buffer takes their length prefixes off the bytes left. Only use `page.left`
+    // when the entire page is all-valid; on a mixed page with an all-valid step, later
+    // entries may be null and carry no length prefix.
+    let values_left_min = if page.all_valid_page {
+        page.left
+    } else {
+        value_count
     };
     DenseByteArrays::new(decoded, || {
         let value_size_left = (values_size - *cursor)

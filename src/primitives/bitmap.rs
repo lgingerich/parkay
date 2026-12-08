@@ -494,6 +494,47 @@ pub(crate) fn select_bit(mask: u64, rank: u32) -> u32 {
     position
 }
 
+/// The bit index (relative to `bit_offset`) of the `rank`-th set (`1`) bit (0-indexed)
+/// among the `bit_count` bits of `bytes` starting at `bit_offset`, or `bit_count` if
+/// fewer than `rank + 1` set bits exist in that range.
+///
+/// # Panics
+///
+/// Panics if `bytes` does not hold `(bit_offset + bit_count).div_ceil(8)` bytes.
+#[must_use]
+pub(crate) fn select_nth_one(
+    bytes: &[u8],
+    bit_offset: usize,
+    bit_count: usize,
+    rank: usize,
+) -> usize {
+    if bit_count == 0 {
+        return 0;
+    }
+    assert!((bit_offset + bit_count).div_ceil(8) <= bytes.len());
+    if rank >= bit_count {
+        return bit_count;
+    }
+    let mut remaining_rank = rank;
+    let mut pos = 0_usize;
+    // Bounded: every pass advances `pos` by at least 1 (up to `BITS_AT_WINDOW`).
+    while pos < bit_count {
+        let window_bits = (bit_count - pos).min(BITS_AT_WINDOW);
+        let window_mask = u64::MAX >> (64 - window_bits);
+        let word = bits_at(bytes, bit_offset + pos) & window_mask;
+        let ones = word.count_ones() as usize;
+        if remaining_rank < ones {
+            // `remaining_rank < ones <= 56`, so `u32` conversion is exact.
+            let bit = select_bit(word, u32::try_from(remaining_rank).unwrap_or(0)) as usize;
+            debug_assert!(bit < window_bits);
+            return pos + bit;
+        }
+        remaining_rank -= ones;
+        pos += window_bits;
+    }
+    bit_count
+}
+
 /// The bits of `bits` at the positions set in `mask`, packed together from bit 0 in
 /// order: a branch-free software `pext` (Hacker's Delight 7-4). Bits of the result at and
 /// above `mask.count_ones()` are 0.
@@ -895,6 +936,66 @@ mod tests {
             let src_off = src_off.min(src_bits);
             let count = count_seed % (src_bits - src_off + 1);
             verify_copy_bits(&src, src_off, dst_off, count);
+        }
+
+        #[test]
+        fn select_nth_one_matches_bit_by_bit_search(
+            bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..32),
+            bit_offset in 0_usize..16,
+            bit_count_seed in 0_usize..256,
+            rank_seed in 0_usize..260,
+        ) {
+            let total_bits = bytes.len() * 8;
+            let bit_offset = bit_offset.min(total_bits);
+            let bit_count = bit_count_seed % (total_bits - bit_offset + 1);
+            let rank = rank_seed % (bit_count + 3);
+            let expected = (0..bit_count)
+                .filter(|&i| bit_at(&bytes, bit_offset + i))
+                .nth(rank)
+                .unwrap_or(bit_count);
+            proptest::prop_assert_eq!(
+                select_nth_one(&bytes, bit_offset, bit_count, rank),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn select_nth_one_handles_edges_and_multi_window_spans() {
+        // Empty range always returns 0.
+        assert_eq!(select_nth_one(&[], 0, 0, 0), 0);
+        assert_eq!(select_nth_one(&[0xFF], 3, 0, 0), 0);
+
+        // Multi-window (>56-bit) span with all-zero middle window, unaligned offsets,
+        // exact ranks, and out-of-range ranks.
+        let mut bytes = vec![0_u8; 32];
+        // Set bits at positions 3, 55, 56, 120, 199.
+        let set_positions = [3_usize, 55, 56, 120, 199];
+        for &pos in &set_positions {
+            bytes[pos >> 3] |= 1 << (pos & 7);
+        }
+        for bit_offset in [0_usize, 1, 3, 4, 7, 8, 13] {
+            let bit_count = 220 - bit_offset;
+            let expected: Vec<usize> = set_positions
+                .iter()
+                .copied()
+                .filter(|&p| p >= bit_offset && p < bit_offset + bit_count)
+                .map(|p| p - bit_offset)
+                .collect();
+            for (rank, &want) in expected.iter().enumerate() {
+                assert_eq!(
+                    select_nth_one(&bytes, bit_offset, bit_count, rank),
+                    want,
+                    "offset={bit_offset} rank={rank}"
+                );
+            }
+            for oob_rank in [expected.len(), expected.len() + 1, bit_count, usize::MAX] {
+                assert_eq!(
+                    select_nth_one(&bytes, bit_offset, bit_count, oob_rank),
+                    bit_count,
+                    "offset={bit_offset} oob_rank={oob_rank}"
+                );
+            }
         }
     }
 

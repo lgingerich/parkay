@@ -53,6 +53,13 @@ impl Marks {
         self.binaries.clear();
     }
 
+    /// Reserves capacity for at least `mask_bytes` additional mask bytes and `binaries`
+    /// additional binary offsets.
+    pub fn reserve(&mut self, mask_bytes: usize, binaries: usize) {
+        self.mask.reserve(mask_bytes);
+        self.binaries.reserve(binaries);
+    }
+
     /// One byte for each byte skipped, in order, with the bits set that were read.
     #[must_use]
     pub const fn mask(&self) -> &[u8] {

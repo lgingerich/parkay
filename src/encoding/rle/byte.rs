@@ -100,6 +100,54 @@ impl ByteRleDecoder {
         self.core.bit_width
     }
 
+    /// Remaining lanes (`1..=7`) to finish the current 8-symbol bit-packed group, or `0`
+    /// when already group-aligned (or not in a bit-packed run).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn bit_packed_align_hint(&self) -> u32 {
+        if matches!(self.core.kind, RunKind::BitPacked)
+            && self.core.run_remaining > 0
+            && self.core.offset > 0
+        {
+            let lanes_left = (8 - self.core.offset) as u32;
+            if lanes_left < self.core.run_remaining {
+                lanes_left
+            } else {
+                self.core.run_remaining
+            }
+        } else {
+            0
+        }
+    }
+
+    /// If the current (or next non-empty) run is a repeated run, returns
+    /// `Some((value, remaining))` without consuming any symbols.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if the run header is malformed or truncated.
+    #[inline]
+    pub(crate) fn peek_repeated_run(
+        &mut self,
+        input: &[u8],
+    ) -> Result<Option<(u8, u32)>, RleError> {
+        if self.core.run_remaining == 0 {
+            self.core.next_non_empty_run(input)?;
+        }
+        Ok(match self.core.kind {
+            RunKind::Repeated => Some((self.core.run_value, self.core.run_remaining)),
+            RunKind::BitPacked => None,
+        })
+    }
+
+    /// Consumes `count` (`<= run_remaining`) symbols from the current repeated run.
+    #[inline]
+    pub(crate) fn consume_repeated(&mut self, count: u32) {
+        debug_assert_eq!(self.core.kind, RunKind::Repeated);
+        debug_assert!(count <= self.core.run_remaining);
+        self.core.run_remaining -= count;
+    }
+
     /// Reads up to the first run with values left and returns its `(value, count)` if it
     /// repeats one symbol, so a caller can tell a page whose first run covers it.
     ///
@@ -110,11 +158,7 @@ impl ByteRleDecoder {
         &mut self,
         input: &[u8],
     ) -> Result<Option<(u8, u32)>, RleError> {
-        self.core.next_non_empty_run(input)?;
-        Ok(match self.core.kind {
-            RunKind::Repeated => Some((self.core.run_value, self.core.run_remaining)),
-            RunKind::BitPacked => None,
-        })
+        self.peek_repeated_run(input)
     }
 
     /// The bytes `input[pos..pos + size]` of a bit-packed span of `size` bytes.

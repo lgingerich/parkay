@@ -6,7 +6,7 @@
 //! does it end? The argument that a match is sound is on [`matched_end`].
 
 use super::Template;
-use crate::thrift::{CompactReader, Marks};
+use crate::thrift::{CompactReader, Marks, varint_end};
 
 /// The most lengths a template remembers as varying. A string column's statistics can
 /// have four binary bounds alongside varying sizes and null counts; packing [`Variable`]
@@ -118,9 +118,18 @@ impl Stepped {
     }
 }
 
+/// Shared read-only inputs for [`stepped_end`] and [`step_fixed_stretch`].
+struct StepContext<'a> {
+    template: &'a Template,
+    template_bytes: &'a [u8],
+    mask: &'a [u8],
+    footer: &'a [u8],
+    marks: &'a Marks,
+}
+
 /// Where the chunk that starts at `start` ends, if parsing it takes the same steps as
 /// parsing the template chunk took, give or take the lengths of integers and
-/// binaries. Finds those that differ without being told, by comparing up to each.
+/// binaries. Skips stretches already known to vary and compares up to any new ones.
 pub(super) fn stepped_end(
     template: &Template,
     footer: &[u8],
@@ -130,8 +139,13 @@ pub(super) fn stepped_end(
     let size = template.size as usize;
     let template_start = template.position as usize;
     let mask_start = template.mask_start as usize;
-    let template_bytes = footer.get(template_start..template_start + size)?;
-    let mask = marks.mask().get(mask_start..mask_start + size)?;
+    let context = StepContext {
+        template,
+        template_bytes: footer.get(template_start..template_start + size)?,
+        mask: marks.mask().get(mask_start..mask_start + size)?,
+        footer,
+        marks,
+    };
     let mut place = Place {
         template_offset: 0,
         candidate_position: start,
@@ -142,22 +156,47 @@ pub(super) fn stepped_end(
         variable_count: 0,
         integer_grew: false,
     };
+    for variable in template.variables() {
+        let variable_start = usize::from(variable.start);
+        step_fixed_stretch(&context, variable_start, &mut place, &mut stepped)?;
+        place.candidate_position = if *context.mask.get(variable_start)? == Marks::VARINT {
+            varint_end(footer, place.candidate_position)?
+        } else {
+            binary_end(footer, place.candidate_position)?
+        };
+        place.template_offset = usize::from(variable.end);
+    }
+    step_fixed_stretch(&context, size, &mut place, &mut stepped)?;
+    stepped.end = place.candidate_position;
+    Some(stepped)
+}
+
+/// Compares and steps over any newly varying lengths in `place.template_offset..stretch_end`.
+fn step_fixed_stretch(
+    context: &StepContext<'_>,
+    stretch_end: usize,
+    place: &mut Place,
+    stepped: &mut Stepped,
+) -> Option<()> {
+    let stretch_start = place.template_offset;
+    debug_assert!(stretch_start <= stretch_end);
     // Every round but the last steps over one length, and there is room to record only
     // so many.
-    loop {
-        let candidate = footer.get(place.candidate_position..)?;
-        let size_left = size - place.template_offset;
+    while place.template_offset < stretch_end {
+        let candidate = context.footer.get(place.candidate_position..)?;
+        let size_left = stretch_end - place.template_offset;
         let size_compared = size_left.min(candidate.len());
         let compared_end = place.template_offset + size_compared;
         let agreeing = Compared {
-            template: &template_bytes[place.template_offset..compared_end],
-            mask: &mask[place.template_offset..compared_end],
+            template: &context.template_bytes[place.template_offset..compared_end],
+            mask: &context.mask[place.template_offset..compared_end],
             candidate: &candidate[..size_compared],
         }
         .agreeing_size();
         if agreeing == size_left {
-            stepped.end = place.candidate_position + agreeing;
-            return Some(stepped);
+            place.template_offset = stretch_end;
+            place.candidate_position += agreeing;
+            return Some(());
         }
         if agreeing == size_compared {
             // The footer ends inside the candidate. Parsing it says how.
@@ -167,18 +206,21 @@ pub(super) fn stepped_end(
             template_offset: place.template_offset + agreeing,
             candidate_position: place.candidate_position + agreeing,
         };
-        let step = step_over(template, footer, marks, difference)?;
-        // Every round steps over at least the byte that differed.
+        let step = step_over(context.template, context.footer, context.marks, difference)?;
+        // Every round steps over at least the byte that differed, staying within this
+        // fixed stretch.
+        debug_assert!(usize::from(step.variable.start) >= stretch_start);
         debug_assert!(usize::from(step.variable.end) > difference.template_offset);
-        debug_assert!(usize::from(step.variable.end) <= size);
+        debug_assert!(usize::from(step.variable.end) <= stretch_end);
         *stepped.variables.get_mut(stepped.variable_count)? = step.variable;
         stepped.variable_count += 1;
         stepped.integer_grew |= step.integer_grew;
-        place = Place {
+        *place = Place {
             template_offset: usize::from(step.variable.end),
             candidate_position: step.candidate_position,
         };
     }
+    Some(())
 }
 
 /// One length stepped over in both chunks.
@@ -237,14 +279,15 @@ fn step_over(template: &Template, footer: &[u8], marks: &Marks, difference: Plac
     let agreed = mask_index - binary;
     let template_binary = template_at.checked_sub(agreed)?;
     let candidate_binary = difference.candidate_position.checked_sub(agreed)?;
-    if varint_end(footer, template_binary)? <= template_at {
+    let (template_length_end, template_binary_end) = binary_span(footer, template_binary)?;
+    if template_length_end <= template_at {
         // The binary's length ends before the byte, which is something else.
         return None;
     }
     Some(Step {
         variable: Variable {
             start: u16::try_from(template_binary - template_start).ok()?,
-            end: u16::try_from(binary_end(footer, template_binary)? - template_start).ok()?,
+            end: u16::try_from(template_binary_end - template_start).ok()?,
         },
         candidate_position: binary_end(footer, candidate_binary)?,
         integer_grew: false,
@@ -351,35 +394,6 @@ impl Compared<'_> {
     }
 }
 
-/// Where the varint that holds the byte at `position` ends: after its first byte, from
-/// there on, without a continuation bit. `None` if the footer ends first.
-#[inline(always)]
-fn varint_end(footer: &[u8], position: usize) -> Option<usize> {
-    // What `skip` does for an integer, without a reader: this runs for every length
-    // that varies in every chunk compared. Nearly all footer varints are 1–8 bytes and
-    // have at least 8 bytes remaining in the footer, so one SWAR word finds the
-    // terminator without a loop or data-dependent branch.
-    let rest = footer.get(position..)?;
-    if let Some(&chunk) = rest.first_chunk::<8>() {
-        let term = !u64::from_le_bytes(chunk) & 0x8080_8080_8080_8080;
-        if term != 0 {
-            return Some(position + (term.trailing_zeros() >> 3) as usize + 1);
-        }
-    }
-    varint_end_slow(footer, position)
-}
-
-/// Tail / >8-byte varint slow path for [`varint_end`].
-#[cold]
-#[inline(never)]
-fn varint_end_slow(footer: &[u8], position: usize) -> Option<usize> {
-    let last = footer
-        .get(position..)?
-        .iter()
-        .position(|&byte| byte < 0x80)?;
-    Some(position + last + 1)
-}
-
 /// Where the binary whose length starts at `position` ends. `None` if its length is
 /// not valid or it does not fit in the footer.
 #[inline(always)]
@@ -393,6 +407,22 @@ fn binary_end(footer: &[u8], position: usize) -> Option<usize> {
         return (end <= footer.len()).then_some(end);
     }
     binary_end_long(footer, position)
+}
+
+/// Returns `(length_end, binary_end)` for the binary whose length starts at `position`:
+/// where its length varint ends and where its payload ends. `None` if invalid or out of
+/// bounds.
+fn binary_span(footer: &[u8], position: usize) -> Option<(usize, usize)> {
+    let byte = *footer.get(position)?;
+    if byte < 0x80 {
+        let length_end = position + 1;
+        let end = length_end + usize::from(byte);
+        return (end <= footer.len()).then_some((length_end, end));
+    }
+    let mut reader = CompactReader::new(footer, position);
+    let bytes = reader.read_binary().ok()?;
+    let end = reader.position();
+    Some((end - bytes.len(), end))
 }
 
 /// Multi-byte binary length slow path for [`binary_end`].

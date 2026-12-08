@@ -13,8 +13,8 @@ use crate::encoding::{ByteArrayTruncated, sum_lengths};
 use crate::errors::DeltaByteArrayError;
 use crate::errors::PageReadError;
 use crate::primitives::{
-    BitMaskSlice, FIXED_COPY_LEN, SPREAD_PACKED, copy_bytes_slack, copy_prefix_within, valid_below,
-    valid_in_byte,
+    BitMaskSlice, FIXED_COPY_LEN, SPREAD_PACKED, copy_bytes_slack, copy_prefix_within,
+    select_nth_one, valid_below, valid_in_byte,
 };
 
 /// Lengths decoded straight into the output's offsets at a time for
@@ -44,7 +44,7 @@ pub(in crate::column) struct ByteArrayDecoded {
     /// bytes or suffixes of a delta encoding.
     pub(in crate::column) src_consumed: u32,
     /// Value bytes written into the output's values.
-    pub(super) dst_written: u32,
+    pub(in crate::column) dst_written: u32,
     /// When decoding stopped early because the next value did not fit in the output's
     /// values, that value's byte length (`> values.len() - dst_written`). `None` when
     /// every requested value was decoded.
@@ -91,6 +91,10 @@ pub(in crate::column) fn decode_byte_array_slots(
     } = target;
     debug_assert_eq!(dst_offsets.len(), slot_count as usize * 4);
     let value_count = slot_validity.value_count(slot_count);
+    if value_count == 0 {
+        fill_offsets(dst_offsets, base_offset);
+        return Ok(Step::whole(slot_count, 0, 0));
+    }
     let dense_start = (slot_count - value_count) as usize * 4;
     let dense = decode_dense(ByteArrayOutput {
         values: &mut *dst_values,
@@ -686,22 +690,17 @@ pub(super) fn spread_offsets_in_place(
     let covered = if dense_count == valid_count {
         row_count
     } else {
-        valid_row_index(validity.bytes, validity.bit_offset, row_count, dense_count)
+        select_nth_one(validity.bytes, validity.bit_offset, row_count, dense_count)
     };
     if dense_count == 0 {
         slots[..covered].fill(base_offset.to_le_bytes());
     } else {
-        if covered < row_count {
-            // The dense offsets move to the tail of the rows they cover.
-            slots.copy_within(
-                dense_start..dense_start + dense_count,
-                covered - dense_count,
-            );
-        }
         spread_offsets(
-            &mut slots[..covered],
+            slots,
+            covered,
             validity.bytes,
             validity.bit_offset,
+            dense_start,
             dense_count,
             base_offset,
         );
@@ -709,84 +708,76 @@ pub(super) fn spread_offsets_in_place(
     u32::try_from(covered).unwrap_or(u32::MAX)
 }
 
-/// The row index of the valid bit numbered `valid_index` (from 0) among the `row_count`
-/// bits of `validity` starting at `bit_offset`, or `row_count` if there are not that many.
-fn valid_row_index(
-    validity: &[u8],
-    bit_offset: usize,
-    row_count: usize,
-    valid_index: usize,
-) -> usize {
-    let mut seen = 0_usize;
-    for row in 0..row_count {
-        let bit = bit_offset + row;
-        if (validity[bit >> 3] >> (bit & 7)) & 1 != 0 {
-            if seen == valid_index {
-                return row;
-            }
-            seen += 1;
-        }
-    }
-    row_count
-}
-
-/// Spreads the `valid_count` dense offsets at the tail of `slots` across all of `slots`.
+/// Spreads `dense_count` dense offsets at `slots[dense_start..dense_start + dense_count]`
+/// across `slots[..covered]`.
 ///
 /// Sweeping left-to-right never overwrites an unread dense offset because at row `dst`,
-/// `dst - consumed_valid == nulls_seen <= total_nulls == row_count - valid_count`, so
-/// `dst <= (row_count - valid_count) + consumed_valid == src`.
+/// `dst - consumed_valid == nulls_seen <= covered - dense_count <= row_count - valid_count
+/// == dense_start`, so `dst <= dense_start + consumed_valid == src`. Equality `dst == src`
+/// implies every null in the batch has already been seen, so all remaining rows in
+/// `dst..covered` are valid and already sit in place at `slots[src..src_end]`.
 fn spread_offsets(
     slots: &mut [[u8; 4]],
+    covered: usize,
     validity: &[u8],
     bit_offset: usize,
-    valid_count: usize,
+    dense_start: usize,
+    dense_count: usize,
     base_offset: u32,
 ) {
-    let row_count = slots.len();
-    let mut src_idx = row_count - valid_count;
+    let src_end = dense_start + dense_count;
+    debug_assert!(covered <= src_end);
+    debug_assert!(src_end <= slots.len());
+    let mut src_idx = dense_start;
     let mut dst_idx = 0_usize;
     let mut cur = base_offset.to_le_bytes();
 
     // Align `validity` to a byte boundary with at most 7 scalar rows.
     let sub = bit_offset & 7;
     if sub != 0 {
-        let prefix = (8 - sub).min(row_count);
+        let prefix = (8 - sub).min(covered);
         let byte = validity[bit_offset >> 3] >> sub;
         if spread_offsets_scalar(slots, &mut src_idx, &mut dst_idx, &mut cur, byte, prefix) {
             return;
         }
     }
 
-    let remaining = row_count - dst_idx;
+    let remaining = covered - dst_idx;
     let full_bytes = remaining >> 3;
     let tail_bits = remaining & 7;
     let byte_start = (bit_offset + dst_idx) >> 3;
 
     // 16-entry scratch window: a lane's index is at most `7 + 1`, so every lookup is
-    // branch-free and bounds-check-free while staging `slots[src_idx..+8]` before
+    // branch-free and bounds-check-free while staging `slots[src_idx..+avail]` before
     // writing `slots[dst_idx..+8]` (safe even when source and dest overlap).
     let mut window = [[0_u8; 4]; 16];
     for &byte in &validity[byte_start..byte_start + full_bytes] {
         if dst_idx == src_idx {
             return;
         }
-        if src_idx + 8 <= row_count {
-            window[0] = cur;
-            window[1..9].copy_from_slice(&slots[src_idx..src_idx + 8]);
-            let packed = SPREAD_PACKED[usize::from(byte)];
-            // A row takes the offset of the last valid row up to and including it: the
-            // offset before the byte (`window[0]`) when there is none.
-            let out: [[u8; 4]; 8] = std::array::from_fn(|lane| {
-                let valid_through = valid_below(packed, lane) + ((u32::from(byte) >> lane) & 1);
-                window[valid_through as usize]
-            });
-            slots[dst_idx..dst_idx + 8].copy_from_slice(&out);
-            src_idx += valid_in_byte(packed) as usize;
-            cur = out[7];
+        if byte == 0 {
+            slots[dst_idx..dst_idx + 8].fill(cur);
             dst_idx += 8;
-        } else if spread_offsets_scalar(slots, &mut src_idx, &mut dst_idx, &mut cur, byte, 8) {
-            return;
+            continue;
         }
+        window[0] = cur;
+        if src_idx + 8 <= src_end {
+            window[1..9].copy_from_slice(&slots[src_idx..src_idx + 8]);
+        } else {
+            let avail = src_end - src_idx;
+            window[1..=avail].copy_from_slice(&slots[src_idx..src_idx + avail]);
+        }
+        let packed = SPREAD_PACKED[usize::from(byte)];
+        // A row takes the offset of the last valid row up to and including it: the
+        // offset before the byte (`window[0]`) when there is none.
+        let out: [[u8; 4]; 8] = std::array::from_fn(|lane| {
+            let valid_through = valid_below(packed, lane) + ((u32::from(byte) >> lane) & 1);
+            window[valid_through as usize]
+        });
+        slots[dst_idx..dst_idx + 8].copy_from_slice(&out);
+        src_idx += valid_in_byte(packed) as usize;
+        cur = out[7];
+        dst_idx += 8;
     }
 
     if tail_bits != 0 {
@@ -796,8 +787,8 @@ fn spread_offsets(
         }
     }
 
-    debug_assert_eq!(src_idx, row_count);
-    debug_assert_eq!(dst_idx, row_count);
+    debug_assert_eq!(src_idx, src_end);
+    debug_assert_eq!(dst_idx, covered);
 }
 
 /// Fills every 4-byte entry of `dst_offsets` with `offset` in little-endian byte order.
@@ -811,12 +802,50 @@ pub(super) fn fill_offsets(dst_offsets: &mut [u8], offset: u32) {
     chunks.fill(offset.to_le_bytes());
 }
 
-/// Validates that every string in `values` delimited by `offsets` (each a 32-bit LE
-/// ending offset starting from `base_offset`) is valid UTF-8.
+/// Returns the index of the first non-ASCII byte (`>= 0x80`) in `bytes`, or `None` if all
+/// bytes are ASCII.
+#[inline]
+fn first_non_ascii(bytes: &[u8]) -> Option<usize> {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let high = u64::from_le_bytes(*chunk) & HIGH_BITS;
+        if high != 0 {
+            return Some(chunk_idx * 8 + (high.trailing_zeros() as usize >> 3));
+        }
+    }
+    let base = chunks.len() * 8;
+    for (i, &byte) in remainder.iter().enumerate() {
+        if byte >= 0x80 {
+            return Some(base + i);
+        }
+    }
+    None
+}
+
+/// Validates `values` as UTF-8, fast-pathing pure-ASCII buffers in one pass.
+///
+/// Returns `Ok(None)` if every byte is ASCII, `Ok(Some(non_ascii_start))` if valid UTF-8
+/// with its first non-ASCII byte at `non_ascii_start`, or `Err(())` if invalid UTF-8.
+#[inline]
+fn validate_utf8_buffer(values: &[u8]) -> Result<Option<usize>, ()> {
+    let Some(non_ascii_start) = first_non_ascii(values) else {
+        return Ok(None);
+    };
+    if simdutf8::basic::from_utf8(&values[non_ascii_start..]).is_err() {
+        return Err(());
+    }
+    Ok(Some(non_ascii_start))
+}
+
+/// Validates that every string in `values` delimited by `offsets` (each a monotonically
+/// non-decreasing 32-bit LE ending offset starting from `base_offset`) is valid UTF-8.
 ///
 /// Fast-paths pure-ASCII buffers in one pass (no byte can be invalid UTF-8 or a
-/// continuation byte, so per-string boundaries need not be visited). For non-ASCII
-/// buffers, validates the contiguous bytes with `simdutf8` and checks that no string
+/// continuation byte, so per-string boundaries need not be visited). When a non-ASCII
+/// byte is found at `non_ascii_start`, validates only `&values[non_ascii_start..]` with
+/// `simdutf8` (the ASCII prefix is already known valid) and skips offset-boundary checks
+/// for offsets strictly inside the ASCII prefix before checking that no remaining string
 /// boundary lands on a UTF-8 continuation byte (`0x80..=0xBF`). Together those two
 /// conditions are necessary and sufficient for every individual string to be valid UTF-8.
 ///
@@ -826,17 +855,42 @@ pub(super) fn fill_offsets(dst_offsets: &mut [u8], offset: u32) {
 #[must_use]
 pub(super) fn validate_utf8_byte_arrays(values: &[u8], offsets: &[u8], base_offset: u32) -> bool {
     assert!(offsets.len().is_multiple_of(4));
-    if values.is_empty() || values.is_ascii() {
-        return true;
-    }
-    if simdutf8::basic::from_utf8(values).is_err() {
-        return false;
-    }
+    let non_ascii_start = match validate_utf8_buffer(values) {
+        Ok(None) => return true,
+        Ok(Some(start)) => start,
+        Err(()) => return false,
+    };
     let (offset_chunks, _) = offsets.as_chunks::<4>();
+    let first_check = offset_chunks.partition_point(|&raw| {
+        (u32::from_le_bytes(raw).wrapping_sub(base_offset) as usize) < non_ascii_start
+    });
     let mut bad = 0_u8;
-    for &raw in offset_chunks {
+    for &raw in &offset_chunks[first_check..] {
         let pos = u32::from_le_bytes(raw).wrapping_sub(base_offset) as usize;
         if let Some(&b) = values.get(pos) {
+            bad |= u8::from((b & 0xC0) == 0x80);
+        }
+    }
+    bad == 0
+}
+
+/// Validates that every string in `values` described by monotonically ordered `[start, len]`
+/// dictionary `entries` covering `values` back to back is valid UTF-8.
+///
+/// Shares the single-pass ASCII fast path and tail `simdutf8` validation of
+/// [`validate_utf8_byte_arrays`], checking entry starts from the first non-ASCII byte onward
+/// against UTF-8 continuation bytes (`0x80..=0xBF`).
+#[must_use]
+pub(super) fn validate_utf8_dict_entries(values: &[u8], entries: &[[u32; 2]]) -> bool {
+    let non_ascii_start = match validate_utf8_buffer(values) {
+        Ok(None) => return true,
+        Ok(Some(start)) => start,
+        Err(()) => return false,
+    };
+    let first_check = entries.partition_point(|&[start, _]| (start as usize) < non_ascii_start);
+    let mut bad = 0_u8;
+    for &[start, _] in &entries[first_check..] {
+        if let Some(&b) = values.get(start as usize) {
             bad |= u8::from((b & 0xC0) == 0x80);
         }
     }
@@ -955,6 +1009,123 @@ mod tests {
         ));
         assert!(check(&[b"hello", b"", b"world"], 0));
         assert!(check(&["🦀".as_bytes()], 3));
+    }
+
+    #[test]
+    fn first_non_ascii_finds_exact_index_across_chunk_boundaries() {
+        assert_eq!(first_non_ascii(&[]), None);
+        for len in 0..=33 {
+            let ascii = vec![b'a'; len];
+            assert_eq!(first_non_ascii(&ascii), None);
+            for pos in 0..len {
+                for marker in [0x80_u8, 0xBF, 0xC2, 0xF4, 0xFF] {
+                    let mut buf = vec![0x7F_u8; len];
+                    buf[pos] = marker;
+                    if pos + 3 < len {
+                        buf[pos + 3] = 0xFE;
+                    }
+                    assert_eq!(
+                        first_non_ascii(&buf),
+                        Some(pos),
+                        "len={len}, pos={pos}, marker={marker:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn utf8_validation_handles_ascii_prefix_and_boundary_edge_cases() {
+        let check = |strings: &[&[u8]], base: u32| {
+            let mut values = Vec::new();
+            let mut offsets = Vec::with_capacity(strings.len() * 4);
+            for s in strings {
+                values.extend_from_slice(s);
+                let end = base + u32::try_from(values.len()).unwrap();
+                offsets.extend_from_slice(&end.to_le_bytes());
+            }
+            validate_utf8_byte_arrays(&values, &offsets, base)
+        };
+
+        // Empty and all-ASCII buffers with base_offset == 0 and > 0.
+        assert!(check(&[], 0));
+        assert!(check(&[b"", b""], 19));
+        let ascii_prefix: Vec<Vec<u8>> = (0..64)
+            .map(|i| format!("row-{i:04}-ascii"))
+            .map(String::into_bytes)
+            .collect();
+        let ascii_slices: Vec<&[u8]> = ascii_prefix.iter().map(Vec::as_slice).collect();
+        assert!(check(&ascii_slices, 0));
+        assert!(check(&ascii_slices, 1_024));
+
+        // Large ASCII prefix followed by valid multibyte tail with empty strings before,
+        // right at, and after `non_ascii_start`.
+        let mut with_valid_tail = ascii_slices.clone();
+        with_valid_tail.push(b"");
+        with_valid_tail.push("café".as_bytes());
+        with_valid_tail.push(b"");
+        with_valid_tail.push("日本語".as_bytes());
+        with_valid_tail.push(b"tail");
+        with_valid_tail.push(b"");
+        assert!(check(&with_valid_tail, 0));
+        assert!(check(&with_valid_tail, 4_096));
+
+        // Valid multibyte starting immediately at `non_ascii_start` after empty strings.
+        assert!(check(&[b"prefix", b"", b"", "é".as_bytes(), b""], 17));
+
+        // Split multibyte right at `non_ascii_start` (with and without ASCII prefix / empty strings).
+        let mut split_at_start = ascii_slices.clone();
+        split_at_start.push(&[b'x', 0xC3]);
+        split_at_start.push(&[0xA9, b'y']);
+        assert!(!check(&split_at_start, 0));
+        assert!(!check(&split_at_start, 512));
+
+        let mut split_at_start_with_empty = ascii_slices.clone();
+        split_at_start_with_empty.push(b"");
+        split_at_start_with_empty.push(&[0xE2, 0x82]);
+        split_at_start_with_empty.push(b"");
+        split_at_start_with_empty.push(&[0xAC]);
+        assert!(!check(&split_at_start_with_empty, 99));
+
+        // Split multibyte later after a valid multibyte string.
+        let mut split_later = ascii_slices.clone();
+        split_later.push("é".as_bytes());
+        split_later.push(&[0xF0, 0x9F]);
+        split_later.push(&[0xA6, 0x80]);
+        assert!(!check(&split_later, 33));
+
+        // Continuation byte right at `non_ascii_start`.
+        let mut cont_at_start = ascii_slices.clone();
+        cont_at_start.push(&[0x80, b'a']);
+        assert!(!check(&cont_at_start, 0));
+        assert!(!check(&cont_at_start, 77));
+        assert!(!check(&[b"ascii", &[0xBF]], 12));
+
+        // Invalid UTF-8 in tail after large ASCII prefix.
+        let mut invalid_tail = ascii_slices;
+        invalid_tail.push(&[0xC3, 0x28]);
+        assert!(!check(&invalid_tail, 256));
+    }
+
+    proptest! {
+        #[test]
+        fn utf8_validation_matches_per_string_from_utf8(
+            strings in prop::collection::vec(
+                prop::collection::vec(any::<u8>(), 0..=16),
+                0..=32,
+            ),
+            base_offset in 0_u32..=10_000,
+        ) {
+            let mut values = Vec::new();
+            let mut offsets = Vec::with_capacity(strings.len() * 4);
+            for s in &strings {
+                values.extend_from_slice(s);
+                let end = base_offset + u32::try_from(values.len()).unwrap();
+                offsets.extend_from_slice(&end.to_le_bytes());
+            }
+            let expected = strings.iter().all(|s| std::str::from_utf8(s).is_ok());
+            prop_assert_eq!(validate_utf8_byte_arrays(&values, &offsets, base_offset), expected);
+        }
     }
 
     fn decode_delta_length_values(
@@ -1197,6 +1368,113 @@ mod tests {
                 decode_delta_byte_array_all(&section, skip_count_u32, values_size, batch_row_count)
                     .unwrap();
             prop_assert_eq!(&decoded_strings[..], &strings[skip_count..]);
+        }
+    }
+
+    #[test]
+    fn spread_offsets_in_place_handles_partial_output_full_and_sparse_nulls() {
+        let base_offset = 100_u32;
+
+        // Helper: run `spread_offsets_in_place` and verify every covered row against
+        // a direct reference.
+        let check = |validity: &[u8], bit_offset: usize, row_count: usize, dense_count: usize| {
+            let valid_count = count_ones_bits(validity, bit_offset, row_count) as usize;
+            let dense_start = row_count - valid_count;
+            let mut offsets = vec![0xCC_u8; row_count * 4];
+            let dense_vals: Vec<u32> = (0..dense_count)
+                .map(|i| base_offset + u32::try_from((i + 1) * 7).unwrap())
+                .collect();
+            for (i, &val) in dense_vals.iter().enumerate() {
+                let start = (dense_start + i) * 4;
+                offsets[start..start + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            let covered = spread_offsets_in_place(
+                &mut offsets,
+                BitMaskSlice {
+                    bytes: validity,
+                    bit_offset,
+                    ones_count: u32::try_from(valid_count).unwrap(),
+                },
+                u32::try_from(dense_count).unwrap(),
+                base_offset,
+            ) as usize;
+
+            let expected_covered = if dense_count == valid_count {
+                row_count
+            } else {
+                (0..row_count)
+                    .filter(|&r| {
+                        let bit = bit_offset + r;
+                        (validity[bit >> 3] >> (bit & 7)) & 1 != 0
+                    })
+                    .nth(dense_count)
+                    .unwrap_or(row_count)
+            };
+            assert_eq!(covered, expected_covered);
+
+            let mut cur = base_offset;
+            let mut next_dense = 0_usize;
+            for row in 0..covered {
+                let bit = bit_offset + row;
+                if (validity[bit >> 3] >> (bit & 7)) & 1 != 0 {
+                    cur = dense_vals[next_dense];
+                    next_dense += 1;
+                }
+                let got = u32::from_le_bytes(offsets[row * 4..row * 4 + 4].try_into().unwrap());
+                assert_eq!(got, cur, "row {row}/{covered}");
+            }
+            assert_eq!(next_dense, dense_count);
+        };
+
+        // 1. Leading nulls then all valid, partial `dense_count < valid_count` (triggers
+        // `dst_idx == src_idx` early exit with `covered < row_count`).
+        let leading_nulls = [0b1111_0000_u8, 0xFF, 0xFF];
+        check(&leading_nulls, 0, 24, 0);
+        check(&leading_nulls, 0, 24, 3);
+        check(&leading_nulls, 0, 24, 12);
+        check(&leading_nulls, 2, 20, 5);
+
+        // 2. Sparse validity with all-zero full bytes (`byte == 0` fast path) and fewer
+        // than 8 dense offsets remaining across multiple trailing full bytes.
+        let sparse = [0x00_u8, 0x05, 0x00, 0x00, 0x10, 0x00, 0x01, 0x00];
+        for bit_offset in [0_usize, 1, 5, 7] {
+            let row_count = 64 - bit_offset;
+            let valid_count = count_ones_bits(&sparse, bit_offset, row_count) as usize;
+            for dense_count in 0..=valid_count {
+                check(&sparse, bit_offset, row_count, dense_count);
+            }
+        }
+    }
+
+    #[test]
+    fn decode_byte_array_slots_short_circuits_zero_values() {
+        let mut values = [0_u8; 8];
+        let mut offsets = [0xFF_u8; 16];
+        let validity_zero = [0_u8; 1];
+        for slot_validity in [
+            SlotValidity::AllNull,
+            SlotValidity::Mixed(BitMaskSlice {
+                bytes: &validity_zero,
+                bit_offset: 0,
+                ones_count: 0,
+            }),
+        ] {
+            offsets.fill(0xFF);
+            let target = ValuesTarget {
+                values: &mut values,
+                offsets: &mut offsets,
+                bit_offset: 0,
+                base_offset: 42,
+                slot_count: 4,
+            };
+            let step = decode_byte_array_slots(slot_validity, target, true, |_| {
+                panic!("decode_dense must not be called when value_count == 0");
+            })
+            .unwrap();
+            assert_eq!(step, Step::whole(4, 0, 0));
+            for slot in offsets.as_chunks::<4>().0 {
+                assert_eq!(u32::from_le_bytes(*slot), 42);
+            }
         }
     }
 }

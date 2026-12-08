@@ -21,8 +21,12 @@ use crate::types::ColumnOrder;
 /// cache and shared between threads, wrapped in whatever the caller shares things with.
 #[derive(Debug)]
 pub struct Metadata {
-    /// The footer's Thrift bytes, copied from the tail.
+    /// The footer's Thrift bytes after any trimmed leading version+schema prefix.
     pub(super) footer: Box<[u8]>,
+    /// Bytes trimmed from the front of the raw footer (zero for non-canonical footers).
+    /// Added back to [`FooterError`] offsets so diagnostics stay relative to
+    /// [`Self::footer_offset`].
+    pub(super) footer_prefix_len: u32,
     pub(super) file_size: u64,
     pub(super) footer_offset: u64,
     pub(super) version: i32,
@@ -42,18 +46,33 @@ pub struct Metadata {
 
 impl Metadata {
     pub(super) fn new(footer: &[u8], decoded: Footer, file_size: u64, footer_offset: u64) -> Self {
+        let prefix = decoded.prefix_len;
+        let mut chunk_positions = decoded.chunk_positions;
+        if prefix > 0 {
+            for position in &mut chunk_positions {
+                debug_assert!(*position >= prefix);
+                *position -= prefix;
+            }
+        }
+        let shift = |position: Option<u32>| {
+            position.map(|position| {
+                debug_assert!(position >= prefix);
+                position - prefix
+            })
+        };
         Self {
-            footer: footer.into(),
+            footer: footer[prefix as usize..].into(),
+            footer_prefix_len: prefix,
             file_size,
             footer_offset,
             version: decoded.version,
             row_count: decoded.row_count,
             column_count: decoded.column_count,
-            chunk_positions: decoded.chunk_positions.into_boxed_slice(),
+            chunk_positions: chunk_positions.into_boxed_slice(),
             row_groups: decoded.row_groups.into_boxed_slice(),
-            created_by: decoded.created_by,
-            column_orders: decoded.column_orders,
-            key_values: decoded.key_value_metadata,
+            created_by: shift(decoded.created_by),
+            column_orders: shift(decoded.column_orders),
+            key_values: shift(decoded.key_value_metadata),
         }
     }
 
@@ -105,7 +124,9 @@ impl Metadata {
         let Some(position) = self.created_by else {
             return Ok(None);
         };
-        created_by_decode(&self.footer, position).map(Some)
+        created_by_decode(&self.footer, position)
+            .map(Some)
+            .map_err(|error| error.shift_offset(self.footer_prefix_len))
     }
 
     /// How the minimum and maximum of each column's statistics are ordered, one for
@@ -120,7 +141,7 @@ impl Metadata {
         let Some(position) = self.column_orders else {
             return Ok(None);
         };
-        let list = StructList::open(&self.footer, position, 7)?;
+        let list = StructList::open(&self.footer, position, self.footer_prefix_len, 7)?;
         if list.remaining() != self.column_count {
             return Err(FooterError::ColumnOrderCount {
                 found: list.remaining(),
@@ -133,7 +154,7 @@ impl Metadata {
     /// The file's key-value pairs, decoded as they are read.
     #[must_use]
     pub fn key_value_metadata(&self) -> KeyValues<'_> {
-        KeyValues::new(&self.footer, self.key_values)
+        KeyValues::new(&self.footer, self.key_values, self.footer_prefix_len)
     }
 
     /// The size of the file, as given when it was opened.
@@ -204,9 +225,9 @@ pub struct KeyValues<'a> {
 }
 
 impl<'a> KeyValues<'a> {
-    fn new(footer: &'a [u8], position: Option<u32>) -> Self {
+    fn new(footer: &'a [u8], position: Option<u32>, offset_base: u32) -> Self {
         let (list, header_error) =
-            match position.map(|position| StructList::open(footer, position, 5)) {
+            match position.map(|position| StructList::open(footer, position, offset_base, 5)) {
                 Some(Ok(list)) => (Some(list), None),
                 Some(Err(error)) => (None, Some(error)),
                 None => (None, None),
@@ -245,7 +266,7 @@ mod tests {
     #[test]
     fn key_values_reports_non_empty_non_struct_list() {
         let bytes = encoded(&Value::List(ElementType::I32, vec![Value::I32(1)]));
-        let mut iter = KeyValues::new(&bytes, Some(0));
+        let mut iter = KeyValues::new(&bytes, Some(0), 0);
         assert_eq!(iter.size_hint(), (0, Some(1)));
         assert_eq!(
             iter.next(),
@@ -259,7 +280,7 @@ mod tests {
         assert_eq!(iter.size_hint(), (0, Some(0)));
 
         // An empty placeholder list (0x00) is still accepted as empty.
-        let mut empty = KeyValues::new(&[0x00], Some(0));
+        let mut empty = KeyValues::new(&[0x00], Some(0), 0);
         assert_eq!(empty.next(), None);
     }
 }

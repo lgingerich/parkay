@@ -6,12 +6,18 @@
 //! every access in bounds to the compiler and drops per-element bounds checks in safe
 //! Rust.
 
-use super::byte_array::{ByteArrayOutput, byte_array_output_value_count, decode_byte_array_slots};
+use super::blocks::{DENSE_BLOCK_SIZE, ensure_dense_staging};
+use super::byte_array::{
+    ByteArrayDecoded, ByteArrayOutput, byte_array_output_value_count, decode_byte_array_slots,
+    validate_utf8_dict_entries,
+};
 use super::{
     CodeWidth, CodesDecode, DenseByteArrays, PageValues, SlotValidity, Step, ValuesTarget,
+    check_values_read, truncated_byte_arrays,
 };
-use crate::encoding::ValueWidth;
+use crate::encoding::plain::next_plain_value;
 use crate::encoding::rle::{IntRleDecoder, RleChunk};
+use crate::encoding::{ByteArrayTruncated, ValueWidth};
 use crate::errors::PageReadError;
 use crate::primitives::{
     BitMaskSlice, copy_bytes_slack, count_ones_bits, for_each_set_run, spread_mapped, spread_values,
@@ -28,15 +34,44 @@ const SHORT_DICT_SLOT_SIZE: usize = 32;
 /// slot storage at 2 MiB, where a dictionary would already be cache-miss bound).
 const SHORT_DICT_MAX_ENTRIES: usize = 65_536;
 
-/// Number of indices unpacked per stack block during fused RLE + gather loops.
+/// Number of indices unpacked per block during fused RLE + gather loops.
 const INDEX_BLOCK_LEN: usize = 512;
 
-/// Stack buffer of [`INDEX_BLOCK_LEN`] decoded dictionary indices (2 KiB), aligned to its
-/// own size so it never straddles a 4 KiB or 16 KiB OS page boundary regardless of caller
-/// stack depth (crossing a 16 KiB page boundary inside the hot unpack + narrow-code loop
-/// costs ~300–450 µs on Apple M3 Max).
+/// Reusable buffer of [`INDEX_BLOCK_LEN`] decoded dictionary indices (2 KiB), aligned to
+/// its own size so it never straddles a 4 KiB or 16 KiB OS page boundary (crossing a
+/// 16 KiB page boundary inside the hot unpack + narrow-code loop costs ~300–450 µs on
+/// Apple M3 Max).
+#[derive(Debug)]
 #[repr(align(2048))]
-struct IndexBuf([u32; INDEX_BLOCK_LEN]);
+pub(in crate::column) struct IndexBuf([u32; INDEX_BLOCK_LEN]);
+
+impl IndexBuf {
+    /// Returns the reader's reusable 2 KiB-aligned index buffer, allocating it once on
+    /// first dictionary decode.
+    #[inline]
+    fn get_or_init(slot: &mut Option<Box<Self>>) -> &mut [u32; INDEX_BLOCK_LEN] {
+        let buf = match slot {
+            Some(buf) => buf,
+            None => Self::init_cold(slot),
+        };
+        &mut buf.0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_cold(slot: &mut Option<Box<Self>>) -> &mut Box<Self> {
+        slot.insert(Box::new(Self([0_u32; INDEX_BLOCK_LEN])))
+    }
+}
+
+/// Ensures `buf` is at least `len` elements long, only initializing any growth delta so
+/// reused dictionary buffers keep their high-water length without per-chunk full `memset`.
+#[inline]
+fn ensure_len<T: Clone>(buf: &mut Vec<T>, len: usize, fill: T) {
+    if buf.len() < len {
+        buf.resize(len, fill);
+    }
+}
 
 /// Reusable reader-owned storage for the current chunk's decoded dictionary entries,
 /// for materialized reads.
@@ -44,37 +79,44 @@ struct IndexBuf([u32; INDEX_BLOCK_LEN]);
 /// Both fixed-width values and `BYTE_ARRAY` entry tables are padded up to a power-of-two
 /// entry count so gather kernels index via `index & (capacity - 1)` without per-element
 /// bounds checks after block-level validation.
+///
+/// Backing vectors keep their high-water length across chunks; only growth deltas and the
+/// small power-of-two/slack padding tails are zeroed on each load.
 #[derive(Debug, Default)]
 pub(in crate::column) struct DictionaryBuffer {
     /// Number of entries in the loaded dictionary.
     entry_count: u32,
-    /// For fixed-width columns: power-of-two `entry_count * W` bytes.
+    /// Active byte length in `values` for `BYTE_ARRAY` dictionaries (`bytes_written +
+    /// DICT_VALUE_PAD`), or `0` when empty.
+    values_len: usize,
+    /// Whether `short_slots` and `short_lens` hold the current dictionary's entries (true
+    /// iff all entries are `<= SHORT_DICT_SLOT_SIZE` bytes and `entry_count <=
+    /// SHORT_DICT_MAX_ENTRIES`).
+    has_short_slots: bool,
+    /// For fixed-width columns: power-of-two `entry_capacity * W` active bytes.
     /// For `BYTE_ARRAY` columns: concatenated UTF-8/binary bytes plus `DICT_VALUE_PAD`
-    /// trailing zero bytes.
+    /// trailing zero bytes (active length `values_len`).
     values: Vec<u8>,
     /// For `BYTE_ARRAY` columns: power-of-two `[start, len]` pairs into `values`.
     entries: Vec<[u32; 2]>,
-    /// Fixed 32-byte slots for short-string `BYTE_ARRAY` dictionaries (non-empty iff all
-    /// entries are `<= 32` bytes and `entry_count <= SHORT_DICT_MAX_ENTRIES`). Gathering
-    /// from them skips the `[start, len]` indirection (measured at 19–29% of short-string
-    /// dictionary reads; `docs/perf/column-read.md`).
+    /// Fixed 32-byte slots for short-string `BYTE_ARRAY` dictionaries (active when
+    /// `has_short_slots` is true). Gathering from them skips the `[start, len]`
+    /// indirection (measured at 19–29% of short-string dictionary reads;
+    /// `docs/perf/column-read.md`).
     short_slots: Vec<[u8; SHORT_DICT_SLOT_SIZE]>,
-    /// Lengths matching `short_slots` (same power-of-two length).
+    /// Lengths matching `short_slots` (same active power-of-two length).
     short_lens: Vec<u8>,
-    /// For `BYTE_ARRAY` columns: the strings' ending offsets as a PLAIN read writes them,
-    /// kept to reuse its allocation from chunk to chunk.
-    offsets: Vec<u8>,
 }
 
 impl DictionaryBuffer {
-    /// Clears any previously loaded dictionary, resetting `entry_count` to `0` while
-    /// keeping allocated capacities for reuse.
-    pub(in crate::column) fn clear(&mut self) {
-        self.entry_count = 0;
-        self.short_slots.clear();
-        self.short_lens.clear();
-        self.values.clear();
-        self.offsets.clear();
+    /// Power-of-two entry capacity of the currently loaded dictionary (`0` when empty).
+    #[inline]
+    const fn entry_capacity(&self) -> usize {
+        if self.entry_count == 0 {
+            0
+        } else {
+            (self.entry_count as usize).next_power_of_two()
+        }
     }
 
     /// Prepares storage for `entry_count` fixed-width entries of `value_size` bytes each,
@@ -85,15 +127,20 @@ impl DictionaryBuffer {
         entry_count: u32,
         value_size: u32,
     ) -> &mut [u8] {
-        self.clear();
-        let capacity = (entry_count as usize).max(1).next_power_of_two();
-        // Fixed-width entries are padded with zeros to the power-of-two capacity.
+        self.entry_count = 0;
+        self.values_len = 0;
+        self.has_short_slots = false;
         // A dictionary of no entries holds nothing, and no index can be looked up
         // in it: padding it to one entry would allocate a whole value, which for a
         // `FIXED_LEN_BYTE_ARRAY` the schema alone may make gigabytes wide.
-        let entry_capacity = if entry_count == 0 { 0 } else { capacity };
-        self.values.resize(entry_capacity * value_size as usize, 0);
+        if entry_count == 0 {
+            return &mut [];
+        }
+        let entry_capacity = (entry_count as usize).next_power_of_two();
         let entries_size = entry_count as usize * value_size as usize;
+        let total_size = entry_capacity * value_size as usize;
+        ensure_len(&mut self.values, total_size, 0);
+        self.values[entries_size..total_size].fill(0);
         &mut self.values[..entries_size]
     }
 
@@ -102,64 +149,92 @@ impl DictionaryBuffer {
         self.entry_count = entry_count;
     }
 
-    /// Prepares storage for `entry_count` variable-width byte-array entries from a page of
-    /// `uncompressed_size` bytes, returning `(values_buf, offsets_buf)` to decode into.
-    pub(in crate::column) fn prepare_byte_arrays(
+    /// Decodes `entry_count` PLAIN `BYTE_ARRAY` dictionary entries directly from `src`
+    /// into `self.values` and `self.entries`, validating UTF-8 when `validate_utf8` is
+    /// true, verifying no trailing bytes remain, and populating `short_slots` when every
+    /// entry fits.
+    pub(in crate::column) fn load_byte_arrays(
         &mut self,
-        uncompressed_size: u32,
+        src: &[u8],
         entry_count: u32,
-    ) -> (&mut [u8], &mut [u8]) {
-        self.clear();
-        // A dictionary's strings take no more than the page's decompressed bytes.
-        self.values.resize(uncompressed_size as usize, 0);
-        self.offsets.resize(entry_count as usize * 4, 0);
-        (&mut self.values, &mut self.offsets)
-    }
+        validate_utf8: bool,
+    ) -> Result<(), PageReadError> {
+        self.entry_count = 0;
+        self.values_len = 0;
+        self.has_short_slots = false;
+        if entry_count == 0 {
+            check_values_read(0, src, 0)?;
+            return Ok(());
+        }
 
-    /// Finalizes `entry_count` variable-width entries after `bytes_written` string bytes
-    /// and their ending offsets were decoded into the slices returned by
-    /// [`prepare_byte_arrays`](Self::prepare_byte_arrays).
-    pub(in crate::column) fn finish_byte_arrays(&mut self, entry_count: u32, bytes_written: usize) {
-        let capacity = (entry_count as usize).max(1).next_power_of_two();
-        self.byte_array_entries_build(bytes_written, capacity);
+        let count = entry_count as usize;
+        let capacity = count.next_power_of_two();
+        // Each entry has a 4-byte length prefix, so the concatenated string bytes cannot
+        // exceed `src.len() - 4 * count`. Sizing once with `+ DICT_VALUE_PAD` avoids both
+        // the `4 * entry_count` over-allocation and a second resize for slack padding.
+        let max_values_bytes = src.len().saturating_sub(count.saturating_mul(4));
+        ensure_len(&mut self.values, max_values_bytes + DICT_VALUE_PAD, 0);
+        ensure_len(&mut self.entries, capacity, [0, 0]);
+
+        let values_size = u32::try_from(src.len()).unwrap_or(u32::MAX);
+        let mut src_pos = 0_usize;
+        let mut dst_pos = 0_usize;
+        let mut len_max = 0_u32;
+        for entry in &mut self.entries[..count] {
+            let (len_u32, data_start, data_end) = next_plain_value(src, src_pos)
+                .map_err(|ByteArrayTruncated| truncated_byte_arrays(entry_count, values_size))?;
+            let len = len_u32 as usize;
+            if len > max_values_bytes - dst_pos {
+                // More string bytes than `src.len() - 4 * count` means the remaining
+                // entries cannot even fit their 4-byte length prefixes in `src`.
+                return Err(truncated_byte_arrays(entry_count, values_size));
+            }
+            copy_bytes_slack(src, data_start, &mut self.values, dst_pos, len);
+            *entry = [dst_pos as u32, len_u32];
+            len_max = len_max.max(len_u32);
+            src_pos = data_end;
+            dst_pos += len;
+        }
+
+        if validate_utf8
+            && !validate_utf8_dict_entries(&self.values[..dst_pos], &self.entries[..count])
+        {
+            return Err(PageReadError::InvalidUtf8);
+        }
+        check_values_read(src_pos as u64, src, entry_count)?;
+
+        self.values[dst_pos..dst_pos + DICT_VALUE_PAD].fill(0);
+        self.values_len = dst_pos + DICT_VALUE_PAD;
+        self.entries[count..capacity].fill([0, 0]);
+
+        if (len_max as usize) <= SHORT_DICT_SLOT_SIZE && count <= SHORT_DICT_MAX_ENTRIES {
+            ensure_len(
+                &mut self.short_slots,
+                capacity,
+                [0_u8; SHORT_DICT_SLOT_SIZE],
+            );
+            ensure_len(&mut self.short_lens, capacity, 0);
+            for (index, &[entry_start, len]) in self.entries[..count].iter().enumerate() {
+                let len_usize = len as usize;
+                let start = entry_start as usize;
+                let mut slot = [0_u8; SHORT_DICT_SLOT_SIZE];
+                slot[..len_usize].copy_from_slice(&self.values[start..start + len_usize]);
+                self.short_slots[index] = slot;
+                self.short_lens[index] = u8::try_from(len).unwrap_or(0);
+            }
+            self.short_slots[count..capacity].fill([0_u8; SHORT_DICT_SLOT_SIZE]);
+            self.short_lens[count..capacity].fill(0);
+            self.has_short_slots = true;
+        }
+
         self.entry_count = entry_count;
+        Ok(())
     }
 
     /// Bytes allocated for the entries' values.
     #[cfg(test)]
     pub(in crate::column) fn values_capacity(&self) -> usize {
         self.values.capacity()
-    }
-
-    /// Turns the ending offsets of the dictionary's strings, read into `self.offsets`, into
-    /// `[start, len]` entries padded to `capacity`, pads the strings, and builds the short
-    /// slots when every string fits one.
-    fn byte_array_entries_build(&mut self, bytes_written: usize, capacity: usize) {
-        // Pad `values` so 32-byte block copies of short strings stay in bounds.
-        self.values.truncate(bytes_written);
-        self.values.resize(bytes_written + DICT_VALUE_PAD, 0);
-        self.entries.clear();
-        self.entries.reserve(capacity);
-        let mut start = 0_u32;
-        let mut len_max = 0_u32;
-        for end in self.offsets.as_chunks::<4>().0 {
-            let end = u32::from_le_bytes(*end);
-            self.entries.push([start, end - start]);
-            len_max = len_max.max(end - start);
-            start = end;
-        }
-        let entry_count = self.entries.len();
-        self.entries.resize(capacity, [0, 0]);
-        if (len_max as usize) <= SHORT_DICT_SLOT_SIZE && entry_count <= SHORT_DICT_MAX_ENTRIES {
-            self.short_slots
-                .resize(capacity, [0_u8; SHORT_DICT_SLOT_SIZE]);
-            self.short_lens.resize(capacity, 0);
-            for (index, &[entry_start, len]) in self.entries[..entry_count].iter().enumerate() {
-                let range = entry_start as usize..(entry_start + len) as usize;
-                self.short_slots[index][..range.len()].copy_from_slice(&self.values[range]);
-                self.short_lens[index] = u8::try_from(len).unwrap_or(0);
-            }
-        }
     }
 
     /// Gathers the strings at validated `indices` into `output`, from the short slots when
@@ -169,39 +244,87 @@ impl DictionaryBuffer {
         indices: &[u32],
         output: ByteArrayOutput<'_>,
     ) -> ByteArrayGatherResult {
-        if self.short_slots.is_empty() {
-            gather_byte_arrays(&self.values, &self.entries, indices, output)
+        let capacity = self.entry_capacity();
+        if self.has_short_slots {
+            gather_byte_arrays_short_slots(
+                &self.short_slots[..capacity],
+                &self.short_lens[..capacity],
+                indices,
+                output,
+            )
         } else {
-            gather_byte_arrays_short_slots(&self.short_slots, &self.short_lens, indices, output)
+            gather_byte_arrays(
+                &self.values[..self.values_len],
+                &self.entries[..capacity],
+                indices,
+                output,
+            )
         }
     }
 
-    /// Repeats the string at validated `index` once per entry of `output.offsets`.
+    /// Repeats the string at validated `index` once per entry of `output.offsets`,
+    /// reading from `short_slots` when the dictionary has them.
     fn gather_byte_arrays_repeated(
         &self,
         index: u32,
         output: ByteArrayOutput<'_>,
     ) -> ByteArrayGatherResult {
-        gather_byte_arrays_repeated(&self.values, &self.entries, index, output)
+        let capacity = self.entry_capacity();
+        let slot_idx = (index as usize) & (capacity - 1);
+        let entry = if self.has_short_slots {
+            let len = usize::from(self.short_lens[slot_idx]);
+            &self.short_slots[slot_idx][..len]
+        } else {
+            let [start, len] = self.entries[slot_idx];
+            &self.values[start as usize..(start + len) as usize]
+        };
+        fill_repeated_byte_array(entry, output)
+    }
+
+    /// Byte length of the `BYTE_ARRAY` entry at validated `index`.
+    #[inline]
+    fn byte_array_entry_len(&self, index: u32) -> u32 {
+        let capacity = self.entry_capacity();
+        let slot_idx = (index as usize) & (capacity - 1);
+        if self.has_short_slots {
+            u32::from(self.short_lens[slot_idx])
+        } else {
+            self.entries[slot_idx][1]
+        }
+    }
+
+    /// Total byte length of the `BYTE_ARRAY` entries at validated `indices`.
+    #[cold]
+    fn sum_byte_array_entry_lens(&self, indices: &[u32]) -> u64 {
+        let capacity = self.entry_capacity();
+        let mask = capacity - 1;
+        let mut total = 0_u64;
+        if self.has_short_slots {
+            let short_lens = &self.short_lens[..capacity];
+            for &idx in indices {
+                total += u64::from(short_lens[(idx as usize) & mask]);
+            }
+        } else {
+            let entries = &self.entries[..capacity];
+            for &idx in indices {
+                total += u64::from(entries[(idx as usize) & mask][1]);
+            }
+        }
+        total
     }
 }
 
 /// What decoded dictionary indices are written out as: the fixed-width values they index
 /// (of any width), or the indices themselves as narrow unsigned codes (`1 | 2 | 4` bytes).
 trait DenseEmit {
-    /// Where [`spread_indices`](Self::spread_indices) stages a block of dense values, made
-    /// once per decode step: sized to the emitter's width, or `()` for one that stages
-    /// nothing.
-    type DenseScratch;
     /// Bytes each row takes in the output. A constant for every emitter but
     /// [`FixedGatherWidth`].
     fn width(&self) -> usize;
-    fn dense_scratch(&self) -> Self::DenseScratch;
     fn emit_repeated(&self, value: u32, dst: &mut [u8]);
     fn emit_values(&self, indices: &[u32], dst: &mut [u8]);
     /// Spreads `indices` (length = valid count in `row_count`, at most
     /// [`INDEX_BLOCK_LEN`]) into `dst` according to `validity`, staging in
-    /// `dense_scratch` where that avoids gathering dictionary values for null rows.
+    /// `dense_staging` where that avoids gathering dictionary values for null rows.
     fn spread_indices(
         &self,
         indices: &[u32],
@@ -209,7 +332,7 @@ trait DenseEmit {
         bit_offset: usize,
         dst: &mut [u8],
         row_count: usize,
-        dense_scratch: &mut Self::DenseScratch,
+        dense_staging: &mut Vec<u8>,
     );
 }
 
@@ -217,13 +340,8 @@ trait DenseEmit {
 struct FixedGather<'a, const W: usize>(&'a [u8]);
 
 impl<const W: usize> DenseEmit for FixedGather<'_, W> {
-    /// One block of dense values, gathered before they are spread over the block's rows.
-    type DenseScratch = [[u8; W]; INDEX_BLOCK_LEN];
     fn width(&self) -> usize {
         W
-    }
-    fn dense_scratch(&self) -> Self::DenseScratch {
-        [[0; W]; INDEX_BLOCK_LEN]
     }
     fn emit_repeated(&self, value: u32, dst: &mut [u8]) {
         fill_fixed::<W>(self.0, value, dst);
@@ -238,9 +356,10 @@ impl<const W: usize> DenseEmit for FixedGather<'_, W> {
         bit_offset: usize,
         dst: &mut [u8],
         row_count: usize,
-        dense_scratch: &mut Self::DenseScratch,
+        dense_staging: &mut Vec<u8>,
     ) {
-        let dense = &mut dense_scratch.as_flattened_mut()[..indices.len() * W];
+        const { assert!(INDEX_BLOCK_LEN * W <= DENSE_BLOCK_SIZE) };
+        let dense = &mut ensure_dense_staging(dense_staging, DENSE_BLOCK_SIZE)[..indices.len() * W];
         gather_fixed::<W>(self.0, indices, dense);
         debug_assert_eq!(dst.len(), row_count * W);
         let window = BitMaskSlice {
@@ -258,21 +377,39 @@ impl<const W: usize> DenseEmit for FixedGather<'_, W> {
 struct FixedGatherWidth<'a> {
     dictionary: &'a [u8],
     width: usize,
+    mask: usize,
+}
+
+impl<'a> FixedGatherWidth<'a> {
+    /// Builds a run-time-width gather emitter, validating the power-of-two dictionary
+    /// entry count once so per-run / per-block gather kernels avoid `%` and `/`.
+    ///
+    /// An empty dictionary (permitted when every row in the page is null) gets `mask = 0`;
+    /// the RLE decoder rejects any index lookup against `dict_len = 0` before emitting.
+    fn new(dictionary: &'a [u8], width: usize) -> Self {
+        assert_ne!(width, 0);
+        let mask = if dictionary.is_empty() {
+            0
+        } else {
+            power_of_two_entry_count(dictionary, width) - 1
+        };
+        Self {
+            dictionary,
+            width,
+            mask,
+        }
+    }
 }
 
 impl DenseEmit for FixedGatherWidth<'_> {
-    /// A run-time width does not bound a block of dense values, so they are gathered
-    /// straight into their rows instead.
-    type DenseScratch = ();
     fn width(&self) -> usize {
         self.width
     }
-    fn dense_scratch(&self) -> Self::DenseScratch {}
     fn emit_repeated(&self, value: u32, dst: &mut [u8]) {
-        fill_fixed_width(self.dictionary, self.width, value, dst);
+        fill_fixed_width(self.dictionary, self.width, self.mask, value, dst);
     }
     fn emit_values(&self, indices: &[u32], dst: &mut [u8]) {
-        gather_fixed_width(self.dictionary, self.width, indices, dst);
+        gather_fixed_width(self.dictionary, self.width, self.mask, indices, dst);
     }
     fn spread_indices(
         &self,
@@ -280,16 +417,18 @@ impl DenseEmit for FixedGatherWidth<'_> {
         validity: &[u8],
         bit_offset: usize,
         dst: &mut [u8],
-        _row_count: usize,
-        (): &mut Self::DenseScratch,
+        row_count: usize,
+        _dense_staging: &mut Vec<u8>,
     ) {
         spread_gather_fixed_width(
             self.dictionary,
             self.width,
+            self.mask,
             indices,
             validity,
             bit_offset,
             dst,
+            row_count,
         );
     }
 }
@@ -298,12 +437,9 @@ impl DenseEmit for FixedGatherWidth<'_> {
 struct Codes<const W: usize>;
 
 impl<const W: usize> DenseEmit for Codes<W> {
-    /// Codes are written as they are spread, so nothing is staged.
-    type DenseScratch = ();
     fn width(&self) -> usize {
         W
     }
-    fn dense_scratch(&self) -> Self::DenseScratch {}
     fn emit_repeated(&self, value: u32, dst: &mut [u8]) {
         fill_codes::<W>(value, dst);
     }
@@ -317,24 +453,24 @@ impl<const W: usize> DenseEmit for Codes<W> {
         bit_offset: usize,
         dst: &mut [u8],
         row_count: usize,
-        (): &mut Self::DenseScratch,
+        _dense_staging: &mut Vec<u8>,
     ) {
         spread_codes::<W>(indices, validity, bit_offset, dst, row_count);
     }
 }
 
-/// Decodes `dst.len() / emit.width()` dense dictionary indices from `rle` via `emit`,
-/// reusing `index_buf`.
+/// Decodes `count` dense dictionary indices from `rle` via `emit`, reusing `index_buf`.
 fn decode_dense<E: DenseEmit>(
     rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dict_len: u32,
     dst: &mut [u8],
+    count: usize,
     emit: &E,
     index_buf: &mut [u32; INDEX_BLOCK_LEN],
 ) -> Result<(), PageReadError> {
     let w = emit.width();
-    let count = dst.len() / w;
+    debug_assert_eq!(dst.len(), count * w);
     let mut done = 0_usize;
     while done < count {
         let remaining = (count - done) as u32;
@@ -439,6 +575,10 @@ pub(in crate::column) fn begin_dictionary_indices(
 
 /// Decodes one step's slots from `indices`, a dictionary-encoded page's indices, into
 /// `target`: the one `match` a dictionary step on what it writes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dictionary decode step passing reusable index and dense staging buffers"
+)]
 pub(in crate::column) fn decode_dictionary_step(
     rle: &mut IntRleDecoder,
     indices: &[u8],
@@ -446,19 +586,31 @@ pub(in crate::column) fn decode_dictionary_step(
     output: DictionaryOutput,
     slot_validity: SlotValidity<'_>,
     target: ValuesTarget<'_>,
+    index_buf: &mut Option<Box<IndexBuf>>,
+    dense_staging: &mut Vec<u8>,
 ) -> Result<Step, PageReadError> {
     let slot_count = target.slot_count;
     let value_count = slot_validity.value_count(slot_count);
     match output {
         DictionaryOutput::Values(DictionaryValues::Fixed(value_width)) => {
             let dst = target.values;
-            decode_dict_fixed_slots(rle, indices, dictionary, value_width, slot_validity, dst)?;
+            decode_dict_fixed_slots(
+                rle,
+                indices,
+                dictionary,
+                value_width,
+                slot_validity,
+                dst,
+                slot_count as usize,
+                index_buf,
+                dense_staging,
+            )?;
             Ok(Step::whole(slot_count, value_count, dst.len()))
         }
         // A dictionary's entries were validated as UTF-8, if asked, when it was loaded.
         DictionaryOutput::Values(DictionaryValues::ByteArray) => {
             decode_byte_array_slots(slot_validity, target, false, |dense| {
-                decode_dict_byte_arrays(rle, indices, dictionary, dense)
+                decode_dict_byte_arrays(rle, indices, dictionary, dense, index_buf)
             })
         }
         DictionaryOutput::Codes(codes) => {
@@ -470,6 +622,9 @@ pub(in crate::column) fn decode_dictionary_step(
                 codes.code_width,
                 slot_validity,
                 dst,
+                slot_count as usize,
+                index_buf,
+                dense_staging,
             )?;
             Ok(Step::whole(slot_count, value_count, dst.len()))
         }
@@ -477,13 +632,15 @@ pub(in crate::column) fn decode_dictionary_step(
 }
 
 /// Decodes one step's fixed-width dictionary-encoded rows into `dst`, which holds exactly
-/// those rows.
+/// `row_count` rows.
 ///
-/// Kept out of line: each width's emitter stages a block of dense values on the stack
-/// (8 KiB for 16-byte values), and inlined into the per-step page read that frame is
-/// carried by PLAIN steps too (`ActivePage::read` took 10.8 KiB of stack inlined, 2.6 KiB
-/// not; dictionary reads measured unchanged).
+/// Kept out of line so the dictionary decode paths stay out of `ActivePage::read`'s
+/// per-step frame on PLAIN steps.
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fixed-width dictionary decode passing reusable staging buffers"
+)]
 fn decode_dict_fixed_slots(
     rle: &mut IntRleDecoder,
     rle_data: &[u8],
@@ -491,17 +648,56 @@ fn decode_dict_fixed_slots(
     value_width: ValueWidth,
     slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
+    row_count: usize,
+    index_buf: &mut Option<Box<IndexBuf>>,
+    dense_staging: &mut Vec<u8>,
 ) -> Result<(), PageReadError> {
     let dict_len = dictionary.entry_count;
-    let values = dictionary.values.as_slice();
+    let active_size = dictionary.entry_capacity() * value_width.bytes_usize();
+    let values = &dictionary.values[..active_size];
     match value_width.bytes() {
+        // Float16 and 2-byte `FIXED_LEN_BYTE_ARRAY`.
+        2 => {
+            let emit = FixedGather::<2>(values);
+            decode_dict_emit(
+                rle,
+                rle_data,
+                dict_len,
+                slot_validity,
+                dst,
+                row_count,
+                &emit,
+                index_buf,
+                dense_staging,
+            )
+        }
         4 => {
             let emit = FixedGather::<4>(values);
-            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &emit)
+            decode_dict_emit(
+                rle,
+                rle_data,
+                dict_len,
+                slot_validity,
+                dst,
+                row_count,
+                &emit,
+                index_buf,
+                dense_staging,
+            )
         }
         8 => {
             let emit = FixedGather::<8>(values);
-            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &emit)
+            decode_dict_emit(
+                rle,
+                rle_data,
+                dict_len,
+                slot_validity,
+                dst,
+                row_count,
+                &emit,
+                index_buf,
+                dense_staging,
+            )
         }
         // UUIDs, and decimals of up to 38 digits once converted: a constant width makes
         // each row two 8-byte moves instead of a copy of a run-time length.
@@ -509,20 +705,41 @@ fn decode_dict_fixed_slots(
         // block copy needs no call; a constant 32 is added if a benchmark shows it pays.
         16 => {
             let emit = FixedGather::<16>(values);
-            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &emit)
+            decode_dict_emit(
+                rle,
+                rle_data,
+                dict_len,
+                slot_validity,
+                dst,
+                row_count,
+                &emit,
+                index_buf,
+                dense_staging,
+            )
         }
         _ => {
-            let emit = FixedGatherWidth {
-                dictionary: values,
-                width: value_width.bytes_usize(),
-            };
-            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &emit)
+            let emit = FixedGatherWidth::new(values, value_width.bytes_usize());
+            decode_dict_emit(
+                rle,
+                rle_data,
+                dict_len,
+                slot_validity,
+                dst,
+                row_count,
+                &emit,
+                index_buf,
+                dense_staging,
+            )
         }
     }
 }
 
 /// Decodes one step's dictionary indices as narrow codes (`u8`/`u16`/`u32`) into `dst`,
-/// which holds exactly those rows.
+/// which holds exactly `row_count` rows.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dictionary codes decode passing reusable staging buffers"
+)]
 fn decode_dict_code_slots(
     rle: &mut IntRleDecoder,
     rle_data: &[u8],
@@ -530,55 +747,95 @@ fn decode_dict_code_slots(
     code_width: CodeWidth,
     slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
+    row_count: usize,
+    index_buf: &mut Option<Box<IndexBuf>>,
+    dense_staging: &mut Vec<u8>,
 ) -> Result<(), PageReadError> {
     match code_width {
-        CodeWidth::One => {
-            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &Codes::<1>)
-        }
-        CodeWidth::Two => {
-            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &Codes::<2>)
-        }
-        CodeWidth::Four => {
-            decode_dict_emit(rle, rle_data, dict_len, slot_validity, dst, &Codes::<4>)
-        }
+        CodeWidth::One => decode_dict_emit(
+            rle,
+            rle_data,
+            dict_len,
+            slot_validity,
+            dst,
+            row_count,
+            &Codes::<1>,
+            index_buf,
+            dense_staging,
+        ),
+        CodeWidth::Two => decode_dict_emit(
+            rle,
+            rle_data,
+            dict_len,
+            slot_validity,
+            dst,
+            row_count,
+            &Codes::<2>,
+            index_buf,
+            dense_staging,
+        ),
+        CodeWidth::Four => decode_dict_emit(
+            rle,
+            rle_data,
+            dict_len,
+            slot_validity,
+            dst,
+            row_count,
+            &Codes::<4>,
+            index_buf,
+            dense_staging,
+        ),
     }
 }
 
 /// Decodes one step's dictionary indices into `dst` through `emit`, by the validity of
-/// the step's rows.
+/// the step's `row_count` rows.
 ///
-/// Rows with nulls go in blocks of [`INDEX_BLOCK_LEN`], with one `index_buf` and one
-/// `dense_scratch` for the whole step: a block of only valid rows is decoded as dense, a
-/// block whose valid rows are one repeated run is filled, and any other block has its
-/// valid rows' indices decoded and spread over its rows.
+/// Rows with nulls go in blocks of [`INDEX_BLOCK_LEN`], reusing the reader's `index_buf`
+/// and `dense_staging`: a block of only valid rows is decoded as dense, a block whose
+/// valid rows are one repeated run is filled, and any other block has its valid rows'
+/// indices decoded and spread over its rows.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dictionary emit loop passing reusable staging buffers"
+)]
 fn decode_dict_emit<E: DenseEmit>(
     rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dict_len: u32,
     slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
+    row_count: usize,
     emit: &E,
+    index_buf: &mut Option<Box<IndexBuf>>,
+    dense_staging: &mut Vec<u8>,
 ) -> Result<(), PageReadError> {
-    let mut index_buf = IndexBuf([0_u32; INDEX_BLOCK_LEN]);
+    let w = emit.width();
+    debug_assert_eq!(dst.len(), row_count * w);
     let window = match slot_validity {
-        SlotValidity::AllValid => {
-            return decode_dense(rle, rle_data, dict_len, dst, emit, &mut index_buf.0);
-        }
         SlotValidity::AllNull => return Ok(()),
+        SlotValidity::AllValid => {
+            let index_buf = IndexBuf::get_or_init(index_buf);
+            return decode_dense(rle, rle_data, dict_len, dst, row_count, emit, index_buf);
+        }
         SlotValidity::Mixed(window) => window,
     };
-    let w = emit.width();
-    let row_count = dst.len() / w;
-    let mut dense_scratch = emit.dense_scratch();
+    let index_buf = IndexBuf::get_or_init(index_buf);
     for block_start in (0..row_count).step_by(INDEX_BLOCK_LEN) {
         let block_rows = (row_count - block_start).min(INDEX_BLOCK_LEN);
         let block_bit_offset = window.bit_offset + block_start;
-        let block_valid = count_ones_bits(window.bytes, block_bit_offset, block_rows) as usize;
+        let block_valid = if block_rows == row_count {
+            window.ones_count as usize
+        } else {
+            count_ones_bits(window.bytes, block_bit_offset, block_rows) as usize
+        };
         let block_dst = &mut dst[block_start * w..(block_start + block_rows) * w];
         if block_valid == block_rows {
-            decode_dense(rle, rle_data, dict_len, block_dst, emit, &mut index_buf.0)?;
+            decode_dense(
+                rle, rle_data, dict_len, block_dst, block_rows, emit, index_buf,
+            )?;
         } else if block_valid > 0 {
-            let indices = &mut index_buf.0[..block_valid];
+            let indices = &mut index_buf[..block_valid];
             if let Some(repeated) = decode_indices_into(rle, rle_data, dict_len, indices)? {
                 emit.emit_repeated(repeated, block_dst);
             } else {
@@ -588,7 +845,7 @@ fn decode_dict_emit<E: DenseEmit>(
                     block_bit_offset,
                     block_dst,
                     block_rows,
-                    &mut dense_scratch,
+                    dense_staging,
                 );
             }
         } else {
@@ -613,16 +870,17 @@ fn decode_dict_byte_arrays(
     rle_data: &[u8],
     dictionary: &DictionaryBuffer,
     output: ByteArrayOutput<'_>,
+    index_buf: &mut Option<Box<IndexBuf>>,
 ) -> Result<DenseByteArrays, PageReadError> {
+    // Validate `output` invariants once per step rather than on every RLE run.
+    let count = byte_array_output_value_count(&output) as u32;
     let ByteArrayOutput {
         values: mut dst_values,
         offsets: mut dst_offsets,
         base_offset,
     } = output;
-    // A step's rows fit a `u32`.
-    let count = (dst_offsets.len() / 4) as u32;
     let dict_len = dictionary.entry_count;
-    let mut index_buf = IndexBuf([0_u32; INDEX_BLOCK_LEN]);
+    let index_buf = IndexBuf::get_or_init(index_buf);
     let mut done = 0_u32;
     let mut bytes_written = 0_u32;
     let mut cur_offset = base_offset;
@@ -630,7 +888,8 @@ fn decode_dict_byte_arrays(
     while done < count {
         let rle_before = *rle;
         let remaining = count - done;
-        let gathered = match rle.decode_next_run(rle_data, &mut index_buf.0, remaining, dict_len)? {
+        let chunk = rle.decode_next_run(rle_data, index_buf, remaining, dict_len)?;
+        let gathered = match chunk {
             RleChunk::Repeated { value, count: n } => dictionary.gather_byte_arrays_repeated(
                 value,
                 ByteArrayOutput {
@@ -642,7 +901,7 @@ fn decode_dict_byte_arrays(
             RleChunk::Values { count: n } => {
                 let n = n as usize;
                 dictionary.gather_byte_arrays(
-                    &index_buf.0[..n],
+                    &index_buf[..n],
                     ByteArrayOutput {
                         values: dst_values,
                         offsets: &mut dst_offsets[..n * 4],
@@ -654,16 +913,29 @@ fn decode_dict_byte_arrays(
         done += gathered.count;
         bytes_written += gathered.dst_written;
         cur_offset += gathered.dst_written;
-        if gathered.next_value_size.is_some() {
+        if let Some(next_value_size) = gathered.next_value_size {
             // The run was taken whole and only part of it fit: go back and pass over
-            // that part alone.
+            // that part alone, reporting the bytes remaining in the already-decoded
+            // chunk so callers can size past the current run instead of one string.
             *rle = rle_before;
             rle.skip(rle_data, gathered.count)?;
-            return Ok(DenseByteArrays {
-                count: done,
-                bytes_written,
-                output_full_needed: gathered.next_value_size,
-            });
+            let chunk_remaining_bytes = match chunk {
+                RleChunk::Repeated { value, count: n } => {
+                    u64::from(dictionary.byte_array_entry_len(value))
+                        * u64::from(n - gathered.count)
+                }
+                RleChunk::Values { count: n } => dictionary
+                    .sum_byte_array_entry_lens(&index_buf[gathered.count as usize..n as usize]),
+            };
+            return DenseByteArrays::new(
+                ByteArrayDecoded {
+                    value_count: done,
+                    src_consumed: 0,
+                    dst_written: bytes_written,
+                    next_value_size: Some(next_value_size),
+                },
+                || Ok(chunk_remaining_bytes),
+            );
         }
         dst_values = &mut dst_values[gathered.dst_written as usize..];
         dst_offsets = &mut dst_offsets[gathered.count as usize * 4..];
@@ -744,36 +1016,36 @@ fn gather_entries(dict: &[u8], width: usize, mask: usize, indices: &[u32], dst: 
     }
 }
 
-/// Gathers the `width`-byte entries of a power-of-two `dict` at validated `indices` into
-/// `dst`: the counterpart of [`gather_fixed`] for a width known only at run time.
+/// Gathers the `width`-byte entries of a power-of-two `dict` (pre-validated `mask =
+/// entry_count - 1`) at validated `indices` into `dst`: the counterpart of
+/// [`gather_fixed`] for a width known only at run time.
 ///
 /// # Panics
 ///
-/// Panics if `width` is `0`, if `dict` does not hold a power-of-two number of entries, or
-/// if `dst.len() != indices.len() * width`.
-fn gather_fixed_width(dict: &[u8], width: usize, indices: &[u32], dst: &mut [u8]) {
-    let entry_count = power_of_two_entry_count(dict, width);
+/// Panics if `dst.len() != indices.len() * width`.
+fn gather_fixed_width(dict: &[u8], width: usize, mask: usize, indices: &[u32], dst: &mut [u8]) {
+    debug_assert_ne!(width, 0);
+    debug_assert!(dict.is_empty() || (mask + 1).is_power_of_two());
+    debug_assert!(dict.is_empty() || dict.len() == (mask + 1) * width);
     assert_eq!(dst.len(), indices.len() * width);
-    gather_entries(dict, width, entry_count - 1, indices, dst);
+    gather_entries(dict, width, mask, indices, dst);
 }
 
-/// Fills `dst` with copies of the `width`-byte entry of a power-of-two `dict` at `index`:
-/// the counterpart of [`fill_fixed`] for a width known only at run time.
+/// Fills `dst` with copies of the `width`-byte entry of a power-of-two `dict`
+/// (pre-validated `mask = entry_count - 1`) at `index`: the counterpart of [`fill_fixed`]
+/// for a width known only at run time.
 ///
 /// The filled part is copied onto the rest, doubling each time, so a fill is a few large
 /// copies however narrow the entry is.
-///
-/// # Panics
-///
-/// Panics if `width` is `0`, if `dict` does not hold a power-of-two number of entries, or
-/// if `dst.len()` is not a multiple of `width`.
-fn fill_fixed_width(dict: &[u8], width: usize, index: u32, dst: &mut [u8]) {
-    let entry_count = power_of_two_entry_count(dict, width);
-    assert!(dst.len().is_multiple_of(width));
+fn fill_fixed_width(dict: &[u8], width: usize, mask: usize, index: u32, dst: &mut [u8]) {
+    debug_assert_ne!(width, 0);
+    debug_assert!(dict.is_empty() || (mask + 1).is_power_of_two());
+    debug_assert!(dict.is_empty() || dict.len() == (mask + 1) * width);
+    debug_assert!(dst.len().is_multiple_of(width));
     if dst.is_empty() {
         return;
     }
-    let start = (index as usize & (entry_count - 1)) * width;
+    let start = (index as usize & mask) * width;
     dst[..width].copy_from_slice(&dict[start..start + width]);
     let mut filled = width;
     // Bounded: `filled` at least doubles every pass, up to `dst.len()`.
@@ -784,29 +1056,36 @@ fn fill_fixed_width(dict: &[u8], width: usize, index: u32, dst: &mut [u8]) {
     }
 }
 
-/// Gathers the `width`-byte entries of a power-of-two `dict` at validated `indices` into
-/// the rows of `dst` whose bit in `validity` (from `bit_offset`) is `1`, one gather per
-/// run of valid rows. `dst` holds `dst.len() / width` rows, and `indices` one index per
-/// valid row. Null rows' bytes are unspecified.
+/// Gathers the `width`-byte entries of a power-of-two `dict` (pre-validated `mask =
+/// entry_count - 1`) at validated `indices` into the rows of `dst` whose bit in
+/// `validity` (from `bit_offset`) is `1`, one gather per run of valid rows. `dst` holds
+/// `row_count` rows, and `indices` one index per valid row. Null rows' bytes are
+/// unspecified.
 ///
 /// Unlike [`spread_values`] after [`gather_fixed`], this needs no staging buffer for the
 /// dense values, whose size a run-time width does not bound.
 ///
 /// # Panics
 ///
-/// Panics if `width` is `0`, if `dict` does not hold a power-of-two number of entries, if
-/// `dst` is not a whole number of rows, or if `validity` is shorter than the rows.
+/// Panics if `dst.len() != row_count * width` or if `validity` is shorter than the rows.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal run-time-width spread-gather kernel"
+)]
 fn spread_gather_fixed_width(
     dict: &[u8],
     width: usize,
+    mask: usize,
     indices: &[u32],
     validity: &[u8],
     bit_offset: usize,
     dst: &mut [u8],
+    row_count: usize,
 ) {
-    let mask = power_of_two_entry_count(dict, width) - 1;
-    assert!(dst.len().is_multiple_of(width));
-    let row_count = dst.len() / width;
+    debug_assert_ne!(width, 0);
+    debug_assert!(dict.is_empty() || (mask + 1).is_power_of_two());
+    debug_assert!(dict.is_empty() || dict.len() == (mask + 1) * width);
+    assert_eq!(dst.len(), row_count * width);
     assert!((bit_offset + row_count).div_ceil(8) <= validity.len());
     let valid_count = for_each_set_run(validity, bit_offset, row_count, |dense, row, count| {
         gather_entries(
@@ -894,11 +1173,8 @@ struct ByteArrayGatherResult {
 /// Stops before the first value whose bytes do not fit in `output.values`, reporting its
 /// length in [`ByteArrayGatherResult::next_value_size`].
 ///
-/// # Panics
-///
-/// Panics if `dict_entries.len()` is not a power of two, if `output` fails
-/// `byte_array_output_value_count` invariants (including `base_offset + values.len() <= i32::MAX`),
-/// or if `output.offsets.len() != indices.len() * 4`.
+/// Callers must validate `output` via `byte_array_output_value_count`, pass a non-empty
+/// power-of-two `dict_entries`, and size `output.offsets` to `indices.len() * 4`.
 #[must_use]
 #[inline(never)]
 fn gather_byte_arrays(
@@ -907,16 +1183,22 @@ fn gather_byte_arrays(
     indices: &[u32],
     output: ByteArrayOutput<'_>,
 ) -> ByteArrayGatherResult {
-    assert!(dict_entries.len().is_power_of_two());
-    let row_count = byte_array_output_value_count(&output);
-    assert_eq!(row_count, indices.len());
+    debug_assert!(dict_entries.len().is_power_of_two());
+    debug_assert_eq!(byte_array_output_value_count(&output), indices.len());
+    let Some(mask) = dict_entries.len().checked_sub(1) else {
+        return ByteArrayGatherResult {
+            count: 0,
+            dst_written: 0,
+            next_value_size: None,
+        };
+    };
 
     let ByteArrayOutput {
         values: dst_values,
         offsets: dst_offsets,
         base_offset,
     } = output;
-    let mask = dict_entries.len() - 1;
+    let row_count = indices.len();
     let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
     let mut dst_pos = 0_usize;
     let mut cur_offset = base_offset;
@@ -944,32 +1226,29 @@ fn gather_byte_arrays(
     }
 }
 
-/// Repeats the single `BYTE_ARRAY` dictionary entry at `index` once per offset slot in
-/// `output`, stopping cleanly if `output.values` fills up.
+/// Repeats the single `entry` byte slice once per offset slot in `output`, filling
+/// `output.values` by exponential doubling (`copy_within`, matching [`fill_fixed_width`])
+/// and `output.offsets` in 8-lane blocks, stopping cleanly if `output.values` fills up.
 ///
-/// # Panics
-///
-/// Panics if `dict_entries.len()` is not a power of two or if `output` fails
-/// `byte_array_output_value_count` invariants (including `base_offset + values.len() <= i32::MAX`).
+/// Callers must validate `output` via `byte_array_output_value_count`.
 #[must_use]
 #[inline(never)]
-fn gather_byte_arrays_repeated(
-    dict_values: &[u8],
-    dict_entries: &[[u32; 2]],
-    index: u32,
-    output: ByteArrayOutput<'_>,
-) -> ByteArrayGatherResult {
-    assert!(dict_entries.len().is_power_of_two());
-    let count = byte_array_output_value_count(&output);
+fn fill_repeated_byte_array(entry: &[u8], output: ByteArrayOutput<'_>) -> ByteArrayGatherResult {
+    debug_assert_eq!(
+        byte_array_output_value_count(&output),
+        output.offsets.len() / 4
+    );
+    let count = output.offsets.len() / 4;
 
     let ByteArrayOutput {
         values: dst_values,
         offsets: dst_offsets,
         base_offset,
     } = output;
-    let [start_u32, len_u32] = dict_entries[(index as usize) & (dict_entries.len() - 1)];
     let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
-    if len_u32 == 0 {
+    let len = entry.len();
+    let len_u32 = u32::try_from(len).unwrap_or(u32::MAX);
+    if len == 0 {
         offset_chunks.fill(base_offset.to_le_bytes());
         return ByteArrayGatherResult {
             count: count as u32,
@@ -978,24 +1257,60 @@ fn gather_byte_arrays_repeated(
         };
     }
 
-    let start = start_u32 as usize;
-    let len = len_u32 as usize;
     let fit = (dst_values.len() / len).min(count);
-    let mut dst_pos = 0_usize;
-    let mut cur_offset = base_offset;
+    let total_bytes = fit * len;
+    if fit > 0 {
+        dst_values[..len].copy_from_slice(entry);
+        let mut filled = len;
+        // Bounded: `filled` at least doubles every pass, up to `total_bytes`.
+        while filled < total_bytes {
+            let copy_len = filled.min(total_bytes - filled);
+            dst_values.copy_within(..copy_len, filled);
+            filled += copy_len;
+        }
 
-    for off_slot in &mut offset_chunks[..fit] {
-        copy_bytes_slack(dict_values, start, dst_values, dst_pos, len);
-        dst_pos += len;
-        cur_offset += len_u32;
-        *off_slot = cur_offset.to_le_bytes();
+        let mut cur = base_offset;
+        let (groups, tail) = offset_chunks[..fit].as_chunks_mut::<8>();
+        for group in groups {
+            *group = std::array::from_fn(|lane| {
+                let n = u32::try_from(lane + 1).unwrap_or(0);
+                (cur + n * len_u32).to_le_bytes()
+            });
+            cur += 8 * len_u32;
+        }
+        for off_slot in tail {
+            cur += len_u32;
+            *off_slot = cur.to_le_bytes();
+        }
     }
 
     ByteArrayGatherResult {
         count: fit as u32,
-        dst_written: dst_pos as u32,
+        dst_written: total_bytes as u32,
         next_value_size: (fit < count).then_some(len_u32),
     }
+}
+
+/// Repeats the single `BYTE_ARRAY` dictionary entry at `index` once per offset slot in
+/// `output`, stopping cleanly if `output.values` fills up.
+///
+/// # Panics
+///
+/// Panics if `dict_entries.len()` is not a power of two or if `output` fails
+/// `byte_array_output_value_count` invariants (including `base_offset + values.len() <= i32::MAX`).
+#[cfg(test)]
+#[must_use]
+fn gather_byte_arrays_repeated(
+    dict_values: &[u8],
+    dict_entries: &[[u32; 2]],
+    index: u32,
+    output: ByteArrayOutput<'_>,
+) -> ByteArrayGatherResult {
+    assert!(dict_entries.len().is_power_of_two());
+    let [start_u32, len_u32] = dict_entries[(index as usize) & (dict_entries.len() - 1)];
+    let start = start_u32 as usize;
+    let entry = &dict_values[start..start + len_u32 as usize];
+    fill_repeated_byte_array(entry, output)
 }
 
 /// Gathers `BYTE_ARRAY` strings for validated `indices` from power-of-two fixed 32-byte
@@ -1003,11 +1318,9 @@ fn gather_byte_arrays_repeated(
 /// eliminating the `[start, len]` indirection and per-entry length branch of
 /// [`gather_byte_arrays`].
 ///
-/// # Panics
-///
-/// Panics if `short_slots.len()` is not a power of two, `short_slots.len() != short_lens.len()`,
-/// `output` fails `byte_array_output_value_count` invariants (including
-/// `base_offset + values.len() <= i32::MAX`), or `output.offsets.len() != indices.len() * 4`.
+/// Callers must validate `output` via `byte_array_output_value_count`, pass matching
+/// non-empty power-of-two `short_slots` and `short_lens`, and size `output.offsets` to
+/// `indices.len() * 4`.
 #[must_use]
 #[inline(never)]
 fn gather_byte_arrays_short_slots(
@@ -1016,17 +1329,23 @@ fn gather_byte_arrays_short_slots(
     indices: &[u32],
     output: ByteArrayOutput<'_>,
 ) -> ByteArrayGatherResult {
-    assert!(short_slots.len().is_power_of_two());
-    assert_eq!(short_slots.len(), short_lens.len());
-    let row_count = byte_array_output_value_count(&output);
-    assert_eq!(row_count, indices.len());
+    debug_assert!(short_slots.len().is_power_of_two());
+    debug_assert_eq!(short_slots.len(), short_lens.len());
+    debug_assert_eq!(byte_array_output_value_count(&output), indices.len());
+    let Some(mask) = short_slots.len().min(short_lens.len()).checked_sub(1) else {
+        return ByteArrayGatherResult {
+            count: 0,
+            dst_written: 0,
+            next_value_size: None,
+        };
+    };
 
     let ByteArrayOutput {
         values: dst_values,
         offsets: dst_offsets,
         base_offset,
     } = output;
-    let mask = short_slots.len() - 1;
+    let row_count = indices.len();
     let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
     let mut dst_pos = 0_usize;
     let mut cur_offset = base_offset;
@@ -1081,17 +1400,18 @@ mod tests {
         bit_offset: usize,
     ) {
         let dict = dictionary(8, width);
+        let mask = power_of_two_entry_count(&dict, width) - 1;
         let gathered_expected: Vec<u8> = indices
             .iter()
             .flat_map(|&index| entry(&dict, width, index).to_vec())
             .collect();
         let mut gathered = vec![0_u8; indices.len() * width];
-        gather_fixed_width(&dict, width, indices, &mut gathered);
+        gather_fixed_width(&dict, width, mask, indices, &mut gathered);
         assert_eq!(gathered, gathered_expected, "gather, width {width}");
 
         for rows in [0, 1, 2, 3, 9, 100] {
             let mut filled = vec![0_u8; rows * width];
-            fill_fixed_width(&dict, width, 5, &mut filled);
+            fill_fixed_width(&dict, width, mask, 5, &mut filled);
             assert_eq!(
                 filled,
                 entry(&dict, width, 5).repeat(rows),
@@ -1114,10 +1434,12 @@ mod tests {
         spread_gather_fixed_width(
             &dict,
             width,
+            mask,
             &valid_indices,
             validity,
             bit_offset,
             &mut spread,
+            row_count,
         );
         // Null rows' bytes are unspecified, so only valid rows are compared.
         for (row, (got, want)) in spread
@@ -1300,5 +1622,412 @@ mod tests {
         assert_eq!(partial.count, 3);
         assert_eq!(partial.dst_written, 10);
         assert_eq!(partial.next_value_size, Some(12));
+    }
+
+    #[test]
+    fn width_two_dict_slots_round_trip_dense_nullable_and_empty_all_null() {
+        let mut dict_buf = DictionaryBuffer::default();
+        let entries: [[u8; 2]; 4] = [[0x01, 0x3C], [0x00, 0x40], [0xFF, 0x7B], [0x42, 0xC0]];
+        {
+            let raw = dict_buf.prepare_fixed(4, 2);
+            for (slot, entry_bytes) in raw.as_chunks_mut::<2>().0.iter_mut().zip(entries) {
+                *slot = entry_bytes;
+            }
+        }
+        dict_buf.finish_fixed(4);
+
+        // 2-bit RLE stream:
+        // - bit-packed group of 8 values: [0, 1, 2, 3, 3, 2, 1, 0]
+        // - repeated run of 4 copies of index 2
+        let packed_0: u8 = (1 << 2) | (2 << 4) | (3 << 6);
+        let packed_1: u8 = 3 | (2 << 2) | (1 << 4);
+        let rle_data = [(1_u8 << 1) | 1, packed_0, packed_1, 4_u8 << 1, 2_u8];
+        let expected_indices = [0_usize, 1, 2, 3, 3, 2, 1, 0, 2, 2, 2, 2];
+        let width_two = ValueWidth::new(2).unwrap();
+
+        // Dense (`AllValid`): allocates 2 KiB-aligned `index_buf`, leaves `dense_staging` empty.
+        let mut index_buf = None;
+        let mut dense_staging = Vec::new();
+        let mut dense_rle = IntRleDecoder::new(2).unwrap();
+        let mut dense_dst = vec![0xAA_u8; expected_indices.len() * 2];
+        decode_dict_fixed_slots(
+            &mut dense_rle,
+            &rle_data,
+            &dict_buf,
+            width_two,
+            SlotValidity::AllValid,
+            &mut dense_dst,
+            expected_indices.len(),
+            &mut index_buf,
+            &mut dense_staging,
+        )
+        .unwrap();
+        let index_ptr = std::ptr::from_ref(index_buf.as_deref().unwrap()) as usize;
+        assert_eq!(index_ptr % 2048, 0);
+        assert_eq!(dense_staging.len(), 0);
+        for (row, &idx) in expected_indices.iter().enumerate() {
+            assert_eq!(&dense_dst[row * 2..row * 2 + 2], &entries[idx], "row {row}");
+        }
+
+        // Nullable (`Mixed`): 16 rows with 12 valid. Reuses `index_buf` and grows `dense_staging`.
+        let validity = [0b1110_1101_u8, 0b1101_1110_u8];
+        let valid_count = count_ones_bits(&validity, 0, 16);
+        assert_eq!(valid_count as usize, expected_indices.len());
+        let window = BitMaskSlice {
+            bytes: &validity,
+            bit_offset: 0,
+            ones_count: valid_count,
+        };
+        let mut mixed_dst = vec![0xAA_u8; 16 * 2];
+        let mut mixed_rle = IntRleDecoder::new(2).unwrap();
+        decode_dict_fixed_slots(
+            &mut mixed_rle,
+            &rle_data,
+            &dict_buf,
+            width_two,
+            SlotValidity::Mixed(window),
+            &mut mixed_dst,
+            16,
+            &mut index_buf,
+            &mut dense_staging,
+        )
+        .unwrap();
+        assert_eq!(
+            std::ptr::from_ref(index_buf.as_deref().unwrap()) as usize,
+            index_ptr
+        );
+        assert_eq!(dense_staging.len(), DENSE_BLOCK_SIZE);
+        let staging_ptr = dense_staging.as_ptr();
+        let mut mixed_rle_2 = IntRleDecoder::new(2).unwrap();
+        decode_dict_fixed_slots(
+            &mut mixed_rle_2,
+            &rle_data,
+            &dict_buf,
+            width_two,
+            SlotValidity::Mixed(window),
+            &mut mixed_dst,
+            16,
+            &mut index_buf,
+            &mut dense_staging,
+        )
+        .unwrap();
+        assert_eq!(dense_staging.as_ptr(), staging_ptr);
+        let mut dense_i = 0_usize;
+        for (row, got) in mixed_dst.as_chunks::<2>().0.iter().enumerate() {
+            if (validity[row >> 3] >> (row & 7)) & 1 != 0 {
+                assert_eq!(*got, entries[expected_indices[dense_i]], "mixed row {row}");
+                dense_i += 1;
+            }
+        }
+        assert_eq!(dense_i, expected_indices.len());
+    }
+
+    #[test]
+    fn all_null_dict_step_does_not_allocate_staging_buffers() {
+        let mut index_buf = None;
+        let mut dense_staging = Vec::new();
+        for width in [2_u32, 3_u32] {
+            let mut empty_dict = DictionaryBuffer::default();
+            let _ = empty_dict.prepare_fixed(0, width);
+            empty_dict.finish_fixed(0);
+            let mut null_rle = IntRleDecoder::new(1).unwrap();
+            let mut dst = vec![0_u8; 8 * width as usize];
+            decode_dict_fixed_slots(
+                &mut null_rle,
+                &[],
+                &empty_dict,
+                ValueWidth::new(width).unwrap(),
+                SlotValidity::AllNull,
+                &mut dst,
+                8,
+                &mut index_buf,
+                &mut dense_staging,
+            )
+            .unwrap();
+        }
+        assert!(index_buf.is_none());
+        assert_eq!(dense_staging.len(), 0);
+    }
+
+    fn encode_plain_dict(strings: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for s in strings {
+            out.extend_from_slice(&u32::try_from(s.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(s);
+        }
+        out
+    }
+
+    #[test]
+    fn dictionary_buffer_high_water_reuse_across_byte_array_and_empty_loads() {
+        let mut buf = DictionaryBuffer::default();
+
+        // Empty loads allocate nothing.
+        assert_eq!(buf.prepare_fixed(0, 1024).len(), 0);
+        buf.finish_fixed(0);
+        assert_eq!(buf.values_capacity(), 0);
+        buf.load_byte_arrays(&[], 0, true).unwrap();
+        assert_eq!(
+            (
+                buf.values_capacity(),
+                buf.entries.capacity(),
+                buf.short_slots.capacity(),
+                buf.has_short_slots,
+            ),
+            (0, 0, 0, false)
+        );
+
+        // Load 6 short strings (power-of-two capacity 8).
+        let six = encode_plain_dict(&[b"one", b"two", b"three", b"four", b"five", b"six"]);
+        buf.load_byte_arrays(&six, 6, true).unwrap();
+        let values_ptr = buf.values.as_ptr();
+        let high_water = (buf.values.len(), buf.entries.len(), buf.short_slots.len());
+        assert_eq!(
+            (
+                buf.entry_count,
+                buf.has_short_slots,
+                high_water.1,
+                high_water.2
+            ),
+            (6, true, 8, 8)
+        );
+
+        // Load 3 smaller short strings: reuses allocations and keeps high-water lengths.
+        let three = encode_plain_dict(&[b"a", b"bb", b"ccc"]);
+        buf.load_byte_arrays(&three, 3, true).unwrap();
+        assert_eq!(buf.values.as_ptr(), values_ptr);
+        assert_eq!(
+            (buf.values.len(), buf.entries.len(), buf.short_slots.len()),
+            high_water
+        );
+        assert_eq!(
+            (
+                buf.entry_count,
+                buf.has_short_slots,
+                buf.entries[3],
+                buf.short_lens[3]
+            ),
+            (3, true, [0, 0], 0)
+        );
+
+        let mut dst_values = vec![0_u8; 32];
+        let mut dst_offsets = vec![0_u8; 3 * 4];
+        let res = buf.gather_byte_arrays(
+            &[2, 0, 1],
+            ByteArrayOutput {
+                values: &mut dst_values,
+                offsets: &mut dst_offsets,
+                base_offset: 0,
+            },
+        );
+        assert_eq!(
+            (res.count, &dst_values[..res.dst_written as usize]),
+            (3, b"cccabb".as_slice())
+        );
+
+        // Load a >32-byte entry: disables `has_short_slots` while keeping backing storage.
+        let long_str = [b'L'; 40];
+        let with_long = encode_plain_dict(&[b"hi", &long_str]);
+        buf.load_byte_arrays(&with_long, 2, true).unwrap();
+        assert_eq!(
+            (buf.entry_count, buf.has_short_slots, buf.short_slots.len()),
+            (2, false, high_water.2)
+        );
+        let mut long_dst = vec![0_u8; 64];
+        let mut long_offs = vec![0_u8; 2 * 4];
+        let long_res = buf.gather_byte_arrays(
+            &[1, 0],
+            ByteArrayOutput {
+                values: &mut long_dst,
+                offsets: &mut long_offs,
+                base_offset: 0,
+            },
+        );
+        assert_eq!(
+            (long_res.count, &long_dst[..40], &long_dst[40..42]),
+            (2, long_str.as_slice(), b"hi".as_slice())
+        );
+    }
+
+    #[test]
+    fn dictionary_buffer_reuses_high_water_for_fixed_and_clears_on_errors() {
+        let mut buf = DictionaryBuffer::default();
+        let long_str = [b'L'; 40];
+        buf.load_byte_arrays(&encode_plain_dict(&[b"hi", &long_str]), 2, true)
+            .unwrap();
+        let fixed_hw = buf.values.len();
+
+        // Reuse the larger byte-array buffer for a 3-entry fixed-width dictionary.
+        {
+            let raw = buf.prepare_fixed(3, 4);
+            assert_eq!(raw.len(), 12);
+            raw[0..4].copy_from_slice(&10_u32.to_le_bytes());
+            raw[4..8].copy_from_slice(&20_u32.to_le_bytes());
+            raw[8..12].copy_from_slice(&30_u32.to_le_bytes());
+        }
+        buf.finish_fixed(3);
+        assert_eq!((buf.values.len(), buf.has_short_slots), (fixed_hw, false));
+        assert_eq!(&buf.values[12..16], &[0, 0, 0, 0]);
+
+        let mut index_buf = None;
+        let mut dense_staging = Vec::new();
+        let mut rle = IntRleDecoder::new(2).unwrap();
+        let mut fixed_out = [0_u8; 16];
+        decode_dict_fixed_slots(
+            &mut rle,
+            &[4_u8 << 1, 2_u8],
+            &buf,
+            ValueWidth::new(4).unwrap(),
+            SlotValidity::AllValid,
+            &mut fixed_out,
+            4,
+            &mut index_buf,
+            &mut dense_staging,
+        )
+        .unwrap();
+        for chunk in fixed_out.as_chunks::<4>().0 {
+            assert_eq!(u32::from_le_bytes(*chunk), 30);
+        }
+
+        // Failed loads (empty trailing, invalid UTF-8, truncated, trailing bytes) reset `entry_count`.
+        assert_eq!(
+            buf.load_byte_arrays(&[0xAA], 0, false),
+            Err(PageReadError::ValuesSize {
+                values: 0,
+                expected: 0,
+                found: 1,
+            })
+        );
+        let bad_utf8 = encode_plain_dict(&[b"ok", &[0xC2], &[0xA2]]);
+        assert_eq!(
+            buf.load_byte_arrays(&bad_utf8, 3, true),
+            Err(PageReadError::InvalidUtf8)
+        );
+        assert_eq!(buf.entry_count, 0);
+
+        let mut truncated = 6_u32.to_le_bytes().to_vec();
+        truncated.extend_from_slice(b"abcdef");
+        assert_eq!(
+            buf.load_byte_arrays(&truncated, 2, false),
+            Err(PageReadError::ValuesSize {
+                values: 2,
+                expected: 11,
+                found: 10,
+            })
+        );
+        assert_eq!(buf.entry_count, 0);
+
+        let mut trailing = encode_plain_dict(&[b"x"]);
+        trailing.push(0xFF);
+        assert_eq!(
+            buf.load_byte_arrays(&trailing, 1, false),
+            Err(PageReadError::ValuesSize {
+                values: 1,
+                expected: 5,
+                found: 6,
+            })
+        );
+        assert_eq!(buf.entry_count, 0);
+    }
+
+    fn verify_repeated_gather_cases(buf: &DictionaryBuffer) {
+        let run = |index, values: &mut [u8], offsets: &mut [u8], base_offset| {
+            buf.gather_byte_arrays_repeated(
+                index,
+                ByteArrayOutput {
+                    values,
+                    offsets,
+                    base_offset,
+                },
+            )
+        };
+        // `len == 0` with empty `values` buffer and > 8 rows.
+        let mut empty_offsets = vec![0_u8; 11 * 4];
+        assert_eq!(
+            run(0, &mut [], &mut empty_offsets, 23),
+            ByteArrayGatherResult {
+                count: 11,
+                dst_written: 0,
+                next_value_size: None,
+            }
+        );
+        for slot in empty_offsets.as_chunks::<4>().0 {
+            assert_eq!(u32::from_le_bytes(*slot), 23);
+        }
+
+        // `fit == 0` (`dst_values` smaller than entry length "alpha" = 5).
+        let (mut tiny_values, mut tiny_offsets) = ([0xAA_u8; 4], [0xBB_u8; 5 * 4]);
+        assert_eq!(
+            run(1, &mut tiny_values, &mut tiny_offsets, 10),
+            ByteArrayGatherResult {
+                count: 0,
+                dst_written: 0,
+                next_value_size: Some(5),
+            }
+        );
+
+        // `fit == 1` with `OutputFull`.
+        let (mut one_values, mut one_offsets) = ([0_u8; 7], [0_u8; 4 * 4]);
+        assert_eq!(
+            run(1, &mut one_values, &mut one_offsets, 10),
+            ByteArrayGatherResult {
+                count: 1,
+                dst_written: 5,
+                next_value_size: Some(5),
+            }
+        );
+        assert_eq!(&one_values[..5], b"alpha");
+        assert_eq!(
+            u32::from_le_bytes(one_offsets[0..4].try_into().unwrap()),
+            15
+        );
+
+        // `fit > 8` full fill (19 copies) and partial fill (11 of 19 copies).
+        let (mut many_values, mut many_offsets) = (vec![0_u8; 19 * 5], vec![0_u8; 19 * 4]);
+        assert_eq!(
+            run(1, &mut many_values, &mut many_offsets, 17),
+            ByteArrayGatherResult {
+                count: 19,
+                dst_written: 95,
+                next_value_size: None,
+            }
+        );
+        assert_eq!(many_values, b"alpha".repeat(19));
+        for (i, slot) in many_offsets.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(u32::from_le_bytes(*slot), 17 + (i as u32 + 1) * 5);
+        }
+
+        let (mut part_values, mut part_offsets) = (vec![0_u8; 11 * 5 + 3], vec![0_u8; 19 * 4]);
+        assert_eq!(
+            run(1, &mut part_values, &mut part_offsets, 17),
+            ByteArrayGatherResult {
+                count: 11,
+                dst_written: 55,
+                next_value_size: Some(5),
+            }
+        );
+        assert_eq!(&part_values[..55], b"alpha".repeat(11).as_slice());
+        for (i, slot) in part_offsets.as_chunks::<4>().0[..11].iter().enumerate() {
+            assert_eq!(u32::from_le_bytes(*slot), 17 + (i as u32 + 1) * 5);
+        }
+    }
+
+    #[test]
+    fn gather_byte_arrays_repeated_edges_and_short_slots_vs_general() {
+        let mut short_buf = DictionaryBuffer::default();
+        short_buf
+            .load_byte_arrays(&encode_plain_dict(&[b"", b"alpha", b"xy"]), 3, true)
+            .unwrap();
+        assert!(short_buf.has_short_slots);
+
+        let long_str = [b'z'; 40];
+        let mut long_buf = DictionaryBuffer::default();
+        long_buf
+            .load_byte_arrays(&encode_plain_dict(&[b"", b"alpha", &long_str]), 3, true)
+            .unwrap();
+        assert!(!long_buf.has_short_slots);
+
+        verify_repeated_gather_cases(&short_buf);
+        verify_repeated_gather_cases(&long_buf);
     }
 }

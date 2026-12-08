@@ -47,6 +47,36 @@ impl BitRleDecoder {
         Self::default()
     }
 
+    /// If the current (or next non-empty) run is a repeated run, returns
+    /// `Some((value, remaining))` without consuming any bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if the run header is malformed or truncated, or its repeated
+    /// value is above `1`.
+    #[inline]
+    pub(crate) fn peek_repeated_run(
+        &mut self,
+        input: &[u8],
+    ) -> Result<Option<(bool, u32)>, RleError> {
+        if self.run_remaining == 0 {
+            self.next_non_empty_run(input)?;
+        }
+        Ok(match self.run_kind {
+            BitRunKind::Zeros => Some((false, self.run_remaining)),
+            BitRunKind::Ones => Some((true, self.run_remaining)),
+            BitRunKind::BitPacked => None,
+        })
+    }
+
+    /// Consumes `count` (`<= run_remaining`) bits from the current repeated run.
+    #[inline]
+    pub(crate) fn consume_repeated(&mut self, count: u32) {
+        debug_assert!(!matches!(self.run_kind, BitRunKind::BitPacked));
+        debug_assert!(count <= self.run_remaining);
+        self.run_remaining -= count;
+    }
+
     /// Reads up to the first run with values left and returns its `(value, count)` if it
     /// repeats one bit, so a caller can tell a page whose first run covers it.
     ///
@@ -58,12 +88,7 @@ impl BitRleDecoder {
         &mut self,
         input: &[u8],
     ) -> Result<Option<(bool, u32)>, RleError> {
-        self.next_non_empty_run(input)?;
-        Ok(match self.run_kind {
-            BitRunKind::Zeros => Some((false, self.run_remaining)),
-            BitRunKind::Ones => Some((true, self.run_remaining)),
-            BitRunKind::BitPacked => None,
-        })
+        self.peek_repeated_run(input)
     }
 
     /// The bytes of `input` up to the end of the run the decoder is in: past every run
@@ -140,6 +165,7 @@ impl BitRleDecoder {
     }
 
     /// Advances `(pos, offset)` by `take` bits inside a bit-packed run.
+    #[inline]
     fn advance_bit_cursor(&mut self, take: u32) -> Result<(), RleError> {
         let bit_advance = u64::from(self.bit_offset) + u64::from(take);
         self.pos = u32::try_from(bit_advance >> 3)
@@ -151,9 +177,9 @@ impl BitRleDecoder {
     }
 
     /// Walks `count` bits across runs, writing them through `dst` when `Some` and
-    /// returning the number of `1`s.
+    /// returning the number of `1`s when `COUNT_ONES` (or `0` otherwise).
     #[inline(always)]
-    fn walk_runs(
+    fn walk_runs<const COUNT_ONES: bool>(
         &mut self,
         input: &[u8],
         count: u32,
@@ -178,16 +204,23 @@ impl BitRleDecoder {
                     if let Some((bytes, cursor)) = dst.as_mut() {
                         cursor.push_repeated(bytes, true, take);
                     }
-                    ones += take;
+                    if COUNT_ONES {
+                        ones += take;
+                    }
                 }
                 BitRunKind::BitPacked => {
                     let span = self.bit_packed_span(input, take)?;
                     let bit_offset = usize::from(self.bit_offset);
-                    ones += if let Some((bytes, cursor)) = dst.as_mut() {
-                        cursor.push_bits::<true>(bytes, span, bit_offset, take as usize)
-                    } else {
+                    let run_ones = if let Some((bytes, cursor)) = dst.as_mut() {
+                        cursor.push_bits::<COUNT_ONES>(bytes, span, bit_offset, take as usize)
+                    } else if COUNT_ONES {
                         count_ones_bits(span, bit_offset, take as usize)
+                    } else {
+                        0
                     };
+                    if COUNT_ONES {
+                        ones += run_ones;
+                    }
                     self.advance_bit_cursor(take)?;
                 }
             }
@@ -201,8 +234,8 @@ impl BitRleDecoder {
     /// (bits at and above `count` are zero).
     ///
     /// Fast-paths the common cases where the current run covers all `count` values (a
-    /// single register fill for repeated runs, or one 8-byte load for an aligned 64-bit
-    /// bit-packed chunk) without constructing a [`BitCursor`].
+    /// single register fill for repeated runs, or a direct 8- or 9-byte load for a
+    /// bit-packed chunk at any bit offset) without constructing a [`BitCursor`].
     #[inline]
     pub(crate) fn decode_word(&mut self, input: &[u8], count: u32) -> Result<u64, RleError> {
         debug_assert!(count > 0 && count <= 64);
@@ -219,21 +252,56 @@ impl BitRleDecoder {
                     self.run_remaining -= count;
                     return Ok(u64::MAX >> (64 - count));
                 }
-                BitRunKind::BitPacked if self.bit_offset == 0 && count == 64 => {
-                    let start = self.pos as usize;
-                    if let Some(chunk) = input.get(start..start + 8) {
-                        let bytes: [u8; 8] = chunk.try_into().unwrap_or([0; 8]);
-                        self.pos += 8;
-                        self.run_remaining -= 64;
-                        return Ok(u64::from_le_bytes(bytes));
+                BitRunKind::BitPacked => {
+                    let bit_offset = u32::from(self.bit_offset);
+                    let total_bits = bit_offset + count;
+                    if let Ok(start) = usize::try_from(self.pos)
+                        && let Some((&low_bytes, tail)) =
+                            input.get(start..).and_then(<[u8]>::split_first_chunk::<8>)
+                    {
+                        let raw = if total_bits <= 64 {
+                            Some(u64::from_le_bytes(low_bytes) >> bit_offset)
+                        } else if let Some(&high_byte) = tail.first() {
+                            // `total_bits > 64` with `count <= 64` implies `bit_offset` is in
+                            // `1..=7`, so `64 - bit_offset` is in `57..=63`.
+                            let low = u64::from_le_bytes(low_bytes) >> bit_offset;
+                            let high = u64::from(high_byte) << (64 - bit_offset);
+                            Some(low | high)
+                        } else {
+                            None
+                        };
+                        if let Some(raw) = raw {
+                            self.advance_bit_cursor(count)?;
+                            self.run_remaining -= count;
+                            return Ok(raw & (u64::MAX >> (64 - count)));
+                        }
                     }
                 }
-                BitRunKind::BitPacked => {}
             }
         }
         let mut bits = [0_u8; 8];
-        let _ = self.decode_bits(input, &mut bits, 0, count)?;
+        self.decode_bits_uncounted(input, &mut bits, 0, count)?;
         Ok(u64::from_le_bytes(bits))
+    }
+
+    /// Shared body of [`Self::decode_bits`] and [`Self::decode_bits_uncounted`].
+    #[inline(always)]
+    fn decode_bits_inner<const COUNT_ONES: bool>(
+        &mut self,
+        input: &[u8],
+        dst: &mut [u8],
+        dst_bit_offset: usize,
+        count: u32,
+    ) -> Result<u32, RleError> {
+        if count == 0 {
+            return Ok(0);
+        }
+        assert!((dst_bit_offset + count as usize).div_ceil(8) <= dst.len());
+
+        let mut cursor = BitCursor::new(dst, dst_bit_offset);
+        let ones = self.walk_runs::<COUNT_ONES>(input, count, Some((&mut *dst, &mut cursor)))?;
+        cursor.finish(dst);
+        Ok(ones)
     }
 
     /// Decodes the next `count` bits of `input` into the bitmap `dst` from
@@ -250,15 +318,25 @@ impl BitRleDecoder {
         dst_bit_offset: usize,
         count: u32,
     ) -> Result<u32, RleError> {
-        if count == 0 {
-            return Ok(0);
-        }
-        assert!((dst_bit_offset + count as usize).div_ceil(8) <= dst.len());
+        self.decode_bits_inner::<true>(input, dst, dst_bit_offset, count)
+    }
 
-        let mut cursor = BitCursor::new(dst, dst_bit_offset);
-        let ones = self.walk_runs(input, count, Some((&mut *dst, &mut cursor)))?;
-        cursor.finish(dst);
-        Ok(ones)
+    /// Decodes the next `count` bits of `input` into the bitmap `dst` from
+    /// `dst_bit_offset` without counting `1` bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is truncated, overflows a run header, or holds a
+    /// repeated value above `1`.
+    pub(crate) fn decode_bits_uncounted(
+        &mut self,
+        input: &[u8],
+        dst: &mut [u8],
+        dst_bit_offset: usize,
+        count: u32,
+    ) -> Result<(), RleError> {
+        self.decode_bits_inner::<false>(input, dst, dst_bit_offset, count)?;
+        Ok(())
     }
 
     /// Passes over the next `count` bits of `input`, returning how many are `1`.
@@ -268,6 +346,6 @@ impl BitRleDecoder {
     /// Returns [`RleError`] if `input` is truncated, overflows a run header, or holds a
     /// repeated value above `1`.
     pub(crate) fn skip_bits(&mut self, input: &[u8], count: u32) -> Result<u32, RleError> {
-        self.walk_runs(input, count, None)
+        self.walk_runs::<true>(input, count, None)
     }
 }

@@ -5,7 +5,11 @@
 //! parquet-testing's files, against arrow-rs and their CSV; and the types that do not
 //! allow the encoding.
 
-use parkay::column::{ReadError, ReadOptions, ValuesLayout};
+use parkay::Limits;
+use parkay::column::{
+    ChunkBytes, Codecs, ColumnOutput, ColumnReader, OutputBuffer, ReadError, ReadOptions, Stopped,
+    ValuesLayout,
+};
 use parkay::metadata::{Encoding, PhysicalType};
 use parquet::basic::{Compression, Encoding as ArrowEncoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
@@ -15,8 +19,8 @@ use super::dictionary::dict_properties;
 use super::matrix::{BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_skips_leave_rows_out};
 use super::support::{
     assert_parquet_testing_file_matches, chunk_at, configs, data_page_encodings, open_file,
-    properties, read_byte_array_chunk, read_rows, sequence, with_first_page_claimed, with_nulls,
-    write_file,
+    properties, read_byte_array_chunk, read_rows, sequence, unpack_byte_array_rows,
+    with_first_page_claimed, with_nulls, write_file,
 };
 
 /// `DELTA_BYTE_ARRAY` in `parquet.thrift`.
@@ -259,4 +263,90 @@ fn a_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
             chunk.physical_type()
         );
     }
+}
+
+#[test]
+fn delta_byte_array_repeated_output_full_reports_exact_remaining_bytes() {
+    // Single-page `DELTA_BYTE_ARRAY` column so every `OutputFull` reports the exact
+    // remaining decoded value bytes of the page (cached on the first `OutputFull` and
+    // decremented on every subsequent step, including steps that do not hit `OutputFull`).
+    let values = prefix_utf8_values(200, 901);
+    let expected: Vec<Vec<u8>> = values.iter().map(|v| v.data().to_vec()).collect();
+    let total_bytes: u64 = expected.iter().map(|v| v.len() as u64).sum();
+    let props = dba_properties(Compression::UNCOMPRESSED)
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_data_page_row_count_limit(10_000)
+        .set_data_page_size_limit(1 << 20);
+    let file = write_file("required binary a (STRING)", &[values], props);
+    assert!(data_page_encodings(&file, 0).contains(Encoding::DeltaByteArray));
+    let chunk = chunk_at(&open_file(&file), 0, 0).unwrap();
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(
+        &chunk,
+        &Limits::new(),
+        ReadOptions::new().with_validate_utf8(true),
+    );
+
+    let mut values_buf = vec![0_u8; 96];
+    let mut offsets_buf = vec![0_u8; (expected.len() + 1) * 4];
+    let mut collected = Vec::new();
+    let mut emitted_bytes = 0_u64;
+    let mut full_events = 0_usize;
+    let mut non_full_steps = 0_usize;
+
+    while collected.len() < expected.len() {
+        // After the first `OutputFull`, interleave a small 1-row read that fits cleanly
+        // without hitting `OutputFull`, verifying the cached count still decrements.
+        let ask = if full_events == 1 && non_full_steps == 0 {
+            1
+        } else {
+            u32::try_from(expected.len() - collected.len()).unwrap()
+        };
+        let (rows, written, stopped) = {
+            let mut out = ColumnOutput::new(&mut values_buf).with_offsets(&mut offsets_buf);
+            let progress = reader
+                .read(ChunkBytes::new(&file, 0), &mut codecs, &mut out, ask)
+                .unwrap();
+            (
+                progress.row_count() as usize,
+                out.values_size(),
+                progress.stopped(),
+            )
+        };
+        let written_usize = usize::try_from(written).unwrap();
+        collected.extend(unpack_byte_array_rows(
+            &values_buf[..written_usize],
+            &offsets_buf,
+            rows,
+        ));
+        emitted_bytes += written;
+        match stopped {
+            Stopped::Done => {
+                non_full_steps += 1;
+            }
+            Stopped::ChunkEnd => break,
+            Stopped::OutputFull { buffer, needed } => {
+                assert_eq!(buffer, OutputBuffer::Values);
+                assert_eq!(
+                    u64::from(needed),
+                    total_bytes - emitted_bytes,
+                    "flush #{full_events}: needed must equal exact remaining page bytes"
+                );
+                full_events += 1;
+                if rows == 0 {
+                    values_buf.resize(needed as usize, 0);
+                }
+            }
+            Stopped::MissingBytes { .. } => panic!("whole file given"),
+        }
+    }
+    assert!(
+        full_events > 5,
+        "expected multiple flushes, got {full_events}"
+    );
+    assert!(non_full_steps >= 1);
+    assert_eq!(emitted_bytes, total_bytes);
+    assert_eq!(collected, expected);
 }

@@ -201,6 +201,56 @@ pub enum FooterError {
     },
 }
 
+impl FooterError {
+    /// Shifts any byte offset in this error by `delta`, saturating at `u32::MAX`.
+    ///
+    /// [`Metadata`](crate::metadata::Metadata) trims the leading version+schema prefix
+    /// from its retained footer bytes; cold error paths call this so reported offsets
+    /// stay relative to [`Metadata::footer_offset`](crate::metadata::Metadata::footer_offset).
+    #[must_use]
+    pub(crate) const fn shift_offset(self, delta: u32) -> Self {
+        match self {
+            Self::Thrift(error) => Self::Thrift(error.shift_offset(delta)),
+            Self::DuplicateField {
+                structure,
+                field,
+                offset,
+            } => Self::DuplicateField {
+                structure,
+                field,
+                offset: offset.saturating_add(delta),
+            },
+            Self::InvalidValue {
+                structure,
+                field,
+                offset,
+            } => Self::InvalidValue {
+                structure,
+                field,
+                offset: offset.saturating_add(delta),
+            },
+            Self::InvalidUtf8 {
+                structure,
+                field,
+                offset,
+            } => Self::InvalidUtf8 {
+                structure,
+                field,
+                offset: offset.saturating_add(delta),
+            },
+            Self::Unsupported { feature, offset } => Self::Unsupported {
+                feature,
+                offset: offset.saturating_add(delta),
+            },
+            Self::MissingField { .. }
+            | Self::SchemaTooDeep { .. }
+            | Self::Schema { .. }
+            | Self::ColumnCount { .. }
+            | Self::ColumnOrderCount { .. } => self,
+        }
+    }
+}
+
 // The decoders that return this run once per column chunk. Keep it from growing
 // unnoticed, as the Thrift error is kept.
 const _: () = assert!(size_of::<FooterError>() == 16);

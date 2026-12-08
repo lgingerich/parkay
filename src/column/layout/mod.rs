@@ -289,11 +289,11 @@ impl DenseByteArrays {
 /// caller's bitmap.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SlotValidity<'a> {
-    /// The page has no nulls.
+    /// Every slot of the step is valid.
     AllValid,
-    /// The page has nothing but nulls.
+    /// Every slot of the step is null.
     AllNull,
-    /// The page mixes both; the step's slots may still be all of one kind.
+    /// The step mixes valid and null slots.
     Mixed(BitMaskSlice<'a>),
 }
 
@@ -315,6 +315,8 @@ pub(super) struct PageEntries {
     pub(super) count: u32,
     /// Entries not yet read or skipped, the step's included.
     pub(super) left: u32,
+    /// Whether every remaining entry in the page is known to be valid (non-null).
+    pub(super) all_valid_page: bool,
 }
 
 /// What a page's definition levels tell of its values before any is decoded: the

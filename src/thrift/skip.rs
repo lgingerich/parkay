@@ -5,6 +5,7 @@ use super::errors::ThriftError;
 use super::marks::{Marker, Marks, Unmarked};
 use super::reader::{CompactReader, eof, invalid_type, size_exceeds_input};
 use super::types::{ElementType, FieldType, wire_type};
+use crate::primitives::varint::varint_end;
 
 impl CompactReader<'_> {
     /// Skips the value of a struct field. A bool field's value is in its header, so
@@ -281,24 +282,12 @@ impl CompactReader<'_> {
     #[inline(always)]
     fn skip_varint<M: Marker>(&mut self, marker: &mut M) -> Result<(), ThriftError> {
         let start = self.position;
-        let Some(&first) = self.input.get(start) else {
-            return Err(eof(start, 1));
+        let Some(end) = varint_end(self.input, start) else {
+            return Err(eof(self.input.len().max(start), 1));
         };
-        marker.byte(Marks::VARINT);
-        if first < 0x80 {
-            self.position = start + 1;
-            return Ok(());
-        }
-        let mut pos = start + 1;
-        while let Some(&byte) = self.input.get(pos) {
-            pos += 1;
-            marker.byte(Marks::VARINT);
-            if byte < 0x80 {
-                self.position = pos;
-                return Ok(());
-            }
-        }
-        Err(eof(self.input.len(), 1))
+        self.position = end;
+        marker.run(end - start, Marks::VARINT);
+        Ok(())
     }
 
     /// Advances past `count` fixed-width elements of `width` bytes whose total length

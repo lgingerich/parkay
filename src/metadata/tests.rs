@@ -1224,6 +1224,81 @@ fn the_chunk_starts_at_its_dictionary_page_when_it_has_one() {
 }
 
 #[test]
+fn location_only_exits_early_on_non_dictionary_and_dictionary_chunks() {
+    // Build a one-chunk file where `ColumnMetaData` is followed by malformed statistics
+    // (field 12) and the `ColumnChunk` itself has a trailing encryption field (field 8).
+    // Reaching either fails extraction, so `Request::with_location()` only succeeds when
+    // `column_metadata_decode` exits early before them.
+    let make_file = |metadata_fields: Vec<(i16, Value)>| {
+        let column_chunk = Value::Struct(vec![
+            (2, Value::I64(0)),
+            (3, Value::Struct(metadata_fields)),
+            (8, Value::Struct(vec![])),
+        ]);
+        let fields = vec![
+            (1, Value::I32(1)),
+            (2, structs(vec![root(1), leaf("a", 1, 0)])),
+            (3, Value::I64(100)),
+            (4, structs(vec![row_group(vec![column_chunk], 100)])),
+        ];
+        opened(fields).0
+    };
+
+    // Non-dictionary chunk: `encodings` has only `Plain` and `Rle`, so location-only
+    // extraction stops once field 9 (`data_page_offset`) is read, skipping trailing
+    // statistics and `ColumnChunk` field 8.
+    let mut non_dict = column_metadata(500, 100);
+    non_dict.push((12, Value::Struct(vec![(3, Value::I64(-1))])));
+    let non_dict_meta = make_file(non_dict);
+    let mut facts = ChunkFacts::new();
+    let location_only = Request::new(Columns::All, 0..1).with_location();
+    non_dict_meta.extract(&location_only, &mut facts).unwrap();
+    let non_dict_location = facts.location(slot(0, 0)).unwrap();
+    assert_eq!(non_dict_location.start(), 500);
+    assert_eq!(non_dict_location.dictionary_page_offset(), None);
+    // Asking for statistics still reads field 12 and surfaces the malformed value.
+    assert!(matches!(
+        chunk_error(&non_dict_meta, &location_only.with_statistics()),
+        FooterError::InvalidValue {
+            structure: Structure::Statistics,
+            field: 3,
+            ..
+        }
+    ));
+
+    // Dictionary chunks (`PlainDictionary` = 2, `RleDictionary` = 8): location-only
+    // extraction still reads field 11 (`dictionary_page_offset`), then exits early before
+    // trailing statistics and `ColumnChunk` field 8.
+    for dict_encoding in [2_i32, 8_i32] {
+        let mut dict = column_metadata(500, 100);
+        dict[1] = (
+            2,
+            Value::List(
+                ElementType::I32,
+                vec![Value::I32(dict_encoding), Value::I32(3)],
+            ),
+        );
+        dict.push((11, Value::I64(400)));
+        dict.push((12, Value::Struct(vec![(3, Value::I64(-1))])));
+        let dict_meta = make_file(dict);
+        dict_meta.extract(&location_only, &mut facts).unwrap();
+        let dict_location = facts.location(slot(0, 0)).unwrap();
+        assert_eq!(dict_location.start(), 400);
+        assert_eq!(dict_location.dictionary_page_offset(), Some(400));
+    }
+
+    // Reversed field order on a non-dictionary chunk still decodes and exits cleanly once
+    // field 2 clears the optional dictionary offset bit.
+    let mut reversed = column_metadata(500, 100);
+    reversed.reverse();
+    let reversed_meta = one_chunk(reversed);
+    reversed_meta.extract(&location_only, &mut facts).unwrap();
+    let reversed_location = facts.location(slot(0, 0)).unwrap();
+    assert_eq!(reversed_location.start(), 500);
+    assert_eq!(reversed_location.dictionary_page_offset(), None);
+}
+
+#[test]
 fn only_the_requested_columns_and_row_groups_are_extracted() {
     let (metadata, _) = opened(simple_fields());
     let mut facts = ChunkFacts::new();
@@ -2601,4 +2676,271 @@ proptest! {
             position = end;
         }
     }
+}
+
+fn assert_trimmed_error_offsets(metadata: &Metadata, raw_canonical: &[u8]) {
+    // 1. created_by: InvalidUtf8 at the binary length prefix (0x02, 0xFF, 0xFE).
+    let created_err = metadata.created_by().unwrap_err();
+    let FooterError::InvalidUtf8 {
+        structure: Structure::FileMetaData,
+        field: 6,
+        offset: created_offset,
+    } = created_err
+    else {
+        panic!("expected InvalidUtf8 for created_by, got {created_err:?}");
+    };
+    assert_eq!(
+        &raw_canonical[created_offset as usize..created_offset as usize + 3],
+        &[0x02, 0xFF, 0xFE]
+    );
+
+    // 2. key_value_metadata: InvalidUtf8 at key string length prefix.
+    let kv_err = metadata.key_value_metadata().next().unwrap().unwrap_err();
+    let FooterError::InvalidUtf8 {
+        structure: Structure::KeyValue,
+        field: 1,
+        offset: kv_offset,
+    } = kv_err
+    else {
+        panic!("expected InvalidUtf8 for key_value_metadata, got {kv_err:?}");
+    };
+    assert_eq!(
+        &raw_canonical[kv_offset as usize..kv_offset as usize + 3],
+        &[0x02, 0xFF, 0xFE]
+    );
+
+    // 3. column_orders: first element ok, second element InvalidValue at union start.
+    let mut orders = metadata.column_orders().unwrap().unwrap();
+    assert_eq!(orders.next().unwrap().unwrap(), ColumnOrder::TypeDefined);
+    let order_err = orders.next().unwrap().unwrap_err();
+    let FooterError::InvalidValue {
+        structure: Structure::ColumnOrder,
+        field: 1,
+        offset: order_offset,
+    } = order_err
+    else {
+        panic!("expected InvalidValue for column_orders, got {order_err:?}");
+    };
+    // Union starts with field 1 Struct (0x1C), empty stop (0x00), field 2 Struct (0x1C), ...
+    assert_eq!(raw_canonical[order_offset as usize], 0x1C);
+    assert_eq!(raw_canonical[order_offset as usize + 1], 0x00);
+    assert_eq!(raw_canonical[order_offset as usize + 2], 0x1C);
+
+    // 4. extract: ColumnChunk error offset points to codec -1 (zigzag 0x01) in raw footer.
+    let mut facts = ChunkFacts::new();
+    let extract_err = metadata
+        .extract(&everything(metadata), &mut facts)
+        .unwrap_err();
+    let ExtractError::ColumnChunk {
+        row_group: 0,
+        column: 0,
+        source:
+            FooterError::InvalidValue {
+                structure: Structure::ColumnMetaData,
+                field: 4,
+                offset: extract_offset,
+            },
+    } = extract_err
+    else {
+        panic!("expected ColumnChunk InvalidValue, got {extract_err:?}");
+    };
+    // zigzag(-1) == 1
+    assert_eq!(raw_canonical[extract_offset as usize], 0x01);
+}
+
+#[test]
+fn canonical_footer_trims_schema_prefix_and_preserves_error_offsets() {
+    let bad_utf8 = Value::Binary(vec![0xFF, 0xFE]);
+    let bad_kv = Value::Struct(vec![(1, bad_utf8.clone())]);
+    let bad_order = Value::Struct(vec![(1, Value::Struct(vec![])), (2, Value::Struct(vec![]))]);
+    let mut bad_chunk_meta = column_metadata(4, 100);
+    for (id, value) in &mut bad_chunk_meta {
+        if *id == 4 {
+            *value = Value::I32(-1);
+        }
+    }
+    let schema = vec![
+        root(2),
+        leaf("column_alpha", 1, 0),
+        leaf("column_beta", 1, 1),
+    ];
+    let row_groups = vec![row_group(
+        vec![chunk(bad_chunk_meta), chunk(column_metadata(104, 50))],
+        10,
+    )];
+    let canonical_fields = vec![
+        (1, Value::I32(2)),
+        (2, structs(schema.clone())),
+        (3, Value::I64(10)),
+        (4, structs(row_groups.clone())),
+        (5, structs(vec![bad_kv])),
+        (6, bad_utf8.clone()),
+        (
+            7,
+            structs(vec![
+                Value::Struct(vec![(1, Value::Struct(vec![]))]),
+                bad_order,
+            ]),
+        ),
+    ];
+    let raw_canonical = footer_bytes(canonical_fields);
+
+    // Open fresh (canonical) -> schema prefix is trimmed.
+    let Opened::File {
+        metadata: fresh,
+        schema: fresh_schema,
+    } = open(&tail_of(&raw_canonical), FILE_SIZE, &Limits::new(), None).unwrap()
+    else {
+        panic!("expected Opened::File");
+    };
+    let shared_schema = fresh_schema.expect("fresh open decodes schema");
+    assert!(fresh.footer_prefix_len > 0);
+    assert_eq!(
+        fresh.footer.len() + fresh.footer_prefix_len as usize,
+        raw_canonical.len()
+    );
+
+    // Open with shared schema -> schema prefix is also trimmed by the exact same length.
+    let Opened::File {
+        metadata: shared,
+        schema: reused_schema,
+    } = open(
+        &tail_of(&raw_canonical),
+        FILE_SIZE,
+        &Limits::new(),
+        Some(&shared_schema),
+    )
+    .unwrap()
+    else {
+        panic!("expected Opened::File");
+    };
+    assert!(reused_schema.is_none());
+    assert_eq!(shared.footer_prefix_len, fresh.footer_prefix_len);
+    assert_eq!(shared.footer, fresh.footer);
+
+    for metadata in [&fresh, &shared] {
+        assert_trimmed_error_offsets(metadata, &raw_canonical);
+    }
+
+    // Non-canonical footer (row_groups before schema) keeps prefix_len == 0 and still works.
+    let non_canonical_fields = vec![
+        (1, Value::I32(2)),
+        (4, structs(row_groups)),
+        (2, structs(schema)),
+        (3, Value::I64(10)),
+        (6, bad_utf8),
+    ];
+    let raw_non_canonical = footer_bytes(non_canonical_fields);
+    let Opened::File {
+        metadata: non_canonical,
+        ..
+    } = open(
+        &tail_of(&raw_non_canonical),
+        FILE_SIZE,
+        &Limits::new(),
+        None,
+    )
+    .unwrap()
+    else {
+        panic!("expected Opened::File");
+    };
+    assert_eq!(non_canonical.footer_prefix_len, 0);
+    assert_eq!(non_canonical.footer.len(), raw_non_canonical.len());
+    let err = non_canonical.created_by().unwrap_err();
+    let FooterError::InvalidUtf8 { offset, .. } = err else {
+        panic!("expected InvalidUtf8, got {err:?}");
+    };
+    assert_eq!(
+        &raw_non_canonical[offset as usize..offset as usize + 3],
+        &[0x02, 0xFF, 0xFE]
+    );
+}
+
+#[test]
+fn column_orders_fast_path_and_fallback_match_skip() {
+    // 1. Canonical: 20 TypeDefined ColumnOrder entries ([0x1C, 0x00, 0x00]).
+    let mut elements = vec![root(20)];
+    elements.extend((0..20).map(|i| leaf(&format!("c{i}"), 1, 0)));
+    let chunks = (0..20)
+        .map(|i| chunk(column_metadata(4 + i64::from(i) * 10, 10)))
+        .collect();
+    let canonical_orders = (0..20)
+        .map(|_| Value::Struct(vec![(1, Value::Struct(vec![]))]))
+        .collect();
+    let fields = vec![
+        (1, Value::I32(2)),
+        (2, structs(elements.clone())),
+        (3, Value::I64(5)),
+        (4, structs(vec![row_group(chunks, 5)])),
+        (7, structs(canonical_orders)),
+    ];
+    let (metadata, _) = opened(fields);
+    let orders: Vec<ColumnOrder> = metadata
+        .column_orders()
+        .unwrap()
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(orders, vec![ColumnOrder::TypeDefined; 20]);
+
+    // 2. Non-canonical mix: TypeDefined, Ieee754Total, Int96Timestamp, empty union.
+    let mixed_schema = vec![
+        root(4),
+        leaf("a", 1, 0),
+        leaf("b", 1, 0),
+        leaf("c", 1, 0),
+        leaf("d", 1, 0),
+    ];
+    let mixed_chunks = (0..4)
+        .map(|i| chunk(column_metadata(4 + i * 10, 10)))
+        .collect();
+    let mixed_orders = vec![
+        Value::Struct(vec![(1, Value::Struct(vec![]))]),
+        Value::Struct(vec![(2, Value::Struct(vec![]))]),
+        Value::Struct(vec![(3, Value::Struct(vec![]))]),
+        Value::Struct(vec![]),
+    ];
+    let (mixed_meta, _) = opened(vec![
+        (1, Value::I32(2)),
+        (2, structs(mixed_schema)),
+        (3, Value::I64(5)),
+        (4, structs(vec![row_group(mixed_chunks, 5)])),
+        (7, structs(mixed_orders)),
+    ]);
+    let decoded: Vec<ColumnOrder> = mixed_meta
+        .column_orders()
+        .unwrap()
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        decoded,
+        vec![
+            ColumnOrder::TypeDefined,
+            ColumnOrder::Ieee754Total,
+            ColumnOrder::Int96Timestamp,
+            ColumnOrder::Unrecognized,
+        ]
+    );
+
+    // 3. Malformed column_orders list (truncated after header) produces identical Thrift error.
+    let mut raw = footer_bytes(vec![
+        (1, Value::I32(2)),
+        (2, structs(vec![root(1), leaf("a", 1, 0)])),
+        (3, Value::I64(0)),
+        (4, structs(vec![])),
+    ]);
+    // Replace stop byte with field 7 (delta 3 from field 4, List = 9 -> 0x39),
+    // list header claiming 2 Structs (0x2C), then only 1 canonical entry [0x1C, 0x00, 0x00]
+    // followed by EOF.
+    raw.pop();
+    let list_start = raw.len() + 1;
+    raw.extend_from_slice(&[0x39, 0x2C, 0x1C, 0x00, 0x00]);
+    let mut check = CompactReader::new(&raw, list_start);
+    let expected = FooterError::from(check.skip(ElementType::List).unwrap_err());
+    let actual = match open_footer(&raw) {
+        Err(OpenError::Footer { source, .. }) => source,
+        other => panic!("expected footer error, got {other:?}"),
+    };
+    assert_eq!(actual, expected);
 }

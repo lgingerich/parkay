@@ -322,9 +322,21 @@ impl AlpDecoder {
     /// Returns [`AlpError`] if fewer values remain than `dst` asks for, or if a vector
     /// reached by this call is malformed.
     pub(crate) fn decode(&mut self, stream: &[u8], dst: &mut [u8]) -> Result<(), AlpError> {
-        let value_size = self.value_type.value_size();
-        assert!(dst.len().is_multiple_of(value_size));
-        let count_usize = dst.len() / value_size;
+        match self.value_type {
+            AlpValueType::Float => self.decode_typed::<f32, 4>(stream, dst),
+            AlpValueType::Double => self.decode_typed::<f64, 8>(stream, dst),
+        }
+    }
+
+    /// Type-specialized decode loop for `f32` (`W = 4`) or `f64` (`W = 8`).
+    fn decode_typed<T: AlpFloat<W>, const W: usize>(
+        &mut self,
+        stream: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), AlpError> {
+        let (dst_chunks, rem) = dst.as_chunks_mut::<W>();
+        assert_eq!(rem.len(), 0);
+        let count_usize = dst_chunks.len();
         if count_usize == 0 {
             return Ok(());
         }
@@ -339,6 +351,8 @@ impl AlpDecoder {
             }
         };
 
+        // Zeroed once per `decode` call rather than once per ALP vector.
+        let mut tile = [T::Int::default(); TILE_VALUE_COUNT];
         let mut written_values = 0_u32;
         // Bounded: every iteration decodes at least 1 value and advances `written_values`.
         while written_values < count {
@@ -349,10 +363,9 @@ impl AlpDecoder {
             let take = u16::try_from(count - written_values)
                 .map_or(self.vector_left, |left| left.min(self.vector_left));
             let in_vector = self.current_in_vector();
-            let dst_start = written_values as usize * value_size;
-            let dst_end = dst_start + usize::from(take) * value_size;
-            let out = &mut dst[dst_start..dst_end];
-            self.decode_from_current_vector(stream, in_vector, take, out)?;
+            let dst_start = written_values as usize;
+            let out = &mut dst_chunks[dst_start..dst_start + usize::from(take)];
+            self.decode_from_current_vector::<T, W>(stream, in_vector, take, out, &mut tile)?;
 
             self.elements_read += u32::from(take);
             self.vector_left -= take;
@@ -503,19 +516,20 @@ impl AlpDecoder {
     }
 
     /// Decodes `count` values starting at vector-local index `in_vector` from the active
-    /// vector in `stream` into `out`, then patches any exceptions landing in
+    /// vector in `stream` into `dst`, then patches any exceptions landing in
     /// `in_vector..in_vector + count`.
-    fn decode_from_current_vector(
+    fn decode_from_current_vector<T: AlpFloat<W>, const W: usize>(
         &mut self,
         stream: &[u8],
         in_vector: u16,
         count: u16,
-        out: &mut [u8],
+        dst: &mut [[u8; W]],
+        tile: &mut [T::Int; TILE_VALUE_COUNT],
     ) -> Result<(), AlpError> {
         let packed_start = self.packed_start as usize;
         let pos_start = self.exceptions_pos_start as usize;
         let val_start = self.exceptions_val_start as usize;
-        let val_end = val_start + usize::from(self.num_exceptions) * self.value_type.value_size();
+        let val_end = val_start + usize::from(self.num_exceptions) * W;
         // Guard against a caller passing a shorter slice than `new` / `load_current_vector`
         // validated.
         if val_end > stream.len() || packed_start > pos_start || pos_start > val_start {
@@ -525,46 +539,9 @@ impl AlpDecoder {
         let exc_positions = &stream[pos_start..val_start];
         let exc_values = &stream[val_start..val_end];
 
-        match self.value_type {
-            AlpValueType::Float => {
-                self.decode_vector_typed::<f32, 4>(
-                    packed,
-                    exc_positions,
-                    exc_values,
-                    in_vector,
-                    count,
-                    out,
-                );
-            }
-            AlpValueType::Double => {
-                self.decode_vector_typed::<f64, 8>(
-                    packed,
-                    exc_positions,
-                    exc_values,
-                    in_vector,
-                    count,
-                    out,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Type-specialized vector decode and exception patching for `f32` (`W = 4`) or `f64`
-    /// (`W = 8`).
-    fn decode_vector_typed<T: AlpFloat<W>, const W: usize>(
-        &mut self,
-        packed: &[u8],
-        exc_positions: &[u8],
-        exc_values: &[u8],
-        in_vector: u16,
-        count: u16,
-        out: &mut [u8],
-    ) {
         let for_bits = T::for_bits_from_u64(self.frame_of_reference);
         let scale0 = T::scale0(self.factor);
         let scale1 = T::scale1(self.exponent);
-        let (dst, _) = out.as_chunks_mut::<W>();
         debug_assert_eq!(dst.len(), usize::from(count));
         decode_range::<T, W>(
             packed,
@@ -575,6 +552,7 @@ impl AlpDecoder {
             self.factor == 0,
             in_vector,
             dst,
+            tile,
         );
         if self.num_exceptions > 0 {
             let full_vector = in_vector == 0 && count == self.vector_left;
@@ -588,6 +566,7 @@ impl AlpDecoder {
                 dst,
             );
         }
+        Ok(())
     }
 }
 
@@ -843,6 +822,7 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
     factor_is_zero: bool,
     in_vector: u16,
     dst: &mut [[u8; W]],
+    tile: &mut [T::Int; TILE_VALUE_COUNT],
 ) {
     if bit_width == 0 {
         let constant = T::decode_scalar(T::Int::default(), for_bits, scale0, scale1);
@@ -868,10 +848,9 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
         written += take;
     }
 
-    // Aligned full 8-value groups, unpacked in L1-resident stack tiles.
+    // Aligned full 8-value groups, unpacked in caller-owned L1-resident stack tiles.
     let full_count = (count - written) & !7;
     if full_count > 0 {
-        let mut tile = [T::Int::default(); TILE_VALUE_COUNT];
         let mut done = 0_usize;
         // Bounded: every iteration decodes at least 8 values.
         while done < full_count {

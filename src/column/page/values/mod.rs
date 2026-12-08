@@ -18,7 +18,7 @@ pub(in crate::column) use split::SplitValues;
 use super::header::PageEncoding;
 use crate::column::chunk::ChunkPlan;
 use crate::column::layout::dictionary::{
-    DictionaryBuffer, DictionaryOutput, DictionaryValues, begin_dictionary_indices,
+    DictionaryBuffer, DictionaryOutput, DictionaryValues, IndexBuf, begin_dictionary_indices,
     decode_dictionary_step,
 };
 use crate::column::layout::{
@@ -74,6 +74,10 @@ pub(in crate::column) struct ValuesBuffers<'a> {
     /// A `DELTA_BYTE_ARRAY` page's decoder and the value before its next, which a page
     /// that begins sets.
     pub(in crate::column) delta_byte_array: &'a mut DeltaByteArrayState,
+    /// Reusable 16 KiB staging buffer for nullable mixed fixed-width decoding.
+    pub(in crate::column) dense_staging: &'a mut Vec<u8>,
+    /// Reusable 2 KiB-aligned index buffer for dictionary decoding.
+    pub(in crate::column) index_buf: &'a mut Option<Box<IndexBuf>>,
 }
 
 impl ValuesState {
@@ -157,9 +161,14 @@ impl ValuesState {
         // away every other data page of a chunk read as them.
         debug_assert!(plan.codes.is_none() || matches!(self, Self::Dictionary { .. }));
         match self {
-            Self::Plain(cursor) => {
-                cursor.decode_step(values, plan.values_decode, slot_validity, target, page)
-            }
+            Self::Plain(cursor) => cursor.decode_step(
+                values,
+                plan.values_decode,
+                slot_validity,
+                target,
+                page,
+                buffers.dense_staging,
+            ),
             Self::Dictionary {
                 rle,
                 values: dictionary_values,
@@ -173,22 +182,31 @@ impl ValuesState {
                     output,
                     slot_validity,
                     target,
+                    buffers.index_buf,
+                    buffers.dense_staging,
                 )
             }
-            Self::ByteStreamSplit(split) => {
-                split.decode_step(values, slot_validity, target, page.count)
+            Self::ByteStreamSplit(split) => split.decode_step(
+                values,
+                slot_validity,
+                target,
+                page.count,
+                buffers.dense_staging,
+            ),
+            Self::DeltaBinaryPacked(delta) => {
+                delta.decode_step(values, slot_validity, target, buffers.dense_staging)
             }
-            Self::DeltaBinaryPacked(delta) => delta.decode_step(values, slot_validity, target),
             Self::DeltaLengthByteArray(delta_length) => {
-                delta_length.decode_step(values, slot_validity, target)
+                delta_length.decode_step(values, slot_validity, target, buffers.dense_staging)
             }
             Self::DeltaByteArray(delta_byte_array_values) => buffers.delta_byte_array.decode_step(
                 values,
                 *delta_byte_array_values,
                 slot_validity,
                 target,
+                buffers.dense_staging,
             ),
-            Self::Alp(alp) => alp.decode_step(values, slot_validity, target),
+            Self::Alp(alp) => alp.decode_step(values, slot_validity, target, buffers.dense_staging),
             Self::RleBoolean(rle) => rle.decode_step(values, slot_validity, target),
         }
     }

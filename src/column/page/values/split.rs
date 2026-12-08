@@ -96,6 +96,7 @@ impl SplitCursor {
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
         page_entry_count: u32,
+        dense_staging: &mut Vec<u8>,
     ) -> Result<Step, PageReadError> {
         let slot_count = target.slot_count;
         let value_count = slot_validity.value_count(slot_count);
@@ -113,27 +114,40 @@ impl SplitCursor {
                     value_width,
                     page_entry_count,
                 )?;
-                decode_split_slots(streams, start, value_width, slot_validity, dst);
+                decode_split_slots(
+                    streams,
+                    start,
+                    value_width,
+                    slot_validity,
+                    dst,
+                    dense_staging,
+                );
             }
             SplitValues::Decimal {
                 stored_width,
                 output,
             } => {
-                decode_converted_slots(output.value_width(), slot_validity, dst, |dense| {
-                    // The output widths are 16 and 32 bytes: a shift, not a division.
-                    let count = dense.len() >> output.value_width().bytes().trailing_zeros();
-                    let start = *cursor as usize;
-                    let count = u32::try_from(count).unwrap_or(u32::MAX);
-                    advance_plain_fixed_values(
-                        cursor,
-                        streams,
-                        count,
-                        stored_width,
-                        page_entry_count,
-                    )?;
-                    convert_split_decimals(streams, stored_width, start, output, dense);
-                    Ok(())
-                })?;
+                decode_converted_slots(
+                    output.value_width(),
+                    slot_validity,
+                    dst,
+                    dense_staging,
+                    |dense| {
+                        // The output widths are 16 and 32 bytes: a shift, not a division.
+                        let count = dense.len() >> output.value_width().bytes().trailing_zeros();
+                        let start = *cursor as usize;
+                        let count = u32::try_from(count).unwrap_or(u32::MAX);
+                        advance_plain_fixed_values(
+                            cursor,
+                            streams,
+                            count,
+                            stored_width,
+                            page_entry_count,
+                        )?;
+                        convert_split_decimals(streams, stored_width, start, output, dense);
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(Step::whole(slot_count, value_count, dst.len()))
@@ -149,13 +163,14 @@ fn decode_split_slots(
     value_width: ValueWidth,
     slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
+    dense_staging: &mut Vec<u8>,
 ) {
     let width = value_width.bytes_usize();
     match width {
-        2 => decode_split_const_width::<2>(streams, start, slot_validity, dst),
-        4 => decode_split_const_width::<4>(streams, start, slot_validity, dst),
-        8 => decode_split_const_width::<8>(streams, start, slot_validity, dst),
-        16 => decode_split_const_width::<16>(streams, start, slot_validity, dst),
+        2 => decode_split_const_width::<2>(streams, start, slot_validity, dst, dense_staging),
+        4 => decode_split_const_width::<4>(streams, start, slot_validity, dst, dense_staging),
+        8 => decode_split_const_width::<8>(streams, start, slot_validity, dst, dense_staging),
+        16 => decode_split_const_width::<16>(streams, start, slot_validity, dst, dense_staging),
         _ => match slot_validity {
             SlotValidity::AllValid => decode_byte_stream_split_width(streams, width, start, dst),
             SlotValidity::AllNull => {}
@@ -173,15 +188,17 @@ fn decode_split_const_width<const W: usize>(
     start: usize,
     slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
+    dense_staging: &mut Vec<u8>,
 ) {
     let mut next = start;
-    let decoded = decode_nullable_fixed_blocks::<W, Infallible>(slot_validity, dst, |dense| {
-        let (values, rest) = dense.as_chunks_mut::<W>();
-        debug_assert_eq!(rest.len(), 0);
-        decode_byte_stream_split::<W>(streams, next, values);
-        next += values.len();
-        Ok(())
-    });
+    let decoded =
+        decode_nullable_fixed_blocks::<W, Infallible>(slot_validity, dst, dense_staging, |dense| {
+            let (values, rest) = dense.as_chunks_mut::<W>();
+            debug_assert_eq!(rest.len(), 0);
+            decode_byte_stream_split::<W>(streams, next, values);
+            next += values.len();
+            Ok(())
+        });
     match decoded {
         Ok(()) => {}
         Err(never) => match never {},

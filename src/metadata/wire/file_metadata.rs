@@ -46,6 +46,9 @@ pub(in crate::metadata) struct Footer {
     pub(in crate::metadata) column_orders: Option<u32>,
     /// Where the list of key-value pairs starts in the footer.
     pub(in crate::metadata) key_value_metadata: Option<u32>,
+    /// Length of the leading version + schema prefix that precedes all retained fields,
+    /// or zero if fields did not arrive in canonical `(1, 2, ...)` order.
+    pub(in crate::metadata) prefix_len: u32,
 }
 
 /// Passes over `footer`, the Thrift bytes of a `FileMetaData`.
@@ -94,6 +97,7 @@ struct Pass<'a> {
     created_by: Option<u32>,
     column_orders: Option<u32>,
     key_value_metadata: Option<u32>,
+    prefix_len: u32,
 }
 
 impl<'a> Pass<'a> {
@@ -116,6 +120,7 @@ impl<'a> Pass<'a> {
             created_by: None,
             column_orders: None,
             key_value_metadata: None,
+            prefix_len: 0,
         }
     }
 
@@ -143,6 +148,7 @@ impl<'a> Pass<'a> {
         // A prefix is recorded only for a footer that begins with its version, field 1,
         // and then its schema, field 2.
         self.reader = CompactReader::new(self.footer, footer_prefix.len());
+        self.prefix_len = offset(&self.reader);
         self.seen = Seen::of(Self::STRUCTURE, &[1, 2]);
         self.field_count = 2;
         self.version = version;
@@ -190,7 +196,7 @@ impl<'a> Pass<'a> {
             (7, FieldType::List) => {
                 self.seen.mark(7, &self.reader)?;
                 self.column_orders = Some(offset(&self.reader));
-                self.reader.skip(ElementType::List)?;
+                self.column_orders_skip()?;
             }
             // The encryption algorithm, and the key metadata that signs a plaintext
             // footer. Either means the file has encrypted columns.
@@ -212,11 +218,47 @@ impl<'a> Pass<'a> {
         let mut schema = schema_decode(&mut self.reader, self.limits)?;
         if is_shareable {
             schema.set_footer_prefix(&self.footer[..self.reader.position()], self.version);
+            self.prefix_len = offset(&self.reader);
         }
         if self.chunk_count.is_none() {
             self.chunk_count = Some(schema.column_count());
         }
         self.schema = Some(schema);
+        Ok(())
+    }
+
+    /// Skips field 7 (`column_orders`), fast-pathing canonical 3-byte `TypeDefined`
+    /// entries (`[0x1C, 0x00, 0x00]`) and falling back to [`CompactReader::skip`] on any
+    /// non-canonical entry or malformed header so error semantics remain identical.
+    fn column_orders_skip(&mut self) -> Result<(), FooterError> {
+        const TYPE_DEFINED: [u8; 3] = [0x1C, 0x00, 0x00];
+        let start = self.reader.position();
+        if let Ok(header) = self.reader.read_list_header()
+            && header.element_type() == ElementType::Struct
+        {
+            let count = header.size() as usize;
+            let body_start = self.reader.position();
+            if let Some(byte_size) = count.checked_mul(TYPE_DEFINED.len())
+                && let Some(entries) = self
+                    .footer
+                    .get(body_start..)
+                    .and_then(|s| s.get(..byte_size))
+            {
+                let (chunks, remainder) = entries.as_chunks::<3>();
+                debug_assert_eq!(remainder, []);
+                if chunks.iter().all(|chunk| *chunk == TYPE_DEFINED) {
+                    self.reader = CompactReader::new(self.footer, body_start + byte_size);
+                    #[cfg(debug_assertions)]
+                    debug_assert_eq!(
+                        skip_list_end(self.footer, start),
+                        Some(self.reader.position())
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        self.reader = CompactReader::new(self.footer, start);
+        self.reader.skip(ElementType::List)?;
         Ok(())
     }
 
@@ -334,8 +376,18 @@ impl<'a> Pass<'a> {
             created_by: self.created_by,
             column_orders: self.column_orders,
             key_value_metadata: self.key_value_metadata,
+            prefix_len: self.prefix_len,
         })
     }
+}
+
+/// Where the list that starts at `start` ends, by skipping it. Used to cross-check
+/// fast-path list skipping in debug and test builds.
+#[cfg(debug_assertions)]
+fn skip_list_end(footer: &[u8], start: usize) -> Option<usize> {
+    let mut reader = CompactReader::new(footer, start);
+    reader.skip(ElementType::List).ok()?;
+    Some(reader.position())
 }
 
 /// Decodes a `ColumnOrder`, a union of empty structs.
@@ -378,25 +430,36 @@ pub(in crate::metadata) struct StructList<'a> {
     reader: CompactReader<'a>,
     /// Elements not yet read. Zero once one has failed to decode.
     remaining: u32,
+    /// Bytes trimmed from the front of the footer, added back to error offsets.
+    offset_base: u32,
 }
 
 impl<'a> StructList<'a> {
     /// The list that starts at `position` in `footer` and is the value of `field` of
-    /// the `FileMetaData`.
+    /// the `FileMetaData`. `offset_base` is added to any [`FooterError`] offset so it
+    /// stays relative to the full footer.
     pub(in crate::metadata) fn open(
         footer: &'a [u8],
         position: u32,
+        offset_base: u32,
         field: u8,
     ) -> Result<Self, FooterError> {
         let mut reader = CompactReader::new(footer, position as usize);
-        let header = reader.read_list_header()?;
+        let header = reader
+            .read_list_header()
+            .map_err(|error| FooterError::from(error).shift_offset(offset_base))?;
         // An empty list may state any element type: some writers leave it zero.
         if header.size() > 0 && header.element_type() != ElementType::Struct {
-            return Err(invalid_value(Structure::FileMetaData, field, position));
+            return Err(invalid_value(
+                Structure::FileMetaData,
+                field,
+                position.saturating_add(offset_base),
+            ));
         }
         Ok(Self {
             reader,
             remaining: header.size(),
+            offset_base,
         })
     }
 
@@ -412,7 +475,8 @@ impl<'a> StructList<'a> {
         decode: fn(&mut CompactReader<'a>) -> Result<T, FooterError>,
     ) -> Option<Result<T, FooterError>> {
         self.remaining = self.remaining.checked_sub(1)?;
-        let element = decode(&mut self.reader);
+        let element =
+            decode(&mut self.reader).map_err(|error| error.shift_offset(self.offset_base));
         if element.is_err() {
             self.remaining = 0;
         }

@@ -329,6 +329,166 @@ fn malformed_streams_return_errors() {
     );
 }
 
+fn expected_word(bits: &[bool]) -> u64 {
+    assert!(bits.len() <= 64);
+    let mut word = 0_u64;
+    for (i, &bit) in bits.iter().enumerate() {
+        if bit {
+            word |= 1_u64 << i;
+        }
+    }
+    word
+}
+
+fn assert_decode_word_matches(encoded: &[u8], expected: &[bool], bit_offset: u32, count: u32) {
+    let mut word_dec = BitRleDecoder::new();
+    let mut ref_dec = BitRleDecoder::new();
+    if bit_offset > 0 {
+        let prefix = word_dec.decode_word(encoded, bit_offset).unwrap();
+        assert_eq!(prefix, expected_word(&expected[..bit_offset as usize]));
+        let mut ref_buf = [0_u8; 8];
+        ref_dec
+            .decode_bits_uncounted(encoded, &mut ref_buf, 0, bit_offset)
+            .unwrap();
+        assert_eq!(word_dec, ref_dec);
+    }
+    let got = word_dec.decode_word(encoded, count).unwrap();
+    let start = bit_offset as usize;
+    let want = expected_word(&expected[start..start + count as usize]);
+    assert_eq!(got, want, "offset {bit_offset}, count {count}");
+    assert!(
+        count == 64 || (got >> count) == 0,
+        "high bits not zeroed for offset {bit_offset}, count {count}"
+    );
+    let mut ref_buf = [0_u8; 8];
+    ref_dec
+        .decode_bits_uncounted(encoded, &mut ref_buf, 0, count)
+        .unwrap();
+    assert_eq!(got, u64::from_le_bytes(ref_buf));
+    assert_eq!(word_dec, ref_dec);
+}
+
+#[test]
+fn bit_decode_word_covers_all_offsets_and_counts() {
+    let payload: Vec<u8> = (0_u8..24)
+        .map(|i| i.wrapping_mul(0x5B).wrapping_add(0x3D))
+        .collect();
+    let (encoded, expected) = serialize_runs(&[
+        TestRun::BitPacked { bytes: payload },
+        TestRun::Repeated {
+            value: true,
+            count: 17,
+        },
+    ]);
+    for bit_offset in 0_u32..8 {
+        for count in 1_u32..=64 {
+            assert_decode_word_matches(&encoded, &expected, bit_offset, count);
+        }
+    }
+}
+
+#[test]
+fn bit_decode_word_handles_tail_boundaries_and_run_transitions() {
+    // Exact end-of-buffer boundary with 1..=10 payload bytes (0..=9 bytes left after
+    // advancing), exercising both the 8/9-byte fast paths and the short-tail fallback.
+    for total_bytes in 1_usize..=10 {
+        let tail_payload: Vec<u8> = (0..total_bytes)
+            .map(|i| u8::try_from((i * 73 + 19) & 0xFF).unwrap())
+            .collect();
+        let (tail_encoded, tail_expected) = serialize_runs(&[TestRun::BitPacked {
+            bytes: tail_payload,
+        }]);
+        let total_bits = u32::try_from(tail_expected.len()).unwrap();
+        for bit_offset in 0_u32..8 {
+            let remaining = (total_bits - bit_offset).min(64);
+            for count in 1_u32..=remaining {
+                assert_decode_word_matches(&tail_encoded, &tail_expected, bit_offset, count);
+            }
+        }
+    }
+
+    // Exact run-boundary transitions: unaligned bit-packed -> exact end of run ->
+    // repeated ones -> repeated zeros -> next bit-packed run.
+    let payload: Vec<u8> = (0_u8..24)
+        .map(|i| i.wrapping_mul(0x5B).wrapping_add(0x3D))
+        .collect();
+    let (mixed_encoded, mixed_expected) = serialize_runs(&[
+        TestRun::BitPacked {
+            bytes: payload[..16].to_vec(),
+        },
+        TestRun::Repeated {
+            value: true,
+            count: 17,
+        },
+        TestRun::Repeated {
+            value: false,
+            count: 13,
+        },
+        TestRun::BitPacked {
+            bytes: payload[16..24].to_vec(),
+        },
+    ]);
+    let mut mixed_dec = BitRleDecoder::new();
+    let mut pos = 0_usize;
+    for step in [5_u32, 64, 59, 17, 13, 64] {
+        let got = mixed_dec.decode_word(&mixed_encoded, step).unwrap();
+        assert_eq!(
+            got,
+            expected_word(&mixed_expected[pos..pos + step as usize])
+        );
+        pos += step as usize;
+    }
+    assert_eq!(pos, mixed_expected.len());
+    assert_eq!(
+        mixed_dec.size_read(),
+        u64::try_from(mixed_encoded.len()).unwrap()
+    );
+}
+
+#[test]
+fn bit_decode_word_rejects_truncated_and_malformed_streams() {
+    let payload: Vec<u8> = (0_u8..16)
+        .map(|i| i.wrapping_mul(0x5B).wrapping_add(0x3D))
+        .collect();
+    let (_, expected) = serialize_runs(&[TestRun::BitPacked {
+        bytes: payload.clone(),
+    }]);
+
+    // Header claims 16 bytes (128 bits), payload truncated to 8 bytes.
+    let mut trunc_8 = vec![(16_u8 << 1) | 1];
+    trunc_8.extend_from_slice(&payload[..8]);
+    // At bit_offset = 1, 63 bits need 8 bytes (succeeds), whereas 64 bits need 9 bytes (EOF).
+    let mut dec_63 = BitRleDecoder::new();
+    dec_63.decode_word(&trunc_8, 1).unwrap();
+    let got_63 = dec_63.decode_word(&trunc_8, 63).unwrap();
+    assert_eq!(got_63, expected_word(&expected[1..64]));
+
+    for bit_offset in 1_u32..8 {
+        let mut dec_64 = BitRleDecoder::new();
+        dec_64.decode_word(&trunc_8, bit_offset).unwrap();
+        assert_eq!(
+            dec_64.decode_word(&trunc_8, 64),
+            Err(RleError::UnexpectedEof),
+            "8-byte truncated stream at offset {bit_offset} must fail for count 64"
+        );
+    }
+    // 7-byte truncated stream at offset 0 fails for count 64.
+    let trunc_7 = &trunc_8[..8];
+    assert_eq!(
+        BitRleDecoder::new().decode_word(trunc_7, 64),
+        Err(RleError::UnexpectedEof)
+    );
+    // Empty input and invalid repeated value.
+    assert_eq!(
+        BitRleDecoder::new().decode_word(&[], 1),
+        Err(RleError::UnexpectedEof)
+    );
+    assert_eq!(
+        BitRleDecoder::new().decode_word(&[4, 2], 1),
+        Err(RleError::ValueOutOfRange { value: 2, max: 1 })
+    );
+}
+
 #[test]
 fn byte_runs_cover_every_2bit_group_count_as_bit_planes() {
     // Every group count across the single-word, two-word, and multi-block paths.
@@ -611,10 +771,12 @@ proptest! {
         let expected = &full_bits[..total];
 
         // Skipping counts the same `1`s as the reference, whatever the steps, and
-        // decoding writes the same bits.
+        // decoding (counted or uncounted) writes the same bits.
         let mut skipper = BitRleDecoder::new();
         let mut decoder = BitRleDecoder::new();
+        let mut uncounted = BitRleDecoder::new();
         let mut bits = vec![0x55_u8; (init_offset + total).div_ceil(8)];
+        let mut uncounted_bits = bits.clone();
         let mut done = 0_usize;
         let mut step_index = 0_usize;
         while done < total {
@@ -628,10 +790,54 @@ proptest! {
                 .decode_bits(&encoded, &mut bits, init_offset + done, take_u32)
                 .unwrap();
             prop_assert_eq!(ones, want);
+            uncounted
+                .decode_bits_uncounted(&encoded, &mut uncounted_bits, init_offset + done, take_u32)
+                .unwrap();
             done += take;
         }
+        prop_assert_eq!(&uncounted_bits, &bits);
+        prop_assert_eq!(uncounted, decoder);
         for (i, &want) in expected.iter().enumerate() {
             prop_assert_eq!(bit_at(&bits, init_offset + i), want);
+        }
+    }
+
+    #[test]
+    fn random_bit_streams_decode_word_like_the_reference(
+        runs in prop::collection::vec(arb_test_run(), 1..15),
+        trim in 0_usize..7,
+        word_counts in prop::collection::vec(1_u32..=64, 1..30),
+    ) {
+        let (encoded, full_bits) = serialize_runs(&runs);
+        if full_bits.is_empty() {
+            return Ok(());
+        }
+        let total = full_bits.len().saturating_sub(trim).max(1);
+        let expected = &full_bits[..total];
+
+        let mut word_dec = BitRleDecoder::new();
+        let mut ref_dec = BitRleDecoder::new();
+        let mut done = 0_usize;
+        let mut step_index = 0_usize;
+        while done < total {
+            let step = word_counts[step_index % word_counts.len()] as usize;
+            step_index += 1;
+            let take = (total - done).min(step);
+            let take_u32 = u32::try_from(take).unwrap();
+
+            let got = word_dec.decode_word(&encoded, take_u32).unwrap();
+            let want = expected_word(&expected[done..done + take]);
+            prop_assert_eq!(got, want);
+            prop_assert!(take_u32 == 64 || (got >> take_u32) == 0);
+
+            let mut ref_buf = [0_u8; 8];
+            ref_dec
+                .decode_bits_uncounted(&encoded, &mut ref_buf, 0, take_u32)
+                .unwrap();
+            prop_assert_eq!(got, u64::from_le_bytes(ref_buf));
+            prop_assert_eq!(word_dec, ref_dec);
+
+            done += take;
         }
     }
 

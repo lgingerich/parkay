@@ -620,3 +620,96 @@ fn byte_array_missing_or_too_small_offsets_reads_nothing() {
         (50, Stopped::Done)
     );
 }
+
+#[test]
+fn large_empty_string_and_tiny_buffer_flat_reads_have_no_spurious_output_full() {
+    // 1000 rows exceeds the 256-slot variable-width sub-step cap, exercising multi-step
+    // looping inside `read_pages` without emitting spurious `OutputFull` on empty strings.
+    let row_count = 1000_usize;
+    let req_empty = vec![ByteArray::from(""); row_count];
+    let opt_empty: Vec<Option<ByteArray>> = (0..row_count)
+        .map(|i| (i % 3 != 0).then(|| ByteArray::from("")))
+        .collect();
+    let opt_nulls = u32::try_from(opt_empty.iter().filter(|v| v.is_none()).count()).unwrap();
+
+    for encoding in ENCODINGS {
+        let props = || {
+            encoded_properties(encoding, Compression::UNCOMPRESSED)
+                .set_writer_version(WriterVersion::PARQUET_2_0)
+                .set_data_page_row_count_limit(10_000)
+        };
+        let req_file = write_file(
+            "required binary a (STRING)",
+            std::slice::from_ref(&req_empty),
+            props(),
+        );
+        let req_chunk = chunk_of(&open_file(&req_file), 0).unwrap();
+
+        let opt_file = write_file(
+            "optional binary a (STRING)",
+            std::slice::from_ref(&opt_empty),
+            props(),
+        );
+        let opt_chunk = chunk_of(&open_file(&opt_file), 0).unwrap();
+
+        for cap in [0_usize, 32] {
+            let mut reader = ColumnReader::new();
+            let mut codecs = Codecs::new();
+            let mut values = vec![0_u8; cap];
+            let mut offsets = vec![0_u8; (row_count + 1) * 4];
+
+            reader.begin(&req_chunk, &Limits::new(), ReadOptions::new());
+            let mut req_out = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
+            let req_progress = reader
+                .read(
+                    ChunkBytes::new(&req_file, 0),
+                    &mut codecs,
+                    &mut req_out,
+                    u32::try_from(row_count).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                (
+                    req_progress.row_count(),
+                    req_progress.stopped(),
+                    req_out.values_size()
+                ),
+                (u32::try_from(row_count).unwrap(), Stopped::Done, 0),
+                "required empty {encoding:?} cap={cap}"
+            );
+            assert_eq!(
+                unpack_byte_array_rows(&[], &offsets, row_count),
+                vec![Vec::<u8>::new(); row_count]
+            );
+
+            let mut validity = vec![0_u8; row_count.div_ceil(8)];
+            reader.begin(&opt_chunk, &Limits::new(), ReadOptions::new());
+            let mut opt_out = ColumnOutput::new(&mut values)
+                .with_offsets(&mut offsets)
+                .with_validity(&mut validity);
+            let opt_progress = reader
+                .read(
+                    ChunkBytes::new(&opt_file, 0),
+                    &mut codecs,
+                    &mut opt_out,
+                    u32::try_from(row_count).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                (
+                    opt_progress.row_count(),
+                    opt_progress.null_count(),
+                    opt_progress.stopped(),
+                    opt_out.values_size()
+                ),
+                (
+                    u32::try_from(row_count).unwrap(),
+                    opt_nulls,
+                    Stopped::Done,
+                    0
+                ),
+                "optional empty {encoding:?} cap={cap}"
+            );
+        }
+    }
+}

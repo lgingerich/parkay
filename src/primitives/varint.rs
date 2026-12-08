@@ -113,6 +113,31 @@ fn read_uleb128_slow<T: Uleb128>(input: &[u8], start: usize) -> Result<(T, u8), 
     }
 }
 
+/// Where the varint starting at `start` in `input` ends: after its first byte, from
+/// `start` onward, without a continuation bit. `None` if `input` ends first (or if
+/// `start >= input.len()`).
+#[inline(always)]
+pub(crate) fn varint_end(input: &[u8], start: usize) -> Option<usize> {
+    // Nearly all varints are 1–8 bytes and have at least 8 bytes remaining in the input,
+    // so one SWAR word finds the terminator without a loop or data-dependent branch.
+    let rest = input.get(start..)?;
+    if let Some(&chunk) = rest.first_chunk::<8>() {
+        let term = !u64::from_le_bytes(chunk) & 0x8080_8080_8080_8080;
+        if term != 0 {
+            return Some(start + (term.trailing_zeros() >> 3) as usize + 1);
+        }
+    }
+    varint_end_slow(input, start)
+}
+
+/// Tail / >8-byte varint slow path for [`varint_end`].
+#[cold]
+#[inline(never)]
+fn varint_end_slow(input: &[u8], start: usize) -> Option<usize> {
+    let last = input.get(start..)?.iter().position(|&byte| byte < 0x80)?;
+    Some(start + last + 1)
+}
+
 /// Test-only encoders for building varint streams.
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -137,7 +162,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::test_support::{write_uleb128, write_zigzag};
-    use super::{Uleb128, VarintError, read_uleb128};
+    use super::{Uleb128, VarintError, read_uleb128, varint_end};
     use proptest::prelude::*;
 
     #[test]
@@ -229,6 +254,38 @@ mod tests {
         assert_eq!(u16::MAX.zigzag_decode(), i16::MIN);
         assert_eq!(u32::MAX.zigzag_decode(), i32::MIN);
         assert_eq!((u64::MAX - 1).zigzag_decode(), i64::MAX);
+    }
+
+    #[test]
+    fn varint_end_finds_terminator_in_swar_and_slow_paths() {
+        // Every length 1..=10, both with trailing padding (SWAR path for <=8) and tight
+        // (slow path for <8 bytes remaining or >8-byte varint), at offset 0 and offset 3.
+        for len in 1_usize..=10 {
+            let mut tight = vec![0xAA; 3];
+            tight.extend(std::iter::repeat_n(0x81, len - 1));
+            tight.push(0x01);
+            assert_eq!(varint_end(&tight[3..], 0), Some(len), "tight len={len}");
+            assert_eq!(varint_end(&tight, 3), Some(3 + len), "offset len={len}");
+
+            let mut padded = tight.clone();
+            padded.extend_from_slice(&[0xFF; 16]);
+            assert_eq!(varint_end(&padded[3..], 0), Some(len), "padded len={len}");
+            assert_eq!(
+                varint_end(&padded, 3),
+                Some(3 + len),
+                "padded offset len={len}"
+            );
+        }
+
+        // Truncated, empty, and out-of-range starts return `None`.
+        assert_eq!(varint_end(&[], 0), None);
+        assert_eq!(varint_end(&[0x01], 1), None);
+        assert_eq!(varint_end(&[0x01], 5), None);
+        assert_eq!(varint_end(&[0x80], 0), None);
+        assert_eq!(varint_end(&[0x80; 7], 0), None);
+        assert_eq!(varint_end(&[0x80; 8], 0), None);
+        assert_eq!(varint_end(&[0x80; 12], 0), None);
+        assert_eq!(varint_end(&[0x00, 0x80, 0x80], 1), None);
     }
 
     proptest! {

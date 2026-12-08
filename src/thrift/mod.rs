@@ -25,6 +25,7 @@ mod types;
 mod varint;
 mod wire;
 
+pub(crate) use crate::primitives::varint::varint_end;
 pub use errors::{ThriftError, VarintTarget};
 pub use marks::Marks;
 pub use reader::{CompactReader, FieldCursor};

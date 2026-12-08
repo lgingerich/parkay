@@ -6,12 +6,15 @@ use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::metadata::types::{Location, Statistics};
 use crate::metadata::utils::{Seen, invalid_value, offset, read_enum, read_u32, read_u64};
 use crate::thrift::{CompactReader, ElementType, FieldCursor, FieldType, decode_struct};
-use crate::types::{CompressionCodec, ENCODINGS_ALL, Encodings};
+use crate::types::{CompressionCodec, ENCODINGS_ALL, Encoding, Encodings};
 
 /// Encodings, codec, value count, both sizes, and the data page offset.
 const LOCATION_REQUIRED: u32 = (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 9);
+/// The optional dictionary page offset field, kept in `wanted_fields` only when the
+/// chunk's encodings include a dictionary encoding.
+const DICTIONARY_PAGE_OFFSET_FIELD: u32 = 1 << 11;
 /// The required location fields plus the optional dictionary page offset.
-const LOCATION_FIELDS: u32 = LOCATION_REQUIRED | (1 << 11);
+const LOCATION_FIELDS: u32 = LOCATION_REQUIRED | DICTIONARY_PAGE_OFFSET_FIELD;
 /// The optional statistics field.
 const STATISTICS_FIELDS: u32 = 1 << 12;
 /// The optional encoding statistics field.
@@ -96,7 +99,7 @@ fn column_metadata_decode(
     want_data_page_encodings: bool,
 ) -> Result<bool, FooterError> {
     const STRUCTURE: Structure = Structure::ColumnMetaData;
-    let wanted_fields = (if location.is_some() {
+    let mut wanted_fields = (if location.is_some() {
         LOCATION_FIELDS
     } else {
         0
@@ -116,6 +119,13 @@ fn column_metadata_decode(
             (2, FieldType::List) if let Some(location) = location.as_deref_mut() => {
                 seen.mark(2, reader)?;
                 location.encodings = encodings_decode(reader)?;
+                // A chunk without dictionary encodings has no dictionary page, so stop
+                // waiting for the optional `dictionary_page_offset` (field 11).
+                let has_dictionary = location.encodings.contains(Encoding::RleDictionary)
+                    || location.encodings.contains(Encoding::PlainDictionary);
+                if !has_dictionary {
+                    wanted_fields &= !DICTIONARY_PAGE_OFFSET_FIELD;
+                }
             }
             (4, FieldType::I32) if let Some(location) = location.as_deref_mut() => {
                 seen.mark(4, reader)?;

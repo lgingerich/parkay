@@ -415,18 +415,32 @@ fn decompress_gzip(
 struct BrotliAllocator<'a, T>(&'a mut Vec<Vec<T>>);
 
 /// A buffer lent to the Brotli decoder.
-#[derive(Default)]
-struct BrotliBuffer<T>(Vec<T>);
+///
+/// `buf.len()` tracks the initialized high-water mark so borrowing a smaller slice
+/// never truncates the backing `Vec` and forces a later larger borrow to re-zero it.
+struct BrotliBuffer<T> {
+    buf: Vec<T>,
+    len: usize,
+}
+
+impl<T> Default for BrotliBuffer<T> {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            len: 0,
+        }
+    }
+}
 
 impl<T> brotli_decompressor::SliceWrapper<T> for BrotliBuffer<T> {
     fn slice(&self) -> &[T] {
-        &self.0
+        &self.buf[..self.len]
     }
 }
 
 impl<T> brotli_decompressor::SliceWrapperMut<T> for BrotliBuffer<T> {
     fn slice_mut(&mut self) -> &mut [T] {
-        &mut self.0
+        &mut self.buf[..self.len]
     }
 }
 
@@ -435,7 +449,7 @@ impl<T: Clone + Default> brotli_decompressor::Allocator<T> for BrotliAllocator<'
 
     fn alloc_cell(&mut self, len: usize) -> BrotliBuffer<T> {
         if len == 0 {
-            return BrotliBuffer(Vec::new());
+            return BrotliBuffer::default();
         }
         // The smallest kept buffer that holds `len`, or else the largest, which grows.
         // The decoder holds a dozen or so buffers at once, so few are kept.
@@ -445,27 +459,30 @@ impl<T: Clone + Default> brotli_decompressor::Allocator<T> for BrotliAllocator<'
             .enumerate()
             .filter(|(_, buffer)| buffer.capacity() >= len)
             .min_by_key(|(_, buffer)| buffer.capacity());
-        let largest = self
-            .0
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, buffer)| buffer.capacity());
-        let mut buffer = match fitting.or(largest) {
+        let chosen = fitting.or_else(|| {
+            self.0
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, buffer)| buffer.capacity())
+        });
+        let mut buf = match chosen {
             Some((index, _)) => self.0.swap_remove(index),
             None => Vec::new(),
         };
-        // Only what the buffer grows by is filled: the rest keeps what an earlier page
-        // left there. The decoder, as the C one it is a port of, writes what it later
-        // reads, and filling a ring buffer for every page costs more than decoding an
-        // incompressible page into it.
-        buffer.truncate(len);
-        buffer.resize(len, T::default());
-        BrotliBuffer(buffer)
+        // Only what the buffer grows past its high-water mark is filled: the rest keeps
+        // what an earlier page left there. The decoder, as the C one it is a port of,
+        // writes what it later reads, and filling a ring buffer for every page costs more
+        // than decoding an incompressible page into it.
+        if buf.len() < len {
+            buf.resize(len, T::default());
+        }
+        debug_assert!(buf.len() >= len);
+        BrotliBuffer { buf, len }
     }
 
     fn free_cell(&mut self, data: BrotliBuffer<T>) {
-        if data.0.capacity() != 0 {
-            self.0.push(data.0);
+        if data.buf.capacity() != 0 {
+            self.0.push(data.buf);
         }
     }
 }
@@ -798,6 +815,87 @@ mod tests {
                 .decompress(Codec::Brotli, &BROTLI_EMPTY, &mut [])
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn brotli_allocator_preserves_high_water_mark_without_truncating() {
+        use brotli_decompressor::{Allocator, SliceWrapper, SliceWrapperMut};
+
+        let mut pool: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut alloc = BrotliAllocator(&mut pool);
+
+            // Borrow a large buffer and fill it with a sentinel byte.
+            let mut large = alloc.alloc_cell(4096);
+            assert_eq!(large.slice().len(), 4096);
+            large.slice_mut().fill(0xA5);
+            alloc.free_cell(large);
+
+            // Borrowing a smaller length must expose only the requested slice while
+            // keeping the backing Vec at its high-water mark.
+            let mut small = alloc.alloc_cell(64);
+            assert_eq!(small.slice().len(), 64);
+            assert_eq!(small.buf.len(), 4096);
+            small.slice_mut().fill(0x5A);
+            alloc.free_cell(small);
+
+            // Borrowing the large length again must not have truncated or re-zeroed
+            // the tail beyond the smaller borrow.
+            let reused = alloc.alloc_cell(4096);
+            assert_eq!(reused.slice().len(), 4096);
+            assert_eq!(reused.buf.len(), 4096);
+            assert!(reused.slice()[..64].iter().all(|&byte| byte == 0x5A));
+            assert!(reused.slice()[64..].iter().all(|&byte| byte == 0xA5));
+            alloc.free_cell(reused);
+
+            // Growing past the high-water mark only zero-fills the newly added suffix.
+            let grown = alloc.alloc_cell(8192);
+            assert_eq!(grown.slice().len(), 8192);
+            assert_eq!(grown.buf.len(), 8192);
+            assert!(grown.slice()[..64].iter().all(|&byte| byte == 0x5A));
+            assert!(grown.slice()[64..4096].iter().all(|&byte| byte == 0xA5));
+            assert!(grown.slice()[4096..].iter().all(|&byte| byte == 0));
+            alloc.free_cell(grown);
+        }
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].len(), 8192);
+
+        // Encode an RFC 7932 Brotli stream using a single uncompressed meta-block
+        // (WBITS=16, ISLAST=0, MNIBBLES=0, 16-bit MLEN-1, ISUNCOMPRESSED=1) followed
+        // by an empty last meta-block (`0x03`).
+        let brotli_uncompressed = |plain: &[u8]| -> Vec<u8> {
+            if plain.is_empty() {
+                return BROTLI_EMPTY.to_vec();
+            }
+            let mlen_minus_one = u16::try_from(plain.len() - 1).unwrap();
+            let mut stream = Vec::with_capacity(plain.len() + 4);
+            stream.push(u8::try_from((mlen_minus_one & 0x0F) << 4).unwrap());
+            stream.push(u8::try_from((mlen_minus_one >> 4) & 0xFF).unwrap());
+            stream.push(u8::try_from(((mlen_minus_one >> 12) & 0x0F) | 0x10).unwrap());
+            stream.extend_from_slice(plain);
+            stream.push(0x03);
+            stream
+        };
+
+        // Verify real Brotli decompression across varying page sizes (large -> small ->
+        // large -> empty -> medium -> compressed run) using one shared `Codecs`.
+        let mut codecs = Codecs::new();
+        for size in [65_536_usize, 128, 65_536, 0, 4096, 17, 65_536] {
+            let plain: Vec<u8> = (0..size)
+                .map(|index| u8::try_from((index.wrapping_mul(31) ^ (index >> 3)) & 0xFF).unwrap())
+                .collect();
+            let compressed = brotli_uncompressed(&plain);
+            let mut out = vec![0xCC_u8; size];
+            codecs
+                .decompress(Codec::Brotli, &compressed, &mut out)
+                .unwrap();
+            assert_eq!(out, plain, "size {size}");
+        }
+        let mut run_out = [0_u8; 64];
+        codecs
+            .decompress(Codec::Brotli, &BROTLI_RUN, &mut run_out)
+            .unwrap();
+        assert_eq!(run_out, [5_u8; 64]);
     }
 
     fn lz4_hadoop_frame(chunks: &[&[&[u8]]]) -> Vec<u8> {

@@ -12,6 +12,11 @@ use super::output::{
 use super::page::StepTarget;
 use crate::errors::ReadError;
 
+/// Minimum per-step slot cap for variable-width columns when the `values` buffer has
+/// little room left: keeps `OutputFull` level rewinds and re-walks bounded while still
+/// amortizing per-step overhead on empty-string and all-null pages.
+const VARIABLE_STEP_SLOTS_MIN: u32 = 256;
+
 /// The caller's values buffers for one call, by how its chunk lays values out, each
 /// checked to hold the call's slots.
 enum BatchValues<'a> {
@@ -61,14 +66,15 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     /// Checks that `output` (including any attached ancestors) can take `row_count` more
     /// rows of what `plan` writes, initializes leading `0` offsets when appending to an
     /// empty batch, and reserves the batch target for stepping.
+    ///
+    /// For a non-repeated column, every buffer is validated to hold `row_count` slots up
+    /// front; for a repeated column, only row-indexed buffers are validated up front and
+    /// slot-indexed buffers stop with [`Stopped::OutputFull`] when full.
     pub(super) fn reserve(
         output: &'a mut ColumnOutput<'_, 'b>,
         plan: ChunkPlan,
         row_count: u32,
     ) -> Result<Self, ReadError> {
-        if plan.repeated() {
-            return Self::reserve_repeated(output, plan, row_count);
-        }
         let ColumnOutput {
             values,
             offsets,
@@ -79,146 +85,30 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             null_count,
             values_size,
         } = output;
+        let repeated = plan.repeated();
         let leaf_nullable = plan.leaf_nullable();
         if leaf_nullable && validity.is_none() {
             return Err(ReadError::ValidityMissing);
         }
         // The one place the `u32` row count is enforced: past it, the buffers' sizes below
         // are reported as they are rather than capped.
-        let slots =
-            u64::from(*output_row_count)..u64::from(*output_row_count) + u64::from(row_count);
-        if slots.end > u64::from(u32::MAX) {
-            return Err(ReadError::RowsBeyondLimit { rows: slots.end });
-        }
-        let mut variable_capped_by_i32_max = false;
-        let values = match (plan.values_layout(), offsets.as_deref_mut()) {
-            (ValuesLayout::Fixed { value_size }, _) => {
-                let reserved = reserve_values_stride(values.len(), slots.clone(), value_size)?;
-                BatchValues::Fixed {
-                    values: &mut values[reserved],
-                    value_size,
-                }
-            }
-            (ValuesLayout::Bitmap, _) => {
-                let size = reserve_values_bits(values.len(), slots.end)?;
-                BatchValues::Bitmap {
-                    values: &mut values[..size],
-                }
-            }
-            (ValuesLayout::Variable, Some(offsets)) => {
-                let offsets = reserve_offsets(offsets, slots.clone())?;
-                let (room, base_offset, capped) =
-                    reserve_byte_array_values(values.len(), *values_size)?;
-                variable_capped_by_i32_max = capped;
-                BatchValues::Variable {
-                    values: &mut values[room],
-                    base_offset,
-                    size_written: 0,
-                    offsets,
-                }
-            }
-            (ValuesLayout::Variable, None) => return Err(ReadError::OffsetsMissing),
-        };
-        if let Some(validity) = validity.as_deref() {
-            check_validity_len(validity, slots.end)?;
-        }
-        let needed_bitmap_size = bitmap_size(slots.end);
-        for (index, ancestor) in ancestors.iter().enumerate() {
-            let index = index as u64;
-            if !is_ancestor_in_chunk(ancestor, plan) {
-                return Err(ReadError::InvalidAncestor {
-                    index,
-                    depth: ancestor.depth,
-                    threshold: ancestor.threshold,
-                });
-            }
-            // Every buffer that passed is a validity bitmap indexed by rows: a chunk with
-            // no repetition has no depth but 0, and no repeated field to give offsets.
-            let found = ancestor.buffer.len() as u64;
-            if needed_bitmap_size > found {
-                return Err(ReadError::AncestorTooSmall {
-                    index,
-                    needed: needed_bitmap_size,
-                    found,
-                });
-            }
-        }
-        Ok(Self {
-            values,
-            validity: validity.as_deref_mut(),
-            ancestors: &mut **ancestors,
-            leaf_nullable,
-            repeated: false,
-            variable_capped_by_i32_max,
-            row_count: output_row_count,
-            slot_count: output_slot_count,
-            null_count,
-            values_size,
-            row_count_reserved: row_count,
-            rows_written: 0,
-            slots_written: 0,
-            null_count_written: 0,
-        })
-    }
-
-    /// Validates row-indexed buffers and prepares slot-indexed buffers for a repeated
-    /// column read of up to `row_count` whole rows.
-    fn reserve_repeated(
-        output: &'a mut ColumnOutput<'_, 'b>,
-        plan: ChunkPlan,
-        row_count: u32,
-    ) -> Result<Self, ReadError> {
-        let ColumnOutput {
-            values,
-            offsets,
-            validity,
-            ancestors,
-            row_count: output_row_count,
-            slot_count: output_slot_count,
-            null_count,
-            values_size,
-        } = output;
-        let leaf_nullable = plan.leaf_nullable();
-        if leaf_nullable && validity.is_none() {
-            return Err(ReadError::ValidityMissing);
-        }
         let rows =
             u64::from(*output_row_count)..u64::from(*output_row_count) + u64::from(row_count);
         if rows.end > u64::from(u32::MAX) {
             return Err(ReadError::RowsBeyondLimit { rows: rows.end });
         }
-        let mut variable_capped_by_i32_max = false;
-        let values = match (plan.values_layout(), offsets.as_deref_mut()) {
-            (ValuesLayout::Fixed { value_size }, _) => {
-                let start = (*output_slot_count as usize)
-                    .saturating_mul(value_size as usize)
-                    .min(values.len());
-                BatchValues::Fixed {
-                    values: &mut values[start..],
-                    value_size,
-                }
-            }
-            (ValuesLayout::Bitmap, _) => BatchValues::Bitmap { values },
-            (ValuesLayout::Variable, Some(offsets)) => {
-                if *output_slot_count == 0 && offsets.len() >= 4 {
-                    offsets[..4].copy_from_slice(&0_i32.to_le_bytes());
-                }
-                let (room, base_offset, capped) =
-                    reserve_byte_array_values(values.len(), *values_size)?;
-                variable_capped_by_i32_max = capped;
-                let offsets_start = (*output_slot_count as usize)
-                    .saturating_add(1)
-                    .saturating_mul(4)
-                    .min(offsets.len());
-                BatchValues::Variable {
-                    values: &mut values[room],
-                    base_offset,
-                    size_written: 0,
-                    offsets: &mut offsets[offsets_start..],
-                }
-            }
-            (ValuesLayout::Variable, None) => return Err(ReadError::OffsetsMissing),
-        };
+        let (values, variable_capped_by_i32_max) = reserve_values(
+            values,
+            offsets.as_deref_mut(),
+            plan.values_layout(),
+            repeated,
+            rows.clone(),
+            *output_slot_count,
+            *values_size,
+        )?;
+        if !repeated && let Some(validity) = validity.as_deref() {
+            check_validity_len(validity, rows.end)?;
+        }
         for (index, ancestor) in ancestors.iter_mut().enumerate() {
             let index = index as u64;
             if !is_ancestor_in_chunk(ancestor, plan) {
@@ -254,7 +144,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             validity: validity.as_deref_mut(),
             ancestors: &mut **ancestors,
             leaf_nullable,
-            repeated: true,
+            repeated,
             variable_capped_by_i32_max,
             row_count: output_row_count,
             slot_count: output_slot_count,
@@ -293,6 +183,32 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         self.variable_capped_by_i32_max
     }
 
+    /// Per-step slot cap for variable-width columns proportional to the remaining
+    /// `values` byte room (at least [`VARIABLE_STEP_SLOTS_MIN`]), bounding eager level
+    /// decoding and `OutputFull` rollback work when the caller passes a small `values`
+    /// buffer. Returns `u32::MAX` for fixed-width and bitmap columns.
+    #[inline]
+    pub(super) const fn variable_step_slot_cap(&self) -> u32 {
+        match &self.values {
+            BatchValues::Variable {
+                values,
+                size_written,
+                ..
+            } => {
+                let room = values.len() - *size_written;
+                let cap = room / 4;
+                if cap < VARIABLE_STEP_SLOTS_MIN as usize {
+                    VARIABLE_STEP_SLOTS_MIN
+                } else if cap > u32::MAX as usize {
+                    u32::MAX
+                } else {
+                    cap as u32
+                }
+            }
+            BatchValues::Fixed { .. } | BatchValues::Bitmap { .. } => u32::MAX,
+        }
+    }
+
     /// Checks that every slot-indexed offsets buffer (including the leaf's for variable
     /// strings) has at least 4 bytes for its trailing/leading `0` offset before stepping.
     pub(super) fn check_slot_offsets_room(&self, entries_left: u32) -> Option<Stopped> {
@@ -307,9 +223,24 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         None
     }
 
+    /// Leaf-slot budget for one repeated step: the caller's remaining leaf-slot room
+    /// capped by [`Self::variable_step_slot_cap`], paired with the real limiting buffer
+    /// when not capped by the variable-width step bound (`None` means hitting the cap
+    /// should continue looping rather than reporting `OutputFull`).
+    #[inline]
+    pub(super) fn repeated_step_limit(&self) -> (u32, Option<OutputBuffer>) {
+        let (leaf_slot_room, limiting_buffer) = self.leaf_slot_room();
+        let step_cap = self.variable_step_slot_cap();
+        if step_cap < leaf_slot_room {
+            (step_cap, None)
+        } else {
+            (leaf_slot_room, Some(limiting_buffer))
+        }
+    }
+
     /// How many more leaf slots fit across `values`, leaf `offsets` (for strings), and
     /// leaf `validity`, together with which buffer is the tightest limit.
-    pub(super) fn leaf_slot_room(&self) -> (u32, OutputBuffer) {
+    fn leaf_slot_room(&self) -> (u32, OutputBuffer) {
         let slots_written = self.slots_written as usize;
         let total_slots = *self.slot_count as usize + slots_written;
         let values_cap = match &self.values {
@@ -414,12 +345,11 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         }
     }
 
-    /// Slices the levels and values targets for the next `slot_count` (`<= slots_left`)
-    /// slots of a non-repeated call.
+    /// Slices the levels and values targets for the next `slot_count` slots (`<= slots_left`
+    /// for a non-repeated call, or up to the available leaf-slot room for a repeated call).
     #[inline]
     pub(super) fn step(&mut self, slot_count: u32) -> StepTarget<'_, 'b> {
-        debug_assert!(!self.repeated);
-        debug_assert!(slot_count <= self.slots_left());
+        debug_assert!(self.repeated || slot_count <= self.slots_left());
         let slots_written = self.slots_written as usize;
         let (values, offsets, base_offset) = match &mut self.values {
             BatchValues::Fixed { values, value_size } => {
@@ -434,12 +364,13 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 size_written,
                 offsets,
             } => {
-                let start = slots_written * 4;
+                let start = (slots_written * 4).min(offsets.len());
+                let end = (start + slot_count as usize * 4).min(offsets.len());
                 // At most `i32::MAX` past `base_offset`: `reserve` capped the room there.
                 let offset = *base_offset + *size_written as u32;
                 (
                     &mut values[*size_written..],
-                    &mut offsets[start..start + slot_count as usize * 4],
+                    &mut offsets[start..end],
                     offset,
                 )
             }
@@ -460,54 +391,6 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 bit_offset: *self.slot_count as usize + slots_written,
                 base_offset,
                 slot_count,
-            },
-        }
-    }
-
-    /// Slices the levels and values targets for a repeated step with up to
-    /// `leaf_slot_room` leaf slots available.
-    #[inline]
-    pub(super) fn repeated_step(&mut self, leaf_slot_room: u32) -> StepTarget<'_, 'b> {
-        debug_assert!(self.repeated);
-        let slots_written = self.slots_written as usize;
-        let (values, offsets, base_offset) = match &mut self.values {
-            BatchValues::Fixed { values, value_size } => {
-                let start = slots_written * *value_size as usize;
-                let end = start + leaf_slot_room as usize * *value_size as usize;
-                (&mut values[start..end], &mut [][..], 0)
-            }
-            BatchValues::Bitmap { values } => (&mut **values, &mut [][..], 0),
-            BatchValues::Variable {
-                values,
-                base_offset,
-                size_written,
-                offsets,
-            } => {
-                let start = (slots_written * 4).min(offsets.len());
-                let end = (start + leaf_slot_room as usize * 4).min(offsets.len());
-                let offset = *base_offset + *size_written as u32;
-                (
-                    &mut values[*size_written..],
-                    &mut offsets[start..end],
-                    offset,
-                )
-            }
-        };
-        StepTarget {
-            levels: LevelsTarget {
-                leaf: if self.leaf_nullable {
-                    self.validity.as_deref_mut()
-                } else {
-                    None
-                },
-                ancestors: &mut *self.ancestors,
-            },
-            values: ValuesTarget {
-                values,
-                offsets,
-                bit_offset: *self.slot_count as usize + slots_written,
-                base_offset,
-                slot_count: leaf_slot_room,
             },
         }
     }
@@ -579,6 +462,81 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             null_count: self.null_count_written,
             stopped,
         }
+    }
+}
+
+/// Validates and slices the caller's values (and leaf offsets, for variable-width columns)
+/// for one call, returning the prepared [`BatchValues`] and whether variable-width room was
+/// capped by `i32::MAX`.
+fn reserve_values<'a>(
+    values: &'a mut [u8],
+    offsets: Option<&'a mut [u8]>,
+    layout: ValuesLayout,
+    repeated: bool,
+    rows: Range<u64>,
+    output_slot_count: u32,
+    values_size: u64,
+) -> Result<(BatchValues<'a>, bool), ReadError> {
+    match (layout, offsets) {
+        (ValuesLayout::Fixed { value_size }, _) if repeated => {
+            let start = (output_slot_count as usize)
+                .saturating_mul(value_size as usize)
+                .min(values.len());
+            Ok((
+                BatchValues::Fixed {
+                    values: &mut values[start..],
+                    value_size,
+                },
+                false,
+            ))
+        }
+        (ValuesLayout::Fixed { value_size }, _) => {
+            let reserved = reserve_values_stride(values.len(), rows, value_size)?;
+            Ok((
+                BatchValues::Fixed {
+                    values: &mut values[reserved],
+                    value_size,
+                },
+                false,
+            ))
+        }
+        (ValuesLayout::Bitmap, _) if repeated => Ok((BatchValues::Bitmap { values }, false)),
+        (ValuesLayout::Bitmap, _) => {
+            let size = reserve_values_bits(values.len(), rows.end)?;
+            Ok((
+                BatchValues::Bitmap {
+                    values: &mut values[..size],
+                },
+                false,
+            ))
+        }
+        (ValuesLayout::Variable, Some(offsets)) => {
+            let (offsets, (room, base_offset, capped)) = if repeated {
+                if output_slot_count == 0 && offsets.len() >= 4 {
+                    offsets[..4].copy_from_slice(&0_i32.to_le_bytes());
+                }
+                let value_room = reserve_byte_array_values(values.len(), values_size)?;
+                let offsets_start = (output_slot_count as usize)
+                    .saturating_add(1)
+                    .saturating_mul(4)
+                    .min(offsets.len());
+                (&mut offsets[offsets_start..], value_room)
+            } else {
+                let offsets = reserve_offsets(offsets, rows)?;
+                let value_room = reserve_byte_array_values(values.len(), values_size)?;
+                (offsets, value_room)
+            };
+            Ok((
+                BatchValues::Variable {
+                    values: &mut values[room],
+                    base_offset,
+                    size_written: 0,
+                    offsets,
+                },
+                capped,
+            ))
+        }
+        (ValuesLayout::Variable, None) => Err(ReadError::OffsetsMissing),
     }
 }
 

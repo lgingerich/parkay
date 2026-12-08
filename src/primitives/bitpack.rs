@@ -194,25 +194,24 @@ fn unpack_group_w<const W: usize>(input: &[u8; W]) -> [u32; 8] {
         u64::from_le_bytes(word_bytes[2]),
         u64::from_le_bytes(word_bytes[3]),
     ];
-    std::array::from_fn(|i| extract_lane::<W>(&words, i))
+    std::array::from_fn(|i| extract_lane::<W, 4>(&words, i) as u32)
 }
 
-/// Extracts lane `i` (`0..8`) of a `W`-bit (`1..=31`) packed 8-value group from `words`.
+/// Extracts lane `i` (`0..8`) of a `W`-bit (`1..=64`) packed 8-value group from `words`.
 #[inline]
-const fn extract_lane<const W: usize>(words: &[u64; 4], i: usize) -> u32 {
-    let mask = (1_u64 << W) - 1;
+const fn extract_lane<const W: usize, const WORDS: usize>(words: &[u64; WORDS], i: usize) -> u64 {
+    let mask = u64::MAX >> (64 - W);
     let bit = i * W;
     let word = bit / 64;
     let shift = bit % 64;
-    let value = if shift + W <= 64 {
+    if shift + W <= 64 {
         (words[word] >> shift) & mask
     } else {
+        // `shift > 0` here, and the group's `8 * W` bits end inside `words`.
         let lo = words[word] >> shift;
         let hi = words[word + 1] << (64 - shift);
         (lo | hi) & mask
-    };
-    let bytes = value.to_le_bytes();
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
 }
 
 /// [`unpack_groups_with`] for `u32` lanes of widths `1..=32`.
@@ -326,24 +325,7 @@ fn unpack_group_w64<const W: usize>(input: &[u8; W]) -> [u64; 8] {
     buf[..W].copy_from_slice(input);
     let (word_bytes, _) = buf.as_chunks::<8>();
     let words: [u64; 8] = std::array::from_fn(|i| u64::from_le_bytes(word_bytes[i]));
-    std::array::from_fn(|i| extract_lane_u64::<W>(&words, i))
-}
-
-/// Extracts lane `i` (`0..8`) of a `W`-bit (`33..=64`) packed 8-value group from `words`.
-#[inline]
-const fn extract_lane_u64<const W: usize>(words: &[u64; 8], i: usize) -> u64 {
-    let mask = u64::MAX >> (64 - W);
-    let bit = i * W;
-    let word = bit / 64;
-    let shift = bit % 64;
-    if shift + W <= 64 {
-        (words[word] >> shift) & mask
-    } else {
-        // `shift > 0` here, and the group's `8 * W` bits end inside `words`.
-        let lo = words[word] >> shift;
-        let hi = words[word + 1] << (64 - shift);
-        (lo | hi) & mask
-    }
+    std::array::from_fn(|i| extract_lane::<W, 8>(&words, i))
 }
 
 /// Packs `values` LSB-first at `bit_width` (`0..=32`) bits per value into

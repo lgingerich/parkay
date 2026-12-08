@@ -67,6 +67,7 @@ impl AlpCursor {
         stream: &[u8],
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
+        dense_staging: &mut Vec<u8>,
     ) -> Result<Step, PageReadError> {
         let slot_count = target.slot_count;
         let dst = target.values;
@@ -76,14 +77,20 @@ impl AlpCursor {
         );
         match self.decoder.value_type() {
             AlpValueType::Float => {
-                decode_nullable_fixed_blocks::<4, AlpError>(slot_validity, dst, |dense| {
-                    self.decoder.decode(stream, dense)
-                })?;
+                decode_nullable_fixed_blocks::<4, AlpError>(
+                    slot_validity,
+                    dst,
+                    dense_staging,
+                    |dense| self.decoder.decode(stream, dense),
+                )?;
             }
             AlpValueType::Double => {
-                decode_nullable_fixed_blocks::<8, AlpError>(slot_validity, dst, |dense| {
-                    self.decoder.decode(stream, dense)
-                })?;
+                decode_nullable_fixed_blocks::<8, AlpError>(
+                    slot_validity,
+                    dst,
+                    dense_staging,
+                    |dense| self.decoder.decode(stream, dense),
+                )?;
             }
         }
         let value_count = slot_validity.value_count(slot_count);

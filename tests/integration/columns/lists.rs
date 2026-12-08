@@ -1183,3 +1183,217 @@ fn large_string_map_brotli_reports_offsets_beyond_limit_on_32bit_overflow() {
         Ok(()) | Err(ReadError::OffsetsBeyondLimit)
     ));
 }
+
+fn repeated_string_fixture(row_count: u32, empty: bool) -> (Vec<u8>, RepeatedOracle) {
+    let schema =
+        "optional group tags (LIST) { repeated group list { optional binary element (UTF8); } }";
+    let mut defs = Vec::new();
+    let mut reps = Vec::new();
+    let mut vals = Vec::new();
+    for row in 0..row_count {
+        if row % 11 == 0 {
+            reps.push(0);
+            defs.push(0);
+        } else if row % 11 == 1 {
+            reps.push(0);
+            defs.push(1);
+        } else {
+            let len = (row % 3) + 2;
+            for i in 0..len {
+                reps.push(i16::from(i != 0));
+                if (row + i) % 7 == 0 {
+                    defs.push(2);
+                } else {
+                    defs.push(3);
+                    if empty {
+                        vals.push(ByteArray::from(""));
+                    } else {
+                        vals.push(ByteArray::from(format!("row_{row:04}_el_{i}").as_str()));
+                    }
+                }
+            }
+        }
+    }
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_dictionary_enabled(false)
+        .set_encoding(Encoding::PLAIN)
+        .set_data_page_row_count_limit(10_000)
+        .set_data_page_size_limit(1 << 20);
+    let file = write_repeated_column::<ByteArray>(schema, &vals, &defs, &reps, props);
+    let opened = open_file(&file);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    let leaf = leaf_of(&opened, &chunk);
+    let specs: Vec<AncestorSpec> = collect_ancestors(leaf)
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect();
+    let (raw_reps, raw_defs, dense) = arrow_read_raw_triples(&file, 0, 0);
+    let oracle = oracle_from_triples(leaf, &specs, &raw_reps, &raw_defs, &dense);
+    (file, oracle)
+}
+
+#[test]
+fn repeated_byte_array_empty_strings_tiny_values_buffer_has_no_spurious_output_full() {
+    // 500 rows with 2–3 leaf slots per row (> 1000 leaf slots, well past the 256-slot
+    // variable-width sub-step cap in `read_repeated_pages`). A 0-byte or 32-byte `values`
+    // buffer must complete all 500 rows in a single `read` call with zero spurious `OutputFull`.
+    let row_count = 500_u32;
+    let (file, expected) = repeated_string_fixture(row_count, true);
+    let opened = open_file(&file);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    let ancestor_nodes = collect_ancestors(leaf_of(&opened, &chunk));
+
+    for cap in [0_usize, 32] {
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+        let slot_cap = (expected.slot_count as usize) + 16;
+        let mut values = vec![0_u8; cap];
+        let mut offsets = vec![0_u8; (slot_cap + 1) * 4];
+        let mut validity = vec![0_u8; slot_cap.div_ceil(8)];
+        let mut anc_bufs: Vec<Vec<u8>> = ancestor_nodes
+            .iter()
+            .map(|(_, s)| {
+                if s.is_offsets {
+                    vec![0_u8; (row_count as usize + 1) * 4]
+                } else {
+                    vec![0_u8; (row_count as usize).div_ceil(8)]
+                }
+            })
+            .collect();
+        let mut ancestors: Vec<AncestorOutput<'_>> = ancestor_nodes
+            .iter()
+            .zip(anc_bufs.iter_mut())
+            .map(|((node, s), buf)| {
+                if s.is_offsets {
+                    AncestorOutput::offsets(*node, buf)
+                } else {
+                    AncestorOutput::validity(*node, buf)
+                }
+            })
+            .collect();
+        let mut out = ColumnOutput::new(&mut values)
+            .with_offsets(&mut offsets)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut ancestors);
+        let progress = reader
+            .read(ChunkBytes::new(&file, 0), &mut codecs, &mut out, row_count)
+            .unwrap();
+        assert_eq!(
+            (
+                progress.row_count(),
+                progress.stopped(),
+                out.slot_count(),
+                out.null_count(),
+                out.values_size()
+            ),
+            (
+                row_count,
+                Stopped::Done,
+                expected.slot_count,
+                expected.null_count,
+                0
+            ),
+            "repeated empty strings cap={cap} must not trigger spurious OutputFull"
+        );
+    }
+}
+
+#[test]
+fn repeated_byte_array_non_empty_strings_tiny_values_buffer_matches_oracle() {
+    // Stream > 1000 non-empty repeated string slots through a tiny 48-byte `values`
+    // buffer, growing in small increments on `OutputFull`, verifying exact oracle parity.
+    let row_count = 500_u32;
+    let (file, expected) = repeated_string_fixture(row_count, false);
+    let opened = open_file(&file);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    let ancestor_nodes = collect_ancestors(leaf_of(&opened, &chunk));
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let slot_cap = (expected.slot_count as usize) + 16;
+    let mut values = vec![0_u8; 48];
+    let mut offsets = vec![0_u8; (slot_cap + 1) * 4];
+    let mut validity = vec![0_u8; slot_cap.div_ceil(8)];
+    let mut anc_bufs: Vec<Vec<u8>> = ancestor_nodes
+        .iter()
+        .map(|(_, s)| {
+            if s.is_offsets {
+                vec![0_u8; (row_count as usize + 1) * 4]
+            } else {
+                vec![0_u8; (row_count as usize).div_ceil(8)]
+            }
+        })
+        .collect();
+    let mut state = OutputState::default();
+    let mut anc_states = vec![AncestorState::default(); ancestor_nodes.len()];
+    let mut full_events = 0_usize;
+    loop {
+        let stopped = {
+            let mut ancestors: Vec<AncestorOutput<'_>> = ancestor_nodes
+                .iter()
+                .zip(anc_bufs.iter_mut())
+                .zip(anc_states.iter())
+                .map(|(((node, s), buf), &st)| {
+                    let a = if s.is_offsets {
+                        AncestorOutput::offsets(*node, buf)
+                    } else {
+                        AncestorOutput::validity(*node, buf)
+                    };
+                    a.with_state(st)
+                })
+                .collect();
+            let mut out = ColumnOutput::new(&mut values)
+                .with_offsets(&mut offsets)
+                .with_validity(&mut validity)
+                .with_ancestors(&mut ancestors)
+                .with_state(state);
+            let progress = reader
+                .read(
+                    ChunkBytes::new(&file, 0),
+                    &mut codecs,
+                    &mut out,
+                    row_count - state.row_count(),
+                )
+                .unwrap();
+            state = out.state();
+            for (st, anc) in anc_states.iter_mut().zip(out.ancestors()) {
+                *st = anc.state();
+            }
+            progress.stopped()
+        };
+        match stopped {
+            Stopped::Done | Stopped::ChunkEnd => break,
+            Stopped::OutputFull { buffer, needed } => {
+                assert_eq!(buffer, OutputBuffer::Values);
+                full_events += 1;
+                values.resize(values.len() + (needed as usize).clamp(1, 64), 0);
+            }
+            Stopped::MissingBytes { .. } => panic!("whole file given"),
+        }
+    }
+    assert!(full_events > 5);
+    assert_eq!(state.row_count(), expected.row_count);
+    assert_eq!(state.slot_count(), expected.slot_count);
+    assert_eq!(state.null_count(), expected.null_count);
+    let slot_count = state.slot_count() as usize;
+    let mut unpacked_slots = Vec::with_capacity(slot_count);
+    for s in 0..slot_count {
+        if bit_at(&validity, s) {
+            let start = usize::try_from(i32::from_le_bytes(
+                offsets[s * 4..(s + 1) * 4].try_into().unwrap(),
+            ))
+            .unwrap();
+            let end = usize::try_from(i32::from_le_bytes(
+                offsets[(s + 1) * 4..(s + 2) * 4].try_into().unwrap(),
+            ))
+            .unwrap();
+            unpacked_slots.push(Some(values[start..end].to_vec()));
+        } else {
+            unpacked_slots.push(None);
+        }
+    }
+    assert_eq!(unpacked_slots, expected.leaf_slots);
+}

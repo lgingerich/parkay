@@ -492,7 +492,8 @@ pub enum Stopped {
         buffer: OutputBuffer,
         /// Additional bytes needed for the unread entries remaining in the current page
         /// (an upper bound, always at least enough for the next slot or value). A
-        /// dictionary-encoded byte-array page gives only the next value's length.
+        /// dictionary-encoded byte-array page gives the remaining bytes in the current
+        /// RLE run or bit-packed block.
         needed: u32,
     },
 }

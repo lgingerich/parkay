@@ -73,13 +73,10 @@ impl PageLayout {
         &buf[self.definition_levels_start as usize..self.values_start as usize]
     }
 
-    /// Slices `(definition_levels, values)` out of `buf`.
+    /// Slices the values out of `buf`.
     #[inline]
-    pub(crate) fn slices(self, buf: &[u8]) -> (&[u8], &[u8]) {
-        (
-            self.definition_levels(buf),
-            &buf[self.values_start as usize..self.values_end as usize],
-        )
+    pub(crate) fn values(self, buf: &[u8]) -> &[u8] {
+        &buf[self.values_start as usize..self.values_end as usize]
     }
 }
 

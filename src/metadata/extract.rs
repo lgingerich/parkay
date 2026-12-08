@@ -315,7 +315,7 @@ impl Metadata {
             |source| ExtractError::ColumnChunk {
                 row_group,
                 column,
-                source,
+                source: source.shift_offset(self.footer_prefix_len),
             },
         )
     }

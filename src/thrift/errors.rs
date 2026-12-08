@@ -102,6 +102,54 @@ pub enum ThriftError {
     },
 }
 
+impl ThriftError {
+    /// Shifts the error's byte offset by `delta`, saturating at `u32::MAX`.
+    ///
+    /// Used when decoding from a trimmed slice of a larger buffer so reported offsets
+    /// remain relative to the original buffer's start.
+    #[must_use]
+    pub(crate) const fn shift_offset(self, delta: u32) -> Self {
+        match self {
+            Self::UnexpectedEof { offset, needed } => Self::UnexpectedEof {
+                offset: offset.saturating_add(delta),
+                needed,
+            },
+            Self::VarintOverflow { offset, target } => Self::VarintOverflow {
+                offset: offset.saturating_add(delta),
+                target,
+            },
+            Self::InvalidType { offset, code } => Self::InvalidType {
+                offset: offset.saturating_add(delta),
+                code,
+            },
+            Self::FieldIdOverflow { offset } => Self::FieldIdOverflow {
+                offset: offset.saturating_add(delta),
+            },
+            Self::SizeOverflow { offset, size } => Self::SizeOverflow {
+                offset: offset.saturating_add(delta),
+                size,
+            },
+            Self::SizeExceedsInput {
+                offset,
+                size,
+                remaining,
+            } => Self::SizeExceedsInput {
+                offset: offset.saturating_add(delta),
+                size,
+                remaining,
+            },
+            Self::InvalidBool { offset, byte } => Self::InvalidBool {
+                offset: offset.saturating_add(delta),
+                byte,
+            },
+            Self::DepthExceeded { offset, limit } => Self::DepthExceeded {
+                offset: offset.saturating_add(delta),
+                limit,
+            },
+        }
+    }
+}
+
 // Every reader method returns one of these. Keep them from growing unnoticed.
 const _: () = assert!(size_of::<ThriftError>() == 16);
 const _: () = assert!(size_of::<Result<(), ThriftError>>() == 16);

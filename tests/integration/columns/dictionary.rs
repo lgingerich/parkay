@@ -14,8 +14,8 @@ use arrow_array::{
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use parkay::Limits;
 use parkay::column::{
-    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, Stopped,
-    Unsupported, ValuesLayout,
+    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, OutputBuffer, ReadError, ReadOptions,
+    Stopped, Unsupported, ValuesLayout,
 };
 use parkay::metadata::{LogicalType, PhysicalType};
 use parquet::basic::{Compression, ZstdLevel};
@@ -1137,5 +1137,114 @@ fn dictionary_codes_skip_around_read_dictionary_keeps_both_pages() {
             got, expected_after_skip,
             "skip between, distinct {distinct}"
         );
+    }
+}
+
+#[test]
+fn dictionary_byte_array_output_full_reports_remaining_chunk_bytes() {
+    // Exercise both `RleChunk::Repeated` and `RleChunk::Values` (bit-packed), and both
+    // short-slot (<= 32 bytes) and long-entry (> 32 bytes) dictionaries.
+    let cases: [(&str, Vec<ByteArray>, usize); 4] = [
+        (
+            "repeated_short",
+            vec![ByteArray::from("repeated_entry_12345"); 40],
+            45, // fits 2 * 20 = 40 bytes, 38 remain in the repeated run
+        ),
+        (
+            "repeated_long",
+            vec![ByteArray::from("repeated_long_entry_exceeding_32_bytes_0123456789"); 30],
+            110, // fits 2 * 49 = 98 bytes, 28 remain in the repeated run
+        ),
+        (
+            "values_short",
+            (0..64)
+                .map(|i| {
+                    let s = match i % 4 {
+                        0 => "alpha_00",
+                        1 => "beta_00001",
+                        2 => "gamma_000002",
+                        _ => "delta_00000003",
+                    };
+                    ByteArray::from(s)
+                })
+                .collect(),
+            35, // fits first few values, stops mid bit-packed chunk
+        ),
+        (
+            "values_long",
+            (0..64)
+                .map(|i| {
+                    let s = match i % 4 {
+                        0 => "long_alpha_entry_exceeding_thirty_two_bytes_00000",
+                        1 => "long_beta_entry_exceeding_thirty_two_bytes_0000001",
+                        2 => "long_gamma_entry_exceeding_thirty_two_bytes_00000002",
+                        _ => "long_delta_entry_exceeding_thirty_two_bytes_000000003",
+                    };
+                    ByteArray::from(s)
+                })
+                .collect(),
+            120,
+        ),
+    ];
+
+    for (label, values, initial_cap) in cases {
+        let expected: Vec<Vec<u8>> = values.iter().map(|v| v.data().to_vec()).collect();
+        let props = dict_properties(Compression::UNCOMPRESSED, WriterVersion::PARQUET_2_0)
+            .set_data_page_row_count_limit(10_000)
+            .set_data_page_size_limit(1 << 20);
+        let file = write_file("required binary a (STRING)", &[values], props);
+        let chunk = chunk_of(&open_file(&file), 0).unwrap();
+        assert!(chunk.is_dictionary_encoded(), "{label}");
+
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+
+        let mut values_buf = vec![0_u8; initial_cap];
+        let mut offsets_buf = vec![0_u8; (expected.len() + 1) * 4];
+        let mut collected = Vec::new();
+        let mut saw_chunk_needed = false;
+
+        while collected.len() < expected.len() {
+            let ask = u32::try_from(expected.len() - collected.len()).unwrap();
+            let mut out = ColumnOutput::new(&mut values_buf).with_offsets(&mut offsets_buf);
+            let progress = reader
+                .read(ChunkBytes::new(&file, 0), &mut codecs, &mut out, ask)
+                .unwrap();
+            let rows = progress.row_count() as usize;
+            let written = usize::try_from(out.values_size()).unwrap();
+            collected.extend(unpack_byte_array_rows(
+                &values_buf[..written],
+                &offsets_buf,
+                rows,
+            ));
+            match progress.stopped() {
+                Stopped::Done | Stopped::ChunkEnd => break,
+                Stopped::OutputFull { buffer, needed } => {
+                    assert_eq!(buffer, OutputBuffer::Values, "{label}");
+                    let remaining_total: usize =
+                        expected[collected.len()..].iter().map(Vec::len).sum();
+                    let next_len = expected[collected.len()].len();
+                    if !saw_chunk_needed {
+                        assert!(
+                            (needed as usize) > next_len,
+                            "{label}: needed ({needed}) should cover remaining chunk, not just next string ({next_len})"
+                        );
+                        assert_eq!(
+                            needed as usize, remaining_total,
+                            "{label}: single RLE chunk should report exact remaining chunk bytes"
+                        );
+                        saw_chunk_needed = true;
+                    }
+                    assert!((needed as usize) >= next_len, "{label}");
+                    if rows == 0 {
+                        values_buf.resize(needed as usize, 0);
+                    }
+                }
+                Stopped::MissingBytes { .. } => panic!("whole file given"),
+            }
+        }
+        assert!(saw_chunk_needed, "{label}: expected OutputFull");
+        assert_eq!(collected, expected, "{label}");
     }
 }

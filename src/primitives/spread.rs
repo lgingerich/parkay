@@ -10,7 +10,9 @@
 //! time ([`spread_values_width`]), and one-bit values (`BOOLEAN`) by a bit-level deposit
 //! ([`spread_bits`]).
 
-use super::bitmap::{BITS_AT_WINDOW, BitCursor, BitMaskSlice, Bits, BitsMut, bits_at, copy_bits};
+use super::bitmap::{
+    BITS_AT_WINDOW, BitCursor, BitMaskSlice, Bits, BitsMut, bits_at, copy_bits, fill_bits,
+};
 use super::bytes::copy_bytes_slack;
 
 /// Packed 8-lane prefix-sum offsets and popcount indexed by an 8-bit validity mask.
@@ -344,11 +346,20 @@ pub(crate) fn spread_values_width(
     assert_eq!(src.len(), validity.ones_count as usize * width);
     assert!(dst.len().is_multiple_of(width));
     let row_count = dst.len() / width;
+    let valid_count = validity.ones_count as usize;
+    assert!(valid_count <= row_count);
     assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
+    if valid_count == 0 {
+        return;
+    }
+    if valid_count == row_count {
+        dst.copy_from_slice(src);
+        return;
+    }
     // A run of at most 32 bytes is copied as a fixed 32-byte block where both sides have
     // room: the bytes past the run land on rows that are null or written next, and runs
     // average two rows at half nulls, where a `memcpy` call per run would dominate.
-    let valid_count = for_each_set_run(
+    let spread_count = for_each_set_run(
         validity.bytes,
         validity.bit_offset,
         row_count,
@@ -356,7 +367,7 @@ pub(crate) fn spread_values_width(
             copy_bytes_slack(src, dense * width, dst, row * width, count * width);
         },
     );
-    debug_assert_eq!(valid_count * width, src.len());
+    debug_assert_eq!(spread_count * width, src.len());
 }
 
 /// Spreads the dense `width`-byte values at the tail of `dst`, `validity.ones_count` of
@@ -383,6 +394,9 @@ pub(crate) fn spread_values_width_in_place(
     let valid_count = validity.ones_count as usize;
     assert!(valid_count <= row_count);
     assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
+    if valid_count == 0 || valid_count == row_count {
+        return;
+    }
     let dense_start = (row_count - valid_count) * width;
     let spread_count = for_each_set_run(
         validity.bytes,
@@ -420,6 +434,12 @@ pub(crate) fn spread_bits(
     assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
     assert!((dst.bit_offset + row_count).div_ceil(8) <= dst.bytes.len());
     assert!(valid_count <= row_count);
+    if valid_count == 0
+        && let Ok(count) = u32::try_from(row_count)
+    {
+        fill_bits(dst.bytes, dst.bit_offset, count, false);
+        return;
+    }
     if valid_count == row_count {
         copy_bits(dense, dst, row_count);
         return;
@@ -430,17 +450,14 @@ pub(crate) fn spread_bits(
     // Bounded: every pass moves `row` forward by at least one row.
     while row < row_count {
         let window_rows = (row_count - row).min(BITS_AT_WINDOW);
+        let window_rows_u32 = u32::try_from(window_rows).unwrap_or(0);
         let window_mask = u64::MAX >> (64 - window_rows);
         let valid = bits_at(validity.bytes, validity.bit_offset + row) & window_mask;
         let window_valid_count = valid.count_ones();
         let values = bits_at(dense.bytes, dense_bit) & !(u64::MAX << window_valid_count);
-        // `window_rows` is in `1..=56`.
-        cursor.push_word(
-            dst.bytes,
-            deposit_bits(values, valid),
-            u32::try_from(window_rows).unwrap_or(0),
-        );
         dense_bit += window_valid_count as usize;
+        // `window_rows` is in `1..=56`.
+        cursor.push_word(dst.bytes, deposit_bits(values, valid), window_rows_u32);
         row += window_rows;
     }
     cursor.finish(dst.bytes);
@@ -785,6 +802,96 @@ mod tests {
         for bit_offset in [0, 2, 7] {
             verify_spread::<4>(&mostly_null, bit_offset, 500);
             verify_spread::<8>(&mostly_null, bit_offset, 500);
+        }
+    }
+
+    #[test]
+    fn spread_bits_exercises_all_null_and_all_valid_windows() {
+        let dense: Vec<u8> = (0_u8..64)
+            .map(|i| i.wrapping_mul(73).wrapping_add(11))
+            .collect();
+        // 240 rows: all-null 56-bit window, all-valid 56-bit window, mixed window,
+        // all-null window, and partial tail.
+        let mut validity = vec![0_u8; 32];
+        for b in &mut validity[7..15] {
+            *b = 0xFF;
+        }
+        validity[16] = 0b1010_0101;
+        validity[28] = 0b0000_1111;
+        for dense_off in [0_usize, 3, 7] {
+            for validity_off in [0_usize, 2, 7] {
+                for dst_off in [0_usize, 5, 8] {
+                    verify_spread_bits(&dense, dense_off, &validity, validity_off, dst_off, 230);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spread_values_width_and_in_place_handle_all_null_and_all_valid() {
+        for width in [1_usize, 3, 12, 17] {
+            for row_count in [0_usize, 1, 7, 16, 65] {
+                let all_null = vec![0x00_u8; row_count.div_ceil(8) + 1];
+                let all_valid = vec![0xFF_u8; row_count.div_ceil(8) + 1];
+                let src: Vec<u8> = (0..row_count * width)
+                    .map(|i| u8::try_from((i * 29 + 5) & 0xFF).unwrap())
+                    .collect();
+
+                for bit_offset in [0_usize, 3, 7] {
+                    // `spread_values_width`: all-null leaves `dst` untouched.
+                    let mut dst = vec![0xEE_u8; row_count * width];
+                    spread_values_width(
+                        &[],
+                        BitMaskSlice {
+                            bytes: &all_null,
+                            bit_offset,
+                            ones_count: 0,
+                        },
+                        &mut dst,
+                        width,
+                    );
+                    assert_eq!(dst, vec![0xEE_u8; row_count * width]);
+
+                    // `spread_values_width`: all-valid copies `src` verbatim.
+                    spread_values_width(
+                        &src,
+                        BitMaskSlice {
+                            bytes: &all_valid,
+                            bit_offset,
+                            ones_count: u32::try_from(row_count).unwrap(),
+                        },
+                        &mut dst,
+                        width,
+                    );
+                    assert_eq!(dst, src);
+
+                    // `spread_values_width_in_place`: all-null leaves `dst` untouched.
+                    let mut in_place = vec![0xDD_u8; row_count * width];
+                    spread_values_width_in_place(
+                        &mut in_place,
+                        BitMaskSlice {
+                            bytes: &all_null,
+                            bit_offset,
+                            ones_count: 0,
+                        },
+                        width,
+                    );
+                    assert_eq!(in_place, vec![0xDD_u8; row_count * width]);
+
+                    // `spread_values_width_in_place`: all-valid leaves `dst` in place.
+                    let mut in_place_valid = src.clone();
+                    spread_values_width_in_place(
+                        &mut in_place_valid,
+                        BitMaskSlice {
+                            bytes: &all_valid,
+                            bit_offset,
+                            ones_count: u32::try_from(row_count).unwrap(),
+                        },
+                        width,
+                    );
+                    assert_eq!(in_place_valid, src);
+                }
+            }
         }
     }
 }

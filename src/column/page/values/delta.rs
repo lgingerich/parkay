@@ -7,9 +7,7 @@ use crate::column::layout::byte_array::{
     decode_byte_array_slots, decode_delta_byte_arrays, decode_delta_length_byte_arrays,
 };
 use crate::column::layout::convert::{
-    decode_converted_slots, decode_delta_byte_array_decimals_128,
-    decode_delta_byte_array_decimals_256, decode_delta_length_decimals_128,
-    decode_delta_length_decimals_256,
+    decode_delta_byte_array_decimal_slots, decode_delta_length_decimal_slots,
 };
 use crate::column::layout::{
     DecimalWidth, DenseByteArrays, PageValues, SlotValidity, Step, ValuesTarget,
@@ -80,6 +78,7 @@ impl DeltaCursor {
         stream: &[u8],
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
+        dense_staging: &mut Vec<u8>,
     ) -> Result<Step, PageReadError> {
         let slot_count = target.slot_count;
         let dst = target.values;
@@ -89,14 +88,20 @@ impl DeltaCursor {
         );
         match self.decoder.value_type() {
             DeltaValueType::Int32 => {
-                decode_nullable_fixed_blocks::<4, DeltaError>(slot_validity, dst, |dense| {
-                    self.decoder.decode(stream, dense)
-                })?;
+                decode_nullable_fixed_blocks::<4, DeltaError>(
+                    slot_validity,
+                    dst,
+                    dense_staging,
+                    |dense| self.decoder.decode(stream, dense),
+                )?;
             }
             DeltaValueType::Int64 => {
-                decode_nullable_fixed_blocks::<8, DeltaError>(slot_validity, dst, |dense| {
-                    self.decoder.decode(stream, dense)
-                })?;
+                decode_nullable_fixed_blocks::<8, DeltaError>(
+                    slot_validity,
+                    dst,
+                    dense_staging,
+                    |dense| self.decoder.decode(stream, dense),
+                )?;
             }
         }
         let value_count = slot_validity.value_count(slot_count);
@@ -165,6 +170,7 @@ impl DeltaLengthCursor {
         section: &[u8],
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
+        dense_staging: &mut Vec<u8>,
     ) -> Result<Step, PageReadError> {
         match self.values {
             DeltaLengthValues::ByteArray { validate_utf8 } => {
@@ -178,16 +184,14 @@ impl DeltaLengthCursor {
             DeltaLengthValues::Decimal(output) => {
                 let slot_count = target.slot_count;
                 let dst = target.values;
-                decode_converted_slots(output.value_width(), slot_validity, dst, |dense| {
-                    match output {
-                        DecimalWidth::Sixteen => {
-                            decode_delta_length_decimals_128(&mut self.decoder, section, dense)
-                        }
-                        DecimalWidth::ThirtyTwo => {
-                            decode_delta_length_decimals_256(&mut self.decoder, section, dense)
-                        }
-                    }
-                })?;
+                decode_delta_length_decimal_slots(
+                    &mut self.decoder,
+                    section,
+                    output,
+                    slot_validity,
+                    dst,
+                    dense_staging,
+                )?;
                 let value_count = slot_validity.value_count(slot_count);
                 Ok(Step::whole(slot_count, value_count, dst.len()))
             }
@@ -238,6 +242,9 @@ pub(in crate::column) struct DeltaByteArrayState {
     /// The last value read or skipped in the page, empty before its first. Reused from
     /// page to page, so it allocates only for a value longer than any before.
     previous: Vec<u8>,
+    /// Remaining decoded value bytes in the current page, computed lazily on the first
+    /// `OutputFull` and decremented on subsequent steps so repeated flushes stay O(1).
+    value_size_left: Option<u64>,
 }
 
 impl DeltaByteArrayState {
@@ -257,6 +264,7 @@ impl DeltaByteArrayState {
         check_delta_header_value_count(decoder.prefix_lengths(), page_values, page_entry_count)?;
         self.decoder = decoder;
         self.previous.clear();
+        self.value_size_left = None;
         Ok(())
     }
 
@@ -271,6 +279,7 @@ impl DeltaByteArrayState {
         let fixed_width = values.fixed_width();
         self.decoder
             .skip(section, &mut self.previous, fixed_width, value_count)?;
+        self.value_size_left = None;
         Ok(())
     }
 
@@ -297,6 +306,7 @@ impl DeltaByteArrayState {
         values: DeltaByteArrayValues,
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
+        dense_staging: &mut Vec<u8>,
     ) -> Result<Step, PageReadError> {
         match values {
             DeltaByteArrayValues::ByteArray { validate_utf8 } => {
@@ -307,28 +317,50 @@ impl DeltaByteArrayState {
                         &mut self.previous,
                         output,
                     )?;
-                    // A value's prefix is not among the bytes left in the section, so a
-                    // full buffer decodes the prefix lengths left to say what the page
-                    // needs.
-                    DenseByteArrays::new(decoded, || Ok(self.decoder.value_size_left(section)?))
+                    if let Some(left) = &mut self.value_size_left {
+                        *left = left.saturating_sub(u64::from(decoded.dst_written));
+                    }
+                    // A value's prefix is not among the bytes left in the section, so the
+                    // first full buffer decodes the prefix lengths left once and caches
+                    // the result; subsequent flushes return the decremented count in O(1).
+                    DenseByteArrays::new(decoded, || {
+                        if let Some(left) = self.value_size_left {
+                            return Ok(left);
+                        }
+                        let left = self.decoder.value_size_left(section)?;
+                        self.value_size_left = Some(left);
+                        Ok(left)
+                    })
                 })
             }
             DeltaByteArrayValues::Fixed(value_width) => {
                 let slot_count = target.slot_count;
                 let dst = target.values;
-                self.decode_fixed_slots(section, value_width, slot_validity, dst)?;
+                self.decode_fixed_slots(section, value_width, slot_validity, dst, dense_staging)?;
                 let value_count = slot_validity.value_count(slot_count);
                 Ok(Step::whole(slot_count, value_count, dst.len()))
             }
-            DeltaByteArrayValues::DecimalFromByteArray(output) => {
-                self.decode_decimal_step(section, output, None, slot_validity, target)
-            }
+            DeltaByteArrayValues::DecimalFromByteArray(output) => self.decode_decimal_step(
+                section,
+                output,
+                None,
+                slot_validity,
+                target,
+                dense_staging,
+            ),
             DeltaByteArrayValues::DecimalFromFixed {
                 stored_width,
                 output,
             } => {
                 let fixed_width = Some(stored_width.bytes());
-                self.decode_decimal_step(section, output, fixed_width, slot_validity, target)
+                self.decode_decimal_step(
+                    section,
+                    output,
+                    fixed_width,
+                    slot_validity,
+                    target,
+                    dense_staging,
+                )
             }
         }
     }
@@ -336,23 +368,29 @@ impl DeltaByteArrayState {
     /// Decodes one step of `FIXED_LEN_BYTE_ARRAY(value_width)` rows into `dst`. Rows with
     /// nulls have their values decoded at the tail of `dst`, then spread forward over the
     /// rows in place, a copy per run of valid rows; 16-byte rows (UUIDs, decimals) a block
-    /// at a time onto the stack and spread a row at a time from a table. Spreading them in
-    /// place, with the kernel's 16-byte blend also taken out, measured 56.5% slower on
-    /// `flba16_delta_prefix_nullable_half` (`docs/perf/column-read.md`). No other width
-    /// was measured.
+    /// at a time into `dense_staging` and spread a row at a time from a table. Spreading
+    /// them in place, with the kernel's 16-byte blend also taken out, measured 56.5%
+    /// slower on `flba16_delta_prefix_nullable_half` (`docs/perf/column-read.md`). No other
+    /// width was measured.
     fn decode_fixed_slots(
         &mut self,
         section: &[u8],
         value_width: ValueWidth,
         slot_validity: SlotValidity<'_>,
         dst: &mut [u8],
+        dense_staging: &mut Vec<u8>,
     ) -> Result<(), PageReadError> {
         let width = value_width.bytes_usize();
         if width == 16 {
-            decode_nullable_fixed_blocks::<16, DeltaValuesError>(slot_validity, dst, |dense| {
-                self.decoder
-                    .decode_fixed(section, &mut self.previous, 16, dense)
-            })?;
+            decode_nullable_fixed_blocks::<16, DeltaValuesError>(
+                slot_validity,
+                dst,
+                dense_staging,
+                |dense| {
+                    self.decoder
+                        .decode_fixed(section, &mut self.previous, 16, dense)
+                },
+            )?;
             return Ok(());
         }
         match slot_validity {
@@ -381,30 +419,19 @@ impl DeltaByteArrayState {
         fixed_width: Option<u32>,
         slot_validity: SlotValidity<'_>,
         target: ValuesTarget<'_>,
+        dense_staging: &mut Vec<u8>,
     ) -> Result<Step, PageReadError> {
         let slot_count = target.slot_count;
         let dst = target.values;
-        let previous = &mut self.previous;
-        decode_converted_slots(
-            output.value_width(),
+        decode_delta_byte_array_decimal_slots(
+            &mut self.decoder,
+            section,
+            &mut self.previous,
+            fixed_width,
+            output,
             slot_validity,
             dst,
-            |dense| match output {
-                DecimalWidth::Sixteen => decode_delta_byte_array_decimals_128(
-                    &mut self.decoder,
-                    section,
-                    previous,
-                    fixed_width,
-                    dense,
-                ),
-                DecimalWidth::ThirtyTwo => decode_delta_byte_array_decimals_256(
-                    &mut self.decoder,
-                    section,
-                    previous,
-                    fixed_width,
-                    dense,
-                ),
-            },
+            dense_staging,
         )?;
         let value_count = slot_validity.value_count(slot_count);
         Ok(Step::whole(slot_count, value_count, dst.len()))

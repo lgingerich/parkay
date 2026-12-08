@@ -253,10 +253,19 @@ impl Templates {
         chunk_positions: &mut [u32],
     ) -> Result<usize, FooterError> {
         if self.columns.is_empty() {
-            // The first row group: room for every column that may get a template, made
-            // once and not as the columns are met.
-            self.columns
-                .reserve_exact(chunk_positions.len().min(self.column_count_max));
+            // The first row group: room for every column that may get a template, and
+            // for RG 0's marks, made once and not as the columns are met.
+            let column_reserve = chunk_positions.len().min(self.column_count_max);
+            self.columns.reserve_exact(column_reserve);
+            let row_group_count =
+                usize::try_from(self.row_groups_begun.saturating_add(self.row_groups_left))
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+            let mask_reserve = (self.mask_size_max / row_group_count).min(self.mask_size_max);
+            let binaries_reserve = column_reserve
+                .saturating_mul(3)
+                .min(self.mask_size_max / size_of::<u32>());
+            self.marks.reserve(mask_reserve, binaries_reserve);
         }
         let mut position = start;
         let mut located = 0;
@@ -273,7 +282,7 @@ impl Templates {
                 // alternates), which is most chunks of most files.
                 let run = Run {
                     templates: self.columns.get_mut(column..).unwrap_or_default(),
-                    alternates: &self.alternates,
+                    alternates: &mut self.alternates,
                     footer,
                     mask: self.marks.mask(),
                     chunk_positions: &mut chunk_positions[located..],
@@ -356,16 +365,7 @@ impl Templates {
             let alt_slot = usize::from(primary.alternate.checked_sub(1)?);
             let alternate = self.alternates[alt_slot];
             let stepped = stepped_end(&alternate, footer, &self.marks, start)?;
-            self.alternates[alt_slot] = Template {
-                alternate: 0,
-                ..primary
-            };
-            self.columns[index] = Template {
-                hits: primary.hits,
-                misses: primary.misses,
-                alternate: primary.alternate,
-                ..alternate
-            };
+            swap_alternate(&mut self.columns[index], &mut self.alternates[alt_slot]);
             stepped
         };
         debug_assert_eq!(skip_end(footer, start).ok(), Some(stepped.end));
@@ -508,6 +508,26 @@ impl Templates {
     }
 }
 
+/// Swaps a column's primary template with its parked alternate, keeping the column's
+/// `hits`, `misses`, and `alternate` slot index on the primary and clearing `alternate`
+/// on the parked copy.
+#[inline]
+fn swap_alternate(primary: &mut Template, alternate: &mut Template) {
+    debug_assert_eq!(alternate.alternate, 0);
+    let old_primary = *primary;
+    let old_alternate = *alternate;
+    *primary = Template {
+        hits: old_primary.hits,
+        misses: old_primary.misses,
+        alternate: old_primary.alternate,
+        ..old_alternate
+    };
+    *alternate = Template {
+        alternate: 0,
+        ..old_primary
+    };
+}
+
 /// The column chunks of a row group from some column on, with what is needed to pass
 /// over those that match their templates.
 struct Run<'a> {
@@ -515,7 +535,7 @@ struct Run<'a> {
     /// have no template yet.
     templates: &'a mut [Template],
     /// Parked alternate templates for columns that alternate between two shapes.
-    alternates: &'a [Template],
+    alternates: &'a mut [Template],
     footer: &'a [u8],
     /// The whole mask, which the templates point into.
     mask: &'a [u8],
@@ -543,22 +563,20 @@ impl Run<'_> {
         let mut position = start;
         let mut chunk_count = 0;
         for (template, chunk_position) in self.templates.iter_mut().zip(self.chunk_positions) {
-            let mut active: &Template = template;
-            let end = loop {
-                if let Some(end) = matched_end(active, self.footer, self.mask, position) {
-                    break Some(end);
-                }
-                let Some(alt_slot) = active.alternate.checked_sub(1) else {
-                    break None;
+            let end = if let Some(end) = matched_end(template, self.footer, self.mask, position) {
+                end
+            } else {
+                let Some(alt_slot) = template.alternate.checked_sub(1) else {
+                    break;
                 };
-                let Some(alternate) = self.alternates.get(usize::from(alt_slot)) else {
-                    break None;
+                let Some(alternate) = self.alternates.get_mut(usize::from(alt_slot)) else {
+                    break;
                 };
-                debug_assert_eq!(alternate.alternate, 0);
-                active = alternate;
-            };
-            let Some(end) = end else {
-                break;
+                let Some(end) = matched_end(alternate, self.footer, self.mask, position) else {
+                    break;
+                };
+                swap_alternate(template, alternate);
+                end
             };
             // Parsing takes the same steps over this chunk as over the template.
             debug_assert_eq!(skip_end(self.footer, position).ok(), Some(end));
@@ -643,5 +661,123 @@ mod tests {
         assert!(templates.has_template(0));
         assert_eq!(templates.miss_count(0), 1);
         assert_eq!(templates.hit_count(0), 3);
+    }
+
+    #[test]
+    fn run_pass_promotes_matching_alternate_to_primary() {
+        let shape_a = struct_fields_1_2();
+        let shape_b = struct_fields_2_3();
+        let mut footer = Vec::new();
+        let mut bounds = vec![0_usize];
+        // RG 0: A (primary = A)
+        // RG 1: B (misses A, parks A as alternate, primary = B)
+        // RG 2: A (in Run::pass, hits alternate A and promotes A back to primary)
+        // RG 3: A (hits primary A directly)
+        for chunk in [shape_a, shape_b, shape_a, shape_a] {
+            footer.extend_from_slice(&chunk);
+            bounds.push(footer.len());
+        }
+        let mut templates = Templates::new(1024, 4);
+        let locate = |state: &mut Templates, rg: usize| {
+            let mut pos = [u32::MAX];
+            let end = state.chunks_locate(&footer, bounds[rg], &mut pos).unwrap();
+            assert_eq!(end, bounds[rg + 1]);
+            assert_eq!(pos[0], bounds[rg] as u32);
+        };
+
+        locate(&mut templates, 0);
+        assert_eq!(templates.template_start(0), Some(bounds[0]));
+
+        locate(&mut templates, 1);
+        assert_eq!(templates.template_start(0), Some(bounds[1]));
+        assert_eq!(templates.miss_count(0), 1);
+        assert_eq!(templates.alternates.len(), 1);
+        assert_eq!(templates.alternates[0].position, bounds[0] as u32);
+        assert_eq!(templates.alternates[0].alternate, 0);
+
+        // RG 2 matches alternate A in Run::pass and promotes A back to primary.
+        locate(&mut templates, 2);
+        assert_eq!(templates.template_start(0), Some(bounds[0]));
+        assert_eq!(templates.alternates[0].position, bounds[1] as u32);
+        assert_eq!(templates.alternates[0].alternate, 0);
+        assert_eq!(templates.hit_count(0), 1);
+        assert_eq!(templates.miss_count(0), 1);
+
+        // RG 3 hits primary A directly.
+        locate(&mut templates, 3);
+        assert_eq!(templates.template_start(0), Some(bounds[0]));
+        assert_eq!(templates.hit_count(0), 2);
+        assert_eq!(templates.miss_count(0), 1);
+    }
+
+    #[test]
+    fn stepped_end_skips_known_variables_and_learns_beyond_resync_max() {
+        use crate::thrift::test_support::{Value, encoded};
+
+        // Struct with 10 i32 fields; value 1 encodes in 1 byte, value 200 in 2 bytes.
+        let make_chunk = |wide_mask: u16| -> Vec<u8> {
+            let fields = (1_i16..=10)
+                .map(|id| {
+                    let val = if (wide_mask & (1 << (id - 1))) != 0 {
+                        200
+                    } else {
+                        1
+                    };
+                    (id, Value::I32(val))
+                })
+                .collect();
+            encoded(&Value::Struct(fields))
+        };
+
+        let rg0 = make_chunk(0b00_0000_0000); // all 1-byte
+        let rg1 = make_chunk(0b00_0001_1111); // first 5 grow to 2 bytes (5 new)
+        let rg2 = make_chunk(0b11_1111_1111); // all 10 are 2 bytes (5 known + 5 new = 10 > 8)
+        let rg3 = make_chunk(0b00_0111_1111); // 5 known + 2 new = 7 <= 8
+
+        let mut footer = Vec::new();
+        let mut bounds = vec![0_usize];
+        for chunk in [&rg0, &rg1, &rg2, &rg3] {
+            footer.extend_from_slice(chunk);
+            bounds.push(footer.len());
+        }
+
+        // row_group_count = 10 < DRIFT_ROW_GROUPS_LEFT_MIN (32), so RG 1 remembers the 5
+        // variables rather than rebuilding.
+        let mut templates = Templates::new(4096, 10);
+        let mut pos = [u32::MAX];
+        assert_eq!(
+            templates
+                .chunks_locate(&footer, bounds[0], &mut pos)
+                .unwrap(),
+            bounds[1]
+        );
+        assert_eq!(templates.variable_count(0), 0);
+
+        assert_eq!(
+            templates
+                .chunks_locate(&footer, bounds[1], &mut pos)
+                .unwrap(),
+            bounds[2]
+        );
+        assert_eq!(templates.variable_count(0), 5);
+        assert_eq!(templates.template_start(0), Some(bounds[0]));
+
+        // RG 2 differs in all 10 fields (> RESYNC_COUNT_MAX = 8), but 5 are already
+        // known, so stepped_end skips those 5 and reports only the 5 new ones.
+        let stepped = stepped_end(&templates.columns[0], &footer, &templates.marks, bounds[2])
+            .expect("stepped_end should skip 5 known variables and discover 5 new ones");
+        assert_eq!(stepped.end, bounds[3]);
+        assert_eq!(stepped.variables().len(), 5);
+
+        // RG 3 differs in the 5 known + 2 new fields (7 <= VARIABLE_COUNT_MAX = 8), so
+        // chunks_locate merges the 2 new variables into the template.
+        assert_eq!(
+            templates
+                .chunks_locate(&footer, bounds[3], &mut pos)
+                .unwrap(),
+            bounds[4]
+        );
+        assert_eq!(templates.variable_count(0), 7);
+        assert_eq!(templates.template_start(0), Some(bounds[0]));
     }
 }

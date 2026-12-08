@@ -110,8 +110,7 @@ impl RleBooleanCursor {
         let dst = BitsMut { bytes, bit_offset };
         decode_nullable_bit_blocks::<RleError>(slot_validity, dst, slot_count, |dense, count| {
             self.decoder
-                .decode_bits(stream, dense.bytes, dense.bit_offset, count)?;
-            Ok(())
+                .decode_bits_uncounted(stream, dense.bytes, dense.bit_offset, count)
         })?;
         // A bitmap is handed whole to every step, so a step moves no values start.
         Ok(Step::whole(
