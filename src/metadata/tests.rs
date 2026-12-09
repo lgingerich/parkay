@@ -183,6 +183,8 @@ fn everything(metadata: &Metadata) -> Request<'static> {
     Request::new(Columns::All, 0..metadata.row_group_count())
         .with_statistics()
         .with_data_page_encodings()
+        .with_page_index_locations()
+        .with_bloom_filter_locations()
 }
 
 // ---------------------------------------------------------------------------
@@ -1750,6 +1752,238 @@ fn invalid_chunk_values_are_rejected() {
     invalid(dict_past_file, 11);
 }
 
+fn chunk_with_outer_fields(outer_fields: Vec<(i16, Value)>) -> Metadata {
+    let mut fields = vec![
+        (2, Value::I64(0)),
+        (3, Value::Struct(column_metadata(4, 100))),
+    ];
+    fields.extend(outer_fields);
+    one_chunk_struct(Value::Struct(fields))
+}
+
+#[test]
+fn page_index_locations_decode() {
+    let page_index_request = Request::new(Columns::All, 0..1).with_page_index_locations();
+    let mut facts = ChunkFacts::new();
+
+    // Valid: both offset and column indexes.
+    let both = chunk_with_outer_fields(vec![
+        (4, Value::I64(200)),
+        (5, Value::I32(32)),
+        (6, Value::I64(240)),
+        (7, Value::I32(48)),
+    ]);
+    both.extract(&page_index_request, &mut facts).unwrap();
+    let both_locations = facts.page_index_locations(slot(0, 0)).unwrap();
+    let offset_index = both_locations.offset_index().unwrap();
+    assert_eq!(
+        (
+            offset_index.offset(),
+            offset_index.size(),
+            offset_index.end()
+        ),
+        (200, 32, 232)
+    );
+    let column_index = both_locations.column_index().unwrap();
+    assert_eq!(
+        (
+            column_index.offset(),
+            column_index.size(),
+            column_index.end()
+        ),
+        (240, 48, 288)
+    );
+
+    // Valid: only offset index, only column index, and neither.
+    let offset_only = chunk_with_outer_fields(vec![(4, Value::I64(200)), (5, Value::I32(16))]);
+    offset_only
+        .extract(&page_index_request, &mut facts)
+        .unwrap();
+    let offset_only_locations = facts.page_index_locations(slot(0, 0)).unwrap();
+    assert!(offset_only_locations.offset_index().is_some());
+    assert!(offset_only_locations.column_index().is_none());
+
+    let column_only = chunk_with_outer_fields(vec![(6, Value::I64(200)), (7, Value::I32(16))]);
+    column_only
+        .extract(&page_index_request, &mut facts)
+        .unwrap();
+    let column_only_locations = facts.page_index_locations(slot(0, 0)).unwrap();
+    assert!(column_only_locations.offset_index().is_none());
+    assert!(column_only_locations.column_index().is_some());
+
+    let neither = chunk_with_outer_fields(vec![]);
+    neither.extract(&page_index_request, &mut facts).unwrap();
+    let neither_locations = facts.page_index_locations(slot(0, 0)).unwrap();
+    assert!(neither_locations.offset_index().is_none());
+    assert!(neither_locations.column_index().is_none());
+
+    // Early-break: when page index locations are not requested, a location-only request
+    // stops inside `ColumnMetaData` and does not decode malformed outer fields 4–7.
+    let bad_outer = chunk_with_outer_fields(vec![(4, Value::I64(-1))]);
+    let location_only = Request::new(Columns::All, 0..1).with_location();
+    bad_outer.extract(&location_only, &mut facts).unwrap();
+    assert!(facts.page_index_locations(slot(0, 0)).is_none());
+}
+
+#[test]
+fn page_index_locations_reject_malformed_fields() {
+    let page_index_request = Request::new(Columns::All, 0..1).with_page_index_locations();
+
+    // Invalid values: negative offsets, negative/zero lengths, out-of-bounds ranges.
+    let beyond = i64::try_from(FILE_SIZE).unwrap();
+    let assert_invalid = |outer: Vec<(i16, Value)>, expected_field: u8| {
+        let metadata = chunk_with_outer_fields(outer);
+        assert!(matches!(
+            chunk_error(&metadata, &page_index_request),
+            FooterError::InvalidValue {
+                structure: Structure::ColumnChunk,
+                field,
+                ..
+            } if field == expected_field
+        ));
+    };
+    assert_invalid(vec![(4, Value::I64(-1)), (5, Value::I32(10))], 4);
+    assert_invalid(vec![(4, Value::I64(10)), (5, Value::I32(-1))], 5);
+    assert_invalid(vec![(4, Value::I64(10)), (5, Value::I32(0))], 5);
+    assert_invalid(vec![(4, Value::I64(beyond)), (5, Value::I32(1))], 4);
+    assert_invalid(vec![(4, Value::I64(beyond - 5)), (5, Value::I32(6))], 5);
+    assert_invalid(vec![(4, Value::I64(i64::MAX)), (5, Value::I32(1))], 4);
+    assert_invalid(vec![(6, Value::I64(-1)), (7, Value::I32(10))], 6);
+    assert_invalid(vec![(6, Value::I64(10)), (7, Value::I32(-1))], 7);
+    assert_invalid(vec![(6, Value::I64(10)), (7, Value::I32(0))], 7);
+    assert_invalid(vec![(6, Value::I64(beyond)), (7, Value::I32(1))], 6);
+    assert_invalid(vec![(6, Value::I64(beyond - 5)), (7, Value::I32(6))], 7);
+
+    // Mismatched pairs: offset without length or length without offset.
+    let assert_missing = |outer: Vec<(i16, Value)>, expected_field: u8| {
+        let metadata = chunk_with_outer_fields(outer);
+        assert_eq!(
+            chunk_error(&metadata, &page_index_request),
+            FooterError::MissingField {
+                structure: Structure::ColumnChunk,
+                field: expected_field,
+            }
+        );
+    };
+    assert_missing(vec![(4, Value::I64(200))], 5);
+    assert_missing(vec![(5, Value::I32(16))], 4);
+    assert_missing(vec![(6, Value::I64(200))], 7);
+    assert_missing(vec![(7, Value::I32(16))], 6);
+
+    // Duplicate outer page-index fields are rejected.
+    for (field, value) in [
+        (4, Value::I64(200)),
+        (5, Value::I32(16)),
+        (6, Value::I64(200)),
+        (7, Value::I32(16)),
+    ] {
+        let metadata = chunk_with_outer_fields(vec![(field, value.clone()), (field, value)]);
+        assert!(matches!(
+            chunk_error(&metadata, &page_index_request),
+            FooterError::DuplicateField {
+                structure: Structure::ColumnChunk,
+                field: found,
+                ..
+            } if found == u8::try_from(field).unwrap()
+        ));
+    }
+}
+
+#[test]
+fn bloom_filter_location_decode_and_validation() {
+    let chunk_with_bloom = |extra_inner: Vec<(i16, Value)>| {
+        let mut inner = column_metadata(4, 100);
+        inner.extend(extra_inner);
+        one_chunk(inner)
+    };
+    let bloom_request = Request::new(Columns::All, 0..1).with_bloom_filter_locations();
+    let mut facts = ChunkFacts::new();
+
+    // Valid: offset + length (Parquet >= 2.10).
+    let with_length = chunk_with_bloom(vec![(14, Value::I64(300)), (15, Value::I32(64))]);
+    with_length.extract(&bloom_request, &mut facts).unwrap();
+    let bloom_with_len = facts.bloom_filter_location(slot(0, 0)).unwrap();
+    assert_eq!(bloom_with_len.offset(), 300);
+    assert_eq!(bloom_with_len.size(), Some(64));
+
+    // Valid: offset without length (Parquet < 2.10).
+    let without_length = chunk_with_bloom(vec![(14, Value::I64(300))]);
+    without_length.extract(&bloom_request, &mut facts).unwrap();
+    let bloom_without_len = facts.bloom_filter_location(slot(0, 0)).unwrap();
+    assert_eq!(bloom_without_len.offset(), 300);
+    assert_eq!(bloom_without_len.size(), None);
+
+    // Valid: no Bloom filter.
+    let none = chunk_with_bloom(vec![]);
+    none.extract(&bloom_request, &mut facts).unwrap();
+    assert!(facts.bloom_filter_location(slot(0, 0)).is_none());
+
+    // Invalid values: negative offset, negative/zero length, out-of-bounds.
+    let beyond = i64::try_from(FILE_SIZE).unwrap();
+    let assert_invalid = |extra: Vec<(i16, Value)>, expected_field: u8| {
+        let metadata = chunk_with_bloom(extra);
+        assert!(matches!(
+            chunk_error(&metadata, &bloom_request),
+            FooterError::InvalidValue {
+                structure: Structure::ColumnMetaData,
+                field,
+                ..
+            } if field == expected_field
+        ));
+    };
+    assert_invalid(vec![(14, Value::I64(-1))], 14);
+    assert_invalid(vec![(14, Value::I64(10)), (15, Value::I32(-1))], 15);
+    assert_invalid(vec![(14, Value::I64(10)), (15, Value::I32(0))], 15);
+    assert_invalid(vec![(14, Value::I64(beyond))], 14);
+    assert_invalid(vec![(14, Value::I64(beyond)), (15, Value::I32(1))], 14);
+    assert_invalid(vec![(14, Value::I64(beyond - 5)), (15, Value::I32(6))], 15);
+
+    // Length without offset is rejected as missing field 14.
+    let length_only = chunk_with_bloom(vec![(15, Value::I32(64))]);
+    assert_eq!(
+        chunk_error(&length_only, &bloom_request),
+        FooterError::MissingField {
+            structure: Structure::ColumnMetaData,
+            field: 14,
+        }
+    );
+
+    // Duplicate Bloom filter fields are rejected.
+    for (field, value) in [(14, Value::I64(300)), (15, Value::I32(64))] {
+        let metadata = chunk_with_bloom(vec![(field, value.clone()), (field, value)]);
+        assert!(matches!(
+            chunk_error(&metadata, &bloom_request),
+            FooterError::DuplicateField {
+                structure: Structure::ColumnMetaData,
+                field: found,
+                ..
+            } if found == u8::try_from(field).unwrap()
+        ));
+    }
+
+    // Early-break: when Bloom filter is not requested, location-only skips fields 14–15.
+    let bad_bloom = chunk_with_bloom(vec![(14, Value::I64(-1))]);
+    let location_only = Request::new(Columns::All, 0..1).with_location();
+    bad_bloom.extract(&location_only, &mut facts).unwrap();
+    assert!(facts.bloom_filter_location(slot(0, 0)).is_none());
+
+    // Early-break: when both 14 and 15 are present and no outer fields are requested,
+    // `column_metadata_decode` stops after field 15 (before a trailing duplicate field 5).
+    let trailing_duplicate = chunk_with_bloom(vec![
+        (14, Value::I64(300)),
+        (15, Value::I32(64)),
+        (5, Value::I64(1)),
+    ]);
+    let location_and_bloom = Request::new(Columns::All, 0..1)
+        .with_location()
+        .with_bloom_filter_locations();
+    trailing_duplicate
+        .extract(&location_and_bloom, &mut facts)
+        .unwrap();
+    let early_bloom = facts.bloom_filter_location(slot(0, 0)).unwrap();
+    assert_eq!((early_bloom.offset(), early_bloom.size()), (300, Some(64)));
+}
+
 #[test]
 fn a_repeated_or_mistyped_chunk_field_is_handled_as_in_the_footer() {
     let mut repeated = column_metadata(4, 100);
@@ -1919,6 +2153,41 @@ fn assert_chunks_match(name: &str, metadata: &Metadata, schema: &Schema, arrow: 
             if let Some(theirs) = theirs.statistics() {
                 assert_statistics_match(&context, metadata, physical_type, statistics, theirs);
             }
+            let page_indexes = facts.page_index_locations(slot(row_group, column)).unwrap();
+            assert_eq!(
+                page_indexes.column_index().map(|r| (r.offset(), r.size())),
+                theirs
+                    .column_index_offset()
+                    .zip(theirs.column_index_length())
+                    .map(|(offset, length)| (
+                        u64::try_from(offset).unwrap(),
+                        u32::try_from(length).unwrap(),
+                    )),
+                "{context}: column index location"
+            );
+            assert_eq!(
+                page_indexes.offset_index().map(|r| (r.offset(), r.size())),
+                theirs
+                    .offset_index_offset()
+                    .zip(theirs.offset_index_length())
+                    .map(|(offset, length)| (
+                        u64::try_from(offset).unwrap(),
+                        u32::try_from(length).unwrap(),
+                    )),
+                "{context}: offset index location"
+            );
+            assert_eq!(
+                facts
+                    .bloom_filter_location(slot(row_group, column))
+                    .map(|b| (b.offset(), b.size())),
+                theirs.bloom_filter_offset().map(|offset| (
+                    u64::try_from(offset).unwrap(),
+                    theirs
+                        .bloom_filter_length()
+                        .map(|length| u32::try_from(length).unwrap()),
+                )),
+                "{context}: bloom filter location"
+            );
         }
     }
 }

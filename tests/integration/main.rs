@@ -7,4 +7,5 @@
 )]
 
 mod columns;
+mod metadata;
 mod raw_pages;

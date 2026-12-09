@@ -9,7 +9,7 @@
 use std::ops::Range;
 
 use super::file::Metadata;
-use super::types::{Location, Statistics};
+use super::types::{BloomFilterLocation, Location, PageIndexLocations, Statistics};
 use super::wire::column_chunk::{Chunk, ChunkTargets, column_chunk_decode};
 use crate::errors::ExtractError;
 
@@ -28,12 +28,16 @@ pub struct Request<'a> {
     columns: Columns<'a>,
     row_group_start: u32,
     row_group_end: u32,
-    location: bool,
-    statistics: bool,
-    data_page_encodings: bool,
+    flags: u8,
 }
 
 impl<'a> Request<'a> {
+    const LOCATION: u8 = 1 << 0;
+    const STATISTICS: u8 = 1 << 1;
+    const DATA_PAGE_ENCODINGS: u8 = 1 << 2;
+    const PAGE_INDEX_LOCATIONS: u8 = 1 << 3;
+    const BLOOM_FILTER_LOCATIONS: u8 = 1 << 4;
+
     /// A request for `columns` in the row groups from `row_group_start` up to, but not
     /// including, `row_group_end`. It asks for no facts until one of the `with_`
     /// methods adds a group of them.
@@ -43,9 +47,7 @@ impl<'a> Request<'a> {
             columns,
             row_group_start: row_groups.start,
             row_group_end: row_groups.end,
-            location: false,
-            statistics: false,
-            data_page_encodings: false,
+            flags: 0,
         }
     }
 
@@ -53,7 +55,7 @@ impl<'a> Request<'a> {
     /// encoded.
     #[must_use]
     pub const fn with_location(mut self) -> Self {
-        self.location = true;
+        self.flags |= Self::LOCATION;
         self
     }
 
@@ -66,16 +68,34 @@ impl<'a> Request<'a> {
     /// a request for locations alone never touches.
     #[must_use]
     pub const fn with_data_page_encodings(mut self) -> Self {
-        self.location = true;
-        self.data_page_encodings = true;
+        self.flags |= Self::LOCATION | Self::DATA_PAGE_ENCODINGS;
         self
     }
 
     /// Also extracts each chunk's [`Statistics`].
     #[must_use]
     pub const fn with_statistics(mut self) -> Self {
-        self.statistics = true;
+        self.flags |= Self::STATISTICS;
         self
+    }
+
+    /// Also extracts each chunk's [`PageIndexLocations`] (`ColumnIndex` and `OffsetIndex`
+    /// byte ranges).
+    #[must_use]
+    pub const fn with_page_index_locations(mut self) -> Self {
+        self.flags |= Self::PAGE_INDEX_LOCATIONS;
+        self
+    }
+
+    /// Also extracts each chunk's [`BloomFilterLocation`].
+    #[must_use]
+    pub const fn with_bloom_filter_locations(mut self) -> Self {
+        self.flags |= Self::BLOOM_FILTER_LOCATIONS;
+        self
+    }
+
+    const fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
     }
 }
 
@@ -134,6 +154,10 @@ pub struct ChunkFacts {
     locations: Vec<Location>,
     /// One per chunk, row group by row group. Empty when not requested.
     statistics: Vec<Statistics>,
+    /// One per chunk, row group by row group. Empty when not requested.
+    page_index_locations: Vec<PageIndexLocations>,
+    /// One per chunk, row group by row group. Empty when not requested.
+    bloom_filter_locations: Vec<Option<BloomFilterLocation>>,
 }
 
 impl ChunkFacts {
@@ -145,6 +169,8 @@ impl ChunkFacts {
             column_count: 0,
             locations: Vec::new(),
             statistics: Vec::new(),
+            page_index_locations: Vec::new(),
+            bloom_filter_locations: Vec::new(),
         }
     }
 
@@ -175,6 +201,22 @@ impl ChunkFacts {
         self.statistics.get(self.index(slot)?)
     }
 
+    /// The page index locations of the chunk at `slot`. `None` if the last extraction did
+    /// not ask for page index locations or did not cover the slot. A chunk the footer
+    /// records no page indexes for has empty locations.
+    #[must_use]
+    pub fn page_index_locations(&self, slot: ChunkSlot) -> Option<&PageIndexLocations> {
+        self.page_index_locations.get(self.index(slot)?)
+    }
+
+    /// The Bloom filter location of the chunk at `slot`. `None` if the last extraction
+    /// did not ask for Bloom filter locations, did not cover the slot, or the footer
+    /// records no Bloom filter for the chunk.
+    #[must_use]
+    pub fn bloom_filter_location(&self, slot: ChunkSlot) -> Option<BloomFilterLocation> {
+        *self.bloom_filter_locations.get(self.index(slot)?)?
+    }
+
     fn index(&self, slot: ChunkSlot) -> Option<usize> {
         if slot.row_group < self.row_group_count && slot.column < self.column_count {
             (slot.row_group as usize)
@@ -197,15 +239,41 @@ impl ChunkFacts {
     ///
     /// `chunk_count` is a `usize`: it only sizes the storage's vectors, and the caller
     /// checked that it fits.
-    fn prepare(&mut self, chunk_count: usize, want_location: bool, want_statistics: bool) {
+    fn prepare(&mut self, chunk_count: usize, request: &Request<'_>) {
         self.clear();
         // `resize` writes only the entries it adds. Every entry is overwritten when its
         // chunk is decoded.
-        self.locations
-            .resize(if want_location { chunk_count } else { 0 }, Location::EMPTY);
+        self.locations.resize(
+            if request.has(Request::LOCATION) {
+                chunk_count
+            } else {
+                0
+            },
+            Location::EMPTY,
+        );
         self.statistics.resize(
-            if want_statistics { chunk_count } else { 0 },
+            if request.has(Request::STATISTICS) {
+                chunk_count
+            } else {
+                0
+            },
             Statistics::EMPTY,
+        );
+        self.page_index_locations.resize(
+            if request.has(Request::PAGE_INDEX_LOCATIONS) {
+                chunk_count
+            } else {
+                0
+            },
+            PageIndexLocations::EMPTY,
+        );
+        self.bloom_filter_locations.resize(
+            if request.has(Request::BLOOM_FILTER_LOCATIONS) {
+                chunk_count
+            } else {
+                0
+            },
+            None,
         );
     }
 
@@ -270,9 +338,9 @@ impl Metadata {
         };
         // `with_data_page_encodings` also asks for the location, so the encodings are
         // never wanted without it.
-        debug_assert!(request.location || !request.data_page_encodings);
-        facts.prepare(chunk_count, request.location, request.statistics);
-        if !request.location && !request.statistics {
+        debug_assert!(request.has(Request::LOCATION) || !request.has(Request::DATA_PAGE_ENCODINGS));
+        facts.prepare(chunk_count, request);
+        if request.flags == 0 {
             facts.complete(row_group_count, column_count);
             return Ok(());
         }
@@ -289,7 +357,9 @@ impl Metadata {
                 let targets = ChunkTargets {
                     location: facts.locations.get_mut(index),
                     statistics: facts.statistics.get_mut(index),
-                    want_data_page_encodings: request.data_page_encodings,
+                    page_index_locations: facts.page_index_locations.get_mut(index),
+                    bloom_filter_location: facts.bloom_filter_locations.get_mut(index),
+                    want_data_page_encodings: request.has(Request::DATA_PAGE_ENCODINGS),
                 };
                 self.extract_chunk(row_group, column, positions[column as usize], targets)?;
                 index += 1;

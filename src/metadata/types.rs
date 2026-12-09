@@ -252,3 +252,79 @@ impl<'a> KeyValue<'a> {
         self.value
     }
 }
+
+/// A byte range in a Parquet file, by starting offset and byte size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    pub(super) offset: u64,
+    pub(super) size: u32,
+}
+
+impl ByteRange {
+    /// Where the range starts in the file, in bytes.
+    #[must_use]
+    pub const fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The length of the range, in bytes.
+    #[must_use]
+    pub const fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// One byte past the end of the range (`offset + size`).
+    #[must_use]
+    pub const fn end(&self) -> u64 {
+        self.offset + self.size as u64
+    }
+}
+
+/// Where a column chunk's page indexes are in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageIndexLocations {
+    pub(super) column_index: Option<ByteRange>,
+    pub(super) offset_index: Option<ByteRange>,
+}
+
+impl PageIndexLocations {
+    pub(super) const EMPTY: Self = Self {
+        column_index: None,
+        offset_index: None,
+    };
+
+    /// Where the chunk's `ColumnIndex` is in the file, if the footer records one.
+    #[must_use]
+    pub const fn column_index(&self) -> Option<ByteRange> {
+        self.column_index
+    }
+
+    /// Where the chunk's `OffsetIndex` is in the file, if the footer records one.
+    #[must_use]
+    pub const fn offset_index(&self) -> Option<ByteRange> {
+        self.offset_index
+    }
+}
+
+/// Where a column chunk's Bloom filter is in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BloomFilterLocation {
+    pub(super) offset: u64,
+    pub(super) size: Option<u32>,
+}
+
+impl BloomFilterLocation {
+    /// Where the Bloom filter starts in the file, in bytes.
+    #[must_use]
+    pub const fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The size of the Bloom filter including its serialized header, in bytes.
+    ///
+    /// `None` in files written before Parquet 2.10, which omit `bloom_filter_length`.
+    #[must_use]
+    pub const fn size(&self) -> Option<u32> {
+        self.size
+    }
+}

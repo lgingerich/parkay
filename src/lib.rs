@@ -59,6 +59,9 @@ const _: () = {
     movable_and_shareable::<metadata::Metadata>();
     movable_and_shareable::<metadata::Schema>();
     movable_and_shareable::<metadata::ChunkFacts>();
+    movable_and_shareable::<metadata::ByteRange>();
+    movable_and_shareable::<metadata::PageIndexLocations>();
+    movable_and_shareable::<metadata::BloomFilterLocation>();
     movable_and_shareable::<column::Chunk>();
     movable_and_shareable::<column::ReadOptions>();
     movable_and_shareable::<column::ColumnReader>();

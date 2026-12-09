@@ -3,7 +3,9 @@
 
 use super::statistics::statistics_decode;
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
-use crate::metadata::types::{Location, Statistics};
+use crate::metadata::types::{
+    BloomFilterLocation, ByteRange, Location, PageIndexLocations, Statistics,
+};
 use crate::metadata::utils::{
     FooterBuffer, duplicate_field, invalid_value, missing_field, offset, read_enum, read_list_len,
     read_u32, read_u64,
@@ -22,6 +24,8 @@ const LOCATION_FIELDS: u32 = LOCATION_REQUIRED | DICTIONARY_PAGE_OFFSET_FIELD;
 const STATISTICS_FIELDS: u32 = 1 << 12;
 /// The optional encoding statistics field.
 const DATA_PAGE_ENCODINGS_FIELDS: u32 = 1 << 13;
+/// The optional Bloom filter offset and length fields.
+const BLOOM_FILTER_FIELDS: u32 = (1 << 14) | (1 << 15);
 
 /// One column chunk to decode: the footer, where the chunk starts in it, and the size of
 /// the file its offsets must fall within.
@@ -37,7 +41,15 @@ pub(in crate::metadata) struct Chunk<'a> {
 pub(in crate::metadata) struct ChunkTargets<'a> {
     pub(in crate::metadata) location: Option<&'a mut Location>,
     pub(in crate::metadata) statistics: Option<&'a mut Statistics>,
+    pub(in crate::metadata) page_index_locations: Option<&'a mut PageIndexLocations>,
+    pub(in crate::metadata) bloom_filter_location: Option<&'a mut Option<BloomFilterLocation>>,
     pub(in crate::metadata) want_data_page_encodings: bool,
+}
+
+impl ChunkTargets<'_> {
+    const fn needs_column_metadata(&self) -> bool {
+        self.location.is_some() || self.statistics.is_some() || self.bloom_filter_location.is_some()
+    }
 }
 
 /// Decodes the requested fields of one `ColumnChunk`, writing directly into `targets`
@@ -67,6 +79,16 @@ fn column_chunk_decode_inner(
     if let Some(statistics) = targets.statistics.as_deref_mut() {
         *statistics = Statistics::EMPTY;
     }
+    if let Some(page_index_locations) = targets.page_index_locations.as_deref_mut() {
+        *page_index_locations = PageIndexLocations::EMPTY;
+    }
+    if let Some(bloom_filter_location) = targets.bloom_filter_location.as_deref_mut() {
+        *bloom_filter_location = None;
+    }
+    let mut offset_index_offset = None;
+    let mut offset_index_length = None;
+    let mut column_index_offset = None;
+    let mut column_index_length = None;
     let mut reader = chunk.footer.reader_at(chunk.position);
     let mut seen = Seen::new();
     let mut cursor = FieldCursor::default();
@@ -77,9 +99,29 @@ fn column_chunk_decode_inner(
             }
             (3, FieldType::Struct) => {
                 seen.mark(3, &reader, |off| duplicate_field(STRUCTURE, 3, off))?;
-                if column_metadata_decode(&mut reader, &mut targets)? {
-                    break;
+                if targets.needs_column_metadata() {
+                    if column_metadata_decode(&mut reader, &mut targets)? {
+                        break;
+                    }
+                } else {
+                    reader.skip_field(FieldType::Struct)?;
                 }
+            }
+            (4, FieldType::I64) if targets.page_index_locations.is_some() => {
+                seen.mark(4, &reader, |off| duplicate_field(STRUCTURE, 4, off))?;
+                offset_index_offset = Some(read_u64(&mut reader, STRUCTURE, 4)?);
+            }
+            (5, FieldType::I32) if targets.page_index_locations.is_some() => {
+                seen.mark(5, &reader, |off| duplicate_field(STRUCTURE, 5, off))?;
+                offset_index_length = Some(read_positive_u32(&mut reader, STRUCTURE, 5)?);
+            }
+            (6, FieldType::I64) if targets.page_index_locations.is_some() => {
+                seen.mark(6, &reader, |off| duplicate_field(STRUCTURE, 6, off))?;
+                column_index_offset = Some(read_u64(&mut reader, STRUCTURE, 6)?);
+            }
+            (7, FieldType::I32) if targets.page_index_locations.is_some() => {
+                seen.mark(7, &reader, |off| duplicate_field(STRUCTURE, 7, off))?;
+                column_index_length = Some(read_positive_u32(&mut reader, STRUCTURE, 7)?);
             }
             // The crypto metadata of an encrypted column, or its encrypted metadata.
             (8 | 9, _) => {
@@ -92,24 +134,33 @@ fn column_chunk_decode_inner(
     if let Some(location) = targets.location {
         location_check(location, chunk)?;
     }
+    if let Some(page_index_locations) = targets.page_index_locations {
+        page_index_locations.offset_index =
+            page_index_range_resolve(offset_index_offset, offset_index_length, 4, 5, chunk)?;
+        page_index_locations.column_index =
+            page_index_range_resolve(column_index_offset, column_index_length, 6, 7, chunk)?;
+    }
+    if let Some(bloom_filter_location) = targets.bloom_filter_location {
+        bloom_filter_check(*bloom_filter_location, chunk)?;
+    }
     Ok(())
 }
 
 /// Decodes the requested fields of one `ColumnMetaData`.
 ///
-/// Returns `Ok(true)` when every wanted field was found before the end of the structure,
-/// leaving `reader` partway through `ColumnMetaData` so [`column_chunk_decode`] can stop
-/// without skipping trailing `statistics` / `encoding_stats` / `size_statistics` or outer
-/// `ColumnChunk` fields. (In Parquet modular encryption, plaintext-footer files with
-/// encrypted columns set `FileMetaData.encryption_algorithm` (field 8), which `open`
-/// rejects up front; chunks with encrypted metadata alone omit field 3 so outer fields
-/// 8/9 are still checked.) When outer `ColumnChunk` fields such as Page Index offsets
-/// (fields 4–7) are later requested, only break early when no outer fields are wanted.
+/// Returns `Ok(true)` when every wanted field was found before the end of the structure
+/// and no outer `ColumnChunk` fields are requested, leaving `reader` partway through
+/// `ColumnMetaData` so [`column_chunk_decode`] can stop without skipping trailing
+/// `statistics` / `encoding_stats` / `size_statistics` or outer `ColumnChunk` fields.
+/// (In Parquet modular encryption, plaintext-footer files with encrypted columns set
+/// `FileMetaData.encryption_algorithm` (field 8), which `open` rejects up front; chunks
+/// with encrypted metadata alone omit field 3 so outer fields 8/9 are still checked.)
 fn column_metadata_decode(
     reader: &mut CompactReader<'_>,
     targets: &mut ChunkTargets<'_>,
 ) -> Result<bool, FooterError> {
     const STRUCTURE: Structure = Structure::ColumnMetaData;
+    let can_break_early = targets.page_index_locations.is_none();
     let mut wanted_fields = (if targets.location.is_some() {
         LOCATION_FIELDS
     } else {
@@ -122,7 +173,13 @@ fn column_metadata_decode(
         DATA_PAGE_ENCODINGS_FIELDS
     } else {
         0
+    }) | (if targets.bloom_filter_location.is_some() {
+        BLOOM_FILTER_FIELDS
+    } else {
+        0
     });
+    let mut bloom_filter_offset = None;
+    let mut bloom_filter_length = None;
     let mut seen = Seen::new();
     let mut cursor = FieldCursor::default();
     while let Some(field) = cursor.next(reader)? {
@@ -177,17 +234,32 @@ fn column_metadata_decode(
                 location.data_page_encodings = data_page_encodings_decode(reader)?;
                 location.has_data_page_encodings = true;
             }
+            (14, FieldType::I64) if targets.bloom_filter_location.is_some() => {
+                seen.mark(14, reader, |off| duplicate_field(STRUCTURE, 14, off))?;
+                bloom_filter_offset = Some(read_u64(reader, STRUCTURE, 14)?);
+            }
+            (15, FieldType::I32) if targets.bloom_filter_location.is_some() => {
+                seen.mark(15, reader, |off| duplicate_field(STRUCTURE, 15, off))?;
+                bloom_filter_length = Some(read_positive_u32(reader, STRUCTURE, 15)?);
+            }
             (_, field_type) => {
                 reader.skip_field(field_type)?;
                 continue;
             }
         }
-        if wanted_fields != 0 && seen.contains_all(wanted_fields) {
+        if can_break_early && wanted_fields != 0 && seen.contains_all(wanted_fields) {
+            if let Some(bloom_filter_location) = targets.bloom_filter_location.as_deref_mut() {
+                *bloom_filter_location =
+                    bloom_filter_resolve(bloom_filter_offset, bloom_filter_length)?;
+            }
             return Ok(true);
         }
     }
     if targets.location.is_some() && !seen.contains_all(LOCATION_REQUIRED) {
         seen.require(&[2, 4, 5, 6, 7, 9], |field| missing_field(STRUCTURE, field))?;
+    }
+    if let Some(bloom_filter_location) = targets.bloom_filter_location.as_deref_mut() {
+        *bloom_filter_location = bloom_filter_resolve(bloom_filter_offset, bloom_filter_length)?;
     }
     Ok(false)
 }
@@ -278,6 +350,96 @@ fn location_check(location: &Location, chunk: Chunk<'_>) -> Result<(), FooterErr
     }
     if location.data_page_offset > end {
         return Err(invalid_value(Structure::ColumnMetaData, 9, chunk.position));
+    }
+    Ok(())
+}
+
+/// Reads an `i32` byte-length field that must be strictly positive.
+fn read_positive_u32(
+    reader: &mut CompactReader<'_>,
+    structure: Structure,
+    field: u8,
+) -> Result<u32, FooterError> {
+    let value_offset = offset(reader);
+    let value = read_u32(reader, structure, field)?;
+    if value == 0 {
+        return Err(invalid_value(structure, field, value_offset));
+    }
+    Ok(value)
+}
+
+/// Pairs an optional page-index offset and length and checks that the range fits in the file.
+fn page_index_range_resolve(
+    range_offset: Option<u64>,
+    range_size: Option<u32>,
+    offset_field: u8,
+    size_field: u8,
+    chunk: Chunk<'_>,
+) -> Result<Option<ByteRange>, FooterError> {
+    match (range_offset, range_size) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(missing_field(Structure::ColumnChunk, size_field)),
+        (None, Some(_)) => Err(missing_field(Structure::ColumnChunk, offset_field)),
+        (Some(range_offset), Some(range_size)) => {
+            if range_offset >= chunk.file_size {
+                return Err(invalid_value(
+                    Structure::ColumnChunk,
+                    offset_field,
+                    chunk.position,
+                ));
+            }
+            let Some(end) = range_offset.checked_add(u64::from(range_size)) else {
+                return Err(invalid_value(
+                    Structure::ColumnChunk,
+                    size_field,
+                    chunk.position,
+                ));
+            };
+            if end > chunk.file_size {
+                return Err(invalid_value(
+                    Structure::ColumnChunk,
+                    size_field,
+                    chunk.position,
+                ));
+            }
+            Ok(Some(ByteRange {
+                offset: range_offset,
+                size: range_size,
+            }))
+        }
+    }
+}
+
+/// Pairs an optional Bloom filter offset with its optional length (Parquet >= 2.10).
+fn bloom_filter_resolve(
+    bloom_filter_offset: Option<u64>,
+    bloom_filter_length: Option<u32>,
+) -> Result<Option<BloomFilterLocation>, FooterError> {
+    match (bloom_filter_offset, bloom_filter_length) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(missing_field(Structure::ColumnMetaData, 14)),
+        (Some(offset), size) => Ok(Some(BloomFilterLocation { offset, size })),
+    }
+}
+
+/// Checks that a Bloom filter location, when present, falls within the file.
+fn bloom_filter_check(
+    location: Option<BloomFilterLocation>,
+    chunk: Chunk<'_>,
+) -> Result<(), FooterError> {
+    let Some(location) = location else {
+        return Ok(());
+    };
+    if location.offset >= chunk.file_size {
+        return Err(invalid_value(Structure::ColumnMetaData, 14, chunk.position));
+    }
+    if let Some(size) = location.size {
+        let Some(end) = location.offset.checked_add(u64::from(size)) else {
+            return Err(invalid_value(Structure::ColumnMetaData, 15, chunk.position));
+        };
+        if end > chunk.file_size {
+            return Err(invalid_value(Structure::ColumnMetaData, 15, chunk.position));
+        }
     }
     Ok(())
 }

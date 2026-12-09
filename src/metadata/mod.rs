@@ -29,7 +29,9 @@ pub use extract::{ChunkFacts, ChunkSlot, Columns, Request};
 pub use file::{ColumnOrders, KeyValues, Metadata};
 pub use open::{Opened, open};
 pub use schema::{Node, Schema};
-pub use types::{KeyValue, Location, Statistics};
+pub use types::{
+    BloomFilterLocation, ByteRange, KeyValue, Location, PageIndexLocations, Statistics,
+};
 
 pub use crate::errors::{
     ExtractError, FooterError, FooterUnsupported as Unsupported, OpenError, SchemaProblem,
