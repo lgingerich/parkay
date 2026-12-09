@@ -1,0 +1,289 @@
+//! Split-Block Bloom Filter (`BloomFilterHeader` + SBBF) decoder and prober.
+//!
+//! Decodes the Thrift `BloomFilterHeader` and provides a zero-copy, zero-allocation
+//! borrowed view ([`BloomFilter`]) over the validated 256-bit Split-Block Bloom Filter
+//! (SBBF) bitset using `XXH64` (seed 0), as defined by the Parquet specification.
+
+use xxhash_rust::xxh64::xxh64;
+
+use crate::errors::{IndexError, IndexStructure, ThriftError};
+use crate::limits::Limits;
+use crate::thrift::{CompactReader, FieldCursor, FieldType, Seen, decode_struct};
+
+/// Size of one SBBF block in bytes (eight 32-bit words = 256 bits).
+const BLOCK_SIZE: usize = 32;
+
+/// Parquet SBBF hash salts for the eight 32-bit words of a block.
+const SALT: [u32; 8] = [
+    0x47b6_137b,
+    0x4497_4d91,
+    0x8824_ad5b,
+    0xa2b7_289d,
+    0x7054_95c7,
+    0x2df1_424b,
+    0x9efc_4947,
+    0x5c6b_fb31,
+];
+
+/// Decoded Thrift `BloomFilterHeader` preceding a column chunk's SBBF bitset.
+///
+/// For Parquet files written before 2.10 that omit `bloom_filter_length` in column
+/// metadata, callers can read a small prefix starting at `bloom_filter_offset`, call
+/// [`BloomFilterHeader::decode`] to learn [`total_size`](Self::total_size), fetch the
+/// exact remaining bytes, and construct a [`BloomFilter`] via
+/// [`BloomFilter::from_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BloomFilterHeader {
+    header_size: u32,
+    bitset_size: u32,
+}
+
+impl BloomFilterHeader {
+    /// Decodes and validates a Thrift `BloomFilterHeader` from the start of `bytes`.
+    ///
+    /// Trailing bytes after the Thrift header (such as the bitset itself) are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] if `bytes` is not valid Thrift, lacks a required field,
+    /// repeats a field, has an invalid `numBytes` (`< 32` or not a multiple of 32),
+    /// exceeds [`Limits::bloom_filter_size_max`], or specifies an unsupported algorithm,
+    /// hash function, or compression.
+    pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Self, IndexError> {
+        let mut reader = CompactReader::new(bytes, 0);
+        let mut seen = Seen::new();
+        let mut bitset_size = 0_u32;
+
+        decode_struct!(
+            &mut reader,
+            seen,
+            |field, offset| IndexError::DuplicateField {
+                structure: IndexStructure::BloomFilterHeader,
+                field,
+                offset,
+            },
+            {
+                1: FieldType::I32 => {
+                    let value_offset = reader.offset();
+                    let raw = reader.read_i32()?;
+                    if raw < 32 || raw % 32 != 0 {
+                        return Err(IndexError::InvalidValue {
+                            structure: IndexStructure::BloomFilterHeader,
+                            field: 1,
+                            offset: value_offset,
+                        });
+                    }
+                    let size = raw.cast_unsigned();
+                    let limit = limits.bloom_filter_size_max();
+                    if size > limit {
+                        return Err(IndexError::TooLarge {
+                            size: u64::from(size),
+                            limit,
+                        });
+                    }
+                    bitset_size = size;
+                },
+                2: FieldType::Struct => {
+                    decode_unit_union(&mut reader, 2)?;
+                },
+                3: FieldType::Struct => {
+                    decode_unit_union(&mut reader, 3)?;
+                },
+                4: FieldType::Struct => {
+                    decode_unit_union(&mut reader, 4)?;
+                },
+            }
+        );
+
+        seen.require(&[1, 2, 3, 4], |field| IndexError::MissingField {
+            structure: IndexStructure::BloomFilterHeader,
+            field,
+        })?;
+
+        let Ok(header_size) = u32::try_from(reader.position()) else {
+            return Err(IndexError::TooLarge {
+                size: reader.position() as u64,
+                limit: limits.bloom_filter_size_max(),
+            });
+        };
+
+        Ok(Self {
+            header_size,
+            bitset_size,
+        })
+    }
+
+    /// Serialized byte length of the Thrift `BloomFilterHeader`.
+    #[must_use]
+    pub const fn header_size(&self) -> u32 {
+        self.header_size
+    }
+
+    /// Byte length of the SBBF bitset (`numBytes`), guaranteed to be a non-zero multiple
+    /// of 32.
+    #[must_use]
+    pub const fn bitset_size(&self) -> u32 {
+        self.bitset_size
+    }
+
+    /// Total byte length of the serialized header followed by the bitset.
+    #[must_use]
+    pub const fn total_size(&self) -> u64 {
+        self.header_size as u64 + self.bitset_size as u64
+    }
+}
+
+/// Zero-copy Split-Block Bloom Filter (SBBF) prober borrowing a validated bitset slice.
+#[derive(Debug, Clone, Copy)]
+pub struct BloomFilter<'a> {
+    blocks: &'a [[u8; BLOCK_SIZE]],
+}
+
+impl<'a> BloomFilter<'a> {
+    /// Decodes the [`BloomFilterHeader`] from the start of `bytes` and returns a
+    /// zero-copy [`BloomFilter`] borrowing the following bitset slice.
+    ///
+    /// Trailing bytes beyond [`BloomFilterHeader::total_size`] are ignored; truncated
+    /// bitsets are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] if the header is invalid, unsupported, or exceeds
+    /// [`Limits::bloom_filter_size_max`], or if `bytes` is shorter than
+    /// [`BloomFilterHeader::total_size`].
+    pub fn from_bytes(bytes: &'a [u8], limits: &Limits) -> Result<Self, IndexError> {
+        let header = BloomFilterHeader::decode(bytes, limits)?;
+        let start = header.header_size as usize;
+        let bitset_len = header.bitset_size as usize;
+        let Some(bitset) = bytes.get(start..).and_then(|rest| rest.get(..bitset_len)) else {
+            let offset = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            let needed = u32::try_from(header.total_size().saturating_sub(bytes.len() as u64))
+                .unwrap_or(u32::MAX);
+            return Err(ThriftError::UnexpectedEof { offset, needed }.into());
+        };
+        let (blocks, remainder) = bitset.as_chunks::<BLOCK_SIZE>();
+        debug_assert_eq!(remainder.len(), 0);
+        debug_assert_ne!(blocks.len(), 0);
+        Ok(Self { blocks })
+    }
+
+    /// Byte length of the SBBF bitset.
+    #[must_use]
+    pub const fn bitset_size(&self) -> u32 {
+        (self.blocks.len() * BLOCK_SIZE) as u32
+    }
+
+    /// Number of 256-bit (32-byte) blocks in the filter.
+    #[must_use]
+    pub const fn block_count(&self) -> u32 {
+        self.blocks.len() as u32
+    }
+
+    /// Returns `true` if `hash` (an `XXH64` seed-0 digest) might be present in the filter,
+    /// or `false` if it is definitely absent.
+    #[must_use]
+    #[inline]
+    pub fn might_contain_hash(&self, hash: u64) -> bool {
+        let block_count = self.blocks.len() as u64;
+        // `hash >> 32 < 2^32`, so `((hash >> 32) * block_count) >> 32 < block_count`.
+        let block_index = (((hash >> 32) * block_count) >> 32) as usize;
+        let block = &self.blocks[block_index];
+        let (words, _) = block.as_chunks::<4>();
+        let key = hash as u32;
+        let mut missing = 0_u32;
+        for (&word_bytes, &salt) in words.iter().zip(&SALT) {
+            let word = u32::from_le_bytes(word_bytes);
+            let bit = 1_u32 << (key.wrapping_mul(salt) >> 27);
+            missing |= (!word) & bit;
+        }
+        missing == 0
+    }
+
+    /// Returns `true` if `value` (for `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY`) might be
+    /// present in the filter, or `false` if it is definitely absent.
+    #[must_use]
+    #[inline]
+    pub fn might_contain_bytes(&self, value: &[u8]) -> bool {
+        self.might_contain_hash(xxh64(value, 0))
+    }
+
+    /// Returns `true` if `value` (`INT32`) might be present in the filter.
+    #[must_use]
+    #[inline]
+    pub fn might_contain_i32(&self, value: i32) -> bool {
+        self.might_contain_bytes(&value.to_le_bytes())
+    }
+
+    /// Returns `true` if `value` (`INT64`) might be present in the filter.
+    #[must_use]
+    #[inline]
+    pub fn might_contain_i64(&self, value: i64) -> bool {
+        self.might_contain_bytes(&value.to_le_bytes())
+    }
+
+    /// Returns `true` if `value` (`FLOAT`) might be present in the filter.
+    #[must_use]
+    #[inline]
+    pub fn might_contain_f32(&self, value: f32) -> bool {
+        self.might_contain_bytes(&value.to_le_bytes())
+    }
+
+    /// Returns `true` if `value` (`DOUBLE`) might be present in the filter.
+    #[must_use]
+    #[inline]
+    pub fn might_contain_f64(&self, value: f64) -> bool {
+        self.might_contain_bytes(&value.to_le_bytes())
+    }
+}
+
+/// Decodes one of `BloomFilterAlgorithm`, `BloomFilterHash`, or `BloomFilterCompression`:
+/// a Thrift union whose only supported variant is field `1` (an empty struct).
+fn decode_unit_union(reader: &mut CompactReader<'_>, parent_field: u8) -> Result<(), IndexError> {
+    let union_start = reader.offset();
+    let mut cursor = FieldCursor::default();
+    let mut saw_supported = false;
+    let mut field_count = 0_u32;
+
+    while let Some(field) = cursor.next(reader)? {
+        field_count += 1;
+        if field_count > 1 {
+            return Err(IndexError::InvalidValue {
+                structure: IndexStructure::BloomFilterHeader,
+                field: parent_field,
+                offset: reader.offset(),
+            });
+        }
+        match (field.id(), field.field_type()) {
+            (1, FieldType::Struct) => {
+                reader.skip_field(FieldType::Struct)?;
+                saw_supported = true;
+            }
+            (1, _) => {
+                return Err(IndexError::InvalidValue {
+                    structure: IndexStructure::BloomFilterHeader,
+                    field: parent_field,
+                    offset: reader.offset(),
+                });
+            }
+            (_, field_type) => {
+                let value_offset = reader.offset();
+                reader.skip_field(field_type)?;
+                return Err(IndexError::Unsupported {
+                    structure: IndexStructure::BloomFilterHeader,
+                    field: parent_field,
+                    offset: value_offset,
+                });
+            }
+        }
+    }
+
+    if !saw_supported {
+        return Err(IndexError::InvalidValue {
+            structure: IndexStructure::BloomFilterHeader,
+            field: parent_field,
+            offset: union_start,
+        });
+    }
+
+    Ok(())
+}

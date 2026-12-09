@@ -1,5 +1,7 @@
-//! Integration tests for `OffsetIndex` and `ColumnIndex` wire decoders against
-//! `arrow-rs` (`parquet::file::page_index`), plus error-path and proptest coverage.
+//! Integration tests for `OffsetIndex`, `ColumnIndex`, and Bloom filter wire decoders
+//! against `arrow-rs`, plus error-path and proptest coverage.
+
+mod bloom;
 
 use std::fs;
 use std::path::Path;

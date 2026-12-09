@@ -71,6 +71,8 @@ const _: () = {
     movable_and_shareable::<pruning::OffsetIndex>();
     movable_and_shareable::<pruning::PageLocation>();
     movable_and_shareable::<pruning::ColumnIndex>();
+    movable_and_shareable::<pruning::BloomFilterHeader>();
+    movable_and_shareable::<pruning::BloomFilter<'static>>();
     movable_and_shareable::<types::BoundaryOrder>();
     movable_and_shareable::<errors::ThriftError>();
     movable_and_shareable::<errors::FooterError>();
