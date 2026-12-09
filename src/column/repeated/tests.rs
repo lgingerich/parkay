@@ -2,7 +2,9 @@ use proptest::prelude::*;
 
 use super::super::levels::source::{LevelBlock, LevelSource};
 use super::super::output::{AncestorKind, AncestorOutput, AncestorState};
-use super::block::{LeafValidity, OFFSET_MAX, OffsetMasks, append_offsets};
+use super::block::{
+    LeafValidity, OFFSET_MAX, OffsetMasks, ValidityMasks, append_offsets, append_validity,
+};
 use super::walk::{LevelStream, LevelStreams, walk_levels_with};
 use super::{LeafLevels, SlotLevel, WalkBudget, WalkProgress, WalkStop};
 use crate::encoding::rle::tests::{GeneralTestRun, pack_msb_u8, serialize_general_runs};
@@ -887,6 +889,206 @@ fn append_offsets_one_to_one_ramp_and_general_path() {
     // Parents at bits 0, 2, 5, 7; children at bits 0, 1, 4, 5, 6, 7 ->
     // children before each parent: 0, 2, 3, 5.
     assert_eq!(read_offsets(&general_offsets[8..24]), vec![10, 12, 13, 15]);
+}
+
+/// Reference oracle for [`append_offsets`] on a single 64-entry block.
+fn reference_offsets_for_block(masks: OffsetMasks, base: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut child_count = base;
+    for bit in 0..64 {
+        if (masks.parents >> bit) & 1 != 0 {
+            out.push(child_count);
+        }
+        if (masks.children >> bit) & 1 != 0 {
+            child_count += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn append_offsets_dense_and_mixed_split_half_cases() {
+    let cases = [
+        // All-children-before-parents: dense children across both halves, unbalanced parent counts.
+        (
+            OffsetMasks {
+                parents: 0x8000_0001_0010_0105,
+                children: u64::MAX,
+            },
+            7_u32,
+            40_u32,
+        ),
+        // All-children-before-parents with highest parent at bit 63 and bit 63 NOT a child.
+        (
+            OffsetMasks {
+                parents: (1_u64 << 63) | (1_u64 << 32) | (1_u64 << 5) | 1,
+                children: (1_u64 << 63) - 1,
+            },
+            0,
+            12,
+        ),
+        // High-bit-only parent (bit 63) with all-children-before-parents.
+        (
+            OffsetMasks {
+                parents: 1_u64 << 63,
+                children: (1_u64 << 63) - 1,
+            },
+            2,
+            100,
+        ),
+        // High-bit-only parent (bit 63) with sparse children (mixed path).
+        (
+            OffsetMasks {
+                parents: 1_u64 << 63,
+                children: 0x00FF_0000_F0F0_0001,
+            },
+            1,
+            50,
+        ),
+        // Low-bit-only parent (bit 0) with sparse children above it.
+        (
+            OffsetMasks {
+                parents: 1,
+                children: 0xFFFF_0000_0000_0000,
+            },
+            3,
+            9,
+        ),
+        // Mixed across 32-bit boundary: many low parents, few high parents.
+        (
+            OffsetMasks {
+                parents: 0x0001_0000_AAAA_5555,
+                children: 0xF0F0_0F0F_3333_CCCC,
+            },
+            4,
+            200,
+        ),
+        // Mixed across 32-bit boundary: few low parents, many high parents.
+        (
+            OffsetMasks {
+                parents: 0xDEAD_BEEF_0000_0003,
+                children: 0x5555_AAAA_1234_5678,
+            },
+            0,
+            0,
+        ),
+    ];
+
+    for (masks, start_slot, base_child) in cases {
+        let parent_count = masks.parents.count_ones();
+        let child_count = masks.children.count_ones();
+        let mut offsets = vec![0xEE_u8; (start_slot as usize + parent_count as usize + 1) * 4];
+        let updated = append_offsets(
+            &mut offsets,
+            AncestorState {
+                slot_count: start_slot,
+                null_count: 0,
+                child_count: base_child,
+            },
+            masks,
+        );
+        assert_eq!(updated.slot_count, start_slot + parent_count);
+        assert_eq!(updated.child_count, base_child + child_count);
+        let written =
+            read_offsets(&offsets[start_slot as usize * 4..updated.slot_count as usize * 4]);
+        assert_eq!(written, reference_offsets_for_block(masks, base_child));
+    }
+}
+
+#[test]
+fn append_validity_all_valid_all_null_and_mixed_sparse_slots() {
+    use crate::primitives::BitCursor;
+
+    let cases = [
+        // All-valid sparse slots (valid has extra bits set outside slots).
+        (
+            ValidityMasks {
+                slots: 0x8000_0010_0001_0105,
+                valid: 0xFFFF_FFFF_FFFF_FFFF,
+            },
+            0_u32,
+        ),
+        // All-valid sparse slots (valid == slots exactly).
+        (
+            ValidityMasks {
+                slots: 0x00F0_0000_0F00_000F,
+                valid: 0x00F0_0000_0F00_000F,
+            },
+            5,
+        ),
+        // All-null sparse slots (valid has bits set only outside slots).
+        (
+            ValidityMasks {
+                slots: 0x8000_0010_0001_0105,
+                valid: !0x8000_0010_0001_0105,
+            },
+            3,
+        ),
+        // Mixed sparse slots across 64 bits.
+        (
+            ValidityMasks {
+                slots: 0x8080_0101_5555_00FF,
+                valid: 0x8000_0100_1111_00AA,
+            },
+            7,
+        ),
+        // Full 64-slot all-valid block.
+        (
+            ValidityMasks {
+                slots: u64::MAX,
+                valid: u64::MAX,
+            },
+            1,
+        ),
+        // Full 64-slot all-null block.
+        (
+            ValidityMasks {
+                slots: u64::MAX,
+                valid: 0,
+            },
+            2,
+        ),
+    ];
+
+    for (masks, start_bit) in cases {
+        let mut expected_bits = Vec::new();
+        let mut expected_nulls = 0_u32;
+        for bit in 0..64 {
+            if (masks.slots >> bit) & 1 != 0 {
+                let is_valid = (masks.valid >> bit) & 1 != 0;
+                expected_bits.push(is_valid);
+                expected_nulls += u32::from(!is_valid);
+            }
+        }
+        let initial = AncestorState {
+            slot_count: start_bit,
+            null_count: 11,
+            child_count: 0,
+        };
+
+        // Test both direct write (`None`) and streaming (`Some(&mut cursor)`).
+        for use_cursor in [false, true] {
+            let mut bitmap = vec![0xA5_u8; 16];
+            let updated = if use_cursor {
+                let mut cursor = BitCursor::new(&bitmap, start_bit as usize);
+                let state = append_validity(Some(&mut cursor), &mut bitmap, initial, masks);
+                cursor.finish(&mut bitmap);
+                state
+            } else {
+                append_validity(None, &mut bitmap, initial, masks)
+            };
+            assert_eq!(
+                updated.slot_count,
+                start_bit + u32::try_from(expected_bits.len()).unwrap()
+            );
+            assert_eq!(updated.null_count, 11 + expected_nulls);
+            for (i, &valid) in expected_bits.iter().enumerate() {
+                let idx = start_bit as usize + i;
+                let got = (bitmap[idx / 8] >> (idx % 8)) & 1 == 1;
+                assert_eq!(got, valid, "bit {i} (use_cursor={use_cursor})");
+            }
+        }
+    }
 }
 
 /// Deterministic synthetic `(rep, def)` levels for a single optional list of optional

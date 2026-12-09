@@ -211,12 +211,67 @@ impl BitRleDecoder {
         Ok(ones)
     }
 
+    /// Loads `take` (`1..=64`) bits from the current bit-packed run into the low `take`
+    /// bits of a `u64` (higher bits are zero) and advances `(pos, bit_offset)`.
+    #[inline]
+    fn take_bit_packed_word(&mut self, input: &[u8], take: u32) -> Result<u64, RleError> {
+        debug_assert!(take > 0 && take <= 64);
+        let bit_offset = u32::from(self.bit_offset);
+        let total_bits = bit_offset + take;
+        let span = self.bit_packed_span(input, take)?;
+        let raw = if let Some((&low_bytes, tail)) = span.split_first_chunk::<8>() {
+            let low = u64::from_le_bytes(low_bytes) >> bit_offset;
+            if total_bits <= 64 {
+                low
+            } else {
+                // `total_bits > 64` with `take <= 64` implies `bit_offset` is in `1..=7`,
+                // so `bit_packed_span` validated at least 9 bytes.
+                low | (u64::from(tail[0]) << (64 - bit_offset))
+            }
+        } else {
+            // Near the end of `input`: `span.len() < 8`, so `total_bits <= span.len() * 8`.
+            let byte_count = total_bits.div_ceil(8) as usize;
+            let mut buf = [0_u8; 8];
+            buf[..byte_count].copy_from_slice(&span[..byte_count]);
+            u64::from_le_bytes(buf) >> bit_offset
+        };
+        self.advance_bit_cursor(take)?;
+        Ok(raw & (u64::MAX >> (64 - take)))
+    }
+
+    /// Accumulates `count` (`1..=64`) 1-bit values across multiple runs directly into a
+    /// `u64`, without constructing a [`BitCursor`].
+    fn decode_word_multi_run(&mut self, input: &[u8], count: u32) -> Result<u64, RleError> {
+        let mut word = 0_u64;
+        let mut filled = 0_u32;
+        // Bounded: every iteration advances `filled` by >= 1 up to `count <= 64`.
+        while filled < count {
+            if self.run_remaining == 0 {
+                self.next_non_empty_run(input)?;
+            }
+            let take = (count - filled).min(self.run_remaining);
+            match self.run_kind {
+                BitRunKind::Zeros => {}
+                BitRunKind::Ones => {
+                    word |= (u64::MAX >> (64 - take)) << filled;
+                }
+                BitRunKind::BitPacked => {
+                    let bits = self.take_bit_packed_word(input, take)?;
+                    word |= bits << filled;
+                }
+            }
+            self.run_remaining -= take;
+            filled += take;
+        }
+        Ok(word)
+    }
+
     /// Decodes `count` (`1..=64`) 1-bit values into the low `count` bits of a `u64`
     /// (bits at and above `count` are zero).
     ///
-    /// Fast-paths the common cases where the current run covers all `count` values (a
-    /// single register fill for repeated runs, or a direct 8- or 9-byte load for a
-    /// bit-packed chunk at any bit offset) without constructing a [`BitCursor`].
+    /// Fast-paths the common cases where the current run covers all `count` values, and
+    /// otherwise accumulates directly into a `u64` across runs without constructing a
+    /// [`BitCursor`].
     #[inline]
     pub(crate) fn decode_word(&mut self, input: &[u8], count: u32) -> Result<u64, RleError> {
         debug_assert!(count > 0 && count <= 64);
@@ -224,45 +279,15 @@ impl BitRleDecoder {
             self.next_non_empty_run(input)?;
         }
         if self.run_remaining >= count {
-            match self.run_kind {
-                BitRunKind::Zeros => {
-                    self.run_remaining -= count;
-                    return Ok(0);
-                }
-                BitRunKind::Ones => {
-                    self.run_remaining -= count;
-                    return Ok(u64::MAX >> (64 - count));
-                }
-                BitRunKind::BitPacked => {
-                    let bit_offset = u32::from(self.bit_offset);
-                    let total_bits = bit_offset + count;
-                    if let Ok(start) = usize::try_from(self.pos)
-                        && let Some((&low_bytes, tail)) =
-                            input.get(start..).and_then(<[u8]>::split_first_chunk::<8>)
-                    {
-                        let raw = if total_bits <= 64 {
-                            Some(u64::from_le_bytes(low_bytes) >> bit_offset)
-                        } else if let Some(&high_byte) = tail.first() {
-                            // `total_bits > 64` with `count <= 64` implies `bit_offset` is in
-                            // `1..=7`, so `64 - bit_offset` is in `57..=63`.
-                            let low = u64::from_le_bytes(low_bytes) >> bit_offset;
-                            let high = u64::from(high_byte) << (64 - bit_offset);
-                            Some(low | high)
-                        } else {
-                            None
-                        };
-                        if let Some(raw) = raw {
-                            self.advance_bit_cursor(count)?;
-                            self.run_remaining -= count;
-                            return Ok(raw & (u64::MAX >> (64 - count)));
-                        }
-                    }
-                }
-            }
+            let word = match self.run_kind {
+                BitRunKind::Zeros => 0,
+                BitRunKind::Ones => u64::MAX >> (64 - count),
+                BitRunKind::BitPacked => self.take_bit_packed_word(input, count)?,
+            };
+            self.run_remaining -= count;
+            return Ok(word);
         }
-        let mut bits = [0_u8; 8];
-        self.decode_bits_uncounted(input, &mut bits, 0, count)?;
-        Ok(u64::from_le_bytes(bits))
+        self.decode_word_multi_run(input, count)
     }
 
     /// Shared body of [`Self::decode_bits`] and [`Self::decode_bits_uncounted`].
