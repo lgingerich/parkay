@@ -1613,24 +1613,20 @@ Copied from `cargo xtask report step4b-final --markdown` (commit `dc4fe2554b` + 
 
 ### Profiling breakdown (`cargo xtask profile --bench column --breakdown`)
 
-Saved profiles: `step4b-list_int32_short`, `step4b-list_int32_long`, `step4b-list_int32_null_runs`, `step4b-list_byte_array_short`, `step4b-list_list_int32`, `step4b-list_int32_short_v2_lz4_raw`, and `step4b-list_int32_short-skip`.
+Saved profiles: `step4b-opt-list_int32_short`, `step4b-opt-list_int32_long`, `step4b-opt-list_list_int32`, `step4b-opt-list_int32_short-skip`, plus `step4b-list_int32_null_runs`, `step4b-list_byte_array_short`, and `step4b-list_int32_short_v2_lz4_raw`.
 
 | Entry / workload | `column::repeated` | `encoding::rle` + `column::levels` | Values / layout / `memmove` | Hottest functions |
 | --- | ---: | ---: | ---: | --- |
-| `list_int32_short/read` | 63.0% | 20.4% (11.9% rle, 8.5% levels) | 12.7% (8.4% spread, 4.3% libc) | `decode_repeated` 29.6%, `fill_blocks` 23.2%, `append_validity` 10.1%, `spread_branchless::<4>` 8.4%, `ByteRleDecoder::walk_partial_group` 7.8% |
-| `list_int32_long/read` | 45.5% | 24.3% (14.4% rle, 9.9% levels) | 29.8% (29.2% `memmove`, 0.6% `memset`) | `decode_repeated` 38.9%, `_platform_memmove` 29.2%, `BitRleDecoder::decode_bits_uncounted` 10.6%, `RepetitionLevels::peek_repeated_run` 7.6% |
+| `list_int32_short/read` | 67.3% | 16.4% (11.4% rle, 5.0% levels) | 10.7% (6.8% spread, 3.9% libc) | `walk_levels_loop` 39.4%, `fill_blocks` 17.5%, `append_validity` 10.3%, `spread_branchless::<4>` 6.8%, `walk_partial_group` 6.2% |
+| `list_int32_long/read` | 60.8% | 12.1% (9.7% rle, 2.4% levels) | 26.6% (26.2% `memmove`, 0.4% `memset`) | `walk_levels_loop` 55.5%, `_platform_memmove` 26.2%, `BitRleDecoder::fill_block` 7.6%, `fill_blocks` 3.2% |
 | `list_int32_null_runs/read` | 79.2% | 13.1% (5.5% rle, 7.6% levels) | 3.9% (`memset`) | `decode_repeated` 67.7% (bulk `fill_constant_offsets` + `BitCursor::push_repeated`), `fill_blocks` 7.4%, `decode_bits_uncounted` 4.2%, `append_validity` 4.1% |
 | `list_byte_array_short/read` | 36.7% | 11.4% (7.3% rle, 4.1% levels) | 48.3% (36.6% `PlainCursor`, 7.8% `spread_offsets`, 3.9% libc) | `PlainCursor::decode_step` 36.6%, `decode_repeated` 17.7%, `fill_blocks` 12.2%, `spread_offsets_in_place` 7.8%, `append_validity` 6.7% |
-| `list_list_int32/read` | 83.4% | 10.5% (levels; `rle` inlined) | 4.8% (`memmove`) | `decode_repeated` 66.1%, `append_validity` 15.9%, `RepetitionLevels::fill_block` 7.8%, `_platform_memmove` 4.7% |
+| `list_list_int32/read` | 83.5% | 9.4% (9.3% levels, 0.1% rle) | 5.3% (`memmove`) | `walk_levels_loop` 71.8%, `append_validity` 10.4%, `RepetitionLevels::fill_block` 8.0%, `_platform_memmove` 5.1%, `fill_blocks` 1.2% |
 | `list_int32_short_v2_lz4_raw/read` | 62.6% | 19.3% (11.1% rle, 8.2% levels) | 14.2% (7.2% spread, 7.0% libc) | `decode_repeated` 29.8%, `fill_blocks` 22.7%, `append_validity` 10.2%, `spread_branchless::<4>` 7.2%, `walk_partial_group` 6.7% |
-| `list_int32_short/skip` | 0.2% | 77.7% (48.9% rle, 28.8% levels) | 0.0% (18.8% `page::skip_repetition_rows`) | `BitRleDecoder::fill_block` 36.5%, `skip_repetition_rows` 18.1%, `RepetitionLevels::peek_repeated_run` 15.3%, `RepetitionLevels::fill_block` 13.5% |
+| `list_int32_short/skip` | 0.2% | 76.7% (59.3% rle, 17.4% levels) | 0.3% (19.4% `column::page`) | `BitRleDecoder::fill_block` 39.4%, `take_bit_packed_word` 19.9%, `skip_repetition_rows` 18.7%, `RepetitionLevels::fill_block` 17.4% |
 
-### Takeaways & future optimization candidates
+### Takeaways
 
-- **Already ahead of `arrow-rs`:** long lists (`list_int32_long`: 1.43–1.62x faster, 17.38 GiB/s, 29.8% already in `memmove`), string lists (`list_byte_array_short`: 2.77–2.86x faster), V1 repeated skips (`list_int32_short/skip`: 2.58x faster, 40.24 GiB/s), and V2 repeated skips (`list_int32_short_v2_lz4_raw/skip`: 3.61x faster, header-only `num_rows`).
-- **Where time goes on short and nested lists (`list_int32_short`, `list_list_int32`):** 63–83% of CPU time sits in `src/column/repeated/` (`decode_repeated`, `fill_blocks`, `append_validity`). Five profile-backed candidates are left as follow-ups (each > 30 LOC or cross-module, so not added speculatively during wrap-up):
-  1. **Per-block mask caching across ancestors (`src/column/repeated/walk.rs`):** `blocks.slots(...)` and `blocks.definition.ge_mask(...)` are currently recomputed per attached buffer (up to 10+ `bytes_ge_mask_64` scans per 64-entry block on `list_list_int32` with 4 ancestors), even though adjacent ancestors share `starts_j` / `slots_j` masks.
-  2. **2-bit bit-planes for `RepetitionLevels` (`src/column/levels/`):** `list_list_int32` (`repetition_level_max == 2`) unpacks 2-bit repetition levels through `LevelBlock::Bytes` (`RepetitionLevels::fill_block` is 7.8% of total time), whereas 2-bit bit-planes (as Step 4a uses for definition levels) answer `ge_mask` in one bitwise op.
-  3. **Faster `compress_bits` (`src/primitives/bitmap.rs`):** scalar bit-by-bit `compress_bits` in `append_validity` is 10.1% on `list_int32_short` and 15.9% on `list_list_int32`.
-  4. **Dense-parent `append_offsets` (`src/column/repeated/block.rs`):** short lists have ~32 set bits per 64-entry block in `masks.parents`, making the serial `isolate_lowest_one` + `count_ones` loop dominate `decode_repeated` (29.6% on `list_int32_short`, 66.1% on `list_list_int32`).
-  5. **Skip `peek_repeated_run` during bit-packed runs (`src/column/repeated/walk.rs`, `src/column/page/`):** checking `peek_repeated_run` every 64-entry block adds 7.6% on `list_int32_long` and 15.3% on `list_int32_short/skip`.
+- **Ahead of `arrow-rs` on long lists, string lists, and skips:** `list_int32_long` (1.43–1.62x faster, 17.38 GiB/s, ~26% in `memmove`), `list_byte_array_short` (2.77–2.86x faster), V1 repeated skips (`list_int32_short/skip`: 2.58x faster, 40.24 GiB/s), and V2 repeated skips (`list_int32_short_v2_lz4_raw/skip`: 3.61x faster, header-only `num_rows`).
+- **Short and nested lists are dominated by Arrow buffer reconstruction in `src/column/repeated/`:** 67–84% of CPU time on `list_int32_short` and `list_list_int32` sits in offset reconstruction (`walk_levels_loop`) and validity bitmap packing (`append_validity`), which `arrow-rs`'s `read_records` benchmark does not perform.
+- **V1 repeated skips are RLE-bound:** ~77% of `list_int32_short/skip` is spent scanning repetition levels in `encoding::rle` and `column::levels`, with the rest in `column::page::skip_repetition_rows`.
