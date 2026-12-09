@@ -6,17 +6,18 @@
 //! `column::page::values`.
 
 use super::delta_binary_packed::{DeltaDecoder, DeltaValueType};
-use super::{DeltaValuesError, first_negative_length, sum_lengths};
+use super::{DeltaValuesError, sum_delta_lengths};
 use crate::errors::{DeltaByteArrayError, DeltaError};
-
-/// Lengths decoded onto the stack at a time for skips: 2 KiB.
-const LENGTH_BLOCK_COUNT: usize = 512;
 
 /// The decoder of one `DELTA_LENGTH_BYTE_ARRAY` values section: where its reads are in
 /// the lengths stream and in the value bytes after it.
 ///
 /// Holds positions and counts only, so it is `Copy`, and every call is handed the same
 /// section.
+///
+/// After any decoding or skipping method returns `Err`, the decoder's state is
+/// unspecified; callers that need to retry or inspect partial progress must copy it
+/// beforehand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeltaLengthByteArrayDecoder {
     lengths: DeltaDecoder,
@@ -55,8 +56,8 @@ impl DeltaLengthByteArrayDecoder {
     /// Bytes of the section through the last value read or skipped: all of it once every
     /// value is.
     #[must_use]
-    pub(crate) const fn size_read(&self) -> u32 {
-        self.values_offset
+    pub(crate) const fn size_read(&self) -> u64 {
+        self.values_offset as u64
     }
 
     /// Byte offset in the section of the next unread value byte.
@@ -73,10 +74,7 @@ impl DeltaLengthByteArrayDecoder {
 
     /// Sub-slice of `section` holding the `DELTA_BINARY_PACKED` lengths stream.
     #[inline]
-    pub(crate) fn lengths_stream<'a>(
-        &self,
-        section: &'a [u8],
-    ) -> Result<&'a [u8], DeltaByteArrayError> {
+    fn lengths_stream<'a>(&self, section: &'a [u8]) -> Result<&'a [u8], DeltaByteArrayError> {
         section
             .get(..self.values_start as usize)
             .ok_or(DeltaByteArrayError::Truncated)
@@ -93,24 +91,29 @@ impl DeltaLengthByteArrayDecoder {
             .ok_or(DeltaByteArrayError::Truncated)
     }
 
-    /// Decodes the next `dst.len()` little-endian 32-bit lengths from `lengths_stream`.
+    /// Decodes the next `dst.len()` little-endian 32-bit lengths from `section`.
     #[inline]
     pub(crate) fn decode_lengths(
         &mut self,
-        lengths_stream: &[u8],
+        section: &[u8],
         dst: &mut [[u8; 4]],
-    ) -> Result<(), DeltaError> {
-        self.lengths.decode(lengths_stream, dst.as_flattened_mut())
+    ) -> Result<(), DeltaValuesError> {
+        let lengths_stream = self.lengths_stream(section)?;
+        self.lengths
+            .decode(lengths_stream, dst.as_flattened_mut())?;
+        Ok(())
     }
 
-    /// Skips `count` lengths in `lengths_stream`.
+    /// Skips `count` lengths in `section`.
     #[inline]
     pub(crate) fn skip_lengths(
         &mut self,
-        lengths_stream: &[u8],
+        section: &[u8],
         count: u32,
-    ) -> Result<(), DeltaError> {
-        self.lengths.skip(lengths_stream, count)
+    ) -> Result<(), DeltaValuesError> {
+        let lengths_stream = self.lengths_stream(section)?;
+        self.lengths.skip(lengths_stream, count)?;
+        Ok(())
     }
 
     /// Advances the unread value-bytes cursor by `byte_count`.
@@ -129,29 +132,58 @@ impl DeltaLengthByteArrayDecoder {
     pub(crate) fn skip(&mut self, section: &[u8], count: u32) -> Result<(), DeltaValuesError> {
         let lengths_stream = self.lengths_stream(section)?;
         let values = self.remaining_values(section)?;
-        let values_size_left = values.len() as u64;
-        let mut lengths = [[0_u8; 4]; LENGTH_BLOCK_COUNT];
-        let mut size_skipped = 0_u64;
-        let mut count_left = count as usize;
-        // Bounded: every pass takes `block_count >= 1` off `count_left`.
-        while count_left > 0 {
-            let block_count = count_left.min(LENGTH_BLOCK_COUNT);
-            let block = &mut lengths[..block_count];
-            self.lengths
-                .decode(lengths_stream, block.as_flattened_mut())?;
-            let (sign_bits, block_size) = sum_lengths(block);
-            if sign_bits < 0 {
-                return Err(first_negative_length(block).into());
-            }
-            // At most `u32::MAX` lengths of at most `i32::MAX`: below `u64::MAX`.
-            size_skipped += block_size;
-            if size_skipped > values_size_left {
-                return Err(DeltaByteArrayError::Truncated.into());
-            }
-            count_left -= block_count;
-        }
-        // At most the section's bytes left, which fit a `u32`.
-        self.values_offset += u32::try_from(size_skipped).unwrap_or(0);
+        let size_skipped = sum_delta_lengths(
+            &mut self.lengths,
+            lengths_stream,
+            count,
+            Some(values.len() as u64),
+        )?;
+        let size_skipped_u32 = u32::try_from(size_skipped)
+            .ok()
+            .ok_or(DeltaByteArrayError::Truncated)?;
+        self.values_offset = self
+            .values_offset
+            .checked_add(size_skipped_u32)
+            .ok_or(DeltaByteArrayError::Truncated)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoding::delta_binary_packed::test_support::encode_delta_length_byte_array;
+
+    #[test]
+    fn decode_and_skip_lengths_take_section_and_report_u64_size_read() {
+        let section = encode_delta_length_byte_array(&[b"hi", b"", b"rust", b"parkay"]);
+        let mut decoder = DeltaLengthByteArrayDecoder::new(&section).unwrap();
+
+        let mut two = [[0_u8; 4]; 2];
+        decoder.decode_lengths(&section, &mut two).unwrap();
+        assert_eq!(two.map(i32::from_le_bytes), [2, 0]);
+        decoder.advance_values(2);
+
+        decoder.skip_lengths(&section, 1).unwrap();
+        decoder.advance_values(4);
+
+        let mut one = [[0_u8; 4]; 1];
+        decoder.decode_lengths(&section, &mut one).unwrap();
+        assert_eq!(one.map(i32::from_le_bytes), [6]);
+        decoder.advance_values(6);
+
+        let size_read = decoder.size_read();
+        assert_eq!(size_read, section.len() as u64);
+
+        // Passing a truncated section reports `Truncated` cleanly.
+        let mut bad = DeltaLengthByteArrayDecoder::new(&section).unwrap();
+        assert_eq!(
+            bad.decode_lengths(&[], &mut one),
+            Err(DeltaValuesError::ByteArray(DeltaByteArrayError::Truncated))
+        );
+        assert_eq!(
+            bad.skip_lengths(&[], 1),
+            Err(DeltaValuesError::ByteArray(DeltaByteArrayError::Truncated))
+        );
     }
 }

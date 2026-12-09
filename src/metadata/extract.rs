@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use super::file::Metadata;
 use super::types::{Location, Statistics};
-use super::wire::column_chunk::{Chunk, column_chunk_decode};
+use super::wire::column_chunk::{Chunk, ChunkTargets, column_chunk_decode};
 use crate::errors::ExtractError;
 
 /// Which leaf columns a [`Request`] covers.
@@ -272,6 +272,10 @@ impl Metadata {
         // never wanted without it.
         debug_assert!(request.location || !request.data_page_encodings);
         facts.prepare(chunk_count, request.location, request.statistics);
+        if !request.location && !request.statistics {
+            facts.complete(row_group_count, column_count);
+            return Ok(());
+        }
         let file_columns = self.column_count as usize;
         let mut index = 0;
         for row_group in row_groups {
@@ -282,14 +286,12 @@ impl Metadata {
                     Columns::All => request_column,
                     Columns::Indices(indices) => indices[request_column as usize],
                 };
-                self.extract_chunk(
-                    row_group,
-                    column,
-                    positions[column as usize],
-                    request.data_page_encodings,
-                    facts.locations.get_mut(index),
-                    facts.statistics.get_mut(index),
-                )?;
+                let targets = ChunkTargets {
+                    location: facts.locations.get_mut(index),
+                    statistics: facts.statistics.get_mut(index),
+                    want_data_page_encodings: request.data_page_encodings,
+                };
+                self.extract_chunk(row_group, column, positions[column as usize], targets)?;
                 index += 1;
             }
         }
@@ -302,21 +304,17 @@ impl Metadata {
         row_group: u32,
         column: u32,
         position: u32,
-        want_data_page_encodings: bool,
-        location: Option<&mut Location>,
-        statistics: Option<&mut Statistics>,
+        targets: ChunkTargets<'_>,
     ) -> Result<(), ExtractError> {
         let chunk = Chunk {
             footer: &self.footer,
             position,
             file_size: self.file_size,
         };
-        column_chunk_decode(chunk, location, statistics, want_data_page_encodings).map_err(
-            |source| ExtractError::ColumnChunk {
-                row_group,
-                column,
-                source: source.shift_offset(self.footer_prefix_len),
-            },
-        )
+        column_chunk_decode(chunk, targets).map_err(|source| ExtractError::ColumnChunk {
+            row_group,
+            column,
+            source,
+        })
     }
 }

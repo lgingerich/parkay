@@ -695,8 +695,14 @@ fn logical_types_are_decoded() {
         (logical(1, vec![]), LogicalType::String),
         (logical(6, vec![]), LogicalType::Date),
         (logical(14, vec![]), LogicalType::Uuid),
-        (logical(16, vec![(1, Value::I8(1))]), LogicalType::Variant),
-        (logical(17, vec![(1, text("crs"))]), LogicalType::Geometry),
+        (
+            logical(16, vec![(1, Value::I8(1))]),
+            LogicalType::Unrecognized,
+        ),
+        (
+            logical(17, vec![(1, text("crs"))]),
+            LogicalType::Unrecognized,
+        ),
         (logical(99, vec![]), LogicalType::Unrecognized),
         (
             logical(5, vec![(1, Value::I32(2)), (2, Value::I32(9))]),
@@ -788,7 +794,13 @@ fn field_ids_and_type_lengths_are_kept() {
             (9, Value::I32(42)),
         ],
     );
-    let schema = schema_of(vec![root(1), column]).unwrap();
+    let group_with_length = element(
+        "g",
+        vec![(2, Value::I32(8)), (3, Value::I32(1)), (5, Value::I32(1))],
+    );
+    let schema = schema_of(vec![root(1), group_with_length, column]).unwrap();
+    let group = schema.node(1).unwrap();
+    assert_eq!(group.type_length(), None);
     let decoded = schema.column(0).unwrap();
     assert_eq!(
         decoded.physical_type(),
@@ -840,6 +852,15 @@ fn a_schema_that_is_not_one_tree_is_rejected() {
     );
     problem(
         vec![root(1), leaf("a", 7, 0)],
+        SchemaProblem::LengthMissing,
+        1,
+    );
+    let zero_length_flba = element(
+        "a",
+        vec![(1, Value::I32(7)), (2, Value::I32(0)), (3, Value::I32(0))],
+    );
+    problem(
+        vec![root(1), zero_length_flba],
         SchemaProblem::LengthMissing,
         1,
     );
@@ -1224,16 +1245,14 @@ fn the_chunk_starts_at_its_dictionary_page_when_it_has_one() {
 }
 
 #[test]
-fn location_only_exits_early_on_non_dictionary_and_dictionary_chunks() {
+fn location_only_stops_before_trailing_metadata_fields() {
     // Build a one-chunk file where `ColumnMetaData` is followed by malformed statistics
-    // (field 12) and the `ColumnChunk` itself has a trailing encryption field (field 8).
-    // Reaching either fails extraction, so `Request::with_location()` only succeeds when
-    // `column_metadata_decode` exits early before them.
+    // (field 12). Location-only extraction skips inner fields after its wanted fields are
+    // collected, so malformed statistics are never decoded.
     let make_file = |metadata_fields: Vec<(i16, Value)>| {
         let column_chunk = Value::Struct(vec![
             (2, Value::I64(0)),
             (3, Value::Struct(metadata_fields)),
-            (8, Value::Struct(vec![])),
         ]);
         let fields = vec![
             (1, Value::I32(1)),
@@ -1245,8 +1264,7 @@ fn location_only_exits_early_on_non_dictionary_and_dictionary_chunks() {
     };
 
     // Non-dictionary chunk: `encodings` has only `Plain` and `Rle`, so location-only
-    // extraction stops once field 9 (`data_page_offset`) is read, skipping trailing
-    // statistics and `ColumnChunk` field 8.
+    // extraction skips trailing statistics once field 9 (`data_page_offset`) is read.
     let mut non_dict = column_metadata(500, 100);
     non_dict.push((12, Value::Struct(vec![(3, Value::I64(-1))])));
     let non_dict_meta = make_file(non_dict);
@@ -1267,10 +1285,10 @@ fn location_only_exits_early_on_non_dictionary_and_dictionary_chunks() {
     ));
 
     // Dictionary chunks (`PlainDictionary` = 2, `RleDictionary` = 8): location-only
-    // extraction still reads field 11 (`dictionary_page_offset`), then exits early before
-    // trailing statistics and `ColumnChunk` field 8.
+    // extraction still reads field 11 (`dictionary_page_offset`), then skips trailing
+    // statistics without decoding them.
     for dict_encoding in [2_i32, 8_i32] {
-        let mut dict = column_metadata(500, 100);
+        let mut dict = column_metadata(500, 200);
         dict[1] = (
             2,
             Value::List(
@@ -1287,7 +1305,7 @@ fn location_only_exits_early_on_non_dictionary_and_dictionary_chunks() {
         assert_eq!(dict_location.dictionary_page_offset(), Some(400));
     }
 
-    // Reversed field order on a non-dictionary chunk still decodes and exits cleanly once
+    // Reversed field order on a non-dictionary chunk still decodes and skips cleanly once
     // field 2 clears the optional dictionary offset bit.
     let mut reversed = column_metadata(500, 100);
     reversed.reverse();
@@ -1296,6 +1314,34 @@ fn location_only_exits_early_on_non_dictionary_and_dictionary_chunks() {
     let reversed_location = facts.location(slot(0, 0)).unwrap();
     assert_eq!(reversed_location.start(), 500);
     assert_eq!(reversed_location.dictionary_page_offset(), None);
+}
+
+#[test]
+fn empty_request_short_circuits_without_scanning_column_chunks() {
+    // A corrupt chunk (missing `meta_data`, field 3) would fail if scanned, but an empty
+    // request asks for neither location nor statistics and returns `Ok(())` after
+    // validating bounds.
+    let corrupt_chunk = Value::Struct(vec![(2, Value::I64(0))]);
+    let metadata = one_chunk_struct(corrupt_chunk);
+    let mut facts = ChunkFacts::new();
+    metadata
+        .extract(&Request::new(Columns::All, 0..1), &mut facts)
+        .unwrap();
+    assert_eq!((facts.row_group_count(), facts.column_count()), (1, 1));
+    assert!(facts.location(slot(0, 0)).is_none());
+    assert!(facts.statistics(slot(0, 0)).is_none());
+
+    // Bounds validation still runs on an empty request.
+    assert_eq!(
+        metadata
+            .extract(&Request::new(Columns::All, 0..2), &mut facts)
+            .unwrap_err(),
+        ExtractError::RowGroups {
+            start: 0,
+            end: 2,
+            count: 1,
+        }
+    );
 }
 
 #[test]
@@ -1692,6 +1738,16 @@ fn invalid_chunk_values_are_rejected() {
     invalid(column_metadata(beyond + 1, 1), 9);
     invalid(column_metadata(beyond - 10, 11), 7);
     invalid(column_metadata(4, i64::MAX), 7);
+    // Dictionary page precedes data page, but `data_page_offset > dict + compressed_size`.
+    let mut data_past_end = column_metadata(500, 50);
+    data_past_end[1] = (2, Value::List(ElementType::I32, vec![Value::I32(8)]));
+    data_past_end.push((11, Value::I64(400)));
+    invalid(data_past_end, 9);
+    // Dictionary page offset exceeds `file_size` even when `dict >= data`.
+    let mut dict_past_file = column_metadata(500, 50);
+    dict_past_file[1] = (2, Value::List(ElementType::I32, vec![Value::I32(8)]));
+    dict_past_file.push((11, Value::I64(beyond + 1)));
+    invalid(dict_past_file, 11);
 }
 
 #[test]
@@ -1743,6 +1799,23 @@ fn a_chunk_in_another_file_or_an_encrypted_chunk_is_unsupported() {
     let encrypted = one_chunk_struct(encrypted);
     assert!(matches!(
         chunk_error(&encrypted, &everything(&encrypted)),
+        FooterError::Unsupported {
+            feature: Unsupported::Encryption,
+            ..
+        }
+    ));
+    // When extraction reaches the end of `ColumnMetaData` (e.g. optional statistics
+    // requested but absent), outer `crypto_metadata` (field 8) is still rejected.
+    // (In valid encrypted Parquet files with plaintext footers, `FileMetaData` field 8
+    // `encryption_algorithm` is rejected up front at `open` time.)
+    let plaintext_plus_crypto = Value::Struct(vec![
+        (2, Value::I64(0)),
+        (3, Value::Struct(column_metadata(4, 100))),
+        (8, Value::Struct(vec![])),
+    ]);
+    let plaintext_plus_crypto = one_chunk_struct(plaintext_plus_crypto);
+    assert!(matches!(
+        chunk_error(&plaintext_plus_crypto, &everything(&plaintext_plus_crypto)),
         FooterError::Unsupported {
             feature: Unsupported::Encryption,
             ..
@@ -2491,6 +2564,9 @@ impl ChunkModel {
         self.dictionary_gap = shape
             .dictionary_gap
             .map(|_| self.dictionary_gap.unwrap_or(1));
+        self.compressed_size = self
+            .compressed_size
+            .max(u32::from(self.dictionary_gap.unwrap_or(0)));
         self.null_count = shape.null_count.map(|_| self.null_count.unwrap_or(0));
         self.min = shape
             .min
@@ -2544,6 +2620,7 @@ fn chunk_model() -> impl Strategy<Value = ChunkModel> {
     )
         .prop_map(
             |((data_page_offset, dictionary_gap), (compressed_size, value_count, codec), stats)| {
+                let compressed_size = compressed_size.max(u32::from(dictionary_gap.unwrap_or(0)));
                 ChunkModel {
                     data_page_offset,
                     dictionary_gap,
@@ -2794,9 +2871,9 @@ fn canonical_footer_trims_schema_prefix_and_preserves_error_offsets() {
         panic!("expected Opened::File");
     };
     let shared_schema = fresh_schema.expect("fresh open decodes schema");
-    assert!(fresh.footer_prefix_len > 0);
+    assert!(fresh.footer.prefix_len() > 0);
     assert_eq!(
-        fresh.footer.len() + fresh.footer_prefix_len as usize,
+        fresh.footer.len() + fresh.footer.prefix_len() as usize,
         raw_canonical.len()
     );
 
@@ -2815,7 +2892,7 @@ fn canonical_footer_trims_schema_prefix_and_preserves_error_offsets() {
         panic!("expected Opened::File");
     };
     assert!(reused_schema.is_none());
-    assert_eq!(shared.footer_prefix_len, fresh.footer_prefix_len);
+    assert_eq!(shared.footer.prefix_len(), fresh.footer.prefix_len());
     assert_eq!(shared.footer, fresh.footer);
 
     for metadata in [&fresh, &shared] {
@@ -2844,7 +2921,7 @@ fn canonical_footer_trims_schema_prefix_and_preserves_error_offsets() {
     else {
         panic!("expected Opened::File");
     };
-    assert_eq!(non_canonical.footer_prefix_len, 0);
+    assert_eq!(non_canonical.footer.prefix_len(), 0);
     assert_eq!(non_canonical.footer.len(), raw_non_canonical.len());
     let err = non_canonical.created_by().unwrap_err();
     let FooterError::InvalidUtf8 { offset, .. } = err else {

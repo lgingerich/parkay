@@ -1,10 +1,14 @@
 //! Deprecated V1 `BIT_PACKED` symbols: one MSB-first bit stream with no run headers.
 
 use super::byte::{ByteRun, ByteRunSink};
+use super::core::{advance_pos, checked_span};
 use crate::errors::RleError;
 
 /// Stateful, borrow-free decoder of a deprecated `BIT_PACKED` stream of `bit_width`-bit
 /// symbols (`1..=8`), most significant bit first.
+///
+/// After any decoding method returns `Err`, the decoder's state is unspecified; callers
+/// that need to retry or inspect partial progress must copy it beforehand.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BitPackedMsb {
     /// Byte holding the next unread bit.
@@ -85,22 +89,11 @@ impl BitPackedMsb {
         debug_assert!(count <= self.remaining);
         let bit_width = u16::from(self.bit_width);
         let needed_bits = u64::from(self.bit_offset) + u64::from(count) * u64::from(bit_width);
-        let Ok(start) = usize::try_from(self.pos) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        let Ok(needed_size) = usize::try_from(needed_bits.div_ceil(8)) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        let Some(end) = start.checked_add(needed_size) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        if end > input.len() {
-            return Err(RleError::UnexpectedEof);
-        }
+        let _ = checked_span(input, self.pos, needed_bits.div_ceil(8))?;
         // `bit_width` is `1..=8` (`new`), so a value is the low bits of a byte.
         let value_mask = u8::MAX >> (8 - self.bit_width);
         let mut symbols = [0_u8; 64];
-        let mut byte_index = start;
+        let mut byte_index = self.pos as usize;
         let mut bit_offset = u16::from(self.bit_offset);
         let mut done = 0_u32;
         while done < count {
@@ -120,9 +113,8 @@ impl BitPackedMsb {
             emit.run(ByteRun::Symbols(&symbols[..chunk as usize]))?;
             done += chunk;
         }
-        self.pos = u32::try_from(byte_index)
-            .ok()
-            .ok_or(RleError::HeaderOverflow)?;
+        advance_pos(&mut self.pos, needed_bits >> 3)?;
+        debug_assert_eq!(self.pos as usize, byte_index);
         debug_assert_eq!(u64::from(bit_offset), needed_bits % 8);
         self.bit_offset = (needed_bits % 8) as u8;
         self.remaining -= count;

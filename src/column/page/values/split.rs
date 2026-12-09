@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 
 use crate::column::layout::blocks::decode_nullable_fixed_blocks;
-use crate::column::layout::convert::{convert_split_decimals, decode_converted_slots};
+use crate::column::layout::convert::{convert_split_decimals, decode_decimal_slots};
 use crate::column::layout::{
     DecimalWidth, SlotValidity, Step, ValuesTarget, advance_plain_fixed_values, values_size_error,
 };
@@ -127,27 +127,21 @@ impl SplitCursor {
                 stored_width,
                 output,
             } => {
-                decode_converted_slots(
-                    output.value_width(),
-                    slot_validity,
-                    dst,
-                    dense_staging,
-                    |dense| {
-                        // The output widths are 16 and 32 bytes: a shift, not a division.
-                        let count = dense.len() >> output.value_width().bytes().trailing_zeros();
-                        let start = *cursor as usize;
-                        let count = u32::try_from(count).unwrap_or(u32::MAX);
-                        advance_plain_fixed_values(
-                            cursor,
-                            streams,
-                            count,
-                            stored_width,
-                            page_entry_count,
-                        )?;
-                        convert_split_decimals(streams, stored_width, start, output, dense);
-                        Ok(())
-                    },
-                )?;
+                decode_decimal_slots(output, slot_validity, dst, dense_staging, |dense| {
+                    // The output widths are 16 and 32 bytes: a shift, not a division.
+                    let count = dense.len() >> output.value_width().bytes().trailing_zeros();
+                    let start = *cursor as usize;
+                    let count = u32::try_from(count).unwrap_or(u32::MAX);
+                    advance_plain_fixed_values(
+                        cursor,
+                        streams,
+                        count,
+                        stored_width,
+                        page_entry_count,
+                    )?;
+                    convert_split_decimals(streams, stored_width, start, output, dense);
+                    Ok(())
+                })?;
             }
         }
         Ok(Step::whole(slot_count, value_count, dst.len()))

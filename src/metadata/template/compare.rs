@@ -141,8 +141,8 @@ pub(super) fn stepped_end(
     let mask_start = template.mask_start as usize;
     let context = StepContext {
         template,
-        template_bytes: footer.get(template_start..template_start + size)?,
-        mask: marks.mask().get(mask_start..mask_start + size)?,
+        template_bytes: footer.get(template_start..)?.get(..size)?,
+        mask: marks.mask().get(mask_start..)?.get(..size)?,
         footer,
         marks,
     };
@@ -431,4 +431,21 @@ fn binary_end_long(footer: &[u8], position: usize) -> Option<usize> {
     let mut reader = CompactReader::new(footer, position);
     reader.read_binary().ok()?;
     Some(reader.position())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stepped_end_returns_none_when_template_span_exceeds_slice() {
+        let template = Template {
+            position: u32::MAX,
+            size: u32::MAX,
+            mask_start: u32::MAX,
+            ..Template::NONE
+        };
+        let marks = Marks::default();
+        assert!(stepped_end(&template, &[0; 16], &marks, 0).is_none());
+    }
 }

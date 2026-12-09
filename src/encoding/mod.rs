@@ -18,7 +18,12 @@ use std::num::NonZeroU32;
 
 use thiserror::Error;
 
+use crate::encoding::delta_binary_packed::DeltaDecoder;
 use crate::errors::{DeltaByteArrayError, DeltaError};
+
+/// Lengths decoded onto the stack at a time: 2 KiB for one stream, 4 KiB for a prefix +
+/// suffix pair, amortizing per-call decoder setup while staying in L1.
+pub(crate) const LENGTH_BLOCK_COUNT: usize = 512;
 
 /// The byte width of one fixed-width value, stored or written: 4 for `INT32` and `FLOAT`,
 /// 8 for `INT64` and `DOUBLE`, 12 for a stored `INT96`, the column's `type_length` for
@@ -118,4 +123,79 @@ pub(crate) fn first_negative_length(block: &[[u8; 4]]) -> DeltaByteArrayError {
         .find(|&length| length < 0)
         .unwrap_or(i32::MIN);
     DeltaByteArrayError::NegativeLength { length }
+}
+
+/// Decodes and sums the next `count` non-negative 32-bit lengths from `lengths` in
+/// `stream`, returning [`DeltaByteArrayError::Truncated`] if the running sum exceeds
+/// `max_sum` (when `Some`).
+pub(crate) fn sum_delta_lengths(
+    lengths: &mut DeltaDecoder,
+    stream: &[u8],
+    count: u32,
+    max_sum: Option<u64>,
+) -> Result<u64, DeltaValuesError> {
+    let mut block_buf = [[0_u8; 4]; LENGTH_BLOCK_COUNT];
+    let mut total = 0_u64;
+    let mut count_left = count as usize;
+    // Bounded: every pass takes `block_count >= 1` off `count_left`.
+    while count_left > 0 {
+        let block_count = count_left.min(LENGTH_BLOCK_COUNT);
+        let block = &mut block_buf[..block_count];
+        lengths.decode(stream, block.as_flattened_mut())?;
+        let (sign_bits, block_size) = sum_lengths(block);
+        if sign_bits < 0 {
+            return Err(first_negative_length(block).into());
+        }
+        // At most `u32::MAX` lengths of at most `i32::MAX`: below `u64::MAX`.
+        total += block_size;
+        if let Some(limit) = max_sum
+            && total > limit
+        {
+            return Err(DeltaByteArrayError::Truncated.into());
+        }
+        count_left -= block_count;
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoding::delta_binary_packed::DeltaValueType;
+    use crate::encoding::delta_binary_packed::test_support::encode_i32_stream;
+
+    #[test]
+    fn sum_delta_lengths_spans_blocks_and_checks_bounds() {
+        let lengths: Vec<i32> = (0..600_i32).map(|i| (i % 17) + 1).collect();
+        let expected: u64 = lengths.iter().map(|&n| u64::try_from(n).unwrap()).sum();
+        let stream = encode_i32_stream(&lengths);
+
+        let mut unbounded = DeltaDecoder::new(&stream, DeltaValueType::Int32).unwrap();
+        assert_eq!(
+            sum_delta_lengths(&mut unbounded, &stream, 600, None),
+            Ok(expected)
+        );
+        assert_eq!(unbounded.value_count_left(), 0);
+
+        let mut exact_limit = DeltaDecoder::new(&stream, DeltaValueType::Int32).unwrap();
+        assert_eq!(
+            sum_delta_lengths(&mut exact_limit, &stream, 600, Some(expected)),
+            Ok(expected)
+        );
+
+        let mut short_limit = DeltaDecoder::new(&stream, DeltaValueType::Int32).unwrap();
+        assert_eq!(
+            sum_delta_lengths(&mut short_limit, &stream, 600, Some(expected - 1)),
+            Err(DeltaValuesError::ByteArray(DeltaByteArrayError::Truncated))
+        );
+
+        let neg_stream = encode_i32_stream(&[3, 4, -2, 1]);
+        let mut neg_decoder = DeltaDecoder::new(&neg_stream, DeltaValueType::Int32).unwrap();
+        assert_eq!(
+            sum_delta_lengths(&mut neg_decoder, &neg_stream, 4, None),
+            Err(DeltaValuesError::ByteArray(
+                DeltaByteArrayError::NegativeLength { length: -2 }
+            ))
+        );
+    }
 }

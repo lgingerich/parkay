@@ -41,23 +41,27 @@ pub(crate) fn skip_plain_byte_arrays(src: &[u8], count: u32) -> Result<usize, By
 }
 
 /// Advances `cursor` past `valid` one-bit values and returns the bit offset in `values`
-/// that the first of them sits at, or `Err(expected_bytes)` if `values` is too short.
+/// that the first of them sits at, or `Err(expected_bytes)` if `values` is too short or
+/// `cursor + valid` overflows `u32`.
 #[inline]
 pub(crate) fn plain_bits_start(cursor: &mut u32, values: &[u8], valid: u32) -> Result<usize, u64> {
-    // In `u64`, so the end cannot wrap before it is compared with the page's bytes. It
-    // is at most the page's value count, a `u32`, since every value read has a row.
+    // In `u64`, so the end cannot wrap before it is compared with the page's bytes.
     let end = u64::from(*cursor) + u64::from(valid);
     let size = end.div_ceil(8);
     if size > values.len() as u64 {
         return Err(size);
     }
+    let Some(next_cursor) = cursor.checked_add(valid) else {
+        return Err(size);
+    };
     let start = *cursor as usize;
-    *cursor += valid;
+    *cursor = next_cursor;
     Ok(start)
 }
 
 /// Advances `cursor` past `valid` fixed-width values and returns the byte range they occupy
-/// in `values`, or `Err(expected_bytes)` if `values` is too short.
+/// in `values`, or `Err(expected_bytes)` if `values` is too short or `cursor + valid`
+/// overflows `u32`.
 #[inline]
 pub(crate) fn plain_fixed_range(
     cursor: &mut u32,
@@ -72,10 +76,13 @@ pub(crate) fn plain_fixed_range(
     if end > values.len() as u64 {
         return Err(end);
     }
+    let Some(next_cursor) = cursor.checked_add(valid) else {
+        return Err(end);
+    };
     let width = value_width.bytes_usize();
     let start = *cursor as usize * width;
-    *cursor += valid;
-    Ok(start..*cursor as usize * width)
+    *cursor = next_cursor;
+    Ok(start..next_cursor as usize * width)
 }
 
 #[cfg(test)]
@@ -122,5 +129,26 @@ mod tests {
             assert_eq!(next_plain_value(bad, 0), Err(ByteArrayTruncated));
             assert_eq!(skip_plain_byte_arrays(bad, 1), Err(ByteArrayTruncated));
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn plain_bits_start_rejects_u32_cursor_overflow() {
+        // 512 MiB of demand-paged zeros: enough bytes for `u32::MAX + 1` bits.
+        let half_gib = vec![0_u8; 1 << 29];
+        let mut cursor = u32::MAX - 3;
+        assert_eq!(
+            plain_bits_start(&mut cursor, &half_gib, 3),
+            Ok((u32::MAX - 3) as usize)
+        );
+        assert_eq!(cursor, u32::MAX);
+
+        // Advancing by 1 more bit fits in `half_gib.len()`, but overflows the `u32` cursor.
+        let expected_bytes = (u64::from(u32::MAX) + 1).div_ceil(8);
+        assert_eq!(
+            plain_bits_start(&mut cursor, &half_gib, 1),
+            Err(expected_bytes)
+        );
+        assert_eq!(cursor, u32::MAX);
     }
 }

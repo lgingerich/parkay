@@ -3,7 +3,7 @@
 use super::SKIP_DEPTH_MAX;
 use super::errors::ThriftError;
 use super::marks::{Marker, Marks, Unmarked};
-use super::reader::{CompactReader, eof, invalid_type, size_exceeds_input};
+use super::reader::{CompactReader, eof, invalid_type};
 use super::types::{ElementType, FieldType, wire_type};
 use crate::primitives::varint::varint_end;
 
@@ -262,19 +262,10 @@ impl CompactReader<'_> {
 
     #[inline(always)]
     fn skip_binary<M: Marker>(&mut self, marker: &mut M) -> Result<(), ThriftError> {
-        let length_start = self.position;
-        let size = self.read_size(length_start)?;
-        let header_len = self.position - length_start;
-        let remaining = self.input.len() - self.position;
-        match usize::try_from(size) {
-            Ok(len) if len <= remaining => {
-                self.position += len;
-                marker.binary_header(header_len);
-                marker.run(len, Marks::CONTENT);
-                Ok(())
-            }
-            _ => Err(size_exceeds_input(length_start, size, remaining)),
-        }
+        let (header_len, bytes) = self.advance_binary()?;
+        marker.binary_header(header_len);
+        marker.run(bytes.len(), Marks::CONTENT);
+        Ok(())
     }
 
     /// Skips a varint without decoding or width-checking it: everything up to and

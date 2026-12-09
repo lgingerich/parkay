@@ -5,6 +5,7 @@ use super::{
     DeltaByteArrayDecoder, DeltaValuesError, LENGTH_BLOCK_COUNT, LengthBlocks, LengthPair,
     LengthPairs, check_fixed_size, check_pair,
 };
+use crate::encoding::ValueWidth;
 use crate::errors::DeltaByteArrayError;
 use crate::primitives::{copy_bytes_slack, copy_prefix_within};
 
@@ -34,20 +35,20 @@ impl DeltaByteArrayDecoder {
     ///
     /// # Panics
     ///
-    /// Panics if `width` is `0`, `dst` is not a whole number of values, or `previous` is
-    /// neither empty nor one value.
+    /// Panics if `dst` is not a whole number of values, or `previous` is neither empty nor
+    /// one value.
     pub(crate) fn decode_fixed(
         &mut self,
         section: &[u8],
         previous: &mut Vec<u8>,
-        width: usize,
+        width: ValueWidth,
         dst: &mut [u8],
     ) -> Result<(), DeltaValuesError> {
-        assert_ne!(width, 0);
-        assert!(dst.len().is_multiple_of(width));
+        let width_usize = width.bytes_usize();
+        assert!(dst.len().is_multiple_of(width_usize));
         // Every call and skip holds a value to the width, so `previous` is one or none.
-        assert!(previous.is_empty() || previous.len() == width);
-        let row_count = dst.len() / width;
+        assert!(previous.is_empty() || previous.len() == width_usize);
+        let row_count = dst.len() / width_usize;
         if row_count == 0 {
             return Ok(());
         }
@@ -72,22 +73,28 @@ impl DeltaByteArrayDecoder {
             };
             let rest = pairs.from(first_index);
             let suffix_size_left = (rebuild.suffixes.len() - rebuild.suffix_position) as u64;
-            match fixed_suffix_size(rest, width) {
+            match fixed_suffix_size(rest, width_usize) {
                 // Note: the blend loads 16 suffix bytes a value, so it needs that many past
                 // the block's; a page's last block takes the copying loop.
-                Some(suffix_size) if width == 16 && suffix_size + 16 <= suffix_size_left => {
+                Some(suffix_size) if width_usize == 16 && suffix_size + 16 <= suffix_size_left => {
                     rebuild_fixed_16(rest, dst, &mut rebuild);
                 }
                 Some(suffix_size) if suffix_size <= suffix_size_left => {
-                    rebuild_fixed(rest, width, dst, &mut rebuild);
+                    rebuild_fixed(rest, width_usize, dst, &mut rebuild);
                 }
                 Some(_) | None => rebuild_fixed_checked(rest, width, dst, &mut rebuild)?,
             }
             row_index += block_count;
         }
         previous.clear();
-        previous.extend_from_slice(&dst[dst.len() - width..]);
-        self.advance_suffixes(rebuild.suffix_position as u32);
+        previous.extend_from_slice(&dst[dst.len() - width_usize..]);
+        let suffix_consumed = u32::try_from(rebuild.suffix_position)
+            .ok()
+            .ok_or(DeltaByteArrayError::Truncated)?;
+        self.suffixes_offset = self
+            .suffixes_offset
+            .checked_add(suffix_consumed)
+            .ok_or(DeltaByteArrayError::Truncated)?;
         Ok(())
     }
 }
@@ -97,19 +104,20 @@ impl DeltaByteArrayDecoder {
 fn rebuild_first_fixed(
     pair: LengthPair,
     previous: &[u8],
-    width: usize,
+    width: ValueWidth,
     dst: &mut [u8],
     rebuild: &mut FixedRebuild<'_>,
 ) -> Result<(), DeltaByteArrayError> {
+    let width_usize = width.bytes_usize();
     let (prefix_size, suffix_size) = check_pair(pair, rebuild.previous_size)?;
-    check_fixed_size(prefix_size + suffix_size, width as u32)?;
+    check_fixed_size(prefix_size + suffix_size, width.bytes())?;
     if suffix_size > rebuild.suffixes.len() {
         return Err(DeltaByteArrayError::Truncated);
     }
     dst[..prefix_size].copy_from_slice(&previous[..prefix_size]);
-    dst[prefix_size..width].copy_from_slice(&rebuild.suffixes[..suffix_size]);
-    rebuild.previous_size = width;
-    rebuild.written = width;
+    dst[prefix_size..width_usize].copy_from_slice(&rebuild.suffixes[..suffix_size]);
+    rebuild.previous_size = width_usize;
+    rebuild.written = width_usize;
     rebuild.suffix_position = suffix_size;
     Ok(())
 }
@@ -220,13 +228,14 @@ fn rebuild_fixed(
 #[inline(never)]
 fn rebuild_fixed_checked(
     pairs: LengthPairs<'_>,
-    width: usize,
+    width: ValueWidth,
     dst: &mut [u8],
     rebuild: &mut FixedRebuild<'_>,
 ) -> Result<(), DeltaByteArrayError> {
+    let width_usize = width.bytes_usize();
     for pair in pairs.iter() {
-        let (prefix_size, suffix_size) = check_pair(pair, width)?;
-        check_fixed_size(prefix_size + suffix_size, width as u32)?;
+        let (prefix_size, suffix_size) = check_pair(pair, width_usize)?;
+        check_fixed_size(prefix_size + suffix_size, width.bytes())?;
         if suffix_size > rebuild.suffixes.len() - rebuild.suffix_position {
             return Err(DeltaByteArrayError::Truncated);
         }
@@ -235,11 +244,11 @@ fn rebuild_fixed_checked(
             rebuild.previous_start..rebuild.previous_start + prefix_size,
             written,
         );
-        dst[written + prefix_size..written + width].copy_from_slice(
+        dst[written + prefix_size..written + width_usize].copy_from_slice(
             &rebuild.suffixes[rebuild.suffix_position..rebuild.suffix_position + suffix_size],
         );
         rebuild.previous_start = written;
-        rebuild.written += width;
+        rebuild.written += width_usize;
         rebuild.suffix_position += suffix_size;
     }
     Ok(())

@@ -10,20 +10,20 @@
 //! lives in `column::layout`, and the per-page state in `column::page::values`.
 
 use super::delta_binary_packed::{DeltaDecoder, DeltaValueType};
-use super::{DeltaValuesError, first_negative_length, sum_lengths};
-use crate::errors::DeltaByteArrayError;
+use super::{DeltaValuesError, LENGTH_BLOCK_COUNT, sum_delta_lengths};
+use crate::errors::{DeltaByteArrayError, DeltaError};
 
 mod fixed;
-
-/// Prefix and suffix lengths decoded onto the stack at a time: 4 KiB of both, which
-/// amortizes the decoders' per-call setup and stays in L1.
-pub(crate) const LENGTH_BLOCK_COUNT: usize = 512;
 
 /// The decoder of one `DELTA_BYTE_ARRAY` values section: where its reads are in the two
 /// length streams and in the suffixes after them.
 ///
 /// Holds positions and counts only, so it is `Copy`, and every call is handed the same
 /// section. The value before the next one is the caller's to keep (`previous`).
+///
+/// After any decoding or skipping method returns `Err`, the decoder's state is
+/// unspecified; callers that need to retry or inspect partial progress must copy it
+/// beforehand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeltaByteArrayDecoder {
     prefix_lengths: DeltaDecoder,
@@ -74,7 +74,9 @@ impl DeltaByteArrayDecoder {
             }
             .into());
         }
-        let suffixes_start = suffix_lengths_start + suffix_lengths.end_offset(suffix_section)?;
+        let suffixes_start = suffix_lengths_start
+            .checked_add(suffix_lengths.end_offset(suffix_section)?)
+            .ok_or(DeltaError::HeaderOverflow)?;
         Ok(Self {
             prefix_lengths,
             suffix_lengths,
@@ -94,8 +96,26 @@ impl DeltaByteArrayDecoder {
     /// Bytes of the section through the last value read or skipped: all of it once every
     /// value is.
     #[must_use]
-    pub(crate) const fn size_read(&self) -> u32 {
-        self.suffixes_offset
+    pub(crate) const fn size_read(&self) -> u64 {
+        self.suffixes_offset as u64
+    }
+
+    /// Sub-slices of `section` holding the prefix and suffix `DELTA_BINARY_PACKED` length
+    /// streams.
+    #[inline]
+    fn length_streams<'a>(
+        &self,
+        section: &'a [u8],
+    ) -> Result<(&'a [u8], &'a [u8]), DeltaByteArrayError> {
+        let suffix_lengths_start = self.suffix_lengths_start as usize;
+        let suffixes_start = self.suffixes_start as usize;
+        let prefix_stream = section
+            .get(..suffix_lengths_start)
+            .ok_or(DeltaByteArrayError::Truncated)?;
+        let suffix_stream = section
+            .get(suffix_lengths_start..suffixes_start)
+            .ok_or(DeltaByteArrayError::Truncated)?;
+        Ok((prefix_stream, suffix_stream))
     }
 
     /// Sub-slice of `section` holding the unread suffix bytes.
@@ -124,28 +144,13 @@ impl DeltaByteArrayDecoder {
     /// or holds a negative length, or if `section` is shorter than the slice validated by
     /// [`Self::new`].
     pub(crate) fn value_size_left(&self, section: &[u8]) -> Result<u64, DeltaValuesError> {
-        let prefixes_stream = section
-            .get(..self.suffix_lengths_start as usize)
-            .ok_or(DeltaByteArrayError::Truncated)?;
+        let (prefixes_stream, _) = self.length_streams(section)?;
         let suffixes = self.remaining_suffixes(section)?;
         let mut prefix_lengths = self.prefix_lengths;
-        let mut lengths = [[0_u8; 4]; LENGTH_BLOCK_COUNT];
-        let mut size = suffixes.len() as u64;
-        let mut count_left = prefix_lengths.value_count_left() as usize;
-        // Bounded: every pass takes `block_count >= 1` off `count_left`.
-        while count_left > 0 {
-            let block_count = count_left.min(LENGTH_BLOCK_COUNT);
-            let block = &mut lengths[..block_count];
-            prefix_lengths.decode(prefixes_stream, block.as_flattened_mut())?;
-            let (sign_bits, block_size) = sum_lengths(block);
-            if sign_bits < 0 {
-                return Err(first_negative_length(block).into());
-            }
-            // At most `u32::MAX` lengths of at most `i32::MAX`: below `u64::MAX`.
-            size += block_size;
-            count_left -= block_count;
-        }
-        Ok(size)
+        let count_left = prefix_lengths.value_count_left();
+        let prefix_size =
+            sum_delta_lengths(&mut prefix_lengths, prefixes_stream, count_left, None)?;
+        Ok(suffixes.len() as u64 + prefix_size)
     }
 
     /// Passes over the next `count` values of `section` without writing them, and leaves
@@ -182,14 +187,24 @@ impl DeltaByteArrayDecoder {
             if skipped.suffix_size > suffix_size_left {
                 return Err(DeltaByteArrayError::Truncated.into());
             }
-            // At most the suffixes left.
-            let block_end = suffix_position + usize::try_from(skipped.suffix_size).unwrap_or(0);
+            let block_suffix_size = usize::try_from(skipped.suffix_size)
+                .ok()
+                .ok_or(DeltaByteArrayError::Truncated)?;
+            let block_end = suffix_position
+                .checked_add(block_suffix_size)
+                .ok_or(DeltaByteArrayError::Truncated)?;
             let block_suffixes = &suffixes[suffix_position..block_end];
             rebuild_last_value(pairs, block_suffixes, previous, skipped.last_size);
             suffix_position = block_end;
             count_left -= block_count;
         }
-        self.suffixes_offset += suffix_position as u32;
+        let suffix_consumed = u32::try_from(suffix_position)
+            .ok()
+            .ok_or(DeltaByteArrayError::Truncated)?;
+        self.suffixes_offset = self
+            .suffixes_offset
+            .checked_add(suffix_consumed)
+            .ok_or(DeltaByteArrayError::Truncated)?;
         Ok(())
     }
 
@@ -201,14 +216,7 @@ impl DeltaByteArrayDecoder {
         lengths: &'a mut LengthBlocks,
         count: usize,
     ) -> Result<LengthPairs<'a>, DeltaValuesError> {
-        let suffix_lengths_start = self.suffix_lengths_start as usize;
-        let suffixes_start = self.suffixes_start as usize;
-        let prefix_stream = section
-            .get(..suffix_lengths_start)
-            .ok_or(DeltaByteArrayError::Truncated)?;
-        let suffix_stream = section
-            .get(suffix_lengths_start..suffixes_start)
-            .ok_or(DeltaByteArrayError::Truncated)?;
+        let (prefix_stream, suffix_stream) = self.length_streams(section)?;
         let prefixes = &mut lengths.prefixes[..count];
         let suffixes = &mut lengths.suffixes[..count];
         self.prefix_lengths
@@ -225,14 +233,7 @@ impl DeltaByteArrayDecoder {
         section: &[u8],
         count: u32,
     ) -> Result<(), DeltaValuesError> {
-        let suffix_lengths_start = self.suffix_lengths_start as usize;
-        let suffixes_start = self.suffixes_start as usize;
-        let prefix_stream = section
-            .get(..suffix_lengths_start)
-            .ok_or(DeltaByteArrayError::Truncated)?;
-        let suffix_stream = section
-            .get(suffix_lengths_start..suffixes_start)
-            .ok_or(DeltaByteArrayError::Truncated)?;
+        let (prefix_stream, suffix_stream) = self.length_streams(section)?;
         self.prefix_lengths.skip(prefix_stream, count)?;
         self.suffix_lengths.skip(suffix_stream, count)?;
         Ok(())

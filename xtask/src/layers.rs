@@ -138,6 +138,7 @@ const RULES: &[Rule] = &[
 const ROOT_REEXPORTS: &[(&str, &str)] = &[
     ("Limits", "limits"),
     ("FOOTER_SIZE_MAX_DEFAULT", "limits"),
+    ("PAGE_HEADER_SIZE_MAX_DEFAULT", "limits"),
     ("PAGE_SIZE_MAX_DEFAULT", "limits"),
     ("SCHEMA_DEPTH_MAX_DEFAULT", "limits"),
 ];

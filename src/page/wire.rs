@@ -3,70 +3,22 @@
 use crate::errors::{PageError, PageStructure};
 use crate::page::header::{DataPage, DataPageV2, DictionaryPage, PageHeader, PageKind};
 use crate::thrift::{
-    CompactReader, FieldType, Seen as RawSeen, decode_struct, read_enum, read_non_negative_i32,
-    reader_offset,
+    CompactReader, FieldType, Seen, ThriftError, decode_struct, read_enum, read_non_negative_i32,
 };
-use crate::types::Encoding;
+use crate::types::{Encoding, PageType};
 
-/// The `PageType` values of `parquet.thrift`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PageType {
-    Data,
-    Index,
-    Dictionary,
-    DataV2,
-}
-
-impl PageType {
-    const fn from_code(code: i32) -> Option<Self> {
-        match code {
-            0 => Some(Self::Data),
-            1 => Some(Self::Index),
-            2 => Some(Self::Dictionary),
-            3 => Some(Self::DataV2),
-            _ => None,
-        }
+#[cold]
+const fn duplicate_field(structure: PageStructure, field: u8, offset: u32) -> PageError {
+    PageError::DuplicateField {
+        structure,
+        field,
+        offset,
     }
 }
 
-/// Thin [`PageError`] wrapper over [`RawSeen`] for page-header structs.
-#[derive(Debug, Clone, Copy)]
-struct Seen {
-    fields: RawSeen,
-    structure: PageStructure,
-}
-
-impl Seen {
-    const fn new(structure: PageStructure) -> Self {
-        Self {
-            fields: RawSeen::new(),
-            structure,
-        }
-    }
-
-    /// Records that `field` is being decoded. A field id that appears twice in one
-    /// structure is an error, as in the footer.
-    fn mark(&mut self, field: u8, reader: &CompactReader<'_>) -> Result<(), PageError> {
-        if !self.fields.insert(field) {
-            return Err(PageError::DuplicateField {
-                structure: self.structure,
-                field,
-                offset: reader_offset(reader),
-            });
-        }
-        Ok(())
-    }
-
-    /// Reports the first of `fields` that was not decoded.
-    fn require(self, fields: &[u8]) -> Result<(), PageError> {
-        if let Some(field) = self.fields.first_missing(fields) {
-            return Err(PageError::MissingField {
-                structure: self.structure,
-                field,
-            });
-        }
-        Ok(())
-    }
+#[cold]
+const fn missing_field(structure: PageStructure, field: u8) -> PageError {
+    PageError::MissingField { structure, field }
 }
 
 /// Reads an `i32` field that holds a size or a count, which cannot be negative.
@@ -111,7 +63,7 @@ fn read_encoding(
 pub fn page_header_decode(input: &[u8]) -> Result<(PageHeader, u32), PageError> {
     const STRUCTURE: PageStructure = PageStructure::PageHeader;
     let mut reader = CompactReader::new(input, 0);
-    let mut seen = Seen::new(STRUCTURE);
+    let mut seen = Seen::new();
     // Field 1 is required, so this placeholder is never what decides the page's kind.
     let mut page_type = PageType::Data;
     let mut uncompressed_size = 0_u32;
@@ -120,25 +72,30 @@ pub fn page_header_decode(input: &[u8]) -> Result<(PageHeader, u32), PageError> 
     let mut data = None;
     let mut data_v2 = None;
     let mut dictionary = None;
-    decode_struct!(&mut reader, seen, {
-        1: FieldType::I32 => {
-            page_type = read_enum(&mut reader, PageType::from_code, |offset| {
-                PageError::InvalidValue {
-                    structure: STRUCTURE,
-                    field: 1,
-                    offset,
-                }
-            })?;
-        },
-        2: FieldType::I32 => uncompressed_size = read_u32(&mut reader, STRUCTURE, 2)?,
-        3: FieldType::I32 => compressed_size = read_u32(&mut reader, STRUCTURE, 3)?,
-        // The checksum is an unsigned value stored in a signed field.
-        4: FieldType::I32 => crc = Some(reader.read_i32()?.cast_unsigned()),
-        5: FieldType::Struct => data = Some(data_page_decode(&mut reader)?),
-        7: FieldType::Struct => dictionary = Some(dictionary_page_decode(&mut reader)?),
-        8: FieldType::Struct => data_v2 = Some(data_page_v2_decode(&mut reader)?),
-    });
-    seen.require(&[1, 2, 3])?;
+    decode_struct!(
+        &mut reader,
+        seen,
+        |field, offset| duplicate_field(STRUCTURE, field, offset),
+        {
+            1: FieldType::I32 => {
+                page_type = read_enum(&mut reader, PageType::from_code, |offset| {
+                    PageError::InvalidValue {
+                        structure: STRUCTURE,
+                        field: 1,
+                        offset,
+                    }
+                })?;
+            },
+            2: FieldType::I32 => uncompressed_size = read_u32(&mut reader, STRUCTURE, 2)?,
+            3: FieldType::I32 => compressed_size = read_u32(&mut reader, STRUCTURE, 3)?,
+            // The checksum is an unsigned value stored in a signed field.
+            4: FieldType::I32 => crc = Some(reader.read_i32()?.cast_unsigned()),
+            5: FieldType::Struct => data = Some(data_page_decode(&mut reader)?),
+            7: FieldType::Struct => dictionary = Some(dictionary_page_decode(&mut reader)?),
+            8: FieldType::Struct => data_v2 = Some(data_page_v2_decode(&mut reader)?),
+        }
+    );
+    seen.require(&[1, 2, 3], |field| missing_field(STRUCTURE, field))?;
     let kind = match page_type {
         PageType::Data => data
             .map(PageKind::Data)
@@ -152,39 +109,50 @@ pub fn page_header_decode(input: &[u8]) -> Result<(PageHeader, u32), PageError> 
         PageType::Index => Ok(PageKind::Index),
     };
     let kind = kind.map_err(|structure| PageError::MissingTypeHeader { structure })?;
+    let Ok(header_size) = u32::try_from(reader.position()) else {
+        return Err(PageError::Thrift(ThriftError::SizeOverflow {
+            offset: reader.offset(),
+            size: u32::MAX,
+        }));
+    };
     let header = PageHeader {
         compressed_size,
         uncompressed_size,
         crc,
         kind,
     };
-    Ok((header, reader_offset(&reader)))
+    Ok((header, header_size))
 }
 
 /// Decodes one `DataPageHeader`. Its statistics are passed over.
 fn data_page_decode(reader: &mut CompactReader<'_>) -> Result<DataPage, PageError> {
     const STRUCTURE: PageStructure = PageStructure::DataPageHeader;
-    let mut seen = Seen::new(STRUCTURE);
+    let mut seen = Seen::new();
     let mut page = DataPage {
         value_count: 0,
         encoding: Encoding::Plain,
         definition_level_encoding: Encoding::Rle,
         repetition_level_encoding: Encoding::Rle,
     };
-    decode_struct!(reader, seen, {
-        1: FieldType::I32 => page.value_count = read_u32(reader, STRUCTURE, 1)?,
-        2: FieldType::I32 => page.encoding = read_encoding(reader, STRUCTURE, 2)?,
-        3: FieldType::I32 => page.definition_level_encoding = read_encoding(reader, STRUCTURE, 3)?,
-        4: FieldType::I32 => page.repetition_level_encoding = read_encoding(reader, STRUCTURE, 4)?,
-    });
-    seen.require(&[1, 2, 3, 4])?;
+    decode_struct!(
+        reader,
+        seen,
+        |field, offset| duplicate_field(STRUCTURE, field, offset),
+        {
+            1: FieldType::I32 => page.value_count = read_u32(reader, STRUCTURE, 1)?,
+            2: FieldType::I32 => page.encoding = read_encoding(reader, STRUCTURE, 2)?,
+            3: FieldType::I32 => page.definition_level_encoding = read_encoding(reader, STRUCTURE, 3)?,
+            4: FieldType::I32 => page.repetition_level_encoding = read_encoding(reader, STRUCTURE, 4)?,
+        }
+    );
+    seen.require(&[1, 2, 3, 4], |field| missing_field(STRUCTURE, field))?;
     Ok(page)
 }
 
 /// Decodes one `DataPageHeaderV2`. Its statistics are passed over.
 fn data_page_v2_decode(reader: &mut CompactReader<'_>) -> Result<DataPageV2, PageError> {
     const STRUCTURE: PageStructure = PageStructure::DataPageHeaderV2;
-    let mut seen = Seen::new(STRUCTURE);
+    let mut seen = Seen::new();
     let mut page = DataPageV2 {
         value_count: 0,
         null_count: 0,
@@ -194,39 +162,48 @@ fn data_page_v2_decode(reader: &mut CompactReader<'_>) -> Result<DataPageV2, Pag
         repetition_levels_size: 0,
         is_compressed: true,
     };
-    decode_struct!(reader, seen, {
-        1: FieldType::I32 => page.value_count = read_u32(reader, STRUCTURE, 1)?,
-        2: FieldType::I32 => page.null_count = read_u32(reader, STRUCTURE, 2)?,
-        3: FieldType::I32 => page.row_count = read_u32(reader, STRUCTURE, 3)?,
-        4: FieldType::I32 => page.encoding = read_encoding(reader, STRUCTURE, 4)?,
-        5: FieldType::I32 => page.definition_levels_size = read_u32(reader, STRUCTURE, 5)?,
-        6: FieldType::I32 => page.repetition_levels_size = read_u32(reader, STRUCTURE, 6)?,
-        7: FieldType::Bool(value) => page.is_compressed = value,
-    });
-    seen.require(&[1, 2, 3, 4, 5, 6])?;
+    decode_struct!(
+        reader,
+        seen,
+        |field, offset| duplicate_field(STRUCTURE, field, offset),
+        {
+            1: FieldType::I32 => page.value_count = read_u32(reader, STRUCTURE, 1)?,
+            2: FieldType::I32 => page.null_count = read_u32(reader, STRUCTURE, 2)?,
+            3: FieldType::I32 => page.row_count = read_u32(reader, STRUCTURE, 3)?,
+            4: FieldType::I32 => page.encoding = read_encoding(reader, STRUCTURE, 4)?,
+            5: FieldType::I32 => page.definition_levels_size = read_u32(reader, STRUCTURE, 5)?,
+            6: FieldType::I32 => page.repetition_levels_size = read_u32(reader, STRUCTURE, 6)?,
+            7: FieldType::Bool(value) => page.is_compressed = value,
+        }
+    );
+    seen.require(&[1, 2, 3, 4, 5, 6], |field| missing_field(STRUCTURE, field))?;
     Ok(page)
 }
 
 /// Decodes one `DictionaryPageHeader`. Whether it is sorted is not read.
 fn dictionary_page_decode(reader: &mut CompactReader<'_>) -> Result<DictionaryPage, PageError> {
     const STRUCTURE: PageStructure = PageStructure::DictionaryPageHeader;
-    let mut seen = Seen::new(STRUCTURE);
+    let mut seen = Seen::new();
     let mut page = DictionaryPage {
         value_count: 0,
         encoding: Encoding::Plain,
     };
-    decode_struct!(reader, seen, {
-        1: FieldType::I32 => page.value_count = read_u32(reader, STRUCTURE, 1)?,
-        2: FieldType::I32 => page.encoding = read_encoding(reader, STRUCTURE, 2)?,
-    });
-    seen.require(&[1, 2])?;
+    decode_struct!(
+        reader,
+        seen,
+        |field, offset| duplicate_field(STRUCTURE, field, offset),
+        {
+            1: FieldType::I32 => page.value_count = read_u32(reader, STRUCTURE, 1)?,
+            2: FieldType::I32 => page.encoding = read_encoding(reader, STRUCTURE, 2)?,
+        }
+    );
+    seen.require(&[1, 2], |field| missing_field(STRUCTURE, field))?;
     Ok(page)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::thrift::ThriftError;
     use crate::thrift::test_support::{Value, encoded};
 
     fn data_page_fields() -> Vec<(i16, Value)> {

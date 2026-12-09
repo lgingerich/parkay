@@ -4,12 +4,11 @@
 
 use super::{DenseByteArrays, SlotValidity, Step, ValuesTarget};
 use crate::encoding::delta_byte_array::{
-    DeltaByteArrayDecoder, LENGTH_BLOCK_COUNT, LengthBlocks, LengthPair, LengthPairs, check_pair,
-    prefix_too_long,
+    DeltaByteArrayDecoder, LengthBlocks, LengthPair, LengthPairs, check_pair, prefix_too_long,
 };
 use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
 use crate::encoding::plain::next_plain_value;
-use crate::encoding::{ByteArrayTruncated, sum_lengths};
+use crate::encoding::{ByteArrayTruncated, LENGTH_BLOCK_COUNT, sum_lengths};
 use crate::errors::DeltaByteArrayError;
 use crate::errors::PageReadError;
 use crate::primitives::{
@@ -163,26 +162,27 @@ pub(in crate::column) fn decode_plain_byte_arrays(
     {
         let len0_u32 = u32::from_le_bytes(*first_len);
         let len0 = len0_u32 as usize;
-        let stride = 4 + len0;
-        if (1..=FIXED_COPY_LEN).contains(&len0)
-            && src
+        if (1..=FIXED_COPY_LEN).contains(&len0) {
+            let stride = 4 + len0;
+            if src
                 .get(stride..)
                 .and_then(<[u8]>::first_chunk::<4>)
                 .is_some_and(|b| u32::from_le_bytes(*b) == len0_u32)
-            && src
-                .get(2 * stride..)
-                .and_then(<[u8]>::first_chunk::<4>)
-                .is_some_and(|b| u32::from_le_bytes(*b) == len0_u32)
-        {
-            let done = if len0 <= 16 {
-                decode_const_len_blocks::<16>(src, dst_values, offset_chunks, base_offset, len0)
-            } else {
-                decode_const_len_blocks::<32>(src, dst_values, offset_chunks, base_offset, len0)
-            };
-            row_start = done;
-            src_pos = done * stride;
-            dst_pos = done * len0;
-            cur_offset = base_offset + dst_pos as u32;
+                && src
+                    .get(2 * stride..)
+                    .and_then(<[u8]>::first_chunk::<4>)
+                    .is_some_and(|b| u32::from_le_bytes(*b) == len0_u32)
+            {
+                let done = if len0 <= 16 {
+                    decode_const_len_blocks::<16>(src, dst_values, offset_chunks, base_offset, len0)
+                } else {
+                    decode_const_len_blocks::<32>(src, dst_values, offset_chunks, base_offset, len0)
+                };
+                row_start = done;
+                src_pos = done * stride;
+                dst_pos = done * len0;
+                cur_offset = base_offset + dst_pos as u32;
+            }
         }
     }
 
@@ -296,7 +296,6 @@ pub(in crate::column) fn decode_delta_length_byte_arrays(
         offsets: dst_offsets,
         base_offset,
     } = output;
-    let lengths_stream = decoder.lengths_stream(section)?;
     let values = decoder.remaining_values(section)?;
     let (offset_slots, _) = dst_offsets.as_chunks_mut::<4>();
     let mut row_index = 0_usize;
@@ -308,7 +307,7 @@ pub(in crate::column) fn decode_delta_length_byte_arrays(
         let block_count = (row_count - row_index).min(DELTA_LENGTH_OFFSET_BLOCK_COUNT);
         let decoder_before = *decoder;
         let block = &mut offset_slots[row_index..row_index + block_count];
-        decoder.decode_lengths(lengths_stream, block)?;
+        decoder.decode_lengths(section, block)?;
         let (sign_bits, block_size) = sum_lengths(block);
         let dst_size_left = (dst_values.len() - size_written) as u64;
         let values_size_left = (values.len() - size_written) as u64;
@@ -332,7 +331,7 @@ pub(in crate::column) fn decode_delta_length_byte_arrays(
             if size > dst_values.len() - size_written {
                 // The lengths stream goes back to this value, where the next call resumes.
                 *decoder = decoder_before;
-                decoder.skip_lengths(lengths_stream, index as u32)?;
+                decoder.skip_lengths(section, index as u32)?;
                 row_index += index;
                 next_value_size = Some(length.cast_unsigned());
                 break;
@@ -511,12 +510,14 @@ fn rebuild_first_byte_array(
     rebuild: &mut DeltaByteArrayRebuild<'_>,
 ) -> Result<Option<u32>, DeltaByteArrayError> {
     let (prefix_size, suffix_size) = check_pair(pair, rebuild.previous_size)?;
+    let size = prefix_size + suffix_size;
+    if size > i32::MAX as usize {
+        return Err(DeltaByteArrayError::ValueTooLarge { size: size as u32 });
+    }
     if suffix_size > rebuild.suffixes.len() {
         return Err(DeltaByteArrayError::Truncated);
     }
-    let size = prefix_size + suffix_size;
     if size > values.len() {
-        // A prefix and a suffix, each at most `i32::MAX`.
         return Ok(Some(size as u32));
     }
     values[..prefix_size].copy_from_slice(&previous[..prefix_size]);
@@ -602,12 +603,14 @@ fn rebuild_byte_arrays_checked(
 ) -> Result<Option<(usize, u32)>, DeltaByteArrayError> {
     for (index, (pair, offset_slot)) in pairs.iter().zip(offset_slots).enumerate() {
         let (prefix_size, suffix_size) = check_pair(pair, rebuild.previous_size)?;
+        let size = prefix_size + suffix_size;
+        if size > i32::MAX as usize {
+            return Err(DeltaByteArrayError::ValueTooLarge { size: size as u32 });
+        }
         if suffix_size > rebuild.suffixes.len() - rebuild.suffix_position {
             return Err(DeltaByteArrayError::Truncated);
         }
-        let size = prefix_size + suffix_size;
         if size > values.len() - rebuild.written {
-            // A prefix and a suffix, each at most `i32::MAX`.
             return Ok(Some((index, size as u32)));
         }
         let written = rebuild.written;
@@ -1474,5 +1477,137 @@ mod tests {
                 assert_eq!(u32::from_le_bytes(*slot), 42);
             }
         }
+    }
+
+    #[test]
+    fn decode_plain_byte_arrays_rejects_huge_first_length_without_overflow() {
+        // `len0_u32 >= u32::MAX - 3` with `>= 8` rows must not overflow `4 + len0`
+        // in the constant-length fast-path check.
+        let mut src = Vec::new();
+        src.extend_from_slice(&u32::MAX.to_le_bytes());
+        src.extend_from_slice(&[0_u8; 32]);
+        let mut dst_values = [0_u8; 64];
+        let mut dst_offsets = [0_u8; 8 * 4];
+        let output = ByteArrayOutput {
+            values: &mut dst_values,
+            offsets: &mut dst_offsets,
+            base_offset: 0,
+        };
+        assert_eq!(
+            decode_plain_byte_arrays(&src, output),
+            Err(ByteArrayTruncated)
+        );
+    }
+
+    #[test]
+    fn delta_byte_array_rejects_rebuilt_value_exceeding_i32_max() {
+        fn encode_delta_i32(values: &[i32]) -> Vec<u8> {
+            fn push_uleb128(out: &mut Vec<u8>, mut value: u64) {
+                loop {
+                    let mut byte = (value & 0x7F) as u8;
+                    value >>= 7;
+                    if value != 0 {
+                        byte |= 0x80;
+                    }
+                    out.push(byte);
+                    if value == 0 {
+                        break;
+                    }
+                }
+            }
+            fn push_zigzag(out: &mut Vec<u8>, value: i64) {
+                let zz = ((value << 1) ^ (value >> 63)).cast_unsigned();
+                push_uleb128(out, zz);
+            }
+
+            let mut out = Vec::new();
+            // block_size = 128, miniblocks = 4, value_count, first_value
+            push_uleb128(&mut out, 128);
+            push_uleb128(&mut out, 4);
+            push_uleb128(&mut out, values.len() as u64);
+            push_zigzag(&mut out, i64::from(values[0]));
+            if values.len() > 1 {
+                let deltas: Vec<i64> = values
+                    .windows(2)
+                    .map(|w| i64::from(w[1]) - i64::from(w[0]))
+                    .collect();
+                let min_delta = deltas.iter().copied().min().unwrap();
+                push_zigzag(&mut out, min_delta);
+                let adjusted: Vec<u64> = deltas
+                    .iter()
+                    .map(|&d| (d - min_delta).cast_unsigned())
+                    .collect();
+                let max_adj = adjusted.iter().copied().max().unwrap();
+                let bit_width = if max_adj == 0 {
+                    0_u8
+                } else {
+                    (64 - max_adj.leading_zeros()) as u8
+                };
+                // 4 miniblock bit widths
+                out.extend_from_slice(&[bit_width, 0, 0, 0]);
+                // Pack 32 values for miniblock 0 at `bit_width` bits each.
+                let total_bytes = (32 * usize::from(bit_width)) / 8;
+                let mut packed = vec![0_u8; total_bytes];
+                let mut bit_pos = 0_usize;
+                for &val in &adjusted {
+                    for b in 0..usize::from(bit_width) {
+                        if (val >> b) & 1 != 0 {
+                            packed[bit_pos / 8] |= 1 << (bit_pos % 8);
+                        }
+                        bit_pos += 1;
+                    }
+                }
+                out.extend_from_slice(&packed);
+            }
+            out
+        }
+
+        // Case 1: first value in call (`rebuild_first_byte_array`) exceeds `i32::MAX`.
+        let mut section1 = encode_delta_i32(&[1]);
+        section1.extend_from_slice(&encode_delta_i32(&[i32::MAX]));
+        let mut decoder1 = DeltaByteArrayDecoder::new(&section1).unwrap();
+        let mut previous1 = vec![b'x'];
+        let mut dst_offsets1 = [0_u8; 4];
+        assert_eq!(
+            decode_delta_byte_arrays(
+                &mut decoder1,
+                &section1,
+                &mut previous1,
+                ByteArrayOutput {
+                    values: &mut [],
+                    offsets: &mut dst_offsets1,
+                    base_offset: 0,
+                },
+            ),
+            Err(DeltaByteArrayError::ValueTooLarge {
+                size: i32::MAX.cast_unsigned() + 1,
+            }
+            .into())
+        );
+
+        // Case 2: second value in call (`rebuild_byte_arrays_checked`) exceeds `i32::MAX`.
+        let mut section2 = encode_delta_i32(&[0, 1]);
+        section2.extend_from_slice(&encode_delta_i32(&[1, i32::MAX]));
+        section2.push(b'a');
+        let mut decoder2 = DeltaByteArrayDecoder::new(&section2).unwrap();
+        let mut previous2 = Vec::new();
+        let mut dst_values2 = [0_u8; 8];
+        let mut dst_offsets2 = [0_u8; 8];
+        assert_eq!(
+            decode_delta_byte_arrays(
+                &mut decoder2,
+                &section2,
+                &mut previous2,
+                ByteArrayOutput {
+                    values: &mut dst_values2,
+                    offsets: &mut dst_offsets2,
+                    base_offset: 0,
+                },
+            ),
+            Err(DeltaByteArrayError::ValueTooLarge {
+                size: i32::MAX.cast_unsigned() + 1,
+            }
+            .into())
+        );
     }
 }

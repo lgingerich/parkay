@@ -76,6 +76,7 @@ pub(crate) fn spread_values<const W: usize>(
     validity: BitMaskSlice<'_>,
     dst: &mut [u8],
 ) {
+    const { assert!(W > 0) };
     let row_count = dst.len() / W;
     let valid_count = validity.ones_count as usize;
     assert_eq!(dst.len(), row_count * W);
@@ -108,6 +109,10 @@ pub(crate) fn spread_values<const W: usize>(
 /// Used by [`spread_values`] (identity map) and by nullable narrow-code dictionary
 /// kernels (fused code emission + spread in a single pass with no staging buffer).
 ///
+/// `map` must be pure (side-effect-free) and total over every element in `src_vals`: the
+/// branchless path invokes `map` for null slots as well (re-reading valid elements and
+/// padding the tail with `src_vals[0]`), leaving those null output slots unspecified.
+///
 /// # Panics
 ///
 /// Panics if slice lengths do not match `row_count`, `src_vals.len()`, and `bit_offset`.
@@ -119,6 +124,7 @@ pub(crate) fn spread_mapped<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
     row_count: usize,
     map: F,
 ) {
+    const { assert!(W > 0) };
     let valid_count = src_vals.len();
     assert_eq!(dst.len(), row_count * W);
     assert!(valid_count <= row_count);
@@ -148,7 +154,7 @@ pub(crate) fn spread_mapped<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
     let validity_byte_start = (bit_offset + dst_idx) >> 3;
     let validity_bytes = &validity[validity_byte_start..validity_byte_start + full_bytes];
 
-    if valid_count * 4 <= row_count {
+    if valid_count <= row_count / 4 {
         // Dense nulls (>= 75% null): scatter only the valid positions via
         // `trailing_zeros`, skipping null slots completely.
         src_idx = spread_sparse_valid(
@@ -890,6 +896,38 @@ mod tests {
                         width,
                     );
                     assert_eq!(in_place_valid, src);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spread_mapped_applies_map_across_sparse_and_branchless_paths() {
+        let map = |code: u8| -> [u8; 4] { u32::from(code).wrapping_mul(0x0102_0304).to_le_bytes() };
+        for pattern in [0x00_u8, 0x01, 0x81, 0x85, 0xFF] {
+            let validity = vec![pattern; 32];
+            for bit_offset in [0_usize, 3, 7] {
+                for row_count in [0_usize, 1, 7, 8, 9, 64, 65, 200] {
+                    let valid_count = count_ones_bits(&validity, bit_offset, row_count) as usize;
+                    let src: Vec<u8> = (0..valid_count)
+                        .map(|i| u8::try_from((i * 17 + 3) & 0xFF).unwrap())
+                        .collect();
+                    let mut dst = vec![0xAA_u8; row_count * 4];
+                    spread_mapped::<4, u8, _>(
+                        &src, &validity, bit_offset, &mut dst, row_count, map,
+                    );
+                    let mut expected_src = 0_usize;
+                    for row in 0..row_count {
+                        if bit_at(&validity, bit_offset + row) {
+                            assert_eq!(
+                                &dst[row * 4..(row + 1) * 4],
+                                &map(src[expected_src]),
+                                "pattern={pattern:#x} bit_offset={bit_offset} row={row}/{row_count}"
+                            );
+                            expected_src += 1;
+                        }
+                    }
+                    assert_eq!(expected_src, valid_count);
                 }
             }
         }

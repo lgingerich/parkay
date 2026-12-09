@@ -2,7 +2,7 @@
 //! read it.
 
 use super::types::KeyValue;
-use super::utils::footer_u32;
+use super::utils::{FooterBuffer, footer_u32};
 use super::wire::file_metadata::{
     Footer, RowGroup, StructList, column_order_decode, created_by_decode,
 };
@@ -21,12 +21,10 @@ use crate::types::ColumnOrder;
 /// cache and shared between threads, wrapped in whatever the caller shares things with.
 #[derive(Debug)]
 pub struct Metadata {
-    /// The footer's Thrift bytes after any trimmed leading version+schema prefix.
-    pub(super) footer: Box<[u8]>,
-    /// Bytes trimmed from the front of the raw footer (zero for non-canonical footers).
-    /// Added back to [`FooterError`] offsets so diagnostics stay relative to
+    /// The retained footer bytes after any trimmed leading version+schema prefix, paired
+    /// with the trimmed prefix length so error offsets stay relative to
     /// [`Self::footer_offset`].
-    pub(super) footer_prefix_len: u32,
+    pub(super) footer: FooterBuffer,
     pub(super) file_size: u64,
     pub(super) footer_offset: u64,
     pub(super) version: i32,
@@ -46,23 +44,19 @@ pub struct Metadata {
 
 impl Metadata {
     pub(super) fn new(footer: &[u8], decoded: Footer, file_size: u64, footer_offset: u64) -> Self {
-        let prefix = decoded.prefix_len;
+        let footer = FooterBuffer::new(footer, decoded.prefix_len);
         let mut chunk_positions = decoded.chunk_positions;
-        if prefix > 0 {
+        if footer.prefix_len() > 0 {
             for position in &mut chunk_positions {
-                debug_assert!(*position >= prefix);
-                *position -= prefix;
+                *position = footer.relative_offset(*position);
             }
         }
-        let shift = |position: Option<u32>| {
-            position.map(|position| {
-                debug_assert!(position >= prefix);
-                position - prefix
-            })
-        };
+        let rebase = |position: Option<u32>| position.map(|pos| footer.relative_offset(pos));
         Self {
-            footer: footer[prefix as usize..].into(),
-            footer_prefix_len: prefix,
+            created_by: rebase(decoded.created_by),
+            column_orders: rebase(decoded.column_orders),
+            key_values: rebase(decoded.key_value_metadata),
+            footer,
             file_size,
             footer_offset,
             version: decoded.version,
@@ -70,9 +64,6 @@ impl Metadata {
             column_count: decoded.column_count,
             chunk_positions: chunk_positions.into_boxed_slice(),
             row_groups: decoded.row_groups.into_boxed_slice(),
-            created_by: shift(decoded.created_by),
-            column_orders: shift(decoded.column_orders),
-            key_values: shift(decoded.key_value_metadata),
         }
     }
 
@@ -124,9 +115,7 @@ impl Metadata {
         let Some(position) = self.created_by else {
             return Ok(None);
         };
-        created_by_decode(&self.footer, position)
-            .map(Some)
-            .map_err(|error| error.shift_offset(self.footer_prefix_len))
+        created_by_decode(&self.footer, position).map(Some)
     }
 
     /// How the minimum and maximum of each column's statistics are ordered, one for
@@ -141,7 +130,7 @@ impl Metadata {
         let Some(position) = self.column_orders else {
             return Ok(None);
         };
-        let list = StructList::open(&self.footer, position, self.footer_prefix_len, 7)?;
+        let list = StructList::open(&self.footer, position, 7)?;
         if list.remaining() != self.column_count {
             return Err(FooterError::ColumnOrderCount {
                 found: list.remaining(),
@@ -154,7 +143,7 @@ impl Metadata {
     /// The file's key-value pairs, decoded as they are read.
     #[must_use]
     pub fn key_value_metadata(&self) -> KeyValues<'_> {
-        KeyValues::new(&self.footer, self.key_values, self.footer_prefix_len)
+        KeyValues::new(&self.footer, self.key_values)
     }
 
     /// The size of the file, as given when it was opened.
@@ -183,9 +172,7 @@ impl Metadata {
     /// The bytes of the footer at `offset`, `size` long. `None` if they are not within
     /// this footer, which means the position came from another file's metadata.
     pub(super) fn footer_bytes(&self, offset: u32, size: u32) -> Option<&[u8]> {
-        let start = offset as usize;
-        let end = start.checked_add(size as usize)?;
-        self.footer.get(start..end)
+        self.footer.get(offset, size)
     }
 }
 
@@ -211,28 +198,32 @@ impl Iterator for ColumnOrders<'_> {
     }
 }
 
+/// Internal state of [`KeyValues`]: empty, decoding a list of pairs, or holding a
+/// deferred list-header error to yield once on the first `next()`.
+#[derive(Debug, Clone)]
+enum KeyValuesState<'a> {
+    Empty,
+    List(StructList<'a>),
+    HeaderError(FooterError),
+}
+
 /// The key-value pairs of a file's metadata, decoded one at a time as they are read.
 ///
 /// Opening a file passes over the pairs without decoding them, so a malformed list
 /// header or pair is reported here, by the item that reaches it, and ends the iteration.
 #[derive(Debug, Clone)]
 pub struct KeyValues<'a> {
-    /// The pairs. `None` if the file has none, or their list header is malformed.
-    list: Option<StructList<'a>>,
-    /// Error from the list header (e.g. a non-empty list of non-structs), yielded once
-    /// on the first `next()`.
-    header_error: Option<FooterError>,
+    state: KeyValuesState<'a>,
 }
 
 impl<'a> KeyValues<'a> {
-    fn new(footer: &'a [u8], position: Option<u32>, offset_base: u32) -> Self {
-        let (list, header_error) =
-            match position.map(|position| StructList::open(footer, position, offset_base, 5)) {
-                Some(Ok(list)) => (Some(list), None),
-                Some(Err(error)) => (None, Some(error)),
-                None => (None, None),
-            };
-        Self { list, header_error }
+    fn new(footer: &'a FooterBuffer, position: Option<u32>) -> Self {
+        let state = match position.map(|position| StructList::open(footer, position, 5)) {
+            Some(Ok(list)) => KeyValuesState::List(list),
+            Some(Err(error)) => KeyValuesState::HeaderError(error),
+            None => KeyValuesState::Empty,
+        };
+        Self { state }
     }
 }
 
@@ -240,17 +231,25 @@ impl<'a> Iterator for KeyValues<'a> {
     type Item = Result<KeyValue<'a>, FooterError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(error) = self.header_error.take() {
-            return Some(Err(error));
+        match &mut self.state {
+            KeyValuesState::Empty => None,
+            KeyValuesState::List(list) => list.decode_next(key_value_decode),
+            KeyValuesState::HeaderError(_) => {
+                let KeyValuesState::HeaderError(error) =
+                    std::mem::replace(&mut self.state, KeyValuesState::Empty)
+                else {
+                    return None;
+                };
+                Some(Err(error))
+            }
         }
-        self.list.as_mut()?.decode_next(key_value_decode)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let upper = if self.header_error.is_some() {
-            1
-        } else {
-            self.list.as_ref().map_or(0, StructList::remaining) as usize
+        let upper = match &self.state {
+            KeyValuesState::Empty => 0,
+            KeyValuesState::List(list) => list.remaining() as usize,
+            KeyValuesState::HeaderError(_) => 1,
         };
         (0, Some(upper))
     }
@@ -266,7 +265,8 @@ mod tests {
     #[test]
     fn key_values_reports_non_empty_non_struct_list() {
         let bytes = encoded(&Value::List(ElementType::I32, vec![Value::I32(1)]));
-        let mut iter = KeyValues::new(&bytes, Some(0), 0);
+        let footer = FooterBuffer::new(&bytes, 0);
+        let mut iter = KeyValues::new(&footer, Some(0));
         assert_eq!(iter.size_hint(), (0, Some(1)));
         assert_eq!(
             iter.next(),
@@ -280,7 +280,8 @@ mod tests {
         assert_eq!(iter.size_hint(), (0, Some(0)));
 
         // An empty placeholder list (0x00) is still accepted as empty.
-        let mut empty = KeyValues::new(&[0x00], Some(0), 0);
+        let empty_footer = FooterBuffer::new(&[0x00], 0);
+        let mut empty = KeyValues::new(&empty_footer, Some(0));
         assert_eq!(empty.next(), None);
     }
 }

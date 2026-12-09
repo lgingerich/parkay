@@ -25,14 +25,14 @@ pub(in crate::column::page) struct PlainCursor {
 
 impl PlainCursor {
     /// A cursor at the first of a page's values.
-    pub(super) const fn new() -> Self {
+    pub(in crate::column::page) const fn new() -> Self {
         Self { cursor: 0 }
     }
 
     /// Decodes one step's slots from `values`, the page's values section, into `target`:
     /// the one `match` a PLAIN step on what the chunk's values are.
     #[inline]
-    pub(super) fn decode_step(
+    pub(in crate::column::page) fn decode_step(
         &mut self,
         values: &[u8],
         decode: ValuesDecode,
@@ -128,7 +128,7 @@ impl PlainCursor {
     /// Checks, at a page's last entry, that its entries read every byte of `values`, the
     /// PLAIN values section of a page of `page_entry_count` entries whose values are
     /// stored as `stored_form`.
-    pub(super) fn check_page_end(
+    pub(in crate::column::page) fn check_page_end(
         self,
         stored_form: StoredForm,
         values: &[u8],

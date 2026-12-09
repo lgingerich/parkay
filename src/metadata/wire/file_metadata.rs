@@ -10,8 +10,13 @@ use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::limits::Limits;
 use crate::metadata::schema::Schema;
 use crate::metadata::template::{Templates, chunks_parse};
-use crate::metadata::utils::{Seen, invalid_value, missing_field, offset, read_str, read_u64};
-use crate::thrift::{CompactReader, ElementType, Field, FieldCursor, FieldType, decode_struct};
+use crate::metadata::utils::{
+    FooterBuffer, duplicate_field, invalid_value, missing_field, offset, read_list_len, read_str,
+    read_u64,
+};
+use crate::thrift::{
+    CompactReader, ElementType, Field, FieldCursor, FieldType, Seen, decode_struct,
+};
 use crate::types::ColumnOrder;
 
 /// What the footer says about one row group as a whole.
@@ -108,7 +113,7 @@ impl<'a> Pass<'a> {
             footer,
             reader: CompactReader::new(footer, 0),
             limits,
-            seen: Seen::new(Self::STRUCTURE),
+            seen: Seen::new(),
             field_count: 0,
             version: 0,
             row_count: 0,
@@ -149,7 +154,7 @@ impl<'a> Pass<'a> {
         // and then its schema, field 2.
         self.reader = CompactReader::new(self.footer, footer_prefix.len());
         self.prefix_len = offset(&self.reader);
-        self.seen = Seen::of(Self::STRUCTURE, &[1, 2]);
+        self.seen = Seen::of(&[1, 2]);
         self.field_count = 2;
         self.version = version;
         self.chunk_count = Some(schema.column_count());
@@ -161,28 +166,34 @@ impl<'a> Pass<'a> {
         const STRUCTURE: Structure = Pass::STRUCTURE;
         match (field.id(), field.field_type()) {
             (1, FieldType::I32) => {
-                self.seen.mark(1, &self.reader)?;
+                self.seen
+                    .mark(1, &self.reader, |off| duplicate_field(STRUCTURE, 1, off))?;
                 self.version = self.reader.read_i32()?;
             }
             (2, FieldType::List) => {
-                self.seen.mark(2, &self.reader)?;
+                self.seen
+                    .mark(2, &self.reader, |off| duplicate_field(STRUCTURE, 2, off))?;
                 self.schema_decode()?;
             }
             (3, FieldType::I64) => {
-                self.seen.mark(3, &self.reader)?;
+                self.seen
+                    .mark(3, &self.reader, |off| duplicate_field(STRUCTURE, 3, off))?;
                 self.row_count = read_u64(&mut self.reader, STRUCTURE, 3)?;
             }
             (4, FieldType::List) => {
-                self.seen.mark(4, &self.reader)?;
+                self.seen
+                    .mark(4, &self.reader, |off| duplicate_field(STRUCTURE, 4, off))?;
                 self.row_groups_decode()?;
             }
             (5, FieldType::List) => {
-                self.seen.mark(5, &self.reader)?;
+                self.seen
+                    .mark(5, &self.reader, |off| duplicate_field(STRUCTURE, 5, off))?;
                 self.key_value_metadata = Some(offset(&self.reader));
                 self.reader.skip(ElementType::List)?;
             }
             (6, FieldType::Binary) => {
-                self.seen.mark(6, &self.reader)?;
+                self.seen
+                    .mark(6, &self.reader, |off| duplicate_field(STRUCTURE, 6, off))?;
                 // Note: the writer's name, the column orders, and the key-value pairs
                 // are located here and decoded only when a caller asks, from the footer
                 // bytes the metadata keeps. Nothing on the path to a scan needs them
@@ -194,7 +205,8 @@ impl<'a> Pass<'a> {
                 self.reader.skip(ElementType::Binary)?;
             }
             (7, FieldType::List) => {
-                self.seen.mark(7, &self.reader)?;
+                self.seen
+                    .mark(7, &self.reader, |off| duplicate_field(STRUCTURE, 7, off))?;
                 self.column_orders = Some(offset(&self.reader));
                 self.column_orders_skip()?;
             }
@@ -263,13 +275,9 @@ impl<'a> Pass<'a> {
     }
 
     fn row_groups_decode(&mut self) -> Result<(), FooterError> {
-        let list_offset = offset(&self.reader);
-        let header = self.reader.read_list_header()?;
-        if header.size() > 0 && header.element_type() != ElementType::Struct {
-            return Err(invalid_value(Pass::STRUCTURE, 4, list_offset));
-        }
+        let count = read_list_len(&mut self.reader, ElementType::Struct, Pass::STRUCTURE, 4)?;
         let input_left = self.footer.len() - self.reader.position();
-        self.templates = Templates::for_row_groups(input_left, header.size());
+        self.templates = Templates::for_row_groups(input_left, count);
         // Each row group takes at least `ENCODED_SIZE_MIN` bytes plus 1 byte per column
         // chunk. Upfront reservations are exact for real files (where every row group
         // exceeds 16 bytes and every chunk exceeds 4 bytes), avoiding a shrink on
@@ -278,7 +286,7 @@ impl<'a> Pass<'a> {
         let row_group_min =
             RowGroup::ENCODED_SIZE_MIN.saturating_add(self.chunk_count.unwrap_or(0) as usize);
         let row_groups_max = input_left / row_group_min;
-        let row_group_count = (header.size() as usize).min(row_groups_max);
+        let row_group_count = (count as usize).min(row_groups_max);
         self.row_groups
             .reserve_exact(row_group_count.min(input_left / size_of::<RowGroup>()));
         if let Some(chunk_count) = self.chunk_count {
@@ -286,7 +294,7 @@ impl<'a> Pass<'a> {
             self.chunk_positions
                 .reserve_exact(chunk_count_max.min(input_left / size_of::<u32>()));
         }
-        for index in 0..header.size() {
+        for index in 0..count {
             self.row_group_decode(index)?;
         }
         Ok(())
@@ -295,25 +303,30 @@ impl<'a> Pass<'a> {
     fn row_group_decode(&mut self, index: u32) -> Result<(), FooterError> {
         const STRUCTURE: Structure = Structure::RowGroup;
         let mut row_group = RowGroup::default();
-        let mut seen = Seen::new(STRUCTURE);
-        decode_struct!(&mut self.reader, seen, {
-            1: FieldType::List => self.column_chunks_locate(index)?,
-            2: FieldType::I64 => row_group.total_byte_size = read_u64(&mut self.reader, STRUCTURE, 2)?,
-            3: FieldType::I64 => row_group.row_count = read_u64(&mut self.reader, STRUCTURE, 3)?,
-        });
-        seen.require(&[1, 2, 3])?;
+        let mut seen = Seen::new();
+        decode_struct!(
+            &mut self.reader,
+            seen,
+            |field, off| duplicate_field(STRUCTURE, field, off),
+            {
+                1: FieldType::List => self.column_chunks_locate(index)?,
+                2: FieldType::I64 => row_group.total_byte_size = read_u64(&mut self.reader, STRUCTURE, 2)?,
+                3: FieldType::I64 => row_group.row_count = read_u64(&mut self.reader, STRUCTURE, 3)?,
+            }
+        );
+        seen.require(&[1, 2, 3], |field| missing_field(STRUCTURE, field))?;
         self.row_groups.push(row_group);
         Ok(())
     }
 
     /// Records where each column chunk of one row group starts, and passes over it.
     fn column_chunks_locate(&mut self, row_group: u32) -> Result<(), FooterError> {
-        let list_offset = offset(&self.reader);
-        let header = self.reader.read_list_header()?;
-        let found = header.size();
-        if found > 0 && header.element_type() != ElementType::Struct {
-            return Err(invalid_value(Structure::RowGroup, 1, list_offset));
-        }
+        let found = read_list_len(
+            &mut self.reader,
+            ElementType::Struct,
+            Structure::RowGroup,
+            1,
+        )?;
         let expected = *self.chunk_count.get_or_insert(found);
         if found != expected {
             return Err(FooterError::ColumnCount {
@@ -341,7 +354,8 @@ impl<'a> Pass<'a> {
     /// Checks what can only be checked once the whole footer has been read.
     fn finish(self, schema_shared: Option<&Schema>) -> Result<Footer, FooterError> {
         const STRUCTURE: Structure = Pass::STRUCTURE;
-        self.seen.require(&[1, 2, 3, 4])?;
+        self.seen
+            .require(&[1, 2, 3, 4], |field| missing_field(STRUCTURE, field))?;
         let column_count = match (&self.schema, schema_shared) {
             (Some(schema), _) => schema.column_count(),
             (None, Some(schema)) => {
@@ -416,50 +430,43 @@ pub(in crate::metadata) fn column_order_decode(
 /// Reads the writer's name, the string field of the `FileMetaData` whose value starts
 /// at `position` in `footer`.
 pub(in crate::metadata) fn created_by_decode(
-    footer: &[u8],
+    footer: &FooterBuffer,
     position: u32,
 ) -> Result<&str, FooterError> {
-    let mut reader = CompactReader::new(footer, position as usize);
-    read_str(&mut reader, Structure::FileMetaData, 6)
+    let mut reader = footer.reader_at(position);
+    read_str(&mut reader, Structure::FileMetaData, 6).map_err(|error| footer.shift_error(error))
 }
 
 /// A list of structures the pass went over without decoding, read one element at a
 /// time. The accessors one level up are built on this, so that they hold no Thrift.
 #[derive(Debug, Clone)]
 pub(in crate::metadata) struct StructList<'a> {
+    footer: &'a FooterBuffer,
     reader: CompactReader<'a>,
     /// Elements not yet read. Zero once one has failed to decode.
     remaining: u32,
-    /// Bytes trimmed from the front of the footer, added back to error offsets.
-    offset_base: u32,
 }
 
 impl<'a> StructList<'a> {
     /// The list that starts at `position` in `footer` and is the value of `field` of
-    /// the `FileMetaData`. `offset_base` is added to any [`FooterError`] offset so it
-    /// stays relative to the full footer.
+    /// the `FileMetaData`.
     pub(in crate::metadata) fn open(
-        footer: &'a [u8],
+        footer: &'a FooterBuffer,
         position: u32,
-        offset_base: u32,
         field: u8,
     ) -> Result<Self, FooterError> {
-        let mut reader = CompactReader::new(footer, position as usize);
-        let header = reader
-            .read_list_header()
-            .map_err(|error| FooterError::from(error).shift_offset(offset_base))?;
-        // An empty list may state any element type: some writers leave it zero.
-        if header.size() > 0 && header.element_type() != ElementType::Struct {
-            return Err(invalid_value(
-                Structure::FileMetaData,
-                field,
-                position.saturating_add(offset_base),
-            ));
-        }
+        let mut reader = footer.reader_at(position);
+        let remaining = read_list_len(
+            &mut reader,
+            ElementType::Struct,
+            Structure::FileMetaData,
+            field,
+        )
+        .map_err(|error| footer.shift_error(error))?;
         Ok(Self {
+            footer,
             reader,
-            remaining: header.size(),
-            offset_base,
+            remaining,
         })
     }
 
@@ -475,8 +482,7 @@ impl<'a> StructList<'a> {
         decode: fn(&mut CompactReader<'a>) -> Result<T, FooterError>,
     ) -> Option<Result<T, FooterError>> {
         self.remaining = self.remaining.checked_sub(1)?;
-        let element =
-            decode(&mut self.reader).map_err(|error| error.shift_offset(self.offset_base));
+        let element = decode(&mut self.reader).map_err(|error| self.footer.shift_error(error));
         if element.is_err() {
             self.remaining = 0;
         }

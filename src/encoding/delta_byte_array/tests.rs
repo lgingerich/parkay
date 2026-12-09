@@ -2,7 +2,7 @@ use super::*;
 use crate::encoding::delta_binary_packed::test_support::{
     encode_delta_byte_array, encode_delta_byte_array_lengths, encode_i32_stream,
 };
-use crate::errors::DeltaError;
+use crate::encoding::{ValueWidth, WIDTH_FOUR};
 
 /// 600 values of `width` bytes, sharing prefixes in runs.
 fn fixed_values(width: usize) -> Vec<Vec<u8>> {
@@ -23,7 +23,9 @@ fn fixed_values(width: usize) -> Vec<Vec<u8>> {
 fn decode_fixed_after_skip(section: &[u8], width: usize, skip_count: usize) -> Vec<u8> {
     let mut decoder = DeltaByteArrayDecoder::new(section).unwrap();
     let mut previous = Vec::new();
-    let fixed_width = Some(u32::try_from(width).unwrap());
+    let fixed_width_u32 = u32::try_from(width).unwrap();
+    let value_width = ValueWidth::new(fixed_width_u32).unwrap();
+    let fixed_width = Some(fixed_width_u32);
     let skip_count_u32 = u32::try_from(skip_count).unwrap();
     decoder
         .skip(section, &mut previous, fixed_width, skip_count_u32)
@@ -34,7 +36,7 @@ fn decode_fixed_after_skip(section: &[u8], width: usize, skip_count: usize) -> V
         let row_count = count_left.min(137);
         let mut dst = vec![0_u8; row_count * width];
         decoder
-            .decode_fixed(section, &mut previous, width, &mut dst)
+            .decode_fixed(section, &mut previous, value_width, &mut dst)
             .unwrap();
         assert_eq!(previous, dst[dst.len() - width..]);
         bytes.extend_from_slice(&dst);
@@ -114,7 +116,7 @@ fn shorter_section_returns_truncated_instead_of_panicking() {
     assert_eq!(
         decoder
             .clone()
-            .decode_fixed(empty, &mut Vec::new(), 4, &mut fixed),
+            .decode_fixed(empty, &mut Vec::new(), WIDTH_FOUR, &mut fixed),
         Err(truncated)
     );
     assert_eq!(
@@ -171,7 +173,7 @@ fn fixed_width_values_of_another_size_are_errors() {
             DeltaByteArrayDecoder::new(section).unwrap().decode_fixed(
                 section,
                 &mut Vec::new(),
-                4,
+                WIDTH_FOUR,
                 &mut dst
             ),
             error

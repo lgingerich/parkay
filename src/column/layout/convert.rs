@@ -19,25 +19,41 @@ use super::{
     Conversion, DecimalWidth, SlotValidity, advance_plain_fixed_values, truncated_byte_arrays,
 };
 use crate::encoding::delta_byte_array::{
-    DeltaByteArrayDecoder, LENGTH_BLOCK_COUNT as DELTA_BYTE_ARRAY_LENGTH_BLOCK_COUNT, LengthBlocks,
-    check_fixed_size, check_pair,
+    DeltaByteArrayDecoder, LengthBlocks, check_fixed_size, check_pair,
 };
 use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
 use crate::encoding::plain::next_plain_value;
-use crate::encoding::{ByteArrayTruncated, ValueWidth, WIDTH_TWELVE};
+use crate::encoding::{
+    ByteArrayTruncated, LENGTH_BLOCK_COUNT as DELTA_BYTE_ARRAY_LENGTH_BLOCK_COUNT, ValueWidth,
+    WIDTH_TWELVE,
+};
 use crate::errors::{DeltaByteArrayError, PageReadError};
 
-/// What went wrong converting PLAIN `BYTE_ARRAY` decimals.
+/// Output byte width of a conversion: 8 bytes (`INT96` nanoseconds) or a decimal width
+/// (16 or 32 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecimalByteArrayError {
-    /// The input ended inside a length prefix, or before a value held as many bytes as
-    /// its length prefix declared.
-    Truncated,
-    /// A value is longer than the integer it converts to.
-    TooWide {
-        /// The value's length in bytes.
-        value_size: u32,
-    },
+enum ConvertedWidth {
+    Eight,
+    Decimal(DecimalWidth),
+}
+
+impl ConvertedWidth {
+    const fn for_conversion(conversion: Conversion) -> Self {
+        match conversion {
+            Conversion::Int96ToNanoseconds => Self::Eight,
+            Conversion::DecimalFromFixed { output, .. }
+            | Conversion::DecimalFromByteArray { output } => Self::Decimal(output),
+        }
+    }
+}
+
+/// Decodes one dense block of `SIZE`-byte decimals using `convert`.
+trait DenseDecimalDecode {
+    fn decode_block<const SIZE: usize>(
+        &mut self,
+        dense: &mut [u8],
+        convert: impl Fn(&[u8], usize, usize) -> [u8; SIZE],
+    ) -> Result<(), PageReadError>;
 }
 
 /// Bytes of an `INT96` value: 8 of nanoseconds within the day, then 4 of Julian day.
@@ -77,7 +93,7 @@ pub(in crate::column) fn decode_plain_converted_slots(
     dense_staging: &mut Vec<u8>,
 ) -> Result<(), PageReadError> {
     decode_converted_slots(
-        conversion.output_width(),
+        ConvertedWidth::for_conversion(conversion),
         slot_validity,
         dst,
         dense_staging,
@@ -85,16 +101,16 @@ pub(in crate::column) fn decode_plain_converted_slots(
     )
 }
 
-/// Decodes one step's rows of a conversion's output, `output_width` bytes each, into
-/// `dst`, which holds exactly them, from the dense values `convert_next` converts, as
-/// many as the slice it is given holds: straight into the rows when they have no nulls,
-/// and through blocks in `dense_staging` spread over the null rows otherwise.
+/// Decodes one step's rows of a conversion's output into `dst`, which holds exactly them,
+/// from the dense values `convert_next` converts, as many as the slice it is given holds:
+/// straight into the rows when they have no nulls, and through blocks in `dense_staging`
+/// spread over the null rows otherwise.
 ///
 /// Kept out of line so the conversion paths stay out of `ActivePage::read`'s per-step
 /// frame.
 #[inline(never)]
-pub(in crate::column) fn decode_converted_slots(
-    output_width: ValueWidth,
+fn decode_converted_slots(
+    output_width: ConvertedWidth,
     slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
     dense_staging: &mut Vec<u8>,
@@ -103,15 +119,48 @@ pub(in crate::column) fn decode_converted_slots(
     // One `match` a step on the output width, which the spread needs as a constant.
     // Spreading while converting (`spread_mapped` over `[u8; 12]`) was measured 62%
     // slower for `INT96`: its branch-free table converts every row, nulls too.
-    match output_width.bytes() {
-        8 => decode_nullable_fixed_blocks::<8, _>(slot_validity, dst, dense_staging, convert_next),
-        16 => {
+    match output_width {
+        ConvertedWidth::Eight => {
+            decode_nullable_fixed_blocks::<8, _>(slot_validity, dst, dense_staging, convert_next)
+        }
+        ConvertedWidth::Decimal(width) => {
+            decode_decimal_slots_inner(width, slot_validity, dst, dense_staging, convert_next)
+        }
+    }
+}
+
+/// Decodes one step's decimal rows of `output` width (`Decimal128` or `Decimal256`) into
+/// `dst`, from the dense values `convert_next` converts: straight into the rows when they
+/// have no nulls, and through blocks in `dense_staging` spread over the null rows
+/// otherwise.
+///
+/// Kept out of line so the conversion paths stay out of `ActivePage::read`'s per-step
+/// frame, and separate from [`decode_converted_slots`] so decimal-only callers (such as
+/// `BYTE_STREAM_SPLIT`) do not instantiate an unused 8-byte monomorphization.
+#[inline(never)]
+pub(in crate::column) fn decode_decimal_slots(
+    output: DecimalWidth,
+    slot_validity: SlotValidity<'_>,
+    dst: &mut [u8],
+    dense_staging: &mut Vec<u8>,
+    convert_next: impl FnMut(&mut [u8]) -> Result<(), PageReadError>,
+) -> Result<(), PageReadError> {
+    decode_decimal_slots_inner(output, slot_validity, dst, dense_staging, convert_next)
+}
+
+#[inline]
+fn decode_decimal_slots_inner(
+    output: DecimalWidth,
+    slot_validity: SlotValidity<'_>,
+    dst: &mut [u8],
+    dense_staging: &mut Vec<u8>,
+    convert_next: impl FnMut(&mut [u8]) -> Result<(), PageReadError>,
+) -> Result<(), PageReadError> {
+    match output {
+        DecimalWidth::Sixteen => {
             decode_nullable_fixed_blocks::<16, _>(slot_validity, dst, dense_staging, convert_next)
         }
-        output_width => {
-            // Every width but 8 and 16 is read as 32 here, so a conversion to a new
-            // width is caught, not silently read at the wrong one.
-            assert_eq!(output_width, 32);
+        DecimalWidth::ThirtyTwo => {
             decode_nullable_fixed_blocks::<32, _>(slot_validity, dst, dense_staging, convert_next)
         }
     }
@@ -148,19 +197,14 @@ fn convert_plain_values(
         Conversion::DecimalFromByteArray { output } => {
             let values_size = u32::try_from(values.len()).unwrap_or(u32::MAX);
             let stored = &values[*cursor as usize..];
-            let converted = match output {
-                DecimalWidth::Sixteen => convert_byte_array_decimals_to_128(stored, dst),
-                DecimalWidth::ThirtyTwo => convert_byte_array_decimals_to_256(stored, dst),
-            };
-            let size_read = converted.map_err(|error| match error {
-                DecimalByteArrayError::Truncated => {
-                    truncated_byte_arrays(page_entry_count, values_size)
+            let size_read = match output {
+                DecimalWidth::Sixteen => {
+                    convert_byte_array_decimals_to_128(stored, dst, page_entry_count, values_size)?
                 }
-                DecimalByteArrayError::TooWide { value_size } => PageReadError::DecimalTooWide {
-                    value_size,
-                    value_size_max: output.value_width().bytes(),
-                },
-            })?;
+                DecimalWidth::ThirtyTwo => {
+                    convert_byte_array_decimals_to_256(stored, dst, page_entry_count, values_size)?
+                }
+            };
             // At most the bytes left in the page, which fit a `u32`.
             *cursor += u32::try_from(size_read).unwrap_or(values_size - *cursor);
         }
@@ -244,6 +288,37 @@ fn convert_split_decimals_to<const SIZE: usize>(
     }
 }
 
+/// Shared `SlotValidity::AllNull` guard and `DecimalWidth` dispatch for delta-encoded
+/// decimal slots; `make_decoder` initializes the step's stack scratch only when non-null
+/// values exist.
+#[inline]
+fn decode_delta_decimal_slots<D: DenseDecimalDecode>(
+    output: DecimalWidth,
+    slot_validity: SlotValidity<'_>,
+    dst: &mut [u8],
+    dense_staging: &mut Vec<u8>,
+    make_decoder: impl FnOnce() -> D,
+) -> Result<(), PageReadError> {
+    if matches!(slot_validity, SlotValidity::AllNull) {
+        return Ok(());
+    }
+    let mut decoder = make_decoder();
+    match output {
+        DecimalWidth::Sixteen => decode_nullable_fixed_blocks::<16, PageReadError>(
+            slot_validity,
+            dst,
+            dense_staging,
+            |dense| decoder.decode_block::<16>(dense, convert_decimal_at_128),
+        ),
+        DecimalWidth::ThirtyTwo => decode_nullable_fixed_blocks::<32, PageReadError>(
+            slot_validity,
+            dst,
+            dense_staging,
+            |dense| decoder.decode_block::<32>(dense, convert_decimal_at_256),
+        ),
+    }
+}
+
 /// Decodes one step's `DELTA_LENGTH_BYTE_ARRAY` slots of `section`, big-endian
 /// two's-complement decimals, into `dst` as `output` little-endian integers (`Decimal128`
 /// or `Decimal256`).
@@ -259,40 +334,36 @@ pub(in crate::column) fn decode_delta_length_decimal_slots(
     dst: &mut [u8],
     dense_staging: &mut Vec<u8>,
 ) -> Result<(), PageReadError> {
-    if matches!(slot_validity, SlotValidity::AllNull) {
-        return Ok(());
+    struct DeltaLengthStep<'a> {
+        decoder: &'a mut DeltaLengthByteArrayDecoder,
+        section: &'a [u8],
+        lengths: [[u8; 4]; DELTA_LENGTH_DECIMAL_BLOCK_COUNT],
     }
-    let mut lengths = [[0_u8; 4]; DELTA_LENGTH_DECIMAL_BLOCK_COUNT];
-    match output {
-        DecimalWidth::Sixteen => decode_nullable_fixed_blocks::<16, PageReadError>(
-            slot_validity,
-            dst,
-            dense_staging,
-            |dense| {
-                decode_delta_length_decimals::<16>(
-                    decoder,
-                    section,
-                    dense,
-                    &mut lengths,
-                    convert_decimal_at_128,
-                )
-            },
-        ),
-        DecimalWidth::ThirtyTwo => decode_nullable_fixed_blocks::<32, PageReadError>(
-            slot_validity,
-            dst,
-            dense_staging,
-            |dense| {
-                decode_delta_length_decimals::<32>(
-                    decoder,
-                    section,
-                    dense,
-                    &mut lengths,
-                    convert_decimal_at_256,
-                )
-            },
-        ),
+
+    impl DenseDecimalDecode for DeltaLengthStep<'_> {
+        #[inline]
+        fn decode_block<const SIZE: usize>(
+            &mut self,
+            dense: &mut [u8],
+            convert: impl Fn(&[u8], usize, usize) -> [u8; SIZE],
+        ) -> Result<(), PageReadError> {
+            decode_delta_length_decimals::<SIZE>(
+                self.decoder,
+                self.section,
+                dense,
+                &mut self.lengths,
+                convert,
+            )
+        }
     }
+
+    decode_delta_decimal_slots(output, slot_validity, dst, dense_staging, || {
+        DeltaLengthStep {
+            decoder,
+            section,
+            lengths: [[0_u8; 4]; DELTA_LENGTH_DECIMAL_BLOCK_COUNT],
+        }
+    })
 }
 
 #[inline]
@@ -305,7 +376,6 @@ fn decode_delta_length_decimals<const SIZE: usize>(
 ) -> Result<(), PageReadError> {
     let (outputs, rest) = dst.as_chunks_mut::<SIZE>();
     assert_eq!(rest.len(), 0);
-    let lengths_stream = decoder.lengths_stream(section)?;
     let start_position = decoder.values_offset() as usize;
     let mut position = start_position;
     if position > section.len() {
@@ -314,7 +384,7 @@ fn decode_delta_length_decimals<const SIZE: usize>(
     // Bounded: one pass per block of `outputs`.
     for output_block in outputs.chunks_mut(DELTA_LENGTH_DECIMAL_BLOCK_COUNT) {
         let block = &mut lengths[..output_block.len()];
-        decoder.decode_lengths(lengths_stream, block)?;
+        decoder.decode_lengths(section, block)?;
         for (slot, output) in block.iter().zip(output_block) {
             let length = i32::from_le_bytes(*slot);
             let Ok(size) = usize::try_from(length) else {
@@ -359,44 +429,42 @@ pub(in crate::column) fn decode_delta_byte_array_decimal_slots(
     dst: &mut [u8],
     dense_staging: &mut Vec<u8>,
 ) -> Result<(), PageReadError> {
-    if matches!(slot_validity, SlotValidity::AllNull) {
-        return Ok(());
+    struct DeltaByteArrayStep<'a> {
+        decoder: &'a mut DeltaByteArrayDecoder,
+        section: &'a [u8],
+        previous: &'a mut Vec<u8>,
+        fixed_width: Option<u32>,
+        lengths: LengthBlocks,
     }
-    let mut lengths = LengthBlocks::new();
-    match output {
-        DecimalWidth::Sixteen => decode_nullable_fixed_blocks::<16, PageReadError>(
-            slot_validity,
-            dst,
-            dense_staging,
-            |dense| {
-                decode_delta_byte_array_decimals::<16>(
-                    decoder,
-                    section,
-                    previous,
-                    fixed_width,
-                    dense,
-                    &mut lengths,
-                    convert_decimal_at_128,
-                )
-            },
-        ),
-        DecimalWidth::ThirtyTwo => decode_nullable_fixed_blocks::<32, PageReadError>(
-            slot_validity,
-            dst,
-            dense_staging,
-            |dense| {
-                decode_delta_byte_array_decimals::<32>(
-                    decoder,
-                    section,
-                    previous,
-                    fixed_width,
-                    dense,
-                    &mut lengths,
-                    convert_decimal_at_256,
-                )
-            },
-        ),
+
+    impl DenseDecimalDecode for DeltaByteArrayStep<'_> {
+        #[inline]
+        fn decode_block<const SIZE: usize>(
+            &mut self,
+            dense: &mut [u8],
+            convert: impl Fn(&[u8], usize, usize) -> [u8; SIZE],
+        ) -> Result<(), PageReadError> {
+            decode_delta_byte_array_decimals::<SIZE>(
+                self.decoder,
+                self.section,
+                self.previous,
+                self.fixed_width,
+                dense,
+                &mut self.lengths,
+                convert,
+            )
+        }
     }
+
+    decode_delta_decimal_slots(output, slot_validity, dst, dense_staging, || {
+        DeltaByteArrayStep {
+            decoder,
+            section,
+            previous,
+            fixed_width,
+            lengths: LengthBlocks::new(),
+        }
+    })
 }
 
 #[inline]
@@ -410,6 +478,9 @@ fn decode_delta_byte_array_decimals<const SIZE: usize>(
     convert: impl Fn(&[u8], usize, usize) -> [u8; SIZE],
 ) -> Result<(), PageReadError> {
     const { assert!(SIZE <= 32) };
+    if let Some(expected) = fixed_width {
+        assert!(expected <= SIZE as u32);
+    }
     let (outputs, rest) = dst.as_chunks_mut::<SIZE>();
     assert_eq!(rest.len(), 0);
     if outputs.is_empty() {
@@ -435,7 +506,7 @@ fn decode_delta_byte_array_decimals<const SIZE: usize>(
                 check_fixed_size(size, expected)?;
             } else if size > SIZE {
                 return Err(PageReadError::DecimalTooWide {
-                    value_size: size as u32,
+                    value_size: u32::try_from(size).unwrap_or(u32::MAX),
                     value_size_max: SIZE as u32,
                 });
             } else {
@@ -572,8 +643,16 @@ fn convert_decimals_to_256(src: &[u8], value_size: usize, dst: &mut [u8]) {
 fn convert_byte_array_decimals_to_128(
     src: &[u8],
     dst: &mut [u8],
-) -> Result<usize, DecimalByteArrayError> {
-    convert_byte_array_decimals::<DECIMAL128_SIZE>(src, dst, decimal128_from_word)
+    page_entry_count: u32,
+    values_size: u32,
+) -> Result<usize, PageReadError> {
+    convert_byte_array_decimals::<DECIMAL128_SIZE>(
+        src,
+        dst,
+        page_entry_count,
+        values_size,
+        decimal128_from_word,
+    )
 }
 
 /// [`convert_byte_array_decimals_to_128`] into 32-byte integers (Arrow's `Decimal256`),
@@ -590,8 +669,16 @@ fn convert_byte_array_decimals_to_128(
 fn convert_byte_array_decimals_to_256(
     src: &[u8],
     dst: &mut [u8],
-) -> Result<usize, DecimalByteArrayError> {
-    convert_byte_array_decimals::<DECIMAL256_SIZE>(src, dst, decimal256_from_word)
+    page_entry_count: u32,
+    values_size: u32,
+) -> Result<usize, PageReadError> {
+    convert_byte_array_decimals::<DECIMAL256_SIZE>(
+        src,
+        dst,
+        page_entry_count,
+        values_size,
+        decimal256_from_word,
+    )
 }
 
 /// Converts the big-endian two's-complement decimal at `src[start..start + value_size]`
@@ -672,18 +759,23 @@ fn convert_decimals<const SIZE: usize>(
 fn convert_byte_array_decimals<const SIZE: usize>(
     src: &[u8],
     dst: &mut [u8],
+    page_entry_count: u32,
+    section_size: u32,
     from_word: impl Fn(&[u8; SIZE], usize) -> [u8; SIZE],
-) -> Result<usize, DecimalByteArrayError> {
+) -> Result<usize, PageReadError> {
     let (outputs, dst_rest) = dst.as_chunks_mut::<SIZE>();
     assert_eq!(dst_rest.len(), 0);
     let mut position = 0_usize;
     for output in outputs {
         let (value_size, value_start, value_end) = next_plain_value(src, position)
-            .map_err(|ByteArrayTruncated| DecimalByteArrayError::Truncated)?;
+            .map_err(|ByteArrayTruncated| truncated_byte_arrays(page_entry_count, section_size))?;
         position = value_end;
         let size = value_size as usize;
         if size > SIZE {
-            return Err(DecimalByteArrayError::TooWide { value_size });
+            return Err(PageReadError::DecimalTooWide {
+                value_size,
+                value_size_max: SIZE as u32,
+            });
         }
         *output = convert_decimal_at(src, value_start, size, &from_word);
     }
@@ -814,19 +906,11 @@ fn decimal256_large_from_word(word: &[u8; DECIMAL256_SIZE], shift: u32) -> [u8; 
 #[inline(always)]
 fn decimal256_from_word(word: &[u8; DECIMAL256_SIZE], value_size: usize) -> [u8; 32] {
     debug_assert!((1..=DECIMAL256_SIZE).contains(&value_size));
-    let high = i128::from_be_bytes(std::array::from_fn(|index| word[index]));
-    let low = u128::from_be_bytes(std::array::from_fn(|index| word[16 + index]));
-    let shift = (DECIMAL256_SIZE - value_size) * 8;
-    let (high, low) = if shift >= 128 {
-        // The value is within the high half; the low half becomes it.
-        (high >> 127, (high >> (shift - 128)).cast_unsigned())
+    if value_size <= 16 {
+        decimal256_small_from_word(word, ((16 - value_size) * 8) as u32)
     } else {
-        // The high half's low bits move into the low half. Shifting by one and then by
-        // the rest keeps each shift below 128 bits when `shift` is 0.
-        let carried = (high.cast_unsigned() << 1) << (127 - shift);
-        (high >> shift, (low >> shift) | carried)
-    };
-    pack_decimal256(low, high)
+        decimal256_large_from_word(word, ((DECIMAL256_SIZE - value_size) * 8) as u32)
+    }
 }
 
 #[cfg(test)]
@@ -935,7 +1019,12 @@ mod tests {
         let src = plain(&short);
         let mut dst = vec![0xA5_u8; short.len() * 16];
         assert_eq!(
-            convert_byte_array_decimals_to_128(&src, &mut dst),
+            convert_byte_array_decimals_to_128(
+                &src,
+                &mut dst,
+                u32::try_from(short.len()).unwrap(),
+                u32::try_from(src.len()).unwrap(),
+            ),
             Ok(src.len())
         );
         for (index, value) in short.iter().enumerate() {
@@ -950,7 +1039,12 @@ mod tests {
         more.extend_from_slice(&[9, 9, 9]);
         let mut dst_all = vec![0xA5_u8; values.len() * 32];
         assert_eq!(
-            convert_byte_array_decimals_to_256(&more, &mut dst_all),
+            convert_byte_array_decimals_to_256(
+                &more,
+                &mut dst_all,
+                u32::try_from(values.len()).unwrap(),
+                u32::try_from(more.len()).unwrap(),
+            ),
             Ok(src_all.len())
         );
         for (index, value) in values.iter().enumerate() {
@@ -967,25 +1061,50 @@ mod tests {
         let wide = plain(&[&[1], &[0x80; 17]]);
         let mut dst = [0_u8; 32];
         assert_eq!(
-            convert_byte_array_decimals_to_128(&wide, &mut dst),
-            Err(DecimalByteArrayError::TooWide { value_size: 17 })
+            convert_byte_array_decimals_to_128(
+                &wide,
+                &mut dst,
+                2,
+                u32::try_from(wide.len()).unwrap()
+            ),
+            Err(PageReadError::DecimalTooWide {
+                value_size: 17,
+                value_size_max: 16,
+            })
         );
         let wider = plain(&[&[0x80; 33]]);
         assert_eq!(
-            convert_byte_array_decimals_to_256(&wider, &mut dst),
-            Err(DecimalByteArrayError::TooWide { value_size: 33 })
+            convert_byte_array_decimals_to_256(
+                &wider,
+                &mut dst,
+                1,
+                u32::try_from(wider.len()).unwrap(),
+            ),
+            Err(PageReadError::DecimalTooWide {
+                value_size: 33,
+                value_size_max: 32,
+            })
         );
         let truncated = plain(&[&[1, 2, 3]]);
         for end in 0..truncated.len() {
+            let found = u32::try_from(end).unwrap();
             assert_eq!(
-                convert_byte_array_decimals_to_128(&truncated[..end], &mut dst[..16]),
-                Err(DecimalByteArrayError::Truncated)
+                convert_byte_array_decimals_to_128(&truncated[..end], &mut dst[..16], 1, found),
+                Err(PageReadError::ValuesSize {
+                    values: 1,
+                    expected: u64::from(found) + 1,
+                    found,
+                })
             );
         }
         let huge = u32::MAX.to_le_bytes();
         assert_eq!(
-            convert_byte_array_decimals_to_256(&huge, &mut dst),
-            Err(DecimalByteArrayError::Truncated)
+            convert_byte_array_decimals_to_256(&huge, &mut dst, 1, 4),
+            Err(PageReadError::ValuesSize {
+                values: 1,
+                expected: 5,
+                found: 4,
+            })
         );
     }
 
@@ -1092,8 +1211,8 @@ mod tests {
             let mut dst = vec![0xCC_u8; row_count * out_size];
             let mut staging = Vec::new();
             let mut cursor = 7_usize;
-            decode_converted_slots(
-                output.value_width(),
+            decode_decimal_slots(
+                output,
                 SlotValidity::Mixed(window),
                 &mut dst,
                 &mut staging,
@@ -1143,5 +1262,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn delta_byte_array_decimal_too_wide_does_not_truncate_size() {
+        // Construct a 1-value DELTA_BYTE_ARRAY section with prefix=1, suffix=i32::MAX
+        // (total size = i32::MAX + 1 = 0x8000_0000), carried from a 1-byte `previous`.
+        fn delta_single(value: i32) -> Vec<u8> {
+            let mut out = Vec::new();
+            // block_size = 128 (0x80, 0x01), miniblocks = 4, value_count = 1
+            out.extend_from_slice(&[0x80, 0x01, 4, 1]);
+            // zigzag-encoded first_value as ULEB128
+            let mut zz = ((i64::from(value) << 1) ^ (i64::from(value) >> 63)).cast_unsigned();
+            loop {
+                let mut byte = (zz & 0x7F) as u8;
+                zz >>= 7;
+                if zz != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if zz == 0 {
+                    break;
+                }
+            }
+            out
+        }
+
+        let mut section = delta_single(1);
+        section.extend_from_slice(&delta_single(i32::MAX));
+        let mut decoder = DeltaByteArrayDecoder::new(&section).unwrap();
+        let mut previous = vec![0x01_u8];
+        let mut dst = [0_u8; 16];
+        let mut lengths = LengthBlocks::new();
+        assert_eq!(
+            decode_delta_byte_array_decimals::<16>(
+                &mut decoder,
+                &section,
+                &mut previous,
+                None,
+                &mut dst,
+                &mut lengths,
+                convert_decimal_at_128,
+            ),
+            Err(PageReadError::DecimalTooWide {
+                value_size: i32::MAX.cast_unsigned() + 1,
+                value_size_max: 16,
+            })
+        );
     }
 }

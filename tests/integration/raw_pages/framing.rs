@@ -23,10 +23,10 @@ fn v2_uncompressed_page_with_mismatched_sizes_in_snappy_chunk_is_rejected() {
         reader.read(raw.bytes(), &mut codecs, &mut output, 4),
         Err(ReadError::Page {
             offset: CHUNK_OFFSET,
-            source: parkay::column::PageReadError::SizesDiffer {
+            source: parkay::column::PageReadError::Framing(PageError::SizesDiffer {
                 compressed: 12,
                 uncompressed: 16,
-            },
+            }),
         })
     );
 }

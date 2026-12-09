@@ -16,7 +16,7 @@ use crate::column::layout::{
 use crate::encoding::delta_binary_packed::{DeltaDecoder, DeltaValueType};
 use crate::encoding::delta_byte_array::DeltaByteArrayDecoder;
 use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
-use crate::encoding::{DeltaValuesError, ValueWidth};
+use crate::encoding::{DeltaValuesError, ValueWidth, WIDTH_SIXTEEN};
 use crate::errors::DeltaError;
 use crate::errors::PageReadError;
 use crate::primitives::spread_values_width_in_place;
@@ -160,7 +160,7 @@ impl DeltaLengthCursor {
         page_entry_count: u32,
     ) -> Result<(), PageReadError> {
         self.decoder.lengths().check_values_read()?;
-        let size_read = u64::from(self.decoder.size_read());
+        let size_read = self.decoder.size_read();
         check_values_read(size_read, section, page_entry_count)
     }
 
@@ -294,7 +294,7 @@ impl DeltaByteArrayState {
         // The suffix lengths are read with the prefix lengths, a value at a time, and
         // their counts are the same.
         self.decoder.prefix_lengths().check_values_read()?;
-        let size_read = u64::from(self.decoder.size_read());
+        let size_read = self.decoder.size_read();
         check_values_read(size_read, section, page_entry_count)
     }
 
@@ -388,7 +388,7 @@ impl DeltaByteArrayState {
                 dense_staging,
                 |dense| {
                     self.decoder
-                        .decode_fixed(section, &mut self.previous, 16, dense)
+                        .decode_fixed(section, &mut self.previous, WIDTH_SIXTEEN, dense)
                 },
             )?;
             return Ok(());
@@ -396,14 +396,14 @@ impl DeltaByteArrayState {
         match slot_validity {
             SlotValidity::AllValid => {
                 self.decoder
-                    .decode_fixed(section, &mut self.previous, width, dst)?;
+                    .decode_fixed(section, &mut self.previous, value_width, dst)?;
             }
             SlotValidity::AllNull => {}
             SlotValidity::Mixed(window) => {
                 let dense_start = dst.len() - window.ones_count as usize * width;
                 let dense = &mut dst[dense_start..];
                 self.decoder
-                    .decode_fixed(section, &mut self.previous, width, dense)?;
+                    .decode_fixed(section, &mut self.previous, value_width, dense)?;
                 spread_values_width_in_place(dst, window, width);
             }
         }

@@ -13,13 +13,14 @@ mod rle_boolean;
 mod split;
 
 pub(in crate::column) use delta::{DeltaByteArrayState, DeltaByteArrayValues, DeltaLengthValues};
+pub(super) use plain::PlainCursor;
 pub(in crate::column) use split::SplitValues;
 
 use super::header::PageEncoding;
 use crate::column::chunk::ChunkPlan;
 use crate::column::layout::dictionary::{
-    DictionaryBuffer, DictionaryOutput, DictionaryValues, IndexBuf, begin_dictionary_indices,
-    decode_dictionary_step,
+    DictStepBuffers, DictionaryBuffer, DictionaryOutput, DictionaryValues, IndexBuf,
+    begin_dictionary_indices, decode_dictionary_step,
 };
 use crate::column::layout::{
     PageEntries, PageValues, SlotValidity, Step, StoredForm, ValuesTarget,
@@ -28,7 +29,6 @@ use crate::encoding::rle::IntRleDecoder;
 use crate::errors::PageReadError;
 use alp::AlpCursor;
 use delta::{DeltaCursor, DeltaLengthCursor};
-use plain::PlainCursor;
 use rle_boolean::RleBooleanCursor;
 use split::SplitCursor;
 
@@ -178,12 +178,14 @@ impl ValuesState {
                 decode_dictionary_step(
                     rle,
                     indices,
-                    buffers.dictionary,
                     output,
                     slot_validity,
                     target,
-                    buffers.index_buf,
-                    buffers.dense_staging,
+                    &mut DictStepBuffers {
+                        dictionary: buffers.dictionary,
+                        index_buf: buffers.index_buf,
+                        dense_staging: buffers.dense_staging,
+                    },
                 )
             }
             Self::ByteStreamSplit(split) => split.decode_step(

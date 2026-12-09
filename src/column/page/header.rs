@@ -2,6 +2,7 @@
 //! ([`PageEncoding`]) and how its body is laid out ([`PageFormat`]), and the size checks
 //! a header and a page's levels allow before any value is read.
 
+use super::PendingDictionary;
 use super::prepare::{PendingPage, StoredBody};
 use super::values::{DeltaByteArrayValues, DeltaLengthValues, SplitValues};
 use crate::column::chunk::{ChunkPlan, TypeEncodings};
@@ -9,7 +10,7 @@ use crate::column::layout::dictionary::DictionaryValues;
 use crate::column::layout::{Conversion, PageValues, StoredForm, ValuesDecode};
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
-use crate::errors::{PageReadError, Unsupported};
+use crate::errors::{PageError, PageReadError, Unsupported};
 use crate::page::header::{PageHeader, PageKind};
 use crate::page::{LevelsEncoding, V2LevelsSizes};
 use crate::types::Encoding;
@@ -76,8 +77,8 @@ impl PageLevelsEncodings {
 pub(in crate::column) enum ParsedHeader {
     /// An index page (skipped).
     Index,
-    /// A dictionary page of `entry_count` entries: a required PLAIN page.
-    Dictionary { entry_count: u32, page: PendingPage },
+    /// A dictionary page: a required PLAIN page with no levels.
+    Dictionary(PendingDictionary),
     /// A version 1 or version 2 data page of `entry_count` entries (and `v2_row_count`
     /// for V2 pages).
     Data {
@@ -156,7 +157,7 @@ pub(in crate::column) fn parse_page_header(
                 repetition_levels_size: page.repetition_levels_size,
                 definition_levels_size: page.definition_levels_size,
             };
-            let levels = parse_v2_levels(header, page, levels_sizes, plan)?;
+            let levels = parse_v2_levels(page, levels_sizes, plan)?;
             // A version 2 page says for itself whether its values are compressed.
             let codec = if page.is_compressed { plan.codec } else { None };
             (
@@ -187,7 +188,12 @@ pub(in crate::column) fn parse_page_header(
         _ => 0,
     };
     Ok(if matches!(header.kind, PageKind::Dictionary(_)) {
-        ParsedHeader::Dictionary { entry_count, page }
+        ParsedHeader::Dictionary(PendingDictionary::new(
+            body,
+            header.uncompressed_size,
+            codec,
+            entry_count,
+        ))
     } else {
         ParsedHeader::Data {
             entry_count,
@@ -199,7 +205,6 @@ pub(in crate::column) fn parse_page_header(
 
 #[inline]
 fn parse_v2_levels(
-    header: &PageHeader,
     page: crate::page::header::DataPageV2,
     levels_sizes: V2LevelsSizes,
     plan: ChunkPlan,
@@ -207,26 +212,12 @@ fn parse_v2_levels(
     if plan.nullable() {
         // A non-repeated column has no repetition levels, but one writer stores 2
         // bytes of them anyway (an empty run of bit width 0, in parquet-testing's
-        // `rle_boolean_encoding.parquet`), which arrow-rs passes over. So does
-        // this, once they and the definition levels after them are found to fit
-        // the page.
-        let fits_page = |levels_size: u32| {
-            levels_size <= header.compressed_size && levels_size <= header.uncompressed_size
-        };
-        let levels_size = levels_sizes
-            .repetition_levels_size
-            .checked_add(levels_sizes.definition_levels_size);
-        // A row of a repeated column takes one entry or more, and of any other
-        // column exactly one.
-        let are_rows_in_entries = if plan.repeated() {
-            page.row_count <= page.value_count
-        } else {
-            page.row_count == page.value_count
-        };
-        if !levels_size.is_some_and(fits_page)
-            || !are_rows_in_entries
-            || page.null_count > page.value_count
-        {
+        // `rle_boolean_encoding.parquet`), which arrow-rs passes over. Chunk-independent
+        // V2 header bounds (`levels_size <= compressed_size && <= uncompressed_size`,
+        // `null_count <= value_count`, `row_count <= value_count`, and non-zero
+        // `row_count` when `value_count > 0`) were already checked in `page_frame`.
+        // A non-repeated column has exactly one row per entry.
+        if !plan.repeated() && page.row_count != page.value_count {
             return Err(PageReadError::LevelsInvalid);
         }
         Ok(PageLevelsEncodings {
@@ -377,10 +368,11 @@ fn validate_header_sizes(
     stored_form: StoredForm,
 ) -> Result<(), PageReadError> {
     if page.codec.is_none() && header.compressed_size != header.uncompressed_size {
-        return Err(PageReadError::SizesDiffer {
+        return Err(PageError::SizesDiffer {
             compressed: header.compressed_size,
             uncompressed: header.uncompressed_size,
-        });
+        }
+        .into());
     }
     if page.definition_levels.is_none() {
         check_values_size(

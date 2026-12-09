@@ -67,6 +67,7 @@ fn arrow_codec(codec: CompressionCodec) -> ArrowCompressionCodec {
         CompressionCodec::Lz4 => ArrowCompressionCodec::LZ4,
         CompressionCodec::Zstd => ArrowCompressionCodec::ZSTD,
         CompressionCodec::Lz4Raw => ArrowCompressionCodec::LZ4_RAW,
+        _ => unreachable!("unhandled CompressionCodec"),
     }
 }
 
@@ -138,11 +139,11 @@ fn map_logical_type(logical: &ArrowLogicalType) -> LogicalType {
         ArrowLogicalType::Bson => LogicalType::Bson,
         ArrowLogicalType::Uuid => LogicalType::Uuid,
         ArrowLogicalType::Float16 => LogicalType::Float16,
-        ArrowLogicalType::Variant(_) => LogicalType::Variant,
-        ArrowLogicalType::Geometry(_) => LogicalType::Geometry,
-        ArrowLogicalType::Geography(_) => LogicalType::Geography,
         ArrowLogicalType::File => LogicalType::File,
-        ArrowLogicalType::_Unknown { .. } => LogicalType::Unrecognized,
+        ArrowLogicalType::Variant(_)
+        | ArrowLogicalType::Geometry(_)
+        | ArrowLogicalType::Geography(_)
+        | ArrowLogicalType::_Unknown { .. } => LogicalType::Unrecognized,
     }
 }
 

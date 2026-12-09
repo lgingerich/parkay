@@ -346,6 +346,7 @@ fn repetition_level_bytes_must_fit_the_page() {
     };
     let values = with_length(&TEN_VALUES);
     let size = i32::try_from(values.len()).unwrap();
+    let size_u32 = u32::try_from(values.len()).unwrap();
     for nullable in [false, true] {
         let null_count = 0;
         // Repetition levels larger than the page, alone or with the definition levels.
@@ -366,9 +367,19 @@ fn repetition_level_bytes_must_fit_the_page() {
             let mut reader = raw.reader(ReadOptions::new());
             let skipped = reader.skip(raw.bytes(), &mut Codecs::new(), 10);
             let label = format!("nullable {nullable}, sizes {rep_levels_size}, {def_levels_size}");
+            let expected = ReadError::Page {
+                offset: CHUNK_OFFSET,
+                source: parkay::column::PageReadError::Framing(
+                    parkay::errors::PageError::LevelsTruncated {
+                        needed: u64::try_from(rep_levels_size).unwrap()
+                            + u64::try_from(def_levels_size).unwrap(),
+                        found: size_u32,
+                    },
+                ),
+            };
             assert_eq!(
                 skipped.map(|progress| progress.row_count()),
-                Err(levels_invalid),
+                Err(expected),
                 "{label}"
             );
         }

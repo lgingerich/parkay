@@ -1,6 +1,6 @@
 //! The 1-bit front end: a flat column's definition levels, and `RLE` `BOOLEAN` values.
 
-use super::core::{RunHeader, read_run_header};
+use super::core::{RunHeader, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
 use crate::primitives::{BitCursor, count_ones_bits};
 
@@ -22,9 +22,12 @@ enum BitRunKind {
 ///
 /// Keeps only positions and the current run (12 bytes, `Copy`), so a page's state holds
 /// it and passes the stream on each call. Headers are read by the shared
-/// [`read_run_header`]; the run state is its own rather than the `HybridCore` of the wider
-/// front ends, because folding the bit into the run kind measured 6–13% faster on reads
-/// of many short runs (`bool_rle_runs`, `int32_nullable_dense`).
+/// [`next_non_empty_run`]; the bit is folded into [`BitRunKind`], which measured 6–13%
+/// faster on reads of many short runs (`bool_rle_runs`, `int32_nullable_dense`).
+///
+/// After any decoding or skipping method returns `Err`, the decoder's state is
+/// unspecified; callers that need to retry or inspect partial progress must copy it
+/// beforehand.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BitRleDecoder {
     /// Byte position in the stream: the next run header in a repeated run, and the byte
@@ -95,26 +98,25 @@ impl BitRleDecoder {
     /// Bounded: every header read consumes at least one byte of `input`.
     #[inline]
     fn next_non_empty_run(&mut self, input: &[u8]) -> Result<(), RleError> {
-        while self.run_remaining == 0 {
-            debug_assert_eq!(self.bit_offset, 0);
-            match read_run_header::<u8>(input, &mut self.pos, 1)? {
-                RunHeader::Repeated { value, count } => {
-                    self.run_kind = match value {
-                        0 => BitRunKind::Zeros,
-                        1 => BitRunKind::Ones,
-                        other => {
-                            return Err(RleError::ValueOutOfRange {
-                                value: u32::from(other),
-                                max: 1,
-                            });
-                        }
-                    };
-                    self.run_remaining = count;
-                }
-                RunHeader::BitPacked { count } => {
-                    self.run_kind = BitRunKind::BitPacked;
-                    self.run_remaining = count;
-                }
+        debug_assert_eq!(self.run_remaining, 0);
+        debug_assert_eq!(self.bit_offset, 0);
+        match next_non_empty_run::<u8>(input, &mut self.pos, 1)? {
+            RunHeader::Repeated { value, count } => {
+                self.run_kind = match value {
+                    0 => BitRunKind::Zeros,
+                    1 => BitRunKind::Ones,
+                    other => {
+                        return Err(RleError::ValueOutOfRange {
+                            value: u32::from(other),
+                            max: 1,
+                        });
+                    }
+                };
+                self.run_remaining = count;
+            }
+            RunHeader::BitPacked { count } => {
+                self.run_kind = BitRunKind::BitPacked;
+                self.run_remaining = count;
             }
         }
         Ok(())
@@ -130,34 +132,20 @@ impl BitRleDecoder {
     /// `usize` on 32-bit targets before the bounds check against `input.len()`.
     fn bit_packed_span<'a>(&self, input: &'a [u8], take: u32) -> Result<&'a [u8], RleError> {
         let bit_len = u64::from(self.bit_offset) + u64::from(take);
-        let Ok(start_byte) = usize::try_from(self.pos) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        let Ok(byte_len) = usize::try_from(bit_len.div_ceil(8)) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        let Some(end_byte) = start_byte.checked_add(byte_len) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        if end_byte > input.len() {
-            return Err(RleError::UnexpectedEof);
-        }
+        let _ = checked_span(input, self.pos, bit_len.div_ceil(8))?;
         // Ensure `usize::from(offset) + take as usize` cannot overflow `usize` inside
         // `BitCursor::push_bits` or `count_ones_bits` on 32-bit targets.
         if usize::try_from(bit_len).is_err() {
             return Err(RleError::HeaderOverflow);
         }
-        Ok(&input[start_byte..])
+        Ok(&input[self.pos as usize..])
     }
 
     /// Advances `(pos, offset)` by `take` bits inside a bit-packed run.
     #[inline]
     fn advance_bit_cursor(&mut self, take: u32) -> Result<(), RleError> {
         let bit_advance = u64::from(self.bit_offset) + u64::from(take);
-        self.pos = u32::try_from(bit_advance >> 3)
-            .ok()
-            .and_then(|bytes| self.pos.checked_add(bytes))
-            .ok_or(RleError::HeaderOverflow)?;
+        advance_pos(&mut self.pos, bit_advance >> 3)?;
         self.bit_offset = (bit_advance & 7) as u8;
         Ok(())
     }

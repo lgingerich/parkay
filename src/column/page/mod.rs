@@ -19,17 +19,19 @@ pub(super) use prepare::StoredBody;
 pub(super) use values::{DeltaByteArrayState, ValuesBuffers};
 
 use super::chunk::{ChunkPlan, ValuesLayout};
-use super::layout::dictionary::DictionaryBuffer;
+use super::layout::dictionary::{DictionaryBuffer, dictionary_size_max};
 use super::layout::{PageEntries, SlotValidity, Step, ValuesDecode, ValuesTarget};
-use super::levels::{LevelsTarget, PageLevels, RepeatedLevelsInput, RepetitionLevels};
+use super::levels::{LevelsTarget, PageLevels, RepetitionLevels};
 use super::output::{ChunkBytes, Stopped};
-use super::repeated::{LeafLevels, SlotLevel, WalkBudget, WalkStop};
+use super::repeated::{
+    LeafLevels, RepeatedLevelsInput, SlotLevel, WalkBudget, WalkProgress, WalkStop, decode_repeated,
+};
 use crate::errors::{PageReadError, ReadError};
-use crate::page::{Codecs, LevelsEncoding, PageLayout};
+use crate::page::{Codec, Codecs, LevelsEncoding, PageLayout, decompress_section, ensure_scratch};
 use crate::primitives::BitMaskSlice;
 use header::PageFormat;
 use prepare::{PendingPage, Prepared};
-use values::ValuesState;
+use values::{PlainCursor, ValuesState};
 
 /// The reader's reusable buffers borrowed once per call for preparing and decoding pages.
 pub(in crate::column) struct ReaderBuffers<'a> {
@@ -75,10 +77,39 @@ enum BodyStorage {
 
 /// The framed sections of a prepared page's body, resolved from `stored` and/or `scratch`.
 #[derive(Clone, Copy)]
-struct BodySlices<'a> {
-    repetition_levels: &'a [u8],
-    definition_levels: &'a [u8],
-    values: &'a [u8],
+pub(super) struct BodySlices<'a> {
+    pub(super) repetition_levels: &'a [u8],
+    pub(super) definition_levels: &'a [u8],
+    pub(super) values: &'a [u8],
+}
+
+impl BodyStorage {
+    /// Resolves a framed page's sections from `stored` and/or `scratch` through `layout`.
+    #[inline]
+    pub(super) fn resolve<'a>(
+        self,
+        layout: PageLayout,
+        stored: &'a [u8],
+        scratch: &'a [u8],
+    ) -> BodySlices<'a> {
+        match self {
+            Self::Stored => BodySlices {
+                repetition_levels: layout.repetition_levels(stored),
+                definition_levels: layout.definition_levels(stored),
+                values: layout.values(stored),
+            },
+            Self::ScratchWhole => BodySlices {
+                repetition_levels: layout.repetition_levels(scratch),
+                definition_levels: layout.definition_levels(scratch),
+                values: layout.values(scratch),
+            },
+            Self::ScratchValues => BodySlices {
+                repetition_levels: layout.repetition_levels(stored),
+                definition_levels: layout.definition_levels(stored),
+                values: layout.values_unshifted(scratch),
+            },
+        }
+    }
 }
 
 /// A data page whose checksum is verified, levels classified, and bytes ready to decode.
@@ -201,14 +232,13 @@ impl ReadyPage {
         let (rep_before, def_before) = (self.repetition_levels, self.levels);
         let saved_ancestors =
             AncestorSnapshot::capture_if_variable(plan.values_layout(), levels_target.ancestors);
-        let mut walk = self
-            .levels
-            .decode_repeated(
-                &mut self.repetition_levels,
-                levels_input,
-                &mut levels_target,
-            )
-            .map_err(at_page)?;
+        let mut walk = decode_repeated(
+            &mut self.levels,
+            &mut self.repetition_levels,
+            levels_input,
+            &mut levels_target,
+        )
+        .map_err(at_page)?;
         if matches!(walk.stop, WalkStop::OffsetsLimit { .. }) {
             return Err(ReadError::OffsetsBeyondLimit);
         }
@@ -296,7 +326,7 @@ impl ReadyPage {
         row_start_budget: u32,
         kept_slots: u32,
         levels_target: &mut LevelsTarget<'_, '_>,
-    ) -> Result<super::repeated::WalkProgress, PageReadError> {
+    ) -> Result<WalkProgress, PageReadError> {
         self.repetition_levels = rep_before;
         self.levels = def_before;
         saved_ancestors.restore(levels_target.ancestors);
@@ -305,7 +335,8 @@ impl ReadyPage {
             row_start_count: row_start_budget,
             leaf_slot_count: kept_slots,
         };
-        self.levels.decode_repeated(
+        decode_repeated(
+            &mut self.levels,
             &mut self.repetition_levels,
             RepeatedLevelsInput {
                 budget: rewalk_budget,
@@ -530,7 +561,14 @@ impl ActivePage {
         // A PLAIN page with no levels and nothing to verify or decompress is its values as
         // stored, so it starts ready without a call to prepare it (measured at 12–17% of
         // `int32_small_pages` reads; `docs/perf/column-read.md`).
-        let is_stored_values = pending.definition_levels.is_none()
+        let has_no_v2_level_bytes = match pending.format {
+            PageFormat::V1 => true,
+            PageFormat::V2(sizes) => {
+                sizes.repetition_levels_size == 0 && sizes.definition_levels_size == 0
+            }
+        };
+        let is_stored_values = has_no_v2_level_bytes
+            && pending.definition_levels.is_none()
             && matches!(pending.encoding, PageEncoding::Plain)
             && pending.codec.is_none()
             && pending.body.crc.is_none();
@@ -554,11 +592,6 @@ impl ActivePage {
         }
     }
 
-    /// Entries in the page.
-    pub(super) const fn entry_count(&self) -> u32 {
-        self.entry_count
-    }
-
     /// Entries not yet read or skipped.
     pub(super) const fn entries_left(&self) -> u32 {
         self.entry_count_left
@@ -572,6 +605,22 @@ impl ActivePage {
     /// Whether this data page's values are dictionary-encoded.
     pub(super) const fn uses_dictionary(&self) -> bool {
         matches!(self.pending.encoding, PageEncoding::Dictionary(_))
+    }
+
+    /// Whether this page currently holds decompressed bytes in `ColumnReader`'s `scratch`.
+    pub(super) const fn uses_scratch(&self) -> bool {
+        matches!(
+            self.state,
+            PageState::Ready(ReadyPage {
+                storage: BodyStorage::ScratchWhole | BodyStorage::ScratchValues,
+                ..
+            })
+        )
+    }
+
+    /// Whether no entries of this page have been read or skipped yet.
+    pub(super) const fn is_at_start(&self) -> bool {
+        self.entry_count_left == self.entry_count
     }
 
     /// The header's `row_count` when this is an untouched version 2 data page that can be
@@ -594,33 +643,37 @@ impl ActivePage {
         self.skip_pending += count;
     }
 
-    /// Prepares the page ahead of its first read: its body fetched, checksummed, and
-    /// decompressed, so that what its header claims is proven before a caller sizes
-    /// anything by it.
+    /// Prepares a pending page into `PageState::Ready` and returns a mutable reference to
+    /// the ready state.
     ///
-    /// Returns `Ok(Some(stop))` when `bytes` does not hold the page's body.
-    #[inline]
-    fn prepare(
-        &mut self,
+    /// Kept out of line because it runs once per page; [`Self::resolve_body`] handles the
+    /// already-ready fast path inline before calling this.
+    ///
+    /// Returns `Ok(Err(stop))` when `bytes` does not hold the page's body.
+    #[inline(never)]
+    fn prepare_state<'s>(
+        pending: &PendingPage,
+        entry_count: u32,
+        state: &'s mut PageState,
         bytes: ChunkBytes<'_>,
         plan: ChunkPlan,
         buffers: &mut ReaderBuffers<'_>,
-    ) -> Result<Option<Stopped>, ReadError> {
-        if matches!(self.state, PageState::Ready(_)) {
-            return Ok(None);
-        }
-        match self
-            .pending
-            .prepare_ready(bytes, self.entry_count, plan, buffers)?
-        {
-            Some(mut ready) => {
-                if let PageState::V2RepetitionOnly(rep_levels) = self.state {
-                    ready.repetition_levels = rep_levels;
-                }
-                self.state = PageState::Ready(ready);
-                Ok(None)
+    ) -> Result<Result<&'s mut ReadyPage, Stopped>, ReadError> {
+        let existing_repetition = match *state {
+            PageState::V2RepetitionOnly(rep_levels) => Some(rep_levels),
+            PageState::Pending | PageState::Ready(_) => None,
+        };
+        let Some(prepared) =
+            pending.prepare_ready(bytes, entry_count, plan, buffers, existing_repetition)?
+        else {
+            return Ok(Err(pending.body.missing_bytes()));
+        };
+        *state = PageState::Ready(prepared);
+        match state {
+            PageState::Ready(ready) => Ok(Ok(ready)),
+            PageState::Pending | PageState::V2RepetitionOnly(_) => {
+                Ok(Err(pending.body.missing_bytes()))
             }
-            None => Ok(Some(self.pending.body.missing_bytes())),
         }
     }
 
@@ -639,47 +692,37 @@ impl ActivePage {
         Result<(&'s mut ReadyPage, BodySlices<'b>, &'b mut ValuesBuffers<'c>), Stopped>,
         ReadError,
     > {
-        if let Some(stop) = self.prepare(bytes, plan, buffers)? {
-            return Ok(Err(stop));
-        }
-        let PageState::Ready(ready) = &mut self.state else {
-            return Ok(Err(self.pending.body.missing_bytes()));
+        let ready = match &mut self.state {
+            PageState::Ready(ready) => ready,
+            state @ (PageState::Pending | PageState::V2RepetitionOnly(_)) => {
+                match Self::prepare_state(
+                    &self.pending,
+                    self.entry_count,
+                    state,
+                    bytes,
+                    plan,
+                    buffers,
+                )? {
+                    Ok(ready) => ready,
+                    Err(stop) => return Ok(Err(stop)),
+                }
+            }
         };
         let ReaderBuffers {
             scratch,
             values: values_buffers,
             ..
         } = buffers;
-        let body = match ready.storage {
-            BodyStorage::Stored => {
+        let stored = match ready.storage {
+            BodyStorage::Stored | BodyStorage::ScratchValues => {
                 let Some(stored) = self.pending.body.fetch(bytes) else {
                     return Ok(Err(self.pending.body.missing_bytes()));
                 };
-                BodySlices {
-                    repetition_levels: ready.layout.repetition_levels(stored),
-                    definition_levels: ready.layout.definition_levels(stored),
-                    values: ready.layout.values(stored),
-                }
+                stored
             }
-            BodyStorage::ScratchWhole => {
-                let scratch = scratch.as_slice();
-                BodySlices {
-                    repetition_levels: ready.layout.repetition_levels(scratch),
-                    definition_levels: ready.layout.definition_levels(scratch),
-                    values: ready.layout.values(scratch),
-                }
-            }
-            BodyStorage::ScratchValues => {
-                let Some(stored) = self.pending.body.fetch(bytes) else {
-                    return Ok(Err(self.pending.body.missing_bytes()));
-                };
-                BodySlices {
-                    repetition_levels: ready.layout.repetition_levels(stored),
-                    definition_levels: ready.layout.definition_levels(stored),
-                    values: &scratch[..ready.layout.values_size() as usize],
-                }
-            }
+            BodyStorage::ScratchWhole => &[],
         };
+        let body = ready.storage.resolve(ready.layout, stored, scratch);
         if flush_skip && self.skip_pending > 0 {
             ready
                 .skip_entries(
@@ -826,64 +869,53 @@ impl ActivePage {
     ) -> Result<Result<(u32, u32, bool), Stopped>, ReadError> {
         debug_assert!(plan.repeated());
         debug_assert!(self.entry_count_left > 0);
-        match (
+        let (entries, row_starts, hit_budget) = if let (
+            PageState::Pending | PageState::V2RepetitionOnly(_),
+            PageFormat::V2(sizes),
+            Some(rep_encoding),
+        ) = (
             self.state,
             self.pending.format,
             self.pending.repetition_levels,
         ) {
-            (PageState::Pending, PageFormat::V2(sizes), Some(rep_encoding)) => self
-                .skip_v2_repetition_only(
-                    None,
-                    bytes,
-                    sizes.repetition_levels_size,
-                    rep_encoding,
-                    plan,
-                    row_start_budget,
-                ),
-            (
-                PageState::V2RepetitionOnly(rep_levels),
-                PageFormat::V2(sizes),
-                Some(rep_encoding),
-            ) => self.skip_v2_repetition_only(
-                Some(rep_levels),
+            let existing = match self.state {
+                PageState::V2RepetitionOnly(rep_levels) => Some(rep_levels),
+                PageState::Pending | PageState::Ready(_) => None,
+            };
+            match self.skip_v2_repetition_only(
+                existing,
                 bytes,
                 sizes.repetition_levels_size,
                 rep_encoding,
                 plan,
                 row_start_budget,
-            ),
-            _ => {
-                let page_offset = self.pending.body.page_offset;
-                let entry_count_left = self.entry_count_left;
-                // V2 pages already verified entry 0 starts a row in `PendingPage::frame`.
-                let must_check_row_start =
-                    must_start_row && !(self.is_v2() && self.entry_count_left == self.entry_count);
-                let (ready, body, _) = match self.resolve_body(bytes, plan, buffers, false)? {
-                    Ok(resolved) => resolved,
-                    Err(stop) => return Ok(Err(stop)),
-                };
-                if must_check_row_start
-                    && !ready
-                        .repetition_levels
-                        .next_level_is_zero(body.repetition_levels, plan.repetition_level_max)
-                        .map_err(|source| ReadError::page(page_offset, source))?
-                {
-                    return Err(ReadError::page(page_offset, PageReadError::LevelsInvalid));
-                }
-                let (entries, row_starts, hit_budget) = ready
-                    .repetition_levels
-                    .skip_rows(
-                        body.repetition_levels,
-                        plan.repetition_level_max,
-                        entry_count_left,
-                        row_start_budget,
-                    )
-                    .map_err(|source| ReadError::page(page_offset, source))?;
-                self.entry_count_left -= entries;
-                self.skip_pending += entries;
-                Ok(Ok((entries, row_starts, hit_budget)))
+            )? {
+                Ok(res) => res,
+                Err(stop) => return Ok(Err(stop)),
             }
-        }
+        } else {
+            let page_offset = self.pending.body.page_offset;
+            let entry_count_left = self.entry_count_left;
+            // V2 pages already verified entry 0 starts a row in `PendingPage::frame`.
+            let must_check_row_start =
+                must_start_row && !(self.is_v2() && self.entry_count_left == self.entry_count);
+            let (ready, body, _) = match self.resolve_body(bytes, plan, buffers, false)? {
+                Ok(resolved) => resolved,
+                Err(stop) => return Ok(Err(stop)),
+            };
+            skip_repetition_rows(
+                &mut ready.repetition_levels,
+                body.repetition_levels,
+                plan.repetition_level_max,
+                entry_count_left,
+                row_start_budget,
+                must_check_row_start,
+                page_offset,
+            )?
+        };
+        self.entry_count_left -= entries;
+        self.skip_pending += entries;
+        Ok(Ok((entries, row_starts, hit_budget)))
     }
 
     /// Walks only the uncompressed repetition levels of an unprepared V2 repeated page
@@ -906,37 +938,213 @@ impl ActivePage {
             }));
         };
         let page_offset = self.pending.body.page_offset;
-        let at_page = |source| ReadError::page(page_offset, source);
         let mut rep_levels = if let Some(repetition) = existing {
             repetition
         } else {
-            let repetition = RepetitionLevels::new(
+            RepetitionLevels::new(
                 rep_bytes,
                 rep_encoding,
                 plan.repetition_level_max,
                 self.entry_count,
             )
-            .map_err(at_page)?;
-            if !repetition
-                .next_level_is_zero(rep_bytes, plan.repetition_level_max)
-                .map_err(at_page)?
-            {
-                return Err(at_page(PageReadError::LevelsInvalid));
-            }
-            repetition
+            .map_err(|source| ReadError::page(page_offset, source))?
         };
-        let (entries, row_starts, hit_budget) = rep_levels
-            .skip_rows(
-                rep_bytes,
-                plan.repetition_level_max,
-                self.entry_count_left,
-                row_start_budget,
-            )
-            .map_err(at_page)?;
+        let result = skip_repetition_rows(
+            &mut rep_levels,
+            rep_bytes,
+            plan.repetition_level_max,
+            self.entry_count_left,
+            row_start_budget,
+            existing.is_none(),
+            page_offset,
+        )?;
         self.state = PageState::V2RepetitionOnly(rep_levels);
-        self.entry_count_left -= entries;
-        self.skip_pending += entries;
-        Ok(Ok((entries, row_starts, hit_budget)))
+        Ok(Ok(result))
+    }
+}
+
+/// Checks `next_level_is_zero` when `must_check_row_start` is set, then skips up to
+/// `row_start_budget` row starts in `rep_levels`.
+fn skip_repetition_rows(
+    rep_levels: &mut RepetitionLevels,
+    rep_bytes: &[u8],
+    repetition_level_max: u8,
+    entry_count_left: u32,
+    row_start_budget: u32,
+    must_check_row_start: bool,
+    page_offset: u64,
+) -> Result<(u32, u32, bool), ReadError> {
+    let at_page = |source| ReadError::page(page_offset, source);
+    if must_check_row_start
+        && !rep_levels
+            .next_level_is_zero(rep_bytes, repetition_level_max)
+            .map_err(at_page)?
+    {
+        return Err(at_page(PageReadError::LevelsInvalid));
+    }
+    rep_levels
+        .skip_rows(
+            rep_bytes,
+            repetition_level_max,
+            entry_count_left,
+            row_start_budget,
+        )
+        .map_err(at_page)
+}
+
+/// Where a prepared dictionary page's body lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DictionaryBodyState {
+    /// Body not yet fetched, checksummed, or decompressed.
+    Pending,
+    /// Uncompressed body read straight from the caller's stored bytes.
+    Stored,
+    /// Compressed body decompressed into `ColumnReader`'s `scratch[..uncompressed_size]`.
+    Scratch,
+}
+
+/// A dictionary page whose header has been read and validated: always a V1 PLAIN page
+/// with no levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::column) struct PendingDictionary {
+    body: StoredBody,
+    uncompressed_size: u32,
+    entry_count: u32,
+    entries_left: u32,
+    cursor: PlainCursor,
+    codec: Option<Codec>,
+    state: DictionaryBodyState,
+}
+
+const _: () = assert!(size_of::<PendingDictionary>() <= 64);
+
+impl PendingDictionary {
+    /// A dictionary page of `entry_count` entries, none read yet.
+    pub(super) const fn new(
+        body: StoredBody,
+        uncompressed_size: u32,
+        codec: Option<Codec>,
+        entry_count: u32,
+    ) -> Self {
+        let state = if codec.is_none() && body.crc.is_none() {
+            DictionaryBodyState::Stored
+        } else {
+            DictionaryBodyState::Pending
+        };
+        Self {
+            body,
+            uncompressed_size,
+            entry_count,
+            entries_left: entry_count,
+            cursor: PlainCursor::new(),
+            codec,
+            state,
+        }
+    }
+
+    /// Total entries in the dictionary page.
+    pub(super) const fn entry_count(&self) -> u32 {
+        self.entry_count
+    }
+
+    /// Entries not yet read out by `read_dictionary`.
+    pub(super) const fn entries_left(&self) -> u32 {
+        self.entries_left
+    }
+
+    /// Ensures the dictionary body is fetched, CRC-verified, and (if compressed)
+    /// decompressed into `scratch`, and returns the uncompressed values slice.
+    /// Returns `Ok(Err(stop))` when `bytes` does not hold the body.
+    fn resolve_values<'a>(
+        &mut self,
+        bytes: ChunkBytes<'a>,
+        codecs: &mut Codecs,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Result<&'a [u8], Stopped>, ReadError> {
+        match self.state {
+            DictionaryBodyState::Pending => {
+                let Some(body) = self.body.fetch_and_verify(bytes)? else {
+                    return Ok(Err(self.body.missing_bytes()));
+                };
+                if let Some(codec) = self.codec {
+                    let target = ensure_scratch(scratch, self.uncompressed_size as usize);
+                    decompress_section(codecs, codec, body, target)
+                        .map_err(|source| ReadError::page(self.body.page_offset, source))?;
+                    self.state = DictionaryBodyState::Scratch;
+                    Ok(Ok(&scratch[..self.uncompressed_size as usize]))
+                } else {
+                    self.state = DictionaryBodyState::Stored;
+                    Ok(Ok(body))
+                }
+            }
+            DictionaryBodyState::Stored => match self.body.fetch(bytes) {
+                Some(stored) => Ok(Ok(stored)),
+                None => Ok(Err(self.body.missing_bytes())),
+            },
+            DictionaryBodyState::Scratch => Ok(Ok(&scratch[..self.uncompressed_size as usize])),
+        }
+    }
+
+    /// Decodes up to `target.slot_count` entries (`1..=entries_left`) of this dictionary
+    /// page into `target`, streaming `BYTE_ARRAY` entries across `OutputFull` pauses.
+    pub(super) fn read(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+        target: ValuesTarget<'_>,
+    ) -> Result<Result<Step, Stopped>, ReadError> {
+        let slot_count = target.slot_count;
+        debug_assert!(slot_count > 0);
+        debug_assert!(slot_count <= self.entries_left);
+        // Fixed-width compressed dictionary taken whole: decompress straight into `target`
+        // without touching `scratch`.
+        if matches!(self.state, DictionaryBodyState::Pending)
+            && slot_count == self.entry_count
+            && matches!(plan.values_decode, ValuesDecode::Fixed(_))
+            && let Some(codec) = self.codec
+        {
+            let Some(body) = self.body.fetch_and_verify(bytes)? else {
+                return Ok(Err(self.body.missing_bytes()));
+            };
+            decompress_section(buffers.codecs, codec, body, target.values)
+                .map_err(|source| ReadError::page(self.body.page_offset, source))?;
+            self.entries_left = 0;
+            return Ok(Ok(Step::whole(slot_count, slot_count, target.values.len())));
+        }
+        let page_offset = self.body.page_offset;
+        let ReaderBuffers {
+            codecs,
+            scratch,
+            values: values_buffers,
+        } = buffers;
+        let values = match self.resolve_values(bytes, codecs, scratch)? {
+            Ok(values) => values,
+            Err(stop) => return Ok(Err(stop)),
+        };
+        let page = PageEntries {
+            count: self.entry_count,
+            left: self.entries_left,
+            all_valid_page: true,
+        };
+        let step = self
+            .cursor
+            .decode_step(
+                values,
+                plan.values_decode,
+                SlotValidity::AllValid,
+                target,
+                page,
+                values_buffers.dense_staging,
+            )
+            .map_err(|source| ReadError::page(page_offset, source))?;
+        if step.slots == self.entries_left {
+            self.cursor
+                .check_page_end(plan.stored_form, values, self.entry_count)
+                .map_err(|source| ReadError::page(page_offset, source))?;
+        }
+        self.entries_left -= step.slots;
+        Ok(Ok(step))
     }
 
     /// Reads this dictionary page into `dictionary`, as the required PLAIN page it is.
@@ -947,17 +1155,19 @@ impl ActivePage {
     ///
     /// Returns `Ok(Some(stop))` if `bytes` does not hold the page's body. The storage holds
     /// every entry, so the read never stops for room. A compressed page decompresses
-    /// through the scratch, which no page is using: a page is prepared only by a read, and
-    /// a read loads the dictionary before preparing any dictionary-encoded data page.
+    /// through the scratch, which no page is using: a page is prepared only by a read or
+    /// V1 skip, and both load the dictionary before preparing any dictionary-encoded page.
     pub(super) fn load_dictionary(
         mut self,
         dictionary: &mut DictionaryBuffer,
         bytes: ChunkBytes<'_>,
         plan: ChunkPlan,
         buffers: &mut ReaderBuffers<'_>,
+        page_size_max: u32,
     ) -> Result<Option<Stopped>, ReadError> {
         let entry_count = self.entry_count;
-        let page_offset = self.pending.body.page_offset;
+        let page_offset = self.body.page_offset;
+        let dict_size_max = dictionary_size_max(page_size_max);
         let value_size = match plan.values_layout() {
             ValuesLayout::Fixed { value_size } => value_size,
             ValuesLayout::Variable => {
@@ -969,16 +1179,16 @@ impl ActivePage {
                 };
                 if entry_count == 0 {
                     dictionary
-                        .load_byte_arrays(&[], 0, validate_utf8)
+                        .load_byte_arrays(&[], 0, validate_utf8, dict_size_max)
                         .map_err(|source| ReadError::page(page_offset, source))?;
                     return Ok(None);
                 }
-                let (_ready, body, _) = match self.resolve_body(bytes, plan, buffers, false)? {
-                    Ok(resolved) => resolved,
+                let values = match self.resolve_values(bytes, buffers.codecs, buffers.scratch)? {
+                    Ok(values) => values,
                     Err(stop) => return Ok(Some(stop)),
                 };
                 dictionary
-                    .load_byte_arrays(body.values, entry_count, validate_utf8)
+                    .load_byte_arrays(values, entry_count, validate_utf8, dict_size_max)
                     .map_err(|source| ReadError::page(page_offset, source))?;
                 return Ok(None);
             }
@@ -999,13 +1209,15 @@ impl ActivePage {
                 // stored in 1 byte), and a compressed page's stored bytes say nothing of
                 // how many entries it holds. The page is prepared first, so the entries
                 // are allocated only for bytes that were really decompressed.
-                ValuesDecode::Converted(_) => self.prepare(bytes, plan, buffers)?,
+                ValuesDecode::Converted(_) => self
+                    .resolve_values(bytes, buffers.codecs, buffers.scratch)?
+                    .err(),
                 // Entries as wide as they are stored take no more than the page's
                 // decompressed size, which the scratch is sized by too.
                 ValuesDecode::Fixed(_) | ValuesDecode::Bits | ValuesDecode::ByteArray { .. } => {
-                    match self.pending.body.fetch(bytes) {
+                    match self.body.fetch(bytes) {
                         Some(_) => None,
-                        None => Some(self.pending.body.missing_bytes()),
+                        None => Some(self.body.missing_bytes()),
                     }
                 }
             };
@@ -1013,55 +1225,60 @@ impl ActivePage {
                 return Ok(Some(stop));
             }
         }
-        let values = dictionary.prepare_fixed(entry_count, value_size);
-        if entry_count > 0 {
-            let target = StepTarget {
-                levels: LevelsTarget::empty(),
-                values: ValuesTarget {
+        let outcome = dictionary
+            .load_fixed(entry_count, value_size, dict_size_max, |values| {
+                if entry_count == 0 {
+                    return Ok(());
+                }
+                let target = ValuesTarget {
                     values,
                     offsets: &mut [],
                     bit_offset: 0,
                     base_offset: 0,
                     slot_count: entry_count,
-                },
-            };
-            let step = match self.read(bytes, plan, buffers, target)? {
-                Ok(step) => step,
-                Err(stop) => return Ok(Some(stop)),
-            };
-            debug_assert_eq!(step.slots, entry_count);
-            debug_assert!(step.output_full_needed.is_none());
+                };
+                match self.read(bytes, plan, buffers, target) {
+                    Ok(Ok(step)) => {
+                        debug_assert_eq!(step.slots, entry_count);
+                        debug_assert!(step.output_full_needed.is_none());
+                        Ok(())
+                    }
+                    Ok(Err(stop)) => Err(Ok(stop)),
+                    Err(error) => Err(Err(error)),
+                }
+            })
+            .map_err(|source| ReadError::page(page_offset, source))?;
+        match outcome {
+            Ok(()) => Ok(None),
+            Err(Ok(stop)) => Ok(Some(stop)),
+            Err(Err(error)) => Err(error),
         }
-        dictionary.finish_fixed(entry_count);
-        Ok(None)
     }
 }
 
 /// Lifecycle state of the chunk's dictionary page on [`ColumnReader`](super::ColumnReader).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "ActivePage is 208 bytes on the reader, held once per chunk"
-)]
 pub(super) enum DictionaryState {
     /// No dictionary page has been seen in this chunk yet.
     #[default]
     None,
-    /// The dictionary page's header was read: a read loads the page before it prepares a
-    /// data page, and `read_dictionary` reads its entries out, as a required PLAIN page,
-    /// across calls.
-    Pending(ActivePage),
+    /// The dictionary page's header was read: a read or V1 repeated skip loads the page
+    /// before preparing a data page, and `read_dictionary` reads its entries out across
+    /// calls.
+    Pending(PendingDictionary),
     /// The dictionary is loaded into `ColumnReader::storage.dictionary`, or in
     /// dictionary-codes mode was read out by `read_dictionary`.
     Ready { entry_count: u32 },
 }
+
+const _: () = assert!(size_of::<DictionaryState>() <= 64);
 
 impl DictionaryState {
     /// Number of entries in the chunk's dictionary once its header has been read.
     pub(super) const fn entry_count(self) -> Option<u32> {
         match self {
             Self::None => None,
-            Self::Pending(page) => Some(page.entry_count()),
+            Self::Pending(dict) => Some(dict.entry_count()),
             Self::Ready { entry_count } => Some(entry_count),
         }
     }
@@ -1257,5 +1474,48 @@ mod tests {
                 output_full_needed: Some(8),
             }
         );
+    }
+
+    #[test]
+    fn active_page_new_does_not_treat_v2_with_level_bytes_as_stored_values() {
+        let base = PendingPage {
+            body: StoredBody {
+                page_offset: 0,
+                offset: 0,
+                size: 18,
+                crc: None,
+            },
+            uncompressed_size: 18,
+            codec: None,
+            encoding: PageEncoding::Plain,
+            format: PageFormat::V2(V2LevelsSizes {
+                repetition_levels_size: 2,
+                definition_levels_size: 0,
+            }),
+            definition_levels: None,
+            repetition_levels: None,
+        };
+        let with_v2_levels = ActivePage::new(4, 4, base);
+        assert!(matches!(with_v2_levels.state, PageState::Pending));
+
+        let without_v2_levels = ActivePage::new(
+            4,
+            4,
+            PendingPage {
+                format: PageFormat::V2(V2LevelsSizes::default()),
+                ..base
+            },
+        );
+        assert!(matches!(without_v2_levels.state, PageState::Ready(_)));
+
+        let v1 = ActivePage::new(
+            4,
+            0,
+            PendingPage {
+                format: PageFormat::V1,
+                ..base
+            },
+        );
+        assert!(matches!(v1.state, PageState::Ready(_)));
     }
 }

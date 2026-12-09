@@ -54,6 +54,10 @@ impl DeltaValueType {
 /// Holds no per-block arrays: a miniblock's bit width is read from the stream as the
 /// miniblock is reached, and the number of miniblocks in a block, which the format does
 /// not bound, costs nothing but the bytes of their widths.
+///
+/// After any decoding or skipping method returns `Err`, the decoder's state is
+/// unspecified; callers that need to retry or inspect partial progress must copy it
+/// beforehand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeltaDecoder {
     /// Byte offset of the next group of packed deltas to read (the start of a group a read
@@ -286,6 +290,10 @@ impl DeltaDecoder {
     /// Decodes the next values of `input` into `dst`, as many as it holds of 4- or 8-byte
     /// little-endian values (the stream's value type).
     ///
+    /// # Panics
+    ///
+    /// Panics if `dst.len()` is not a multiple of [`DeltaValueType::value_size`].
+    ///
     /// # Errors
     ///
     /// Returns [`DeltaError`] if the stream holds fewer values than asked for, is
@@ -294,12 +302,12 @@ impl DeltaDecoder {
         match self.value_type {
             DeltaValueType::Int32 => {
                 let (values, rest) = dst.as_chunks_mut::<4>();
-                debug_assert_eq!(rest.len(), 0);
+                assert_eq!(rest.len(), 0);
                 self.decode_typed::<u32>(input, values)
             }
             DeltaValueType::Int64 => {
                 let (values, rest) = dst.as_chunks_mut::<8>();
-                debug_assert_eq!(rest.len(), 0);
+                assert_eq!(rest.len(), 0);
                 self.decode_typed::<u64>(input, values)
             }
         }
@@ -471,9 +479,15 @@ impl DeltaDecoder {
                 offset = 0;
             }
             // At most the input's length, a `u32` (`Self::new`).
-            self.position = u32::try_from(position).unwrap_or(u32::MAX);
+            self.position = u32::try_from(position)
+                .ok()
+                .ok_or(DeltaError::HeaderOverflow)?;
         }
-        self.miniblock_value_count_left -= u32::try_from(count).unwrap_or(0);
+        let count_u32 = u32::try_from(count)
+            .ok()
+            .ok_or(DeltaError::HeaderOverflow)?;
+        debug_assert!(count_u32 <= self.miniblock_value_count_left);
+        self.miniblock_value_count_left -= count_u32;
         self.last_value = last.to_bits();
         Ok(())
     }
@@ -1501,5 +1515,23 @@ mod tests {
             decoder.end_offset(&out_of_range),
             Err(DeltaError::ValueOverflow)
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn decode_int32_panics_on_misaligned_dst() {
+        let encoded = DeltaStream::of_values(&[1, 2], DeltaValueType::Int32).encode();
+        let mut decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int32).unwrap();
+        let mut misaligned = [0_u8; 5];
+        let _ = decoder.decode(&encoded, &mut misaligned);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn decode_int64_panics_on_misaligned_dst() {
+        let encoded = DeltaStream::of_values(&[1, 2], DeltaValueType::Int64).encode();
+        let mut decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int64).unwrap();
+        let mut misaligned = [0_u8; 9];
+        let _ = decoder.decode(&encoded, &mut misaligned);
     }
 }

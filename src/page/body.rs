@@ -78,6 +78,13 @@ impl PageLayout {
     pub(crate) fn values(self, buf: &[u8]) -> &[u8] {
         &buf[self.values_start as usize..self.values_end as usize]
     }
+
+    /// Slices the values out of `buf` when `buf` holds only the values section starting
+    /// at offset 0 (a compressed V2 page whose levels stay in the stored body).
+    #[inline]
+    pub(crate) fn values_unshifted(self, buf: &[u8]) -> &[u8] {
+        &buf[..self.values_size() as usize]
+    }
 }
 
 /// Checks a page's stored bytes against the IEEE CRC-32 checksum recorded in its header.
@@ -162,7 +169,7 @@ pub(crate) fn frame_v1_body(
 ) -> Result<PageLayout, PageError> {
     let Ok(body_size) = u32::try_from(body.len()) else {
         return Err(PageError::PageTooLarge {
-            size: u32::MAX,
+            size: body.len() as u64,
             limit: u32::MAX,
         });
     };
@@ -232,14 +239,71 @@ pub(crate) struct V2LevelsSizes {
 /// Frames a V2 page of `uncompressed_size` bytes whose levels take `levels_sizes`: its
 /// repetition levels, then its definition levels, then its values.
 ///
-/// The caller found both level sections to fit the page when it parsed the header.
-pub(crate) fn frame_v2_body(levels_sizes: V2LevelsSizes, uncompressed_size: u32) -> PageLayout {
+/// # Errors
+///
+/// Returns [`PageError::LevelsTruncated`] if `levels_sizes` exceed `uncompressed_size`.
+pub(crate) fn frame_v2_body(
+    levels_sizes: V2LevelsSizes,
+    uncompressed_size: u32,
+) -> Result<PageLayout, PageError> {
     let repetition_levels_end = levels_sizes.repetition_levels_size;
-    let values_start = repetition_levels_end + levels_sizes.definition_levels_size;
-    debug_assert!(values_start <= uncompressed_size);
-    PageLayout::new(
+    let needed = u64::from(repetition_levels_end) + u64::from(levels_sizes.definition_levels_size);
+    let Some(values_start) = repetition_levels_end
+        .checked_add(levels_sizes.definition_levels_size)
+        .filter(|&end| end <= uncompressed_size)
+    else {
+        return Err(PageError::LevelsTruncated {
+            needed,
+            found: uncompressed_size,
+        });
+    };
+    Ok(PageLayout::new(
         0..repetition_levels_end,
         repetition_levels_end..values_start,
         values_start..uncompressed_size,
-    )
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_v2_body_rejects_levels_exceeding_uncompressed_size_or_overflowing() {
+        assert_eq!(
+            frame_v2_body(
+                V2LevelsSizes {
+                    repetition_levels_size: 6,
+                    definition_levels_size: 5,
+                },
+                10,
+            ),
+            Err(PageError::LevelsTruncated {
+                needed: 11,
+                found: 10,
+            })
+        );
+        assert_eq!(
+            frame_v2_body(
+                V2LevelsSizes {
+                    repetition_levels_size: u32::MAX,
+                    definition_levels_size: 1,
+                },
+                u32::MAX,
+            ),
+            Err(PageError::LevelsTruncated {
+                needed: u64::from(u32::MAX) + 1,
+                found: u32::MAX,
+            })
+        );
+        let layout = frame_v2_body(
+            V2LevelsSizes {
+                repetition_levels_size: 2,
+                definition_levels_size: 3,
+            },
+            10,
+        )
+        .unwrap();
+        assert_eq!(layout.values_size(), 5);
+    }
 }

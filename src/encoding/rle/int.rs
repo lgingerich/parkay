@@ -1,7 +1,7 @@
 //! The general `0..=32`-bit front end: dictionary indices (`RLE_DICTIONARY` /
 //! `PLAIN_DICTIONARY`).
 
-use super::core::{HybridCore, RunKind};
+use super::core::{RunHeader, RunKind, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
 use crate::primitives::{unpack_group_padded, unpack_groups_u32};
 
@@ -28,12 +28,28 @@ pub(crate) enum RleChunk {
 /// group (48 bytes, `Copy`), so callers store it directly and rewind with a copy when a
 /// variable-width output buffer fills mid-page.
 ///
-/// The core's `offset` counts the group's values still buffered. They are always the
-/// last `offset` lanes of `group_buf`: a group cut short by the end of the stream is
+/// `buffered_count` counts the partial group's unread values. They are always the last
+/// `buffered_count` lanes of `group_buf`: a group cut short by the end of the stream is
 /// unpacked into the high lanes, so its first value is not at lane 0.
+///
+/// After any decoding or skipping method returns `Err`, the decoder's state is
+/// unspecified; callers that need to retry or inspect partial progress must copy it
+/// beforehand.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IntRleDecoder {
-    core: HybridCore<u32>,
+    /// Byte position in the stream: the next run header in a repeated run, and in a
+    /// bit-packed run the start of the next unread group.
+    pos: u32,
+    /// Values left in the current run.
+    run_remaining: u32,
+    /// The value of a repeated run.
+    run_value: u32,
+    /// Unread values (`0..8`) buffered in the high lanes of `group_buf`.
+    buffered_count: u8,
+    /// Bits per value (`0..=32`).
+    bit_width: u8,
+    /// Kind of the current run.
+    kind: RunKind,
     /// Values of the most recently unpacked partial group.
     group_buf: [u32; 8],
 }
@@ -52,9 +68,28 @@ impl IntRleDecoder {
             return Err(RleError::InvalidBitWidth { bit_width });
         }
         Ok(Self {
-            core: HybridCore::new(bit_width),
-            group_buf: [0; 8],
+            bit_width,
+            ..Self::default()
         })
+    }
+
+    /// Reads run headers until a run with values left.
+    #[inline]
+    fn load_next_run(&mut self, input: &[u8]) -> Result<(), RleError> {
+        debug_assert_eq!(self.run_remaining, 0);
+        debug_assert_eq!(self.buffered_count, 0);
+        match next_non_empty_run::<u32>(input, &mut self.pos, self.bit_width)? {
+            RunHeader::Repeated { value, count } => {
+                self.kind = RunKind::Repeated;
+                self.run_value = value;
+                self.run_remaining = count;
+            }
+            RunHeader::BitPacked { count } => {
+                self.kind = RunKind::BitPacked;
+                self.run_remaining = count;
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` when every `bit_width`-bit unsigned integer is strictly less than
@@ -62,12 +97,12 @@ impl IntRleDecoder {
     /// per-value checks.
     #[must_use]
     const fn values_bounded_by_bit_width(&self, max_exclusive: u32) -> bool {
-        self.core.bit_width < 32 && (1_u64 << self.core.bit_width) <= (max_exclusive as u64)
+        self.bit_width < 32 && (1_u64 << self.bit_width) <= (max_exclusive as u64)
     }
 
     /// The buffered values of the current partial group still to be read.
     fn buffered(&self) -> &[u32] {
-        &self.group_buf[8 - usize::from(self.core.offset)..]
+        &self.group_buf[8 - usize::from(self.buffered_count)..]
     }
 
     /// The bytes at `pos` of the bit-packed groups holding the next `value_count`
@@ -81,16 +116,12 @@ impl IntRleDecoder {
         input: &'a [u8],
         value_count: u32,
     ) -> Result<(&'a [u8], u32), RleError> {
-        let bit_width = u64::from(self.core.bit_width);
+        let bit_width = u64::from(self.bit_width);
         let group_size = u64::from(value_count.div_ceil(8)) * bit_width;
         let needed_size = (u64::from(value_count) * bit_width).div_ceil(8);
-        let Some(available) = input.get(self.core.pos as usize..) else {
-            return Err(RleError::UnexpectedEof);
-        };
+        let _ = checked_span(input, self.pos, needed_size)?;
+        let available = &input[self.pos as usize..];
         let size = group_size.min(available.len() as u64);
-        if size < needed_size {
-            return Err(RleError::UnexpectedEof);
-        }
         let Ok(size_u32) = u32::try_from(size) else {
             return Err(RleError::HeaderOverflow);
         };
@@ -106,14 +137,14 @@ impl IntRleDecoder {
     /// only the values its bytes fully hold are kept, so asking for more is an error
     /// rather than a padding zero.
     fn unpack_tail_group(&mut self, packed: &[u8], consumed: u8) -> &[u32] {
-        let group_size = usize::from(self.core.bit_width);
+        let group_size = usize::from(self.bit_width);
         if packed.len() == group_size {
-            unpack_groups_u32(packed, &mut self.group_buf, self.core.bit_width);
-            self.core.offset = 8 - consumed;
+            unpack_groups_u32(packed, &mut self.group_buf, self.bit_width);
+            self.buffered_count = 8 - consumed;
             return &self.group_buf[..usize::from(consumed)];
         }
         debug_assert!(packed.len() < group_size);
-        let group: [u32; 8] = unpack_group_padded(packed, self.core.bit_width);
+        let group: [u32; 8] = unpack_group_padded(packed, self.bit_width);
         // `packed.len() < group_size` makes this less than 8. Runs once, for a truncated
         // final group.
         let Ok(group_len) = u8::try_from(packed.len() * 8 / group_size) else {
@@ -123,7 +154,7 @@ impl IntRleDecoder {
         let group_len_index = usize::from(group_len);
         let start = 8 - group_len_index;
         self.group_buf[start..].copy_from_slice(&group[..group_len_index]);
-        self.core.offset = group_len - consumed;
+        self.buffered_count = group_len - consumed;
         &self.group_buf[start..start + usize::from(consumed)]
     }
 
@@ -141,13 +172,13 @@ impl IntRleDecoder {
         let total_groups = full_groups + u32::from(tail > 0);
         let (packed, byte_len) = self.bit_packed_bytes(input, take)?;
         let full_values = full_groups as usize * 8;
-        let full_bytes = full_groups as usize * usize::from(self.core.bit_width);
+        let full_bytes = full_groups as usize * usize::from(self.bit_width);
         if let Some(buf) = dst {
             if full_groups > 0 {
                 unpack_groups_u32(
                     &packed[..full_bytes],
                     &mut buf[..full_values],
-                    self.core.bit_width,
+                    self.bit_width,
                 );
             }
             if tail > 0 {
@@ -157,12 +188,8 @@ impl IntRleDecoder {
         } else if tail > 0 {
             self.unpack_tail_group(&packed[full_bytes..], tail);
         }
-        self.core.pos = self
-            .core
-            .pos
-            .checked_add(byte_len)
-            .ok_or(RleError::HeaderOverflow)?;
-        self.core.run_remaining -= total_groups * 8;
+        advance_pos(&mut self.pos, u64::from(byte_len))?;
+        self.run_remaining -= total_groups * 8;
         Ok(())
     }
 
@@ -192,7 +219,7 @@ impl IntRleDecoder {
 
         // For `bit_width == 0`, an empty payload represents an unlimited stream of zeros
         // (e.g. a 1-entry dictionary where Parquet writes only the 1-byte `bit_width = 0`).
-        if self.core.bit_width == 0 && input.is_empty() {
+        if self.bit_width == 0 && input.is_empty() {
             if max_exclusive == 0 {
                 return Err(RleError::ValueOutOfRange { value: 0, max: 0 });
             }
@@ -205,42 +232,42 @@ impl IntRleDecoder {
         // Drain leftover values from an already-unpacked partial 8-value group first.
         let buffered = self.buffered();
         if !buffered.is_empty() {
-            // At most `offset`, a partial group's buffered values (fewer than 8); a count
-            // past a `u8` takes all of them.
+            // At most `buffered_count`, a partial group's buffered values (fewer than 8);
+            // a count past a `u8` takes all of them.
             let take = u8::try_from(unpack_count_max)
-                .map_or(self.core.offset, |count| count.min(self.core.offset));
+                .map_or(self.buffered_count, |count| count.min(self.buffered_count));
             let take_index = usize::from(take);
             buf[..take_index].copy_from_slice(&buffered[..take_index]);
             if !self.values_bounded_by_bit_width(max_exclusive) {
                 validate_indices(&buf[..take_index], max_exclusive)?;
             }
-            self.core.offset -= take;
+            self.buffered_count -= take;
             return Ok(RleChunk::Values {
                 count: u32::from(take),
             });
         }
 
-        if self.core.run_remaining == 0 {
-            self.core.next_non_empty_run(input)?;
+        if self.run_remaining == 0 {
+            self.load_next_run(input)?;
         }
 
-        match self.core.kind {
+        match self.kind {
             RunKind::Repeated => {
-                if self.core.run_value >= max_exclusive {
+                if self.run_value >= max_exclusive {
                     return Err(RleError::ValueOutOfRange {
-                        value: self.core.run_value,
+                        value: self.run_value,
                         max: max_exclusive.saturating_sub(1),
                     });
                 }
-                let take = max_count.min(self.core.run_remaining);
-                self.core.run_remaining -= take;
+                let take = max_count.min(self.run_remaining);
+                self.run_remaining -= take;
                 Ok(RleChunk::Repeated {
-                    value: self.core.run_value,
+                    value: self.run_value,
                     count: take,
                 })
             }
             RunKind::BitPacked => {
-                let take = unpack_count_max.min(self.core.run_remaining);
+                let take = unpack_count_max.min(self.run_remaining);
                 let take_index = take as usize;
                 self.step_bit_packed(input, take, Some(&mut buf[..take_index]))?;
                 if !self.values_bounded_by_bit_width(max_exclusive) {
@@ -258,26 +285,26 @@ impl IntRleDecoder {
     ///
     /// Returns [`RleError`] if `input` is truncated or overflows a run header.
     pub(crate) fn skip(&mut self, input: &[u8], count: u32) -> Result<(), RleError> {
-        if count == 0 || (self.core.bit_width == 0 && input.is_empty()) {
+        if count == 0 || (self.bit_width == 0 && input.is_empty()) {
             return Ok(());
         }
         let mut remaining = count;
         while remaining > 0 {
-            let buffered = self.core.offset;
+            let buffered = self.buffered_count;
             if buffered > 0 {
                 // A `remaining` past a `u8` takes every buffered value.
                 let take = u8::try_from(remaining).map_or(buffered, |left| left.min(buffered));
-                self.core.offset -= take;
+                self.buffered_count -= take;
                 remaining -= u32::from(take);
                 continue;
             }
-            if self.core.run_remaining == 0 {
-                self.core.next_non_empty_run(input)?;
+            if self.run_remaining == 0 {
+                self.load_next_run(input)?;
             }
-            let take = remaining.min(self.core.run_remaining);
-            match self.core.kind {
+            let take = remaining.min(self.run_remaining);
+            match self.kind {
                 RunKind::Repeated => {
-                    self.core.run_remaining -= take;
+                    self.run_remaining -= take;
                 }
                 RunKind::BitPacked => {
                     self.step_bit_packed(input, take, None)?;
@@ -309,4 +336,43 @@ fn validate_indices(values: &[u32], max_exclusive: u32) -> Result<(), RleError> 
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn int_rle_tracks_buffered_count_across_partial_reads_and_skips() {
+        assert_eq!(size_of::<IntRleDecoder>(), 48);
+        // Bit-packed run of 1 group (8 values) of 4-bit values [0..8], then repeated 3x 9.
+        let stream = [
+            (1 << 1) | 1, // bit-packed: 1 group = 8 values
+            0x10,
+            0x32,
+            0x54,
+            0x76,
+            3 << 1, // repeated: 3 copies
+            9,
+        ];
+        let mut decoder = IntRleDecoder::new(4).unwrap();
+        let mut buf = [0_u32; 8];
+
+        assert_eq!(decoder.buffered_count, 0);
+        let first = decoder.decode_next_run(&stream, &mut buf, 3, 16).unwrap();
+        assert_eq!(first, RleChunk::Values { count: 3 });
+        assert_eq!(&buf[..3], &[0, 1, 2]);
+        assert_eq!(decoder.buffered_count, 5);
+
+        decoder.skip(&stream, 2).unwrap();
+        assert_eq!(decoder.buffered_count, 3);
+
+        let second = decoder.decode_next_run(&stream, &mut buf, 8, 16).unwrap();
+        assert_eq!(second, RleChunk::Values { count: 3 });
+        assert_eq!(&buf[..3], &[5, 6, 7]);
+        assert_eq!(decoder.buffered_count, 0);
+
+        let third = decoder.decode_next_run(&stream, &mut buf, 8, 16).unwrap();
+        assert_eq!(third, RleChunk::Repeated { value: 9, count: 3 });
+    }
 }

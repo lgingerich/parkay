@@ -33,7 +33,7 @@ pub(super) struct NodeData {
 /// [`Metadata`](super::Metadata), because files in one dataset usually share one.
 /// [`open`](super::open) takes a schema from an earlier file and recognizes a footer
 /// that begins with the same bytes, without decoding the schema again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Schema {
     /// Every node's name, one after another, in the order of `nodes`.
     pub(super) names: String,
@@ -52,6 +52,14 @@ pub struct Schema {
     /// schema is reused across files.
     pub(super) depth_max: u8,
 }
+
+impl PartialEq for Schema {
+    fn eq(&self, other: &Self) -> bool {
+        self.names == other.names && self.nodes == other.nodes && self.leaves == other.leaves
+    }
+}
+
+impl Eq for Schema {}
 
 impl Schema {
     /// The number of nodes in the tree, including the root.
@@ -219,5 +227,60 @@ impl<'a> Node<'a> {
     #[must_use]
     pub fn repetition_level_max(&self) -> u8 {
         self.schema.data(self.index).repetition_level
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_schema(footer_prefix: Vec<u8>, version: i32) -> Schema {
+        Schema {
+            names: String::from("roota"),
+            nodes: vec![
+                NodeData {
+                    name_end: 4,
+                    parent: 0,
+                    child_count: 1,
+                    type_length: None,
+                    field_id: None,
+                    logical_type: None,
+                    physical_type: None,
+                    repetition: None,
+                    definition_level: 0,
+                    repetition_level: 0,
+                },
+                NodeData {
+                    name_end: 5,
+                    parent: 0,
+                    child_count: 0,
+                    type_length: None,
+                    field_id: None,
+                    logical_type: None,
+                    physical_type: Some(PhysicalType::Int32),
+                    repetition: Some(Repetition::Required),
+                    definition_level: 0,
+                    repetition_level: 0,
+                },
+            ],
+            leaves: vec![1],
+            footer_prefix,
+            version,
+            depth_max: 1,
+        }
+    }
+
+    #[test]
+    fn schema_equality_ignores_wire_prefix_and_version() {
+        let v1_cached = sample_schema(vec![0x15, 0x02], 1);
+        let v2_cached = sample_schema(vec![0x15, 0x04], 2);
+        let uncached = sample_schema(Vec::new(), 0);
+        assert_eq!(v1_cached, v2_cached);
+        assert_eq!(v1_cached, uncached);
+        assert_eq!(v2_cached, uncached);
+
+        let mut different_name = sample_schema(vec![0x15, 0x02], 1);
+        different_name.names = String::from("rootb");
+        assert_ne!(v1_cached, different_name);
     }
 }

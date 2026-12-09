@@ -9,7 +9,7 @@
 //! - `types.rs`: wire types ([`ElementType`], [`FieldType`], [`Field`]) and type codes.
 //! - `reader.rs` / `varint.rs`: [`CompactReader`], [`FieldCursor`], LEB128/zigzag decoding.
 //! - `skip.rs` / `marks.rs`: recursive structural skipping and template bit-marking.
-//! - `wire.rs`: shared struct-decoding helpers ([`Seen`], [`reader_offset`], checked reads).
+//! - `wire.rs`: shared struct-decoding helpers ([`Seen`], checked reads, `decode_struct!`).
 //! - `errors.rs`: [`ThriftError`] and [`VarintTarget`].
 //!
 //! Reference: Apache Thrift `doc/specs/thrift-compact-protocol.md`.
@@ -34,7 +34,7 @@ pub use reader::{CompactReader, FieldCursor};
 pub use types::ListHeader;
 pub use types::{ElementType, Field, FieldType};
 pub(crate) use wire::decode_struct;
-pub use wire::{Seen, read_enum, read_non_negative_i32, read_non_negative_i64, reader_offset};
+pub use wire::{Seen, read_enum, read_non_negative_i32, read_non_negative_i64};
 
 /// Maximum container nesting that [`CompactReader::skip`] descends into.
 ///

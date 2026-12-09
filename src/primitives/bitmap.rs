@@ -7,6 +7,9 @@
 //! unused high bits above the written range in the last touched byte when that byte is
 //! partial.
 
+/// Maximum bit count whose popcount is guaranteed to fit in a `u32`.
+const BIT_COUNT_MAX: usize = u32::MAX as usize;
+
 /// Bits read from `bytes`, from bit `bit_offset` on, least significant bit first.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Bits<'a> {
@@ -277,6 +280,10 @@ impl BitCursor {
     /// and spans within 8 bytes of the end of `src`, take the out-of-line streaming path.
     ///
     /// Inlined so the cursor stays in registers in the caller's run loop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `COUNT_ONES` is `true` and `bit_count > u32::MAX as usize`.
     #[inline]
     pub(crate) fn push_bits<const COUNT_ONES: bool>(
         &mut self,
@@ -289,6 +296,7 @@ impl BitCursor {
             return 0;
         }
         debug_assert!((src_bit_offset + bit_count).div_ceil(8) <= src.len());
+        debug_assert!(!COUNT_ONES || bit_count <= BIT_COUNT_MAX);
 
         let src_byte = src_bit_offset >> 3;
         let src_sub = src_bit_offset & 7;
@@ -322,6 +330,9 @@ impl BitCursor {
         mut src_bit_offset: usize,
         mut remaining: usize,
     ) -> u32 {
+        if COUNT_ONES {
+            assert!(remaining <= BIT_COUNT_MAX);
+        }
         let mut ones = 0_u32;
 
         // Align `src` to a byte boundary so the bulk path streams whole bytes and words.
@@ -365,10 +376,9 @@ impl BitCursor {
 /// `dst_bit_offset`, preserving bits strictly below `dst_bit_offset` in the first
 /// touched byte and clearing unused high bits in the last partial byte.
 ///
-/// # Panics
-///
-/// Panics if `count` is outside `1..=64` or `dst` does not hold
-/// `(dst_bit_offset + count as usize).div_ceil(8)` bytes.
+/// Preconditions (checked by `debug_assert!` so hot level loops pay no extra branch):
+/// `count` is in `1..=64`, bits at and above `count` in `bits` are zero, and `dst` holds
+/// at least `(dst_bit_offset + count as usize).div_ceil(8)` bytes.
 #[inline(always)]
 pub(crate) fn write_word_bits(dst: &mut [u8], dst_bit_offset: usize, bits: u64, count: u32) {
     debug_assert!((1..=64).contains(&count));
@@ -581,12 +591,14 @@ fn count_ones_bytes(bytes: &[u8]) -> u32 {
 ///
 /// # Panics
 ///
-/// Panics if `src` does not hold `(src_bit_offset + bit_count).div_ceil(8)` bytes.
+/// Panics if `bit_count > u32::MAX as usize` or if `src` does not hold
+/// `(src_bit_offset + bit_count).div_ceil(8)` bytes.
 #[must_use]
 pub(crate) fn count_ones_bits(src: &[u8], src_bit_offset: usize, bit_count: usize) -> u32 {
     if bit_count == 0 {
         return 0;
     }
+    assert!(bit_count <= BIT_COUNT_MAX);
     let end_bit_total = src_bit_offset + bit_count;
     assert!(end_bit_total.div_ceil(8) <= src.len());
 

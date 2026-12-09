@@ -3,12 +3,13 @@
 Read `ARCHITECTURE.md` before non-trivial changes. Priority: performance, bounded by safety, then DX (`docs/design.md`).
 
 ## Workflow & Verification
-- **Scope & sign-off:** Stay in scope (note follow-ups instead of making them). Ask when intent is unclear or before changing public APIs, restructuring modules, weakening lints/CI/profiles, adding dependencies or `unsafe`, or destructive actions.
+- **Scope & sign-off:** Stay in scope (note follow-ups instead of making them). Pre-1.0: breaking public API changes are fine. No ceremony on local ops; ask only when intent is unclear or before weakening lints/CI/profiles, adding dependencies or `unsafe`, or destructive actions.
+- **Small increments & doc hygiene:** Work in small chunks and commit per verified increment; delete completed temporary audit/plan `.md` files in the final commit.
 - **Checks:** Run `cargo xtask check --fast` (or `--filter <expr>`) after each step, `cargo fmt --all` once at the end of an edit batch, and `cargo xtask check` before finishing. Never pipe exit-status commands into `| head`/`| tail`; read only failing lines from `target/xtask/check/<step>.log`.
 - **Tooling & shell (zsh):** Project tasks are `cargo xtask` Rust commands (`cargo xtask help`), not shell scripts. Quote globs/regexes (`'--include=*.rs'`, `'^small/'`). Put scratch in `/tmp/parkay-scratch/`. Run >1m jobs (benches, fuzz, full checks) in the background and wait rather than polling.
 - **Edits & reads:** Use file-edit tools (no `sed`/`perl`/Python rewrites); check `git diff --stat` after multi-file edits. Grep (`grep -n`) before reading large files (`docs/github-performance-ideas.md`); don't re-read just-edited files.
 - **Multi-increment work:** Stack increments on one tree, in sequence, from one starting snapshot. Per increment: tests, `check --fast`, measurements of the new code, and a regression run over existing benchmarks only if the increment changed code they run through. Once per work item, on the final tree: the full check, the fuzz run, and the doc pass. A brief for a delegated increment states its measurement budget in these terms.
-- **Perf tooling:** Follow `.claude/skills/benchmarking/SKILL.md` (`snapshot`, `bench --against`, `profile`, `asm`).
+- **Perf tooling:** Follow `.claude/skills/benchmarking/SKILL.md` (`snapshot`, `bench --against`, `profile`, `asm`). Use `--quick` for unpaired exploration; for paired `--against` runs, filter with `--entry` / `--workload` so each invocation finishes well under the 600s command limit (3–6 targeted benches for refactor increments; split full suites into <5m batches).
 
 ## Performance vs. Complexity
 - **Get the fundamentals right first:** Prioritize structural wins—zero allocations on the data plane, caller-owned buffer reuse, avoiding redundant copies, lazy parsing, and O(projected) work on wide tables. These usually beat micro-tricks *and* keep code simpler.
@@ -23,7 +24,7 @@ Read `ARCHITECTURE.md` before non-trivial changes. Priority: performance, bounde
 ## Rust & API
 - **No internal back-compat:** Update internal APIs in place and migrate all callers—no `*_trusted`/`*_unchecked` parallels or duplicate constructors. Fix known issues when found; mark any deliberate simplification (allowed only where input cannot reach its ceiling) with its ceiling and upgrade path.
 - **Public APIs:** Private fields + `pub fn` accessors (matching names across siblings); borrowed inputs (`&str`, `&[T]`), owned returns unless zero-copy is explicit; wire/external types at boundaries only. Use `Display`/`FromStr`/`From`/`TryFrom`/`AsRef`/`Borrow` over `to_*`/`from_*` free functions.
-- **Modules & errors:** Multi-file modules use `<module>/mod.rs`; shared error types live in `src/errors.rs` (`thiserror`; `thrift/errors.rs` stays standalone so `thrift/` imports nothing from `parkay` but the shared `primitives::varint`; `anyhow` in bins/tests/examples; no `Box<dyn Error>`). Layer bottom-up via `#[from]`; leaf errors name the bad input/constraint; avoid `map_err` except for boundary context or orphan rules. Handle and test every error path.
+- **Modules & errors:** Multi-file modules use `<module>/mod.rs`; shared error types live in `src/errors/` (`thiserror`; `thrift/errors.rs` stays standalone so `thrift/` imports nothing from `parkay` but the shared `primitives::varint`; `anyhow` in bins/tests/examples; no `Box<dyn Error>`). Layer bottom-up via `#[from]`; leaf errors name the bad input/constraint; avoid `map_err` except for boundary context or orphan rules. Handle and test every error path.
 
 ## Tiger Style
 - **Control flow & bounds:** Branch in parents, keep pure loops in leaves. No recursion without a code-enforced depth limit in `ARCHITECTURE.md`. Bound every loop, size, and count (checked or asserted).

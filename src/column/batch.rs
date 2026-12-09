@@ -209,9 +209,15 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         }
     }
 
-    /// Checks that every ancestor offsets buffer has at least 4 bytes for its trailing
-    /// offset before stepping.
+    /// Checks that leaf `offsets` (for variable-width columns) and every ancestor offsets
+    /// buffer have room for `(slot_count + 1) * 4` bytes before stepping.
     pub(super) fn check_slot_offsets_room(&self, entries_left: u32) -> Option<Stopped> {
+        if let BatchValues::Variable { offsets, .. } = &self.values {
+            let total_slots = *self.slot_count as usize + self.slots_written as usize;
+            if offsets.len() / 4 <= total_slots {
+                return Some(self.output_full_for(OutputBuffer::Offsets, entries_left));
+            }
+        }
         for (index, ancestor) in self.ancestors.iter().enumerate() {
             if ancestor.kind == AncestorBuffer::Offsets
                 && ancestor.buffer.len() / 4 <= ancestor.slot_count as usize
@@ -239,27 +245,29 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     }
 
     /// How many more leaf slots fit across `values`, leaf `offsets` (for strings), and
-    /// leaf `validity`, together with which buffer is the tightest limit.
+    /// leaf `validity`, together with which buffer is the tightest limit, capped so
+    /// `slot_count` never overflows `u32::MAX`.
     fn leaf_slot_room(&self) -> (u32, OutputBuffer) {
         let slots_written = self.slots_written as usize;
         let total_slots = *self.slot_count as usize + slots_written;
+        let max_extra_slots = (u32::MAX as usize).saturating_sub(total_slots);
         let values_cap = match &self.values {
             BatchValues::Fixed { values, value_size } => (values.len() / *value_size as usize)
                 .saturating_sub(slots_written)
-                .min(u32::MAX as usize)
+                .min(max_extra_slots)
                 as u32,
             BatchValues::Bitmap { values } => values
                 .len()
                 .saturating_mul(8)
                 .saturating_sub(total_slots)
-                .min(u32::MAX as usize) as u32,
-            BatchValues::Variable { .. } => u32::MAX,
+                .min(max_extra_slots) as u32,
+            BatchValues::Variable { .. } => max_extra_slots as u32,
         };
         let mut best = (values_cap, OutputBuffer::Values);
         if let BatchValues::Variable { offsets, .. } = &self.values {
             let offsets_cap = (offsets.len() / 4)
-                .saturating_sub(slots_written)
-                .min(u32::MAX as usize) as u32;
+                .saturating_sub(total_slots.saturating_add(1))
+                .min(max_extra_slots) as u32;
             if offsets_cap < best.0 {
                 best = (offsets_cap, OutputBuffer::Offsets);
             }
@@ -269,7 +277,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 .len()
                 .saturating_mul(8)
                 .saturating_sub(total_slots)
-                .min(u32::MAX as usize) as u32;
+                .min(max_extra_slots) as u32;
             if validity_cap < best.0 {
                 best = (validity_cap, OutputBuffer::Validity);
             }
@@ -297,24 +305,13 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 BatchValues::Variable { .. } => entries,
             },
             OutputBuffer::Offsets => {
-                let extra = match &self.values {
-                    BatchValues::Variable { offsets, .. } => {
-                        let tail_needed = (u64::from(self.slots_written) + entries) * 4;
-                        let leading = if *self.slot_count == 0
-                            && self.slots_written == 0
-                            && offsets.is_empty()
-                        {
-                            4
-                        } else {
-                            0
-                        };
-                        tail_needed
-                            .saturating_sub(offsets.len() as u64)
-                            .saturating_add(leading)
-                    }
-                    _ => entries * 4,
+                let found = match &self.values {
+                    BatchValues::Variable { offsets, .. } => offsets.len() as u64,
+                    _ => 0,
                 };
-                extra.max(4)
+                ((total_slots + entries + 1) * 4)
+                    .saturating_sub(found)
+                    .max(4)
             }
             OutputBuffer::Validity => {
                 let found = self.validity.as_deref().map_or(0, <[u8]>::len) as u64;
@@ -364,8 +361,10 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 size_written,
                 offsets,
             } => {
-                let start = (slots_written * 4).min(offsets.len());
-                let end = (start + slot_count as usize * 4).min(offsets.len());
+                let start = (*self.slot_count as usize + slots_written + 1) * 4;
+                let end = start + slot_count as usize * 4;
+                let offsets_len = offsets.len();
+                debug_assert!(end <= offsets_len);
                 // At most `i32::MAX` past `base_offset`: `reserve` capped the room there.
                 let offset = *base_offset + *size_written as u32;
                 (
@@ -413,7 +412,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     }
 
     /// Commits the written rows, slots, null count, and value bytes onto `ColumnOutput`
-    /// (filling an optional validity bitmap for a required leaf once through `levels.rs`),
+    /// (filling an optional validity bitmap for a required leaf once through `levels/`),
     /// and returns the call's [`Progress`].
     pub(super) fn commit(self, stopped: Stopped) -> Progress {
         let bit_offset = *self.slot_count as usize;
@@ -431,7 +430,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             BatchValues::Variable { size_written, .. } => size_written as u64,
         };
         // A required leaf's validity, if the caller passed one, is filled once here
-        // through `levels.rs`, not page by page.
+        // through `levels/`, not page by page.
         if !self.leaf_nullable
             && let Some(validity) = self.validity
         {
@@ -516,11 +515,7 @@ fn reserve_values<'a>(
                     offsets[..4].copy_from_slice(&0_i32.to_le_bytes());
                 }
                 let value_room = reserve_byte_array_values(values.len(), values_size)?;
-                let offsets_start = (output_slot_count as usize)
-                    .saturating_add(1)
-                    .saturating_mul(4)
-                    .min(offsets.len());
-                (&mut offsets[offsets_start..], value_room)
+                (offsets, value_room)
             } else {
                 let offsets = reserve_offsets(offsets, rows)?;
                 let value_room = reserve_byte_array_values(values.len(), values_size)?;
@@ -602,7 +597,7 @@ fn reserve_byte_array_values(
 
 /// Validates that `offsets` holds an ending offset for every slot through `slots` (from
 /// the output's first) after the leading one, initializes that leading `0` when `slots`
-/// start the output, and returns the ending offsets of `slots`.
+/// start the output, and returns the offsets slice through `slots.end`.
 fn reserve_offsets(offsets: &mut [u8], slots: Range<u64>) -> Result<&mut [u8], ReadError> {
     let needed = (slots.end + 1) * 4;
     let found = offsets.len() as u64;
@@ -613,7 +608,7 @@ fn reserve_offsets(offsets: &mut [u8], slots: Range<u64>) -> Result<&mut [u8], R
         offsets[..4].copy_from_slice(&0_i32.to_le_bytes());
     }
     // At most `offsets.len()`, just checked.
-    Ok(&mut offsets[(slots.start as usize + 1) * 4..needed as usize])
+    Ok(&mut offsets[..needed as usize])
 }
 
 /// Whether `ancestor`'s levels are within those of the chunk `plan` reads: a depth the
@@ -665,5 +660,94 @@ mod tests {
         assert_eq!(full_offset, i32::MAX.cast_unsigned());
         assert!(full_room.is_empty());
         assert_eq!(reserve_byte_array_values(8, 3), Ok((3..8, 3, false)));
+    }
+
+    #[test]
+    fn leaf_slot_room_caps_at_u32_max_minus_total_slots() {
+        let remaining = 5_u32;
+        let near_max = u32::MAX - remaining;
+
+        // Fixed-width buffer with room for 64 more slots: capped to `u32::MAX - total_slots`.
+        let mut fixed_values = vec![0_u8; 64];
+        let mut row_count = 0_u32;
+        let mut slot_count = near_max;
+        let mut null_count = 0_u32;
+        let mut values_size = 0_u64;
+        let batch = BatchTarget {
+            values: BatchValues::Fixed {
+                values: &mut fixed_values,
+                value_size: 1,
+            },
+            validity: None,
+            ancestors: &mut [],
+            leaf_nullable: false,
+            repeated: true,
+            variable_capped_by_i32_max: false,
+            row_count: &mut row_count,
+            slot_count: &mut slot_count,
+            null_count: &mut null_count,
+            values_size: &mut values_size,
+            row_count_reserved: 1,
+            rows_written: 0,
+            slots_written: 0,
+            null_count_written: 0,
+        };
+        assert_eq!(batch.leaf_slot_room().0, remaining);
+
+        // Variable-width buffer: capped to `u32::MAX - total_slots` even when `values` has
+        // unbounded slot room.
+        let mut var_values = vec![0_u8; 64];
+        let mut var_offsets = vec![0_u8; 64];
+        slot_count = near_max;
+        let batch_var = BatchTarget {
+            values: BatchValues::Variable {
+                values: &mut var_values,
+                base_offset: 0,
+                size_written: 0,
+                offsets: &mut var_offsets,
+            },
+            validity: None,
+            ancestors: &mut [],
+            leaf_nullable: false,
+            repeated: true,
+            variable_capped_by_i32_max: false,
+            row_count: &mut row_count,
+            slot_count: &mut slot_count,
+            null_count: &mut null_count,
+            values_size: &mut values_size,
+            row_count_reserved: 1,
+            rows_written: 0,
+            slots_written: 0,
+            null_count_written: 0,
+        };
+        // `var_offsets` is smaller than `near_max * 4`, so `offsets_cap` is 0; test with
+        // `slots_written` advancing close to `u32::MAX` as well.
+        assert_eq!(batch_var.leaf_slot_room(), (0, OutputBuffer::Offsets));
+
+        // Bitmap buffer with plenty of room (2 bytes = 16 bits) when `slot_count = 0` and
+        // `slots_written = 0` vs `slot_count = near_max` with `values` larger than `total_slots`.
+        // Here verify `slots_written` is also subtracted from `u32::MAX - total_slots`.
+        let mut fixed_values2 = vec![0_u8; 64];
+        slot_count = near_max;
+        let batch_mid = BatchTarget {
+            values: BatchValues::Fixed {
+                values: &mut fixed_values2,
+                value_size: 1,
+            },
+            validity: None,
+            ancestors: &mut [],
+            leaf_nullable: false,
+            repeated: true,
+            variable_capped_by_i32_max: false,
+            row_count: &mut row_count,
+            slot_count: &mut slot_count,
+            null_count: &mut null_count,
+            values_size: &mut values_size,
+            row_count_reserved: 1,
+            rows_written: 0,
+            slots_written: 2,
+            null_count_written: 0,
+        };
+        assert_eq!(batch_mid.leaf_slot_room().0, remaining - 2);
     }
 }

@@ -4,21 +4,24 @@
 use super::{CompactReader, ThriftError};
 
 /// Decodes the fields of one Thrift struct from `$reader`, marking each matched field id
-/// in `$seen` and skipping any unknown or mismatched-type field.
+/// in `$seen` (calling `$on_duplicate(field_id, offset)` on a repeated field) and
+/// skipping any unknown or mismatched-type field.
 macro_rules! decode_struct {
     (
         $reader:expr,
         $seen:expr,
+        $on_duplicate:expr,
         {
             $( $id:literal : $ty:pat => $body:expr ),* $(,)?
         }
     ) => {{
+        let on_duplicate = $on_duplicate;
         let mut cursor = $crate::thrift::FieldCursor::default();
         while let Some(field) = cursor.next($reader)? {
             match (field.id(), field.field_type()) {
                 $(
                     ($id, $ty) => {
-                        $seen.mark($id, $reader)?;
+                        $seen.mark($id, $reader, |offset| on_duplicate($id, offset))?;
                         $body
                     }
                 )*
@@ -95,15 +98,39 @@ impl Seen {
     pub fn first_missing(self, fields: &[u8]) -> Option<u8> {
         fields.iter().copied().find(|&field| !self.contains(field))
     }
-}
 
-/// The reader's byte position as a `u32` offset for error reporting, saturating at
-/// `u32::MAX`.
-#[must_use]
-#[inline]
-pub fn reader_offset(reader: &CompactReader<'_>) -> u32 {
-    debug_assert!(u32::try_from(reader.position()).is_ok());
-    u32::try_from(reader.position()).unwrap_or(u32::MAX)
+    /// Marks `field` as decoded, calling `on_duplicate` with `reader.offset()` if it was
+    /// already present.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error produced by `on_duplicate` if `field` was already marked.
+    #[inline]
+    pub fn mark<E>(
+        &mut self,
+        field: u8,
+        reader: &CompactReader<'_>,
+        on_duplicate: impl FnOnce(u32) -> E,
+    ) -> Result<(), E> {
+        if !self.insert(field) {
+            return Err(on_duplicate(reader.offset()));
+        }
+        Ok(())
+    }
+
+    /// Checks that every field in `fields` was decoded, calling `on_missing` with the
+    /// first missing field id otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error produced by `on_missing` if any field in `fields` was not marked.
+    #[inline]
+    pub fn require<E>(self, fields: &[u8], on_missing: impl FnOnce(u8) -> E) -> Result<(), E> {
+        if let Some(field) = self.first_missing(fields) {
+            return Err(on_missing(field));
+        }
+        Ok(())
+    }
 }
 
 /// Reads an `i32` field that must be non-negative, calling `on_negative` with the field's
@@ -120,7 +147,7 @@ pub fn read_non_negative_i32<E>(
 where
     E: From<ThriftError>,
 {
-    let start = reader_offset(reader);
+    let start = reader.offset();
     let value = reader.read_i32()?;
     if value < 0 {
         return Err(on_negative(start));
@@ -142,7 +169,7 @@ pub fn read_non_negative_i64<E>(
 where
     E: From<ThriftError>,
 {
-    let start = reader_offset(reader);
+    let start = reader.offset();
     let value = reader.read_i64()?;
     if value < 0 {
         return Err(on_negative(start));
@@ -165,7 +192,56 @@ pub fn read_enum<T, E>(
 where
     E: From<ThriftError>,
 {
-    let start = reader_offset(reader);
+    let start = reader.offset();
     let code = reader.read_i32()?;
     from_code(code).ok_or_else(|| on_invalid(start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompactReader, Seen, ThriftError};
+    use crate::thrift::FieldType;
+    use crate::thrift::test_support::{Value, encoded};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum TestError {
+        Thrift(ThriftError),
+        Duplicate(u8, u32),
+        Missing(u8),
+    }
+
+    impl From<ThriftError> for TestError {
+        fn from(err: ThriftError) -> Self {
+            Self::Thrift(err)
+        }
+    }
+
+    fn decode_pair(bytes: &[u8]) -> Result<(i32, Option<bool>), TestError> {
+        let mut reader = CompactReader::new(bytes, 0);
+        let mut seen = Seen::new();
+        let mut a = 0;
+        let mut b = None;
+        decode_struct!(&mut reader, seen, TestError::Duplicate, {
+            1: FieldType::I32 => a = reader.read_i32()?,
+            2: FieldType::Bool(v) => b = Some(v),
+        });
+        seen.require(&[1], TestError::Missing)?;
+        Ok((a, b))
+    }
+
+    #[test]
+    fn decode_struct_handles_valid_unknown_duplicate_and_missing_fields() {
+        let ok = encoded(&Value::Struct(vec![
+            (1, Value::I32(42)),
+            (2, Value::Bool(true)),
+            (9, Value::Binary(b"ignored".to_vec())),
+        ]));
+        assert_eq!(decode_pair(&ok), Ok((42, Some(true))));
+
+        let missing = encoded(&Value::Struct(vec![(2, Value::Bool(false))]));
+        assert_eq!(decode_pair(&missing), Err(TestError::Missing(1)));
+
+        let dup = encoded(&Value::Struct(vec![(1, Value::I32(1)), (1, Value::I32(2))]));
+        assert!(matches!(decode_pair(&dup), Err(TestError::Duplicate(1, _))));
+    }
 }

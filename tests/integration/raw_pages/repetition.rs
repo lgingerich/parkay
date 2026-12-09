@@ -4,8 +4,8 @@
 //! repetition levels, and every repeated-column error case.
 
 use parkay::column::{
-    AncestorOutput, ChunkBytes, Codecs, ColumnOutput, OutputState, ReadError, ReadOptions,
-    RleError, Stopped,
+    AncestorOutput, ChunkBytes, Codecs, ColumnOutput, OutputBuffer, OutputState, PageReadError,
+    ReadError, ReadOptions, RleError, Stopped,
 };
 
 use super::support::{CODEC_SNAPPY, ColumnSpec, Value, dict_page_header, encoded, wrap_raw_chunk};
@@ -375,7 +375,7 @@ fn repeated_error_cases_first_entry_nonzero_and_out_of_range() {
     assert!(matches!(
         reader.read(raw_v1.bytes(), &mut codecs, &mut out, 2),
         Err(ReadError::Page {
-            source: parkay::column::PageReadError::LevelsInvalid,
+            source: PageReadError::LevelsInvalid,
             ..
         })
     ));
@@ -388,7 +388,7 @@ fn repeated_error_cases_first_entry_nonzero_and_out_of_range() {
     assert!(matches!(
         reader_v2.read(raw_v2.bytes(), &mut codecs, &mut out_v2, 2),
         Err(ReadError::Page {
-            source: parkay::column::PageReadError::LevelsInvalid,
+            source: PageReadError::LevelsInvalid,
             ..
         })
     ));
@@ -423,10 +423,7 @@ fn repeated_error_cases_first_entry_nonzero_and_out_of_range() {
     assert!(matches!(
         reader_oob.read(raw_oob.bytes(), &mut codecs, &mut out_oob, 2),
         Err(ReadError::Page {
-            source: parkay::column::PageReadError::Rle(RleError::ValueOutOfRange {
-                value: 2,
-                max: 1,
-            }),
+            source: PageReadError::Rle(RleError::ValueOutOfRange { value: 2, max: 1 }),
             ..
         })
     ));
@@ -635,10 +632,421 @@ fn v2_compressed_partial_skip_then_read_loads_dictionary_verifies_crc_and_decode
     assert!(matches!(
         bad_reader.read(bad_raw.bytes(), &mut codecs, &mut bad_out, 3),
         Err(ReadError::Page {
-            source: parkay::column::PageReadError::Framing(
-                parkay::column::PageError::Checksum { .. }
-            ),
+            source: PageReadError::Framing(parkay::column::PageError::Checksum { .. }),
             ..
         })
     ));
+}
+
+#[test]
+fn skip_before_read_dictionary_in_dictionary_codes_mode_on_compressed_v1_repeated_page() {
+    // Compressed dictionary: [100, 200, 300].
+    let dict_plain: Vec<u8> = [100_i32, 200, 300]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let dict_compressed = snap::raw::Encoder::new().compress_vec(&dict_plain).unwrap();
+    let mut chunk_bytes = dict_page_header(
+        3,
+        i32::try_from(dict_plain.len()).unwrap(),
+        i32::try_from(dict_compressed.len()).unwrap(),
+        PLAIN,
+        None,
+    );
+    chunk_bytes.extend_from_slice(&dict_compressed);
+
+    // Compressed V1 repeated dictionary-encoded page:
+    // Row 0 = [code 0, code 1], Row 1 = [code 2] -> reps [0, 1, 0], defs [1, 1, 1].
+    let mut v1_uncompressed = Vec::new();
+    v1_uncompressed.extend_from_slice(&v1_rle_1bit(&[0, 1, 0]));
+    v1_uncompressed.extend_from_slice(&v1_rle_1bit(&[1, 1, 1]));
+    // bit_width = 2, bit-packed group of 8 values [0, 1, 2, 0, ...]: 0 | (1<<2) | (2<<4) = 0x24.
+    v1_uncompressed.extend_from_slice(&[2_u8, 0x03, 0x24, 0x00]);
+    let v1_compressed = snap::raw::Encoder::new()
+        .compress_vec(&v1_uncompressed)
+        .unwrap();
+    let v1_header = encoded(&Value::Struct(vec![
+        (1, Value::I32(0)), // DATA_PAGE
+        (2, Value::I32(i32::try_from(v1_uncompressed.len()).unwrap())),
+        (3, Value::I32(i32::try_from(v1_compressed.len()).unwrap())),
+        (
+            5,
+            Value::Struct(vec![
+                (1, Value::I32(3)),
+                (2, Value::I32(8)), // RLE_DICTIONARY
+                (3, Value::I32(RLE)),
+                (4, Value::I32(RLE)),
+            ]),
+        ),
+    ]));
+    chunk_bytes.extend_from_slice(&v1_header);
+    chunk_bytes.extend_from_slice(&v1_compressed);
+
+    let spec = repeated_int32_spec()
+        .codec(CODEC_SNAPPY)
+        .all_dictionary(true);
+    let raw = wrap_raw_chunk(&chunk_bytes, 3, spec);
+    let mut reader = raw.reader(ReadOptions::new().with_dictionary_codes(true));
+    assert!(reader.is_dictionary_codes());
+    let mut codecs = Codecs::new();
+
+    // Skipping a compressed V1 repeated page before reading the dictionary must return
+    // `DictionaryNotRead` rather than decompressing into `scratch`.
+    assert_eq!(
+        reader.skip(raw.bytes(), &mut codecs, 1),
+        Err(ReadError::DictionaryNotRead)
+    );
+
+    // Reading the dictionary afterwards succeeds without any `scratch` corruption.
+    let mut dict_out_buf = vec![0_u8; 3 * 4];
+    let mut dict_out = ColumnOutput::new(&mut dict_out_buf);
+    let dict_progress = reader
+        .read_dictionary(raw.bytes(), &mut codecs, &mut dict_out)
+        .unwrap();
+    assert_eq!(dict_progress.row_count(), 3);
+    assert_eq!(dict_progress.stopped(), Stopped::Done);
+    assert_eq!(dict_out_buf, dict_plain);
+    assert_eq!(reader.dictionary_code_size(), Some(1));
+
+    // Now skipping Row 0 and reading Row 1 yields code 2 cleanly.
+    let skipped = reader.skip(raw.bytes(), &mut codecs, 1).unwrap();
+    assert_eq!(skipped.row_count(), 1);
+    assert_eq!(skipped.stopped(), Stopped::Done);
+
+    let mut dict_codes = [0_u8; 4];
+    let mut out = ColumnOutput::new(&mut dict_codes);
+    let progress = reader.read(raw.bytes(), &mut codecs, &mut out, 1).unwrap();
+    assert_eq!(progress.row_count(), 1);
+    assert_eq!(out.slot_count(), 1);
+    assert_eq!(dict_codes[0], 2);
+}
+
+#[test]
+fn malformed_v1_page_with_nonzero_rep_after_v2_page_is_rejected() {
+    // Page 0 (V2): Row 0 = [10, 20] (ends on row boundary).
+    // Page 1 (V1, malformed): starts with rep=1 even though no row can be open after V2.
+    let mut chunk_bytes = v2_repeated_int32_page(&[0, 1], &[1, 1], &[10, 20], 1);
+    let page1_offset = super::support::CHUNK_OFFSET + chunk_bytes.len() as u64;
+    chunk_bytes.extend_from_slice(&v1_repeated_int32_page(
+        &[1, 0],
+        &[1, 1],
+        &[30, 40],
+        RLE,
+        RLE,
+    ));
+
+    let raw = wrap_raw_chunk(&chunk_bytes, 4, repeated_int32_spec());
+    let mut codecs = Codecs::new();
+
+    // `read` across the V2 -> malformed V1 boundary must reject Page 1 with `LevelsInvalid`.
+    let mut reader = raw.reader(ReadOptions::new());
+    let mut values = vec![0_u8; 4 * 4];
+    let mut out = ColumnOutput::new(&mut values);
+    assert_eq!(
+        reader.read(raw.bytes(), &mut codecs, &mut out, 2),
+        Err(ReadError::Page {
+            offset: page1_offset,
+            source: PageReadError::LevelsInvalid,
+        })
+    );
+
+    // `skip` across the V2 -> malformed V1 boundary must also reject Page 1 with `LevelsInvalid`.
+    let mut skipper = raw.reader(ReadOptions::new());
+    assert_eq!(
+        skipper.skip(raw.bytes(), &mut codecs, 2),
+        Err(ReadError::Page {
+            offset: page1_offset,
+            source: PageReadError::LevelsInvalid,
+        })
+    );
+}
+
+#[test]
+fn empty_and_null_repeated_byte_array_lists_require_leading_leaf_offset() {
+    // Repeated BYTE_ARRAY page with 2 rows: Row 0 = [], Row 1 = [] (reps [0, 0], defs [0, 0],
+    // 0 leaf slots, 0 value bytes).
+    let rep_bytes = raw_rle_1bit(&[0, 0]);
+    let def_bytes = raw_rle_1bit(&[0, 0]);
+    let body_len = i32::try_from(rep_bytes.len() + def_bytes.len()).unwrap();
+    let mut page = encoded(&Value::Struct(vec![
+        (1, Value::I32(3)), // DATA_PAGE_V2
+        (2, Value::I32(body_len)),
+        (3, Value::I32(body_len)),
+        (
+            8,
+            Value::Struct(vec![
+                (1, Value::I32(2)), // num_values
+                (2, Value::I32(2)), // num_nulls
+                (3, Value::I32(2)), // num_rows
+                (4, Value::I32(PLAIN)),
+                (5, Value::I32(i32::try_from(def_bytes.len()).unwrap())),
+                (6, Value::I32(i32::try_from(rep_bytes.len()).unwrap())),
+                (7, Value::Bool(false)),
+            ]),
+        ),
+    ]));
+    page.extend_from_slice(&rep_bytes);
+    page.extend_from_slice(&def_bytes);
+
+    let spec = ColumnSpec {
+        physical_type: 6, // BYTE_ARRAY
+        ..repeated_int32_spec()
+    };
+    let raw = wrap_raw_chunk(&page, 2, spec);
+    let mut reader = raw.reader(ReadOptions::new());
+    let mut codecs = Codecs::new();
+
+    // Reading into a < 4-byte leaf `offsets` buffer must stop with `OutputFull` for
+    // `OutputBuffer::Offsets` even though no leaf slots are opened.
+    for short_len in [0_usize, 3] {
+        let mut values = Vec::new();
+        let mut short_offsets = vec![0xFF_u8; short_len];
+        let mut out = ColumnOutput::new(&mut values).with_offsets(&mut short_offsets);
+        let progress = reader.read(raw.bytes(), &mut codecs, &mut out, 2).unwrap();
+        assert_eq!(progress.row_count(), 0);
+        assert!(matches!(
+            progress.stopped(),
+            Stopped::OutputFull {
+                buffer: OutputBuffer::Offsets,
+                needed,
+            } if needed >= 4
+        ));
+    }
+
+    // With a 4-byte leaf `offsets` buffer, the leading 0 is written and both empty rows succeed.
+    let mut values = Vec::new();
+    let mut offsets = vec![0xFF_u8; 4];
+    let mut out = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
+    let progress = reader.read(raw.bytes(), &mut codecs, &mut out, 2).unwrap();
+    assert_eq!(progress.row_count(), 2);
+    assert_eq!(progress.stopped(), Stopped::Done);
+    assert_eq!(out.slot_count(), 0);
+    assert_eq!(offsets, 0_i32.to_le_bytes());
+}
+
+#[test]
+fn skip_after_mid_row_output_full_discards_open_row_and_skips_next() {
+    // Single V1 page: Row 0 = [10, 20, 30], Row 1 = [40], Row 2 = [50].
+    let chunk_bytes = v1_repeated_int32_page(
+        &[0, 1, 1, 0, 0],
+        &[1, 1, 1, 1, 1],
+        &[10, 20, 30, 40, 50],
+        RLE,
+        RLE,
+    );
+    let raw = wrap_raw_chunk(&chunk_bytes, 5, repeated_int32_spec());
+    let mut reader = raw.reader(ReadOptions::new());
+    let mut codecs = Codecs::new();
+
+    // Read Row 0 into a 1-slot buffer -> pauses mid-row (`RowState::OpenRead`) on OutputFull.
+    let mut values = [0_u8; 4];
+    let mut out = ColumnOutput::new(&mut values);
+    let first = reader.read(raw.bytes(), &mut codecs, &mut out, 1).unwrap();
+    assert_eq!(first.row_count(), 0);
+    assert_eq!(out.slot_count(), 1);
+    assert!(matches!(
+        first.stopped(),
+        Stopped::OutputFull {
+            buffer: OutputBuffer::Values,
+            ..
+        }
+    ));
+
+    // Calling `skip(1)` discards Row 0's remaining entries [20, 30] and skips Row 1 ([40]).
+    let skipped = reader.skip(raw.bytes(), &mut codecs, 1).unwrap();
+    assert_eq!(skipped.row_count(), 1);
+    assert_eq!(skipped.stopped(), Stopped::Done);
+
+    // Next `read(1)` decodes Row 2 ([50]).
+    let mut values2 = [0_u8; 4];
+    let mut out2 = ColumnOutput::new(&mut values2);
+    let last = reader.read(raw.bytes(), &mut codecs, &mut out2, 1).unwrap();
+    assert_eq!(last.row_count(), 1);
+    assert_eq!(last.stopped(), Stopped::Done);
+    assert_eq!(i32::from_le_bytes(values2), 50);
+}
+
+#[test]
+fn skip_before_read_dictionary_on_compressed_v1_plain_fallback_does_not_touch_scratch() {
+    // Untrusted repeated compressed chunk whose footer claims all-dictionary
+    // (`dictionary_codes == true`), with Page 0 = compressed Dictionary and Page 1 =
+    // compressed V1 PLAIN data page.
+    let dict_plain: Vec<u8> = [100_i32, 200, 300]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let dict_compressed = snap::raw::Encoder::new().compress_vec(&dict_plain).unwrap();
+    let mut chunk_bytes = dict_page_header(
+        3,
+        i32::try_from(dict_plain.len()).unwrap(),
+        i32::try_from(dict_compressed.len()).unwrap(),
+        PLAIN,
+        None,
+    );
+    chunk_bytes.extend_from_slice(&dict_compressed);
+
+    let page1_offset = super::support::CHUNK_OFFSET + chunk_bytes.len() as u64;
+    let mut v1_uncompressed = Vec::new();
+    v1_uncompressed.extend_from_slice(&v1_rle_1bit(&[0, 1, 0]));
+    v1_uncompressed.extend_from_slice(&v1_rle_1bit(&[1, 1, 1]));
+    for v in [10_i32, 20, 30] {
+        v1_uncompressed.extend_from_slice(&v.to_le_bytes());
+    }
+    let v1_compressed = snap::raw::Encoder::new()
+        .compress_vec(&v1_uncompressed)
+        .unwrap();
+    let v1_header = encoded(&Value::Struct(vec![
+        (1, Value::I32(0)), // DATA_PAGE
+        (2, Value::I32(i32::try_from(v1_uncompressed.len()).unwrap())),
+        (3, Value::I32(i32::try_from(v1_compressed.len()).unwrap())),
+        (
+            5,
+            Value::Struct(vec![
+                (1, Value::I32(3)),
+                (2, Value::I32(PLAIN)),
+                (3, Value::I32(RLE)),
+                (4, Value::I32(RLE)),
+            ]),
+        ),
+    ]));
+    chunk_bytes.extend_from_slice(&v1_header);
+    chunk_bytes.extend_from_slice(&v1_compressed);
+
+    let spec = repeated_int32_spec()
+        .codec(CODEC_SNAPPY)
+        .all_dictionary(true);
+    let raw = wrap_raw_chunk(&chunk_bytes, 3, spec);
+    let mut reader = raw.reader(ReadOptions::new().with_dictionary_codes(true));
+    assert!(reader.is_dictionary_codes());
+    let mut codecs = Codecs::new();
+
+    // `skip(1)` before `read_dictionary()` must reject the PLAIN fallback page without
+    // decompressing it into `scratch`.
+    assert_eq!(
+        reader.skip(raw.bytes(), &mut codecs, 1),
+        Err(ReadError::Page {
+            offset: page1_offset,
+            source: PageReadError::DictionaryFallback,
+        })
+    );
+
+    // Calling `read_dictionary()` afterwards must still succeed without panicking on
+    // `scratch` aliasing or reading corrupted bytes.
+    let mut dict_out_buf = vec![0_u8; 3 * 4];
+    let mut dict_out = ColumnOutput::new(&mut dict_out_buf);
+    let dict_progress = reader
+        .read_dictionary(raw.bytes(), &mut codecs, &mut dict_out)
+        .unwrap();
+    assert_eq!(dict_progress.row_count(), 3);
+    assert_eq!(dict_progress.stopped(), Stopped::Done);
+    assert_eq!(dict_out_buf, dict_plain);
+}
+
+#[test]
+fn skip_during_paused_read_dictionary_in_dictionary_codes_mode_preserves_scratch() {
+    // Compressed BYTE_ARRAY dictionary: ["alpha", "bravo", "charlie"].
+    let entries: [&[u8]; 3] = [b"alpha", b"bravo", b"charlie"];
+    let mut dict_plain = Vec::new();
+    for entry in entries {
+        dict_plain.extend_from_slice(&u32::try_from(entry.len()).unwrap().to_le_bytes());
+        dict_plain.extend_from_slice(entry);
+    }
+    let dict_compressed = snap::raw::Encoder::new().compress_vec(&dict_plain).unwrap();
+    let mut chunk_bytes = dict_page_header(
+        3,
+        i32::try_from(dict_plain.len()).unwrap(),
+        i32::try_from(dict_compressed.len()).unwrap(),
+        PLAIN,
+        None,
+    );
+    chunk_bytes.extend_from_slice(&dict_compressed);
+
+    // Compressed V1 repeated RLE_DICTIONARY data page:
+    // Row 0 = [code 0, code 1], Row 1 = [code 2].
+    let mut v1_uncompressed = Vec::new();
+    v1_uncompressed.extend_from_slice(&v1_rle_1bit(&[0, 1, 0]));
+    v1_uncompressed.extend_from_slice(&v1_rle_1bit(&[1, 1, 1]));
+    v1_uncompressed.extend_from_slice(&[2_u8, 0x03, 0x24, 0x00]);
+    let v1_compressed = snap::raw::Encoder::new()
+        .compress_vec(&v1_uncompressed)
+        .unwrap();
+    let v1_header = encoded(&Value::Struct(vec![
+        (1, Value::I32(0)), // DATA_PAGE
+        (2, Value::I32(i32::try_from(v1_uncompressed.len()).unwrap())),
+        (3, Value::I32(i32::try_from(v1_compressed.len()).unwrap())),
+        (
+            5,
+            Value::Struct(vec![
+                (1, Value::I32(3)),
+                (2, Value::I32(8)), // RLE_DICTIONARY
+                (3, Value::I32(RLE)),
+                (4, Value::I32(RLE)),
+            ]),
+        ),
+    ]));
+    chunk_bytes.extend_from_slice(&v1_header);
+    chunk_bytes.extend_from_slice(&v1_compressed);
+
+    let spec = ColumnSpec {
+        physical_type: 6, // BYTE_ARRAY
+        ..repeated_int32_spec()
+    }
+    .codec(CODEC_SNAPPY)
+    .all_dictionary(true);
+    let raw = wrap_raw_chunk(&chunk_bytes, 3, spec);
+    let mut reader = raw.reader(ReadOptions::new().with_dictionary_codes(true));
+    assert!(reader.is_dictionary_codes());
+    let mut codecs = Codecs::new();
+
+    // Start `read_dictionary()` with a 6-byte values buffer: fits "alpha" (5 bytes), then
+    // pauses with `OutputFull` while the decompressed dictionary remains in `scratch`.
+    let mut vals1 = vec![0_u8; 6];
+    let mut offs1 = vec![0_u8; 4 * 4];
+    let first = {
+        let mut out1 = ColumnOutput::new(&mut vals1).with_offsets(&mut offs1);
+        reader
+            .read_dictionary(raw.bytes(), &mut codecs, &mut out1)
+            .unwrap()
+    };
+    assert_eq!(first.row_count(), 1);
+    assert!(matches!(
+        first.stopped(),
+        Stopped::OutputFull {
+            buffer: OutputBuffer::Values,
+            ..
+        }
+    ));
+    assert_eq!(&vals1[..5], b"alpha");
+
+    // Calling `skip(1)` while the dictionary is paused in `scratch` must return
+    // `DictionaryNotRead` without overwriting `scratch`.
+    assert_eq!(
+        reader.skip(raw.bytes(), &mut codecs, 1),
+        Err(ReadError::DictionaryNotRead)
+    );
+
+    // Resuming `read_dictionary()` reads the remaining two entries cleanly from `scratch`.
+    let mut vals2 = vec![0_u8; 32];
+    let mut offs2 = vec![0_u8; 4 * 4];
+    let second = {
+        let mut out2 = ColumnOutput::new(&mut vals2).with_offsets(&mut offs2);
+        reader
+            .read_dictionary(raw.bytes(), &mut codecs, &mut out2)
+            .unwrap()
+    };
+    assert_eq!(second.row_count(), 2);
+    assert_eq!(second.stopped(), Stopped::Done);
+    assert_eq!(&vals2[..12], b"bravocharlie");
+
+    // Afterwards, skipping Row 0 and reading Row 1 yields code 2 cleanly.
+    let skipped = reader.skip(raw.bytes(), &mut codecs, 1).unwrap();
+    assert_eq!(skipped.row_count(), 1);
+    assert_eq!(skipped.stopped(), Stopped::Done);
+
+    let mut dict_codes = [0_u8; 4];
+    let mut out = ColumnOutput::new(&mut dict_codes);
+    let progress = reader.read(raw.bytes(), &mut codecs, &mut out, 1).unwrap();
+    assert_eq!(progress.row_count(), 1);
+    assert_eq!(out.slot_count(), 1);
+    assert_eq!(dict_codes[0], 2);
 }

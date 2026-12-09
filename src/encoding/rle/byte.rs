@@ -1,7 +1,7 @@
 //! The `2..=8`-bit front end: runs of byte-sized symbols, such as a nested column's
 //! definition levels.
 
-use super::core::{HybridCore, RunKind};
+use super::core::{RunHeader, RunKind, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
 use crate::primitives::{unpack_group_padded, unpack_groups_u8};
 
@@ -46,11 +46,28 @@ impl<F: FnMut(ByteRun<'_>) -> Result<(), RleError>> ByteRunSink for F {
 ///
 /// Keeps only positions and the current run (12 bytes, `Copy`), never an unpacked group,
 /// so a page's state stays small and rewinding is a plain copy. In a bit-packed run, `pos`
-/// is the start of the current 8-value group and the core's `offset` the next lane in it
+/// is the start of the current 8-value group and `lane` the next unread lane in it
 /// (`0..8`).
+///
+/// After any decoding or skipping method returns `Err`, the decoder's state is
+/// unspecified; callers that need to retry or inspect partial progress must copy it
+/// beforehand.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ByteRleDecoder {
-    core: HybridCore<u8>,
+    /// Byte position in the stream: the next run header in a repeated run, and in a
+    /// bit-packed run the start of the current 8-symbol group.
+    pos: u32,
+    /// Symbols left in the current run.
+    run_remaining: u32,
+    /// The value of a repeated run.
+    run_value: u8,
+    /// Next unread lane (`0..8`) within the current 8-symbol bit-packed group at `pos`;
+    /// always `0` outside a partial group.
+    lane: u8,
+    /// Bits per symbol (`2..=8`).
+    bit_width: u8,
+    /// Kind of the current run.
+    kind: RunKind,
 }
 
 const _: () = assert!(size_of::<ByteRleDecoder>() == 12);
@@ -90,14 +107,15 @@ impl ByteRleDecoder {
     pub(crate) fn new(bit_width: u8) -> Self {
         debug_assert!((2..=8).contains(&bit_width));
         Self {
-            core: HybridCore::new(bit_width),
+            bit_width,
+            ..Self::default()
         }
     }
 
     /// Bits per symbol (`2..=8`).
     #[must_use]
     pub(crate) const fn bit_width(&self) -> u8 {
-        self.core.bit_width
+        self.bit_width
     }
 
     /// Remaining lanes (`1..=7`) to finish the current 8-symbol bit-packed group, or `0`
@@ -105,19 +123,35 @@ impl ByteRleDecoder {
     #[inline]
     #[must_use]
     pub(crate) const fn bit_packed_align_hint(&self) -> u32 {
-        if matches!(self.core.kind, RunKind::BitPacked)
-            && self.core.run_remaining > 0
-            && self.core.offset > 0
-        {
-            let lanes_left = (8 - self.core.offset) as u32;
-            if lanes_left < self.core.run_remaining {
+        if matches!(self.kind, RunKind::BitPacked) && self.run_remaining > 0 && self.lane > 0 {
+            let lanes_left = (8 - self.lane) as u32;
+            if lanes_left < self.run_remaining {
                 lanes_left
             } else {
-                self.core.run_remaining
+                self.run_remaining
             }
         } else {
             0
         }
+    }
+
+    /// Reads run headers until a run with symbols left.
+    #[inline]
+    fn load_next_run(&mut self, input: &[u8]) -> Result<(), RleError> {
+        debug_assert_eq!(self.run_remaining, 0);
+        debug_assert_eq!(self.lane, 0);
+        match next_non_empty_run::<u8>(input, &mut self.pos, self.bit_width)? {
+            RunHeader::Repeated { value, count } => {
+                self.kind = RunKind::Repeated;
+                self.run_value = value;
+                self.run_remaining = count;
+            }
+            RunHeader::BitPacked { count } => {
+                self.kind = RunKind::BitPacked;
+                self.run_remaining = count;
+            }
+        }
+        Ok(())
     }
 
     /// If the current (or next non-empty) run is a repeated run, returns
@@ -131,11 +165,11 @@ impl ByteRleDecoder {
         &mut self,
         input: &[u8],
     ) -> Result<Option<(u8, u32)>, RleError> {
-        if self.core.run_remaining == 0 {
-            self.core.next_non_empty_run(input)?;
+        if self.run_remaining == 0 {
+            self.load_next_run(input)?;
         }
-        Ok(match self.core.kind {
-            RunKind::Repeated => Some((self.core.run_value, self.core.run_remaining)),
+        Ok(match self.kind {
+            RunKind::Repeated => Some((self.run_value, self.run_remaining)),
             RunKind::BitPacked => None,
         })
     }
@@ -143,33 +177,9 @@ impl ByteRleDecoder {
     /// Consumes `count` (`<= run_remaining`) symbols from the current repeated run.
     #[inline]
     pub(crate) fn consume_repeated(&mut self, count: u32) {
-        debug_assert_eq!(self.core.kind, RunKind::Repeated);
-        debug_assert!(count <= self.core.run_remaining);
-        self.core.run_remaining -= count;
-    }
-
-    /// The bytes `input[pos..pos + size]` of a bit-packed span of `size` bytes.
-    fn packed_span<'a>(&self, input: &'a [u8], size: u64) -> Result<&'a [u8], RleError> {
-        let Ok(start) = usize::try_from(self.core.pos) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        let Ok(size) = usize::try_from(size) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        let Some(end) = start.checked_add(size) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        input.get(start..end).ok_or(RleError::UnexpectedEof)
-    }
-
-    /// Moves `pos` past `size` bytes of whole groups.
-    fn advance_groups(&mut self, size: u64) -> Result<(), RleError> {
-        // `size` is the span `packed_span` just returned, so it fits the input.
-        self.core.pos = u32::try_from(size)
-            .ok()
-            .and_then(|size| self.core.pos.checked_add(size))
-            .ok_or(RleError::HeaderOverflow)?;
-        Ok(())
+        debug_assert_eq!(self.kind, RunKind::Repeated);
+        debug_assert!(count <= self.run_remaining);
+        self.run_remaining -= count;
     }
 
     /// Emits `full_groups` whole 2-bit groups (`lane == 0`) as bit-planes, 64 symbols at
@@ -181,9 +191,9 @@ impl ByteRleDecoder {
         full_groups: u32,
         emit: &mut impl ByteRunSink,
     ) -> Result<(), RleError> {
-        debug_assert_eq!(self.core.bit_width, 2);
+        debug_assert_eq!(self.bit_width, 2);
         let packed_size = u64::from(full_groups) * 2;
-        let packed = self.packed_span(input, packed_size)?;
+        let packed = checked_span(input, self.pos, packed_size)?;
         let (blocks, rest) = packed.as_chunks::<16>();
         for block in blocks {
             let (lo, hi) = block.split_at(8);
@@ -221,8 +231,8 @@ impl ByteRleDecoder {
             debug_assert_eq!(count as usize, rest.len() * 4);
             emit.run(ByteRun::BitPlanes2 { bit0, bit1, count })?;
         }
-        self.advance_groups(packed_size)?;
-        self.core.run_remaining -= full_groups * 8;
+        advance_pos(&mut self.pos, packed_size)?;
+        self.run_remaining -= full_groups * 8;
         Ok(())
     }
 
@@ -235,27 +245,27 @@ impl ByteRleDecoder {
         full_groups: u32,
         emit: &mut impl ByteRunSink,
     ) -> Result<(), RleError> {
-        let bit_width = self.core.bit_width;
+        let bit_width = self.bit_width;
         if bit_width == 2 {
             return self.walk_full_groups_2bit(input, full_groups, emit);
         }
         let group_size = usize::from(bit_width);
         let packed_size = u64::from(full_groups) * u64::from(bit_width);
-        let packed = self.packed_span(input, packed_size)?;
+        let packed = checked_span(input, self.pos, packed_size)?;
         let mut symbols = [0_u8; 64];
         for block in packed.chunks(8 * group_size) {
             let count = block.len() / group_size * 8;
             unpack_groups_u8(block, &mut symbols[..count], bit_width);
             emit.run(ByteRun::Symbols(&symbols[..count]))?;
         }
-        self.advance_groups(packed_size)?;
-        self.core.run_remaining -= full_groups * 8;
+        advance_pos(&mut self.pos, packed_size)?;
+        self.run_remaining -= full_groups * 8;
         Ok(())
     }
 
-    /// Emits up to `take` symbols from the current group, from its lane `offset`: the
-    /// rest of a group begun before, or fewer than 8 of a new one, including a final
-    /// group the stream cut short. Returns how many it emitted.
+    /// Emits up to `take` symbols from the current group, from its `lane`: the rest of a
+    /// group begun before, or fewer than 8 of a new one, including a final group the
+    /// stream cut short. Returns how many it emitted.
     #[inline]
     fn walk_partial_group(
         &mut self,
@@ -263,35 +273,27 @@ impl ByteRleDecoder {
         take: u32,
         emit: &mut impl ByteRunSink,
     ) -> Result<u32, RleError> {
-        let bit_width = self.core.bit_width;
+        let bit_width = self.bit_width;
         let group_size = usize::from(bit_width);
-        let lanes_left = 8 - self.core.offset;
+        let lanes_left = 8 - self.lane;
         // A `take` past a `u8` takes the rest of the group.
         let step = u8::try_from(take).map_or(lanes_left, |take| take.min(lanes_left));
-        let end_lane = self.core.offset + step;
-        let lane_index = usize::from(self.core.offset);
+        let end_lane = self.lane + step;
+        let lane_index = usize::from(self.lane);
         let end_lane_index = usize::from(end_lane);
         let needed = (end_lane_index * group_size).div_ceil(8);
-        let Some(available) = input.get(self.core.pos as usize..) else {
-            return Err(RleError::UnexpectedEof);
-        };
-        if available.len() < needed {
-            return Err(RleError::UnexpectedEof);
-        }
+        let _ = checked_span(input, self.pos, needed as u64)?;
+        let available = &input[self.pos as usize..];
         let packed = &available[..available.len().min(group_size)];
         let group = unpack_group_padded::<u8>(packed, bit_width);
         emit.run(ByteRun::Symbols(&group[lane_index..end_lane_index]))?;
         if end_lane == 8 {
-            self.core.pos = self
-                .core
-                .pos
-                .checked_add(u32::from(bit_width))
-                .ok_or(RleError::HeaderOverflow)?;
-            self.core.offset = 0;
+            advance_pos(&mut self.pos, u64::from(bit_width))?;
+            self.lane = 0;
         } else {
-            self.core.offset = end_lane;
+            self.lane = end_lane;
         }
-        self.core.run_remaining -= u32::from(step);
+        self.run_remaining -= u32::from(step);
         Ok(u32::from(step))
     }
 
@@ -314,23 +316,22 @@ impl ByteRleDecoder {
     ) -> Result<(), RleError> {
         let mut done = 0_u32;
         // Bounded: every iteration advances `done` by >= 1 up to `count`, and
-        // `next_non_empty_run` consumes >= 1 byte per run header.
+        // `load_next_run` consumes >= 1 byte per run header.
         while done < count {
-            if self.core.run_remaining == 0 {
-                debug_assert_eq!(self.core.offset, 0);
-                self.core.next_non_empty_run(input)?;
+            if self.run_remaining == 0 {
+                self.load_next_run(input)?;
             }
-            let take = (count - done).min(self.core.run_remaining);
-            match self.core.kind {
+            let take = (count - done).min(self.run_remaining);
+            match self.kind {
                 RunKind::Repeated => {
                     emit.run(ByteRun::Repeated {
-                        value: self.core.run_value,
+                        value: self.run_value,
                         count: take,
                     })?;
-                    self.core.run_remaining -= take;
+                    self.run_remaining -= take;
                     done += take;
                 }
-                RunKind::BitPacked if self.core.offset == 0 && take >= 8 => {
+                RunKind::BitPacked if self.lane == 0 && take >= 8 => {
                     let full_groups = take / 8;
                     self.walk_full_groups(input, full_groups, emit)?;
                     done += full_groups * 8;
@@ -355,5 +356,48 @@ mod tests {
         }
         assert_eq!(compact_even_bits(0x5555_5555_5555_5555), u32::MAX);
         assert_eq!(compact_even_bits(0), 0);
+    }
+
+    #[test]
+    fn byte_rle_tracks_lane_across_partial_reads() {
+        assert_eq!(size_of::<ByteRleDecoder>(), 12);
+        // Bit-packed run of 1 group (8 values) of 3-bit symbols [0,1,2,3,4,5,6,7],
+        // followed by a repeated run of 4 copies of 5.
+        let packed: u32 =
+            (1 << 3) | (2 << 6) | (3 << 9) | (4 << 12) | (5 << 15) | (6 << 18) | (7 << 21);
+        let packed_bytes = packed.to_le_bytes();
+        let stream = [
+            (1 << 1) | 1, // bit-packed: 1 group = 8 symbols
+            packed_bytes[0],
+            packed_bytes[1],
+            packed_bytes[2],
+            4 << 1, // repeated: 4 copies
+            5,
+        ];
+        let mut decoder = ByteRleDecoder::new(3);
+        let mut out = Vec::new();
+        let mut collect = |run: ByteRun<'_>| -> Result<(), RleError> {
+            match run {
+                ByteRun::Repeated { value, count } => {
+                    out.extend(std::iter::repeat_n(value, count as usize));
+                }
+                ByteRun::Symbols(s) => out.extend_from_slice(s),
+                ByteRun::BitPlanes2 { .. } => unreachable!(),
+            }
+            Ok(())
+        };
+
+        assert_eq!(decoder.bit_packed_align_hint(), 0);
+        decoder.walk_runs(&stream, 3, &mut collect).unwrap();
+        assert_eq!(decoder.lane, 3);
+        assert_eq!(decoder.bit_packed_align_hint(), 5);
+        decoder.walk_runs(&stream, 2, &mut collect).unwrap();
+        assert_eq!(decoder.lane, 5);
+        assert_eq!(decoder.bit_packed_align_hint(), 3);
+        decoder.walk_runs(&stream, 3, &mut collect).unwrap();
+        assert_eq!(decoder.lane, 0);
+        assert_eq!(decoder.bit_packed_align_hint(), 0);
+        decoder.walk_runs(&stream, 4, &mut collect).unwrap();
+        assert_eq!(out, [0, 1, 2, 3, 4, 5, 6, 7, 5, 5, 5, 5]);
     }
 }

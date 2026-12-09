@@ -81,6 +81,7 @@ pub enum TimeUnit {
 /// This is the field's `LogicalType` where the file has one, and otherwise the
 /// equivalent of its older `ConvertedType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LogicalType {
     /// UTF-8 text.
     String,
@@ -130,12 +131,6 @@ pub enum LogicalType {
     Uuid,
     /// A 16-bit IEEE float.
     Float16,
-    /// A Variant value. Parkay does not read these yet.
-    Variant,
-    /// A geometry. Parkay does not read these yet.
-    Geometry,
-    /// A geography. Parkay does not read these yet.
-    Geography,
     /// A reference to a file.
     File,
     /// An interval. Only the older `ConvertedType` has this.
@@ -161,9 +156,8 @@ impl LogicalType {
             13 => Self::Bson,
             14 => Self::Uuid,
             15 => Self::Float16,
-            16 => Self::Variant,
-            17 => Self::Geometry,
-            18 => Self::Geography,
+            // 16 (Variant), 17 (Geometry), and 18 (Geography) carry metadata payloads
+            // Parkay does not decode yet; treat them as unrecognized until then.
             19 => Self::File,
             _ => Self::Unrecognized,
         }
@@ -223,6 +217,7 @@ impl LogicalType {
 
 /// How a column chunk's pages are compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum CompressionCodec {
     /// Not compressed.
     Uncompressed,
@@ -261,6 +256,7 @@ impl CompressionCodec {
 
 /// How values, levels, or dictionary indices are encoded in a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Encoding {
     /// Values stored plainly.
     Plain,
@@ -321,13 +317,41 @@ impl Encoding {
 }
 
 /// The set of bits an [`Encodings`] may hold: one for each encoding the format defines.
-pub(crate) const ENCODINGS_ALL: u16 = 0b111_1111_1101;
+const ENCODINGS_ALL: u16 = 0b111_1111_1101;
+
+// Every bit `0..16` of `ENCODINGS_ALL` must correspond to a recognized `Encoding` code
+// and round-trip through `Encoding::code`.
+const _: () = {
+    let mut bit = 0_i32;
+    while bit < 16 {
+        let in_mask = (ENCODINGS_ALL & (1_u16 << bit)) != 0;
+        let encoding = Encoding::from_code(bit);
+        assert!(in_mask == encoding.is_some());
+        if let Some(encoding) = encoding {
+            assert!(encoding.code() as i32 == bit);
+        }
+        bit += 1;
+    }
+};
 
 /// A set of encodings: those a column chunk uses, or those its data pages use.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Encodings(pub(crate) u16);
 
 impl Encodings {
+    /// The bit in an [`Encodings`] set for an `Encoding` wire code from `parquet.thrift`,
+    /// or `None` if `code` is not a recognized encoding.
+    #[inline]
+    pub(crate) const fn bit_from_code(code: i32) -> Option<u16> {
+        let Some(bit) = 1_u16.checked_shl(code.cast_unsigned()) else {
+            return None;
+        };
+        if bit & ENCODINGS_ALL == 0 {
+            return None;
+        }
+        Some(bit)
+    }
+
     /// Whether `encoding` is in the set.
     #[must_use]
     pub const fn contains(self, encoding: Encoding) -> bool {
@@ -344,8 +368,31 @@ impl Encodings {
     }
 }
 
+/// The `PageType` values of `parquet.thrift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PageType {
+    Data,
+    Index,
+    Dictionary,
+    DataV2,
+}
+
+impl PageType {
+    /// The page type for a `PageType` value from `parquet.thrift`.
+    pub(crate) const fn from_code(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Data,
+            1 => Self::Index,
+            2 => Self::Dictionary,
+            3 => Self::DataV2,
+            _ => return None,
+        })
+    }
+}
+
 /// How the minimum and maximum of a column's statistics are ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ColumnOrder {
     /// The order defined by the column's logical type, or by its physical type when it
     /// has no logical type.
@@ -357,4 +404,39 @@ pub enum ColumnOrder {
     /// An order newer than the format version Parkay targets. The format says a reader
     /// must then ignore the column's minimum and maximum.
     Unrecognized,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Encoding, Encodings, LogicalType, PageType};
+
+    #[test]
+    fn page_type_from_code_maps_spec_values() {
+        assert_eq!(PageType::from_code(-1), None);
+        assert_eq!(PageType::from_code(0), Some(PageType::Data));
+        assert_eq!(PageType::from_code(1), Some(PageType::Index));
+        assert_eq!(PageType::from_code(2), Some(PageType::Dictionary));
+        assert_eq!(PageType::from_code(3), Some(PageType::DataV2));
+        assert_eq!(PageType::from_code(4), None);
+    }
+
+    #[test]
+    fn encodings_bit_from_code_matches_encoding_enum() {
+        for code in -2_i32..20 {
+            let expected = Encoding::from_code(code).map(|e| 1_u16 << e.code());
+            assert_eq!(Encodings::bit_from_code(code), expected, "code={code}");
+        }
+        assert_eq!(Encodings::bit_from_code(i32::MIN), None);
+        assert_eq!(Encodings::bit_from_code(i32::MAX), None);
+    }
+
+    #[test]
+    fn unimplemented_payload_logical_types_map_to_unrecognized() {
+        for member_id in [16_i16, 17, 18] {
+            assert_eq!(
+                LogicalType::from_member_id(member_id),
+                LogicalType::Unrecognized
+            );
+        }
+    }
 }

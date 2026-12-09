@@ -5,9 +5,10 @@ use crate::errors::{FooterError, SchemaProblem, Structure};
 use crate::limits::Limits;
 use crate::metadata::schema::{NodeData, Schema};
 use crate::metadata::utils::{
-    Seen, footer_u32, invalid_value, offset, read_enum, read_str, read_u32,
+    duplicate_field, footer_u32, invalid_value, missing_field, offset, read_enum, read_str,
+    read_u32,
 };
-use crate::thrift::{CompactReader, ElementType, FieldCursor, FieldType, decode_struct};
+use crate::thrift::{CompactReader, ElementType, FieldCursor, FieldType, Seen, decode_struct};
 use crate::types::{LogicalType, PhysicalType, Repetition, TimeUnit};
 
 /// Decodes the schema field of a footer: a list of `SchemaElement`.
@@ -73,31 +74,36 @@ impl Element<'_> {
 fn element_decode<'a>(reader: &mut CompactReader<'a>) -> Result<Element<'a>, FooterError> {
     const STRUCTURE: Structure = Structure::SchemaElement;
     let mut element = Element::default();
-    let mut seen = Seen::new(STRUCTURE);
-    decode_struct!(reader, seen, {
-        1: FieldType::I32 => {
-            element.physical_type = Some(read_enum(reader, STRUCTURE, 1, PhysicalType::from_code)?);
-        },
-        2: FieldType::I32 => element.type_length = Some(read_u32(reader, STRUCTURE, 2)?),
-        3: FieldType::I32 => {
-            element.repetition = Some(read_enum(reader, STRUCTURE, 3, Repetition::from_code)?);
-        },
-        4: FieldType::Binary => element.name = read_str(reader, STRUCTURE, 4)?,
-        5: FieldType::I32 => element.child_count = read_u32(reader, STRUCTURE, 5)?,
-        6: FieldType::I32 => {
-            element.converted_type = Some(read_enum(
-                reader,
-                STRUCTURE,
-                6,
-                LogicalType::from_converted_code,
-            )?);
-        },
-        7: FieldType::I32 => element.scale = Some(reader.read_i32()?),
-        8: FieldType::I32 => element.precision = Some(reader.read_i32()?),
-        9: FieldType::I32 => element.field_id = Some(reader.read_i32()?),
-        10: FieldType::Struct => element.logical_type = Some(logical_type_decode(reader)?),
-    });
-    seen.require(&[4])?;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::I32 => {
+                element.physical_type = Some(read_enum(reader, STRUCTURE, 1, PhysicalType::from_code)?);
+            },
+            2: FieldType::I32 => element.type_length = Some(read_u32(reader, STRUCTURE, 2)?),
+            3: FieldType::I32 => {
+                element.repetition = Some(read_enum(reader, STRUCTURE, 3, Repetition::from_code)?);
+            },
+            4: FieldType::Binary => element.name = read_str(reader, STRUCTURE, 4)?,
+            5: FieldType::I32 => element.child_count = read_u32(reader, STRUCTURE, 5)?,
+            6: FieldType::I32 => {
+                element.converted_type = Some(read_enum(
+                    reader,
+                    STRUCTURE,
+                    6,
+                    LogicalType::from_converted_code,
+                )?);
+            },
+            7: FieldType::I32 => element.scale = Some(reader.read_i32()?),
+            8: FieldType::I32 => element.precision = Some(reader.read_i32()?),
+            9: FieldType::I32 => element.field_id = Some(reader.read_i32()?),
+            10: FieldType::Struct => element.logical_type = Some(logical_type_decode(reader)?),
+        }
+    );
+    seen.require(&[4], |field| missing_field(STRUCTURE, field))?;
     Ok(element)
 }
 
@@ -147,12 +153,17 @@ fn decimal_decode(reader: &mut CompactReader<'_>) -> Result<LogicalType, FooterE
     const STRUCTURE: Structure = Structure::LogicalType;
     let mut scale = 0;
     let mut precision = 0;
-    let mut seen = Seen::new(STRUCTURE);
-    decode_struct!(reader, seen, {
-        1: FieldType::I32 => scale = reader.read_i32()?,
-        2: FieldType::I32 => precision = reader.read_i32()?,
-    });
-    seen.require(&[1, 2])?;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::I32 => scale = reader.read_i32()?,
+            2: FieldType::I32 => precision = reader.read_i32()?,
+        }
+    );
+    seen.require(&[1, 2], |field| missing_field(STRUCTURE, field))?;
     Ok(LogicalType::Decimal { scale, precision })
 }
 
@@ -162,12 +173,17 @@ fn time_decode(reader: &mut CompactReader<'_>) -> Result<(bool, TimeUnit), Foote
     const STRUCTURE: Structure = Structure::LogicalType;
     let mut adjusted_to_utc = false;
     let mut unit = TimeUnit::Milliseconds;
-    let mut seen = Seen::new(STRUCTURE);
-    decode_struct!(reader, seen, {
-        1: FieldType::Bool(value) => adjusted_to_utc = value,
-        2: FieldType::Struct => unit = time_unit_decode(reader)?,
-    });
-    seen.require(&[1, 2])?;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::Bool(value) => adjusted_to_utc = value,
+            2: FieldType::Struct => unit = time_unit_decode(reader)?,
+        }
+    );
+    seen.require(&[1, 2], |field| missing_field(STRUCTURE, field))?;
     Ok((adjusted_to_utc, unit))
 }
 
@@ -196,18 +212,23 @@ fn integer_decode(reader: &mut CompactReader<'_>) -> Result<LogicalType, FooterE
     const STRUCTURE: Structure = Structure::LogicalType;
     let mut bit_width = 0;
     let mut signed = false;
-    let mut seen = Seen::new(STRUCTURE);
-    decode_struct!(reader, seen, {
-        1: FieldType::I8 => {
-            let value_offset = offset(reader);
-            let Ok(value) = u8::try_from(reader.read_i8()?) else {
-                return Err(invalid_value(STRUCTURE, 1, value_offset));
-            };
-            bit_width = value;
-        },
-        2: FieldType::Bool(value) => signed = value,
-    });
-    seen.require(&[1, 2])?;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::I8 => {
+                let value_offset = offset(reader);
+                let Ok(value) = u8::try_from(reader.read_i8()?) else {
+                    return Err(invalid_value(STRUCTURE, 1, value_offset));
+                };
+                bit_width = value;
+            },
+            2: FieldType::Bool(value) => signed = value,
+        }
+    );
+    seen.require(&[1, 2], |field| missing_field(STRUCTURE, field))?;
     Ok(LogicalType::Integer { bit_width, signed })
 }
 
@@ -389,13 +410,16 @@ fn node_place(
     } else {
         element.physical_type
     };
+    let type_length = if is_group { None } else { element.type_length };
     // The format requires a repetition on every field but the root. Requiring it here
     // also means a repetition written with the wrong wire type, which is skipped as
     // unknown, is an error and not a silently different level.
     let Some(repetition) = element.repetition else {
         return Err(problem(SchemaProblem::RepetitionMissing));
     };
-    if physical_type == Some(PhysicalType::FixedLenByteArray) && element.type_length.is_none() {
+    if physical_type == Some(PhysicalType::FixedLenByteArray)
+        && matches!(type_length, None | Some(0))
+    {
         return Err(problem(SchemaProblem::LengthMissing));
     }
     // The depth limit keeps both levels within a byte.
@@ -408,7 +432,7 @@ fn node_place(
         name_end: 0,
         parent: parent.node,
         child_count: element.child_count,
-        type_length: element.type_length,
+        type_length,
         field_id: element.field_id,
         logical_type: element.logical_type(),
         physical_type,

@@ -93,7 +93,34 @@ pub(super) fn read_run_header<V: RunValue>(
     }
 }
 
-/// Which kind of run a [`HybridCore`] is in.
+/// Reads run headers at `*pos` until a run with `count > 0` values: bit-packed runs of no
+/// groups are passed over.
+///
+/// Bounded: every header read consumes at least one byte of `input`.
+///
+/// # Errors
+///
+/// Returns [`RleError::UnexpectedEof`] if `input` ends, or holds a zero header, before
+/// such a run, and [`RleError::HeaderOverflow`] if a header exceeds 32 bits or its count
+/// of values `u32`.
+#[inline]
+pub(super) fn next_non_empty_run<V: RunValue>(
+    input: &[u8],
+    pos: &mut u32,
+    bit_width: u8,
+) -> Result<RunHeader<V>, RleError> {
+    loop {
+        let header = read_run_header::<V>(input, pos, bit_width)?;
+        let count = match header {
+            RunHeader::Repeated { count, .. } | RunHeader::BitPacked { count } => count,
+        };
+        if count > 0 {
+            return Ok(header);
+        }
+    }
+}
+
+/// Which kind of run a byte or integer RLE decoder is in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum RunKind {
     /// `run_remaining` copies of `run_value`.
@@ -103,77 +130,60 @@ pub(super) enum RunKind {
     BitPacked,
 }
 
-/// Position and run state of an RLE/bit-packed hybrid stream, without the stream: a
-/// decoder holds it in a page's state and is handed the stream on every call.
-///
-/// The byte and general front ends read run headers through
-/// [`next_non_empty_run`](Self::next_non_empty_run) and keep `offset` their own way inside
-/// a bit-packed run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct HybridCore<V> {
-    /// Byte position in the stream: the next run header in a repeated run, and in a
-    /// bit-packed run where the front end's `offset` counts from.
-    pub(super) pos: u32,
-    /// Values left in the current run.
-    pub(super) run_remaining: u32,
-    /// The value of a repeated run.
-    pub(super) run_value: V,
-    /// The front end's place inside a bit-packed run, reset to `0` by every header: a lane
-    /// of the group for the `2..=8`-bit decoder, and the count of buffered values for the
-    /// general one.
-    pub(super) offset: u8,
-    /// Bits per value.
-    pub(super) bit_width: u8,
-    /// Kind of the current run.
-    pub(super) kind: RunKind,
+/// Returns `input[pos..pos + size]`, or [`RleError::UnexpectedEof`] if `pos` or
+/// `pos + size` overflows `usize` or extends past `input`.
+#[inline]
+pub(super) fn checked_span(input: &[u8], pos: u32, size: u64) -> Result<&[u8], RleError> {
+    let Ok(start) = usize::try_from(pos) else {
+        return Err(RleError::UnexpectedEof);
+    };
+    let Ok(size) = usize::try_from(size) else {
+        return Err(RleError::UnexpectedEof);
+    };
+    let Some(end) = start.checked_add(size) else {
+        return Err(RleError::UnexpectedEof);
+    };
+    input.get(start..end).ok_or(RleError::UnexpectedEof)
 }
 
-const _: () = assert!(size_of::<HybridCore<u8>>() == 12);
-const _: () = assert!(size_of::<HybridCore<u32>>() == 16);
+/// Advances `pos` by `delta` bytes, returning [`RleError::HeaderOverflow`] if `delta`
+/// or `pos + delta` overflows `u32`.
+#[inline]
+pub(super) fn advance_pos(pos: &mut u32, delta: u64) -> Result<(), RleError> {
+    *pos = u32::try_from(delta)
+        .ok()
+        .and_then(|delta| pos.checked_add(delta))
+        .ok_or(RleError::HeaderOverflow)?;
+    Ok(())
+}
 
-impl<V: RunValue> HybridCore<V> {
-    /// A core before the first run header of a stream of `bit_width`-bit values.
-    pub(super) fn new(bit_width: u8) -> Self {
-        Self {
-            bit_width,
-            ..Self::default()
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_span_validates_bounds_and_overflow() {
+        let data = [10_u8, 20, 30, 40];
+        assert_eq!(checked_span(&data, 1, 2), Ok(&[20, 30][..]));
+        assert_eq!(checked_span(&data, 4, 0), Ok(&[][..]));
+        assert_eq!(checked_span(&data, 3, 2), Err(RleError::UnexpectedEof));
+        assert_eq!(checked_span(&data, 5, 0), Err(RleError::UnexpectedEof));
+        assert_eq!(
+            checked_span(&data, 1, u64::MAX),
+            Err(RleError::UnexpectedEof)
+        );
     }
 
-    /// Reads run headers until a run with values left: bit-packed runs of no groups are
-    /// passed over.
-    ///
-    /// Bounded: every header read consumes at least one byte of `input`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RleError::UnexpectedEof`] if `input` ends, or holds a zero header, before
-    /// such a run, and [`RleError::HeaderOverflow`] if a header exceeds 32 bits or its
-    /// count of values `u32`.
-    #[inline]
-    pub(super) fn next_non_empty_run(&mut self, input: &[u8]) -> Result<(), RleError> {
-        while self.run_remaining == 0 {
-            self.next_run(input)?;
-        }
-        Ok(())
-    }
-
-    /// Reads the run header (and a repeated run's value) at `self.pos`.
-    #[inline]
-    fn next_run(&mut self, input: &[u8]) -> Result<(), RleError> {
-        debug_assert_eq!(self.run_remaining, 0);
-        match read_run_header::<V>(input, &mut self.pos, self.bit_width)? {
-            RunHeader::Repeated { value, count } => {
-                self.kind = RunKind::Repeated;
-                self.run_value = value;
-                self.run_remaining = count;
-            }
-            RunHeader::BitPacked { count } => {
-                self.kind = RunKind::BitPacked;
-                self.run_remaining = count;
-            }
-        }
-        self.offset = 0;
-        Ok(())
+    #[test]
+    fn advance_pos_checks_u32_overflow() {
+        let mut pos = u32::MAX - 2;
+        assert_eq!(advance_pos(&mut pos, 2), Ok(()));
+        assert_eq!(pos, u32::MAX);
+        assert_eq!(advance_pos(&mut pos, 1), Err(RleError::HeaderOverflow));
+        assert_eq!(pos, u32::MAX);
+        assert_eq!(
+            advance_pos(&mut pos, u64::from(u32::MAX) + 1),
+            Err(RleError::HeaderOverflow)
+        );
     }
 }

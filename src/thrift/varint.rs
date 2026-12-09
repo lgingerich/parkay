@@ -70,47 +70,8 @@ impl CompactReader<'_> {
     }
 }
 
-/// Decodes a multi-byte zigzag `i64` varint from `input[start..]`, returning
-/// `(value, byte_len)` in registers, or `(0, 0)` on EOF or overflow.
-///
-/// A specialization of [`read_uleb128`] for the multi-byte `i64`s that fill footers
-/// (offsets and sizes): it reads eight bytes as one word. Out of line so multi-field
-/// decoders stay compact and keep their reader in registers (benchmarked: ~25–35%
-/// faster on metadata `open_all`). Callers handle single-byte varints (`byte < 0x80`)
-/// inline before calling here.
-#[inline(never)]
-pub(super) fn decode_i64(input: &[u8], start: usize) -> (i64, u8) {
-    let Some(rest) = input.get(start..) else {
-        return (0, 0);
-    };
-    if let Some(&bytes) = rest.first_chunk::<8>() {
-        let word = u64::from_le_bytes(bytes);
-        debug_assert!(word & 0x80 != 0);
-        let mut raw = word & 0x7F;
-        for byte_index in 1..8_u8 {
-            let bit = u32::from(byte_index) * 8;
-            raw |= ((word >> bit) & 0x7F) << (u32::from(byte_index) * 7);
-            if word & (0x80_u64 << bit) == 0 {
-                return (raw.zigzag_decode(), byte_index + 1);
-            }
-        }
-    }
-    decode_i64_tail(rest)
-}
-
-/// Cold fallback for [`decode_i64`] when fewer than 8 bytes remain or a varint spans
-/// 9 or 10 bytes. Kept out of line so [`decode_i64`] stays leaf/stackless.
-#[cold]
-#[inline(never)]
-fn decode_i64_tail(rest: &[u8]) -> (i64, u8) {
-    match read_uleb128::<u64>(rest, 0) {
-        Ok((raw, length)) => (raw.zigzag_decode(), length),
-        Err(_) => (0, 0),
-    }
-}
-
-/// Diagnoses why [`decode_i64`] failed at `start`. Kept cold so the hot varint path
-/// never builds a 16-byte `Result`.
+/// Diagnoses why [`crate::primitives::varint::decode_zigzag_i64`] failed at `start`.
+/// Kept cold so the hot varint path never builds a 16-byte `Result`.
 #[cold]
 #[inline(never)]
 pub(super) fn varint_i64_error(input: &[u8], start: usize) -> ThriftError {

@@ -12,8 +12,8 @@
 //! - `layout/`: Arrow physical-layout adapters (`ValuesTarget`, `Step`, byte-array
 //!   offsets + UTF-8 validation, INT96/decimal conversions, dictionary buffers/gather,
 //!   nullable block staging).
-//! - `levels.rs`: page definition-level classification, leaf/ancestor validity bitmaps,
-//!   and `OutputFull` level rewind.
+//! - `levels/`: page definition-level classification, leaf/ancestor validity bitmaps,
+//!   `OutputFull` level rewind, and shared level-stream primitives (`source.rs`).
 //! - `options.rs`: [`ReadOptions`] (checksums, UTF-8 validation, dictionary codes).
 //! - `output.rs`: [`AncestorOutput`], [`ChunkBytes`], [`ColumnOutput`], [`Progress`], and
 //!   [`Stopped`].
@@ -21,6 +21,8 @@
 //!   (`header.rs`), body preparation (`prepare.rs`), the per-encoding values cursors and
 //!   step dispatch (`values/`), and the active page with lazy dictionary loading (`mod.rs`).
 //! - `reader.rs`: [`ColumnReader`], chunk-level orchestration across pages.
+//! - `repeated/`: bulk 64-entry repeated-column level-to-offset/validity walk (`block.rs`,
+//!   `walk.rs`).
 //!
 //! Public errors live in [`crate::errors`] (re-exported below). Lower layers live in `page`,
 //! `encoding`, and `primitives`; see `docs/subsystems/columns.md`.

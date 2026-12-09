@@ -52,6 +52,9 @@ pub(crate) fn decode_byte_stream_split<const W: usize>(
     start: usize,
     dst: &mut [[u8; W]],
 ) {
+    const {
+        assert!(W > 0 && W <= 16 && (W <= 8 || W.is_multiple_of(4)));
+    }
     assert!(streams.len().is_multiple_of(W));
     let stream_size = streams.len() / W;
     let count = dst.len();
@@ -117,7 +120,9 @@ pub(crate) fn decode_byte_stream_split_width(
     start: usize,
     dst: &mut [u8],
 ) {
-    let stream_size = check_width_streams(streams, width, start, dst.len());
+    assert_ne!(width, 0);
+    assert!(dst.len().is_multiple_of(width));
+    let stream_size = check_width_streams(streams, width, start, dst.len() / width);
     decode_width_values(streams, stream_size, width, start, dst);
 }
 
@@ -139,7 +144,7 @@ pub(crate) fn spread_byte_stream_split_width(
     dst: &mut [u8],
 ) {
     let valid_count = validity.ones_count as usize;
-    let stream_size = check_width_streams(streams, width, start, valid_count * width);
+    let stream_size = check_width_streams(streams, width, start, valid_count);
     assert!(dst.len().is_multiple_of(width));
     let row_count = dst.len() / width;
     assert!((validity.bit_offset + row_count).div_ceil(8) <= validity.bytes.len());
@@ -155,15 +160,14 @@ pub(crate) fn spread_byte_stream_split_width(
     debug_assert_eq!(decoded, valid_count);
 }
 
-/// Checks that `streams` holds `width`-byte values and that the values of `dst_size`
-/// bytes from value `start` are in it, and returns the size of each stream.
-fn check_width_streams(streams: &[u8], width: usize, start: usize, dst_size: usize) -> usize {
+/// Checks that `streams` holds `width`-byte values and that `value_count` values from
+/// value `start` are in it, and returns the size of each stream.
+fn check_width_streams(streams: &[u8], width: usize, start: usize, value_count: usize) -> usize {
     assert_ne!(width, 0);
     assert!(streams.len().is_multiple_of(width));
-    assert!(dst_size.is_multiple_of(width));
     let stream_size = streams.len() / width;
     assert!(start <= stream_size);
-    assert!(dst_size / width <= stream_size - start);
+    assert!(value_count <= stream_size - start);
     stream_size
 }
 

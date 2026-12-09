@@ -3,19 +3,21 @@
 //! ancestors' bitmaps, one step of entries at a time.
 //!
 //! The RLE decoders return the symbols a stream holds; what a level means (its maximum,
-//! the threshold each ancestor is valid at) is decided here.
+//! the threshold each ancestor is valid at) is decided here. Shared level-stream
+//! primitives live in [`source`].
+
+pub(super) mod source;
 
 use std::ops::Range;
 
+use self::source::{
+    ByteRunStream, INLINE_ANCESTOR_CURSORS, LevelBlock, LevelSource, bit_planes2_ge_mask,
+    check_byte_run, check_level, levels_bounded,
+};
 use super::layout::{PageValues, SlotValidity};
 use super::output::AncestorOutput;
-use super::repeated::{
-    LeafLevels, LeafValidity, LevelBlock, LevelSource, LevelStream, LevelStreams, WalkBudget,
-    WalkProgress, walk_levels_with,
-};
 use crate::encoding::rle::{
     BitPackedMsb, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, bit_width_for_max,
-    compact_plane,
 };
 use crate::errors::{PageReadError, RleError};
 use crate::page::LevelsEncoding;
@@ -30,16 +32,6 @@ use crate::primitives::{
 pub(super) struct LevelsTarget<'a, 'b> {
     pub(super) leaf: Option<&'a mut [u8]>,
     pub(super) ancestors: &'a mut [AncestorOutput<'b>],
-}
-
-impl LevelsTarget<'_, '_> {
-    /// A target that writes no bitmap: the levels of a dictionary page, which has none.
-    pub(super) const fn empty() -> Self {
-        Self {
-            leaf: None,
-            ancestors: &mut [],
-        }
-    }
 }
 
 /// Classification of a page's definition levels after inspecting the first run, and
@@ -504,61 +496,7 @@ impl PageLevels {
         }
         Ok(())
     }
-}
 
-/// Inputs to one repeated level-walk step.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RepeatedLevelsInput<'a> {
-    pub(super) rep_bytes: &'a [u8],
-    pub(super) def_bytes: &'a [u8],
-    pub(super) leaf: LeafLevels,
-    pub(super) leaf_nullable: bool,
-    pub(super) bit_offset: u32,
-    pub(super) budget: WalkBudget,
-}
-
-impl PageLevels {
-    /// Walks both level streams of a repeated page in blocks of up to 64 entries, filling
-    /// the leaf validity bitmap (when `input.leaf_nullable` and provided) and every
-    /// attached ancestor buffer in `target`.
-    pub(super) fn decode_repeated(
-        &mut self,
-        repetition: &mut RepetitionLevels,
-        input: RepeatedLevelsInput<'_>,
-        target: &mut LevelsTarget<'_, '_>,
-    ) -> Result<WalkProgress, PageReadError> {
-        let leaf_validity = if input.leaf_nullable {
-            target.leaf.as_deref_mut().map(|bitmap| LeafValidity {
-                bitmap,
-                bit_offset: input.bit_offset,
-            })
-        } else {
-            None
-        };
-        let mut streams = LevelStreams {
-            repetition: LevelStream {
-                decoder: *repetition,
-                input: input.rep_bytes,
-            },
-            definition: LevelStream {
-                decoder: *self,
-                input: input.def_bytes,
-            },
-        };
-        let progress = walk_levels_with(
-            &mut streams,
-            input.leaf,
-            input.budget,
-            leaf_validity,
-            target.ancestors,
-        )?;
-        *repetition = streams.repetition.decoder;
-        *self = streams.definition.decoder;
-        Ok(progress)
-    }
-}
-
-impl PageLevels {
     /// Passes over the levels of the next `entry_count` entries, returning how many are
     /// non-null values.
     pub(super) fn skip(&mut self, levels: &[u8], entry_count: u32) -> Result<u32, PageReadError> {
@@ -625,102 +563,6 @@ fn classify_nested(levels: &[u8], entry_count: u32, max_level: u8) -> Result<Pag
     Ok(PageLevels::Nested { decoder, max_level })
 }
 
-/// A stream of nested levels walked as [`ByteRun`]s: hybrid, or deprecated MSB-first.
-pub(super) trait ByteRunStream: Copy {
-    /// Bits per level.
-    fn bit_width(&self) -> u8;
-
-    /// Remaining lanes (`1..=7`) to reach a bit-packed group boundary, or `0`.
-    #[inline]
-    fn bit_packed_align_hint(&self) -> u32 {
-        0
-    }
-
-    /// If the current (or next non-empty) run is a repeated run, returns
-    /// `Some((value, remaining))` without consuming any symbols.
-    #[inline]
-    fn peek_repeated_run(&mut self, _input: &[u8]) -> Result<Option<(u8, u32)>, RleError> {
-        Ok(None)
-    }
-
-    /// Consumes `count` symbols from the current repeated run.
-    #[inline]
-    fn consume_repeated(&mut self, _count: u32) {}
-
-    /// Walks the next `count` levels of `input`, passing each stretch to `sink`.
-    fn walk(
-        &mut self,
-        input: &[u8],
-        count: u32,
-        sink: &mut impl ByteRunSink,
-    ) -> Result<(), RleError>;
-}
-
-impl ByteRunStream for ByteRleDecoder {
-    fn bit_width(&self) -> u8 {
-        Self::bit_width(self)
-    }
-
-    #[inline]
-    fn bit_packed_align_hint(&self) -> u32 {
-        Self::bit_packed_align_hint(self)
-    }
-
-    #[inline]
-    fn peek_repeated_run(&mut self, input: &[u8]) -> Result<Option<(u8, u32)>, RleError> {
-        Self::peek_repeated_run(self, input)
-    }
-
-    #[inline]
-    fn consume_repeated(&mut self, count: u32) {
-        Self::consume_repeated(self, count);
-    }
-
-    #[inline(always)]
-    fn walk(
-        &mut self,
-        input: &[u8],
-        count: u32,
-        sink: &mut impl ByteRunSink,
-    ) -> Result<(), RleError> {
-        self.walk_runs(input, count, sink)
-    }
-}
-
-impl ByteRunStream for BitPackedMsb {
-    fn bit_width(&self) -> u8 {
-        Self::bit_width(self)
-    }
-
-    fn walk(
-        &mut self,
-        input: &[u8],
-        count: u32,
-        sink: &mut impl ByteRunSink,
-    ) -> Result<(), RleError> {
-        self.walk_runs(input, count, sink)
-    }
-}
-
-/// Checks a level is at most `max_level`.
-#[inline]
-pub(super) fn check_level(level: u8, max_level: u8) -> Result<(), RleError> {
-    if level > max_level {
-        return Err(RleError::ValueOutOfRange {
-            value: u32::from(level),
-            max: u32::from(max_level),
-        });
-    }
-    Ok(())
-}
-
-/// Checks every level in `levels` is at most `max_level`, folding the maximum so the
-/// loop auto-vectorizes and branches once per chunk.
-#[inline]
-pub(super) fn check_levels(levels: &[u8], max_level: u8) -> Result<(), RleError> {
-    check_level(levels.iter().copied().fold(0_u8, u8::max), max_level)
-}
-
 /// The leaf validity of one stretch of levels: `level == max_level`.
 #[derive(Clone, Copy)]
 enum LeafBits {
@@ -737,52 +579,27 @@ enum LeafBits {
 /// levels need no check.
 #[inline(always)]
 fn leaf_bits(run: ByteRun<'_>, max_level: u8, bounded: bool) -> Result<LeafBits, RleError> {
-    match run {
-        ByteRun::Repeated { value, count } => {
-            check_level(value, max_level)?;
-            Ok(LeafBits::Repeated {
-                valid: value == max_level,
-                count,
-            })
-        }
-        ByteRun::BitPlanes2 { bit0, bit1, count } => {
-            // Two-bit levels have `max_level` 2 or 3; a 3 is out of range only for 2. One
-            // plane is compacted either way.
-            let threes = [bit0[0] & bit1[0], bit0[1] & bit1[1]];
-            let mask = if max_level == 2 {
-                if threes[0] | threes[1] != 0 {
-                    return Err(RleError::ValueOutOfRange { value: 3, max: 2 });
-                }
-                compact_plane(bit1)
-            } else {
-                compact_plane(threes)
-            };
-            Ok(LeafBits::Word { mask, count })
-        }
+    check_byte_run(run, max_level, bounded)?;
+    Ok(match run {
+        ByteRun::Repeated { value, count } => LeafBits::Repeated {
+            valid: value == max_level,
+            count,
+        },
+        ByteRun::BitPlanes2 { bit0, bit1, count } => LeafBits::Word {
+            mask: bit_planes2_ge_mask(bit0, bit1, max_level),
+            count,
+        },
         ByteRun::Symbols(levels) => {
-            if !bounded {
-                check_levels(levels, max_level)?;
-            }
             // At most 64 levels.
             let count = u32::try_from(levels.len()).unwrap_or(64);
             let mask = match <&[u8; 64]>::try_from(levels) {
                 Ok(full) => bytes_ge_mask_64(full, max_level),
                 Err(_) => bytes_ge_mask_tail(levels, max_level),
             };
-            Ok(LeafBits::Word { mask, count })
+            LeafBits::Word { mask, count }
         }
-    }
+    })
 }
-
-/// True when every value of `bit_width` bits is at most `max_level`.
-pub(super) const fn levels_bounded(bit_width: u8, max_level: u8) -> bool {
-    (1_u16 << bit_width) == (max_level as u16) + 1
-}
-
-/// Ancestor validity bitmaps kept in inline stack [`BitCursor`]s during a nested or
-/// repeated level decode step; schemas nested deeper than 8 optional ancestors fall back
-/// to direct bit writes for the remaining ancestors.
-pub(super) const INLINE_ANCESTOR_CURSORS: usize = 8;
 
 /// Writes the leaf validity of levels walked as [`ByteRun`]s: `level == max_level`.
 struct LeafSink<'a> {
@@ -988,19 +805,13 @@ fn apply_run_to_ancestors(
         ByteRun::BitPlanes2 { bit0, bit1, count } => {
             // `BatchTarget::reserve` holds `1 <= threshold <= max_level <= 3` for 2-bit
             // levels, and bits at and above `count` in `bit0` and `bit1` are zero.
-            let mask_for = |threshold: u8| match threshold {
-                1 => compact_plane([bit0[0] | bit1[0], bit0[1] | bit1[1]]),
-                2 => compact_plane(bit1),
-                3 => compact_plane([bit0[0] & bit1[0], bit0[1] & bit1[1]]),
-                _ => 0,
-            };
             for (ancestor, cursor) in inline.iter_mut().zip(cursors.iter_mut()) {
-                let mask = mask_for(ancestor.threshold);
+                let mask = bit_planes2_ge_mask(bit0, bit1, ancestor.threshold);
                 cursor.push_word(ancestor.buffer, mask, count);
                 ancestor.null_count += count - mask.count_ones();
             }
             for ancestor in overflow {
-                let mask = mask_for(ancestor.threshold);
+                let mask = bit_planes2_ge_mask(bit0, bit1, ancestor.threshold);
                 write_word_bits(ancestor.buffer, bit_offset, mask, count);
                 ancestor.null_count += count - mask.count_ones();
             }

@@ -3,8 +3,8 @@
 
 use super::errors::{ThriftError, VarintTarget};
 use super::types::{ElementType, Field, FieldType, ListHeader};
-use super::varint::{decode_i64, varint_i64_error};
-use crate::primitives::varint::Uleb128;
+use super::varint::varint_i64_error;
+use crate::primitives::varint::{Uleb128, decode_zigzag_i64};
 
 /// Largest container size or binary length the protocol allows (the maximum `i32`).
 pub(super) const SIZE_MAX: u32 = i32::MAX.cast_unsigned();
@@ -149,7 +149,7 @@ impl<'a> CompactReader<'a> {
             self.position = start + 1;
             return Ok(u64::from(first).zigzag_decode());
         }
-        let (value, len) = decode_i64(self.input, start);
+        let (value, len) = decode_zigzag_i64(self.input, start);
         if len == 0 {
             return Err(varint_i64_error(self.input, start));
         }
@@ -202,9 +202,18 @@ impl<'a> CompactReader<'a> {
     #[cold]
     #[inline(never)]
     fn read_binary_slow(&mut self) -> Result<&'a [u8], ThriftError> {
+        let (_, bytes) = self.advance_binary()?;
+        Ok(bytes)
+    }
+
+    /// Reads a binary length prefix, checks that its payload fits in the remaining input,
+    /// advances past it, and returns `(header_len, payload)`.
+    #[inline(always)]
+    pub(super) fn advance_binary(&mut self) -> Result<(usize, &'a [u8]), ThriftError> {
         let start = self.position;
         let size = self.read_size(start)?;
         let data_start = self.position;
+        let header_len = data_start - start;
         let Some(bytes) = usize::try_from(size)
             .ok()
             .and_then(|len| self.input.get(data_start..)?.get(..len))
@@ -217,7 +226,7 @@ impl<'a> CompactReader<'a> {
         };
         self.position = data_start + bytes.len();
         debug_assert!(self.position <= self.input.len());
-        Ok(bytes)
+        Ok((header_len, bytes))
     }
 
     /// Reads one bool list element: `1` is true, and both `0` and `2` are false.
@@ -324,8 +333,12 @@ impl<'a> CompactReader<'a> {
         Ok(bytes)
     }
 
-    /// The current position as an error offset.
-    pub(super) fn offset(&self) -> u32 {
+    /// The current position as a `u32` error offset, saturating at `u32::MAX`.
+    ///
+    /// Strictly for diagnostics; never use for control flow or length calculations.
+    #[must_use]
+    #[inline]
+    pub(crate) fn offset(&self) -> u32 {
         saturate_u32(self.position)
     }
 }

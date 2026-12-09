@@ -7,8 +7,8 @@ use super::layout::{CodeWidth, CodesDecode};
 use super::options::ReadOptions;
 use super::output::{ChunkBytes, ColumnOutput, OutputBuffer, Progress, Stopped};
 use super::page::{
-    ActivePage, DeltaByteArrayState, DictionaryState, PageEncoding, ParsedHeader, ReaderBuffers,
-    StoredBody, ValuesBuffers, parse_page_header,
+    ActivePage, DeltaByteArrayState, DictionaryState, PageEncoding, ParsedHeader,
+    PendingDictionary, ReaderBuffers, StoredBody, ValuesBuffers, parse_page_header,
 };
 use super::repeated::WalkStop;
 use crate::errors::{PageReadError, ReadError};
@@ -32,6 +32,29 @@ enum RowState {
     /// A row was started by an earlier `skip` that ended at a V1 page boundary; its
     /// continuation entries (`rep > 0`) must be skipped before any new row begins.
     OpenSkip,
+}
+
+impl RowState {
+    /// Transitions an open row started by `read` into `OpenSkip` so a non-zero `skip`
+    /// discards its remaining continuation entries (`rep > 0`) before counting skipped
+    /// rows. Leaves `Closed` and `OpenSkip` unchanged.
+    const fn abandon_open_read(&mut self) {
+        if matches!(*self, Self::OpenRead) {
+            *self = Self::OpenSkip;
+        }
+    }
+}
+
+/// Whether a page loop is about to decode values from `self.page` or only walk its
+/// repetition levels for a repeated skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DictionaryUse {
+    /// Reading values: any dictionary-encoded data page needs the dictionary ready.
+    Read,
+    /// Skipping a repeated page: V2 partial skips walk uncompressed repetition levels
+    /// without touching `scratch`, so only V1 dictionary-encoded pages need the
+    /// dictionary ready beforehand.
+    Skip,
 }
 
 /// Reads one column, chunk after chunk, into buffers the caller owns.
@@ -67,9 +90,6 @@ pub struct ColumnReader {
     dictionary_codes: bool,
     /// Whether at least one data page header has been consumed in this chunk.
     seen_data_page: bool,
-    /// Whether at least one entry of the chunk has been consumed (used to verify that the
-    /// chunk's first entry starts a top-level row on repeated columns).
-    seen_entries: bool,
     /// Whether a top-level row is open across pages or calls (repeated columns only).
     row_state: RowState,
     /// Caller options for checksum verification and UTF-8 validation.
@@ -137,7 +157,6 @@ impl ColumnReader {
         self.chunk = Some(chunk.plan(options.validate_utf8()));
         self.dictionary_codes = options.dictionary_codes() && chunk.is_dictionary_encoded();
         self.seen_data_page = false;
-        self.seen_entries = false;
         self.row_state = RowState::Closed;
         self.options = options;
         self.limits = *limits;
@@ -214,7 +233,7 @@ impl ColumnReader {
         }
         // Bounded: every pass consumes a page header or leaves. A data page ahead of the
         // dictionary is an error in a chunk read as codes, so only index pages are passed.
-        let mut page = loop {
+        let mut dict = loop {
             match self.dict_state {
                 DictionaryState::None => {
                     if self.position == self.chunk_end {
@@ -227,42 +246,50 @@ impl ColumnReader {
                         return Ok(Progress::stopped_at(stop));
                     }
                 }
-                DictionaryState::Pending(page) => break page,
+                DictionaryState::Pending(dict) => break dict,
                 DictionaryState::Ready { .. } => {
                     return Ok(Progress::stopped_at(Stopped::ChunkEnd));
                 }
             }
         };
+        debug_assert!(!self.page.as_ref().is_some_and(ActivePage::uses_scratch));
         // A dictionary page is a required PLAIN page of the column's values, so it is
         // read out as one, converted as any PLAIN page is.
         let dictionary_plan = plan.dictionary_page();
-        let entry_count = page.entries_left();
+        let entry_count = dict.entries_left();
         // A dictionary has no levels, so `BatchTarget::reserve` turns away every ancestor.
         let mut batch = BatchTarget::reserve(output, dictionary_plan, entry_count)?;
         let mut stopped = Stopped::Done;
         if entry_count > 0 {
             let mut buffers = self.storage.buffers(codecs);
-            let step_stop = read_step(
-                &mut page,
+            let step_stop = match dict.read(
                 bytes,
                 dictionary_plan,
                 &mut buffers,
-                &mut batch,
-                entry_count,
-            )?;
+                batch.step(entry_count).values,
+            )? {
+                Ok(step) => {
+                    batch.advance(&step);
+                    step.output_full_needed.map(|needed| Stopped::OutputFull {
+                        buffer: OutputBuffer::Values,
+                        needed,
+                    })
+                }
+                Err(stop) => Some(stop),
+            };
             if let Some(stop) = step_stop {
                 stopped = stop;
             }
         }
-        // The page stays pending until its last entry is read out. Until then no data
-        // page is prepared (`read` needs the dictionary first), so a compressed page's
-        // decompressed bytes stay in the scratch between calls.
-        self.dict_state = if page.entries_left() == 0 {
+        // The dictionary stays pending until its last entry is read out. Until then no
+        // data page is prepared into `scratch`, so a compressed dictionary's decompressed
+        // bytes stay in `scratch` between calls.
+        self.dict_state = if dict.entries_left() == 0 {
             DictionaryState::Ready {
-                entry_count: page.entry_count(),
+                entry_count: dict.entry_count(),
             }
         } else {
-            DictionaryState::Pending(page)
+            DictionaryState::Pending(dict)
         };
         Ok(batch.commit(stopped))
     }
@@ -355,15 +382,7 @@ impl ColumnReader {
                 }
                 continue;
             }
-            if let DictionaryState::Pending(dict_page) = self.dict_state
-                && self.page.as_ref().is_some_and(ActivePage::uses_dictionary)
-            {
-                if let Some(stop) = self.load_dictionary(dict_page, bytes, codecs, plan)? {
-                    return Ok(stop);
-                }
-                continue;
-            }
-            let Some(page) = &mut self.page else {
+            if self.page.is_none() {
                 if let Some(stop) = self.next_page(bytes, plan)? {
                     if stop == Stopped::ChunkEnd && self.row_state == RowState::OpenRead {
                         self.row_state = RowState::Closed;
@@ -381,6 +400,14 @@ impl ColumnReader {
                     batch.add_rows(1);
                 }
                 continue;
+            }
+            if let Some(stop) =
+                self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
+            {
+                return Ok(stop);
+            }
+            let Some(page) = &mut self.page else {
+                continue;
             };
             let was_open = self.row_state == RowState::OpenRead;
             let row_start_budget = rows_owed - u32::from(was_open);
@@ -388,7 +415,8 @@ impl ColumnReader {
                 return Ok(stop);
             }
             let (step_slot_limit, limiting_buffer) = batch.repeated_step_limit();
-            let must_start_row = !self.seen_entries;
+            let was_v2 = page.is_v2();
+            let must_start_row = self.row_state == RowState::Closed && page.is_at_start();
             let mut buffers = self.storage.buffers(codecs);
             let repeated = match page.read_repeated(
                 bytes,
@@ -401,14 +429,14 @@ impl ColumnReader {
                 Ok(repeated) => repeated,
                 Err(stop) => return Ok(stop),
             };
-            if repeated.entries > 0 {
-                self.seen_entries = true;
-            }
             batch.advance(&repeated.step);
+            let entries_left = page.entries_left();
             let total_open = u32::from(was_open) + repeated.row_starts;
             let closed_by_budget = repeated.walk_stop == WalkStop::RowBudget
                 && repeated.step.output_full_needed.is_none();
-            if closed_by_budget {
+            let closed_by_v2_end =
+                was_v2 && entries_left == 0 && repeated.step.output_full_needed.is_none();
+            if closed_by_budget || closed_by_v2_end {
                 batch.add_rows(total_open);
                 self.row_state = RowState::Closed;
             } else if total_open > 0 {
@@ -417,7 +445,6 @@ impl ColumnReader {
             } else {
                 self.row_state = RowState::Closed;
             }
-            let entries_left = page.entries_left();
             if entries_left == 0 {
                 self.page = None;
             }
@@ -463,22 +490,20 @@ impl ColumnReader {
             if slots_left == 0 {
                 return Ok(Stopped::Done);
             }
-            // A pending dictionary page is loaded lazily only when the active data page
-            // actually uses it, and before that page is prepared so `scratch` is free.
-            if let DictionaryState::Pending(dict_page) = self.dict_state
-                && self.page.as_ref().is_some_and(ActivePage::uses_dictionary)
-            {
-                if let Some(stop) = self.load_dictionary(dict_page, bytes, codecs, plan)? {
+            if self.page.is_none() {
+                if let Some(stop) = self.next_page(bytes, plan)? {
                     return Ok(stop);
                 }
                 continue;
             }
+            if let Some(stop) =
+                self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
+            {
+                return Ok(stop);
+            }
             // The page is used in place: copying it out of `self.page` and back each
             // batch cost about 1% of `int32` reads.
             let Some(page) = &mut self.page else {
-                if let Some(stop) = self.next_page(bytes, plan)? {
-                    return Ok(stop);
-                }
                 continue;
             };
             // Every entry of a column without repetition fills one slot.
@@ -508,12 +533,17 @@ impl ColumnReader {
     ///
     /// A repeated column's rows end where its repetition levels say, which in a version 1
     /// page are inside the compressed body: skipping part of such a page will fetch,
-    /// checksum, and decompress it with `codecs` to walk them.
+    /// checksum, and decompress it with `codecs` to walk them. If a previous `read` on a
+    /// repeated column paused mid-row (on [`Stopped::OutputFull`] or
+    /// [`Stopped::MissingBytes`]), a non-zero `skip` discards that open row's remaining
+    /// continuation entries before counting `row_count` skipped rows.
     ///
     /// # Errors
     ///
-    /// Returns an error if a page header is malformed or uses something Parkay does not
-    /// read yet. After a page error the chunk cannot be read further.
+    /// Returns [`ReadError::DictionaryNotRead`] in dictionary-codes mode when skipping a
+    /// version 1 repeated page before [`read_dictionary`](Self::read_dictionary) has
+    /// finished, or an error if a page header or body is malformed or uses something
+    /// Parkay does not read yet. After a page error the chunk cannot be read further.
     pub fn skip(
         &mut self,
         bytes: ChunkBytes<'_>,
@@ -566,7 +596,7 @@ impl ColumnReader {
     ) -> Result<Option<Stopped>, ReadError> {
         debug_assert_eq!(self.row_state, RowState::OpenSkip);
         loop {
-            let Some(page) = &mut self.page else {
+            if self.page.is_none() {
                 if let Some(stop) = self.next_page(bytes, plan)? {
                     if stop == Stopped::ChunkEnd {
                         self.row_state = RowState::Closed;
@@ -578,26 +608,21 @@ impl ColumnReader {
                     return Ok(None);
                 }
                 continue;
-            };
-            if !page.is_v2()
-                && page.uses_dictionary()
-                && !self.dictionary_codes
-                && let DictionaryState::Pending(dict_page) = self.dict_state
-            {
-                if let Some(stop) = self.load_dictionary(dict_page, bytes, codecs, plan)? {
-                    return Ok(Some(stop));
-                }
-                continue;
             }
+            if let Some(stop) =
+                self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Skip)?
+            {
+                return Ok(Some(stop));
+            }
+            let Some(page) = &mut self.page else {
+                continue;
+            };
             let mut buffers = self.storage.buffers(codecs);
-            let (entries, _row_starts, hit_budget) =
+            let (_entries, _row_starts, hit_budget) =
                 match page.skip_repeated(bytes, plan, &mut buffers, 0, false)? {
                     Ok(res) => res,
                     Err(stop) => return Ok(Some(stop)),
                 };
-            if entries > 0 {
-                self.seen_entries = true;
-            }
             if page.entries_left() == 0 {
                 self.page = None;
             }
@@ -621,11 +646,7 @@ impl ColumnReader {
         if row_count == 0 {
             return Ok(Progress::stopped_at(Stopped::Done));
         }
-        // If a previous `read` left a row open, discard its remaining continuation entries
-        // before counting skipped rows.
-        if self.row_state == RowState::OpenRead {
-            self.row_state = RowState::OpenSkip;
-        }
+        self.row_state.abandon_open_read();
         let mut rows_skipped = 0_u32;
         let stopped = loop {
             if rows_skipped == row_count {
@@ -637,47 +658,36 @@ impl ColumnReader {
                 }
                 continue;
             }
-            let Some(page) = &mut self.page else {
+            if self.page.is_none() {
                 if let Some(stop) = self.next_page(bytes, plan)? {
                     break stop;
                 }
                 continue;
-            };
+            }
             let rows_left = row_count - rows_skipped;
-            if let Some(v2_rows) = page.v2_whole_row_count()
+            if let Some(v2_rows) = self.page.as_ref().and_then(ActivePage::v2_whole_row_count)
                 && v2_rows <= rows_left
             {
                 self.page = None;
-                self.seen_entries = true;
                 rows_skipped += v2_rows;
                 continue;
             }
-            // Preparing a V1 dictionary-encoded page may decompress it into
-            // `self.storage.scratch`: load any pending dictionary first so a later `read`
-            // does not overwrite `scratch` with the dictionary page. A V2 page's partial
-            // skip walks only its uncompressed repetition levels from stored bytes without
-            // touching `scratch`.
-            if !page.is_v2()
-                && page.uses_dictionary()
-                && !self.dictionary_codes
-                && let DictionaryState::Pending(dict_page) = self.dict_state
+            if let Some(stop) =
+                self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Skip)?
             {
-                if let Some(stop) = self.load_dictionary(dict_page, bytes, codecs, plan)? {
-                    break stop;
-                }
-                continue;
+                break stop;
             }
+            let Some(page) = &mut self.page else {
+                continue;
+            };
             let was_v2 = page.is_v2();
-            let must_start_row = !self.seen_entries;
+            let must_start_row = self.row_state == RowState::Closed && page.is_at_start();
             let mut buffers = self.storage.buffers(codecs);
-            let (entries, row_starts, hit_budget) =
+            let (_entries, row_starts, hit_budget) =
                 match page.skip_repeated(bytes, plan, &mut buffers, rows_left, must_start_row)? {
                     Ok(res) => res,
                     Err(stop) => break stop,
                 };
-            if entries > 0 {
-                self.seen_entries = true;
-            }
             rows_skipped += row_starts;
             if page.entries_left() == 0 {
                 self.page = None;
@@ -697,29 +707,67 @@ impl ColumnReader {
         })
     }
 
+    /// Ensures a pending dictionary is ready before preparing `self.page` into
+    /// `self.storage.scratch` or reading dictionary-encoded values from it.
+    ///
+    /// In dictionary-codes mode, a pending dictionary must be read by the caller via
+    /// [`read_dictionary`](Self::read_dictionary) before any V1 page is prepared into
+    /// `scratch`, or this returns [`ReadError::DictionaryNotRead`].
+    #[inline]
+    fn ensure_dictionary_ready(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        codecs: &mut Codecs,
+        plan: ChunkPlan,
+        usage: DictionaryUse,
+    ) -> Result<Option<Stopped>, ReadError> {
+        let DictionaryState::Pending(dict) = self.dict_state else {
+            return Ok(None);
+        };
+        let Some(page) = &self.page else {
+            return Ok(None);
+        };
+        if usage == DictionaryUse::Skip && page.is_v2() {
+            return Ok(None);
+        }
+        if self.dictionary_codes {
+            return Err(ReadError::DictionaryNotRead);
+        }
+        if !page.uses_dictionary() {
+            return Ok(None);
+        }
+        self.load_dictionary(dict, bytes, codecs, plan)
+    }
+
     /// Loads the chunk's dictionary page for materialized reads.
     ///
     /// Kept out of line: it runs once per chunk, inside the per-batch loop of `read`.
     #[inline(never)]
     fn load_dictionary(
         &mut self,
-        page: ActivePage,
+        dict: PendingDictionary,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
         plan: ChunkPlan,
     ) -> Result<Option<Stopped>, ReadError> {
+        debug_assert!(!self.page.as_ref().is_some_and(ActivePage::uses_scratch));
         // The dictionary is read as a PLAIN page is, so converted entries are stored in
         // their output form and gathered as they are. It is taken out of the reader while
         // it loads, and its page, which looks nothing up, is handed the empty one left.
         let mut dictionary = std::mem::take(&mut self.storage.dictionary);
         let mut buffers = self.storage.buffers(codecs);
-        let loaded =
-            page.load_dictionary(&mut dictionary, bytes, plan.dictionary_page(), &mut buffers);
+        let loaded = dict.load_dictionary(
+            &mut dictionary,
+            bytes,
+            plan.dictionary_page(),
+            &mut buffers,
+            self.limits.page_size_max(),
+        );
         self.storage.dictionary = dictionary;
         let stop = loaded?;
         if stop.is_none() {
             self.dict_state = DictionaryState::Ready {
-                entry_count: page.entry_count(),
+                entry_count: dict.entry_count(),
             };
         }
         Ok(stop)
@@ -795,11 +843,11 @@ impl ColumnReader {
             .map_err(|source| ReadError::page(offset, source))?
         {
             ParsedHeader::Index => {}
-            ParsedHeader::Dictionary { entry_count, page } => {
+            ParsedHeader::Dictionary(dict) => {
                 if !matches!(self.dict_state, DictionaryState::None) || self.seen_data_page {
                     return Err(ReadError::page(offset, PageReadError::UnexpectedDictionary));
                 }
-                self.dict_state = DictionaryState::Pending(ActivePage::new(entry_count, 0, page));
+                self.dict_state = DictionaryState::Pending(dict);
             }
             ParsedHeader::Data {
                 entry_count,
@@ -836,8 +884,8 @@ impl ColumnReader {
 }
 
 /// Reads `slot_count` entries of `page` into the next slots of `batch`: the one step of
-/// `read` and `read_dictionary`. Returns why the call must stop, if it must: `bytes` does
-/// not hold the page's body, or byte arrays filled the values buffer.
+/// `read`. Returns why the call must stop, if it must: `bytes` does not hold the page's
+/// body, or byte arrays filled the values buffer.
 #[inline]
 fn read_step(
     page: &mut ActivePage,
@@ -1022,7 +1070,6 @@ mod tests {
             }),
             dictionary_codes: false,
             seen_data_page: false,
-            seen_entries: false,
             row_state: RowState::Closed,
             options: ReadOptions::new(),
             limits: Limits::new(),

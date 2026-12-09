@@ -3,8 +3,9 @@
 //! and nullable, PLAIN and dictionary-encoded, with the zero-copy Arrow handoff and the
 //! columns that are turned away. Decimals, which are converted, are in `decimal.rs`.
 
-use parkay::column::{ChunkError, Unsupported, ValuesLayout};
-use parkay::metadata::PhysicalType;
+use parkay::Limits;
+use parkay::column::ValuesLayout;
+use parkay::metadata::{FooterError, OpenError, PhysicalType, SchemaProblem, open};
 use parquet::basic::Compression;
 use parquet::data_type::{ByteArray, FixedLenByteArray};
 use parquet::file::properties::WriterVersion;
@@ -12,8 +13,7 @@ use parquet::file::properties::WriterVersion;
 use super::dictionary::dict_properties;
 use super::matrix::ColumnCase;
 use super::support::{
-    assert_round_trip, chunk_of, configs, open_file, properties, sequence, with_nulls,
-    with_run_nulls, write_file,
+    assert_round_trip, configs, properties, sequence, with_nulls, with_run_nulls, write_file,
 };
 
 /// The widths read: one byte, float16 (2), an odd width (3), `INTERVAL` (12), UUID (16),
@@ -146,10 +146,15 @@ fn zero_length_fixed_len_byte_arrays_are_turned_away() {
         &[empty_values],
         properties(Compression::UNCOMPRESSED),
     );
-    assert_eq!(
-        chunk_of(&open_file(&zero_length), 0),
-        Err(ChunkError::Unsupported(Unsupported::PhysicalType(
-            PhysicalType::FixedLenByteArray
-        )))
-    );
+    let err = open(&zero_length, zero_length.len() as u64, &Limits::new(), None).unwrap_err();
+    assert!(matches!(
+        err,
+        OpenError::Footer {
+            source: FooterError::Schema {
+                problem: SchemaProblem::LengthMissing,
+                element: 1,
+            },
+            ..
+        }
+    ));
 }

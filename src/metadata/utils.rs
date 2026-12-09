@@ -3,71 +3,67 @@
 
 use crate::errors::{FooterError, Structure};
 use crate::thrift::{
-    CompactReader, Seen as RawSeen, read_enum as thrift_read_enum, read_non_negative_i32,
-    read_non_negative_i64, reader_offset,
+    CompactReader, ElementType, read_enum as thrift_read_enum, read_non_negative_i32,
+    read_non_negative_i64,
 };
 
-/// Records which fields of one footer structure have been decoded, turning duplicate or
-/// missing required fields into [`FooterError`].
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Seen {
-    fields: RawSeen,
-    structure: Structure,
+/// Retained footer bytes after trimming any canonical leading version+schema prefix,
+/// paired with `prefix_len` so offsets and [`FooterError`] diagnostics stay relative
+/// to the full footer.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FooterBuffer {
+    bytes: Box<[u8]>,
+    prefix_len: u32,
 }
 
-impl Seen {
-    /// Nothing decoded yet.
-    pub(super) const fn new(structure: Structure) -> Self {
+impl FooterBuffer {
+    /// Copies the retained tail of `footer`, trimming `prefix_len` leading bytes.
+    pub(super) fn new(footer: &[u8], prefix_len: u32) -> Self {
+        debug_assert!(prefix_len as usize <= footer.len());
         Self {
-            fields: RawSeen::new(),
-            structure,
+            bytes: footer[prefix_len as usize..].into(),
+            prefix_len,
         }
     }
 
-    /// The given fields decoded, for a structure whose first fields were taken from
-    /// somewhere else.
-    pub(super) fn of(structure: Structure, fields: &[u8]) -> Self {
-        Self {
-            fields: RawSeen::of(fields),
-            structure,
-        }
+    /// Retained byte length (excluding the trimmed prefix).
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
     }
 
-    /// Records that `field` is being decoded.
-    ///
-    /// A field id that appears twice in one structure is an error: no known writer
-    /// produces one, and readers disagree on which copy to keep.
+    /// Bytes trimmed from the front of the raw footer.
     #[inline]
-    pub(super) fn mark(
-        &mut self,
-        field: u8,
-        reader: &CompactReader<'_>,
-    ) -> Result<(), FooterError> {
-        if !self.fields.insert(field) {
-            return Err(duplicate_field(self.structure, field, offset(reader)));
-        }
-        Ok(())
+    pub(super) const fn prefix_len(&self) -> u32 {
+        self.prefix_len
     }
 
-    /// Whether `field` was decoded.
+    /// Converts a raw footer offset (at or after `prefix_len`) to a position within the
+    /// retained bytes.
     #[inline]
-    pub(super) const fn contains(self, field: u8) -> bool {
-        self.fields.contains(field)
+    pub(super) fn relative_offset(&self, raw_offset: u32) -> u32 {
+        debug_assert!(raw_offset >= self.prefix_len);
+        raw_offset - self.prefix_len
     }
 
-    /// Whether every field in `mask`, a set of bits numbered by field id, was decoded.
+    /// Returns a slice at `offset` (already relative to this buffer), `size` bytes long.
     #[inline]
-    pub(super) const fn contains_all(self, mask: u32) -> bool {
-        self.fields.contains_all(mask)
+    pub(super) fn get(&self, offset: u32, size: u32) -> Option<&[u8]> {
+        let start = offset as usize;
+        let end = start.checked_add(size as usize)?;
+        self.bytes.get(start..end)
     }
 
-    /// Reports the first of `fields` that was not decoded.
+    /// Opens a [`CompactReader`] at `position` (already relative to this buffer).
     #[inline]
-    pub(super) fn require(self, fields: &[u8]) -> Result<(), FooterError> {
-        if let Some(field) = self.fields.first_missing(fields) {
-            return Err(missing_field(self.structure, field));
-        }
-        Ok(())
+    pub(super) fn reader_at(&self, position: u32) -> CompactReader<'_> {
+        CompactReader::new(&self.bytes, position as usize)
+    }
+
+    /// Shifts any byte offset in `error` back into full-footer coordinates.
+    #[inline]
+    pub(super) const fn shift_error(&self, error: FooterError) -> FooterError {
+        error.shift_offset(self.prefix_len)
     }
 }
 
@@ -106,7 +102,7 @@ const fn invalid_utf8(structure: Structure, field: u8, offset: u32) -> FooterErr
 /// The reader's position as an offset for an error.
 #[inline]
 pub(super) fn offset(reader: &CompactReader<'_>) -> u32 {
-    reader_offset(reader)
+    reader.offset()
 }
 
 /// A position or a size within a footer, or a count of things that each took at least
@@ -164,4 +160,21 @@ pub(super) fn read_enum<T>(
     thrift_read_enum(reader, from_code, |off| {
         invalid_value(structure, field, off)
     })
+}
+
+/// Reads a Thrift list header and checks that any non-empty list holds `expected`
+/// elements. Empty lists may state any element type (some writers leave it zero).
+#[inline]
+pub(super) fn read_list_len(
+    reader: &mut CompactReader<'_>,
+    expected: ElementType,
+    structure: Structure,
+    field: u8,
+) -> Result<u32, FooterError> {
+    let list_offset = offset(reader);
+    let header = reader.read_list_header()?;
+    if header.size() > 0 && header.element_type() != expected {
+        return Err(invalid_value(structure, field, list_offset));
+    }
+    Ok(header.size())
 }

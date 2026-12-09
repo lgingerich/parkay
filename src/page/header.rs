@@ -1,5 +1,6 @@
 //! What a page header says, as plain values.
 
+use crate::errors::PageError;
 use crate::types::Encoding;
 
 /// The header in front of one page.
@@ -13,6 +14,51 @@ pub struct PageHeader {
     pub crc: Option<u32>,
     /// What kind of page follows.
     pub kind: PageKind,
+}
+
+impl PageHeader {
+    /// Checks chunk-independent invariants of a decoded page header.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`PageError::SizesDiffer`] if a V2 page is marked uncompressed
+    ///   (`is_compressed == false`) with `compressed_size != uncompressed_size`.
+    /// - [`PageError::LevelsTruncated`] if a V2 page's repetition and definition level
+    ///   byte lengths exceed either `compressed_size` or `uncompressed_size`.
+    /// - [`PageError::InvalidCounts`] if a V2 page declares more nulls or rows than
+    ///   values, or declares values with zero rows.
+    pub(crate) fn validate(&self) -> Result<(), PageError> {
+        let PageKind::DataV2(page) = self.kind else {
+            return Ok(());
+        };
+        if !page.is_compressed && self.compressed_size != self.uncompressed_size {
+            return Err(PageError::SizesDiffer {
+                compressed: self.compressed_size,
+                uncompressed: self.uncompressed_size,
+            });
+        }
+        let levels_size =
+            u64::from(page.repetition_levels_size) + u64::from(page.definition_levels_size);
+        let page_min = self.compressed_size.min(self.uncompressed_size);
+        if levels_size > u64::from(page_min) {
+            return Err(PageError::LevelsTruncated {
+                needed: levels_size,
+                found: page_min,
+            });
+        }
+        if page.null_count > page.value_count
+            || page.row_count > page.value_count
+            || (page.value_count > 0 && page.row_count == 0)
+        {
+            return Err(PageError::InvalidCounts {
+                value_count: page.value_count,
+                null_count: page.null_count,
+                row_count: page.row_count,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The kinds of page, each with its own header.

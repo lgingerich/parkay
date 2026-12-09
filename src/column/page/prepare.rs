@@ -46,7 +46,10 @@ impl StoredBody {
 
     /// The stored body with its checksum verified, or `Ok(None)` when `bytes` does not
     /// hold all of it.
-    fn fetch_and_verify(self, bytes: ChunkBytes<'_>) -> Result<Option<&[u8]>, ReadError> {
+    pub(super) fn fetch_and_verify(
+        self,
+        bytes: ChunkBytes<'_>,
+    ) -> Result<Option<&[u8]>, ReadError> {
         let Some(body) = self.fetch(bytes) else {
             return Ok(None);
         };
@@ -104,12 +107,13 @@ impl PendingPage {
         entry_count: u32,
         plan: ChunkPlan,
         buffers: &mut ReaderBuffers<'_>,
+        existing_repetition: Option<RepetitionLevels>,
     ) -> Result<Option<ReadyPage>, ReadError> {
         let Some(body) = self.body.fetch_and_verify(bytes)? else {
             return Ok(None);
         };
         let ready = self
-            .prepare_ready_body(body, entry_count, plan, buffers)
+            .prepare_ready_body(body, entry_count, plan, buffers, existing_repetition)
             .map_err(|source| ReadError::page(self.body.page_offset, source))?;
         Ok(Some(ready))
     }
@@ -150,18 +154,20 @@ impl PendingPage {
         body: &[u8],
         entry_count: u32,
         plan: ChunkPlan,
+        existing_repetition: Option<RepetitionLevels>,
     ) -> Result<(u32, Option<(PageLayout, PageLevels, RepetitionLevels)>), PageReadError> {
         // The bytes stored ahead of the compressed ones: a V2 page's levels.
         let compressed_start = match self.format {
             PageFormat::V1 => 0,
             PageFormat::V2(sizes) => sizes.repetition_levels_size + sizes.definition_levels_size,
         };
-        let are_levels_compressed =
-            self.codec.is_some() && compressed_start == 0 && self.definition_levels.is_some();
+        let are_levels_compressed = self.codec.is_some()
+            && matches!(self.format, PageFormat::V1)
+            && self.definition_levels.is_some();
         let framed = if are_levels_compressed {
             None
         } else {
-            Some(self.frame(body, entry_count, plan)?)
+            Some(self.frame(body, entry_count, plan, existing_repetition)?)
         };
         Ok((compressed_start, framed))
     }
@@ -173,9 +179,10 @@ impl PendingPage {
         entry_count: u32,
         plan: ChunkPlan,
         buffers: &mut ReaderBuffers<'_>,
+        existing_repetition: Option<RepetitionLevels>,
     ) -> Result<ReadyPage, PageReadError> {
         let (compressed_start, framed) =
-            self.frame_if_uncompressed_levels(body, entry_count, plan)?;
+            self.frame_if_uncompressed_levels(body, entry_count, plan, existing_repetition)?;
         self.finish_ready(body, compressed_start, framed, entry_count, plan, buffers)
     }
 
@@ -191,7 +198,7 @@ impl PendingPage {
         direct: &mut [u8],
     ) -> Result<Prepared, PageReadError> {
         let (compressed_start, framed) =
-            self.frame_if_uncompressed_levels(body, entry_count, plan)?;
+            self.frame_if_uncompressed_levels(body, entry_count, plan, None)?;
         if let Some(codec) = self.codec
             && self.encoding == PageEncoding::Plain
             && matches!(
@@ -222,10 +229,8 @@ impl PendingPage {
             let compressed = &body[compressed_start as usize..];
             if compressed_start > 0 {
                 let values_size = (self.uncompressed_size - compressed_start) as usize;
-                if values_size > 0 || !compressed.is_empty() {
-                    let scratch_values = ensure_scratch(buffers.scratch, values_size);
-                    decompress_section(buffers.codecs, codec, compressed, scratch_values)?;
-                }
+                let scratch_values = ensure_scratch(buffers.scratch, values_size);
+                decompress_section(buffers.codecs, codec, compressed, scratch_values)?;
                 BodyStorage::ScratchValues
             } else {
                 let scratch = ensure_scratch(buffers.scratch, self.uncompressed_size as usize);
@@ -243,18 +248,13 @@ impl PendingPage {
                 &buffers.scratch[..self.uncompressed_size as usize],
                 entry_count,
                 plan,
+                None,
             )?
         };
-        let values_bytes = match storage {
-            BodyStorage::Stored => layout.values(body),
-            BodyStorage::ScratchWhole => {
-                layout.values(&buffers.scratch[..self.uncompressed_size as usize])
-            }
-            BodyStorage::ScratchValues => &buffers.scratch[..layout.values_size() as usize],
-        };
+        let slices = storage.resolve(layout, body, buffers.scratch);
         let values = ValuesState::begin(
             self.encoding,
-            values_bytes,
+            slices.values,
             levels.values(),
             entry_count,
             buffers.values.delta_byte_array,
@@ -275,6 +275,7 @@ impl PendingPage {
         buf: &[u8],
         entry_count: u32,
         plan: ChunkPlan,
+        existing_repetition: Option<RepetitionLevels>,
     ) -> Result<(PageLayout, PageLevels, RepetitionLevels), PageReadError> {
         let layout = match (self.format, self.definition_levels) {
             (PageFormat::V1, Some(encoding)) => {
@@ -292,7 +293,7 @@ impl PendingPage {
             }
             // A page with repetition levels has definition levels too.
             (PageFormat::V1, None) => PageLayout::values_only(self.uncompressed_size),
-            (PageFormat::V2(sizes), _) => frame_v2_body(sizes, self.uncompressed_size),
+            (PageFormat::V2(sizes), _) => frame_v2_body(sizes, self.uncompressed_size)?,
         };
         let Some(encoding) = self.definition_levels else {
             return Ok((layout, PageLevels::AllValid, RepetitionLevels::None));
@@ -303,23 +304,27 @@ impl PendingPage {
             plan.definition_level_max,
             entry_count,
         )?;
-        let repetition_levels = match self.repetition_levels {
-            Some(rep_encoding) => {
-                let rep_bytes = layout.repetition_levels(buf);
-                let repetition = RepetitionLevels::new(
-                    rep_bytes,
-                    rep_encoding,
-                    plan.repetition_level_max,
-                    entry_count,
-                )?;
-                if matches!(self.format, PageFormat::V2(_))
-                    && !repetition.next_level_is_zero(rep_bytes, plan.repetition_level_max)?
-                {
-                    return Err(PageReadError::LevelsInvalid);
+        let repetition_levels = if let Some(repetition) = existing_repetition {
+            repetition
+        } else {
+            match self.repetition_levels {
+                Some(rep_encoding) => {
+                    let rep_bytes = layout.repetition_levels(buf);
+                    let repetition = RepetitionLevels::new(
+                        rep_bytes,
+                        rep_encoding,
+                        plan.repetition_level_max,
+                        entry_count,
+                    )?;
+                    if matches!(self.format, PageFormat::V2(_))
+                        && !repetition.next_level_is_zero(rep_bytes, plan.repetition_level_max)?
+                    {
+                        return Err(PageReadError::LevelsInvalid);
+                    }
+                    repetition
                 }
-                repetition
+                None => RepetitionLevels::None,
             }
-            None => RepetitionLevels::None,
         };
         check_values_size(
             levels.values(),
@@ -422,7 +427,7 @@ mod tests {
                 Some(direct) => {
                     page.prepare_or_direct(bytes, entry_count, plan, &mut buffers, direct)
                 }
-                None => match page.prepare_ready(bytes, entry_count, plan, &mut buffers)? {
+                None => match page.prepare_ready(bytes, entry_count, plan, &mut buffers, None)? {
                     Some(ready) => Ok(Prepared::Ready(ready)),
                     None => Ok(Prepared::Missing(page.body.missing_bytes())),
                 },

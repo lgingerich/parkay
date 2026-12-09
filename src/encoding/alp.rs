@@ -113,6 +113,10 @@ impl AlpValueType {
 /// Keeps only offsets and the currently active vector's metadata, so it is `Copy` and
 /// allocates nothing. Vectors are parsed and validated lazily when reached; multi-vector
 /// skips jump straight to the landing vector via the page's offset table.
+///
+/// After any decoding or skipping method returns `Err`, the decoder's state is
+/// unspecified; callers that need to retry or inspect partial progress must copy it
+/// beforehand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AlpDecoder {
     /// Total non-null elements declared in the ALP page header.
@@ -191,16 +195,17 @@ impl AlpDecoder {
     ///
     /// # Errors
     ///
-    /// Returns [`AlpError`] if the header is truncated, names an unsupported compression
-    /// mode or integer encoding, has a `log_vector_size` outside `3..=15`, has a negative
-    /// element count, or if the offset table extends past `stream`.
+    /// Returns [`AlpError`] if `stream` exceeds `u32::MAX` bytes, the header is truncated,
+    /// names an unsupported compression mode or integer encoding, has a `log_vector_size`
+    /// outside `3..=15`, has a negative element count, or if the offset table extends past
+    /// `stream`.
     pub(crate) fn new(stream: &[u8], value_type: AlpValueType) -> Result<Self, AlpError> {
         if stream.is_empty() {
             return Ok(Self::empty(value_type));
         }
         // Every byte offset in the section must fit in `u32`.
         if u32::try_from(stream.len()).is_err() {
-            return Err(AlpError::UnexpectedEof);
+            return Err(AlpError::StreamTooLarge);
         }
         let Some((header, body)) = stream.split_first_chunk::<ALP_HEADER_SIZE>() else {
             return Err(AlpError::UnexpectedEof);
@@ -409,7 +414,7 @@ impl AlpDecoder {
         let target = self.elements_read + count;
         if target == self.num_elements {
             let Ok(body_len) = u32::try_from(body.len()) else {
-                return Err(AlpError::UnexpectedEof);
+                return Err(AlpError::StreamTooLarge);
             };
             self.elements_read = target;
             self.vector_left = 0;
@@ -456,7 +461,7 @@ impl AlpDecoder {
             return Err(AlpError::UnexpectedEof);
         };
         let Ok(body_len) = u32::try_from(body.len()) else {
-            return Err(AlpError::UnexpectedEof);
+            return Err(AlpError::StreamTooLarge);
         };
         let vector_index = self.elements_read >> self.log_vector_size;
         debug_assert!(vector_index < self.vector_count);

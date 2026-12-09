@@ -1,8 +1,9 @@
 //! A high-performance Parquet reader and writer.
 //!
-//! So far Parkay opens files and reads their metadata (see [`metadata`]) and reads flat
-//! column chunks (see [`mod@column`]). See `docs/design.md` for the design and
-//! `ARCHITECTURE.md` for module boundaries.
+//! So far Parkay opens files and reads their metadata (see [`metadata`]) and reads
+//! column chunks—flat, inside optional structs, and repeated lists/maps (see
+//! [`mod@column`]). See `docs/design.md` for the design and `ARCHITECTURE.md` for
+//! module boundaries.
 
 #![warn(
     missing_debug_implementations,
@@ -23,7 +24,8 @@ mod primitives;
 pub mod types;
 
 pub use limits::{
-    FOOTER_SIZE_MAX_DEFAULT, Limits, PAGE_SIZE_MAX_DEFAULT, SCHEMA_DEPTH_MAX_DEFAULT,
+    FOOTER_SIZE_MAX_DEFAULT, Limits, PAGE_HEADER_SIZE_MAX_DEFAULT, PAGE_SIZE_MAX_DEFAULT,
+    SCHEMA_DEPTH_MAX_DEFAULT,
 };
 
 // Internal modules are public only under the `internals` feature, so the fuzz targets
