@@ -29,7 +29,7 @@ const MAX_PAYLOAD_COMPARE: u32 = 4096;
     deprecated,
     reason = "PLAIN_DICTIONARY is deprecated in arrow-rs but valid in Parquet v1 pages"
 )]
-const fn arrow_encoding(encoding: Encoding) -> ArrowEncoding {
+fn arrow_encoding(encoding: Encoding) -> ArrowEncoding {
     match encoding {
         Encoding::Plain => ArrowEncoding::PLAIN,
         Encoding::PlainDictionary => ArrowEncoding::PLAIN_DICTIONARY,

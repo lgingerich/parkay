@@ -1,6 +1,6 @@
 # Reading a column chunk: sketch and measurements
 
-> **Status (2026-12-07):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section confirms or corrects them, piece by piece as the reader is built; each later piece has its own sketch in its section. Measured so far: Step 2 (required and nullable flat fixed-width and `BYTE_ARRAY` columns, PLAIN and dictionary-encoded, materialized values and narrow codes, V1 and V2, Snappy/Gzip/Brotli/Zstd/LZ4 raw, CRC-32 checksums, UTF-8 validation), Step 3a (`FIXED_LEN_BYTE_ARRAY`, PLAIN `BOOLEAN` bitmaps, `INT96` and decimal conversions), Step 3b (`BYTE_STREAM_SPLIT`, `DELTA_BINARY_PACKED`, `RLE` booleans), Step 3c (`DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`), Step 3d (`ALP`), Step 4a (optional structs), the stack staging buffer alignment audit & `arrow-rs` reference refresh (2026-12-04), and the pre-4b `src/column/` cleanup (2026-12-07). Step 4b (repeated data) measurements are next. One earlier item remains open: "Open: entries bound by per-step work (Step 3a)". The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
+> **Status (2026-12-09):** the sketch below was written before the code. Its expectations are hypotheses until the "Measurements" section confirms or corrects them, piece by piece as the reader is built; each later piece has its own sketch in its section. Measured so far: Step 2 (required and nullable flat fixed-width and `BYTE_ARRAY` columns, PLAIN and dictionary-encoded, materialized values and narrow codes, V1 and V2, Snappy/Gzip/Brotli/Zstd/LZ4 raw, CRC-32 checksums, UTF-8 validation), Step 3a (`FIXED_LEN_BYTE_ARRAY`, PLAIN `BOOLEAN` bitmaps, `INT96` and decimal conversions), Step 3b (`BYTE_STREAM_SPLIT`, `DELTA_BINARY_PACKED`, `RLE` booleans), Step 3c (`DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`), Step 3d (`ALP`), Step 4a (optional structs), the stack staging buffer alignment audit & `arrow-rs` reference refresh (2026-12-04), the pre-4b `src/column/` cleanup (2026-12-07), and Step 4b (repeated data: lists, nested lists, byte-array lists, V2 compressed lists, and V1/V2 repeated skips, 2026-12-09). One earlier item remains open: "Open: entries bound by per-step work (Step 3a)". The design is in [`docs/subsystems/columns.md`](../subsystems/columns.md).
 
 Reading is sans-I/O, so network and storage cost is the caller's: the number of ranges it fetches. The core spends memory and CPU.
 
@@ -1577,3 +1577,60 @@ confirming run `col-fix-confirm` over those entries (6 rounds, scan drift up to 
 none of the nine repeated, and the one slower, `byte_array_delta_prefix_long/read`
 +2.3% (5.958 ms -> 6.143 ms), was `~` in `col-fix`. Recorded and left alone (under the
 5% bar, no change targets it).
+
+## Step 4b: repeated data (2026-12-09)
+
+Measures the six repeated-column entries in `bench-support/src/columns.rs` (`list_int32_short`, `list_int32_long`, `list_int32_null_runs`, `list_byte_array_short`, `list_list_int32`, and `list_int32_short_v2_lz4_raw`).
+
+**What the reference does.** In `benches/column.rs`, `arrow_read` / `arrow_read_wide` call `arrow-rs`'s low-level `read_records`, which decodes dense values and raw `Vec<i16>` definition and repetition levels **without** reconstructing 32-bit Arrow list offsets, packing ancestor/leaf validity bitmaps, or spreading values into Arrow slots. Parkay's `read` / `read_wide` produce all Arrow physical buffers in one pass (spread values, leaf validity bitmap, and every ancestor's validity bitmap and 32-bit offsets buffer — 2 ancestors on single-level lists, 4 ancestors on `list_list_int32`).
+
+### Final measurements (`step4b-final`, `reference` refreshed 2026-12-09)
+
+Copied from `cargo xtask report step4b-final --markdown` (commit `dc4fe2554b` + fuzz compile fix, tree `3738198d90`, 2026-12-09 16:41:57; every `arrow-rs` and floor result current from `reference-column.txt`, saved 2026-12-09 16:36:49):
+
+| benchmark | `step4b-final` | `arrow-rs` | speedup | floor (`memcpy` / `decompress`) |
+| --- | ---: | ---: | ---: | ---: |
+| `column_list_byte_array_short/read` | 26.864 ms ±0.1% (2.33 GiB/s) | 74.478 ms | 2.77x | 880.49 µs (`memcpy`) |
+| `column_list_byte_array_short/read_wide` | 26.222 ms ±0.1% (2.38 GiB/s) | 75.102 ms | 2.86x | 880.49 µs (`memcpy`) |
+| `column_list_byte_array_short/scan` | 5.386 ms ±0.1% (11.60 GiB/s) | - | | |
+| `column_list_int32_long/read` | 3.597 ms ±0.7% (17.38 GiB/s) | 5.155 ms | 1.43x | 887.60 µs (`memcpy`) |
+| `column_list_int32_long/read_wide` | 3.712 ms ±0.2% (16.84 GiB/s) | 5.997 ms | 1.62x | 887.60 µs (`memcpy`) |
+| `column_list_int32_long/scan` | 3.793 ms ±1.3% (16.48 GiB/s) | - | | |
+| `column_list_int32_null_runs/read` | 7.093 ms ±0.4% (8.81 GiB/s) | 5.999 ms | 0.85x | 5.53 µs (`memcpy`, tiny value payload) |
+| `column_list_int32_null_runs/read_wide` | 6.683 ms ±0.1% (9.35 GiB/s) | 6.044 ms | 0.90x | 5.53 µs (`memcpy`, tiny value payload) |
+| `column_list_int32_null_runs/scan` | 60.71 µs ±0.2% (1029.52 GiB/s) | - | | |
+| `column_list_int32_short/read` | 34.580 ms ±0.1% (1.81 GiB/s) | 21.035 ms | 0.61x | 921.48 µs (`memcpy`) |
+| `column_list_int32_short/read_wide` | 34.193 ms ±0.1% (1.83 GiB/s) | 21.027 ms | 0.61x | 921.48 µs (`memcpy`) |
+| `column_list_int32_short/scan` | 3.641 ms ±0.0% (17.17 GiB/s) | - | | |
+| `column_list_int32_short/skip` | 1.553 ms ±0.1% (40.24 GiB/s) | 4.002 ms | 2.58x | - |
+| `column_list_int32_short_v2_lz4_raw/read` | 35.296 ms ±0.1% (1.77 GiB/s) | 22.718 ms | 0.64x | 881.99 µs (`memcpy`) / 972.70 µs (`decompress`) |
+| `column_list_int32_short_v2_lz4_raw/read_wide` | 34.974 ms ±0.1% (1.79 GiB/s) | 23.612 ms | 0.68x | 881.99 µs (`memcpy`) / 972.70 µs (`decompress`) |
+| `column_list_int32_short_v2_lz4_raw/scan` | 3.630 ms ±0.0% (17.22 GiB/s) | - | | |
+| `column_list_int32_short_v2_lz4_raw/skip` | 13.57 µs ±0.2% (4606.21 GiB/s) | 48.92 µs | 3.61x | - |
+| `column_list_list_int32/read` | 26.900 ms ±0.4% (2.32 GiB/s) | 6.535 ms | 0.24x | 939.41 µs (`memcpy`) |
+| `column_list_list_int32/read_wide` | 26.068 ms ±0.9% (2.40 GiB/s) | 6.335 ms | 0.24x | 939.41 µs (`memcpy`) |
+| `column_list_list_int32/scan` | 3.852 ms ±0.0% (16.23 GiB/s) | - | | |
+
+### Profiling breakdown (`cargo xtask profile --bench column --breakdown`)
+
+Saved profiles: `step4b-list_int32_short`, `step4b-list_int32_long`, `step4b-list_int32_null_runs`, `step4b-list_byte_array_short`, `step4b-list_list_int32`, `step4b-list_int32_short_v2_lz4_raw`, and `step4b-list_int32_short-skip`.
+
+| Entry / workload | `column::repeated` | `encoding::rle` + `column::levels` | Values / layout / `memmove` | Hottest functions |
+| --- | ---: | ---: | ---: | --- |
+| `list_int32_short/read` | 63.0% | 20.4% (11.9% rle, 8.5% levels) | 12.7% (8.4% spread, 4.3% libc) | `decode_repeated` 29.6%, `fill_blocks` 23.2%, `append_validity` 10.1%, `spread_branchless::<4>` 8.4%, `ByteRleDecoder::walk_partial_group` 7.8% |
+| `list_int32_long/read` | 45.5% | 24.3% (14.4% rle, 9.9% levels) | 29.8% (29.2% `memmove`, 0.6% `memset`) | `decode_repeated` 38.9%, `_platform_memmove` 29.2%, `BitRleDecoder::decode_bits_uncounted` 10.6%, `RepetitionLevels::peek_repeated_run` 7.6% |
+| `list_int32_null_runs/read` | 79.2% | 13.1% (5.5% rle, 7.6% levels) | 3.9% (`memset`) | `decode_repeated` 67.7% (bulk `fill_constant_offsets` + `BitCursor::push_repeated`), `fill_blocks` 7.4%, `decode_bits_uncounted` 4.2%, `append_validity` 4.1% |
+| `list_byte_array_short/read` | 36.7% | 11.4% (7.3% rle, 4.1% levels) | 48.3% (36.6% `PlainCursor`, 7.8% `spread_offsets`, 3.9% libc) | `PlainCursor::decode_step` 36.6%, `decode_repeated` 17.7%, `fill_blocks` 12.2%, `spread_offsets_in_place` 7.8%, `append_validity` 6.7% |
+| `list_list_int32/read` | 83.4% | 10.5% (levels; `rle` inlined) | 4.8% (`memmove`) | `decode_repeated` 66.1%, `append_validity` 15.9%, `RepetitionLevels::fill_block` 7.8%, `_platform_memmove` 4.7% |
+| `list_int32_short_v2_lz4_raw/read` | 62.6% | 19.3% (11.1% rle, 8.2% levels) | 14.2% (7.2% spread, 7.0% libc) | `decode_repeated` 29.8%, `fill_blocks` 22.7%, `append_validity` 10.2%, `spread_branchless::<4>` 7.2%, `walk_partial_group` 6.7% |
+| `list_int32_short/skip` | 0.2% | 77.7% (48.9% rle, 28.8% levels) | 0.0% (18.8% `page::skip_repetition_rows`) | `BitRleDecoder::fill_block` 36.5%, `skip_repetition_rows` 18.1%, `RepetitionLevels::peek_repeated_run` 15.3%, `RepetitionLevels::fill_block` 13.5% |
+
+### Takeaways & future optimization candidates
+
+- **Already ahead of `arrow-rs`:** long lists (`list_int32_long`: 1.43–1.62x faster, 17.38 GiB/s, 29.8% already in `memmove`), string lists (`list_byte_array_short`: 2.77–2.86x faster), V1 repeated skips (`list_int32_short/skip`: 2.58x faster, 40.24 GiB/s), and V2 repeated skips (`list_int32_short_v2_lz4_raw/skip`: 3.61x faster, header-only `num_rows`).
+- **Where time goes on short and nested lists (`list_int32_short`, `list_list_int32`):** 63–83% of CPU time sits in `src/column/repeated/` (`decode_repeated`, `fill_blocks`, `append_validity`). Five profile-backed candidates are left as follow-ups (each > 30 LOC or cross-module, so not added speculatively during wrap-up):
+  1. **Per-block mask caching across ancestors (`src/column/repeated/walk.rs`):** `blocks.slots(...)` and `blocks.definition.ge_mask(...)` are currently recomputed per attached buffer (up to 10+ `bytes_ge_mask_64` scans per 64-entry block on `list_list_int32` with 4 ancestors), even though adjacent ancestors share `starts_j` / `slots_j` masks.
+  2. **2-bit bit-planes for `RepetitionLevels` (`src/column/levels/`):** `list_list_int32` (`repetition_level_max == 2`) unpacks 2-bit repetition levels through `LevelBlock::Bytes` (`RepetitionLevels::fill_block` is 7.8% of total time), whereas 2-bit bit-planes (as Step 4a uses for definition levels) answer `ge_mask` in one bitwise op.
+  3. **Faster `compress_bits` (`src/primitives/bitmap.rs`):** scalar bit-by-bit `compress_bits` in `append_validity` is 10.1% on `list_int32_short` and 15.9% on `list_list_int32`.
+  4. **Dense-parent `append_offsets` (`src/column/repeated/block.rs`):** short lists have ~32 set bits per 64-entry block in `masks.parents`, making the serial `isolate_lowest_one` + `count_ones` loop dominate `decode_repeated` (29.6% on `list_int32_short`, 66.1% on `list_list_int32`).
+  5. **Skip `peek_repeated_run` during bit-packed runs (`src/column/repeated/walk.rs`, `src/column/page/`):** checking `peek_repeated_run` every 64-entry block adds 7.6% on `list_int32_long` and 15.3% on `list_int32_short/skip`.
