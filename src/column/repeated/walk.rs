@@ -5,11 +5,11 @@ use super::super::levels::source::{
     BLOCK_ENTRY_COUNT_MAX, INLINE_ANCESTOR_CURSORS, LevelSource, below,
 };
 use super::super::levels::{LevelsTarget, PageLevels, RepetitionLevels};
-use super::super::output::{AncestorBuffer, AncestorOutput};
+use super::super::output::{AncestorKind, AncestorOutput};
 use super::block::{
-    Cut, CutLimit, LeafValidity, LevelBlocks, OFFSET_MAX, OffsetMasks, SlotCounts, SlotLevel,
-    ValidityMasks, WalkStop, append_offsets, append_validity, fill_constant_offsets,
-    fill_ramp_offsets, write_trailing_offset,
+    Cut, CutLimit, LeafValidity, LevelBlocks, OFFSET_MAX, OffsetMasks, SlotLevel, ValidityMasks,
+    WalkStop, append_offsets, append_validity, fill_constant_offsets, fill_ramp_offsets,
+    write_trailing_offset,
 };
 use crate::errors::{PageReadError, RleError};
 use crate::primitives::{BitCursor, fill_bits};
@@ -131,26 +131,42 @@ impl AncestorOutput<'_> {
     /// Depth of the slots this buffer is indexed by.
     const fn slot_depth(&self) -> u8 {
         match self.kind {
-            AncestorBuffer::Validity => self.depth,
-            AncestorBuffer::Offsets => self.depth - 1,
+            AncestorKind::Validity { depth, .. } => depth,
+            AncestorKind::Offsets { parent_depth, .. } => parent_depth,
+            AncestorKind::InvalidOffsets { .. } => {
+                debug_assert!(false, "InvalidOffsets rejected by BatchTarget::reserve");
+                0
+            }
         }
     }
 
     /// Slot level for entries indexed by this buffer.
     #[inline]
     const fn slot_level(&self) -> SlotLevel {
-        SlotLevel {
-            depth: self.slot_depth(),
-            definition_level: self.slot_definition_level,
-        }
-    }
-
-    /// Child slot level counted by an offsets buffer.
-    #[inline]
-    const fn child_level(&self) -> SlotLevel {
-        SlotLevel {
-            depth: self.depth,
-            definition_level: self.threshold,
+        match self.kind {
+            AncestorKind::Validity {
+                depth,
+                slot_definition_level,
+                ..
+            } => SlotLevel {
+                depth,
+                definition_level: slot_definition_level,
+            },
+            AncestorKind::Offsets {
+                parent_depth,
+                parent_definition_level,
+                ..
+            } => SlotLevel {
+                depth: parent_depth,
+                definition_level: parent_definition_level,
+            },
+            AncestorKind::InvalidOffsets { .. } => {
+                debug_assert!(false, "InvalidOffsets rejected by BatchTarget::reserve");
+                SlotLevel {
+                    depth: 0,
+                    definition_level: 0,
+                }
+            }
         }
     }
 
@@ -158,12 +174,13 @@ impl AncestorOutput<'_> {
     #[inline]
     fn slot_room(&self) -> u32 {
         let capacity = match self.kind {
-            AncestorBuffer::Validity => self.buffer.len().saturating_mul(8),
-            AncestorBuffer::Offsets => (self.buffer.len() / 4).saturating_sub(1),
+            AncestorKind::Validity { .. } => self.buffer.len().saturating_mul(8),
+            AncestorKind::Offsets { .. } => (self.buffer.len() / 4).saturating_sub(1),
+            AncestorKind::InvalidOffsets { .. } => 0,
         };
         u32::try_from(capacity)
             .unwrap_or(u32::MAX)
-            .saturating_sub(self.slot_count)
+            .saturating_sub(self.state.slot_count)
     }
 
     /// Cuts `cut` before the first entry of `blocks` this buffer has no room for.
@@ -179,12 +196,21 @@ impl AncestorOutput<'_> {
                 WalkStop::BufferFull { index },
             );
         }
-        if self.kind == AncestorBuffer::Offsets {
-            let child_room = OFFSET_MAX - self.child_count;
+        if let AncestorKind::Offsets {
+            parent_depth,
+            child_definition_level,
+            ..
+        } = self.kind
+        {
+            let child_room = OFFSET_MAX - self.state.child_count;
             if child_room < cut.entry_count() {
+                let child = SlotLevel {
+                    depth: parent_depth + 1,
+                    definition_level: child_definition_level,
+                };
                 cut.limit(
                     CutLimit {
-                        slots: blocks.slots(self.child_level()),
+                        slots: blocks.slots(child),
                         room: child_room,
                     },
                     WalkStop::OffsetsLimit { index },
@@ -199,44 +225,60 @@ impl AncestorOutput<'_> {
     fn append_repeated(&mut self, run: RepeatedRun, cursor: Option<&mut BitCursor>) {
         let produces_slot = self.slot_level().opens(run.repetition, run.definition);
         match self.kind {
-            AncestorBuffer::Validity => {
+            AncestorKind::Validity { threshold, .. } => {
                 if !produces_slot {
                     return;
                 }
-                let valid = run.definition >= self.threshold;
+                let valid = run.definition >= threshold;
                 match cursor {
                     Some(cursor) => cursor.push_repeated(self.buffer, valid, run.count),
-                    None => fill_bits(self.buffer, self.slot_count as usize, run.count, valid),
+                    None => fill_bits(
+                        self.buffer,
+                        self.state.slot_count as usize,
+                        run.count,
+                        valid,
+                    ),
                 }
-                self.slot_count += run.count;
+                self.state.slot_count += run.count;
                 if !valid {
-                    self.null_count += run.count;
+                    self.state.null_count += run.count;
                 }
             }
-            AncestorBuffer::Offsets => {
-                let produces_child = self.child_level().opens(run.repetition, run.definition);
+            AncestorKind::Offsets {
+                parent_depth,
+                child_definition_level,
+                ..
+            } => {
+                let child = SlotLevel {
+                    depth: parent_depth + 1,
+                    definition_level: child_definition_level,
+                };
+                let produces_child = child.opens(run.repetition, run.definition);
                 if produces_slot {
                     if produces_child {
                         fill_ramp_offsets(
                             self.buffer,
-                            self.slot_count,
+                            self.state.slot_count,
                             run.count,
-                            self.child_count,
+                            self.state.child_count,
                         );
-                        self.child_count += run.count;
+                        self.state.child_count += run.count;
                     } else {
                         fill_constant_offsets(
                             self.buffer,
-                            self.slot_count,
+                            self.state.slot_count,
                             run.count,
-                            self.child_count,
+                            self.state.child_count,
                         );
                     }
-                    self.slot_count += run.count;
+                    self.state.slot_count += run.count;
                 } else if produces_child {
-                    debug_assert!(self.child_count + run.count <= OFFSET_MAX);
-                    self.child_count += run.count;
+                    debug_assert!(self.state.child_count + run.count <= OFFSET_MAX);
+                    self.state.child_count += run.count;
                 }
+            }
+            AncestorKind::InvalidOffsets { .. } => {
+                debug_assert!(false, "InvalidOffsets rejected by BatchTarget::reserve");
             }
         }
     }
@@ -251,47 +293,47 @@ impl AncestorOutput<'_> {
         cursor: Option<&mut BitCursor>,
     ) {
         let slots = blocks.slots(self.slot_level()) & keep;
-        let counts = SlotCounts {
-            slot_count: self.slot_count,
-            null_count: self.null_count,
-            child_count: self.child_count,
-        };
-        let updated = match self.kind {
-            AncestorBuffer::Validity => append_validity(
+        self.state = match self.kind {
+            AncestorKind::Validity { threshold, .. } => append_validity(
                 cursor,
                 self.buffer,
-                counts,
+                self.state,
                 ValidityMasks {
                     slots,
-                    valid: blocks.definition.ge_mask(self.threshold),
+                    valid: blocks.definition.ge_mask(threshold),
                 },
             ),
-            AncestorBuffer::Offsets => append_offsets(
-                self.buffer,
-                counts,
-                OffsetMasks {
-                    parents: slots,
-                    children: blocks.slots(self.child_level()) & keep,
-                },
-            ),
+            AncestorKind::Offsets {
+                parent_depth,
+                child_definition_level,
+                ..
+            } => {
+                let child = SlotLevel {
+                    depth: parent_depth + 1,
+                    definition_level: child_definition_level,
+                };
+                append_offsets(
+                    self.buffer,
+                    self.state,
+                    OffsetMasks {
+                        parents: slots,
+                        children: blocks.slots(child) & keep,
+                    },
+                )
+            }
+            AncestorKind::InvalidOffsets { .. } => {
+                debug_assert!(false, "InvalidOffsets rejected by BatchTarget::reserve");
+                self.state
+            }
         };
-        self.slot_count = updated.slot_count;
-        self.null_count = updated.null_count;
-        self.child_count = updated.child_count;
     }
 
     /// Writes the trailing offset if this buffer holds offsets and has room for it.
     fn finish_offsets(&mut self) {
-        if self.kind == AncestorBuffer::Offsets && self.buffer.len() / 4 > self.slot_count as usize
+        if matches!(self.kind, AncestorKind::Offsets { .. })
+            && self.buffer.len() / 4 > self.state.slot_count as usize
         {
-            write_trailing_offset(
-                self.buffer,
-                SlotCounts {
-                    slot_count: self.slot_count,
-                    null_count: self.null_count,
-                    child_count: self.child_count,
-                },
-            );
+            write_trailing_offset(self.buffer, self.state);
         }
     }
 }
@@ -317,9 +359,11 @@ impl ValidityCursors {
         let mut ancestor_indices = [0_usize; INLINE_ANCESTOR_CURSORS];
         let mut ancestor_count = 0_usize;
         for (buffer_index, buffer) in buffers.iter().enumerate() {
-            if buffer.kind == AncestorBuffer::Validity && ancestor_count < INLINE_ANCESTOR_CURSORS {
+            if matches!(buffer.kind, AncestorKind::Validity { .. })
+                && ancestor_count < INLINE_ANCESTOR_CURSORS
+            {
                 ancestors[ancestor_count] =
-                    BitCursor::new(buffer.buffer, buffer.slot_count as usize);
+                    BitCursor::new(buffer.buffer, buffer.state.slot_count as usize);
                 ancestor_indices[ancestor_count] = buffer_index;
                 ancestor_count += 1;
             }
@@ -510,10 +554,18 @@ fn repeated_run_entries(
         if buffer.slot_level().opens(run.repetition, run.definition) {
             entries = entries.min(buffer.slot_room());
         }
-        if buffer.kind == AncestorBuffer::Offsets
-            && buffer.child_level().opens(run.repetition, run.definition)
+        if let AncestorKind::Offsets {
+            parent_depth,
+            child_definition_level,
+            ..
+        } = buffer.kind
+            && (SlotLevel {
+                depth: parent_depth + 1,
+                definition_level: child_definition_level,
+            })
+            .opens(run.repetition, run.definition)
         {
-            entries = entries.min(OFFSET_MAX - buffer.child_count);
+            entries = entries.min(OFFSET_MAX - buffer.state.child_count);
         }
     }
     entries

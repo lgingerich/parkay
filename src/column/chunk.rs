@@ -224,10 +224,9 @@ impl Chunk {
     /// # Errors
     ///
     /// Returns an error if `column` is a group, or if the column or the chunk uses
-    /// something Parkay does not read yet: among them a column inside a repeated group
-    /// (`repetition_level_max() > 0`), a decimal whose precision is outside `1..=76`, and
-    /// a decimal in a `FIXED_LEN_BYTE_ARRAY` wider than the integer its precision converts
-    /// it to.
+    /// something Parkay does not read yet: among them an unsupported compression codec,
+    /// a decimal whose precision is outside `1..=76`, and a decimal in a
+    /// `FIXED_LEN_BYTE_ARRAY` wider than the integer its precision converts it to.
     pub fn new(column: Node<'_>, location: &Location) -> Result<Self, ChunkError> {
         let Some(physical_type) = column.physical_type() else {
             return Err(ChunkError::NotAColumn);
@@ -426,7 +425,7 @@ fn decimal_output(column: Node<'_>) -> Result<Option<(LogicalType, DecimalWidth)
 mod tests {
     use super::*;
     use crate::Limits;
-    use crate::column::output::{AncestorBuffer, AncestorOutput};
+    use crate::column::output::{AncestorKind, AncestorOutput};
     use crate::encoding::WIDTH_TWELVE;
     use crate::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
     use crate::thrift::ElementType;
@@ -678,32 +677,46 @@ mod tests {
         let mut buffer = [0_u8; 4];
         let outer = AncestorOutput::validity(node(2), &mut buffer);
         assert_eq!(
-            (outer.threshold, outer.depth, outer.slot_definition_level),
-            (1, 0, 0)
+            outer.kind,
+            AncestorKind::Validity {
+                depth: 0,
+                slot_definition_level: 0,
+                threshold: 1,
+            }
         );
         let element = AncestorOutput::validity(node(4), &mut buffer);
         assert_eq!(
-            (
-                element.threshold,
-                element.depth,
-                element.slot_definition_level
-            ),
-            (3, 1, 2)
+            element.kind,
+            AncestorKind::Validity {
+                depth: 1,
+                slot_definition_level: 2,
+                threshold: 3,
+            }
         );
         let list = AncestorOutput::offsets(node(3), &mut buffer);
         assert_eq!(
-            (list.threshold, list.depth, list.slot_definition_level),
-            (2, 1, 0)
+            list.kind,
+            AncestorKind::Offsets {
+                parent_depth: 0,
+                parent_definition_level: 0,
+                child_definition_level: 2,
+            }
         );
         let values = AncestorOutput::offsets(node(5), &mut buffer);
         assert_eq!(
-            (values.threshold, values.depth, values.slot_definition_level),
-            (4, 2, 2)
+            values.kind,
+            AncestorKind::Offsets {
+                parent_depth: 1,
+                parent_definition_level: 2,
+                child_definition_level: 4,
+            }
         );
         // A field that is not repeated has no depth offsets are indexed by.
         let not_repeated = AncestorOutput::offsets(node(4), &mut buffer);
-        assert_eq!(not_repeated.depth, 0);
-        assert_eq!(not_repeated.kind, AncestorBuffer::Offsets);
+        assert_eq!(
+            not_repeated.kind,
+            AncestorKind::InvalidOffsets { threshold: 3 }
+        );
         assert_eq!(
             (not_repeated.slot_count(), not_repeated.null_count()),
             (0, 0)

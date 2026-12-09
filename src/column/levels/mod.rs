@@ -22,9 +22,20 @@ use crate::encoding::rle::{
 use crate::errors::{PageReadError, RleError};
 use crate::page::LevelsEncoding;
 use crate::primitives::{
-    BitCursor, BitMaskSlice, Bits, BitsMut, bytes_ge_mask_64, bytes_ge_mask_tail, copy_bits,
-    count_ones_bits, fill_bits, select_bit, write_word_bits,
+    BitCursor, Bits, BitsMut, bytes_ge_mask_64, bytes_ge_mask_tail, copy_bits, count_ones_bits,
+    fill_bits, select_bit, write_word_bits,
 };
+
+/// Result of skipping repetition levels on a repeated page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RepeatedSkip {
+    /// Page entries consumed from the repetition-level stream.
+    pub(super) entries: u32,
+    /// Row starts (`rep == 0`) consumed among those entries.
+    pub(super) row_starts: u32,
+    /// Whether the skip stopped at the next row start after exhausting `row_start_budget`.
+    pub(super) hit_budget: bool,
+}
 
 /// The bitmaps the levels of a step write: the leaf validity, when the read writes it,
 /// and any optional ancestors'. The step's first slot is at the step's bit offset in
@@ -110,32 +121,33 @@ impl RepetitionLevels {
         })
     }
 
-    /// Checks whether the next entry's repetition level is `0`, without advancing `self`.
+    /// Verifies that the next entry's repetition level is `0`, without advancing `self`.
     ///
     /// Used to verify that the chunk's first entry and every V2 page's first entry start
     /// a top-level row.
-    pub(super) fn next_level_is_zero(
+    pub(super) fn check_starts_row(
         self,
         levels: &[u8],
         repetition_level_max: u8,
-    ) -> Result<bool, PageReadError> {
+    ) -> Result<(), PageReadError> {
         let mut copy = self;
         let mut block = LevelBlock::default();
         copy.fill_block(levels, 1, repetition_level_max, &mut block)?;
-        Ok(block.ge_mask(1) == 0)
+        if block.ge_mask(1) != 0 {
+            return Err(PageReadError::LevelsInvalid);
+        }
+        Ok(())
     }
 
     /// Walks repetition levels only (up to `entry_budget` entries and `row_start_budget`
     /// row starts), stopping right before the `(row_start_budget + 1)`-th row start.
-    ///
-    /// Returns `(entries_consumed, row_starts_consumed, stopped_at_row_budget)`.
     pub(super) fn skip_rows(
         &mut self,
         levels: &[u8],
         repetition_level_max: u8,
         entry_budget: u32,
         row_start_budget: u32,
-    ) -> Result<(u32, u32, bool), PageReadError> {
+    ) -> Result<RepeatedSkip, PageReadError> {
         let mut block = LevelBlock::default();
         let mut entries = 0_u32;
         let mut row_starts = 0_u32;
@@ -159,7 +171,11 @@ impl RepetitionLevels {
                         row_starts += take;
                     }
                     if take < run_remaining && take < entries_left {
-                        return Ok((entries, row_starts, true));
+                        return Ok(RepeatedSkip {
+                            entries,
+                            row_starts,
+                            hit_budget: true,
+                        });
                     }
                 }
                 continue;
@@ -172,8 +188,7 @@ impl RepetitionLevels {
             };
             let before = *self;
             self.fill_block(levels, block_count, repetition_level_max, &mut block)?;
-            let valid_mask = u64::MAX.checked_shr(64 - block_count).unwrap_or(0);
-            let starts = !block.ge_mask(1) & valid_mask;
+            let starts = !block.ge_mask(1) & source::below(block_count);
             let room = row_start_budget - row_starts;
             let cut = select_bit(starts, room);
             if cut < block_count {
@@ -183,12 +198,20 @@ impl RepetitionLevels {
                 }
                 entries += cut;
                 row_starts += room;
-                return Ok((entries, row_starts, true));
+                return Ok(RepeatedSkip {
+                    entries,
+                    row_starts,
+                    hit_budget: true,
+                });
             }
             entries += block_count;
             row_starts += starts.count_ones();
         }
-        Ok((entries, row_starts, false))
+        Ok(RepeatedSkip {
+            entries,
+            row_starts,
+            hit_budget: false,
+        })
     }
 }
 
@@ -223,19 +246,11 @@ impl LevelSource for RepetitionLevels {
         input: &[u8],
         level_max: u8,
     ) -> Result<Option<(u8, u32)>, RleError> {
-        let run = match self {
-            Self::None => return Err(RleError::UnexpectedEof),
-            Self::OneBit(decoder) => decoder
-                .peek_repeated_run(input)?
-                .map(|(bit, count)| (u8::from(bit), count)),
-            Self::MultiBit(decoder) => decoder.peek_repeated_run(input)?,
-            Self::BitPackedMsb(_) => None,
-        };
-        if let Some((value, remaining)) = run {
-            check_level(value, level_max)?;
-            Ok(Some((value, remaining)))
-        } else {
-            Ok(None)
+        match self {
+            Self::None => Err(RleError::UnexpectedEof),
+            Self::OneBit(decoder) => LevelSource::peek_repeated_run(decoder, input, level_max),
+            Self::MultiBit(decoder) => LevelSource::peek_repeated_run(decoder, input, level_max),
+            Self::BitPackedMsb(_) => Ok(None),
         }
     }
 
@@ -408,10 +423,10 @@ impl PageLevels {
                     fill_bits(validity, bit_offset, entry_count, false);
                 }
                 for ancestor in &mut *target.ancestors {
-                    let is_valid = *level >= ancestor.threshold;
+                    let is_valid = *level >= ancestor.validity_threshold();
                     fill_bits(ancestor.buffer, bit_offset, entry_count, is_valid);
                     if !is_valid {
-                        ancestor.null_count += entry_count;
+                        ancestor.state.null_count += entry_count;
                     }
                 }
                 SlotValidity::AllNull
@@ -440,20 +455,10 @@ impl PageLevels {
                             },
                             entry_count as usize,
                         );
-                        ancestor.null_count += null_count;
+                        ancestor.state.null_count += null_count;
                     }
                 }
-                if value_count == entry_count {
-                    SlotValidity::AllValid
-                } else if value_count == 0 {
-                    SlotValidity::AllNull
-                } else {
-                    SlotValidity::Mixed(BitMaskSlice {
-                        bytes: validity,
-                        bit_offset,
-                        ones_count: value_count,
-                    })
-                }
+                SlotValidity::from_counts(entry_count, value_count, validity, bit_offset)
             }
             Self::Nested { decoder, max_level } => {
                 decode_nested(decoder, *max_level, levels, target, bit_offset, entry_count)?
@@ -492,7 +497,7 @@ impl PageLevels {
                 bit_offset + dropped.start as usize,
                 dropped_count as usize,
             );
-            ancestor.null_count -= dropped_count - dropped_valid_count;
+            ancestor.state.null_count -= dropped_count - dropped_valid_count;
         }
         Ok(())
     }
@@ -744,17 +749,12 @@ fn decode_nested<'a>(
         ..
     } = leaf;
     cursor.finish(leaf_validity);
-    if valid_count == entry_count {
-        Ok(SlotValidity::AllValid)
-    } else if valid_count == 0 {
-        Ok(SlotValidity::AllNull)
-    } else {
-        Ok(SlotValidity::Mixed(BitMaskSlice {
-            bytes: leaf_validity,
-            bit_offset,
-            ones_count: valid_count,
-        }))
-    }
+    Ok(SlotValidity::from_counts(
+        entry_count,
+        valid_count,
+        leaf_validity,
+        bit_offset,
+    ))
 }
 
 /// Passes over the next `entry_count` nested levels, checking them, and returns how many
@@ -788,17 +788,17 @@ fn apply_run_to_ancestors(
     match run {
         ByteRun::Repeated { value, count } => {
             for (ancestor, cursor) in inline.iter_mut().zip(cursors.iter_mut()) {
-                let is_valid = value >= ancestor.threshold;
+                let is_valid = value >= ancestor.validity_threshold();
                 cursor.push_repeated(ancestor.buffer, is_valid, count);
                 if !is_valid {
-                    ancestor.null_count += count;
+                    ancestor.state.null_count += count;
                 }
             }
             for ancestor in overflow {
-                let is_valid = value >= ancestor.threshold;
+                let is_valid = value >= ancestor.validity_threshold();
                 fill_bits(ancestor.buffer, bit_offset, count, is_valid);
                 if !is_valid {
-                    ancestor.null_count += count;
+                    ancestor.state.null_count += count;
                 }
             }
         }
@@ -806,14 +806,14 @@ fn apply_run_to_ancestors(
             // `BatchTarget::reserve` holds `1 <= threshold <= max_level <= 3` for 2-bit
             // levels, and bits at and above `count` in `bit0` and `bit1` are zero.
             for (ancestor, cursor) in inline.iter_mut().zip(cursors.iter_mut()) {
-                let mask = bit_planes2_ge_mask(bit0, bit1, ancestor.threshold);
+                let mask = bit_planes2_ge_mask(bit0, bit1, ancestor.validity_threshold());
                 cursor.push_word(ancestor.buffer, mask, count);
-                ancestor.null_count += count - mask.count_ones();
+                ancestor.state.null_count += count - mask.count_ones();
             }
             for ancestor in overflow {
-                let mask = bit_planes2_ge_mask(bit0, bit1, ancestor.threshold);
+                let mask = bit_planes2_ge_mask(bit0, bit1, ancestor.validity_threshold());
                 write_word_bits(ancestor.buffer, bit_offset, mask, count);
-                ancestor.null_count += count - mask.count_ones();
+                ancestor.state.null_count += count - mask.count_ones();
             }
         }
         ByteRun::Symbols(levels) => {
@@ -826,14 +826,14 @@ fn apply_run_to_ancestors(
                 None => bytes_ge_mask_tail(levels, threshold),
             };
             for (ancestor, cursor) in inline.iter_mut().zip(cursors.iter_mut()) {
-                let mask = mask_for(ancestor.threshold);
+                let mask = mask_for(ancestor.validity_threshold());
                 cursor.push_word(ancestor.buffer, mask, count);
-                ancestor.null_count += count - mask.count_ones();
+                ancestor.state.null_count += count - mask.count_ones();
             }
             for ancestor in overflow {
-                let mask = mask_for(ancestor.threshold);
+                let mask = mask_for(ancestor.validity_threshold());
                 write_word_bits(ancestor.buffer, bit_offset, mask, count);
-                ancestor.null_count += count - mask.count_ones();
+                ancestor.state.null_count += count - mask.count_ones();
             }
         }
     }
@@ -1121,7 +1121,7 @@ mod tests {
                     SlotValidity::Mixed(mask) => mask.ones_count,
                 };
                 for (null_count, ancestor) in nulls.iter_mut().zip(&ancestors) {
-                    *null_count += ancestor.null_count;
+                    *null_count += ancestor.null_count();
                 }
                 done += take;
             }
@@ -1256,23 +1256,39 @@ mod tests {
             // Stop mid-way through the first `rep == 0` run (row budget 200 < 500).
             assert_eq!(
                 rep.skip_rows(&encoded, max_level, 1800, 200),
-                Ok((200, 200, true))
+                Ok(RepeatedSkip {
+                    entries: 200,
+                    row_starts: 200,
+                    hit_budget: true,
+                })
             );
             // `row_start_budget == 0` right before a `rep == 0` consumes nothing and stops.
             assert_eq!(
                 rep.skip_rows(&encoded, max_level, 1600, 0),
-                Ok((0, 0, true))
+                Ok(RepeatedSkip {
+                    entries: 0,
+                    row_starts: 0,
+                    hit_budget: true,
+                })
             );
             // Row budget 300 consumes the remaining 300 zeros AND the 1000 continuations
             // of that 300th row, stopping right before the first zero of the third run.
             assert_eq!(
                 rep.skip_rows(&encoded, max_level, 1600, 300),
-                Ok((1300, 300, true))
+                Ok(RepeatedSkip {
+                    entries: 1300,
+                    row_starts: 300,
+                    hit_budget: true,
+                })
             );
             // Exhausting `entry_budget` before hitting `row_start_budget` returns `false`.
             assert_eq!(
                 rep.skip_rows(&encoded, max_level, 300, 500),
-                Ok((300, 300, false))
+                Ok(RepeatedSkip {
+                    entries: 300,
+                    row_starts: 300,
+                    hit_budget: false,
+                })
             );
         }
 
@@ -1292,8 +1308,15 @@ mod tests {
             bit_width_for_max(2),
         );
         let mut rep = RepetitionLevels::new(&encoded, LevelsEncoding::Rle, 2, 410).unwrap();
-        assert_eq!(rep.skip_rows(&encoded, 2, 410, 0), Ok((400, 0, true)));
-        assert_eq!(rep.next_level_is_zero(&encoded, 2), Ok(true));
+        assert_eq!(
+            rep.skip_rows(&encoded, 2, 410, 0),
+            Ok(RepeatedSkip {
+                entries: 400,
+                row_starts: 0,
+                hit_budget: true,
+            })
+        );
+        assert_eq!(rep.check_starts_row(&encoded, 2), Ok(()));
 
         // Invalid `rep > max_level` in a repeated run is rejected with `ValueOutOfRange`.
         let (bad_multi, _) = serialize_general_runs(

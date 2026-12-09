@@ -34,13 +34,38 @@ impl<'a> ChunkBytes<'a> {
     }
 }
 
-/// Which buffer an [`AncestorOutput`] fills.
+/// Which buffer an [`AncestorOutput`] fills and the schema levels that drive it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AncestorBuffer {
-    /// The validity bitmap of an optional group.
-    Validity,
-    /// The 32-bit offsets of a repeated field.
-    Offsets,
+pub(super) enum AncestorKind {
+    /// The validity bitmap of an optional group at `depth`.
+    Validity {
+        /// Repeated fields on the group's path (`0` for top-level optional structs).
+        depth: u8,
+        /// `D_depth`: the definition level at which an entry opens a slot at `depth`
+        /// (`0` at depth 0).
+        slot_definition_level: u8,
+        /// The definition level at or above which a slot is valid
+        /// (`node.definition_level_max()`).
+        threshold: u8,
+    },
+    /// The 32-bit offsets of a repeated field at `parent_depth + 1` (`depth >= 1`).
+    Offsets {
+        /// Depth of the parent slots this buffer is indexed by (`child_depth - 1`).
+        parent_depth: u8,
+        /// `D_{parent_depth}`: the definition level at which an entry opens a parent
+        /// slot (`0` at depth 0).
+        parent_definition_level: u8,
+        /// `D_{parent_depth + 1}`: the definition level at which an entry opens a child
+        /// slot (`node.definition_level_max()`).
+        child_definition_level: u8,
+    },
+    /// Constructed by [`AncestorOutput::offsets`] for a node that is not repeated;
+    /// rejected by `BatchTarget::reserve` with `ReadError::InvalidAncestor`.
+    InvalidOffsets {
+        /// The non-repeated node's `definition_level_max()`, reported in
+        /// `ReadError::InvalidAncestor`.
+        threshold: u8,
+    },
 }
 
 /// Saved counts of an [`AncestorOutput`], used to resume a batch after dropping the
@@ -51,9 +76,13 @@ pub(super) enum AncestorBuffer {
     reason = "every field counts something, and the qualifier goes last in a name"
 )]
 pub struct AncestorState {
-    slot_count: u32,
-    null_count: u32,
-    child_count: u32,
+    /// Slots written: bits of a validity bitmap, or offsets before the trailing one.
+    pub(super) slot_count: u32,
+    /// Null slots written to a validity bitmap. Always `0` for offsets.
+    pub(super) null_count: u32,
+    /// Child slots counted so far by an offsets buffer (its trailing offset). Always `0`
+    /// for validity bitmaps.
+    pub(super) child_count: u32,
 }
 
 impl AncestorState {
@@ -94,23 +123,8 @@ impl AncestorState {
 #[derive(Debug)]
 pub struct AncestorOutput<'a> {
     pub(super) buffer: &'a mut [u8],
-    /// The definition level at or above which a slot is valid (validity), or opens a slot
-    /// of the repeated field (offsets): the node's `definition_level_max()`.
-    pub(super) threshold: u8,
-    pub(super) kind: AncestorBuffer,
-    /// The node's depth: the repeated fields on its path, itself included. The slots a
-    /// validity buffer is indexed by are at this depth, and an offsets buffer's at the
-    /// one above. An offsets buffer for a node that is not repeated has no depth it could
-    /// be indexed by and is given 0, which no chunk accepts for offsets.
-    pub(super) depth: u8,
-    /// The definition level at which an entry opens a slot of the depth the buffer is
-    /// indexed by (`D_j`): that of the nearest repeated field there, `0` at depth 0.
-    pub(super) slot_definition_level: u8,
-    pub(super) slot_count: u32,
-    pub(super) null_count: u32,
-    /// Child slots counted so far by an offsets buffer (its trailing offset). Always `0`
-    /// for validity bitmaps.
-    pub(super) child_count: u32,
+    pub(super) kind: AncestorKind,
+    pub(super) state: AncestorState,
 }
 
 impl<'a> AncestorOutput<'a> {
@@ -120,13 +134,12 @@ impl<'a> AncestorOutput<'a> {
     pub fn validity(node: Node<'_>, bitmap: &'a mut [u8]) -> Self {
         Self {
             buffer: bitmap,
-            threshold: node.definition_level_max(),
-            kind: AncestorBuffer::Validity,
-            depth: node.repetition_level_max(),
-            slot_definition_level: repeated_definition_level(node),
-            slot_count: 0,
-            null_count: 0,
-            child_count: 0,
+            kind: AncestorKind::Validity {
+                depth: node.repetition_level_max(),
+                slot_definition_level: repeated_definition_level(node),
+                threshold: node.definition_level_max(),
+            },
+            state: AncestorState::default(),
         }
     }
 
@@ -134,21 +147,24 @@ impl<'a> AncestorOutput<'a> {
     /// into `offsets`.
     #[must_use]
     pub fn offsets(node: Node<'_>, offsets: &'a mut [u8]) -> Self {
-        let depth = if node.repetition() == Some(Repetition::Repeated) {
-            node.repetition_level_max()
+        let kind = if node.repetition() == Some(Repetition::Repeated)
+            && let Some(parent_depth) = node.repetition_level_max().checked_sub(1)
+        {
+            AncestorKind::Offsets {
+                parent_depth,
+                // The slots of the depth above: those of the repeated field above this one.
+                parent_definition_level: node.parent().map_or(0, repeated_definition_level),
+                child_definition_level: node.definition_level_max(),
+            }
         } else {
-            0
+            AncestorKind::InvalidOffsets {
+                threshold: node.definition_level_max(),
+            }
         };
         Self {
             buffer: offsets,
-            threshold: node.definition_level_max(),
-            kind: AncestorBuffer::Offsets,
-            depth,
-            // The slots of the depth above: those of the repeated field above this one.
-            slot_definition_level: node.parent().map_or(0, repeated_definition_level),
-            slot_count: 0,
-            null_count: 0,
-            child_count: 0,
+            kind,
+            state: AncestorState::default(),
         }
     }
 
@@ -157,13 +173,16 @@ impl<'a> AncestorOutput<'a> {
     pub(super) const fn validity_at(threshold: u8, bitmap: &'a mut [u8]) -> Self {
         Self {
             buffer: bitmap,
-            threshold,
-            kind: AncestorBuffer::Validity,
-            depth: 0,
-            slot_definition_level: 0,
-            slot_count: 0,
-            null_count: 0,
-            child_count: 0,
+            kind: AncestorKind::Validity {
+                depth: 0,
+                slot_definition_level: 0,
+                threshold,
+            },
+            state: AncestorState {
+                slot_count: 0,
+                null_count: 0,
+                child_count: 0,
+            },
         }
     }
 
@@ -171,8 +190,22 @@ impl<'a> AncestorOutput<'a> {
     /// bitmap, or the offsets of a depth-1 repeated node.
     pub(super) const fn is_row_indexed(&self) -> bool {
         match self.kind {
-            AncestorBuffer::Validity => self.depth == 0,
-            AncestorBuffer::Offsets => self.depth == 1,
+            AncestorKind::Validity { depth, .. } => depth == 0,
+            AncestorKind::Offsets { parent_depth, .. } => parent_depth == 0,
+            AncestorKind::InvalidOffsets { .. } => false,
+        }
+    }
+
+    /// The validity threshold of a validity ancestor (`0` for non-validity kinds, which
+    /// are rejected before non-repeated level decoding runs).
+    #[inline]
+    pub(super) const fn validity_threshold(&self) -> u8 {
+        match self.kind {
+            AncestorKind::Validity { threshold, .. } => threshold,
+            AncestorKind::Offsets { .. } | AncestorKind::InvalidOffsets { .. } => {
+                debug_assert!(false, "validity_threshold called on non-validity ancestor");
+                0
+            }
         }
     }
 
@@ -180,34 +213,28 @@ impl<'a> AncestorOutput<'a> {
     /// after the leading one.
     #[must_use]
     pub const fn slot_count(&self) -> u32 {
-        self.slot_count
+        self.state.slot_count
     }
 
     /// The null slots (definition level below the node's) written so far. Always `0` for
     /// offsets.
     #[must_use]
     pub const fn null_count(&self) -> u32 {
-        self.null_count
+        self.state.null_count
     }
 
     /// Captures the counts written to this ancestor buffer so the caller can drop the
     /// borrow, grow its backing buffer, and resume with [`with_state`](Self::with_state).
     #[must_use]
     pub const fn state(&self) -> AncestorState {
-        AncestorState {
-            slot_count: self.slot_count,
-            null_count: self.null_count,
-            child_count: self.child_count,
-        }
+        self.state
     }
 
     /// Restores counts captured by [`state`](Self::state) onto a grown buffer holding the
     /// previously written bytes.
     #[must_use]
     pub const fn with_state(mut self, state: AncestorState) -> Self {
-        self.slot_count = state.slot_count;
-        self.null_count = state.null_count;
-        self.child_count = state.child_count;
+        self.state = state;
         self
     }
 }
@@ -329,8 +356,9 @@ impl<'a, 'b> ColumnOutput<'a, 'b> {
     /// Attaches the buffers of the leaf's ancestors, filled in the same pass over the
     /// levels as the leaf.
     ///
-    /// Every entry's levels must be within the chunk's, and every bitmap must hold
-    /// `row_count() + requested_rows` bits.
+    /// Every entry's levels must be within the chunk's. Row-indexed ancestors (depth-0
+    /// validity bitmaps and depth-1 offsets) must hold `row_count() + requested_rows`
+    /// slots up front; nested ancestors stop with [`Stopped::OutputFull`] when full.
     #[must_use]
     pub const fn with_ancestors<'c>(
         self,
@@ -368,7 +396,8 @@ impl<'a, 'b> ColumnOutput<'a, 'b> {
         self.slot_count
     }
 
-    /// The number of null rows written so far.
+    /// The number of null leaf slots written so far (for a column without repetition, null
+    /// rows).
     #[must_use]
     pub const fn null_count(&self) -> u32 {
         self.null_count
@@ -432,7 +461,8 @@ impl Progress {
         self.row_count
     }
 
-    /// The number of null rows the call read. Always `0` for required columns and for
+    /// The number of null leaf slots the call read (for a column without repetition, null
+    /// rows). Always `0` for required columns and for
     /// [`ColumnReader::skip`](super::ColumnReader::skip).
     #[must_use]
     pub const fn null_count(&self) -> u32 {

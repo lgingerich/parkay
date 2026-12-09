@@ -722,6 +722,155 @@ fn skip_before_read_dictionary_in_dictionary_codes_mode_on_compressed_v1_repeate
 }
 
 #[test]
+fn v2_open_read_abandoned_by_skip_closes_row_at_v2_page_end() {
+    // Page 0 (V2): Row 0 = [10, 20] (complete row, ends at V2 page boundary).
+    // Page 1 (V1, corrupt): starts with continuation `rep = 1`, which cannot continue a
+    // row from a V2 page.
+    let mut chunk_bytes = v2_repeated_int32_page(&[0, 1], &[1, 1], &[10, 20], 1);
+    chunk_bytes.extend_from_slice(&v1_repeated_int32_page(
+        &[1, 0],
+        &[1, 1],
+        &[30, 40],
+        RLE,
+        RLE,
+    ));
+
+    let raw = wrap_raw_chunk(&chunk_bytes, 4, repeated_int32_spec());
+    let mut reader = raw.reader(ReadOptions::new());
+    let mut codecs = Codecs::new();
+
+    // Pause mid-row inside the V2 page on `OutputFull` (only 1 slot of room).
+    let mut values = [0_u8; 4];
+    let mut out = ColumnOutput::new(&mut values);
+    let progress = reader.read(raw.bytes(), &mut codecs, &mut out, 1).unwrap();
+    assert_eq!(progress.row_count(), 0);
+    assert_eq!(out.slot_count(), 1);
+    assert!(matches!(
+        progress.stopped(),
+        Stopped::OutputFull {
+            buffer: OutputBuffer::Values,
+            ..
+        }
+    ));
+
+    // Abandon the open row with `skip(1)`. Draining the rest of the V2 page must close
+    // the row so the corrupt V1 page starting with `rep > 0` is rejected.
+    let err = reader.skip(raw.bytes(), &mut codecs, 1).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ReadError::Page {
+                source: PageReadError::LevelsInvalid,
+                ..
+            }
+        ),
+        "expected LevelsInvalid, got {err:?}"
+    );
+}
+
+#[test]
+fn restoring_state_onto_too_short_validity_bitmap_returns_error_not_panic() {
+    // Nullable repeated leaf (`repeated group r0 { optional int32 a; }` -> R=1, D_1=1, def_max=2).
+    // Passing `raw.ancestor(2)` as an `AncestorOutput::validity` gives a depth-1 (non-row-indexed)
+    // validity ancestor so we test both leaf validity and nested ancestor validity restored with
+    // non-byte-aligned `slot_count` onto an empty bitmap.
+    let spec = ColumnSpec::int32().nullable(true).repeated_ancestors(1);
+    // 2 rows, 3 entries total: rep [0, 1, 0], def [2, 2, 2], vals [10, 20, 30].
+    let mut body = Vec::new();
+    body.extend_from_slice(&v1_rle_1bit(&[0, 1, 0]));
+    // def: repeated run of 3 values of 2 -> header (3 << 1) = 6, value 2 (1 byte for 2-bit).
+    let def_stream = [6_u8, 2];
+    body.extend_from_slice(&u32::try_from(def_stream.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&def_stream);
+    for v in [10_i32, 20, 30] {
+        body.extend_from_slice(&v.to_le_bytes());
+    }
+    let body_len = i32::try_from(body.len()).unwrap();
+    let header = encoded(&Value::Struct(vec![
+        (1, Value::I32(0)),
+        (2, Value::I32(body_len)),
+        (3, Value::I32(body_len)),
+        (
+            5,
+            Value::Struct(vec![
+                (1, Value::I32(3)),
+                (2, Value::I32(PLAIN)),
+                (3, Value::I32(RLE)),
+                (4, Value::I32(RLE)),
+            ]),
+        ),
+    ]));
+    let mut chunk_bytes = header;
+    chunk_bytes.extend_from_slice(&body);
+
+    let raw = wrap_raw_chunk(&chunk_bytes, 3, spec);
+    let mut reader = raw.reader(ReadOptions::new());
+    let mut codecs = Codecs::new();
+    let nested_validity_node = raw.ancestor(2);
+
+    // First read 1 slot (stopping on OutputFull with `slot_count == 1`, non-byte-aligned).
+    let mut values = [0_u8; 4];
+    let mut leaf_validity = [0_u8; 1];
+    let mut anc_validity = [0_u8; 1];
+    let (saved_out, saved_anc) = {
+        let mut ancestors = [AncestorOutput::validity(
+            nested_validity_node,
+            &mut anc_validity,
+        )];
+        let mut out = ColumnOutput::new(&mut values)
+            .with_validity(&mut leaf_validity)
+            .with_ancestors(&mut ancestors);
+        let p = reader.read(raw.bytes(), &mut codecs, &mut out, 2).unwrap();
+        assert!(matches!(p.stopped(), Stopped::OutputFull { .. }));
+        assert_eq!(out.slot_count(), 1);
+        assert_eq!(out.ancestors()[0].slot_count(), 1);
+        (out.state(), out.ancestors()[0].state())
+    };
+
+    // Case 1: Restore `saved_out` onto an empty leaf validity bitmap -> `ValidityTooSmall`.
+    let mut values2 = [0_u8; 16];
+    let mut empty_leaf_val = [];
+    let mut anc_val2 = [0_u8; 4];
+    {
+        let mut ancestors =
+            [AncestorOutput::validity(nested_validity_node, &mut anc_val2).with_state(saved_anc)];
+        let mut out = ColumnOutput::new(&mut values2)
+            .with_validity(&mut empty_leaf_val)
+            .with_ancestors(&mut ancestors)
+            .with_state(saved_out);
+        assert_eq!(
+            reader.read(raw.bytes(), &mut codecs, &mut out, 2),
+            Err(ReadError::ValidityTooSmall {
+                needed: 1,
+                found: 0,
+            })
+        );
+    }
+
+    // Case 2: Restore `saved_anc` onto an empty nested ancestor validity bitmap -> `AncestorTooSmall`.
+    let mut leaf_val2 = [0_u8; 4];
+    let mut empty_anc_val = [];
+    {
+        let mut ancestors = [
+            AncestorOutput::validity(nested_validity_node, &mut empty_anc_val)
+                .with_state(saved_anc),
+        ];
+        let mut out = ColumnOutput::new(&mut values2)
+            .with_validity(&mut leaf_val2)
+            .with_ancestors(&mut ancestors)
+            .with_state(saved_out);
+        assert_eq!(
+            reader.read(raw.bytes(), &mut codecs, &mut out, 2),
+            Err(ReadError::AncestorTooSmall {
+                index: 0,
+                needed: 1,
+                found: 0,
+            })
+        );
+    }
+}
+
+#[test]
 fn malformed_v1_page_with_nonzero_rep_after_v2_page_is_rejected() {
     // Page 0 (V2): Row 0 = [10, 20] (ends on row boundary).
     // Page 1 (V1, malformed): starts with rep=1 even though no row can be open after V2.

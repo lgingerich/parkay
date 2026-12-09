@@ -21,14 +21,13 @@ pub(super) use values::{DeltaByteArrayState, ValuesBuffers};
 use super::chunk::{ChunkPlan, ValuesLayout};
 use super::layout::dictionary::{DictionaryBuffer, dictionary_size_max};
 use super::layout::{PageEntries, SlotValidity, Step, ValuesDecode, ValuesTarget};
-use super::levels::{LevelsTarget, PageLevels, RepetitionLevels};
-use super::output::{ChunkBytes, Stopped};
+use super::levels::{LevelsTarget, PageLevels, RepeatedSkip, RepetitionLevels};
+use super::output::{AncestorOutput, AncestorState, ChunkBytes, Stopped};
 use super::repeated::{
     LeafLevels, RepeatedLevelsInput, SlotLevel, WalkBudget, WalkProgress, WalkStop, decode_repeated,
 };
 use crate::errors::{PageReadError, ReadError};
 use crate::page::{Codec, Codecs, LevelsEncoding, PageLayout, decompress_section, ensure_scratch};
-use crate::primitives::BitMaskSlice;
 use header::PageFormat;
 use prepare::{PendingPage, Prepared};
 use values::{PlainCursor, ValuesState};
@@ -214,13 +213,10 @@ impl ReadyPage {
             values: mut values_target,
         } = target;
         let at_page = |source| ReadError::page(page_offset, source);
-        if must_start_row
-            && !self
-                .repetition_levels
-                .next_level_is_zero(body.repetition_levels, plan.repetition_level_max)
-                .map_err(at_page)?
-        {
-            return Err(at_page(PageReadError::LevelsInvalid));
+        if must_start_row {
+            self.repetition_levels
+                .check_starts_row(body.repetition_levels, plan.repetition_level_max)
+                .map_err(at_page)?;
         }
         let bit_offset = values_target.bit_offset;
         let budget = WalkBudget {
@@ -404,21 +400,16 @@ fn repeated_slot_validity(
     leaf_bitmap: Option<&[u8]>,
     bit_offset: usize,
 ) -> SlotValidity<'_> {
-    if value_count == leaf_slot_count {
-        SlotValidity::AllValid
-    } else if value_count == 0 {
-        SlotValidity::AllNull
-    } else {
-        debug_assert!(
-            leaf_bitmap.is_some(),
-            "mixed repeated step requires a leaf validity bitmap"
-        );
-        SlotValidity::Mixed(BitMaskSlice {
-            bytes: leaf_bitmap.unwrap_or(&[]),
-            bit_offset,
-            ones_count: value_count,
-        })
-    }
+    debug_assert!(
+        value_count == leaf_slot_count || value_count == 0 || leaf_bitmap.is_some(),
+        "mixed repeated step requires a leaf validity bitmap"
+    );
+    SlotValidity::from_counts(
+        leaf_slot_count,
+        value_count,
+        leaf_bitmap.unwrap_or(&[]),
+        bit_offset,
+    )
 }
 
 /// Narrows `target` from its full available leaf-slot room down to the `slot_count` slots
@@ -448,18 +439,15 @@ enum AncestorSnapshot {
     /// 96-byte array on every step.
     Empty,
     Inline {
-        counts: [(u32, u32, u32); 8],
+        states: [AncestorState; 8],
         len: usize,
     },
-    Heap(Vec<(u32, u32, u32)>),
+    Heap(Vec<AncestorState>),
 }
 
 impl AncestorSnapshot {
     #[inline]
-    fn capture_if_variable(
-        layout: ValuesLayout,
-        ancestors: &[super::output::AncestorOutput<'_>],
-    ) -> Self {
+    fn capture_if_variable(layout: ValuesLayout, ancestors: &[AncestorOutput<'_>]) -> Self {
         if !matches!(layout, ValuesLayout::Variable) || ancestors.is_empty() {
             return Self::Empty;
         }
@@ -467,36 +455,29 @@ impl AncestorSnapshot {
     }
 
     #[inline(never)]
-    fn capture_non_empty(ancestors: &[super::output::AncestorOutput<'_>]) -> Self {
+    fn capture_non_empty(ancestors: &[AncestorOutput<'_>]) -> Self {
         if ancestors.len() <= 8 {
-            let mut counts = [(0, 0, 0); 8];
-            for (dst, src) in counts.iter_mut().zip(ancestors) {
-                *dst = (src.slot_count, src.null_count, src.child_count);
+            let mut states = [AncestorState::default(); 8];
+            for (dst, src) in states.iter_mut().zip(ancestors) {
+                *dst = src.state;
             }
             Self::Inline {
-                counts,
+                states,
                 len: ancestors.len(),
             }
         } else {
-            Self::Heap(
-                ancestors
-                    .iter()
-                    .map(|src| (src.slot_count, src.null_count, src.child_count))
-                    .collect(),
-            )
+            Self::Heap(ancestors.iter().map(|src| src.state).collect())
         }
     }
 
-    fn restore(self, ancestors: &mut [super::output::AncestorOutput<'_>]) {
+    fn restore(self, ancestors: &mut [AncestorOutput<'_>]) {
         let slice = match &self {
             Self::Empty => return,
-            Self::Inline { counts, len } => &counts[..*len],
+            Self::Inline { states, len } => &states[..*len],
             Self::Heap(vec) => vec.as_slice(),
         };
-        for (dst, &(slot_count, null_count, child_count)) in ancestors.iter_mut().zip(slice) {
-            dst.slot_count = slot_count;
-            dst.null_count = null_count;
-            dst.child_count = child_count;
+        for (dst, &state) in ancestors.iter_mut().zip(slice) {
+            dst.state = state;
         }
     }
 }
@@ -621,6 +602,12 @@ impl ActivePage {
     /// Whether no entries of this page have been read or skipped yet.
     pub(super) const fn is_at_start(&self) -> bool {
         self.entry_count_left == self.entry_count
+    }
+
+    /// Whether a step must verify that the next entry starts a row (`rep == 0`): V2 pages
+    /// already verified entry 0 in `PendingPage::frame`.
+    const fn needs_row_start_check(&self, must_start_row: bool) -> bool {
+        must_start_row && !(self.is_v2() && self.is_at_start())
     }
 
     /// The header's `row_count` when this is an untouched version 2 data page that can be
@@ -823,9 +810,7 @@ impl ActivePage {
         debug_assert!(plan.repeated());
         debug_assert!(self.entry_count_left > 0);
         let page_offset = self.pending.body.page_offset;
-        // V2 pages already verified entry 0 starts a row in `PendingPage::frame`.
-        let must_check_row_start =
-            must_start_row && !(self.is_v2() && self.entry_count_left == self.entry_count);
+        let must_check_row_start = self.needs_row_start_check(must_start_row);
         let page = PageEntries {
             count: self.entry_count,
             left: self.entry_count_left,
@@ -856,9 +841,8 @@ impl ActivePage {
     /// without verifying CRC, decompressing values, or touching `buffers.scratch` or
     /// `buffers.codecs`. Definition levels and values are not decoded here: the skipped
     /// entry count is recorded in `skip_pending` and caught up lazily if a later `read`
-    /// needs the rest of this page. Returns
-    /// `Ok(Ok((entries_consumed, row_starts_consumed, hit_row_budget)))`, or
-    /// `Ok(Err(stop))` when `bytes` does not hold the needed bytes.
+    /// needs the rest of this page. Returns `Ok(Ok(skip))`, or `Ok(Err(stop))` when
+    /// `bytes` does not hold the needed bytes.
     pub(super) fn skip_repeated(
         &mut self,
         bytes: ChunkBytes<'_>,
@@ -866,10 +850,10 @@ impl ActivePage {
         buffers: &mut ReaderBuffers<'_>,
         row_start_budget: u32,
         must_start_row: bool,
-    ) -> Result<Result<(u32, u32, bool), Stopped>, ReadError> {
+    ) -> Result<Result<RepeatedSkip, Stopped>, ReadError> {
         debug_assert!(plan.repeated());
         debug_assert!(self.entry_count_left > 0);
-        let (entries, row_starts, hit_budget) = if let (
+        let skip = if let (
             PageState::Pending | PageState::V2RepetitionOnly(_),
             PageFormat::V2(sizes),
             Some(rep_encoding),
@@ -896,9 +880,7 @@ impl ActivePage {
         } else {
             let page_offset = self.pending.body.page_offset;
             let entry_count_left = self.entry_count_left;
-            // V2 pages already verified entry 0 starts a row in `PendingPage::frame`.
-            let must_check_row_start =
-                must_start_row && !(self.is_v2() && self.entry_count_left == self.entry_count);
+            let must_check_row_start = self.needs_row_start_check(must_start_row);
             let (ready, body, _) = match self.resolve_body(bytes, plan, buffers, false)? {
                 Ok(resolved) => resolved,
                 Err(stop) => return Ok(Err(stop)),
@@ -913,9 +895,9 @@ impl ActivePage {
                 page_offset,
             )?
         };
-        self.entry_count_left -= entries;
-        self.skip_pending += entries;
-        Ok(Ok((entries, row_starts, hit_budget)))
+        self.entry_count_left -= skip.entries;
+        self.skip_pending += skip.entries;
+        Ok(Ok(skip))
     }
 
     /// Walks only the uncompressed repetition levels of an unprepared V2 repeated page
@@ -929,7 +911,7 @@ impl ActivePage {
         rep_encoding: LevelsEncoding,
         plan: ChunkPlan,
         row_start_budget: u32,
-    ) -> Result<Result<(u32, u32, bool), Stopped>, ReadError> {
+    ) -> Result<Result<RepeatedSkip, Stopped>, ReadError> {
         let body_offset = self.pending.body.offset;
         let Some(rep_bytes) = bytes.from(body_offset).get(..rep_size as usize) else {
             return Ok(Err(Stopped::MissingBytes {
@@ -963,8 +945,8 @@ impl ActivePage {
     }
 }
 
-/// Checks `next_level_is_zero` when `must_check_row_start` is set, then skips up to
-/// `row_start_budget` row starts in `rep_levels`.
+/// Checks [`RepetitionLevels::check_starts_row`] when `must_check_row_start` is set, then
+/// skips up to `row_start_budget` row starts in `rep_levels`.
 fn skip_repetition_rows(
     rep_levels: &mut RepetitionLevels,
     rep_bytes: &[u8],
@@ -973,14 +955,12 @@ fn skip_repetition_rows(
     row_start_budget: u32,
     must_check_row_start: bool,
     page_offset: u64,
-) -> Result<(u32, u32, bool), ReadError> {
+) -> Result<RepeatedSkip, ReadError> {
     let at_page = |source| ReadError::page(page_offset, source);
-    if must_check_row_start
-        && !rep_levels
-            .next_level_is_zero(rep_bytes, repetition_level_max)
-            .map_err(at_page)?
-    {
-        return Err(at_page(PageReadError::LevelsInvalid));
+    if must_check_row_start {
+        rep_levels
+            .check_starts_row(rep_bytes, repetition_level_max)
+            .map_err(at_page)?;
     }
     rep_levels
         .skip_rows(
@@ -1289,7 +1269,6 @@ mod tests {
     use super::*;
     use crate::column::chunk::TypeEncodings;
     use crate::column::layout::StoredForm;
-    use crate::column::output::AncestorOutput;
     use crate::page::V2LevelsSizes;
 
     #[test]

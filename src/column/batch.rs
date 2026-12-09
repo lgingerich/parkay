@@ -6,11 +6,31 @@ use std::ops::Range;
 use super::chunk::{ChunkPlan, ValuesLayout};
 use super::layout::{Step, ValuesTarget};
 use super::levels::{LevelsTarget, PageLevels};
-use super::output::{
-    AncestorBuffer, AncestorOutput, ColumnOutput, OutputBuffer, Progress, Stopped,
-};
+use super::output::{AncestorKind, AncestorOutput, ColumnOutput, OutputBuffer, Progress, Stopped};
 use super::page::StepTarget;
 use crate::errors::ReadError;
+
+/// Leaf-slot budget for one repeated step: either capped by the variable-width per-step
+/// bound (hitting it continues looping), or bounded by a real caller buffer (hitting it
+/// reports [`Stopped::OutputFull`] for that buffer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeafSlotLimit {
+    /// Capped by [`BatchTarget::variable_step_slot_cap`]; hitting it is not `OutputFull`.
+    StepCap(u32),
+    /// Bounded by a caller buffer; hitting it reports `OutputFull` for `buffer`.
+    Buffer { room: u32, buffer: OutputBuffer },
+}
+
+impl LeafSlotLimit {
+    /// Maximum leaf slots this step may open.
+    #[inline]
+    pub(super) const fn slot_count(self) -> u32 {
+        match self {
+            Self::StepCap(cap) => cap,
+            Self::Buffer { room, .. } => room,
+        }
+    }
+}
 
 /// Minimum per-step slot cap for variable-width columns when the `values` buffer has
 /// little room left: keeps `OutputFull` level rewinds and re-walks bounded while still
@@ -106,34 +126,56 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             *output_slot_count,
             *values_size,
         )?;
-        if !repeated && let Some(validity) = validity.as_deref() {
-            check_validity_len(validity, rows.end)?;
+        if let Some(validity) = validity.as_deref() {
+            let min_slots = if repeated {
+                u64::from(*output_slot_count)
+            } else {
+                rows.end.max(u64::from(*output_slot_count))
+            };
+            check_validity_len(validity, min_slots)?;
         }
         for (index, ancestor) in ancestors.iter_mut().enumerate() {
             let index = index as u64;
             if !is_ancestor_in_chunk(ancestor, plan) {
+                let (depth, threshold) = match ancestor.kind {
+                    AncestorKind::Validity {
+                        depth, threshold, ..
+                    } => (depth, threshold),
+                    AncestorKind::Offsets {
+                        parent_depth,
+                        child_definition_level,
+                        ..
+                    } => (parent_depth.saturating_add(1), child_definition_level),
+                    AncestorKind::InvalidOffsets { threshold } => (0, threshold),
+                };
                 return Err(ReadError::InvalidAncestor {
                     index,
-                    depth: ancestor.depth,
-                    threshold: ancestor.threshold,
+                    depth,
+                    threshold,
                 });
             }
-            if ancestor.is_row_indexed() {
-                let needed = match ancestor.kind {
-                    AncestorBuffer::Validity => bitmap_size(rows.end),
-                    AncestorBuffer::Offsets => (rows.end + 1) * 4,
-                };
-                let found = ancestor.buffer.len() as u64;
-                if needed > found {
-                    return Err(ReadError::AncestorTooSmall {
-                        index,
-                        needed,
-                        found,
-                    });
+            let needed = match ancestor.kind {
+                AncestorKind::Validity { .. } => {
+                    let min_slots = if ancestor.is_row_indexed() {
+                        rows.end.max(u64::from(ancestor.state.slot_count))
+                    } else {
+                        u64::from(ancestor.state.slot_count)
+                    };
+                    bitmap_size(min_slots)
                 }
+                AncestorKind::Offsets { .. } if ancestor.is_row_indexed() => (rows.end + 1) * 4,
+                AncestorKind::Offsets { .. } | AncestorKind::InvalidOffsets { .. } => 0,
+            };
+            let found = ancestor.buffer.len() as u64;
+            if needed > found {
+                return Err(ReadError::AncestorTooSmall {
+                    index,
+                    needed,
+                    found,
+                });
             }
-            if ancestor.kind == AncestorBuffer::Offsets
-                && ancestor.slot_count == 0
+            if matches!(ancestor.kind, AncestorKind::Offsets { .. })
+                && ancestor.state.slot_count == 0
                 && ancestor.buffer.len() >= 4
             {
                 ancestor.buffer[..4].copy_from_slice(&0_i32.to_le_bytes());
@@ -161,18 +203,21 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     /// equal rows).
     #[inline]
     pub(super) const fn slots_left(&self) -> u32 {
+        debug_assert!(!self.repeated);
         self.row_count_reserved - self.slots_written
     }
 
     /// Whole rows still owed by this call (for repeated columns).
     #[inline]
     pub(super) const fn rows_left(&self) -> u32 {
+        debug_assert!(self.repeated);
         self.row_count_reserved - self.rows_written
     }
 
     /// Records `count` completed top-level rows in a repeated read.
     #[inline]
     pub(super) const fn add_rows(&mut self, count: u32) {
+        debug_assert!(self.repeated);
         self.rows_written += count;
     }
 
@@ -219,8 +264,8 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             }
         }
         for (index, ancestor) in self.ancestors.iter().enumerate() {
-            if ancestor.kind == AncestorBuffer::Offsets
-                && ancestor.buffer.len() / 4 <= ancestor.slot_count as usize
+            if matches!(ancestor.kind, AncestorKind::Offsets { .. })
+                && ancestor.buffer.len() / 4 <= ancestor.state.slot_count as usize
             {
                 let index = u32::try_from(index).unwrap_or(u32::MAX);
                 return Some(self.output_full_for(OutputBuffer::Ancestor { index }, entries_left));
@@ -230,17 +275,15 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     }
 
     /// Leaf-slot budget for one repeated step: the caller's remaining leaf-slot room
-    /// capped by [`Self::variable_step_slot_cap`], paired with the real limiting buffer
-    /// when not capped by the variable-width step bound (`None` means hitting the cap
-    /// should continue looping rather than reporting `OutputFull`).
+    /// capped by [`Self::variable_step_slot_cap`].
     #[inline]
-    pub(super) fn repeated_step_limit(&self) -> (u32, Option<OutputBuffer>) {
-        let (leaf_slot_room, limiting_buffer) = self.leaf_slot_room();
+    pub(super) fn repeated_step_limit(&self) -> LeafSlotLimit {
+        let (room, buffer) = self.leaf_slot_room();
         let step_cap = self.variable_step_slot_cap();
-        if step_cap < leaf_slot_room {
-            (step_cap, None)
+        if step_cap < room {
+            LeafSlotLimit::StepCap(step_cap)
         } else {
-            (leaf_slot_room, Some(limiting_buffer))
+            LeafSlotLimit::Buffer { room, buffer }
         }
     }
 
@@ -322,12 +365,12 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             OutputBuffer::Ancestor { index } => {
                 if let Some(ancestor) = self.ancestors.get(index as usize) {
                     let found = ancestor.buffer.len() as u64;
-                    let slots = u64::from(ancestor.slot_count);
+                    let slots = u64::from(ancestor.state.slot_count);
                     match ancestor.kind {
-                        AncestorBuffer::Validity => {
+                        AncestorKind::Validity { .. } => {
                             bitmap_size(slots + entries).saturating_sub(found).max(1)
                         }
-                        AncestorBuffer::Offsets => {
+                        AncestorKind::Offsets { .. } | AncestorKind::InvalidOffsets { .. } => {
                             ((slots + entries + 1) * 4).saturating_sub(found).max(4)
                         }
                     }
@@ -448,7 +491,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         } else {
             // Every slot of a column without repetition is a row, at every depth.
             for ancestor in self.ancestors {
-                ancestor.slot_count += self.slots_written;
+                ancestor.state.slot_count += self.slots_written;
             }
             self.slots_written
         };
@@ -615,21 +658,31 @@ fn reserve_offsets(offsets: &mut [u8], slots: Range<u64>) -> Result<&mut [u8], R
 /// chunk has (offsets one of its repeated depths, `1..=R`), and a threshold among its
 /// definition levels (`1..=definition_level_max`).
 const fn is_ancestor_in_chunk(ancestor: &AncestorOutput<'_>, plan: ChunkPlan) -> bool {
-    if ancestor.threshold == 0 {
-        return false;
-    }
-    if ancestor.threshold > plan.definition_level_max {
-        return false;
-    }
-    if ancestor.depth > plan.repetition_level_max {
-        return false;
-    }
-    if ancestor.slot_definition_level > ancestor.threshold {
-        return false;
-    }
     match ancestor.kind {
-        AncestorBuffer::Validity => true,
-        AncestorBuffer::Offsets => ancestor.depth > 0,
+        AncestorKind::Validity {
+            depth,
+            slot_definition_level,
+            threshold,
+        } => {
+            threshold > 0
+                && threshold <= plan.definition_level_max
+                && depth <= plan.repetition_level_max
+                && slot_definition_level <= threshold
+        }
+        AncestorKind::Offsets {
+            parent_depth,
+            parent_definition_level,
+            child_definition_level,
+        } => {
+            let Some(child_depth) = parent_depth.checked_add(1) else {
+                return false;
+            };
+            child_definition_level > 0
+                && child_definition_level <= plan.definition_level_max
+                && child_depth <= plan.repetition_level_max
+                && parent_definition_level <= child_definition_level
+        }
+        AncestorKind::InvalidOffsets { .. } => false,
     }
 }
 

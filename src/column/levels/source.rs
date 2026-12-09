@@ -357,14 +357,6 @@ impl LevelBlock {
                     self.count += count;
                     return;
                 }
-                LevelForm::Bits1(bits) => {
-                    self.form = LevelForm::BitPlanes2 {
-                        bit0: bits | add0,
-                        bit1: add1,
-                    };
-                    self.count += count;
-                    return;
-                }
                 _ => {}
             }
         }
@@ -381,7 +373,7 @@ impl LevelBlock {
         if levels.len() <= 8
             && matches!(
                 self.form,
-                LevelForm::BitPlanes2 { .. } | LevelForm::Repeated(0..=3) | LevelForm::Bits1(_)
+                LevelForm::BitPlanes2 { .. } | LevelForm::Repeated(0..=3)
             )
             && levels.iter().all(|&l| l <= 3)
         {

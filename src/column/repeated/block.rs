@@ -2,6 +2,7 @@
 //! cutting for repeated columns.
 
 use super::super::levels::source::{BLOCK_ENTRY_COUNT_MAX, LevelBlock, below};
+use super::super::output::AncestorState;
 use crate::primitives::{BitCursor, compress_bits, select_bit, write_word_bits};
 
 /// The largest offset a 32-bit Arrow offsets buffer holds.
@@ -63,22 +64,6 @@ impl LevelBlocks {
     }
 }
 
-/// What one buffer has taken so far. A walk takes it in and gives it back, so a caller
-/// keeps it across calls.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "every field counts something, and the qualifier goes last in a name"
-)]
-pub(super) struct SlotCounts {
-    /// Slots written: bits of a validity bitmap, or offsets before the trailing one.
-    pub(super) slot_count: u32,
-    /// Null slots written to a validity bitmap.
-    pub(super) null_count: u32,
-    /// Child slots counted by an offsets buffer: its trailing offset.
-    pub(super) child_count: u32,
-}
-
 /// One block's masks for a validity bitmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ValidityMasks {
@@ -111,9 +96,9 @@ fn pack_validity_bits(masks: ValidityMasks) -> u64 {
 pub(super) fn append_validity(
     cursor: Option<&mut BitCursor>,
     bitmap: &mut [u8],
-    counts: SlotCounts,
+    counts: AncestorState,
     masks: ValidityMasks,
-) -> SlotCounts {
+) -> AncestorState {
     let slot_count = masks.slots.count_ones();
     if slot_count == 0 {
         return counts;
@@ -123,7 +108,7 @@ pub(super) fn append_validity(
         Some(cursor) => cursor.push_word(bitmap, bits, slot_count),
         None => write_word_bits(bitmap, counts.slot_count as usize, bits, slot_count),
     }
-    SlotCounts {
+    AncestorState {
         slot_count: counts.slot_count + slot_count,
         null_count: counts.null_count + (slot_count - bits.count_ones()),
         ..counts
@@ -183,13 +168,13 @@ pub(super) fn fill_ramp_offsets(offsets: &mut [u8], slot_offset: u32, count: u32
 #[inline]
 pub(super) fn append_offsets(
     offsets: &mut [u8],
-    counts: SlotCounts,
+    counts: AncestorState,
     masks: OffsetMasks,
-) -> SlotCounts {
+) -> AncestorState {
     let parent_count = masks.parents.count_ones();
     let child_count = masks.children.count_ones();
     if parent_count == 0 {
-        return SlotCounts {
+        return AncestorState {
             child_count: counts.child_count + child_count,
             ..counts
         };
@@ -198,7 +183,7 @@ pub(super) fn append_offsets(
         // Every parent in this block has zero children (null/empty list runs): fill with
         // the constant current `child_count` without per-bit popcounts.
         fill_constant_offsets(offsets, counts.slot_count, parent_count, counts.child_count);
-        return SlotCounts {
+        return AncestorState {
             slot_count: counts.slot_count + parent_count,
             ..counts
         };
@@ -207,7 +192,7 @@ pub(super) fn append_offsets(
         // Every parent has exactly one child (1-to-1 lists): emit the ramp
         // `base, base + 1, ...` without serial isolate/popcount loops.
         fill_ramp_offsets(offsets, counts.slot_count, parent_count, counts.child_count);
-        return SlotCounts {
+        return AncestorState {
             slot_count: counts.slot_count + parent_count,
             child_count: counts.child_count + child_count,
             ..counts
@@ -228,7 +213,7 @@ pub(super) fn append_offsets(
         parents_left ^= low_bit;
     }
     debug_assert_eq!(parents_left, 0);
-    SlotCounts {
+    AncestorState {
         slot_count: counts.slot_count + parent_count,
         child_count: counts.child_count + child_count,
         ..counts
@@ -238,7 +223,7 @@ pub(super) fn append_offsets(
 /// Writes the offset after the last parent slot of `counts`: the child slots so far.
 /// `offsets` must hold `counts.slot_count + 1` offsets.
 #[inline]
-pub(super) fn write_trailing_offset(offsets: &mut [u8], counts: SlotCounts) {
+pub(super) fn write_trailing_offset(offsets: &mut [u8], counts: AncestorState) {
     write_offset(offsets, counts.slot_count as usize, counts.child_count);
 }
 
@@ -314,7 +299,7 @@ pub(super) struct LeafValidity<'a> {
 impl LeafValidity<'_> {
     #[inline]
     pub(super) fn append_with_cursor(&mut self, cursor: &mut BitCursor, slots: u64, valid: u64) {
-        let counts = SlotCounts {
+        let counts = AncestorState {
             slot_count: self.bit_offset,
             null_count: 0,
             child_count: 0,

@@ -297,6 +297,30 @@ pub(super) enum SlotValidity<'a> {
     Mixed(BitMaskSlice<'a>),
 }
 
+impl<'a> SlotValidity<'a> {
+    /// Classifies `slot_count` slots from their non-null `value_count` and leaf validity
+    /// `bitmap` starting at `bit_offset`.
+    #[inline]
+    pub(super) const fn from_counts(
+        slot_count: u32,
+        value_count: u32,
+        bitmap: &'a [u8],
+        bit_offset: usize,
+    ) -> Self {
+        if value_count == slot_count {
+            Self::AllValid
+        } else if value_count == 0 {
+            Self::AllNull
+        } else {
+            Self::Mixed(BitMaskSlice {
+                bytes: bitmap,
+                bit_offset,
+                ones_count: value_count,
+            })
+        }
+    }
+}
+
 impl SlotValidity<'_> {
     /// How many of a step's `slot_count` slots are non-null values.
     pub(super) const fn value_count(&self, slot_count: u32) -> u32 {

@@ -316,10 +316,8 @@ impl PendingPage {
                         plan.repetition_level_max,
                         entry_count,
                     )?;
-                    if matches!(self.format, PageFormat::V2(_))
-                        && !repetition.next_level_is_zero(rep_bytes, plan.repetition_level_max)?
-                    {
-                        return Err(PageReadError::LevelsInvalid);
+                    if matches!(self.format, PageFormat::V2(_)) {
+                        repetition.check_starts_row(rep_bytes, plan.repetition_level_max)?;
                     }
                     repetition
                 }

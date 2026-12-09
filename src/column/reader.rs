@@ -1,6 +1,6 @@
 //! [`ColumnReader`]: decoding one column chunk into the caller's buffers.
 
-use super::batch::BatchTarget;
+use super::batch::{BatchTarget, LeafSlotLimit};
 use super::chunk::{Chunk, ChunkPlan};
 use super::layout::dictionary::{DictionaryBuffer, IndexBuf};
 use super::layout::{CodeWidth, CodesDecode};
@@ -414,7 +414,7 @@ impl ColumnReader {
             if let Some(stop) = batch.check_slot_offsets_room(page.entries_left()) {
                 return Ok(stop);
             }
-            let (step_slot_limit, limiting_buffer) = batch.repeated_step_limit();
+            let slot_limit = batch.repeated_step_limit();
             let was_v2 = page.is_v2();
             let must_start_row = self.row_state == RowState::Closed && page.is_at_start();
             let mut buffers = self.storage.buffers(codecs);
@@ -422,7 +422,7 @@ impl ColumnReader {
                 bytes,
                 plan,
                 &mut buffers,
-                batch.step(step_slot_limit),
+                batch.step(slot_limit.slot_count()),
                 row_start_budget,
                 must_start_row,
             )? {
@@ -457,10 +457,10 @@ impl ColumnReader {
                     needed,
                 });
             }
-            match (repeated.walk_stop, limiting_buffer) {
+            match (repeated.walk_stop, slot_limit) {
                 (WalkStop::EntriesExhausted | WalkStop::RowBudget, _)
-                | (WalkStop::LeafSlotsFull, None) => {}
-                (WalkStop::LeafSlotsFull, Some(buffer)) => {
+                | (WalkStop::LeafSlotsFull, LeafSlotLimit::StepCap(_)) => {}
+                (WalkStop::LeafSlotsFull, LeafSlotLimit::Buffer { buffer, .. }) => {
                     return Ok(batch.output_full_for(buffer, entries_left));
                 }
                 (WalkStop::BufferFull { index }, _) => {
@@ -617,16 +617,17 @@ impl ColumnReader {
             let Some(page) = &mut self.page else {
                 continue;
             };
+            let was_v2 = page.is_v2();
             let mut buffers = self.storage.buffers(codecs);
-            let (_entries, _row_starts, hit_budget) =
-                match page.skip_repeated(bytes, plan, &mut buffers, 0, false)? {
-                    Ok(res) => res,
-                    Err(stop) => return Ok(Some(stop)),
-                };
-            if page.entries_left() == 0 {
+            let skip = match page.skip_repeated(bytes, plan, &mut buffers, 0, false)? {
+                Ok(res) => res,
+                Err(stop) => return Ok(Some(stop)),
+            };
+            let page_finished = page.entries_left() == 0;
+            if page_finished {
                 self.page = None;
             }
-            if hit_budget {
+            if skip.hit_budget || (was_v2 && page_finished) {
                 self.row_state = RowState::Closed;
                 return Ok(None);
             }
@@ -683,18 +684,18 @@ impl ColumnReader {
             let was_v2 = page.is_v2();
             let must_start_row = self.row_state == RowState::Closed && page.is_at_start();
             let mut buffers = self.storage.buffers(codecs);
-            let (_entries, row_starts, hit_budget) =
+            let skip =
                 match page.skip_repeated(bytes, plan, &mut buffers, rows_left, must_start_row)? {
                     Ok(res) => res,
                     Err(stop) => break stop,
                 };
-            rows_skipped += row_starts;
+            rows_skipped += skip.row_starts;
             if page.entries_left() == 0 {
                 self.page = None;
             }
-            if hit_budget {
+            if skip.hit_budget {
                 self.row_state = RowState::Closed;
-            } else if !was_v2 && row_starts > 0 {
+            } else if !was_v2 && skip.row_starts > 0 {
                 // Reached the end of a V1 page inside a skipped row: defer checking
                 // whether the next page continues it until the next `read` or `skip`.
                 self.row_state = RowState::OpenSkip;
