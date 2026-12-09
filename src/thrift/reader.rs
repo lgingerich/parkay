@@ -237,13 +237,6 @@ impl<'a> CompactReader<'a> {
     /// # Errors
     ///
     /// Returns an error if the input has ended or the byte is any other value.
-    #[cfg_attr(
-        not(any(test, feature = "internals")),
-        expect(
-            dead_code,
-            reason = "the only bool lists in the format are in the page index, which is not decoded yet"
-        )
-    )]
     pub fn read_bool_element(&mut self) -> Result<bool, ThriftError> {
         let offset = self.offset();
         match self.read_byte()? {

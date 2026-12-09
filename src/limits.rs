@@ -31,6 +31,17 @@ pub const PAGE_HEADER_SIZE_MAX_DEFAULT: u32 = 16 * 1024 * 1024;
 // Note: if no caller turns out to lower this, remove the limit: it then checks nothing.
 pub const PAGE_SIZE_MAX_DEFAULT: u32 = i32::MAX.cast_unsigned();
 
+/// Default for [`Limits::page_index_size_max`]: 128 MiB.
+///
+/// Bounds the serialized size of a single `OffsetIndex` or `ColumnIndex` payload before
+/// decoding.
+pub const PAGE_INDEX_SIZE_MAX_DEFAULT: u32 = 128 * 1024 * 1024;
+
+/// Default for [`Limits::bloom_filter_size_max`]: 128 MiB.
+///
+/// Bounds the serialized size of a single Bloom filter payload before decoding.
+pub const BLOOM_FILTER_SIZE_MAX_DEFAULT: u32 = 128 * 1024 * 1024;
+
 /// The limits applied to one file, given when it is opened and when its columns are
 /// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +53,8 @@ pub struct Limits {
     footer_size_max: u32,
     page_header_size_max: u32,
     page_size_max: u32,
+    page_index_size_max: u32,
+    bloom_filter_size_max: u32,
     schema_depth_max: u8,
 }
 
@@ -53,6 +66,8 @@ impl Limits {
             footer_size_max: FOOTER_SIZE_MAX_DEFAULT,
             page_header_size_max: PAGE_HEADER_SIZE_MAX_DEFAULT,
             page_size_max: PAGE_SIZE_MAX_DEFAULT,
+            page_index_size_max: PAGE_INDEX_SIZE_MAX_DEFAULT,
+            bloom_filter_size_max: BLOOM_FILTER_SIZE_MAX_DEFAULT,
             schema_depth_max: SCHEMA_DEPTH_MAX_DEFAULT,
         }
     }
@@ -82,6 +97,21 @@ impl Limits {
     #[must_use]
     pub const fn with_schema_depth_max(mut self, schema_depth_max: u8) -> Self {
         self.schema_depth_max = schema_depth_max;
+        self
+    }
+
+    /// Sets the largest `OffsetIndex` or `ColumnIndex` payload, in bytes, that decoding
+    /// accepts.
+    #[must_use]
+    pub const fn with_page_index_size_max(mut self, page_index_size_max: u32) -> Self {
+        self.page_index_size_max = page_index_size_max;
+        self
+    }
+
+    /// Sets the largest Bloom filter payload, in bytes, that decoding accepts.
+    #[must_use]
+    pub const fn with_bloom_filter_size_max(mut self, bloom_filter_size_max: u32) -> Self {
+        self.bloom_filter_size_max = bloom_filter_size_max;
         self
     }
 
@@ -121,6 +151,19 @@ impl Limits {
     #[must_use]
     pub const fn schema_depth_max(&self) -> u8 {
         self.schema_depth_max
+    }
+
+    /// The largest `OffsetIndex` or `ColumnIndex` payload, in bytes, that decoding
+    /// accepts.
+    #[must_use]
+    pub const fn page_index_size_max(&self) -> u32 {
+        self.page_index_size_max
+    }
+
+    /// The largest Bloom filter payload, in bytes, that decoding accepts.
+    #[must_use]
+    pub const fn bloom_filter_size_max(&self) -> u32 {
+        self.bloom_filter_size_max
     }
 }
 

@@ -8,4 +8,5 @@
 
 mod columns;
 mod metadata;
+mod pruning;
 mod raw_pages;

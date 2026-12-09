@@ -14,11 +14,14 @@
 //!   [`DeltaByteArrayError`], [`AlpError`]).
 //! - `column.rs`: column chunk and page read errors ([`ChunkError`], [`PageReadError`],
 //!   [`ReadError`], [`Unsupported`]).
+//! - `pruning.rs`: page index and Bloom filter errors ([`IndexError`],
+//!   [`IndexStructure`]).
 
 mod column;
 mod encoding;
 mod metadata;
 mod page;
+mod pruning;
 
 pub use crate::thrift::{ThriftError, VarintTarget};
 pub use column::{ChunkError, PageReadError, ReadError, Unsupported};
@@ -27,3 +30,4 @@ pub use metadata::{
     ExtractError, FooterError, FooterUnsupported, OpenError, SchemaProblem, Structure,
 };
 pub use page::{PageError, PageStructure};
+pub use pruning::{IndexError, IndexStructure};

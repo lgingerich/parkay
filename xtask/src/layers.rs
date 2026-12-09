@@ -132,13 +132,28 @@ const RULES: &[Rule] = &[
         ]],
         gated: &["simdutf8"],
     },
+    Rule {
+        unit: "pruning",
+        isolate_children: false,
+        allow: &[&[
+            "types::**",
+            "limits::**",
+            "errors::**",
+            "thrift::**",
+            "primitives::**",
+            "metadata::*",
+        ]],
+        gated: &[],
+    },
 ];
 
 /// Items `lib.rs` re-exports at the crate root, mapped to the module that defines them.
 const ROOT_REEXPORTS: &[(&str, &str)] = &[
     ("Limits", "limits"),
+    ("BLOOM_FILTER_SIZE_MAX_DEFAULT", "limits"),
     ("FOOTER_SIZE_MAX_DEFAULT", "limits"),
     ("PAGE_HEADER_SIZE_MAX_DEFAULT", "limits"),
+    ("PAGE_INDEX_SIZE_MAX_DEFAULT", "limits"),
     ("PAGE_SIZE_MAX_DEFAULT", "limits"),
     ("SCHEMA_DEPTH_MAX_DEFAULT", "limits"),
 ];

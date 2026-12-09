@@ -406,9 +406,43 @@ pub enum ColumnOrder {
     Unrecognized,
 }
 
+/// Whether the minimum and maximum lists in a `ColumnIndex` are ordered, and in which
+/// direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BoundaryOrder {
+    /// Page bounds are not ordered.
+    Unordered,
+    /// Page bounds are ordered ascending.
+    Ascending,
+    /// Page bounds are ordered descending.
+    Descending,
+}
+
+impl BoundaryOrder {
+    /// The boundary order for a `BoundaryOrder` value from `parquet.thrift`.
+    pub(crate) const fn from_code(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Unordered,
+            1 => Self::Ascending,
+            2 => Self::Descending,
+            _ => return None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Encoding, Encodings, LogicalType, PageType};
+    use super::{BoundaryOrder, Encoding, Encodings, LogicalType, PageType};
+
+    #[test]
+    fn boundary_order_from_code_maps_spec_values() {
+        assert_eq!(BoundaryOrder::from_code(-1), None);
+        assert_eq!(BoundaryOrder::from_code(0), Some(BoundaryOrder::Unordered));
+        assert_eq!(BoundaryOrder::from_code(1), Some(BoundaryOrder::Ascending));
+        assert_eq!(BoundaryOrder::from_code(2), Some(BoundaryOrder::Descending));
+        assert_eq!(BoundaryOrder::from_code(3), None);
+    }
 
     #[test]
     fn page_type_from_code_maps_spec_values() {

@@ -21,11 +21,12 @@ pub mod errors;
 mod limits;
 pub mod metadata;
 mod primitives;
+pub mod pruning;
 pub mod types;
 
 pub use limits::{
-    FOOTER_SIZE_MAX_DEFAULT, Limits, PAGE_HEADER_SIZE_MAX_DEFAULT, PAGE_SIZE_MAX_DEFAULT,
-    SCHEMA_DEPTH_MAX_DEFAULT,
+    BLOOM_FILTER_SIZE_MAX_DEFAULT, FOOTER_SIZE_MAX_DEFAULT, Limits, PAGE_HEADER_SIZE_MAX_DEFAULT,
+    PAGE_INDEX_SIZE_MAX_DEFAULT, PAGE_SIZE_MAX_DEFAULT, SCHEMA_DEPTH_MAX_DEFAULT,
 };
 
 // Internal modules are public only under the `internals` feature, so the fuzz targets
@@ -67,11 +68,17 @@ const _: () = {
     movable_and_shareable::<column::ColumnReader>();
     movable_and_shareable::<column::Codecs>();
     movable_and_shareable::<column::Progress>();
+    movable_and_shareable::<pruning::OffsetIndex>();
+    movable_and_shareable::<pruning::PageLocation>();
+    movable_and_shareable::<pruning::ColumnIndex>();
+    movable_and_shareable::<types::BoundaryOrder>();
     movable_and_shareable::<errors::ThriftError>();
     movable_and_shareable::<errors::FooterError>();
     movable_and_shareable::<errors::OpenError>();
     movable_and_shareable::<errors::ExtractError>();
     movable_and_shareable::<errors::PageError>();
+    movable_and_shareable::<errors::IndexError>();
+    movable_and_shareable::<errors::IndexStructure>();
     movable_and_shareable::<errors::RleError>();
     movable_and_shareable::<errors::DeltaError>();
     movable_and_shareable::<errors::DeltaByteArrayError>();
