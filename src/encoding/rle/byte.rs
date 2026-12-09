@@ -118,12 +118,30 @@ impl ByteRleDecoder {
         self.bit_width
     }
 
+    /// True when the decoder is currently inside a non-empty bit-packed run.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_in_bit_packed_run(&self) -> bool {
+        matches!(self.kind, RunKind::BitPacked) && self.run_remaining > 0
+    }
+
+    /// True when the decoder is group-aligned (`lane == 0`) inside a non-empty
+    /// bit-packed run.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_in_group_aligned_bit_packed_run(&self) -> bool {
+        self.lane == 0 && matches!(self.kind, RunKind::BitPacked) && self.run_remaining > 0
+    }
+
     /// Remaining lanes (`1..=7`) to finish the current 8-symbol bit-packed group, or `0`
     /// when already group-aligned (or not in a bit-packed run).
     #[inline]
     #[must_use]
     pub(crate) const fn bit_packed_align_hint(&self) -> u32 {
-        if matches!(self.kind, RunKind::BitPacked) && self.run_remaining > 0 && self.lane > 0 {
+        if self.lane == 0 {
+            return 0;
+        }
+        if matches!(self.kind, RunKind::BitPacked) && self.run_remaining > 0 {
             let lanes_left = (8 - self.lane) as u32;
             if lanes_left < self.run_remaining {
                 lanes_left

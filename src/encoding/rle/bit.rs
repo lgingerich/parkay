@@ -50,6 +50,13 @@ impl BitRleDecoder {
         Self::default()
     }
 
+    /// True when the decoder is currently inside a non-empty bit-packed run.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_in_bit_packed_run(&self) -> bool {
+        matches!(self.run_kind, BitRunKind::BitPacked) && self.run_remaining > 0
+    }
+
     /// If the current (or next non-empty) run is a repeated run, returns
     /// `Some((value, remaining))` without consuming any bits.
     ///

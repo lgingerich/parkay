@@ -155,8 +155,9 @@ impl RepetitionLevels {
         // `entry_budget`, or stops at the row budget.
         while entries < entry_budget {
             let entries_left = entry_budget - entries;
-            if let Some((rep, run_remaining)) =
-                LevelSource::peek_repeated_run(self, levels, repetition_level_max)?
+            if !self.is_in_bit_packed_run()
+                && let Some((rep, run_remaining)) =
+                    LevelSource::peek_repeated_run(self, levels, repetition_level_max)?
             {
                 if rep > 0 {
                     let take = run_remaining.min(entries_left);
@@ -233,6 +234,24 @@ impl LevelSource for RepetitionLevels {
     }
 
     #[inline]
+    fn is_in_bit_packed_run(&self) -> bool {
+        match self {
+            Self::OneBit(decoder) => decoder.is_in_bit_packed_run(),
+            Self::MultiBit(decoder) => decoder.is_in_bit_packed_run(),
+            Self::BitPackedMsb(_) => true,
+            Self::None => false,
+        }
+    }
+
+    #[inline]
+    fn is_in_group_aligned_bit_packed_run(&self) -> bool {
+        match self {
+            Self::MultiBit(decoder) => decoder.is_in_group_aligned_bit_packed_run(),
+            Self::None | Self::OneBit(_) | Self::BitPackedMsb(_) => false,
+        }
+    }
+
+    #[inline]
     fn bit_packed_align_hint(&self) -> u32 {
         match self {
             Self::MultiBit(decoder) => decoder.bit_packed_align_hint(),
@@ -288,6 +307,26 @@ impl LevelSource for PageLevels {
             Self::Nested { decoder, .. } => decoder.fill_block(input, count, level_max, block),
             Self::BitPackedMsb { decoder, .. } => {
                 decoder.fill_block(input, count, level_max, block)
+            }
+        }
+    }
+
+    #[inline]
+    fn is_in_bit_packed_run(&self) -> bool {
+        match self {
+            Self::Flat(decoder) => decoder.is_in_bit_packed_run(),
+            Self::Nested { decoder, .. } => decoder.is_in_bit_packed_run(),
+            Self::BitPackedMsb { .. } => true,
+            Self::AllValid | Self::AllNull { .. } => false,
+        }
+    }
+
+    #[inline]
+    fn is_in_group_aligned_bit_packed_run(&self) -> bool {
+        match self {
+            Self::Nested { decoder, .. } => decoder.is_in_group_aligned_bit_packed_run(),
+            Self::AllValid | Self::AllNull { .. } | Self::Flat(_) | Self::BitPackedMsb { .. } => {
+                false
             }
         }
     }

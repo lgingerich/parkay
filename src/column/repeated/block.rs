@@ -50,18 +50,6 @@ impl LevelBlocks {
             None => below(self.count()),
         }
     }
-
-    /// The entries that open a slot at `slot`'s depth.
-    ///
-    /// Note: an entry that continues a list (repetition level `r > 0`) while its
-    /// definition level says that list is absent is accepted, as arrow-rs accepts it, and
-    /// gets no slot at that depth: no writer emits one, and the arrays stay in bounds
-    /// with monotonic offsets. Rejecting it would need a bit a depth carried across
-    /// blocks, whether the last entry left that depth's list open.
-    #[inline]
-    pub(super) fn slots(&self, slot: SlotLevel) -> u64 {
-        self.starts(slot.depth) & self.definition.ge_mask(slot.definition_level)
-    }
 }
 
 /// One block's masks for a validity bitmap.

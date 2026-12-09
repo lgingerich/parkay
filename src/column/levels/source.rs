@@ -32,6 +32,19 @@ pub(in super::super) trait ByteRunStream: Copy {
     /// Bits per level.
     fn bit_width(&self) -> u8;
 
+    /// True when the stream is currently inside a non-empty bit-packed run.
+    #[inline]
+    fn is_in_bit_packed_run(&self) -> bool {
+        false
+    }
+
+    /// True when the stream is group-aligned (`lane == 0`) inside a non-empty multi-bit
+    /// bit-packed run.
+    #[inline]
+    fn is_in_group_aligned_bit_packed_run(&self) -> bool {
+        false
+    }
+
     /// Remaining lanes (`1..=7`) to reach a bit-packed group boundary, or `0`.
     #[inline]
     fn bit_packed_align_hint(&self) -> u32 {
@@ -64,6 +77,16 @@ impl ByteRunStream for ByteRleDecoder {
     }
 
     #[inline]
+    fn is_in_bit_packed_run(&self) -> bool {
+        Self::is_in_bit_packed_run(self)
+    }
+
+    #[inline]
+    fn is_in_group_aligned_bit_packed_run(&self) -> bool {
+        Self::is_in_group_aligned_bit_packed_run(self)
+    }
+
+    #[inline]
     fn bit_packed_align_hint(&self) -> u32 {
         Self::bit_packed_align_hint(self)
     }
@@ -92,6 +115,11 @@ impl ByteRunStream for ByteRleDecoder {
 impl ByteRunStream for BitPackedMsb {
     fn bit_width(&self) -> u8 {
         Self::bit_width(self)
+    }
+
+    #[inline]
+    fn is_in_bit_packed_run(&self) -> bool {
+        true
     }
 
     fn walk(
@@ -272,10 +300,8 @@ impl LevelBlock {
         }
     }
 
-    /// Cold path for 3..=8-bit unpacked byte blocks, kept out of line so [`Self::ge_mask`]
-    /// inlines into the repeated walk as a handful of register operations.
-    #[cold]
-    #[inline(never)]
+    /// Threshold mask for 3..=8-bit unpacked byte blocks.
+    #[inline]
     fn ge_mask_bytes(&self, threshold: u8) -> u64 {
         bytes_ge_mask_64(&self.bytes, threshold) & below(self.count)
     }
@@ -506,6 +532,20 @@ pub(in super::super) trait LevelSource: Copy {
         block: &mut LevelBlock,
     ) -> Result<(), RleError>;
 
+    /// True when the stream is currently inside a non-empty bit-packed run (so
+    /// [`Self::peek_repeated_run`] would return `Ok(None)` without reading a header).
+    #[inline]
+    fn is_in_bit_packed_run(&self) -> bool {
+        false
+    }
+
+    /// True when the stream is group-aligned (`lane == 0`) inside a non-empty multi-bit
+    /// bit-packed run.
+    #[inline]
+    fn is_in_group_aligned_bit_packed_run(&self) -> bool {
+        false
+    }
+
     /// Remaining lanes (`1..=7`) to finish the current 8-symbol bit-packed group, or `0`
     /// when already group-aligned (or not in a bit-packed run).
     #[inline]
@@ -555,6 +595,16 @@ impl<T: ByteRunStream> LevelSource for T {
     }
 
     #[inline]
+    fn is_in_bit_packed_run(&self) -> bool {
+        ByteRunStream::is_in_bit_packed_run(self)
+    }
+
+    #[inline]
+    fn is_in_group_aligned_bit_packed_run(&self) -> bool {
+        ByteRunStream::is_in_group_aligned_bit_packed_run(self)
+    }
+
+    #[inline]
     fn bit_packed_align_hint(&self) -> u32 {
         ByteRunStream::bit_packed_align_hint(self)
     }
@@ -599,6 +649,11 @@ impl LevelSource for BitRleDecoder {
         let word = self.decode_word(input, count)?;
         block.set_bits(word, count);
         Ok(())
+    }
+
+    #[inline]
+    fn is_in_bit_packed_run(&self) -> bool {
+        Self::is_in_bit_packed_run(self)
     }
 
     #[inline]
