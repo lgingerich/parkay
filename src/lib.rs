@@ -1,9 +1,10 @@
 //! A high-performance Parquet reader and writer.
 //!
-//! So far Parkay opens files and reads their metadata (see [`metadata`]) and reads
-//! column chunks—flat, inside optional structs, and repeated lists/maps (see
-//! [`mod@column`]). See `docs/design.md` for the design and `ARCHITECTURE.md` for
-//! module boundaries.
+//! So far Parkay opens files and reads their metadata (see [`metadata`]), reads column
+//! chunks—flat, inside optional structs, and repeated lists/maps (see [`mod@column`]),
+//! and decodes page indexes and Bloom filters for single-column pruning (see
+//! [`pruning`]). See `docs/design.md` for the design and `ARCHITECTURE.md` for module
+//! boundaries.
 
 #![warn(
     missing_debug_implementations,

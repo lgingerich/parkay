@@ -8,10 +8,8 @@ use parkay::Limits;
 use parkay::column::{
     Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, Stopped, ValuesLayout,
 };
-use parkay::errors::{IndexError, IndexStructure};
-use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, Metadata, Node, Opened, Request, Schema, open,
-};
+use parkay::errors::IndexError;
+use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Metadata, Node, Request, Schema};
 use parkay::pruning::{
     BloomFilter, ColumnIndex, ColumnPruner, OffsetIndex, PageSelection, Predicate, PruneResult,
     Value,
@@ -23,7 +21,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 
-use super::{compact, fixture_bytes};
+use super::{compact, decode_bloom, fixture_bytes, open_file, write_col};
 
 // ---------------------------------------------------------------------------------------
 // Differential oracle: unpruned ColumnReader + row-by-row predicate evaluation.
@@ -362,36 +360,6 @@ fn decode_page_indexes(
     true
 }
 
-fn decode_bloom<'a>(
-    bytes: &'a [u8],
-    facts: &ChunkFacts,
-    slot: ChunkSlot,
-    limits: &Limits,
-) -> Option<BloomFilter<'a>> {
-    let loc = facts.bloom_filter_location(slot)?;
-    let start = usize::try_from(loc.offset()).unwrap();
-    if let Some(size) = loc.size() {
-        Some(
-            BloomFilter::decode(
-                &bytes[start..start + usize::try_from(size).unwrap()],
-                limits,
-            )
-            .unwrap(),
-        )
-    } else {
-        let prefix_end = (start + 64).min(bytes.len());
-        let hdr =
-            parkay::pruning::BloomFilterHeader::decode(&bytes[start..prefix_end], limits).unwrap();
-        Some(
-            BloomFilter::decode(
-                &bytes[start..start + usize::try_from(hdr.total_size()).unwrap()],
-                limits,
-            )
-            .unwrap(),
-        )
-    }
-}
-
 struct PageCheckCtx<'a> {
     ctx: &'a str,
     pruner: &'a ColumnPruner,
@@ -442,13 +410,7 @@ fn verify_file_column(
     predicates: &[Predicate<'_>],
 ) -> PruneCounts {
     let limits = Limits::default();
-    let Opened::File {
-        schema: Some(schema),
-        metadata,
-    } = open(bytes, bytes.len() as u64, &limits, None).unwrap()
-    else {
-        panic!("{name}: expected full file");
-    };
+    let (schema, metadata) = open_file(bytes, &limits);
     let created_by = metadata.created_by().unwrap();
     let column_orders: Option<Vec<ColumnOrder>> = metadata
         .column_orders()
@@ -574,13 +536,7 @@ fn build_float_predicates<'a>(
 fn floating_orders_nan_count_differential_oracle() {
     let bytes = fixture_bytes("floating_orders_nan_count.parquet");
     let limits = Limits::default();
-    let Opened::File {
-        schema: Some(schema),
-        metadata,
-    } = open(&bytes, bytes.len() as u64, &limits, None).unwrap()
-    else {
-        panic!("expected full file");
-    };
+    let (schema, metadata) = open_file(&bytes, &limits);
     assert_eq!(metadata.row_group_count(), 5);
 
     let f32_vals = [
@@ -770,13 +726,7 @@ fn int96_timestamp_order_differential_oracle_and_type_defined_untrusted() {
 
     // Verify INT96 under TypeDefined order is untrusted (MayMatch for value bounds).
     let limits = Limits::default();
-    let Opened::File {
-        schema: Some(schema),
-        metadata,
-    } = open(&bytes, bytes.len() as u64, &limits, None).unwrap()
-    else {
-        panic!("expected full file");
-    };
+    let (schema, metadata) = open_file(&bytes, &limits);
     let mut facts = ChunkFacts::new();
     metadata
         .extract(
@@ -811,13 +761,7 @@ fn int96_timestamp_order_differential_oracle_and_type_defined_untrusted() {
 fn binary_truncated_min_max_never_drops_matching_rows() {
     let bytes = fixture_bytes("binary_truncated_min_max.parquet");
     let limits = Limits::default();
-    let Opened::File {
-        schema: Some(schema),
-        ..
-    } = open(&bytes, bytes.len() as u64, &limits, None).unwrap()
-    else {
-        panic!("expected full file");
-    };
+    let (schema, _) = open_file(&bytes, &limits);
 
     let in_vals = [Value::from("Al"), Value::from("Zzz")];
     let preds = [
@@ -944,33 +888,23 @@ fn write_multi_type_row_group(
     bools: &[Option<bool>],
     flbas: &[[u8; 4]],
 ) {
-    macro_rules! write_col {
-        ($variant:ident, $vals:expr, $defs:expr) => {{
-            let mut col = rg.next_column().unwrap().unwrap();
-            let ColumnWriter::$variant(w) = col.untyped() else {
-                panic!("unexpected column writer");
-            };
-            w.write_batch($vals, $defs, None).unwrap();
-            col.close().unwrap();
-        }};
-    }
-    write_col!(Int32ColumnWriter, u32s, None);
-    write_col!(Int64ColumnWriter, u64s, None);
+    write_col!(rg, Int32ColumnWriter, u32s);
+    write_col!(rg, Int64ColumnWriter, u64s);
     let flba_decs: Vec<_> = decs
         .iter()
         .map(|v| FixedLenByteArray::from(v.to_be_bytes().to_vec()))
         .collect();
-    write_col!(FixedLenByteArrayColumnWriter, &flba_decs, None);
+    write_col!(rg, FixedLenByteArrayColumnWriter, &flba_decs);
     let ba_decs: Vec<_> = decs.iter().map(|&v| minimal_be_decimal(v)).collect();
-    write_col!(ByteArrayColumnWriter, &ba_decs, None);
+    write_col!(rg, ByteArrayColumnWriter, &ba_decs);
     let def_levels: Vec<i16> = bools.iter().map(|b| i16::from(b.is_some())).collect();
     let dense: Vec<bool> = bools.iter().filter_map(|&b| b).collect();
-    write_col!(BoolColumnWriter, &dense, Some(&def_levels));
+    write_col!(rg, BoolColumnWriter, &dense, Some(&def_levels));
     let fixed_bytes: Vec<_> = flbas
         .iter()
         .map(|b| FixedLenByteArray::from(b.to_vec()))
         .collect();
-    write_col!(FixedLenByteArrayColumnWriter, &fixed_bytes, None);
+    write_col!(rg, FixedLenByteArrayColumnWriter, &fixed_bytes);
 }
 
 fn build_multi_type_pruning_fixture() -> Vec<u8> {
@@ -1169,13 +1103,7 @@ fn repeated_column_never_compares_null_count_against_row_count() {
     writer.close().unwrap();
 
     let limits = Limits::default();
-    let Opened::File {
-        schema: Some(schema),
-        metadata,
-    } = open(&bytes, bytes.len() as u64, &limits, None).unwrap()
-    else {
-        panic!("expected full file");
-    };
+    let (schema, metadata) = open_file(&bytes, &limits);
     let mut facts = ChunkFacts::new();
     metadata
         .extract(
@@ -1240,32 +1168,9 @@ fn build_bloom_edge_fixture() -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut writer = SerializedFileWriter::new(&mut bytes, arrow_schema, props).unwrap();
     let mut rg = writer.next_row_group().unwrap();
-    {
-        let mut col = rg.next_column().unwrap().unwrap();
-        let ColumnWriter::FloatColumnWriter(w) = col.untyped() else {
-            panic!()
-        };
-        w.write_batch(&[-0.0_f32, -0.0_f32, -0.0_f32], None, None)
-            .unwrap();
-        col.close().unwrap();
-    }
-    {
-        let mut col = rg.next_column().unwrap().unwrap();
-        let ColumnWriter::DoubleColumnWriter(w) = col.untyped() else {
-            panic!()
-        };
-        w.write_batch(&[0.0_f64, 0.0_f64, 0.0_f64], None, None)
-            .unwrap();
-        col.close().unwrap();
-    }
-    {
-        let mut col = rg.next_column().unwrap().unwrap();
-        let ColumnWriter::Int32ColumnWriter(w) = col.untyped() else {
-            panic!()
-        };
-        w.write_batch(&[1_i32, 2, 3], None, None).unwrap();
-        col.close().unwrap();
-    }
+    write_col!(rg, FloatColumnWriter, &[-0.0_f32, -0.0_f32, -0.0_f32]);
+    write_col!(rg, DoubleColumnWriter, &[0.0_f64, 0.0_f64, 0.0_f64]);
+    write_col!(rg, Int32ColumnWriter, &[1_i32, 2, 3]);
     rg.close().unwrap();
     writer.close().unwrap();
     bytes
@@ -1275,13 +1180,7 @@ fn build_bloom_edge_fixture() -> Vec<u8> {
 fn bloom_pruning_handles_signed_zeros_nan_and_in_set_limit() {
     let bytes = build_bloom_edge_fixture();
     let limits = Limits::default();
-    let Opened::File {
-        schema: Some(schema),
-        metadata,
-    } = open(&bytes, bytes.len() as u64, &limits, None).unwrap()
-    else {
-        panic!("expected full file");
-    };
+    let (schema, metadata) = open_file(&bytes, &limits);
     let mut facts = ChunkFacts::new();
     metadata
         .extract(
@@ -1291,15 +1190,11 @@ fn bloom_pruning_handles_signed_zeros_nan_and_in_set_limit() {
         .unwrap();
 
     let load_bloom = |column: u32| -> (ColumnPruner, BloomFilter<'_>) {
-        let loc = facts
-            .bloom_filter_location(ChunkSlot {
-                row_group: 0,
-                column,
-            })
-            .unwrap();
-        let start = usize::try_from(loc.offset()).unwrap();
-        let end = start + usize::try_from(loc.size().unwrap()).unwrap();
-        let bf = BloomFilter::decode(&bytes[start..end], &limits).unwrap();
+        let slot = ChunkSlot {
+            row_group: 0,
+            column,
+        };
+        let bf = decode_bloom(&bytes, &facts, slot, &limits).unwrap();
         let pruner = ColumnPruner::new(
             schema.column(column).unwrap(),
             Some(ColumnOrder::TypeDefined),
@@ -1365,13 +1260,7 @@ fn bloom_pruning_handles_signed_zeros_nan_and_in_set_limit() {
 fn prune_pages_rejects_mismatched_index_page_counts() {
     let bytes = fixture_bytes("alltypes_tiny_pages.parquet");
     let limits = Limits::default();
-    let Opened::File {
-        schema: Some(schema),
-        ..
-    } = open(&bytes, bytes.len() as u64, &limits, None).unwrap()
-    else {
-        panic!("expected full file");
-    };
+    let (schema, _) = open_file(&bytes, &limits);
     let pruner = ColumnPruner::new(
         schema.column(0).unwrap(),
         Some(ColumnOrder::TypeDefined),
@@ -1396,11 +1285,9 @@ fn prune_pages_rejects_mismatched_index_page_counts() {
     let mut sel = PageSelection::new();
     assert_eq!(
         pruner.prune_pages(&ci, &oi, 20, &Predicate::Eq(Value::Int32(5)), &mut sel),
-        Err(IndexError::LengthMismatch {
-            structure: IndexStructure::ColumnIndex,
-            field: 1,
-            expected: 1,
-            found: 2,
+        Err(IndexError::PageCountMismatch {
+            column_index: 2,
+            offset_index: 1,
         })
     );
     assert_eq!(sel.page_count(), 0);
@@ -1410,13 +1297,7 @@ fn prune_pages_rejects_mismatched_index_page_counts() {
 fn prune_pages_out_of_range_row_group_row_count_fails_closed() {
     let bytes = fixture_bytes("alltypes_tiny_pages.parquet");
     let limits = Limits::default();
-    let Opened::File {
-        schema: Some(schema),
-        ..
-    } = open(&bytes, bytes.len() as u64, &limits, None).unwrap()
-    else {
-        panic!("expected full file");
-    };
+    let (schema, _) = open_file(&bytes, &limits);
     let pruner = ColumnPruner::new(
         schema.column(0).unwrap(),
         Some(ColumnOrder::TypeDefined),
@@ -1499,13 +1380,7 @@ fn fixed_len_byte_array_wrong_width_literals_return_may_match() {
     }
 
     let limits = Limits::default();
-    let Opened::File {
-        schema: Some(schema),
-        metadata,
-    } = open(&buf, buf.len() as u64, &limits, None).unwrap()
-    else {
-        panic!("expected full file");
-    };
+    let (schema, metadata) = open_file(&buf, &limits);
     let mut facts = ChunkFacts::new();
     let req = Request::new(Columns::All, 0..1).with_statistics();
     metadata.extract(&req, &mut facts).unwrap();

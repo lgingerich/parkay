@@ -10,8 +10,8 @@ use std::path::Path;
 use bytes::Bytes;
 use parkay::Limits;
 use parkay::errors::{IndexError, IndexStructure, ThriftError};
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
-use parkay::pruning::{BoundaryOrder, ColumnIndex, OffsetIndex};
+use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Metadata, Opened, Request, Schema, open};
+use parkay::pruning::{BloomFilter, BloomFilterHeader, BoundaryOrder, ColumnIndex, OffsetIndex};
 use parquet::basic::BoundaryOrder as ArrowBoundaryOrder;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
@@ -22,6 +22,67 @@ fn fixture_bytes(name: &str) -> Vec<u8> {
         .join("testdata/parquet-testing/data")
         .join(name);
     fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn open_file(bytes: &[u8], limits: &Limits) -> (Schema, Metadata) {
+    let Opened::File {
+        schema: Some(schema),
+        metadata,
+    } = open(bytes, bytes.len() as u64, limits, None)
+        .unwrap_or_else(|error| panic!("parkay open failed: {error}"))
+    else {
+        panic!("full file should not need more bytes");
+    };
+    (schema, metadata)
+}
+
+fn decode_bloom<'a>(
+    bytes: &'a [u8],
+    facts: &ChunkFacts,
+    slot: ChunkSlot,
+    limits: &Limits,
+) -> Option<BloomFilter<'a>> {
+    let loc = facts.bloom_filter_location(slot)?;
+    let start = usize::try_from(loc.offset()).unwrap();
+    let end = if let Some(size) = loc.size() {
+        start + usize::try_from(size).unwrap()
+    } else {
+        // Two-step prefix decode when bloom_filter_length is omitted (< 2.10).
+        let prefix_end = (start + 64).min(bytes.len());
+        let header = BloomFilterHeader::decode(&bytes[start..prefix_end], limits).unwrap();
+        start + usize::try_from(header.total_size()).unwrap()
+    };
+    Some(BloomFilter::decode(&bytes[start..end], limits).unwrap())
+}
+
+macro_rules! write_col {
+    ($rg:expr, $variant:ident, $vals:expr) => {
+        write_col!($rg, $variant, $vals, None)
+    };
+    ($rg:expr, $variant:ident, $vals:expr, $defs:expr) => {{
+        let mut col = $rg.next_column().unwrap().unwrap();
+        let parquet::column::writer::ColumnWriter::$variant(w) = col.untyped() else {
+            panic!("unexpected column writer variant");
+        };
+        w.write_batch($vals, $defs, None).unwrap();
+        col.close().unwrap();
+    }};
+}
+use write_col;
+
+fn assert_invalid_value<T: std::fmt::Debug>(
+    result: Result<T, IndexError>,
+    expected_structure: IndexStructure,
+    expected_field: u8,
+) {
+    match result {
+        Err(IndexError::InvalidValue {
+            structure, field, ..
+        }) if structure == expected_structure && field == expected_field => {}
+        other => panic!(
+            "expected InvalidValue({expected_structure}, field {expected_field}), got {other:?}"
+        ),
+    }
 }
 
 fn map_boundary_order(order: ArrowBoundaryOrder) -> BoundaryOrder {
@@ -239,11 +300,7 @@ fn page_index_fixtures_match_arrow_rs() {
 
     for &name in FIXTURES {
         let bytes = fixture_bytes(name);
-        let Opened::File { metadata, .. } = open(&bytes, bytes.len() as u64, &limits, None)
-            .unwrap_or_else(|error| panic!("{name}: parkay open failed: {error}"))
-        else {
-            panic!("{name}: full file should not need more bytes");
-        };
+        let (_, metadata) = open_file(&bytes, &limits);
 
         let arrow = ParquetMetaDataReader::new()
             .with_page_index_policy(PageIndexPolicy::Optional)
@@ -608,34 +665,25 @@ fn offset_index_value_and_invariant_errors() {
 
     // Negative offset, zero/negative compressed_page_size, negative first_row_index.
     let neg_offset = compact::offset_index(&[compact::page_location(-1, 10, 0)], None);
-    assert!(matches!(
+    assert_invalid_value(
         idx.decode(&neg_offset, 10, &limits),
-        Err(IndexError::InvalidValue {
-            structure: IndexStructure::PageLocation,
-            field: 1,
-            ..
-        })
-    ));
+        IndexStructure::PageLocation,
+        1,
+    );
     for bad_size in [0, -5] {
         let bad = compact::offset_index(&[compact::page_location(0, bad_size, 0)], None);
-        assert!(matches!(
+        assert_invalid_value(
             idx.decode(&bad, 10, &limits),
-            Err(IndexError::InvalidValue {
-                structure: IndexStructure::PageLocation,
-                field: 2,
-                ..
-            })
-        ));
+            IndexStructure::PageLocation,
+            2,
+        );
     }
     let neg_row = compact::offset_index(&[compact::page_location(0, 10, -1)], None);
-    assert!(matches!(
+    assert_invalid_value(
         idx.decode(&neg_row, 10, &limits),
-        Err(IndexError::InvalidValue {
-            structure: IndexStructure::PageLocation,
-            field: 3,
-            ..
-        })
-    ));
+        IndexStructure::PageLocation,
+        3,
+    );
 
     // Overlapping offsets (100..150 then 149..160).
     let overlap = compact::offset_index(
@@ -645,14 +693,11 @@ fn offset_index_value_and_invariant_errors() {
         ],
         None,
     );
-    assert!(matches!(
+    assert_invalid_value(
         idx.decode(&overlap, 10, &limits),
-        Err(IndexError::InvalidValue {
-            structure: IndexStructure::PageLocation,
-            field: 1,
-            ..
-        })
-    ));
+        IndexStructure::PageLocation,
+        1,
+    );
 
     // Non-increasing first_row_index (equal and decreasing).
     for second_row in [5_i64, 3] {
@@ -663,26 +708,20 @@ fn offset_index_value_and_invariant_errors() {
             ],
             None,
         );
-        assert!(matches!(
+        assert_invalid_value(
             idx.decode(&non_inc, 20, &limits),
-            Err(IndexError::InvalidValue {
-                structure: IndexStructure::PageLocation,
-                field: 3,
-                ..
-            })
-        ));
+            IndexStructure::PageLocation,
+            3,
+        );
     }
 
     // first_row_index >= row_group_row_count.
     let oob_row = compact::offset_index(&[compact::page_location(100, 50, 10)], None);
-    assert!(matches!(
+    assert_invalid_value(
         idx.decode(&oob_row, 10, &limits),
-        Err(IndexError::InvalidValue {
-            structure: IndexStructure::PageLocation,
-            field: 3,
-            ..
-        })
-    ));
+        IndexStructure::PageLocation,
+        3,
+    );
 }
 
 #[test]
@@ -702,28 +741,22 @@ fn offset_index_unencoded_and_wire_errors() {
         })
     );
     let neg_unencoded = compact::offset_index(&[compact::page_location(100, 50, 0)], Some(&[-1]));
-    assert!(matches!(
+    assert_invalid_value(
         idx.decode(&neg_unencoded, 10, &limits),
-        Err(IndexError::InvalidValue {
-            structure: IndexStructure::OffsetIndex,
-            field: 2,
-            ..
-        })
-    ));
+        IndexStructure::OffsetIndex,
+        2,
+    );
 
     // Wrong list element type on field 1.
     let mut wrong_elem = compact::Writer::new();
     wrong_elem.field_list(1, compact::ELEM_I32, 1, |buf| {
         compact::write_zigzag_i64(buf, 42);
     });
-    assert!(matches!(
+    assert_invalid_value(
         idx.decode(&wrong_elem.finish(), 10, &limits),
-        Err(IndexError::InvalidValue {
-            structure: IndexStructure::OffsetIndex,
-            field: 1,
-            ..
-        })
-    ));
+        IndexStructure::OffsetIndex,
+        1,
+    );
 
     // Truncated Thrift.
     assert!(matches!(
@@ -848,14 +881,7 @@ fn column_index_value_and_length_errors() {
     // Unknown BoundaryOrder.
     for bad_order in [-1, 3, 42] {
         let bytes = compact::column_index(&[], &[], &[], bad_order, None, None);
-        assert!(matches!(
-            idx.decode(&bytes, &limits),
-            Err(IndexError::InvalidValue {
-                structure: IndexStructure::ColumnIndex,
-                field: 4,
-                ..
-            })
-        ));
+        assert_invalid_value(idx.decode(&bytes, &limits), IndexStructure::ColumnIndex, 4);
     }
 
     // Mismatched list lengths for fields 2, 3, 5, 8.
@@ -902,23 +928,17 @@ fn column_index_value_and_length_errors() {
 
     // Negative null_counts and nan_counts.
     let neg_nulls = compact::column_index(&[false], &[b"a"], &[b"b"], 0, Some(&[-1]), None);
-    assert!(matches!(
+    assert_invalid_value(
         idx.decode(&neg_nulls, &limits),
-        Err(IndexError::InvalidValue {
-            structure: IndexStructure::ColumnIndex,
-            field: 5,
-            ..
-        })
-    ));
+        IndexStructure::ColumnIndex,
+        5,
+    );
     let neg_nans = compact::column_index(&[false], &[b"a"], &[b"b"], 0, None, Some(&[-5]));
-    assert!(matches!(
+    assert_invalid_value(
         idx.decode(&neg_nans, &limits),
-        Err(IndexError::InvalidValue {
-            structure: IndexStructure::ColumnIndex,
-            field: 8,
-            ..
-        })
-    ));
+        IndexStructure::ColumnIndex,
+        8,
+    );
 
     // Invalid bool element byte in null_pages.
     let mut bad_bool = compact::Writer::new();

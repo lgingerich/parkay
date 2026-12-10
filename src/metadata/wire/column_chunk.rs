@@ -182,6 +182,7 @@ fn column_metadata_decode(
     let mut bloom_filter_length = None;
     let mut seen = Seen::new();
     let mut cursor = FieldCursor::default();
+    let mut broke_early = false;
     while let Some(field) = cursor.next(reader)? {
         match (field.id(), field.field_type()) {
             (2, FieldType::List) if let Some(location) = targets.location.as_deref_mut() => {
@@ -248,20 +249,17 @@ fn column_metadata_decode(
             }
         }
         if can_break_early && wanted_fields != 0 && seen.contains_all(wanted_fields) {
-            if let Some(bloom_filter_location) = targets.bloom_filter_location.as_deref_mut() {
-                *bloom_filter_location =
-                    bloom_filter_resolve(bloom_filter_offset, bloom_filter_length)?;
-            }
-            return Ok(true);
+            broke_early = true;
+            break;
         }
     }
-    if targets.location.is_some() && !seen.contains_all(LOCATION_REQUIRED) {
+    if !broke_early && targets.location.is_some() && !seen.contains_all(LOCATION_REQUIRED) {
         seen.require(&[2, 4, 5, 6, 7, 9], |field| missing_field(STRUCTURE, field))?;
     }
     if let Some(bloom_filter_location) = targets.bloom_filter_location.as_deref_mut() {
         *bloom_filter_location = bloom_filter_resolve(bloom_filter_offset, bloom_filter_length)?;
     }
-    Ok(false)
+    Ok(broke_early)
 }
 
 #[cold]
@@ -368,6 +366,30 @@ fn read_positive_u32(
     Ok(value)
 }
 
+/// Checks that `[range_offset, range_offset + range_size)` (or `range_offset` alone when
+/// `range_size` is `None`) falls within `chunk.file_size`.
+fn check_file_range(
+    range_offset: u64,
+    range_size: Option<u32>,
+    structure: Structure,
+    offset_field: u8,
+    size_field: u8,
+    chunk: Chunk<'_>,
+) -> Result<(), FooterError> {
+    if range_offset >= chunk.file_size {
+        return Err(invalid_value(structure, offset_field, chunk.position));
+    }
+    if let Some(size) = range_size {
+        let Some(end) = range_offset.checked_add(u64::from(size)) else {
+            return Err(invalid_value(structure, size_field, chunk.position));
+        };
+        if end > chunk.file_size {
+            return Err(invalid_value(structure, size_field, chunk.position));
+        }
+    }
+    Ok(())
+}
+
 /// Pairs an optional page-index offset and length and checks that the range fits in the file.
 fn page_index_range_resolve(
     range_offset: Option<u64>,
@@ -381,27 +403,14 @@ fn page_index_range_resolve(
         (Some(_), None) => Err(missing_field(Structure::ColumnChunk, size_field)),
         (None, Some(_)) => Err(missing_field(Structure::ColumnChunk, offset_field)),
         (Some(range_offset), Some(range_size)) => {
-            if range_offset >= chunk.file_size {
-                return Err(invalid_value(
-                    Structure::ColumnChunk,
-                    offset_field,
-                    chunk.position,
-                ));
-            }
-            let Some(end) = range_offset.checked_add(u64::from(range_size)) else {
-                return Err(invalid_value(
-                    Structure::ColumnChunk,
-                    size_field,
-                    chunk.position,
-                ));
-            };
-            if end > chunk.file_size {
-                return Err(invalid_value(
-                    Structure::ColumnChunk,
-                    size_field,
-                    chunk.position,
-                ));
-            }
+            check_file_range(
+                range_offset,
+                Some(range_size),
+                Structure::ColumnChunk,
+                offset_field,
+                size_field,
+                chunk,
+            )?;
             Ok(Some(ByteRange {
                 offset: range_offset,
                 size: range_size,
@@ -430,16 +439,12 @@ fn bloom_filter_check(
     let Some(location) = location else {
         return Ok(());
     };
-    if location.offset >= chunk.file_size {
-        return Err(invalid_value(Structure::ColumnMetaData, 14, chunk.position));
-    }
-    if let Some(size) = location.size {
-        let Some(end) = location.offset.checked_add(u64::from(size)) else {
-            return Err(invalid_value(Structure::ColumnMetaData, 15, chunk.position));
-        };
-        if end > chunk.file_size {
-            return Err(invalid_value(Structure::ColumnMetaData, 15, chunk.position));
-        }
-    }
-    Ok(())
+    check_file_range(
+        location.offset,
+        location.size,
+        Structure::ColumnMetaData,
+        14,
+        15,
+        chunk,
+    )
 }

@@ -6,7 +6,7 @@
 
 use xxhash_rust::xxh64::xxh64;
 
-use crate::errors::{IndexError, IndexStructure, ThriftError};
+use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
 use crate::thrift::{CompactReader, FieldCursor, FieldType, Seen, decode_struct};
 
@@ -162,10 +162,11 @@ impl<'a> BloomFilter<'a> {
         let start = header.header_size as usize;
         let bitset_len = header.bitset_size as usize;
         let Some(bitset) = bytes.get(start..).and_then(|rest| rest.get(..bitset_len)) else {
-            let offset = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-            let needed = u32::try_from(header.total_size().saturating_sub(bytes.len() as u64))
-                .unwrap_or(u32::MAX);
-            return Err(ThriftError::UnexpectedEof { offset, needed }.into());
+            debug_assert!(u32::try_from(header.total_size()).is_ok());
+            return Err(IndexError::Truncated {
+                expected: header.total_size() as u32,
+                found: bytes.len() as u32,
+            });
         };
         let (blocks, remainder) = bitset.as_chunks::<BLOCK_SIZE>();
         debug_assert_eq!(remainder.len(), 0);
@@ -246,6 +247,11 @@ impl<'a> BloomFilter<'a> {
 /// a Thrift union whose only supported variant is field `1` (an empty struct).
 fn decode_unit_union(reader: &mut CompactReader<'_>, parent_field: u8) -> Result<(), IndexError> {
     let union_start = reader.offset();
+    let invalid = |offset| IndexError::InvalidValue {
+        structure: IndexStructure::BloomFilterHeader,
+        field: parent_field,
+        offset,
+    };
     let mut cursor = FieldCursor::default();
     let mut saw_supported = false;
     let mut field_count = 0_u32;
@@ -253,24 +259,14 @@ fn decode_unit_union(reader: &mut CompactReader<'_>, parent_field: u8) -> Result
     while let Some(field) = cursor.next(reader)? {
         field_count += 1;
         if field_count > 1 {
-            return Err(IndexError::InvalidValue {
-                structure: IndexStructure::BloomFilterHeader,
-                field: parent_field,
-                offset: reader.offset(),
-            });
+            return Err(invalid(reader.offset()));
         }
         match (field.id(), field.field_type()) {
             (1, FieldType::Struct) => {
                 reader.skip_field(FieldType::Struct)?;
                 saw_supported = true;
             }
-            (1, _) => {
-                return Err(IndexError::InvalidValue {
-                    structure: IndexStructure::BloomFilterHeader,
-                    field: parent_field,
-                    offset: reader.offset(),
-                });
-            }
+            (1, _) => return Err(invalid(reader.offset())),
             (_, field_type) => {
                 let value_offset = reader.offset();
                 reader.skip_field(field_type)?;
@@ -284,11 +280,7 @@ fn decode_unit_union(reader: &mut CompactReader<'_>, parent_field: u8) -> Result
     }
 
     if !saw_supported {
-        return Err(IndexError::InvalidValue {
-            structure: IndexStructure::BloomFilterHeader,
-            field: parent_field,
-            offset: union_start,
-        });
+        return Err(invalid(union_start));
     }
 
     Ok(())

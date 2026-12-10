@@ -100,6 +100,24 @@ pub enum IndexError {
         /// Offset of the unsupported value.
         offset: u32,
     },
+    /// The payload ended before the full structure or bitset could be read.
+    #[error("index payload truncated: expected {expected} bytes, found {found}")]
+    Truncated {
+        /// Total byte length required.
+        expected: u32,
+        /// Actual byte length available.
+        found: u32,
+    },
+    /// A `ColumnIndex` and `OffsetIndex` passed together describe different page counts.
+    #[error(
+        "page count mismatch: ColumnIndex has {column_index} pages, OffsetIndex has {offset_index}"
+    )]
+    PageCountMismatch {
+        /// Number of pages reported by `ColumnIndex`.
+        column_index: u32,
+        /// Number of pages reported by `OffsetIndex`.
+        offset_index: u32,
+    },
 }
 
 // Returned once per index payload. Keep it from growing unnoticed.

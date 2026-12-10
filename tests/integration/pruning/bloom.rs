@@ -6,11 +6,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use parkay::Limits;
-use parkay::errors::{IndexError, IndexStructure, ThriftError};
-use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
+use parkay::errors::{IndexError, IndexStructure};
+use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Request};
 use parkay::pruning::{BloomFilter, BloomFilterHeader};
 use parquet::bloom_filter::Sbbf;
-use parquet::column::writer::ColumnWriter;
 use parquet::data_type::{ByteArray, FixedLenByteArray};
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -19,7 +18,7 @@ use parquet::record::Field;
 use parquet::schema::parser::parse_message_type;
 use proptest::prelude::*;
 
-use super::{compact, fixture_bytes};
+use super::{assert_invalid_value, compact, decode_bloom, fixture_bytes, open_file, write_col};
 
 fn unit_union_bytes() -> Vec<u8> {
     let mut w = compact::Writer::new();
@@ -96,11 +95,7 @@ fn parquet_testing_bloom_files_with_and_without_length_match_arrow_rs() {
         ("data_index_bloom_encoding_with_length.parquet", true),
     ] {
         let bytes = fixture_bytes(name);
-        let Opened::File { metadata, .. } = open(&bytes, bytes.len() as u64, &limits, None)
-            .unwrap_or_else(|e| panic!("{name}: open failed: {e}"))
-        else {
-            panic!("{name}: full file should not need more bytes");
-        };
+        let (_, metadata) = open_file(&bytes, &limits);
 
         let request =
             Request::new(Columns::All, 0..metadata.row_group_count()).with_bloom_filter_locations();
@@ -128,18 +123,7 @@ fn parquet_testing_bloom_files_with_and_without_length_match_arrow_rs() {
                     "{name} rg={row_group} col={column}: bloom_filter_length presence"
                 );
 
-                let offset = usize::try_from(loc.offset()).unwrap();
-                let filter = if let Some(size) = loc.size() {
-                    let end = offset + usize::try_from(size).unwrap();
-                    BloomFilter::decode(&bytes[offset..end], &limits).unwrap()
-                } else {
-                    // Two-step prefix decode when bloom_filter_length is omitted (< 2.10).
-                    let prefix_end = (offset + 64).min(bytes.len());
-                    let header =
-                        BloomFilterHeader::decode(&bytes[offset..prefix_end], &limits).unwrap();
-                    let end = offset + usize::try_from(header.total_size()).unwrap();
-                    BloomFilter::decode(&bytes[offset..end], &limits).unwrap()
-                };
+                let filter = decode_bloom(&bytes, &facts, slot, &limits).unwrap();
 
                 let arrow_sbbf = Sbbf::read_from_column_chunk(
                     arrow_rg.metadata().column(column as usize),
@@ -234,23 +218,12 @@ fn build_all_types_bloom_parquet() -> AllTypesFixture {
     let mut writer = SerializedFileWriter::new(&mut bytes, schema, props).unwrap();
     let mut rg = writer.next_row_group().unwrap();
 
-    macro_rules! write_col {
-        ($variant:ident, $vals:expr) => {{
-            let mut col = rg.next_column().unwrap().unwrap();
-            let ColumnWriter::$variant(w) = col.untyped() else {
-                panic!("unexpected column writer variant");
-            };
-            w.write_batch($vals, None, None).unwrap();
-            col.close().unwrap();
-        }};
-    }
-
-    write_col!(Int32ColumnWriter, &i32_vals);
-    write_col!(Int64ColumnWriter, &i64_vals);
-    write_col!(FloatColumnWriter, &f32_vals);
-    write_col!(DoubleColumnWriter, &f64_vals);
-    write_col!(ByteArrayColumnWriter, &ba_vals);
-    write_col!(FixedLenByteArrayColumnWriter, &flba_vals);
+    write_col!(rg, Int32ColumnWriter, &i32_vals);
+    write_col!(rg, Int64ColumnWriter, &i64_vals);
+    write_col!(rg, FloatColumnWriter, &f32_vals);
+    write_col!(rg, DoubleColumnWriter, &f64_vals);
+    write_col!(rg, ByteArrayColumnWriter, &ba_vals);
+    write_col!(rg, FixedLenByteArrayColumnWriter, &flba_vals);
 
     rg.close().unwrap();
     writer.close().unwrap();
@@ -266,15 +239,27 @@ fn build_all_types_bloom_parquet() -> AllTypesFixture {
     }
 }
 
+fn assert_bloom_matches<T>(
+    (ours, theirs): (BloomFilter<'_>, Sbbf),
+    present: impl IntoIterator<Item = T>,
+    absent: impl IntoIterator<Item = T>,
+    check_ours: impl Fn(&BloomFilter<'_>, &T) -> bool,
+    check_theirs: impl Fn(&Sbbf, &T) -> bool,
+) {
+    for value in present {
+        assert!(check_ours(&ours, &value));
+        assert!(check_theirs(&theirs, &value));
+    }
+    for value in absent {
+        assert_eq!(check_ours(&ours, &value), check_theirs(&theirs, &value));
+    }
+}
+
 #[test]
 fn arrow_rs_generated_bloom_filters_all_supported_types_match() {
     let fixture = build_all_types_bloom_parquet();
     let limits = Limits::default();
-    let Opened::File { metadata, .. } =
-        open(&fixture.bytes, fixture.bytes.len() as u64, &limits, None).unwrap()
-    else {
-        panic!("full file should open");
-    };
+    let (_, metadata) = open_file(&fixture.bytes, &limits);
     let mut facts = ChunkFacts::new();
     let request = Request::new(Columns::All, 0..1).with_bloom_filter_locations();
     metadata.extract(&request, &mut facts).unwrap();
@@ -283,90 +268,61 @@ fn arrow_rs_generated_bloom_filters_all_supported_types_match() {
     let arrow_reader = SerializedFileReader::new(arrow_bytes.clone()).unwrap();
     let arrow_rg = arrow_reader.get_row_group(0).unwrap();
 
-    let load = |col: u32| -> (BloomFilter<'_>, Sbbf) {
-        let loc = facts
-            .bloom_filter_location(ChunkSlot {
-                row_group: 0,
-                column: col,
-            })
-            .unwrap();
-        let start = usize::try_from(loc.offset()).unwrap();
-        let end = start + usize::try_from(loc.size().unwrap()).unwrap();
-        let ours = BloomFilter::decode(&fixture.bytes[start..end], &limits).unwrap();
+    let load = |column: u32| -> (BloomFilter<'_>, Sbbf) {
+        let slot = ChunkSlot {
+            row_group: 0,
+            column,
+        };
+        let ours = decode_bloom(&fixture.bytes, &facts, slot, &limits).unwrap();
         let theirs =
-            Sbbf::read_from_column_chunk(arrow_rg.metadata().column(col as usize), &arrow_bytes)
+            Sbbf::read_from_column_chunk(arrow_rg.metadata().column(column as usize), &arrow_bytes)
                 .unwrap()
                 .unwrap();
         (ours, theirs)
     };
 
-    {
-        let (ours, theirs) = load(0);
-        for &v in &fixture.i32_vals {
-            assert!(ours.might_contain_i32(v));
-            assert!(theirs.check(&v));
-        }
-        for v in 100..600_i32 {
-            assert_eq!(ours.might_contain_i32(v), theirs.check(&v));
-        }
-    }
-    {
-        let (ours, theirs) = load(1);
-        for &v in &fixture.i64_vals {
-            assert!(ours.might_contain_i64(v));
-            assert!(theirs.check(&v));
-        }
-        for v in 100..600_i64 {
-            assert_eq!(ours.might_contain_i64(v), theirs.check(&v));
-        }
-    }
-    {
-        let (ours, theirs) = load(2);
-        for &v in &fixture.f32_vals {
-            assert!(ours.might_contain_f32(v));
-            assert!(theirs.check(&v));
-        }
-        for i in 100..600_u16 {
-            let v = f32::from(i) * 3.5;
-            assert_eq!(ours.might_contain_f32(v), theirs.check(&v));
-        }
-    }
-    {
-        let (ours, theirs) = load(3);
-        for &v in &fixture.f64_vals {
-            assert!(ours.might_contain_f64(v));
-            assert!(theirs.check(&v));
-        }
-        for i in 100..600_u16 {
-            let v = f64::from(i) * 3.5;
-            assert_eq!(ours.might_contain_f64(v), theirs.check(&v));
-        }
-    }
-    {
-        let (ours, theirs) = load(4);
-        for v in &fixture.ba_vals {
-            assert!(ours.might_contain_bytes(v.data()));
-            assert!(theirs.check(v));
-        }
-        for i in 100..600_u32 {
-            let s = format!("absent-ba-{i}");
-            assert_eq!(
-                ours.might_contain_bytes(s.as_bytes()),
-                theirs.check(&s.as_str())
-            );
-        }
-    }
-    {
-        let (ours, theirs) = load(5);
-        for v in &fixture.flba_vals {
-            assert!(ours.might_contain_bytes(v.data()));
-            assert!(theirs.check(v));
-        }
-        for i in 100..600_u64 {
-            let raw = i.to_le_bytes();
-            assert_eq!(ours.might_contain_bytes(&raw), theirs.check(raw.as_slice()));
-        }
-    }
+    assert_bloom_matches(
+        load(0),
+        fixture.i32_vals.iter().copied(),
+        100..600_i32,
+        |bf, &v| bf.might_contain_i32(v),
+        Sbbf::check,
+    );
+    assert_bloom_matches(
+        load(1),
+        fixture.i64_vals.iter().copied(),
+        100..600_i64,
+        |bf, &v| bf.might_contain_i64(v),
+        Sbbf::check,
+    );
+    assert_bloom_matches(
+        load(2),
+        fixture.f32_vals.iter().copied(),
+        (100..600_u16).map(|i| f32::from(i) * 3.5),
+        |bf, &v| bf.might_contain_f32(v),
+        Sbbf::check,
+    );
+    assert_bloom_matches(
+        load(3),
+        fixture.f64_vals.iter().copied(),
+        (100..600_u16).map(|i| f64::from(i) * 3.5),
+        |bf, &v| bf.might_contain_f64(v),
+        Sbbf::check,
+    );
+    assert_bloom_matches(
+        load(4),
+        fixture.ba_vals.iter().map(|v| v.data().to_vec()),
+        (100..600_u32).map(|i| format!("absent-ba-{i}").into_bytes()),
+        |bf, v| bf.might_contain_bytes(v),
+        |bf, v| bf.check(v.as_slice()),
+    );
+    assert_bloom_matches(
+        load(5),
+        fixture.flba_vals.iter().map(|v| v.data().to_vec()),
+        (100..600_u64).map(|i| i.to_le_bytes().to_vec()),
+        |bf, v| bf.might_contain_bytes(v),
+        |bf, v| bf.check(v.as_slice()),
+    );
 }
 
 #[test]
@@ -423,37 +379,32 @@ fn bloom_filter_valid_padding_and_size_errors() {
 
     // Invalid numBytes: negative, 0, < 32, not a multiple of 32.
     for bad_size in [-32, -1, 0, 1, 16, 31, 33, 63] {
-        assert!(
-            matches!(
-                BloomFilterHeader::decode(&bloom_header(bad_size), &limits),
-                Err(IndexError::InvalidValue {
-                    structure: IndexStructure::BloomFilterHeader,
-                    field: 1,
-                    ..
-                })
-            ),
-            "expected InvalidValue for numBytes={bad_size}"
+        assert_invalid_value(
+            BloomFilterHeader::decode(&bloom_header(bad_size), &limits),
+            IndexStructure::BloomFilterHeader,
+            1,
         );
     }
 
     // Truncated bitset (header only, and 31/32 bytes of bitset).
     let header_only = bloom_header(32);
-    assert!(matches!(
-        BloomFilter::decode(&header_only, &limits),
-        Err(IndexError::Thrift(ThriftError::UnexpectedEof {
-            needed: 32,
-            ..
-        }))
-    ));
+    let header_only_len = header_only.len() as u32;
+    assert_eq!(
+        BloomFilter::decode(&header_only, &limits).unwrap_err(),
+        IndexError::Truncated {
+            expected: header_only_len + 32,
+            found: header_only_len,
+        }
+    );
     let mut short_by_one = header_only;
     short_by_one.extend_from_slice(&[0_u8; 31]);
-    assert!(matches!(
-        BloomFilter::decode(&short_by_one, &limits),
-        Err(IndexError::Thrift(ThriftError::UnexpectedEof {
-            needed: 1,
-            ..
-        }))
-    ));
+    assert_eq!(
+        BloomFilter::decode(&short_by_one, &limits).unwrap_err(),
+        IndexError::Truncated {
+            expected: header_only_len + 32,
+            found: header_only_len + 31,
+        }
+    );
 }
 
 #[test]
@@ -527,14 +478,11 @@ fn bloom_filter_header_union_errors() {
         w.field_struct(2, bad_union);
         w.field_struct(3, &unit);
         w.field_struct(4, &unit);
-        assert!(matches!(
+        assert_invalid_value(
             BloomFilterHeader::decode(&w.finish(), &limits),
-            Err(IndexError::InvalidValue {
-                structure: IndexStructure::BloomFilterHeader,
-                field: 2,
-                ..
-            })
-        ));
+            IndexStructure::BloomFilterHeader,
+            2,
+        );
     }
 }
 

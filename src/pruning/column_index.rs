@@ -2,7 +2,6 @@
 
 use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
-use crate::pruning::offset_index::decode_non_negative_i64_list;
 use crate::thrift::{
     CompactReader, ElementType, FieldType, Seen, decode_struct, read_enum, read_list_len,
 };
@@ -184,13 +183,7 @@ impl ColumnIndex {
     }
 
     fn decode_inner(&mut self, bytes: &[u8], limits: &Limits) -> Result<(), IndexError> {
-        let limit = limits.page_index_size_max();
-        if bytes.len() > limit as usize {
-            return Err(IndexError::TooLarge {
-                size: bytes.len() as u64,
-                limit,
-            });
-        }
+        super::check_page_index_size(bytes, limits)?;
 
         let mut reader = CompactReader::new(bytes, 0);
         let mut seen = Seen::new();
@@ -225,7 +218,7 @@ impl ColumnIndex {
                 },
                 5: FieldType::List => {
                     self.has_null_counts = true;
-                    decode_non_negative_i64_list(
+                    super::decode_non_negative_i64_list(
                         &mut reader,
                         IndexStructure::ColumnIndex,
                         5,
@@ -234,7 +227,7 @@ impl ColumnIndex {
                 },
                 8: FieldType::List => {
                     self.has_nan_counts = true;
-                    decode_non_negative_i64_list(
+                    super::decode_non_negative_i64_list(
                         &mut reader,
                         IndexStructure::ColumnIndex,
                         8,

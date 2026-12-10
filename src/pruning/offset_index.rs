@@ -128,13 +128,7 @@ impl OffsetIndex {
         row_group_row_count: u64,
         limits: &Limits,
     ) -> Result<(), IndexError> {
-        let limit = limits.page_index_size_max();
-        if bytes.len() > limit as usize {
-            return Err(IndexError::TooLarge {
-                size: bytes.len() as u64,
-                limit,
-            });
-        }
+        super::check_page_index_size(bytes, limits)?;
 
         let mut reader = CompactReader::new(bytes, 0);
         let mut seen = Seen::new();
@@ -152,7 +146,7 @@ impl OffsetIndex {
                 },
                 2: FieldType::List => {
                     self.has_unencoded_byte_array_data_bytes = true;
-                    decode_non_negative_i64_list(
+                    super::decode_non_negative_i64_list(
                         &mut reader,
                         IndexStructure::OffsetIndex,
                         2,
@@ -201,45 +195,34 @@ fn decode_page_locations(
 
     for _ in 0..count {
         let entry_offset = reader.offset();
+        let invalid = |field| IndexError::InvalidValue {
+            structure: IndexStructure::PageLocation,
+            field,
+            offset: entry_offset,
+        };
         let location = decode_page_location(reader)?;
 
         let Some(end) = location
             .offset
             .checked_add(u64::from(location.compressed_size))
         else {
-            return Err(IndexError::InvalidValue {
-                structure: IndexStructure::PageLocation,
-                field: 2,
-                offset: entry_offset,
-            });
+            return Err(invalid(2));
         };
 
         if let Some(previous_end) = prev_end
             && location.offset < previous_end
         {
-            return Err(IndexError::InvalidValue {
-                structure: IndexStructure::PageLocation,
-                field: 1,
-                offset: entry_offset,
-            });
+            return Err(invalid(1));
         }
 
         if location.first_row_index >= row_group_row_count {
-            return Err(IndexError::InvalidValue {
-                structure: IndexStructure::PageLocation,
-                field: 3,
-                offset: entry_offset,
-            });
+            return Err(invalid(3));
         }
 
         if let Some(previous_row) = prev_first_row
             && location.first_row_index <= previous_row
         {
-            return Err(IndexError::InvalidValue {
-                structure: IndexStructure::PageLocation,
-                field: 3,
-                offset: entry_offset,
-            });
+            return Err(invalid(3));
         }
 
         prev_end = Some(end);
@@ -304,29 +287,4 @@ fn decode_page_location(reader: &mut CompactReader<'_>) -> Result<PageLocation, 
         compressed_size,
         first_row_index,
     })
-}
-
-pub(super) fn decode_non_negative_i64_list(
-    reader: &mut CompactReader<'_>,
-    structure: IndexStructure,
-    field: u8,
-    out: &mut Vec<u64>,
-) -> Result<(), IndexError> {
-    let count = read_list_len(reader, ElementType::I64, |offset| {
-        IndexError::InvalidValue {
-            structure,
-            field,
-            offset,
-        }
-    })?;
-    out.reserve(count as usize);
-    for _ in 0..count {
-        let value = read_non_negative_i64(reader, |pos| IndexError::InvalidValue {
-            structure,
-            field,
-            offset: pos,
-        })?;
-        out.push(value);
-    }
-    Ok(())
 }

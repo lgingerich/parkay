@@ -1,5 +1,5 @@
 //! Public layered error types across Parkay: Thrift wire, footer metadata, page framing,
-//! encoding decoders, and column chunk reading.
+//! encoding decoders, column chunk reading, and page index / Bloom filter pruning.
 //!
 //! Every item re-exported here is part of the public Layer 0 API; internal-only wire
 //! decode errors live in `src/encoding/mod.rs`. Every error type on a hot path is `Copy`

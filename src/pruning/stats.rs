@@ -7,13 +7,11 @@ use super::column_index::ColumnIndex;
 use super::offset_index::OffsetIndex;
 use super::predicate::{Predicate, PruneResult, Value};
 use super::trust::{
-    ColumnPruner, ValueOrder, cmp_int96_timestamp, cmp_signed_be_decimal, decode_bool_bound,
-    decode_f16_bound, decode_f32_bound, decode_f64_bound, decode_i32_bound, decode_i64_bound,
-    decode_int96_bound, f16_is_nan, f16_is_zero, f16_partial_cmp, f16_total_cmp,
+    ValueOrder, is_buggy_deprecated_writer, resolve_deprecated_order, resolve_modern_order,
 };
-use crate::errors::{IndexError, IndexStructure};
-use crate::metadata::{Metadata, Statistics};
-use crate::types::PhysicalType;
+use crate::errors::IndexError;
+use crate::metadata::{Metadata, Node, Statistics};
+use crate::types::{ColumnOrder, LogicalType, PhysicalType};
 
 /// Maximum `Predicate::In` cardinality probed against a Bloom filter before short-
 /// circuiting to [`PruneResult::MayMatch`].
@@ -106,7 +104,89 @@ struct UnitStats<'a> {
     order: Option<ValueOrder>,
 }
 
+/// Precomputed statistics trust policy and ordering for one leaf column.
+///
+/// Construct once per column from its schema [`Node`], file [`ColumnOrder`], and
+/// `created_by` string, then reuse across every row group, page index, and Bloom filter
+/// for that column.
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnPruner {
+    physical_type: Option<PhysicalType>,
+    type_length: Option<u32>,
+    flags: u8,
+    modern_order: Option<ValueOrder>,
+    deprecated_order: Option<ValueOrder>,
+}
+
 impl ColumnPruner {
+    const FLAG_REPEATED: u8 = 1 << 0;
+    const FLAG_NON_NULLABLE: u8 = 1 << 1;
+    const FLAG_FLOAT16: u8 = 1 << 2;
+    const FLAG_BYTE_ARRAY_DECIMAL: u8 = 1 << 3;
+
+    /// Builds a pruner for `node` using the file's `column_order` for that leaf column
+    /// and the file's `created_by` writer string.
+    #[must_use]
+    pub fn new(
+        node: Node<'_>,
+        column_order: Option<ColumnOrder>,
+        created_by: Option<&str>,
+    ) -> Self {
+        let physical_type = node.physical_type();
+        let logical_type = node.logical_type();
+        let type_length = node.type_length();
+        let mut flags = 0_u8;
+        if node.repetition_level_max() > 0 {
+            flags |= Self::FLAG_REPEATED;
+        }
+        if node.definition_level_max() == 0 {
+            flags |= Self::FLAG_NON_NULLABLE;
+        }
+        if physical_type == Some(PhysicalType::FixedLenByteArray)
+            && logical_type == Some(LogicalType::Float16)
+            && type_length == Some(2)
+        {
+            flags |= Self::FLAG_FLOAT16;
+        }
+        if physical_type == Some(PhysicalType::ByteArray)
+            && matches!(logical_type, Some(LogicalType::Decimal { .. }))
+        {
+            flags |= Self::FLAG_BYTE_ARRAY_DECIMAL;
+        }
+
+        let modern_order = physical_type
+            .and_then(|phys| resolve_modern_order(phys, logical_type, type_length, column_order));
+        let deprecated_order = if is_buggy_deprecated_writer(created_by) {
+            None
+        } else {
+            physical_type.and_then(|phys| resolve_deprecated_order(phys, logical_type))
+        };
+
+        Self {
+            physical_type,
+            type_length,
+            flags,
+            modern_order,
+            deprecated_order,
+        }
+    }
+
+    const fn is_repeated(&self) -> bool {
+        self.flags & Self::FLAG_REPEATED != 0
+    }
+
+    const fn is_non_nullable(&self) -> bool {
+        self.flags & Self::FLAG_NON_NULLABLE != 0
+    }
+
+    const fn is_float16(&self) -> bool {
+        self.flags & Self::FLAG_FLOAT16 != 0
+    }
+
+    const fn is_byte_array_decimal(&self) -> bool {
+        self.flags & Self::FLAG_BYTE_ARRAY_DECIMAL != 0
+    }
+
     /// Evaluates `predicate` against a row group's column chunk [`Statistics`].
     ///
     /// Returns [`PruneResult::Exclude`] only when zero rows can match and
@@ -121,9 +201,9 @@ impl ColumnPruner {
         predicate: &Predicate<'_>,
     ) -> PruneResult {
         let order = if stats.bounds_are_deprecated() {
-            self.deprecated_order()
+            self.deprecated_order
         } else {
-            self.modern_order()
+            self.modern_order
         };
         let unit = UnitStats {
             row_count: row_group_row_count,
@@ -175,7 +255,7 @@ impl ColumnPruner {
     ///
     /// # Errors
     ///
-    /// Returns [`IndexError::LengthMismatch`] if `column_index` and `offset_index`
+    /// Returns [`IndexError::PageCountMismatch`] if `column_index` and `offset_index`
     /// report different page counts.
     pub fn prune_pages(
         &self,
@@ -189,16 +269,14 @@ impl ColumnPruner {
         let ci_pages = column_index.page_count();
         let oi_pages = offset_index.page_count();
         if ci_pages != oi_pages {
-            return Err(IndexError::LengthMismatch {
-                structure: IndexStructure::ColumnIndex,
-                field: 1,
-                expected: oi_pages,
-                found: ci_pages,
+            return Err(IndexError::PageCountMismatch {
+                column_index: ci_pages,
+                offset_index: oi_pages,
             });
         }
 
         out.results.reserve(ci_pages as usize);
-        let order = self.modern_order();
+        let order = self.modern_order;
         for page in 0..ci_pages {
             let Some(range) = offset_index.page_row_range(page, row_group_row_count) else {
                 out.push(PruneResult::MayMatch);
@@ -222,7 +300,7 @@ impl ColumnPruner {
     }
 
     fn bloom_might_contain(&self, bloom: &BloomFilter<'_>, value: Value<'_>) -> Option<bool> {
-        let physical_type = self.physical_type()?;
+        let physical_type = self.physical_type?;
         if value.physical_type() != physical_type {
             return None;
         }
@@ -231,24 +309,22 @@ impl ColumnPruner {
             Value::Boolean(_) => Some(true),
             Value::Int32(v) => Some(bloom.might_contain_i32(v)),
             Value::Int64(v) => Some(bloom.might_contain_i64(v)),
-            Value::Float(v) => {
-                if v.is_nan() {
-                    Some(false)
-                } else if v == 0.0 {
-                    Some(bloom.might_contain_f32(0.0_f32) || bloom.might_contain_f32(-0.0_f32))
-                } else {
-                    Some(bloom.might_contain_f32(v))
-                }
-            }
-            Value::Double(v) => {
-                if v.is_nan() {
-                    Some(false)
-                } else if v == 0.0 {
-                    Some(bloom.might_contain_f64(0.0_f64) || bloom.might_contain_f64(-0.0_f64))
-                } else {
-                    Some(bloom.might_contain_f64(v))
-                }
-            }
+            Value::Float(v) => Some(bloom_probe_float(
+                bloom,
+                v.is_nan(),
+                v == 0.0,
+                &v.to_le_bytes(),
+                &0.0_f32.to_le_bytes(),
+                &(-0.0_f32).to_le_bytes(),
+            )),
+            Value::Double(v) => Some(bloom_probe_float(
+                bloom,
+                v.is_nan(),
+                v == 0.0,
+                &v.to_le_bytes(),
+                &0.0_f64.to_le_bytes(),
+                &(-0.0_f64).to_le_bytes(),
+            )),
             Value::ByteArray(bytes) => {
                 // Variable-width decimal bytes are not canonically unique across widths.
                 if self.is_byte_array_decimal() {
@@ -257,22 +333,21 @@ impl ColumnPruner {
                 Some(bloom.might_contain_bytes(bytes))
             }
             Value::FixedLenByteArray(bytes) => {
-                if let Some(expected_len) = self.type_length()
+                if let Some(expected_len) = self.type_length
                     && bytes.len() != expected_len as usize
                 {
                     return None;
                 }
                 if self.is_float16() {
-                    let bits = decode_f16_bound(bytes)?;
-                    if f16_is_nan(bits) {
-                        return Some(false);
-                    }
-                    if f16_is_zero(bits) {
-                        return Some(
-                            bloom.might_contain_bytes(&0x0000_u16.to_le_bytes())
-                                || bloom.might_contain_bytes(&0x8000_u16.to_le_bytes()),
-                        );
-                    }
+                    let bits = decode_le(bytes, u16::from_le_bytes)?;
+                    return Some(bloom_probe_float(
+                        bloom,
+                        f16_is_nan(bits),
+                        f16_is_zero(bits),
+                        bytes,
+                        &0x0000_u16.to_le_bytes(),
+                        &0x8000_u16.to_le_bytes(),
+                    ));
                 }
                 Some(bloom.might_contain_bytes(bytes))
             }
@@ -281,6 +356,9 @@ impl ColumnPruner {
     }
 
     fn prune_unit<'a>(&self, unit: &UnitStats<'a>, predicate: &Predicate<'a>) -> PruneResult {
+        let Some(physical_type) = self.physical_type else {
+            return PruneResult::MayMatch;
+        };
         if unit.row_count == 0 {
             return PruneResult::Exclude;
         }
@@ -326,7 +404,8 @@ impl ColumnPruner {
                 } else {
                     unit.null_count.and_then(|n| unit.row_count.checked_sub(n))
                 };
-                let non_null_result = self.prune_non_null(unit, non_null_count, predicate);
+                let non_null_result =
+                    self.prune_non_null(physical_type, unit, non_null_count, predicate);
                 match non_null_result {
                     PruneResult::Exclude => PruneResult::Exclude,
                     PruneResult::AllMatch if has_no_nulls => PruneResult::AllMatch,
@@ -338,14 +417,12 @@ impl ColumnPruner {
 
     fn prune_non_null<'a>(
         &self,
+        physical_type: PhysicalType,
         unit: &UnitStats<'a>,
         non_null_count: Option<u64>,
         predicate: &Predicate<'a>,
     ) -> PruneResult {
-        let Some(physical_type) = self.physical_type() else {
-            return PruneResult::MayMatch;
-        };
-        if !predicate_matches_physical_type(predicate, physical_type) {
+        if !predicate_all_values(predicate, |v| v.physical_type() == physical_type) {
             return PruneResult::MayMatch;
         }
         let Some(order) = unit.order else {
@@ -353,26 +430,47 @@ impl ColumnPruner {
         };
 
         let exact = unit.min_is_exact != Some(false) && unit.max_is_exact != Some(false);
-        let type_length = self.type_length();
+        let type_length = self.type_length;
         let check_len = |b: &'a [u8]| match type_length {
             Some(len) if b.len() != len as usize => None,
             _ => Some(b),
         };
+        macro_rules! prune_le {
+            ($from_le:path, $pat:pat => $val:expr) => {
+                prune_ord(
+                    unit,
+                    exact,
+                    predicate,
+                    |b| decode_le(b, $from_le),
+                    |v| match v {
+                        $pat => Some($val),
+                        _ => None,
+                    },
+                )
+            };
+        }
         match order {
-            ValueOrder::Boolean => {
-                prune_ord(unit, exact, predicate, decode_bool_bound, extract_bool)
-            }
-            ValueOrder::SignedInt32 => {
-                prune_ord(unit, exact, predicate, decode_i32_bound, extract_i32)
-            }
+            ValueOrder::Boolean => prune_ord(
+                unit,
+                exact,
+                predicate,
+                |b| match b {
+                    [0] => Some(false),
+                    [1] => Some(true),
+                    _ => None,
+                },
+                |v| match v {
+                    Value::Boolean(b) => Some(b),
+                    _ => None,
+                },
+            ),
+            ValueOrder::SignedInt32 => prune_le!(i32::from_le_bytes, Value::Int32(n) => n),
             ValueOrder::UnsignedInt32 => {
-                prune_ord(unit, exact, predicate, decode_u32_bound, extract_u32)
+                prune_le!(u32::from_le_bytes, Value::Int32(n) => n.cast_unsigned())
             }
-            ValueOrder::SignedInt64 => {
-                prune_ord(unit, exact, predicate, decode_i64_bound, extract_i64)
-            }
+            ValueOrder::SignedInt64 => prune_le!(i64::from_le_bytes, Value::Int64(n) => n),
             ValueOrder::UnsignedInt64 => {
-                prune_ord(unit, exact, predicate, decode_u64_bound, extract_u64)
+                prune_le!(u64::from_le_bytes, Value::Int64(n) => n.cast_unsigned())
             }
             ValueOrder::Float { ieee_total } => {
                 prune_float::<f32>(unit, non_null_count, exact, ieee_total, predicate)
@@ -400,61 +498,36 @@ impl ColumnPruner {
                 unit.max_bytes,
                 exact,
                 predicate,
-                decode_int96_bound,
-                extract_int96,
+                |b| b.try_into().ok(),
+                |v| match v {
+                    Value::Int96(b) => Some(b),
+                    _ => None,
+                },
                 |a, b| cmp_int96_timestamp(&a, &b),
             ),
         }
     }
 }
 
-fn decode_u32_bound(bytes: &[u8]) -> Option<u32> {
-    decode_i32_bound(bytes).map(i32::cast_unsigned)
+#[inline]
+fn decode_le<const N: usize, T>(bytes: &[u8], from_le: fn([u8; N]) -> T) -> Option<T> {
+    bytes.try_into().ok().map(from_le)
 }
 
-fn decode_u64_bound(bytes: &[u8]) -> Option<u64> {
-    decode_i64_bound(bytes).map(i64::cast_unsigned)
-}
-
-fn extract_bool(v: Value<'_>) -> Option<bool> {
-    match v {
-        Value::Boolean(b) => Some(b),
-        _ => None,
-    }
-}
-
-fn extract_i32(v: Value<'_>) -> Option<i32> {
-    match v {
-        Value::Int32(n) => Some(n),
-        _ => None,
-    }
-}
-
-fn extract_u32(v: Value<'_>) -> Option<u32> {
-    match v {
-        Value::Int32(n) => Some(n.cast_unsigned()),
-        _ => None,
-    }
-}
-
-fn extract_i64(v: Value<'_>) -> Option<i64> {
-    match v {
-        Value::Int64(n) => Some(n),
-        _ => None,
-    }
-}
-
-fn extract_u64(v: Value<'_>) -> Option<u64> {
-    match v {
-        Value::Int64(n) => Some(n.cast_unsigned()),
-        _ => None,
-    }
-}
-
-fn extract_int96(v: Value<'_>) -> Option<[u8; 12]> {
-    match v {
-        Value::Int96(b) => Some(b),
-        _ => None,
+fn bloom_probe_float(
+    bloom: &BloomFilter<'_>,
+    is_nan: bool,
+    is_zero: bool,
+    bytes: &[u8],
+    pos_zero: &[u8],
+    neg_zero: &[u8],
+) -> bool {
+    if is_nan {
+        false
+    } else if is_zero {
+        bloom.might_contain_bytes(pos_zero) || bloom.might_contain_bytes(neg_zero)
+    } else {
+        bloom.might_contain_bytes(bytes)
     }
 }
 
@@ -469,18 +542,19 @@ fn extract_bytes(v: Value<'_>, type_length: Option<u32>) -> Option<&[u8]> {
     }
 }
 
-fn predicate_matches_physical_type(predicate: &Predicate<'_>, expected: PhysicalType) -> bool {
+fn predicate_all_values<'a>(
+    predicate: &Predicate<'a>,
+    mut check: impl FnMut(Value<'a>) -> bool,
+) -> bool {
     match predicate {
         Predicate::Eq(v)
         | Predicate::NotEq(v)
         | Predicate::Lt(v)
         | Predicate::LtEq(v)
         | Predicate::Gt(v)
-        | Predicate::GtEq(v) => v.physical_type() == expected,
-        Predicate::Between { low, high } => {
-            low.physical_type() == expected && high.physical_type() == expected
-        }
-        Predicate::In(values) => values.iter().all(|v| v.physical_type() == expected),
+        | Predicate::GtEq(v) => check(*v),
+        Predicate::Between { low, high } => check(*low) && check(*high),
+        Predicate::In(values) => values.iter().all(|&v| check(v)),
         Predicate::IsNull | Predicate::IsNotNull => true,
     }
 }
@@ -494,25 +568,6 @@ fn decode_opt_bound<'a, T>(
     match bytes {
         Some(raw) => decode(raw).map(Some).ok_or(()),
         None => Ok(None),
-    }
-}
-
-fn predicate_values_valid<'a, T>(
-    predicate: &Predicate<'a>,
-    extract_value: impl Fn(Value<'a>) -> Option<T>,
-) -> bool {
-    match predicate {
-        Predicate::Eq(v)
-        | Predicate::NotEq(v)
-        | Predicate::Lt(v)
-        | Predicate::LtEq(v)
-        | Predicate::Gt(v)
-        | Predicate::GtEq(v) => extract_value(*v).is_some(),
-        Predicate::Between { low, high } => {
-            extract_value(*low).is_some() && extract_value(*high).is_some()
-        }
-        Predicate::In(values) => values.iter().all(|v| extract_value(*v).is_some()),
-        Predicate::IsNull | Predicate::IsNotNull => true,
     }
 }
 
@@ -757,75 +812,47 @@ trait FloatBound: Copy {
     fn partial_cmp(self, other: Self) -> Option<Ordering>;
 }
 
-impl FloatBound for f32 {
-    #[inline]
-    fn decode_bound(bytes: &[u8]) -> Option<Self> {
-        decode_f32_bound(bytes)
-    }
+macro_rules! impl_std_float_bound {
+    ($ty:ty, $variant:ident) => {
+        impl FloatBound for $ty {
+            #[inline]
+            fn decode_bound(bytes: &[u8]) -> Option<Self> {
+                decode_le(bytes, Self::from_le_bytes)
+            }
 
-    #[inline]
-    fn extract_value(value: Value<'_>) -> Option<Self> {
-        match value {
-            Value::Float(f) => Some(f),
-            _ => None,
+            #[inline]
+            fn extract_value(value: Value<'_>) -> Option<Self> {
+                match value {
+                    Value::$variant(f) => Some(f),
+                    _ => None,
+                }
+            }
+
+            #[inline]
+            fn is_nan(self) -> bool {
+                self.is_nan()
+            }
+
+            #[inline]
+            fn is_sign_negative(self) -> bool {
+                self.is_sign_negative()
+            }
+
+            #[inline]
+            fn total_cmp(self, other: Self) -> Ordering {
+                Self::total_cmp(&self, &other)
+            }
+
+            #[inline]
+            fn partial_cmp(self, other: Self) -> Option<Ordering> {
+                PartialOrd::partial_cmp(&self, &other)
+            }
         }
-    }
-
-    #[inline]
-    fn is_nan(self) -> bool {
-        self.is_nan()
-    }
-
-    #[inline]
-    fn is_sign_negative(self) -> bool {
-        self.is_sign_negative()
-    }
-
-    #[inline]
-    fn total_cmp(self, other: Self) -> Ordering {
-        Self::total_cmp(&self, &other)
-    }
-
-    #[inline]
-    fn partial_cmp(self, other: Self) -> Option<Ordering> {
-        PartialOrd::partial_cmp(&self, &other)
-    }
+    };
 }
 
-impl FloatBound for f64 {
-    #[inline]
-    fn decode_bound(bytes: &[u8]) -> Option<Self> {
-        decode_f64_bound(bytes)
-    }
-
-    #[inline]
-    fn extract_value(value: Value<'_>) -> Option<Self> {
-        match value {
-            Value::Double(f) => Some(f),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn is_nan(self) -> bool {
-        self.is_nan()
-    }
-
-    #[inline]
-    fn is_sign_negative(self) -> bool {
-        self.is_sign_negative()
-    }
-
-    #[inline]
-    fn total_cmp(self, other: Self) -> Ordering {
-        Self::total_cmp(&self, &other)
-    }
-
-    #[inline]
-    fn partial_cmp(self, other: Self) -> Option<Ordering> {
-        PartialOrd::partial_cmp(&self, &other)
-    }
-}
+impl_std_float_bound!(f32, Float);
+impl_std_float_bound!(f64, Double);
 
 #[derive(Debug, Clone, Copy)]
 struct Float16(u16);
@@ -833,13 +860,13 @@ struct Float16(u16);
 impl FloatBound for Float16 {
     #[inline]
     fn decode_bound(bytes: &[u8]) -> Option<Self> {
-        decode_f16_bound(bytes).map(Self)
+        decode_le(bytes, u16::from_le_bytes).map(Self)
     }
 
     #[inline]
     fn extract_value(value: Value<'_>) -> Option<Self> {
         match value {
-            Value::FixedLenByteArray(b) => decode_f16_bound(b).map(Self),
+            Value::FixedLenByteArray(b) => decode_le(b, u16::from_le_bytes).map(Self),
             _ => None,
         }
     }
@@ -925,7 +952,7 @@ fn prune_float<F: FloatBound>(
     };
     let all_nans_by_total_bounds = is_ieee_total_order && same_sign_nan_bounds;
     if all_nans_by_count || all_nans_by_total_bounds {
-        if !predicate_values_valid(predicate, F::extract_value) {
+        if !predicate_all_values(predicate, |v| F::extract_value(v).is_some()) {
             return PruneResult::MayMatch;
         }
         return match predicate {
@@ -980,9 +1007,191 @@ fn prune_float<F: FloatBound>(
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Physical value comparison helpers (Float16, INT96, signed big-endian DECIMAL).
+
+/// Returns `true` if IEEE 754 binary16 `bits` is NaN.
+#[inline]
+const fn f16_is_nan(bits: u16) -> bool {
+    (bits & 0x7C00) == 0x7C00 && (bits & 0x03FF) != 0
+}
+
+/// Returns `true` if IEEE 754 binary16 `bits` is `+0.0` or `-0.0`.
+#[inline]
+const fn f16_is_zero(bits: u16) -> bool {
+    bits.trailing_zeros() >= 15
+}
+
+/// Maps IEEE 754 binary16 `bits` to a signed integer key whose order matches IEEE 754
+/// `totalOrder` (matching `f32::total_cmp` / `f64::total_cmp`).
+#[inline]
+const fn f16_total_order_key(bits: u16) -> i16 {
+    let mut signed = bits.cast_signed();
+    signed ^= ((signed >> 15).cast_unsigned() >> 1).cast_signed();
+    signed
+}
+
+/// Compares two IEEE 754 binary16 bit patterns under IEEE 754 `totalOrder`.
+#[inline]
+fn f16_total_cmp(a: u16, b: u16) -> Ordering {
+    f16_total_order_key(a).cmp(&f16_total_order_key(b))
+}
+
+/// Compares two IEEE 754 binary16 bit patterns under IEEE 754 / SQL partial order
+/// (`-0.0 == +0.0`, `NaN` is unordered).
+#[inline]
+fn f16_partial_cmp(a: u16, b: u16) -> Option<Ordering> {
+    if f16_is_nan(a) || f16_is_nan(b) {
+        return None;
+    }
+    if f16_is_zero(a) && f16_is_zero(b) {
+        return Some(Ordering::Equal);
+    }
+    Some(f16_total_cmp(a, b))
+}
+
+/// Compares two `INT96` timestamps in chronological order: signed 32-bit LE Julian day
+/// at bytes `8..12`, then signed 64-bit LE nanoseconds-in-day at bytes `0..8`.
+#[inline]
+fn cmp_int96_timestamp(a: &[u8; 12], b: &[u8; 12]) -> Ordering {
+    let a_days = i32::from_le_bytes([a[8], a[9], a[10], a[11]]);
+    let b_days = i32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+    a_days.cmp(&b_days).then_with(|| {
+        let a_nanos = i64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+        let b_nanos = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        a_nanos.cmp(&b_nanos)
+    })
+}
+
+/// Compares two non-empty big-endian two's-complement signed `DECIMAL` byte slices of
+/// possibly different lengths, with zero allocations.
+///
+/// Returns `None` if either slice is empty.
+#[inline]
+fn cmp_signed_be_decimal(a: &[u8], b: &[u8]) -> Option<Ordering> {
+    let &a_first = a.first()?;
+    let &b_first = b.first()?;
+    let a_neg = (a_first & 0x80) != 0;
+    let b_neg = (b_first & 0x80) != 0;
+    if a_neg != b_neg {
+        return Some(if a_neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+
+    let pad = if a_neg { 0xFF_u8 } else { 0x00_u8 };
+    let max_len = a.len().max(b.len());
+    let a_pad = max_len - a.len();
+    let b_pad = max_len - b.len();
+
+    for i in 0..max_len {
+        let a_byte = if i < a_pad { pad } else { a[i - a_pad] };
+        let b_byte = if i < b_pad { pad } else { b[i - b_pad] };
+        if a_byte != b_byte {
+            return Some(a_byte.cmp(&b_byte));
+        }
+    }
+    Some(Ordering::Equal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prune_i32_bounds(
+        min: Option<&[u8]>,
+        max: Option<&[u8]>,
+        exact: bool,
+        predicate: &Predicate<'_>,
+    ) -> PruneResult {
+        prune_ordered(
+            min,
+            max,
+            exact,
+            predicate,
+            |b| decode_le(b, i32::from_le_bytes),
+            |v| match v {
+                Value::Int32(n) => Some(n),
+                _ => None,
+            },
+            |a, b| a.cmp(&b),
+        )
+    }
+
+    fn float_unit<'a>(
+        row_count: u64,
+        nan_count: Option<u64>,
+        min_bytes: Option<&'a [u8]>,
+        max_bytes: Option<&'a [u8]>,
+        order: ValueOrder,
+    ) -> UnitStats<'a> {
+        UnitStats {
+            row_count,
+            is_all_null: false,
+            null_count: Some(0),
+            nan_count,
+            min_bytes,
+            max_bytes,
+            min_is_exact: Some(true),
+            max_is_exact: Some(true),
+            order: Some(order),
+        }
+    }
+
+    #[test]
+    fn f16_ordering_matches_ieee754() {
+        let neg_nan: u16 = 0xFE00;
+        let neg_inf: u16 = 0xFC00;
+        let neg_one: u16 = 0xBC00;
+        let neg_zero: u16 = 0x8000;
+        let pos_zero: u16 = 0x0000;
+        let pos_one: u16 = 0x3C00;
+        let pos_inf: u16 = 0x7C00;
+        let pos_nan: u16 = 0x7E00;
+
+        let total = [
+            neg_nan, neg_inf, neg_one, neg_zero, pos_zero, pos_one, pos_inf, pos_nan,
+        ];
+        for i in 0..total.len() {
+            for j in 0..total.len() {
+                assert_eq!(f16_total_cmp(total[i], total[j]), i.cmp(&j));
+            }
+        }
+
+        assert_eq!(f16_partial_cmp(neg_zero, pos_zero), Some(Ordering::Equal));
+        assert_eq!(f16_partial_cmp(neg_one, pos_zero), Some(Ordering::Less));
+        assert_eq!(f16_partial_cmp(pos_one, neg_zero), Some(Ordering::Greater));
+        assert_eq!(f16_partial_cmp(neg_nan, pos_zero), None);
+        assert_eq!(f16_partial_cmp(pos_zero, pos_nan), None);
+        assert_eq!(f16_partial_cmp(neg_nan, pos_nan), None);
+    }
+
+    #[test]
+    fn signed_be_decimal_comparison_handles_varying_widths() {
+        assert_eq!(
+            cmp_signed_be_decimal(&[0xFF], &[0xFF, 0xFF]),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            cmp_signed_be_decimal(&[0x00, 0x05], &[0x05]),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            cmp_signed_be_decimal(&[0xFF], &[0x00]),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_signed_be_decimal(&[0x80], &[0xFF, 0x7F]),
+            Some(Ordering::Greater) // -128 > -129
+        );
+        assert_eq!(
+            cmp_signed_be_decimal(&[0x00, 0x80], &[0x7F]),
+            Some(Ordering::Greater) // +128 > +127
+        );
+        assert_eq!(cmp_signed_be_decimal(&[], &[0x00]), None);
+    }
 
     #[test]
     fn page_selection_accessors_and_reuse() {
@@ -1023,17 +1232,11 @@ mod tests {
         let min_10 = 10_i32.to_le_bytes();
         let max_5 = 5_i32.to_le_bytes();
         assert_eq!(
-            prune_ordered(
+            prune_i32_bounds(
                 Some(&min_10),
                 Some(&max_5),
                 true,
                 &Predicate::Eq(Value::Int32(0)),
-                decode_i32_bound,
-                |v| match v {
-                    Value::Int32(n) => Some(n),
-                    _ => None,
-                },
-                |a, b| a.cmp(&b),
             ),
             PruneResult::MayMatch
         );
@@ -1041,17 +1244,11 @@ mod tests {
         // Wrong-width i32 bound (3 bytes instead of 4).
         let bad_width = [1_u8, 2, 3];
         assert_eq!(
-            prune_ordered(
+            prune_i32_bounds(
                 Some(&bad_width),
                 Some(&min_10),
                 true,
                 &Predicate::Eq(Value::Int32(0)),
-                decode_i32_bound,
-                |v| match v {
-                    Value::Int32(n) => Some(n),
-                    _ => None,
-                },
-                |a, b| a.cmp(&b),
             ),
             PruneResult::MayMatch
         );
@@ -1065,7 +1262,11 @@ mod tests {
                 Some(&good_bool),
                 true,
                 &Predicate::Eq(Value::Boolean(false)),
-                decode_bool_bound,
+                |b| match b {
+                    [0] => Some(false),
+                    [1] => Some(true),
+                    _ => None,
+                },
                 |v| match v {
                     Value::Boolean(b) => Some(b),
                     _ => None,
@@ -1078,48 +1279,30 @@ mod tests {
         // Truncated (inexact) singleton bounds do not claim AllMatch for Eq or Exclude for NotEq.
         let ten = 10_i32.to_le_bytes();
         assert_eq!(
-            prune_ordered(
+            prune_i32_bounds(
                 Some(&ten),
                 Some(&ten),
                 false,
                 &Predicate::Eq(Value::Int32(10)),
-                decode_i32_bound,
-                |v| match v {
-                    Value::Int32(n) => Some(n),
-                    _ => None,
-                },
-                |a, b| a.cmp(&b),
             ),
             PruneResult::MayMatch
         );
         assert_eq!(
-            prune_ordered(
+            prune_i32_bounds(
                 Some(&ten),
                 Some(&ten),
                 false,
                 &Predicate::NotEq(Value::Int32(10)),
-                decode_i32_bound,
-                |v| match v {
-                    Value::Int32(n) => Some(n),
-                    _ => None,
-                },
-                |a, b| a.cmp(&b),
             ),
             PruneResult::MayMatch
         );
         // Out-of-range Eq is still safely Excluded even when bounds are inexact.
         assert_eq!(
-            prune_ordered(
+            prune_i32_bounds(
                 Some(&ten),
                 Some(&ten),
                 false,
                 &Predicate::Eq(Value::Int32(9)),
-                decode_i32_bound,
-                |v| match v {
-                    Value::Int32(n) => Some(n),
-                    _ => None,
-                },
-                |a, b| a.cmp(&b),
             ),
             PruneResult::Exclude
         );
@@ -1133,17 +1316,13 @@ mod tests {
         let one = 1.0_f32.to_le_bytes();
 
         // Inverted under IEEE 754 total order (+0.0 > -0.0 in total order).
-        let inverted_total = UnitStats {
-            row_count: 10,
-            is_all_null: false,
-            null_count: Some(0),
-            nan_count: Some(0),
-            min_bytes: Some(&pos_zero),
-            max_bytes: Some(&neg_zero),
-            min_is_exact: Some(true),
-            max_is_exact: Some(true),
-            order: Some(ValueOrder::Float { ieee_total: true }),
-        };
+        let inverted_total = float_unit(
+            10,
+            Some(0),
+            Some(&pos_zero),
+            Some(&neg_zero),
+            ValueOrder::Float { ieee_total: true },
+        );
         assert_eq!(
             prune_float::<f32>(
                 &inverted_total,
@@ -1156,17 +1335,13 @@ mod tests {
         );
 
         // Contradictory metadata: nan_count == 0 yet max is NaN.
-        let contradictory = UnitStats {
-            row_count: 10,
-            is_all_null: false,
-            null_count: Some(0),
-            nan_count: Some(0),
-            min_bytes: Some(&one),
-            max_bytes: Some(&nan),
-            min_is_exact: Some(true),
-            max_is_exact: Some(true),
-            order: Some(ValueOrder::Float { ieee_total: false }),
-        };
+        let contradictory = float_unit(
+            10,
+            Some(0),
+            Some(&one),
+            Some(&nan),
+            ValueOrder::Float { ieee_total: false },
+        );
         assert_eq!(
             prune_float::<f32>(
                 &contradictory,
@@ -1184,19 +1359,10 @@ mod tests {
         let neg_nan = (-f32::NAN).to_le_bytes();
         let pos_nan = f32::NAN.to_le_bytes();
         let one = 1.0_f32.to_le_bytes();
+        let total = ValueOrder::Float { ieee_total: true };
 
         // Contradictory nan_count: min = -NaN, max = +NaN, nan_count = 2, non_null_count = 4.
-        let partial_nans = UnitStats {
-            row_count: 4,
-            is_all_null: false,
-            null_count: Some(0),
-            nan_count: Some(2),
-            min_bytes: Some(&neg_nan),
-            max_bytes: Some(&pos_nan),
-            min_is_exact: Some(true),
-            max_is_exact: Some(true),
-            order: Some(ValueOrder::Float { ieee_total: true }),
-        };
+        let partial_nans = float_unit(4, Some(2), Some(&neg_nan), Some(&pos_nan), total);
         assert_eq!(
             prune_float::<f32>(
                 &partial_nans,
@@ -1219,10 +1385,7 @@ mod tests {
         );
 
         // Opposite-sign NaN bounds without nan_count span finite values -> MayMatch.
-        let opposite_sign_no_count = UnitStats {
-            nan_count: None,
-            ..partial_nans
-        };
+        let opposite_sign_no_count = float_unit(4, None, Some(&neg_nan), Some(&pos_nan), total);
         assert_eq!(
             prune_float::<f32>(
                 &opposite_sign_no_count,
@@ -1235,17 +1398,7 @@ mod tests {
         );
 
         // Mixed NaN / non-NaN bounds: min = -NaN, max = 1.0 -> MayMatch.
-        let mixed = UnitStats {
-            row_count: 4,
-            is_all_null: false,
-            null_count: Some(0),
-            nan_count: None,
-            min_bytes: Some(&neg_nan),
-            max_bytes: Some(&one),
-            min_is_exact: Some(true),
-            max_is_exact: Some(true),
-            order: Some(ValueOrder::Float { ieee_total: true }),
-        };
+        let mixed = float_unit(4, None, Some(&neg_nan), Some(&one), total);
         assert_eq!(
             prune_float::<f32>(
                 &mixed,
@@ -1271,17 +1424,13 @@ mod tests {
     #[test]
     fn float16_all_nan_wrong_width_literal_returns_may_match() {
         let f16_nan = 0x7E00_u16.to_le_bytes();
-        let all_nan_f16 = UnitStats {
-            row_count: 4,
-            is_all_null: false,
-            null_count: Some(0),
-            nan_count: Some(4),
-            min_bytes: Some(&f16_nan),
-            max_bytes: Some(&f16_nan),
-            min_is_exact: Some(true),
-            max_is_exact: Some(true),
-            order: Some(ValueOrder::Float16 { ieee_total: false }),
-        };
+        let all_nan_f16 = float_unit(
+            4,
+            Some(4),
+            Some(&f16_nan),
+            Some(&f16_nan),
+            ValueOrder::Float16 { ieee_total: false },
+        );
         assert_eq!(
             prune_float::<Float16>(
                 &all_nan_f16,
