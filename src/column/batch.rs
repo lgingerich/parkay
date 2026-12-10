@@ -4,14 +4,15 @@
 use std::ops::Range;
 
 use super::chunk::{ChunkPlan, ValuesLayout};
-use super::layout::compact::{
-    compact_booleans, compact_byte_array, compact_fixed_bytes, compact_validity,
-};
+use super::layout::compact::{compact_byte_array, compact_fixed_bytes, compact_validity};
 use super::layout::{Step, ValuesTarget};
 use super::levels::{LevelsTarget, PageLevels};
 use super::output::{AncestorKind, AncestorOutput, ColumnOutput, OutputBuffer, Progress, Stopped};
 use super::page::StepTarget;
+use super::reader::{COMPACT_BITMAP_BYTES, CompactScratch};
+use super::selection::RowSelection;
 use crate::errors::ReadError;
+use crate::primitives::compact_bits;
 
 /// Leaf-slot budget for one repeated step: either capped by the variable-width per-step
 /// bound (hitting it continues looping), or bounded by a real caller buffer (hitting it
@@ -73,6 +74,9 @@ pub(super) struct BatchTarget<'a, 'b> {
     repeated: bool,
     /// Whether variable-width `values` was capped by `i32::MAX` rather than buffer size.
     variable_capped_by_i32_max: bool,
+    /// When a non-repeated selection read reserved fewer rows than `selected_count`, the
+    /// tightest caller buffer to report in [`Stopped::OutputFull`].
+    limiting_buffer: Option<OutputBuffer>,
     /// The output's counts, which `commit` adds the call's to. Until then `*slot_count`
     /// is the bit of the call's first leaf slot in leaf bitmaps.
     row_count: &'a mut u32,
@@ -108,8 +112,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             null_count,
             values_size,
         } = output;
-        let repeated = plan.repeated();
-        let leaf_nullable = plan.leaf_nullable();
+        let (repeated, leaf_nullable) = (plan.repeated(), plan.leaf_nullable());
         if leaf_nullable && validity.is_none() {
             return Err(ReadError::ValidityMissing);
         }
@@ -191,6 +194,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             leaf_nullable,
             repeated,
             variable_capped_by_i32_max,
+            limiting_buffer: None,
             row_count: output_row_count,
             slot_count: output_slot_count,
             null_count,
@@ -205,14 +209,14 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     /// Validates `output` for a non-repeated selection read with `selected_count` selected
     /// rows, reserving up to the caller's available buffer room.
     ///
-    /// Returns `(batch, limiting_buffer)`. When `limiting_buffer` is `Some(buffer)`, the
-    /// caller's `output` can hold fewer than `selected_count` rows and the selection loop
-    /// will stop with [`Stopped::OutputFull`] for `buffer` once `batch.slots_left() == 0`.
+    /// When the caller's `output` can hold fewer than `selected_count` rows, the tightest
+    /// buffer is recorded internally so [`Self::limiting_buffer`] reports it in
+    /// [`Stopped::OutputFull`] once `slots_left() == 0`.
     pub(super) fn reserve_selected(
         output: &'a mut ColumnOutput<'_, 'b>,
         plan: ChunkPlan,
         selected_count: u32,
-    ) -> Result<(Self, Option<OutputBuffer>), ReadError> {
+    ) -> Result<Self, ReadError> {
         debug_assert!(!plan.repeated());
         let rows_end = u64::from(output.row_count) + u64::from(selected_count);
         if rows_end > u64::from(u32::MAX) {
@@ -223,8 +227,19 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         let (room, buffer) = non_repeated_slot_room(output, plan);
         let reserve_rows = selected_count.min(room);
         let limiting = (room < selected_count).then_some(buffer);
-        let batch = Self::reserve(output, plan, reserve_rows)?;
-        Ok((batch, limiting))
+        let mut batch = Self::reserve(output, plan, reserve_rows)?;
+        batch.limiting_buffer = limiting;
+        Ok(batch)
+    }
+
+    /// Tightest caller buffer recorded by [`Self::reserve_selected`] when `output` could
+    /// not hold every selected row, defaulting to [`OutputBuffer::Values`].
+    #[inline]
+    pub(super) const fn limiting_buffer(&self) -> OutputBuffer {
+        match self.limiting_buffer {
+            Some(buffer) => buffer,
+            None => OutputBuffer::Values,
+        }
     }
 
     /// Reserved slots not yet filled in this call (for non-repeated columns, where slots
@@ -261,33 +276,22 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         self.ancestors
     }
 
-    /// Compacts `staged_rows` rows decoded into staging buffers into `self` according to
-    /// `mask[mask_offset .. mask_offset + staged_rows]`.
+    /// Compacts `selection.row_count()` rows decoded into `compact` into `self` according
+    /// to `selection`.
     ///
-    /// The caller guarantees that every selected row in `0..staged_rows` fits in `self`'s
+    /// The caller guarantees that every selected row in `selection` fits in `self`'s
     /// reserved slots and variable-width values room.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal block compaction passing staged values, offsets, validity, ancestors, and mask"
-    )]
-    pub(super) fn compact_block(
-        &mut self,
-        src_values: &[u8],
-        src_offsets: &[u8],
-        src_validity: &[u8],
-        src_ancestors: &[u8],
-        ancestor_stride: usize,
-        mask: &[u8],
-        mask_offset: u32,
-        staged_rows: u32,
-    ) {
+    pub(super) fn compact_block(&mut self, compact: &CompactScratch, selection: RowSelection<'_>) {
         debug_assert!(!self.repeated);
+        let staged_rows = selection.row_count();
+        let mask = selection.bytes();
+        let mask_offset = selection.bit_offset();
         let bit_offset = *self.slot_count + self.slots_written;
         let written = match &mut self.values {
             BatchValues::Fixed { values, value_size } => {
                 let dst_start = self.slots_written as usize * *value_size as usize;
                 compact_fixed_bytes(
-                    src_values,
+                    &compact.values,
                     *value_size,
                     mask,
                     mask_offset,
@@ -295,8 +299,8 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                     &mut values[dst_start..],
                 )
             }
-            BatchValues::Bitmap { values } => compact_booleans(
-                src_values,
+            BatchValues::Bitmap { values } => compact_bits(
+                &compact.values,
                 0,
                 mask,
                 mask_offset,
@@ -310,10 +314,11 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 size_written,
                 offsets,
             } => {
+                let src_offsets = &compact.offsets[..(staged_rows as usize + 1) * 4];
                 let dst_off_start = (bit_offset as usize + 1) * 4;
                 let cur_offset = *base_offset + *size_written as u32;
                 let compacted = compact_byte_array(
-                    src_values,
+                    &compact.values,
                     src_offsets,
                     mask,
                     mask_offset,
@@ -333,7 +338,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             && let Some(dst_validity) = self.validity.as_deref_mut()
         {
             let (val_written, nulls) = compact_validity(
-                src_validity,
+                &compact.validity,
                 0,
                 mask,
                 mask_offset,
@@ -345,12 +350,8 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             self.null_count_written += nulls;
         }
         if !self.ancestors.is_empty() {
-            debug_assert!(ancestor_stride > 0);
-            for (dst_ancestor, src_ancestor) in self
-                .ancestors
-                .iter_mut()
-                .zip(src_ancestors.chunks_exact(ancestor_stride))
-            {
+            let (src_chunks, _) = compact.ancestor_bitmaps.as_chunks::<COMPACT_BITMAP_BYTES>();
+            for (dst_ancestor, src_ancestor) in self.ancestors.iter_mut().zip(src_chunks) {
                 let (anc_written, anc_nulls) = compact_validity(
                     src_ancestor,
                     0,
@@ -954,6 +955,7 @@ mod tests {
             leaf_nullable: false,
             repeated: true,
             variable_capped_by_i32_max: false,
+            limiting_buffer: None,
             row_count: &mut row_count,
             slot_count: &mut slot_count,
             null_count: &mut null_count,
@@ -982,6 +984,7 @@ mod tests {
             leaf_nullable: false,
             repeated: true,
             variable_capped_by_i32_max: false,
+            limiting_buffer: None,
             row_count: &mut row_count,
             slot_count: &mut slot_count,
             null_count: &mut null_count,
@@ -1010,6 +1013,7 @@ mod tests {
             leaf_nullable: false,
             repeated: true,
             variable_capped_by_i32_max: false,
+            limiting_buffer: None,
             row_count: &mut row_count,
             slot_count: &mut slot_count,
             null_count: &mut null_count,

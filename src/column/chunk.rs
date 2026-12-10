@@ -486,7 +486,12 @@ fn compare_order(
             ValueForm::Converted(Conversion::DecimalFromByteArray {
                 output: DecimalWidth::ThirtyTwo,
             }) => CompareOrder::Decimal256,
-            _ => CompareOrder::Bytes,
+            ValueForm::AsStored(
+                StoredForm::ByteArray | StoredForm::Fixed(_) | StoredForm::Bits,
+            )
+            | ValueForm::Converted(
+                Conversion::Int96ToNanoseconds | Conversion::DecimalFromFixed { .. },
+            ) => CompareOrder::Bytes,
         },
         PhysicalType::FixedLenByteArray => match value_form {
             ValueForm::Converted(Conversion::DecimalFromFixed {
@@ -502,7 +507,12 @@ fn compare_order(
             {
                 CompareOrder::Float16
             }
-            _ => CompareOrder::Bytes,
+            ValueForm::AsStored(
+                StoredForm::Fixed(_) | StoredForm::ByteArray | StoredForm::Bits,
+            )
+            | ValueForm::Converted(
+                Conversion::Int96ToNanoseconds | Conversion::DecimalFromByteArray { .. },
+            ) => CompareOrder::Bytes,
         },
     }
 }

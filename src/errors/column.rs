@@ -25,6 +25,8 @@ pub enum Unsupported {
     Encoding(Encoding),
     /// Predicate filtering on a repeated column (`repetition_level_max > 0`).
     RepeatedFilter,
+    /// Predicate filtering on a column read in dictionary-codes mode.
+    DictionaryCodesFilter,
 }
 
 impl fmt::Display for Unsupported {
@@ -35,6 +37,9 @@ impl fmt::Display for Unsupported {
             Self::Codec(codec) => write!(f, "the codec {codec:?}"),
             Self::Encoding(encoding) => write!(f, "the encoding {encoding:?}"),
             Self::RepeatedFilter => write!(f, "predicate filtering on a repeated column"),
+            Self::DictionaryCodesFilter => {
+                write!(f, "predicate filtering in dictionary-codes mode")
+            }
         }
     }
 }
@@ -298,6 +303,30 @@ pub enum ReadError {
         expected: PhysicalType,
         /// The predicate literal's Parquet physical type.
         found: PhysicalType,
+    },
+    /// An [`OffsetIndex`](crate::pruning::OffsetIndex) page location falls outside the
+    /// column chunk's byte range.
+    #[error(
+        "offset index page {page} at byte {offset} ({size} bytes) falls outside the column chunk"
+    )]
+    OffsetIndexOutOfChunk {
+        /// Zero-based page index in the `OffsetIndex`.
+        page: u32,
+        /// Byte offset of the page in the file.
+        offset: u64,
+        /// Serialized size of the page in bytes.
+        size: u32,
+    },
+    /// An [`OffsetIndex`](crate::pruning::OffsetIndex) disagrees with the column chunk or
+    /// a decoded page header's row count.
+    #[error("offset index page {page} expects {expected_rows} rows, but found {found_rows}")]
+    OffsetIndexMismatch {
+        /// Zero-based page index in the `OffsetIndex`.
+        page: u32,
+        /// Row count stated by the `OffsetIndex`.
+        expected_rows: u64,
+        /// Row count found in the page header or column chunk.
+        found_rows: u64,
     },
     /// The operation uses something Parkay does not support yet.
     #[error("{0} is not supported")]

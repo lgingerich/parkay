@@ -19,7 +19,7 @@ use parkay::column::{
     Stopped, Unsupported, ValuesLayout,
 };
 use parkay::metadata::PhysicalType;
-use parkay::pruning::{Predicate, Value};
+use parkay::pruning::{OffsetIndex, Predicate, Value};
 use parquet::basic::{Compression, Encoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
@@ -27,7 +27,8 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 
 use super::support::{
-    bit_at, chunk_at, chunk_of, open_file, properties, sequence, with_nulls, write_file,
+    bit_at, chunk_at, chunk_of, encode_synthetic_offset_index, extract_offset_index, open_file,
+    parquet_testing_file, poison_skipped_pages, properties, sequence, with_nulls, write_file,
 };
 
 fn first_chunk(file: &[u8]) -> Chunk {
@@ -1425,4 +1426,553 @@ fn filter_rejects_type_mismatch_and_repeated_columns() {
         ),
         Err(ReadError::Unsupported(Unsupported::RepeatedFilter))
     );
+}
+
+// ---------------------------------------------------------------------------
+// OffsetIndex page-skipping (`filter_indexed`) tests
+// ---------------------------------------------------------------------------
+
+/// Builds an incoming selection mask that zeros out every page where `page_idx % 3 != 1`
+/// so at least ~2/3 of pages are completely skipped via `OffsetIndex`.
+fn incoming_mask_skipping_pages(offset_index: &OffsetIndex, rg_rows: u64) -> Vec<u8> {
+    let mut mask = vec![0_u8; (rg_rows as usize).div_ceil(8)];
+    for page_idx in 0..offset_index.page_count() {
+        if page_idx % 3 != 1 {
+            continue;
+        }
+        let range = offset_index.page_row_range(page_idx, rg_rows).unwrap();
+        for (local, row) in (range.start as usize..range.end as usize).enumerate() {
+            if local % 3 != 2 {
+                mask[row >> 3] |= 1_u8 << (row & 7);
+            }
+        }
+    }
+    mask
+}
+
+/// Evaluates a predicate on a row of `UnfilteredColumn` for the physical types present in
+/// the `parquet-testing` page-index fixtures.
+fn eval_fixture_value(
+    col: &UnfilteredColumn,
+    row: usize,
+    phys: PhysicalType,
+    predicate: &Predicate<'_>,
+) -> bool {
+    match phys {
+        PhysicalType::Boolean => {
+            let v = bit_at(&col.values, row);
+            eval_ord_predicate(v, predicate, |val| match val {
+                Value::Boolean(b) => b,
+                _ => panic!("expected Boolean"),
+            })
+        }
+        PhysicalType::Int32 => {
+            let v = i32::from_le_bytes(col.values[row * 4..(row + 1) * 4].try_into().unwrap());
+            eval_ord_predicate(v, predicate, |val| match val {
+                Value::Int32(x) => x,
+                _ => panic!("expected Int32"),
+            })
+        }
+        PhysicalType::Int64 => {
+            let v = i64::from_le_bytes(col.values[row * 8..(row + 1) * 8].try_into().unwrap());
+            eval_ord_predicate(v, predicate, |val| match val {
+                Value::Int64(x) => x,
+                _ => panic!("expected Int64"),
+            })
+        }
+        PhysicalType::Float => {
+            let v = f32::from_le_bytes(col.values[row * 4..(row + 1) * 4].try_into().unwrap());
+            eval_ord_predicate(v, predicate, |val| match val {
+                Value::Float(x) => x,
+                _ => panic!("expected Float"),
+            })
+        }
+        PhysicalType::Double => {
+            let v = f64::from_le_bytes(col.values[row * 8..(row + 1) * 8].try_into().unwrap());
+            eval_ord_predicate(v, predicate, |val| match val {
+                Value::Double(x) => x,
+                _ => panic!("expected Double"),
+            })
+        }
+        PhysicalType::ByteArray => {
+            let s = usize::try_from(i32::from_le_bytes(
+                col.offsets[row * 4..(row + 1) * 4].try_into().unwrap(),
+            ))
+            .unwrap();
+            let e = usize::try_from(i32::from_le_bytes(
+                col.offsets[(row + 1) * 4..(row + 2) * 4]
+                    .try_into()
+                    .unwrap(),
+            ))
+            .unwrap();
+            eval_bytes_predicate(&col.values[s..e], predicate)
+        }
+        other => panic!("unexpected physical type {other:?}"),
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test covering four fixtures across physical types and predicates"
+)]
+fn filter_indexed_parquet_testing_fixtures_with_sparse_buffer_proof() {
+    const FIXTURES: &[&str] = &[
+        "alltypes_tiny_pages.parquet",
+        "alltypes_tiny_pages_plain.parquet",
+        "int32_with_null_pages.parquet",
+        "data_index_bloom_encoding_with_length.parquet",
+    ];
+    let mut columns_tested = 0_u32;
+    let mut total_pages_poisoned = 0_u32;
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    for &fixture in FIXTURES {
+        let file = parquet_testing_file(fixture);
+        let opened = open_file(&file);
+        for rg in 0..opened.metadata.row_group_count() {
+            for col in 0..opened.schema.column_count() {
+                let Ok(chunk) = chunk_at(&opened, rg, col) else {
+                    continue;
+                };
+                if chunk.repetition_level_max() > 0 {
+                    continue;
+                }
+                let phys = chunk.physical_type();
+                if matches!(phys, PhysicalType::Int96 | PhysicalType::FixedLenByteArray) {
+                    continue;
+                }
+                let Some((offset_index, rg_rows)) = extract_offset_index(&file, &opened, rg, col)
+                else {
+                    continue;
+                };
+                if offset_index.page_count() < 2 {
+                    continue;
+                }
+                let total_rows = u32::try_from(rg_rows).unwrap();
+                let raw = read_unfiltered(&file, &chunk);
+                let incoming = incoming_mask_skipping_pages(&offset_index, rg_rows);
+                let (poisoned, skipped_pages) =
+                    poison_skipped_pages(&file, &offset_index, rg_rows, &incoming);
+                assert!(skipped_pages > 0);
+                total_pages_poisoned += skipped_pages;
+
+                let predicates: Vec<Predicate<'static>> = match phys {
+                    PhysicalType::Boolean => {
+                        vec![Predicate::Eq(Value::Boolean(true)), Predicate::IsNull]
+                    }
+                    PhysicalType::Int32 => vec![
+                        Predicate::Gt(Value::Int32(0)),
+                        Predicate::IsNull,
+                        Predicate::IsNotNull,
+                    ],
+                    PhysicalType::Int64 => {
+                        vec![Predicate::GtEq(Value::Int64(10)), Predicate::IsNull]
+                    }
+                    PhysicalType::Float => {
+                        vec![Predicate::Gt(Value::Float(0.0)), Predicate::IsNotNull]
+                    }
+                    PhysicalType::Double => {
+                        vec![Predicate::Lt(Value::Double(50.0)), Predicate::IsNotNull]
+                    }
+                    PhysicalType::ByteArray => vec![
+                        Predicate::GtEq(Value::ByteArray(b"1")),
+                        Predicate::IsNull,
+                        Predicate::IsNotNull,
+                    ],
+                    _ => unreachable!(),
+                };
+
+                for pred in &predicates {
+                    let (expected_mask, expected_matched) =
+                        eval_oracle_mask(&raw, &incoming, pred, |c, r, p| {
+                            eval_fixture_value(c, r, phys, p)
+                        });
+                    let mut mask = incoming.clone();
+                    let mut sel = RowSelectionMut::new(&mut mask, total_rows).unwrap();
+                    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+                    let progress = reader
+                        .filter_indexed(
+                            ChunkBytes::new(&poisoned, 0),
+                            &mut codecs,
+                            &offset_index,
+                            rg_rows,
+                            pred,
+                            &mut sel,
+                        )
+                        .unwrap();
+                    assert_eq!(progress.rows_consumed(), total_rows);
+                    assert_eq!(progress.rows_matched(), expected_matched);
+                    assert_eq!(progress.stopped(), None);
+                    for row in 0..total_rows as usize {
+                        assert_eq!(
+                            bit_at(&mask, row),
+                            bit_at(&expected_mask, row),
+                            "{fixture} rg={rg} col={col} pred={pred:?} row={row}"
+                        );
+                    }
+                }
+                columns_tested += 1;
+            }
+        }
+    }
+    assert!(
+        columns_tested >= 10,
+        "expected >=10 indexed columns, got {columns_tested}"
+    );
+    assert!(
+        total_pages_poisoned >= 20,
+        "expected >=20 poisoned pages, got {total_pages_poisoned}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test covering V1/V2 dictionary and flat sparse-buffer proofs"
+)]
+fn filter_indexed_dictionary_and_flat_v1_v2_with_sparse_buffer_proof() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        // 1. Dictionary-encoded BYTE_ARRAY with dictionary page before locations[0].
+        let vocab = [
+            ByteArray::from("alpha"),
+            ByteArray::from("beta"),
+            ByteArray::from("gamma"),
+            ByteArray::from("delta"),
+            ByteArray::from("epsilon"),
+        ];
+        let rows: Vec<Option<ByteArray>> = with_nulls(
+            (0..600).map(|i| vocab[i % vocab.len()].clone()).collect(),
+            20,
+            91,
+        );
+        let props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_compression(Compression::SNAPPY)
+            .set_dictionary_enabled(true)
+            .set_write_batch_size(50)
+            .set_data_page_row_count_limit(100);
+        let file = write_file("optional binary s (UTF8)", &[rows], props);
+        let opened = open_file(&file);
+        let chunk = chunk_at(&opened, 0, 0).unwrap();
+        let (oi, rg_rows) = extract_offset_index(&file, &opened, 0, 0).unwrap();
+        assert!(oi.page_count() >= 5);
+        assert!(
+            oi.locations()[0].offset() > chunk.byte_range().start,
+            "{version:?}: expected dictionary page before locations[0]"
+        );
+
+        let raw = read_unfiltered(&file, &chunk);
+        let total_rows = rg_rows as u32;
+        let incoming = incoming_mask_skipping_pages(&oi, rg_rows);
+        let (poisoned, skipped) = poison_skipped_pages(&file, &oi, rg_rows, &incoming);
+        assert!(skipped >= 3);
+
+        for pred in [
+            Predicate::Eq(Value::ByteArray(b"gamma")),
+            Predicate::In(&[Value::ByteArray(b"alpha"), Value::ByteArray(b"epsilon")]),
+            Predicate::Eq(Value::ByteArray(b"not-present")),
+            Predicate::IsNull,
+            Predicate::IsNotNull,
+        ] {
+            let (expected_mask, expected_matched) =
+                eval_oracle_mask(&raw, &incoming, &pred, |c, r, p| {
+                    eval_fixture_value(c, r, PhysicalType::ByteArray, p)
+                });
+            let mut mask = incoming.clone();
+            let mut sel = RowSelectionMut::new(&mut mask, total_rows).unwrap();
+            reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+            let progress = reader
+                .filter_indexed(
+                    ChunkBytes::new(&poisoned, 0),
+                    &mut codecs,
+                    &oi,
+                    rg_rows,
+                    &pred,
+                    &mut sel,
+                )
+                .unwrap();
+            assert_eq!(progress.rows_consumed(), total_rows);
+            assert_eq!(progress.rows_matched(), expected_matched);
+            assert_eq!(progress.stopped(), None);
+            for row in 0..total_rows as usize {
+                assert_eq!(bit_at(&mask, row), bit_at(&expected_mask, row));
+            }
+        }
+
+        // All-zero incoming selection poisons the entire chunk (including dictionary page!).
+        let mut all_poisoned = file;
+        let range = chunk.byte_range();
+        all_poisoned[range.start as usize..range.end as usize].fill(0xFF);
+        let mut zero_mask = vec![0_u8; (total_rows as usize).div_ceil(8)];
+        let mut zero_sel = RowSelectionMut::new(&mut zero_mask, total_rows).unwrap();
+        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+        let zero_progress = reader
+            .filter_indexed(
+                ChunkBytes::new(&all_poisoned, 0),
+                &mut codecs,
+                &oi,
+                rg_rows,
+                &Predicate::Eq(Value::ByteArray(b"alpha")),
+                &mut zero_sel,
+            )
+            .unwrap();
+        assert_eq!(zero_progress.rows_consumed(), total_rows);
+        assert_eq!(zero_progress.rows_matched(), 0);
+        assert_eq!(zero_progress.stopped(), None);
+
+        // 2. Flat PLAIN INT32 (multi-page) with poisoned skipped pages.
+        let int_rows = with_nulls(
+            sequence(600, 33).map(|i| (i as i32 % 1000) - 300).collect(),
+            25,
+            34,
+        );
+        let int_props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_compression(Compression::SNAPPY)
+            .set_dictionary_enabled(false)
+            .set_write_batch_size(50)
+            .set_data_page_row_count_limit(100);
+        let int_file = write_file("optional int32 x", &[int_rows], int_props);
+        let int_opened = open_file(&int_file);
+        let int_chunk = chunk_at(&int_opened, 0, 0).unwrap();
+        let (int_oi, int_rg_rows) = extract_offset_index(&int_file, &int_opened, 0, 0).unwrap();
+        assert!(int_oi.page_count() >= 5);
+        let int_raw = read_unfiltered(&int_file, &int_chunk);
+        let int_incoming = incoming_mask_skipping_pages(&int_oi, int_rg_rows);
+        let (int_poisoned, int_skipped) =
+            poison_skipped_pages(&int_file, &int_oi, int_rg_rows, &int_incoming);
+        assert!(int_skipped >= 3);
+
+        let pred = Predicate::Between {
+            low: Value::Int32(-100),
+            high: Value::Int32(100),
+        };
+        let (expected_mask, expected_matched) =
+            eval_oracle_mask(&int_raw, &int_incoming, &pred, |c, r, p| {
+                eval_fixture_value(c, r, PhysicalType::Int32, p)
+            });
+        let mut mask = int_incoming;
+        let mut sel = RowSelectionMut::new(&mut mask, int_rg_rows as u32).unwrap();
+        reader.begin(&int_chunk, &Limits::new(), ReadOptions::new());
+        let int_progress = reader
+            .filter_indexed(
+                ChunkBytes::new(&int_poisoned, 0),
+                &mut codecs,
+                &int_oi,
+                int_rg_rows,
+                &pred,
+                &mut sel,
+            )
+            .unwrap();
+        assert_eq!(int_progress.rows_consumed(), int_rg_rows as u32);
+        assert_eq!(int_progress.rows_matched(), expected_matched);
+        assert_eq!(int_progress.stopped(), None);
+        for row in 0..int_rg_rows as usize {
+            assert_eq!(bit_at(&mask, row), bit_at(&expected_mask, row));
+        }
+    }
+}
+
+#[test]
+fn filter_indexed_rejects_untrusted_offset_index() {
+    let rows: Vec<i32> = (0..200).collect();
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_write_batch_size(50)
+        .set_data_page_row_count_limit(100);
+    let file = write_file("required int32 x", &[rows], props);
+    let opened = open_file(&file);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    let (real_oi, rg_rows) = extract_offset_index(&file, &opened, 0, 0).unwrap();
+    assert_eq!(real_oi.page_count(), 2);
+    let range = chunk.byte_range();
+    let loc0 = real_oi.locations()[0];
+    let loc1 = real_oi.locations()[1];
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // 1. Out-of-chunk PageLocation -> OffsetIndexOutOfChunk.
+    let mut oob_oi = OffsetIndex::new();
+    let raw_oob = encode_synthetic_offset_index(&[(range.start - 1, loc0.compressed_size(), 0)]);
+    oob_oi.decode(&raw_oob, rg_rows, &Limits::new()).unwrap();
+    let mut oob_mask = vec![0xFF_u8; (rg_rows as usize).div_ceil(8)];
+    let mut oob_sel = RowSelectionMut::new(&mut oob_mask, rg_rows as u32).unwrap();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let oob_err = reader
+        .filter_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &oob_oi,
+            rg_rows,
+            &Predicate::Gt(Value::Int32(50)),
+            &mut oob_sel,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(oob_err, ReadError::OffsetIndexOutOfChunk { page: 0, .. }),
+        "expected OffsetIndexOutOfChunk, got {oob_err:?}"
+    );
+
+    // 2. Lying page_row_range -> OffsetIndexMismatch.
+    let mut lying_oi = OffsetIndex::new();
+    let raw_lying = encode_synthetic_offset_index(&[
+        (loc0.offset(), loc0.compressed_size(), 0),
+        (loc1.offset(), loc1.compressed_size(), 85),
+    ]);
+    lying_oi
+        .decode(&raw_lying, rg_rows, &Limits::new())
+        .unwrap();
+    let mut lying_mask = vec![0xFF_u8; (rg_rows as usize).div_ceil(8)];
+    let mut lying_sel = RowSelectionMut::new(&mut lying_mask, rg_rows as u32).unwrap();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let lying_err = reader
+        .filter_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &lying_oi,
+            rg_rows,
+            &Predicate::Gt(Value::Int32(50)),
+            &mut lying_sel,
+        )
+        .unwrap_err();
+    assert_eq!(
+        lying_err,
+        ReadError::OffsetIndexMismatch {
+            page: 0,
+            expected_rows: 85,
+            found_rows: 100,
+        }
+    );
+}
+
+#[test]
+fn filter_rejects_dictionary_codes_mode() {
+    let rows: Vec<i32> = (0..128).map(|i| i % 8).collect();
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(true);
+    let file = write_file("required int32 x", &[rows], props);
+    let opened = open_file(&file);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    let (oi, rg_rows) = extract_offset_index(&file, &opened, 0, 0).unwrap();
+    assert!(chunk.is_dictionary_encoded());
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    let mut mask = vec![0xFF_u8; (rg_rows as usize).div_ceil(8)];
+    let mut sel = RowSelectionMut::new(&mut mask, rg_rows as u32).unwrap();
+
+    reader.begin(
+        &chunk,
+        &Limits::new(),
+        ReadOptions::default().with_dictionary_codes(true),
+    );
+    assert!(reader.is_dictionary_codes());
+    assert_eq!(
+        reader.filter(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &Predicate::Eq(Value::Int32(3)),
+            &mut sel,
+        ),
+        Err(ReadError::Unsupported(Unsupported::DictionaryCodesFilter))
+    );
+    assert_eq!(
+        reader.filter_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &oi,
+            rg_rows,
+            &Predicate::Eq(Value::Int32(3)),
+            &mut sel,
+        ),
+        Err(ReadError::Unsupported(Unsupported::DictionaryCodesFilter))
+    );
+}
+
+#[test]
+fn filter_staged_oversized_byte_array_retries_single_row() {
+    // One > 64 KiB string followed by 150 more strings in a single page, exercising both
+    // PLAIN and DELTA_BYTE_ARRAY staged 1-row retry without allocating for the whole page.
+    let huge = vec![b'z'; 80 * 1024];
+    let target = b"match-after-huge".to_vec();
+    let mut rows: Vec<ByteArray> = Vec::with_capacity(160);
+    rows.push(ByteArray::from(b"aaa-before".to_vec()));
+    rows.push(ByteArray::from(huge.clone()));
+    for i in 0..150_usize {
+        if i % 30 == 7 {
+            rows.push(ByteArray::from(target.clone()));
+        } else {
+            rows.push(ByteArray::from(
+                format!("prefix-filler-{i:04}-{}", "x".repeat(512)).into_bytes(),
+            ));
+        }
+    }
+
+    for (version, encoding) in [
+        (WriterVersion::PARQUET_1_0, Encoding::PLAIN),
+        (WriterVersion::PARQUET_2_0, Encoding::DELTA_BYTE_ARRAY),
+    ] {
+        let props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_encoding(encoding)
+            .set_data_page_size_limit(2 * 1024 * 1024)
+            .set_data_page_row_count_limit(10_000);
+        let file = write_file("required binary s", &[rows.clone()], props);
+        let chunk = first_chunk(&file);
+        let row_count = u32::try_from(rows.len()).unwrap();
+
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+
+        // Predicate matching the oversized string itself.
+        let mut mask_huge = vec![0xFF_u8; (row_count as usize).div_ceil(8)];
+        let mut sel_huge = RowSelectionMut::new(&mut mask_huge, row_count).unwrap();
+        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+        let progress = reader
+            .filter(
+                ChunkBytes::new(&file, 0),
+                &mut codecs,
+                &Predicate::Eq(Value::ByteArray(&huge)),
+                &mut sel_huge,
+            )
+            .unwrap();
+        assert_eq!(progress.rows_consumed(), row_count, "{encoding:?}");
+        assert_eq!(progress.rows_matched(), 1, "{encoding:?}");
+        assert_eq!(progress.stopped(), None, "{encoding:?}");
+        for r in 0..row_count as usize {
+            assert_eq!(bit_at(&mask_huge, r), r == 1, "{encoding:?} row {r}");
+        }
+
+        // Predicate matching strings after the oversized string.
+        let mut mask_after = vec![0xFF_u8; (row_count as usize).div_ceil(8)];
+        let mut sel_after = RowSelectionMut::new(&mut mask_after, row_count).unwrap();
+        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+        let progress_after = reader
+            .filter(
+                ChunkBytes::new(&file, 0),
+                &mut codecs,
+                &Predicate::Eq(Value::ByteArray(&target)),
+                &mut sel_after,
+            )
+            .unwrap();
+        assert_eq!(progress_after.rows_consumed(), row_count, "{encoding:?}");
+        assert_eq!(progress_after.rows_matched(), 5, "{encoding:?}");
+        assert_eq!(progress_after.stopped(), None, "{encoding:?}");
+        for r in 0..row_count as usize {
+            let expected = r >= 2 && (r - 2) % 30 == 7;
+            assert_eq!(bit_at(&mask_after, r), expected, "{encoding:?} row {r}");
+        }
+    }
 }

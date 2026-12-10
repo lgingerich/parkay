@@ -14,6 +14,7 @@ use parkay::column::{
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, Node, Opened, Request, Schema, open,
 };
+use parkay::pruning::OffsetIndex;
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::column::reader::get_typed_column_reader;
 use parquet::column::writer::ColumnWriterImpl;
@@ -1083,4 +1084,98 @@ pub(super) fn assert_round_trip<R: RoundTripRows>(
             );
         }
     }
+}
+
+/// Extracts and decodes the [`OffsetIndex`] and row-group row count for `(row_group, column)`.
+pub(super) fn extract_offset_index(
+    file: &[u8],
+    opened: &OpenedFile,
+    row_group: u32,
+    column: u32,
+) -> Option<(OffsetIndex, u64)> {
+    let request = Request::new(Columns::All, row_group..row_group + 1).with_page_index_locations();
+    let mut facts = ChunkFacts::new();
+    opened.metadata.extract(&request, &mut facts).unwrap();
+    let slot = ChunkSlot { row_group, column };
+    let locs = facts.page_index_locations(slot)?;
+    let range = locs.offset_index()?;
+    let rg_rows = opened.metadata.row_group_row_count(row_group).unwrap();
+    let start = usize::try_from(range.offset()).unwrap();
+    let end = usize::try_from(range.end()).unwrap();
+    let mut index = OffsetIndex::new();
+    index
+        .decode(&file[start..end], rg_rows, &Limits::new())
+        .unwrap();
+    Some((index, rg_rows))
+}
+
+/// Clones `file` and overwrites every completely unselected page's entire byte range
+/// (both header and body) with `0xFF`, returning `(poisoned_file, skipped_page_count)`.
+pub(super) fn poison_skipped_pages(
+    file: &[u8],
+    offset_index: &OffsetIndex,
+    rg_rows: u64,
+    mask: &[u8],
+) -> (Vec<u8>, u32) {
+    let mut poisoned = file.to_vec();
+    let mut skipped_pages = 0_u32;
+    for page_idx in 0..offset_index.page_count() {
+        let range = offset_index.page_row_range(page_idx, rg_rows).unwrap();
+        let all_zero = (range.start as usize..range.end as usize).all(|r| !bit_at(mask, r));
+        if all_zero {
+            let loc = offset_index.locations()[page_idx as usize];
+            let start = usize::try_from(loc.offset()).unwrap();
+            let end = start + loc.compressed_size() as usize;
+            poisoned[start..end].fill(0xFF);
+            skipped_pages += 1;
+        }
+    }
+    (poisoned, skipped_pages)
+}
+
+/// Encodes a synthetic Thrift Compact `OffsetIndex` from `(offset, compressed_size, first_row_index)`
+/// tuples for untrusted-index error tests.
+pub(super) fn encode_synthetic_offset_index(pages: &[(u64, u32, u64)]) -> Vec<u8> {
+    fn write_uvarint(buf: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            buf.push((value as u8 & 0x7F) | 0x80);
+            value >>= 7;
+        }
+        buf.push(value as u8);
+    }
+    fn write_zigzag_i64(buf: &mut Vec<u8>, value: i64) {
+        let encoded = ((value << 1) ^ (value >> 63)).cast_unsigned();
+        write_uvarint(buf, encoded);
+    }
+    fn write_zigzag_i32(buf: &mut Vec<u8>, value: i32) {
+        let encoded = ((value << 1) ^ (value >> 31)).cast_unsigned();
+        write_uvarint(buf, u64::from(encoded));
+    }
+
+    let mut buf = Vec::new();
+    // Field 1: list<PageLocation> (delta=1, type=LIST=0x09 -> 0x19)
+    buf.push((1 << 4) | 0x09);
+    // Element type = STRUCT (0x0C)
+    if pages.len() < 15 {
+        buf.push(((pages.len() as u8) << 4) | 0x0C);
+    } else {
+        buf.push(0xF0 | 0x0C);
+        write_uvarint(&mut buf, pages.len() as u64);
+    }
+    for &(offset, compressed_size, first_row_index) in pages {
+        // Field 1: i64 offset (delta=1, type=I64=0x06 -> 0x16)
+        buf.push((1 << 4) | 0x06);
+        write_zigzag_i64(&mut buf, offset.cast_signed());
+        // Field 2: i32 compressed_page_size (delta=1, type=I32=0x05 -> 0x15)
+        buf.push((1 << 4) | 0x05);
+        write_zigzag_i32(&mut buf, compressed_size.cast_signed());
+        // Field 3: i64 first_row_index (delta=1, type=I64=0x06 -> 0x16)
+        buf.push((1 << 4) | 0x06);
+        write_zigzag_i64(&mut buf, first_row_index.cast_signed());
+        // End of PageLocation struct
+        buf.push(0);
+    }
+    // End of OffsetIndex struct
+    buf.push(0);
+    buf
 }

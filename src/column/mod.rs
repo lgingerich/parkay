@@ -20,7 +20,11 @@
 //! - `page/`: one page read a step at a time: header validation against the chunk
 //!   (`header.rs`), body preparation (`prepare.rs`), the per-encoding values cursors and
 //!   step dispatch (`values/`), and the active page with lazy dictionary loading (`mod.rs`).
-//! - `reader.rs`: [`ColumnReader`], chunk-level orchestration across pages.
+//! - `predicate.rs`: `PreparedPredicate` validation and evaluation over dictionary entries
+//!   and staged blocks.
+//! - `reader/`: [`ColumnReader`], chunk-level orchestration across pages (`mod.rs`),
+//!   `OffsetIndex`-indexed page skipping (`indexed.rs`), selection-aware decoding
+//!   (`selected.rs`), and predicate filtering (`filter.rs`).
 //! - `repeated/`: bulk 64-entry repeated-column level-to-offset/validity walk (`block.rs`,
 //!   `walk.rs`).
 //! - `selection.rs`: [`RowSelection`], [`RowSelectionMut`], and per-page selection

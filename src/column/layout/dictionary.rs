@@ -961,6 +961,7 @@ fn decode_dict_byte_arrays(
         count: done,
         bytes_written,
         output_full_needed: None,
+        next_value_size: None,
     })
 }
 

@@ -232,8 +232,12 @@ pub(super) struct Step {
     /// start after. A bitmap is handed whole to every step, so its steps write none
     /// here.
     pub(super) bytes_written: usize,
-    /// When the values buffer filled, the `Stopped::OutputFull` hint.
+    /// When the values buffer filled, the `Stopped::OutputFull` hint (remaining page
+    /// bytes, clamped to `i32::MAX`).
     pub(super) output_full_needed: Option<u32>,
+    /// When the values buffer filled, the exact byte length of the single next value
+    /// that did not fit.
+    pub(super) next_value_size: Option<u32>,
 }
 
 impl Step {
@@ -245,6 +249,7 @@ impl Step {
             values: value_count,
             bytes_written,
             output_full_needed: None,
+            next_value_size: None,
         }
     }
 }
@@ -258,6 +263,9 @@ pub(super) struct DenseByteArrays {
     bytes_written: u32,
     /// When the values buffer filled, the `Stopped::OutputFull` hint.
     output_full_needed: Option<u32>,
+    /// When the values buffer filled, the exact byte length of the single next value
+    /// that did not fit.
+    next_value_size: Option<u32>,
 }
 
 impl DenseByteArrays {
@@ -282,6 +290,7 @@ impl DenseByteArrays {
             count: decoded.value_count,
             bytes_written: decoded.dst_written,
             output_full_needed,
+            next_value_size: decoded.next_value_size,
         })
     }
 }
@@ -531,6 +540,7 @@ mod tests {
                 count: 3,
                 bytes_written: 10,
                 output_full_needed: None,
+                next_value_size: None,
             }
         );
         let needed = |next_value_size, value_size_left| {

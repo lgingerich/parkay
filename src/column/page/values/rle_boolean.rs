@@ -121,18 +121,17 @@ impl RleBooleanCursor {
         ))
     }
 
-    /// Filters `count` dense (non-null) `RLE` `BOOLEAN` values against `target` directly
-    /// from the run stream, evaluating repeated runs once per run and combining the
-    /// result into `selection` at `sel_offset` with bitwise AND.
+    /// Filters `selection.row_count()` dense (non-null) `RLE` `BOOLEAN` values against
+    /// `target` directly from the run stream, evaluating repeated runs once per run and
+    /// combining the result into `selection` with bitwise AND.
     pub(in crate::column::page) fn filter_dense(
         &mut self,
         values: &[u8],
         target: bool,
         selection: &mut RowSelectionMut<'_>,
-        sel_offset: u32,
-        count: u32,
     ) -> Result<(), PageReadError> {
         let stream = Self::stream(values);
+        let count = selection.row_count();
         let mut done = 0_u32;
         while done < count {
             let remaining = count - done;
@@ -140,14 +139,14 @@ impl RleBooleanCursor {
                 let take = remaining.min(run_rem);
                 self.decoder.consume_repeated(take);
                 if run_val != target {
-                    selection.fill_range(sel_offset + done, take, false);
+                    selection.fill_range(done, take, false);
                 }
                 done += take;
             } else {
                 let take = remaining.min(64);
                 let bits = self.decoder.decode_word(stream, take)?;
                 let mask = if target { bits } else { !bits };
-                selection.and_range(sel_offset + done, &mask.to_le_bytes(), 0, take);
+                selection.and_range(done, &mask.to_le_bytes(), 0, take);
                 done += take;
             }
         }

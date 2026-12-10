@@ -33,7 +33,7 @@ fn write_offset(offsets: &mut [u8], index: usize, offset: u32) {
 ///
 /// Panics if `src.len() < row_count * WIDTH`, `mask` does not hold
 /// `mask_offset + row_count` bits, or `dst` cannot hold all selected rows.
-pub(crate) fn compact_fixed<const WIDTH: usize>(
+fn compact_fixed<const WIDTH: usize>(
     src: &[u8],
     mask: &[u8],
     mask_offset: u32,
@@ -122,7 +122,7 @@ pub(crate) fn compact_fixed<const WIDTH: usize>(
 ///
 /// Panics if `width == 0`, `src.len() < row_count * width`, `mask` does not hold
 /// `mask_offset + row_count` bits, or `dst` cannot hold all selected rows.
-pub(crate) fn compact_fixed_runtime(
+fn compact_fixed_runtime(
     src: &[u8],
     width: usize,
     mask: &[u8],
@@ -177,7 +177,7 @@ pub(crate) fn compact_fixed_runtime(
 /// widths (`1, 2, 4, 8, 16, 32`) and falls back to [`compact_fixed_runtime`] for other
 /// `FIXED_LEN_BYTE_ARRAY` widths.
 #[inline]
-pub(crate) fn compact_fixed_bytes(
+pub(in crate::column) fn compact_fixed_bytes(
     src: &[u8],
     width: u32,
     mask: &[u8],
@@ -196,37 +196,13 @@ pub(crate) fn compact_fixed_bytes(
     }
 }
 
-/// Compacts `BOOLEAN` value bits from `src[src_offset .. src_offset + row_count]`
-/// selected by `mask[mask_offset .. mask_offset + row_count]` into `dst` at `dst_offset`,
-/// returning the number of selected rows written.
-#[inline]
-pub(crate) fn compact_booleans(
-    src: &[u8],
-    src_offset: u32,
-    mask: &[u8],
-    mask_offset: u32,
-    row_count: u32,
-    dst: &mut [u8],
-    dst_offset: u32,
-) -> u32 {
-    compact_bits(
-        src,
-        src_offset,
-        mask,
-        mask_offset,
-        row_count,
-        dst,
-        dst_offset,
-    )
-}
-
 /// Compacts leaf or ancestor validity bits from `src[src_offset .. src_offset + row_count]`
 /// selected by `mask[mask_offset .. mask_offset + row_count]` into `dst` at `dst_offset`.
 ///
 /// Returns `(rows_written, null_count)` where `null_count` is the exact number of `0`
 /// bits among the compacted rows.
 #[inline]
-pub(crate) fn compact_validity(
+pub(in crate::column) fn compact_validity(
     src: &[u8],
     src_offset: u32,
     mask: &[u8],
@@ -266,7 +242,7 @@ pub(crate) fn compact_validity(
     clippy::too_many_arguments,
     reason = "slice-based compaction kernel mirroring source and destination Arrow buffers"
 )]
-pub(crate) fn compact_byte_array(
+pub(in crate::column) fn compact_byte_array(
     src_values: &[u8],
     src_offsets: &[u8],
     mask: &[u8],

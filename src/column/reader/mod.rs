@@ -1,4 +1,17 @@
 //! [`ColumnReader`]: decoding one column chunk into the caller's buffers.
+//!
+//! - `mod.rs`: [`ColumnReader`] core state, `begin`, `read`, `skip`, dictionary loading,
+//!   page framing, and repeated-column page loops.
+//! - `indexed.rs`: `OffsetIndex`-indexed page skipping and per-page row-count validation.
+//! - `selected.rs`: `read_selected` and `read_selected_indexed` strategy dispatch and
+//!   compaction.
+//! - `filter.rs`: `filter` and `filter_indexed` single-column predicate evaluation.
+
+mod filter;
+mod indexed;
+mod selected;
+
+use indexed::{IndexedPages, PageAdvance, V1RowCountCheck};
 
 use super::batch::{BatchTarget, LeafSlotLimit};
 use super::chunk::{Chunk, ChunkPlan, ValuesLayout};
@@ -7,31 +20,28 @@ use super::layout::{CodeWidth, CodesDecode, Step, ValuesTarget};
 use super::levels::LevelsTarget;
 use super::options::ReadOptions;
 use super::output::{
-    AncestorKind, AncestorOutput, AncestorState, ChunkBytes, ColumnOutput, FilterProgress,
-    OutputBuffer, Progress, SelectionProgress, Stopped,
+    AncestorKind, AncestorOutput, AncestorState, ChunkBytes, ColumnOutput, OutputBuffer, Progress,
+    Stopped,
 };
 use super::page::{
     ActivePage, DeltaByteArrayState, DictionaryState, PageEncoding, ParsedHeader,
     PendingDictionary, ReaderBuffers, StepTarget, StoredBody, ValuesBuffers, parse_page_header,
 };
-use super::predicate::{DictMatchSummary, FilterKind, PreparedPredicate};
 use super::repeated::WalkStop;
-use super::selection::{PageStrategy, RowSelection, RowSelectionMut, choose_page_strategy};
-use crate::errors::{PageReadError, ReadError, Unsupported};
+use crate::errors::{PageReadError, ReadError};
 use crate::limits::Limits;
 use crate::page::{Codecs, page_frame};
-use crate::pruning::Predicate;
 
 /// The fewest bytes asked for when a page header is not in the bytes passed. Each
 /// further request for the same header doubles what was passed.
 const HEADER_FETCH_SIZE_MIN: u64 = 256;
 
-/// Rows staged per block in [`PageStrategy::DecodeThenCompact`]. Kept small so staged
-/// values, offsets, and validity bitmaps stay hot in L1 cache.
+/// Rows staged per block in [`super::selection::PageStrategy::DecodeThenCompact`]. Kept
+/// small so staged values, offsets, and validity bitmaps stay hot in L1 cache.
 const COMPACT_BLOCK_ROWS: u32 = 256;
 
 /// Bytes in one staging validity bitmap for [`COMPACT_BLOCK_ROWS`] rows.
-const COMPACT_BITMAP_BYTES: usize = (COMPACT_BLOCK_ROWS as usize).div_ceil(8);
+pub(super) const COMPACT_BITMAP_BYTES: usize = (COMPACT_BLOCK_ROWS as usize).div_ceil(8);
 
 /// Maximum staging value buffer size in bytes for `DecodeThenCompact` blocks.
 const COMPACT_VARIABLE_BYTES_MAX: usize = 64 * 1024;
@@ -74,6 +84,47 @@ enum DictionaryUse {
     Skip,
 }
 
+/// Entries of the chunk in pages not yet started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemainingEntries {
+    /// Exact number of entries remaining in unread pages of the chunk.
+    Exact(u64),
+    /// Upper bound on entries remaining after jumping over a repeated data page via
+    /// `OffsetIndex` without reading its header.
+    AtMost(u64),
+}
+
+impl Default for RemainingEntries {
+    fn default() -> Self {
+        Self::Exact(0)
+    }
+}
+
+impl RemainingEntries {
+    const fn count(self) -> u64 {
+        match self {
+            Self::Exact(n) | Self::AtMost(n) => n,
+        }
+    }
+
+    const fn is_empty(self) -> bool {
+        self.count() == 0
+    }
+
+    const fn consume(&mut self, n: u64) {
+        match self {
+            Self::Exact(left) | Self::AtMost(left) => *left -= n,
+        }
+    }
+}
+
+/// Per-block sizing budget passed to [`ReaderStorage::stage_compact_block`].
+#[derive(Debug, Clone, Copy)]
+struct BlockBudget {
+    rows: u32,
+    variable_values_room: usize,
+}
+
 /// Reads one column, chunk after chunk, into buffers the caller owns.
 ///
 /// Keep one per column and reuse it across column chunks and files: call
@@ -96,10 +147,14 @@ enum DictionaryUse {
 pub struct ColumnReader {
     /// Byte offset in the file of the next page header.
     position: u64,
+    /// Byte offset in the file of the chunk's first byte.
+    chunk_start: u64,
     /// Byte offset in the file of the byte after the chunk's last.
     chunk_end: u64,
+    /// Total values declared in the column chunk's footer metadata (`Chunk::value_count`).
+    chunk_value_count: u64,
     /// Entries of the chunk in pages not yet started.
-    entry_count_left: u64,
+    remaining_entries: RemainingEntries,
     /// What [`begin`](Self::begin) recorded of the current chunk, or `None` before it is
     /// called.
     chunk: Option<ChunkPlan>,
@@ -117,24 +172,27 @@ pub struct ColumnReader {
     dict_state: DictionaryState,
     /// Current non-empty data page being read or skipped, if any.
     page: Option<ActivePage>,
+    /// Active V1 repeated page row-count check opened via `OffsetIndex`, persisted
+    /// alongside `self.page` across mid-page pauses.
+    v1_row_check: Option<V1RowCountCheck>,
     /// What outlives a page: the scratch, the dictionary, and a `DELTA_BYTE_ARRAY`
     /// page's state, lent to the page being read on each call.
     storage: ReaderStorage,
 }
 
-/// Reusable staging buffers for [`PageStrategy::DecodeThenCompact`], kept in
-/// [`ReaderStorage`] so steady-state selection reads perform zero allocations.
+/// Reusable staging buffers for [`super::selection::PageStrategy::DecodeThenCompact`],
+/// kept in [`ReaderStorage`] so steady-state selection reads perform zero allocations.
 #[derive(Debug, Default)]
-struct CompactScratch {
+pub(super) struct CompactScratch {
     /// Staged fixed-width, bitmap, or variable-width value bytes for one block.
-    values: Vec<u8>,
+    pub(super) values: Vec<u8>,
     /// Staged 32-bit offsets (`(COMPACT_BLOCK_ROWS + 1) * 4` bytes) for variable-width
     /// blocks.
-    offsets: Vec<u8>,
+    pub(super) offsets: Vec<u8>,
     /// Staged leaf validity bitmap (`COMPACT_BITMAP_BYTES` bytes).
-    validity: [u8; COMPACT_BITMAP_BYTES],
+    pub(super) validity: [u8; COMPACT_BITMAP_BYTES],
     /// Staged ancestor validity bitmaps (`ancestors.len() * COMPACT_BITMAP_BYTES` bytes).
-    ancestor_bitmaps: Vec<u8>,
+    pub(super) ancestor_bitmaps: Vec<u8>,
 }
 
 /// The reader's reusable storage that outlives a page, kept apart from its positions so a
@@ -217,6 +275,104 @@ impl ReaderStorage {
             &self.dict_match_bits,
         )
     }
+
+    /// Decodes up to `budget.rows` entries of `page` into `self.compact_scratch`.
+    ///
+    /// For variable-width (`BYTE_ARRAY`) columns, the staging values slice is capped at
+    /// `budget.variable_values_room` so any decoded rows fit when compacted into the
+    /// caller's `ColumnOutput` (or when filtering a single oversized string).
+    fn stage_compact_block(
+        &mut self,
+        page: &mut ActivePage,
+        bytes: ChunkBytes<'_>,
+        plan: ChunkPlan,
+        codecs: &mut Codecs,
+        ancestors: &[AncestorOutput<'_>],
+        budget: BlockBudget,
+    ) -> Result<Result<Step, Stopped>, ReadError> {
+        let block_rows = budget.rows;
+        let (mut buffers, compact) = self.buffers_and_compact(codecs);
+        let (values_len, offsets_len) = match plan.values_layout() {
+            ValuesLayout::Fixed { value_size } => (block_rows as usize * value_size as usize, 0),
+            ValuesLayout::Bitmap => ((block_rows as usize).div_ceil(8), 0),
+            ValuesLayout::Variable => (budget.variable_values_room, (block_rows as usize + 1) * 4),
+        };
+        if compact.values.len() < values_len {
+            compact.values.resize(values_len, 0);
+        }
+        if compact.offsets.len() < offsets_len {
+            compact.offsets.resize(offsets_len, 0);
+        }
+        let offsets = if offsets_len > 0 {
+            compact.offsets[..4].copy_from_slice(&0_i32.to_le_bytes());
+            &mut compact.offsets[4..offsets_len]
+        } else {
+            &mut [][..]
+        };
+        let values_target = ValuesTarget {
+            values: &mut compact.values[..values_len],
+            offsets,
+            bit_offset: 0,
+            base_offset: 0,
+            slot_count: block_rows,
+        };
+        let leaf = plan.leaf_nullable().then_some(&mut compact.validity[..]);
+        if ancestors.is_empty() {
+            let target = StepTarget {
+                levels: LevelsTarget {
+                    leaf,
+                    ancestors: &mut [],
+                },
+                values: values_target,
+            };
+            return page.read(bytes, plan, &mut buffers, target);
+        }
+        let anc_bytes = ancestors.len() * COMPACT_BITMAP_BYTES;
+        if compact.ancestor_bitmaps.len() < anc_bytes {
+            compact.ancestor_bitmaps.resize(anc_bytes, 0);
+        }
+        let (anc_chunks, _) = compact
+            .ancestor_bitmaps
+            .as_chunks_mut::<COMPACT_BITMAP_BYTES>();
+        if ancestors.len() <= 8 {
+            let mut staging: [AncestorOutput<'_>; 8] = std::array::from_fn(|_| AncestorOutput {
+                buffer: &mut [][..],
+                kind: AncestorKind::InvalidOffsets { threshold: 0 },
+                state: AncestorState::default(),
+            });
+            for ((dst, src), buf) in staging.iter_mut().zip(ancestors).zip(anc_chunks.iter_mut()) {
+                dst.buffer = buf.as_mut_slice();
+                dst.kind = src.kind;
+                dst.state = AncestorState::default();
+            }
+            let target = StepTarget {
+                levels: LevelsTarget {
+                    leaf,
+                    ancestors: &mut staging[..ancestors.len()],
+                },
+                values: values_target,
+            };
+            page.read(bytes, plan, &mut buffers, target)
+        } else {
+            let mut staging: Vec<AncestorOutput<'_>> = ancestors
+                .iter()
+                .zip(anc_chunks.iter_mut())
+                .map(|(src, buf)| AncestorOutput {
+                    buffer: buf.as_mut_slice(),
+                    kind: src.kind,
+                    state: AncestorState::default(),
+                })
+                .collect();
+            let target = StepTarget {
+                levels: LevelsTarget {
+                    leaf,
+                    ancestors: &mut staging,
+                },
+                values: values_target,
+            };
+            page.read(bytes, plan, &mut buffers, target)
+        }
+    }
 }
 
 impl ColumnReader {
@@ -229,9 +385,12 @@ impl ColumnReader {
     /// Starts reading `chunk`, dropping whatever was left of the chunk before it.
     pub fn begin(&mut self, chunk: &Chunk, limits: &Limits, options: ReadOptions) {
         let range = chunk.byte_range();
+        let value_count = chunk.value_count();
         self.position = range.start;
+        self.chunk_start = range.start;
         self.chunk_end = range.end;
-        self.entry_count_left = chunk.value_count();
+        self.chunk_value_count = value_count;
+        self.remaining_entries = RemainingEntries::Exact(value_count);
         self.chunk = Some(chunk.plan(options.validate_utf8()));
         self.dictionary_codes = options.dictionary_codes() && chunk.is_dictionary_encoded();
         self.seen_data_page = false;
@@ -239,7 +398,14 @@ impl ColumnReader {
         self.options = options;
         self.limits = *limits;
         self.dict_state = DictionaryState::None;
+        self.clear_page();
+    }
+
+    /// Drops the active page and any V1 row-count check attached to it.
+    #[inline]
+    const fn clear_page(&mut self) {
         self.page = None;
+        self.v1_row_check = None;
     }
 
     /// Whether the current chunk is being read as compact dictionary codes (`true` when
@@ -430,622 +596,11 @@ impl ColumnReader {
         }
         let mut batch = BatchTarget::reserve(output, plan, row_count)?;
         let stopped = if plan.repeated() {
-            self.read_repeated_pages(bytes, codecs, plan, &mut batch)?
+            self.read_repeated_pages(bytes, codecs, plan, &mut batch, None)?
         } else {
             self.read_pages(bytes, codecs, plan, &mut batch)?
         };
         Ok(batch.commit(stopped))
-    }
-
-    /// Decodes only the rows marked `1` in `selection` into `output`, skipping unselected
-    /// rows and whole unselected pages without decompressing their bodies.
-    ///
-    /// `output` only needs room for the selected rows (not `selection.row_count()`). If
-    /// `output` fills before all rows of `selection` are processed, this returns
-    /// [`SelectionProgress::stopped`] as `Some(Stopped::OutputFull { .. })`; flush or
-    /// grow `output` and resume with
-    /// `selection.slice(progress.rows_consumed(), selection.row_count() - progress.rows_consumed())`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same validation and page-decode errors as [`read`](Self::read).
-    pub fn read_selected(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        selection: RowSelection<'_>,
-        output: &mut ColumnOutput<'_, '_>,
-    ) -> Result<SelectionProgress, ReadError> {
-        let Some(mut plan) = self.chunk else {
-            return Ok(SelectionProgress::stopped_at(if selection.is_empty() {
-                None
-            } else {
-                Some(Stopped::ChunkEnd)
-            }));
-        };
-        if self.dictionary_codes {
-            let DictionaryState::Ready { entry_count } = self.dict_state else {
-                return Err(ReadError::DictionaryNotRead);
-            };
-            plan = plan.with_codes(CodesDecode {
-                dictionary_value_count: entry_count,
-                code_width: CodeWidth::for_dict_len(entry_count),
-            });
-        }
-        let selected_count = selection.selected_count();
-        if plan.repeated() {
-            return self.read_selected_repeated(bytes, codecs, plan, selection, output);
-        }
-        let (mut batch, limiting_buffer) =
-            BatchTarget::reserve_selected(output, plan, selected_count)?;
-        let mut consumed = 0_u32;
-        let stopped = self.read_selected_pages(
-            bytes,
-            codecs,
-            plan,
-            selection,
-            &mut batch,
-            limiting_buffer,
-            &mut consumed,
-        )?;
-        let progress = batch.commit(stopped);
-        Ok(SelectionProgress {
-            rows_consumed: consumed,
-            rows_written: progress.row_count(),
-            null_count: progress.null_count(),
-            stopped: match progress.stopped() {
-                Stopped::Done => None,
-                other => Some(other),
-            },
-        })
-    }
-
-    /// Evaluates `predicate` over the rows currently selected (`1`) in `selection`,
-    /// combining the result into `selection` in place with bitwise AND.
-    ///
-    /// Supports multi-column filter chaining: pages whose incoming selection bits are all
-    /// `0` are skipped without fetching, checksumming, or decompressing their bodies.
-    /// `IsNull` / `IsNotNull` predicates evaluate from definition levels without decoding
-    /// values; dictionary-encoded pages evaluate the predicate once per dictionary into a
-    /// reusable bitset and evaluate repeated RLE runs once per run; `RLE` `BOOLEAN` pages
-    /// evaluate repeated runs once per run.
-    ///
-    /// If `bytes` does not hold the next page header or body, this returns
-    /// [`FilterProgress::stopped`] as `Some(Stopped::MissingBytes { .. })`. Resume with
-    /// `selection.slice_mut(progress.rows_consumed(), remaining)` after fetching the
-    /// requested byte range.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ReadError::Unsupported`] with [`Unsupported::RepeatedFilter`] if called on
-    /// a repeated column, [`ReadError::PredicateTypeMismatch`] if a literal in `predicate`
-    /// does not match the column's physical type or `FIXED_LEN_BYTE_ARRAY` width, or page
-    /// decode / checksum errors if a touched page is malformed.
-    pub fn filter(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        predicate: &Predicate<'_>,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<FilterProgress, ReadError> {
-        let Some(plan) = self.chunk else {
-            return Ok(FilterProgress::stopped_at(if selection.is_empty() {
-                None
-            } else {
-                Some(Stopped::ChunkEnd)
-            }));
-        };
-        if plan.repeated() {
-            return Err(ReadError::Unsupported(Unsupported::RepeatedFilter));
-        }
-        let prepared = PreparedPredicate::new(
-            predicate,
-            plan.compare_order,
-            plan.stored_form,
-            plan.leaf_nullable(),
-        )?;
-
-        let total_rows = selection.row_count();
-        let mut consumed = 0_u32;
-        let mut dict_summary: Option<DictMatchSummary> = None;
-
-        // Bounded: every pass consumes at least one row, starts a page, or leaves the loop.
-        let stopped = loop {
-            let selection_left = total_rows - consumed;
-            if selection_left == 0 {
-                break None;
-            }
-            if self.page.is_none() {
-                if let Some(stop) = self.next_page(bytes, plan)? {
-                    break Some(stop);
-                }
-                continue;
-            }
-            let page_rows = self
-                .page
-                .as_ref()
-                .map_or(0, ActivePage::entries_left)
-                .min(selection_left);
-            if let Some(stop) = self.filter_active_page(
-                bytes,
-                codecs,
-                plan,
-                &prepared,
-                &mut dict_summary,
-                selection,
-                &mut consumed,
-                page_rows,
-            )? {
-                break Some(stop);
-            }
-        };
-
-        let rows_matched = selection.count_ones_range(0, consumed);
-        Ok(FilterProgress {
-            rows_consumed: consumed,
-            rows_matched,
-            stopped,
-        })
-    }
-
-    /// Dispatches predicate filtering for `page_rows` of `self.page` across the fast
-    /// paths (all-zero skip, constant/nullness, dictionary bitset, `RLE` `BOOLEAN`, and
-    /// canonical 256-row block-staged decode).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal page filter dispatch carrying page context, predicate, dictionary cache, and selection"
-    )]
-    fn filter_active_page(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
-        prepared: &PreparedPredicate<'_>,
-        dict_summary: &mut Option<DictMatchSummary>,
-        selection: &mut RowSelectionMut<'_>,
-        consumed: &mut u32,
-        page_rows: u32,
-    ) -> Result<Option<Stopped>, ReadError> {
-        // 1. All-zero incoming selection page: skip without touching body bytes.
-        if selection.stats(*consumed, page_rows).selected_count == 0 {
-            self.skip_active_page_rows(page_rows);
-            *consumed += page_rows;
-            return Ok(None);
-        }
-
-        // 2. Constant-false or nullness predicates.
-        match prepared.kind() {
-            FilterKind::AlwaysFalse => {
-                selection.fill_range(*consumed, page_rows, false);
-                self.skip_active_page_rows(page_rows);
-                *consumed += page_rows;
-                return Ok(None);
-            }
-            FilterKind::IsNull => {
-                let stop = self.filter_page_nullness(
-                    bytes, codecs, plan, true, selection, *consumed, page_rows,
-                )?;
-                if stop.is_none() {
-                    *consumed += page_rows;
-                }
-                return Ok(stop);
-            }
-            FilterKind::IsNotNull => {
-                if !plan.leaf_nullable() {
-                    self.skip_active_page_rows(page_rows);
-                    *consumed += page_rows;
-                    return Ok(None);
-                }
-                let stop = self.filter_page_nullness(
-                    bytes, codecs, plan, false, selection, *consumed, page_rows,
-                )?;
-                if stop.is_none() {
-                    *consumed += page_rows;
-                }
-                return Ok(stop);
-            }
-            FilterKind::Boolean(target)
-                if self.page.as_ref().is_some_and(ActivePage::is_rle_boolean) =>
-            {
-                let Some(page) = &mut self.page else {
-                    return Ok(None);
-                };
-                let (mut buffers, compact) = self.storage.buffers_and_compact(codecs);
-                let stop = page.filter_rle_boolean(
-                    bytes,
-                    plan,
-                    &mut buffers,
-                    target,
-                    selection,
-                    *consumed,
-                    page_rows,
-                    &mut compact.validity,
-                )?;
-                if page.entries_left() == 0 {
-                    self.page = None;
-                }
-                if stop.is_none() {
-                    *consumed += page_rows;
-                }
-                return Ok(stop);
-            }
-            FilterKind::Boolean(_) | FilterKind::Values => {}
-        }
-
-        // 3. Dictionary-encoded page: evaluate once per dictionary into reusable bitset.
-        if self.page.as_ref().is_some_and(ActivePage::uses_dictionary) {
-            return self.filter_page_dictionary(
-                bytes,
-                codecs,
-                plan,
-                prepared,
-                dict_summary,
-                selection,
-                consumed,
-                page_rows,
-            );
-        }
-
-        // 4. All other encodings: canonical 256-row block-staged decode + compare.
-        self.filter_page_staged(
-            bytes, codecs, plan, prepared, selection, consumed, page_rows,
-        )
-    }
-
-    /// Evaluates a value predicate over `page_rows` of a dictionary-encoded page,
-    /// lazily evaluating the dictionary once per `filter()` call into `dict_match_bits`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal dictionary filter helper carrying page context, predicate, summary cache, and selection"
-    )]
-    fn filter_page_dictionary(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
-        prepared: &PreparedPredicate<'_>,
-        dict_summary: &mut Option<DictMatchSummary>,
-        selection: &mut RowSelectionMut<'_>,
-        consumed: &mut u32,
-        page_rows: u32,
-    ) -> Result<Option<Stopped>, ReadError> {
-        if let Some(stop) =
-            self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
-        {
-            return Ok(Some(stop));
-        }
-        let summary = *dict_summary.get_or_insert_with(|| {
-            prepared.eval_dictionary(
-                &self.storage.dictionary,
-                plan.stored_form,
-                &mut self.storage.dict_match_bits,
-            )
-        });
-        match summary {
-            DictMatchSummary::AllFalse => {
-                selection.fill_range(*consumed, page_rows, false);
-                self.skip_active_page_rows(page_rows);
-                *consumed += page_rows;
-                Ok(None)
-            }
-            DictMatchSummary::AllTrue => {
-                if !plan.leaf_nullable() {
-                    self.skip_active_page_rows(page_rows);
-                    *consumed += page_rows;
-                    return Ok(None);
-                }
-                let stop = self.filter_page_nullness(
-                    bytes, codecs, plan, false, selection, *consumed, page_rows,
-                )?;
-                if stop.is_none() {
-                    *consumed += page_rows;
-                }
-                Ok(stop)
-            }
-            DictMatchSummary::Mixed => {
-                let Some(page) = &mut self.page else {
-                    return Ok(None);
-                };
-                let (mut buffers, compact, dict_bits) = self.storage.buffers_and_filter(codecs);
-                let stop = page.filter_dictionary(
-                    bytes,
-                    plan,
-                    &mut buffers,
-                    dict_bits,
-                    selection,
-                    *consumed,
-                    page_rows,
-                    &mut compact.validity,
-                )?;
-                if page.entries_left() == 0 {
-                    self.page = None;
-                }
-                if stop.is_none() {
-                    *consumed += page_rows;
-                }
-                Ok(stop)
-            }
-        }
-    }
-
-    /// Evaluates `IsNull` / `IsNotNull` over `page_rows` of `self.page` from definition
-    /// levels alone, dropping `self.page` when exhausted.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal nullness filter helper carrying page context, selection, offset, and count"
-    )]
-    fn filter_page_nullness(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
-        is_null: bool,
-        selection: &mut RowSelectionMut<'_>,
-        sel_offset: u32,
-        page_rows: u32,
-    ) -> Result<Option<Stopped>, ReadError> {
-        // Ensure a pending dictionary is loaded before preparing a dictionary-encoded
-        // page into `scratch`, preserving `load_dictionary`'s scratch invariant.
-        if let Some(stop) =
-            self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
-        {
-            return Ok(Some(stop));
-        }
-        let Some(page) = &mut self.page else {
-            return Ok(None);
-        };
-        let (mut buffers, compact) = self.storage.buffers_and_compact(codecs);
-        let stop = page.filter_nullness(
-            bytes,
-            plan,
-            &mut buffers,
-            is_null,
-            selection,
-            sel_offset,
-            page_rows,
-            &mut compact.validity,
-        )?;
-        if page.entries_left() == 0 {
-            self.page = None;
-        }
-        Ok(stop)
-    }
-
-    /// Canonical 256-row block-staged predicate evaluation for non-dictionary,
-    /// non-RLE-boolean pages (`PLAIN`, `DELTA_*`, `BYTE_STREAM_SPLIT`, `ALP`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal staged filter helper carrying page context, predicate, selection, and cursor"
-    )]
-    fn filter_page_staged(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
-        prepared: &PreparedPredicate<'_>,
-        selection: &mut RowSelectionMut<'_>,
-        consumed: &mut u32,
-        mut page_left: u32,
-    ) -> Result<Option<Stopped>, ReadError> {
-        let max_block_rows = match plan.values_layout() {
-            ValuesLayout::Fixed { value_size } => {
-                COMPACT_BLOCK_ROWS.min((COMPACT_VARIABLE_BYTES_MAX as u32 / value_size).max(1))
-            }
-            ValuesLayout::Bitmap | ValuesLayout::Variable => COMPACT_BLOCK_ROWS,
-        };
-        while page_left > 0 {
-            let block_rows = page_left.min(max_block_rows);
-            if selection.stats(*consumed, block_rows).selected_count == 0 {
-                self.skip_active_page_rows(block_rows);
-                *consumed += block_rows;
-                page_left -= block_rows;
-                continue;
-            }
-            let Some(page) = &mut self.page else {
-                return Ok(None);
-            };
-            let mut step = match stage_compact_block(
-                page,
-                bytes,
-                plan,
-                &mut self.storage,
-                codecs,
-                &[],
-                block_rows,
-                COMPACT_VARIABLE_BYTES_MAX,
-            )? {
-                Ok(step) => step,
-                Err(stop) => return Ok(Some(stop)),
-            };
-            if step.slots == 0
-                && let Some(needed) = step.output_full_needed
-            {
-                // A single variable-width value exceeded the default 64 KiB staging cap:
-                // grow the staging buffer to fit that value and decode one row.
-                step = match stage_compact_block(
-                    page,
-                    bytes,
-                    plan,
-                    &mut self.storage,
-                    codecs,
-                    &[],
-                    1,
-                    needed as usize,
-                )? {
-                    Ok(decoded) => decoded,
-                    Err(stopped) => return Ok(Some(stopped)),
-                };
-            }
-            debug_assert!(step.slots > 0);
-            if step.values == 0 {
-                selection.fill_range(*consumed, step.slots, false);
-            } else {
-                let mut match_mask = [0_u8; COMPACT_BITMAP_BYTES];
-                prepared.eval_staged_block(
-                    &self.storage.compact_scratch.values,
-                    &self.storage.compact_scratch.offsets,
-                    step.slots,
-                    plan.stored_form,
-                    &mut match_mask,
-                );
-                if step.values < step.slots {
-                    let byte_count = (step.slots as usize).div_ceil(8);
-                    for i in 0..byte_count {
-                        match_mask[i] &= self.storage.compact_scratch.validity[i];
-                    }
-                }
-                selection.and_range(*consumed, &match_mask, 0, step.slots);
-            }
-            *consumed += step.slots;
-            page_left -= step.slots;
-            if page.entries_left() == 0 {
-                self.page = None;
-            }
-        }
-        Ok(None)
-    }
-
-    /// Run-by-run selection loop for repeated columns (`repetition_level_max > 0`).
-    ///
-    /// Alternates between [`Self::read_repeated_pages`] on selected runs and
-    /// [`Self::skip_repeated_pages`] on unselected runs. Whole untouched V2 pages covered
-    /// by an unselected run are skipped by header row count without fetching or
-    /// decompressing their body. When a selected row pauses mid-row (`Stopped::OutputFull`
-    /// or `Stopped::MissingBytes`), `self.row_state` remains [`RowState::OpenRead`] and
-    /// that open row is not counted in `rows_consumed` or `rows_written`, so resuming with
-    /// `selection.slice(progress.rows_consumed(), ...)` starts on the same `1` bit and
-    /// finishes draining the open row before advancing. When an unselected V1 run ends on
-    /// a page boundary mid-row, `self.row_state` becomes [`RowState::OpenSkip`], which
-    /// [`Self::read_repeated_pages`] and [`Self::skip_repeated_pages`] drain before
-    /// starting the next row.
-    fn read_selected_repeated(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
-        selection: RowSelection<'_>,
-        output: &mut ColumnOutput<'_, '_>,
-    ) -> Result<SelectionProgress, ReadError> {
-        let selected_count = selection.selected_count();
-        let _ = BatchTarget::reserve(output, plan, selected_count)?;
-        let total = selection.row_count();
-        let mut consumed = 0_u32;
-        let mut rows_written = 0_u32;
-        let mut null_count = 0_u32;
-        while consumed < total {
-            let (is_selected, run_len) = selection.next_run(consumed, total - consumed);
-            if is_selected {
-                let mut batch = BatchTarget::reserve(output, plan, run_len)?;
-                let stop = self.read_repeated_pages(bytes, codecs, plan, &mut batch)?;
-                let progress = batch.commit(stop);
-                consumed += progress.row_count();
-                rows_written += progress.row_count();
-                null_count += progress.null_count();
-                if stop != Stopped::Done {
-                    return Ok(SelectionProgress {
-                        rows_consumed: consumed,
-                        rows_written,
-                        null_count,
-                        stopped: Some(stop),
-                    });
-                }
-            } else {
-                let progress = self.skip_repeated_pages(bytes, codecs, plan, run_len)?;
-                consumed += progress.row_count();
-                if progress.stopped() != Stopped::Done {
-                    return Ok(SelectionProgress {
-                        rows_consumed: consumed,
-                        rows_written,
-                        null_count,
-                        stopped: Some(progress.stopped()),
-                    });
-                }
-            }
-        }
-        Ok(SelectionProgress {
-            rows_consumed: consumed,
-            rows_written,
-            null_count,
-            stopped: None,
-        })
-    }
-
-    /// Per-page selection dispatch loop for non-repeated columns.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal page loop carrying selection, batch, limiting buffer, and consumed cursor"
-    )]
-    fn read_selected_pages(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
-        selection: RowSelection<'_>,
-        batch: &mut BatchTarget<'_, '_>,
-        limiting_buffer: Option<OutputBuffer>,
-        consumed: &mut u32,
-    ) -> Result<Stopped, ReadError> {
-        let total_rows = selection.row_count();
-        // Bounded: every pass consumes at least one row, starts a page, or leaves the loop.
-        loop {
-            let selection_left = total_rows - *consumed;
-            if selection_left == 0 {
-                return Ok(Stopped::Done);
-            }
-            if self.page.is_none() {
-                if let Some(stop) = self.next_page(bytes, plan)? {
-                    return Ok(stop);
-                }
-                continue;
-            }
-            let page_entries_left = self.page.as_ref().map_or(0, ActivePage::entries_left);
-            let page_rows = page_entries_left.min(selection_left);
-            let stats = selection.stats(*consumed, page_rows);
-            let supports_compact = match plan.values_layout() {
-                ValuesLayout::Fixed { .. } | ValuesLayout::Bitmap => true,
-                ValuesLayout::Variable => batch.variable_values_room() > 0,
-            };
-            let strategy = choose_page_strategy(stats, page_rows, supports_compact);
-            let stop = match strategy {
-                PageStrategy::SkipAll => {
-                    self.skip_active_page_rows(page_rows);
-                    *consumed += page_rows;
-                    None
-                }
-                PageStrategy::ReadAll => self.read_selected_all(
-                    bytes,
-                    codecs,
-                    plan,
-                    batch,
-                    limiting_buffer,
-                    consumed,
-                    page_rows,
-                )?,
-                PageStrategy::SkipRuns => self.read_selected_skip_runs(
-                    bytes,
-                    codecs,
-                    plan,
-                    selection,
-                    batch,
-                    limiting_buffer,
-                    consumed,
-                    page_rows,
-                )?,
-                PageStrategy::DecodeThenCompact => self.read_selected_decode_compact(
-                    bytes,
-                    codecs,
-                    plan,
-                    selection,
-                    batch,
-                    limiting_buffer,
-                    consumed,
-                    page_rows,
-                )?,
-            };
-            if let Some(stop) = stop {
-                return Ok(stop);
-            }
-        }
     }
 
     /// Skips `count` entries on `self.page` without touching its body, dropping the page
@@ -1054,215 +609,46 @@ impl ColumnReader {
     fn skip_active_page_rows(&mut self, count: u32) {
         if let Some(page) = &mut self.page {
             if count == page.entries_left() {
-                self.page = None;
+                self.clear_page();
             } else {
                 page.skip(count);
             }
         }
     }
 
-    /// Decodes `count` contiguous selected rows directly from `self.page` into `batch`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal page step helper carrying batch, limiting buffer, and consumed cursor"
-    )]
-    fn read_selected_all(
+    /// Opens the next data page for `read_repeated_pages`, closing any `OpenRead` row
+    /// when a V2 page, indexed page, or chunk end is reached.
+    fn start_repeated_read_page(
         &mut self,
         bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
         plan: ChunkPlan,
         batch: &mut BatchTarget<'_, '_>,
-        limiting_buffer: Option<OutputBuffer>,
-        consumed: &mut u32,
-        count: u32,
+        offset_index: Option<&mut IndexedPages<'_>>,
+        rows_owed: u32,
     ) -> Result<Option<Stopped>, ReadError> {
-        let mut remaining = count;
-        while remaining > 0 {
-            if batch.slots_left() == 0 {
-                let buffer = limiting_buffer.unwrap_or(OutputBuffer::Values);
-                return Ok(Some(batch.output_full_for(buffer, remaining)));
-            }
-            if let Some(stop) =
-                self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
-            {
-                return Ok(Some(stop));
-            }
-            let Some(page) = &mut self.page else {
-                return Ok(None);
-            };
-            let slot_count = remaining
-                .min(batch.slots_left())
-                .min(batch.variable_step_slot_cap());
-            let before = batch.slots_written();
-            let mut buffers = self.storage.buffers(codecs);
-            let step_stop = read_step(page, bytes, plan, &mut buffers, batch, slot_count)?;
-            let written = batch.slots_written() - before;
-            *consumed += written;
-            remaining -= written;
-            if page.entries_left() == 0 {
-                self.page = None;
-            }
-            if let Some(stop) = step_stop {
-                return Ok(Some(stop));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Processes `page_rows` of `self.page` by alternating skips on `false` runs and
-    /// direct `read_step` calls on `true` runs.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal page step helper carrying selection, batch, limiting buffer, and consumed cursor"
-    )]
-    fn read_selected_skip_runs(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
-        selection: RowSelection<'_>,
-        batch: &mut BatchTarget<'_, '_>,
-        limiting_buffer: Option<OutputBuffer>,
-        consumed: &mut u32,
-        mut page_left: u32,
-    ) -> Result<Option<Stopped>, ReadError> {
-        while page_left > 0 {
-            let (is_selected, run_len) = selection.next_run(*consumed, page_left);
-            if !is_selected {
-                self.skip_active_page_rows(run_len);
-                *consumed += run_len;
-                page_left -= run_len;
-                continue;
-            }
-            let before = *consumed;
-            let stop = self.read_selected_all(
-                bytes,
-                codecs,
-                plan,
-                batch,
-                limiting_buffer,
-                consumed,
-                run_len,
-            )?;
-            page_left -= *consumed - before;
-            if let Some(stop) = stop {
-                return Ok(Some(stop));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Processes `page_rows` of `self.page` in L1-resident staging blocks, compacting
-    /// selected rows into `batch` and falling back to [`Self::read_selected_skip_runs`]
-    /// whenever `batch` cannot hold the block's selected rows.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal page step helper carrying selection, batch, limiting buffer, and consumed cursor"
-    )]
-    fn read_selected_decode_compact(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
-        selection: RowSelection<'_>,
-        batch: &mut BatchTarget<'_, '_>,
-        limiting_buffer: Option<OutputBuffer>,
-        consumed: &mut u32,
-        mut page_left: u32,
-    ) -> Result<Option<Stopped>, ReadError> {
-        if let Some(stop) =
-            self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
-        {
-            return Ok(Some(stop));
-        }
-        let max_block_rows = match plan.values_layout() {
-            ValuesLayout::Fixed { value_size } => {
-                COMPACT_BLOCK_ROWS.min((COMPACT_VARIABLE_BYTES_MAX as u32 / value_size).max(1))
-            }
-            ValuesLayout::Bitmap | ValuesLayout::Variable => COMPACT_BLOCK_ROWS,
-        };
-        while page_left > 0 {
-            let block_rows = page_left.min(max_block_rows);
-            let block_selected = selection.stats(*consumed, block_rows).selected_count;
-            if block_selected == 0 {
-                self.skip_active_page_rows(block_rows);
-                *consumed += block_rows;
-                page_left -= block_rows;
-                continue;
-            }
-            if block_selected == block_rows {
-                let before = *consumed;
-                let stop = self.read_selected_all(
-                    bytes,
-                    codecs,
-                    plan,
-                    batch,
-                    limiting_buffer,
-                    consumed,
-                    block_rows,
-                )?;
-                page_left -= *consumed - before;
-                if stop.is_some() {
-                    return Ok(stop);
+        let has_index = offset_index.is_some();
+        match self.advance_to_page_or_skip(bytes, plan, offset_index, rows_owed, |_| false)? {
+            PageAdvance::Loaded => {
+                if self.row_state == RowState::OpenRead
+                    && (self.page.as_ref().is_some_and(ActivePage::is_v2) || has_index)
+                {
+                    self.row_state = RowState::Closed;
+                    batch.add_rows(1);
                 }
-                continue;
+                Ok(None)
             }
-            let variable_full = matches!(plan.values_layout(), ValuesLayout::Variable)
-                && batch.variable_values_room() == 0;
-            if block_selected > batch.slots_left() || variable_full {
-                break;
-            }
-            let Some(page) = &mut self.page else {
-                return Ok(None);
-            };
-            let step = match stage_compact_block(
-                page,
-                bytes,
-                plan,
-                &mut self.storage,
-                codecs,
-                batch.ancestors(),
-                block_rows,
-                batch.variable_values_room().min(COMPACT_VARIABLE_BYTES_MAX),
-            )? {
-                Ok(step) => step,
-                Err(stop) => return Ok(Some(stop)),
-            };
-            if step.slots == 0 {
-                break;
-            }
-            compact_staged_into_batch(
-                &self.storage.compact_scratch,
-                plan,
-                selection,
-                *consumed,
-                step.slots,
-                batch,
-            );
-            *consumed += step.slots;
-            page_left -= step.slots;
-            if page.entries_left() == 0 {
-                self.page = None;
-            }
-            if step.output_full_needed.is_some()
-                && batch.variable_values_room() < COMPACT_VARIABLE_BYTES_MAX
-            {
-                break;
+            PageAdvance::Skipped(_) => Ok(None),
+            PageAdvance::Stop(stop) => {
+                if stop == Stopped::ChunkEnd && self.row_state == RowState::OpenRead {
+                    self.row_state = RowState::Closed;
+                    batch.add_rows(1);
+                    if batch.rows_left() == 0 {
+                        return Ok(Some(Stopped::Done));
+                    }
+                }
+                Ok(Some(stop))
             }
         }
-        if page_left > 0 {
-            return self.read_selected_skip_runs(
-                bytes,
-                codecs,
-                plan,
-                selection,
-                batch,
-                limiting_buffer,
-                consumed,
-                page_left,
-            );
-        }
-        Ok(None)
     }
 
     /// Page loop for repeated columns: walks both level streams per page, tracks rows
@@ -1274,6 +660,7 @@ impl ColumnReader {
         codecs: &mut Codecs,
         plan: ChunkPlan,
         batch: &mut BatchTarget<'_, '_>,
+        mut offset_index: Option<&mut IndexedPages<'_>>,
     ) -> Result<Stopped, ReadError> {
         // Bounded: every pass consumes at least one entry, closes an open row, loads the
         // dictionary or starts a page, or leaves the loop.
@@ -1289,21 +676,14 @@ impl ColumnReader {
                 continue;
             }
             if self.page.is_none() {
-                if let Some(stop) = self.next_page(bytes, plan)? {
-                    if stop == Stopped::ChunkEnd && self.row_state == RowState::OpenRead {
-                        self.row_state = RowState::Closed;
-                        batch.add_rows(1);
-                        if batch.rows_left() == 0 {
-                            return Ok(Stopped::Done);
-                        }
-                    }
+                if let Some(stop) = self.start_repeated_read_page(
+                    bytes,
+                    plan,
+                    batch,
+                    offset_index.as_deref_mut(),
+                    rows_owed,
+                )? {
                     return Ok(stop);
-                }
-                if self.row_state == RowState::OpenRead
-                    && self.page.as_ref().is_some_and(ActivePage::is_v2)
-                {
-                    self.row_state = RowState::Closed;
-                    batch.add_rows(1);
                 }
                 continue;
             }
@@ -1337,12 +717,15 @@ impl ColumnReader {
             };
             batch.advance(&repeated.step);
             let entries_left = page.entries_left();
+            let page_finished = entries_left == 0;
+            self.record_v1_repeated_rows(repeated.row_starts, page_finished)?;
             let total_open = u32::from(was_open) + repeated.row_starts;
             let closed_by_budget = repeated.walk_stop == WalkStop::RowBudget
                 && repeated.step.output_full_needed.is_none();
-            let closed_by_v2_end =
-                was_v2 && entries_left == 0 && repeated.step.output_full_needed.is_none();
-            if closed_by_budget || closed_by_v2_end {
+            let closed_by_page_end = (was_v2 || offset_index.is_some())
+                && page_finished
+                && repeated.step.output_full_needed.is_none();
+            if closed_by_budget || closed_by_page_end {
                 batch.add_rows(total_open);
                 self.row_state = RowState::Closed;
             } else if total_open > 0 {
@@ -1351,8 +734,8 @@ impl ColumnReader {
             } else {
                 self.row_state = RowState::Closed;
             }
-            if entries_left == 0 {
-                self.page = None;
+            if page_finished {
+                self.clear_page();
             }
             if let Some(needed) = repeated.step.output_full_needed {
                 if batch.is_variable_at_offset_limit() && self.row_state == RowState::OpenRead {
@@ -1419,7 +802,7 @@ impl ColumnReader {
             let mut buffers = self.storage.buffers(codecs);
             let step_stop = read_step(page, bytes, plan, &mut buffers, batch, slot_count)?;
             if page.entries_left() == 0 {
-                self.page = None;
+                self.clear_page();
             }
             if let Some(stop) = step_stop {
                 return Ok(stop);
@@ -1460,7 +843,7 @@ impl ColumnReader {
             return Ok(empty_reader_progress(row_count));
         };
         if plan.repeated() {
-            return self.skip_repeated_pages(bytes, codecs, plan, row_count);
+            return self.skip_repeated_pages(bytes, codecs, plan, row_count, None);
         }
         let mut rows = 0_u32;
         // Bounded: every pass skips at least one row, starts a page, or leaves the loop.
@@ -1476,7 +859,7 @@ impl ColumnReader {
             };
             let count = (row_count - rows).min(page.entries_left());
             if count == page.entries_left() {
-                self.page = None;
+                self.clear_page();
             } else {
                 page.skip(count);
             }
@@ -1531,7 +914,7 @@ impl ColumnReader {
             };
             let page_finished = page.entries_left() == 0;
             if page_finished {
-                self.page = None;
+                self.clear_page();
             }
             if skip.hit_budget || (was_v2 && page_finished) {
                 self.row_state = RowState::Closed;
@@ -1549,6 +932,7 @@ impl ColumnReader {
         codecs: &mut Codecs,
         plan: ChunkPlan,
         row_count: u32,
+        mut offset_index: Option<&mut IndexedPages<'_>>,
     ) -> Result<Progress, ReadError> {
         if row_count == 0 {
             return Ok(Progress::stopped_at(Stopped::Done));
@@ -1565,17 +949,27 @@ impl ColumnReader {
                 }
                 continue;
             }
-            if self.page.is_none() {
-                if let Some(stop) = self.next_page(bytes, plan)? {
-                    break stop;
-                }
-                continue;
-            }
             let rows_left = row_count - rows_skipped;
+            if self.page.is_none() {
+                match self.advance_to_page_or_skip(
+                    bytes,
+                    plan,
+                    offset_index.as_deref_mut(),
+                    rows_left,
+                    |_| true,
+                )? {
+                    PageAdvance::Loaded => continue,
+                    PageAdvance::Skipped(rows) => {
+                        rows_skipped += rows;
+                        continue;
+                    }
+                    PageAdvance::Stop(stop) => break stop,
+                }
+            }
             if let Some(v2_rows) = self.page.as_ref().and_then(ActivePage::v2_whole_row_count)
                 && v2_rows <= rows_left
             {
-                self.page = None;
+                self.clear_page();
                 rows_skipped += v2_rows;
                 continue;
             }
@@ -1595,11 +989,13 @@ impl ColumnReader {
                     Ok(res) => res,
                     Err(stop) => break stop,
                 };
+            let page_finished = page.entries_left() == 0;
+            self.record_v1_repeated_rows(skip.row_starts, page_finished)?;
             rows_skipped += skip.row_starts;
-            if page.entries_left() == 0 {
-                self.page = None;
+            if page_finished {
+                self.clear_page();
             }
-            if skip.hit_budget {
+            if skip.hit_budget || (offset_index.is_some() && page_finished) {
                 self.row_state = RowState::Closed;
             } else if !was_v2 && skip.row_starts > 0 {
                 // Reached the end of a V1 page inside a skipped row: defer checking
@@ -1693,7 +1089,7 @@ impl ColumnReader {
     ) -> Result<Option<Stopped>, ReadError> {
         // Bounded: every pass consumes a page header or leaves.
         while self.page.is_none() {
-            if self.entry_count_left == 0 {
+            if self.remaining_entries.is_empty() {
                 return Ok(Some(Stopped::ChunkEnd));
             }
             if let Some(stop) = self.page_begin(bytes, plan)? {
@@ -1718,9 +1114,13 @@ impl ColumnReader {
         let offset = self.position;
         let chunk_size_left = self.chunk_end - self.position;
         if chunk_size_left == 0 {
-            return Err(ReadError::ValuesMissing {
-                left: self.entry_count_left,
-            });
+            return match self.remaining_entries {
+                RemainingEntries::AtMost(_) => {
+                    self.remaining_entries = RemainingEntries::AtMost(0);
+                    Ok(Some(Stopped::ChunkEnd))
+                }
+                RemainingEntries::Exact(left) => Err(ReadError::ValuesMissing { left }),
+            };
         }
         let input = bytes.from(self.position);
         let Some(frame) = page_frame(input, chunk_size_left, &self.limits)
@@ -1769,17 +1169,18 @@ impl ColumnReader {
                 if self.dictionary_codes && !is_dictionary_encoded {
                     return Err(ReadError::page(offset, PageReadError::DictionaryFallback));
                 }
-                if u64::from(entry_count) > self.entry_count_left {
+                let entries_left = self.remaining_entries.count();
+                if u64::from(entry_count) > entries_left {
                     return Err(ReadError::page(
                         offset,
                         PageReadError::ValueCount {
                             found: entry_count,
-                            left: self.entry_count_left,
+                            left: entries_left,
                         },
                     ));
                 }
                 self.seen_data_page = true;
-                self.entry_count_left -= u64::from(entry_count);
+                self.remaining_entries.consume(u64::from(entry_count));
                 if entry_count > 0 {
                     self.page = Some(ActivePage::new(entry_count, v2_row_count, page));
                 }
@@ -1788,136 +1189,6 @@ impl ColumnReader {
         self.position = next_page_offset;
         Ok(None)
     }
-}
-
-/// Decodes up to `block_rows` entries of `page` into `storage.compact_scratch`.
-///
-/// For variable-width (`BYTE_ARRAY`) columns, the staging values slice is capped at
-/// `variable_values_room.min(COMPACT_VARIABLE_BYTES_MAX)` so any decoded rows are
-/// guaranteed to fit when compacted into the caller's `ColumnOutput`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal staging helper borrowing page, storage, codecs, and ancestor metadata"
-)]
-fn stage_compact_block(
-    page: &mut ActivePage,
-    bytes: ChunkBytes<'_>,
-    plan: ChunkPlan,
-    storage: &mut ReaderStorage,
-    codecs: &mut Codecs,
-    ancestors: &[AncestorOutput<'_>],
-    block_rows: u32,
-    variable_values_room: usize,
-) -> Result<Result<Step, Stopped>, ReadError> {
-    let (mut buffers, compact) = storage.buffers_and_compact(codecs);
-    let (values_len, offsets_len) = match plan.values_layout() {
-        ValuesLayout::Fixed { value_size } => (block_rows as usize * value_size as usize, 0),
-        ValuesLayout::Bitmap => ((block_rows as usize).div_ceil(8), 0),
-        ValuesLayout::Variable => (variable_values_room, (block_rows as usize + 1) * 4),
-    };
-    if compact.values.len() < values_len {
-        compact.values.resize(values_len, 0);
-    }
-    if compact.offsets.len() < offsets_len {
-        compact.offsets.resize(offsets_len, 0);
-    }
-    let offsets = if offsets_len > 0 {
-        compact.offsets[..4].copy_from_slice(&0_i32.to_le_bytes());
-        &mut compact.offsets[4..offsets_len]
-    } else {
-        &mut [][..]
-    };
-    let values_target = ValuesTarget {
-        values: &mut compact.values[..values_len],
-        offsets,
-        bit_offset: 0,
-        base_offset: 0,
-        slot_count: block_rows,
-    };
-    let leaf = plan.leaf_nullable().then_some(&mut compact.validity[..]);
-    if ancestors.is_empty() {
-        let target = StepTarget {
-            levels: LevelsTarget {
-                leaf,
-                ancestors: &mut [],
-            },
-            values: values_target,
-        };
-        return page.read(bytes, plan, &mut buffers, target);
-    }
-    let anc_bytes = ancestors.len() * COMPACT_BITMAP_BYTES;
-    if compact.ancestor_bitmaps.len() < anc_bytes {
-        compact.ancestor_bitmaps.resize(anc_bytes, 0);
-    }
-    let (anc_chunks, _) = compact
-        .ancestor_bitmaps
-        .as_chunks_mut::<COMPACT_BITMAP_BYTES>();
-    if ancestors.len() <= 8 {
-        let mut staging: [AncestorOutput<'_>; 8] = std::array::from_fn(|_| AncestorOutput {
-            buffer: &mut [][..],
-            kind: AncestorKind::InvalidOffsets { threshold: 0 },
-            state: AncestorState::default(),
-        });
-        for ((dst, src), buf) in staging.iter_mut().zip(ancestors).zip(anc_chunks.iter_mut()) {
-            dst.buffer = buf.as_mut_slice();
-            dst.kind = src.kind;
-            dst.state = AncestorState::default();
-        }
-        let target = StepTarget {
-            levels: LevelsTarget {
-                leaf,
-                ancestors: &mut staging[..ancestors.len()],
-            },
-            values: values_target,
-        };
-        page.read(bytes, plan, &mut buffers, target)
-    } else {
-        let mut staging: Vec<AncestorOutput<'_>> = ancestors
-            .iter()
-            .zip(anc_chunks.iter_mut())
-            .map(|(src, buf)| AncestorOutput {
-                buffer: buf.as_mut_slice(),
-                kind: src.kind,
-                state: AncestorState::default(),
-            })
-            .collect();
-        let target = StepTarget {
-            levels: LevelsTarget {
-                leaf,
-                ancestors: &mut staging,
-            },
-            values: values_target,
-        };
-        page.read(bytes, plan, &mut buffers, target)
-    }
-}
-
-/// Compacts `staged_rows` rows from `compact` into `batch` according to `selection`
-/// starting at `consumed`.
-#[inline]
-fn compact_staged_into_batch(
-    compact: &CompactScratch,
-    plan: ChunkPlan,
-    selection: RowSelection<'_>,
-    consumed: u32,
-    staged_rows: u32,
-    batch: &mut BatchTarget<'_, '_>,
-) {
-    let src_offsets = if matches!(plan.values_layout(), ValuesLayout::Variable) {
-        &compact.offsets[..(staged_rows as usize + 1) * 4]
-    } else {
-        &[]
-    };
-    batch.compact_block(
-        &compact.values,
-        src_offsets,
-        &compact.validity,
-        &compact.ancestor_bitmaps,
-        COMPACT_BITMAP_BYTES,
-        selection.bytes(),
-        selection.bit_offset() + consumed,
-        staged_rows,
-    );
 }
 
 /// Reads `slot_count` entries of `page` into the next slots of `batch`: the one step of
@@ -2092,8 +1363,10 @@ mod tests {
     ) -> ColumnReader {
         ColumnReader {
             position: 0,
+            chunk_start: 0,
             chunk_end: chunk_len as u64,
-            entry_count_left: value_count,
+            chunk_value_count: value_count,
+            remaining_entries: RemainingEntries::Exact(value_count),
             chunk: Some(ChunkPlan {
                 stored_form: StoredForm::Fixed(ValueWidth::new(4).unwrap()),
                 values_decode: ValuesDecode::Fixed(ValueWidth::new(4).unwrap()),
@@ -2112,6 +1385,7 @@ mod tests {
             limits: Limits::new(),
             dict_state: DictionaryState::None,
             page: None,
+            v1_row_check: None,
             storage: ReaderStorage::default(),
         }
     }

@@ -14,9 +14,10 @@ use std::sync::Arc;
 use parkay::Limits;
 use parkay::column::{
     AncestorOutput, AncestorState, ChunkBytes, Codecs, ColumnOutput, ColumnReader, OutputBuffer,
-    OutputState, ReadOptions, RowSelection, Stopped, ValuesLayout,
+    OutputState, ReadError, ReadOptions, RowSelection, Stopped, ValuesLayout,
 };
 use parkay::metadata::{Node, Repetition};
+use parkay::pruning::OffsetIndex;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
@@ -24,8 +25,9 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 
 use super::support::{
-    OpenedFile, ParquetScalar, ancestor_at, bit_at, chunk_at, chunk_of, configs, leaf_of,
-    open_file, properties, sequence, with_nulls, write_file,
+    OpenedFile, ParquetScalar, ancestor_at, bit_at, chunk_at, chunk_of, configs,
+    encode_synthetic_offset_index, extract_offset_index, leaf_of, open_file, parquet_testing_file,
+    poison_skipped_pages, properties, sequence, with_nulls, write_file,
 };
 
 // ---------------------------------------------------------------------------
@@ -3128,4 +3130,987 @@ fn selection_repeated_v2_whole_page_skip_never_fetches_or_decompresses_body() {
     assert_eq!(progress.rows_consumed(), 16);
     assert_eq!(progress.rows_written(), 0);
     assert_eq!(progress.stopped(), None);
+}
+
+// ---------------------------------------------------------------------------
+// OffsetIndex page-skipping (`read_selected_indexed`) tests
+// ---------------------------------------------------------------------------
+
+/// Reads a single non-repeated `(row_group, column)` unfiltered into [`ReadResult`].
+fn read_unfiltered_at(
+    file: &[u8],
+    opened: &OpenedFile,
+    row_group: u32,
+    column: u32,
+    options: ReadOptions,
+) -> ReadResult {
+    let chunk = chunk_at(opened, row_group, column).unwrap();
+    let total_rows = u32::try_from(chunk.value_count()).unwrap();
+    let thresholds = optional_ancestor_thresholds(opened, &chunk);
+    let nullable = chunk.definition_level_max() > 0;
+    let layout = chunk.values_layout();
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), options);
+
+    let mut values = match layout {
+        ValuesLayout::Fixed { value_size } => vec![0_u8; total_rows as usize * value_size as usize],
+        ValuesLayout::Bitmap => vec![0_u8; (total_rows as usize).div_ceil(8)],
+        ValuesLayout::Variable => vec![0_u8; 8 * 1024 * 1024],
+        _ => panic!("unknown layout"),
+    };
+    let mut offsets = if matches!(layout, ValuesLayout::Variable) {
+        vec![0_u8; (total_rows as usize + 1) * 4]
+    } else {
+        Vec::new()
+    };
+    let mut validity = nullable.then(|| vec![0_u8; (total_rows as usize).div_ceil(8)]);
+    let mut anc_bufs: Vec<Vec<u8>> = thresholds
+        .iter()
+        .map(|_| vec![0_u8; (total_rows as usize).div_ceil(8)])
+        .collect();
+
+    let (null_count, anc_nulls) = {
+        let leaf = leaf_of(opened, &chunk);
+        let mut anc_outputs = Vec::with_capacity(anc_bufs.len());
+        for (buf, &threshold) in anc_bufs.iter_mut().zip(thresholds.iter()) {
+            anc_outputs.push(AncestorOutput::validity(
+                ancestor_at(leaf, threshold),
+                buf.as_mut_slice(),
+            ));
+        }
+        let mut output = ColumnOutput::new(&mut values).with_ancestors(&mut anc_outputs);
+        if !offsets.is_empty() {
+            output = output.with_offsets(&mut offsets);
+        }
+        if let Some(ref mut v) = validity {
+            output = output.with_validity(v);
+        }
+
+        let progress = reader
+            .read(
+                ChunkBytes::new(file, 0),
+                &mut codecs,
+                &mut output,
+                total_rows,
+            )
+            .unwrap();
+        assert_eq!(progress.row_count(), total_rows);
+        assert_eq!(progress.stopped(), Stopped::Done);
+        let anc_nulls: Vec<u32> = output
+            .ancestors()
+            .iter()
+            .map(AncestorOutput::null_count)
+            .collect();
+        (progress.null_count(), anc_nulls)
+    };
+    if matches!(layout, ValuesLayout::Variable) {
+        let end = usize::try_from(i32::from_le_bytes(
+            offsets[total_rows as usize * 4..(total_rows as usize + 1) * 4]
+                .try_into()
+                .unwrap(),
+        ))
+        .unwrap();
+        values.truncate(end);
+    }
+    let ancestors: Vec<(Vec<u8>, u32)> = anc_bufs.into_iter().zip(anc_nulls).collect();
+    ReadResult {
+        layout,
+        row_count: total_rows,
+        values,
+        offsets,
+        validity,
+        null_count,
+        ancestors,
+    }
+}
+
+/// Runs `ColumnReader::read_selected_indexed` on `(row_group, column)` with optional
+/// small output-buffer cap (to exercise `OutputFull` pause/resume across indexed skips).
+#[expect(clippy::too_many_arguments, reason = "test driver helper")]
+fn read_selected_indexed_driver(
+    file: &[u8],
+    opened: &OpenedFile,
+    row_group: u32,
+    column: u32,
+    offset_index: &OffsetIndex,
+    rg_rows: u64,
+    selection: RowSelection<'_>,
+    options: ReadOptions,
+    max_batch_rows: Option<u32>,
+) -> ReadResult {
+    let chunk = chunk_at(opened, row_group, column).unwrap();
+    let thresholds = optional_ancestor_thresholds(opened, &chunk);
+    let nullable = chunk.definition_level_max() > 0;
+    let layout = chunk.values_layout();
+    let total_selected = selection.selected_count();
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), options);
+
+    let mut acc = BatchAccumulator::new(layout, nullable, thresholds.len(), total_selected);
+    let cap_rows = max_batch_rows
+        .unwrap_or_else(|| total_selected.max(1))
+        .max(1);
+    let mut values = match layout {
+        ValuesLayout::Fixed { value_size } => vec![0_u8; cap_rows as usize * value_size as usize],
+        ValuesLayout::Bitmap => vec![0_u8; (cap_rows as usize).div_ceil(8)],
+        ValuesLayout::Variable => vec![0_u8; 4 * 1024 * 1024],
+        _ => panic!("unknown layout"),
+    };
+    let mut offsets = if matches!(layout, ValuesLayout::Variable) {
+        vec![0_u8; (cap_rows as usize + 1) * 4]
+    } else {
+        Vec::new()
+    };
+    let mut validity = nullable.then(|| vec![0_u8; (cap_rows as usize).div_ceil(8)]);
+    let mut anc_bufs: Vec<Vec<u8>> = thresholds
+        .iter()
+        .map(|_| vec![0_u8; (cap_rows as usize).div_ceil(8)])
+        .collect();
+
+    let mut consumed = 0_u32;
+    let total = selection.row_count();
+    while consumed < total {
+        let rem = selection.slice(consumed, total - consumed).unwrap();
+        let (progress, values_size, anc_nulls) = {
+            let leaf = leaf_of(opened, &chunk);
+            let mut anc_outputs = Vec::with_capacity(anc_bufs.len());
+            for (buf, &threshold) in anc_bufs.iter_mut().zip(thresholds.iter()) {
+                anc_outputs.push(AncestorOutput::validity(
+                    ancestor_at(leaf, threshold),
+                    buf.as_mut_slice(),
+                ));
+            }
+            let mut output = ColumnOutput::new(&mut values).with_ancestors(&mut anc_outputs);
+            if !offsets.is_empty() {
+                output = output.with_offsets(&mut offsets);
+            }
+            if let Some(ref mut v) = validity {
+                output = output.with_validity(v);
+            }
+
+            let progress = reader
+                .read_selected_indexed(
+                    ChunkBytes::new(file, 0),
+                    &mut codecs,
+                    offset_index,
+                    rg_rows,
+                    rem,
+                    &mut output,
+                )
+                .unwrap();
+            let values_size = output.state().values_size() as usize;
+            let anc_nulls: Vec<u32> = output
+                .ancestors()
+                .iter()
+                .map(AncestorOutput::null_count)
+                .collect();
+            (progress, values_size, anc_nulls)
+        };
+        acc.append(
+            progress.rows_written(),
+            progress.null_count(),
+            &values,
+            values_size,
+            &offsets,
+            validity.as_deref(),
+            &anc_bufs,
+            &anc_nulls,
+        );
+        consumed += progress.rows_consumed();
+        match progress.stopped() {
+            None => break,
+            Some(Stopped::OutputFull { .. }) => {
+                assert!(progress.rows_consumed() > 0 || progress.rows_written() > 0);
+            }
+            Some(other) => panic!("unexpected stop: {other:?}"),
+        }
+    }
+    assert_eq!(consumed, total);
+    acc.finish(total_selected)
+}
+
+/// Builds a selection mask over `rg_rows` that zeros out every page where
+/// `page_idx % 3 != 1`, and uses varied selection patterns (alternating, full, sparse)
+/// inside kept pages.
+fn mask_skipping_indexed_pages(offset_index: &OffsetIndex, rg_rows: u64) -> Vec<u8> {
+    let mut mask = vec![0_u8; (rg_rows as usize).div_ceil(8)];
+    for page_idx in 0..offset_index.page_count() {
+        if page_idx % 3 != 1 {
+            continue;
+        }
+        let range = offset_index.page_row_range(page_idx, rg_rows).unwrap();
+        for (local, row) in (range.start as usize..range.end as usize).enumerate() {
+            let keep = match (page_idx / 3) % 3 {
+                0 => local % 2 == 0,
+                1 => true,
+                _ => local == 0 || local % 7 == 3,
+            };
+            if keep {
+                mask[row >> 3] |= 1_u8 << (row & 7);
+            }
+        }
+    }
+    mask
+}
+
+#[test]
+fn selection_indexed_parquet_testing_fixtures_with_sparse_buffer_proof() {
+    const FIXTURES: &[&str] = &[
+        "alltypes_tiny_pages.parquet",
+        "alltypes_tiny_pages_plain.parquet",
+        "int32_with_null_pages.parquet",
+        "data_index_bloom_encoding_with_length.parquet",
+    ];
+    let mut columns_tested = 0_u32;
+    let mut total_pages_poisoned = 0_u32;
+
+    for &fixture in FIXTURES {
+        let file = parquet_testing_file(fixture);
+        let opened = open_file(&file);
+        for rg in 0..opened.metadata.row_group_count() {
+            for col in 0..opened.schema.column_count() {
+                let Ok(chunk) = chunk_at(&opened, rg, col) else {
+                    continue;
+                };
+                if chunk.repetition_level_max() > 0 {
+                    continue;
+                }
+                let Some((offset_index, rg_rows)) = extract_offset_index(&file, &opened, rg, col)
+                else {
+                    continue;
+                };
+                if offset_index.page_count() < 2 {
+                    continue;
+                }
+                let total_rows = u32::try_from(rg_rows).unwrap();
+                let raw = read_unfiltered_at(&file, &opened, rg, col, ReadOptions::new());
+
+                // 1. Page-skipping selection with every skipped page's header AND body
+                //    overwritten with 0xFF garbage.
+                let mask = mask_skipping_indexed_pages(&offset_index, rg_rows);
+                let (poisoned, skipped_pages) =
+                    poison_skipped_pages(&file, &offset_index, rg_rows, &mask);
+                assert!(
+                    skipped_pages > 0,
+                    "{fixture} rg={rg} col={col}: expected skipped pages"
+                );
+                total_pages_poisoned += skipped_pages;
+
+                let sel = RowSelection::new(&mask, total_rows).unwrap();
+                let expected = filter_in_memory(&raw, sel);
+                let actual = read_selected_indexed_driver(
+                    &poisoned,
+                    &opened,
+                    rg,
+                    col,
+                    &offset_index,
+                    rg_rows,
+                    sel,
+                    ReadOptions::new(),
+                    None,
+                );
+                assert_results_equal(&expected, &actual, &format!("{fixture} rg={rg} col={col}"));
+
+                // 2. All-zero selection: poison EVERY byte of the entire column chunk
+                //    (including any leading dictionary page!) and verify 0 rows written.
+                let mut all_poisoned = file.clone();
+                let chunk_range = chunk.byte_range();
+                all_poisoned[chunk_range.start as usize..chunk_range.end as usize].fill(0xFF);
+                let zeros = mask_all_zeros(total_rows);
+                let zero_sel = RowSelection::new(&zeros, total_rows).unwrap();
+                let zero_expected = filter_in_memory(&raw, zero_sel);
+                let zero_actual = read_selected_indexed_driver(
+                    &all_poisoned,
+                    &opened,
+                    rg,
+                    col,
+                    &offset_index,
+                    rg_rows,
+                    zero_sel,
+                    ReadOptions::new(),
+                    None,
+                );
+                assert_results_equal(
+                    &zero_expected,
+                    &zero_actual,
+                    &format!("{fixture} rg={rg} col={col} all-zero"),
+                );
+
+                columns_tested += 1;
+            }
+        }
+    }
+    assert!(
+        columns_tested >= 10,
+        "expected >=10 indexed columns, got {columns_tested}"
+    );
+    assert!(
+        total_pages_poisoned >= 20,
+        "expected >=20 poisoned pages, got {total_pages_poisoned}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test covering V1/V2 flat, dict, struct, and repeated sparse-buffer proofs"
+)]
+fn selection_indexed_arrow_rs_flat_dict_struct_and_repeated_with_sparse_buffer_proof() {
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        let ver_label = format!("{version:?}");
+
+        // 1. Multi-page flat INT32 (Snappy) + OutputFull pause/resume across poisoned pages.
+        {
+            let rows = with_nulls(
+                sequence(600, 11)
+                    .map(|i| (i as i32).wrapping_mul(7) - 200)
+                    .collect(),
+                20,
+                12,
+            );
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(Compression::SNAPPY)
+                .set_dictionary_enabled(false)
+                .set_write_batch_size(50)
+                .set_data_page_row_count_limit(100);
+            let file = write_file("optional int32 x", &[rows], props);
+            let opened = open_file(&file);
+            let (oi, rg_rows) = extract_offset_index(&file, &opened, 0, 0).unwrap();
+            assert!(oi.page_count() >= 5, "{ver_label} flat: expected >=5 pages");
+
+            let mask = mask_skipping_indexed_pages(&oi, rg_rows);
+            let (poisoned, skipped) = poison_skipped_pages(&file, &oi, rg_rows, &mask);
+            assert!(skipped >= 3);
+            let sel = RowSelection::new(&mask, rg_rows as u32).unwrap();
+            let raw = read_unfiltered_at(&file, &opened, 0, 0, ReadOptions::new());
+            let expected = filter_in_memory(&raw, sel);
+            let actual = read_selected_indexed_driver(
+                &poisoned,
+                &opened,
+                0,
+                0,
+                &oi,
+                rg_rows,
+                sel,
+                ReadOptions::new(),
+                Some(37),
+            );
+            assert_results_equal(&expected, &actual, &format!("{ver_label} flat"));
+        }
+
+        // 2. Multi-page dictionary-encoded BYTE_ARRAY with dictionary page BEFORE locations[0].
+        {
+            let dict_strings = low_card_strings(42);
+            let rows: Vec<Option<ByteArray>> = with_nulls(dict_strings[..600].to_vec(), 15, 43);
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(Compression::ZSTD(ZstdLevel::default()))
+                .set_dictionary_enabled(true)
+                .set_write_batch_size(50)
+                .set_data_page_row_count_limit(100);
+            let file = write_file("optional binary s (UTF8)", &[rows], props);
+            let opened = open_file(&file);
+            let chunk = chunk_at(&opened, 0, 0).unwrap();
+            let (oi, rg_rows) = extract_offset_index(&file, &opened, 0, 0).unwrap();
+            assert!(oi.page_count() >= 5, "{ver_label} dict: expected >=5 pages");
+            assert!(
+                oi.locations()[0].offset() > chunk.byte_range().start,
+                "{ver_label} dict: expected dictionary page before locations[0]"
+            );
+
+            // Page 0 is skipped & poisoned; Page 1 is selected and MUST still load the dictionary!
+            let mask = mask_skipping_indexed_pages(&oi, rg_rows);
+            let (poisoned, skipped) = poison_skipped_pages(&file, &oi, rg_rows, &mask);
+            assert!(skipped >= 3);
+            let sel = RowSelection::new(&mask, rg_rows as u32).unwrap();
+            let raw = read_unfiltered_at(&file, &opened, 0, 0, ReadOptions::new());
+            let expected = filter_in_memory(&raw, sel);
+            let actual = read_selected_indexed_driver(
+                &poisoned,
+                &opened,
+                0,
+                0,
+                &oi,
+                rg_rows,
+                sel,
+                ReadOptions::new(),
+                None,
+            );
+            assert_results_equal(&expected, &actual, &format!("{ver_label} dict"));
+
+            // All-zero selection poisons even the dictionary page.
+            let mut all_poisoned = file;
+            let range = chunk.byte_range();
+            all_poisoned[range.start as usize..range.end as usize].fill(0xFF);
+            let zeros = mask_all_zeros(rg_rows as u32);
+            let zero_sel = RowSelection::new(&zeros, rg_rows as u32).unwrap();
+            let zero_expected = filter_in_memory(&raw, zero_sel);
+            let zero_actual = read_selected_indexed_driver(
+                &all_poisoned,
+                &opened,
+                0,
+                0,
+                &oi,
+                rg_rows,
+                zero_sel,
+                ReadOptions::new(),
+                None,
+            );
+            assert_results_equal(
+                &zero_expected,
+                &zero_actual,
+                &format!("{ver_label} dict zero"),
+            );
+        }
+
+        // 3. Multi-page optional struct with ancestor validity bitmap.
+        {
+            let defs = mixed_def_levels(600, 2, 77);
+            let non_null_count = i32::try_from(defs.iter().filter(|&&d| d == 2).count()).unwrap();
+            let vals: Vec<i32> = (0..non_null_count).map(|i| i * 3 - 50).collect();
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(Compression::SNAPPY)
+                .set_dictionary_enabled(false)
+                .set_write_batch_size(50)
+                .set_data_page_row_count_limit(100);
+            let file = write_nested_column(1, "optional int32 leaf", &vals, &defs, props);
+            let opened = open_file(&file);
+            let (oi, rg_rows) = extract_offset_index(&file, &opened, 0, 0).unwrap();
+            assert!(oi.page_count() >= 5);
+            let mask = mask_skipping_indexed_pages(&oi, rg_rows);
+            let (poisoned, skipped) = poison_skipped_pages(&file, &oi, rg_rows, &mask);
+            assert!(skipped >= 3);
+            let sel = RowSelection::new(&mask, rg_rows as u32).unwrap();
+            let raw = read_unfiltered_at(&file, &opened, 0, 0, ReadOptions::new());
+            let expected = filter_in_memory(&raw, sel);
+            let actual = read_selected_indexed_driver(
+                &poisoned,
+                &opened,
+                0,
+                0,
+                &oi,
+                rg_rows,
+                sel,
+                ReadOptions::new(),
+                None,
+            );
+            assert_results_equal(&expected, &actual, &format!("{ver_label} struct"));
+        }
+
+        // 4. Multi-page repeated `List<Int32>` (V1 & V2) with poisoned skipped pages.
+        {
+            let schema =
+                "optional group items (LIST) { repeated group list { optional int32 element; } }";
+            let mut reps = Vec::new();
+            let mut defs = Vec::new();
+            let mut vals = Vec::new();
+            for row in 0..300_i32 {
+                match row % 5 {
+                    0 => {
+                        reps.push(0);
+                        defs.push(0); // null list
+                    }
+                    1 => {
+                        reps.push(0);
+                        defs.push(1); // empty list
+                    }
+                    _ => {
+                        let len = (row % 4) + 1;
+                        for i in 0..len {
+                            reps.push(i16::from(i != 0));
+                            if (row + i) % 7 == 0 {
+                                defs.push(2); // null element
+                            } else {
+                                defs.push(3);
+                                vals.push(row * 100 + i);
+                            }
+                        }
+                    }
+                }
+            }
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(Compression::SNAPPY)
+                .set_dictionary_enabled(false)
+                .set_write_batch_size(25)
+                .set_data_page_row_count_limit(50);
+            let file = write_repeated_file(schema, &vals, &defs, &reps, props);
+            let opened = open_file(&file);
+            let chunk = chunk_at(&opened, 0, 0).unwrap();
+            let (oi, rg_rows) = extract_offset_index(&file, &opened, 0, 0).unwrap();
+            assert!(
+                oi.page_count() >= 4,
+                "{ver_label} repeated: expected >=4 pages"
+            );
+
+            let mask = mask_skipping_indexed_pages(&oi, rg_rows);
+            let (poisoned, skipped) = poison_skipped_pages(&file, &oi, rg_rows, &mask);
+            assert!(skipped >= 2);
+            let sel = RowSelection::new(&mask, rg_rows as u32).unwrap();
+
+            let raw = read_repeated_unfiltered(&file, 0, ReadOptions::new());
+            let expected = filter_repeated_in_memory(&raw, sel);
+
+            // Read with `read_selected_indexed` directly on the poisoned buffer.
+            let leaf = leaf_of(&opened, &chunk);
+            let anc_specs = collect_repeated_ancestors(leaf);
+            let total_selected = sel.selected_count();
+            let mut reader = ColumnReader::new();
+            let mut codecs = Codecs::new();
+            reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+
+            let max_slots = raw.slot_count.max(1) as usize;
+            let mut val_buf = vec![0_u8; max_slots * 4];
+            let mut val_valid = vec![0_u8; max_slots.div_ceil(8)];
+            let mut anc_bufs: Vec<Vec<u8>> = anc_specs
+                .iter()
+                .map(|(_, meta)| {
+                    if meta.is_offsets {
+                        vec![0_u8; (total_selected as usize + 1) * 4]
+                    } else {
+                        vec![0_u8; (total_selected as usize).div_ceil(8)]
+                    }
+                })
+                .collect();
+
+            let (rows_written, slots_written, null_count, anc_nulls) = {
+                let mut anc_outputs: Vec<AncestorOutput<'_>> = anc_specs
+                    .iter()
+                    .zip(anc_bufs.iter_mut())
+                    .map(|((node, meta), buf)| {
+                        if meta.is_offsets {
+                            AncestorOutput::offsets(*node, buf.as_mut_slice())
+                        } else {
+                            AncestorOutput::validity(*node, buf.as_mut_slice())
+                        }
+                    })
+                    .collect();
+                let mut output = ColumnOutput::new(&mut val_buf)
+                    .with_validity(&mut val_valid)
+                    .with_ancestors(&mut anc_outputs);
+                let progress = reader
+                    .read_selected_indexed(
+                        ChunkBytes::new(&poisoned, 0),
+                        &mut codecs,
+                        &oi,
+                        rg_rows,
+                        sel,
+                        &mut output,
+                    )
+                    .unwrap();
+                assert_eq!(progress.rows_consumed(), rg_rows as u32);
+                assert_eq!(progress.rows_written(), total_selected);
+                assert_eq!(progress.stopped(), None);
+                let state = output.state();
+                let anc_nulls: Vec<u32> = output
+                    .ancestors()
+                    .iter()
+                    .map(AncestorOutput::null_count)
+                    .collect();
+                (
+                    progress.rows_written(),
+                    state.slot_count(),
+                    progress.null_count(),
+                    anc_nulls,
+                )
+            };
+            val_buf.truncate(slots_written as usize * 4);
+            val_valid.truncate((slots_written as usize).div_ceil(8));
+            let actual = RepeatedReadResult {
+                layout: chunk.values_layout(),
+                row_count: rows_written,
+                slot_count: slots_written,
+                values: val_buf,
+                offsets: Vec::new(),
+                validity: Some(val_valid),
+                null_count,
+                ancestors: anc_specs
+                    .into_iter()
+                    .zip(anc_bufs)
+                    .zip(anc_nulls)
+                    .map(|(((_, meta), buf), nulls)| {
+                        if meta.is_offsets {
+                            RepeatedAncestorResult {
+                                is_offsets: true,
+                                indexed_depth: meta.indexed_depth,
+                                slot_count: rows_written,
+                                null_count: 0,
+                                validity: Vec::new(),
+                                offsets: decode_i32_offsets(&buf, rows_written),
+                            }
+                        } else {
+                            RepeatedAncestorResult {
+                                is_offsets: false,
+                                indexed_depth: meta.indexed_depth,
+                                slot_count: rows_written,
+                                null_count: nulls,
+                                validity: buf,
+                                offsets: Vec::new(),
+                            }
+                        }
+                    })
+                    .collect(),
+            };
+            assert_repeated_results_equal(&expected, &actual, &format!("{ver_label} repeated"));
+        }
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test covering all untrusted OffsetIndex rejection paths"
+)]
+fn selection_indexed_rejects_untrusted_offset_index() {
+    // Build a 2-page non-repeated file (200 rows, 100 rows/page).
+    let rows: Vec<i32> = (0..200).collect();
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_write_batch_size(50)
+        .set_data_page_row_count_limit(100);
+    let file = write_file("required int32 x", &[rows], props);
+    let opened = open_file(&file);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    let (real_oi, rg_rows) = extract_offset_index(&file, &opened, 0, 0).unwrap();
+    assert_eq!(real_oi.page_count(), 2);
+    let range = chunk.byte_range();
+
+    let ones = mask_all_ones(rg_rows as u32);
+    let sel = RowSelection::new(&ones, rg_rows as u32).unwrap();
+    let mut vals = vec![0_u8; rg_rows as usize * 4];
+    let mut codecs = Codecs::new();
+    let mut reader = ColumnReader::new();
+
+    // 1. PageLocation offset before chunk_start -> OffsetIndexOutOfChunk.
+    let mut before_oi = OffsetIndex::new();
+    let raw_before = encode_synthetic_offset_index(&[(
+        range.start - 1,
+        real_oi.locations()[0].compressed_size(),
+        0,
+    )]);
+    before_oi
+        .decode(&raw_before, rg_rows, &Limits::new())
+        .unwrap();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let mut before_out = ColumnOutput::new(&mut vals);
+    let before_err = reader
+        .read_selected_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &before_oi,
+            rg_rows,
+            sel,
+            &mut before_out,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(before_err, ReadError::OffsetIndexOutOfChunk { page: 0, .. }),
+        "expected OffsetIndexOutOfChunk, got {before_err:?}"
+    );
+
+    // 2. PageLocation end past chunk_end -> OffsetIndexOutOfChunk.
+    let mut past_oi = OffsetIndex::new();
+    let loc0 = real_oi.locations()[0];
+    let raw_past = encode_synthetic_offset_index(&[(
+        loc0.offset(),
+        u32::try_from(range.end - loc0.offset() + 1).unwrap(),
+        0,
+    )]);
+    past_oi.decode(&raw_past, rg_rows, &Limits::new()).unwrap();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let mut past_out = ColumnOutput::new(&mut vals);
+    let past_err = reader
+        .read_selected_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &past_oi,
+            rg_rows,
+            sel,
+            &mut past_out,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(past_err, ReadError::OffsetIndexOutOfChunk { page: 0, .. }),
+        "expected OffsetIndexOutOfChunk, got {past_err:?}"
+    );
+
+    // 3. Lying OffsetIndex: page 0 claims 90 rows instead of 100 -> OffsetIndexMismatch.
+    let loc1 = real_oi.locations()[1];
+    let mut lying_oi = OffsetIndex::new();
+    let raw_lying = encode_synthetic_offset_index(&[
+        (loc0.offset(), loc0.compressed_size(), 0),
+        (loc1.offset(), loc1.compressed_size(), 90),
+    ]);
+    lying_oi
+        .decode(&raw_lying, rg_rows, &Limits::new())
+        .unwrap();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let mut lying_out = ColumnOutput::new(&mut vals);
+    let lying_err = reader
+        .read_selected_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &lying_oi,
+            rg_rows,
+            sel,
+            &mut lying_out,
+        )
+        .unwrap_err();
+    assert_eq!(
+        lying_err,
+        ReadError::OffsetIndexMismatch {
+            page: 0,
+            expected_rows: 90,
+            found_rows: 100,
+        }
+    );
+
+    // 4. Empty OffsetIndex for non-empty row group -> OffsetIndexMismatch.
+    let mut empty_oi = OffsetIndex::new();
+    let raw_empty = encode_synthetic_offset_index(&[]);
+    empty_oi.decode(&raw_empty, 0, &Limits::new()).unwrap();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let mut empty_out = ColumnOutput::new(&mut vals);
+    let empty_err = reader
+        .read_selected_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &empty_oi,
+            rg_rows,
+            sel,
+            &mut empty_out,
+        )
+        .unwrap_err();
+    assert_eq!(
+        empty_err,
+        ReadError::OffsetIndexMismatch {
+            page: 0,
+            expected_rows: rg_rows,
+            found_rows: 0,
+        }
+    );
+
+    // 5. Lying OffsetIndex on repeated V1 & V2 List<Int32> -> OffsetIndexMismatch.
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        let schema =
+            "optional group items (LIST) { repeated group list { optional int32 element; } }";
+        let mut reps = Vec::new();
+        let mut defs = Vec::new();
+        let mut list_vals = Vec::new();
+        for row in 0..100_i32 {
+            for i in 0..2_i32 {
+                reps.push(i16::from(i != 0));
+                defs.push(3);
+                list_vals.push(row * 10 + i);
+            }
+        }
+        let rep_props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_write_batch_size(25)
+            .set_data_page_row_count_limit(50);
+        let rep_file = write_repeated_file(schema, &list_vals, &defs, &reps, rep_props);
+        let rep_opened = open_file(&rep_file);
+        let rep_chunk = chunk_at(&rep_opened, 0, 0).unwrap();
+        let (rep_oi, rep_rg_rows) = extract_offset_index(&rep_file, &rep_opened, 0, 0).unwrap();
+        assert_eq!(rep_oi.page_count(), 2);
+        let r0 = rep_oi.locations()[0];
+        let r1 = rep_oi.locations()[1];
+        let mut lying_rep = OffsetIndex::new();
+        let raw_lying_rep = encode_synthetic_offset_index(&[
+            (r0.offset(), r0.compressed_size(), 0),
+            (r1.offset(), r1.compressed_size(), 40),
+        ]);
+        lying_rep
+            .decode(&raw_lying_rep, rep_rg_rows, &Limits::new())
+            .unwrap();
+
+        let rep_ones = mask_all_ones(rep_rg_rows as u32);
+        let rep_sel = RowSelection::new(&rep_ones, rep_rg_rows as u32).unwrap();
+        let mut rep_vals = vec![0_u8; 200 * 4];
+        let mut rep_valid = vec![0_u8; 200_usize.div_ceil(8)];
+        let mut rep_out = ColumnOutput::new(&mut rep_vals).with_validity(&mut rep_valid);
+        reader.begin(&rep_chunk, &Limits::new(), ReadOptions::new());
+        let rep_err = reader
+            .read_selected_indexed(
+                ChunkBytes::new(&rep_file, 0),
+                &mut codecs,
+                &lying_rep,
+                rep_rg_rows,
+                rep_sel,
+                &mut rep_out,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(rep_err, ReadError::OffsetIndexMismatch { page: 0, .. }),
+            "{version:?}: expected OffsetIndexMismatch, got {rep_err:?}"
+        );
+    }
+}
+
+#[test]
+fn read_selected_indexed_rejects_mismatched_row_group_row_count_on_all_zero_flat_chunk() {
+    let rows: Vec<i32> = (0..200).collect();
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_write_batch_size(50)
+        .set_data_page_row_count_limit(100);
+    let file = write_file("required int32 x", &[rows], props);
+    let opened = open_file(&file);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    let (real_oi, rg_rows) = extract_offset_index(&file, &opened, 0, 0).unwrap();
+    assert_eq!(rg_rows, 200);
+    assert_eq!(chunk.value_count(), 200);
+
+    // Passing `row_group_row_count < chunk.value_count()` on an all-zero flat selection
+    // must still be rejected up front with `OffsetIndexMismatch`.
+    let bad_rg_rows = 150_u64;
+    let zeros = mask_all_zeros(bad_rg_rows as u32);
+    let sel = RowSelection::new(&zeros, bad_rg_rows as u32).unwrap();
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    let mut vals = vec![0_u8; 4];
+    let mut out = ColumnOutput::new(&mut vals);
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let err = reader
+        .read_selected_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &real_oi,
+            bad_rg_rows,
+            sel,
+            &mut out,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ReadError::OffsetIndexMismatch {
+            page: 0,
+            expected_rows: bad_rg_rows,
+            found_rows: chunk.value_count(),
+        }
+    );
+}
+
+#[test]
+fn read_selected_indexed_v1_repeated_lying_index_catches_mismatch_across_mid_page_pause() {
+    let schema = "optional group items (LIST) { repeated group list { optional int32 element; } }";
+    let mut reps = Vec::new();
+    let mut defs = Vec::new();
+    let mut list_vals = Vec::new();
+    for row in 0..100_i32 {
+        for i in 0..2_i32 {
+            reps.push(i16::from(i != 0));
+            defs.push(3);
+            list_vals.push(row * 10 + i);
+        }
+    }
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_1_0)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_write_batch_size(25)
+        .set_data_page_row_count_limit(50);
+    let file = write_repeated_file(schema, &list_vals, &defs, &reps, props);
+    let opened = open_file(&file);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    let (real_oi, rg_rows) = extract_offset_index(&file, &opened, 0, 0).unwrap();
+    assert_eq!(real_oi.page_count(), 2);
+    let r0 = real_oi.locations()[0];
+    let r1 = real_oi.locations()[1];
+
+    // Page 0 actually has 50 rows, but the lying OffsetIndex claims 40 rows.
+    let mut lying_oi = OffsetIndex::new();
+    let raw_lying = encode_synthetic_offset_index(&[
+        (r0.offset(), r0.compressed_size(), 0),
+        (r1.offset(), r1.compressed_size(), 40),
+    ]);
+    lying_oi
+        .decode(&raw_lying, rg_rows, &Limits::new())
+        .unwrap();
+
+    let ones = mask_all_ones(rg_rows as u32);
+    let full_sel = RowSelection::new(&ones, rg_rows as u32).unwrap();
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // Case 1: Pause mid-page via sliced RowSelection (20 rows, then remaining 80 rows).
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let mut vals = vec![0_u8; 200 * 4];
+    let mut valid = vec![0_u8; 200_usize.div_ceil(8)];
+    let mut out = ColumnOutput::new(&mut vals).with_validity(&mut valid);
+    let first = reader
+        .read_selected_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &lying_oi,
+            rg_rows,
+            full_sel.slice(0, 20).unwrap(),
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(first.rows_consumed(), 20);
+    assert_eq!(first.stopped(), None);
+    let err = reader
+        .read_selected_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &lying_oi,
+            rg_rows,
+            full_sel.slice(20, rg_rows as u32 - 20).unwrap(),
+            &mut out,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, ReadError::OffsetIndexMismatch { page: 0, .. }),
+        "sliced resume: expected OffsetIndexMismatch, got {err:?}"
+    );
+
+    // Case 2: Pause mid-page via OutputFull (values buffer holds only 30 leaf slots = 15 rows).
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let mut small_vals = vec![0_u8; 30 * 4];
+    let mut small_valid = vec![0_u8; 30_usize.div_ceil(8)];
+    let mut small_out = ColumnOutput::new(&mut small_vals).with_validity(&mut small_valid);
+    let paused = reader
+        .read_selected_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &lying_oi,
+            rg_rows,
+            full_sel,
+            &mut small_out,
+        )
+        .unwrap();
+    assert!(matches!(paused.stopped(), Some(Stopped::OutputFull { .. })));
+    let consumed = paused.rows_consumed();
+    assert!(consumed > 0 && consumed < 40);
+
+    let mut resume_vals = vec![0_u8; 200 * 4];
+    let mut resume_valid = vec![0_u8; 200_usize.div_ceil(8)];
+    let mut resume_out = ColumnOutput::new(&mut resume_vals).with_validity(&mut resume_valid);
+    let err2 = reader
+        .read_selected_indexed(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &lying_oi,
+            rg_rows,
+            full_sel.slice(consumed, rg_rows as u32 - consumed).unwrap(),
+            &mut resume_out,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err2, ReadError::OffsetIndexMismatch { page: 0, .. }),
+        "OutputFull resume: expected OffsetIndexMismatch, got {err2:?}"
+    );
 }

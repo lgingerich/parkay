@@ -210,16 +210,18 @@ const fn type_mismatch(
 /// `is_nan`.
 fn prepare_op<'a, T: Copy + PartialOrd>(
     predicate: &Predicate<'a>,
-    extract: impl Fn(Value<'a>) -> Result<T, ReadError>,
+    extract: impl Fn(Value<'a>) -> Option<T>,
+    on_mismatch: impl Fn(Value<'a>) -> ReadError,
     is_nan: impl Fn(T) -> bool,
 ) -> Result<PreparedOp<'a, T>, ReadError> {
+    let parse = |v| extract(v).ok_or_else(|| on_mismatch(v));
     Ok(match *predicate {
         Predicate::IsNull | Predicate::IsNotNull => {
             debug_assert!(false, "null predicates handled before prepare_op");
             PreparedOp::AlwaysFalse
         }
         Predicate::Eq(v) => {
-            let v = extract(v)?;
+            let v = parse(v)?;
             if is_nan(v) {
                 PreparedOp::AlwaysFalse
             } else {
@@ -227,7 +229,7 @@ fn prepare_op<'a, T: Copy + PartialOrd>(
             }
         }
         Predicate::NotEq(v) => {
-            let v = extract(v)?;
+            let v = parse(v)?;
             if is_nan(v) {
                 PreparedOp::IsNotNull
             } else {
@@ -235,7 +237,7 @@ fn prepare_op<'a, T: Copy + PartialOrd>(
             }
         }
         Predicate::Lt(v) => {
-            let v = extract(v)?;
+            let v = parse(v)?;
             if is_nan(v) {
                 PreparedOp::AlwaysFalse
             } else {
@@ -243,7 +245,7 @@ fn prepare_op<'a, T: Copy + PartialOrd>(
             }
         }
         Predicate::LtEq(v) => {
-            let v = extract(v)?;
+            let v = parse(v)?;
             if is_nan(v) {
                 PreparedOp::AlwaysFalse
             } else {
@@ -251,7 +253,7 @@ fn prepare_op<'a, T: Copy + PartialOrd>(
             }
         }
         Predicate::Gt(v) => {
-            let v = extract(v)?;
+            let v = parse(v)?;
             if is_nan(v) {
                 PreparedOp::AlwaysFalse
             } else {
@@ -259,7 +261,7 @@ fn prepare_op<'a, T: Copy + PartialOrd>(
             }
         }
         Predicate::GtEq(v) => {
-            let v = extract(v)?;
+            let v = parse(v)?;
             if is_nan(v) {
                 PreparedOp::AlwaysFalse
             } else {
@@ -267,8 +269,8 @@ fn prepare_op<'a, T: Copy + PartialOrd>(
             }
         }
         Predicate::Between { low, high } => {
-            let low = extract(low)?;
-            let high = extract(high)?;
+            let low = parse(low)?;
+            let high = parse(high)?;
             if is_nan(low) || is_nan(high) || low.partial_cmp(&high).is_none_or(Ordering::is_gt) {
                 PreparedOp::AlwaysFalse
             } else {
@@ -279,7 +281,7 @@ fn prepare_op<'a, T: Copy + PartialOrd>(
             let mut non_nan_count = 0_usize;
             let mut last_non_nan = None;
             for &value in values {
-                let decoded = extract(value)?;
+                let decoded = parse(value)?;
                 if !is_nan(decoded) {
                     non_nan_count += 1;
                     last_non_nan = Some(decoded);
@@ -311,28 +313,142 @@ fn wrap_op<'a, T>(
     }
 }
 
+/// Shared `Value -> Option<T>` extractors used by both [`prepare_value_kind`] (for literal
+/// validation) and [`eval_op`] (for `Predicate::In`).
+#[inline]
+const fn extract_bool(v: Value<'_>) -> Option<bool> {
+    if let Value::Boolean(b) = v {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn extract_i32(v: Value<'_>) -> Option<i32> {
+    if let Value::Int32(n) = v {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn extract_u32(v: Value<'_>) -> Option<u32> {
+    if let Value::Int32(n) = v {
+        Some(n.cast_unsigned())
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn extract_i64(v: Value<'_>) -> Option<i64> {
+    if let Value::Int64(n) = v {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn extract_u64(v: Value<'_>) -> Option<u64> {
+    if let Value::Int64(n) = v {
+        Some(n.cast_unsigned())
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn extract_f32(v: Value<'_>) -> Option<f32> {
+    if let Value::Float(f) = v {
+        Some(f)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn extract_f64(v: Value<'_>) -> Option<f64> {
+    if let Value::Double(f) = v {
+        Some(f)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn extract_f16(v: Value<'_>) -> Option<F16> {
+    let Value::FixedLenByteArray(bytes) = v else {
+        return None;
+    };
+    let raw: [u8; 2] = bytes.try_into().ok()?;
+    Some(F16(u16::from_le_bytes(raw)))
+}
+
+#[inline]
+fn extract_int96_nanos(v: Value<'_>) -> Option<i64> {
+    if let Value::Int96(raw) = v {
+        Some(int96_nanoseconds(&raw))
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn extract_bytes(v: Value<'_>) -> Option<&[u8]> {
+    match v {
+        Value::ByteArray(b) | Value::FixedLenByteArray(b) => Some(b),
+        Value::Boolean(_)
+        | Value::Int32(_)
+        | Value::Int64(_)
+        | Value::Float(_)
+        | Value::Double(_)
+        | Value::Int96(_) => None,
+    }
+}
+
+#[inline]
+fn extract_decimal128(v: Value<'_>) -> Option<i128> {
+    let b = extract_bytes(v)?;
+    if b.len() > 16 {
+        return None;
+    }
+    Some(i128::from_le_bytes(convert_decimal_at_128(b, 0, b.len())))
+}
+
+#[inline]
+fn extract_decimal256(v: Value<'_>) -> Option<Decimal256Key> {
+    let b = extract_bytes(v)?;
+    if b.len() > 32 {
+        return None;
+    }
+    Some(Decimal256Key::from_le_bytes(convert_decimal_at_256(
+        b,
+        0,
+        b.len(),
+    )))
+}
+
 /// Extracts a byte slice matching `stored_form` (and bounded by `max_byte_array_len` for
 /// `BYTE_ARRAY` decimals) from `value`.
 #[inline]
-fn extract_bytes_checked(
+fn extract_bytes_for_form(
     value: Value<'_>,
-    order: CompareOrder,
     stored_form: StoredForm,
     max_byte_array_len: Option<usize>,
-) -> Result<&[u8], ReadError> {
+) -> Option<&[u8]> {
     match (stored_form, value) {
-        (StoredForm::ByteArray, Value::ByteArray(bytes)) => {
-            if let Some(max_len) = max_byte_array_len
-                && bytes.len() > max_len
-            {
-                return Err(type_mismatch(order, stored_form, value));
-            }
-            Ok(bytes)
+        (StoredForm::ByteArray, Value::ByteArray(bytes))
+            if max_byte_array_len.is_none_or(|max_len| bytes.len() <= max_len) =>
+        {
+            Some(bytes)
         }
         (StoredForm::Fixed(width), Value::FixedLenByteArray(bytes))
             if bytes.len() == width.bytes_usize() =>
         {
-            Ok(bytes)
+            Some(bytes)
         }
         (
             StoredForm::ByteArray | StoredForm::Fixed(_) | StoredForm::Bits,
@@ -344,7 +460,7 @@ fn extract_bytes_checked(
             | Value::ByteArray(_)
             | Value::FixedLenByteArray(_)
             | Value::Int96(_),
-        ) => Err(type_mismatch(order, stored_form, value)),
+        ) => None,
     }
 }
 
@@ -354,7 +470,7 @@ fn extract_bytes_checked(
 fn eval_op<T: Copy + PartialOrd>(
     op: CompareOp<'_, T>,
     value: T,
-    extract_in: impl Fn(Value<'_>) -> T,
+    extract_in: impl Fn(Value<'_>) -> Option<T>,
 ) -> bool {
     match op {
         CompareOp::Eq(lit) => value == lit,
@@ -364,7 +480,9 @@ fn eval_op<T: Copy + PartialOrd>(
         CompareOp::Gt(lit) => value > lit,
         CompareOp::GtEq(lit) => value >= lit,
         CompareOp::Between { low, high } => value >= low && value <= high,
-        CompareOp::In(values) => values.iter().any(|&v| value == extract_in(v)),
+        CompareOp::In(values) => values
+            .iter()
+            .any(|&v| extract_in(v).is_some_and(|lit| value == lit)),
     }
 }
 
@@ -380,7 +498,9 @@ fn eval_bytes_op(op: CompareOp<'_, &[u8]>, value: &[u8]) -> bool {
         CompareOp::Gt(lit) => value > lit,
         CompareOp::GtEq(lit) => value >= lit,
         CompareOp::Between { low, high } => value >= low && value <= high,
-        CompareOp::In(values) => values.iter().any(|&v| value == extract_bytes_unchecked(v)),
+        CompareOp::In(values) => values
+            .iter()
+            .any(|&v| extract_bytes(v).is_some_and(|lit| value == lit)),
     }
 }
 
@@ -422,7 +542,7 @@ fn eval_fixed_chunks<const N: usize, T: Copy + PartialOrd>(
     count: u32,
     op: CompareOp<'_, T>,
     decode: impl Fn([u8; N]) -> T,
-    extract_in: impl Fn(Value<'_>) -> T,
+    extract_in: impl Fn(Value<'_>) -> Option<T>,
     out_words: &mut [u64],
 ) -> u32 {
     let (chunks, _) = values.as_chunks::<N>();
@@ -442,51 +562,45 @@ fn prepare_value_kind<'a>(
     stored_form: StoredForm,
 ) -> Result<PreparedKind<'a>, ReadError> {
     let err = |v| type_mismatch(order, stored_form, v);
-    macro_rules! scalar {
-        ($variant:ident, $pat:pat => $expr:expr, $is_nan:expr) => {
-            wrap_op(
-                prepare_op(
-                    predicate,
-                    |v| match v {
-                        $pat => Ok($expr),
-                        other => Err(err(other)),
-                    },
-                    $is_nan,
-                )?,
-                PreparedKind::$variant,
-            )
-        };
-    }
     Ok(match order {
         CompareOrder::Boolean => prepare_boolean_kind(predicate, err)?,
-        CompareOrder::SignedInt32 => scalar!(SignedInt32, Value::Int32(n) => n, never_nan),
-        CompareOrder::UnsignedInt32 => {
-            scalar!(UnsignedInt32, Value::Int32(n) => n.cast_unsigned(), never_nan)
-        }
-        CompareOrder::SignedInt64 => scalar!(SignedInt64, Value::Int64(n) => n, never_nan),
-        CompareOrder::UnsignedInt64 => {
-            scalar!(UnsignedInt64, Value::Int64(n) => n.cast_unsigned(), never_nan)
-        }
-        CompareOrder::Float => scalar!(Float, Value::Float(f) => f, f32::is_nan),
-        CompareOrder::Double => scalar!(Double, Value::Double(f) => f, f64::is_nan),
-        CompareOrder::Int96Nanos => {
-            scalar!(Int96Nanos, Value::Int96(raw) => int96_nanoseconds(&raw), never_nan)
-        }
+        CompareOrder::SignedInt32 => wrap_op(
+            prepare_op(predicate, extract_i32, err, never_nan)?,
+            PreparedKind::SignedInt32,
+        ),
+        CompareOrder::UnsignedInt32 => wrap_op(
+            prepare_op(predicate, extract_u32, err, never_nan)?,
+            PreparedKind::UnsignedInt32,
+        ),
+        CompareOrder::SignedInt64 => wrap_op(
+            prepare_op(predicate, extract_i64, err, never_nan)?,
+            PreparedKind::SignedInt64,
+        ),
+        CompareOrder::UnsignedInt64 => wrap_op(
+            prepare_op(predicate, extract_u64, err, never_nan)?,
+            PreparedKind::UnsignedInt64,
+        ),
+        CompareOrder::Float => wrap_op(
+            prepare_op(predicate, extract_f32, err, f32::is_nan)?,
+            PreparedKind::Float,
+        ),
+        CompareOrder::Double => wrap_op(
+            prepare_op(predicate, extract_f64, err, f64::is_nan)?,
+            PreparedKind::Double,
+        ),
+        CompareOrder::Int96Nanos => wrap_op(
+            prepare_op(predicate, extract_int96_nanos, err, never_nan)?,
+            PreparedKind::Int96Nanos,
+        ),
         CompareOrder::Float16 => wrap_op(
-            prepare_op(
-                predicate,
-                |v| {
-                    let bytes = extract_bytes_checked(v, order, stored_form, None)?;
-                    Ok(F16(u16::from_le_bytes([bytes[0], bytes[1]])))
-                },
-                F16::is_nan,
-            )?,
+            prepare_op(predicate, extract_f16, err, F16::is_nan)?,
             PreparedKind::Float16,
         ),
         CompareOrder::Bytes => wrap_op(
             prepare_op(
                 predicate,
-                |v| extract_bytes_checked(v, order, stored_form, None),
+                |v| extract_bytes_for_form(v, stored_form, None),
+                err,
                 never_nan,
             )?,
             PreparedKind::Bytes,
@@ -495,13 +609,14 @@ fn prepare_value_kind<'a>(
             prepare_op(
                 predicate,
                 |v| {
-                    let bytes = extract_bytes_checked(v, order, stored_form, Some(16))?;
-                    Ok(i128::from_le_bytes(convert_decimal_at_128(
+                    let bytes = extract_bytes_for_form(v, stored_form, Some(16))?;
+                    Some(i128::from_le_bytes(convert_decimal_at_128(
                         bytes,
                         0,
                         bytes.len(),
                     )))
                 },
+                err,
                 never_nan,
             )?,
             PreparedKind::Decimal128,
@@ -510,13 +625,14 @@ fn prepare_value_kind<'a>(
             prepare_op(
                 predicate,
                 |v| {
-                    let bytes = extract_bytes_checked(v, order, stored_form, Some(32))?;
-                    Ok(Decimal256Key::from_le_bytes(convert_decimal_at_256(
+                    let bytes = extract_bytes_for_form(v, stored_form, Some(32))?;
+                    Some(Decimal256Key::from_le_bytes(convert_decimal_at_256(
                         bytes,
                         0,
                         bytes.len(),
                     )))
                 },
+                err,
                 never_nan,
             )?,
             PreparedKind::Decimal256,
@@ -530,20 +646,13 @@ fn prepare_boolean_kind<'a>(
     predicate: &Predicate<'a>,
     err: impl Fn(Value<'a>) -> ReadError,
 ) -> Result<PreparedKind<'a>, ReadError> {
-    let op = prepare_op(
-        predicate,
-        |v| match v {
-            Value::Boolean(b) => Ok(b),
-            other => Err(err(other)),
-        },
-        never_nan,
-    )?;
+    let op = prepare_op(predicate, extract_bool, err, never_nan)?;
     Ok(match op {
         PreparedOp::AlwaysFalse => PreparedKind::AlwaysFalse,
         PreparedOp::IsNotNull => PreparedKind::IsNotNull,
         PreparedOp::Op(cmp) => {
-            let m_false = eval_op(cmp, false, extract_bool_unchecked);
-            let m_true = eval_op(cmp, true, extract_bool_unchecked);
+            let m_false = eval_op(cmp, false, extract_bool);
+            let m_true = eval_op(cmp, true, extract_bool);
             match (m_false, m_true) {
                 (false, false) => PreparedKind::AlwaysFalse,
                 (true, true) => PreparedKind::IsNotNull,
@@ -568,7 +677,7 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             i32::from_le_bytes,
-            extract_i32_unchecked,
+            extract_i32,
             out_words,
         ),
         PreparedKind::UnsignedInt32(op) => eval_fixed_chunks::<4, _>(
@@ -576,7 +685,7 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             u32::from_le_bytes,
-            extract_u32_unchecked,
+            extract_u32,
             out_words,
         ),
         PreparedKind::SignedInt64(op) => eval_fixed_chunks::<8, _>(
@@ -584,7 +693,7 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             i64::from_le_bytes,
-            extract_i64_unchecked,
+            extract_i64,
             out_words,
         ),
         PreparedKind::UnsignedInt64(op) => eval_fixed_chunks::<8, _>(
@@ -592,7 +701,7 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             u64::from_le_bytes,
-            extract_u64_unchecked,
+            extract_u64,
             out_words,
         ),
         PreparedKind::Float(op) => eval_fixed_chunks::<4, _>(
@@ -600,7 +709,7 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             f32::from_le_bytes,
-            extract_f32_unchecked,
+            extract_f32,
             out_words,
         ),
         PreparedKind::Double(op) => eval_fixed_chunks::<8, _>(
@@ -608,7 +717,7 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             f64::from_le_bytes,
-            extract_f64_unchecked,
+            extract_f64,
             out_words,
         ),
         PreparedKind::Float16(op) => eval_fixed_chunks::<2, _>(
@@ -616,7 +725,7 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             |b| F16(u16::from_le_bytes(b)),
-            extract_f16_unchecked,
+            extract_f16,
             out_words,
         ),
         PreparedKind::Decimal128(op) => eval_fixed_chunks::<16, _>(
@@ -624,7 +733,7 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             i128::from_le_bytes,
-            extract_decimal128_unchecked,
+            extract_decimal128,
             out_words,
         ),
         PreparedKind::Decimal256(op) => eval_fixed_chunks::<32, _>(
@@ -632,7 +741,7 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             Decimal256Key::from_le_bytes,
-            extract_decimal256_unchecked,
+            extract_decimal256,
             out_words,
         ),
         PreparedKind::Int96Nanos(op) => eval_fixed_chunks::<8, _>(
@@ -640,7 +749,7 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             i64::from_le_bytes,
-            extract_int96_nanos_unchecked,
+            extract_int96_nanos,
             out_words,
         ),
         PreparedKind::AlwaysFalse
@@ -869,167 +978,4 @@ impl<'a> PreparedPredicate<'a> {
 pub(super) fn dict_match_bit(dict_match_bits: &[u64], index: u32) -> bool {
     let idx = index as usize;
     ((dict_match_bits[idx >> 6] >> (idx & 63)) & 1) != 0
-}
-
-// Fast extractors for `Predicate::In` elements already validated by `PreparedPredicate::new`.
-
-macro_rules! define_validated_extractor {
-    ($name:ident, $ret:ty, $pat:pat => $expr:expr, $rest:pat, $fallback:expr) => {
-        #[inline]
-        fn $name(v: Value<'_>) -> $ret {
-            match v {
-                $pat => $expr,
-                $rest => {
-                    debug_assert!(false, "validated predicate literal");
-                    $fallback
-                }
-            }
-        }
-    };
-}
-
-define_validated_extractor!(
-    extract_bool_unchecked,
-    bool,
-    Value::Boolean(b) => b,
-    Value::Int32(_)
-        | Value::Int64(_)
-        | Value::Float(_)
-        | Value::Double(_)
-        | Value::ByteArray(_)
-        | Value::FixedLenByteArray(_)
-        | Value::Int96(_),
-    false
-);
-define_validated_extractor!(
-    extract_i32_unchecked,
-    i32,
-    Value::Int32(n) => n,
-    Value::Boolean(_)
-        | Value::Int64(_)
-        | Value::Float(_)
-        | Value::Double(_)
-        | Value::ByteArray(_)
-        | Value::FixedLenByteArray(_)
-        | Value::Int96(_),
-    0
-);
-define_validated_extractor!(
-    extract_u32_unchecked,
-    u32,
-    Value::Int32(n) => n.cast_unsigned(),
-    Value::Boolean(_)
-        | Value::Int64(_)
-        | Value::Float(_)
-        | Value::Double(_)
-        | Value::ByteArray(_)
-        | Value::FixedLenByteArray(_)
-        | Value::Int96(_),
-    0
-);
-define_validated_extractor!(
-    extract_i64_unchecked,
-    i64,
-    Value::Int64(n) => n,
-    Value::Boolean(_)
-        | Value::Int32(_)
-        | Value::Float(_)
-        | Value::Double(_)
-        | Value::ByteArray(_)
-        | Value::FixedLenByteArray(_)
-        | Value::Int96(_),
-    0
-);
-define_validated_extractor!(
-    extract_u64_unchecked,
-    u64,
-    Value::Int64(n) => n.cast_unsigned(),
-    Value::Boolean(_)
-        | Value::Int32(_)
-        | Value::Float(_)
-        | Value::Double(_)
-        | Value::ByteArray(_)
-        | Value::FixedLenByteArray(_)
-        | Value::Int96(_),
-    0
-);
-define_validated_extractor!(
-    extract_f32_unchecked,
-    f32,
-    Value::Float(f) => f,
-    Value::Boolean(_)
-        | Value::Int32(_)
-        | Value::Int64(_)
-        | Value::Double(_)
-        | Value::ByteArray(_)
-        | Value::FixedLenByteArray(_)
-        | Value::Int96(_),
-    0.0
-);
-define_validated_extractor!(
-    extract_f64_unchecked,
-    f64,
-    Value::Double(f) => f,
-    Value::Boolean(_)
-        | Value::Int32(_)
-        | Value::Int64(_)
-        | Value::Float(_)
-        | Value::ByteArray(_)
-        | Value::FixedLenByteArray(_)
-        | Value::Int96(_),
-    0.0
-);
-define_validated_extractor!(
-    extract_f16_unchecked,
-    F16,
-    Value::FixedLenByteArray(b) => F16(u16::from_le_bytes([b[0], b[1]])),
-    Value::Boolean(_)
-        | Value::Int32(_)
-        | Value::Int64(_)
-        | Value::Float(_)
-        | Value::Double(_)
-        | Value::ByteArray(_)
-        | Value::Int96(_),
-    F16(0)
-);
-define_validated_extractor!(
-    extract_int96_nanos_unchecked,
-    i64,
-    Value::Int96(raw) => int96_nanoseconds(&raw),
-    Value::Boolean(_)
-        | Value::Int32(_)
-        | Value::Int64(_)
-        | Value::Float(_)
-        | Value::Double(_)
-        | Value::ByteArray(_)
-        | Value::FixedLenByteArray(_),
-    0
-);
-
-#[inline]
-fn extract_bytes_unchecked(v: Value<'_>) -> &[u8] {
-    match v {
-        Value::ByteArray(b) | Value::FixedLenByteArray(b) => b,
-        Value::Boolean(_)
-        | Value::Int32(_)
-        | Value::Int64(_)
-        | Value::Float(_)
-        | Value::Double(_)
-        | Value::Int96(_) => {
-            debug_assert!(false, "validated byte slice literal");
-            &[]
-        }
-    }
-}
-
-#[inline]
-fn extract_decimal128_unchecked(v: Value<'_>) -> i128 {
-    let b = extract_bytes_unchecked(v);
-    i128::from_le_bytes(convert_decimal_at_128(b, 0, b.len()))
-}
-
-#[inline]
-fn extract_decimal256_unchecked(v: Value<'_>) -> Decimal256Key {
-    let b = extract_bytes_unchecked(v);
-    Decimal256Key::from_le_bytes(convert_decimal_at_256(b, 0, b.len()))
 }
