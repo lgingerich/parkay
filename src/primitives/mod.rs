@@ -10,9 +10,15 @@ pub(crate) mod bytes;
 pub(crate) mod spread;
 pub(crate) mod varint;
 
+#[expect(
+    unused_imports,
+    reason = "used by selection-aware page decoding in subsequent increments"
+)]
+pub(crate) use bitmap::compact_bits;
 pub(crate) use bitmap::{
-    BitCursor, BitMaskSlice, Bits, BitsMut, bytes_ge_mask_64, bytes_ge_mask_tail, compress_bits,
-    copy_bits, count_ones_bits, fill_bits, select_bit, select_nth_one, write_word_bits,
+    BitCursor, BitMaskSlice, Bits, BitsMut, SelectionStats, and_bits_in_place, bytes_ge_mask_64,
+    bytes_ge_mask_tail, compress_bits, copy_bits, count_ones_bits, fill_bits, next_bit_run,
+    select_bit, select_nth_one, selection_stats, write_word_bits,
 };
 #[cfg(test)]
 pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};

@@ -120,7 +120,8 @@ const RULES: &[Rule] = &[
     Rule {
         unit: "column",
         isolate_children: false,
-        // `metadata::*` admits only what `metadata` exports at its root: its public API.
+        // `metadata::*` and `pruning::*` admit only what those modules export at their
+        // roots: their public APIs. Layer 3 remains acyclic (`metadata -> pruning -> column`).
         allow: &[&[
             "types::**",
             "limits::**",
@@ -129,6 +130,7 @@ const RULES: &[Rule] = &[
             "page::**",
             "encoding::**",
             "metadata::*",
+            "pruning::*",
         ]],
         gated: &["simdutf8"],
     },

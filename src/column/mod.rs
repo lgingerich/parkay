@@ -23,6 +23,8 @@
 //! - `reader.rs`: [`ColumnReader`], chunk-level orchestration across pages.
 //! - `repeated/`: bulk 64-entry repeated-column level-to-offset/validity walk (`block.rs`,
 //!   `walk.rs`).
+//! - `selection.rs`: [`RowSelection`], [`RowSelectionMut`], and per-page selection
+//!   strategy heuristics.
 //!
 //! Public errors live in [`crate::errors`] (re-exported below). Lower layers live in `page`,
 //! `encoding`, and `primitives`; see `docs/subsystems/columns.md`.
@@ -36,6 +38,7 @@ mod output;
 mod page;
 mod reader;
 mod repeated;
+mod selection;
 
 pub use chunk::{Chunk, ValuesLayout};
 pub use options::ReadOptions;
@@ -44,6 +47,7 @@ pub use output::{
     Stopped,
 };
 pub use reader::ColumnReader;
+pub use selection::{RowSelection, RowSelectionMut};
 
 // A read takes the decompressors and can fail with chunk, read, page, RLE, delta, or ALP
 // errors, so those types are part of this module's API.

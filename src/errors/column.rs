@@ -267,6 +267,26 @@ pub enum ReadError {
     /// finished reading the dictionary page.
     #[error("the chunk's dictionary must be read with read_dictionary before reading codes")]
     DictionaryNotRead,
+    /// A [`RowSelection`](crate::column::RowSelection) or
+    /// [`RowSelectionMut`](crate::column::RowSelectionMut) buffer cannot hold the row
+    /// count asked for.
+    #[error("the selection buffer holds {found} bytes, and the rows asked for need {needed}")]
+    SelectionTooSmall {
+        /// Bytes the selection buffer must hold (`row_count.div_ceil(8)`).
+        needed: u64,
+        /// Bytes the selection buffer holds.
+        found: u64,
+    },
+    /// Two row selections combined with
+    /// [`RowSelectionMut::and_in_place`](crate::column::RowSelectionMut::and_in_place)
+    /// cover different numbers of rows.
+    #[error("selection row counts do not match: left has {left}, right has {right}")]
+    SelectionLengthMismatch {
+        /// Rows in the destination selection.
+        left: u32,
+        /// Rows in the other selection.
+        right: u32,
+    },
 }
 
 impl ReadError {

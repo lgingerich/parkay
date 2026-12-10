@@ -1,0 +1,501 @@
+//! Caller-owned row-selection bitmasks and per-page decoding strategy selection.
+//!
+//! [`RowSelection`] and [`RowSelectionMut`] borrow LSB-first bitmasks (`1` = selected,
+//! `0` = skipped) without copying or allocating. Sub-selections created via
+//! [`RowSelection::slice`] share the underlying slice with an adjusted bit offset.
+
+use crate::errors::ReadError;
+use crate::primitives::{
+    SelectionStats, and_bits_in_place, count_ones_bits, next_bit_run, selection_stats,
+};
+
+/// Average selected run length (`selected_count / run_count`) below which fragmented
+/// selections at moderate density prefer decoding densely and compacting over restarting
+/// the decoder for every run.
+const COMPACT_AVG_RUN_MAX: u32 = 16;
+
+/// Minimum number of runs at high density (`>= 50%` selected) for `DecodeThenCompact` to
+/// beat `SkipRuns`. Fewer runs mean long contiguous spans where skipping unselected gaps
+/// avoids decoding unused values with negligible transition overhead.
+const COMPACT_HIGH_DENSITY_RUNS_MIN: u32 = 8;
+
+/// Borrowed LSB-first row-selection bitmask covering `row_count` rows.
+///
+/// Bit `i` (at index `bit_offset + i` in `bytes`) is `1` when row `i` is selected and
+/// `0` when skipped. Sub-selections created by [`Self::slice`] share the same backing
+/// slice with an adjusted bit offset, without copying or allocating.
+#[derive(Debug, Clone, Copy)]
+pub struct RowSelection<'a> {
+    bytes: &'a [u8],
+    bit_offset: u32,
+    row_count: u32,
+}
+
+impl<'a> RowSelection<'a> {
+    /// Wraps `bytes` as an LSB-first selection bitmask over `row_count` rows starting at
+    /// bit 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReadError::SelectionTooSmall`] if `bytes.len() < row_count.div_ceil(8)`.
+    pub fn new(bytes: &'a [u8], row_count: u32) -> Result<Self, ReadError> {
+        let needed = u64::from(row_count).div_ceil(8);
+        let found = bytes.len() as u64;
+        if found < needed {
+            return Err(ReadError::SelectionTooSmall { needed, found });
+        }
+        Ok(Self {
+            bytes,
+            bit_offset: 0,
+            row_count,
+        })
+    }
+
+    /// Returns a sub-selection covering `row_count` rows starting at `offset` within this
+    /// selection, or `None` if `offset + row_count > self.row_count()`.
+    #[must_use]
+    pub const fn slice(&self, offset: u32, row_count: u32) -> Option<Self> {
+        let Some(end) = offset.checked_add(row_count) else {
+            return None;
+        };
+        if end > self.row_count {
+            return None;
+        }
+        let Some(bit_offset) = self.bit_offset.checked_add(offset) else {
+            return None;
+        };
+        Some(Self {
+            bytes: self.bytes,
+            bit_offset,
+            row_count,
+        })
+    }
+
+    /// Total number of rows covered by this selection (selected and skipped).
+    #[must_use]
+    pub const fn row_count(&self) -> u32 {
+        self.row_count
+    }
+
+    /// Starting bit index of row 0 inside [`Self::bytes`].
+    #[must_use]
+    pub const fn bit_offset(&self) -> u32 {
+        self.bit_offset
+    }
+
+    /// The underlying LSB-first bitmask bytes.
+    #[must_use]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Number of selected (`1`) rows in this selection.
+    #[must_use]
+    pub fn selected_count(&self) -> u32 {
+        count_ones_bits(
+            self.bytes,
+            self.bit_offset as usize,
+            self.row_count as usize,
+        )
+    }
+
+    /// Whether this selection covers zero rows (`row_count() == 0`).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.row_count == 0
+    }
+
+    /// Counts selected rows and contiguous selected runs in `offset..offset + count`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by selection-aware page decoding in subsequent increments"
+        )
+    )]
+    pub(super) fn stats(&self, offset: u32, count: u32) -> SelectionStats {
+        debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
+        selection_stats(self.bytes, self.bit_offset + offset, count)
+    }
+
+    /// Returns `(is_selected, run_len)` for the maximal contiguous run starting at
+    /// `offset` within `count` rows.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by selection-aware page decoding in subsequent increments"
+        )
+    )]
+    pub(super) fn next_run(&self, offset: u32, count: u32) -> (bool, u32) {
+        debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
+        next_bit_run(self.bytes, self.bit_offset + offset, count)
+    }
+}
+
+/// Caller-owned mutable LSB-first row-selection bitmask covering `row_count` rows.
+///
+/// Used as the output buffer for predicate evaluation and for combining multiple column
+/// predicates in place via [`Self::and_in_place`].
+#[derive(Debug)]
+pub struct RowSelectionMut<'a> {
+    bytes: &'a mut [u8],
+    bit_offset: u32,
+    row_count: u32,
+}
+
+impl<'a> RowSelectionMut<'a> {
+    /// Wraps `bytes` as a mutable LSB-first selection bitmask over `row_count` rows
+    /// starting at bit 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReadError::SelectionTooSmall`] if `bytes.len() < row_count.div_ceil(8)`.
+    pub fn new(bytes: &'a mut [u8], row_count: u32) -> Result<Self, ReadError> {
+        let needed = u64::from(row_count).div_ceil(8);
+        let found = bytes.len() as u64;
+        if found < needed {
+            return Err(ReadError::SelectionTooSmall { needed, found });
+        }
+        Ok(Self {
+            bytes,
+            bit_offset: 0,
+            row_count,
+        })
+    }
+
+    /// Borrows this mutable selection as a read-only [`RowSelection`].
+    #[must_use]
+    pub const fn as_ref(&self) -> RowSelection<'_> {
+        RowSelection {
+            bytes: self.bytes,
+            bit_offset: self.bit_offset,
+            row_count: self.row_count,
+        }
+    }
+
+    /// Total number of rows covered by this selection (selected and skipped).
+    #[must_use]
+    pub const fn row_count(&self) -> u32 {
+        self.row_count
+    }
+
+    /// Starting bit index of row 0 inside the underlying byte buffer.
+    #[must_use]
+    pub const fn bit_offset(&self) -> u32 {
+        self.bit_offset
+    }
+
+    /// Whether this selection covers zero rows (`row_count() == 0`).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.row_count == 0
+    }
+
+    /// Number of selected (`1`) rows in this selection.
+    #[must_use]
+    pub fn selected_count(&self) -> u32 {
+        self.as_ref().selected_count()
+    }
+
+    /// Combines `other` into `self` with a bitwise AND over all `row_count` rows,
+    /// leaving any bits outside `[bit_offset, bit_offset + row_count)` untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReadError::SelectionLengthMismatch`] if
+    /// `self.row_count() != other.row_count()`.
+    pub fn and_in_place(&mut self, other: RowSelection<'_>) -> Result<(), ReadError> {
+        if self.row_count != other.row_count {
+            return Err(ReadError::SelectionLengthMismatch {
+                left: self.row_count,
+                right: other.row_count,
+            });
+        }
+        and_bits_in_place(
+            self.bytes,
+            self.bit_offset,
+            other.bytes,
+            other.bit_offset,
+            self.row_count,
+        );
+        Ok(())
+    }
+}
+
+/// Per-page decoding strategy chosen from a page's [`SelectionStats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by selection-aware page decoding in subsequent increments"
+    )
+)]
+pub(super) enum PageStrategy {
+    /// No rows in the page are selected; skip the page without decompressing or decoding.
+    SkipAll,
+    /// Every row in the page is selected; run the existing dense decode path unchanged.
+    ReadAll,
+    /// Advance through alternating skipped and selected runs directly in the decoder.
+    SkipRuns,
+    /// Decode the page densely and compact selected rows out afterward.
+    DecodeThenCompact,
+}
+
+/// Chooses the decoding strategy for a page of `page_row_count` rows from its
+/// [`SelectionStats`] and whether the page's column/encoding supports dense decode +
+/// compaction.
+///
+/// - `selected_count == 0` -> [`PageStrategy::SkipAll`].
+/// - `selected_count == page_row_count` -> [`PageStrategy::ReadAll`].
+/// - `!supports_compact` -> [`PageStrategy::SkipRuns`].
+/// - Otherwise:
+///   - When fragmented (`selected_count / run_count < 16`) at moderate-or-higher density
+///     (`>= 12.5%` selected), [`PageStrategy::DecodeThenCompact`] avoids per-run decoder
+///     restarts without wasting work on near-empty pages.
+///   - When dense (`>= 50%` selected) with at least 8 runs, [`PageStrategy::DecodeThenCompact`]
+///     beats repeated skipping.
+///   - Otherwise (sparse pages or long contiguous runs), [`PageStrategy::SkipRuns`]
+///     skips unselected runs directly.
+#[must_use]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by selection-aware page decoding in subsequent increments"
+    )
+)]
+pub(super) fn choose_page_strategy(
+    stats: SelectionStats,
+    page_row_count: u32,
+    supports_compact: bool,
+) -> PageStrategy {
+    if stats.selected_count == 0 {
+        return PageStrategy::SkipAll;
+    }
+    if stats.selected_count >= page_row_count {
+        return PageStrategy::ReadAll;
+    }
+    if !supports_compact {
+        return PageStrategy::SkipRuns;
+    }
+
+    let selected = u64::from(stats.selected_count);
+    let total = u64::from(page_row_count);
+    let high_density = selected * 2 >= total;
+    let moderate_density = selected * 8 >= total;
+    let short_runs =
+        stats.run_count > 0 && stats.selected_count / stats.run_count < COMPACT_AVG_RUN_MAX;
+
+    if (moderate_density && short_runs)
+        || (high_density && stats.run_count >= COMPACT_HIGH_DENSITY_RUNS_MIN)
+    {
+        PageStrategy::DecodeThenCompact
+    } else {
+        PageStrategy::SkipRuns
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_selection_validates_length_and_slices_without_copying() {
+        assert_eq!(
+            RowSelection::new(&[0_u8; 1], 9).unwrap_err(),
+            ReadError::SelectionTooSmall {
+                needed: 2,
+                found: 1,
+            }
+        );
+
+        let empty = RowSelection::new(&[], 0).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.row_count(), 0);
+        assert_eq!(empty.selected_count(), 0);
+        assert_eq!(empty.slice(0, 0).unwrap().row_count(), 0);
+        assert!(empty.slice(0, 1).is_none());
+
+        // Bits: 0b1101_0011, 0b0000_0101 -> selected at 0,1,4,6,7,8,10 (7 bits in 12 rows).
+        let bytes = [0b1101_0011_u8, 0b1111_0101_u8];
+        let selection = RowSelection::new(&bytes, 12).unwrap();
+        assert!(!selection.is_empty());
+        assert_eq!(selection.row_count(), 12);
+        assert_eq!(selection.bit_offset(), 0);
+        assert_eq!(selection.bytes(), &bytes);
+        assert_eq!(selection.selected_count(), 7);
+        assert_eq!(
+            selection.stats(0, 12),
+            SelectionStats {
+                selected_count: 7,
+                run_count: 4,
+            }
+        );
+        assert_eq!(selection.next_run(0, 12), (true, 2));
+        assert_eq!(selection.next_run(2, 10), (false, 2));
+
+        // Unaligned sub-slice over rows 5..11 (bits: 0,1,1,1,0,1 -> 4 selected, 2 runs).
+        let sub = selection.slice(5, 6).unwrap();
+        assert_eq!(sub.bit_offset(), 5);
+        assert_eq!(sub.row_count(), 6);
+        assert_eq!(sub.selected_count(), 4);
+        assert_eq!(
+            sub.stats(0, 6),
+            SelectionStats {
+                selected_count: 4,
+                run_count: 2,
+            }
+        );
+        assert_eq!(sub.next_run(0, 6), (false, 1));
+        assert_eq!(sub.next_run(1, 5), (true, 3));
+
+        // Out-of-bounds and overflowing slices return None.
+        assert!(selection.slice(12, 1).is_none());
+        assert!(selection.slice(u32::MAX, 1).is_none());
+    }
+
+    #[test]
+    fn row_selection_mut_combines_in_place_and_validates_lengths() {
+        let mut small = [0_u8; 1];
+        assert_eq!(
+            RowSelectionMut::new(&mut small, 9).unwrap_err(),
+            ReadError::SelectionTooSmall {
+                needed: 2,
+                found: 1,
+            }
+        );
+
+        let mut dst_bytes = [0b1111_0011_u8, 0b1010_1101_u8];
+        let other_bytes = [0b0101_1110_u8, 0b0000_0111_u8];
+        let mut dst = RowSelectionMut::new(&mut dst_bytes, 12).unwrap();
+        let wrong_len = RowSelection::new(&other_bytes, 11).unwrap();
+        assert_eq!(
+            dst.and_in_place(wrong_len),
+            Err(ReadError::SelectionLengthMismatch {
+                left: 12,
+                right: 11,
+            })
+        );
+
+        let other = RowSelection::new(&other_bytes, 12).unwrap();
+        dst.and_in_place(other).unwrap();
+        assert_eq!(dst.row_count(), 12);
+        assert_eq!(dst.bit_offset(), 0);
+        assert!(!dst.is_empty());
+        // Low 12 bits are ANDed: byte 0 = 0b0101_0010 (3 ones), low 4 of byte 1 = 0b0101 (2 ones).
+        assert_eq!(dst.selected_count(), 5);
+        // High 4 bits of byte 1 (outside row_count = 12) remain untouched (0b1010).
+        assert_eq!(dst_bytes, [0b0101_0010_u8, 0b1010_0101_u8]);
+    }
+
+    #[test]
+    fn choose_page_strategy_covers_all_regimes() {
+        let page = 1_000_u32;
+
+        // Empty and full pages always take SkipAll / ReadAll regardless of supports_compact.
+        for supports_compact in [false, true] {
+            assert_eq!(
+                choose_page_strategy(
+                    SelectionStats {
+                        selected_count: 0,
+                        run_count: 0,
+                    },
+                    page,
+                    supports_compact
+                ),
+                PageStrategy::SkipAll
+            );
+            assert_eq!(
+                choose_page_strategy(
+                    SelectionStats {
+                        selected_count: page,
+                        run_count: 1,
+                    },
+                    page,
+                    supports_compact
+                ),
+                PageStrategy::ReadAll
+            );
+        }
+
+        // Unsupported compaction always uses SkipRuns for partial pages.
+        assert_eq!(
+            choose_page_strategy(
+                SelectionStats {
+                    selected_count: 500,
+                    run_count: 500,
+                },
+                page,
+                false
+            ),
+            PageStrategy::SkipRuns
+        );
+
+        // Fragmented at moderate/high density -> DecodeThenCompact.
+        assert_eq!(
+            choose_page_strategy(
+                SelectionStats {
+                    selected_count: 200,
+                    run_count: 200,
+                },
+                page,
+                true
+            ),
+            PageStrategy::DecodeThenCompact
+        );
+
+        // High density (>= 50%) with many runs even when avg run >= 16 -> DecodeThenCompact.
+        assert_eq!(
+            choose_page_strategy(
+                SelectionStats {
+                    selected_count: 600,
+                    run_count: 20,
+                },
+                page,
+                true
+            ),
+            PageStrategy::DecodeThenCompact
+        );
+
+        // High density in a single contiguous run -> SkipRuns (one skip, no compaction copy).
+        assert_eq!(
+            choose_page_strategy(
+                SelectionStats {
+                    selected_count: 600,
+                    run_count: 1,
+                },
+                page,
+                true
+            ),
+            PageStrategy::SkipRuns
+        );
+
+        // Very sparse page even with short runs -> SkipRuns (avoid decoding 99% unused rows).
+        assert_eq!(
+            choose_page_strategy(
+                SelectionStats {
+                    selected_count: 10,
+                    run_count: 10,
+                },
+                page,
+                true
+            ),
+            PageStrategy::SkipRuns
+        );
+
+        // Moderate density with long runs -> SkipRuns.
+        assert_eq!(
+            choose_page_strategy(
+                SelectionStats {
+                    selected_count: 200,
+                    run_count: 2,
+                },
+                page,
+                true
+            ),
+            PageStrategy::SkipRuns
+        );
+    }
+}
