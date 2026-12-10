@@ -4,9 +4,19 @@
 /// branch-free 2x128-bit load/store pair instead of calling `memmove`).
 pub(crate) const FIXED_COPY_LEN: usize = 32;
 
+/// Cold fallback for [`copy_bytes_slack`] when `len > FIXED_COPY_LEN` or either slice
+/// lacks 32 bytes of slack. Kept out-of-line so LLVM does not tail-merge the 32-byte
+/// fixed-block copy into a `memcpy` call.
+#[cold]
+#[inline(never)]
+fn copy_bytes_cold(dst: &mut [u8], src: &[u8]) {
+    dst.copy_from_slice(src);
+}
+
 /// Copies `len` bytes from `src[data_start..]` to `dst[dst_pos..]`, using a branch-free
 /// 32-byte fixed block when `len <= FIXED_COPY_LEN` and both slices have 32 bytes of
 /// slack.
+#[inline(always)]
 pub(crate) fn copy_bytes_slack(
     src: &[u8],
     data_start: usize,
@@ -25,7 +35,10 @@ pub(crate) fn copy_bytes_slack(
         *dst_block = *src_block;
         return;
     }
-    dst[dst_pos..dst_pos + len].copy_from_slice(&src[data_start..data_start + len]);
+    copy_bytes_cold(
+        &mut dst[dst_pos..dst_pos + len],
+        &src[data_start..data_start + len],
+    );
 }
 
 /// Copies the `size` bytes at `dst[source_start..]` to `dst[destination_start..]`

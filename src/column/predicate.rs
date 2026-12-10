@@ -452,8 +452,8 @@ fn wrap_fixed_op<'a, T>(
     }
 }
 
-/// Shared `Value -> Option<T>` extractors used by both [`prepare_value_kind`] (for literal
-/// validation) and [`eval_op`] (for `Predicate::In`).
+/// Shared `Value -> Option<T>` extractors used by [`prepare_value_kind`] (for literal
+/// validation).
 #[inline]
 const fn extract_bool(v: Value<'_>) -> Option<bool> {
     if let Value::Boolean(b) = v {
@@ -581,38 +581,84 @@ fn extract_bytes_for_form(
     }
 }
 
-/// Evaluates a single [`CompareOp`] against `value`, using pre-decoded `in_values`
-/// (sorted and deduplicated when larger than [`IN_BINARY_SEARCH_THRESHOLD`]) for
-/// [`CompareOp::In`].
-#[inline]
-fn eval_op<T: Copy + PartialOrd>(
-    op: CompareOp<T>,
-    value: T,
-    in_values: &[T],
-    is_nan: impl Fn(T) -> bool,
-    normalize: impl Fn(T) -> T,
-    cmp: impl Fn(&T, &T) -> Ordering,
-) -> bool {
-    match op {
-        CompareOp::Eq(lit) => value == lit,
-        CompareOp::NotEq(lit) => value != lit,
-        CompareOp::Lt(lit) => value < lit,
-        CompareOp::LtEq(lit) => value <= lit,
-        CompareOp::Gt(lit) => value > lit,
-        CompareOp::GtEq(lit) => value >= lit,
-        CompareOp::Between { low, high } => value >= low && value <= high,
-        CompareOp::In => {
-            if is_nan(value) {
-                return false;
-            }
-            let key = normalize(value);
-            if in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
-                in_values.binary_search_by(|x| cmp(x, &key)).is_ok()
-            } else {
-                in_values.contains(&key)
-            }
+/// Evaluates `pred` over an 8-element group of fixed-width `N`-byte values, packing the
+/// results into an LSB-first `u8` bitmask so LLVM can auto-vectorize numeric comparisons.
+#[inline(always)]
+fn pack_octet<const N: usize, T>(
+    octet: &[[u8; N]; 8],
+    decode: &impl Fn([u8; N]) -> T,
+    pred: &impl Fn(T) -> bool,
+) -> u8 {
+    u8::from(pred(decode(octet[0])))
+        | (u8::from(pred(decode(octet[1]))) << 1)
+        | (u8::from(pred(decode(octet[2]))) << 2)
+        | (u8::from(pred(decode(octet[3]))) << 3)
+        | (u8::from(pred(decode(octet[4]))) << 4)
+        | (u8::from(pred(decode(octet[5]))) << 5)
+        | (u8::from(pred(decode(octet[6]))) << 6)
+        | (u8::from(pred(decode(octet[7]))) << 7)
+}
+
+/// Evaluates `pred` over `chunks`, packing 64 elements per word via 8-element groups into
+/// `out_words` and returning the number of matching items.
+#[inline(always)]
+fn pack_chunk_matches<const N: usize, T>(
+    chunks: &[[u8; N]],
+    decode: impl Fn([u8; N]) -> T,
+    pred: impl Fn(T) -> bool,
+    out_words: &mut [u64],
+) -> u32 {
+    let (blocks, tail) = chunks.as_chunks::<64>();
+    let mut matched = 0_u32;
+    for (word_out, block) in out_words.iter_mut().zip(blocks) {
+        let (octets, _) = block.as_chunks::<8>();
+        let mut bytes = [0_u8; 8];
+        for (byte_out, octet) in bytes.iter_mut().zip(octets) {
+            *byte_out = pack_octet(octet, &decode, &pred);
         }
+        let word = u64::from_le_bytes(bytes);
+        *word_out = word;
+        matched += word.count_ones();
     }
+    if !tail.is_empty() {
+        let mut word = 0_u64;
+        for (bit, &raw) in tail.iter().enumerate() {
+            word |= u64::from(pred(decode(raw))) << bit;
+        }
+        out_words[blocks.len()] = word;
+        matched += word.count_ones();
+    }
+    matched
+}
+
+/// Scalar bit-packing loop for non-vectorizable predicates (`CompareOp::In`) to avoid
+/// 8-way unrolling code bloat around binary search.
+#[inline]
+fn pack_chunk_matches_scalar<const N: usize, T>(
+    chunks: &[[u8; N]],
+    decode: impl Fn([u8; N]) -> T,
+    pred: impl Fn(T) -> bool,
+    out_words: &mut [u64],
+) -> u32 {
+    let (blocks, tail) = chunks.as_chunks::<64>();
+    let mut matched = 0_u32;
+    for (word_out, block) in out_words.iter_mut().zip(blocks) {
+        let mut word = 0_u64;
+        for (bit, &raw) in block.iter().enumerate() {
+            word |= u64::from(pred(decode(raw))) << bit;
+        }
+        *word_out = word;
+        matched += word.count_ones();
+    }
+    if !tail.is_empty() {
+        let mut word = 0_u64;
+        for (bit, &raw) in tail.iter().enumerate() {
+            word |= u64::from(pred(decode(raw))) << bit;
+        }
+        out_words[blocks.len()] = word;
+        matched += word.count_ones();
+    }
+    matched
 }
 
 /// Evaluates a single [`BytesCompare`] against a byte slice `value`, using sorted
@@ -695,12 +741,40 @@ fn eval_fixed_chunks<const N: usize, T: Copy + PartialOrd>(
 ) -> u32 {
     let (chunks, _) = values.as_chunks::<N>();
     debug_assert!(chunks.len() >= count as usize);
-    pack_matches(
-        chunks[..count as usize].iter().copied(),
-        count,
-        |raw| eval_op(op, decode(raw), in_values, &is_nan, &normalize, &cmp),
-        out_words,
-    )
+    let chunks = &chunks[..count as usize];
+    match op {
+        CompareOp::Eq(lit) => pack_chunk_matches(chunks, decode, |v| v == lit, out_words),
+        CompareOp::NotEq(lit) => pack_chunk_matches(chunks, decode, |v| v != lit, out_words),
+        CompareOp::Lt(lit) => pack_chunk_matches(chunks, decode, |v| v < lit, out_words),
+        CompareOp::LtEq(lit) => pack_chunk_matches(chunks, decode, |v| v <= lit, out_words),
+        CompareOp::Gt(lit) => pack_chunk_matches(chunks, decode, |v| v > lit, out_words),
+        CompareOp::GtEq(lit) => pack_chunk_matches(chunks, decode, |v| v >= lit, out_words),
+        CompareOp::Between { low, high } => {
+            pack_chunk_matches(chunks, decode, |v| v >= low && v <= high, out_words)
+        }
+        CompareOp::In => {
+            if in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
+                pack_chunk_matches_scalar(
+                    chunks,
+                    decode,
+                    |v| {
+                        !is_nan(v)
+                            && in_values
+                                .binary_search_by(|x| cmp(x, &normalize(v)))
+                                .is_ok()
+                    },
+                    out_words,
+                )
+            } else {
+                pack_chunk_matches_scalar(
+                    chunks,
+                    decode,
+                    |v| !is_nan(v) && in_values.contains(&normalize(v)),
+                    out_words,
+                )
+            }
+        }
+    }
 }
 
 /// Shorthand for [`prepare_fixed_op`] on totally ordered (`Ord`) non-float types.

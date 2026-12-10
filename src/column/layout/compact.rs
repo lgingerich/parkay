@@ -3,7 +3,7 @@
 //! Each kernel compacts rows selected by an LSB-first bitmask (`1` = keep, `0` = drop)
 //! from a dense staging block into the caller's Arrow-layout output buffers.
 
-use crate::primitives::{BITS_AT_WINDOW, bits_at, compact_bits};
+use crate::primitives::{BITS_AT_WINDOW, bits_at, compact_bits, copy_bytes_slack};
 
 /// Reads the `index`-th 32-bit little-endian unsigned offset from `offsets`.
 #[inline]
@@ -311,7 +311,7 @@ pub(in crate::column) fn compact_byte_array(
                 return None;
             }
             if len > 0 {
-                dst_values[dst_pos..dst_pos + len].copy_from_slice(&src_values[start..end]);
+                copy_bytes_slack(src_values, start, dst_values, dst_pos, len);
             }
             dst_pos += len;
             write_offset(dst_offsets, written, new_end_offset as u32);
