@@ -35,7 +35,7 @@ use split::SplitCursor;
 /// Slices the RLE dictionary indices payload off the raw `values` section, past its
 /// 1-byte `bit_width` prefix (or empty if the section is empty).
 #[inline]
-fn dictionary_indices(values: &[u8]) -> &[u8] {
+pub(super) fn dictionary_indices(values: &[u8]) -> &[u8] {
     values.get(1..).unwrap_or(&[])
 }
 

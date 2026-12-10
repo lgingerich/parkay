@@ -569,7 +569,7 @@ fn convert_int96_to_nanoseconds(src: &[u8], dst: &mut [u8]) {
 
 /// The nanoseconds since the Unix epoch of one `INT96` timestamp, wrapping.
 #[inline]
-fn int96_nanoseconds(value: &[u8; INT96_SIZE]) -> i64 {
+pub(in crate::column) fn int96_nanoseconds(value: &[u8; INT96_SIZE]) -> i64 {
     let (nanoseconds_of_day, julian_day) = value.split_at(8);
     let nanoseconds_of_day: [u8; 8] = std::array::from_fn(|index| nanoseconds_of_day[index]);
     let julian_day: [u8; 4] = std::array::from_fn(|index| julian_day[index]);
@@ -684,14 +684,22 @@ fn convert_byte_array_decimals_to_256(
 /// Converts the big-endian two's-complement decimal at `src[start..start + value_size]`
 /// (`value_size <= 16`) into a 16-byte little-endian integer. An empty slice is `0`.
 #[inline]
-fn convert_decimal_at_128(src: &[u8], start: usize, value_size: usize) -> [u8; 16] {
+pub(in crate::column) fn convert_decimal_at_128(
+    src: &[u8],
+    start: usize,
+    value_size: usize,
+) -> [u8; 16] {
     convert_decimal_at::<DECIMAL128_SIZE>(src, start, value_size, decimal128_from_word)
 }
 
 /// Converts the big-endian two's-complement decimal at `src[start..start + value_size]`
 /// (`value_size <= 32`) into a 32-byte little-endian integer. An empty slice is `0`.
 #[inline]
-fn convert_decimal_at_256(src: &[u8], start: usize, value_size: usize) -> [u8; 32] {
+pub(in crate::column) fn convert_decimal_at_256(
+    src: &[u8],
+    start: usize,
+    value_size: usize,
+) -> [u8; 32] {
     convert_decimal_at::<DECIMAL256_SIZE>(src, start, value_size, decimal256_from_word)
 }
 

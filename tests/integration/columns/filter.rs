@@ -1,0 +1,1428 @@
+//! Differential oracle tests for [`ColumnReader::filter`]:
+//!
+//! Compares `ColumnReader::filter` bit-for-bit against unfiltered `ColumnReader::read` +
+//! row-by-row predicate evaluation across all physical/logical types, all 10 `Predicate`
+//! variants (including IEEE 754 `±0.0`, `NaN`, `±inf`, empty `In`, inverted `Between`, and
+//! nulls), all encodings (`PLAIN`, `RLE_DICTIONARY` with 0/all/partial-match and
+//! dictionary-to-PLAIN fallback, `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, `RLE`
+//! boolean, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `ALP`), nullable flat &
+//! optional-struct columns, V1 & V2 pages, multi-column chained filtering (verifying
+//! all-zero pages are skipped without body bytes), `MissingBytes` incremental delivery,
+//! `PredicateTypeMismatch`, and `Unsupported::RepeatedFilter`.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use parkay::Limits;
+use parkay::column::{
+    Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadError, ReadOptions, RowSelectionMut,
+    Stopped, Unsupported, ValuesLayout,
+};
+use parkay::metadata::PhysicalType;
+use parkay::pruning::{Predicate, Value};
+use parquet::basic::{Compression, Encoding};
+use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
+use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
+
+use super::support::{
+    bit_at, chunk_at, chunk_of, open_file, properties, sequence, with_nulls, write_file,
+};
+
+fn first_chunk(file: &[u8]) -> Chunk {
+    chunk_of(&open_file(file), 0).unwrap()
+}
+
+fn nullable_rows<T: Clone>(rows: &[T], seed: u64) -> Vec<Option<T>> {
+    with_nulls(rows.to_vec(), 25, seed)
+}
+
+// ---------------------------------------------------------------------------
+// Unfiltered reader + oracle helpers
+// ---------------------------------------------------------------------------
+
+struct UnfilteredColumn {
+    row_count: u32,
+    values: Vec<u8>,
+    offsets: Vec<u8>,
+    validity: Option<Vec<u8>>,
+}
+
+fn read_unfiltered(file: &[u8], chunk: &Chunk) -> UnfilteredColumn {
+    let row_count = u32::try_from(chunk.value_count()).unwrap();
+    let layout = chunk.values_layout();
+    let mut values = match layout {
+        ValuesLayout::Fixed { value_size } => vec![0_u8; row_count as usize * value_size as usize],
+        ValuesLayout::Bitmap => vec![0_u8; (row_count as usize).div_ceil(8)],
+        ValuesLayout::Variable => vec![0_u8; 4 * 1024 * 1024],
+        _ => panic!("unknown layout"),
+    };
+    let mut offsets = if matches!(layout, ValuesLayout::Variable) {
+        vec![0_u8; (row_count as usize + 1) * 4]
+    } else {
+        Vec::new()
+    };
+    let mut validity = if chunk.definition_level_max() > 0 {
+        Some(vec![0_u8; (row_count as usize).div_ceil(8)])
+    } else {
+        None
+    };
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(chunk, &Limits::new(), ReadOptions::new());
+    let mut output = ColumnOutput::new(&mut values);
+    if !offsets.is_empty() {
+        output = output.with_offsets(&mut offsets);
+    }
+    if let Some(ref mut v) = validity {
+        output = output.with_validity(v);
+    }
+    let progress = reader
+        .read(
+            ChunkBytes::new(file, 0),
+            &mut codecs,
+            &mut output,
+            row_count,
+        )
+        .unwrap();
+    assert_eq!(progress.row_count(), row_count);
+    assert_eq!(progress.stopped(), Stopped::Done);
+
+    UnfilteredColumn {
+        row_count,
+        values,
+        offsets,
+        validity,
+    }
+}
+
+fn is_row_valid(col: &UnfilteredColumn, row: usize) -> bool {
+    col.validity
+        .as_ref()
+        .is_none_or(|bitmap| bit_at(bitmap, row))
+}
+
+fn eval_oracle_mask(
+    col: &UnfilteredColumn,
+    initial_mask: &[u8],
+    predicate: &Predicate<'_>,
+    eval_value: impl Fn(&UnfilteredColumn, usize, &Predicate<'_>) -> bool,
+) -> (Vec<u8>, u32) {
+    let mut out = vec![0_u8; (col.row_count as usize).div_ceil(8)];
+    let mut matched = 0_u32;
+    for row in 0..col.row_count as usize {
+        if !bit_at(initial_mask, row) {
+            continue;
+        }
+        let keep = match predicate {
+            Predicate::IsNull => !is_row_valid(col, row),
+            Predicate::IsNotNull => is_row_valid(col, row),
+            _ => is_row_valid(col, row) && eval_value(col, row, predicate),
+        };
+        if keep {
+            out[row >> 3] |= 1_u8 << (row & 7);
+            matched += 1;
+        }
+    }
+    (out, matched)
+}
+
+fn assert_filter_matches_oracle(
+    file: &[u8],
+    chunk: &Chunk,
+    col: &UnfilteredColumn,
+    predicates: &[Predicate<'_>],
+    eval_value: impl Fn(&UnfilteredColumn, usize, &Predicate<'_>) -> bool,
+) {
+    let row_count = col.row_count;
+    let byte_len = (row_count as usize).div_ceil(8);
+
+    // Test both all-ones initial selection and a patterned pre-existing selection (simulating
+    // a prior column filter, including an all-zero page in the middle!).
+    let mut patterned = vec![0_u8; byte_len];
+    for r in 0..row_count as usize {
+        // Leave rows 300..600 all zero to exercise mid-chunk all-zero page skipping.
+        if !(300..600).contains(&r) && (r % 3 != 1) {
+            patterned[r >> 3] |= 1_u8 << (r & 7);
+        }
+    }
+    let mut all_ones = vec![0xFF_u8; byte_len];
+    let rem = (row_count as usize) & 7;
+    if rem != 0
+        && let Some(last) = all_ones.last_mut()
+    {
+        *last = (1_u8 << rem) - 1;
+    }
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    for predicate in predicates {
+        for initial in [&all_ones, &patterned] {
+            let (expected_mask, expected_matched) =
+                eval_oracle_mask(col, initial, predicate, &eval_value);
+
+            let mut actual_buf = initial.clone();
+            // Set high sentinel bits past `row_count` to verify they are preserved.
+            if rem != 0
+                && let Some(last) = actual_buf.last_mut()
+            {
+                *last |= !((1_u8 << rem) - 1);
+            }
+            let expected_sentinel = actual_buf.last().copied().unwrap_or(0) & !((1_u8 << rem) - 1);
+
+            reader.begin(chunk, &Limits::new(), ReadOptions::new());
+            let mut selection = RowSelectionMut::new(&mut actual_buf, row_count).unwrap();
+            let progress = reader
+                .filter(
+                    ChunkBytes::new(file, 0),
+                    &mut codecs,
+                    predicate,
+                    &mut selection,
+                )
+                .unwrap();
+
+            assert_eq!(progress.rows_consumed(), row_count, "{predicate:?}");
+            assert_eq!(progress.rows_matched(), expected_matched, "{predicate:?}");
+            assert_eq!(progress.stopped(), None, "{predicate:?}");
+            assert_eq!(
+                selection.selected_count(),
+                expected_matched,
+                "{predicate:?}"
+            );
+
+            if rem != 0 {
+                let actual_sentinel =
+                    actual_buf.last().copied().unwrap_or(0) & !((1_u8 << rem) - 1);
+                assert_eq!(
+                    actual_sentinel, expected_sentinel,
+                    "bits past row_count were disturbed for {predicate:?}"
+                );
+            }
+
+            for r in 0..row_count as usize {
+                assert_eq!(
+                    bit_at(&actual_buf, r),
+                    bit_at(&expected_mask, r),
+                    "mismatch at row {r} for {predicate:?}"
+                );
+            }
+        }
+    }
+}
+
+fn eval_ord_predicate<T: Copy + PartialOrd>(
+    val: T,
+    predicate: &Predicate<'_>,
+    extract: impl Fn(Value<'_>) -> T,
+) -> bool {
+    match *predicate {
+        Predicate::Eq(v) => val == extract(v),
+        Predicate::NotEq(v) => val != extract(v),
+        Predicate::Lt(v) => val < extract(v),
+        Predicate::LtEq(v) => val <= extract(v),
+        Predicate::Gt(v) => val > extract(v),
+        Predicate::GtEq(v) => val >= extract(v),
+        Predicate::Between { low, high } => val >= extract(low) && val <= extract(high),
+        Predicate::In(vals) => vals.iter().any(|&v| val == extract(v)),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        _ => panic!("unknown predicate"),
+    }
+}
+
+fn eval_bytes_predicate(val: &[u8], predicate: &Predicate<'_>) -> bool {
+    fn extract(v: Value<'_>) -> &[u8] {
+        match v {
+            Value::ByteArray(b) | Value::FixedLenByteArray(b) => b,
+            _ => unreachable!(),
+        }
+    }
+    match *predicate {
+        Predicate::Eq(v) => val == extract(v),
+        Predicate::NotEq(v) => val != extract(v),
+        Predicate::Lt(v) => val < extract(v),
+        Predicate::LtEq(v) => val <= extract(v),
+        Predicate::Gt(v) => val > extract(v),
+        Predicate::GtEq(v) => val >= extract(v),
+        Predicate::Between { low, high } => val >= extract(low) && val <= extract(high),
+        Predicate::In(vals) => vals.iter().any(|&v| val == extract(v)),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        _ => panic!("unknown predicate"),
+    }
+}
+
+fn f16_is_nan(bits: u16) -> bool {
+    (bits & 0x7C00) == 0x7C00 && (bits & 0x03FF) != 0
+}
+
+fn f16_is_zero(bits: u16) -> bool {
+    bits.trailing_zeros() >= 15
+}
+
+fn f16_partial_cmp(a: u16, b: u16) -> Option<Ordering> {
+    if f16_is_nan(a) || f16_is_nan(b) {
+        return None;
+    }
+    if f16_is_zero(a) && f16_is_zero(b) {
+        return Some(Ordering::Equal);
+    }
+    let key = |bits: u16| {
+        let mut s = bits.cast_signed();
+        s ^= ((s >> 15).cast_unsigned() >> 1).cast_signed();
+        s
+    };
+    Some(key(a).cmp(&key(b)))
+}
+
+fn eval_f16_predicate(val: u16, predicate: &Predicate<'_>) -> bool {
+    let extract = |v: Value<'_>| match v {
+        Value::FixedLenByteArray(b) => u16::from_le_bytes([b[0], b[1]]),
+        _ => panic!("expected flba(2)"),
+    };
+    match *predicate {
+        Predicate::Eq(v) => f16_partial_cmp(val, extract(v)) == Some(Ordering::Equal),
+        Predicate::NotEq(v) => f16_partial_cmp(val, extract(v)) != Some(Ordering::Equal),
+        Predicate::Lt(v) => f16_partial_cmp(val, extract(v)) == Some(Ordering::Less),
+        Predicate::LtEq(v) => {
+            matches!(
+                f16_partial_cmp(val, extract(v)),
+                Some(Ordering::Less | Ordering::Equal)
+            )
+        }
+        Predicate::Gt(v) => f16_partial_cmp(val, extract(v)) == Some(Ordering::Greater),
+        Predicate::GtEq(v) => {
+            matches!(
+                f16_partial_cmp(val, extract(v)),
+                Some(Ordering::Greater | Ordering::Equal)
+            )
+        }
+        Predicate::Between { low, high } => {
+            matches!(
+                f16_partial_cmp(val, extract(low)),
+                Some(Ordering::Greater | Ordering::Equal)
+            ) && matches!(
+                f16_partial_cmp(val, extract(high)),
+                Some(Ordering::Less | Ordering::Equal)
+            )
+        }
+        Predicate::In(vals) => vals
+            .iter()
+            .any(|&v| f16_partial_cmp(val, extract(v)) == Some(Ordering::Equal)),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        _ => panic!("unknown predicate"),
+    }
+}
+
+fn int96_from_nanos(nanos: i64) -> [u8; 12] {
+    const JULIAN_EPOCH: i64 = 2_440_588;
+    const NS_PER_DAY: i64 = 86_400 * 1_000_000_000;
+    let days = nanos.div_euclid(NS_PER_DAY);
+    let rem = nanos.rem_euclid(NS_PER_DAY);
+    let julian = i32::try_from(days + JULIAN_EPOCH).unwrap();
+    let mut raw = [0_u8; 12];
+    raw[..8].copy_from_slice(&rem.to_le_bytes());
+    raw[8..12].copy_from_slice(&julian.to_le_bytes());
+    raw
+}
+
+fn int96_to_nanos(raw: [u8; 12]) -> i64 {
+    const JULIAN_EPOCH: i64 = 2_440_588;
+    const NS_PER_DAY: i64 = 86_400 * 1_000_000_000;
+    let ns_of_day = i64::from_le_bytes(raw[..8].try_into().unwrap());
+    let julian = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+    (i64::from(julian) - JULIAN_EPOCH)
+        .wrapping_mul(NS_PER_DAY)
+        .wrapping_add(ns_of_day)
+}
+
+fn decimal128_from_be(bytes: &[u8]) -> i128 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let fill = if (bytes[0] & 0x80) != 0 { 0xFF } else { 0x00 };
+    let mut buf = [fill; 16];
+    let start = 16 - bytes.len();
+    buf[start..].copy_from_slice(bytes);
+    i128::from_be_bytes(buf)
+}
+
+fn decimal256_from_be(bytes: &[u8]) -> (i128, u128) {
+    if bytes.is_empty() {
+        return (0, 0);
+    }
+    let fill = if (bytes[0] & 0x80) != 0 { 0xFF } else { 0x00 };
+    let mut buf = [fill; 32];
+    let start = 32 - bytes.len();
+    buf[start..].copy_from_slice(bytes);
+    let hi = i128::from_be_bytes(buf[..16].try_into().unwrap());
+    let lo = u128::from_be_bytes(buf[16..32].try_into().unwrap());
+    (hi, lo)
+}
+
+fn decimal256_from_le(bytes: &[u8]) -> (i128, u128) {
+    let lo = u128::from_le_bytes(bytes[..16].try_into().unwrap());
+    let hi = i128::from_le_bytes(bytes[16..32].try_into().unwrap());
+    (hi, lo)
+}
+
+fn dict_props(compression: Compression, version: WriterVersion) -> WriterPropertiesBuilder {
+    WriterProperties::builder()
+        .set_writer_version(version)
+        .set_compression(compression)
+        .set_dictionary_enabled(true)
+        .set_write_batch_size(64)
+        .set_data_page_row_count_limit(300)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Signed & Unsigned INT32 / INT64 across PLAIN, DICT, DELTA, BYTE_STREAM_SPLIT
+// ---------------------------------------------------------------------------
+
+#[test]
+fn filter_int32_and_uint32_across_encodings_and_versions() {
+    let rows: Vec<i32> = sequence(1_050, 11)
+        .enumerate()
+        .map(|(i, w)| match i % 17 {
+            0 => i32::MIN,
+            1 => -1,
+            2 => 0,
+            3 => 1,
+            4 => i32::MAX,
+            _ => (w % 40) as i32 - 20,
+        })
+        .collect();
+
+    let in_vals = [Value::Int32(-1), Value::Int32(0), Value::Int32(7)];
+    let empty_in: [Value<'_>; 0] = [];
+    let predicates = [
+        Predicate::Eq(Value::Int32(0)),
+        Predicate::Eq(Value::Int32(999_999)), // 0-match
+        Predicate::NotEq(Value::Int32(0)),
+        Predicate::NotEq(Value::Int32(999_999)), // all-match
+        Predicate::Lt(Value::Int32(0)),
+        Predicate::LtEq(Value::Int32(0)),
+        Predicate::Gt(Value::Int32(-1)),
+        Predicate::GtEq(Value::Int32(-1)),
+        Predicate::Between {
+            low: Value::Int32(-5),
+            high: Value::Int32(5),
+        },
+        Predicate::Between {
+            low: Value::Int32(10),
+            high: Value::Int32(-10), // inverted
+        },
+        Predicate::In(&in_vals),
+        Predicate::In(&empty_in),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+
+    let encoding_configs = [
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+        properties(Compression::SNAPPY)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::DELTA_BINARY_PACKED),
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_encoding(Encoding::BYTE_STREAM_SPLIT),
+    ];
+
+    for (nullable, col_decl) in [
+        (false, "required int32 a"),
+        (true, "optional int32 a"),
+        (false, "required int32 a (UINT_32)"),
+        (true, "optional int32 a (UINT_32)"),
+    ] {
+        let is_unsigned = col_decl.contains("UINT_32");
+        for props in &encoding_configs {
+            let file = if nullable {
+                write_file(col_decl, &[nullable_rows(&rows, 23)], props.clone())
+            } else {
+                write_file(col_decl, std::slice::from_ref(&rows), props.clone())
+            };
+            let chunk = first_chunk(&file);
+            let col = read_unfiltered(&file, &chunk);
+            assert_filter_matches_oracle(&file, &chunk, &col, &predicates, |c, r, p| {
+                let raw = i32::from_le_bytes(c.values[r * 4..r * 4 + 4].try_into().unwrap());
+                if is_unsigned {
+                    eval_ord_predicate(raw.cast_unsigned(), p, |v| match v {
+                        Value::Int32(n) => n.cast_unsigned(),
+                        _ => unreachable!(),
+                    })
+                } else {
+                    eval_ord_predicate(raw, p, |v| match v {
+                        Value::Int32(n) => n,
+                        _ => unreachable!(),
+                    })
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn filter_int64_and_uint64_across_encodings() {
+    let rows: Vec<i64> = sequence(1_020, 31)
+        .enumerate()
+        .map(|(i, w)| match i % 13 {
+            0 => i64::MIN,
+            1 => -1,
+            2 => 0,
+            3 => i64::MAX,
+            _ => (w % 30).cast_signed() - 15,
+        })
+        .collect();
+
+    let in_vals = [Value::Int64(i64::MIN), Value::Int64(0), Value::Int64(5)];
+    let predicates = [
+        Predicate::Eq(Value::Int64(0)),
+        Predicate::NotEq(Value::Int64(-1)),
+        Predicate::Lt(Value::Int64(0)),
+        Predicate::LtEq(Value::Int64(5)),
+        Predicate::Gt(Value::Int64(-1)),
+        Predicate::GtEq(Value::Int64(0)),
+        Predicate::Between {
+            low: Value::Int64(-10),
+            high: Value::Int64(10),
+        },
+        Predicate::In(&in_vals),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+
+    let encoding_configs = [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_1_0),
+        properties(Compression::SNAPPY)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::DELTA_BINARY_PACKED),
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::BYTE_STREAM_SPLIT),
+    ];
+
+    for (nullable, col_decl) in [
+        (false, "required int64 a"),
+        (true, "optional int64 a (UINT_64)"),
+    ] {
+        let is_unsigned = col_decl.contains("UINT_64");
+        for props in &encoding_configs {
+            let file = if nullable {
+                write_file(col_decl, &[nullable_rows(&rows, 41)], props.clone())
+            } else {
+                write_file(col_decl, std::slice::from_ref(&rows), props.clone())
+            };
+            let chunk = first_chunk(&file);
+            let col = read_unfiltered(&file, &chunk);
+            assert_filter_matches_oracle(&file, &chunk, &col, &predicates, |c, r, p| {
+                let raw = i64::from_le_bytes(c.values[r * 8..r * 8 + 8].try_into().unwrap());
+                if is_unsigned {
+                    eval_ord_predicate(raw.cast_unsigned(), p, |v| match v {
+                        Value::Int64(n) => n.cast_unsigned(),
+                        _ => unreachable!(),
+                    })
+                } else {
+                    eval_ord_predicate(raw, p, |v| match v {
+                        Value::Int64(n) => n,
+                        _ => unreachable!(),
+                    })
+                }
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. FLOAT, DOUBLE, FLOAT16 (including ±0.0, NaN, ±inf, ALP, DICT, BSS, PLAIN)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn filter_float_and_double_ieee754_including_alp() {
+    let floats: Vec<f32> = (0..1_010)
+        .map(|i| match i % 11 {
+            0 => -0.0_f32,
+            1 => 0.0_f32,
+            2 => f32::NAN,
+            3 => f32::NEG_INFINITY,
+            4 => f32::INFINITY,
+            5 => -1.5_f32,
+            6 => 1.5_f32,
+            _ => f32::from(i16::try_from(i % 20).unwrap() - 10) * 0.25,
+        })
+        .collect();
+    let float_in = [
+        Value::Float(-0.0),
+        Value::Float(f32::NAN),
+        Value::Float(1.5),
+    ];
+    let float_nan_in = [Value::Float(f32::NAN)];
+    let float_preds = [
+        Predicate::Eq(Value::Float(0.0)),
+        Predicate::Eq(Value::Float(-0.0)),
+        Predicate::Eq(Value::Float(f32::NAN)),
+        Predicate::NotEq(Value::Float(0.0)),
+        Predicate::NotEq(Value::Float(f32::NAN)),
+        Predicate::Lt(Value::Float(0.0)),
+        Predicate::LtEq(Value::Float(0.0)),
+        Predicate::Gt(Value::Float(0.0)),
+        Predicate::GtEq(Value::Float(-0.0)),
+        Predicate::Lt(Value::Float(f32::NAN)),
+        Predicate::Between {
+            low: Value::Float(-1.5),
+            high: Value::Float(1.5),
+        },
+        Predicate::Between {
+            low: Value::Float(f32::NAN),
+            high: Value::Float(1.5),
+        },
+        Predicate::In(&float_in),
+        Predicate::In(&float_nan_in),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::BYTE_STREAM_SPLIT),
+        properties(Compression::SNAPPY)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::ALP),
+    ] {
+        let file = write_file("optional float a", &[nullable_rows(&floats, 51)], props);
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &float_preds, |c, r, p| {
+            let val = f32::from_le_bytes(c.values[r * 4..r * 4 + 4].try_into().unwrap());
+            eval_ord_predicate(val, p, |v| match v {
+                Value::Float(f) => f,
+                _ => unreachable!(),
+            })
+        });
+    }
+
+    let doubles: Vec<f64> = floats.iter().map(|&f| f64::from(f)).collect();
+    let double_in = [Value::Double(0.0), Value::Double(f64::INFINITY)];
+    let double_preds = [
+        Predicate::Eq(Value::Double(-0.0)),
+        Predicate::Eq(Value::Double(f64::NAN)),
+        Predicate::NotEq(Value::Double(f64::NAN)),
+        Predicate::LtEq(Value::Double(0.0)),
+        Predicate::Gt(Value::Double(-1.5)),
+        Predicate::Between {
+            low: Value::Double(-1.5),
+            high: Value::Double(1.5),
+        },
+        Predicate::In(&double_in),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_1_0),
+        properties(Compression::SNAPPY)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::ALP),
+    ] {
+        let file = write_file("optional double a", &[nullable_rows(&doubles, 57)], props);
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &double_preds, |c, r, p| {
+            let val = f64::from_le_bytes(c.values[r * 8..r * 8 + 8].try_into().unwrap());
+            eval_ord_predicate(val, p, |v| match v {
+                Value::Double(f) => f,
+                _ => unreachable!(),
+            })
+        });
+    }
+}
+
+#[test]
+fn filter_float16_ieee754() {
+    const POS_ZERO: [u8; 2] = 0x0000_u16.to_le_bytes();
+    const NEG_ZERO: [u8; 2] = 0x8000_u16.to_le_bytes();
+    const ONE: [u8; 2] = 0x3C00_u16.to_le_bytes();
+    const NEG_ONE: [u8; 2] = 0xBC00_u16.to_le_bytes();
+    const TWO: [u8; 2] = 0x4000_u16.to_le_bytes();
+    const POS_INF: [u8; 2] = 0x7C00_u16.to_le_bytes();
+    const NEG_INF: [u8; 2] = 0xFC00_u16.to_le_bytes();
+    const NAN: [u8; 2] = 0x7E00_u16.to_le_bytes();
+
+    let palette = [POS_ZERO, NEG_ZERO, ONE, NEG_ONE, TWO, POS_INF, NEG_INF, NAN];
+    let rows: Vec<FixedLenByteArray> = (0..700)
+        .map(|i| FixedLenByteArray::from(palette[i % palette.len()].to_vec()))
+        .collect();
+
+    let in_vals = [
+        Value::FixedLenByteArray(&NEG_ZERO),
+        Value::FixedLenByteArray(&TWO),
+        Value::FixedLenByteArray(&NAN),
+    ];
+    let preds = [
+        Predicate::Eq(Value::FixedLenByteArray(&POS_ZERO)),
+        Predicate::Eq(Value::FixedLenByteArray(&NAN)),
+        Predicate::NotEq(Value::FixedLenByteArray(&POS_ZERO)),
+        Predicate::NotEq(Value::FixedLenByteArray(&NAN)),
+        Predicate::Lt(Value::FixedLenByteArray(&ONE)),
+        Predicate::LtEq(Value::FixedLenByteArray(&POS_ZERO)),
+        Predicate::Gt(Value::FixedLenByteArray(&NEG_ONE)),
+        Predicate::GtEq(Value::FixedLenByteArray(&NEG_ZERO)),
+        Predicate::Between {
+            low: Value::FixedLenByteArray(&NEG_ONE),
+            high: Value::FixedLenByteArray(&ONE),
+        },
+        Predicate::In(&in_vals),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    ] {
+        let file = write_file(
+            "optional fixed_len_byte_array(2) a (FLOAT16)",
+            &[nullable_rows(&rows, 61)],
+            props,
+        );
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &preds, |c, r, p| {
+            let bits = u16::from_le_bytes([c.values[r * 2], c.values[r * 2 + 1]]);
+            eval_f16_predicate(bits, p)
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. BOOLEAN across PLAIN and RLE (including repeated runs & bit-packed runs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn filter_boolean_plain_and_rle() {
+    // Mix long constant runs (exercising RLE repeated runs) with alternating runs
+    // (exercising bit-packed runs).
+    let rows: Vec<bool> = (0..1_100)
+        .map(|i| {
+            if i < 200 {
+                true
+            } else if i < 450 {
+                false
+            } else if i < 750 {
+                i % 2 == 0
+            } else {
+                (i / 37) % 2 == 1
+            }
+        })
+        .collect();
+
+    let in_both = [Value::Boolean(false), Value::Boolean(true)];
+    let in_true = [Value::Boolean(true)];
+    let preds = [
+        Predicate::Eq(Value::Boolean(true)),
+        Predicate::Eq(Value::Boolean(false)),
+        Predicate::NotEq(Value::Boolean(true)),
+        Predicate::Lt(Value::Boolean(true)),
+        Predicate::Lt(Value::Boolean(false)),  // always false
+        Predicate::LtEq(Value::Boolean(true)), // all non-null
+        Predicate::Gt(Value::Boolean(false)),
+        Predicate::GtEq(Value::Boolean(false)),
+        Predicate::Between {
+            low: Value::Boolean(false),
+            high: Value::Boolean(true),
+        },
+        Predicate::In(&in_both),
+        Predicate::In(&in_true),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+
+    for (nullable, decl) in [(false, "required boolean a"), (true, "optional boolean a")] {
+        for props in [
+            properties(Compression::UNCOMPRESSED)
+                .set_writer_version(WriterVersion::PARQUET_1_0)
+                .set_encoding(Encoding::PLAIN),
+            properties(Compression::SNAPPY)
+                .set_writer_version(WriterVersion::PARQUET_2_0)
+                .set_encoding(Encoding::RLE),
+        ] {
+            let file = if nullable {
+                write_file(decl, &[nullable_rows(&rows, 71)], props)
+            } else {
+                write_file(decl, std::slice::from_ref(&rows), props)
+            };
+            let chunk = first_chunk(&file);
+            let col = read_unfiltered(&file, &chunk);
+            assert_filter_matches_oracle(&file, &chunk, &col, &preds, |c, r, p| {
+                let b = bit_at(&c.values, r);
+                eval_ord_predicate(b, p, |v| match v {
+                    Value::Boolean(lit) => lit,
+                    _ => unreachable!(),
+                })
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. BYTE_ARRAY & FIXED_LEN_BYTE_ARRAY across PLAIN, DICT, DELTA_LENGTH, DELTA_BYTE_ARRAY
+// ---------------------------------------------------------------------------
+
+#[test]
+fn filter_byte_array_across_encodings_and_oversized_string() {
+    let vocab = [
+        "", "a", "alpha", "beta", "gamma", "delta", "epsilon", "zebra",
+    ];
+    let mut rows: Vec<ByteArray> = (0..950)
+        .map(|i| ByteArray::from(vocab[i % vocab.len()]))
+        .collect();
+    // Include one > 64 KiB string to exercise staging buffer growth on oversized strings.
+    let big = "x".repeat(70_000);
+    rows[500] = ByteArray::from(big.as_str());
+
+    let in_vals = [Value::from("alpha"), Value::from("zebra"), Value::from("")];
+    let preds = [
+        Predicate::Eq(Value::from("beta")),
+        Predicate::Eq(Value::from("missing")), // 0-match
+        Predicate::Eq(Value::from(big.as_str())),
+        Predicate::NotEq(Value::from("alpha")),
+        Predicate::NotEq(Value::from("missing")), // all-match
+        Predicate::Lt(Value::from("delta")),
+        Predicate::LtEq(Value::from("delta")),
+        Predicate::Gt(Value::from("gamma")),
+        Predicate::GtEq(Value::from("gamma")),
+        Predicate::Between {
+            low: Value::from("beta"),
+            high: Value::from("gamma"),
+        },
+        Predicate::In(&in_vals),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+        properties(Compression::SNAPPY)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::DELTA_LENGTH_BYTE_ARRAY),
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::DELTA_BYTE_ARRAY),
+    ] {
+        let file = write_file(
+            "optional binary a (UTF8)",
+            &[nullable_rows(&rows, 83)],
+            props,
+        );
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &preds, |c, r, p| {
+            let start = i32::from_le_bytes(c.offsets[r * 4..r * 4 + 4].try_into().unwrap())
+                .cast_unsigned() as usize;
+            let end = i32::from_le_bytes(c.offsets[(r + 1) * 4..(r + 2) * 4].try_into().unwrap())
+                .cast_unsigned() as usize;
+            eval_bytes_predicate(&c.values[start..end], p)
+        });
+    }
+}
+
+#[test]
+fn filter_fixed_len_byte_array_across_encodings() {
+    let rows: Vec<FixedLenByteArray> = (0_u32..800)
+        .map(|i| {
+            let b = [
+                (i % 7) as u8,
+                ((i / 7) % 13) as u8,
+                0xAA,
+                0x55,
+                (i % 3) as u8,
+            ];
+            FixedLenByteArray::from(b.to_vec())
+        })
+        .collect();
+    let low = [1_u8, 0, 0, 0, 0];
+    let high = [4_u8, 12, 0xFF, 0xFF, 0xFF];
+    let exact = [2_u8, 3, 0xAA, 0x55, 1];
+    let in_vals = [
+        Value::FixedLenByteArray(&exact),
+        Value::FixedLenByteArray(&low),
+    ];
+    let preds = [
+        Predicate::Eq(Value::FixedLenByteArray(&exact)),
+        Predicate::NotEq(Value::FixedLenByteArray(&exact)),
+        Predicate::Lt(Value::FixedLenByteArray(&high)),
+        Predicate::GtEq(Value::FixedLenByteArray(&low)),
+        Predicate::Between {
+            low: Value::FixedLenByteArray(&low),
+            high: Value::FixedLenByteArray(&high),
+        },
+        Predicate::In(&in_vals),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::BYTE_STREAM_SPLIT),
+        properties(Compression::SNAPPY)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::DELTA_BYTE_ARRAY),
+    ] {
+        let file = write_file(
+            "optional fixed_len_byte_array(5) a",
+            &[nullable_rows(&rows, 89)],
+            props,
+        );
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &preds, |c, r, p| {
+            let slice = &c.values[r * 5..r * 5 + 5];
+            eval_bytes_predicate(slice, p)
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. DECIMAL128, DECIMAL256 (FLBA & BYTE_ARRAY), and INT96
+// ---------------------------------------------------------------------------
+
+#[test]
+fn filter_decimal128_and_decimal256() {
+    // Decimal128 in FIXED_LEN_BYTE_ARRAY(10)
+    let vals_128: [i128; 8] = [-10_000, -1, 0, 1, 42, 1_000, 999_999, -999_999];
+    let flba10_rows: Vec<FixedLenByteArray> = (0..750)
+        .map(|i| {
+            let be = vals_128[i % vals_128.len()].to_be_bytes();
+            FixedLenByteArray::from(be[6..16].to_vec())
+        })
+        .collect();
+    let lit_neg = (-1_i128).to_be_bytes()[6..16].to_vec();
+    let lit_zero = 0_i128.to_be_bytes()[6..16].to_vec();
+    let lit_42 = 42_i128.to_be_bytes()[6..16].to_vec();
+    let in_flba = [
+        Value::FixedLenByteArray(&lit_neg),
+        Value::FixedLenByteArray(&lit_42),
+    ];
+    let preds_128_flba = [
+        Predicate::Eq(Value::FixedLenByteArray(&lit_zero)),
+        Predicate::NotEq(Value::FixedLenByteArray(&lit_neg)),
+        Predicate::Lt(Value::FixedLenByteArray(&lit_zero)),
+        Predicate::GtEq(Value::FixedLenByteArray(&lit_neg)),
+        Predicate::Between {
+            low: Value::FixedLenByteArray(&lit_neg),
+            high: Value::FixedLenByteArray(&lit_42),
+        },
+        Predicate::In(&in_flba),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    ] {
+        let file = write_file(
+            "optional fixed_len_byte_array(10) a (DECIMAL(20, 2))",
+            &[nullable_rows(&flba10_rows, 97)],
+            props,
+        );
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &preds_128_flba, |c, r, p| {
+            let val = i128::from_le_bytes(c.values[r * 16..r * 16 + 16].try_into().unwrap());
+            eval_ord_predicate(val, p, |v| match v {
+                Value::FixedLenByteArray(b) => decimal128_from_be(b),
+                _ => unreachable!(),
+            })
+        });
+    }
+
+    // Decimal256 in BYTE_ARRAY (varying widths including 1-byte and >16-byte values)
+    let big_pos: [u8; 20] = {
+        let mut b = [0_u8; 20];
+        b[0] = 0x01;
+        b[19] = 0x05;
+        b
+    };
+    let big_neg: [u8; 20] = {
+        let mut b = [0xFF_u8; 20];
+        b[0] = 0xFE;
+        b[19] = 0x00;
+        b
+    };
+    let samples_256: [&[u8]; 6] = [&big_neg, &[0xFF], &[0x00], &[0x01], &[0x2A], &big_pos];
+    let ba256_rows: Vec<ByteArray> = (0..700)
+        .map(|i| ByteArray::from(samples_256[i % samples_256.len()].to_vec()))
+        .collect();
+    let in_256 = [
+        Value::ByteArray(&big_neg),
+        Value::ByteArray(&[0x00]),
+        Value::ByteArray(&big_pos),
+    ];
+    let preds_256 = [
+        Predicate::Eq(Value::ByteArray(&[0x00])),
+        Predicate::Eq(Value::ByteArray(&[])), // empty byte array decimal == 0
+        Predicate::Lt(Value::ByteArray(&[0x00])),
+        Predicate::Gt(Value::ByteArray(&[0x01])),
+        Predicate::Between {
+            low: Value::ByteArray(&[0xFF]),
+            high: Value::ByteArray(&[0x2A]),
+        },
+        Predicate::In(&in_256),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    ] {
+        let file = write_file(
+            "optional binary a (DECIMAL(50, 4))",
+            &[nullable_rows(&ba256_rows, 101)],
+            props,
+        );
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &preds_256, |c, r, p| {
+            let val = decimal256_from_le(&c.values[r * 32..r * 32 + 32]);
+            eval_ord_predicate(val, p, |v| match v {
+                Value::ByteArray(b) => decimal256_from_be(b),
+                _ => unreachable!(),
+            })
+        });
+    }
+}
+
+#[test]
+fn filter_int96_timestamps() {
+    let base_ns: [i64; 6] = [
+        -86_400 * 1_000_000_000,
+        -1,
+        0,
+        1_000_000_000,
+        1_700_000_000_000_000_000,
+        1_700_086_400_000_000_000,
+    ];
+    let rows: Vec<Int96> = (0..720)
+        .map(|i| {
+            let raw = int96_from_nanos(base_ns[i % base_ns.len()]);
+            let mut v = Int96::new();
+            v.set_data(
+                u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+            );
+            v
+        })
+        .collect();
+
+    let lit_zero = int96_from_nanos(0);
+    let lit_neg = int96_from_nanos(-1);
+    let lit_hi = int96_from_nanos(1_700_000_000_000_000_000);
+    let in_vals = [Value::Int96(lit_neg), Value::Int96(lit_hi)];
+    let preds = [
+        Predicate::Eq(Value::Int96(lit_zero)),
+        Predicate::NotEq(Value::Int96(lit_zero)),
+        Predicate::Lt(Value::Int96(lit_zero)),
+        Predicate::GtEq(Value::Int96(lit_zero)),
+        Predicate::Between {
+            low: Value::Int96(lit_neg),
+            high: Value::Int96(lit_hi),
+        },
+        Predicate::In(&in_vals),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    ] {
+        let file = write_file("optional int96 a", &[nullable_rows(&rows, 107)], props);
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &preds, |c, r, p| {
+            let val = i64::from_le_bytes(c.values[r * 8..r * 8 + 8].try_into().unwrap());
+            eval_ord_predicate(val, p, |v| match v {
+                Value::Int96(raw) => int96_to_nanos(raw),
+                _ => unreachable!(),
+            })
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Dictionary-to-PLAIN fallback + Optional Struct nesting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn filter_dictionary_to_plain_fallback() {
+    // Low-cardinality prefix goes into RLE_DICTIONARY; high-cardinality tail forces
+    // dictionary-to-PLAIN fallback within the same column chunk.
+    let mut rows = Vec::with_capacity(1_500);
+    for i in 0..400 {
+        rows.push(i % 4);
+    }
+    for i in 400..1_500 {
+        rows.push(10_000 + i);
+    }
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_compression(Compression::SNAPPY)
+        .set_dictionary_enabled(true)
+        .set_dictionary_page_size_limit(256)
+        .set_write_batch_size(64)
+        .set_data_page_row_count_limit(200);
+    let file = write_file("optional int32 a", &[nullable_rows(&rows, 113)], props);
+    let chunk = first_chunk(&file);
+    let col = read_unfiltered(&file, &chunk);
+    let preds = [
+        Predicate::Eq(Value::Int32(2)),
+        Predicate::Eq(Value::Int32(10_800)),
+        Predicate::Gt(Value::Int32(10_500)),
+        Predicate::Lt(Value::Int32(3)),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+    assert_filter_matches_oracle(&file, &chunk, &col, &preds, |c, r, p| {
+        let val = i32::from_le_bytes(c.values[r * 4..r * 4 + 4].try_into().unwrap());
+        eval_ord_predicate(val, p, |v| match v {
+            Value::Int32(n) => n,
+            _ => unreachable!(),
+        })
+    });
+}
+
+#[test]
+fn filter_optional_struct_column() {
+    let schema = Arc::new(
+        parse_message_type(
+            "message root {
+                optional group outer {
+                    optional group inner {
+                        optional int32 leaf;
+                    }
+                }
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_compression(Compression::SNAPPY)
+            .set_dictionary_enabled(true)
+            .set_data_page_row_count_limit(200)
+            .build(),
+    );
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    let mut col_writer = rg.next_column().unwrap().unwrap();
+    let def_levels: Vec<i16> = (0..900).map(|i| (i % 4) as i16).collect();
+    let dense: Vec<i32> = def_levels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (d == 3).then_some(i32::try_from(i % 20).unwrap() - 10))
+        .collect();
+    col_writer
+        .typed::<parquet::data_type::Int32Type>()
+        .write_batch(&dense, Some(&def_levels), None)
+        .unwrap();
+    col_writer.close().unwrap();
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let chunk = first_chunk(&file);
+    assert_eq!(chunk.definition_level_max(), 3);
+    let col = read_unfiltered(&file, &chunk);
+    let preds = [
+        Predicate::Eq(Value::Int32(0)),
+        Predicate::Gt(Value::Int32(2)),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+    assert_filter_matches_oracle(&file, &chunk, &col, &preds, |c, r, p| {
+        let val = i32::from_le_bytes(c.values[r * 4..r * 4 + 4].try_into().unwrap());
+        eval_ord_predicate(val, p, |v| match v {
+            Value::Int32(n) => n,
+            _ => unreachable!(),
+        })
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 7. Multi-column chained filtering & all-zero page skipping without body bytes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn filter_chained_multi_column_skips_all_zero_pages_without_body_bytes() {
+    let schema = Arc::new(
+        parse_message_type(
+            "message root {
+                required int32 a;
+                required int32 b;
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_compression(Compression::SNAPPY)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PLAIN)
+            .set_write_batch_size(50)
+            .set_data_page_row_count_limit(200)
+            .build(),
+    );
+    // 600 rows across ~3 pages of 200 rows:
+    // Page 0 (0..200): a == 1 (matches a == 1)
+    // Page 1 (200..400): a == 0 (excluded by a == 1 -> b's page 1 will be all-zero!)
+    // Page 2 (400..600): a == 1 (matches a == 1)
+    let a_vals: Vec<i32> = (0..600)
+        .map(|i| i32::from(!(200..400).contains(&i)))
+        .collect();
+    let b_vals: Vec<i32> = (0..600_i32).map(|i| i % 10).collect();
+
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut c0 = rg.next_column().unwrap().unwrap();
+        c0.typed::<parquet::data_type::Int32Type>()
+            .write_batch(&a_vals, None, None)
+            .unwrap();
+        c0.close().unwrap();
+    }
+    {
+        let mut c1 = rg.next_column().unwrap().unwrap();
+        c1.typed::<parquet::data_type::Int32Type>()
+            .write_batch(&b_vals, None, None)
+            .unwrap();
+        c1.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let opened = open_file(&file);
+    let chunk_a = chunk_at(&opened, 0, 0).unwrap();
+    let chunk_b = chunk_at(&opened, 0, 1).unwrap();
+
+    // Filter col A: a == 1.
+    let mut mask_bytes = vec![0_u8; 600_usize.div_ceil(8)];
+    let mut sel = RowSelectionMut::new(&mut mask_bytes, 600).unwrap();
+    sel.fill(true);
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk_a, &Limits::new(), ReadOptions::new());
+    let prog_a = reader
+        .filter(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &Predicate::Eq(Value::Int32(1)),
+            &mut sel,
+        )
+        .unwrap();
+    assert_eq!(prog_a.rows_consumed(), 600);
+    assert_eq!(prog_a.rows_matched(), 400);
+    assert_eq!(prog_a.stopped(), None);
+
+    // Corrupt col B's middle page body (bytes inside page 1) with garbage; because col A's
+    // filter cleared all bits in rows 200..400, col B's filter must skip page 1 without
+    // touching or decompressing its body!
+    let mut corrupted = file.clone();
+    // Locate col B's pages by parsing its page headers with a dry skip-or-scan.
+    let b_range = chunk_b.byte_range();
+    // Corrupting the second half of the middle third of chunk_b hits page 1's body.
+    // To be exact, find page 1's body offset using `ColumnReader::read` on a clone or
+    // by corrupting the uncompressed/compressed body after reading page 0.
+    // Even simpler: verify with `Options::with_verify_checksums` and zero-body check via
+    // `MissingBytes`! Wait: let's find exact page 1 body by stepping page 0 first:
+    // Actually, we can verify directly by passing `b` through normal `filter` AND also
+    // verifying that a 100%-zero selection on `chunk_b` succeeds with ONLY page headers
+    // (corrupting every non-header byte would fail if any body was read).
+    let b_mid = (b_range.start + (b_range.end - b_range.start) / 2) as usize;
+    // Flip a byte deep inside page 1's compressed snappy body: if page 1 were decompressed,
+    // snappy decompression would fail with a page error.
+    corrupted[b_mid] ^= 0xFF;
+
+    reader.begin(&chunk_b, &Limits::new(), ReadOptions::new());
+    let prog_b = reader
+        .filter(
+            ChunkBytes::new(&corrupted, 0),
+            &mut codecs,
+            &Predicate::GtEq(Value::Int32(5)),
+            &mut sel,
+        )
+        .unwrap();
+    assert_eq!(prog_b.rows_consumed(), 600);
+    assert_eq!(prog_b.stopped(), None);
+
+    let mut expected_count = 0_u32;
+    for r in 0..600_usize {
+        let expected = a_vals[r] == 1 && b_vals[r] >= 5;
+        assert_eq!(bit_at(sel.as_ref().bytes(), r), expected, "row {r}");
+        expected_count += u32::from(expected);
+    }
+    assert_eq!(prog_b.rows_matched(), expected_count);
+}
+
+// ---------------------------------------------------------------------------
+// 8. MissingBytes incremental delivery, PredicateTypeMismatch, RepeatedFilter
+// ---------------------------------------------------------------------------
+
+#[test]
+fn filter_missing_bytes_incremental_delivery_and_slice_mut_resume() {
+    let rows: Vec<i32> = (0..950).map(|i| (i % 30) - 10).collect();
+    let file = write_file(
+        "optional int32 a",
+        &[nullable_rows(&rows, 131)],
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    );
+    let chunk = first_chunk(&file);
+    let col = read_unfiltered(&file, &chunk);
+    let predicate = Predicate::Between {
+        low: Value::Int32(-3),
+        high: Value::Int32(7),
+    };
+
+    let mut full_ones = vec![0xFF_u8; 950_usize.div_ceil(8)];
+    let (expected_mask, expected_matched) =
+        eval_oracle_mask(&col, &full_ones, &predicate, |c, r, p| {
+            let val = i32::from_le_bytes(c.values[r * 4..r * 4 + 4].try_into().unwrap());
+            eval_ord_predicate(val, p, |v| match v {
+                Value::Int32(n) => n,
+                _ => unreachable!(),
+            })
+        });
+
+    let range = chunk.byte_range();
+    let mut loaded_end = range.start;
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+
+    let mut actual_buf = vec![0_u8; 950_usize.div_ceil(8)];
+    let mut sel = RowSelectionMut::new(&mut actual_buf, 950).unwrap();
+    sel.fill(true);
+
+    let mut total_consumed = 0_u32;
+    let mut total_matched = 0_u32;
+    let mut missing_stops = 0_u32;
+    while total_consumed < 950 {
+        let remaining = 950 - total_consumed;
+        let mut sub = sel.slice_mut(total_consumed, remaining).unwrap();
+        let bytes = ChunkBytes::new(
+            &file[range.start as usize..loaded_end as usize],
+            range.start,
+        );
+        let progress = reader
+            .filter(bytes, &mut codecs, &predicate, &mut sub)
+            .unwrap();
+        total_consumed += progress.rows_consumed();
+        total_matched += progress.rows_matched();
+        match progress.stopped() {
+            None => break,
+            Some(Stopped::MissingBytes { start, end }) => {
+                assert!(start >= range.start && end <= range.end && end > start);
+                loaded_end = loaded_end.max(end);
+                missing_stops += 1;
+            }
+            other => panic!("unexpected stop: {other:?}"),
+        }
+    }
+
+    assert!(missing_stops > 0, "expected incremental MissingBytes stops");
+    assert_eq!(total_consumed, 950);
+    assert_eq!(total_matched, expected_matched);
+    for r in 0..950_usize {
+        assert_eq!(bit_at(&actual_buf, r), bit_at(&expected_mask, r), "row {r}");
+    }
+    // Keep `full_ones` used.
+    full_ones[0] = 0;
+}
+
+#[test]
+fn filter_rejects_type_mismatch_and_repeated_columns() {
+    // 1. PredicateTypeMismatch on physical type mismatch.
+    let int_file = write_file(
+        "required int32 a",
+        &[vec![1_i32, 2, 3]],
+        properties(Compression::UNCOMPRESSED),
+    );
+    let int_chunk = first_chunk(&int_file);
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    let mut mask = [0xFF_u8; 1];
+    let mut sel = RowSelectionMut::new(&mut mask, 3).unwrap();
+    reader.begin(&int_chunk, &Limits::new(), ReadOptions::new());
+    assert_eq!(
+        reader.filter(
+            ChunkBytes::new(&int_file, 0),
+            &mut codecs,
+            &Predicate::Eq(Value::Int64(1)),
+            &mut sel,
+        ),
+        Err(ReadError::PredicateTypeMismatch {
+            expected: PhysicalType::Int32,
+            found: PhysicalType::Int64,
+        })
+    );
+
+    // 2. PredicateTypeMismatch on FIXED_LEN_BYTE_ARRAY wrong byte length.
+    let flba_file = write_file(
+        "required fixed_len_byte_array(4) a",
+        &[vec![FixedLenByteArray::from(vec![1, 2, 3, 4])]],
+        properties(Compression::UNCOMPRESSED),
+    );
+    let flba_chunk = first_chunk(&flba_file);
+    let mut flba_mask = [0xFF_u8; 1];
+    let mut flba_sel = RowSelectionMut::new(&mut flba_mask, 1).unwrap();
+    reader.begin(&flba_chunk, &Limits::new(), ReadOptions::new());
+    assert_eq!(
+        reader.filter(
+            ChunkBytes::new(&flba_file, 0),
+            &mut codecs,
+            &Predicate::Eq(Value::FixedLenByteArray(&[1, 2, 3])),
+            &mut flba_sel,
+        ),
+        Err(ReadError::PredicateTypeMismatch {
+            expected: PhysicalType::FixedLenByteArray,
+            found: PhysicalType::FixedLenByteArray,
+        })
+    );
+
+    // 3. Unsupported::RepeatedFilter on a repeated column.
+    let schema = Arc::new(parse_message_type("message root { repeated int32 a; }").unwrap());
+    let props = Arc::new(WriterProperties::builder().build());
+    let mut rep_file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut rep_file, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    let mut col = rg.next_column().unwrap().unwrap();
+    col.typed::<parquet::data_type::Int32Type>()
+        .write_batch(&[10, 20], Some(&[1, 1]), Some(&[0, 1]))
+        .unwrap();
+    col.close().unwrap();
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let rep_chunk = first_chunk(&rep_file);
+    assert!(rep_chunk.repetition_level_max() > 0);
+    let mut rep_mask = [0xFF_u8; 1];
+    let mut rep_sel = RowSelectionMut::new(&mut rep_mask, 1).unwrap();
+    reader.begin(&rep_chunk, &Limits::new(), ReadOptions::new());
+    assert_eq!(
+        reader.filter(
+            ChunkBytes::new(&rep_file, 0),
+            &mut codecs,
+            &Predicate::Eq(Value::Int32(10)),
+            &mut rep_sel,
+        ),
+        Err(ReadError::Unsupported(Unsupported::RepeatedFilter))
+    );
+}

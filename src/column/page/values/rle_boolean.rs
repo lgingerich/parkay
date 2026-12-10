@@ -2,6 +2,7 @@
 
 use crate::column::layout::blocks::decode_nullable_bit_blocks;
 use crate::column::layout::{PageValues, SlotValidity, Step, ValuesTarget, values_size_error};
+use crate::column::selection::RowSelectionMut;
 use crate::encoding::rle::BitRleDecoder;
 use crate::errors::PageReadError;
 use crate::errors::RleError;
@@ -71,7 +72,7 @@ impl RleBooleanCursor {
 
     /// Checks, at the page's last entry, that the run holding its last value ends the
     /// stream inside `values`, the values section of a page of `page_entry_count` entries.
-    pub(super) fn check_page_end(
+    pub(in crate::column::page) fn check_page_end(
         self,
         values: &[u8],
         page_entry_count: u32,
@@ -94,7 +95,7 @@ impl RleBooleanCursor {
     /// Decodes one step's slots from `values` into `target`, whose values are the bitmap
     /// through the step's last slot, and moves past the step's values. A slot that is
     /// null is left alone when the whole step is, and gets a `0` bit otherwise.
-    pub(super) fn decode_step(
+    pub(in crate::column::page) fn decode_step(
         &mut self,
         values: &[u8],
         slot_validity: SlotValidity<'_>,
@@ -118,5 +119,38 @@ impl RleBooleanCursor {
             slot_validity.value_count(slot_count),
             0,
         ))
+    }
+
+    /// Filters `count` dense (non-null) `RLE` `BOOLEAN` values against `target` directly
+    /// from the run stream, evaluating repeated runs once per run and combining the
+    /// result into `selection` at `sel_offset` with bitwise AND.
+    pub(in crate::column::page) fn filter_dense(
+        &mut self,
+        values: &[u8],
+        target: bool,
+        selection: &mut RowSelectionMut<'_>,
+        sel_offset: u32,
+        count: u32,
+    ) -> Result<(), PageReadError> {
+        let stream = Self::stream(values);
+        let mut done = 0_u32;
+        while done < count {
+            let remaining = count - done;
+            if let Some((run_val, run_rem)) = self.decoder.peek_repeated_run(stream)? {
+                let take = remaining.min(run_rem);
+                self.decoder.consume_repeated(take);
+                if run_val != target {
+                    selection.fill_range(sel_offset + done, take, false);
+                }
+                done += take;
+            } else {
+                let take = remaining.min(64);
+                let bits = self.decoder.decode_word(stream, take)?;
+                let mask = if target { bits } else { !bits };
+                selection.and_range(sel_offset + done, &mask.to_le_bytes(), 0, take);
+                done += take;
+            }
+        }
+        Ok(())
     }
 }

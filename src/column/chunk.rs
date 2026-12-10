@@ -48,6 +48,38 @@ impl ValueForm {
     }
 }
 
+/// How a column's decoded values are ordered and compared during predicate evaluation.
+///
+/// Chosen once in [`Chunk::new`] from the column's physical and logical types, so
+/// [`ColumnReader::filter`](super::ColumnReader::filter) never re-inspects schema metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompareOrder {
+    /// `BOOLEAN`: `false < true`.
+    Boolean,
+    /// Signed 32-bit integer (`INT32`, `DATE`, `TIME_MILLIS`, `DECIMAL` on `INT32`, etc.).
+    SignedInt32,
+    /// Unsigned 32-bit integer (`INT32` with `UINT_8` / `UINT_16` / `UINT_32`).
+    UnsignedInt32,
+    /// Signed 64-bit integer (`INT64`, `TIMESTAMP`, `TIME_MICROS`, `DECIMAL` on `INT64`, etc.).
+    SignedInt64,
+    /// Unsigned 64-bit integer (`INT64` with `UINT_64`).
+    UnsignedInt64,
+    /// 32-bit IEEE 754 `FLOAT`.
+    Float,
+    /// 64-bit IEEE 754 `DOUBLE`.
+    Double,
+    /// 16-bit IEEE 754 `FLOAT16` (`FIXED_LEN_BYTE_ARRAY(2)`).
+    Float16,
+    /// Unsigned lexicographical byte order (`BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY`).
+    Bytes,
+    /// 16-byte little-endian two's-complement `Decimal128` (precision `1..=38`).
+    Decimal128,
+    /// 32-byte little-endian two's-complement `Decimal256` (precision `39..=76`).
+    Decimal256,
+    /// Decoded 8-byte signed nanoseconds since the Unix epoch (`INT96`).
+    Int96Nanos,
+}
+
 /// What every page of a chunk shares, plus whether a read writes dictionary codes in
 /// place of values. Built once in [`ColumnReader::begin`](super::ColumnReader::begin) and
 /// passed by value.
@@ -67,6 +99,8 @@ pub(super) struct ChunkPlan {
     /// alone do not settle: 4 stored bytes are an `INT32`, a `FLOAT`, or a
     /// `FIXED_LEN_BYTE_ARRAY(4)`.
     pub(super) type_encodings: TypeEncodings,
+    /// How decoded values are ordered and compared during predicate evaluation.
+    pub(super) compare_order: CompareOrder,
     /// Maximum definition level (`0` for required or dictionary pages, `1` for flat
     /// optional, `>= 2` inside optional structs or under a repeated field).
     pub(super) definition_level_max: u8,
@@ -208,6 +242,7 @@ pub struct Chunk {
     value_count: u64,
     physical_type: PhysicalType,
     value_form: ValueForm,
+    compare_order: CompareOrder,
     definition_level_max: u8,
     repetition_level_max: u8,
     leaf_slot_definition_level: u8,
@@ -232,6 +267,7 @@ impl Chunk {
             return Err(ChunkError::NotAColumn);
         };
         let value_form = value_form(column, physical_type)?;
+        let compare_order = compare_order(column, physical_type, value_form);
         let codec = Codec::of(location.codec())
             .map_err(|codec| ChunkError::Unsupported(Unsupported::Codec(codec)))?;
         // A footer that claims dictionary pages for values that cannot have them is not
@@ -247,6 +283,7 @@ impl Chunk {
             value_count: location.value_count(),
             physical_type,
             value_form,
+            compare_order,
             definition_level_max: column.definition_level_max(),
             repetition_level_max: column.repetition_level_max(),
             leaf_slot_definition_level: repeated_definition_level(column),
@@ -262,6 +299,7 @@ impl Chunk {
             values_decode: self.value_form.values_decode(validate_utf8),
             codes: None,
             type_encodings: self.type_encodings(),
+            compare_order: self.compare_order,
             definition_level_max: self.definition_level_max,
             repetition_level_max: self.repetition_level_max,
             leaf_slot_definition_level: self.leaf_slot_definition_level,
@@ -418,6 +456,54 @@ fn decimal_output(column: Node<'_>) -> Result<Option<(LogicalType, DecimalWidth)
     match DecimalWidth::for_precision(precision) {
         Some(output) => Ok(Some((decimal, output))),
         None => Err(ChunkError::Unsupported(Unsupported::LogicalType(decimal))),
+    }
+}
+
+/// Derives the column's [`CompareOrder`] once from its physical type, logical type, and
+/// chosen [`ValueForm`].
+fn compare_order(
+    column: Node<'_>,
+    physical_type: PhysicalType,
+    value_form: ValueForm,
+) -> CompareOrder {
+    match physical_type {
+        PhysicalType::Boolean => CompareOrder::Boolean,
+        PhysicalType::Int32 => match column.logical_type() {
+            Some(LogicalType::Integer { signed: false, .. }) => CompareOrder::UnsignedInt32,
+            _ => CompareOrder::SignedInt32,
+        },
+        PhysicalType::Int64 => match column.logical_type() {
+            Some(LogicalType::Integer { signed: false, .. }) => CompareOrder::UnsignedInt64,
+            _ => CompareOrder::SignedInt64,
+        },
+        PhysicalType::Float => CompareOrder::Float,
+        PhysicalType::Double => CompareOrder::Double,
+        PhysicalType::Int96 => CompareOrder::Int96Nanos,
+        PhysicalType::ByteArray => match value_form {
+            ValueForm::Converted(Conversion::DecimalFromByteArray {
+                output: DecimalWidth::Sixteen,
+            }) => CompareOrder::Decimal128,
+            ValueForm::Converted(Conversion::DecimalFromByteArray {
+                output: DecimalWidth::ThirtyTwo,
+            }) => CompareOrder::Decimal256,
+            _ => CompareOrder::Bytes,
+        },
+        PhysicalType::FixedLenByteArray => match value_form {
+            ValueForm::Converted(Conversion::DecimalFromFixed {
+                output: DecimalWidth::Sixteen,
+                ..
+            }) => CompareOrder::Decimal128,
+            ValueForm::Converted(Conversion::DecimalFromFixed {
+                output: DecimalWidth::ThirtyTwo,
+                ..
+            }) => CompareOrder::Decimal256,
+            ValueForm::AsStored(StoredForm::Fixed(width))
+                if column.logical_type() == Some(LogicalType::Float16) && width.bytes() == 2 =>
+            {
+                CompareOrder::Float16
+            }
+            _ => CompareOrder::Bytes,
+        },
     }
 }
 

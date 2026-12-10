@@ -6,7 +6,8 @@
 
 use crate::errors::ReadError;
 use crate::primitives::{
-    SelectionStats, and_bits_in_place, count_ones_bits, next_bit_run, selection_stats,
+    SelectionStats, and_bits_in_place, count_ones_bits, fill_bits_preserving, next_bit_run,
+    selection_stats,
 };
 
 /// Average selected run length (`selected_count / run_count`) below which fragmented
@@ -160,6 +161,22 @@ impl<'a> RowSelectionMut<'a> {
         }
     }
 
+    /// Returns a mutable sub-selection covering `row_count` rows starting at `offset`
+    /// within this selection, or `None` if `offset + row_count > self.row_count()`.
+    #[must_use]
+    pub fn slice_mut(&mut self, offset: u32, row_count: u32) -> Option<RowSelectionMut<'_>> {
+        let end = offset.checked_add(row_count)?;
+        if end > self.row_count {
+            return None;
+        }
+        let bit_offset = self.bit_offset.checked_add(offset)?;
+        Some(RowSelectionMut {
+            bytes: self.bytes,
+            bit_offset,
+            row_count,
+        })
+    }
+
     /// Total number of rows covered by this selection (selected and skipped).
     #[must_use]
     pub const fn row_count(&self) -> u32 {
@@ -184,6 +201,13 @@ impl<'a> RowSelectionMut<'a> {
         self.as_ref().selected_count()
     }
 
+    /// Sets all `row_count` bits in this selection to `1` (`selected = true`) or `0`
+    /// (`selected = false`), preserving any bits outside
+    /// `[bit_offset, bit_offset + row_count)`.
+    pub fn fill(&mut self, selected: bool) {
+        fill_bits_preserving(self.bytes, self.bit_offset, self.row_count, selected);
+    }
+
     /// Combines `other` into `self` with a bitwise AND over all `row_count` rows,
     /// leaving any bits outside `[bit_offset, bit_offset + row_count)` untouched.
     ///
@@ -206,6 +230,36 @@ impl<'a> RowSelectionMut<'a> {
             self.row_count,
         );
         Ok(())
+    }
+
+    /// Counts selected rows and contiguous selected runs in `offset..offset + count`.
+    pub(super) fn stats(&self, offset: u32, count: u32) -> SelectionStats {
+        debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
+        selection_stats(self.bytes, self.bit_offset + offset, count)
+    }
+
+    /// Counts selected (`1`) rows in `offset..offset + count`.
+    pub(super) fn count_ones_range(&self, offset: u32, count: u32) -> u32 {
+        debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
+        count_ones_bits(
+            self.bytes,
+            (self.bit_offset + offset) as usize,
+            count as usize,
+        )
+    }
+
+    /// Fills `offset..offset + count` with `selected`, preserving all bits outside that
+    /// range.
+    pub(super) fn fill_range(&mut self, offset: u32, count: u32, selected: bool) {
+        debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
+        fill_bits_preserving(self.bytes, self.bit_offset + offset, count, selected);
+    }
+
+    /// Bitwise-ANDs `rhs[rhs_offset..rhs_offset + count]` into `offset..offset + count`,
+    /// preserving all bits outside that range.
+    pub(super) fn and_range(&mut self, offset: u32, rhs: &[u8], rhs_offset: u32, count: u32) {
+        debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
+        and_bits_in_place(self.bytes, self.bit_offset + offset, rhs, rhs_offset, count);
     }
 }
 
@@ -360,6 +414,22 @@ mod tests {
         assert_eq!(dst.selected_count(), 5);
         // High 4 bits of byte 1 (outside row_count = 12) remain untouched (0b1010).
         assert_eq!(dst_bytes, [0b0101_0010_u8, 0b1010_0101_u8]);
+
+        // `fill` preserves bits outside `[bit_offset, bit_offset + row_count)`.
+        let mut fill_bytes = [0b1010_0101_u8, 0b1100_0011_u8];
+        let mut sel = RowSelectionMut::new(&mut fill_bytes, 12).unwrap();
+        sel.fill(true);
+        assert_eq!(sel.selected_count(), 12);
+        assert_eq!(sel.as_ref().bytes(), &[0xFF_u8, 0b1100_1111_u8]);
+
+        // Unaligned `slice_mut` + `fill(false)` preserves bits before and after the slice.
+        {
+            let mut sub = sel.slice_mut(3, 6).unwrap();
+            sub.fill(false);
+            assert_eq!(sub.selected_count(), 0);
+        }
+        // Bits 0..3 stay 1, bits 3..9 become 0, bits 9..12 stay 1, high 4 bits stay 0b1100.
+        assert_eq!(fill_bytes, [0b0000_0111_u8, 0b1100_1110_u8]);
     }
 
     #[test]

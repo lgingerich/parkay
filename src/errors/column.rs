@@ -23,6 +23,8 @@ pub enum Unsupported {
     Codec(CompressionCodec),
     /// An encoding of a page's values or levels.
     Encoding(Encoding),
+    /// Predicate filtering on a repeated column (`repetition_level_max > 0`).
+    RepeatedFilter,
 }
 
 impl fmt::Display for Unsupported {
@@ -32,6 +34,7 @@ impl fmt::Display for Unsupported {
             Self::LogicalType(logical_type) => write!(f, "the logical type {logical_type:?}"),
             Self::Codec(codec) => write!(f, "the codec {codec:?}"),
             Self::Encoding(encoding) => write!(f, "the encoding {encoding:?}"),
+            Self::RepeatedFilter => write!(f, "predicate filtering on a repeated column"),
         }
     }
 }
@@ -287,6 +290,18 @@ pub enum ReadError {
         /// Rows in the other selection.
         right: u32,
     },
+    /// A [`Predicate`](crate::pruning::Predicate) literal does not match the column's
+    /// physical type or `FIXED_LEN_BYTE_ARRAY` byte length.
+    #[error("predicate literal of type {found:?} does not match column type {expected:?}")]
+    PredicateTypeMismatch {
+        /// The column's Parquet physical type.
+        expected: PhysicalType,
+        /// The predicate literal's Parquet physical type.
+        found: PhysicalType,
+    },
+    /// The operation uses something Parkay does not support yet.
+    #[error("{0} is not supported")]
+    Unsupported(Unsupported),
 }
 
 impl ReadError {

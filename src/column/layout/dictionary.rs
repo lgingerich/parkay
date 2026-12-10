@@ -35,7 +35,7 @@ const SHORT_DICT_SLOT_SIZE: usize = 32;
 const SHORT_DICT_MAX_ENTRIES: usize = 65_536;
 
 /// Number of indices unpacked per block during fused RLE + gather loops.
-const INDEX_BLOCK_LEN: usize = 512;
+pub(in crate::column) const INDEX_BLOCK_LEN: usize = 512;
 
 /// Reusable buffer of [`INDEX_BLOCK_LEN`] decoded dictionary indices (2 KiB), aligned to
 /// its own size so it never straddles a 4 KiB or 16 KiB OS page boundary (crossing a
@@ -49,7 +49,9 @@ impl IndexBuf {
     /// Returns the reader's reusable 2 KiB-aligned index buffer, allocating it once on
     /// first dictionary decode.
     #[inline]
-    fn get_or_init(slot: &mut Option<Box<Self>>) -> &mut [u32; INDEX_BLOCK_LEN] {
+    pub(in crate::column) fn get_or_init(
+        slot: &mut Option<Box<Self>>,
+    ) -> &mut [u32; INDEX_BLOCK_LEN] {
         let buf = match slot {
             Some(buf) => buf,
             None => Self::init_cold(slot),
@@ -155,6 +157,28 @@ fn fixed_dictionary_sizes(
 }
 
 impl DictionaryBuffer {
+    /// Number of entries in the currently loaded dictionary.
+    #[inline]
+    pub(in crate::column) const fn entry_count(&self) -> u32 {
+        self.entry_count
+    }
+
+    /// Raw bytes of the loaded fixed-width dictionary (`entry_count * value_width` bytes).
+    #[inline]
+    pub(in crate::column) fn fixed_values(&self, value_width: ValueWidth) -> &[u8] {
+        &self.values[..self.entry_count as usize * value_width.bytes_usize()]
+    }
+
+    /// Raw concatenated bytes and `[start, len]` entry table of the loaded `BYTE_ARRAY`
+    /// dictionary.
+    #[inline]
+    pub(in crate::column) fn byte_array_values(&self) -> (&[u8], &[[u32; 2]]) {
+        (
+            &self.values[..self.values_len],
+            &self.entries[..self.entry_count as usize],
+        )
+    }
+
     /// Power-of-two entry capacity of the currently loaded dictionary (`0` when empty).
     ///
     /// `self.entry_count` is committed only after `checked_next_power_of_two` succeeded,
@@ -555,7 +579,7 @@ fn decode_dense<E: DenseEmit>(
 /// Decodes `dst.len()` dictionary indices into `dst`. Returns `Ok(Some(value))` if a
 /// single repeated RLE run covers the entire slice without touching `dst`, or `Ok(None)`
 /// once `dst` holds the decoded indices.
-fn decode_indices_into(
+pub(in crate::column) fn decode_indices_into(
     rle: &mut IntRleDecoder,
     rle_data: &[u8],
     dict_len: u32,

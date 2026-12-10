@@ -36,6 +36,7 @@ mod levels;
 mod options;
 mod output;
 mod page;
+mod predicate;
 mod reader;
 mod repeated;
 mod selection;
@@ -43,8 +44,8 @@ mod selection;
 pub use chunk::{Chunk, ValuesLayout};
 pub use options::ReadOptions;
 pub use output::{
-    AncestorOutput, AncestorState, ChunkBytes, ColumnOutput, OutputBuffer, OutputState, Progress,
-    SelectionProgress, Stopped,
+    AncestorOutput, AncestorState, ChunkBytes, ColumnOutput, FilterProgress, OutputBuffer,
+    OutputState, Progress, SelectionProgress, Stopped,
 };
 pub use reader::ColumnReader;
 pub use selection::{RowSelection, RowSelectionMut};

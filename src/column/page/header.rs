@@ -478,6 +478,7 @@ pub(super) fn check_values_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::column::chunk::CompareOrder;
     use crate::column::layout::DecimalWidth;
     use crate::encoding::{WIDTH_EIGHT, WIDTH_FOUR, WIDTH_SIXTEEN, WIDTH_TWELVE};
 
@@ -486,6 +487,7 @@ mod tests {
         values_decode: ValuesDecode::Fixed(WIDTH_FOUR),
         codes: None,
         type_encodings: TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32),
+        compare_order: CompareOrder::SignedInt32,
         definition_level_max: 0,
         repetition_level_max: 0,
         leaf_slot_definition_level: 0,

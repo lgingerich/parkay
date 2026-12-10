@@ -525,6 +525,46 @@ impl SelectionProgress {
     }
 }
 
+/// How far one [`ColumnReader::filter`](super::ColumnReader::filter) call got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterProgress {
+    pub(super) rows_consumed: u32,
+    pub(super) rows_matched: u32,
+    pub(super) stopped: Option<Stopped>,
+}
+
+impl FilterProgress {
+    /// Progress of a filter call that stopped before consuming any row.
+    pub(super) const fn stopped_at(stopped: Option<Stopped>) -> Self {
+        Self {
+            rows_consumed: 0,
+            rows_matched: 0,
+            stopped,
+        }
+    }
+
+    /// Rows of the [`RowSelectionMut`](super::RowSelectionMut) evaluated before
+    /// returning.
+    #[must_use]
+    pub const fn rows_consumed(&self) -> u32 {
+        self.rows_consumed
+    }
+
+    /// Rows within `0..rows_consumed()` that remain selected (`1`) after combining the
+    /// predicate result into the selection with bitwise AND.
+    #[must_use]
+    pub const fn rows_matched(&self) -> u32 {
+        self.rows_matched
+    }
+
+    /// Why the call stopped early, or `None` when all `selection.row_count()` rows were
+    /// filtered.
+    #[must_use]
+    pub const fn stopped(&self) -> Option<Stopped> {
+        self.stopped
+    }
+}
+
 /// Which caller buffer ran out of space on [`Stopped::OutputFull`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputBuffer {

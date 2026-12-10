@@ -70,6 +70,7 @@ const _: () = {
     movable_and_shareable::<column::Codecs>();
     movable_and_shareable::<column::Progress>();
     movable_and_shareable::<column::SelectionProgress>();
+    movable_and_shareable::<column::FilterProgress>();
     movable_and_shareable::<column::RowSelection<'static>>();
     movable_and_shareable::<column::RowSelectionMut<'static>>();
     movable_and_shareable::<pruning::OffsetIndex>();

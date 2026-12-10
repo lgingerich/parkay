@@ -394,8 +394,14 @@ fn resolve(src: &Path, path: &[String]) -> Result<Target, String> {
     let mut module = Vec::new();
     let mut dir = src.to_path_buf();
     for segment in path {
-        let is_module = dir.join(format!("{segment}.rs")).is_file()
-            || dir.join(segment).join("mod.rs").is_file();
+        // Guard against case-insensitive filesystems (macOS/Windows) matching a PascalCase
+        // re-exported type (e.g. `pruning::Predicate`) to a snake_case file (`predicate.rs`).
+        let is_module = segment
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && (dir.join(format!("{segment}.rs")).is_file()
+                || dir.join(segment).join("mod.rs").is_file());
         if !is_module {
             break;
         }

@@ -11,6 +11,7 @@ mod delta_byte_array;
 mod delta_length_byte_array;
 mod dictionary;
 mod errors;
+mod filter;
 mod fixed_len_byte_array;
 mod int96;
 mod lists;

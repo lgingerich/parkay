@@ -19,18 +19,23 @@ pub(super) use prepare::StoredBody;
 pub(super) use values::{DeltaByteArrayState, ValuesBuffers};
 
 use super::chunk::{ChunkPlan, ValuesLayout};
-use super::layout::dictionary::{DictionaryBuffer, dictionary_size_max};
+use super::layout::dictionary::{
+    DictionaryBuffer, INDEX_BLOCK_LEN, IndexBuf, decode_indices_into, dictionary_size_max,
+};
 use super::layout::{PageEntries, SlotValidity, Step, ValuesDecode, ValuesTarget};
 use super::levels::{LevelsTarget, PageLevels, RepeatedSkip, RepetitionLevels};
 use super::output::{AncestorOutput, AncestorState, ChunkBytes, Stopped};
+use super::predicate::dict_match_bit;
 use super::repeated::{
     LeafLevels, RepeatedLevelsInput, SlotLevel, WalkBudget, WalkProgress, WalkStop, decode_repeated,
 };
+use super::selection::RowSelectionMut;
+use crate::encoding::rle::{IntRleDecoder, RleChunk};
 use crate::errors::{PageReadError, ReadError};
 use crate::page::{Codec, Codecs, LevelsEncoding, PageLayout, decompress_section, ensure_scratch};
 use header::PageFormat;
 use prepare::{PendingPage, Prepared};
-use values::{PlainCursor, ValuesState};
+use values::{PlainCursor, ValuesState, dictionary_indices};
 
 /// The reader's reusable buffers borrowed once per call for preparing and decoding pages.
 pub(in crate::column) struct ReaderBuffers<'a> {
@@ -588,6 +593,11 @@ impl ActivePage {
         matches!(self.pending.encoding, PageEncoding::Dictionary(_))
     }
 
+    /// Whether this data page's values use `RLE` `BOOLEAN` encoding.
+    pub(super) const fn is_rle_boolean(&self) -> bool {
+        matches!(self.pending.encoding, PageEncoding::RleBoolean)
+    }
+
     /// Whether this page currently holds decompressed bytes in `ColumnReader`'s `scratch`.
     pub(super) const fn uses_scratch(&self) -> bool {
         matches!(
@@ -834,6 +844,306 @@ impl ActivePage {
         Ok(Ok(repeated))
     }
 
+    /// Evaluates `IsNull` (`is_null == true`) or `IsNotNull` (`is_null == false`) over
+    /// `row_count` (`<= entries_left`) rows of this page using only its definition levels,
+    /// without decoding values.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal nullness filter passing page inputs, selection, offset, count, and staging bitmap"
+    )]
+    pub(super) fn filter_nullness(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+        is_null: bool,
+        selection: &mut RowSelectionMut<'_>,
+        sel_offset: u32,
+        row_count: u32,
+        validity_buf: &mut [u8; 32],
+    ) -> Result<Option<Stopped>, ReadError> {
+        debug_assert!(row_count > 0 && row_count <= self.entry_count_left);
+        let page_offset = self.pending.body.page_offset;
+        let page_entry_count = self.entry_count;
+        let remaining_after = self.entry_count_left - row_count;
+        let (ready, body, values_buffers) = match self.resolve_body(bytes, plan, buffers, true)? {
+            Ok(resolved) => resolved,
+            Err(stop) => return Ok(Some(stop)),
+        };
+        match ready.levels {
+            PageLevels::AllValid => {
+                if is_null {
+                    selection.fill_range(sel_offset, row_count, false);
+                }
+                self.skip(row_count);
+            }
+            PageLevels::AllNull { .. } => {
+                if !is_null {
+                    selection.fill_range(sel_offset, row_count, false);
+                }
+                self.skip(row_count);
+            }
+            PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
+                let mut done = 0_u32;
+                let mut values_passed = 0_u32;
+                while done < row_count {
+                    let block = (row_count - done).min(256);
+                    let mut target = LevelsTarget {
+                        leaf: Some(&mut validity_buf[..]),
+                        ancestors: &mut [],
+                    };
+                    let slot_validity = ready
+                        .levels
+                        .decode(body.definition_levels, &mut target, 0, block)
+                        .map_err(|source| ReadError::page(page_offset, source))?;
+                    values_passed += slot_validity.value_count(block);
+                    match slot_validity {
+                        SlotValidity::AllValid => {
+                            if is_null {
+                                selection.fill_range(sel_offset + done, block, false);
+                            }
+                        }
+                        SlotValidity::AllNull => {
+                            if !is_null {
+                                selection.fill_range(sel_offset + done, block, false);
+                            }
+                        }
+                        SlotValidity::Mixed { .. } => {
+                            if is_null {
+                                let byte_count = (block as usize).div_ceil(8);
+                                for byte in &mut validity_buf[..byte_count] {
+                                    *byte = !*byte;
+                                }
+                            }
+                            selection.and_range(sel_offset + done, validity_buf, 0, block);
+                        }
+                    }
+                    done += block;
+                }
+                if remaining_after > 0 && values_passed > 0 {
+                    ready
+                        .values
+                        .skip(
+                            body.values,
+                            values_passed,
+                            plan.stored_form,
+                            page_entry_count,
+                            values_buffers.delta_byte_array,
+                        )
+                        .map_err(|source| ReadError::page(page_offset, source))?;
+                }
+                self.entry_count_left = remaining_after;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Evaluates a mixed-match dictionary predicate over `row_count` (`<= entries_left`)
+    /// rows of this dictionary-encoded page using `dict_match_bits`, evaluating
+    /// `RleChunk::Repeated` once per run and `RleChunk::Values` via bitset lookup.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal dictionary filter passing page inputs, bitset, selection, and staging bitmap"
+    )]
+    pub(super) fn filter_dictionary(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+        dict_match_bits: &[u64],
+        selection: &mut RowSelectionMut<'_>,
+        sel_offset: u32,
+        row_count: u32,
+        validity_buf: &mut [u8; 32],
+    ) -> Result<Option<Stopped>, ReadError> {
+        debug_assert!(self.uses_dictionary());
+        debug_assert!(row_count > 0 && row_count <= self.entry_count_left);
+        let page_offset = self.pending.body.page_offset;
+        let (ready, body, values_buffers) = match self.resolve_body(bytes, plan, buffers, true)? {
+            Ok(resolved) => resolved,
+            Err(stop) => return Ok(Some(stop)),
+        };
+        let ValuesState::Dictionary { rle, .. } = &mut ready.values else {
+            debug_assert!(false, "filter_dictionary called on non-dictionary page");
+            return Ok(None);
+        };
+        let indices = dictionary_indices(body.values);
+        let dict_len = values_buffers.dictionary.entry_count();
+        match ready.levels {
+            PageLevels::AllNull { .. } => {
+                selection.fill_range(sel_offset, row_count, false);
+                self.skip(row_count);
+            }
+            PageLevels::AllValid => {
+                filter_dict_dense(
+                    rle,
+                    indices,
+                    dict_len,
+                    dict_match_bits,
+                    values_buffers.index_buf,
+                    selection,
+                    sel_offset,
+                    row_count,
+                )
+                .map_err(|source| ReadError::page(page_offset, source))?;
+                self.entry_count_left -= row_count;
+            }
+            PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
+                let mut done = 0_u32;
+                while done < row_count {
+                    let block = (row_count - done).min(256);
+                    let mut target = LevelsTarget {
+                        leaf: Some(&mut validity_buf[..]),
+                        ancestors: &mut [],
+                    };
+                    let slot_validity = ready
+                        .levels
+                        .decode(body.definition_levels, &mut target, 0, block)
+                        .map_err(|source| ReadError::page(page_offset, source))?;
+                    match slot_validity {
+                        SlotValidity::AllNull => {
+                            selection.fill_range(sel_offset + done, block, false);
+                        }
+                        SlotValidity::AllValid => {
+                            filter_dict_dense(
+                                rle,
+                                indices,
+                                dict_len,
+                                dict_match_bits,
+                                values_buffers.index_buf,
+                                selection,
+                                sel_offset + done,
+                                block,
+                            )
+                            .map_err(|source| ReadError::page(page_offset, source))?;
+                        }
+                        SlotValidity::Mixed(mask) => {
+                            let valid_count = mask.ones_count;
+                            filter_dict_mixed_block(
+                                rle,
+                                indices,
+                                dict_len,
+                                dict_match_bits,
+                                values_buffers.index_buf,
+                                validity_buf,
+                                valid_count,
+                                selection,
+                                sel_offset + done,
+                                block,
+                            )
+                            .map_err(|source| ReadError::page(page_offset, source))?;
+                        }
+                    }
+                    done += block;
+                }
+                self.entry_count_left -= row_count;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Evaluates a `BOOLEAN` equality predicate (`col == target`) over `row_count`
+    /// (`<= entries_left`) rows of this `RLE` `BOOLEAN` page, evaluating repeated runs
+    /// once per run.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal RLE boolean filter passing page inputs, target, selection, and staging bitmap"
+    )]
+    pub(super) fn filter_rle_boolean(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+        target: bool,
+        selection: &mut RowSelectionMut<'_>,
+        sel_offset: u32,
+        row_count: u32,
+        validity_buf: &mut [u8; 32],
+    ) -> Result<Option<Stopped>, ReadError> {
+        debug_assert!(self.is_rle_boolean());
+        debug_assert!(row_count > 0 && row_count <= self.entry_count_left);
+        let page_offset = self.pending.body.page_offset;
+        let page_entry_count = self.entry_count;
+        let remaining_after = self.entry_count_left - row_count;
+        let (ready, body, _) = match self.resolve_body(bytes, plan, buffers, true)? {
+            Ok(resolved) => resolved,
+            Err(stop) => return Ok(Some(stop)),
+        };
+        let ValuesState::RleBoolean(rle) = &mut ready.values else {
+            debug_assert!(false, "filter_rle_boolean called on non-RLE-boolean page");
+            return Ok(None);
+        };
+        match ready.levels {
+            PageLevels::AllNull { .. } => {
+                selection.fill_range(sel_offset, row_count, false);
+                self.skip(row_count);
+            }
+            PageLevels::AllValid => {
+                rle.filter_dense(body.values, target, selection, sel_offset, row_count)
+                    .map_err(|source| ReadError::page(page_offset, source))?;
+                if remaining_after == 0 {
+                    rle.check_page_end(body.values, page_entry_count)
+                        .map_err(|source| ReadError::page(page_offset, source))?;
+                }
+                self.entry_count_left = remaining_after;
+            }
+            PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
+                let mut done = 0_u32;
+                while done < row_count {
+                    let block = (row_count - done).min(256);
+                    let mut lvl_target = LevelsTarget {
+                        leaf: Some(&mut validity_buf[..]),
+                        ancestors: &mut [],
+                    };
+                    let slot_validity = ready
+                        .levels
+                        .decode(body.definition_levels, &mut lvl_target, 0, block)
+                        .map_err(|source| ReadError::page(page_offset, source))?;
+                    match slot_validity {
+                        SlotValidity::AllNull => {
+                            selection.fill_range(sel_offset + done, block, false);
+                        }
+                        SlotValidity::AllValid => {
+                            rle.filter_dense(
+                                body.values,
+                                target,
+                                selection,
+                                sel_offset + done,
+                                block,
+                            )
+                            .map_err(|source| ReadError::page(page_offset, source))?;
+                        }
+                        SlotValidity::Mixed { .. } => {
+                            let mut bool_buf = [0_u8; 32];
+                            let values_target = ValuesTarget {
+                                values: &mut bool_buf,
+                                offsets: &mut [],
+                                bit_offset: 0,
+                                base_offset: 0,
+                                slot_count: block,
+                            };
+                            rle.decode_step(body.values, slot_validity, values_target)
+                                .map_err(|source| ReadError::page(page_offset, source))?;
+                            let byte_count = (block as usize).div_ceil(8);
+                            for i in 0..byte_count {
+                                let matched = if target { bool_buf[i] } else { !bool_buf[i] };
+                                bool_buf[i] = validity_buf[i] & matched;
+                            }
+                            selection.and_range(sel_offset + done, &bool_buf, 0, block);
+                        }
+                    }
+                    done += block;
+                }
+                if remaining_after == 0 {
+                    rle.check_page_end(body.values, page_entry_count)
+                        .map_err(|source| ReadError::page(page_offset, source))?;
+                }
+                self.entry_count_left = remaining_after;
+            }
+        }
+        Ok(None)
+    }
+
     /// Walks only the repetition levels of this repeated page to skip up to
     /// `row_start_budget` row starts (stopping right before the next row start).
     ///
@@ -970,6 +1280,123 @@ fn skip_repetition_rows(
             row_start_budget,
         )
         .map_err(at_page)
+}
+
+/// Filters one nullable mixed block (`<= 256` rows) of dictionary-encoded values against
+/// `dict_match_bits`, clearing null rows and combining matching valid rows into
+/// `selection`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal nullable dictionary filter helper borrowing RLE cursor, bitset, validity, and selection"
+)]
+fn filter_dict_mixed_block(
+    rle: &mut IntRleDecoder,
+    indices: &[u8],
+    dict_len: u32,
+    dict_match_bits: &[u64],
+    index_buf: &mut Option<Box<IndexBuf>>,
+    validity_buf: &[u8; 32],
+    valid_count: u32,
+    selection: &mut RowSelectionMut<'_>,
+    sel_offset: u32,
+    block: u32,
+) -> Result<(), PageReadError> {
+    let buf = IndexBuf::get_or_init(index_buf);
+    if let Some(repeated_idx) =
+        decode_indices_into(rle, indices, dict_len, &mut buf[..valid_count as usize])?
+    {
+        if dict_match_bit(dict_match_bits, repeated_idx) {
+            selection.and_range(sel_offset, validity_buf, 0, block);
+        } else {
+            selection.fill_range(sel_offset, block, false);
+        }
+        return Ok(());
+    }
+    let mut match_mask = [0_u8; 32];
+    let mut val_cursor = 0_usize;
+    let word_count = (block as usize).div_ceil(64);
+    for word_idx in 0..word_count {
+        let word_rows = (block as usize - word_idx * 64).min(64);
+        let byte_pos = word_idx * 8;
+        let mut valid_bits = u64::from_le_bytes([
+            validity_buf[byte_pos],
+            validity_buf[byte_pos + 1],
+            validity_buf[byte_pos + 2],
+            validity_buf[byte_pos + 3],
+            validity_buf[byte_pos + 4],
+            validity_buf[byte_pos + 5],
+            validity_buf[byte_pos + 6],
+            validity_buf[byte_pos + 7],
+        ]);
+        if word_rows < 64 {
+            valid_bits &= (1_u64 << word_rows) - 1;
+        }
+        let mut matched = 0_u64;
+        while valid_bits != 0 {
+            let bit = valid_bits.trailing_zeros();
+            valid_bits &= valid_bits - 1;
+            if dict_match_bit(dict_match_bits, buf[val_cursor]) {
+                matched |= 1_u64 << bit;
+            }
+            val_cursor += 1;
+        }
+        match_mask[byte_pos..byte_pos + 8].copy_from_slice(&matched.to_le_bytes());
+    }
+    debug_assert_eq!(val_cursor, valid_count as usize);
+    selection.and_range(sel_offset, &match_mask, 0, block);
+    Ok(())
+}
+
+/// Filters `count` dense (non-null) dictionary-encoded rows against `dict_match_bits`
+/// directly from `rle`, evaluating `RleChunk::Repeated` once per run and
+/// `RleChunk::Values` via bitset lookup.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dictionary filter helper borrowing RLE cursor, bitset, index buffer, and selection"
+)]
+fn filter_dict_dense(
+    rle: &mut IntRleDecoder,
+    indices: &[u8],
+    dict_len: u32,
+    dict_match_bits: &[u64],
+    index_buf: &mut Option<Box<IndexBuf>>,
+    selection: &mut RowSelectionMut<'_>,
+    sel_offset: u32,
+    count: u32,
+) -> Result<(), PageReadError> {
+    let buf = IndexBuf::get_or_init(index_buf);
+    let mut done = 0_u32;
+    while done < count {
+        let remaining = count - done;
+        match rle.decode_next_run(indices, buf, remaining, dict_len)? {
+            RleChunk::Repeated { value, count: n } => {
+                if !dict_match_bit(dict_match_bits, value) {
+                    selection.fill_range(sel_offset + done, n, false);
+                }
+                done += n;
+            }
+            RleChunk::Values { count: n } => {
+                let mut mask = [0_u8; INDEX_BLOCK_LEN / 8];
+                let mut offset = 0_usize;
+                let n_usize = n as usize;
+                while offset < n_usize {
+                    let take = (n_usize - offset).min(64);
+                    let mut word = 0_u64;
+                    for bit in 0..take {
+                        if dict_match_bit(dict_match_bits, buf[offset + bit]) {
+                            word |= 1_u64 << bit;
+                        }
+                    }
+                    let byte_pos = offset >> 3;
+                    mask[byte_pos..byte_pos + 8].copy_from_slice(&word.to_le_bytes());
+                    offset += take;
+                }
+                selection.and_range(sel_offset + done, &mask, 0, n);
+                done += n;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Where a prepared dictionary page's body lives.
@@ -1387,6 +1814,7 @@ mod tests {
             },
             codes: None,
             type_encodings: TypeEncodings::DeltaByteArray,
+            compare_order: super::super::chunk::CompareOrder::Bytes,
             definition_level_max: 1,
             repetition_level_max: 0,
             leaf_slot_definition_level: 0,

@@ -645,6 +645,53 @@ pub(crate) fn fill_bits(dst: &mut [u8], dst_bit_offset: usize, bit_count: u32, v
     cursor.finish(dst);
 }
 
+/// Fills `[dst_offset .. dst_offset + bit_count]` in `dst` with `value` (`true` -> `1`,
+/// `false` -> `0`), preserving all bits strictly outside `[dst_offset, dst_offset + bit_count)`.
+///
+/// # Panics
+///
+/// Panics if `dst` does not hold `(dst_offset + bit_count).div_ceil(8)` bytes.
+pub(crate) fn fill_bits_preserving(dst: &mut [u8], dst_offset: u32, bit_count: u32, value: bool) {
+    if bit_count == 0 {
+        return;
+    }
+    assert!((u64::from(dst_offset) + u64::from(bit_count)).div_ceil(8) <= dst.len() as u64);
+
+    let mut bit = dst_offset as usize;
+    let mut remaining = bit_count as usize;
+    let sub = bit & 7;
+    if sub != 0 {
+        let take = (8 - sub).min(remaining);
+        let mask = ((1_u8 << take) - 1) << sub;
+        if value {
+            dst[bit >> 3] |= mask;
+        } else {
+            dst[bit >> 3] &= !mask;
+        }
+        bit += take;
+        remaining -= take;
+        if remaining == 0 {
+            return;
+        }
+    }
+
+    debug_assert_eq!(bit & 7, 0);
+    let byte = bit >> 3;
+    let full_bytes = remaining >> 3;
+    let fill_byte = if value { 0xFF } else { 0x00 };
+    dst[byte..byte + full_bytes].fill(fill_byte);
+
+    let tail = remaining & 7;
+    if tail != 0 {
+        let mask = (1_u8 << tail) - 1;
+        if value {
+            dst[byte + full_bytes] |= mask;
+        } else {
+            dst[byte + full_bytes] &= !mask;
+        }
+    }
+}
+
 /// Summary of a row-selection bitmap slice: how many rows are selected and how many
 /// maximal contiguous runs of selected (`1`) rows they form.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
