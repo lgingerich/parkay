@@ -1976,3 +1976,367 @@ fn filter_staged_oversized_byte_array_retries_single_row() {
         }
     }
 }
+
+fn read_compact_varint(buf: &[u8], pos: &mut usize) -> u64 {
+    let mut out = 0_u64;
+    let mut shift = 0_u32;
+    loop {
+        let b = buf[*pos];
+        *pos += 1;
+        out |= u64::from(b & 0x7F) << shift;
+        if b & 0x80 == 0 {
+            return out;
+        }
+        shift += 7;
+    }
+}
+
+fn read_compact_zigzag(buf: &[u8], pos: &mut usize) -> i64 {
+    let u = read_compact_varint(buf, pos);
+    (u >> 1).cast_signed() ^ -((u & 1).cast_signed())
+}
+
+fn skip_compact_value(buf: &[u8], pos: &mut usize, wire_type: u8) {
+    match wire_type {
+        1 | 2 => {}
+        3 => *pos += 1,
+        4..=6 => {
+            let _ = read_compact_varint(buf, pos);
+        }
+        7 => *pos += 8,
+        8 => {
+            let len = usize::try_from(read_compact_varint(buf, pos)).unwrap();
+            *pos += len;
+        }
+        9 | 10 => {
+            let h = buf[*pos];
+            *pos += 1;
+            let elem = h & 0x0F;
+            let count = if (h >> 4) == 0x0F {
+                usize::try_from(read_compact_varint(buf, pos)).unwrap()
+            } else {
+                usize::from(h >> 4)
+            };
+            for _ in 0..count {
+                skip_compact_value(buf, pos, elem);
+            }
+        }
+        12 => loop {
+            let b = buf[*pos];
+            *pos += 1;
+            if b == 0 {
+                return;
+            }
+            let wt = b & 0x0F;
+            if (b >> 4) == 0 {
+                let _ = read_compact_zigzag(buf, pos);
+            }
+            skip_compact_value(buf, pos, wt);
+        },
+        other => panic!("unexpected thrift wire type {other}"),
+    }
+}
+
+/// Minimal Parquet Thrift Compact `PageHeader` parser returning
+/// `(page_type, header_len, compressed_size, v2_levels_len)`.
+fn parse_test_page_header(buf: &[u8]) -> (i32, usize, usize, usize) {
+    let mut pos = 0_usize;
+    let mut field_id = 0_i16;
+    let mut page_type = -1_i32;
+    let mut compressed_size = 0_usize;
+    let mut v2_levels_len = 0_usize;
+    loop {
+        let b = buf[pos];
+        pos += 1;
+        if b == 0 {
+            return (page_type, pos, compressed_size, v2_levels_len);
+        }
+        let wire_type = b & 0x0F;
+        let delta = i16::from(b >> 4);
+        field_id = if delta == 0 {
+            i16::try_from(read_compact_zigzag(buf, &mut pos)).unwrap()
+        } else {
+            field_id + delta
+        };
+        match (field_id, wire_type) {
+            (1, 5) => page_type = i32::try_from(read_compact_zigzag(buf, &mut pos)).unwrap(),
+            (3, 5) => {
+                compressed_size = usize::try_from(read_compact_zigzag(buf, &mut pos)).unwrap();
+            }
+            (8, 12) => {
+                let mut sub_id = 0_i16;
+                loop {
+                    let sb = buf[pos];
+                    pos += 1;
+                    if sb == 0 {
+                        break;
+                    }
+                    let swire = sb & 0x0F;
+                    let sdelta = i16::from(sb >> 4);
+                    sub_id = if sdelta == 0 {
+                        i16::try_from(read_compact_zigzag(buf, &mut pos)).unwrap()
+                    } else {
+                        sub_id + sdelta
+                    };
+                    if (sub_id == 5 || sub_id == 6) && swire == 5 {
+                        v2_levels_len +=
+                            usize::try_from(read_compact_zigzag(buf, &mut pos)).unwrap();
+                    } else {
+                        skip_compact_value(buf, &mut pos, swire);
+                    }
+                }
+            }
+            _ => skip_compact_value(buf, &mut pos, wire_type),
+        }
+    }
+}
+
+#[test]
+fn filter_v2_nullness_skips_dictionary_and_value_decompression() {
+    let rows: Vec<i32> = (0..1_200).map(|i| (i % 17) * 10 - 80).collect();
+    let nullable = nullable_rows(&rows, 409);
+
+    for compression in [
+        Compression::LZ4_RAW,
+        Compression::ZSTD(parquet::basic::ZstdLevel::default()),
+    ] {
+        let props = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_compression(compression)
+            .set_dictionary_enabled(true)
+            .set_write_batch_size(128)
+            .set_data_page_row_count_limit(256)
+            .set_data_page_size_limit(2 * 1024);
+        let file = write_file("optional int32 a", std::slice::from_ref(&nullable), props);
+        let chunk = first_chunk(&file);
+        assert!(chunk.is_dictionary_encoded(), "{compression:?}");
+        let oracle = read_unfiltered(&file, &chunk);
+
+        // Overwrite BOTH the dictionary page body AND the compressed value bytes of
+        // every V2 data page with `0xFF`, leaving only page headers and uncompressed
+        // V2 definition levels intact.
+        let mut poisoned = file.clone();
+        let range = chunk.byte_range();
+        let mut pos = usize::try_from(range.start).unwrap();
+        let end = usize::try_from(range.end).unwrap();
+        let mut dict_pages_poisoned = 0_u32;
+        let mut v2_pages_poisoned = 0_u32;
+        while pos < end {
+            let (page_type, header_len, compressed_size, levels_len) =
+                parse_test_page_header(&file[pos..end]);
+            let body_start = pos + header_len;
+            let body_end = body_start + compressed_size;
+            if page_type == 2 {
+                poisoned[body_start..body_end].fill(0xFF);
+                dict_pages_poisoned += 1;
+            } else if page_type == 3 {
+                assert!(body_start + levels_len < body_end, "{compression:?}");
+                poisoned[body_start + levels_len..body_end].fill(0xFF);
+                v2_pages_poisoned += 1;
+            }
+            pos = body_end;
+        }
+        assert_eq!(dict_pages_poisoned, 1, "{compression:?}");
+        assert!(v2_pages_poisoned >= 2, "{compression:?}");
+
+        let row_count = oracle.row_count;
+        let full_mask = vec![0xFF_u8; (row_count as usize).div_ceil(8)];
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+
+        for pred in [Predicate::IsNull, Predicate::IsNotNull] {
+            let (expected_mask, expected_matched) =
+                eval_oracle_mask(&oracle, &full_mask, &pred, |_, _, _| unreachable!());
+            let mut mask = full_mask.clone();
+            let mut sel = RowSelectionMut::new(&mut mask, row_count).unwrap();
+            reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+            let progress = reader
+                .filter(ChunkBytes::new(&poisoned, 0), &mut codecs, &pred, &mut sel)
+                .unwrap();
+            assert_eq!(
+                progress.rows_consumed(),
+                row_count,
+                "{compression:?} {pred:?}"
+            );
+            assert_eq!(
+                progress.rows_matched(),
+                expected_matched,
+                "{compression:?} {pred:?}"
+            );
+            assert_eq!(progress.stopped(), None, "{compression:?} {pred:?}");
+            for r in 0..row_count as usize {
+                assert_eq!(
+                    bit_at(&mask, r),
+                    bit_at(&expected_mask, r),
+                    "{compression:?} {pred:?} row {r}"
+                );
+            }
+        }
+
+        // Confirm the poisoned bytes actually fail a value predicate (dictionary load).
+        let mut err_mask = full_mask;
+        let mut err_sel = RowSelectionMut::new(&mut err_mask, row_count).unwrap();
+        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+        assert!(
+            reader
+                .filter(
+                    ChunkBytes::new(&poisoned, 0),
+                    &mut codecs,
+                    &Predicate::Eq(Value::Int32(0)),
+                    &mut err_sel,
+                )
+                .is_err(),
+            "{compression:?}: value predicate should fail on poisoned dictionary/values"
+        );
+    }
+}
+
+#[test]
+fn filter_large_in_sets_numeric_match_oracle() {
+    // 1. INT32 with 200-element unsorted IN set (including duplicates).
+    let int_rows: Vec<i32> = (0..1_000).map(|i| (i * 13) % 500 - 250).collect();
+    let int_in: Vec<Value<'_>> = (0..200_i32)
+        .map(|i| Value::Int32(((i * 37) % 150) * 2 - 150))
+        .collect();
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    ] {
+        let file = write_file("optional int32 a", &[nullable_rows(&int_rows, 501)], props);
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &[Predicate::In(&int_in)], |c, r, p| {
+            let val = i32::from_le_bytes(c.values[r * 4..r * 4 + 4].try_into().unwrap());
+            eval_ord_predicate(val, p, |v| match v {
+                Value::Int32(n) => n,
+                _ => unreachable!(),
+            })
+        });
+    }
+
+    // 2. FLOAT with 200-element IN set containing ±0.0, NaN, ±inf, and duplicates.
+    let float_rows: Vec<f32> = (0..1_000_i16)
+        .map(|i| match i % 10 {
+            0 => -0.0_f32,
+            1 => 0.0_f32,
+            2 => f32::NAN,
+            3 => f32::NEG_INFINITY,
+            4 => f32::INFINITY,
+            _ => f32::from(i % 250 - 125),
+        })
+        .collect();
+    let mut float_in: Vec<Value<'_>> = (0..195_i16)
+        .map(|i| Value::Float(f32::from((i * 29) % 180 - 90)))
+        .collect();
+    float_in.push(Value::Float(-0.0_f32));
+    float_in.push(Value::Float(f32::NAN));
+    float_in.push(Value::Float(f32::NEG_INFINITY));
+    float_in.push(Value::Float(f32::INFINITY));
+    float_in.push(Value::Float(f32::NAN));
+    assert_eq!(float_in.len(), 200);
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    ] {
+        let file = write_file(
+            "optional float a",
+            &[nullable_rows(&float_rows, 503)],
+            props,
+        );
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(
+            &file,
+            &chunk,
+            &col,
+            &[Predicate::In(&float_in)],
+            |c, r, p| {
+                let val = f32::from_le_bytes(c.values[r * 4..r * 4 + 4].try_into().unwrap());
+                eval_ord_predicate(val, p, |v| match v {
+                    Value::Float(f) => f,
+                    _ => unreachable!(),
+                })
+            },
+        );
+    }
+}
+
+#[test]
+fn filter_large_in_sets_decimal_and_bytes_match_oracle() {
+    // 3. DECIMAL128 (FLBA(10)) with 200-element IN set.
+    let dec_rows: Vec<FixedLenByteArray> = (0..900_i128)
+        .map(|i| {
+            let v = ((i * 19) % 400) - 200;
+            FixedLenByteArray::from(v.to_be_bytes()[6..16].to_vec())
+        })
+        .collect();
+    let dec_lits: Vec<[u8; 10]> = (0..200_i128)
+        .map(|i| {
+            let v = ((i * 31) % 300) - 150;
+            v.to_be_bytes()[6..16].try_into().unwrap()
+        })
+        .collect();
+    let dec_in: Vec<Value<'_>> = dec_lits
+        .iter()
+        .map(|b| Value::FixedLenByteArray(b.as_slice()))
+        .collect();
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    ] {
+        let file = write_file(
+            "optional fixed_len_byte_array(10) a (DECIMAL(20, 2))",
+            &[nullable_rows(&dec_rows, 509)],
+            props,
+        );
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &[Predicate::In(&dec_in)], |c, r, p| {
+            let val = i128::from_le_bytes(c.values[r * 16..r * 16 + 16].try_into().unwrap());
+            eval_ord_predicate(val, p, |v| match v {
+                Value::FixedLenByteArray(b) => decimal128_from_be(b),
+                _ => unreachable!(),
+            })
+        });
+    }
+
+    // 4. BYTE_ARRAY with 200-element IN set (including empty string & duplicates).
+    let str_rows: Vec<ByteArray> = (0..1_000_usize)
+        .map(|i| {
+            if i % 50 == 0 {
+                ByteArray::from("")
+            } else {
+                ByteArray::from(format!("key-{:04}", (i * 17) % 350).as_str())
+            }
+        })
+        .collect();
+    let str_lits: Vec<String> = (0..200_usize)
+        .map(|i| {
+            if i == 0 || i == 100 {
+                String::new()
+            } else {
+                format!("key-{:04}", (i * 43) % 300)
+            }
+        })
+        .collect();
+    let str_in: Vec<Value<'_>> = str_lits.iter().map(|s| Value::from(s.as_str())).collect();
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    ] {
+        let file = write_file(
+            "optional binary a (UTF8)",
+            &[nullable_rows(&str_rows, 521)],
+            props,
+        );
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_filter_matches_oracle(&file, &chunk, &col, &[Predicate::In(&str_in)], |c, r, p| {
+            let start = i32::from_le_bytes(c.offsets[r * 4..r * 4 + 4].try_into().unwrap())
+                .cast_unsigned() as usize;
+            let end = i32::from_le_bytes(c.offsets[(r + 1) * 4..(r + 2) * 4].try_into().unwrap())
+                .cast_unsigned() as usize;
+            eval_bytes_predicate(&c.values[start..end], p)
+        });
+    }
+}

@@ -299,15 +299,18 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                     &mut values[dst_start..],
                 )
             }
-            BatchValues::Bitmap { values } => compact_bits(
-                &compact.values,
-                0,
-                mask,
-                mask_offset,
-                staged_rows,
-                values,
-                bit_offset,
-            ),
+            BatchValues::Bitmap { values } => {
+                compact_bits(
+                    &compact.values,
+                    0,
+                    mask,
+                    mask_offset,
+                    staged_rows,
+                    values,
+                    bit_offset,
+                )
+                .0
+            }
             BatchValues::Variable {
                 values,
                 base_offset,

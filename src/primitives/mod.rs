@@ -12,9 +12,9 @@ pub(crate) mod varint;
 
 pub(crate) use bitmap::{
     BITS_AT_WINDOW, BitCursor, BitMaskSlice, Bits, BitsMut, SelectionStats, and_bits_in_place,
-    bits_at, bytes_ge_mask_64, bytes_ge_mask_tail, compact_bits, compress_bits, copy_bits,
-    count_ones_bits, fill_bits, fill_bits_preserving, next_bit_run, select_bit, select_nth_one,
-    selection_stats, write_word_bits,
+    any_bit_set, bits_at, bytes_ge_mask_64, bytes_ge_mask_tail, compact_bits, compress_bits,
+    copy_bits, count_ones_bits, fill_bits, fill_bits_preserving, next_bit_run, select_bit,
+    select_nth_one, selection_stats, write_word_bits,
 };
 #[cfg(test)]
 pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};

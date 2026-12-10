@@ -27,10 +27,50 @@ const WIDTH_TWO: ValueWidth = match ValueWidth::new(2) {
     None => unreachable!(),
 };
 
+/// Element count above which `Predicate::In` sorts, deduplicates, and evaluates via
+/// binary search instead of scanning the pre-decoded slice linearly.
+const IN_BINARY_SEARCH_THRESHOLD: usize = 8;
+
 /// `is_nan` callback for non-floating-point types.
 #[inline]
 fn never_nan<T>(_: T) -> bool {
     false
+}
+
+/// Identity normalizer for non-floating-point types.
+#[inline]
+const fn identity<T>(v: T) -> T {
+    v
+}
+
+/// Normalizes `-0.0` to `+0.0` so `f32::total_cmp` matches IEEE 754 / SQL equality on
+/// non-NaN values.
+#[inline]
+fn normalize_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Normalizes `-0.0` to `+0.0` so `f64::total_cmp` matches IEEE 754 / SQL equality on
+/// non-NaN values.
+#[inline]
+fn normalize_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Reusable `'static` storage for pre-decoded `Predicate::In` value sets, kept in
+/// `ReaderStorage` so steady-state `filter()` calls perform zero heap allocations.
+#[derive(Debug, Default)]
+pub(super) struct InScratch {
+    i32s: Vec<i32>,
+    u32s: Vec<u32>,
+    i64s: Vec<i64>,
+    u64s: Vec<u64>,
+    f32s: Vec<f32>,
+    f64s: Vec<f64>,
+    f16s: Vec<F16>,
+    i128s: Vec<i128>,
+    d256s: Vec<Decimal256Key>,
+    byte_indices: Vec<usize>,
 }
 
 /// Summary of evaluating a [`PreparedPredicate`] across all entries of a loaded
@@ -78,10 +118,20 @@ impl F16 {
     }
 
     #[inline]
+    const fn normalize_zero(self) -> Self {
+        if self.is_zero() { Self(0) } else { self }
+    }
+
+    #[inline]
     const fn total_order_key(self) -> i16 {
         let mut signed = self.0.cast_signed();
         signed ^= ((signed >> 15).cast_unsigned() >> 1).cast_signed();
         signed
+    }
+
+    #[inline]
+    fn total_cmp(self, other: Self) -> Ordering {
+        self.total_order_key().cmp(&other.total_order_key())
     }
 }
 
@@ -129,8 +179,11 @@ impl Decimal256Key {
 }
 
 /// Value comparison operator over already-validated literals of type `T`.
+///
+/// For [`CompareOp::In`], the decoded (and, when larger than
+/// [`IN_BINARY_SEARCH_THRESHOLD`], sorted and deduplicated) values live in [`InScratch`].
 #[derive(Debug, Clone, Copy)]
-enum CompareOp<'a, T> {
+enum CompareOp<T> {
     Eq(T),
     NotEq(T),
     Lt(T),
@@ -138,29 +191,42 @@ enum CompareOp<'a, T> {
     Gt(T),
     GtEq(T),
     Between { low: T, high: T },
+    In,
+}
+
+/// Byte-slice comparison operator over already-validated literals.
+#[derive(Debug, Clone, Copy)]
+enum BytesCompare<'a> {
+    Eq(&'a [u8]),
+    NotEq(&'a [u8]),
+    Lt(&'a [u8]),
+    LtEq(&'a [u8]),
+    Gt(&'a [u8]),
+    GtEq(&'a [u8]),
+    Between { low: &'a [u8], high: &'a [u8] },
     In(&'a [Value<'a>]),
 }
 
-/// Outcome of preparing a value predicate for a specific column type.
-enum PreparedOp<'a, T> {
+/// Outcome of preparing a value predicate for a specific fixed-width column type.
+enum PreparedOp<T> {
     AlwaysFalse,
     IsNotNull,
-    Op(CompareOp<'a, T>),
+    Op(CompareOp<T>),
 }
 
 /// Fixed-width numeric, decimal, or `INT96` comparison prepared for direct evaluation.
 #[derive(Debug, Clone, Copy)]
-enum FixedCompare<'a> {
-    SignedInt32(CompareOp<'a, i32>),
-    UnsignedInt32(CompareOp<'a, u32>),
-    SignedInt64(CompareOp<'a, i64>),
-    UnsignedInt64(CompareOp<'a, u64>),
-    Float(CompareOp<'a, f32>),
-    Double(CompareOp<'a, f64>),
-    Float16(CompareOp<'a, F16>),
-    Decimal128(CompareOp<'a, i128>),
-    Decimal256(CompareOp<'a, Decimal256Key>),
-    Int96Nanos(CompareOp<'a, i64>),
+enum FixedCompare {
+    SignedInt32(CompareOp<i32>),
+    UnsignedInt32(CompareOp<u32>),
+    SignedInt64(CompareOp<i64>),
+    UnsignedInt64(CompareOp<u64>),
+    Float(CompareOp<f32>),
+    Double(CompareOp<f64>),
+    Float16(CompareOp<F16>),
+    Decimal128(CompareOp<i128>),
+    Decimal256(CompareOp<Decimal256Key>),
+    Int96Nanos(CompareOp<i64>),
 }
 
 /// Internal typed representation of a [`PreparedPredicate`].
@@ -170,8 +236,8 @@ enum PreparedKind<'a> {
     IsNull,
     IsNotNull,
     Boolean(bool),
-    Bytes(CompareOp<'a, &'a [u8]>),
-    Fixed(FixedCompare<'a>),
+    Bytes(BytesCompare<'a>),
+    Fixed(FixedCompare),
 }
 
 /// Validated, pre-decoded single-column predicate ready for fast per-page evaluation.
@@ -212,18 +278,21 @@ const fn type_mismatch(
     }
 }
 
-/// Validates and converts a [`Predicate`] into a [`PreparedOp`] using `extract` and
-/// `is_nan`.
-fn prepare_op<'a, T: Copy + PartialOrd>(
+/// Validates and converts a [`Predicate`] into a [`PreparedOp`] using `extract`,
+/// `is_nan`, `normalize`, and `cmp`, populating `in_scratch` for `Predicate::In`.
+fn prepare_fixed_op<'a, T: Copy + PartialOrd>(
     predicate: &Predicate<'a>,
+    in_scratch: &mut Vec<T>,
     extract: impl Fn(Value<'a>) -> Option<T>,
     on_mismatch: impl Fn(Value<'a>) -> ReadError,
     is_nan: impl Fn(T) -> bool,
-) -> Result<PreparedOp<'a, T>, ReadError> {
+    normalize: impl Fn(T) -> T,
+    cmp: impl Fn(&T, &T) -> Ordering,
+) -> Result<PreparedOp<T>, ReadError> {
     let parse = |v| extract(v).ok_or_else(|| on_mismatch(v));
     Ok(match *predicate {
         Predicate::IsNull | Predicate::IsNotNull => {
-            debug_assert!(false, "null predicates handled before prepare_op");
+            debug_assert!(false, "null predicates handled before prepare_fixed_op");
             PreparedOp::AlwaysFalse
         }
         Predicate::Eq(v) => {
@@ -284,48 +353,103 @@ fn prepare_op<'a, T: Copy + PartialOrd>(
             }
         }
         Predicate::In(values) => {
-            let mut non_nan_count = 0_usize;
-            let mut last_non_nan = None;
+            in_scratch.clear();
             for &value in values {
                 let decoded = parse(value)?;
                 if !is_nan(decoded) {
-                    non_nan_count += 1;
-                    last_non_nan = Some(decoded);
+                    in_scratch.push(normalize(decoded));
                 }
             }
-            if non_nan_count == 0 {
+            if in_scratch.is_empty() {
                 PreparedOp::AlwaysFalse
-            } else if non_nan_count == 1
-                && let Some(single) = last_non_nan
-            {
-                PreparedOp::Op(CompareOp::Eq(single))
+            } else if in_scratch.len() == 1 {
+                PreparedOp::Op(CompareOp::Eq(in_scratch[0]))
             } else {
-                PreparedOp::Op(CompareOp::In(values))
+                if in_scratch.len() > IN_BINARY_SEARCH_THRESHOLD {
+                    in_scratch.sort_unstable_by(&cmp);
+                    in_scratch.dedup_by(|a, b| cmp(a, b) == Ordering::Equal);
+                    if in_scratch.len() == 1 {
+                        return Ok(PreparedOp::Op(CompareOp::Eq(in_scratch[0])));
+                    }
+                }
+                PreparedOp::Op(CompareOp::In)
             }
         }
     })
 }
 
-/// Maps a [`PreparedOp`] into a [`PreparedKind`] using `wrap`.
-#[inline]
-fn wrap_op<'a, T>(
-    op: PreparedOp<'a, T>,
-    wrap: impl FnOnce(CompareOp<'a, T>) -> PreparedKind<'a>,
-) -> PreparedKind<'a> {
-    match op {
-        PreparedOp::AlwaysFalse => PreparedKind::AlwaysFalse,
-        PreparedOp::IsNotNull => PreparedKind::IsNotNull,
-        PreparedOp::Op(compare_op) => wrap(compare_op),
-    }
+/// Validates and converts a byte-slice [`Predicate`] into a [`PreparedKind`], sorting and
+/// deduplicating indices into `in_indices` when `Predicate::In` exceeds
+/// [`IN_BINARY_SEARCH_THRESHOLD`].
+fn prepare_bytes_kind<'a>(
+    predicate: &Predicate<'a>,
+    stored_form: StoredForm,
+    in_indices: &mut Vec<usize>,
+    on_mismatch: impl Fn(Value<'a>) -> ReadError,
+) -> Result<PreparedKind<'a>, ReadError> {
+    let parse = |v| extract_bytes_for_form(v, stored_form, None).ok_or_else(|| on_mismatch(v));
+    Ok(match *predicate {
+        Predicate::IsNull | Predicate::IsNotNull => {
+            debug_assert!(false, "null predicates handled before prepare_bytes_kind");
+            PreparedKind::AlwaysFalse
+        }
+        Predicate::Eq(v) => PreparedKind::Bytes(BytesCompare::Eq(parse(v)?)),
+        Predicate::NotEq(v) => PreparedKind::Bytes(BytesCompare::NotEq(parse(v)?)),
+        Predicate::Lt(v) => PreparedKind::Bytes(BytesCompare::Lt(parse(v)?)),
+        Predicate::LtEq(v) => PreparedKind::Bytes(BytesCompare::LtEq(parse(v)?)),
+        Predicate::Gt(v) => PreparedKind::Bytes(BytesCompare::Gt(parse(v)?)),
+        Predicate::GtEq(v) => PreparedKind::Bytes(BytesCompare::GtEq(parse(v)?)),
+        Predicate::Between { low, high } => {
+            let low = parse(low)?;
+            let high = parse(high)?;
+            if low > high {
+                PreparedKind::AlwaysFalse
+            } else {
+                PreparedKind::Bytes(BytesCompare::Between { low, high })
+            }
+        }
+        Predicate::In(values) => {
+            in_indices.clear();
+            for &value in values {
+                parse(value)?;
+            }
+            if values.is_empty() {
+                PreparedKind::AlwaysFalse
+            } else if values.len() == 1
+                && let Some(single) = extract_bytes(values[0])
+            {
+                PreparedKind::Bytes(BytesCompare::Eq(single))
+            } else {
+                if values.len() > IN_BINARY_SEARCH_THRESHOLD {
+                    in_indices.extend(0..values.len());
+                    in_indices.sort_unstable_by(|&a, &b| {
+                        extract_bytes(values[a]).cmp(&extract_bytes(values[b]))
+                    });
+                    in_indices
+                        .dedup_by(|a, b| extract_bytes(values[*a]) == extract_bytes(values[*b]));
+                    if in_indices.len() == 1
+                        && let Some(single) = extract_bytes(values[in_indices[0]])
+                    {
+                        return Ok(PreparedKind::Bytes(BytesCompare::Eq(single)));
+                    }
+                }
+                PreparedKind::Bytes(BytesCompare::In(values))
+            }
+        }
+    })
 }
 
 /// Maps a fixed-width [`PreparedOp`] into [`PreparedKind::Fixed`] using `wrap`.
 #[inline]
 fn wrap_fixed_op<'a, T>(
-    op: PreparedOp<'a, T>,
-    wrap: impl FnOnce(CompareOp<'a, T>) -> FixedCompare<'a>,
+    op: PreparedOp<T>,
+    wrap: impl FnOnce(CompareOp<T>) -> FixedCompare,
 ) -> PreparedKind<'a> {
-    wrap_op(op, |compare_op| PreparedKind::Fixed(wrap(compare_op)))
+    match op {
+        PreparedOp::AlwaysFalse => PreparedKind::AlwaysFalse,
+        PreparedOp::IsNotNull => PreparedKind::IsNotNull,
+        PreparedOp::Op(compare_op) => PreparedKind::Fixed(wrap(compare_op)),
+    }
 }
 
 /// Shared `Value -> Option<T>` extractors used by both [`prepare_value_kind`] (for literal
@@ -424,28 +548,6 @@ const fn extract_bytes(v: Value<'_>) -> Option<&[u8]> {
     }
 }
 
-#[inline]
-fn extract_decimal128(v: Value<'_>) -> Option<i128> {
-    let b = extract_bytes(v)?;
-    if b.len() > 16 {
-        return None;
-    }
-    Some(i128::from_le_bytes(convert_decimal_at_128(b, 0, b.len())))
-}
-
-#[inline]
-fn extract_decimal256(v: Value<'_>) -> Option<Decimal256Key> {
-    let b = extract_bytes(v)?;
-    if b.len() > 32 {
-        return None;
-    }
-    Some(Decimal256Key::from_le_bytes(convert_decimal_at_256(
-        b,
-        0,
-        b.len(),
-    )))
-}
-
 /// Extracts a byte slice matching `stored_form` (and bounded by `max_byte_array_len` for
 /// `BYTE_ARRAY` decimals) from `value`.
 #[inline]
@@ -479,13 +581,17 @@ fn extract_bytes_for_form(
     }
 }
 
-/// Evaluates a single [`CompareOp`] against `value`, using `extract_in` only for
+/// Evaluates a single [`CompareOp`] against `value`, using pre-decoded `in_values`
+/// (sorted and deduplicated when larger than [`IN_BINARY_SEARCH_THRESHOLD`]) for
 /// [`CompareOp::In`].
 #[inline]
 fn eval_op<T: Copy + PartialOrd>(
-    op: CompareOp<'_, T>,
+    op: CompareOp<T>,
     value: T,
-    extract_in: impl Fn(Value<'_>) -> Option<T>,
+    in_values: &[T],
+    is_nan: impl Fn(T) -> bool,
+    normalize: impl Fn(T) -> T,
+    cmp: impl Fn(&T, &T) -> Ordering,
 ) -> bool {
     match op {
         CompareOp::Eq(lit) => value == lit,
@@ -495,27 +601,47 @@ fn eval_op<T: Copy + PartialOrd>(
         CompareOp::Gt(lit) => value > lit,
         CompareOp::GtEq(lit) => value >= lit,
         CompareOp::Between { low, high } => value >= low && value <= high,
-        CompareOp::In(values) => values
-            .iter()
-            .any(|&v| extract_in(v).is_some_and(|lit| value == lit)),
+        CompareOp::In => {
+            if is_nan(value) {
+                return false;
+            }
+            let key = normalize(value);
+            if in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
+                in_values.binary_search_by(|x| cmp(x, &key)).is_ok()
+            } else {
+                in_values.contains(&key)
+            }
+        }
     }
 }
 
-/// Evaluates a single [`CompareOp`] against a byte slice `value` (separate from
-/// [`eval_op`] so `value`'s lifetime is independent of `op`'s literal lifetime).
+/// Evaluates a single [`BytesCompare`] against a byte slice `value`, using sorted
+/// `in_indices` when `Predicate::In` exceeded [`IN_BINARY_SEARCH_THRESHOLD`].
 #[inline]
-fn eval_bytes_op(op: CompareOp<'_, &[u8]>, value: &[u8]) -> bool {
+fn eval_bytes_op(op: BytesCompare<'_>, value: &[u8], in_indices: &[usize]) -> bool {
     match op {
-        CompareOp::Eq(lit) => value == lit,
-        CompareOp::NotEq(lit) => value != lit,
-        CompareOp::Lt(lit) => value < lit,
-        CompareOp::LtEq(lit) => value <= lit,
-        CompareOp::Gt(lit) => value > lit,
-        CompareOp::GtEq(lit) => value >= lit,
-        CompareOp::Between { low, high } => value >= low && value <= high,
-        CompareOp::In(values) => values
-            .iter()
-            .any(|&v| extract_bytes(v).is_some_and(|lit| value == lit)),
+        BytesCompare::Eq(lit) => value == lit,
+        BytesCompare::NotEq(lit) => value != lit,
+        BytesCompare::Lt(lit) => value < lit,
+        BytesCompare::LtEq(lit) => value <= lit,
+        BytesCompare::Gt(lit) => value > lit,
+        BytesCompare::GtEq(lit) => value >= lit,
+        BytesCompare::Between { low, high } => value >= low && value <= high,
+        BytesCompare::In(values) => {
+            if in_indices.len() > IN_BINARY_SEARCH_THRESHOLD {
+                in_indices
+                    .binary_search_by(|&idx| extract_bytes(values[idx]).unwrap_or(&[]).cmp(value))
+                    .is_ok()
+            } else if !in_indices.is_empty() {
+                in_indices
+                    .iter()
+                    .any(|&idx| extract_bytes(values[idx]).is_some_and(|lit| value == lit))
+            } else {
+                values
+                    .iter()
+                    .any(|&v| extract_bytes(v).is_some_and(|lit| value == lit))
+            }
+        }
     }
 }
 
@@ -552,12 +678,19 @@ fn pack_matches<T>(
 /// Evaluates `op` over `count` fixed-width `N`-byte values in `values`, packing results
 /// into `out_words`.
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic fixed-width evaluation kernel parameterized by decode/order callbacks"
+)]
 fn eval_fixed_chunks<const N: usize, T: Copy + PartialOrd>(
     values: &[u8],
     count: u32,
-    op: CompareOp<'_, T>,
+    op: CompareOp<T>,
+    in_values: &[T],
     decode: impl Fn([u8; N]) -> T,
-    extract_in: impl Fn(Value<'_>) -> Option<T>,
+    is_nan: impl Fn(T) -> bool,
+    normalize: impl Fn(T) -> T,
+    cmp: impl Fn(&T, &T) -> Ordering,
     out_words: &mut [u64],
 ) -> u32 {
     let (chunks, _) = values.as_chunks::<N>();
@@ -565,64 +698,127 @@ fn eval_fixed_chunks<const N: usize, T: Copy + PartialOrd>(
     pack_matches(
         chunks[..count as usize].iter().copied(),
         count,
-        |raw| eval_op(op, decode(raw), &extract_in),
+        |raw| eval_op(op, decode(raw), in_values, &is_nan, &normalize, &cmp),
         out_words,
     )
 }
 
-/// Prepares a value predicate for `order` and `stored_form` into a [`PreparedKind`].
+/// Shorthand for [`prepare_fixed_op`] on totally ordered (`Ord`) non-float types.
+#[inline]
+fn prepare_ord_op<'a, T: Copy + Ord>(
+    predicate: &Predicate<'a>,
+    in_scratch: &mut Vec<T>,
+    extract: impl Fn(Value<'a>) -> Option<T>,
+    on_mismatch: impl Fn(Value<'a>) -> ReadError,
+) -> Result<PreparedOp<T>, ReadError> {
+    prepare_fixed_op(
+        predicate,
+        in_scratch,
+        extract,
+        on_mismatch,
+        never_nan,
+        identity,
+        Ord::cmp,
+    )
+}
+
+/// Shorthand for [`eval_fixed_chunks`] on totally ordered (`Ord`) non-float types.
+#[inline]
+fn eval_ord_chunks<const N: usize, T: Copy + Ord>(
+    values: &[u8],
+    count: u32,
+    op: CompareOp<T>,
+    in_values: &[T],
+    decode: impl Fn([u8; N]) -> T,
+    out_words: &mut [u64],
+) -> u32 {
+    eval_fixed_chunks(
+        values,
+        count,
+        op,
+        in_values,
+        decode,
+        never_nan,
+        identity,
+        Ord::cmp,
+        out_words,
+    )
+}
+
+/// Prepares a value predicate for `order` and `stored_form` into a [`PreparedKind`],
+/// populating `in_scratch` for `Predicate::In`.
 fn prepare_value_kind<'a>(
     predicate: &Predicate<'a>,
     order: CompareOrder,
     stored_form: StoredForm,
+    in_scratch: &mut InScratch,
 ) -> Result<PreparedKind<'a>, ReadError> {
     let err = |v| type_mismatch(order, stored_form, v);
     Ok(match order {
         CompareOrder::Boolean => prepare_boolean_kind(predicate, err)?,
         CompareOrder::SignedInt32 => wrap_fixed_op(
-            prepare_op(predicate, extract_i32, err, never_nan)?,
+            prepare_ord_op(predicate, &mut in_scratch.i32s, extract_i32, err)?,
             FixedCompare::SignedInt32,
         ),
         CompareOrder::UnsignedInt32 => wrap_fixed_op(
-            prepare_op(predicate, extract_u32, err, never_nan)?,
+            prepare_ord_op(predicate, &mut in_scratch.u32s, extract_u32, err)?,
             FixedCompare::UnsignedInt32,
         ),
         CompareOrder::SignedInt64 => wrap_fixed_op(
-            prepare_op(predicate, extract_i64, err, never_nan)?,
+            prepare_ord_op(predicate, &mut in_scratch.i64s, extract_i64, err)?,
             FixedCompare::SignedInt64,
         ),
         CompareOrder::UnsignedInt64 => wrap_fixed_op(
-            prepare_op(predicate, extract_u64, err, never_nan)?,
+            prepare_ord_op(predicate, &mut in_scratch.u64s, extract_u64, err)?,
             FixedCompare::UnsignedInt64,
         ),
         CompareOrder::Float => wrap_fixed_op(
-            prepare_op(predicate, extract_f32, err, f32::is_nan)?,
+            prepare_fixed_op(
+                predicate,
+                &mut in_scratch.f32s,
+                extract_f32,
+                err,
+                f32::is_nan,
+                normalize_f32,
+                f32::total_cmp,
+            )?,
             FixedCompare::Float,
         ),
         CompareOrder::Double => wrap_fixed_op(
-            prepare_op(predicate, extract_f64, err, f64::is_nan)?,
+            prepare_fixed_op(
+                predicate,
+                &mut in_scratch.f64s,
+                extract_f64,
+                err,
+                f64::is_nan,
+                normalize_f64,
+                f64::total_cmp,
+            )?,
             FixedCompare::Double,
         ),
         CompareOrder::Int96Nanos => wrap_fixed_op(
-            prepare_op(predicate, extract_int96_nanos, err, never_nan)?,
+            prepare_ord_op(predicate, &mut in_scratch.i64s, extract_int96_nanos, err)?,
             FixedCompare::Int96Nanos,
         ),
         CompareOrder::Float16 => wrap_fixed_op(
-            prepare_op(predicate, extract_f16, err, F16::is_nan)?,
+            prepare_fixed_op(
+                predicate,
+                &mut in_scratch.f16s,
+                extract_f16,
+                err,
+                F16::is_nan,
+                F16::normalize_zero,
+                |a, b| a.total_cmp(*b),
+            )?,
             FixedCompare::Float16,
         ),
-        CompareOrder::Bytes => wrap_op(
-            prepare_op(
-                predicate,
-                |v| extract_bytes_for_form(v, stored_form, None),
-                err,
-                never_nan,
-            )?,
-            PreparedKind::Bytes,
-        ),
+        CompareOrder::Bytes => {
+            prepare_bytes_kind(predicate, stored_form, &mut in_scratch.byte_indices, err)?
+        }
         CompareOrder::Decimal128 => wrap_fixed_op(
-            prepare_op(
+            prepare_ord_op(
                 predicate,
+                &mut in_scratch.i128s,
                 |v| {
                     let bytes = extract_bytes_for_form(v, stored_form, Some(16))?;
                     Some(i128::from_le_bytes(convert_decimal_at_128(
@@ -632,13 +828,13 @@ fn prepare_value_kind<'a>(
                     )))
                 },
                 err,
-                never_nan,
             )?,
             FixedCompare::Decimal128,
         ),
         CompareOrder::Decimal256 => wrap_fixed_op(
-            prepare_op(
+            prepare_ord_op(
                 predicate,
+                &mut in_scratch.d256s,
                 |v| {
                     let bytes = extract_bytes_for_form(v, stored_form, Some(32))?;
                     Some(Decimal256Key::from_le_bytes(convert_decimal_at_256(
@@ -648,7 +844,6 @@ fn prepare_value_kind<'a>(
                     )))
                 },
                 err,
-                never_nan,
             )?,
             FixedCompare::Decimal256,
         ),
@@ -661,118 +856,163 @@ fn prepare_boolean_kind<'a>(
     predicate: &Predicate<'a>,
     err: impl Fn(Value<'a>) -> ReadError,
 ) -> Result<PreparedKind<'a>, ReadError> {
-    let op = prepare_op(predicate, extract_bool, err, never_nan)?;
-    Ok(match op {
-        PreparedOp::AlwaysFalse => PreparedKind::AlwaysFalse,
-        PreparedOp::IsNotNull => PreparedKind::IsNotNull,
-        PreparedOp::Op(cmp) => {
-            let m_false = eval_op(cmp, false, extract_bool);
-            let m_true = eval_op(cmp, true, extract_bool);
-            match (m_false, m_true) {
-                (false, false) => PreparedKind::AlwaysFalse,
-                (true, true) => PreparedKind::IsNotNull,
-                (false, true) => PreparedKind::Boolean(true),
-                (true, false) => PreparedKind::Boolean(false),
+    let parse = |v| extract_bool(v).ok_or_else(|| err(v));
+    let (m_false, m_true) = match *predicate {
+        Predicate::IsNull | Predicate::IsNotNull => {
+            debug_assert!(false, "null predicates handled before prepare_boolean_kind");
+            (false, false)
+        }
+        Predicate::Eq(v) => {
+            let lit = parse(v)?;
+            (!lit, lit)
+        }
+        Predicate::NotEq(v) => {
+            let lit = parse(v)?;
+            (lit, !lit)
+        }
+        Predicate::Lt(v) => {
+            let lit = parse(v)?;
+            (lit, false)
+        }
+        Predicate::LtEq(v) => {
+            let lit = parse(v)?;
+            (true, lit)
+        }
+        Predicate::Gt(v) => {
+            let lit = parse(v)?;
+            (false, !lit)
+        }
+        Predicate::GtEq(v) => {
+            let lit = parse(v)?;
+            (!lit, true)
+        }
+        Predicate::Between { low, high } => {
+            let low = parse(low)?;
+            let high = parse(high)?;
+            if low && !high {
+                (false, false)
+            } else {
+                (!low, high)
             }
         }
+        Predicate::In(values) => {
+            let mut has_false = false;
+            let mut has_true = false;
+            for &v in values {
+                if parse(v)? {
+                    has_true = true;
+                } else {
+                    has_false = true;
+                }
+            }
+            (has_false, has_true)
+        }
+    };
+    Ok(match (m_false, m_true) {
+        (false, false) => PreparedKind::AlwaysFalse,
+        (true, true) => PreparedKind::IsNotNull,
+        (false, true) => PreparedKind::Boolean(true),
+        (true, false) => PreparedKind::Boolean(false),
     })
 }
 
 /// Evaluates any fixed-width numeric / decimal / `INT96` [`FixedCompare`] over `count`
 /// decoded values in `values`, packing LSB-first match bits into `out_words`.
 fn eval_fixed_kind_to_words(
-    fixed: &FixedCompare<'_>,
+    fixed: FixedCompare,
     values: &[u8],
     count: u32,
+    in_scratch: &InScratch,
     out_words: &mut [u64],
 ) -> u32 {
-    match *fixed {
-        FixedCompare::SignedInt32(op) => eval_fixed_chunks::<4, _>(
+    match fixed {
+        FixedCompare::SignedInt32(op) => eval_ord_chunks::<4, _>(
             values,
             count,
             op,
+            &in_scratch.i32s,
             i32::from_le_bytes,
-            extract_i32,
             out_words,
         ),
-        FixedCompare::UnsignedInt32(op) => eval_fixed_chunks::<4, _>(
+        FixedCompare::UnsignedInt32(op) => eval_ord_chunks::<4, _>(
             values,
             count,
             op,
+            &in_scratch.u32s,
             u32::from_le_bytes,
-            extract_u32,
             out_words,
         ),
-        FixedCompare::SignedInt64(op) => eval_fixed_chunks::<8, _>(
+        FixedCompare::SignedInt64(op) | FixedCompare::Int96Nanos(op) => eval_ord_chunks::<8, _>(
             values,
             count,
             op,
+            &in_scratch.i64s,
             i64::from_le_bytes,
-            extract_i64,
             out_words,
         ),
-        FixedCompare::UnsignedInt64(op) => eval_fixed_chunks::<8, _>(
+        FixedCompare::UnsignedInt64(op) => eval_ord_chunks::<8, _>(
             values,
             count,
             op,
+            &in_scratch.u64s,
             u64::from_le_bytes,
-            extract_u64,
             out_words,
         ),
         FixedCompare::Float(op) => eval_fixed_chunks::<4, _>(
             values,
             count,
             op,
+            &in_scratch.f32s,
             f32::from_le_bytes,
-            extract_f32,
+            f32::is_nan,
+            normalize_f32,
+            f32::total_cmp,
             out_words,
         ),
         FixedCompare::Double(op) => eval_fixed_chunks::<8, _>(
             values,
             count,
             op,
+            &in_scratch.f64s,
             f64::from_le_bytes,
-            extract_f64,
+            f64::is_nan,
+            normalize_f64,
+            f64::total_cmp,
             out_words,
         ),
         FixedCompare::Float16(op) => eval_fixed_chunks::<2, _>(
             values,
             count,
             op,
+            &in_scratch.f16s,
             |b| F16(u16::from_le_bytes(b)),
-            extract_f16,
+            F16::is_nan,
+            F16::normalize_zero,
+            |a, b| a.total_cmp(*b),
             out_words,
         ),
-        FixedCompare::Decimal128(op) => eval_fixed_chunks::<16, _>(
+        FixedCompare::Decimal128(op) => eval_ord_chunks::<16, _>(
             values,
             count,
             op,
+            &in_scratch.i128s,
             i128::from_le_bytes,
-            extract_decimal128,
             out_words,
         ),
-        FixedCompare::Decimal256(op) => eval_fixed_chunks::<32, _>(
+        FixedCompare::Decimal256(op) => eval_ord_chunks::<32, _>(
             values,
             count,
             op,
+            &in_scratch.d256s,
             Decimal256Key::from_le_bytes,
-            extract_decimal256,
-            out_words,
-        ),
-        FixedCompare::Int96Nanos(op) => eval_fixed_chunks::<8, _>(
-            values,
-            count,
-            op,
-            i64::from_le_bytes,
-            extract_int96_nanos,
             out_words,
         ),
     }
 }
 
 /// Decoded fixed-width dictionary entry size for numeric / decimal / `INT96` comparisons.
-const fn fixed_kind_width(fixed: &FixedCompare<'_>) -> ValueWidth {
-    match *fixed {
+const fn fixed_kind_width(fixed: FixedCompare) -> ValueWidth {
+    match fixed {
         FixedCompare::Float16(_) => WIDTH_TWO,
         FixedCompare::SignedInt32(_) | FixedCompare::UnsignedInt32(_) | FixedCompare::Float(_) => {
             WIDTH_FOUR
@@ -788,12 +1028,13 @@ const fn fixed_kind_width(fixed: &FixedCompare<'_>) -> ValueWidth {
 
 impl<'a> PreparedPredicate<'a> {
     /// Validates and prepares `predicate` once for a column with `order`, `stored_form`,
-    /// and `leaf_nullable`.
+    /// and `leaf_nullable`, populating `in_scratch` for `Predicate::In`.
     pub(super) fn new(
         predicate: &Predicate<'a>,
         order: CompareOrder,
         stored_form: StoredForm,
         leaf_nullable: bool,
+        in_scratch: &mut InScratch,
     ) -> Result<Self, ReadError> {
         let kind = match *predicate {
             Predicate::IsNull => {
@@ -811,7 +1052,7 @@ impl<'a> PreparedPredicate<'a> {
             | Predicate::Gt(_)
             | Predicate::GtEq(_)
             | Predicate::Between { .. }
-            | Predicate::In(_) => prepare_value_kind(predicate, order, stored_form)?,
+            | Predicate::In(_) => prepare_value_kind(predicate, order, stored_form, in_scratch)?,
         };
         Ok(Self(kind))
     }
@@ -834,6 +1075,7 @@ impl<'a> PreparedPredicate<'a> {
         &self,
         dictionary: &DictionaryBuffer,
         stored_form: StoredForm,
+        in_scratch: &InScratch,
         out_bits: &mut Vec<u64>,
     ) -> DictMatchSummary {
         let count = dictionary.entry_count();
@@ -863,7 +1105,7 @@ impl<'a> PreparedPredicate<'a> {
                         |[start, len]| {
                             let s = start as usize;
                             let e = s + len as usize;
-                            eval_bytes_op(op, &bytes[s..e])
+                            eval_bytes_op(op, &bytes[s..e], &in_scratch.byte_indices)
                         },
                         out,
                     )
@@ -873,15 +1115,21 @@ impl<'a> PreparedPredicate<'a> {
                     pack_matches(
                         raw.chunks_exact(width.bytes_usize()),
                         count,
-                        |slice| eval_bytes_op(op, slice),
+                        |slice| eval_bytes_op(op, slice, &in_scratch.byte_indices),
                         out,
                     )
                 }
                 StoredForm::Bits => 0,
             },
             PreparedKind::Fixed(fixed) => {
-                let width = fixed_kind_width(&fixed);
-                eval_fixed_kind_to_words(&fixed, dictionary.fixed_values(width), count, out)
+                let width = fixed_kind_width(fixed);
+                eval_fixed_kind_to_words(
+                    fixed,
+                    dictionary.fixed_values(width),
+                    count,
+                    in_scratch,
+                    out,
+                )
             }
         };
         if matched == 0 {
@@ -901,6 +1149,7 @@ impl<'a> PreparedPredicate<'a> {
         offsets: &[u8],
         row_count: u32,
         stored_form: StoredForm,
+        in_scratch: &InScratch,
         out_mask: &mut [u8; 32],
     ) {
         debug_assert!(row_count <= 256);
@@ -936,7 +1185,7 @@ impl<'a> PreparedPredicate<'a> {
                         |pair| {
                             let start = i32::from_le_bytes(pair[0]).cast_unsigned() as usize;
                             let end = i32::from_le_bytes(pair[1]).cast_unsigned() as usize;
-                            eval_bytes_op(op, &values[start..end])
+                            eval_bytes_op(op, &values[start..end], &in_scratch.byte_indices)
                         },
                         &mut words[..word_count],
                     );
@@ -947,14 +1196,20 @@ impl<'a> PreparedPredicate<'a> {
                             .chunks_exact(width.bytes_usize())
                             .take(row_count as usize),
                         row_count,
-                        |slice| eval_bytes_op(op, slice),
+                        |slice| eval_bytes_op(op, slice, &in_scratch.byte_indices),
                         &mut words[..word_count],
                     );
                 }
                 StoredForm::Bits => {}
             },
             PreparedKind::Fixed(fixed) => {
-                eval_fixed_kind_to_words(&fixed, values, row_count, &mut words[..word_count]);
+                eval_fixed_kind_to_words(
+                    fixed,
+                    values,
+                    row_count,
+                    in_scratch,
+                    &mut words[..word_count],
+                );
             }
         }
         for (dst, word) in out_mask.as_chunks_mut::<8>().0.iter_mut().zip(words) {

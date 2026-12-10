@@ -722,6 +722,63 @@ fn pack_tail_word(remainder: &[u8], partial: Option<(u8, usize)>) -> (u64, u32) 
     (word, u32::try_from(width).unwrap_or(0))
 }
 
+/// Returns whether at least one bit in `bitmap[bit_offset .. bit_offset + bit_count]` is
+/// set (`1`), exiting on the first non-zero 64-bit word.
+///
+/// Returns `false` when `bit_count == 0`.
+///
+/// # Panics
+///
+/// Panics if `bitmap` does not hold `(bit_offset + bit_count).div_ceil(8)` bytes.
+#[must_use]
+pub(crate) fn any_bit_set(bitmap: &[u8], bit_offset: u32, bit_count: u32) -> bool {
+    if bit_count == 0 {
+        return false;
+    }
+    assert!((u64::from(bit_offset) + u64::from(bit_count)).div_ceil(8) <= bitmap.len() as u64);
+
+    let start = bit_offset as usize;
+    let count = bit_count as usize;
+    let start_byte = start >> 3;
+    let start_sub = start & 7;
+
+    let (byte_pos, remaining) = if start_sub != 0 {
+        let take = (8 - start_sub).min(count);
+        let mask = (1_u8 << take) - 1;
+        if ((bitmap[start_byte] >> start_sub) & mask) != 0 {
+            return true;
+        }
+        if take == count {
+            return false;
+        }
+        (start_byte + 1, count - take)
+    } else {
+        (start_byte, count)
+    };
+
+    let full_bytes = remaining >> 3;
+    let (chunks, remainder) = bitmap[byte_pos..byte_pos + full_bytes].as_chunks::<8>();
+    for chunk in chunks {
+        if u64::from_le_bytes(*chunk) != 0 {
+            return true;
+        }
+    }
+    for &byte in remainder {
+        if byte != 0 {
+            return true;
+        }
+    }
+
+    let end_bits = remaining & 7;
+    if end_bits != 0 {
+        let mask = (1_u8 << end_bits) - 1;
+        if (bitmap[byte_pos + full_bytes] & mask) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Counts selected (`1`) bits and maximal contiguous `1`-runs in
 /// `bitmap[bit_offset .. bit_offset + bit_count]` in a single 64-bit word pass.
 ///
@@ -856,9 +913,10 @@ pub(crate) fn next_bit_run(bitmap: &[u8], bit_offset: u32, bit_count: u32) -> (b
 /// Compacts the bits of `src[src_offset .. src_offset + bit_count]` at positions set in
 /// `mask[mask_offset .. mask_offset + bit_count]` into `dst` starting at `dst_offset`.
 ///
-/// Returns the number of bits written (`selected_count`). When at least one bit is
-/// written, preserves bits strictly below `dst_offset` in the first touched byte and
-/// clears unused high bits in the last partial byte ([`BitCursor`]).
+/// Returns `(written_count, ones_count)` where `written_count` is the number of selected
+/// bits written and `ones_count` is the number of `1` bits among them. When at least one
+/// bit is written, preserves bits strictly below `dst_offset` in the first touched byte
+/// and clears unused high bits in the last partial byte ([`BitCursor`]).
 ///
 /// # Panics
 ///
@@ -872,9 +930,9 @@ pub(crate) fn compact_bits(
     bit_count: u32,
     dst: &mut [u8],
     dst_offset: u32,
-) -> u32 {
+) -> (u32, u32) {
     if bit_count == 0 {
-        return 0;
+        return (0, 0);
     }
     assert!((u64::from(src_offset) + u64::from(bit_count)).div_ceil(8) <= src.len() as u64);
     assert!((u64::from(mask_offset) + u64::from(bit_count)).div_ceil(8) <= mask.len() as u64);
@@ -884,6 +942,7 @@ pub(crate) fn compact_bits(
     let count = bit_count as usize;
     let mut cursor = BitCursor::new(dst, dst_offset as usize);
     let mut written = 0_u32;
+    let mut ones_written = 0_u32;
 
     // Fast path when both `src` and `mask` are byte-aligned: stream 64 bits per word.
     let mut pos = if src_start.is_multiple_of(8) && mask_start.is_multiple_of(8) {
@@ -902,11 +961,13 @@ pub(crate) fn compact_bits(
             if mask_word == u64::MAX {
                 cursor.push_word(dst, src_word, 64);
                 written += 64;
+                ones_written += src_word.count_ones();
             } else {
                 let compacted = compress_bits(src_word, mask_word);
-                let ones = mask_word.count_ones();
-                cursor.push_word(dst, compacted, ones);
-                written += ones;
+                let selected = mask_word.count_ones();
+                cursor.push_word(dst, compacted, selected);
+                written += selected;
+                ones_written += compacted.count_ones();
             }
         }
         full_words * 64
@@ -927,12 +988,14 @@ pub(crate) fn compact_bits(
                 let src_word = bits_at(src, src_start + pos) & window_mask;
                 cursor.push_word(dst, src_word, window_u32);
                 written += window_u32;
+                ones_written += src_word.count_ones();
             } else {
                 let src_word = bits_at(src, src_start + pos);
                 let compacted = compress_bits(src_word, mask_word);
-                let ones = mask_word.count_ones();
-                cursor.push_word(dst, compacted, ones);
-                written += ones;
+                let selected = mask_word.count_ones();
+                cursor.push_word(dst, compacted, selected);
+                written += selected;
+                ones_written += compacted.count_ones();
             }
         }
         pos += window;
@@ -941,7 +1004,7 @@ pub(crate) fn compact_bits(
     if written > 0 {
         cursor.finish(dst);
     }
-    written
+    (written, ones_written)
 }
 
 /// Bitwise-ANDs `rhs[rhs_offset .. rhs_offset + bit_count]` into
@@ -1494,6 +1557,8 @@ mod tests {
         assert_eq!(selection_stats(&[0xFF], 3, 0), SelectionStats::default());
         assert_eq!(next_bit_run(&[], 0, 0), (false, 0));
         assert_eq!(next_bit_run(&[0xFF], 3, 0), (false, 0));
+        assert!(!any_bit_set(&[], 0, 0));
+        assert!(!any_bit_set(&[0xFF], 3, 0));
 
         let patterns: [Vec<u8>; 6] = [
             vec![0x00; 32],
@@ -1517,10 +1582,16 @@ mod tests {
                 for count in [0_u32, 1, 2, 7, 8, 9, 63, 64, 65, 127, 128, 129, 200] {
                     let exact_len = (offset as usize + count as usize).div_ceil(8);
                     let slice = &bitmap[..exact_len];
+                    let expected_stats = selection_stats_naive(slice, offset, count);
                     assert_eq!(
                         selection_stats(slice, offset, count),
-                        selection_stats_naive(slice, offset, count),
+                        expected_stats,
                         "stats offset={offset} count={count}"
+                    );
+                    assert_eq!(
+                        any_bit_set(slice, offset, count),
+                        expected_stats.selected_count > 0,
+                        "any_bit_set offset={offset} count={count}"
                     );
                     assert_eq!(
                         next_bit_run(slice, offset, count),
@@ -1547,12 +1618,13 @@ mod tests {
             }
         }
         let expected_written = u32::try_from(expected.len()).unwrap();
+        let expected_ones = u32::try_from(expected.iter().filter(|&&b| b).count()).unwrap();
         let end_bit = dst_offset as usize + expected.len();
         let end_byte = end_bit.div_ceil(8);
         let mut dst = vec![0xA5_u8; end_byte + 1];
         let before = dst.clone();
 
-        let written = compact_bits(
+        let (written, ones) = compact_bits(
             src,
             src_offset,
             mask,
@@ -1562,6 +1634,7 @@ mod tests {
             dst_offset,
         );
         assert_eq!(written, expected_written);
+        assert_eq!(ones, expected_ones);
 
         if written == 0 {
             assert_eq!(dst, before);
@@ -1584,10 +1657,10 @@ mod tests {
     #[test]
     fn compact_bits_matches_oracle_for_edges_and_alignments() {
         // Empty and all-zero mask with empty dst slice.
-        assert_eq!(compact_bits(&[], 0, &[], 0, 0, &mut [], 0), 0);
+        assert_eq!(compact_bits(&[], 0, &[], 0, 0, &mut [], 0), (0, 0));
         assert_eq!(
             compact_bits(&[0xFF; 16], 0, &[0x00; 16], 0, 128, &mut [], 0),
-            0
+            (0, 0)
         );
 
         let src: Vec<u8> = (0_u8..32)
@@ -1680,9 +1753,14 @@ mod tests {
             let total_bits = u32::try_from(bytes.len() * 8).unwrap();
             let offset = offset_seed.min(total_bits);
             let count = count_seed % (total_bits - offset + 1);
+            let expected_stats = selection_stats_naive(&bytes, offset, count);
             proptest::prop_assert_eq!(
                 selection_stats(&bytes, offset, count),
-                selection_stats_naive(&bytes, offset, count)
+                expected_stats
+            );
+            proptest::prop_assert_eq!(
+                any_bit_set(&bytes, offset, count),
+                expected_stats.selected_count > 0
             );
             proptest::prop_assert_eq!(
                 next_bit_run(&bytes, offset, count),

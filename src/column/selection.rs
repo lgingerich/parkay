@@ -6,8 +6,8 @@
 
 use crate::errors::ReadError;
 use crate::primitives::{
-    SelectionStats, and_bits_in_place, count_ones_bits, fill_bits_preserving, next_bit_run,
-    selection_stats,
+    SelectionStats, and_bits_in_place, any_bit_set, count_ones_bits, fill_bits_preserving,
+    next_bit_run, selection_stats,
 };
 
 /// Average selected run length (`selected_count / run_count`) below which fragmented
@@ -104,6 +104,13 @@ impl<'a> RowSelection<'a> {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.row_count == 0
+    }
+
+    /// Returns whether at least one row in `offset..offset + count` is selected (`1`).
+    #[must_use]
+    pub(super) fn any_selected(&self, offset: u32, count: u32) -> bool {
+        debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
+        any_bit_set(self.bytes, self.bit_offset + offset, count)
     }
 
     /// Counts selected rows and contiguous selected runs in `offset..offset + count`.
@@ -232,10 +239,11 @@ impl<'a> RowSelectionMut<'a> {
         Ok(())
     }
 
-    /// Counts selected rows and contiguous selected runs in `offset..offset + count`.
-    pub(super) fn stats(&self, offset: u32, count: u32) -> SelectionStats {
+    /// Returns whether at least one row in `offset..offset + count` is selected (`1`).
+    #[must_use]
+    pub(super) fn any_selected(&self, offset: u32, count: u32) -> bool {
         debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
-        selection_stats(self.bytes, self.bit_offset + offset, count)
+        any_bit_set(self.bytes, self.bit_offset + offset, count)
     }
 
     /// Counts selected (`1`) rows in `offset..offset + count`.

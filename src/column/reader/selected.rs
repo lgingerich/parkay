@@ -219,7 +219,7 @@ impl ColumnReader {
                     plan,
                     offset_index.as_mut(),
                     selection_left,
-                    |n| selection.stats(consumed, n).selected_count == 0,
+                    |n| !selection.any_selected(consumed, n),
                 )? {
                     PageAdvance::Loaded => {}
                     PageAdvance::Skipped(rows) => {

@@ -108,6 +108,7 @@ impl ColumnReader {
             plan.compare_order,
             plan.stored_form,
             plan.leaf_nullable(),
+            &mut self.storage.in_scratch,
         )?;
 
         let total_rows = selection.row_count();
@@ -126,7 +127,7 @@ impl ColumnReader {
                     plan,
                     offset_index.as_mut(),
                     selection_left,
-                    |n| selection.stats(consumed, n).selected_count == 0,
+                    |n| !selection.any_selected(consumed, n),
                 )? {
                     PageAdvance::Loaded => {}
                     PageAdvance::Skipped(rows) => {
@@ -182,7 +183,7 @@ impl ColumnReader {
     ) -> Result<(u32, Option<Stopped>), ReadError> {
         let page_rows = selection.row_count();
         // 1. All-zero incoming selection page: skip without touching body bytes.
-        if selection.stats(0, page_rows).selected_count == 0 {
+        if !selection.any_selected(0, page_rows) {
             self.skip_active_page_rows(page_rows);
             return Ok((page_rows, None));
         }
@@ -270,6 +271,7 @@ impl ColumnReader {
             prepared.eval_dictionary(
                 &self.storage.dictionary,
                 plan.stored_form,
+                &self.storage.in_scratch,
                 &mut self.storage.dict_match_bits,
             )
         });
@@ -320,10 +322,18 @@ impl ColumnReader {
         is_null: bool,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<Option<Stopped>, ReadError> {
-        // Ensure a pending dictionary is loaded before preparing a dictionary-encoded
-        // page into `scratch`, preserving `load_dictionary`'s scratch invariant.
-        if let Some(stop) =
-            self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
+        // Whole-page nullness filtering finishes and drops `self.page`, so `scratch` is
+        // never held past this call and the dictionary never needs to be loaded. Only a
+        // partial-page nullness filter that leaves `self.page` prepared in `scratch`
+        // needs any pending dictionary loaded first to preserve `load_dictionary`'s
+        // scratch invariant.
+        let partial_page = self
+            .page
+            .as_ref()
+            .is_some_and(|p| selection.row_count() < p.entries_left());
+        if partial_page
+            && let Some(stop) =
+                self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
         {
             return Ok(Some(stop));
         }
@@ -365,7 +375,7 @@ impl ColumnReader {
         let mut done = 0_u32;
         while done < page_rows {
             let block_rows = (page_rows - done).min(max_block_rows);
-            if selection.stats(done, block_rows).selected_count == 0 {
+            if !selection.any_selected(done, block_rows) {
                 self.skip_active_page_rows(block_rows);
                 done += block_rows;
                 continue;
@@ -422,6 +432,7 @@ impl ColumnReader {
                     &self.storage.compact_scratch.offsets,
                     step.slots,
                     plan.stored_form,
+                    &self.storage.in_scratch,
                     &mut match_mask,
                 );
                 if step.values < step.slots {

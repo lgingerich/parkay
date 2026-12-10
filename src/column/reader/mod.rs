@@ -27,6 +27,7 @@ use super::page::{
     ActivePage, DeltaByteArrayState, DictionaryState, PageEncoding, ParsedHeader,
     PendingDictionary, ReaderBuffers, StepTarget, StoredBody, ValuesBuffers, parse_page_header,
 };
+use super::predicate::InScratch;
 use super::repeated::WalkStop;
 use crate::errors::{PageReadError, ReadError};
 use crate::limits::Limits;
@@ -217,6 +218,8 @@ struct ReaderStorage {
     compact_scratch: CompactScratch,
     /// Reusable per-entry match bitset for dictionary-encoded predicate evaluation.
     dict_match_bits: Vec<u64>,
+    /// Reusable pre-decoded value sets for `Predicate::In` evaluation.
+    in_scratch: InScratch,
 }
 
 impl ReaderStorage {

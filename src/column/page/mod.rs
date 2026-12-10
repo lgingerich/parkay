@@ -31,8 +31,11 @@ use super::repeated::{
 };
 use super::selection::RowSelectionMut;
 use crate::encoding::rle::{IntRleDecoder, RleChunk};
-use crate::errors::{PageReadError, ReadError};
-use crate::page::{Codec, Codecs, LevelsEncoding, PageLayout, decompress_section, ensure_scratch};
+use crate::errors::{PageError, PageReadError, ReadError};
+use crate::page::{
+    Codec, Codecs, LevelsEncoding, PageLayout, V2LevelsSizes, decompress_section, ensure_scratch,
+    frame_v2_body,
+};
 use header::PageFormat;
 use prepare::{PendingPage, Prepared};
 use values::{PlainCursor, ValuesState, dictionary_indices};
@@ -915,6 +918,10 @@ impl ActivePage {
     /// Evaluates `IsNull` (`is_null == true`) or `IsNotNull` (`is_null == false`) over
     /// `selection.row_count()` (`<= entries_left`) rows of this page using only its
     /// definition levels, without decoding values.
+    ///
+    /// For an unprepared V2 page consumed through its end (`row_count == entries_left`),
+    /// reads only the uncompressed definition levels directly from stored `bytes` without
+    /// verifying CRC, decompressing values, or touching `scratch` or `codecs`.
     pub(super) fn filter_nullness(
         &mut self,
         bytes: ChunkBytes<'_>,
@@ -929,6 +936,19 @@ impl ActivePage {
         let page_offset = self.pending.body.page_offset;
         let page_entry_count = self.entry_count;
         let remaining_after = self.entry_count_left - row_count;
+        if remaining_after == 0
+            && matches!(self.state, PageState::Pending)
+            && let PageFormat::V2(sizes) = self.pending.format
+        {
+            return self.filter_v2_nullness_only(
+                bytes,
+                sizes,
+                plan,
+                is_null,
+                selection,
+                validity_buf,
+            );
+        }
         let (ready, body, values_buffers) = match self.resolve_body(bytes, plan, buffers, true)? {
             Ok(resolved) => resolved,
             Err(stop) => return Ok(Some(stop)),
@@ -947,39 +967,13 @@ impl ActivePage {
                 self.skip(row_count);
             }
             PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
-                let mut values_passed = 0_u32;
-                ready.for_each_nullable_block(
+                let values_passed = filter_levels_nullness(
+                    &mut ready.levels,
                     body.definition_levels,
                     page_offset,
+                    is_null,
                     selection,
                     validity_buf,
-                    |_values, validity, validity_buf, block_sel| {
-                        let block = block_sel.row_count();
-                        match validity {
-                            BlockValidity::AllValid => {
-                                values_passed += block;
-                                if is_null {
-                                    block_sel.fill(false);
-                                }
-                            }
-                            BlockValidity::AllNull => {
-                                if !is_null {
-                                    block_sel.fill(false);
-                                }
-                            }
-                            BlockValidity::Mixed { valid_count } => {
-                                values_passed += valid_count;
-                                if is_null {
-                                    let byte_count = (block as usize).div_ceil(8);
-                                    for byte in &mut validity_buf[..byte_count] {
-                                        *byte = !*byte;
-                                    }
-                                }
-                                block_sel.and_range(0, validity_buf, 0, block);
-                            }
-                        }
-                        Ok(())
-                    },
                 )?;
                 if remaining_after > 0 && values_passed > 0 {
                     ready
@@ -996,6 +990,81 @@ impl ActivePage {
                 self.entry_count_left = remaining_after;
             }
         }
+        Ok(None)
+    }
+
+    /// Evaluates `IsNull` / `IsNotNull` over the remaining rows of an unprepared V2 page
+    /// directly from its uncompressed definition levels in stored `bytes`, without
+    /// verifying CRC, decompressing values, or touching `scratch` or `codecs`.
+    fn filter_v2_nullness_only(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        sizes: V2LevelsSizes,
+        plan: ChunkPlan,
+        is_null: bool,
+        selection: &mut RowSelectionMut<'_>,
+        validity_buf: &mut [u8; 32],
+    ) -> Result<Option<Stopped>, ReadError> {
+        let page_offset = self.pending.body.page_offset;
+        let layout = frame_v2_body(sizes, self.pending.uncompressed_size)
+            .map_err(|source| ReadError::page(page_offset, PageReadError::from(source)))?;
+        let levels_end = sizes.repetition_levels_size + sizes.definition_levels_size;
+        if levels_end > self.pending.body.size {
+            return Err(ReadError::page(
+                page_offset,
+                PageReadError::from(PageError::LevelsTruncated {
+                    needed: u64::from(levels_end),
+                    found: self.pending.body.size,
+                }),
+            ));
+        }
+        let body_offset = self.pending.body.offset;
+        let Some(level_bytes) = bytes.from(body_offset).get(..levels_end as usize) else {
+            return Ok(Some(Stopped::MissingBytes {
+                start: body_offset,
+                end: body_offset + u64::from(levels_end),
+            }));
+        };
+        let def_bytes = layout.definition_levels(level_bytes);
+        let mut levels = match self.pending.definition_levels {
+            Some(encoding) => PageLevels::classify(
+                def_bytes,
+                encoding,
+                plan.definition_level_max,
+                self.entry_count,
+            )
+            .map_err(|source| ReadError::page(page_offset, source))?,
+            None => PageLevels::AllValid,
+        };
+        if self.skip_pending > 0 {
+            levels
+                .skip(def_bytes, self.skip_pending)
+                .map_err(|source| ReadError::page(page_offset, source))?;
+        }
+        match levels {
+            PageLevels::AllValid => {
+                if is_null {
+                    selection.fill(false);
+                }
+            }
+            PageLevels::AllNull { .. } => {
+                if !is_null {
+                    selection.fill(false);
+                }
+            }
+            PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
+                filter_levels_nullness(
+                    &mut levels,
+                    def_bytes,
+                    page_offset,
+                    is_null,
+                    selection,
+                    validity_buf,
+                )?;
+            }
+        }
+        self.entry_count_left = 0;
+        self.skip_pending = 0;
         Ok(None)
     }
 
@@ -1285,6 +1354,61 @@ impl ActivePage {
         self.state = PageState::V2RepetitionOnly(rep_levels);
         Ok(Ok(result))
     }
+}
+
+/// Evaluates `IsNull` (`is_null == true`) or `IsNotNull` (`is_null == false`) over
+/// `selection.row_count()` rows from `levels` and `def_levels` in 256-row blocks,
+/// returning the number of non-null values passed.
+fn filter_levels_nullness(
+    levels: &mut PageLevels,
+    def_levels: &[u8],
+    page_offset: u64,
+    is_null: bool,
+    selection: &mut RowSelectionMut<'_>,
+    validity_buf: &mut [u8; 32],
+) -> Result<u32, ReadError> {
+    let row_count = selection.row_count();
+    let mut done = 0_u32;
+    let mut values_passed = 0_u32;
+    while done < row_count {
+        let block = (row_count - done).min(256);
+        let mut target = LevelsTarget {
+            leaf: Some(&mut validity_buf[..]),
+            ancestors: &mut [],
+        };
+        let validity = levels
+            .decode(def_levels, &mut target, 0, block)
+            .map_err(|source| ReadError::page(page_offset, source))?;
+        let Some(mut block_sel) = selection.slice_mut(done, block) else {
+            debug_assert!(false, "block within selection bounds");
+            break;
+        };
+        match validity {
+            SlotValidity::AllValid => {
+                values_passed += block;
+                if is_null {
+                    block_sel.fill(false);
+                }
+            }
+            SlotValidity::AllNull => {
+                if !is_null {
+                    block_sel.fill(false);
+                }
+            }
+            SlotValidity::Mixed(mask) => {
+                values_passed += mask.ones_count;
+                if is_null {
+                    let byte_count = (block as usize).div_ceil(8);
+                    for byte in &mut validity_buf[..byte_count] {
+                        *byte = !*byte;
+                    }
+                }
+                block_sel.and_range(0, validity_buf, 0, block);
+            }
+        }
+        done += block;
+    }
+    Ok(values_passed)
 }
 
 /// Checks [`RepetitionLevels::check_starts_row`] when `must_check_row_start` is set, then
@@ -1717,7 +1841,6 @@ mod tests {
     use super::*;
     use crate::column::chunk::TypeEncodings;
     use crate::column::layout::StoredForm;
-    use crate::page::V2LevelsSizes;
 
     #[test]
     fn a_full_values_buffer_rolls_the_levels_and_ancestors_back_to_the_slot_that_did_not_fit() {
