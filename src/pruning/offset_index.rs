@@ -5,7 +5,8 @@ use std::ops::Range;
 use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
 use crate::thrift::{
-    CompactReader, ElementType, FieldType, Seen, decode_struct, read_non_negative_i64,
+    CompactReader, ElementType, FieldType, Seen, decode_struct, read_list_len,
+    read_non_negative_i64,
 };
 
 /// File location and starting row of one data page inside a column chunk.
@@ -83,8 +84,9 @@ impl OffsetIndex {
 
     /// Number of data pages in this `OffsetIndex`.
     #[must_use]
-    pub fn page_count(&self) -> usize {
-        self.locations.len()
+    pub fn page_count(&self) -> u32 {
+        debug_assert!(u32::try_from(self.locations.len()).is_ok());
+        self.locations.len() as u32
     }
 
     /// The decoded page locations, ordered by increasing file offset and row index.
@@ -97,7 +99,8 @@ impl OffsetIndex {
     /// of `row_group_row_count` rows, or `None` if `page` is out of bounds (or
     /// `row_group_row_count` precedes the page's starting row).
     #[must_use]
-    pub fn page_row_range(&self, page: usize, row_group_row_count: u64) -> Option<Range<u64>> {
+    pub fn page_row_range(&self, page: u32, row_group_row_count: u64) -> Option<Range<u64>> {
+        let page = page as usize;
         let start = self.locations.get(page)?.first_row_index;
         let end = self
             .locations
@@ -184,21 +187,19 @@ fn decode_page_locations(
     row_group_row_count: u64,
     out: &mut Vec<PageLocation>,
 ) -> Result<(), IndexError> {
-    let list_offset = reader.offset();
-    let header = reader.read_list_header()?;
-    if header.size() > 0 && header.element_type() != ElementType::Struct {
-        return Err(IndexError::InvalidValue {
+    let count = read_list_len(reader, ElementType::Struct, |offset| {
+        IndexError::InvalidValue {
             structure: IndexStructure::OffsetIndex,
             field: 1,
-            offset: list_offset,
-        });
-    }
+            offset,
+        }
+    })?;
 
-    out.reserve(header.size() as usize);
+    out.reserve(count as usize);
     let mut prev_end: Option<u64> = None;
     let mut prev_first_row: Option<u64> = None;
 
-    for _ in 0..header.size() {
+    for _ in 0..count {
         let entry_offset = reader.offset();
         let location = decode_page_location(reader)?;
 
@@ -311,17 +312,15 @@ pub(super) fn decode_non_negative_i64_list(
     field: u8,
     out: &mut Vec<u64>,
 ) -> Result<(), IndexError> {
-    let list_offset = reader.offset();
-    let header = reader.read_list_header()?;
-    if header.size() > 0 && header.element_type() != ElementType::I64 {
-        return Err(IndexError::InvalidValue {
+    let count = read_list_len(reader, ElementType::I64, |offset| {
+        IndexError::InvalidValue {
             structure,
             field,
-            offset: list_offset,
-        });
-    }
-    out.reserve(header.size() as usize);
-    for _ in 0..header.size() {
+            offset,
+        }
+    })?;
+    out.reserve(count as usize);
+    for _ in 0..count {
         let value = read_non_negative_i64(reader, |pos| IndexError::InvalidValue {
             structure,
             field,

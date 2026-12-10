@@ -108,7 +108,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | 4a | Optional structs *(done: [`columns.md`](subsystems/columns.md))* | Definition levels above 1 without repetition, per-leaf ancestor thresholds to validity |
 | 4b | Repeated data *(done: [`columns.md`](subsystems/columns.md))* | Repetition levels, bulk level-to-offset reconstruction, lists and maps including legacy list layouts, records spanning pages without an offset index |
 | **5** | **Pruning & selection-aware decode** | |
-| 5a | Index decoding & pruning | Page index and Bloom filter decoding; row-group and page pruning under the statistics trust rules |
+| 5a | Index decoding & pruning *(done: [`pruning.md`](subsystems/pruning.md))* | Page index and Bloom filter decoding; row-group and page pruning under the statistics trust rules |
 | 5b | Selection-aware decode | Bitmask selection, per-page skip vs. decode-then-compact, predicates on codes/runs, record selection across pages |
 | **6** | **Arrow layer** | Arrow adapter wrapping the core's caller buffers as arrays without copying |
 | **7** | **Output levels & local scanner** | |

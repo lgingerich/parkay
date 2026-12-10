@@ -140,7 +140,6 @@ const RULES: &[Rule] = &[
             "limits::**",
             "errors::**",
             "thrift::**",
-            "primitives::**",
             "metadata::*",
         ]],
         gated: &[],

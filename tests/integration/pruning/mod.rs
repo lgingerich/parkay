@@ -2,6 +2,7 @@
 //! against `arrow-rs`, plus error-path and proptest coverage.
 
 mod bloom;
+mod prune;
 
 use std::fs;
 use std::path::Path;
@@ -98,7 +99,7 @@ fn assert_offset_index_matches(
 ) {
     assert_eq!(
         ours.page_count(),
-        theirs.page_locations().len(),
+        u32::try_from(theirs.page_locations().len()).unwrap(),
         "{ctx}: offset_index page_count"
     );
     for (page, (our_loc, their_loc)) in ours
@@ -107,6 +108,7 @@ fn assert_offset_index_matches(
         .zip(theirs.page_locations())
         .enumerate()
     {
+        let page_u32 = u32::try_from(page).unwrap();
         assert_eq!(
             our_loc.offset(),
             u64::try_from(their_loc.offset).unwrap(),
@@ -127,7 +129,7 @@ fn assert_offset_index_matches(
             .get(page + 1)
             .map_or(rg_rows, |next| u64::try_from(next.first_row_index).unwrap());
         assert_eq!(
-            ours.page_row_range(page, rg_rows),
+            ours.page_row_range(page_u32, rg_rows),
             Some(our_loc.first_row_index()..expected_end),
             "{ctx} page={page}: page_row_range"
         );
@@ -154,9 +156,10 @@ fn assert_column_index_matches(
     coverage: &mut FixtureCoverage,
 ) {
     let arrow_pages = usize::try_from(theirs.num_pages()).unwrap();
+    let arrow_pages_u32 = u32::try_from(arrow_pages).unwrap();
     let arrow_order = map_boundary_order(theirs.get_boundary_order().unwrap());
 
-    assert_eq!(ours.page_count(), arrow_pages, "{ctx}: page_count");
+    assert_eq!(ours.page_count(), arrow_pages_u32, "{ctx}: page_count");
     assert_eq!(ours.boundary_order(), arrow_order, "{ctx}: boundary_order");
     match ours.boundary_order() {
         BoundaryOrder::Ascending => coverage.ascending_indexes += 1,
@@ -166,38 +169,39 @@ fn assert_column_index_matches(
     }
 
     for page in 0..arrow_pages {
+        let page_u32 = u32::try_from(page).unwrap();
         let arrow_is_null = theirs.is_null_page(page);
         assert_eq!(
-            ours.is_null_page(page),
+            ours.is_null_page(page_u32),
             arrow_is_null,
             "{ctx} page={page}: is_null_page"
         );
         if arrow_is_null {
             coverage.null_pages += 1;
-            assert_eq!(ours.min_value(page), None);
-            assert_eq!(ours.max_value(page), None);
+            assert_eq!(ours.min_value(page_u32), None);
+            assert_eq!(ours.max_value(page_u32), None);
         } else {
             let (expected_min, expected_max) = arrow_min_max_bytes(theirs, page);
             assert_eq!(
-                ours.min_value(page),
+                ours.min_value(page_u32),
                 expected_min.as_deref(),
                 "{ctx} page={page}: min_value"
             );
             assert_eq!(
-                ours.max_value(page),
+                ours.max_value(page_u32),
                 expected_max.as_deref(),
                 "{ctx} page={page}: max_value"
             );
         }
         let expected_null_count = theirs.null_count(page).map(|c| u64::try_from(c).unwrap());
         assert_eq!(
-            ours.null_count(page),
+            ours.null_count(page_u32),
             expected_null_count,
             "{ctx} page={page}: null_count"
         );
         let expected_nan_count = theirs.nan_count(page).map(|c| u64::try_from(c).unwrap());
         assert_eq!(
-            ours.nan_count(page),
+            ours.nan_count(page_u32),
             expected_nan_count,
             "{ctx} page={page}: nan_count"
         );
@@ -206,11 +210,11 @@ fn assert_column_index_matches(
         }
     }
 
-    assert!(!ours.is_null_page(arrow_pages));
-    assert_eq!(ours.min_value(arrow_pages), None);
-    assert_eq!(ours.max_value(arrow_pages), None);
-    assert_eq!(ours.null_count(arrow_pages), None);
-    assert_eq!(ours.nan_count(arrow_pages), None);
+    assert!(!ours.is_null_page(arrow_pages_u32));
+    assert_eq!(ours.min_value(arrow_pages_u32), None);
+    assert_eq!(ours.max_value(arrow_pages_u32), None);
+    assert_eq!(ours.null_count(arrow_pages_u32), None);
+    assert_eq!(ours.nan_count(arrow_pages_u32), None);
 }
 
 #[test]

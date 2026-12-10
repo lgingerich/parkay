@@ -3,8 +3,8 @@
 
 use crate::errors::{FooterError, Structure};
 use crate::thrift::{
-    CompactReader, ElementType, read_enum as thrift_read_enum, read_non_negative_i32,
-    read_non_negative_i64,
+    CompactReader, ElementType, read_enum as thrift_read_enum,
+    read_list_len as thrift_read_list_len, read_non_negative_i32, read_non_negative_i64,
 };
 
 /// Retained footer bytes after trimming any canonical leading version+schema prefix,
@@ -171,10 +171,5 @@ pub(super) fn read_list_len(
     structure: Structure,
     field: u8,
 ) -> Result<u32, FooterError> {
-    let list_offset = offset(reader);
-    let header = reader.read_list_header()?;
-    if header.size() > 0 && header.element_type() != expected {
-        return Err(invalid_value(structure, field, list_offset));
-    }
-    Ok(header.size())
+    thrift_read_list_len(reader, expected, |off| invalid_value(structure, field, off))
 }

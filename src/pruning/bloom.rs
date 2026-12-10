@@ -31,7 +31,7 @@ const SALT: [u32; 8] = [
 /// metadata, callers can read a small prefix starting at `bloom_filter_offset`, call
 /// [`BloomFilterHeader::decode`] to learn [`total_size`](Self::total_size), fetch the
 /// exact remaining bytes, and construct a [`BloomFilter`] via
-/// [`BloomFilter::from_bytes`].
+/// [`BloomFilter::decode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BloomFilterHeader {
     header_size: u32,
@@ -100,12 +100,18 @@ impl BloomFilterHeader {
             field,
         })?;
 
+        let limit = limits.bloom_filter_size_max();
         let Ok(header_size) = u32::try_from(reader.position()) else {
             return Err(IndexError::TooLarge {
                 size: reader.position() as u64,
-                limit: limits.bloom_filter_size_max(),
+                limit,
             });
         };
+
+        let total = u64::from(header_size) + u64::from(bitset_size);
+        if total > u64::from(limit) {
+            return Err(IndexError::TooLarge { size: total, limit });
+        }
 
         Ok(Self {
             header_size,
@@ -151,7 +157,7 @@ impl<'a> BloomFilter<'a> {
     /// Returns [`IndexError`] if the header is invalid, unsupported, or exceeds
     /// [`Limits::bloom_filter_size_max`], or if `bytes` is shorter than
     /// [`BloomFilterHeader::total_size`].
-    pub fn from_bytes(bytes: &'a [u8], limits: &Limits) -> Result<Self, IndexError> {
+    pub fn decode(bytes: &'a [u8], limits: &Limits) -> Result<Self, IndexError> {
         let header = BloomFilterHeader::decode(bytes, limits)?;
         let start = header.header_size as usize;
         let bitset_len = header.bitset_size as usize;

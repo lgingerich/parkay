@@ -3,7 +3,9 @@
 use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
 use crate::pruning::offset_index::decode_non_negative_i64_list;
-use crate::thrift::{CompactReader, ElementType, FieldType, Seen, decode_struct, read_enum};
+use crate::thrift::{
+    CompactReader, ElementType, FieldType, Seen, decode_struct, read_enum, read_list_len,
+};
 use crate::types::BoundaryOrder;
 
 /// Flat contiguous byte slab holding one `list<binary>` without per-element allocations.
@@ -40,18 +42,16 @@ impl ValueSlab {
     }
 
     fn decode(&mut self, reader: &mut CompactReader<'_>, field: u8) -> Result<(), IndexError> {
-        let list_offset = reader.offset();
-        let header = reader.read_list_header()?;
-        if header.size() > 0 && header.element_type() != ElementType::Binary {
-            return Err(IndexError::InvalidValue {
+        let count = read_list_len(reader, ElementType::Binary, |offset| {
+            IndexError::InvalidValue {
                 structure: IndexStructure::ColumnIndex,
                 field,
-                offset: list_offset,
-            });
-        }
-        self.offsets.reserve(header.size() as usize + 1);
+                offset,
+            }
+        })?;
+        self.offsets.reserve(count as usize + 1);
         self.offsets.push(0);
-        for _ in 0..header.size() {
+        for _ in 0..count {
             let value = reader.read_binary()?;
             self.data.extend_from_slice(value);
             debug_assert!(u32::try_from(self.data.len()).is_ok());
@@ -114,8 +114,9 @@ impl ColumnIndex {
 
     /// Number of data pages described by this `ColumnIndex`.
     #[must_use]
-    pub fn page_count(&self) -> usize {
-        self.null_pages.len()
+    pub fn page_count(&self) -> u32 {
+        debug_assert!(u32::try_from(self.null_pages.len()).is_ok());
+        self.null_pages.len() as u32
     }
 
     /// Whether the page min/max bounds are ordered, and in which direction.
@@ -127,13 +128,14 @@ impl ColumnIndex {
     /// Whether `page` contains only null values. Returns `false` if `page` is out of
     /// bounds.
     #[must_use]
-    pub fn is_null_page(&self, page: usize) -> bool {
-        self.null_pages.get(page).copied().unwrap_or(false)
+    pub fn is_null_page(&self, page: u32) -> bool {
+        self.null_pages.get(page as usize).copied().unwrap_or(false)
     }
 
     /// Encoded lower bound for `page`, or `None` if `page` is out of bounds or all-null.
     #[must_use]
-    pub fn min_value(&self, page: usize) -> Option<&[u8]> {
+    pub fn min_value(&self, page: u32) -> Option<&[u8]> {
+        let page = page as usize;
         if *self.null_pages.get(page)? {
             return None;
         }
@@ -142,7 +144,8 @@ impl ColumnIndex {
 
     /// Encoded upper bound for `page`, or `None` if `page` is out of bounds or all-null.
     #[must_use]
-    pub fn max_value(&self, page: usize) -> Option<&[u8]> {
+    pub fn max_value(&self, page: u32) -> Option<&[u8]> {
+        let page = page as usize;
         if *self.null_pages.get(page)? {
             return None;
         }
@@ -152,21 +155,21 @@ impl ColumnIndex {
     /// Number of null values in `page`, if `null_counts` was present and `page` is in
     /// bounds.
     #[must_use]
-    pub fn null_count(&self, page: usize) -> Option<u64> {
+    pub fn null_count(&self, page: u32) -> Option<u64> {
         if !self.has_null_counts {
             return None;
         }
-        self.null_counts.get(page).copied()
+        self.null_counts.get(page as usize).copied()
     }
 
     /// Number of NaN values in `page`, if `nan_counts` was present and `page` is in
     /// bounds.
     #[must_use]
-    pub fn nan_count(&self, page: usize) -> Option<u64> {
+    pub fn nan_count(&self, page: u32) -> Option<u64> {
         if !self.has_nan_counts {
             return None;
         }
-        self.nan_counts.get(page).copied()
+        self.nan_counts.get(page as usize).copied()
     }
 
     fn clear(&mut self) {
@@ -267,17 +270,15 @@ impl Default for ColumnIndex {
 }
 
 fn decode_bool_list(reader: &mut CompactReader<'_>, out: &mut Vec<bool>) -> Result<(), IndexError> {
-    let list_offset = reader.offset();
-    let header = reader.read_list_header()?;
-    if header.size() > 0 && header.element_type() != ElementType::Bool {
-        return Err(IndexError::InvalidValue {
+    let count = read_list_len(reader, ElementType::Bool, |offset| {
+        IndexError::InvalidValue {
             structure: IndexStructure::ColumnIndex,
             field: 1,
-            offset: list_offset,
-        });
-    }
-    out.reserve(header.size() as usize);
-    for _ in 0..header.size() {
+            offset,
+        }
+    })?;
+    out.reserve(count as usize);
+    for _ in 0..count {
         out.push(reader.read_bool_element()?);
     }
     Ok(())

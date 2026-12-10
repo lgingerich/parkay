@@ -1,7 +1,7 @@
 //! Shared wire-decoding helpers built on [`CompactReader`]: field-presence bitsets and
 //! offset/checked-integer helpers reused by the footer and page-header decoders.
 
-use super::{CompactReader, ThriftError};
+use super::{CompactReader, ElementType, ThriftError};
 
 /// Decodes the fields of one Thrift struct from `$reader`, marking each matched field id
 /// in `$seen` (calling `$on_duplicate(field_id, offset)` on a repeated field) and
@@ -195,6 +195,31 @@ where
     let start = reader.offset();
     let code = reader.read_i32()?;
     from_code(code).ok_or_else(|| on_invalid(start))
+}
+
+/// Reads a Thrift list header and checks that any non-empty list holds `expected`
+/// elements, calling `on_invalid` with the header's starting offset otherwise. Empty
+/// lists may state any element type (some writers leave it zero).
+///
+/// # Errors
+///
+/// Returns `E` if reading the Thrift list header fails or if a non-empty list has an
+/// element type other than `expected`.
+#[inline]
+pub(crate) fn read_list_len<E>(
+    reader: &mut CompactReader<'_>,
+    expected: ElementType,
+    on_invalid: impl FnOnce(u32) -> E,
+) -> Result<u32, E>
+where
+    E: From<ThriftError>,
+{
+    let list_offset = reader.offset();
+    let header = reader.read_list_header()?;
+    if header.size() > 0 && header.element_type() != expected {
+        return Err(on_invalid(list_offset));
+    }
+    Ok(header.size())
 }
 
 #[cfg(test)]

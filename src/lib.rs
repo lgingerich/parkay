@@ -73,6 +73,11 @@ const _: () = {
     movable_and_shareable::<pruning::ColumnIndex>();
     movable_and_shareable::<pruning::BloomFilterHeader>();
     movable_and_shareable::<pruning::BloomFilter<'static>>();
+    movable_and_shareable::<pruning::Value<'static>>();
+    movable_and_shareable::<pruning::Predicate<'static>>();
+    movable_and_shareable::<pruning::PruneResult>();
+    movable_and_shareable::<pruning::ColumnPruner>();
+    movable_and_shareable::<pruning::PageSelection>();
     movable_and_shareable::<types::BoundaryOrder>();
     movable_and_shareable::<errors::ThriftError>();
     movable_and_shareable::<errors::FooterError>();

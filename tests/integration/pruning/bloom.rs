@@ -46,7 +46,7 @@ fn parquet_testing_xxhash_bloom_filter_matches_arrow_rs() {
     assert_eq!(header.total_size(), bytes.len() as u64);
     assert_eq!(header.bitset_size() % 32, 0);
 
-    let filter = BloomFilter::from_bytes(&bytes, &limits).unwrap();
+    let filter = BloomFilter::decode(&bytes, &limits).unwrap();
     assert_eq!(filter.bitset_size(), header.bitset_size());
     assert_eq!(filter.block_count(), header.bitset_size() / 32);
 
@@ -83,7 +83,7 @@ fn parquet_testing_deprecated_murmur3_bloom_filter_is_rejected() {
     let limits = Limits::default();
 
     let _ = BloomFilterHeader::decode(&bytes, &limits).unwrap_err();
-    let _ = BloomFilter::from_bytes(&bytes, &limits).unwrap_err();
+    let _ = BloomFilter::decode(&bytes, &limits).unwrap_err();
 }
 
 #[test]
@@ -131,14 +131,14 @@ fn parquet_testing_bloom_files_with_and_without_length_match_arrow_rs() {
                 let offset = usize::try_from(loc.offset()).unwrap();
                 let filter = if let Some(size) = loc.size() {
                     let end = offset + usize::try_from(size).unwrap();
-                    BloomFilter::from_bytes(&bytes[offset..end], &limits).unwrap()
+                    BloomFilter::decode(&bytes[offset..end], &limits).unwrap()
                 } else {
                     // Two-step prefix decode when bloom_filter_length is omitted (< 2.10).
                     let prefix_end = (offset + 64).min(bytes.len());
                     let header =
                         BloomFilterHeader::decode(&bytes[offset..prefix_end], &limits).unwrap();
                     let end = offset + usize::try_from(header.total_size()).unwrap();
-                    BloomFilter::from_bytes(&bytes[offset..end], &limits).unwrap()
+                    BloomFilter::decode(&bytes[offset..end], &limits).unwrap()
                 };
 
                 let arrow_sbbf = Sbbf::read_from_column_chunk(
@@ -292,7 +292,7 @@ fn arrow_rs_generated_bloom_filters_all_supported_types_match() {
             .unwrap();
         let start = usize::try_from(loc.offset()).unwrap();
         let end = start + usize::try_from(loc.size().unwrap()).unwrap();
-        let ours = BloomFilter::from_bytes(&fixture.bytes[start..end], &limits).unwrap();
+        let ours = BloomFilter::decode(&fixture.bytes[start..end], &limits).unwrap();
         let theirs =
             Sbbf::read_from_column_chunk(arrow_rg.metadata().column(col as usize), &arrow_bytes)
                 .unwrap()
@@ -379,7 +379,7 @@ fn bloom_filter_valid_padding_and_size_errors() {
     let header_len = padded.len() as u32;
     padded.extend_from_slice(&[0xFF; 32]);
     padded.extend_from_slice(&[0x00; 8]);
-    let filter = BloomFilter::from_bytes(&padded, &limits).unwrap();
+    let filter = BloomFilter::decode(&padded, &limits).unwrap();
     assert_eq!(filter.bitset_size(), 32);
     assert_eq!(filter.block_count(), 1);
     assert!(filter.might_contain_bytes(b"anything-in-all-ones"));
@@ -410,6 +410,17 @@ fn bloom_filter_valid_padding_and_size_errors() {
         })
     );
 
+    // TooLarge when bitset_size == limit so header_size + bitset_size > limit.
+    let header_64 = bloom_header(64);
+    let expected_total = header_64.len() as u64 + 64;
+    assert_eq!(
+        BloomFilterHeader::decode(&header_64, &tight),
+        Err(IndexError::TooLarge {
+            size: expected_total,
+            limit: 64,
+        })
+    );
+
     // Invalid numBytes: negative, 0, < 32, not a multiple of 32.
     for bad_size in [-32, -1, 0, 1, 16, 31, 33, 63] {
         assert!(
@@ -428,7 +439,7 @@ fn bloom_filter_valid_padding_and_size_errors() {
     // Truncated bitset (header only, and 31/32 bytes of bitset).
     let header_only = bloom_header(32);
     assert!(matches!(
-        BloomFilter::from_bytes(&header_only, &limits),
+        BloomFilter::decode(&header_only, &limits),
         Err(IndexError::Thrift(ThriftError::UnexpectedEof {
             needed: 32,
             ..
@@ -437,7 +448,7 @@ fn bloom_filter_valid_padding_and_size_errors() {
     let mut short_by_one = header_only;
     short_by_one.extend_from_slice(&[0_u8; 31]);
     assert!(matches!(
-        BloomFilter::from_bytes(&short_by_one, &limits),
+        BloomFilter::decode(&short_by_one, &limits),
         Err(IndexError::Thrift(ThriftError::UnexpectedEof {
             needed: 1,
             ..
@@ -594,7 +605,7 @@ proptest! {
     ) {
         let limits = Limits::default();
         let _ = BloomFilterHeader::decode(&bytes, &limits);
-        if let Ok(filter) = BloomFilter::from_bytes(&bytes, &limits) {
+        if let Ok(filter) = BloomFilter::decode(&bytes, &limits) {
             let _ = filter.bitset_size();
             let _ = filter.block_count();
             let _ = filter.might_contain_hash(probe_hash);
