@@ -601,11 +601,19 @@ pub enum Stopped {
     },
     /// A caller buffer has no room for the next slot or string bytes.
     ///
-    /// Everything already written in this call stays written. For a non-repeated column,
-    /// only [`OutputBuffer::Values`] on variable-width `BYTE_ARRAY` columns can fill:
-    /// flush the batch into a fresh buffer or grow `values` and call again. For a
-    /// repeated column, a read may stop with a row open; grow the named buffer by at
-    /// least `needed` bytes and call again with the same [`ColumnOutput`].
+    /// Everything already written in this call stays written. For
+    /// [`ColumnReader::read`](super::ColumnReader::read) on a non-repeated column, all
+    /// slot-indexed buffers are validated up front so only [`OutputBuffer::Values`] on
+    /// variable-width `BYTE_ARRAY` columns can fill: flush the batch into a fresh buffer
+    /// or grow `values` and call again. For
+    /// [`ColumnReader::read_selected`](super::ColumnReader::read_selected) and
+    /// [`ColumnReader::read_selected_indexed`](super::ColumnReader::read_selected_indexed),
+    /// callers size buffers for the selected rows rather than the full scan, so any
+    /// undersized buffer ([`OutputBuffer::Values`], [`OutputBuffer::Offsets`],
+    /// [`OutputBuffer::Validity`], or [`OutputBuffer::Ancestor`]) may stop with
+    /// `OutputFull`. For a repeated column, a read may stop with a row open; grow the
+    /// named buffer by at least `needed` bytes and call again with the same
+    /// [`ColumnOutput`].
     OutputFull {
         /// Which buffer ran out of room.
         buffer: OutputBuffer,

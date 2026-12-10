@@ -148,13 +148,9 @@ enum PreparedOp<'a, T> {
     Op(CompareOp<'a, T>),
 }
 
-/// Internal typed representation of a [`PreparedPredicate`].
+/// Fixed-width numeric, decimal, or `INT96` comparison prepared for direct evaluation.
 #[derive(Debug, Clone, Copy)]
-enum PreparedKind<'a> {
-    AlwaysFalse,
-    IsNull,
-    IsNotNull,
-    Boolean(bool),
+enum FixedCompare<'a> {
     SignedInt32(CompareOp<'a, i32>),
     UnsignedInt32(CompareOp<'a, u32>),
     SignedInt64(CompareOp<'a, i64>),
@@ -162,10 +158,20 @@ enum PreparedKind<'a> {
     Float(CompareOp<'a, f32>),
     Double(CompareOp<'a, f64>),
     Float16(CompareOp<'a, F16>),
-    Bytes(CompareOp<'a, &'a [u8]>),
     Decimal128(CompareOp<'a, i128>),
     Decimal256(CompareOp<'a, Decimal256Key>),
     Int96Nanos(CompareOp<'a, i64>),
+}
+
+/// Internal typed representation of a [`PreparedPredicate`].
+#[derive(Debug, Clone, Copy)]
+enum PreparedKind<'a> {
+    AlwaysFalse,
+    IsNull,
+    IsNotNull,
+    Boolean(bool),
+    Bytes(CompareOp<'a, &'a [u8]>),
+    Fixed(FixedCompare<'a>),
 }
 
 /// Validated, pre-decoded single-column predicate ready for fast per-page evaluation.
@@ -311,6 +317,15 @@ fn wrap_op<'a, T>(
         PreparedOp::IsNotNull => PreparedKind::IsNotNull,
         PreparedOp::Op(compare_op) => wrap(compare_op),
     }
+}
+
+/// Maps a fixed-width [`PreparedOp`] into [`PreparedKind::Fixed`] using `wrap`.
+#[inline]
+fn wrap_fixed_op<'a, T>(
+    op: PreparedOp<'a, T>,
+    wrap: impl FnOnce(CompareOp<'a, T>) -> FixedCompare<'a>,
+) -> PreparedKind<'a> {
+    wrap_op(op, |compare_op| PreparedKind::Fixed(wrap(compare_op)))
 }
 
 /// Shared `Value -> Option<T>` extractors used by both [`prepare_value_kind`] (for literal
@@ -564,37 +579,37 @@ fn prepare_value_kind<'a>(
     let err = |v| type_mismatch(order, stored_form, v);
     Ok(match order {
         CompareOrder::Boolean => prepare_boolean_kind(predicate, err)?,
-        CompareOrder::SignedInt32 => wrap_op(
+        CompareOrder::SignedInt32 => wrap_fixed_op(
             prepare_op(predicate, extract_i32, err, never_nan)?,
-            PreparedKind::SignedInt32,
+            FixedCompare::SignedInt32,
         ),
-        CompareOrder::UnsignedInt32 => wrap_op(
+        CompareOrder::UnsignedInt32 => wrap_fixed_op(
             prepare_op(predicate, extract_u32, err, never_nan)?,
-            PreparedKind::UnsignedInt32,
+            FixedCompare::UnsignedInt32,
         ),
-        CompareOrder::SignedInt64 => wrap_op(
+        CompareOrder::SignedInt64 => wrap_fixed_op(
             prepare_op(predicate, extract_i64, err, never_nan)?,
-            PreparedKind::SignedInt64,
+            FixedCompare::SignedInt64,
         ),
-        CompareOrder::UnsignedInt64 => wrap_op(
+        CompareOrder::UnsignedInt64 => wrap_fixed_op(
             prepare_op(predicate, extract_u64, err, never_nan)?,
-            PreparedKind::UnsignedInt64,
+            FixedCompare::UnsignedInt64,
         ),
-        CompareOrder::Float => wrap_op(
+        CompareOrder::Float => wrap_fixed_op(
             prepare_op(predicate, extract_f32, err, f32::is_nan)?,
-            PreparedKind::Float,
+            FixedCompare::Float,
         ),
-        CompareOrder::Double => wrap_op(
+        CompareOrder::Double => wrap_fixed_op(
             prepare_op(predicate, extract_f64, err, f64::is_nan)?,
-            PreparedKind::Double,
+            FixedCompare::Double,
         ),
-        CompareOrder::Int96Nanos => wrap_op(
+        CompareOrder::Int96Nanos => wrap_fixed_op(
             prepare_op(predicate, extract_int96_nanos, err, never_nan)?,
-            PreparedKind::Int96Nanos,
+            FixedCompare::Int96Nanos,
         ),
-        CompareOrder::Float16 => wrap_op(
+        CompareOrder::Float16 => wrap_fixed_op(
             prepare_op(predicate, extract_f16, err, F16::is_nan)?,
-            PreparedKind::Float16,
+            FixedCompare::Float16,
         ),
         CompareOrder::Bytes => wrap_op(
             prepare_op(
@@ -605,7 +620,7 @@ fn prepare_value_kind<'a>(
             )?,
             PreparedKind::Bytes,
         ),
-        CompareOrder::Decimal128 => wrap_op(
+        CompareOrder::Decimal128 => wrap_fixed_op(
             prepare_op(
                 predicate,
                 |v| {
@@ -619,9 +634,9 @@ fn prepare_value_kind<'a>(
                 err,
                 never_nan,
             )?,
-            PreparedKind::Decimal128,
+            FixedCompare::Decimal128,
         ),
-        CompareOrder::Decimal256 => wrap_op(
+        CompareOrder::Decimal256 => wrap_fixed_op(
             prepare_op(
                 predicate,
                 |v| {
@@ -635,7 +650,7 @@ fn prepare_value_kind<'a>(
                 err,
                 never_nan,
             )?,
-            PreparedKind::Decimal256,
+            FixedCompare::Decimal256,
         ),
     })
 }
@@ -663,16 +678,16 @@ fn prepare_boolean_kind<'a>(
     })
 }
 
-/// Evaluates any fixed-width numeric / decimal / `INT96` [`PreparedKind`] over `count`
+/// Evaluates any fixed-width numeric / decimal / `INT96` [`FixedCompare`] over `count`
 /// decoded values in `values`, packing LSB-first match bits into `out_words`.
 fn eval_fixed_kind_to_words(
-    kind: PreparedKind<'_>,
+    fixed: &FixedCompare<'_>,
     values: &[u8],
     count: u32,
     out_words: &mut [u64],
 ) -> u32 {
-    match kind {
-        PreparedKind::SignedInt32(op) => eval_fixed_chunks::<4, _>(
+    match *fixed {
+        FixedCompare::SignedInt32(op) => eval_fixed_chunks::<4, _>(
             values,
             count,
             op,
@@ -680,7 +695,7 @@ fn eval_fixed_kind_to_words(
             extract_i32,
             out_words,
         ),
-        PreparedKind::UnsignedInt32(op) => eval_fixed_chunks::<4, _>(
+        FixedCompare::UnsignedInt32(op) => eval_fixed_chunks::<4, _>(
             values,
             count,
             op,
@@ -688,7 +703,7 @@ fn eval_fixed_kind_to_words(
             extract_u32,
             out_words,
         ),
-        PreparedKind::SignedInt64(op) => eval_fixed_chunks::<8, _>(
+        FixedCompare::SignedInt64(op) => eval_fixed_chunks::<8, _>(
             values,
             count,
             op,
@@ -696,7 +711,7 @@ fn eval_fixed_kind_to_words(
             extract_i64,
             out_words,
         ),
-        PreparedKind::UnsignedInt64(op) => eval_fixed_chunks::<8, _>(
+        FixedCompare::UnsignedInt64(op) => eval_fixed_chunks::<8, _>(
             values,
             count,
             op,
@@ -704,7 +719,7 @@ fn eval_fixed_kind_to_words(
             extract_u64,
             out_words,
         ),
-        PreparedKind::Float(op) => eval_fixed_chunks::<4, _>(
+        FixedCompare::Float(op) => eval_fixed_chunks::<4, _>(
             values,
             count,
             op,
@@ -712,7 +727,7 @@ fn eval_fixed_kind_to_words(
             extract_f32,
             out_words,
         ),
-        PreparedKind::Double(op) => eval_fixed_chunks::<8, _>(
+        FixedCompare::Double(op) => eval_fixed_chunks::<8, _>(
             values,
             count,
             op,
@@ -720,7 +735,7 @@ fn eval_fixed_kind_to_words(
             extract_f64,
             out_words,
         ),
-        PreparedKind::Float16(op) => eval_fixed_chunks::<2, _>(
+        FixedCompare::Float16(op) => eval_fixed_chunks::<2, _>(
             values,
             count,
             op,
@@ -728,7 +743,7 @@ fn eval_fixed_kind_to_words(
             extract_f16,
             out_words,
         ),
-        PreparedKind::Decimal128(op) => eval_fixed_chunks::<16, _>(
+        FixedCompare::Decimal128(op) => eval_fixed_chunks::<16, _>(
             values,
             count,
             op,
@@ -736,7 +751,7 @@ fn eval_fixed_kind_to_words(
             extract_decimal128,
             out_words,
         ),
-        PreparedKind::Decimal256(op) => eval_fixed_chunks::<32, _>(
+        FixedCompare::Decimal256(op) => eval_fixed_chunks::<32, _>(
             values,
             count,
             op,
@@ -744,7 +759,7 @@ fn eval_fixed_kind_to_words(
             extract_decimal256,
             out_words,
         ),
-        PreparedKind::Int96Nanos(op) => eval_fixed_chunks::<8, _>(
+        FixedCompare::Int96Nanos(op) => eval_fixed_chunks::<8, _>(
             values,
             count,
             op,
@@ -752,35 +767,22 @@ fn eval_fixed_kind_to_words(
             extract_int96_nanos,
             out_words,
         ),
-        PreparedKind::AlwaysFalse
-        | PreparedKind::IsNull
-        | PreparedKind::IsNotNull
-        | PreparedKind::Boolean(_)
-        | PreparedKind::Bytes(_) => {
-            debug_assert!(false, "eval_fixed_kind_to_words called on non-fixed kind");
-            0
-        }
     }
 }
 
-/// Decoded fixed-width dictionary entry size for numeric / decimal / `INT96` kinds.
-const fn fixed_kind_width(kind: PreparedKind<'_>) -> Option<ValueWidth> {
-    match kind {
-        PreparedKind::Float16(_) => Some(WIDTH_TWO),
-        PreparedKind::SignedInt32(_) | PreparedKind::UnsignedInt32(_) | PreparedKind::Float(_) => {
-            Some(WIDTH_FOUR)
+/// Decoded fixed-width dictionary entry size for numeric / decimal / `INT96` comparisons.
+const fn fixed_kind_width(fixed: &FixedCompare<'_>) -> ValueWidth {
+    match *fixed {
+        FixedCompare::Float16(_) => WIDTH_TWO,
+        FixedCompare::SignedInt32(_) | FixedCompare::UnsignedInt32(_) | FixedCompare::Float(_) => {
+            WIDTH_FOUR
         }
-        PreparedKind::SignedInt64(_)
-        | PreparedKind::UnsignedInt64(_)
-        | PreparedKind::Double(_)
-        | PreparedKind::Int96Nanos(_) => Some(WIDTH_EIGHT),
-        PreparedKind::Decimal128(_) => Some(WIDTH_SIXTEEN),
-        PreparedKind::Decimal256(_) => Some(WIDTH_THIRTY_TWO),
-        PreparedKind::AlwaysFalse
-        | PreparedKind::IsNull
-        | PreparedKind::IsNotNull
-        | PreparedKind::Boolean(_)
-        | PreparedKind::Bytes(_) => None,
+        FixedCompare::SignedInt64(_)
+        | FixedCompare::UnsignedInt64(_)
+        | FixedCompare::Double(_)
+        | FixedCompare::Int96Nanos(_) => WIDTH_EIGHT,
+        FixedCompare::Decimal128(_) => WIDTH_SIXTEEN,
+        FixedCompare::Decimal256(_) => WIDTH_THIRTY_TWO,
     }
 }
 
@@ -822,17 +824,7 @@ impl<'a> PreparedPredicate<'a> {
             PreparedKind::IsNull => FilterKind::IsNull,
             PreparedKind::IsNotNull => FilterKind::IsNotNull,
             PreparedKind::Boolean(target) => FilterKind::Boolean(target),
-            PreparedKind::SignedInt32(_)
-            | PreparedKind::UnsignedInt32(_)
-            | PreparedKind::SignedInt64(_)
-            | PreparedKind::UnsignedInt64(_)
-            | PreparedKind::Float(_)
-            | PreparedKind::Double(_)
-            | PreparedKind::Float16(_)
-            | PreparedKind::Bytes(_)
-            | PreparedKind::Decimal128(_)
-            | PreparedKind::Decimal256(_)
-            | PreparedKind::Int96Nanos(_) => FilterKind::Values,
+            PreparedKind::Bytes(_) | PreparedKind::Fixed(_) => FilterKind::Values,
         }
     }
 
@@ -887,11 +879,9 @@ impl<'a> PreparedPredicate<'a> {
                 }
                 StoredForm::Bits => 0,
             },
-            kind => {
-                let Some(width) = fixed_kind_width(kind) else {
-                    return DictMatchSummary::AllFalse;
-                };
-                eval_fixed_kind_to_words(kind, dictionary.fixed_values(width), count, out)
+            PreparedKind::Fixed(fixed) => {
+                let width = fixed_kind_width(&fixed);
+                eval_fixed_kind_to_words(&fixed, dictionary.fixed_values(width), count, out)
             }
         };
         if matched == 0 {
@@ -963,8 +953,8 @@ impl<'a> PreparedPredicate<'a> {
                 }
                 StoredForm::Bits => {}
             },
-            kind => {
-                eval_fixed_kind_to_words(kind, values, row_count, &mut words[..word_count]);
+            PreparedKind::Fixed(fixed) => {
+                eval_fixed_kind_to_words(&fixed, values, row_count, &mut words[..word_count]);
             }
         }
         for (dst, word) in out_mask.as_chunks_mut::<8>().0.iter_mut().zip(words) {

@@ -454,39 +454,27 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     fn leaf_slot_room(&self) -> (u32, OutputBuffer) {
         let slots_written = self.slots_written as usize;
         let total_slots = *self.slot_count as usize + slots_written;
-        let max_extra_slots = (u32::MAX as usize).saturating_sub(total_slots);
-        let values_cap = match &self.values {
-            BatchValues::Fixed { values, value_size } => (values.len() / *value_size as usize)
-                .saturating_sub(slots_written)
-                .min(max_extra_slots)
-                as u32,
-            BatchValues::Bitmap { values } => values
-                .len()
-                .saturating_mul(8)
-                .saturating_sub(total_slots)
-                .min(max_extra_slots) as u32,
-            BatchValues::Variable { .. } => max_extra_slots as u32,
+        let (layout, values_size, offsets_size) = match &self.values {
+            BatchValues::Fixed { values, value_size } => (
+                ValuesLayout::Fixed {
+                    value_size: *value_size,
+                },
+                values.len(),
+                None,
+            ),
+            BatchValues::Bitmap { values } => (ValuesLayout::Bitmap, values.len(), None),
+            BatchValues::Variable {
+                values, offsets, ..
+            } => (ValuesLayout::Variable, values.len(), Some(offsets.len())),
         };
-        let mut best = (values_cap, OutputBuffer::Values);
-        if let BatchValues::Variable { offsets, .. } = &self.values {
-            let offsets_cap = (offsets.len() / 4)
-                .saturating_sub(total_slots.saturating_add(1))
-                .min(max_extra_slots) as u32;
-            if offsets_cap < best.0 {
-                best = (offsets_cap, OutputBuffer::Offsets);
-            }
-        }
-        if let Some(validity) = self.validity.as_deref() {
-            let validity_cap = validity
-                .len()
-                .saturating_mul(8)
-                .saturating_sub(total_slots)
-                .min(max_extra_slots) as u32;
-            if validity_cap < best.0 {
-                best = (validity_cap, OutputBuffer::Validity);
-            }
-        }
-        best
+        leaf_slot_capacity(&LeafBuffers {
+            layout,
+            values_size,
+            offsets_size,
+            validity_size: self.validity.as_deref().map(<[u8]>::len),
+            fixed_slots_used: slots_written,
+            total_slots_used: total_slots,
+        })
     }
 
     /// Computes [`Stopped::OutputFull`] with an upper-bound `needed` byte count for the
@@ -526,7 +514,11 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             OutputBuffer::Ancestor { index } => {
                 if let Some(ancestor) = self.ancestors.get(index as usize) {
                     let found = ancestor.buffer.len() as u64;
-                    let slots = u64::from(ancestor.state.slot_count);
+                    let slots = if self.repeated {
+                        u64::from(ancestor.state.slot_count)
+                    } else {
+                        u64::from(ancestor.state.slot_count) + u64::from(self.slots_written)
+                    };
                     match ancestor.kind {
                         AncestorKind::Validity { .. } => {
                             bitmap_size(slots + entries).saturating_sub(found).max(1)
@@ -857,44 +849,71 @@ const fn check_validity_len(validity: &[u8], slot_count: u64) -> Result<(), Read
     Ok(())
 }
 
-/// How many additional non-repeated rows fit across `output`'s `values`, `offsets`,
-/// `validity`, and row-indexed `ancestors`, together with the tightest buffer.
-fn non_repeated_slot_room(output: &ColumnOutput<'_, '_>, plan: ChunkPlan) -> (u32, OutputBuffer) {
-    let existing = output.row_count as usize;
-    let max_extra = (u32::MAX as usize).saturating_sub(existing);
-    let values_cap = match plan.values_layout() {
-        ValuesLayout::Fixed { value_size } => (output.values.len() / value_size as usize)
-            .saturating_sub(existing)
+/// Buffer byte lengths and already-occupied slot counts for [`leaf_slot_capacity`].
+struct LeafBuffers {
+    layout: ValuesLayout,
+    values_size: usize,
+    offsets_size: Option<usize>,
+    validity_size: Option<usize>,
+    /// Slots already occupied in `values` for fixed-width layouts (tail-relative in
+    /// [`BatchTarget`], buffer-relative in [`ColumnOutput`]).
+    fixed_slots_used: usize,
+    /// Total slots already occupied in bitmaps and offset buffers.
+    total_slots_used: usize,
+}
+
+/// How many more leaf slots fit across `values`, `offsets` (for variable-width), and
+/// `validity`, together with the tightest buffer, capped so `total_slots_used` never
+/// overflows `u32::MAX`.
+fn leaf_slot_capacity(buffers: &LeafBuffers) -> (u32, OutputBuffer) {
+    let max_extra = (u32::MAX as usize).saturating_sub(buffers.total_slots_used);
+    let values_cap = match buffers.layout {
+        ValuesLayout::Fixed { value_size } => (buffers.values_size / value_size as usize)
+            .saturating_sub(buffers.fixed_slots_used)
             .min(max_extra) as u32,
-        ValuesLayout::Bitmap => output
-            .values
-            .len()
+        ValuesLayout::Bitmap => buffers
+            .values_size
             .saturating_mul(8)
-            .saturating_sub(existing)
+            .saturating_sub(buffers.total_slots_used)
             .min(max_extra) as u32,
         ValuesLayout::Variable => max_extra as u32,
     };
     let mut best = (values_cap, OutputBuffer::Values);
-    if matches!(plan.values_layout(), ValuesLayout::Variable)
-        && let Some(offsets) = output.offsets.as_deref()
+    if matches!(buffers.layout, ValuesLayout::Variable)
+        && let Some(offsets_size) = buffers.offsets_size
     {
-        let offsets_cap = (offsets.len() / 4)
-            .saturating_sub(existing.saturating_add(1))
+        let offsets_cap = (offsets_size / 4)
+            .saturating_sub(buffers.total_slots_used.saturating_add(1))
             .min(max_extra) as u32;
         if offsets_cap < best.0 {
             best = (offsets_cap, OutputBuffer::Offsets);
         }
     }
-    if let Some(validity) = output.validity.as_deref() {
-        let validity_cap = validity
-            .len()
+    if let Some(validity_size) = buffers.validity_size {
+        let validity_cap = validity_size
             .saturating_mul(8)
-            .saturating_sub(existing)
+            .saturating_sub(buffers.total_slots_used)
             .min(max_extra) as u32;
         if validity_cap < best.0 {
             best = (validity_cap, OutputBuffer::Validity);
         }
     }
+    best
+}
+
+/// How many additional non-repeated rows fit across `output`'s `values`, `offsets`,
+/// `validity`, and row-indexed `ancestors`, together with the tightest buffer.
+fn non_repeated_slot_room(output: &ColumnOutput<'_, '_>, plan: ChunkPlan) -> (u32, OutputBuffer) {
+    let existing = output.row_count as usize;
+    let max_extra = (u32::MAX as usize).saturating_sub(existing);
+    let mut best = leaf_slot_capacity(&LeafBuffers {
+        layout: plan.values_layout(),
+        values_size: output.values.len(),
+        offsets_size: output.offsets.as_deref().map(<[u8]>::len),
+        validity_size: output.validity.as_deref().map(<[u8]>::len),
+        fixed_slots_used: existing,
+        total_slots_used: existing,
+    });
     for (index, ancestor) in output.ancestors.iter().enumerate() {
         let anc_existing = existing.max(ancestor.state.slot_count as usize);
         let anc_cap = ancestor

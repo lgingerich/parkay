@@ -4114,3 +4114,109 @@ fn read_selected_indexed_v1_repeated_lying_index_catches_mismatch_across_mid_pag
         "OutputFull resume: expected OffsetIndexMismatch, got {err2:?}"
     );
 }
+
+#[test]
+fn read_selected_non_repeated_ancestor_output_full_needed_accounts_for_written_slots() {
+    let row_count = 32_u32;
+    let defs = mixed_def_levels(row_count as usize, 2, 91);
+    let present = defs.iter().filter(|&&d| d == 2).count();
+    let vals: Vec<i32> = sequence(present, 92).map(|v| v as i32).collect();
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_1_0)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(row_count as usize);
+    let file = write_nested_column(1, "optional int32 a", &vals, &defs, props);
+
+    let expected = read_unfiltered(&file, ReadOptions::new());
+    let opened = open_file(&file);
+    let chunk = chunk_of(&opened, 0).unwrap();
+    let leaf = leaf_of(&opened, &chunk);
+    let anc_node = ancestor_at(leaf, 1);
+    let range = chunk.byte_range();
+    let chunk_bytes = ChunkBytes::new(&file[range.start as usize..range.end as usize], range.start);
+
+    let ones = mask_all_ones(row_count);
+    let selection = RowSelection::new(&ones, row_count).unwrap();
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+
+    // Values and leaf validity fit all 32 rows, while the optional-struct ancestor bitmap
+    // is undersized at 1 byte (8 bits).
+    let mut values = vec![0_u8; row_count as usize * 4];
+    let mut validity = vec![0_u8; (row_count as usize).div_ceil(8)];
+    let mut anc_buf = vec![0_u8; 1];
+    let mut state = OutputState::default();
+    let mut anc_state = AncestorState::default();
+
+    let first = {
+        let mut anc_outputs =
+            [AncestorOutput::validity(anc_node, &mut anc_buf).with_state(anc_state)];
+        let mut out = ColumnOutput::new(&mut values)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut anc_outputs)
+            .with_state(state);
+        let progress = reader
+            .read_selected(chunk_bytes, &mut codecs, selection, &mut out)
+            .unwrap();
+        state = out.state();
+        anc_state = out.ancestors()[0].state();
+        progress
+    };
+    assert_eq!(first.rows_consumed(), 8);
+    assert_eq!(state.row_count(), 8);
+    assert_eq!(anc_state.slot_count(), 8);
+    let needed = match first.stopped() {
+        Some(Stopped::OutputFull {
+            buffer: OutputBuffer::Ancestor { index: 0 },
+            needed,
+        }) => needed,
+        other => panic!("expected Ancestor OutputFull, got {other:?}"),
+    };
+    // 8 rows written + 24 rows remaining in the page = 32 bits = 4 bytes total; 1 byte
+    // already allocated, so `needed` must be 3 bytes (not 2).
+    assert_eq!(needed, 3);
+
+    // Growing by exactly `needed` must be sufficient to finish the remaining 24 rows in
+    // the page in one resume call.
+    anc_buf.resize(anc_buf.len() + needed as usize, 0);
+    let second = {
+        let mut anc_outputs =
+            [AncestorOutput::validity(anc_node, &mut anc_buf).with_state(anc_state)];
+        let mut out = ColumnOutput::new(&mut values)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut anc_outputs)
+            .with_state(state);
+        let progress = reader
+            .read_selected(
+                chunk_bytes,
+                &mut codecs,
+                selection
+                    .slice(first.rows_consumed(), row_count - first.rows_consumed())
+                    .unwrap(),
+                &mut out,
+            )
+            .unwrap();
+        state = out.state();
+        anc_state = out.ancestors()[0].state();
+        progress
+    };
+    assert_eq!(second.rows_consumed(), row_count - 8);
+    assert_eq!(second.stopped(), None);
+    assert_eq!(state.row_count(), row_count);
+    assert_eq!(anc_state.slot_count(), row_count);
+    assert_eq!(Some(validity.clone()), expected.validity);
+    for row in 0..row_count as usize {
+        if bit_at(&validity, row) {
+            assert_eq!(
+                &values[row * 4..(row + 1) * 4],
+                &expected.values[row * 4..(row + 1) * 4],
+                "row {row} value mismatch"
+            );
+        }
+    }
+    assert_eq!(anc_buf, expected.ancestors[0].0);
+    assert_eq!(anc_state.null_count(), expected.ancestors[0].1);
+}

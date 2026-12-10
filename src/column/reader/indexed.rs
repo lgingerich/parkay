@@ -27,6 +27,15 @@ pub(super) struct V1RowCountCheck {
     seen_rows: u64,
 }
 
+/// Target of an [`OffsetIndex`] skip covering either one data page or the whole chunk.
+#[derive(Clone, Copy)]
+struct IndexedSpan {
+    page_index: u32,
+    row_count: u32,
+    next_position: u64,
+    next_page: u32,
+}
+
 /// Validated cursor over an [`OffsetIndex`] for one column chunk.
 pub(super) struct IndexedPages<'a> {
     index: &'a OffsetIndex,
@@ -219,14 +228,26 @@ impl ColumnReader {
                 && total_rows <= rows_left
                 && is_range_all_zero(total_rows)
             {
-                self.jump_whole_chunk(plan, total_rows, chunk_end, indexed)?;
+                let span = IndexedSpan {
+                    page_index: 0,
+                    row_count: total_rows,
+                    next_position: chunk_end,
+                    next_page: indexed.index.page_count(),
+                };
+                self.jump_indexed_span(plan, span, indexed)?;
                 return Ok(PageAdvance::Skipped(total_rows));
             }
             if let Some((page_idx, page_rows, next_offset)) =
                 indexed.page_at_position(self.position)?
             {
                 if page_rows <= rows_left && is_range_all_zero(page_rows) {
-                    self.jump_indexed_page(plan, page_idx, page_rows, next_offset, indexed)?;
+                    let span = IndexedSpan {
+                        page_index: page_idx,
+                        row_count: page_rows,
+                        next_position: next_offset,
+                        next_page: page_idx + 1,
+                    };
+                    self.jump_indexed_span(plan, span, indexed)?;
                     return Ok(PageAdvance::Skipped(page_rows));
                 }
                 if let Some(stop) =
@@ -243,62 +264,36 @@ impl ColumnReader {
         Ok(PageAdvance::Loaded)
     }
 
-    /// Jumps past the entire chunk (including any leading dictionary page) when an
-    /// all-zero selection covers every row of the chunk.
-    fn jump_whole_chunk(
+    /// Jumps `self.position` over an all-zero indexed span (either the whole chunk before
+    /// the first data page, or a single data page) without reading page headers or bodies.
+    fn jump_indexed_span(
         &mut self,
         plan: ChunkPlan,
-        total_rows: u32,
-        chunk_end: u64,
+        span: IndexedSpan,
         indexed: &mut IndexedPages<'_>,
     ) -> Result<(), ReadError> {
-        let rows = u64::from(total_rows);
+        let rows = u64::from(span.row_count);
         let left = self.remaining_entries.count();
         if rows > left {
             return Err(ReadError::OffsetIndexMismatch {
-                page: 0,
+                page: span.page_index,
                 expected_rows: rows,
                 found_rows: left,
             });
         }
-        self.position = chunk_end;
+        self.position = span.next_position;
         self.seen_data_page = true;
         if plan.repeated() {
-            self.remaining_entries = RemainingEntries::AtMost(0);
+            let remaining = if span.next_page == indexed.index.page_count() {
+                0
+            } else {
+                left - rows
+            };
+            self.remaining_entries = RemainingEntries::AtMost(remaining);
         } else {
             self.remaining_entries.consume(rows);
         }
-        indexed.next_page = indexed.index.page_count();
-        Ok(())
-    }
-
-    /// Jumps `self.position` over one whole all-zero data page listed in `indexed`
-    /// without reading its header or body.
-    fn jump_indexed_page(
-        &mut self,
-        plan: ChunkPlan,
-        page_idx: u32,
-        page_rows: u32,
-        next_offset: u64,
-        indexed: &mut IndexedPages<'_>,
-    ) -> Result<(), ReadError> {
-        let rows = u64::from(page_rows);
-        let left = self.remaining_entries.count();
-        if rows > left {
-            return Err(ReadError::OffsetIndexMismatch {
-                page: page_idx,
-                expected_rows: rows,
-                found_rows: left,
-            });
-        }
-        self.position = next_offset;
-        self.seen_data_page = true;
-        if plan.repeated() {
-            self.remaining_entries = RemainingEntries::AtMost(left - rows);
-        } else {
-            self.remaining_entries.consume(rows);
-        }
-        indexed.next_page = page_idx + 1;
+        indexed.next_page = span.next_page;
         Ok(())
     }
 
