@@ -837,6 +837,7 @@ pub(crate) fn selection_stats(bitmap: &[u8], bit_offset: u32, bit_count: u32) ->
 /// # Panics
 ///
 /// Panics if `bitmap` does not hold `(bit_offset + bit_count).div_ceil(8)` bytes.
+#[inline]
 #[must_use]
 pub(crate) fn next_bit_run(bitmap: &[u8], bit_offset: u32, bit_count: u32) -> (bool, u32) {
     if bit_count == 0 {
@@ -845,27 +846,30 @@ pub(crate) fn next_bit_run(bitmap: &[u8], bit_offset: u32, bit_count: u32) -> (b
     assert!((u64::from(bit_offset) + u64::from(bit_count)).div_ceil(8) <= bitmap.len() as u64);
 
     let start = bit_offset as usize;
-    let count = bit_count as usize;
+    let first_word = bits_at(bitmap, start);
+    let is_set = (first_word & 1) != 0;
+    let diff = if is_set { !first_word } else { first_word };
+    let window = bit_count.min(BITS_AT_WINDOW as u32);
+    let first_run = diff.trailing_zeros();
+    if first_run < window || bit_count <= BITS_AT_WINDOW as u32 {
+        return (is_set, first_run.min(bit_count));
+    }
+    next_bit_run_long(bitmap, start, bit_count, is_set)
+}
+
+/// Slow path of [`next_bit_run`] when the first [`BITS_AT_WINDOW`] (56) bits all match
+/// `is_set` and more bits remain. Starts byte-aligned at `(start >> 3) + 7`.
+#[cold]
+#[inline(never)]
+fn next_bit_run_long(bitmap: &[u8], start: usize, bit_count: u32, is_set: bool) -> (bool, u32) {
     let start_byte = start >> 3;
     let start_sub = start & 7;
-    let is_set = ((bitmap[start_byte] >> start_sub) & 1) != 0;
-
-    let mut run_len = 0_u32;
-    let (byte_pos, remaining) = if start_sub != 0 {
-        let take = (8 - start_sub).min(count);
-        let take_u32 = u32::try_from(take).unwrap_or(0);
-        let mask = (1_u8 << take) - 1;
-        let word = u64::from((bitmap[start_byte] >> start_sub) & mask);
-        let diff = if is_set { !word } else { word };
-        let prefix_run = diff.trailing_zeros().min(take_u32);
-        if prefix_run < take_u32 || take == count {
-            return (is_set, prefix_run);
-        }
-        run_len += take_u32;
-        (start_byte + 1, count - take)
-    } else {
-        (start_byte, count)
-    };
+    // The first `56 - start_sub` bits reach the exact byte boundary `start_byte + 7`,
+    // and the caller already verified all 56 bits starting at `start` match `is_set`.
+    let checked = BITS_AT_WINDOW - start_sub;
+    let mut run_len = u32::try_from(checked).unwrap_or(0);
+    let byte_pos = start_byte + 7;
+    let remaining = (bit_count as usize) - checked;
 
     let full_bytes = remaining >> 3;
     let (chunks, remainder) = bitmap[byte_pos..byte_pos + full_bytes].as_chunks::<8>();

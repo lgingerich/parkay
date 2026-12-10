@@ -15,6 +15,11 @@ use crate::primitives::{
 /// the decoder for every run.
 const COMPACT_AVG_RUN_MAX: u32 = 16;
 
+/// Average selected run length (`selected_count / run_count`) at or below which very
+/// fragmented selections at low-to-moderate density (`>= 3.125%`, i.e., `1/32`) still
+/// prefer `DecodeThenCompact` over restarting the decoder for every tiny run.
+const COMPACT_FRAGMENTED_AVG_RUN_MAX: u32 = 4;
+
 /// Minimum number of runs at high density (`>= 50%` selected) for `DecodeThenCompact` to
 /// beat `SkipRuns`. Fewer runs mean long contiguous spans where skipping unselected gaps
 /// avoids decoding unused values with negligible transition overhead.
@@ -121,6 +126,7 @@ impl<'a> RowSelection<'a> {
 
     /// Returns `(is_selected, run_len)` for the maximal contiguous run starting at
     /// `offset` within `count` rows.
+    #[inline]
     pub(super) fn next_run(&self, offset: u32, count: u32) -> (bool, u32) {
         debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
         next_bit_run(self.bytes, self.bit_offset + offset, count)
@@ -319,10 +325,16 @@ pub(super) fn choose_page_strategy(
     let total = u64::from(page_row_count);
     let high_density = selected * 2 >= total;
     let moderate_density = selected * 8 >= total;
-    let short_runs =
-        stats.run_count > 0 && stats.selected_count / stats.run_count < COMPACT_AVG_RUN_MAX;
+    let avg_run = stats
+        .selected_count
+        .checked_div(stats.run_count)
+        .unwrap_or(u32::MAX);
+    let short_runs = avg_run < COMPACT_AVG_RUN_MAX;
+    let fragmented_low_density =
+        selected * 32 >= total && avg_run <= COMPACT_FRAGMENTED_AVG_RUN_MAX;
 
     if (moderate_density && short_runs)
+        || fragmented_low_density
         || (high_density && stats.run_count >= COMPACT_HIGH_DENSITY_RUNS_MIN)
     {
         PageStrategy::DecodeThenCompact
@@ -443,108 +455,62 @@ mod tests {
     #[test]
     fn choose_page_strategy_covers_all_regimes() {
         let page = 1_000_u32;
+        let stats = |selected_count, run_count| SelectionStats {
+            selected_count,
+            run_count,
+        };
 
         // Empty and full pages always take SkipAll / ReadAll regardless of supports_compact.
         for supports_compact in [false, true] {
             assert_eq!(
-                choose_page_strategy(
-                    SelectionStats {
-                        selected_count: 0,
-                        run_count: 0,
-                    },
-                    page,
-                    supports_compact
-                ),
+                choose_page_strategy(stats(0, 0), page, supports_compact),
                 PageStrategy::SkipAll
             );
             assert_eq!(
-                choose_page_strategy(
-                    SelectionStats {
-                        selected_count: page,
-                        run_count: 1,
-                    },
-                    page,
-                    supports_compact
-                ),
+                choose_page_strategy(stats(page, 1), page, supports_compact),
                 PageStrategy::ReadAll
             );
         }
 
         // Unsupported compaction always uses SkipRuns for partial pages.
         assert_eq!(
-            choose_page_strategy(
-                SelectionStats {
-                    selected_count: 500,
-                    run_count: 500,
-                },
-                page,
-                false
-            ),
+            choose_page_strategy(stats(500, 500), page, false),
             PageStrategy::SkipRuns
         );
 
         // Fragmented at moderate/high density -> DecodeThenCompact.
         assert_eq!(
-            choose_page_strategy(
-                SelectionStats {
-                    selected_count: 200,
-                    run_count: 200,
-                },
-                page,
-                true
-            ),
+            choose_page_strategy(stats(200, 200), page, true),
             PageStrategy::DecodeThenCompact
         );
 
         // High density (>= 50%) with many runs even when avg run >= 16 -> DecodeThenCompact.
         assert_eq!(
-            choose_page_strategy(
-                SelectionStats {
-                    selected_count: 600,
-                    run_count: 20,
-                },
-                page,
-                true
-            ),
+            choose_page_strategy(stats(600, 20), page, true),
             PageStrategy::DecodeThenCompact
         );
 
         // High density in a single contiguous run -> SkipRuns (one skip, no compaction copy).
         assert_eq!(
-            choose_page_strategy(
-                SelectionStats {
-                    selected_count: 600,
-                    run_count: 1,
-                },
-                page,
-                true
-            ),
+            choose_page_strategy(stats(600, 1), page, true),
             PageStrategy::SkipRuns
+        );
+
+        // Very fragmented at 5% density (avg run ~1) -> DecodeThenCompact.
+        assert_eq!(
+            choose_page_strategy(stats(50, 48), page, true),
+            PageStrategy::DecodeThenCompact
         );
 
         // Very sparse page even with short runs -> SkipRuns (avoid decoding 99% unused rows).
         assert_eq!(
-            choose_page_strategy(
-                SelectionStats {
-                    selected_count: 10,
-                    run_count: 10,
-                },
-                page,
-                true
-            ),
+            choose_page_strategy(stats(10, 10), page, true),
             PageStrategy::SkipRuns
         );
 
         // Moderate density with long runs -> SkipRuns.
         assert_eq!(
-            choose_page_strategy(
-                SelectionStats {
-                    selected_count: 200,
-                    run_count: 2,
-                },
-                page,
-                true
-            ),
+            choose_page_strategy(stats(200, 2), page, true),
             PageStrategy::SkipRuns
         );
     }

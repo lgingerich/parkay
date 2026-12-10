@@ -256,6 +256,12 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         self.slots_written
     }
 
+    /// Top-level rows completed so far in this call.
+    #[inline]
+    pub(super) const fn rows_written(&self) -> u32 {
+        self.rows_written
+    }
+
     /// Remaining byte room in the `values` buffer for a variable-width (`BYTE_ARRAY`)
     /// column, or `0` for fixed-width and bitmap columns.
     #[inline]
@@ -369,13 +375,6 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             }
         }
         self.slots_written += written;
-    }
-
-    /// Whole rows still owed by this call (for repeated columns).
-    #[inline]
-    pub(super) const fn rows_left(&self) -> u32 {
-        debug_assert!(self.repeated);
-        self.row_count_reserved - self.rows_written
     }
 
     /// Records `count` completed top-level rows in a repeated read.

@@ -97,12 +97,13 @@ impl ColumnReader {
         }
         let selected_count = selection.selected_count();
         if plan.repeated() {
+            let batch = BatchTarget::reserve(output, plan, selected_count)?;
             return self.read_selected_repeated(
                 bytes,
                 codecs,
                 plan,
                 selection,
-                output,
+                batch,
                 offset_index,
             );
         }
@@ -140,57 +141,48 @@ impl ColumnReader {
         codecs: &mut Codecs,
         plan: ChunkPlan,
         selection: RowSelection<'_>,
-        output: &mut ColumnOutput<'_, '_>,
+        mut batch: BatchTarget<'_, '_>,
         mut offset_index: Option<IndexedPages<'_>>,
     ) -> Result<SelectionProgress, ReadError> {
-        let selected_count = selection.selected_count();
-        let _ = BatchTarget::reserve(output, plan, selected_count)?;
         let total = selection.row_count();
         let mut consumed = 0_u32;
-        let mut rows_written = 0_u32;
-        let mut null_count = 0_u32;
+        let mut stopped = Stopped::Done;
         while consumed < total {
             let (is_selected, run_len) = selection.next_run(consumed, total - consumed);
             if is_selected {
-                let mut batch = BatchTarget::reserve(output, plan, run_len)?;
+                let before_rows = batch.rows_written();
                 let stop = self.read_repeated_pages(
                     bytes,
                     codecs,
                     plan,
                     &mut batch,
+                    run_len,
                     offset_index.as_mut(),
                 )?;
-                let progress = batch.commit(stop);
-                consumed += progress.row_count();
-                rows_written += progress.row_count();
-                null_count += progress.null_count();
+                consumed += batch.rows_written() - before_rows;
                 if stop != Stopped::Done {
-                    return Ok(SelectionProgress {
-                        rows_consumed: consumed,
-                        rows_written,
-                        null_count,
-                        stopped: Some(stop),
-                    });
+                    stopped = stop;
+                    break;
                 }
             } else {
                 let progress =
                     self.skip_repeated_pages(bytes, codecs, plan, run_len, offset_index.as_mut())?;
                 consumed += progress.row_count();
                 if progress.stopped() != Stopped::Done {
-                    return Ok(SelectionProgress {
-                        rows_consumed: consumed,
-                        rows_written,
-                        null_count,
-                        stopped: Some(progress.stopped()),
-                    });
+                    stopped = progress.stopped();
+                    break;
                 }
             }
         }
+        let progress = batch.commit(stopped);
         Ok(SelectionProgress {
             rows_consumed: consumed,
-            rows_written,
-            null_count,
-            stopped: None,
+            rows_written: progress.row_count(),
+            null_count: progress.null_count(),
+            stopped: match progress.stopped() {
+                Stopped::Done => None,
+                other => Some(other),
+            },
         })
     }
 

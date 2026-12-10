@@ -181,16 +181,17 @@ impl RepetitionLevels {
                 }
                 continue;
             }
+            let room = row_start_budget - row_starts;
+            let block_cap = if room <= 4 { 16 } else { 64 };
             let align = self.bit_packed_align_hint();
             let block_count = if align > 0 && entries_left > align {
                 align
             } else {
-                entries_left.min(64)
+                entries_left.min(block_cap)
             };
             let before = *self;
             self.fill_block(levels, block_count, repetition_level_max, &mut block)?;
             let starts = !block.ge_mask(1) & source::below(block_count);
-            let room = row_start_budget - row_starts;
             let cut = select_bit(starts, room);
             if cut < block_count {
                 *self = before;

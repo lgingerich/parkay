@@ -599,7 +599,7 @@ impl ColumnReader {
         }
         let mut batch = BatchTarget::reserve(output, plan, row_count)?;
         let stopped = if plan.repeated() {
-            self.read_repeated_pages(bytes, codecs, plan, &mut batch, None)?
+            self.read_repeated_pages(bytes, codecs, plan, &mut batch, row_count, None)?
         } else {
             self.read_pages(bytes, codecs, plan, &mut batch)?
         };
@@ -645,7 +645,7 @@ impl ColumnReader {
                 if stop == Stopped::ChunkEnd && self.row_state == RowState::OpenRead {
                     self.row_state = RowState::Closed;
                     batch.add_rows(1);
-                    if batch.rows_left() == 0 {
+                    if rows_owed == 1 {
                         return Ok(Some(Stopped::Done));
                     }
                 }
@@ -656,19 +656,22 @@ impl ColumnReader {
 
     /// Page loop for repeated columns: walks both level streams per page, tracks rows
     /// across V1/V2 page boundaries and `OutputFull`/`MissingBytes` pauses, and decodes
-    /// leaf values through the same `page/values/` and `layout/` path.
+    /// leaf values through the same `page/values/` and `layout/` path. Stops once
+    /// `row_budget` additional rows are written into `batch` or a stop condition occurs.
     fn read_repeated_pages(
         &mut self,
         bytes: ChunkBytes<'_>,
         codecs: &mut Codecs,
         plan: ChunkPlan,
         batch: &mut BatchTarget<'_, '_>,
+        row_budget: u32,
         mut offset_index: Option<&mut IndexedPages<'_>>,
     ) -> Result<Stopped, ReadError> {
+        let target_rows = batch.rows_written() + row_budget;
         // Bounded: every pass consumes at least one entry, closes an open row, loads the
         // dictionary or starts a page, or leaves the loop.
         loop {
-            let rows_owed = batch.rows_left();
+            let rows_owed = target_rows - batch.rows_written();
             if rows_owed == 0 {
                 return Ok(Stopped::Done);
             }
