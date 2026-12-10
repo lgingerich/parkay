@@ -51,6 +51,10 @@ harness = false
 name = "column"
 harness = false
 
+[[bench]]
+name = "pruning"
+harness = false
+
 [[example]]
 name = "footer_stats"
 required-features = ["internals"]

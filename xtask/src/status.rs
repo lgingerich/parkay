@@ -34,8 +34,9 @@ pub(crate) fn status() {
         (BenchTarget::Metadata, "ref meta:"),
         (BenchTarget::Thrift, "ref thrift:"),
         (BenchTarget::Column, "ref column:"),
+        (BenchTarget::Pruning, "ref pruning:"),
     ] {
-        println!("{label:<11} {}", reference_line(bench, tree.as_ref()));
+        println!("{label:<12} {}", reference_line(bench, tree.as_ref()));
     }
     let baselines = saved_baselines(&repo);
     println!("baselines:  {}", format_list(&baselines, "none"));

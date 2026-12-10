@@ -82,7 +82,7 @@ const fn fixture_probe(bench: BenchTarget) -> Option<FixtureProbe> {
             generator: "bench-support/src/columns.rs",
             main: COLUMN_PROBE_MAIN,
         }),
-        BenchTarget::Metadata | BenchTarget::Thrift => None,
+        BenchTarget::Metadata | BenchTarget::Thrift | BenchTarget::Pruning => None,
     }
 }
 

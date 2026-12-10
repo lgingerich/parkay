@@ -68,17 +68,20 @@ pub enum BenchTarget {
     Thrift,
     /// Reading column chunks into caller buffers (`benches/column.rs`).
     Column,
+    /// Page-index/Bloom pruning, row selection, and predicate filtering (`benches/pruning.rs`).
+    Pruning,
 }
 
 impl BenchTarget {
     /// Every bench target.
-    pub const ALL: [Self; 3] = [Self::Metadata, Self::Thrift, Self::Column];
+    pub const ALL: [Self; 4] = [Self::Metadata, Self::Thrift, Self::Column, Self::Pruning];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Metadata => "metadata",
             Self::Thrift => "thrift",
             Self::Column => "column",
+            Self::Pruning => "pruning",
         }
     }
 
@@ -93,6 +96,7 @@ impl BenchTarget {
             Self::Metadata => "",
             Self::Thrift => "thrift_",
             Self::Column => "column_",
+            Self::Pruning => "pruning_",
         }
     }
 
@@ -101,6 +105,8 @@ impl BenchTarget {
             Self::Thrift
         } else if name.starts_with(Self::Column.group_prefix()) {
             Self::Column
+        } else if name.starts_with(Self::Pruning.group_prefix()) {
+            Self::Pruning
         } else {
             Self::Metadata
         }
@@ -112,6 +118,7 @@ impl BenchTarget {
             Self::Metadata => "cargo xtask bench --reference",
             Self::Thrift => "cargo xtask bench --reference --bench thrift",
             Self::Column => "cargo xtask bench --reference --bench column",
+            Self::Pruning => "cargo xtask bench --reference --bench pruning",
         }
     }
 }
@@ -745,6 +752,7 @@ pub fn filter_regex(
         BenchTarget::Metadata => "",
         BenchTarget::Thrift => "(?:thrift_)?",
         BenchTarget::Column => "(?:column_)?",
+        BenchTarget::Pruning => "(?:pruning_)?",
     };
     match (entries, workloads) {
         (Some(entries), Some(workloads)) => Ok(Some(format!(
