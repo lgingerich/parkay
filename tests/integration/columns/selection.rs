@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use parkay::Limits;
 use parkay::column::{
-    AncestorOutput, ChunkBytes, Codecs, ColumnOutput, ColumnReader, ReadOptions, RowSelection,
-    Stopped, ValuesLayout,
+    AncestorOutput, AncestorState, ChunkBytes, Codecs, ColumnOutput, ColumnReader, OutputBuffer,
+    OutputState, ReadOptions, RowSelection, Stopped, ValuesLayout,
 };
+use parkay::metadata::{Node, Repetition};
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
@@ -23,8 +24,8 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 
 use super::support::{
-    OpenedFile, ParquetScalar, ancestor_at, bit_at, chunk_of, configs, leaf_of, open_file,
-    properties, sequence, with_nulls, write_file,
+    OpenedFile, ParquetScalar, ancestor_at, bit_at, chunk_at, chunk_of, configs, leaf_of,
+    open_file, properties, sequence, with_nulls, write_file,
 };
 
 // ---------------------------------------------------------------------------
@@ -124,7 +125,7 @@ fn optional_ancestor_thresholds(opened: &OpenedFile, chunk: &parkay::column::Chu
     let mut thresholds = Vec::new();
     let mut cur = leaf.parent();
     while let Some(node) = cur {
-        if node.repetition() == Some(parkay::metadata::Repetition::Optional) {
+        if node.repetition() == Some(Repetition::Optional) {
             thresholds.push(node.definition_level_max());
         }
         cur = node.parent();
@@ -581,7 +582,7 @@ fn read_selected_driver(
             let rewound_var_values = matches!(
                 progress.stopped(),
                 Some(Stopped::OutputFull {
-                    buffer: parkay::column::OutputBuffer::Values,
+                    buffer: OutputBuffer::Values,
                     ..
                 })
             ) && matches!(effective_layout, ValuesLayout::Variable);
@@ -1404,6 +1405,1727 @@ fn selection_skip_all_with_only_header_bytes_on_single_page() {
         .read_selected(truncated_bytes, &mut codecs, sel, &mut empty_out)
         .unwrap();
     assert_eq!(progress.rows_consumed(), 8);
+    assert_eq!(progress.rows_written(), 0);
+    assert_eq!(progress.stopped(), None);
+}
+
+// ---------------------------------------------------------------------------
+// Repeated-column differential oracle & helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct RepeatedAncestorMeta {
+    is_offsets: bool,
+    /// Depth whose slots this ancestor indexes (`0` = top-level rows, `1` = first list's
+    /// elements, ...).
+    indexed_depth: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepeatedAncestorResult {
+    is_offsets: bool,
+    indexed_depth: u8,
+    slot_count: u32,
+    null_count: u32,
+    /// For validity: packed bitmap of `slot_count` bits. Empty for offsets.
+    validity: Vec<u8>,
+    /// For offsets: `slot_count + 1` i32 offsets. Empty for validity.
+    offsets: Vec<i32>,
+}
+
+#[derive(Debug, Clone)]
+struct RepeatedReadResult {
+    layout: ValuesLayout,
+    row_count: u32,
+    slot_count: u32,
+    null_count: u32,
+    values: Vec<u8>,
+    offsets: Vec<i32>,
+    validity: Option<Vec<u8>>,
+    ancestors: Vec<RepeatedAncestorResult>,
+}
+
+fn collect_repeated_ancestors(leaf: Node<'_>) -> Vec<(Node<'_>, RepeatedAncestorMeta)> {
+    let mut chain = Vec::new();
+    let mut cur = Some(leaf);
+    while let Some(node) = cur {
+        if node.parent().is_some() {
+            chain.push(node);
+        }
+        cur = node.parent();
+    }
+    chain.reverse();
+    let mut out = Vec::new();
+    for node in chain {
+        match node.repetition() {
+            Some(Repetition::Repeated) => {
+                out.push((
+                    node,
+                    RepeatedAncestorMeta {
+                        is_offsets: true,
+                        indexed_depth: node.repetition_level_max() - 1,
+                    },
+                ));
+            }
+            Some(Repetition::Optional) if node.physical_type().is_none() => {
+                out.push((
+                    node,
+                    RepeatedAncestorMeta {
+                        is_offsets: false,
+                        indexed_depth: node.repetition_level_max(),
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn write_repeated_file<T: ParquetScalar>(
+    schema_body: &str,
+    dense_values: &[T],
+    def_levels: &[i16],
+    rep_levels: &[i16],
+    props: WriterPropertiesBuilder,
+) -> Vec<u8> {
+    let schema = Arc::new(parse_message_type(&format!("message m {{ {schema_body} }}")).unwrap());
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, Arc::new(props.build())).unwrap();
+    let mut row_group = writer.next_row_group().unwrap();
+    let mut col_writer = row_group.next_column().unwrap().unwrap();
+    col_writer
+        .typed::<T::Data>()
+        .write_batch(dense_values, Some(def_levels), Some(rep_levels))
+        .unwrap();
+    col_writer.close().unwrap();
+    row_group.close().unwrap();
+    writer.close().unwrap();
+    file
+}
+
+fn write_map_file(
+    keys: &[ByteArray],
+    key_defs: &[i16],
+    key_reps: &[i16],
+    vals: &[i32],
+    val_defs: &[i16],
+    val_reps: &[i16],
+    props: WriterPropertiesBuilder,
+) -> Vec<u8> {
+    let schema = Arc::new(
+        parse_message_type(
+            "message m { optional group kv (MAP) { repeated group key_value { \
+             required binary key (UTF8); optional int32 value; } } }",
+        )
+        .unwrap(),
+    );
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, Arc::new(props.build())).unwrap();
+    let mut row_group = writer.next_row_group().unwrap();
+    {
+        let mut col_writer = row_group.next_column().unwrap().unwrap();
+        col_writer
+            .typed::<parquet::data_type::ByteArrayType>()
+            .write_batch(keys, Some(key_defs), Some(key_reps))
+            .unwrap();
+        col_writer.close().unwrap();
+    }
+    {
+        let mut col_writer = row_group.next_column().unwrap().unwrap();
+        col_writer
+            .typed::<parquet::data_type::Int32Type>()
+            .write_batch(vals, Some(val_defs), Some(val_reps))
+            .unwrap();
+        col_writer.close().unwrap();
+    }
+    row_group.close().unwrap();
+    writer.close().unwrap();
+    file
+}
+
+fn decode_i32_offsets(bytes: &[u8], slot_count: u32) -> Vec<i32> {
+    let count = slot_count as usize + 1;
+    (0..count)
+        .map(|i| i32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+        .collect()
+}
+
+fn grow_buffer_for(
+    buffer: OutputBuffer,
+    needed: u32,
+    values: &mut Vec<u8>,
+    offsets: &mut Vec<u8>,
+    validity: &mut Vec<u8>,
+    anc_bufs: &mut [Vec<u8>],
+) {
+    let grow = (needed as usize).max(1);
+    match buffer {
+        OutputBuffer::Values => values.resize(values.len() + grow, 0),
+        OutputBuffer::Offsets => offsets.resize(offsets.len() + grow, 0),
+        OutputBuffer::Validity => validity.resize(validity.len() + grow, 0),
+        OutputBuffer::Ancestor { index } => {
+            let buf = &mut anc_bufs[index as usize];
+            buf.resize(buf.len() + grow, 0);
+        }
+    }
+}
+
+fn leaf_is_nullable(leaf: Node<'_>) -> bool {
+    let mut cur = Some(leaf);
+    let mut repeated_def = 0_u8;
+    while let Some(node) = cur {
+        if node.repetition() == Some(Repetition::Repeated) {
+            repeated_def = node.definition_level_max();
+            break;
+        }
+        cur = node.parent();
+    }
+    leaf.definition_level_max() > repeated_def
+}
+
+/// Reads an entire repeated column chunk unfiltered via `ColumnReader::read`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "test oracle reading full repeated column with ancestor state"
+)]
+fn read_repeated_unfiltered(file: &[u8], col_idx: u32, options: ReadOptions) -> RepeatedReadResult {
+    let opened = open_file(file);
+    let chunk = chunk_at(&opened, 0, col_idx).unwrap();
+    let leaf = leaf_of(&opened, &chunk);
+    let anc_nodes = collect_repeated_ancestors(leaf);
+    let total_rows = u32::try_from(opened.metadata.row_group_row_count(0).unwrap()).unwrap();
+    let range = chunk.byte_range();
+    let chunk_bytes = ChunkBytes::new(&file[range.start as usize..range.end as usize], range.start);
+    let layout = chunk.values_layout();
+    let nullable = leaf_is_nullable(leaf);
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), options);
+
+    let mut values = vec![0_u8; 4096];
+    let mut offsets = if matches!(layout, ValuesLayout::Variable) {
+        vec![0_u8; 4096]
+    } else {
+        Vec::new()
+    };
+    let mut validity = if nullable {
+        vec![0_u8; 1024]
+    } else {
+        Vec::new()
+    };
+    let mut anc_bufs: Vec<Vec<u8>> = anc_nodes
+        .iter()
+        .map(|(_, meta)| {
+            if meta.is_offsets {
+                let cap = if meta.indexed_depth == 0 {
+                    (total_rows as usize + 1) * 4
+                } else {
+                    4096
+                };
+                vec![0_u8; cap]
+            } else {
+                let cap = if meta.indexed_depth == 0 {
+                    (total_rows as usize).div_ceil(8)
+                } else {
+                    1024
+                };
+                vec![0_u8; cap]
+            }
+        })
+        .collect();
+
+    let mut state = OutputState::default();
+    let mut anc_states = vec![AncestorState::default(); anc_nodes.len()];
+    loop {
+        let remaining = total_rows - state.row_count();
+        if remaining == 0 {
+            break;
+        }
+        let progress = {
+            let mut anc_outputs: Vec<AncestorOutput<'_>> = anc_nodes
+                .iter()
+                .zip(anc_bufs.iter_mut())
+                .zip(anc_states.iter())
+                .map(|(((node, meta), buf), &st)| {
+                    if meta.is_offsets {
+                        AncestorOutput::offsets(*node, buf).with_state(st)
+                    } else {
+                        AncestorOutput::validity(*node, buf).with_state(st)
+                    }
+                })
+                .collect();
+            let mut output = ColumnOutput::new(&mut values);
+            if matches!(layout, ValuesLayout::Variable) {
+                output = output.with_offsets(&mut offsets);
+            }
+            if nullable {
+                output = output.with_validity(&mut validity);
+            }
+            let mut output = output.with_ancestors(&mut anc_outputs).with_state(state);
+            let p = reader
+                .read(chunk_bytes, &mut codecs, &mut output, remaining)
+                .unwrap();
+            state = output.state();
+            for (dst, src) in anc_states.iter_mut().zip(output.ancestors()) {
+                *dst = src.state();
+            }
+            p
+        };
+        match progress.stopped() {
+            Stopped::Done | Stopped::ChunkEnd => break,
+            Stopped::OutputFull { buffer, needed } => {
+                grow_buffer_for(
+                    buffer,
+                    needed,
+                    &mut values,
+                    &mut offsets,
+                    &mut validity,
+                    &mut anc_bufs,
+                );
+            }
+            Stopped::MissingBytes { .. } => panic!("full chunk provided"),
+        }
+    }
+
+    assert_eq!(state.row_count(), total_rows);
+    let slot_count = state.slot_count();
+    let values_len = match layout {
+        ValuesLayout::Fixed { value_size } => slot_count as usize * value_size as usize,
+        ValuesLayout::Bitmap => (slot_count as usize).div_ceil(8),
+        ValuesLayout::Variable => state.values_size() as usize,
+        other => panic!("unexpected layout: {other:?}"),
+    };
+    values.truncate(values_len);
+    let decoded_offsets = if matches!(layout, ValuesLayout::Variable) {
+        decode_i32_offsets(&offsets, slot_count)
+    } else {
+        Vec::new()
+    };
+    let validity = nullable.then(|| {
+        validity.truncate((slot_count as usize).div_ceil(8));
+        validity
+    });
+    let ancestors = anc_nodes
+        .iter()
+        .zip(anc_bufs)
+        .zip(anc_states)
+        .map(|(((_, meta), mut buf), st)| {
+            if meta.is_offsets {
+                let offs = decode_i32_offsets(&buf, st.slot_count());
+                RepeatedAncestorResult {
+                    is_offsets: true,
+                    indexed_depth: meta.indexed_depth,
+                    slot_count: st.slot_count(),
+                    null_count: st.null_count(),
+                    validity: Vec::new(),
+                    offsets: offs,
+                }
+            } else {
+                buf.truncate((st.slot_count() as usize).div_ceil(8));
+                RepeatedAncestorResult {
+                    is_offsets: false,
+                    indexed_depth: meta.indexed_depth,
+                    slot_count: st.slot_count(),
+                    null_count: st.null_count(),
+                    validity: buf,
+                    offsets: Vec::new(),
+                }
+            }
+        })
+        .collect();
+
+    RepeatedReadResult {
+        layout,
+        row_count: state.row_count(),
+        slot_count,
+        null_count: state.null_count(),
+        values,
+        offsets: decoded_offsets,
+        validity,
+        ancestors,
+    }
+}
+
+/// Filters a `RepeatedReadResult` in memory by `selection`, propagating selected slot
+/// indices down through every repeated nesting depth.
+#[expect(
+    clippy::too_many_lines,
+    reason = "in-memory repeated filter handling ancestors and all leaf layouts"
+)]
+fn filter_repeated_in_memory(
+    raw: &RepeatedReadResult,
+    selection: RowSelection<'_>,
+) -> RepeatedReadResult {
+    let total = selection.row_count() as usize;
+    assert_eq!(total, raw.row_count as usize);
+    let bit_off = selection.bit_offset() as usize;
+    let mask = selection.bytes();
+
+    // `selected_by_depth[d]` holds the raw slot indices kept at repetition depth `d`.
+    let mut selected_by_depth: Vec<Vec<usize>> = Vec::new();
+    let top_selected: Vec<usize> = (0..total).filter(|&r| bit_at(mask, bit_off + r)).collect();
+    selected_by_depth.push(top_selected);
+
+    let mut ancestors = Vec::with_capacity(raw.ancestors.len());
+    for anc in &raw.ancestors {
+        let d = anc.indexed_depth as usize;
+        let indices = &selected_by_depth[d];
+        let slot_count = u32::try_from(indices.len()).unwrap();
+        if anc.is_offsets {
+            let mut new_offsets = Vec::with_capacity(indices.len() + 1);
+            new_offsets.push(0_i32);
+            let mut child_indices = Vec::new();
+            let mut running = 0_i32;
+            for &parent_slot in indices {
+                let start = usize::try_from(anc.offsets[parent_slot]).unwrap();
+                let end = usize::try_from(anc.offsets[parent_slot + 1]).unwrap();
+                for child_slot in start..end {
+                    child_indices.push(child_slot);
+                }
+                running += i32::try_from(end - start).unwrap();
+                new_offsets.push(running);
+            }
+            if selected_by_depth.len() == d + 1 {
+                selected_by_depth.push(child_indices);
+            }
+            ancestors.push(RepeatedAncestorResult {
+                is_offsets: true,
+                indexed_depth: anc.indexed_depth,
+                slot_count,
+                null_count: 0,
+                validity: Vec::new(),
+                offsets: new_offsets,
+            });
+        } else {
+            let mut new_val = vec![0_u8; indices.len().div_ceil(8)];
+            let mut nulls = 0_u32;
+            for (out_idx, &src_slot) in indices.iter().enumerate() {
+                if bit_at(&anc.validity, src_slot) {
+                    new_val[out_idx >> 3] |= 1_u8 << (out_idx & 7);
+                } else {
+                    nulls += 1;
+                }
+            }
+            ancestors.push(RepeatedAncestorResult {
+                is_offsets: false,
+                indexed_depth: anc.indexed_depth,
+                slot_count,
+                null_count: nulls,
+                validity: new_val,
+                offsets: Vec::new(),
+            });
+        }
+    }
+
+    let leaf_indices = selected_by_depth.last().unwrap();
+    let leaf_slot_count = u32::try_from(leaf_indices.len()).unwrap();
+    let mut values = match raw.layout {
+        ValuesLayout::Fixed { value_size } => {
+            Vec::with_capacity(leaf_indices.len() * value_size as usize)
+        }
+        ValuesLayout::Bitmap => vec![0_u8; leaf_indices.len().div_ceil(8)],
+        ValuesLayout::Variable => Vec::new(),
+        other => panic!("unexpected layout: {other:?}"),
+    };
+    let mut offsets = if matches!(raw.layout, ValuesLayout::Variable) {
+        let mut o = Vec::with_capacity(leaf_indices.len() + 1);
+        o.push(0_i32);
+        o
+    } else {
+        Vec::new()
+    };
+    let mut validity = raw
+        .validity
+        .as_ref()
+        .map(|_| vec![0_u8; leaf_indices.len().div_ceil(8)]);
+    let mut null_count = 0_u32;
+
+    for (out_idx, &src_slot) in leaf_indices.iter().enumerate() {
+        match raw.layout {
+            ValuesLayout::Fixed { value_size } => {
+                let w = value_size as usize;
+                values.extend_from_slice(&raw.values[src_slot * w..(src_slot + 1) * w]);
+            }
+            ValuesLayout::Bitmap => {
+                if bit_at(&raw.values, src_slot) {
+                    values[out_idx >> 3] |= 1_u8 << (out_idx & 7);
+                }
+            }
+            ValuesLayout::Variable => {
+                let s = usize::try_from(raw.offsets[src_slot]).unwrap();
+                let e = usize::try_from(raw.offsets[src_slot + 1]).unwrap();
+                values.extend_from_slice(&raw.values[s..e]);
+                offsets.push(i32::try_from(values.len()).unwrap());
+            }
+            other => panic!("unexpected layout: {other:?}"),
+        }
+        if let (Some(src_v), Some(dst_v)) = (raw.validity.as_ref(), validity.as_mut()) {
+            if bit_at(src_v, src_slot) {
+                dst_v[out_idx >> 3] |= 1_u8 << (out_idx & 7);
+            } else {
+                null_count += 1;
+            }
+        }
+    }
+
+    RepeatedReadResult {
+        layout: raw.layout,
+        row_count: selection.selected_count(),
+        slot_count: leaf_slot_count,
+        null_count,
+        values,
+        offsets,
+        validity,
+        ancestors,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RepeatedDriverConfig {
+    /// Maximum selection rows passed per call (`None` = whole selection).
+    slice_step: Option<u32>,
+    /// Initial byte capacity for slot-indexed buffers (`None` = generous 1 MiB).
+    initial_slot_cap: Option<usize>,
+    /// Feed chunk bytes incrementally via `Stopped::MissingBytes`.
+    incremental_bytes: bool,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "test driver handling repeated selection slices, OutputFull growth, and MissingBytes"
+)]
+fn read_repeated_selected_driver(
+    file: &[u8],
+    col_idx: u32,
+    options: ReadOptions,
+    selection: RowSelection<'_>,
+    cfg: RepeatedDriverConfig,
+) -> RepeatedReadResult {
+    let opened = open_file(file);
+    let chunk = chunk_at(&opened, 0, col_idx).unwrap();
+    let leaf = leaf_of(&opened, &chunk);
+    let anc_nodes = collect_repeated_ancestors(leaf);
+    let range = chunk.byte_range();
+    let full_chunk = &file[range.start as usize..range.end as usize];
+    let layout = chunk.values_layout();
+    let nullable = leaf_is_nullable(leaf);
+    let total_selected = selection.selected_count();
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), options);
+
+    let slot_cap = cfg.initial_slot_cap.unwrap_or(1 << 20);
+    let mut values = vec![0_u8; slot_cap];
+    let mut offsets = if matches!(layout, ValuesLayout::Variable) {
+        vec![0_u8; slot_cap]
+    } else {
+        Vec::new()
+    };
+    let mut validity = if nullable {
+        vec![0_u8; slot_cap]
+    } else {
+        Vec::new()
+    };
+    let mut anc_bufs: Vec<Vec<u8>> = anc_nodes
+        .iter()
+        .map(|(_, meta)| {
+            if meta.is_offsets {
+                let cap = if meta.indexed_depth == 0 {
+                    (total_selected as usize + 1) * 4
+                } else {
+                    slot_cap
+                };
+                vec![0_u8; cap]
+            } else {
+                let cap = if meta.indexed_depth == 0 {
+                    (total_selected as usize).div_ceil(8)
+                } else {
+                    slot_cap
+                };
+                vec![0_u8; cap]
+            }
+        })
+        .collect();
+
+    let mut state = OutputState::default();
+    let mut anc_states = vec![AncestorState::default(); anc_nodes.len()];
+    let mut avail_end = if cfg.incremental_bytes {
+        0
+    } else {
+        full_chunk.len()
+    };
+
+    let mut pos = 0_u32;
+    let total_rows = selection.row_count();
+    let mut total_nulls_reported = 0_u32;
+    let mut total_written_reported = 0_u32;
+
+    while pos < total_rows {
+        let step_len = cfg
+            .slice_step
+            .map_or(total_rows - pos, |s| s.min(total_rows - pos));
+        let sub = selection.slice(pos, step_len).unwrap();
+        let mut sub_pos = 0_u32;
+        while sub_pos < sub.row_count() {
+            let cur_sub = sub.slice(sub_pos, sub.row_count() - sub_pos).unwrap();
+            let progress = {
+                let mut anc_outputs: Vec<AncestorOutput<'_>> = anc_nodes
+                    .iter()
+                    .zip(anc_bufs.iter_mut())
+                    .zip(anc_states.iter())
+                    .map(|(((node, meta), buf), &st)| {
+                        if meta.is_offsets {
+                            AncestorOutput::offsets(*node, buf).with_state(st)
+                        } else {
+                            AncestorOutput::validity(*node, buf).with_state(st)
+                        }
+                    })
+                    .collect();
+                let mut output = ColumnOutput::new(&mut values);
+                if matches!(layout, ValuesLayout::Variable) {
+                    output = output.with_offsets(&mut offsets);
+                }
+                if nullable {
+                    output = output.with_validity(&mut validity);
+                }
+                let mut output = output.with_ancestors(&mut anc_outputs).with_state(state);
+                let p = reader
+                    .read_selected(
+                        ChunkBytes::new(&full_chunk[..avail_end], range.start),
+                        &mut codecs,
+                        cur_sub,
+                        &mut output,
+                    )
+                    .unwrap();
+                state = output.state();
+                for (dst, src) in anc_states.iter_mut().zip(output.ancestors()) {
+                    *dst = src.state();
+                }
+                p
+            };
+            sub_pos += progress.rows_consumed();
+            total_written_reported += progress.rows_written();
+            total_nulls_reported += progress.null_count();
+
+            match progress.stopped() {
+                None => assert_eq!(sub_pos, sub.row_count()),
+                Some(Stopped::MissingBytes { end, .. }) => {
+                    let new_end = usize::try_from(end - range.start)
+                        .unwrap()
+                        .min(full_chunk.len());
+                    assert!(new_end > avail_end);
+                    avail_end = new_end;
+                }
+                Some(Stopped::OutputFull { buffer, needed }) => {
+                    assert!(needed > 0);
+                    grow_buffer_for(
+                        buffer,
+                        needed,
+                        &mut values,
+                        &mut offsets,
+                        &mut validity,
+                        &mut anc_bufs,
+                    );
+                }
+                Some(other) => panic!("unexpected stop: {other:?}"),
+            }
+        }
+        pos += step_len;
+    }
+
+    assert_eq!(total_written_reported, total_selected);
+    assert_eq!(state.row_count(), total_selected);
+    assert_eq!(total_nulls_reported, state.null_count());
+
+    let slot_count = state.slot_count();
+    let values_len = match layout {
+        ValuesLayout::Fixed { value_size } => slot_count as usize * value_size as usize,
+        ValuesLayout::Bitmap => (slot_count as usize).div_ceil(8),
+        ValuesLayout::Variable => state.values_size() as usize,
+        other => panic!("unexpected layout: {other:?}"),
+    };
+    values.truncate(values_len);
+    let decoded_offsets = if matches!(layout, ValuesLayout::Variable) {
+        if slot_count == 0 && offsets.len() < 4 {
+            vec![0_i32]
+        } else {
+            decode_i32_offsets(&offsets, slot_count)
+        }
+    } else {
+        Vec::new()
+    };
+    let validity = nullable.then(|| {
+        validity.truncate((slot_count as usize).div_ceil(8));
+        validity
+    });
+    let ancestors = anc_nodes
+        .iter()
+        .zip(anc_bufs)
+        .zip(anc_states)
+        .map(|(((_, meta), mut buf), st)| {
+            if meta.is_offsets {
+                let offs = if st.slot_count() == 0 && buf.len() < 4 {
+                    vec![0_i32]
+                } else {
+                    decode_i32_offsets(&buf, st.slot_count())
+                };
+                RepeatedAncestorResult {
+                    is_offsets: true,
+                    indexed_depth: meta.indexed_depth,
+                    slot_count: st.slot_count(),
+                    null_count: st.null_count(),
+                    validity: Vec::new(),
+                    offsets: offs,
+                }
+            } else {
+                buf.truncate((st.slot_count() as usize).div_ceil(8));
+                RepeatedAncestorResult {
+                    is_offsets: false,
+                    indexed_depth: meta.indexed_depth,
+                    slot_count: st.slot_count(),
+                    null_count: st.null_count(),
+                    validity: buf,
+                    offsets: Vec::new(),
+                }
+            }
+        })
+        .collect();
+
+    RepeatedReadResult {
+        layout,
+        row_count: state.row_count(),
+        slot_count,
+        null_count: state.null_count(),
+        values,
+        offsets: decoded_offsets,
+        validity,
+        ancestors,
+    }
+}
+
+fn assert_repeated_results_equal(
+    expected: &RepeatedReadResult,
+    actual: &RepeatedReadResult,
+    context: &str,
+) {
+    assert_eq!(actual.layout, expected.layout, "{context}: layout");
+    assert_eq!(actual.row_count, expected.row_count, "{context}: row_count");
+    assert_eq!(
+        actual.slot_count, expected.slot_count,
+        "{context}: slot_count"
+    );
+    assert_eq!(
+        actual.null_count, expected.null_count,
+        "{context}: null_count"
+    );
+    assert_eq!(actual.validity, expected.validity, "{context}: validity");
+    assert_eq!(actual.ancestors, expected.ancestors, "{context}: ancestors");
+
+    match expected.layout {
+        ValuesLayout::Fixed { value_size } => {
+            let w = value_size as usize;
+            assert_eq!(
+                actual.values.len(),
+                expected.values.len(),
+                "{context}: fixed values len"
+            );
+            if let Some(ref v) = expected.validity {
+                for s in 0..expected.slot_count as usize {
+                    if bit_at(v, s) {
+                        assert_eq!(
+                            &actual.values[s * w..(s + 1) * w],
+                            &expected.values[s * w..(s + 1) * w],
+                            "{context}: fixed value at valid slot {s}"
+                        );
+                    }
+                }
+            } else {
+                assert_eq!(actual.values, expected.values, "{context}: fixed values");
+            }
+        }
+        ValuesLayout::Bitmap => {
+            assert_eq!(
+                actual.values.len(),
+                expected.values.len(),
+                "{context}: bool values len"
+            );
+            if let Some(ref v) = expected.validity {
+                for s in 0..expected.slot_count as usize {
+                    if bit_at(v, s) {
+                        assert_eq!(
+                            bit_at(&actual.values, s),
+                            bit_at(&expected.values, s),
+                            "{context}: bool at valid slot {s}"
+                        );
+                    }
+                }
+            } else {
+                assert_eq!(actual.values, expected.values, "{context}: bool values");
+            }
+        }
+        ValuesLayout::Variable => {
+            assert_eq!(actual.offsets, expected.offsets, "{context}: offsets");
+            assert_eq!(actual.values, expected.values, "{context}: var values");
+        }
+        other => panic!("unexpected layout: {other:?}"),
+    }
+}
+
+fn mask_alternating(rows: u32) -> Vec<u8> {
+    let mut bytes = vec![0_u8; (rows as usize).div_ceil(8)];
+    for r in 0..rows as usize {
+        if r % 2 == 0 {
+            bytes[r >> 3] |= 1_u8 << (r & 7);
+        }
+    }
+    bytes
+}
+
+fn assert_repeated_selection_oracle(file: &[u8], col_idx: u32, options: ReadOptions, label: &str) {
+    let raw = read_repeated_unfiltered(file, col_idx, options);
+    let rows = raw.row_count;
+
+    let patterns: [(&str, Vec<u8>); 5] = [
+        ("all_zeros", mask_all_zeros(rows)),
+        ("all_ones", mask_all_ones(rows)),
+        ("sparse", mask_sparse_runs(rows)),
+        ("alternating", mask_alternating(rows)),
+        ("fragmented", mask_fragmented_dense(rows)),
+    ];
+
+    for (name, mask_bytes) in &patterns {
+        let selection = RowSelection::new(mask_bytes, rows).unwrap();
+        let expected = filter_repeated_in_memory(&raw, selection);
+
+        // 1. Direct single call.
+        let actual = read_repeated_selected_driver(
+            file,
+            col_idx,
+            options,
+            selection,
+            RepeatedDriverConfig::default(),
+        );
+        assert_repeated_results_equal(&expected, &actual, &format!("{label}/{name}/direct"));
+
+        // 2. Unaligned sliced calls (`slice_step = 17` exercises odd bit offsets and
+        //    splits runs across calls).
+        let sliced = read_repeated_selected_driver(
+            file,
+            col_idx,
+            options,
+            selection,
+            RepeatedDriverConfig {
+                slice_step: Some(17),
+                ..RepeatedDriverConfig::default()
+            },
+        );
+        assert_repeated_results_equal(&expected, &sliced, &format!("{label}/{name}/sliced"));
+    }
+
+    // 3. Tiny slot buffers (0 bytes!) forcing mid-row `OutputFull` pause/resume.
+    for (name, mask_bytes) in [
+        ("alternating", mask_alternating(rows)),
+        ("sparse", mask_sparse_runs(rows)),
+    ] {
+        let selection = RowSelection::new(&mask_bytes, rows).unwrap();
+        let expected = filter_repeated_in_memory(&raw, selection);
+        let actual = read_repeated_selected_driver(
+            file,
+            col_idx,
+            options,
+            selection,
+            RepeatedDriverConfig {
+                initial_slot_cap: Some(0),
+                ..RepeatedDriverConfig::default()
+            },
+        );
+        assert_repeated_results_equal(&expected, &actual, &format!("{label}/{name}/output_full"));
+    }
+
+    // 4. Incremental byte delivery (`MissingBytes`).
+    let alt = mask_alternating(rows);
+    let selection = RowSelection::new(&alt, rows).unwrap();
+    let expected = filter_repeated_in_memory(&raw, selection);
+    let actual = read_repeated_selected_driver(
+        file,
+        col_idx,
+        options,
+        selection,
+        RepeatedDriverConfig {
+            incremental_bytes: true,
+            ..RepeatedDriverConfig::default()
+        },
+    );
+    assert_repeated_results_equal(&expected, &actual, &format!("{label}/missing_bytes"));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: repeated columns (lists, nested lists, maps, V1 cross-page, mid-row)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn selection_repeated_list_i32_and_utf8_v1_v2_and_codecs() {
+    let i32_schema =
+        "optional group items (LIST) { repeated group list { optional int32 element; } }";
+    let mut i32_defs = Vec::new();
+    let mut i32_reps = Vec::new();
+    let mut i32_vals = Vec::new();
+    let mut rng = sequence(usize::MAX, 201);
+    for row in 0..240_i32 {
+        let r = rng.next().unwrap();
+        // Include runs of null lists (rows 20..30), runs of empty lists (rows 60..70),
+        // and variable-length lists with nullable elements.
+        if (20..30).contains(&row) || r.is_multiple_of(7) {
+            i32_reps.push(0);
+            i32_defs.push(0);
+        } else if (60..70).contains(&row) || r % 7 == 1 {
+            i32_reps.push(0);
+            i32_defs.push(1);
+        } else {
+            let len = (r >> 4) % 9 + 1;
+            for i in 0..len {
+                i32_reps.push(i16::from(i != 0));
+                if rng.next().unwrap().is_multiple_of(4) {
+                    i32_defs.push(2);
+                } else {
+                    i32_defs.push(3);
+                    i32_vals.push(row * 100 + i32::try_from(i).unwrap());
+                }
+            }
+        }
+    }
+
+    let utf8_schema =
+        "optional group tags (LIST) { repeated group list { optional binary element (UTF8); } }";
+    let mut utf8_defs = Vec::new();
+    let mut utf8_reps = Vec::new();
+    let mut utf8_vals = Vec::new();
+    for row in 0..200_u32 {
+        if row % 9 == 0 {
+            utf8_reps.push(0);
+            utf8_defs.push(0);
+        } else if row % 9 == 1 {
+            utf8_reps.push(0);
+            utf8_defs.push(1);
+        } else {
+            let len = (row % 6) + 1;
+            for i in 0..len {
+                utf8_reps.push(i16::from(i != 0));
+                if (row + i) % 5 == 0 {
+                    utf8_defs.push(2);
+                } else {
+                    utf8_defs.push(3);
+                    let s = if i == 0 && row % 3 == 0 {
+                        String::new()
+                    } else {
+                        format!("elem-{row}-{i}")
+                    };
+                    utf8_vals.push(ByteArray::from(s.as_str()));
+                }
+            }
+        }
+    }
+
+    for (ver, comp, dict) in [
+        (WriterVersion::PARQUET_1_0, Compression::UNCOMPRESSED, false),
+        (WriterVersion::PARQUET_2_0, Compression::UNCOMPRESSED, false),
+        (WriterVersion::PARQUET_1_0, Compression::LZ4_RAW, true),
+        (
+            WriterVersion::PARQUET_2_0,
+            Compression::ZSTD(ZstdLevel::default()),
+            true,
+        ),
+    ] {
+        let tag = format!("{ver:?}/{comp:?}/dict={dict}");
+        let props = || {
+            WriterProperties::builder()
+                .set_writer_version(ver)
+                .set_compression(comp)
+                .set_dictionary_enabled(dict)
+                .set_data_page_row_count_limit(40)
+        };
+
+        let i32_file = write_repeated_file(i32_schema, &i32_vals, &i32_defs, &i32_reps, props());
+        assert_repeated_selection_oracle(
+            &i32_file,
+            0,
+            ReadOptions::new(),
+            &format!("list_i32/{tag}"),
+        );
+
+        let utf8_file =
+            write_repeated_file(utf8_schema, &utf8_vals, &utf8_defs, &utf8_reps, props());
+        assert_repeated_selection_oracle(
+            &utf8_file,
+            0,
+            ReadOptions::new().with_validate_utf8(true),
+            &format!("list_utf8/{tag}"),
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "generates nested list and map fixtures across V1/V2 codecs"
+)]
+fn selection_repeated_nested_list_and_map() {
+    // Nested List<List<Int32>> (R = 2, D = 5).
+    let nested_schema = "optional group outer (LIST) { \
+        repeated group list { \
+            optional group inner (LIST) { \
+                repeated group list { \
+                    optional int32 element; \
+                } \
+            } \
+        } \
+    }";
+    let mut defs = Vec::new();
+    let mut reps = Vec::new();
+    let mut vals = Vec::new();
+    let mut rng = sequence(usize::MAX, 303);
+    for row in 0..160_i32 {
+        let r = rng.next().unwrap();
+        match r % 7 {
+            0 => {
+                // null outer list
+                reps.push(0);
+                defs.push(0);
+            }
+            1 => {
+                // empty outer list
+                reps.push(0);
+                defs.push(1);
+            }
+            _ => {
+                let outer_len = (r >> 3) % 4 + 1;
+                for j in 0..outer_len {
+                    let r2 = rng.next().unwrap();
+                    let first_of_row = j == 0;
+                    match r2 % 5 {
+                        0 => {
+                            // null inner list
+                            reps.push(i16::from(!first_of_row));
+                            defs.push(2);
+                        }
+                        1 => {
+                            // empty inner list
+                            reps.push(i16::from(!first_of_row));
+                            defs.push(3);
+                        }
+                        _ => {
+                            let inner_len = (r2 >> 3) % 4 + 1;
+                            for k in 0..inner_len {
+                                let rep = if first_of_row && k == 0 {
+                                    0
+                                } else if k == 0 {
+                                    1
+                                } else {
+                                    2
+                                };
+                                reps.push(rep);
+                                if rng.next().unwrap().is_multiple_of(4) {
+                                    defs.push(4);
+                                } else {
+                                    defs.push(5);
+                                    vals.push(
+                                        row * 1000
+                                            + i32::try_from(j).unwrap() * 10
+                                            + i32::try_from(k).unwrap(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Map<Utf8, Int32> (R = 1).
+    let mut map_keys = Vec::new();
+    let mut key_defs = Vec::new();
+    let mut key_reps = Vec::new();
+    let mut map_vals = Vec::new();
+    let mut val_defs = Vec::new();
+    let mut val_reps = Vec::new();
+    for row in 0..160_i32 {
+        match row % 6 {
+            0 => {
+                // null map
+                key_reps.push(0);
+                key_defs.push(0);
+                val_reps.push(0);
+                val_defs.push(0);
+            }
+            1 => {
+                // empty map
+                key_reps.push(0);
+                key_defs.push(1);
+                val_reps.push(0);
+                val_defs.push(1);
+            }
+            _ => {
+                let len = (row % 5) + 1;
+                for j in 0..len {
+                    let rep = i16::from(j != 0);
+                    key_reps.push(rep);
+                    key_defs.push(2);
+                    map_keys.push(ByteArray::from(format!("k{row}_{j}").as_str()));
+
+                    val_reps.push(rep);
+                    if (row + j) % 3 == 0 {
+                        val_defs.push(2);
+                    } else {
+                        val_defs.push(3);
+                        map_vals.push(row * 10 + j);
+                    }
+                }
+            }
+        }
+    }
+
+    for (ver, comp) in [
+        (WriterVersion::PARQUET_1_0, Compression::LZ4_RAW),
+        (
+            WriterVersion::PARQUET_2_0,
+            Compression::ZSTD(ZstdLevel::default()),
+        ),
+    ] {
+        let tag = format!("{ver:?}/{comp:?}");
+        let props = || {
+            WriterProperties::builder()
+                .set_writer_version(ver)
+                .set_compression(comp)
+                .set_dictionary_enabled(false)
+                .set_data_page_row_count_limit(35)
+        };
+
+        let nested_file = write_repeated_file(nested_schema, &vals, &defs, &reps, props());
+        assert_repeated_selection_oracle(
+            &nested_file,
+            0,
+            ReadOptions::new(),
+            &format!("nested_list/{tag}"),
+        );
+
+        let map_file = write_map_file(
+            &map_keys,
+            &key_defs,
+            &key_reps,
+            &map_vals,
+            &val_defs,
+            &val_reps,
+            props(),
+        );
+        assert_repeated_selection_oracle(
+            &map_file,
+            0,
+            ReadOptions::new().with_validate_utf8(true),
+            &format!("map_keys/{tag}"),
+        );
+        assert_repeated_selection_oracle(
+            &map_file,
+            1,
+            ReadOptions::new(),
+            &format!("map_vals/{tag}"),
+        );
+    }
+}
+
+#[test]
+fn selection_repeated_v1_records_spanning_multiple_pages_without_offset_index() {
+    // Force tiny V1 pages (`data_page_size_limit = 64`, `write_batch_size = 8`, no page
+    // index) with large lists (30-50 elements per row) so individual rows — both selected
+    // and skipped — straddle multiple V1 pages, exercising `RowState::OpenRead` and
+    // `RowState::OpenSkip` across page boundaries.
+    let schema = "optional group items (LIST) { repeated group list { optional int32 element; } }";
+    let mut defs = Vec::new();
+    let mut reps = Vec::new();
+    let mut vals = Vec::new();
+    for row in 0..24_i32 {
+        let len = 30 + (row % 21);
+        for i in 0..len {
+            reps.push(i16::from(i != 0));
+            if (row + i) % 7 == 0 {
+                defs.push(2);
+            } else {
+                defs.push(3);
+                vals.push(row * 1000 + i);
+            }
+        }
+    }
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_1_0)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_data_page_size_limit(64)
+        .set_write_batch_size(8)
+        .set_offset_index_disabled(true);
+    let file = write_repeated_file(schema, &vals, &defs, &reps, props);
+    assert_repeated_selection_oracle(&file, 0, ReadOptions::new(), "v1_cross_page");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "explicit mid-row OutputFull pause/resume checks for both List<Int32> and List<Utf8>"
+)]
+fn selection_repeated_mid_row_output_full_list_i32_and_utf8() {
+    // Regression test: `[1, 0, 1]` where row 0 is a large list (80 elements) that triggers
+    // `Stopped::OutputFull` mid-row. Caller grows the buffer, resumes with
+    // `selection.slice(rows_consumed, ...)`, and verifies row 0 completes intact, row 1 is
+    // skipped, and row 2 is read intact.
+
+    // 1. List<Int32>
+    {
+        let schema =
+            "optional group items (LIST) { repeated group list { optional int32 element; } }";
+        let mut reps = Vec::new();
+        let mut defs = Vec::new();
+        let mut vals = Vec::new();
+        // Row 0: 80 elements; Row 1 (skipped): 50 elements; Row 2: 20 elements.
+        for (row, len) in [(0_i32, 80), (1, 50), (2, 20)] {
+            for i in 0..len {
+                reps.push(i16::from(i != 0));
+                if i % 9 == 0 {
+                    defs.push(2);
+                } else {
+                    defs.push(3);
+                    vals.push(row * 1000 + i);
+                }
+            }
+        }
+        let props = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false);
+        let file = write_repeated_file(schema, &vals, &defs, &reps, props);
+        let mask = [0b0000_0101_u8]; // [1, 0, 1]
+        let selection = RowSelection::new(&mask, 3).unwrap();
+        let expected = filter_repeated_in_memory(
+            &read_repeated_unfiltered(&file, 0, ReadOptions::new()),
+            selection,
+        );
+
+        let opened = open_file(&file);
+        let chunk = chunk_at(&opened, 0, 0).unwrap();
+        let leaf = leaf_of(&opened, &chunk);
+        let anc_nodes = collect_repeated_ancestors(leaf);
+        let range = chunk.byte_range();
+        let chunk_bytes =
+            ChunkBytes::new(&file[range.start as usize..range.end as usize], range.start);
+
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+
+        // Room for only 25 i32 elements (100 bytes) — guaranteed mid-row `OutputFull` on row 0.
+        let mut values = vec![0_u8; 25 * 4];
+        let mut validity = vec![0_u8; 32];
+        let mut anc_bufs: Vec<Vec<u8>> = anc_nodes
+            .iter()
+            .map(|(_, m)| vec![0_u8; if m.is_offsets { 12 } else { 1 }])
+            .collect();
+        let mut state = OutputState::default();
+        let mut anc_states = vec![AncestorState::default(); anc_nodes.len()];
+
+        // First call must pause mid-row on row 0.
+        let p1 = {
+            let mut anc_outputs: Vec<AncestorOutput<'_>> = anc_nodes
+                .iter()
+                .zip(anc_bufs.iter_mut())
+                .zip(anc_states.iter())
+                .map(|(((node, meta), buf), &st)| {
+                    if meta.is_offsets {
+                        AncestorOutput::offsets(*node, buf).with_state(st)
+                    } else {
+                        AncestorOutput::validity(*node, buf).with_state(st)
+                    }
+                })
+                .collect();
+            let mut output = ColumnOutput::new(&mut values)
+                .with_validity(&mut validity)
+                .with_ancestors(&mut anc_outputs)
+                .with_state(state);
+            let p = reader
+                .read_selected(chunk_bytes, &mut codecs, selection, &mut output)
+                .unwrap();
+            state = output.state();
+            for (dst, src) in anc_states.iter_mut().zip(output.ancestors()) {
+                *dst = src.state();
+            }
+            p
+        };
+        assert_eq!(p1.rows_consumed(), 0);
+        assert_eq!(p1.rows_written(), 0);
+        assert_eq!(state.slot_count(), 25);
+        assert!(matches!(
+            p1.stopped(),
+            Some(Stopped::OutputFull {
+                buffer: OutputBuffer::Values,
+                ..
+            })
+        ));
+
+        // Grow values buffer to hold all 100 selected elements, resume with `selection.slice(...)`.
+        values.resize(100 * 4, 0);
+        let remaining_sel = selection
+            .slice(
+                p1.rows_consumed(),
+                selection.row_count() - p1.rows_consumed(),
+            )
+            .unwrap();
+        let p2 = {
+            let mut anc_outputs: Vec<AncestorOutput<'_>> = anc_nodes
+                .iter()
+                .zip(anc_bufs.iter_mut())
+                .zip(anc_states.iter())
+                .map(|(((node, meta), buf), &st)| {
+                    if meta.is_offsets {
+                        AncestorOutput::offsets(*node, buf).with_state(st)
+                    } else {
+                        AncestorOutput::validity(*node, buf).with_state(st)
+                    }
+                })
+                .collect();
+            let mut output = ColumnOutput::new(&mut values)
+                .with_validity(&mut validity)
+                .with_ancestors(&mut anc_outputs)
+                .with_state(state);
+            let p = reader
+                .read_selected(chunk_bytes, &mut codecs, remaining_sel, &mut output)
+                .unwrap();
+            state = output.state();
+            for (dst, src) in anc_states.iter_mut().zip(output.ancestors()) {
+                *dst = src.state();
+            }
+            p
+        };
+        assert_eq!(p2.rows_consumed(), 3);
+        assert_eq!(p2.rows_written(), 2);
+        assert_eq!(p2.stopped(), None);
+        assert_eq!(state.row_count(), 2);
+        assert_eq!(state.slot_count(), 100);
+        assert_eq!(p1.null_count() + p2.null_count(), expected.null_count);
+        validity.truncate(100_usize.div_ceil(8));
+        assert_eq!(Some(validity.as_slice()), expected.validity.as_deref());
+        for s in 0..100_usize {
+            if bit_at(&validity, s) {
+                assert_eq!(
+                    &values[s * 4..(s + 1) * 4],
+                    &expected.values[s * 4..(s + 1) * 4],
+                    "valid slot {s} mismatch"
+                );
+            }
+        }
+        assert_eq!(decode_i32_offsets(&anc_bufs[1], 2), vec![0, 80, 100]);
+    }
+
+    // 2. List<Utf8>
+    {
+        let schema = "optional group tags (LIST) { repeated group list { optional binary element (UTF8); } }";
+        let mut reps = Vec::new();
+        let mut defs = Vec::new();
+        let mut vals = Vec::new();
+        for (row, len) in [(0_u32, 60_u32), (1, 40), (2, 15)] {
+            for i in 0..len {
+                reps.push(i16::from(i != 0));
+                if i % 10 == 0 {
+                    defs.push(2);
+                } else {
+                    defs.push(3);
+                    vals.push(ByteArray::from(format!("payload-{row}-{i:03}").as_str()));
+                }
+            }
+        }
+        let props = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_dictionary_enabled(false);
+        let file = write_repeated_file(schema, &vals, &defs, &reps, props);
+        let mask = [0b0000_0101_u8]; // [1, 0, 1]
+        let selection = RowSelection::new(&mask, 3).unwrap();
+        let expected = filter_repeated_in_memory(
+            &read_repeated_unfiltered(&file, 0, ReadOptions::new().with_validate_utf8(true)),
+            selection,
+        );
+
+        let opened = open_file(&file);
+        let chunk = chunk_at(&opened, 0, 0).unwrap();
+        let leaf = leaf_of(&opened, &chunk);
+        let anc_nodes = collect_repeated_ancestors(leaf);
+        let range = chunk.byte_range();
+        let chunk_bytes =
+            ChunkBytes::new(&file[range.start as usize..range.end as usize], range.start);
+
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        reader.begin(
+            &chunk,
+            &Limits::new(),
+            ReadOptions::new().with_validate_utf8(true),
+        );
+
+        // Tiny 64-byte string values buffer forces multiple mid-row `OutputFull` pauses on row 0.
+        let mut values = vec![0_u8; 64];
+        let mut offsets = vec![0_u8; 1024];
+        let mut validity = vec![0_u8; 32];
+        let mut anc_bufs: Vec<Vec<u8>> = anc_nodes
+            .iter()
+            .map(|(_, m)| vec![0_u8; if m.is_offsets { 12 } else { 1 }])
+            .collect();
+        let mut state = OutputState::default();
+        let mut anc_states = vec![AncestorState::default(); anc_nodes.len()];
+        let mut consumed = 0_u32;
+        let mut mid_row_pauses = 0_u32;
+
+        loop {
+            let cur_sel = selection
+                .slice(consumed, selection.row_count() - consumed)
+                .unwrap();
+            let p = {
+                let mut anc_outputs: Vec<AncestorOutput<'_>> = anc_nodes
+                    .iter()
+                    .zip(anc_bufs.iter_mut())
+                    .zip(anc_states.iter())
+                    .map(|(((node, meta), buf), &st)| {
+                        if meta.is_offsets {
+                            AncestorOutput::offsets(*node, buf).with_state(st)
+                        } else {
+                            AncestorOutput::validity(*node, buf).with_state(st)
+                        }
+                    })
+                    .collect();
+                let mut output = ColumnOutput::new(&mut values)
+                    .with_offsets(&mut offsets)
+                    .with_validity(&mut validity)
+                    .with_ancestors(&mut anc_outputs)
+                    .with_state(state);
+                let p = reader
+                    .read_selected(chunk_bytes, &mut codecs, cur_sel, &mut output)
+                    .unwrap();
+                state = output.state();
+                for (dst, src) in anc_states.iter_mut().zip(output.ancestors()) {
+                    *dst = src.state();
+                }
+                p
+            };
+            consumed += p.rows_consumed();
+            match p.stopped() {
+                None => break,
+                Some(Stopped::OutputFull { buffer, needed }) => {
+                    if consumed == 0 && state.slot_count() > 0 {
+                        mid_row_pauses += 1;
+                    }
+                    grow_buffer_for(
+                        buffer,
+                        needed.max(64),
+                        &mut values,
+                        &mut offsets,
+                        &mut validity,
+                        &mut anc_bufs,
+                    );
+                }
+                Some(other) => panic!("unexpected stop: {other:?}"),
+            }
+        }
+        assert!(
+            mid_row_pauses > 0,
+            "expected mid-row OutputFull on List<Utf8>"
+        );
+        assert_eq!(consumed, 3);
+        assert_eq!(state.row_count(), 2);
+        assert_eq!(state.slot_count(), expected.slot_count);
+        values.truncate(state.values_size() as usize);
+        assert_eq!(values, expected.values);
+        assert_eq!(
+            decode_i32_offsets(&offsets, state.slot_count()),
+            expected.offsets
+        );
+        assert_eq!(decode_i32_offsets(&anc_bufs[1], 2), vec![0, 60, 75]);
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "explicit mid-row OutputFull pause/resume check on final selected row across V1/V2"
+)]
+fn selection_repeated_final_row_output_full_resume() {
+    // `[1]` where the final (only) selected row triggers `Stopped::OutputFull` mid-row.
+    let schema = "optional group items (LIST) { repeated group list { optional int32 element; } }";
+    let reps: Vec<i16> = (0..50).map(|i| i16::from(i != 0)).collect();
+    let defs = vec![3_i16; 50];
+    let vals: Vec<i32> = (100..150).collect();
+
+    for ver in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        let props = WriterProperties::builder()
+            .set_writer_version(ver)
+            .set_dictionary_enabled(false);
+        let file = write_repeated_file(schema, &vals, &defs, &reps, props);
+        let mask = [0b0000_0001_u8]; // [1]
+        let selection = RowSelection::new(&mask, 1).unwrap();
+        let expected = filter_repeated_in_memory(
+            &read_repeated_unfiltered(&file, 0, ReadOptions::new()),
+            selection,
+        );
+
+        let opened = open_file(&file);
+        let chunk = chunk_at(&opened, 0, 0).unwrap();
+        let leaf = leaf_of(&opened, &chunk);
+        let anc_nodes = collect_repeated_ancestors(leaf);
+        let range = chunk.byte_range();
+        let chunk_bytes =
+            ChunkBytes::new(&file[range.start as usize..range.end as usize], range.start);
+
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+
+        let mut values = vec![0_u8; 10 * 4]; // only 10 of 50 elements fit
+        let mut validity = vec![0_u8; 16];
+        let mut anc_bufs: Vec<Vec<u8>> = anc_nodes
+            .iter()
+            .map(|(_, m)| vec![0_u8; if m.is_offsets { 8 } else { 1 }])
+            .collect();
+        let mut state = OutputState::default();
+        let mut anc_states = vec![AncestorState::default(); anc_nodes.len()];
+
+        let p1 = {
+            let mut anc_outputs: Vec<AncestorOutput<'_>> = anc_nodes
+                .iter()
+                .zip(anc_bufs.iter_mut())
+                .zip(anc_states.iter())
+                .map(|(((node, meta), buf), &st)| {
+                    if meta.is_offsets {
+                        AncestorOutput::offsets(*node, buf).with_state(st)
+                    } else {
+                        AncestorOutput::validity(*node, buf).with_state(st)
+                    }
+                })
+                .collect();
+            let mut output = ColumnOutput::new(&mut values)
+                .with_validity(&mut validity)
+                .with_ancestors(&mut anc_outputs)
+                .with_state(state);
+            let p = reader
+                .read_selected(chunk_bytes, &mut codecs, selection, &mut output)
+                .unwrap();
+            state = output.state();
+            for (dst, src) in anc_states.iter_mut().zip(output.ancestors()) {
+                *dst = src.state();
+            }
+            p
+        };
+        assert_eq!(p1.rows_consumed(), 0);
+        assert_eq!(p1.rows_written(), 0);
+        assert_eq!(state.slot_count(), 10);
+        assert!(matches!(p1.stopped(), Some(Stopped::OutputFull { .. })));
+
+        values.resize(50 * 4, 0);
+        let remaining_sel = selection
+            .slice(
+                p1.rows_consumed(),
+                selection.row_count() - p1.rows_consumed(),
+            )
+            .unwrap();
+        let p2 = {
+            let mut anc_outputs: Vec<AncestorOutput<'_>> = anc_nodes
+                .iter()
+                .zip(anc_bufs.iter_mut())
+                .zip(anc_states.iter())
+                .map(|(((node, meta), buf), &st)| {
+                    if meta.is_offsets {
+                        AncestorOutput::offsets(*node, buf).with_state(st)
+                    } else {
+                        AncestorOutput::validity(*node, buf).with_state(st)
+                    }
+                })
+                .collect();
+            let mut output = ColumnOutput::new(&mut values)
+                .with_validity(&mut validity)
+                .with_ancestors(&mut anc_outputs)
+                .with_state(state);
+            let p = reader
+                .read_selected(chunk_bytes, &mut codecs, remaining_sel, &mut output)
+                .unwrap();
+            state = output.state();
+            for (dst, src) in anc_states.iter_mut().zip(output.ancestors()) {
+                *dst = src.state();
+            }
+            p
+        };
+        assert_eq!(p2.rows_consumed(), 1);
+        assert_eq!(p2.rows_written(), 1);
+        assert_eq!(p2.stopped(), None);
+        assert_eq!(state.row_count(), 1);
+        assert_eq!(state.slot_count(), 50);
+        assert_eq!(values, expected.values);
+        assert_eq!(decode_i32_offsets(&anc_bufs[1], 1), vec![0, 50]);
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "explicit incremental MissingBytes delivery across V1 page boundary mid-row"
+)]
+fn selection_repeated_mid_row_missing_bytes_on_1_0_1() {
+    // `[1, 0, 1]` on a tiny-page V1 `List<Int32>` where row 0 straddles V1 page
+    // boundaries, verifying `Stopped::MissingBytes` fires mid-row and incremental byte
+    // delivery resumes cleanly.
+    let schema = "optional group items (LIST) { repeated group list { optional int32 element; } }";
+    let mut reps = Vec::new();
+    let mut defs = Vec::new();
+    let mut vals = Vec::new();
+    for (row, len) in [(0_i32, 60), (1, 45), (2, 35)] {
+        for i in 0..len {
+            reps.push(i16::from(i != 0));
+            defs.push(3);
+            vals.push(row * 1000 + i);
+        }
+    }
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_1_0)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_data_page_size_limit(64)
+        .set_write_batch_size(8);
+    let file = write_repeated_file(schema, &vals, &defs, &reps, props);
+    let mask = [0b0000_0101_u8]; // [1, 0, 1]
+    let selection = RowSelection::new(&mask, 3).unwrap();
+    let expected = filter_repeated_in_memory(
+        &read_repeated_unfiltered(&file, 0, ReadOptions::new()),
+        selection,
+    );
+
+    let opened = open_file(&file);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    let leaf = leaf_of(&opened, &chunk);
+    let anc_nodes = collect_repeated_ancestors(leaf);
+    let range = chunk.byte_range();
+    let full_chunk = &file[range.start as usize..range.end as usize];
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+
+    let mut values = vec![0_u8; 100 * 4];
+    let mut validity = vec![0_u8; 32];
+    let mut anc_bufs: Vec<Vec<u8>> = anc_nodes
+        .iter()
+        .map(|(_, m)| vec![0_u8; if m.is_offsets { 12 } else { 1 }])
+        .collect();
+    let mut state = OutputState::default();
+    let mut anc_states = vec![AncestorState::default(); anc_nodes.len()];
+    let mut avail_end = 0_usize;
+    let mut consumed = 0_u32;
+    let mut saw_mid_row_missing = false;
+
+    loop {
+        let cur_sel = selection
+            .slice(consumed, selection.row_count() - consumed)
+            .unwrap();
+        let p = {
+            let mut anc_outputs: Vec<AncestorOutput<'_>> = anc_nodes
+                .iter()
+                .zip(anc_bufs.iter_mut())
+                .zip(anc_states.iter())
+                .map(|(((node, meta), buf), &st)| {
+                    if meta.is_offsets {
+                        AncestorOutput::offsets(*node, buf).with_state(st)
+                    } else {
+                        AncestorOutput::validity(*node, buf).with_state(st)
+                    }
+                })
+                .collect();
+            let mut output = ColumnOutput::new(&mut values)
+                .with_validity(&mut validity)
+                .with_ancestors(&mut anc_outputs)
+                .with_state(state);
+            let p = reader
+                .read_selected(
+                    ChunkBytes::new(&full_chunk[..avail_end], range.start),
+                    &mut codecs,
+                    cur_sel,
+                    &mut output,
+                )
+                .unwrap();
+            state = output.state();
+            for (dst, src) in anc_states.iter_mut().zip(output.ancestors()) {
+                *dst = src.state();
+            }
+            p
+        };
+        consumed += p.rows_consumed();
+        match p.stopped() {
+            None => break,
+            Some(Stopped::MissingBytes { end, .. }) => {
+                if consumed == 0 && state.slot_count() > 0 && state.row_count() == 0 {
+                    saw_mid_row_missing = true;
+                }
+                let new_end = usize::try_from(end - range.start)
+                    .unwrap()
+                    .min(full_chunk.len());
+                assert!(new_end > avail_end);
+                avail_end = new_end;
+            }
+            Some(other) => panic!("unexpected stop: {other:?}"),
+        }
+    }
+    assert!(
+        saw_mid_row_missing,
+        "expected MissingBytes mid-row across V1 page boundary"
+    );
+    assert_eq!(consumed, 3);
+    assert_eq!(state.row_count(), 2);
+    assert_eq!(state.slot_count(), 95);
+    values.truncate(95 * 4);
+    assert_eq!(values, expected.values);
+    assert_eq!(decode_i32_offsets(&anc_bufs[1], 2), vec![0, 60, 95]);
+}
+
+#[test]
+fn selection_repeated_v2_whole_page_skip_never_fetches_or_decompresses_body() {
+    // A single compressed V2 repeated `List<Int32>` page whose body is truncated from
+    // `ChunkBytes`: an all-0 selection skips it by header `num_rows` without returning
+    // `MissingBytes` or touching `codecs`.
+    let schema = "optional group items (LIST) { repeated group list { optional int32 element; } }";
+    let mut reps = Vec::new();
+    let mut defs = Vec::new();
+    let mut vals = Vec::new();
+    for row in 0..16_i32 {
+        for i in 0..4_i32 {
+            reps.push(i16::from(i != 0));
+            defs.push(3);
+            vals.push(row * 10 + i);
+        }
+    }
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(10_000);
+    let file = write_repeated_file(schema, &vals, &defs, &reps, props);
+    let opened = open_file(&file);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    let range = chunk.byte_range();
+    let chunk_slice = &file[range.start as usize..range.end as usize];
+    let truncated_bytes = ChunkBytes::new(&chunk_slice[..chunk_slice.len() - 4], range.start);
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let zeros = mask_all_zeros(16);
+    let sel = RowSelection::new(&zeros, 16).unwrap();
+    let mut validity = [0_u8; 0];
+    let mut empty_out = ColumnOutput::new(&mut []).with_validity(&mut validity);
+    let progress = reader
+        .read_selected(truncated_bytes, &mut codecs, sel, &mut empty_out)
+        .unwrap();
+    assert_eq!(progress.rows_consumed(), 16);
     assert_eq!(progress.rows_written(), 0);
     assert_eq!(progress.stopped(), None);
 }

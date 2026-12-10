@@ -474,8 +474,19 @@ impl ColumnReader {
         })
     }
 
-    /// Run-by-run delegation for repeated columns until page-level repeated selection
-    /// lands.
+    /// Run-by-run selection loop for repeated columns (`repetition_level_max > 0`).
+    ///
+    /// Alternates between [`Self::read_repeated_pages`] on selected runs and
+    /// [`Self::skip_repeated_pages`] on unselected runs. Whole untouched V2 pages covered
+    /// by an unselected run are skipped by header row count without fetching or
+    /// decompressing their body. When a selected row pauses mid-row (`Stopped::OutputFull`
+    /// or `Stopped::MissingBytes`), `self.row_state` remains [`RowState::OpenRead`] and
+    /// that open row is not counted in `rows_consumed` or `rows_written`, so resuming with
+    /// `selection.slice(progress.rows_consumed(), ...)` starts on the same `1` bit and
+    /// finishes draining the open row before advancing. When an unselected V1 run ends on
+    /// a page boundary mid-row, `self.row_state` becomes [`RowState::OpenSkip`], which
+    /// [`Self::read_repeated_pages`] and [`Self::skip_repeated_pages`] drain before
+    /// starting the next row.
     fn read_selected_repeated(
         &mut self,
         bytes: ChunkBytes<'_>,
