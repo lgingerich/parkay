@@ -1,7 +1,7 @@
 //! Paired 64-entry level blocks, mask derivation, validity/offset writers, and budget
 //! cutting for repeated columns.
 
-use super::super::levels::source::{BLOCK_ENTRY_COUNT_MAX, LevelBlock, below};
+use super::super::levels::source::{BLOCK_ENTRY_COUNT_MAX, ByteMaskCache, LevelBlock, below};
 use super::super::output::AncestorState;
 use crate::primitives::{BitCursor, compress_bits, select_bit, write_word_bits};
 
@@ -49,6 +49,20 @@ impl LevelBlocks {
             // Every level is at most 255: every entry starts one.
             None => below(self.count()),
         }
+    }
+
+    /// The entries with definition level `>= threshold`, caching byte-block masks in
+    /// `def_cache`.
+    #[inline(always)]
+    pub(super) fn def_ge(&self, threshold: u8, def_cache: &mut ByteMaskCache) -> u64 {
+        self.definition.ge_mask_cached(threshold, def_cache)
+    }
+
+    /// The entries that open a slot at `slot`, caching definition byte-block masks in
+    /// `def_cache`.
+    #[inline]
+    pub(super) fn slots(&self, slot: SlotLevel, def_cache: &mut ByteMaskCache) -> u64 {
+        self.starts(slot.depth) & self.def_ge(slot.definition_level, def_cache)
     }
 }
 
@@ -129,7 +143,7 @@ fn write_offset(offsets: &mut [u8], index: usize, offset: u32) {
 
 /// Fills `count` 32-bit little-endian offsets starting at `slot_offset` with the constant
 /// `value` (empty or null list runs).
-#[inline]
+#[inline(never)]
 pub(super) fn fill_constant_offsets(offsets: &mut [u8], slot_offset: u32, count: u32, value: u32) {
     debug_assert!(value <= OFFSET_MAX);
     let start = slot_offset as usize;
@@ -142,7 +156,7 @@ pub(super) fn fill_constant_offsets(offsets: &mut [u8], slot_offset: u32, count:
 
 /// Fills `count` 32-bit little-endian offsets starting at `slot_offset` with the 1-to-1
 /// ramp `base, base + 1, ..., base + count - 1`.
-#[inline]
+#[inline(never)]
 pub(super) fn fill_ramp_offsets(offsets: &mut [u8], slot_offset: u32, count: u32, base: u32) {
     debug_assert!(base + count <= OFFSET_MAX);
     let start = slot_offset as usize;
@@ -150,88 +164,6 @@ pub(super) fn fill_ramp_offsets(offsets: &mut [u8], slot_offset: u32, count: u32
     for (index, chunk) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         *chunk = (base + index as u32).to_le_bytes();
     }
-}
-
-/// Emits offsets for `parents` when every entry below the highest parent bit opens a
-/// child slot, so parent at bit `p` has offset `base + p`.
-///
-/// Splits `parents` into independent `u32` halves for 2-way ILP.
-#[inline]
-fn emit_dense_offsets(dst_chunks: &mut [[u8; 4]], parents: u64, base: u32) {
-    let mut lo = parents as u32;
-    let mut hi = (parents >> 32) as u32;
-    let (lo_dst, hi_dst) = dst_chunks.split_at_mut(lo.count_ones() as usize);
-    let hi_base = base.wrapping_add(32);
-    let pair_count = lo_dst.len().min(hi_dst.len());
-    // Bounded: `lo_dst.len() == lo.count_ones()` and `hi_dst.len() == hi.count_ones()`,
-    // so each pass clears one of at most 32 set bits per half.
-    for index in 0..pair_count {
-        let lo_offset = base + lo.trailing_zeros();
-        let hi_offset = hi_base + hi.trailing_zeros();
-        debug_assert!(lo_offset <= OFFSET_MAX);
-        debug_assert!(hi_offset <= OFFSET_MAX);
-        lo_dst[index] = lo_offset.to_le_bytes();
-        hi_dst[index] = hi_offset.to_le_bytes();
-        lo &= lo - 1;
-        hi &= hi - 1;
-    }
-    for chunk in &mut lo_dst[pair_count..] {
-        let offset = base + lo.trailing_zeros();
-        debug_assert!(offset <= OFFSET_MAX);
-        *chunk = offset.to_le_bytes();
-        lo &= lo - 1;
-    }
-    for chunk in &mut hi_dst[pair_count..] {
-        let offset = hi_base + hi.trailing_zeros();
-        debug_assert!(offset <= OFFSET_MAX);
-        *chunk = offset.to_le_bytes();
-        hi &= hi - 1;
-    }
-    debug_assert_eq!(lo, 0);
-    debug_assert_eq!(hi, 0);
-}
-
-/// Emits offsets for general mixed `(parents, children)` masks by splitting into
-/// independent `u32` halves for 2-way ILP.
-#[inline]
-fn emit_mixed_offsets(dst_chunks: &mut [[u8; 4]], masks: OffsetMasks, base: u32) {
-    let mut lo_parents = masks.parents as u32;
-    let mut hi_parents = (masks.parents >> 32) as u32;
-    let lo_children = masks.children as u32;
-    let hi_children = (masks.children >> 32) as u32;
-    let (lo_dst, hi_dst) = dst_chunks.split_at_mut(lo_parents.count_ones() as usize);
-    let hi_base = base + lo_children.count_ones();
-    let pair_count = lo_dst.len().min(hi_dst.len());
-    // Bounded: `lo_dst.len() == lo_parents.count_ones()` and
-    // `hi_dst.len() == hi_parents.count_ones()`, so each pass clears one set bit per half.
-    for index in 0..pair_count {
-        let lo_prev = lo_parents - 1;
-        let hi_prev = hi_parents - 1;
-        let lo_offset = base + (lo_children & (lo_prev & !lo_parents)).count_ones();
-        let hi_offset = hi_base + (hi_children & (hi_prev & !hi_parents)).count_ones();
-        debug_assert!(lo_offset <= OFFSET_MAX);
-        debug_assert!(hi_offset <= OFFSET_MAX);
-        lo_dst[index] = lo_offset.to_le_bytes();
-        hi_dst[index] = hi_offset.to_le_bytes();
-        lo_parents &= lo_prev;
-        hi_parents &= hi_prev;
-    }
-    for chunk in &mut lo_dst[pair_count..] {
-        let prev = lo_parents - 1;
-        let offset = base + (lo_children & (prev & !lo_parents)).count_ones();
-        debug_assert!(offset <= OFFSET_MAX);
-        *chunk = offset.to_le_bytes();
-        lo_parents &= prev;
-    }
-    for chunk in &mut hi_dst[pair_count..] {
-        let prev = hi_parents - 1;
-        let offset = hi_base + (hi_children & (prev & !hi_parents)).count_ones();
-        debug_assert!(offset <= OFFSET_MAX);
-        *chunk = offset.to_le_bytes();
-        hi_parents &= prev;
-    }
-    debug_assert_eq!(lo_parents, 0);
-    debug_assert_eq!(hi_parents, 0);
 }
 
 /// Appends an offset to `offsets` for each set bit `p` of `masks.parents`, the child
@@ -279,13 +211,31 @@ pub(super) fn append_offsets(
     let start = counts.slot_count as usize;
     let dst = &mut offsets[start * 4..(start + parent_count as usize) * 4];
     let dst_chunks = dst.as_chunks_mut::<4>().0;
+    let mut parents_left = masks.parents;
     // `parent_count > 0` guarantees `masks.parents != 0`, so `leading_zeros() <= 63`.
     let before_last_parent = (!0_u64 >> masks.parents.leading_zeros()) >> 1;
     if (before_last_parent & !masks.children) == 0 {
-        emit_dense_offsets(dst_chunks, masks.parents, counts.child_count);
+        // Bounded: `dst_chunks.len() == parent_count`, each pass clears one of at most 64
+        // set bits.
+        for chunk in dst_chunks {
+            let offset = counts.child_count + parents_left.trailing_zeros();
+            debug_assert!(offset <= OFFSET_MAX);
+            *chunk = offset.to_le_bytes();
+            parents_left &= parents_left - 1;
+        }
     } else {
-        emit_mixed_offsets(dst_chunks, masks, counts.child_count);
+        // Bounded: `dst_chunks.len() == parent_count`, each pass clears one of at most 64
+        // set bits.
+        for chunk in dst_chunks {
+            let low_bit = parents_left.isolate_lowest_one();
+            let children_before = (masks.children & (low_bit - 1)).count_ones();
+            let offset = counts.child_count + children_before;
+            debug_assert!(offset <= OFFSET_MAX);
+            *chunk = offset.to_le_bytes();
+            parents_left ^= low_bit;
+        }
     }
+    debug_assert_eq!(parents_left, 0);
     AncestorState {
         slot_count: counts.slot_count + parent_count,
         child_count: counts.child_count + child_count,

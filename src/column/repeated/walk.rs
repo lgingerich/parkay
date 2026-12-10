@@ -2,7 +2,7 @@
 //! path, 64-entry block walk, and page-level entrypoint ([`decode_repeated`]).
 
 use super::super::levels::source::{
-    BLOCK_ENTRY_COUNT_MAX, INLINE_ANCESTOR_CURSORS, LevelSource, below,
+    BLOCK_ENTRY_COUNT_MAX, ByteMaskCache, INLINE_ANCESTOR_CURSORS, LevelSource, below,
 };
 use super::super::levels::{LevelsTarget, PageLevels, RepetitionLevels};
 use super::super::output::{AncestorKind, AncestorOutput};
@@ -119,93 +119,6 @@ pub(in super::super) fn decode_repeated(
     Ok(progress)
 }
 
-/// Number of repetition depths and definition thresholds cached directly per 64-entry
-/// block; deeper schemas fall back to recomputing from [`LevelBlocks`].
-const MASK_CACHE_LEN: usize = 16;
-
-/// Stack-allocated per-block cache for repetition `starts(depth)` and definition
-/// `ge_mask(threshold)` masks so each unique level is evaluated at most once per 64-entry
-/// block across the leaf and every attached ancestor buffer.
-struct BlockMasks {
-    repetition_level_max: u8,
-    all: u64,
-    starts_valid: u16,
-    def_ge_valid: u16,
-    starts_cache: [u64; MASK_CACHE_LEN],
-    def_ge_cache: [u64; MASK_CACHE_LEN],
-}
-
-impl BlockMasks {
-    #[inline]
-    const fn new(repetition_level_max: u8) -> Self {
-        Self {
-            repetition_level_max,
-            all: 0,
-            starts_valid: 0,
-            def_ge_valid: 0,
-            starts_cache: [0; MASK_CACHE_LEN],
-            def_ge_cache: [0; MASK_CACHE_LEN],
-        }
-    }
-
-    /// Invalidates cached masks for the next block of `block_count` (`<= 64`) entries.
-    #[inline]
-    fn reset(&mut self, block_count: u32) {
-        self.all = below(block_count);
-        self.starts_valid = 0;
-        self.def_ge_valid = 0;
-    }
-
-    /// Entries that start a new element at `depth` or above (`rep <= depth`).
-    ///
-    /// Because repetition levels are validated `<= repetition_level_max`, any `depth` at
-    /// or above `repetition_level_max` (including the leaf slot depth) matches every entry
-    /// in the block without inspecting the repetition block.
-    #[inline(always)]
-    fn starts(&mut self, blocks: &LevelBlocks, depth: u8) -> u64 {
-        if depth >= self.repetition_level_max {
-            return self.all;
-        }
-        let index = usize::from(depth);
-        if index < MASK_CACHE_LEN {
-            let bit = 1_u16 << index;
-            if self.starts_valid & bit == 0 {
-                // `depth < repetition_level_max <= u8::MAX`, so `depth + 1` cannot overflow.
-                self.starts_cache[index] = !blocks.repetition.ge_mask(depth + 1) & self.all;
-                self.starts_valid |= bit;
-            }
-            self.starts_cache[index]
-        } else {
-            blocks.starts(depth)
-        }
-    }
-
-    /// Entries with definition level `>= threshold`.
-    #[inline(always)]
-    fn def_ge(&mut self, blocks: &LevelBlocks, threshold: u8) -> u64 {
-        if threshold == 0 {
-            return self.all;
-        }
-        let index = usize::from(threshold);
-        if index < MASK_CACHE_LEN {
-            let bit = 1_u16 << index;
-            if self.def_ge_valid & bit == 0 {
-                self.def_ge_cache[index] = blocks.definition.ge_mask(threshold);
-                self.def_ge_valid |= bit;
-            }
-            self.def_ge_cache[index]
-        } else {
-            blocks.definition.ge_mask(threshold)
-        }
-    }
-
-    /// Entries that open a slot at `slot`.
-    #[inline(always)]
-    fn slots(&mut self, blocks: &LevelBlocks, slot: SlotLevel) -> u64 {
-        self.starts(blocks, slot.depth) & self.def_ge(blocks, slot.definition_level)
-    }
-}
-
 /// A constant `(repetition, definition)` level pair repeated `count` times.
 #[derive(Debug, Clone, Copy)]
 struct RepeatedRun {
@@ -272,12 +185,18 @@ impl AncestorOutput<'_> {
 
     /// Cuts `cut` before the first entry of `blocks` this buffer has no room for.
     #[inline]
-    fn limit_cut(&self, blocks: &LevelBlocks, masks: &mut BlockMasks, cut: &mut Cut, index: u32) {
+    fn limit_cut(
+        &self,
+        blocks: &LevelBlocks,
+        def_cache: &mut ByteMaskCache,
+        cut: &mut Cut,
+        index: u32,
+    ) {
         let room = self.slot_room();
         if room < cut.entry_count() {
             cut.limit(
                 CutLimit {
-                    slots: masks.slots(blocks, self.slot_level()),
+                    slots: blocks.slots(self.slot_level(), def_cache),
                     room,
                 },
                 WalkStop::BufferFull { index },
@@ -297,7 +216,7 @@ impl AncestorOutput<'_> {
                 };
                 cut.limit(
                     CutLimit {
-                        slots: masks.slots(blocks, child),
+                        slots: blocks.slots(child, def_cache),
                         room: child_room,
                     },
                     WalkStop::OffsetsLimit { index },
@@ -376,11 +295,11 @@ impl AncestorOutput<'_> {
     fn append_with_cursor(
         &mut self,
         blocks: &LevelBlocks,
-        masks: &mut BlockMasks,
+        def_cache: &mut ByteMaskCache,
         keep: u64,
         cursor: Option<&mut BitCursor>,
     ) {
-        let slots = masks.slots(blocks, self.slot_level()) & keep;
+        let slots = blocks.slots(self.slot_level(), def_cache) & keep;
         self.state = match self.kind {
             AncestorKind::Validity { threshold, .. } => append_validity(
                 cursor,
@@ -388,7 +307,7 @@ impl AncestorOutput<'_> {
                 self.state,
                 ValidityMasks {
                     slots,
-                    valid: masks.def_ge(blocks, threshold),
+                    valid: blocks.definition.ge_mask_cached(threshold, def_cache),
                 },
             ),
             AncestorKind::Offsets {
@@ -405,7 +324,7 @@ impl AncestorOutput<'_> {
                     self.state,
                     OffsetMasks {
                         parents: slots,
-                        children: masks.slots(blocks, child) & keep,
+                        children: blocks.slots(child, def_cache) & keep,
                     },
                 )
             }
@@ -495,14 +414,14 @@ impl ValidityCursors {
         leaf_masks: ValidityMasks,
         buffers: &mut [AncestorOutput<'_>],
         blocks: &LevelBlocks,
-        masks: &mut BlockMasks,
+        def_cache: &mut ByteMaskCache,
         keep: u64,
     ) {
         if let (Some(leaf_buf), Some(cursor)) = (leaf_validity.as_mut(), self.leaf.as_mut()) {
             leaf_buf.append_with_cursor(cursor, leaf_masks.slots, leaf_masks.valid);
         }
         self.for_each_buffer(buffers, |buffer, cursor| {
-            buffer.append_with_cursor(blocks, masks, keep, cursor);
+            buffer.append_with_cursor(blocks, def_cache, keep, cursor);
         });
     }
 
@@ -751,7 +670,7 @@ fn walk_levels_loop<Repetition: LevelSource, Definition: LevelSource>(
 ) -> Result<WalkProgress, RleError> {
     let repetition_level_max = leaf.slot.depth;
     let mut blocks = LevelBlocks::default();
-    let mut masks = BlockMasks::new(repetition_level_max);
+    let mut def_cache = ByteMaskCache::new();
     let mut progress = WalkProgress {
         entry_count: 0,
         row_start_count: 0,
@@ -791,10 +710,12 @@ fn walk_levels_loop<Repetition: LevelSource, Definition: LevelSource>(
             leaf.definition_level_max,
             &mut blocks,
         )?;
-        masks.reset(block_count);
+        def_cache.reset();
 
-        let row_starts = masks.starts(&blocks, 0);
-        let leaf_slots = masks.slots(&blocks, leaf.slot);
+        let row_starts = blocks.starts(0);
+        // `leaf.slot.depth == repetition_level_max`, so every entry starts a leaf slot
+        // whenever its definition level reaches `leaf.slot.definition_level`.
+        let leaf_slots = blocks.def_ge(leaf.slot.definition_level, &mut def_cache);
         let mut cut = Cut::new(block_count);
         let row_room = budget.row_start_count - progress.row_start_count;
         if row_room < cut.entry_count() {
@@ -820,12 +741,12 @@ fn walk_levels_loop<Repetition: LevelSource, Definition: LevelSource>(
             // A caller attaches a buffer per ancestor of one leaf, a handful, never
             // `u32::MAX`; the index only names a buffer in a stop.
             let index = u32::try_from(index).unwrap_or(u32::MAX);
-            buffer.limit_cut(&blocks, &mut masks, &mut cut, index);
+            buffer.limit_cut(&blocks, &mut def_cache, &mut cut, index);
         }
 
         let keep = below(cut.entry_count());
         let kept_leaf_slots = leaf_slots & keep;
-        let valid_leaf = masks.def_ge(&blocks, leaf.definition_level_max);
+        let valid_leaf = blocks.def_ge(leaf.definition_level_max, &mut def_cache);
         cursors.append_block(
             leaf_validity,
             ValidityMasks {
@@ -834,7 +755,7 @@ fn walk_levels_loop<Repetition: LevelSource, Definition: LevelSource>(
             },
             buffers,
             &blocks,
-            &mut masks,
+            &mut def_cache,
             keep,
         );
         progress.entry_count += cut.entry_count();

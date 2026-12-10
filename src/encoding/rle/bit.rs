@@ -213,7 +213,7 @@ impl BitRleDecoder {
 
     /// Loads `take` (`1..=64`) bits from the current bit-packed run into the low `take`
     /// bits of a `u64` (higher bits are zero) and advances `(pos, bit_offset)`.
-    #[inline]
+    #[inline(always)]
     fn take_bit_packed_word(&mut self, input: &[u8], take: u32) -> Result<u64, RleError> {
         debug_assert!(take > 0 && take <= 64);
         let bit_offset = u32::from(self.bit_offset);
@@ -241,6 +241,7 @@ impl BitRleDecoder {
 
     /// Accumulates `count` (`1..=64`) 1-bit values across multiple runs directly into a
     /// `u64`, without constructing a [`BitCursor`].
+    #[inline(never)]
     fn decode_word_multi_run(&mut self, input: &[u8], count: u32) -> Result<u64, RleError> {
         let mut word = 0_u64;
         let mut filled = 0_u32;

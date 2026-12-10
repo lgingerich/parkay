@@ -262,6 +262,33 @@ impl Default for LevelBlock {
     }
 }
 
+/// Number of thresholds (`1..=8`) cached for [`LevelForm::Bytes`] blocks.
+const BYTE_MASK_CACHE_LEN: usize = 8;
+
+/// Stack cache for [`LevelForm::Bytes`] threshold masks within a single 64-entry block.
+///
+/// Only touched inside the out-of-line [`LevelBlock::ge_mask_bytes_cached`] path so
+/// 1-bit, 2-bit, and repeated blocks pay zero cache overhead or register pressure.
+pub(in super::super) struct ByteMaskCache {
+    valid: u8,
+    masks: [u64; BYTE_MASK_CACHE_LEN],
+}
+
+impl ByteMaskCache {
+    #[inline]
+    pub(in super::super) const fn new() -> Self {
+        Self {
+            valid: 0,
+            masks: [0; BYTE_MASK_CACHE_LEN],
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn reset(&mut self) {
+        self.valid = 0;
+    }
+}
+
 impl LevelBlock {
     /// Entries in the block (`0..=64`).
     pub(in super::super) const fn count(&self) -> u32 {
@@ -300,10 +327,59 @@ impl LevelBlock {
         }
     }
 
-    /// Threshold mask for 3..=8-bit unpacked byte blocks.
-    #[inline]
+    /// Bit `i` set when entry `i`'s level is `>= threshold`; bits at and above
+    /// [`Self::count`] are zero. Caches results in `cache` only for [`LevelForm::Bytes`].
+    #[inline(always)]
+    pub(in super::super) fn ge_mask_cached(&self, threshold: u8, cache: &mut ByteMaskCache) -> u64 {
+        if threshold == 0 {
+            return below(self.count);
+        }
+        match self.form {
+            LevelForm::Repeated(level) => {
+                if level >= threshold {
+                    below(self.count)
+                } else {
+                    0
+                }
+            }
+            LevelForm::Bits1(bits) => {
+                if threshold == 1 {
+                    bits
+                } else {
+                    0
+                }
+            }
+            LevelForm::BitPlanes2 { bit0, bit1 } => match threshold {
+                1 => bit0 | bit1,
+                2 => bit1,
+                3 => bit0 & bit1,
+                _ => 0,
+            },
+            LevelForm::Bytes => self.ge_mask_bytes_cached(threshold, cache),
+        }
+    }
+
+    /// Out-of-line threshold mask for 3..=8-bit unpacked byte blocks.
+    #[inline(never)]
     fn ge_mask_bytes(&self, threshold: u8) -> u64 {
         bytes_ge_mask_64(&self.bytes, threshold) & below(self.count)
+    }
+
+    /// Out-of-line threshold mask for 3..=8-bit unpacked byte blocks, caching thresholds
+    /// `1..=8` so deep schemas compute each NEON comparison at most once per block.
+    #[inline(never)]
+    fn ge_mask_bytes_cached(&self, threshold: u8, cache: &mut ByteMaskCache) -> u64 {
+        let index = usize::from(threshold - 1);
+        if index < BYTE_MASK_CACHE_LEN {
+            let bit = 1_u8 << index;
+            if cache.valid & bit == 0 {
+                cache.masks[index] = bytes_ge_mask_64(&self.bytes, threshold) & below(self.count);
+                cache.valid |= bit;
+            }
+            cache.masks[index]
+        } else {
+            bytes_ge_mask_64(&self.bytes, threshold) & below(self.count)
+        }
     }
 
     /// Empties the block for the next fill.

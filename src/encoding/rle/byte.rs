@@ -133,8 +133,8 @@ impl ByteRleDecoder {
         self.lane == 0 && matches!(self.kind, RunKind::BitPacked) && self.run_remaining > 0
     }
 
-    /// Remaining lanes (`1..=7`) to finish the current 8-symbol bit-packed group, or `0`
-    /// when already group-aligned (or not in a bit-packed run).
+    /// Remaining lanes (`1..=7`) to finish the current 8-symbol bit-packed group when at
+    /// least one full 64-entry block remains in the run afterward, or `0` otherwise.
     #[inline]
     #[must_use]
     pub(crate) const fn bit_packed_align_hint(&self) -> u32 {
@@ -143,10 +143,10 @@ impl ByteRleDecoder {
         }
         if matches!(self.kind, RunKind::BitPacked) && self.run_remaining > 0 {
             let lanes_left = (8 - self.lane) as u32;
-            if lanes_left < self.run_remaining {
+            if self.run_remaining >= lanes_left + 64 {
                 lanes_left
             } else {
-                self.run_remaining
+                0
             }
         } else {
             0
@@ -408,14 +408,40 @@ mod tests {
         assert_eq!(decoder.bit_packed_align_hint(), 0);
         decoder.walk_runs(&stream, 3, &mut collect).unwrap();
         assert_eq!(decoder.lane, 3);
-        assert_eq!(decoder.bit_packed_align_hint(), 5);
+        // Short bit-packed run (< 64 remaining after aligning): do not chop into a tiny block.
+        assert_eq!(decoder.bit_packed_align_hint(), 0);
         decoder.walk_runs(&stream, 2, &mut collect).unwrap();
         assert_eq!(decoder.lane, 5);
-        assert_eq!(decoder.bit_packed_align_hint(), 3);
+        assert_eq!(decoder.bit_packed_align_hint(), 0);
         decoder.walk_runs(&stream, 3, &mut collect).unwrap();
         assert_eq!(decoder.lane, 0);
         assert_eq!(decoder.bit_packed_align_hint(), 0);
         decoder.walk_runs(&stream, 4, &mut collect).unwrap();
         assert_eq!(out, [0, 1, 2, 3, 4, 5, 6, 7, 5, 5, 5, 5]);
+
+        // Long bit-packed run (10 groups = 80 symbols): aligns to the group boundary once
+        // mid-group while at least one full 64-entry block remains afterward.
+        let mut long_stream = vec![(10 << 1) | 1];
+        for _ in 0..10 {
+            long_stream.extend_from_slice(&packed_bytes[..3]);
+        }
+        let mut long_decoder = ByteRleDecoder::new(3);
+        let mut ignore = |_: ByteRun<'_>| Ok(());
+        assert_eq!(long_decoder.bit_packed_align_hint(), 0);
+        long_decoder
+            .walk_runs(&long_stream, 3, &mut ignore)
+            .unwrap();
+        assert_eq!(long_decoder.lane, 3);
+        assert_eq!(long_decoder.bit_packed_align_hint(), 5);
+        long_decoder
+            .walk_runs(&long_stream, 2, &mut ignore)
+            .unwrap();
+        assert_eq!(long_decoder.lane, 5);
+        assert_eq!(long_decoder.bit_packed_align_hint(), 3);
+        long_decoder
+            .walk_runs(&long_stream, 3, &mut ignore)
+            .unwrap();
+        assert_eq!(long_decoder.lane, 0);
+        assert_eq!(long_decoder.bit_packed_align_hint(), 0);
     }
 }
