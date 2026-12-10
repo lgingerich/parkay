@@ -67,6 +67,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "pruning_wire"
+path = "fuzz_targets/pruning_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "column_selected_filter_diff"
+path = "fuzz_targets/column_selected_filter_diff.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 unsafe_code = "deny"
 dead_code = "warn"
