@@ -18,4 +18,5 @@ mod matrix;
 mod nested_structs;
 mod nullable;
 mod required;
+mod selection;
 mod support;

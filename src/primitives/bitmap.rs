@@ -39,7 +39,7 @@ pub(crate) struct BitMaskSlice<'a> {
 
 /// Bits of the word [`bits_at`] returns that always hold the slice's bits: a load of 8
 /// bytes shifted down by at most 7 bits.
-pub(super) const BITS_AT_WINDOW: usize = 56;
+pub(crate) const BITS_AT_WINDOW: usize = 56;
 
 /// The bits of `bytes` from bit `bit` onward, in the low bits of a word. The low
 /// [`BITS_AT_WINDOW`] are `bytes`'s, read as `0` past its end, so a borrowed slice needs
@@ -47,7 +47,7 @@ pub(super) const BITS_AT_WINDOW: usize = 56;
 ///
 /// `bit >> 3` must be at most `bytes.len()`.
 #[inline]
-pub(super) fn bits_at(bytes: &[u8], bit: usize) -> u64 {
+pub(crate) fn bits_at(bytes: &[u8], bit: usize) -> u64 {
     let rest = &bytes[bit >> 3..];
     let word = match rest.first_chunk::<8>() {
         Some(word) => u64::from_le_bytes(*word),
@@ -817,13 +817,6 @@ pub(crate) fn next_bit_run(bitmap: &[u8], bit_offset: u32, bit_count: u32) -> (b
 ///
 /// Panics if `src` or `mask` does not hold `bit_count` bits from its offset, or if `dst`
 /// does not hold `selected_count` bits from `dst_offset`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by selection-aware page decoding in subsequent increments"
-    )
-)]
 pub(crate) fn compact_bits(
     src: &[u8],
     src_offset: u32,

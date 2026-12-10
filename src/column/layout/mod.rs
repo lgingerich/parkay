@@ -16,6 +16,7 @@
 
 pub(super) mod blocks;
 pub(super) mod byte_array;
+pub(super) mod compact;
 pub(super) mod convert;
 pub(super) mod dictionary;
 

@@ -1,0 +1,505 @@
+//! Zero-allocation compaction kernels for selection-aware column reads.
+//!
+//! Each kernel compacts rows selected by an LSB-first bitmask (`1` = keep, `0` = drop)
+//! from a dense staging block into the caller's Arrow-layout output buffers.
+
+use crate::primitives::{BITS_AT_WINDOW, bits_at, compact_bits, count_ones_bits};
+
+/// Reads the `index`-th 32-bit little-endian unsigned offset from `offsets`.
+#[inline]
+fn read_offset(offsets: &[u8], index: usize) -> usize {
+    let base = index * 4;
+    let bytes = [
+        offsets[base],
+        offsets[base + 1],
+        offsets[base + 2],
+        offsets[base + 3],
+    ];
+    u32::from_le_bytes(bytes) as usize
+}
+
+/// Writes `offset` as a 32-bit little-endian integer into slot `index` of `offsets`.
+#[inline]
+fn write_offset(offsets: &mut [u8], index: usize, offset: u32) {
+    let base = index * 4;
+    offsets[base..base + 4].copy_from_slice(&offset.to_le_bytes());
+}
+
+/// Compacts `WIDTH`-byte fixed-width rows from `src` selected by
+/// `mask[mask_offset .. mask_offset + row_count]` into `dst`, returning the number of
+/// selected rows written.
+///
+/// # Panics
+///
+/// Panics if `src.len() < row_count * WIDTH`, `mask` does not hold
+/// `mask_offset + row_count` bits, or `dst` cannot hold all selected rows.
+pub(crate) fn compact_fixed<const WIDTH: usize>(
+    src: &[u8],
+    mask: &[u8],
+    mask_offset: u32,
+    row_count: u32,
+    dst: &mut [u8],
+) -> u32 {
+    if row_count == 0 {
+        return 0;
+    }
+    let count = row_count as usize;
+    let mask_start = mask_offset as usize;
+    assert!(count * WIDTH <= src.len());
+    assert!((u64::from(mask_offset) + u64::from(row_count)).div_ceil(8) <= mask.len() as u64);
+
+    let mut written = 0_usize;
+    let mut pos = 0_usize;
+
+    // Fast path when `mask_start` is byte-aligned: stream 64-bit mask words.
+    if mask_start.is_multiple_of(8) {
+        let full_words = count >> 6;
+        let mask_byte = mask_start >> 3;
+        let (chunks, _) = mask[mask_byte..mask_byte + full_words * 8].as_chunks::<8>();
+        for chunk in chunks {
+            let mut word = u64::from_le_bytes(*chunk);
+            if word == 0 {
+                pos += 64;
+                continue;
+            }
+            if word == u64::MAX {
+                let bytes = 64 * WIDTH;
+                dst[written * WIDTH..written * WIDTH + bytes]
+                    .copy_from_slice(&src[pos * WIDTH..pos * WIDTH + bytes]);
+                written += 64;
+                pos += 64;
+                continue;
+            }
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let src_base = (pos + bit) * WIDTH;
+                let dst_base = written * WIDTH;
+                dst[dst_base..dst_base + WIDTH].copy_from_slice(&src[src_base..src_base + WIDTH]);
+                written += 1;
+            }
+            pos += 64;
+        }
+    }
+
+    // General path (any bit offset, plus `< 64`-row tail of the aligned path).
+    // Bounded: every pass advances `pos` by `1..=BITS_AT_WINDOW`.
+    while pos < count {
+        let window = (count - pos).min(BITS_AT_WINDOW);
+        let window_mask = (1_u64 << window) - 1;
+        let mut word = bits_at(mask, mask_start + pos) & window_mask;
+        if word == 0 {
+            pos += window;
+            continue;
+        }
+        if word == window_mask {
+            let bytes = window * WIDTH;
+            dst[written * WIDTH..written * WIDTH + bytes]
+                .copy_from_slice(&src[pos * WIDTH..pos * WIDTH + bytes]);
+            written += window;
+            pos += window;
+            continue;
+        }
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            let src_base = (pos + bit) * WIDTH;
+            let dst_base = written * WIDTH;
+            dst[dst_base..dst_base + WIDTH].copy_from_slice(&src[src_base..src_base + WIDTH]);
+            written += 1;
+        }
+        pos += window;
+    }
+
+    u32::try_from(written).unwrap_or(u32::MAX)
+}
+
+/// Compacts `width`-byte fixed-width rows from `src` selected by
+/// `mask[mask_offset .. mask_offset + row_count]` into `dst`, for arbitrary runtime
+/// `FIXED_LEN_BYTE_ARRAY` widths. Returns the number of selected rows written.
+///
+/// # Panics
+///
+/// Panics if `width == 0`, `src.len() < row_count * width`, `mask` does not hold
+/// `mask_offset + row_count` bits, or `dst` cannot hold all selected rows.
+pub(crate) fn compact_fixed_runtime(
+    src: &[u8],
+    width: usize,
+    mask: &[u8],
+    mask_offset: u32,
+    row_count: u32,
+    dst: &mut [u8],
+) -> u32 {
+    if row_count == 0 {
+        return 0;
+    }
+    assert!(width > 0);
+    let count = row_count as usize;
+    let mask_start = mask_offset as usize;
+    assert!(count.checked_mul(width).is_some_and(|n| n <= src.len()));
+    assert!((u64::from(mask_offset) + u64::from(row_count)).div_ceil(8) <= mask.len() as u64);
+
+    let mut written = 0_usize;
+    let mut pos = 0_usize;
+
+    // Bounded: every pass advances `pos` by `1..=BITS_AT_WINDOW`.
+    while pos < count {
+        let window = (count - pos).min(BITS_AT_WINDOW);
+        let window_mask = (1_u64 << window) - 1;
+        let mut word = bits_at(mask, mask_start + pos) & window_mask;
+        if word == 0 {
+            pos += window;
+            continue;
+        }
+        if word == window_mask {
+            let bytes = window * width;
+            dst[written * width..written * width + bytes]
+                .copy_from_slice(&src[pos * width..pos * width + bytes]);
+            written += window;
+            pos += window;
+            continue;
+        }
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            let src_base = (pos + bit) * width;
+            let dst_base = written * width;
+            dst[dst_base..dst_base + width].copy_from_slice(&src[src_base..src_base + width]);
+            written += 1;
+        }
+        pos += window;
+    }
+
+    u32::try_from(written).unwrap_or(u32::MAX)
+}
+
+/// Dispatches fixed-width compaction to a specialized const-generic kernel for common
+/// widths (`1, 2, 4, 8, 16, 32`) and falls back to [`compact_fixed_runtime`] for other
+/// `FIXED_LEN_BYTE_ARRAY` widths.
+#[inline]
+pub(crate) fn compact_fixed_bytes(
+    src: &[u8],
+    width: u32,
+    mask: &[u8],
+    mask_offset: u32,
+    row_count: u32,
+    dst: &mut [u8],
+) -> u32 {
+    match width {
+        1 => compact_fixed::<1>(src, mask, mask_offset, row_count, dst),
+        2 => compact_fixed::<2>(src, mask, mask_offset, row_count, dst),
+        4 => compact_fixed::<4>(src, mask, mask_offset, row_count, dst),
+        8 => compact_fixed::<8>(src, mask, mask_offset, row_count, dst),
+        16 => compact_fixed::<16>(src, mask, mask_offset, row_count, dst),
+        32 => compact_fixed::<32>(src, mask, mask_offset, row_count, dst),
+        other => compact_fixed_runtime(src, other as usize, mask, mask_offset, row_count, dst),
+    }
+}
+
+/// Compacts `BOOLEAN` value bits from `src[src_offset .. src_offset + row_count]`
+/// selected by `mask[mask_offset .. mask_offset + row_count]` into `dst` at `dst_offset`,
+/// returning the number of selected rows written.
+#[inline]
+pub(crate) fn compact_booleans(
+    src: &[u8],
+    src_offset: u32,
+    mask: &[u8],
+    mask_offset: u32,
+    row_count: u32,
+    dst: &mut [u8],
+    dst_offset: u32,
+) -> u32 {
+    compact_bits(
+        src,
+        src_offset,
+        mask,
+        mask_offset,
+        row_count,
+        dst,
+        dst_offset,
+    )
+}
+
+/// Compacts leaf or ancestor validity bits from `src[src_offset .. src_offset + row_count]`
+/// selected by `mask[mask_offset .. mask_offset + row_count]` into `dst` at `dst_offset`.
+///
+/// Returns `(rows_written, null_count)` where `null_count` is the exact number of `0`
+/// bits among the compacted rows.
+#[inline]
+pub(crate) fn compact_validity(
+    src: &[u8],
+    src_offset: u32,
+    mask: &[u8],
+    mask_offset: u32,
+    row_count: u32,
+    dst: &mut [u8],
+    dst_offset: u32,
+) -> (u32, u32) {
+    let written = compact_bits(
+        src,
+        src_offset,
+        mask,
+        mask_offset,
+        row_count,
+        dst,
+        dst_offset,
+    );
+    if written == 0 {
+        return (0, 0);
+    }
+    let valid = count_ones_bits(dst, dst_offset as usize, written as usize);
+    (written, written - valid)
+}
+
+/// Compacts variable-width (`BYTE_ARRAY`) rows from staged `(src_values, src_offsets)`
+/// selected by `mask[mask_offset .. mask_offset + row_count]` into
+/// `(dst_values, dst_offsets)`.
+///
+/// `src_offsets` holds `(row_count + 1)` 32-bit little-endian offsets starting at `0`.
+/// `dst_offsets` holds the ending offsets for the selected rows (4 bytes per selected
+/// row; the caller's leading offset `dst_base_offset` sits immediately before
+/// `dst_offsets`).
+///
+/// Returns `Some((rows_written, bytes_written))`, or `None` if `dst_values` or
+/// `dst_offsets` does not have room or 32-bit offsets would exceed `i32::MAX`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "slice-based compaction kernel mirroring source and destination Arrow buffers"
+)]
+pub(crate) fn compact_byte_array(
+    src_values: &[u8],
+    src_offsets: &[u8],
+    mask: &[u8],
+    mask_offset: u32,
+    row_count: u32,
+    dst_values: &mut [u8],
+    dst_offsets: &mut [u8],
+    dst_base_offset: u32,
+) -> Option<(u32, usize)> {
+    if row_count == 0 {
+        return Some((0, 0));
+    }
+    let count = row_count as usize;
+    let mask_start = mask_offset as usize;
+    assert!((count + 1) * 4 <= src_offsets.len());
+    assert!((u64::from(mask_offset) + u64::from(row_count)).div_ceil(8) <= mask.len() as u64);
+
+    let offset_max = u64::from(i32::MAX.cast_unsigned());
+    let mut written = 0_usize;
+    let mut dst_pos = 0_usize;
+    let mut pos = 0_usize;
+
+    // Bounded: every pass advances `pos` by `1..=BITS_AT_WINDOW`.
+    while pos < count {
+        let window = (count - pos).min(BITS_AT_WINDOW);
+        let window_mask = (1_u64 << window) - 1;
+        let mut word = bits_at(mask, mask_start + pos) & window_mask;
+        if word == 0 {
+            pos += window;
+            continue;
+        }
+        if word == window_mask {
+            let start = read_offset(src_offsets, pos);
+            let end = read_offset(src_offsets, pos + window);
+            let run_bytes = end.checked_sub(start)?;
+            if dst_pos.checked_add(run_bytes)? > dst_values.len()
+                || (written + window) * 4 > dst_offsets.len()
+            {
+                return None;
+            }
+            let new_end_offset = u64::from(dst_base_offset) + (dst_pos + run_bytes) as u64;
+            if new_end_offset > offset_max {
+                return None;
+            }
+            dst_values[dst_pos..dst_pos + run_bytes].copy_from_slice(&src_values[start..end]);
+            let base = u64::from(dst_base_offset) + dst_pos as u64;
+            for i in 0..window {
+                let row_end = read_offset(src_offsets, pos + i + 1);
+                let shifted = base + (row_end - start) as u64;
+                write_offset(dst_offsets, written + i, shifted as u32);
+            }
+            dst_pos += run_bytes;
+            written += window;
+            pos += window;
+            continue;
+        }
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            let row = pos + bit;
+            let start = read_offset(src_offsets, row);
+            let end = read_offset(src_offsets, row + 1);
+            let len = end.checked_sub(start)?;
+            if dst_pos.checked_add(len)? > dst_values.len() || (written + 1) * 4 > dst_offsets.len()
+            {
+                return None;
+            }
+            let new_end_offset = u64::from(dst_base_offset) + (dst_pos + len) as u64;
+            if new_end_offset > offset_max {
+                return None;
+            }
+            if len > 0 {
+                dst_values[dst_pos..dst_pos + len].copy_from_slice(&src_values[start..end]);
+            }
+            dst_pos += len;
+            write_offset(dst_offsets, written, new_end_offset as u32);
+            written += 1;
+        }
+        pos += window;
+    }
+
+    Some((u32::try_from(written).unwrap_or(u32::MAX), dst_pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bit_at(bytes: &[u8], index: usize) -> bool {
+        (bytes[index >> 3] >> (index & 7)) & 1 != 0
+    }
+
+    #[test]
+    fn compact_fixed_all_widths_and_alignments() {
+        let mask: Vec<u8> = (0_u8..40)
+            .map(|i| i.wrapping_mul(73).wrapping_add(19))
+            .collect();
+        for width in [1_u32, 2, 3, 4, 5, 8, 12, 16, 20, 32] {
+            let w = width as usize;
+            for mask_offset in [0_u32, 1, 5, 7, 8, 13] {
+                for row_count in [0_u32, 1, 7, 8, 63, 64, 65, 130, 256] {
+                    let src: Vec<u8> = (0..row_count as usize * w)
+                        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+                        .collect();
+                    let mut expected = Vec::new();
+                    let mut expected_rows = 0_u32;
+                    for r in 0..row_count as usize {
+                        if bit_at(&mask, mask_offset as usize + r) {
+                            expected.extend_from_slice(&src[r * w..(r + 1) * w]);
+                            expected_rows += 1;
+                        }
+                    }
+                    let mut dst = vec![0xAA_u8; expected.len()];
+                    let written =
+                        compact_fixed_bytes(&src, width, &mask, mask_offset, row_count, &mut dst);
+                    assert_eq!(
+                        written, expected_rows,
+                        "w={width} off={mask_offset} n={row_count}"
+                    );
+                    assert_eq!(dst, expected, "w={width} off={mask_offset} n={row_count}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_validity_counts_nulls_and_preserves_prefix() {
+        let src = [0b1011_0100_u8, 0b0110_1011, 0b1111_0000];
+        let mask = [0b0101_1101_u8, 0b1100_1010, 0b0011_1100];
+        for src_off in [0_u32, 3] {
+            for mask_off in [0_u32, 5] {
+                for dst_off in [0_u32, 1, 7, 11] {
+                    let row_count = 16_u32;
+                    let mut dst = vec![0x5A_u8; 8];
+                    let before = dst.clone();
+                    let (written, nulls) = compact_validity(
+                        &src, src_off, &mask, mask_off, row_count, &mut dst, dst_off,
+                    );
+                    let mut exp_bits = Vec::new();
+                    for r in 0..row_count as usize {
+                        if bit_at(&mask, mask_off as usize + r) {
+                            exp_bits.push(bit_at(&src, src_off as usize + r));
+                        }
+                    }
+                    assert_eq!(written as usize, exp_bits.len());
+                    assert_eq!(nulls as usize, exp_bits.iter().filter(|&&v| !v).count());
+                    for i in 0..dst_off as usize {
+                        assert_eq!(bit_at(&dst, i), bit_at(&before, i));
+                    }
+                    for (i, &exp) in exp_bits.iter().enumerate() {
+                        assert_eq!(bit_at(&dst, dst_off as usize + i), exp);
+                    }
+                    if written > 0 {
+                        let end = dst_off as usize + written as usize;
+                        for i in end..end.div_ceil(8) * 8 {
+                            assert!(!bit_at(&dst, i), "trailing bit {i} must be 0");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_byte_array_handles_runs_empty_strings_and_room_checks() {
+        let strings: [&[u8]; 70] = std::array::from_fn(|i| match i % 5 {
+            0 => b"".as_slice(),
+            1 => b"a".as_slice(),
+            2 => b"hello".as_slice(),
+            3 => b"parkay-selection".as_slice(),
+            _ => b"xy".as_slice(),
+        });
+        let mut src_values = Vec::new();
+        let mut src_offsets = Vec::new();
+        src_offsets.extend_from_slice(&0_u32.to_le_bytes());
+        for s in strings {
+            src_values.extend_from_slice(s);
+            src_offsets.extend_from_slice(&u32::try_from(src_values.len()).unwrap().to_le_bytes());
+        }
+
+        // Mix of all-1s (first 60 bits) and alternating bits.
+        let mut mask = vec![0xFF_u8; 10];
+        mask[7] = 0b1010_1111;
+        mask[8] = 0b0101_0101;
+
+        for mask_offset in [0_u32, 3, 7] {
+            let mut exp_values = Vec::new();
+            let mut exp_offsets = Vec::new();
+            let base_offset = 100_u32;
+            for (i, s) in strings.iter().enumerate() {
+                if bit_at(&mask, mask_offset as usize + i) {
+                    exp_values.extend_from_slice(s);
+                    let off = base_offset + u32::try_from(exp_values.len()).unwrap();
+                    exp_offsets.extend_from_slice(&off.to_le_bytes());
+                }
+            }
+            let exp_rows = u32::try_from(exp_offsets.len() / 4).unwrap();
+            let mut dst_values = vec![0_u8; exp_values.len()];
+            let mut dst_offsets = vec![0_u8; exp_offsets.len()];
+            let (rows, bytes) = compact_byte_array(
+                &src_values,
+                &src_offsets,
+                &mask,
+                mask_offset,
+                70,
+                &mut dst_values,
+                &mut dst_offsets,
+                base_offset,
+            )
+            .unwrap();
+            assert_eq!(rows, exp_rows);
+            assert_eq!(bytes, exp_values.len());
+            assert_eq!(dst_values, exp_values);
+            assert_eq!(dst_offsets, exp_offsets);
+
+            // Insufficient dst_values room returns None.
+            if !exp_values.is_empty() {
+                let mut short_values = vec![0_u8; exp_values.len() - 1];
+                let mut dst_offsets2 = vec![0_u8; exp_offsets.len()];
+                assert_eq!(
+                    compact_byte_array(
+                        &src_values,
+                        &src_offsets,
+                        &mask,
+                        mask_offset,
+                        70,
+                        &mut short_values,
+                        &mut dst_offsets2,
+                        base_offset,
+                    ),
+                    None
+                );
+            }
+        }
+    }
+}

@@ -476,6 +476,55 @@ impl Progress {
     }
 }
 
+/// How far one [`ColumnReader::read_selected`](super::ColumnReader::read_selected) call
+/// got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionProgress {
+    pub(super) rows_consumed: u32,
+    pub(super) rows_written: u32,
+    pub(super) null_count: u32,
+    pub(super) stopped: Option<Stopped>,
+}
+
+impl SelectionProgress {
+    /// Progress of a selection read that stopped before consuming or writing any row.
+    pub(super) const fn stopped_at(stopped: Option<Stopped>) -> Self {
+        Self {
+            rows_consumed: 0,
+            rows_written: 0,
+            null_count: 0,
+            stopped,
+        }
+    }
+
+    /// Rows of the [`RowSelection`](super::RowSelection) processed (both selected and
+    /// skipped) before returning. Resume with
+    /// `selection.slice(progress.rows_consumed(), remaining)`.
+    #[must_use]
+    pub const fn rows_consumed(&self) -> u32 {
+        self.rows_consumed
+    }
+
+    /// Selected rows written into [`ColumnOutput`].
+    #[must_use]
+    pub const fn rows_written(&self) -> u32 {
+        self.rows_written
+    }
+
+    /// Null leaf slots written into [`ColumnOutput`].
+    #[must_use]
+    pub const fn null_count(&self) -> u32 {
+        self.null_count
+    }
+
+    /// Why the call stopped early, or `None` when all rows in the selection were
+    /// processed.
+    #[must_use]
+    pub const fn stopped(&self) -> Option<Stopped> {
+        self.stopped
+    }
+}
+
 /// Which caller buffer ran out of space on [`Stopped::OutputFull`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputBuffer {

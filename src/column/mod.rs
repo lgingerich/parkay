@@ -44,7 +44,7 @@ pub use chunk::{Chunk, ValuesLayout};
 pub use options::ReadOptions;
 pub use output::{
     AncestorOutput, AncestorState, ChunkBytes, ColumnOutput, OutputBuffer, OutputState, Progress,
-    Stopped,
+    SelectionProgress, Stopped,
 };
 pub use reader::ColumnReader;
 pub use selection::{RowSelection, RowSelectionMut};

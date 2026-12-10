@@ -106,13 +106,6 @@ impl<'a> RowSelection<'a> {
     }
 
     /// Counts selected rows and contiguous selected runs in `offset..offset + count`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by selection-aware page decoding in subsequent increments"
-        )
-    )]
     pub(super) fn stats(&self, offset: u32, count: u32) -> SelectionStats {
         debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
         selection_stats(self.bytes, self.bit_offset + offset, count)
@@ -120,13 +113,6 @@ impl<'a> RowSelection<'a> {
 
     /// Returns `(is_selected, run_len)` for the maximal contiguous run starting at
     /// `offset` within `count` rows.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by selection-aware page decoding in subsequent increments"
-        )
-    )]
     pub(super) fn next_run(&self, offset: u32, count: u32) -> (bool, u32) {
         debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
         next_bit_run(self.bytes, self.bit_offset + offset, count)
@@ -225,13 +211,6 @@ impl<'a> RowSelectionMut<'a> {
 
 /// Per-page decoding strategy chosen from a page's [`SelectionStats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by selection-aware page decoding in subsequent increments"
-    )
-)]
 pub(super) enum PageStrategy {
     /// No rows in the page are selected; skip the page without decompressing or decoding.
     SkipAll,
@@ -259,13 +238,6 @@ pub(super) enum PageStrategy {
 ///   - Otherwise (sparse pages or long contiguous runs), [`PageStrategy::SkipRuns`]
 ///     skips unselected runs directly.
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by selection-aware page decoding in subsequent increments"
-    )
-)]
 pub(super) fn choose_page_strategy(
     stats: SelectionStats,
     page_row_count: u32,

@@ -4,6 +4,9 @@
 use std::ops::Range;
 
 use super::chunk::{ChunkPlan, ValuesLayout};
+use super::layout::compact::{
+    compact_booleans, compact_byte_array, compact_fixed_bytes, compact_validity,
+};
 use super::layout::{Step, ValuesTarget};
 use super::levels::{LevelsTarget, PageLevels};
 use super::output::{AncestorKind, AncestorOutput, ColumnOutput, OutputBuffer, Progress, Stopped};
@@ -199,12 +202,169 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         })
     }
 
+    /// Validates `output` for a non-repeated selection read with `selected_count` selected
+    /// rows, reserving up to the caller's available buffer room.
+    ///
+    /// Returns `(batch, limiting_buffer)`. When `limiting_buffer` is `Some(buffer)`, the
+    /// caller's `output` can hold fewer than `selected_count` rows and the selection loop
+    /// will stop with [`Stopped::OutputFull`] for `buffer` once `batch.slots_left() == 0`.
+    pub(super) fn reserve_selected(
+        output: &'a mut ColumnOutput<'_, 'b>,
+        plan: ChunkPlan,
+        selected_count: u32,
+    ) -> Result<(Self, Option<OutputBuffer>), ReadError> {
+        debug_assert!(!plan.repeated());
+        let rows_end = u64::from(output.row_count) + u64::from(selected_count);
+        if rows_end > u64::from(u32::MAX) {
+            return Err(ReadError::RowsBeyondLimit { rows: rows_end });
+        }
+        // Validate required buffers, ancestors, and already-written row bounds up front.
+        let _ = BatchTarget::reserve(output, plan, 0)?;
+        let (room, buffer) = non_repeated_slot_room(output, plan);
+        let reserve_rows = selected_count.min(room);
+        let limiting = (room < selected_count).then_some(buffer);
+        let batch = Self::reserve(output, plan, reserve_rows)?;
+        Ok((batch, limiting))
+    }
+
     /// Reserved slots not yet filled in this call (for non-repeated columns, where slots
     /// equal rows).
     #[inline]
     pub(super) const fn slots_left(&self) -> u32 {
         debug_assert!(!self.repeated);
         self.row_count_reserved - self.slots_written
+    }
+
+    /// Slots written so far in this call.
+    #[inline]
+    pub(super) const fn slots_written(&self) -> u32 {
+        self.slots_written
+    }
+
+    /// Remaining byte room in the `values` buffer for a variable-width (`BYTE_ARRAY`)
+    /// column, or `0` for fixed-width and bitmap columns.
+    #[inline]
+    pub(super) const fn variable_values_room(&self) -> usize {
+        match &self.values {
+            BatchValues::Variable {
+                values,
+                size_written,
+                ..
+            } => values.len() - *size_written,
+            BatchValues::Fixed { .. } | BatchValues::Bitmap { .. } => 0,
+        }
+    }
+
+    /// Attached ancestors of this batch.
+    #[inline]
+    pub(super) const fn ancestors(&self) -> &[AncestorOutput<'b>] {
+        self.ancestors
+    }
+
+    /// Compacts `staged_rows` rows decoded into staging buffers into `self` according to
+    /// `mask[mask_offset .. mask_offset + staged_rows]`.
+    ///
+    /// The caller guarantees that every selected row in `0..staged_rows` fits in `self`'s
+    /// reserved slots and variable-width values room.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal block compaction passing staged values, offsets, validity, ancestors, and mask"
+    )]
+    pub(super) fn compact_block(
+        &mut self,
+        src_values: &[u8],
+        src_offsets: &[u8],
+        src_validity: &[u8],
+        src_ancestors: &[u8],
+        ancestor_stride: usize,
+        mask: &[u8],
+        mask_offset: u32,
+        staged_rows: u32,
+    ) {
+        debug_assert!(!self.repeated);
+        let bit_offset = *self.slot_count + self.slots_written;
+        let written = match &mut self.values {
+            BatchValues::Fixed { values, value_size } => {
+                let dst_start = self.slots_written as usize * *value_size as usize;
+                compact_fixed_bytes(
+                    src_values,
+                    *value_size,
+                    mask,
+                    mask_offset,
+                    staged_rows,
+                    &mut values[dst_start..],
+                )
+            }
+            BatchValues::Bitmap { values } => compact_booleans(
+                src_values,
+                0,
+                mask,
+                mask_offset,
+                staged_rows,
+                values,
+                bit_offset,
+            ),
+            BatchValues::Variable {
+                values,
+                base_offset,
+                size_written,
+                offsets,
+            } => {
+                let dst_off_start = (bit_offset as usize + 1) * 4;
+                let cur_offset = *base_offset + *size_written as u32;
+                let compacted = compact_byte_array(
+                    src_values,
+                    src_offsets,
+                    mask,
+                    mask_offset,
+                    staged_rows,
+                    &mut values[*size_written..],
+                    &mut offsets[dst_off_start..],
+                    cur_offset,
+                );
+                debug_assert!(compacted.is_some());
+                let (rows, bytes_written) = compacted.unwrap_or((0, 0));
+                *size_written += bytes_written;
+                rows
+            }
+        };
+        debug_assert!(written <= self.slots_left());
+        if self.leaf_nullable
+            && let Some(dst_validity) = self.validity.as_deref_mut()
+        {
+            let (val_written, nulls) = compact_validity(
+                src_validity,
+                0,
+                mask,
+                mask_offset,
+                staged_rows,
+                dst_validity,
+                bit_offset,
+            );
+            debug_assert_eq!(val_written, written);
+            self.null_count_written += nulls;
+        }
+        if !self.ancestors.is_empty() {
+            debug_assert!(ancestor_stride > 0);
+            for (dst_ancestor, src_ancestor) in self
+                .ancestors
+                .iter_mut()
+                .zip(src_ancestors.chunks_exact(ancestor_stride))
+            {
+                let (anc_written, anc_nulls) = compact_validity(
+                    src_ancestor,
+                    0,
+                    mask,
+                    mask_offset,
+                    staged_rows,
+                    dst_ancestor.buffer,
+                    bit_offset,
+                );
+                debug_assert_eq!(anc_written, written);
+                dst_ancestor.state.null_count += anc_nulls;
+            }
+        }
+        self.slots_written += written;
     }
 
     /// Whole rows still owed by this call (for repeated columns).
@@ -694,6 +854,64 @@ const fn check_validity_len(validity: &[u8], slot_count: u64) -> Result<(), Read
         return Err(ReadError::ValidityTooSmall { needed, found });
     }
     Ok(())
+}
+
+/// How many additional non-repeated rows fit across `output`'s `values`, `offsets`,
+/// `validity`, and row-indexed `ancestors`, together with the tightest buffer.
+fn non_repeated_slot_room(output: &ColumnOutput<'_, '_>, plan: ChunkPlan) -> (u32, OutputBuffer) {
+    let existing = output.row_count as usize;
+    let max_extra = (u32::MAX as usize).saturating_sub(existing);
+    let values_cap = match plan.values_layout() {
+        ValuesLayout::Fixed { value_size } => (output.values.len() / value_size as usize)
+            .saturating_sub(existing)
+            .min(max_extra) as u32,
+        ValuesLayout::Bitmap => output
+            .values
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(existing)
+            .min(max_extra) as u32,
+        ValuesLayout::Variable => max_extra as u32,
+    };
+    let mut best = (values_cap, OutputBuffer::Values);
+    if matches!(plan.values_layout(), ValuesLayout::Variable)
+        && let Some(offsets) = output.offsets.as_deref()
+    {
+        let offsets_cap = (offsets.len() / 4)
+            .saturating_sub(existing.saturating_add(1))
+            .min(max_extra) as u32;
+        if offsets_cap < best.0 {
+            best = (offsets_cap, OutputBuffer::Offsets);
+        }
+    }
+    if let Some(validity) = output.validity.as_deref() {
+        let validity_cap = validity
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(existing)
+            .min(max_extra) as u32;
+        if validity_cap < best.0 {
+            best = (validity_cap, OutputBuffer::Validity);
+        }
+    }
+    for (index, ancestor) in output.ancestors.iter().enumerate() {
+        let anc_existing = existing.max(ancestor.state.slot_count as usize);
+        let anc_cap = ancestor
+            .buffer
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(anc_existing)
+            .min(max_extra) as u32;
+        if anc_cap < best.0 {
+            best = (
+                anc_cap,
+                OutputBuffer::Ancestor {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                },
+            );
+        }
+    }
+    best
 }
 
 #[cfg(test)]
