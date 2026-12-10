@@ -765,6 +765,12 @@ fn decode_dict_fixed_slots(
             let emit = FixedGather::<8>(values);
             decode_dict_emit(ctx, slot_validity, dst, row_count, &emit)
         }
+        // `INTERVAL` (12-byte `FIXED_LEN_BYTE_ARRAY`) and `INT96`: avoids the run-time
+        // width path's per-row `memcpy` call.
+        12 => {
+            let emit = FixedGather::<12>(values);
+            decode_dict_emit(ctx, slot_validity, dst, row_count, &emit)
+        }
         // UUIDs, and decimals of up to 38 digits once converted: a constant width makes
         // each row two 8-byte moves instead of a copy of a run-time length.
         // Note: 32-byte decimals (39 to 76 digits) take the run-time width, whose 32-byte

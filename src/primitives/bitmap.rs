@@ -216,61 +216,6 @@ impl BitCursor {
 }
 
 impl BitCursor {
-    /// Streams whole bytes into `dst`, returning the number of set (`1`) bits when
-    /// `COUNT_ONES` (and `0` otherwise).
-    fn push_bytes<const COUNT_ONES: bool>(&mut self, dst: &mut [u8], bytes: &[u8]) -> u32 {
-        let mut ones = 0_u32;
-        let (chunks, remainder) = bytes.as_chunks::<8>();
-        if !chunks.is_empty() {
-            let byte_count = chunks.len() * 8;
-            let (dst_words, _) =
-                dst[self.dst_byte..self.dst_byte + byte_count].as_chunks_mut::<8>();
-            if self.acc_bits == 0 {
-                for (src_word, dst_word) in chunks.iter().zip(dst_words.iter_mut()) {
-                    *dst_word = *src_word;
-                    if COUNT_ONES {
-                        ones += u64::from_le_bytes(*src_word).count_ones();
-                    }
-                }
-            } else {
-                let shift = self.acc_bits;
-                let inv_shift = 64 - shift;
-                // Each word after the first is made from two source words loaded afresh,
-                // not from a value carried from the word before, so the loop has no
-                // dependency from one pass to the next and vectorizes.
-                let first = u64::from_le_bytes(chunks[0]);
-                dst_words[0] = (self.acc | (first << shift)).to_le_bytes();
-                if COUNT_ONES {
-                    ones += first.count_ones();
-                }
-                for (pair, dst_word) in chunks.windows(2).zip(dst_words[1..].iter_mut()) {
-                    let low = u64::from_le_bytes(pair[0]);
-                    let high = u64::from_le_bytes(pair[1]);
-                    *dst_word = ((high << shift) | (low >> inv_shift)).to_le_bytes();
-                    if COUNT_ONES {
-                        ones += high.count_ones();
-                    }
-                }
-                self.acc = u64::from_le_bytes(chunks[chunks.len() - 1]) >> inv_shift;
-            }
-            self.dst_byte += byte_count;
-        }
-        // The last 0 to 7 bytes go in as one word: a short span (a bit-packed run of
-        // levels or values ends with up to 7 bytes) costs one push, not one a byte.
-        if !remainder.is_empty() {
-            let mut word = 0_u64;
-            for (index, &byte) in remainder.iter().enumerate() {
-                word |= u64::from(byte) << (index * 8);
-            }
-            // At most 7 bytes, so 56 bits.
-            self.push_word(dst, word, u32::try_from(remainder.len() * 8).unwrap_or(56));
-            if COUNT_ONES {
-                ones += word.count_ones();
-            }
-        }
-        ones
-    }
-
     /// Streams `bit_count` bits from `src[src_bit_offset..]` into `dst` and returns the
     /// number of set (`1`) bits written when `COUNT_ONES` (and `0` otherwise): validity
     /// needs the count, values do not.
@@ -318,8 +263,8 @@ impl BitCursor {
         ones
     }
 
-    /// General path of [`Self::push_bits`]: aligns `src` to a byte, streams whole words
-    /// and bytes, then the trailing bits.
+    /// General path of [`Self::push_bits`]: aligns `src` to a byte, streams 8-byte words,
+    /// then pushes the remaining `1..=63` bits in one 8-byte load.
     ///
     /// Kept out of line so [`Self::push_bits`] stays small enough to inline.
     #[inline(never)]
@@ -335,7 +280,7 @@ impl BitCursor {
         }
         let mut ones = 0_u32;
 
-        // Align `src` to a byte boundary so the bulk path streams whole bytes and words.
+        // Align `src` to a byte boundary so the bulk path streams whole 8-byte words.
         let src_sub = src_bit_offset & 7;
         if src_sub != 0 {
             let take = (8 - src_sub).min(remaining);
@@ -354,18 +299,56 @@ impl BitCursor {
 
         debug_assert_eq!(src_bit_offset & 7, 0);
         let src_byte = src_bit_offset >> 3;
-        let full_bytes = remaining >> 3;
-        if full_bytes > 0 {
-            ones += self.push_bytes::<COUNT_ONES>(dst, &src[src_byte..src_byte + full_bytes]);
+        let full_words = remaining >> 6;
+        let word_bytes = full_words * 8;
+        if full_words > 0 {
+            let (chunks, _) = src[src_byte..src_byte + word_bytes].as_chunks::<8>();
+            let (dst_words, _) =
+                dst[self.dst_byte..self.dst_byte + word_bytes].as_chunks_mut::<8>();
+            if self.acc_bits == 0 {
+                for (src_word, dst_word) in chunks.iter().zip(dst_words.iter_mut()) {
+                    *dst_word = *src_word;
+                    if COUNT_ONES {
+                        ones += u64::from_le_bytes(*src_word).count_ones();
+                    }
+                }
+            } else {
+                let shift = self.acc_bits;
+                let inv_shift = 64 - shift;
+                // Each word after the first is made from two source words loaded afresh,
+                // not from a value carried from the word before, so the loop has no
+                // dependency from one pass to the next and vectorizes on long copies
+                // (e.g., PLAIN `bool/read` across unaligned page boundaries).
+                let first = u64::from_le_bytes(chunks[0]);
+                dst_words[0] = (self.acc | (first << shift)).to_le_bytes();
+                if COUNT_ONES {
+                    ones += first.count_ones();
+                }
+                for (pair, dst_word) in chunks.windows(2).zip(dst_words[1..].iter_mut()) {
+                    let low = u64::from_le_bytes(pair[0]);
+                    let high = u64::from_le_bytes(pair[1]);
+                    *dst_word = ((high << shift) | (low >> inv_shift)).to_le_bytes();
+                    if COUNT_ONES {
+                        ones += high.count_ones();
+                    }
+                }
+                self.acc = u64::from_le_bytes(chunks[chunks.len() - 1]) >> inv_shift;
+            }
+            self.dst_byte += word_bytes;
         }
 
-        let tail_bits = remaining & 7;
-        if tail_bits != 0 {
-            let mask = (1_u8 << tail_bits) - 1;
-            let bits = src[src_byte + full_bytes] & mask;
-            self.push_word(dst, u64::from(bits), u32::try_from(tail_bits).unwrap_or(0));
+        let rem_bits = remaining & 63;
+        if rem_bits != 0 {
+            let rem_src = &src[src_byte + word_bytes..];
+            let raw = match rem_src.first_chunk::<8>() {
+                Some(chunk) => u64::from_le_bytes(*chunk),
+                None => bits_at_end(rem_src),
+            };
+            let word = raw & (u64::MAX >> (64 - rem_bits));
+            // `rem_bits` is in `1..=63`.
+            self.push_word(dst, word, u32::try_from(rem_bits).unwrap_or(0));
             if COUNT_ONES {
-                ones += bits.count_ones();
+                ones += word.count_ones();
             }
         }
         ones
@@ -1514,6 +1497,64 @@ mod tests {
             for i in (dst_off + total_bits)..(dst_len * 8) {
                 assert!(!bit_at(&dst, i), "dst_off={dst_off} tail i={i}");
             }
+        }
+    }
+
+    #[test]
+    fn bit_cursor_byte_aligned_multi_run_paths() {
+        let src: Vec<u8> = (0_u8..128)
+            .map(|i| i.wrapping_mul(97).wrapping_add(13))
+            .collect();
+        // Exercise `acc_bits` = 0, 8, 16, ..., 56 before byte-aligned 63-byte runs
+        // (matching Parquet RLE bit-packed runs), both counted and uncounted.
+        for prefix_bytes in 0_usize..8 {
+            let prefix_bits = prefix_bytes * 8;
+            let run_bits = 63 * 8;
+            let total_bits = prefix_bits + run_bits * 3;
+            let mut expected = vec![0xFF_u8; prefix_bytes];
+            expected.extend_from_slice(&src[0..63]);
+            expected.extend_from_slice(&src[1..64]);
+            expected.extend_from_slice(&src[64..127]);
+            let expected_ones: u32 = expected.iter().map(|b| b.count_ones()).sum();
+
+            let mut dst_uncounted = vec![0xA5_u8; total_bits / 8];
+            let mut cursor = BitCursor::new(&dst_uncounted, 0);
+            if prefix_bits > 0 {
+                cursor.push_repeated(
+                    &mut dst_uncounted,
+                    true,
+                    u32::try_from(prefix_bits).unwrap(),
+                );
+            }
+            assert_eq!(
+                cursor.push_bits::<false>(&mut dst_uncounted, &src, 0, run_bits),
+                0
+            );
+            assert_eq!(
+                cursor.push_bits::<false>(&mut dst_uncounted, &src, 8, run_bits),
+                0
+            );
+            assert_eq!(
+                cursor.push_bits::<false>(&mut dst_uncounted, &src, 64 * 8, run_bits),
+                0
+            );
+            cursor.finish(&mut dst_uncounted);
+            assert_eq!(dst_uncounted, expected, "uncounted prefix={prefix_bytes}");
+
+            let mut dst_counted = vec![0xA5_u8; total_bits / 8];
+            let mut counted_cursor = BitCursor::new(&dst_counted, 0);
+            let mut ones = 0_u32;
+            if prefix_bits > 0 {
+                let bits_u32 = u32::try_from(prefix_bits).unwrap();
+                counted_cursor.push_repeated(&mut dst_counted, true, bits_u32);
+                ones += bits_u32;
+            }
+            ones += counted_cursor.push_bits::<true>(&mut dst_counted, &src, 0, run_bits);
+            ones += counted_cursor.push_bits::<true>(&mut dst_counted, &src, 8, run_bits);
+            ones += counted_cursor.push_bits::<true>(&mut dst_counted, &src, 64 * 8, run_bits);
+            counted_cursor.finish(&mut dst_counted);
+            assert_eq!(dst_counted, expected, "counted prefix={prefix_bytes}");
+            assert_eq!(ones, expected_ones, "ones prefix={prefix_bytes}");
         }
     }
 
