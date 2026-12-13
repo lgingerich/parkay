@@ -756,6 +756,191 @@ fn and_bits_in_place_preserves_surrounding_bits_across_alignments() {
     }
 }
 
+fn verify_or_bits_in_place(
+    initial_dst: &[u8],
+    dst_offset: u32,
+    rhs: &[u8],
+    rhs_offset: u32,
+    bit_count: u32,
+) {
+    let mut dst = initial_dst.to_vec();
+    or_bits_in_place(
+        BitsMut {
+            bytes: &mut dst,
+            bit_offset: dst_offset as usize,
+        },
+        Bits {
+            bytes: rhs,
+            bit_offset: rhs_offset as usize,
+        },
+        bit_count,
+    );
+
+    let total_bits = dst.len() * 8;
+    let start = dst_offset as usize;
+    let end = start + bit_count as usize;
+    for i in 0..total_bits {
+        let expected = if (start..end).contains(&i) {
+            bit_at(initial_dst, i) || bit_at(rhs, rhs_offset as usize + (i - start))
+        } else {
+            bit_at(initial_dst, i)
+        };
+        assert_eq!(
+            bit_at(&dst, i),
+            expected,
+            "or bit {i} (dst_off={dst_offset}, rhs_off={rhs_offset}, count={bit_count})"
+        );
+    }
+}
+
+#[test]
+fn or_bits_in_place_preserves_surrounding_bits_across_alignments() {
+    let initial: Vec<u8> = (0_u8..32)
+        .map(|i| i.wrapping_mul(67).wrapping_add(0xA5))
+        .collect();
+    let rhs: Vec<u8> = (0_u8..32)
+        .map(|i| i.wrapping_mul(31).wrapping_add(0x3C))
+        .collect();
+
+    for dst_off in 0_u32..16 {
+        for rhs_off in [0_u32, 1, 3, 7, 8, 13] {
+            for count in [0_u32, 1, 2, 7, 8, 9, 63, 64, 65, 127, 128, 129, 175] {
+                let rhs_len = (rhs_off as usize + count as usize).div_ceil(8);
+                verify_or_bits_in_place(&initial, dst_off, &rhs[..rhs_len], rhs_off, count);
+            }
+        }
+    }
+}
+
+fn verify_not_bits_in_place(initial_dst: &[u8], dst_offset: u32, bit_count: u32) {
+    let mut dst = initial_dst.to_vec();
+    not_bits_in_place(
+        BitsMut {
+            bytes: &mut dst,
+            bit_offset: dst_offset as usize,
+        },
+        bit_count,
+    );
+
+    let total_bits = dst.len() * 8;
+    let start = dst_offset as usize;
+    let end = start + bit_count as usize;
+    for i in 0..total_bits {
+        let expected = if (start..end).contains(&i) {
+            !bit_at(initial_dst, i)
+        } else {
+            bit_at(initial_dst, i)
+        };
+        assert_eq!(
+            bit_at(&dst, i),
+            expected,
+            "not bit {i} (dst_off={dst_offset}, count={bit_count})"
+        );
+    }
+}
+
+#[test]
+fn not_bits_in_place_preserves_surrounding_bits_across_alignments() {
+    let initial: Vec<u8> = (0_u8..32)
+        .map(|i| i.wrapping_mul(83).wrapping_add(0x5A))
+        .collect();
+
+    for dst_off in 0_u32..16 {
+        for count in [0_u32, 1, 2, 7, 8, 9, 63, 64, 65, 127, 128, 129, 175] {
+            verify_not_bits_in_place(&initial, dst_off, count);
+        }
+    }
+}
+
+fn verify_clear_first_n_ones(initial_dst: &[u8], dst_offset: u32, bit_count: u32, skip: u32) {
+    let mut dst = initial_dst.to_vec();
+    clear_first_n_ones(
+        BitsMut {
+            bytes: &mut dst,
+            bit_offset: dst_offset as usize,
+        },
+        bit_count,
+        skip,
+    );
+
+    let total_bits = dst.len() * 8;
+    let start = dst_offset as usize;
+    let end = start + bit_count as usize;
+    let mut cleared = 0_u32;
+    for i in 0..total_bits {
+        let orig = bit_at(initial_dst, i);
+        let expected = if (start..end).contains(&i) && orig && cleared < skip {
+            cleared += 1;
+            false
+        } else {
+            orig
+        };
+        assert_eq!(
+            bit_at(&dst, i),
+            expected,
+            "clear_first_n_ones bit {i} (dst_off={dst_offset}, count={bit_count}, skip={skip})"
+        );
+    }
+}
+
+fn verify_keep_first_n_ones(initial_dst: &[u8], dst_offset: u32, bit_count: u32, limit: u32) {
+    let mut dst = initial_dst.to_vec();
+    keep_first_n_ones(
+        BitsMut {
+            bytes: &mut dst,
+            bit_offset: dst_offset as usize,
+        },
+        bit_count,
+        limit,
+    );
+
+    let total_bits = dst.len() * 8;
+    let start = dst_offset as usize;
+    let end = start + bit_count as usize;
+    let mut kept = 0_u32;
+    for i in 0..total_bits {
+        let orig = bit_at(initial_dst, i);
+        let expected = if (start..end).contains(&i) {
+            if orig && kept < limit {
+                kept += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            orig
+        };
+        assert_eq!(
+            bit_at(&dst, i),
+            expected,
+            "keep_first_n_ones bit {i} (dst_off={dst_offset}, count={bit_count}, limit={limit})"
+        );
+    }
+}
+
+#[test]
+fn clear_and_keep_first_n_ones_preserve_surrounding_bits_across_alignments() {
+    let patterns: [Vec<u8>; 4] = [
+        vec![0x00; 32],
+        vec![0xFF; 32],
+        vec![0x55; 32],
+        (0_u8..32)
+            .map(|i| i.wrapping_mul(59).wrapping_add(0x2D))
+            .collect(),
+    ];
+
+    for pattern in &patterns {
+        for dst_off in [0_u32, 1, 3, 7, 8, 13] {
+            for count in [0_u32, 1, 3, 7, 8, 9, 63, 64, 65, 127, 128, 129, 175] {
+                for n in [0_u32, 1, 2, 7, 8, 32, 63, 64, 65, count, count + 5] {
+                    verify_clear_first_n_ones(pattern, dst_off, count, n);
+                    verify_keep_first_n_ones(pattern, dst_off, count, n);
+                }
+            }
+        }
+    }
+}
+
 proptest::proptest! {
     #[test]
     fn selection_stats_and_next_bit_run_match_oracles(
@@ -814,5 +999,38 @@ proptest::proptest! {
         let max_count = (dst_bits - dst_off).min(rhs_bits - rhs_off);
         let count = count_seed % (max_count + 1);
         verify_and_bits_in_place(&dst, dst_off, &rhs, rhs_off, count);
+    }
+
+    #[test]
+    fn or_bits_in_place_matches_oracle_on_random_inputs(
+        dst in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..40),
+        rhs in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..40),
+        dst_off_seed in 0_u32..24,
+        rhs_off_seed in 0_u32..24,
+        count_seed in 0_u32..320,
+    ) {
+        let dst_bits = u32::try_from(dst.len() * 8).unwrap();
+        let rhs_bits = u32::try_from(rhs.len() * 8).unwrap();
+        let dst_off = dst_off_seed.min(dst_bits);
+        let rhs_off = rhs_off_seed.min(rhs_bits);
+        let max_count = (dst_bits - dst_off).min(rhs_bits - rhs_off);
+        let count = count_seed % (max_count + 1);
+        verify_or_bits_in_place(&dst, dst_off, &rhs, rhs_off, count);
+    }
+
+    #[test]
+    fn not_clear_keep_bits_match_oracles_on_random_inputs(
+        dst in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..40),
+        dst_off_seed in 0_u32..24,
+        count_seed in 0_u32..320,
+        n_seed in 0_u32..325,
+    ) {
+        let dst_bits = u32::try_from(dst.len() * 8).unwrap();
+        let dst_off = dst_off_seed.min(dst_bits);
+        let count = count_seed % (dst_bits - dst_off + 1);
+        let n = n_seed % (count + 3);
+        verify_not_bits_in_place(&dst, dst_off, count);
+        verify_clear_first_n_ones(&dst, dst_off, count, n);
+        verify_keep_first_n_ones(&dst, dst_off, count, n);
     }
 }

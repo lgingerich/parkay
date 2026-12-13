@@ -133,7 +133,7 @@ impl ColumnReader {
                     plan,
                     indexed.as_mut(),
                     selection_left,
-                    |n| !selection.any_selected(consumed, n),
+                    |n| !selection.any_selected_in(consumed, n),
                 )? {
                     PageAdvance::Loaded => {}
                     PageAdvance::Skipped(rows) => {
@@ -184,7 +184,7 @@ impl ActiveChunk {
         let plan = self.chunk;
         let page_rows = selection.row_count();
         // 1. All-zero incoming selection page: skip without touching body bytes.
-        if !selection.any_selected(0, page_rows) {
+        if !selection.any_selected_in(0, page_rows) {
             self.skip_active_page_rows(page_rows);
             return Ok((page_rows, None));
         }
@@ -358,7 +358,7 @@ impl ActiveChunk {
         let mut done = 0_u32;
         while done < page_rows {
             let block_rows = (page_rows - done).min(max_block_rows);
-            if !selection.any_selected(done, block_rows) {
+            if !selection.any_selected_in(done, block_rows) {
                 self.skip_active_page_rows(block_rows);
                 done += block_rows;
                 continue;

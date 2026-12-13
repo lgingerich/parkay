@@ -200,7 +200,7 @@ impl ActiveChunk {
                     plan,
                     offset_index.as_mut(),
                     selection_left,
-                    |n| !selection.any_selected(consumed, n),
+                    |n| !selection.any_selected_in(consumed, n),
                 )? {
                     PageAdvance::Loaded => {}
                     PageAdvance::Skipped(rows) => {

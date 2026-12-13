@@ -15,8 +15,9 @@ mod tests;
 
 pub(crate) use cursor::{BitCursor, write_word_bits};
 pub(crate) use selection::{
-    SelectionStats, and_bits_in_place, any_bit_set, compact_bits, count_ones_bits, fill_bits,
-    fill_bits_preserving, next_bit_run, selection_stats,
+    SelectionStats, and_bits_in_place, any_bit_set, clear_first_n_ones, compact_bits,
+    count_ones_bits, fill_bits, fill_bits_preserving, keep_first_n_ones, next_bit_run,
+    not_bits_in_place, or_bits_in_place, selection_stats,
 };
 pub(crate) use swar::{bytes_ge_mask_64, bytes_ge_mask_tail};
 
