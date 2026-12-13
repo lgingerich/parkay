@@ -2,14 +2,13 @@
 
 use super::indexed::{IndexedPages, PageAdvance};
 use super::{
-    BlockBudget, COMPACT_BLOCK_ROWS, COMPACT_VARIABLE_BYTES_MAX, ColumnReader, DictionaryUse,
-    read_step,
+    ActiveChunk, BlockBudget, COMPACT_VARIABLE_BYTES_MAX, ColumnReader, DecodeContext,
+    DictionaryUse, read_step, staged_block_rows,
 };
 use crate::column::batch::BatchTarget;
 use crate::column::chunk::{ChunkPlan, ValuesLayout};
-use crate::column::layout::{CodeWidth, CodesDecode};
 use crate::column::output::{ChunkBytes, ColumnOutput, SelectionProgress, Stopped};
-use crate::column::page::{ActivePage, DictionaryState};
+use crate::column::page::ActivePage;
 use crate::column::selection::{PageStrategy, RowSelection, choose_page_strategy};
 use crate::errors::ReadError;
 use crate::page::Codecs;
@@ -58,15 +57,13 @@ impl ColumnReader {
         selection: RowSelection<'_>,
         output: &mut ColumnOutput<'_, '_>,
     ) -> Result<SelectionProgress, ReadError> {
-        let Some(plan) = self.chunk else {
-            return Ok(SelectionProgress::stopped_at(if selection.is_empty() {
-                None
-            } else {
-                Some(Stopped::ChunkEnd)
-            }));
-        };
-        let indexed = self.indexed_pages(offset_index, row_group_row_count, plan)?;
-        self.read_selected_inner(bytes, codecs, selection, output, Some(indexed))
+        self.read_selected_inner(
+            bytes,
+            codecs,
+            selection,
+            output,
+            Some((offset_index, row_group_row_count)),
+        )
     }
 
     /// Canonical implementation shared by [`read_selected`](Self::read_selected) and
@@ -77,39 +74,32 @@ impl ColumnReader {
         codecs: &mut Codecs,
         selection: RowSelection<'_>,
         output: &mut ColumnOutput<'_, '_>,
-        offset_index: Option<IndexedPages<'_>>,
+        offset_index: Option<(&OffsetIndex, u64)>,
     ) -> Result<SelectionProgress, ReadError> {
-        let Some(mut plan) = self.chunk else {
+        let Some(active) = &mut self.active else {
             return Ok(SelectionProgress::stopped_at(if selection.is_empty() {
                 None
             } else {
                 Some(Stopped::ChunkEnd)
             }));
         };
-        if self.dictionary_codes {
-            let DictionaryState::Ready { entry_count } = self.dict_state else {
-                return Err(ReadError::DictionaryNotRead);
-            };
-            plan = plan.with_codes(CodesDecode {
-                dictionary_value_count: entry_count,
-                code_width: CodeWidth::for_dict_len(entry_count),
-            });
-        }
+        let indexed = offset_index
+            .map(|(index, row_group_row_count)| active.indexed_pages(index, row_group_row_count))
+            .transpose()?;
+        let plan = active.read_plan()?;
         let selected_count = selection.selected_count();
+        let mut ctx = DecodeContext {
+            bytes,
+            codecs,
+            storage: &mut self.storage,
+        };
         if plan.repeated() {
             let batch = BatchTarget::reserve(output, plan, selected_count)?;
-            return self.read_selected_repeated(
-                bytes,
-                codecs,
-                plan,
-                selection,
-                batch,
-                offset_index,
-            );
+            return active.read_selected_repeated(&mut ctx, plan, selection, batch, indexed);
         }
         let mut batch = BatchTarget::reserve_selected(output, plan, selected_count)?;
         let (consumed, stopped) =
-            self.read_selected_pages(bytes, codecs, plan, selection, &mut batch, offset_index)?;
+            active.read_selected_pages(&mut ctx, plan, selection, &mut batch, indexed)?;
         let progress = batch.commit(stopped);
         Ok(SelectionProgress {
             rows_consumed: consumed,
@@ -121,7 +111,9 @@ impl ColumnReader {
             },
         })
     }
+}
 
+impl ActiveChunk {
     /// Run-by-run selection loop for repeated columns (`repetition_level_max > 0`).
     ///
     /// Alternates between [`Self::read_repeated_pages`] on selected runs and
@@ -137,8 +129,7 @@ impl ColumnReader {
     /// starting the next row.
     fn read_selected_repeated(
         &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
+        ctx: &mut DecodeContext<'_>,
         plan: ChunkPlan,
         selection: RowSelection<'_>,
         mut batch: BatchTarget<'_, '_>,
@@ -152,8 +143,7 @@ impl ColumnReader {
             if is_selected {
                 let before_rows = batch.rows_written();
                 let stop = self.read_repeated_pages(
-                    bytes,
-                    codecs,
+                    ctx,
                     plan,
                     &mut batch,
                     run_len,
@@ -166,7 +156,7 @@ impl ColumnReader {
                 }
             } else {
                 let progress =
-                    self.skip_repeated_pages(bytes, codecs, plan, run_len, offset_index.as_mut())?;
+                    self.skip_repeated_pages(ctx, plan, run_len, offset_index.as_mut())?;
                 consumed += progress.row_count();
                 if progress.stopped() != Stopped::Done {
                     stopped = progress.stopped();
@@ -190,8 +180,7 @@ impl ColumnReader {
     /// `(rows_consumed, stopped)`.
     fn read_selected_pages(
         &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
+        ctx: &mut DecodeContext<'_>,
         plan: ChunkPlan,
         selection: RowSelection<'_>,
         batch: &mut BatchTarget<'_, '_>,
@@ -207,7 +196,7 @@ impl ColumnReader {
             }
             if self.page.is_none() {
                 match self.advance_to_page_or_skip(
-                    bytes,
+                    ctx.bytes,
                     plan,
                     offset_index.as_mut(),
                     selection_left,
@@ -237,14 +226,12 @@ impl ColumnReader {
                     self.skip_active_page_rows(page_rows);
                     (page_rows, None)
                 }
-                PageStrategy::ReadAll => {
-                    self.read_selected_all(bytes, codecs, plan, batch, page_rows)?
-                }
+                PageStrategy::ReadAll => self.read_selected_all(ctx, plan, batch, page_rows)?,
                 PageStrategy::SkipRuns => {
-                    self.read_selected_skip_runs(bytes, codecs, plan, page_sel, batch)?
+                    self.read_selected_skip_runs(ctx, plan, page_sel, batch)?
                 }
                 PageStrategy::DecodeThenCompact => {
-                    self.read_selected_decode_compact(bytes, codecs, plan, page_sel, batch)?
+                    self.read_selected_decode_compact(ctx, plan, page_sel, batch)?
                 }
             };
             consumed += done;
@@ -258,8 +245,7 @@ impl ColumnReader {
     /// Returns `(rows_consumed, stop)`.
     fn read_selected_all(
         &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
+        ctx: &mut DecodeContext<'_>,
         plan: ChunkPlan,
         batch: &mut BatchTarget<'_, '_>,
         count: u32,
@@ -271,9 +257,7 @@ impl ColumnReader {
                 let stop = batch.output_full_for(batch.limiting_buffer(), remaining);
                 return Ok((done, Some(stop)));
             }
-            if let Some(stop) =
-                self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
-            {
+            if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)? {
                 return Ok((done, Some(stop)));
             }
             let Some(page) = &mut self.page else {
@@ -283,8 +267,8 @@ impl ColumnReader {
                 .min(batch.slots_left())
                 .min(batch.variable_step_slot_cap());
             let before = batch.slots_written();
-            let mut buffers = self.storage.buffers(codecs);
-            let step_stop = read_step(page, bytes, plan, &mut buffers, batch, slot_count)?;
+            let mut buffers = ctx.storage.page.buffers(ctx.codecs);
+            let step_stop = read_step(page, ctx.bytes, plan, &mut buffers, batch, slot_count)?;
             let written = batch.slots_written() - before;
             done += written;
             if page.entries_left() == 0 {
@@ -301,8 +285,7 @@ impl ColumnReader {
     /// direct `read_step` calls on `true` runs. Returns `(rows_consumed, stop)`.
     fn read_selected_skip_runs(
         &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
+        ctx: &mut DecodeContext<'_>,
         plan: ChunkPlan,
         page_selection: RowSelection<'_>,
         batch: &mut BatchTarget<'_, '_>,
@@ -316,7 +299,7 @@ impl ColumnReader {
                 done += run_len;
                 continue;
             }
-            let (written, stop) = self.read_selected_all(bytes, codecs, plan, batch, run_len)?;
+            let (written, stop) = self.read_selected_all(ctx, plan, batch, run_len)?;
             done += written;
             if let Some(stop) = stop {
                 return Ok((done, Some(stop)));
@@ -330,23 +313,15 @@ impl ColumnReader {
     /// whenever `batch` cannot hold the block's selected rows.
     fn read_selected_decode_compact(
         &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
+        ctx: &mut DecodeContext<'_>,
         plan: ChunkPlan,
         page_selection: RowSelection<'_>,
         batch: &mut BatchTarget<'_, '_>,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
-        if let Some(stop) =
-            self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
-        {
+        if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)? {
             return Ok((0, Some(stop)));
         }
-        let max_block_rows = match plan.values_layout() {
-            ValuesLayout::Fixed { value_size } => {
-                COMPACT_BLOCK_ROWS.min((COMPACT_VARIABLE_BYTES_MAX as u32 / value_size).max(1))
-            }
-            ValuesLayout::Bitmap | ValuesLayout::Variable => COMPACT_BLOCK_ROWS,
-        };
+        let max_block_rows = staged_block_rows(plan.values_layout());
         let page_rows = page_selection.row_count();
         let mut done = 0_u32;
         while done < page_rows {
@@ -358,8 +333,7 @@ impl ColumnReader {
                 continue;
             }
             if block_selected == block_rows {
-                let (written, stop) =
-                    self.read_selected_all(bytes, codecs, plan, batch, block_rows)?;
+                let (written, stop) = self.read_selected_all(ctx, plan, batch, block_rows)?;
                 done += written;
                 if stop.is_some() {
                     return Ok((done, stop));
@@ -378,11 +352,11 @@ impl ColumnReader {
                 rows: block_rows,
                 variable_values_room: batch.variable_values_room().min(COMPACT_VARIABLE_BYTES_MAX),
             };
-            let step = match self.storage.stage_compact_block(
+            let step = match ctx.storage.stage_compact_block(
                 page,
-                bytes,
+                ctx.bytes,
                 plan,
-                codecs,
+                ctx.codecs,
                 batch.ancestors(),
                 budget,
             )? {
@@ -393,7 +367,7 @@ impl ColumnReader {
                 break;
             }
             if let Some(block_sel) = page_selection.slice(done, step.slots) {
-                batch.compact_block(&self.storage.compact_scratch, block_sel);
+                batch.compact_block(&ctx.storage.compact_scratch, block_sel);
             } else {
                 debug_assert!(false, "step.slots within page_selection bounds");
             }
@@ -410,8 +384,7 @@ impl ColumnReader {
         if done < page_rows
             && let Some(tail) = page_selection.slice(done, page_rows - done)
         {
-            let (tail_done, stop) =
-                self.read_selected_skip_runs(bytes, codecs, plan, tail, batch)?;
+            let (tail_done, stop) = self.read_selected_skip_runs(ctx, plan, tail, batch)?;
             return Ok((done + tail_done, stop));
         }
         Ok((done, None))

@@ -1,11 +1,10 @@
 //! Single-column predicate filtering (`filter` and `filter_indexed`).
 
-use super::indexed::{IndexedPages, PageAdvance};
+use super::indexed::PageAdvance;
 use super::{
-    BlockBudget, COMPACT_BITMAP_BYTES, COMPACT_BLOCK_ROWS, COMPACT_VARIABLE_BYTES_MAX,
-    ColumnReader, DictionaryUse,
+    ActiveChunk, BlockBudget, COMPACT_BITMAP_BYTES, COMPACT_VARIABLE_BYTES_MAX, ColumnReader,
+    DecodeContext, DictionaryUse, staged_block_rows,
 };
-use crate::column::chunk::{ChunkPlan, ValuesLayout};
 use crate::column::output::{ChunkBytes, FilterProgress, Stopped};
 use crate::column::page::ActivePage;
 use crate::column::predicate::{DictMatchSummary, FilterKind, PreparedPredicate};
@@ -69,15 +68,13 @@ impl ColumnReader {
         predicate: &Predicate<'_>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<FilterProgress, ReadError> {
-        let Some(plan) = self.chunk else {
-            return Ok(FilterProgress::stopped_at(if selection.is_empty() {
-                None
-            } else {
-                Some(Stopped::ChunkEnd)
-            }));
-        };
-        let indexed = self.indexed_pages(offset_index, row_group_row_count, plan)?;
-        self.filter_inner(bytes, codecs, predicate, selection, Some(indexed))
+        self.filter_inner(
+            bytes,
+            codecs,
+            predicate,
+            selection,
+            Some((offset_index, row_group_row_count)),
+        )
     }
 
     /// Canonical implementation shared by [`filter`](Self::filter) and
@@ -88,19 +85,23 @@ impl ColumnReader {
         codecs: &mut Codecs,
         predicate: &Predicate<'_>,
         selection: &mut RowSelectionMut<'_>,
-        mut offset_index: Option<IndexedPages<'_>>,
+        offset_index: Option<(&OffsetIndex, u64)>,
     ) -> Result<FilterProgress, ReadError> {
-        let Some(plan) = self.chunk else {
+        let Some(active) = &mut self.active else {
             return Ok(FilterProgress::stopped_at(if selection.is_empty() {
                 None
             } else {
                 Some(Stopped::ChunkEnd)
             }));
         };
+        let mut indexed = offset_index
+            .map(|(index, row_group_row_count)| active.indexed_pages(index, row_group_row_count))
+            .transpose()?;
+        let plan = active.chunk;
         if plan.repeated() {
             return Err(ReadError::Unsupported(Unsupported::RepeatedFilter));
         }
-        if self.dictionary_codes {
+        if active.dictionary_codes {
             return Err(ReadError::Unsupported(Unsupported::DictionaryCodesFilter));
         }
         let prepared = PreparedPredicate::new(
@@ -110,6 +111,11 @@ impl ColumnReader {
             plan.leaf_nullable(),
             &mut self.storage.in_scratch,
         )?;
+        let mut ctx = DecodeContext {
+            bytes,
+            codecs,
+            storage: &mut self.storage,
+        };
 
         let total_rows = selection.row_count();
         let mut consumed = 0_u32;
@@ -121,11 +127,11 @@ impl ColumnReader {
             if selection_left == 0 {
                 break None;
             }
-            if self.page.is_none() {
-                match self.advance_to_page_or_skip(
-                    bytes,
+            if active.page.is_none() {
+                match active.advance_to_page_or_skip(
+                    ctx.bytes,
                     plan,
-                    offset_index.as_mut(),
+                    indexed.as_mut(),
                     selection_left,
                     |n| !selection.any_selected(consumed, n),
                 )? {
@@ -137,7 +143,7 @@ impl ColumnReader {
                     PageAdvance::Stop(stop) => break Some(stop),
                 }
             }
-            let page_rows = self
+            let page_rows = active
                 .page
                 .as_ref()
                 .map_or(0, ActivePage::entries_left)
@@ -146,14 +152,8 @@ impl ColumnReader {
                 debug_assert!(false, "page_rows within selection bounds");
                 break None;
             };
-            let (done, stop) = self.filter_active_page(
-                bytes,
-                codecs,
-                plan,
-                &prepared,
-                &mut dict_summary,
-                &mut page_sel,
-            )?;
+            let (done, stop) =
+                active.filter_active_page(&mut ctx, &prepared, &mut dict_summary, &mut page_sel)?;
             consumed += done;
             if let Some(stop) = stop {
                 break Some(stop);
@@ -167,20 +167,21 @@ impl ColumnReader {
             stopped,
         })
     }
+}
 
+impl ActiveChunk {
     /// Dispatches predicate filtering for `selection.row_count()` rows of `self.page`
     /// across the fast paths (all-zero skip, constant/nullness, dictionary bitset,
     /// `RLE` `BOOLEAN`, and canonical 256-row block-staged decode). Returns
     /// `(rows_consumed, stop)`.
     fn filter_active_page(
         &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
+        ctx: &mut DecodeContext<'_>,
         prepared: &PreparedPredicate<'_>,
         dict_summary: &mut Option<DictMatchSummary>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
+        let plan = self.chunk;
         let page_rows = selection.row_count();
         // 1. All-zero incoming selection page: skip without touching body bytes.
         if !selection.any_selected(0, page_rows) {
@@ -196,7 +197,7 @@ impl ColumnReader {
                 return Ok((page_rows, None));
             }
             FilterKind::IsNull => {
-                let stop = self.filter_page_nullness(bytes, codecs, plan, true, selection)?;
+                let stop = self.filter_page_nullness(ctx, true, selection)?;
                 let done = if stop.is_none() { page_rows } else { 0 };
                 return Ok((done, stop));
             }
@@ -205,7 +206,7 @@ impl ColumnReader {
                     self.skip_active_page_rows(page_rows);
                     return Ok((page_rows, None));
                 }
-                let stop = self.filter_page_nullness(bytes, codecs, plan, false, selection)?;
+                let stop = self.filter_page_nullness(ctx, false, selection)?;
                 let done = if stop.is_none() { page_rows } else { 0 };
                 return Ok((done, stop));
             }
@@ -215,14 +216,14 @@ impl ColumnReader {
                 let Some(page) = &mut self.page else {
                     return Ok((0, None));
                 };
-                let (mut buffers, compact) = self.storage.buffers_and_compact(codecs);
+                let mut buffers = ctx.storage.page.buffers(ctx.codecs);
                 let stop = page.filter_rle_boolean(
-                    bytes,
+                    ctx.bytes,
                     plan,
                     &mut buffers,
                     target,
                     selection,
-                    &mut compact.validity,
+                    &mut ctx.storage.compact_scratch.validity,
                 )?;
                 if page.entries_left() == 0 {
                     self.clear_page();
@@ -235,18 +236,11 @@ impl ColumnReader {
 
         // 3. Dictionary-encoded page: evaluate once per dictionary into reusable bitset.
         if self.page.as_ref().is_some_and(ActivePage::uses_dictionary) {
-            return self.filter_page_dictionary(
-                bytes,
-                codecs,
-                plan,
-                prepared,
-                dict_summary,
-                selection,
-            );
+            return self.filter_page_dictionary(ctx, prepared, dict_summary, selection);
         }
 
         // 4. All other encodings: canonical 256-row block-staged decode + compare.
-        self.filter_page_staged(bytes, codecs, plan, prepared, selection)
+        self.filter_page_staged(ctx, prepared, selection)
     }
 
     /// Evaluates a value predicate over `selection.row_count()` rows of a
@@ -254,25 +248,22 @@ impl ColumnReader {
     /// into `dict_match_bits`.
     fn filter_page_dictionary(
         &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
+        ctx: &mut DecodeContext<'_>,
         prepared: &PreparedPredicate<'_>,
         dict_summary: &mut Option<DictMatchSummary>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
+        let plan = self.chunk;
         let page_rows = selection.row_count();
-        if let Some(stop) =
-            self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
-        {
+        if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)? {
             return Ok((0, Some(stop)));
         }
         let summary = *dict_summary.get_or_insert_with(|| {
             prepared.eval_dictionary(
-                &self.storage.dictionary,
+                &ctx.storage.page.dictionary,
                 plan.stored_form,
-                &self.storage.in_scratch,
-                &mut self.storage.dict_match_bits,
+                &ctx.storage.in_scratch,
+                &mut ctx.storage.dict_match_bits,
             )
         });
         match summary {
@@ -286,7 +277,7 @@ impl ColumnReader {
                     self.skip_active_page_rows(page_rows);
                     return Ok((page_rows, None));
                 }
-                let stop = self.filter_page_nullness(bytes, codecs, plan, false, selection)?;
+                let stop = self.filter_page_nullness(ctx, false, selection)?;
                 let done = if stop.is_none() { page_rows } else { 0 };
                 Ok((done, stop))
             }
@@ -294,14 +285,14 @@ impl ColumnReader {
                 let Some(page) = &mut self.page else {
                     return Ok((0, None));
                 };
-                let (mut buffers, compact, dict_bits) = self.storage.buffers_and_filter(codecs);
+                let mut buffers = ctx.storage.page.buffers(ctx.codecs);
                 let stop = page.filter_dictionary(
-                    bytes,
+                    ctx.bytes,
                     plan,
                     &mut buffers,
-                    dict_bits,
+                    &ctx.storage.dict_match_bits,
                     selection,
-                    &mut compact.validity,
+                    &mut ctx.storage.compact_scratch.validity,
                 )?;
                 if page.entries_left() == 0 {
                     self.clear_page();
@@ -316,12 +307,11 @@ impl ColumnReader {
     /// from definition levels alone, dropping `self.page` when exhausted.
     fn filter_page_nullness(
         &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
+        ctx: &mut DecodeContext<'_>,
         is_null: bool,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<Option<Stopped>, ReadError> {
+        let plan = self.chunk;
         // Whole-page nullness filtering finishes and drops `self.page`, so `scratch` is
         // never held past this call and the dictionary never needs to be loaded. Only a
         // partial-page nullness filter that leaves `self.page` prepared in `scratch`
@@ -332,22 +322,21 @@ impl ColumnReader {
             .as_ref()
             .is_some_and(|p| selection.row_count() < p.entries_left());
         if partial_page
-            && let Some(stop) =
-                self.ensure_dictionary_ready(bytes, codecs, plan, DictionaryUse::Read)?
+            && let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)?
         {
             return Ok(Some(stop));
         }
         let Some(page) = &mut self.page else {
             return Ok(None);
         };
-        let (mut buffers, compact) = self.storage.buffers_and_compact(codecs);
+        let mut buffers = ctx.storage.page.buffers(ctx.codecs);
         let stop = page.filter_nullness(
-            bytes,
+            ctx.bytes,
             plan,
             &mut buffers,
             is_null,
             selection,
-            &mut compact.validity,
+            &mut ctx.storage.compact_scratch.validity,
         )?;
         if page.entries_left() == 0 {
             self.clear_page();
@@ -359,18 +348,12 @@ impl ColumnReader {
     /// non-RLE-boolean pages (`PLAIN`, `DELTA_*`, `BYTE_STREAM_SPLIT`, `ALP`).
     fn filter_page_staged(
         &mut self,
-        bytes: ChunkBytes<'_>,
-        codecs: &mut Codecs,
-        plan: ChunkPlan,
+        ctx: &mut DecodeContext<'_>,
         prepared: &PreparedPredicate<'_>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
-        let max_block_rows = match plan.values_layout() {
-            ValuesLayout::Fixed { value_size } => {
-                COMPACT_BLOCK_ROWS.min((COMPACT_VARIABLE_BYTES_MAX as u32 / value_size).max(1))
-            }
-            ValuesLayout::Bitmap | ValuesLayout::Variable => COMPACT_BLOCK_ROWS,
-        };
+        let plan = self.chunk;
+        let max_block_rows = staged_block_rows(plan.values_layout());
         let page_rows = selection.row_count();
         let mut done = 0_u32;
         while done < page_rows {
@@ -387,14 +370,17 @@ impl ColumnReader {
                 rows: block_rows,
                 variable_values_room: COMPACT_VARIABLE_BYTES_MAX,
             };
-            let mut step =
-                match self
-                    .storage
-                    .stage_compact_block(page, bytes, plan, codecs, &[], budget)?
-                {
-                    Ok(step) => step,
-                    Err(stop) => return Ok((done, Some(stop))),
-                };
+            let mut step = match ctx.storage.stage_compact_block(
+                page,
+                ctx.bytes,
+                plan,
+                ctx.codecs,
+                &[],
+                budget,
+            )? {
+                Ok(step) => step,
+                Err(stop) => return Ok((done, Some(stop))),
+            };
             if step.slots == 0
                 && let Some(full) = step.output_full
             {
@@ -409,11 +395,11 @@ impl ColumnReader {
                     rows: 1,
                     variable_values_room: next_size as usize,
                 };
-                step = match self.storage.stage_compact_block(
+                step = match ctx.storage.stage_compact_block(
                     page,
-                    bytes,
+                    ctx.bytes,
                     plan,
-                    codecs,
+                    ctx.codecs,
                     &[],
                     single,
                 )? {
@@ -429,17 +415,17 @@ impl ColumnReader {
             } else {
                 let mut match_mask = [0_u8; COMPACT_BITMAP_BYTES];
                 prepared.eval_staged_block(
-                    &self.storage.compact_scratch.values,
-                    &self.storage.compact_scratch.offsets,
+                    &ctx.storage.compact_scratch.values,
+                    &ctx.storage.compact_scratch.offsets,
                     step.slots,
                     plan.stored_form,
-                    &self.storage.in_scratch,
+                    &ctx.storage.in_scratch,
                     &mut match_mask,
                 );
                 if step.values < step.slots {
                     let byte_count = (step.slots as usize).div_ceil(8);
                     for i in 0..byte_count {
-                        match_mask[i] &= self.storage.compact_scratch.validity[i];
+                        match_mask[i] &= ctx.storage.compact_scratch.validity[i];
                     }
                 }
                 selection.and_range(done, &match_mask, 0, step.slots);

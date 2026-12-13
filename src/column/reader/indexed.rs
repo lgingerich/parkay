@@ -1,7 +1,7 @@
 //! [`OffsetIndex`]-indexed page skipping and per-page row-count validation for
-//! [`ColumnReader`].
+//! [`super::ColumnReader`].
 
-use super::{ColumnReader, RemainingEntries};
+use super::{ActiveChunk, RemainingEntries};
 use crate::column::chunk::ChunkPlan;
 use crate::column::output::{ChunkBytes, Stopped};
 use crate::errors::ReadError;
@@ -18,7 +18,7 @@ pub(super) enum PageAdvance {
 }
 
 /// Running row-count check for an active V1 repeated page opened through an
-/// [`OffsetIndex`], persisted on [`ColumnReader`] across `OutputFull`, `MissingBytes`,
+/// [`OffsetIndex`], persisted on [`ActiveChunk`] across `OutputFull`, `MissingBytes`,
 /// and sliced-selection resumes until the page finishes or is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct V1RowCountCheck {
@@ -173,17 +173,16 @@ impl<'a> IndexedPages<'a> {
     }
 }
 
-impl ColumnReader {
+impl ActiveChunk {
     /// Validates `offset_index` and `row_group_row_count` against the begun chunk and
     /// returns an [`IndexedPages`] cursor positioned at `self.position`.
     pub(super) fn indexed_pages<'a>(
         &self,
         index: &'a OffsetIndex,
         row_group_row_count: u64,
-        plan: ChunkPlan,
     ) -> Result<IndexedPages<'a>, ReadError> {
-        if (!plan.repeated() && row_group_row_count != self.chunk_value_count)
-            || (plan.repeated() && row_group_row_count > self.chunk_value_count)
+        if (!self.chunk.repeated() && row_group_row_count != self.chunk_value_count)
+            || (self.chunk.repeated() && row_group_row_count > self.chunk_value_count)
         {
             return Err(ReadError::OffsetIndexMismatch {
                 page: 0,
