@@ -78,6 +78,8 @@ pub(in crate::column) struct ValuesBuffers<'a> {
     pub(in crate::column) dense_staging: &'a mut Vec<u8>,
     /// Reusable 2 KiB-aligned index buffer for dictionary decoding.
     pub(in crate::column) index_buf: &'a mut Option<Box<IndexBuf>>,
+    /// Reusable scratch buffer for sorting unsorted ALP exception positions.
+    pub(in crate::column) alp_unsorted_scratch: &'a mut Vec<u32>,
 }
 
 impl ValuesState {
@@ -208,7 +210,13 @@ impl ValuesState {
                 target,
                 buffers.dense_staging,
             ),
-            Self::Alp(alp) => alp.decode_step(values, slot_validity, target, buffers.dense_staging),
+            Self::Alp(alp) => alp.decode_step(
+                values,
+                slot_validity,
+                target,
+                buffers.dense_staging,
+                buffers.alp_unsorted_scratch,
+            ),
             Self::RleBoolean(rle) => rle.decode_step(values, slot_validity, target),
         }
     }

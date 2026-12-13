@@ -214,6 +214,9 @@ struct ReaderStorage {
     /// Reusable 2 KiB-aligned index buffer for dictionary decoding, lazily allocated once
     /// on first dictionary decode.
     index_buf: Option<Box<IndexBuf>>,
+    /// Reusable scratch buffer for sorting unsorted ALP exception positions (empty unless
+    /// an unsorted ALP vector is read in partial batches).
+    alp_unsorted_scratch: Vec<u32>,
     /// Reusable block-staging buffers for `DecodeThenCompact` selection reads.
     compact_scratch: CompactScratch,
     /// Reusable per-entry match bitset for dictionary-encoded predicate evaluation.
@@ -233,6 +236,7 @@ impl ReaderStorage {
                 delta_byte_array: &mut self.delta_byte_array,
                 dense_staging: &mut self.dense_staging,
                 index_buf: &mut self.index_buf,
+                alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
             },
         }
     }
@@ -251,6 +255,7 @@ impl ReaderStorage {
                     delta_byte_array: &mut self.delta_byte_array,
                     dense_staging: &mut self.dense_staging,
                     index_buf: &mut self.index_buf,
+                    alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
                 },
             },
             &mut self.compact_scratch,
@@ -272,6 +277,7 @@ impl ReaderStorage {
                     delta_byte_array: &mut self.delta_byte_array,
                     dense_staging: &mut self.dense_staging,
                     index_buf: &mut self.index_buf,
+                    alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
                 },
             },
             &mut self.compact_scratch,

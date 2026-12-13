@@ -363,6 +363,7 @@ mod tests {
         delta_byte_array: DeltaByteArrayState,
         dense_staging: Vec<u8>,
         index_buf: Option<Box<IndexBuf>>,
+        alp_unsorted_scratch: Vec<u32>,
     }
 
     impl Buffers {
@@ -374,6 +375,7 @@ mod tests {
                 delta_byte_array: DeltaByteArrayState::default(),
                 dense_staging: Vec::new(),
                 index_buf: None,
+                alp_unsorted_scratch: Vec::new(),
             }
         }
 
@@ -419,6 +421,7 @@ mod tests {
                     delta_byte_array: &mut self.delta_byte_array,
                     dense_staging: &mut self.dense_staging,
                     index_buf: &mut self.index_buf,
+                    alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
                 },
             };
             let bytes = ChunkBytes::new(body, BODY_OFFSET);

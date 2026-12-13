@@ -216,7 +216,7 @@ impl ColumnPruner {
             max_is_exact: stats.max_is_exact(),
             order,
         };
-        self.prune_unit(&unit, predicate)
+        self.prune_unit(&unit, predicate, false)
     }
 
     /// Evaluates `predicate` against a column chunk's [`BloomFilter`].
@@ -277,6 +277,12 @@ impl ColumnPruner {
 
         out.results.reserve(ci_pages as usize);
         let order = self.modern_order;
+        let literals_valid = match predicate {
+            Predicate::IsNull | Predicate::IsNotNull => true,
+            _ => self.physical_type.is_some_and(|physical_type| {
+                predicate_all_values(predicate, |v| v.physical_type() == physical_type)
+            }),
+        };
         for page in 0..ci_pages {
             let Some(range) = offset_index.page_row_range(page, row_group_row_count) else {
                 out.push(PruneResult::MayMatch);
@@ -291,9 +297,9 @@ impl ColumnPruner {
                 max_bytes: column_index.max_value(page),
                 min_is_exact: None,
                 max_is_exact: None,
-                order,
+                order: if literals_valid { order } else { None },
             };
-            out.push(self.prune_unit(&unit, predicate));
+            out.push(self.prune_unit(&unit, predicate, literals_valid));
         }
 
         Ok(())
@@ -355,7 +361,12 @@ impl ColumnPruner {
         }
     }
 
-    fn prune_unit<'a>(&self, unit: &UnitStats<'a>, predicate: &Predicate<'a>) -> PruneResult {
+    fn prune_unit<'a>(
+        &self,
+        unit: &UnitStats<'a>,
+        predicate: &Predicate<'a>,
+        literals_prevalidated: bool,
+    ) -> PruneResult {
         let Some(physical_type) = self.physical_type else {
             return PruneResult::MayMatch;
         };
@@ -404,8 +415,13 @@ impl ColumnPruner {
                 } else {
                     unit.null_count.and_then(|n| unit.row_count.checked_sub(n))
                 };
-                let non_null_result =
-                    self.prune_non_null(physical_type, unit, non_null_count, predicate);
+                let non_null_result = self.prune_non_null(
+                    physical_type,
+                    unit,
+                    non_null_count,
+                    predicate,
+                    literals_prevalidated,
+                );
                 match non_null_result {
                     PruneResult::Exclude => PruneResult::Exclude,
                     PruneResult::AllMatch if has_no_nulls => PruneResult::AllMatch,
@@ -421,13 +437,16 @@ impl ColumnPruner {
         unit: &UnitStats<'a>,
         non_null_count: Option<u64>,
         predicate: &Predicate<'a>,
+        literals_prevalidated: bool,
     ) -> PruneResult {
-        if !predicate_all_values(predicate, |v| v.physical_type() == physical_type) {
-            return PruneResult::MayMatch;
-        }
         let Some(order) = unit.order else {
             return PruneResult::MayMatch;
         };
+        if !literals_prevalidated
+            && !predicate_all_values(predicate, |v| v.physical_type() == physical_type)
+        {
+            return PruneResult::MayMatch;
+        }
 
         let exact = unit.min_is_exact != Some(false) && unit.max_is_exact != Some(false);
         let type_length = self.type_length;
@@ -963,9 +982,14 @@ fn prune_float<F: FloatBound>(
 
     let has_no_nans = unit.nan_count == Some(0);
 
-    // Drop NaN bounds so remaining `(lo, hi)` are guaranteed non-NaN.
-    let lo = min_raw.filter(|&v| !v.is_nan());
-    let hi = max_raw.filter(|&v| !v.is_nan());
+    // If either bound is NaN, drop both bounds: under `TypeDefined` order a NaN bound
+    // proves the writer's min/max tracker did not follow spec NaN rules, so the finite
+    // sibling bound cannot be trusted to exclude finite values either.
+    let (lo, hi) = if min_is_nan || max_is_nan {
+        (None, None)
+    } else {
+        (min_raw, max_raw)
+    };
 
     if let (Some(a), Some(b)) = (lo, hi)
         && a.partial_cmp(b) == Some(Ordering::Greater)
@@ -1448,6 +1472,50 @@ mod tests {
                 true,
                 false,
                 &Predicate::NotEq(Value::FixedLenByteArray(&[1, 2, 3])),
+            ),
+            PruneResult::MayMatch
+        );
+    }
+
+    #[test]
+    fn type_defined_mixed_nan_and_finite_bound_fails_closed() {
+        let one = 1.0_f32.to_le_bytes();
+        let pos_nan = f32::NAN.to_le_bytes();
+        let type_defined = ValueOrder::Float { ieee_total: false };
+
+        // Buggy writer wrote min = 1.0, max = NaN on [1.0, NaN, -5.0]: must NOT trust
+        // min = 1.0 to exclude -5.0.
+        let min_finite_max_nan = float_unit(3, None, Some(&one), Some(&pos_nan), type_defined);
+        assert_eq!(
+            prune_float::<f32>(
+                &min_finite_max_nan,
+                Some(3),
+                true,
+                false,
+                &Predicate::Eq(Value::Float(-5.0)),
+            ),
+            PruneResult::MayMatch
+        );
+        assert_eq!(
+            prune_float::<f32>(
+                &min_finite_max_nan,
+                Some(3),
+                true,
+                false,
+                &Predicate::Lt(Value::Float(1.0)),
+            ),
+            PruneResult::MayMatch
+        );
+
+        // Symmetric: min = NaN, max = 1.0 must NOT trust max = 1.0 to exclude 5.0.
+        let min_nan_max_finite = float_unit(3, None, Some(&pos_nan), Some(&one), type_defined);
+        assert_eq!(
+            prune_float::<f32>(
+                &min_nan_max_finite,
+                Some(3),
+                true,
+                false,
+                &Predicate::Gt(Value::Float(1.0)),
             ),
             PruneResult::MayMatch
         );

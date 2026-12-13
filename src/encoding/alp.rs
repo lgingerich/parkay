@@ -156,8 +156,20 @@ pub(crate) struct AlpDecoder {
     /// Whether the section carried the 7-byte ALP header (false only for 0-byte all-null
     /// sections).
     has_header: bool,
-    /// Whether the currently loaded vector's exception positions are non-decreasing.
-    exceptions_sorted: bool,
+    /// Ordering and scratch-cache state of the currently loaded vector's exception
+    /// positions.
+    exception_order: ExceptionOrder,
+}
+
+/// Ordering and scratch-cache state for the active ALP vector's exception positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExceptionOrder {
+    /// Wire positions are non-decreasing; partial reads stream directly from the wire.
+    Sorted,
+    /// Wire positions are unsorted and have not yet been sorted into `unsorted_scratch`.
+    UnsortedPending,
+    /// Wire positions are unsorted and `(pos << 16) | idx` is sorted in `unsorted_scratch`.
+    UnsortedCached,
 }
 
 const _: () = assert!(size_of::<AlpDecoder>() <= 56);
@@ -184,7 +196,7 @@ impl AlpDecoder {
             bit_width: 0,
             value_type,
             has_header: false,
-            exceptions_sorted: false,
+            exception_order: ExceptionOrder::Sorted,
         }
     }
 
@@ -269,7 +281,7 @@ impl AlpDecoder {
             bit_width: 0,
             value_type,
             has_header: true,
-            exceptions_sorted: false,
+            exception_order: ExceptionOrder::Sorted,
         })
     }
 
@@ -326,10 +338,15 @@ impl AlpDecoder {
     ///
     /// Returns [`AlpError`] if fewer values remain than `dst` asks for, or if a vector
     /// reached by this call is malformed.
-    pub(crate) fn decode(&mut self, stream: &[u8], dst: &mut [u8]) -> Result<(), AlpError> {
+    pub(crate) fn decode(
+        &mut self,
+        stream: &[u8],
+        dst: &mut [u8],
+        unsorted_scratch: &mut Vec<u32>,
+    ) -> Result<(), AlpError> {
         match self.value_type {
-            AlpValueType::Float => self.decode_typed::<f32, 4>(stream, dst),
-            AlpValueType::Double => self.decode_typed::<f64, 8>(stream, dst),
+            AlpValueType::Float => self.decode_typed::<f32, 4>(stream, dst, unsorted_scratch),
+            AlpValueType::Double => self.decode_typed::<f64, 8>(stream, dst, unsorted_scratch),
         }
     }
 
@@ -338,6 +355,7 @@ impl AlpDecoder {
         &mut self,
         stream: &[u8],
         dst: &mut [u8],
+        unsorted_scratch: &mut Vec<u32>,
     ) -> Result<(), AlpError> {
         let (dst_chunks, rem) = dst.as_chunks_mut::<W>();
         assert_eq!(rem.len(), 0);
@@ -370,7 +388,14 @@ impl AlpDecoder {
             let in_vector = self.current_in_vector();
             let dst_start = written_values as usize;
             let out = &mut dst_chunks[dst_start..dst_start + usize::from(take)];
-            self.decode_from_current_vector::<T, W>(stream, in_vector, take, out, &mut tile)?;
+            self.decode_from_current_vector::<T, W>(
+                stream,
+                in_vector,
+                take,
+                out,
+                &mut tile,
+                unsorted_scratch,
+            )?;
 
             self.elements_read += u32::from(take);
             self.vector_left -= take;
@@ -513,7 +538,11 @@ impl AlpDecoder {
         self.vector_left = vector_left;
         self.num_exceptions = parsed.num_exceptions;
         self.exception_cursor = if in_vector == 0 { 0 } else { u16::MAX };
-        self.exceptions_sorted = parsed.exceptions_sorted;
+        self.exception_order = if parsed.exceptions_sorted {
+            ExceptionOrder::Sorted
+        } else {
+            ExceptionOrder::UnsortedPending
+        };
         self.exponent = parsed.exponent;
         self.factor = parsed.factor;
         self.bit_width = parsed.bit_width;
@@ -530,6 +559,7 @@ impl AlpDecoder {
         count: u16,
         dst: &mut [[u8; W]],
         tile: &mut [T::Int; TILE_VALUE_COUNT],
+        unsorted_scratch: &mut Vec<u32>,
     ) -> Result<(), AlpError> {
         let packed_start = self.packed_start as usize;
         let pos_start = self.exceptions_pos_start as usize;
@@ -566,8 +596,9 @@ impl AlpDecoder {
                 exc_values,
                 in_vector,
                 full_vector,
-                self.exceptions_sorted,
+                &mut self.exception_order,
                 &mut self.exception_cursor,
+                unsorted_scratch,
                 dst,
             );
         }
@@ -943,13 +974,18 @@ fn first_oob_exception(pos_chunks: &[[u8; 2]], vector_len: u16) -> AlpError {
 /// Full-vector decodes scatter directly over zipped slices with no range test; partial
 /// sorted decodes resume from `*cursor` (binary-searching only after an intra-vector skip)
 /// and stop once positions reach `lo + dst.len()`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot patch path keeps slices and state unpacked"
+)]
 fn patch_exceptions<const W: usize>(
     exc_positions: &[u8],
     exc_values: &[u8],
     lo: u16,
     full_vector: bool,
-    exceptions_sorted: bool,
+    exception_order: &mut ExceptionOrder,
     cursor: &mut u16,
+    unsorted_scratch: &mut Vec<u32>,
     dst: &mut [[u8; W]],
 ) {
     let lo = usize::from(lo);
@@ -967,14 +1003,13 @@ fn patch_exceptions<const W: usize>(
         return;
     }
 
-    let len = dst.len();
-    if exceptions_sorted {
+    let hi = lo + dst.len();
+    if *exception_order == ExceptionOrder::Sorted {
         let start = if *cursor == u16::MAX {
             pos_chunks.partition_point(|&bytes| usize::from(u16::from_le_bytes(bytes)) < lo)
         } else {
             usize::from(*cursor)
         };
-        let hi = lo + len;
         let mut advanced = 0_usize;
         for (&pos_bytes, &val_bytes) in pos_chunks[start..].iter().zip(&val_chunks[start..]) {
             let pos = usize::from(u16::from_le_bytes(pos_bytes));
@@ -995,13 +1030,45 @@ fn patch_exceptions<const W: usize>(
         return;
     }
 
-    for (&pos_bytes, &val_bytes) in pos_chunks.iter().zip(val_chunks.iter()) {
-        let pos = usize::from(u16::from_le_bytes(pos_bytes));
-        let rel = pos.wrapping_sub(lo);
-        if rel < len {
-            dst[rel] = val_bytes;
+    // Rare unsorted path: sort `(position << 16) | wire_index` once per vector in the
+    // caller's reusable scratch so partial-vector reads stay O(E log E + V) instead of
+    // O(V * E / B). Breaking ties by `wire_index` preserves last-write-wins for duplicates.
+    if *exception_order == ExceptionOrder::UnsortedPending
+        || unsorted_scratch.len() != pos_chunks.len()
+    {
+        unsorted_scratch.clear();
+        unsorted_scratch.reserve(pos_chunks.len());
+        for (idx, &pos_bytes) in pos_chunks.iter().enumerate() {
+            let pos = u32::from(u16::from_le_bytes(pos_bytes));
+            unsorted_scratch.push((pos << 16) | (idx as u32));
         }
+        unsorted_scratch.sort_unstable();
+        *exception_order = ExceptionOrder::UnsortedCached;
+        *cursor = if lo == 0 { 0 } else { u16::MAX };
     }
+
+    let start = if *cursor == u16::MAX {
+        let lo_key = (lo as u32) << 16;
+        unsorted_scratch.partition_point(|&entry| entry < lo_key)
+    } else {
+        usize::from(*cursor)
+    };
+    let mut advanced = 0_usize;
+    for &entry in &unsorted_scratch[start..] {
+        let pos = (entry >> 16) as usize;
+        if pos >= hi {
+            break;
+        }
+        let exc_idx = (entry & 0xFFFF) as usize;
+        if let Some(slot) = dst.get_mut(pos.wrapping_sub(lo)) {
+            *slot = val_chunks[exc_idx];
+        }
+        advanced += 1;
+    }
+    let Ok(next) = u16::try_from(start + advanced) else {
+        unreachable!("an exception index exceeds the vector's u16 exception count")
+    };
+    *cursor = next;
 }
 
 #[cfg(test)]
@@ -1206,11 +1273,12 @@ mod tests {
         let value_size = value_type.value_size();
         let remaining = (decoder.value_count() - skip) as usize;
         let mut out = Vec::with_capacity(remaining * value_size);
+        let mut scratch = Vec::new();
         let mut done = 0;
         while done < remaining {
             let take = batch_values.min(remaining - done);
             let mut buf = vec![0xA5_u8; take * value_size];
-            decoder.decode(stream, &mut buf)?;
+            decoder.decode(stream, &mut buf, &mut scratch)?;
             out.extend_from_slice(&buf);
             done += take;
         }
@@ -1226,10 +1294,11 @@ mod tests {
             assert_eq!(dec.value_count(), 0);
             assert_eq!(dec.size_read(), 0);
             assert_eq!(dec.check_values_read(), Ok(()));
-            assert_eq!(dec.decode(&[], &mut []), Ok(()));
+            let mut scratch = Vec::new();
+            assert_eq!(dec.decode(&[], &mut [], &mut scratch), Ok(()));
             assert_eq!(dec.skip(&[], 0), Ok(()));
             assert_eq!(
-                dec.decode(&[], &mut vec![0_u8; value_type.value_size()]),
+                dec.decode(&[], &mut vec![0_u8; value_type.value_size()], &mut scratch),
                 Err(AlpError::ValueCount {
                     value_count: 0,
                     read: 1,
@@ -1249,7 +1318,7 @@ mod tests {
             assert_eq!(hdr_dec.value_count(), 0);
             assert_eq!(hdr_dec.size_read(), ALP_HEADER_SIZE as u64);
             assert_eq!(hdr_dec.check_values_read(), Ok(()));
-            assert_eq!(hdr_dec.decode(&header, &mut []), Ok(()));
+            assert_eq!(hdr_dec.decode(&header, &mut [], &mut scratch), Ok(()));
             assert_eq!(hdr_dec.skip(&header, 0), Ok(()));
         }
     }
@@ -1312,7 +1381,12 @@ mod tests {
 
     fn decode_first(stream: &[u8], value_type: AlpValueType) -> Result<(), AlpError> {
         let mut dec = AlpDecoder::new(stream, value_type)?;
-        dec.decode(stream, &mut vec![0_u8; value_type.value_size()])
+        let mut scratch = Vec::new();
+        dec.decode(
+            stream,
+            &mut vec![0_u8; value_type.value_size()],
+            &mut scratch,
+        )
     }
 
     fn sample_valid_spec() -> AlpVectorSpec {
@@ -1513,8 +1587,9 @@ mod tests {
 
             // 11. ValueCount when asking for more values than remain.
             let mut dec = AlpDecoder::new(&valid_stream, value_type).unwrap();
+            let mut scratch = Vec::new();
             assert_eq!(
-                dec.decode(&valid_stream, &mut vec![0_u8; 9 * value_size]),
+                dec.decode(&valid_stream, &mut vec![0_u8; 9 * value_size], &mut scratch,),
                 Err(AlpError::ValueCount {
                     value_count: 8,
                     read: 9,
@@ -1793,6 +1868,73 @@ mod tests {
         })
     }
 
+    #[test]
+    fn large_unsorted_and_duplicate_exceptions_partial_reads_stay_linear() {
+        // 4,096 elements with 4,096 reversed + duplicate exception positions, read 1 value
+        // at a time. Previously O(V * E / B) (~16M inner iterations); now O(E log E + V).
+        let n = 4096_u16;
+        let mut exceptions = Vec::with_capacity(usize::from(n));
+        // Duplicate position 7: earlier write must be overwritten by later write.
+        exceptions.push((7, 0x3FF0_0000_0000_0000_u64));
+        for pos in (2..n).rev() {
+            exceptions.push((pos, (u64::from(pos) + 1.0_f64.to_bits())));
+        }
+        exceptions.push((7, 0x4024_0000_0000_0000_u64));
+        let page = AlpPageSpec {
+            value_type: AlpValueType::Double,
+            log_vector_size: 12,
+            vectors: vec![AlpVectorSpec {
+                exponent: 0,
+                factor: 0,
+                frame_of_reference: 0,
+                bit_width: 0,
+                deltas: vec![0; usize::from(n)],
+                exceptions,
+            }],
+        };
+        let stream = page.encode();
+        let expected = page.expected_bytes();
+        let (decoded, _) = decode_in_batches(&stream, AlpValueType::Double, 0, 1).unwrap();
+        assert_eq!(decoded, expected);
+    }
+
+    fn check_alp_round_trip(page: &AlpPageSpec, ops: &[(bool, u32)]) -> Result<(), TestCaseError> {
+        let stream = page.encode();
+        let expected = page.expected_bytes();
+        let total = page.num_elements();
+        let value_size = page.value_type.value_size();
+        let mut dec = AlpDecoder::new(&stream, page.value_type).unwrap();
+        let mut scratch = Vec::new();
+        let mut pos = 0_u32;
+        for &(is_skip, step) in ops {
+            let take = step.min(total - pos);
+            if is_skip {
+                dec.skip(&stream, take).unwrap();
+            } else {
+                let mut buf = vec![0_u8; take as usize * value_size];
+                dec.decode(&stream, &mut buf, &mut scratch).unwrap();
+                let start = pos as usize * value_size;
+                prop_assert_eq!(
+                    &buf[..],
+                    &expected[start..start + take as usize * value_size]
+                );
+            }
+            pos += take;
+            if pos == total {
+                break;
+            }
+        }
+        if pos < total {
+            let rem = total - pos;
+            let mut buf = vec![0_u8; rem as usize * value_size];
+            dec.decode(&stream, &mut buf, &mut scratch).unwrap();
+            prop_assert_eq!(&buf[..], &expected[pos as usize * value_size..]);
+        }
+        prop_assert_eq!(dec.check_values_read(), Ok(()));
+        prop_assert_eq!(dec.size_read(), stream.len() as u64);
+        Ok(())
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -1801,34 +1943,7 @@ mod tests {
             page in arb_page(AlpValueType::Float),
             ops in proptest::collection::vec((any::<bool>(), 0_u32..40), 1..20),
         ) {
-            let stream = page.encode();
-            let expected = page.expected_bytes();
-            let total = page.num_elements();
-            let mut dec = AlpDecoder::new(&stream, AlpValueType::Float).unwrap();
-            let mut pos = 0_u32;
-            for (is_skip, step) in ops {
-                let take = step.min(total - pos);
-                if is_skip {
-                    dec.skip(&stream, take).unwrap();
-                } else {
-                    let mut buf = vec![0_u8; take as usize * 4];
-                    dec.decode(&stream, &mut buf).unwrap();
-                    let start = pos as usize * 4;
-                    prop_assert_eq!(&buf[..], &expected[start..start + take as usize * 4]);
-                }
-                pos += take;
-                if pos == total {
-                    break;
-                }
-            }
-            if pos < total {
-                let rem = total - pos;
-                let mut buf = vec![0_u8; rem as usize * 4];
-                dec.decode(&stream, &mut buf).unwrap();
-                prop_assert_eq!(&buf[..], &expected[pos as usize * 4..]);
-            }
-            prop_assert_eq!(dec.check_values_read(), Ok(()));
-            prop_assert_eq!(dec.size_read(), stream.len() as u64);
+            check_alp_round_trip(&page, &ops)?;
         }
 
         #[test]
@@ -1836,34 +1951,7 @@ mod tests {
             page in arb_page(AlpValueType::Double),
             ops in proptest::collection::vec((any::<bool>(), 0_u32..40), 1..20),
         ) {
-            let stream = page.encode();
-            let expected = page.expected_bytes();
-            let total = page.num_elements();
-            let mut dec = AlpDecoder::new(&stream, AlpValueType::Double).unwrap();
-            let mut pos = 0_u32;
-            for (is_skip, step) in ops {
-                let take = step.min(total - pos);
-                if is_skip {
-                    dec.skip(&stream, take).unwrap();
-                } else {
-                    let mut buf = vec![0_u8; take as usize * 8];
-                    dec.decode(&stream, &mut buf).unwrap();
-                    let start = pos as usize * 8;
-                    prop_assert_eq!(&buf[..], &expected[start..start + take as usize * 8]);
-                }
-                pos += take;
-                if pos == total {
-                    break;
-                }
-            }
-            if pos < total {
-                let rem = total - pos;
-                let mut buf = vec![0_u8; rem as usize * 8];
-                dec.decode(&stream, &mut buf).unwrap();
-                prop_assert_eq!(&buf[..], &expected[pos as usize * 8..]);
-            }
-            prop_assert_eq!(dec.check_values_read(), Ok(()));
-            prop_assert_eq!(dec.size_read(), stream.len() as u64);
+            check_alp_round_trip(&page, &ops)?;
         }
     }
 }

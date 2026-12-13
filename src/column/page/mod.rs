@@ -1856,7 +1856,8 @@ mod tests {
         let (mut codecs, mut scratch) = (Codecs::new(), Vec::new());
         let dictionary = DictionaryBuffer::default();
         let mut delta_byte_array = DeltaByteArrayState::default();
-        let (mut dense_staging, mut index_buf) = (Vec::new(), None);
+        let (mut dense_staging, mut index_buf, mut alp_unsorted_scratch) =
+            (Vec::new(), None, Vec::new());
         let mut buffers = ReaderBuffers {
             codecs: &mut codecs,
             scratch: &mut scratch,
@@ -1865,6 +1866,7 @@ mod tests {
                 delta_byte_array: &mut delta_byte_array,
                 dense_staging: &mut dense_staging,
                 index_buf: &mut index_buf,
+                alp_unsorted_scratch: &mut alp_unsorted_scratch,
             },
         };
         let plan = v2_plain_byte_array_plan();
@@ -1983,7 +1985,8 @@ mod tests {
         let (mut codecs, mut scratch) = (Codecs::new(), Vec::new());
         let dictionary = DictionaryBuffer::default();
         let mut delta_byte_array = DeltaByteArrayState::default();
-        let (mut dense_staging, mut index_buf) = (Vec::new(), None);
+        let (mut dense_staging, mut index_buf, mut alp_unsorted_scratch) =
+            (Vec::new(), None, Vec::new());
         let mut buffers = ReaderBuffers {
             codecs: &mut codecs,
             scratch: &mut scratch,
@@ -1992,6 +1995,7 @@ mod tests {
                 delta_byte_array: &mut delta_byte_array,
                 dense_staging: &mut dense_staging,
                 index_buf: &mut index_buf,
+                alp_unsorted_scratch: &mut alp_unsorted_scratch,
             },
         };
         let mut validity = [0_u8; 2];

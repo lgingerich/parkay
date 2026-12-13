@@ -55,11 +55,12 @@ impl ChunkTargets<'_> {
 /// Decodes the requested fields of one `ColumnChunk`, writing directly into `targets`
 /// when present.
 ///
-/// Every outer `ColumnChunk` field is scanned so encryption markers (fields 8 and 9) and
-/// future page-index fields are never bypassed when `meta_data` (field 3) is present.
 /// Unneeded inner fields of `ColumnMetaData` are skipped without decoding or allocating.
-/// `want_data_page_encodings` writes into `location`, so it is set only when `location`
-/// is `Some`.
+/// When `page_index_locations` is `None`, [`column_metadata_decode`] stops early once all
+/// wanted inner fields have been decoded (skipping trailing inner fields and outer
+/// `ColumnChunk` fields; see [`column_metadata_decode`] for the encryption-marker
+/// invariant). `want_data_page_encodings` writes into `location`, so it is set only when
+/// `location` is `Some`.
 pub(in crate::metadata) fn column_chunk_decode(
     chunk: Chunk<'_>,
     targets: ChunkTargets<'_>,

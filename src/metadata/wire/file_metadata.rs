@@ -195,12 +195,9 @@ impl<'a> Pass<'a> {
                 self.seen
                     .mark(6, &self.reader, |off| duplicate_field(STRUCTURE, 6, off))?;
                 // Note: the writer's name, the column orders, and the key-value pairs
-                // are located here and decoded only when a caller asks, from the footer
-                // bytes the metadata keeps. Nothing on the path to a scan needs them
-                // yet, so decoding and storing them for every file would be work and
-                // memory for nothing. If a scan comes to need one of them (column
-                // orders, when statistics are used for pruning), give it a decoded
-                // form then.
+                // are located here and decoded lazily from the retained footer bytes
+                // when a caller asks (for example, `ColumnPruner` reads `created_by` and
+                // `column_orders` once per file).
                 self.created_by = Some(offset(&self.reader));
                 self.reader.skip(ElementType::Binary)?;
             }

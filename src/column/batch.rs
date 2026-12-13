@@ -102,108 +102,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         plan: ChunkPlan,
         row_count: u32,
     ) -> Result<Self, ReadError> {
-        let ColumnOutput {
-            values,
-            offsets,
-            validity,
-            ancestors,
-            row_count: output_row_count,
-            slot_count: output_slot_count,
-            null_count,
-            values_size,
-        } = output;
-        let (repeated, leaf_nullable) = (plan.repeated(), plan.leaf_nullable());
-        if leaf_nullable && validity.is_none() {
-            return Err(ReadError::ValidityMissing);
-        }
-        // The one place the `u32` row count is enforced: past it, the buffers' sizes below
-        // are reported as they are rather than capped.
-        let rows =
-            u64::from(*output_row_count)..u64::from(*output_row_count) + u64::from(row_count);
-        if rows.end > u64::from(u32::MAX) {
-            return Err(ReadError::RowsBeyondLimit { rows: rows.end });
-        }
-        let (values, variable_capped_by_i32_max) = reserve_values(
-            values,
-            offsets.as_deref_mut(),
-            plan.values_layout(),
-            repeated,
-            rows.clone(),
-            *output_slot_count,
-            *values_size,
-        )?;
-        if let Some(validity) = validity.as_deref() {
-            let min_slots = if repeated {
-                u64::from(*output_slot_count)
-            } else {
-                rows.end.max(u64::from(*output_slot_count))
-            };
-            check_validity_len(validity, min_slots)?;
-        }
-        for (index, ancestor) in ancestors.iter_mut().enumerate() {
-            let index = index as u64;
-            if !is_ancestor_in_chunk(ancestor, plan) {
-                let (depth, threshold) = match ancestor.kind {
-                    AncestorKind::Validity {
-                        depth, threshold, ..
-                    } => (depth, threshold),
-                    AncestorKind::Offsets {
-                        parent_depth,
-                        child_definition_level,
-                        ..
-                    } => (parent_depth.saturating_add(1), child_definition_level),
-                    AncestorKind::InvalidOffsets { threshold } => (0, threshold),
-                };
-                return Err(ReadError::InvalidAncestor {
-                    index,
-                    depth,
-                    threshold,
-                });
-            }
-            let needed = match ancestor.kind {
-                AncestorKind::Validity { .. } => {
-                    let min_slots = if ancestor.is_row_indexed() {
-                        rows.end.max(u64::from(ancestor.state.slot_count))
-                    } else {
-                        u64::from(ancestor.state.slot_count)
-                    };
-                    bitmap_size(min_slots)
-                }
-                AncestorKind::Offsets { .. } if ancestor.is_row_indexed() => (rows.end + 1) * 4,
-                AncestorKind::Offsets { .. } | AncestorKind::InvalidOffsets { .. } => 0,
-            };
-            let found = ancestor.buffer.len() as u64;
-            if needed > found {
-                return Err(ReadError::AncestorTooSmall {
-                    index,
-                    needed,
-                    found,
-                });
-            }
-            if matches!(ancestor.kind, AncestorKind::Offsets { .. })
-                && ancestor.state.slot_count == 0
-                && ancestor.buffer.len() >= 4
-            {
-                ancestor.buffer[..4].copy_from_slice(&0_i32.to_le_bytes());
-            }
-        }
-        Ok(Self {
-            values,
-            validity: validity.as_deref_mut(),
-            ancestors: &mut **ancestors,
-            leaf_nullable,
-            repeated,
-            variable_capped_by_i32_max,
-            limiting_buffer: None,
-            row_count: output_row_count,
-            slot_count: output_slot_count,
-            null_count,
-            values_size,
-            row_count_reserved: row_count,
-            rows_written: 0,
-            slots_written: 0,
-            null_count_written: 0,
-        })
+        Self::reserve_mode(output, plan, ReserveMode::Exact(row_count))
     }
 
     /// Validates `output` for a non-repeated selection read with `selected_count` selected
@@ -218,18 +117,103 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         selected_count: u32,
     ) -> Result<Self, ReadError> {
         debug_assert!(!plan.repeated());
-        let rows_end = u64::from(output.row_count) + u64::from(selected_count);
-        if rows_end > u64::from(u32::MAX) {
-            return Err(ReadError::RowsBeyondLimit { rows: rows_end });
+        Self::reserve_mode(output, plan, ReserveMode::UpTo(selected_count))
+    }
+
+    fn reserve_mode(
+        output: &'a mut ColumnOutput<'_, 'b>,
+        plan: ChunkPlan,
+        mode: ReserveMode,
+    ) -> Result<Self, ReadError> {
+        let ColumnOutput {
+            values,
+            offsets,
+            validity,
+            ancestors,
+            row_count: output_row_count,
+            slot_count: output_slot_count,
+            null_count,
+            values_size,
+        } = output;
+        let (repeated, leaf_nullable) = (plan.repeated(), plan.leaf_nullable());
+        if leaf_nullable && validity.is_none() {
+            return Err(ReadError::ValidityMissing);
         }
-        // Validate required buffers, ancestors, and already-written row bounds up front.
-        let _ = BatchTarget::reserve(output, plan, 0)?;
-        let (room, buffer) = non_repeated_slot_room(output, plan);
-        let reserve_rows = selected_count.min(room);
-        let limiting = (room < selected_count).then_some(buffer);
-        let mut batch = Self::reserve(output, plan, reserve_rows)?;
-        batch.limiting_buffer = limiting;
-        Ok(batch)
+        let requested = match mode {
+            ReserveMode::Exact(n) | ReserveMode::UpTo(n) => n,
+        };
+        // The one place the `u32` row/slot count is enforced: past it, the buffers' sizes
+        // below are reported as they are rather than capped.
+        let requested_rows_end = u64::from(*output_row_count) + u64::from(requested);
+        if requested_rows_end > u64::from(u32::MAX) {
+            return Err(ReadError::RowsBeyondLimit {
+                rows: requested_rows_end,
+            });
+        }
+        if !repeated {
+            let requested_slots_end = u64::from(*output_slot_count) + u64::from(requested);
+            if requested_slots_end > u64::from(u32::MAX) {
+                return Err(ReadError::RowsBeyondLimit {
+                    rows: requested_slots_end,
+                });
+            }
+        }
+        let (row_count, limiting_buffer) = match mode {
+            ReserveMode::Exact(n) => (n, None),
+            ReserveMode::UpTo(selected_count) => {
+                let (room, buffer) = non_repeated_slot_room(
+                    values.len(),
+                    offsets.as_deref().map(<[u8]>::len),
+                    validity.as_deref().map(<[u8]>::len),
+                    ancestors,
+                    *output_row_count,
+                    *output_slot_count,
+                    plan,
+                );
+                let reserve_rows = selected_count.min(room);
+                let limiting = (room < selected_count).then_some(buffer);
+                (reserve_rows, limiting)
+            }
+        };
+        let rows =
+            u64::from(*output_row_count)..u64::from(*output_row_count) + u64::from(row_count);
+        let slots =
+            u64::from(*output_slot_count)..u64::from(*output_slot_count) + u64::from(row_count);
+        let (values, variable_capped_by_i32_max) = reserve_values(
+            values,
+            offsets.as_deref_mut(),
+            plan.values_layout(),
+            repeated,
+            slots.clone(),
+            *output_slot_count,
+            *values_size,
+        )?;
+        if let Some(validity) = validity.as_deref() {
+            let min_slots = if repeated {
+                u64::from(*output_slot_count)
+            } else {
+                slots.end
+            };
+            check_validity_len(validity, min_slots)?;
+        }
+        validate_ancestors(ancestors, plan, rows.end)?;
+        Ok(Self {
+            values,
+            validity: validity.as_deref_mut(),
+            ancestors: &mut **ancestors,
+            leaf_nullable,
+            repeated,
+            variable_capped_by_i32_max,
+            limiting_buffer,
+            row_count: output_row_count,
+            slot_count: output_slot_count,
+            null_count,
+            values_size,
+            row_count_reserved: row_count,
+            rows_written: 0,
+            slots_written: 0,
+            null_count_written: 0,
+        })
     }
 
     /// Tightest caller buffer recorded by [`Self::reserve_selected`] when `output` could
@@ -841,6 +825,63 @@ const fn is_ancestor_in_chunk(ancestor: &AncestorOutput<'_>, plan: ChunkPlan) ->
     }
 }
 
+/// Validates that every ancestor matches `plan` and has enough buffer room for `rows_end`,
+/// initializing the leading `0` offset on empty offset buffers.
+fn validate_ancestors(
+    ancestors: &mut [AncestorOutput<'_>],
+    plan: ChunkPlan,
+    rows_end: u64,
+) -> Result<(), ReadError> {
+    for (index, ancestor) in ancestors.iter_mut().enumerate() {
+        let index = index as u64;
+        if !is_ancestor_in_chunk(ancestor, plan) {
+            let (depth, threshold) = match ancestor.kind {
+                AncestorKind::Validity {
+                    depth, threshold, ..
+                } => (depth, threshold),
+                AncestorKind::Offsets {
+                    parent_depth,
+                    child_definition_level,
+                    ..
+                } => (parent_depth.saturating_add(1), child_definition_level),
+                AncestorKind::InvalidOffsets { threshold } => (0, threshold),
+            };
+            return Err(ReadError::InvalidAncestor {
+                index,
+                depth,
+                threshold,
+            });
+        }
+        let needed = match ancestor.kind {
+            AncestorKind::Validity { .. } => {
+                let min_slots = if ancestor.is_row_indexed() {
+                    rows_end.max(u64::from(ancestor.state.slot_count))
+                } else {
+                    u64::from(ancestor.state.slot_count)
+                };
+                bitmap_size(min_slots)
+            }
+            AncestorKind::Offsets { .. } if ancestor.is_row_indexed() => (rows_end + 1) * 4,
+            AncestorKind::Offsets { .. } | AncestorKind::InvalidOffsets { .. } => 0,
+        };
+        let found = ancestor.buffer.len() as u64;
+        if needed > found {
+            return Err(ReadError::AncestorTooSmall {
+                index,
+                needed,
+                found,
+            });
+        }
+        if matches!(ancestor.kind, AncestorKind::Offsets { .. })
+            && ancestor.state.slot_count == 0
+            && ancestor.buffer.len() >= 4
+        {
+            ancestor.buffer[..4].copy_from_slice(&0_i32.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
 /// Validates that `validity` has a bit for each of `slot_count` slots.
 const fn check_validity_len(validity: &[u8], slot_count: u64) -> Result<(), ReadError> {
     let needed = bitmap_size(slot_count);
@@ -903,21 +944,43 @@ fn leaf_slot_capacity(buffers: &LeafBuffers) -> (u32, OutputBuffer) {
     best
 }
 
-/// How many additional non-repeated rows fit across `output`'s `values`, `offsets`,
-/// `validity`, and row-indexed `ancestors`, together with the tightest buffer.
-fn non_repeated_slot_room(output: &ColumnOutput<'_, '_>, plan: ChunkPlan) -> (u32, OutputBuffer) {
-    let existing = output.row_count as usize;
-    let max_extra = (u32::MAX as usize).saturating_sub(existing);
+/// Reservation strategy for [`BatchTarget::reserve_mode`].
+#[derive(Debug, Clone, Copy)]
+enum ReserveMode {
+    /// Require room for all `n` rows up front, returning a `TooSmall` error otherwise.
+    Exact(u32),
+    /// Reserve up to `n` rows that fit in the caller's buffers and record the tightest
+    /// buffer when fewer than `n` fit.
+    UpTo(u32),
+}
+
+/// How many additional non-repeated rows fit across `values`, `offsets`, `validity`, and
+/// row-indexed `ancestors`, together with the tightest buffer.
+fn non_repeated_slot_room(
+    values_size: usize,
+    offsets_size: Option<usize>,
+    validity_size: Option<usize>,
+    ancestors: &[AncestorOutput<'_>],
+    output_row_count: u32,
+    output_slot_count: u32,
+    plan: ChunkPlan,
+) -> (u32, OutputBuffer) {
+    let existing_rows = output_row_count as usize;
+    let existing_slots = output_slot_count as usize;
+    let max_extra = (u32::MAX as usize).saturating_sub(existing_rows.max(existing_slots));
     let mut best = leaf_slot_capacity(&LeafBuffers {
         layout: plan.values_layout(),
-        values_size: output.values.len(),
-        offsets_size: output.offsets.as_deref().map(<[u8]>::len),
-        validity_size: output.validity.as_deref().map(<[u8]>::len),
-        fixed_slots_used: existing,
-        total_slots_used: existing,
+        values_size,
+        offsets_size,
+        validity_size,
+        fixed_slots_used: existing_slots,
+        total_slots_used: existing_slots,
     });
-    for (index, ancestor) in output.ancestors.iter().enumerate() {
-        let anc_existing = existing.max(ancestor.state.slot_count as usize);
+    if best.0 > max_extra as u32 {
+        best.0 = max_extra as u32;
+    }
+    for (index, ancestor) in ancestors.iter().enumerate() {
+        let anc_existing = existing_rows.max(ancestor.state.slot_count as usize);
         let anc_cap = ancestor
             .buffer
             .len()
@@ -1045,5 +1108,71 @@ mod tests {
             null_count_written: 0,
         };
         assert_eq!(batch_mid.leaf_slot_room().0, remaining - 2);
+    }
+
+    #[test]
+    fn non_repeated_reserve_checks_slot_count_on_cross_column_state_reuse() {
+        use crate::column::chunk::{CompareOrder, TypeEncodings};
+        use crate::column::layout::{StoredForm, ValuesDecode};
+
+        let bool_plan = ChunkPlan {
+            stored_form: StoredForm::Bits,
+            values_decode: ValuesDecode::Bits,
+            codes: None,
+            type_encodings: TypeEncodings::None,
+            compare_order: CompareOrder::Boolean,
+            definition_level_max: 1,
+            repetition_level_max: 0,
+            leaf_slot_definition_level: 0,
+            codec: None,
+        };
+        let mut values = [0_u8; 1];
+        let mut validity = [0_u8; 2];
+        let mut out_small = ColumnOutput::new(&mut values).with_validity(&mut validity);
+        out_small.row_count = 1;
+        out_small.slot_count = 16;
+        // 16 existing slots + 1 requested = 17 bits -> needs 3 bytes, not 1.
+        assert!(matches!(
+            BatchTarget::reserve(&mut out_small, bool_plan, 1),
+            Err(ReadError::OutputTooSmall {
+                needed: 3,
+                found: 1
+            })
+        ));
+        // Even with enough values room, validity needs 3 bytes for slot 16.
+        let mut values_ok = [0_u8; 3];
+        let mut out_val = ColumnOutput::new(&mut values_ok).with_validity(&mut validity);
+        out_val.row_count = 1;
+        out_val.slot_count = 16;
+        assert!(matches!(
+            BatchTarget::reserve(&mut out_val, bool_plan, 1),
+            Err(ReadError::ValidityTooSmall {
+                needed: 3,
+                found: 2
+            })
+        ));
+
+        let var_plan = ChunkPlan {
+            stored_form: StoredForm::ByteArray,
+            values_decode: ValuesDecode::ByteArray {
+                validate_utf8: false,
+            },
+            type_encodings: TypeEncodings::DeltaByteArray,
+            compare_order: CompareOrder::Boolean,
+            definition_level_max: 0,
+            ..bool_plan
+        };
+        let mut var_values = [0_u8; 8];
+        let mut offsets = [0_u8; 12]; // enough for row_count=1..2, NOT slot_count=16..17
+        let mut out_bytes = ColumnOutput::new(&mut var_values).with_offsets(&mut offsets);
+        out_bytes.row_count = 1;
+        out_bytes.slot_count = 16;
+        assert!(matches!(
+            BatchTarget::reserve(&mut out_bytes, var_plan, 1),
+            Err(ReadError::OffsetsTooSmall {
+                needed: 72,
+                found: 12
+            })
+        ));
     }
 }
