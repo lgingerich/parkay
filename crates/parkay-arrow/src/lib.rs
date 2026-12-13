@@ -15,6 +15,7 @@
 )]
 
 pub mod error;
+pub mod schema;
 #[cfg_attr(
     not(test),
     expect(
@@ -25,9 +26,14 @@ pub mod error;
 pub(crate) mod unchecked;
 
 pub use error::ArrowError;
+pub use schema::{ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
 
 // Keep public types Send + Sync so callers can move readers/errors freely across threads.
 const _: () = {
     const fn movable_and_shareable<T: Send + Sync>() {}
     movable_and_shareable::<ArrowError>();
+    movable_and_shareable::<ArrowSchemaOptions>();
+    movable_and_shareable::<ArrowSchemaPlan>();
+    movable_and_shareable::<DictionaryPolicy>();
+    movable_and_shareable::<Projection>();
 };

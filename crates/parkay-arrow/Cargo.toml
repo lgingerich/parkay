@@ -29,9 +29,14 @@ zstd = ["parkay/zstd"]
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
+arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
+base64 = { workspace = true }
 parkay = { version = "0.1.0", path = "../parkay", default-features = false }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+parquet = { workspace = true, features = ["arrow"] }
 
 [lints]
 workspace = true

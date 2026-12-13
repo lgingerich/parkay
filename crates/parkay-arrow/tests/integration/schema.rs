@@ -1,0 +1,426 @@
+//! Schema resolution tests: embedded `"ARROW:schema"` IPC decoding, pure Parquet-to-Arrow
+//! fallback, `PARQUET:field_id` matching, legacy list layouts, projection, and error paths.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Field, Fields, IntervalUnit, Schema, TimeUnit};
+use parkay::Limits;
+use parkay::column::BinaryLayout;
+use parkay::metadata::{Opened, open};
+use parkay_arrow::{ArrowError, ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
+
+fn write_empty_arrow_parquet(schema: Arc<Schema>, skip_arrow_metadata: bool) -> Vec<u8> {
+    let batch = RecordBatch::new_empty(Arc::clone(&schema));
+    let mut buf = Vec::new();
+    let props = WriterProperties::builder().build();
+    let options = parquet::arrow::arrow_writer::ArrowWriterOptions::new()
+        .with_properties(props)
+        .with_skip_arrow_metadata(skip_arrow_metadata);
+    let mut writer = ArrowWriter::try_new_with_options(&mut buf, schema, options).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    buf
+}
+
+fn open_parkay(bytes: &[u8]) -> (parkay::metadata::Metadata, parkay::metadata::Schema) {
+    let Opened::File {
+        metadata,
+        schema: Some(schema),
+    } = open(bytes, bytes.len() as u64, &Limits::new(), None).unwrap()
+    else {
+        panic!("expected full file");
+    };
+    (metadata, schema)
+}
+
+fn full_arrow_schema() -> Arc<Schema> {
+    let mut schema_meta = HashMap::new();
+    schema_meta.insert("dataset".to_owned(), "comprehensive".to_owned());
+
+    let mut tagged_field = Field::new("tagged_utf8", DataType::Utf8, true);
+    let mut field_meta = HashMap::new();
+    field_meta.insert("doc".to_owned(), "custom field metadata".to_owned());
+    tagged_field.set_metadata(field_meta);
+
+    let mut fields = primitive_and_binary_fields();
+    fields.push(tagged_field);
+    fields.extend(nested_fields());
+    Arc::new(Schema::new_with_metadata(fields, schema_meta))
+}
+
+fn primitive_and_binary_fields() -> Vec<Field> {
+    vec![
+        Field::new("b", DataType::Boolean, false),
+        Field::new("i8", DataType::Int8, true),
+        Field::new("u8", DataType::UInt8, false),
+        Field::new("i16", DataType::Int16, true),
+        Field::new("u16", DataType::UInt16, false),
+        Field::new("i32", DataType::Int32, true),
+        Field::new("u32", DataType::UInt32, false),
+        Field::new("i64", DataType::Int64, true),
+        Field::new("u64", DataType::UInt64, false),
+        Field::new("f16", DataType::Float16, true),
+        Field::new("f32", DataType::Float32, true),
+        Field::new("f64", DataType::Float64, false),
+        Field::new("d32", DataType::Date32, true),
+        Field::new("d64", DataType::Date64, true),
+        Field::new("t32_ms", DataType::Time32(TimeUnit::Millisecond), true),
+        Field::new("t64_us", DataType::Time64(TimeUnit::Microsecond), true),
+        Field::new("t64_ns", DataType::Time64(TimeUnit::Nanosecond), true),
+        Field::new(
+            "ts_s_utc",
+            DataType::Timestamp(TimeUnit::Second, Some(Arc::from("UTC"))),
+            true,
+        ),
+        Field::new(
+            "ts_ms_tz",
+            DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("America/Chicago"))),
+            true,
+        ),
+        Field::new(
+            "ts_us_none",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        ),
+        Field::new(
+            "ts_ns_utc",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
+            true,
+        ),
+        Field::new("dec32", DataType::Decimal32(9, 2), true),
+        Field::new("dec64", DataType::Decimal64(18, 4), true),
+        Field::new("dec128", DataType::Decimal128(38, 6), true),
+        Field::new("dec256", DataType::Decimal256(50, 10), true),
+        Field::new("utf8", DataType::Utf8, true),
+        Field::new("large_utf8", DataType::LargeUtf8, true),
+        Field::new("utf8_view", DataType::Utf8View, true),
+        Field::new("bin", DataType::Binary, true),
+        Field::new("large_bin", DataType::LargeBinary, true),
+        Field::new("bin_view", DataType::BinaryView, true),
+        Field::new("flba16", DataType::FixedSizeBinary(16), true),
+        Field::new("iv_ym", DataType::Interval(IntervalUnit::YearMonth), true),
+        Field::new("iv_dt", DataType::Interval(IntervalUnit::DayTime), true),
+        Field::new(
+            "iv_mdn",
+            DataType::Interval(IntervalUnit::MonthDayNano),
+            true,
+        ),
+        Field::new(
+            "dict_str",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        ),
+        Field::new("null_col", DataType::Null, true),
+    ]
+}
+
+fn nested_fields() -> Vec<Field> {
+    let struct_fields = Fields::from(vec![
+        Field::new("s_i32", DataType::Int32, false),
+        Field::new("s_view", DataType::Utf8View, true),
+    ]);
+    let map_entries = Field::new(
+        "entries",
+        DataType::Struct(Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, true),
+        ])),
+        false,
+    );
+    vec![
+        Field::new("st", DataType::Struct(struct_fields), true),
+        Field::new(
+            "list_i32",
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+            true,
+        ),
+        Field::new(
+            "large_list_utf8",
+            DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+        Field::new(
+            "fsl_f32",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 4),
+            true,
+        ),
+        Field::new("map_col", DataType::Map(Arc::new(map_entries), false), true),
+    ]
+}
+
+#[test]
+fn arrow_schema_embedded_round_trips_every_supported_type() {
+    let expected = full_arrow_schema();
+    let bytes = write_empty_arrow_parquet(Arc::clone(&expected), false);
+    let (metadata, parquet_schema) = open_parkay(&bytes);
+
+    let plan =
+        ArrowSchemaPlan::try_new(&metadata, &parquet_schema, ArrowSchemaOptions::new()).unwrap();
+    assert_eq!(plan.arrow_schema().as_ref(), expected.as_ref());
+    assert_eq!(
+        plan.arrow_schema()
+            .metadata()
+            .get("dataset")
+            .map(String::as_str),
+        Some("comprehensive")
+    );
+
+    // DictionaryPolicy::Materialize strips the Dictionary wrapper cleanly.
+    let mat_plan = ArrowSchemaPlan::try_new(
+        &metadata,
+        &parquet_schema,
+        ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Materialize),
+    )
+    .unwrap();
+    let dict_field = mat_plan.arrow_schema().field_with_name("dict_str").unwrap();
+    assert_eq!(dict_field.data_type(), &DataType::Utf8);
+}
+
+#[test]
+fn pure_parquet_fallback_matches_arrow_rs_and_respects_binary_layout_option() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("b", DataType::Boolean, false),
+        Field::new("i8", DataType::Int8, true),
+        Field::new("u16", DataType::UInt16, false),
+        Field::new("d32", DataType::Date32, true),
+        Field::new(
+            "ts_us",
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            true,
+        ),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("bin", DataType::Binary, true),
+        Field::new("flba", DataType::FixedSizeBinary(16), true),
+        Field::new(
+            "nested",
+            DataType::Struct(Fields::from(vec![
+                Field::new("x", DataType::Int64, false),
+                Field::new("y", DataType::Utf8, true),
+            ])),
+            true,
+        ),
+        Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("element", DataType::Int32, true))),
+            true,
+        ),
+    ]));
+    // Write WITHOUT ARROW:schema metadata.
+    let bytes = write_empty_arrow_parquet(Arc::clone(&schema), true);
+    let (metadata, parquet_schema) = open_parkay(&bytes);
+
+    // Default options -> Utf8 / Binary.
+    let plan =
+        ArrowSchemaPlan::try_new(&metadata, &parquet_schema, ArrowSchemaOptions::new()).unwrap();
+    assert_eq!(
+        plan.arrow_schema()
+            .field_with_name("s")
+            .unwrap()
+            .data_type(),
+        &DataType::Utf8
+    );
+    assert_eq!(
+        plan.arrow_schema()
+            .field_with_name("bin")
+            .unwrap()
+            .data_type(),
+        &DataType::Binary
+    );
+    assert_eq!(plan.arrow_schema().fields().len(), schema.fields().len());
+
+    // View layout option -> Utf8View / BinaryView everywhere (including nested struct leaves).
+    let view_plan = ArrowSchemaPlan::try_new(
+        &metadata,
+        &parquet_schema,
+        ArrowSchemaOptions::new().with_binary_layout(BinaryLayout::View),
+    )
+    .unwrap();
+    assert_eq!(
+        view_plan
+            .arrow_schema()
+            .field_with_name("s")
+            .unwrap()
+            .data_type(),
+        &DataType::Utf8View
+    );
+    assert_eq!(
+        view_plan
+            .arrow_schema()
+            .field_with_name("bin")
+            .unwrap()
+            .data_type(),
+        &DataType::BinaryView
+    );
+    let DataType::Struct(nested_fields) = view_plan
+        .arrow_schema()
+        .field_with_name("nested")
+        .unwrap()
+        .data_type()
+    else {
+        panic!("expected Struct");
+    };
+    assert_eq!(nested_fields[1].data_type(), &DataType::Utf8View);
+
+    // Large layout option -> LargeUtf8 / LargeBinary.
+    let large_plan = ArrowSchemaPlan::try_new(
+        &metadata,
+        &parquet_schema,
+        ArrowSchemaOptions::new().with_binary_layout(BinaryLayout::Offsets64),
+    )
+    .unwrap();
+    assert_eq!(
+        large_plan
+            .arrow_schema()
+            .field_with_name("s")
+            .unwrap()
+            .data_type(),
+        &DataType::LargeUtf8
+    );
+    assert_eq!(
+        large_plan
+            .arrow_schema()
+            .field_with_name("bin")
+            .unwrap()
+            .data_type(),
+        &DataType::LargeBinary
+    );
+}
+
+#[test]
+fn legacy_one_and_two_level_lists_and_int96_convert_cleanly() {
+    let parquet_schema = Arc::new(
+        parse_message_type(
+            "message root {
+                OPTIONAL INT96 legacy_ts;
+                REPEATED INT32 one_level_bare;
+                OPTIONAL group two_level_struct (LIST) {
+                    REPEATED group array {
+                        REQUIRED INT32 a;
+                    }
+                }
+                OPTIONAL group tuple_list (LIST) {
+                    REPEATED group tuple_list_tuple {
+                        OPTIONAL BYTE_ARRAY s (UTF8);
+                    }
+                }
+                OPTIONAL group map_legacy (MAP_KEY_VALUE) {
+                    REPEATED group kv {
+                        REQUIRED BYTE_ARRAY k (UTF8);
+                        OPTIONAL INT64 v;
+                    }
+                }
+            }",
+        )
+        .unwrap(),
+    );
+    let mut buf = Vec::new();
+    let writer = SerializedFileWriter::new(
+        &mut buf,
+        parquet_schema,
+        Arc::new(WriterProperties::builder().build()),
+    )
+    .unwrap();
+    writer.close().unwrap();
+
+    let (metadata, schema) = open_parkay(&buf);
+    let plan = ArrowSchemaPlan::try_new(
+        &metadata,
+        &schema,
+        ArrowSchemaOptions::new().with_int96_time_unit(TimeUnit::Microsecond),
+    )
+    .unwrap();
+    let arrow = plan.arrow_schema();
+    assert_eq!(
+        arrow.field_with_name("legacy_ts").unwrap().data_type(),
+        &DataType::Timestamp(TimeUnit::Microsecond, None)
+    );
+    assert!(matches!(
+        arrow.field_with_name("one_level_bare").unwrap().data_type(),
+        DataType::List(item) if item.data_type() == &DataType::Int32 && !item.is_nullable()
+    ));
+    assert!(matches!(
+        arrow.field_with_name("two_level_struct").unwrap().data_type(),
+        DataType::List(item) if matches!(item.data_type(), DataType::Struct(f) if f.len() == 1)
+    ));
+    assert!(matches!(
+        arrow.field_with_name("tuple_list").unwrap().data_type(),
+        DataType::List(item) if matches!(item.data_type(), DataType::Struct(f) if f.len() == 1)
+    ));
+    assert!(matches!(
+        arrow.field_with_name("map_legacy").unwrap().data_type(),
+        DataType::Map(_, false)
+    ));
+}
+
+#[test]
+fn projection_by_columns_names_and_nested_leaves() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "user",
+            DataType::Struct(Fields::from(vec![
+                Field::new("first", DataType::Utf8, true),
+                Field::new("last", DataType::Utf8, true),
+            ])),
+            true,
+        ),
+        Field::new("score", DataType::Float64, true),
+    ]));
+    let batch = RecordBatch::new_empty(Arc::clone(&schema));
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let (metadata, parquet_schema) = open_parkay(&buf);
+    let plan =
+        ArrowSchemaPlan::try_new(&metadata, &parquet_schema, ArrowSchemaOptions::new()).unwrap();
+    assert_eq!(plan.leaf_columns(), &[0, 1, 2, 3]);
+
+    // Project by top-level column indices (reordered).
+    let by_cols = plan.project(&Projection::Columns(vec![2, 0])).unwrap();
+    assert_eq!(by_cols.arrow_schema().fields().len(), 2);
+    assert_eq!(by_cols.arrow_schema().field(0).name(), "score");
+    assert_eq!(by_cols.arrow_schema().field(1).name(), "id");
+    assert_eq!(by_cols.leaf_columns(), &[0, 3]);
+
+    // Project by names.
+    let by_names = plan
+        .project(&Projection::Names(vec!["user".to_owned()]))
+        .unwrap();
+    assert_eq!(by_names.leaf_columns(), &[1, 2]);
+
+    // Project ONLY the second child of optional struct `user` (leaf 2).
+    let by_leaf = plan.project(&Projection::Leaves(vec![2])).unwrap();
+    assert_eq!(by_leaf.leaf_columns(), &[2]);
+    assert_eq!(by_leaf.arrow_schema().fields().len(), 1);
+    let DataType::Struct(sub) = by_leaf.arrow_schema().field(0).data_type() else {
+        panic!("expected Struct");
+    };
+    assert_eq!(sub.len(), 1);
+    assert_eq!(sub[0].name(), "last");
+
+    // Invalid projections return typed errors.
+    assert!(matches!(
+        plan.project(&Projection::Columns(vec![0, 0])),
+        Err(ArrowError::InvalidProjection { .. })
+    ));
+    assert!(matches!(
+        plan.project(&Projection::Columns(vec![99])),
+        Err(ArrowError::InvalidProjection { .. })
+    ));
+    assert!(matches!(
+        plan.project(&Projection::Names(vec!["missing".to_owned()])),
+        Err(ArrowError::InvalidProjection { .. })
+    ));
+    assert!(matches!(
+        plan.project(&Projection::Leaves(vec![42])),
+        Err(ArrowError::InvalidProjection { .. })
+    ));
+}
