@@ -26,14 +26,22 @@ impl SlotLevel {
     }
 }
 
-/// The repetition and definition levels of the same entries.
+/// The repetition and definition levels of the same entries, with a per-block cache for
+/// byte-form definition threshold masks.
 #[derive(Debug, Clone, Default)]
 pub(super) struct LevelBlocks {
     pub(super) repetition: LevelBlock,
     pub(super) definition: LevelBlock,
+    def_cache: ByteMaskCache,
 }
 
 impl LevelBlocks {
+    /// Resets the definition-level threshold mask cache after refilling `definition`.
+    #[inline]
+    pub(super) fn reset_cache(&mut self) {
+        self.def_cache.reset();
+    }
+
     /// Entries in the blocks.
     pub(super) fn count(&self) -> u32 {
         debug_assert_eq!(self.repetition.count(), self.definition.count());
@@ -51,18 +59,17 @@ impl LevelBlocks {
         }
     }
 
-    /// The entries with definition level `>= threshold`, caching byte-block masks in
-    /// `def_cache`.
+    /// The entries with definition level `>= threshold`, caching byte-block masks.
     #[inline(always)]
-    pub(super) fn def_ge(&self, threshold: u8, def_cache: &mut ByteMaskCache) -> u64 {
-        self.definition.ge_mask_cached(threshold, def_cache)
+    pub(super) fn def_ge(&mut self, threshold: u8) -> u64 {
+        self.definition
+            .ge_mask_cached(threshold, &mut self.def_cache)
     }
 
-    /// The entries that open a slot at `slot`, caching definition byte-block masks in
-    /// `def_cache`.
+    /// The entries that open a slot at `slot`, caching definition byte-block masks.
     #[inline]
-    pub(super) fn slots(&self, slot: SlotLevel, def_cache: &mut ByteMaskCache) -> u64 {
-        self.starts(slot.depth) & self.def_ge(slot.definition_level, def_cache)
+    pub(super) fn slots(&mut self, slot: SlotLevel) -> u64 {
+        self.starts(slot.depth) & self.def_ge(slot.definition_level)
     }
 }
 

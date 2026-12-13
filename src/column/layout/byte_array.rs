@@ -119,8 +119,7 @@ pub(in crate::column) fn decode_byte_array_slots(
         slots,
         values: dense.count,
         bytes_written: dense.bytes_written as usize,
-        output_full_needed: dense.output_full_needed,
-        next_value_size: dense.next_value_size,
+        output_full: dense.output_full,
     })
 }
 

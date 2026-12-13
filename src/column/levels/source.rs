@@ -5,7 +5,7 @@
 //! graph strictly acyclic: `levels::source` <- `levels` <- `repeated`.
 
 use crate::encoding::rle::{
-    BitPackedMsb, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, compact_plane,
+    BitPackedMsb, BitPackedRun, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, compact_plane,
 };
 use crate::errors::RleError;
 use crate::primitives::bytes_ge_mask_64;
@@ -28,39 +28,9 @@ pub(in super::super) fn below(count: u32) -> u64 {
 }
 
 /// A stream of nested levels walked as [`ByteRun`]s: hybrid, or deprecated MSB-first.
-pub(in super::super) trait ByteRunStream: Copy {
+pub(super) trait ByteRunStream: Copy {
     /// Bits per level.
     fn bit_width(&self) -> u8;
-
-    /// True when the stream is currently inside a non-empty bit-packed run.
-    #[inline]
-    fn is_in_bit_packed_run(&self) -> bool {
-        false
-    }
-
-    /// True when the stream is group-aligned (`lane == 0`) inside a non-empty multi-bit
-    /// bit-packed run.
-    #[inline]
-    fn is_in_group_aligned_bit_packed_run(&self) -> bool {
-        false
-    }
-
-    /// Remaining lanes (`1..=7`) to reach a bit-packed group boundary, or `0`.
-    #[inline]
-    fn bit_packed_align_hint(&self) -> u32 {
-        0
-    }
-
-    /// If the current (or next non-empty) run is a repeated run, returns
-    /// `Some((value, remaining))` without consuming any symbols.
-    #[inline]
-    fn peek_repeated_run(&mut self, _input: &[u8]) -> Result<Option<(u8, u32)>, RleError> {
-        Ok(None)
-    }
-
-    /// Consumes `count` symbols from the current repeated run.
-    #[inline]
-    fn consume_repeated(&mut self, _count: u32) {}
 
     /// Walks the next `count` levels of `input`, passing each stretch to `sink`.
     fn walk(
@@ -74,31 +44,6 @@ pub(in super::super) trait ByteRunStream: Copy {
 impl ByteRunStream for ByteRleDecoder {
     fn bit_width(&self) -> u8 {
         Self::bit_width(self)
-    }
-
-    #[inline]
-    fn is_in_bit_packed_run(&self) -> bool {
-        Self::is_in_bit_packed_run(self)
-    }
-
-    #[inline]
-    fn is_in_group_aligned_bit_packed_run(&self) -> bool {
-        Self::is_in_group_aligned_bit_packed_run(self)
-    }
-
-    #[inline]
-    fn bit_packed_align_hint(&self) -> u32 {
-        Self::bit_packed_align_hint(self)
-    }
-
-    #[inline]
-    fn peek_repeated_run(&mut self, input: &[u8]) -> Result<Option<(u8, u32)>, RleError> {
-        Self::peek_repeated_run(self, input)
-    }
-
-    #[inline]
-    fn consume_repeated(&mut self, count: u32) {
-        Self::consume_repeated(self, count);
     }
 
     #[inline(always)]
@@ -115,11 +60,6 @@ impl ByteRunStream for ByteRleDecoder {
 impl ByteRunStream for BitPackedMsb {
     fn bit_width(&self) -> u8 {
         Self::bit_width(self)
-    }
-
-    #[inline]
-    fn is_in_bit_packed_run(&self) -> bool {
-        true
     }
 
     fn walk(
@@ -269,20 +209,13 @@ const BYTE_MASK_CACHE_LEN: usize = 8;
 ///
 /// Only touched inside the out-of-line [`LevelBlock::ge_mask_bytes_cached`] path so
 /// 1-bit, 2-bit, and repeated blocks pay zero cache overhead or register pressure.
+#[derive(Debug, Clone, Default)]
 pub(in super::super) struct ByteMaskCache {
     valid: u8,
     masks: [u64; BYTE_MASK_CACHE_LEN],
 }
 
 impl ByteMaskCache {
-    #[inline]
-    pub(in super::super) const fn new() -> Self {
-        Self {
-            valid: 0,
-            masks: [0; BYTE_MASK_CACHE_LEN],
-        }
-    }
-
     #[inline]
     pub(in super::super) fn reset(&mut self) {
         self.valid = 0;
@@ -299,38 +232,18 @@ impl LevelBlock {
     /// [`Self::count`] are zero.
     #[inline(always)]
     pub(in super::super) fn ge_mask(&self, threshold: u8) -> u64 {
-        if threshold == 0 {
-            return below(self.count);
-        }
-        match self.form {
-            LevelForm::Repeated(level) => {
-                if level >= threshold {
-                    below(self.count)
-                } else {
-                    0
-                }
-            }
-            LevelForm::Bits1(bits) => {
-                if threshold == 1 {
-                    bits
-                } else {
-                    0
-                }
-            }
-            LevelForm::BitPlanes2 { bit0, bit1 } => match threshold {
-                1 => bit0 | bit1,
-                2 => bit1,
-                3 => bit0 & bit1,
-                _ => 0,
-            },
-            LevelForm::Bytes => self.ge_mask_bytes(threshold),
-        }
+        self.ge_mask_with_cache(threshold, None)
     }
 
     /// Bit `i` set when entry `i`'s level is `>= threshold`; bits at and above
     /// [`Self::count`] are zero. Caches results in `cache` only for [`LevelForm::Bytes`].
     #[inline(always)]
     pub(in super::super) fn ge_mask_cached(&self, threshold: u8, cache: &mut ByteMaskCache) -> u64 {
+        self.ge_mask_with_cache(threshold, Some(cache))
+    }
+
+    #[inline(always)]
+    fn ge_mask_with_cache(&self, threshold: u8, cache: Option<&mut ByteMaskCache>) -> u64 {
         if threshold == 0 {
             return below(self.count);
         }
@@ -355,7 +268,10 @@ impl LevelBlock {
                 3 => bit0 & bit1,
                 _ => 0,
             },
-            LevelForm::Bytes => self.ge_mask_bytes_cached(threshold, cache),
+            LevelForm::Bytes => match cache {
+                Some(cache) => self.ge_mask_bytes_cached(threshold, cache),
+                None => self.ge_mask_bytes(threshold),
+            },
         }
     }
 
@@ -435,32 +351,17 @@ impl LevelBlock {
             self.count += count;
             return;
         }
-        if level <= 3 {
-            let mask = below(count) << self.count;
+        if level <= 3
+            && matches!(
+                self.form,
+                LevelForm::BitPlanes2 { .. } | LevelForm::Repeated(0..=3)
+            )
+        {
+            let mask = below(count);
             let add0 = if level & 1 != 0 { mask } else { 0 };
             let add1 = if level & 2 != 0 { mask } else { 0 };
-            match self.form {
-                LevelForm::BitPlanes2 { bit0, bit1 } => {
-                    self.form = LevelForm::BitPlanes2 {
-                        bit0: bit0 | add0,
-                        bit1: bit1 | add1,
-                    };
-                    self.count += count;
-                    return;
-                }
-                LevelForm::Repeated(prev) if prev <= 3 => {
-                    let prev_mask = below(self.count);
-                    let cur0 = if prev & 1 != 0 { prev_mask } else { 0 };
-                    let cur1 = if prev & 2 != 0 { prev_mask } else { 0 };
-                    self.form = LevelForm::BitPlanes2 {
-                        bit0: cur0 | add0,
-                        bit1: cur1 | add1,
-                    };
-                    self.count += count;
-                    return;
-                }
-                _ => {}
-            }
+            self.push_bit_pair(add0, add1, count);
+            return;
         }
         self.unpack_to_bytes();
         let start = self.count as usize;
@@ -647,7 +548,31 @@ pub(in super::super) trait LevelSource: Copy {
     fn consume_repeated(&mut self, _count: u32) {}
 }
 
-impl<T: ByteRunStream> LevelSource for T {
+/// Fills `block` with the next `count` (`<= 64`) levels from a [`ByteRunStream`],
+/// checking each level against `level_max`.
+#[inline]
+fn fill_byte_run_block(
+    stream: &mut impl ByteRunStream,
+    input: &[u8],
+    count: u32,
+    level_max: u8,
+    block: &mut LevelBlock,
+) -> Result<(), RleError> {
+    debug_assert!(count <= BLOCK_ENTRY_COUNT_MAX);
+    block.clear();
+    let bounded = levels_bounded(stream.bit_width(), level_max);
+    stream.walk(
+        input,
+        count,
+        &mut BlockSink {
+            block,
+            level_max,
+            bounded,
+        },
+    )
+}
+
+impl LevelSource for ByteRleDecoder {
     #[inline]
     fn fill_block(
         &mut self,
@@ -656,33 +581,33 @@ impl<T: ByteRunStream> LevelSource for T {
         level_max: u8,
         block: &mut LevelBlock,
     ) -> Result<(), RleError> {
-        debug_assert!(count <= BLOCK_ENTRY_COUNT_MAX);
-        block.clear();
-        let bounded = levels_bounded(self.bit_width(), level_max);
-        self.walk(
-            input,
-            count,
-            &mut BlockSink {
-                block,
-                level_max,
-                bounded,
-            },
-        )
+        fill_byte_run_block(self, input, count, level_max, block)
     }
 
     #[inline]
     fn is_in_bit_packed_run(&self) -> bool {
-        ByteRunStream::is_in_bit_packed_run(self)
+        self.bit_packed_run().is_some()
     }
 
     #[inline]
     fn is_in_group_aligned_bit_packed_run(&self) -> bool {
-        ByteRunStream::is_in_group_aligned_bit_packed_run(self)
+        matches!(self.bit_packed_run(), Some(BitPackedRun { lane: 0, .. }))
     }
 
     #[inline]
     fn bit_packed_align_hint(&self) -> u32 {
-        ByteRunStream::bit_packed_align_hint(self)
+        let Some(BitPackedRun { lane, remaining }) = self.bit_packed_run() else {
+            return 0;
+        };
+        if lane == 0 {
+            return 0;
+        }
+        let lanes_left = u32::from(8 - lane);
+        if remaining >= lanes_left + BLOCK_ENTRY_COUNT_MAX {
+            lanes_left
+        } else {
+            0
+        }
     }
 
     #[inline]
@@ -691,7 +616,7 @@ impl<T: ByteRunStream> LevelSource for T {
         input: &[u8],
         level_max: u8,
     ) -> Result<Option<(u8, u32)>, RleError> {
-        if let Some((value, remaining)) = ByteRunStream::peek_repeated_run(self, input)? {
+        if let Some((value, remaining)) = Self::peek_repeated_run(self, input)? {
             check_level(value, level_max)?;
             Ok(Some((value, remaining)))
         } else {
@@ -701,7 +626,25 @@ impl<T: ByteRunStream> LevelSource for T {
 
     #[inline]
     fn consume_repeated(&mut self, count: u32) {
-        ByteRunStream::consume_repeated(self, count);
+        Self::consume_repeated(self, count);
+    }
+}
+
+impl LevelSource for BitPackedMsb {
+    #[inline]
+    fn fill_block(
+        &mut self,
+        input: &[u8],
+        count: u32,
+        level_max: u8,
+        block: &mut LevelBlock,
+    ) -> Result<(), RleError> {
+        fill_byte_run_block(self, input, count, level_max, block)
+    }
+
+    #[inline]
+    fn is_in_bit_packed_run(&self) -> bool {
+        true
     }
 }
 
@@ -797,5 +740,52 @@ mod tests {
         // An empty block answers zero.
         block.clear();
         assert_eq!(block.ge_mask(0), 0);
+    }
+
+    #[test]
+    fn byte_rle_align_hint_requires_full_block_after_alignment() {
+        let packed: u32 =
+            (1 << 3) | (2 << 6) | (3 << 9) | (4 << 12) | (5 << 15) | (6 << 18) | (7 << 21);
+        let packed_bytes = packed.to_le_bytes();
+        let mut block = LevelBlock::default();
+
+        // Short bit-packed run (1 group = 8 symbols): < 64 remaining after aligning.
+        let short_stream = [
+            (1 << 1) | 1,
+            packed_bytes[0],
+            packed_bytes[1],
+            packed_bytes[2],
+        ];
+        let mut short_decoder = ByteRleDecoder::new(3);
+        assert_eq!(short_decoder.bit_packed_align_hint(), 0);
+        short_decoder
+            .fill_block(&short_stream, 3, 7, &mut block)
+            .unwrap();
+        assert_eq!(short_decoder.bit_packed_align_hint(), 0);
+        short_decoder
+            .fill_block(&short_stream, 2, 7, &mut block)
+            .unwrap();
+        assert_eq!(short_decoder.bit_packed_align_hint(), 0);
+
+        // Long bit-packed run (10 groups = 80 symbols): >= 64 remaining after aligning.
+        let mut long_stream = vec![(10 << 1) | 1];
+        for _ in 0..10 {
+            long_stream.extend_from_slice(&packed_bytes[..3]);
+        }
+        let mut long_decoder = ByteRleDecoder::new(3);
+        assert_eq!(long_decoder.bit_packed_align_hint(), 0);
+        long_decoder
+            .fill_block(&long_stream, 3, 7, &mut block)
+            .unwrap();
+        assert_eq!(long_decoder.bit_packed_align_hint(), 5);
+        long_decoder
+            .fill_block(&long_stream, 2, 7, &mut block)
+            .unwrap();
+        assert_eq!(long_decoder.bit_packed_align_hint(), 3);
+        long_decoder
+            .fill_block(&long_stream, 3, 7, &mut block)
+            .unwrap();
+        assert_eq!(long_decoder.bit_packed_align_hint(), 0);
+        assert!(long_decoder.is_in_group_aligned_bit_packed_run());
     }
 }

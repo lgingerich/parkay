@@ -467,10 +467,10 @@ impl PageLevels {
         bit_offset: usize,
         entry_count: u32,
     ) -> Result<SlotValidity<'a>, RleError> {
-        Ok(match self {
+        match self {
             Self::AllValid => {
                 Self::fill_all_valid(target, bit_offset, entry_count);
-                SlotValidity::AllValid
+                return Ok(SlotValidity::AllValid);
             }
             Self::AllNull { level } => {
                 if let Some(validity) = target.leaf.as_deref_mut() {
@@ -497,21 +497,25 @@ impl PageLevels {
                         ancestor.state.null_count += entry_count;
                     }
                 }
-                SlotValidity::AllNull
+                return Ok(SlotValidity::AllNull);
             }
+            Self::Flat(_) | Self::Nested { .. } | Self::BitPackedMsb { .. } => {}
+        }
+        // Only a nullable column's page has levels, and `BatchTarget::reserve`
+        // already validated that a nullable column provides a leaf validity bitmap.
+        let Some(validity) = target.leaf.as_deref_mut() else {
+            debug_assert!(false, "nullable page requires a leaf validity bitmap");
+            return Err(RleError::UnexpectedEof);
+        };
+        let ancestors = &mut *target.ancestors;
+        match self {
             Self::Flat(decoder) => {
-                // Only a nullable column's page has levels, and `BatchTarget::reserve`
-                // already validated that a nullable column provides a leaf validity bitmap.
-                let Some(validity) = target.leaf.as_deref_mut() else {
-                    debug_assert!(false, "nullable page requires a leaf validity bitmap");
-                    return Err(RleError::UnexpectedEof);
-                };
                 let value_count = decoder.decode_bits(levels, validity, bit_offset, entry_count)?;
-                if !target.ancestors.is_empty() {
+                if !ancestors.is_empty() {
                     // `definition_level_max == 1`, so every validated ancestor has
                     // `threshold == 1`, matching the leaf validity bits identically.
                     let null_count = entry_count - value_count;
-                    for ancestor in &mut *target.ancestors {
+                    for ancestor in ancestors {
                         copy_bits(
                             Bits {
                                 bytes: validity,
@@ -526,15 +530,33 @@ impl PageLevels {
                         ancestor.state.null_count += null_count;
                     }
                 }
-                SlotValidity::from_counts(entry_count, value_count, validity, bit_offset)
+                Ok(SlotValidity::from_counts(
+                    entry_count,
+                    value_count,
+                    validity,
+                    bit_offset,
+                ))
             }
-            Self::Nested { decoder, max_level } => {
-                decode_nested(decoder, *max_level, levels, target, bit_offset, entry_count)?
-            }
-            Self::BitPackedMsb { decoder, max_level } => {
-                decode_nested(decoder, *max_level, levels, target, bit_offset, entry_count)?
-            }
-        })
+            Self::Nested { decoder, max_level } => decode_nested(
+                decoder,
+                *max_level,
+                levels,
+                validity,
+                ancestors,
+                bit_offset,
+                entry_count,
+            ),
+            Self::BitPackedMsb { decoder, max_level } => decode_nested(
+                decoder,
+                *max_level,
+                levels,
+                validity,
+                ancestors,
+                bit_offset,
+                entry_count,
+            ),
+            Self::AllValid | Self::AllNull { .. } => unreachable!(),
+        }
     }
 
     /// Takes back the entries `dropped` of the step just decoded from `before`, whose
@@ -762,9 +784,9 @@ impl ByteRunSink for CountSink {
     }
 }
 
-/// Decodes `entry_count` levels walked as [`ByteRun`]s into `target` from bit
-/// `bit_offset`: nested hybrid levels (`max_level >= 2`), and `BIT_PACKED` levels of any
-/// maximum, flat ones included.
+/// Decodes `entry_count` levels walked as [`ByteRun`]s into `validity` and `ancestors`
+/// from bit `bit_offset`: nested hybrid levels (`max_level >= 2`), and `BIT_PACKED`
+/// levels of any maximum, flat ones included.
 ///
 /// Kept out of line so the 64-byte unpack buffer and nested-level loops do not inflate
 /// the per-step page read for flat columns.
@@ -773,15 +795,11 @@ fn decode_nested<'a>(
     decoder: &mut impl ByteRunStream,
     max_level: u8,
     levels: &[u8],
-    target: &'a mut LevelsTarget<'_, '_>,
+    validity: &'a mut [u8],
+    ancestors: &mut [AncestorOutput<'_>],
     bit_offset: usize,
     entry_count: u32,
 ) -> Result<SlotValidity<'a>, RleError> {
-    let Some(validity) = target.leaf.as_deref_mut() else {
-        debug_assert!(false, "nullable page requires a leaf validity bitmap");
-        return Err(RleError::UnexpectedEof);
-    };
-    let ancestors = &mut *target.ancestors;
     assert!((bit_offset + entry_count as usize).div_ceil(8) <= validity.len());
     let mut leaf = LeafSink {
         cursor: BitCursor::new(validity, bit_offset),

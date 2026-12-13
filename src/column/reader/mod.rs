@@ -523,9 +523,9 @@ impl ColumnReader {
             )? {
                 Ok(step) => {
                     batch.advance(&step);
-                    step.output_full_needed.map(|needed| Stopped::OutputFull {
+                    step.output_full.map(|full| Stopped::OutputFull {
                         buffer: OutputBuffer::Values,
-                        needed,
+                        needed: full.needed,
                     })
                 }
                 Err(stop) => Some(stop),
@@ -732,11 +732,11 @@ impl ColumnReader {
             let page_finished = entries_left == 0;
             self.record_v1_repeated_rows(repeated.row_starts, page_finished)?;
             let total_open = u32::from(was_open) + repeated.row_starts;
-            let closed_by_budget = repeated.walk_stop == WalkStop::RowBudget
-                && repeated.step.output_full_needed.is_none();
+            let closed_by_budget =
+                repeated.walk_stop == WalkStop::RowBudget && repeated.step.output_full.is_none();
             let closed_by_page_end = (was_v2 || offset_index.is_some())
                 && page_finished
-                && repeated.step.output_full_needed.is_none();
+                && repeated.step.output_full.is_none();
             if closed_by_budget || closed_by_page_end {
                 batch.add_rows(total_open);
                 self.row_state = RowState::Closed;
@@ -749,13 +749,13 @@ impl ColumnReader {
             if page_finished {
                 self.clear_page();
             }
-            if let Some(needed) = repeated.step.output_full_needed {
+            if let Some(full) = repeated.step.output_full {
                 if batch.is_variable_at_offset_limit() && self.row_state == RowState::OpenRead {
                     return Err(ReadError::OffsetsBeyondLimit);
                 }
                 return Ok(Stopped::OutputFull {
                     buffer: OutputBuffer::Values,
-                    needed,
+                    needed: full.needed,
                 });
             }
             match (repeated.walk_stop, slot_limit) {
@@ -1220,9 +1220,9 @@ fn read_step(
         Err(stop) => return Ok(Some(stop)),
     };
     batch.advance(&step);
-    Ok(step.output_full_needed.map(|needed| Stopped::OutputFull {
+    Ok(step.output_full.map(|full| Stopped::OutputFull {
         buffer: OutputBuffer::Values,
-        needed,
+        needed: full.needed,
     }))
 }
 

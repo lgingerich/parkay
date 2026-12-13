@@ -62,7 +62,7 @@ pub(super) struct RepeatedStep {
     pub(super) entries: u32,
     /// Row starts (`rep == 0`) among those entries.
     pub(super) row_starts: u32,
-    /// Leaf slots, values, and value bytes written (and `output_full_needed` if variable
+    /// Leaf slots, values, and value bytes written (and `output_full` if variable
     /// string bytes filled).
     pub(super) step: Step,
     /// Why the level walk stopped.
@@ -1792,7 +1792,7 @@ impl PendingDictionary {
                 match self.read(bytes, plan, buffers, target) {
                     Ok(Ok(step)) => {
                         debug_assert_eq!(step.slots, entry_count);
-                        debug_assert!(step.output_full_needed.is_none());
+                        debug_assert!(step.output_full.is_none());
                         Ok(())
                     }
                     Ok(Err(stop)) => Err(Ok(stop)),
@@ -1840,7 +1840,7 @@ impl DictionaryState {
 mod tests {
     use super::*;
     use crate::column::chunk::TypeEncodings;
-    use crate::column::layout::StoredForm;
+    use crate::column::layout::{OutputFull, StoredForm};
 
     #[test]
     fn a_full_values_buffer_rolls_the_levels_and_ancestors_back_to_the_slot_that_did_not_fit() {
@@ -1896,8 +1896,10 @@ mod tests {
                 values: 1,
                 bytes_written: 2,
                 // The bytes of the three values left.
-                output_full_needed: Some(6),
-                next_value_size: Some(2),
+                output_full: Some(OutputFull {
+                    needed: 6,
+                    next_value_size: 2,
+                }),
             }))
         );
         assert_eq!(first_values[..2], *b"ab");
@@ -2027,8 +2029,10 @@ mod tests {
                 slots: 1,
                 values: 1,
                 bytes_written: 2,
-                output_full_needed: Some(8),
-                next_value_size: Some(4),
+                output_full: Some(OutputFull {
+                    needed: 8,
+                    next_value_size: 4,
+                }),
             }
         );
     }

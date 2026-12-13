@@ -25,6 +25,70 @@ fn write_offset(offsets: &mut [u8], index: usize, offset: u32) {
     offsets[base..base + 4].copy_from_slice(&offset.to_le_bytes());
 }
 
+/// Compacts up to `window` fixed-width rows of `width` bytes from the front of `src`
+/// selected by `word` (with `window_mask` having its low `window` bits set) into the front
+/// of `dst`, returning the number of rows written.
+#[inline(always)]
+fn compact_fixed_word(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    mut word: u64,
+    window_mask: u64,
+    window: usize,
+) -> usize {
+    if word == 0 {
+        return 0;
+    }
+    if word == window_mask {
+        let bytes = window * width;
+        dst[..bytes].copy_from_slice(&src[..bytes]);
+        return window;
+    }
+    let mut written = 0_usize;
+    while word != 0 {
+        let bit = word.trailing_zeros() as usize;
+        word &= word - 1;
+        let src_base = bit * width;
+        let dst_base = written * width;
+        dst[dst_base..dst_base + width].copy_from_slice(&src[src_base..src_base + width]);
+        written += 1;
+    }
+    written
+}
+
+/// Compacts `row_count` fixed-width rows of `width` bytes from `src` selected by
+/// `mask[mask_start .. mask_start + row_count]` into `dst` using unaligned `BITS_AT_WINDOW`
+/// bit windows, returning the number of selected rows written.
+#[inline(always)]
+fn compact_fixed_unaligned(
+    src: &[u8],
+    width: usize,
+    mask: &[u8],
+    mask_start: usize,
+    row_count: usize,
+    dst: &mut [u8],
+) -> usize {
+    let mut written = 0_usize;
+    let mut pos = 0_usize;
+    // Bounded: every pass advances `pos` by `1..=BITS_AT_WINDOW`.
+    while pos < row_count {
+        let window = (row_count - pos).min(BITS_AT_WINDOW);
+        let window_mask = (1_u64 << window) - 1;
+        let word = bits_at(mask, mask_start + pos) & window_mask;
+        written += compact_fixed_word(
+            &src[pos * width..],
+            &mut dst[written * width..],
+            width,
+            word,
+            window_mask,
+            window,
+        );
+        pos += window;
+    }
+    written
+}
+
 /// Compacts `WIDTH`-byte fixed-width rows from `src` selected by
 /// `mask[mask_offset .. mask_offset + row_count]` into `dst`, returning the number of
 /// selected rows written.
@@ -57,58 +121,29 @@ fn compact_fixed<const WIDTH: usize>(
         let mask_byte = mask_start >> 3;
         let (chunks, _) = mask[mask_byte..mask_byte + full_words * 8].as_chunks::<8>();
         for chunk in chunks {
-            let mut word = u64::from_le_bytes(*chunk);
-            if word == 0 {
-                pos += 64;
-                continue;
-            }
-            if word == u64::MAX {
-                let bytes = 64 * WIDTH;
-                dst[written * WIDTH..written * WIDTH + bytes]
-                    .copy_from_slice(&src[pos * WIDTH..pos * WIDTH + bytes]);
-                written += 64;
-                pos += 64;
-                continue;
-            }
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                let src_base = (pos + bit) * WIDTH;
-                let dst_base = written * WIDTH;
-                dst[dst_base..dst_base + WIDTH].copy_from_slice(&src[src_base..src_base + WIDTH]);
-                written += 1;
-            }
+            let word = u64::from_le_bytes(*chunk);
+            written += compact_fixed_word(
+                &src[pos * WIDTH..],
+                &mut dst[written * WIDTH..],
+                WIDTH,
+                word,
+                u64::MAX,
+                64,
+            );
             pos += 64;
         }
     }
 
     // General path (any bit offset, plus `< 64`-row tail of the aligned path).
-    // Bounded: every pass advances `pos` by `1..=BITS_AT_WINDOW`.
-    while pos < count {
-        let window = (count - pos).min(BITS_AT_WINDOW);
-        let window_mask = (1_u64 << window) - 1;
-        let mut word = bits_at(mask, mask_start + pos) & window_mask;
-        if word == 0 {
-            pos += window;
-            continue;
-        }
-        if word == window_mask {
-            let bytes = window * WIDTH;
-            dst[written * WIDTH..written * WIDTH + bytes]
-                .copy_from_slice(&src[pos * WIDTH..pos * WIDTH + bytes]);
-            written += window;
-            pos += window;
-            continue;
-        }
-        while word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            word &= word - 1;
-            let src_base = (pos + bit) * WIDTH;
-            let dst_base = written * WIDTH;
-            dst[dst_base..dst_base + WIDTH].copy_from_slice(&src[src_base..src_base + WIDTH]);
-            written += 1;
-        }
-        pos += window;
+    if pos < count {
+        written += compact_fixed_unaligned(
+            &src[pos * WIDTH..],
+            WIDTH,
+            mask,
+            mask_start + pos,
+            count - pos,
+            &mut dst[written * WIDTH..],
+        );
     }
 
     u32::try_from(written).unwrap_or(u32::MAX)
@@ -139,37 +174,7 @@ fn compact_fixed_runtime(
     assert!(count.checked_mul(width).is_some_and(|n| n <= src.len()));
     assert!((u64::from(mask_offset) + u64::from(row_count)).div_ceil(8) <= mask.len() as u64);
 
-    let mut written = 0_usize;
-    let mut pos = 0_usize;
-
-    // Bounded: every pass advances `pos` by `1..=BITS_AT_WINDOW`.
-    while pos < count {
-        let window = (count - pos).min(BITS_AT_WINDOW);
-        let window_mask = (1_u64 << window) - 1;
-        let mut word = bits_at(mask, mask_start + pos) & window_mask;
-        if word == 0 {
-            pos += window;
-            continue;
-        }
-        if word == window_mask {
-            let bytes = window * width;
-            dst[written * width..written * width + bytes]
-                .copy_from_slice(&src[pos * width..pos * width + bytes]);
-            written += window;
-            pos += window;
-            continue;
-        }
-        while word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            word &= word - 1;
-            let src_base = (pos + bit) * width;
-            let dst_base = written * width;
-            dst[dst_base..dst_base + width].copy_from_slice(&src[src_base..src_base + width]);
-            written += 1;
-        }
-        pos += window;
-    }
-
+    let written = compact_fixed_unaligned(src, width, mask, mask_start, count, dst);
     u32::try_from(written).unwrap_or(u32::MAX)
 }
 

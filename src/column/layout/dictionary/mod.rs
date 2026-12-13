@@ -15,9 +15,7 @@ pub(in crate::column) use buffer::{DictionaryBuffer, dictionary_size_max};
 
 use gather::{Codes, DenseEmit, FixedGather, FixedGatherWidth};
 
-use super::byte_array::{
-    ByteArrayDecoded, ByteArrayOutput, byte_array_output_value_count, decode_byte_array_slots,
-};
+use super::byte_array::{ByteArrayOutput, byte_array_output_value_count, decode_byte_array_slots};
 use super::{
     CodeWidth, CodesDecode, DenseByteArrays, PageValues, SlotValidity, Step, ValuesTarget,
 };
@@ -461,13 +459,10 @@ fn decode_dict_byte_arrays(
                 RleChunk::Values { count: n } => dictionary
                     .sum_byte_array_entry_lens(&index_buf[gathered.count as usize..n as usize]),
             };
-            return DenseByteArrays::new(
-                ByteArrayDecoded {
-                    value_count: done,
-                    src_consumed: 0,
-                    dst_written: bytes_written,
-                    next_value_size: Some(next_value_size),
-                },
+            return DenseByteArrays::from_counts(
+                done,
+                bytes_written,
+                Some(next_value_size),
                 || Ok(chunk_remaining_bytes),
             );
         }
@@ -478,7 +473,6 @@ fn decode_dict_byte_arrays(
     Ok(DenseByteArrays {
         count: done,
         bytes_written,
-        output_full_needed: None,
-        next_value_size: None,
+        output_full: None,
     })
 }

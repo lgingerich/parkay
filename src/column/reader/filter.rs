@@ -396,8 +396,9 @@ impl ColumnReader {
                     Err(stop) => return Ok((done, Some(stop))),
                 };
             if step.slots == 0
-                && let Some(next_size) = step.next_value_size
+                && let Some(full) = step.output_full
             {
+                let next_size = full.next_value_size;
                 let limit = self.limits.page_size_max().min(i32::MAX.cast_unsigned());
                 if next_size > limit {
                     return Err(ReadError::OffsetsBeyondLimit);

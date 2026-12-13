@@ -101,6 +101,15 @@ const fn split_2bit_words(lo: u64, hi: u64) -> ([u64; 2], [u64; 2]) {
     ([lo & EVEN, hi & EVEN], [(lo >> 1) & EVEN, (hi >> 1) & EVEN])
 }
 
+/// Position within a non-empty bit-packed run of [`ByteRleDecoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BitPackedRun {
+    /// Next unread lane (`0..8`) within the current 8-symbol group.
+    pub(crate) lane: u8,
+    /// Symbols remaining in the current bit-packed run (`> 0`).
+    pub(crate) remaining: u32,
+}
+
 impl ByteRleDecoder {
     /// A decoder at the start of a hybrid stream of `bit_width`-bit symbols.
     #[must_use]
@@ -118,38 +127,18 @@ impl ByteRleDecoder {
         self.bit_width
     }
 
-    /// True when the decoder is currently inside a non-empty bit-packed run.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_in_bit_packed_run(&self) -> bool {
-        matches!(self.kind, RunKind::BitPacked) && self.run_remaining > 0
-    }
-
-    /// True when the decoder is group-aligned (`lane == 0`) inside a non-empty
+    /// Position in the current bit-packed run, or `None` when not in a non-empty
     /// bit-packed run.
     #[inline]
     #[must_use]
-    pub(crate) const fn is_in_group_aligned_bit_packed_run(&self) -> bool {
-        self.lane == 0 && matches!(self.kind, RunKind::BitPacked) && self.run_remaining > 0
-    }
-
-    /// Remaining lanes (`1..=7`) to finish the current 8-symbol bit-packed group when at
-    /// least one full 64-entry block remains in the run afterward, or `0` otherwise.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn bit_packed_align_hint(&self) -> u32 {
-        if self.lane == 0 {
-            return 0;
-        }
+    pub(crate) const fn bit_packed_run(&self) -> Option<BitPackedRun> {
         if matches!(self.kind, RunKind::BitPacked) && self.run_remaining > 0 {
-            let lanes_left = (8 - self.lane) as u32;
-            if self.run_remaining >= lanes_left + 64 {
-                lanes_left
-            } else {
-                0
-            }
+            Some(BitPackedRun {
+                lane: self.lane,
+                remaining: self.run_remaining,
+            })
         } else {
-            0
+            None
         }
     }
 
@@ -405,43 +394,67 @@ mod tests {
             Ok(())
         };
 
-        assert_eq!(decoder.bit_packed_align_hint(), 0);
+        assert_eq!(decoder.bit_packed_run(), None);
         decoder.walk_runs(&stream, 3, &mut collect).unwrap();
-        assert_eq!(decoder.lane, 3);
-        // Short bit-packed run (< 64 remaining after aligning): do not chop into a tiny block.
-        assert_eq!(decoder.bit_packed_align_hint(), 0);
+        assert_eq!(
+            decoder.bit_packed_run(),
+            Some(BitPackedRun {
+                lane: 3,
+                remaining: 5,
+            })
+        );
         decoder.walk_runs(&stream, 2, &mut collect).unwrap();
-        assert_eq!(decoder.lane, 5);
-        assert_eq!(decoder.bit_packed_align_hint(), 0);
+        assert_eq!(
+            decoder.bit_packed_run(),
+            Some(BitPackedRun {
+                lane: 5,
+                remaining: 3,
+            })
+        );
         decoder.walk_runs(&stream, 3, &mut collect).unwrap();
-        assert_eq!(decoder.lane, 0);
-        assert_eq!(decoder.bit_packed_align_hint(), 0);
+        assert_eq!(decoder.bit_packed_run(), None);
         decoder.walk_runs(&stream, 4, &mut collect).unwrap();
+        assert_eq!(decoder.bit_packed_run(), None);
         assert_eq!(out, [0, 1, 2, 3, 4, 5, 6, 7, 5, 5, 5, 5]);
 
-        // Long bit-packed run (10 groups = 80 symbols): aligns to the group boundary once
-        // mid-group while at least one full 64-entry block remains afterward.
+        // Long bit-packed run (10 groups = 80 symbols): tracks lane and remaining across
+        // partial reads and returns `lane: 0` once group-aligned with symbols left.
         let mut long_stream = vec![(10 << 1) | 1];
         for _ in 0..10 {
             long_stream.extend_from_slice(&packed_bytes[..3]);
         }
         let mut long_decoder = ByteRleDecoder::new(3);
         let mut ignore = |_: ByteRun<'_>| Ok(());
-        assert_eq!(long_decoder.bit_packed_align_hint(), 0);
+        assert_eq!(long_decoder.bit_packed_run(), None);
         long_decoder
             .walk_runs(&long_stream, 3, &mut ignore)
             .unwrap();
-        assert_eq!(long_decoder.lane, 3);
-        assert_eq!(long_decoder.bit_packed_align_hint(), 5);
+        assert_eq!(
+            long_decoder.bit_packed_run(),
+            Some(BitPackedRun {
+                lane: 3,
+                remaining: 77,
+            })
+        );
         long_decoder
             .walk_runs(&long_stream, 2, &mut ignore)
             .unwrap();
-        assert_eq!(long_decoder.lane, 5);
-        assert_eq!(long_decoder.bit_packed_align_hint(), 3);
+        assert_eq!(
+            long_decoder.bit_packed_run(),
+            Some(BitPackedRun {
+                lane: 5,
+                remaining: 75,
+            })
+        );
         long_decoder
             .walk_runs(&long_stream, 3, &mut ignore)
             .unwrap();
-        assert_eq!(long_decoder.lane, 0);
-        assert_eq!(long_decoder.bit_packed_align_hint(), 0);
+        assert_eq!(
+            long_decoder.bit_packed_run(),
+            Some(BitPackedRun {
+                lane: 0,
+                remaining: 72,
+            })
+        );
     }
 }

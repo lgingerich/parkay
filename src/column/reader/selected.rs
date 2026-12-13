@@ -401,7 +401,7 @@ impl ColumnReader {
             if page.entries_left() == 0 {
                 self.clear_page();
             }
-            if step.output_full_needed.is_some()
+            if step.output_full.is_some()
                 && batch.variable_values_room() < COMPACT_VARIABLE_BYTES_MAX
             {
                 break;

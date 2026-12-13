@@ -220,6 +220,15 @@ pub(super) struct ValuesTarget<'a> {
     pub(super) slot_count: u32,
 }
 
+/// Details reported when a variable-width decode step fills the caller's values buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::column) struct OutputFull {
+    /// Hint for `Stopped::OutputFull` (remaining page bytes, clamped to `i32::MAX`).
+    pub(in crate::column) needed: u32,
+    /// Exact byte length of the single next value that did not fit.
+    pub(in crate::column) next_value_size: u32,
+}
+
 /// How far one decode step got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Step {
@@ -232,12 +241,8 @@ pub(super) struct Step {
     /// start after. A bitmap is handed whole to every step, so its steps write none
     /// here.
     pub(super) bytes_written: usize,
-    /// When the values buffer filled, the `Stopped::OutputFull` hint (remaining page
-    /// bytes, clamped to `i32::MAX`).
-    pub(super) output_full_needed: Option<u32>,
-    /// When the values buffer filled, the exact byte length of the single next value
-    /// that did not fit.
-    pub(super) next_value_size: Option<u32>,
+    /// Present when the values buffer filled before every requested slot could be decoded.
+    pub(super) output_full: Option<OutputFull>,
 }
 
 impl Step {
@@ -248,8 +253,7 @@ impl Step {
             slots: slot_count,
             values: value_count,
             bytes_written,
-            output_full_needed: None,
-            next_value_size: None,
+            output_full: None,
         }
     }
 }
@@ -261,14 +265,41 @@ pub(super) struct DenseByteArrays {
     count: u32,
     /// String bytes written.
     bytes_written: u32,
-    /// When the values buffer filled, the `Stopped::OutputFull` hint.
-    output_full_needed: Option<u32>,
-    /// When the values buffer filled, the exact byte length of the single next value
-    /// that did not fit.
-    next_value_size: Option<u32>,
+    /// Present when the values buffer filled before every requested value could be decoded.
+    output_full: Option<OutputFull>,
 }
 
 impl DenseByteArrays {
+    /// Builds a [`DenseByteArrays`] directly from decoded counts and optional overflow
+    /// details, computing the `OutputFull::needed` hint only when `next_value_size` is
+    /// `Some`.
+    pub(super) fn from_counts(
+        count: u32,
+        bytes_written: u32,
+        next_value_size: Option<u32>,
+        value_size_left: impl FnOnce() -> Result<u64, PageReadError>,
+    ) -> Result<Self, PageReadError> {
+        let output_full = match next_value_size {
+            Some(next_value_size) => {
+                let needed = value_size_left()?
+                    .max(u64::from(next_value_size))
+                    .min(u64::from(i32::MAX.cast_unsigned()));
+                // At most `i32::MAX`.
+                let needed = u32::try_from(needed).unwrap_or(u32::MAX);
+                Some(OutputFull {
+                    needed,
+                    next_value_size,
+                })
+            }
+            None => None,
+        };
+        Ok(Self {
+            count,
+            bytes_written,
+            output_full,
+        })
+    }
+
     /// What a decoder `decoded`, with the hint for a values buffer it filled: the value
     /// bytes the page's unread values need, `value_size_left`, which is found only then,
     /// at least the next value's and at most an Arrow offset's reach.
@@ -276,22 +307,12 @@ impl DenseByteArrays {
         decoded: ByteArrayDecoded,
         value_size_left: impl FnOnce() -> Result<u64, PageReadError>,
     ) -> Result<Self, PageReadError> {
-        let output_full_needed = match decoded.next_value_size {
-            Some(next_value_size) => {
-                let needed = value_size_left()?
-                    .max(u64::from(next_value_size))
-                    .min(u64::from(i32::MAX.cast_unsigned()));
-                // At most `i32::MAX`.
-                Some(u32::try_from(needed).unwrap_or(u32::MAX))
-            }
-            None => None,
-        };
-        Ok(Self {
-            count: decoded.value_count,
-            bytes_written: decoded.dst_written,
-            output_full_needed,
-            next_value_size: decoded.next_value_size,
-        })
+        Self::from_counts(
+            decoded.value_count,
+            decoded.dst_written,
+            decoded.next_value_size,
+            value_size_left,
+        )
     }
 }
 
@@ -539,20 +560,43 @@ mod tests {
             DenseByteArrays {
                 count: 3,
                 bytes_written: 10,
-                output_full_needed: None,
-                next_value_size: None,
+                output_full: None,
             }
         );
         let needed = |next_value_size, value_size_left| {
             DenseByteArrays::new(decoded(Some(next_value_size)), || Ok(value_size_left))
-                .map(|full| full.output_full_needed)
+                .map(|full| full.output_full)
         };
-        assert_eq!(needed(5, 100), Ok(Some(100)));
+        assert_eq!(
+            needed(5, 100),
+            Ok(Some(OutputFull {
+                needed: 100,
+                next_value_size: 5,
+            }))
+        );
         // At least the value that did not fit, at most an Arrow offset's reach.
-        assert_eq!(needed(500, 100), Ok(Some(500)));
+        assert_eq!(
+            needed(500, 100),
+            Ok(Some(OutputFull {
+                needed: 500,
+                next_value_size: 500,
+            }))
+        );
         let offset_max = i32::MAX.cast_unsigned();
-        assert_eq!(needed(5, u64::MAX), Ok(Some(offset_max)));
-        assert_eq!(needed(u32::MAX, 0), Ok(Some(offset_max)));
+        assert_eq!(
+            needed(5, u64::MAX),
+            Ok(Some(OutputFull {
+                needed: offset_max,
+                next_value_size: 5,
+            }))
+        );
+        assert_eq!(
+            needed(u32::MAX, 0),
+            Ok(Some(OutputFull {
+                needed: offset_max,
+                next_value_size: u32::MAX,
+            }))
+        );
         assert_eq!(
             DenseByteArrays::new(decoded(Some(5)), || Err(PageReadError::InvalidUtf8)),
             Err(PageReadError::InvalidUtf8)
