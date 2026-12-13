@@ -7,7 +7,7 @@ use super::{
 };
 use crate::column::batch::BatchTarget;
 use crate::column::chunk::{ChunkPlan, ValuesLayout};
-use crate::column::output::{ChunkBytes, ColumnOutput, SelectionProgress, Stopped};
+use crate::column::output::{ChunkBytes, ColumnOutput, OutputBuffer, SelectionProgress, Stopped};
 use crate::column::page::ActivePage;
 use crate::column::selection::{PageStrategy, RowSelection, choose_page_strategy};
 use crate::errors::ReadError;
@@ -282,7 +282,8 @@ impl ActiveChunk {
     }
 
     /// Processes `page_selection` of `self.page` by alternating skips on `false` runs and
-    /// direct `read_step` calls on `true` runs. Returns `(rows_consumed, stop)`.
+    /// direct decode steps on `true` runs, hoisting dictionary and page-body resolution
+    /// once per page. Returns `(rows_consumed, stop)`.
     fn read_selected_skip_runs(
         &mut self,
         ctx: &mut DecodeContext<'_>,
@@ -292,20 +293,71 @@ impl ActiveChunk {
     ) -> Result<(u32, Option<Stopped>), ReadError> {
         let page_rows = page_selection.row_count();
         let mut done = 0_u32;
-        while done < page_rows {
+        if done < page_rows {
             let (is_selected, run_len) = page_selection.next_run(done, page_rows - done);
             if !is_selected {
                 self.skip_active_page_rows(run_len);
                 done += run_len;
-                continue;
-            }
-            let (written, stop) = self.read_selected_all(ctx, plan, batch, run_len)?;
-            done += written;
-            if let Some(stop) = stop {
-                return Ok((done, Some(stop)));
             }
         }
-        Ok((done, None))
+        if done == page_rows {
+            return Ok((done, None));
+        }
+        if batch.slots_left() == 0 {
+            let (_, run_len) = page_selection.next_run(done, page_rows - done);
+            let stop = batch.output_full_for(batch.limiting_buffer(), run_len);
+            return Ok((done, Some(stop)));
+        }
+        if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)? {
+            return Ok((done, Some(stop)));
+        }
+        let Some(page) = &mut self.page else {
+            return Ok((done, None));
+        };
+        let mut buffers = ctx.storage.page.buffers(ctx.codecs);
+        let mut run = match page.prepare_run(ctx.bytes, plan, &mut buffers)? {
+            Ok(run) => run,
+            Err(stop) => return Ok((done, Some(stop))),
+        };
+        let mut stop = None;
+        while done < page_rows {
+            let (is_selected, run_len) = page_selection.next_run(done, page_rows - done);
+            if !is_selected {
+                run.skip(run_len);
+                done += run_len;
+                continue;
+            }
+            let mut run_done = 0_u32;
+            while run_done < run_len {
+                let remaining = run_len - run_done;
+                if batch.slots_left() == 0 {
+                    stop = Some(batch.output_full_for(batch.limiting_buffer(), remaining));
+                    break;
+                }
+                let slot_count = remaining
+                    .min(batch.slots_left())
+                    .min(batch.variable_step_slot_cap());
+                let decoded = run.read_step(plan, batch.step(slot_count))?;
+                batch.advance(&decoded);
+                run_done += decoded.slots;
+                done += decoded.slots;
+                if let Some(full) = decoded.output_full {
+                    stop = Some(Stopped::OutputFull {
+                        buffer: OutputBuffer::Values,
+                        needed: full.needed,
+                    });
+                    break;
+                }
+            }
+            if stop.is_some() {
+                break;
+            }
+        }
+        let _ = run;
+        if page.entries_left() == 0 {
+            self.clear_page();
+        }
+        Ok((done, stop))
     }
 
     /// Processes `page_selection` of `self.page` in L1-resident staging blocks, compacting

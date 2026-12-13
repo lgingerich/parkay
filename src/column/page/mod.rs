@@ -488,6 +488,91 @@ impl AncestorSnapshot {
     }
 }
 
+/// A prepared [`ActivePage`] with its body slices and values buffers resolved once for a
+/// sequence of skips and decode steps on the same page.
+pub(super) struct PreparedPageRun<'p, 'b, 'c> {
+    page_offset: u64,
+    entry_count: u32,
+    entry_count_left: &'p mut u32,
+    skip_pending: &'p mut u32,
+    all_valid_page: bool,
+    ready: &'p mut ReadyPage,
+    body: BodySlices<'b>,
+    values_buffers: &'b mut ValuesBuffers<'c>,
+}
+
+impl PreparedPageRun<'_, '_, '_> {
+    /// Defers skipping `count` (`<= entries_left`) entries on this page until the next
+    /// decode step (or drops them without decoding if the page finishes on a skip).
+    #[inline]
+    pub(super) fn skip(&mut self, count: u32) {
+        debug_assert!(count <= *self.entry_count_left);
+        *self.entry_count_left -= count;
+        *self.skip_pending += count;
+    }
+
+    /// Flushes any deferred skips and decodes one step into `target` through the canonical
+    /// `ReadyPage::decode_step` path.
+    #[inline]
+    pub(super) fn read_step(
+        &mut self,
+        plan: ChunkPlan,
+        target: StepTarget<'_, '_>,
+    ) -> Result<Step, ReadError> {
+        debug_assert!(target.values.slot_count > 0);
+        debug_assert!(target.values.slot_count <= *self.entry_count_left);
+        if *self.skip_pending > 0 {
+            self.ready
+                .skip_entries(
+                    self.body,
+                    *self.skip_pending,
+                    plan,
+                    self.entry_count,
+                    self.values_buffers.delta_byte_array,
+                )
+                .map_err(|source| ReadError::page(self.page_offset, source))?;
+            *self.skip_pending = 0;
+        }
+        let page = PageEntries {
+            count: self.entry_count,
+            left: *self.entry_count_left,
+            all_valid_page: self.all_valid_page,
+        };
+        let step = self
+            .ready
+            .decode_step(self.body, plan, target, self.values_buffers, page)
+            .map_err(|source| ReadError::page(self.page_offset, source))?;
+        *self.entry_count_left -= step.slots;
+        Ok(step)
+    }
+}
+
+/// Resolves a ready page's framed sections from `bytes` and/or `buffers.scratch`.
+#[inline]
+fn resolve_ready_body<'b, 'c>(
+    pending: &PendingPage,
+    ready: &ReadyPage,
+    bytes: ChunkBytes<'b>,
+    buffers: &'b mut ReaderBuffers<'c>,
+) -> Result<(BodySlices<'b>, &'b mut ValuesBuffers<'c>), Stopped> {
+    let ReaderBuffers {
+        scratch,
+        values: values_buffers,
+        ..
+    } = buffers;
+    let stored = match ready.storage {
+        BodyStorage::Stored | BodyStorage::ScratchValues => {
+            let Some(stored) = pending.body.fetch(bytes) else {
+                return Err(pending.body.missing_bytes());
+            };
+            stored
+        }
+        BodyStorage::ScratchWhole => &[],
+    };
+    let body = ready.storage.resolve(ready.layout, stored, scratch);
+    Ok((body, values_buffers))
+}
+
 /// Preparation state of an [`ActivePage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageState {
@@ -711,21 +796,11 @@ impl ActivePage {
                 }
             }
         };
-        let ReaderBuffers {
-            scratch,
-            values: values_buffers,
-            ..
-        } = buffers;
-        let stored = match ready.storage {
-            BodyStorage::Stored | BodyStorage::ScratchValues => {
-                let Some(stored) = self.pending.body.fetch(bytes) else {
-                    return Ok(Err(self.pending.body.missing_bytes()));
-                };
-                stored
-            }
-            BodyStorage::ScratchWhole => &[],
+        let (body, values_buffers) = match resolve_ready_body(&self.pending, ready, bytes, buffers)
+        {
+            Ok(resolved) => resolved,
+            Err(stop) => return Ok(Err(stop)),
         };
-        let body = ready.storage.resolve(ready.layout, stored, scratch);
         if flush_skip && self.skip_pending > 0 {
             ready
                 .skip_entries(
@@ -739,6 +814,51 @@ impl ActivePage {
             self.skip_pending = 0;
         }
         Ok(Ok((ready, body, values_buffers)))
+    }
+
+    /// Prepares this page (if pending) and resolves its body slices once so a caller can
+    /// execute multiple skips and decode steps on the same page without re-fetching
+    /// `ChunkBytes` or re-resolving `BodyStorage` on every run.
+    ///
+    /// Returns `Ok(Err(stop))` when `bytes` does not hold the page's body.
+    pub(super) fn prepare_run<'p, 'b, 'c>(
+        &'p mut self,
+        bytes: ChunkBytes<'b>,
+        plan: ChunkPlan,
+        buffers: &'b mut ReaderBuffers<'c>,
+    ) -> Result<Result<PreparedPageRun<'p, 'b, 'c>, Stopped>, ReadError> {
+        let ready = match &mut self.state {
+            PageState::Ready(ready) => ready,
+            state @ (PageState::Pending | PageState::V2RepetitionOnly(_)) => {
+                match Self::prepare_state(
+                    &self.pending,
+                    self.entry_count,
+                    state,
+                    bytes,
+                    plan,
+                    buffers,
+                )? {
+                    Ok(ready) => ready,
+                    Err(stop) => return Ok(Err(stop)),
+                }
+            }
+        };
+        let (body, values_buffers) = match resolve_ready_body(&self.pending, ready, bytes, buffers)
+        {
+            Ok(resolved) => resolved,
+            Err(stop) => return Ok(Err(stop)),
+        };
+        let all_valid_page = matches!(ready.levels, PageLevels::AllValid);
+        Ok(Ok(PreparedPageRun {
+            page_offset: self.pending.body.page_offset,
+            entry_count: self.entry_count,
+            entry_count_left: &mut self.entry_count_left,
+            skip_pending: &mut self.skip_pending,
+            all_valid_page,
+            ready,
+            body,
+            values_buffers,
+        }))
     }
 
     /// Decodes the entries of `target`'s slots (`1..=entries_left`) into `target`,

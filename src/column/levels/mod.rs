@@ -454,12 +454,49 @@ impl PageLevels {
         }
     }
 
+    /// Fills the leaf validity as null and every ancestor bitmap of `target` according to
+    /// `level >= threshold` for `slot_count` slots from bit `bit_offset`.
+    #[inline]
+    fn fill_all_null(
+        level: u8,
+        target: &mut LevelsTarget<'_, '_>,
+        bit_offset: usize,
+        slot_count: u32,
+    ) {
+        if let Some(validity) = target.leaf.as_deref_mut() {
+            fill_bits(
+                BitsMut {
+                    bytes: validity,
+                    bit_offset,
+                },
+                slot_count,
+                false,
+            );
+        }
+        for ancestor in &mut *target.ancestors {
+            let is_valid = level >= ancestor.validity_threshold();
+            fill_bits(
+                BitsMut {
+                    bytes: ancestor.buffer,
+                    bit_offset,
+                },
+                slot_count,
+                is_valid,
+            );
+            if !is_valid {
+                ancestor.state.null_count += slot_count;
+            }
+        }
+    }
+
     /// Decodes the levels of the next `entry_count` entries into `target`, from bit
     /// `bit_offset` of its bitmaps (leaf validity and any requested ancestor bitmaps in
     /// the same pass), and returns the validity of the slots they fill, one an entry.
     ///
     /// This is the one place levels become validity bits, for every value kind and
-    /// encoding.
+    /// encoding. `AllValid` and `AllNull` are handled inline so required and all-valid
+    /// pages avoid an out-of-line call.
+    #[inline]
     pub(super) fn decode<'a>(
         &mut self,
         levels: &[u8],
@@ -470,37 +507,28 @@ impl PageLevels {
         match self {
             Self::AllValid => {
                 Self::fill_all_valid(target, bit_offset, entry_count);
-                return Ok(SlotValidity::AllValid);
+                Ok(SlotValidity::AllValid)
             }
             Self::AllNull { level } => {
-                if let Some(validity) = target.leaf.as_deref_mut() {
-                    fill_bits(
-                        BitsMut {
-                            bytes: validity,
-                            bit_offset,
-                        },
-                        entry_count,
-                        false,
-                    );
-                }
-                for ancestor in &mut *target.ancestors {
-                    let is_valid = *level >= ancestor.validity_threshold();
-                    fill_bits(
-                        BitsMut {
-                            bytes: ancestor.buffer,
-                            bit_offset,
-                        },
-                        entry_count,
-                        is_valid,
-                    );
-                    if !is_valid {
-                        ancestor.state.null_count += entry_count;
-                    }
-                }
-                return Ok(SlotValidity::AllNull);
+                let level = *level;
+                Self::fill_all_null(level, target, bit_offset, entry_count);
+                Ok(SlotValidity::AllNull)
             }
-            Self::Flat(_) | Self::Nested { .. } | Self::BitPackedMsb { .. } => {}
+            Self::Flat(_) | Self::Nested { .. } | Self::BitPackedMsb { .. } => {
+                self.decode_nullable(levels, target, bit_offset, entry_count)
+            }
         }
+    }
+
+    /// Out-of-line level decoding for nullable pages (`Flat`, `Nested`, `BitPackedMsb`).
+    #[inline(never)]
+    fn decode_nullable<'a>(
+        &mut self,
+        levels: &[u8],
+        target: &'a mut LevelsTarget<'_, '_>,
+        bit_offset: usize,
+        entry_count: u32,
+    ) -> Result<SlotValidity<'a>, RleError> {
         // Only a nullable column's page has levels, and `BatchTarget::reserve`
         // already validated that a nullable column provides a leaf validity bitmap.
         let Some(validity) = target.leaf.as_deref_mut() else {
@@ -555,7 +583,10 @@ impl PageLevels {
                 bit_offset,
                 entry_count,
             ),
-            Self::AllValid | Self::AllNull { .. } => unreachable!(),
+            Self::AllValid | Self::AllNull { .. } => {
+                debug_assert!(false, "AllValid and AllNull handled inline in decode");
+                Err(RleError::UnexpectedEof)
+            }
         }
     }
 
@@ -593,17 +624,33 @@ impl PageLevels {
     }
 
     /// Passes over the levels of the next `entry_count` entries, returning how many are
-    /// non-null values.
+    /// non-null values. `AllValid` and `AllNull` are handled inline so required and
+    /// all-valid pages avoid an out-of-line call.
+    #[inline]
     pub(super) fn skip(&mut self, levels: &[u8], entry_count: u32) -> Result<u32, PageReadError> {
         match self {
             Self::AllValid => Ok(entry_count),
             Self::AllNull { .. } => Ok(0),
+            Self::Flat(_) | Self::Nested { .. } | Self::BitPackedMsb { .. } => {
+                self.skip_nullable(levels, entry_count)
+            }
+        }
+    }
+
+    /// Out-of-line level skip for nullable pages (`Flat`, `Nested`, `BitPackedMsb`).
+    #[inline(never)]
+    fn skip_nullable(&mut self, levels: &[u8], entry_count: u32) -> Result<u32, PageReadError> {
+        match self {
             Self::Flat(decoder) => Ok(decoder.skip_bits(levels, entry_count)?),
             Self::Nested { decoder, max_level } => {
                 Ok(skip_nested(decoder, *max_level, levels, entry_count)?)
             }
             Self::BitPackedMsb { decoder, max_level } => {
                 Ok(skip_nested(decoder, *max_level, levels, entry_count)?)
+            }
+            Self::AllValid | Self::AllNull { .. } => {
+                debug_assert!(false, "AllValid and AllNull handled inline in skip");
+                Err(RleError::UnexpectedEof.into())
             }
         }
     }
