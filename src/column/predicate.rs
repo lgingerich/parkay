@@ -33,9 +33,10 @@ const WIDTH_TWO: ValueWidth = match ValueWidth::new(2) {
 const IN_BINARY_SEARCH_THRESHOLD: usize = 8;
 
 /// Maximum `Predicate::In` literal count evaluated via branchless SIMD linear-OR before
-/// falling back to `O(log K)` binary search.
+/// falling back to `O(log K)` binary search. Matches [`IN_BINARY_SEARCH_THRESHOLD`] so SIMD
+/// only replaces the scalar linear scan and never competes with binary search on 64-bit lanes.
 #[cfg(target_endian = "little")]
-const SIMD_IN_MAX_LEN: usize = 16;
+const SIMD_IN_MAX_LEN: usize = IN_BINARY_SEARCH_THRESHOLD;
 
 /// `is_nan` callback for non-floating-point types.
 #[inline]
