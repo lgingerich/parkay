@@ -114,3 +114,13 @@ pub enum ArrowError {
         row_group_count: usize,
     },
 }
+
+impl From<ArrowError> for arrow_schema::ArrowError {
+    fn from(error: ArrowError) -> Self {
+        match error {
+            ArrowError::Arrow(inner) => inner,
+            ArrowError::Io(io_err) => Self::IoError(io_err.to_string(), io_err),
+            other => Self::ExternalError(Box::new(other)),
+        }
+    }
+}

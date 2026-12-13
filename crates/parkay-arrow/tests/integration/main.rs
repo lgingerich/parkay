@@ -10,4 +10,5 @@
     reason = "mirrors clippy.toml allow-unwrap-in-tests for workspace member integration tests"
 )]
 
+mod flat;
 mod schema;

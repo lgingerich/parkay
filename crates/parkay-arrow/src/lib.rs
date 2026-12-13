@@ -14,18 +14,25 @@
     clippy::print_stdout
 )]
 
+mod array;
+pub mod decoder;
 pub mod error;
+pub mod reader;
 pub mod schema;
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "wired into array decoding and assembly in Increments 3.3-3.5"
+        reason = "nested and dictionary wrappers wired in Increments 3.4-3.5"
     )
 )]
 pub(crate) mod unchecked;
 
+pub use decoder::{ChunkDataSource, RowGroupDecoder};
 pub use error::ArrowError;
+pub use reader::{
+    ChunkReader, FileChunkReader, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+};
 pub use schema::{ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
 
 // Keep public types Send + Sync so callers can move readers/errors freely across threads.
@@ -36,4 +43,8 @@ const _: () = {
     movable_and_shareable::<ArrowSchemaPlan>();
     movable_and_shareable::<DictionaryPolicy>();
     movable_and_shareable::<Projection>();
+    movable_and_shareable::<RowGroupDecoder>();
+    movable_and_shareable::<FileChunkReader>();
+    movable_and_shareable::<ParquetRecordBatchReaderBuilder<bytes::Bytes>>();
+    movable_and_shareable::<ParquetRecordBatchReader<bytes::Bytes>>();
 };

@@ -387,7 +387,7 @@ impl ArrowSchemaPlan {
 
     /// Sorted, deduplicated Parquet leaf column indices required to materialize this plan.
     ///
-    /// Pass directly to [`parkay::metadata::Columns::Selected`] for O(projected) metadata
+    /// Pass directly to [`parkay::metadata::Columns::Indices`] for O(projected) metadata
     /// extraction on wide tables.
     #[must_use]
     pub fn leaf_columns(&self) -> &[u32] {
@@ -492,17 +492,15 @@ impl ArrowSchemaPlan {
         Self::finalize(new_schema, plans, ctx.new_leaves)
     }
 
-    #[expect(dead_code, reason = "consumed by RowGroupDecoder in Increment 3.3")]
     pub(crate) fn fields(&self) -> &[FieldPlan] {
         &self.fields
     }
 
-    #[expect(dead_code, reason = "consumed by RowGroupDecoder in Increment 3.3")]
     pub(crate) fn leaves(&self) -> &[LeafPlan] {
         &self.leaves
     }
 
-    #[expect(dead_code, reason = "consumed by RowGroupDecoder in Increment 3.3")]
+    #[expect(dead_code, reason = "consumed by nested assembly in Increment 3.5")]
     pub(crate) const fn ancestor_count(&self) -> usize {
         self.ancestor_count
     }

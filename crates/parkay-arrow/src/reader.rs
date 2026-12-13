@@ -1,0 +1,443 @@
+//! Ergonomic synchronous [`ParquetRecordBatchReaderBuilder`] and
+//! [`ParquetRecordBatchReader`] layered cleanly over [`RowGroupDecoder`].
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::ops::Range;
+use std::sync::Arc;
+
+use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_schema::SchemaRef;
+use bytes::Bytes;
+use parkay::Limits;
+use parkay::column::ChunkBytes;
+use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
+
+use crate::ArrowError;
+use crate::decoder::{ChunkDataSource, RowGroupDecoder};
+use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
+
+/// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
+const DEFAULT_BATCH_SIZE: usize = 8192;
+
+/// Initial speculative tail read when opening a Parquet footer (64 KiB).
+const SPECULATIVE_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Synchronous random-access byte source for [`ParquetRecordBatchReaderBuilder`].
+///
+/// Built-in implementations cover zero-copy in-memory buffers ([`Bytes`], `Arc<[u8]>`,
+/// `Vec<u8>`) and positioned file reads ([`std::fs::File`]).
+pub trait ChunkReader: Send + Sync {
+    /// Total length of the Parquet file in bytes.
+    fn len(&self) -> u64;
+
+    /// Returns `true` if the file has length 0.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reads the exact byte range `range` (`start..end`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `range` is out of bounds or reading fails.
+    fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError>;
+}
+
+fn slice_range(len: usize, range: Range<u64>) -> Result<Range<usize>, ArrowError> {
+    let start = usize::try_from(range.start)
+        .map_err(|err| io::Error::new(io::ErrorKind::UnexpectedEof, err))?;
+    let end = usize::try_from(range.end)
+        .map_err(|err| io::Error::new(io::ErrorKind::UnexpectedEof, err))?;
+    if start > end || end > len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("byte range {start}..{end} out of bounds for length {len}"),
+        )
+        .into());
+    }
+    Ok(start..end)
+}
+
+impl ChunkReader for Bytes {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    #[inline]
+    fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError> {
+        let bounds = slice_range(self.len(), range)?;
+        Ok(self.slice(bounds))
+    }
+}
+
+impl ChunkReader for Vec<u8> {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    #[inline]
+    fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError> {
+        let bounds = slice_range(self.len(), range)?;
+        Ok(Bytes::copy_from_slice(&self[bounds]))
+    }
+}
+
+impl ChunkReader for Arc<[u8]> {
+    #[inline]
+    fn len(&self) -> u64 {
+        <[u8]>::len(self) as u64
+    }
+
+    #[inline]
+    fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError> {
+        let bounds = slice_range(<[u8]>::len(self), range)?;
+        Ok(Bytes::copy_from_slice(&self[bounds]))
+    }
+}
+
+/// Wrapper around [`File`] with cached file length for lock-free positioned reads.
+#[derive(Debug)]
+pub struct FileChunkReader {
+    file: File,
+    len: u64,
+}
+
+impl FileChunkReader {
+    /// Opens a [`FileChunkReader`] by querying `file`'s metadata length once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::Io`] if `file.metadata()` fails.
+    pub fn try_new(file: File) -> Result<Self, ArrowError> {
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+}
+
+impl ChunkReader for FileChunkReader {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError> {
+        if range.start > range.end || range.end > self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "byte range {}..{} out of bounds for file length {}",
+                    range.start, range.end, self.len
+                ),
+            )
+            .into());
+        }
+        let size = usize::try_from(range.end - range.start)
+            .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+        let mut buf = vec![0_u8; size];
+        read_exact_at_platform(&self.file, &mut buf, range.start)?;
+        Ok(Bytes::from(buf))
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at_platform(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_platform(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut handle = file.try_clone()?;
+    handle.seek(SeekFrom::Start(offset))?;
+    handle.read_exact(buf)
+}
+
+/// Fetched column chunks for a single row group, backed by [`Bytes`] slices.
+struct FetchedRowGroup {
+    chunks: HashMap<u32, (u64, Bytes)>,
+}
+
+impl ChunkDataSource for FetchedRowGroup {
+    #[inline]
+    fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
+        let (offset, bytes) = self.chunks.get(&column)?;
+        Some(ChunkBytes::new(bytes.as_ref(), *offset))
+    }
+}
+
+/// Builder configuring a synchronous [`ParquetRecordBatchReader`].
+///
+/// Mirrors the ergonomics of `arrow-rs`'s `ParquetRecordBatchReaderBuilder`: opens the
+/// footer once with a speculative tail read, exposes the resolved Arrow schema and
+/// Parquet metadata before reading any data pages, and lets callers configure batch size,
+/// column projection, and row-group selection.
+#[derive(Debug)]
+pub struct ParquetRecordBatchReaderBuilder<R> {
+    reader: R,
+    metadata: Metadata,
+    parquet_schema: Arc<ParquetSchema>,
+    plan: ArrowSchemaPlan,
+    limits: Limits,
+    batch_size: usize,
+    row_groups: Option<Vec<usize>>,
+}
+
+impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
+    /// Opens a Parquet file from `reader` with default [`Limits`] and
+    /// [`ArrowSchemaOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the footer fails or the schema is invalid.
+    pub fn try_new(reader: R) -> Result<Self, ArrowError> {
+        Self::try_new_with_options(reader, Limits::new(), ArrowSchemaOptions::new())
+    }
+
+    /// Opens a Parquet file from `reader` with explicit `limits` and `schema_options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the footer fails or the schema is invalid.
+    pub fn try_new_with_options(
+        reader: R,
+        limits: Limits,
+        schema_options: ArrowSchemaOptions,
+    ) -> Result<Self, ArrowError> {
+        let file_size = reader.len();
+        let initial_len = file_size.min(SPECULATIVE_TAIL_BYTES);
+        let tail_start = file_size - initial_len;
+        let tail = reader.get_bytes(tail_start..file_size)?;
+
+        let (metadata, parquet_schema) = match open(&tail, file_size, &limits, None)? {
+            Opened::File {
+                metadata,
+                schema: Some(schema),
+            } => (metadata, schema),
+            Opened::File { schema: None, .. } => {
+                unreachable!("passing schema = None always yields Some(schema)")
+            }
+            Opened::MissingBytes { start, .. } => {
+                let full_tail = reader.get_bytes(start..file_size)?;
+                match open(&full_tail, file_size, &limits, None)? {
+                    Opened::File {
+                        metadata,
+                        schema: Some(schema),
+                    } => (metadata, schema),
+                    Opened::File { schema: None, .. } => {
+                        unreachable!("passing schema = None always yields Some(schema)")
+                    }
+                    Opened::MissingBytes { .. } => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "footer remained incomplete after fetching requested tail",
+                        )
+                        .into());
+                    }
+                }
+            }
+        };
+
+        let plan = ArrowSchemaPlan::try_new(&metadata, &parquet_schema, schema_options)?;
+        Ok(Self {
+            reader,
+            metadata,
+            parquet_schema: Arc::new(parquet_schema),
+            plan,
+            limits,
+            batch_size: DEFAULT_BATCH_SIZE,
+            row_groups: None,
+        })
+    }
+
+    /// Sets the maximum number of rows per emitted [`RecordBatch`] (default: `8192`).
+    #[must_use]
+    pub const fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Applies a column [`Projection`], updating [`Self::schema`] immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidProjection`] if the projection is invalid.
+    pub fn with_projection(mut self, projection: &Projection) -> Result<Self, ArrowError> {
+        self.plan = self.plan.project(projection)?;
+        Ok(self)
+    }
+
+    /// Restricts reading to the specified row group indices (in the given order).
+    #[must_use]
+    pub fn with_row_groups(mut self, row_groups: Vec<usize>) -> Self {
+        self.row_groups = Some(row_groups);
+        self
+    }
+
+    /// The resolved Arrow [`SchemaRef`] (reflecting any projection already applied).
+    #[must_use]
+    pub fn schema(&self) -> &SchemaRef {
+        self.plan.arrow_schema()
+    }
+
+    /// The opened Parquet [`Metadata`].
+    #[must_use]
+    pub const fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    /// The opened Parquet [`ParquetSchema`].
+    #[must_use]
+    pub fn parquet_schema(&self) -> &ParquetSchema {
+        &self.parquet_schema
+    }
+
+    /// The compiled [`ArrowSchemaPlan`].
+    #[must_use]
+    pub const fn plan(&self) -> &ArrowSchemaPlan {
+        &self.plan
+    }
+
+    /// Builds a synchronous [`ParquetRecordBatchReader`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidRowGroup`] if any requested row group index is out of
+    /// range.
+    pub fn build(self) -> Result<ParquetRecordBatchReader<R>, ArrowError> {
+        let rg_count = self.metadata.row_group_count() as usize;
+        let row_groups = match self.row_groups {
+            Some(rgs) => {
+                for &idx in &rgs {
+                    if idx >= rg_count {
+                        return Err(ArrowError::InvalidRowGroup {
+                            index: idx,
+                            row_group_count: rg_count,
+                        });
+                    }
+                }
+                rgs
+            }
+            None => (0..rg_count).collect(),
+        };
+        Ok(ParquetRecordBatchReader {
+            reader: self.reader,
+            metadata: self.metadata,
+            parquet_schema: self.parquet_schema,
+            plan: Arc::new(self.plan),
+            limits: self.limits,
+            batch_size: self.batch_size.max(1),
+            row_groups,
+            next_rg_pos: 0,
+            active: None,
+        })
+    }
+}
+
+/// Active row-group decoder paired with its fetched column chunk bytes.
+struct ActiveRowGroup {
+    decoder: RowGroupDecoder,
+    fetched: FetchedRowGroup,
+}
+
+/// Synchronous streaming Parquet reader yielding Apache Arrow [`RecordBatch`]es.
+pub struct ParquetRecordBatchReader<R> {
+    reader: R,
+    metadata: Metadata,
+    parquet_schema: Arc<ParquetSchema>,
+    plan: Arc<ArrowSchemaPlan>,
+    limits: Limits,
+    batch_size: usize,
+    row_groups: Vec<usize>,
+    next_rg_pos: usize,
+    active: Option<ActiveRowGroup>,
+}
+
+impl<R> std::fmt::Debug for ParquetRecordBatchReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParquetRecordBatchReader")
+            .field("batch_size", &self.batch_size)
+            .field("row_groups", &self.row_groups)
+            .field("next_rg_pos", &self.next_rg_pos)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: ChunkReader> ParquetRecordBatchReader<R> {
+    /// The Arrow [`SchemaRef`] of every [`RecordBatch`] produced by this reader.
+    #[must_use]
+    pub fn arrow_schema(&self) -> &SchemaRef {
+        self.plan.arrow_schema()
+    }
+
+    fn advance_row_group(&mut self) -> Result<bool, ArrowError> {
+        let Some(&rg_idx) = self.row_groups.get(self.next_rg_pos) else {
+            self.active = None;
+            return Ok(false);
+        };
+        self.next_rg_pos += 1;
+
+        let decoder = RowGroupDecoder::try_new(
+            Arc::clone(&self.plan),
+            Arc::clone(&self.parquet_schema),
+            &self.metadata,
+            rg_idx,
+            &self.limits,
+        )?;
+        let mut chunks = HashMap::new();
+        for (col, range) in decoder.chunk_ranges() {
+            let start = range.start;
+            let bytes = self.reader.get_bytes(range)?;
+            chunks.insert(col, (start, bytes));
+        }
+        self.active = Some(ActiveRowGroup {
+            decoder,
+            fetched: FetchedRowGroup { chunks },
+        });
+        Ok(true)
+    }
+
+    fn next_batch_inner(&mut self) -> Result<Option<RecordBatch>, ArrowError> {
+        loop {
+            if let Some(ref mut active) = self.active {
+                if let Some(batch) = active
+                    .decoder
+                    .next_batch(&active.fetched, self.batch_size)?
+                {
+                    return Ok(Some(batch));
+                }
+                self.active = None;
+            }
+            if !self.advance_row_group()? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+impl<R: ChunkReader> Iterator for ParquetRecordBatchReader<R> {
+    type Item = Result<RecordBatch, arrow_schema::ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.next_batch_inner() {
+            Ok(Some(batch)) => Some(Ok(batch)),
+            Ok(None) => None,
+            Err(err) => {
+                // Stop iteration on error so callers don't spin on a broken reader.
+                self.active = None;
+                self.next_rg_pos = self.row_groups.len();
+                Some(Err(err.into()))
+            }
+        }
+    }
+}
+
+impl<R: ChunkReader> RecordBatchReader for ParquetRecordBatchReader<R> {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(self.plan.arrow_schema())
+    }
+}

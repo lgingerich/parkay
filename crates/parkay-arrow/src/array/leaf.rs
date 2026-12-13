@@ -1,0 +1,653 @@
+//! Zero-copy Parquet leaf decoding into Arrow arrays via `MutableBuffer`.
+
+use std::sync::Arc;
+
+use arrow_array::types::{
+    BinaryType, BinaryViewType, Date32Type, Date64Type, Decimal32Type, Decimal64Type,
+    Decimal128Type, Decimal256Type, DurationMicrosecondType, DurationMillisecondType,
+    DurationNanosecondType, DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type, IntervalDayTimeType, IntervalMonthDayNanoType,
+    IntervalYearMonthType, LargeBinaryType, LargeUtf8Type, StringViewType, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type, Utf8Type,
+};
+use arrow_array::{
+    ArrayRef, ArrowPrimitiveType, BooleanArray, FixedSizeBinaryArray, NullArray, PrimitiveArray,
+};
+use arrow_buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer, ScalarBuffer};
+use arrow_schema::{DataType, IntervalUnit, TimeUnit};
+use parkay::column::{
+    AncestorOutput, AncestorState, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
+    OutputBuffer, OutputState, RowSelection, Stopped, ValuesLayout,
+};
+use parkay::metadata::Schema as ParquetSchema;
+
+use super::convert::apply_conversion;
+use crate::ArrowError;
+use crate::schema::{AncestorPlan, AncestorPlanKind, LeafConversion, LeafPlan};
+use crate::unchecked;
+
+/// Default initial byte capacity for variable-width data buffers (64 KiB).
+const VARIABLE_DATA_INIT_BYTES: usize = 64 * 1024;
+
+/// Default per-buffer target size for `BinaryLayout::View` multi-buffer streaming (2 MiB),
+/// avoiding excessive buffer fan-out while still freezing full buffers zero-copy.
+const VIEW_DATA_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+/// One decoded ancestor buffer produced alongside a driver leaf.
+#[derive(Debug)]
+#[expect(dead_code, reason = "consumed by nested assembly in Increment 3.5")]
+pub(crate) struct DecodedAncestor {
+    pub(crate) buffer: Buffer,
+    pub(crate) slot_count: usize,
+    pub(crate) null_count: usize,
+    pub(crate) kind: AncestorPlanKind,
+}
+
+/// Output of decoding one leaf column for a batch, including any ancestor buffers it drove.
+#[derive(Debug)]
+pub(crate) struct DecodedLeaf {
+    pub(crate) array: ArrayRef,
+    #[expect(dead_code, reason = "consumed by nested assembly in Increment 3.5")]
+    pub(crate) row_count: usize,
+    #[expect(dead_code, reason = "consumed by nested assembly in Increment 3.5")]
+    pub(crate) ancestors: Vec<(usize, DecodedAncestor)>,
+}
+
+/// Per-batch row budget and optional selection passed into [`decode_leaf_batch`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BatchWindow<'a> {
+    pub(crate) batch_rows: u32,
+    pub(crate) selection: Option<RowSelection<'a>>,
+}
+
+/// Mutable Arrow buffers accumulated across `OutputFull` resumes for a single leaf batch.
+pub(crate) struct LeafBuffers {
+    layout: ValuesLayout,
+    values: MutableBuffer,
+    offsets: Option<MutableBuffer>,
+    validity: Option<MutableBuffer>,
+    view_buffers: Vec<Buffer>,
+    view_buffer_index: u32,
+    state: OutputState,
+    ancestor_bufs: Vec<MutableBuffer>,
+    ancestor_states: Vec<AncestorState>,
+}
+
+impl LeafBuffers {
+    /// Allocates initial 64-byte-aligned `MutableBuffer`s sized for `batch_rows`.
+    pub(crate) fn allocate(
+        layout: ValuesLayout,
+        nullable: bool,
+        batch_rows: usize,
+        ancestors: &[AncestorPlan],
+    ) -> Self {
+        let initial_slots = batch_rows.max(1);
+        let (values, offsets) = match layout {
+            ValuesLayout::Fixed { value_size } => (
+                MutableBuffer::from_len_zeroed(initial_slots * value_size as usize),
+                None,
+            ),
+            ValuesLayout::Bitmap => (
+                MutableBuffer::from_len_zeroed(initial_slots.div_ceil(8)),
+                None,
+            ),
+            ValuesLayout::Variable => (
+                MutableBuffer::from_len_zeroed(VARIABLE_DATA_INIT_BYTES),
+                Some(MutableBuffer::from_len_zeroed((initial_slots + 1) * 4)),
+            ),
+            ValuesLayout::LargeVariable => (
+                MutableBuffer::from_len_zeroed(VARIABLE_DATA_INIT_BYTES),
+                Some(MutableBuffer::from_len_zeroed((initial_slots + 1) * 8)),
+            ),
+            ValuesLayout::View => (
+                MutableBuffer::from_len_zeroed(VARIABLE_DATA_INIT_BYTES),
+                Some(MutableBuffer::from_len_zeroed(initial_slots * 16)),
+            ),
+            _ => (MutableBuffer::from_len_zeroed(0), None),
+        };
+        let validity = nullable.then(|| MutableBuffer::from_len_zeroed(initial_slots.div_ceil(8)));
+        let ancestor_bufs = ancestors
+            .iter()
+            .map(|anc| {
+                let cap = match anc.kind {
+                    AncestorPlanKind::Validity => initial_slots.div_ceil(8),
+                    AncestorPlanKind::Offsets32 => (initial_slots + 1) * 4,
+                    AncestorPlanKind::Offsets64 => (initial_slots + 1) * 8,
+                };
+                MutableBuffer::from_len_zeroed(cap)
+            })
+            .collect();
+        let ancestor_states = vec![AncestorState::default(); ancestors.len()];
+        Self {
+            layout,
+            values,
+            offsets,
+            validity,
+            view_buffers: Vec::new(),
+            view_buffer_index: 0,
+            state: OutputState::default(),
+            ancestor_bufs,
+            ancestor_states,
+        }
+    }
+
+    /// Grows (or freezes, for `BinaryLayout::View` data buffers) the buffer that hit
+    /// [`Stopped::OutputFull`].
+    pub(crate) fn grow(&mut self, buffer: OutputBuffer, needed: u32) {
+        let extra = needed as usize;
+        match buffer {
+            OutputBuffer::Values => {
+                if matches!(self.layout, ValuesLayout::View) {
+                    let used = usize::try_from(self.state.values_size()).unwrap_or(0);
+                    if used > 0 {
+                        // Zero-copy multi-buffer streaming: freeze the filled buffer and
+                        // start a fresh buffer at the next view_buffer_index.
+                        let next_cap = VIEW_DATA_BUFFER_BYTES.max(extra);
+                        let mut frozen = std::mem::replace(
+                            &mut self.values,
+                            MutableBuffer::from_len_zeroed(next_cap),
+                        );
+                        frozen.truncate(used);
+                        self.view_buffers.push(Buffer::from(frozen));
+                        self.view_buffer_index += 1;
+                        self.state = self.state.with_values_size(0);
+                        return;
+                    }
+                }
+                let grown = grown_capacity(self.values.len(), extra);
+                self.values.resize(grown, 0);
+            }
+            OutputBuffer::Offsets => {
+                if let Some(ref mut offsets) = self.offsets {
+                    let grown = grown_capacity(offsets.len(), extra);
+                    offsets.resize(grown, 0);
+                }
+            }
+            OutputBuffer::Validity => {
+                if let Some(ref mut validity) = self.validity {
+                    let grown = grown_capacity(validity.len(), extra);
+                    validity.resize(grown, 0);
+                }
+            }
+            OutputBuffer::Ancestor { index } => {
+                if let Some(buf) = self.ancestor_bufs.get_mut(index as usize) {
+                    let grown = grown_capacity(buf.len(), extra);
+                    buf.resize(grown, 0);
+                }
+            }
+        }
+    }
+
+    /// Finalizes `self` into the Arrow [`ArrayRef`] plus any decoded ancestor buffers.
+    pub(crate) fn finish(
+        mut self,
+        data_type: &DataType,
+        conversion: LeafConversion,
+        ancestor_plans: &[AncestorPlan],
+    ) -> Result<DecodedLeaf, ArrowError> {
+        let slot_count = self.state.slot_count() as usize;
+        let row_count = self.state.row_count() as usize;
+        let null_count = self.state.null_count() as usize;
+        let values_written = usize::try_from(self.state.values_size()).unwrap_or(0);
+
+        let nulls = self.validity.and_then(|mut buf| {
+            buf.truncate(slot_count.div_ceil(8));
+            unchecked::null_buffer(Buffer::from(buf), slot_count, null_count)
+        });
+
+        let array = match self.layout {
+            ValuesLayout::View => {
+                if values_written > 0 {
+                    self.values.truncate(values_written);
+                    self.view_buffers.push(Buffer::from(self.values));
+                }
+                let mut views_buf = self
+                    .offsets
+                    .unwrap_or_else(|| MutableBuffer::from_len_zeroed(0));
+                views_buf.truncate(slot_count * 16);
+                wrap_view_buffers(
+                    data_type,
+                    Buffer::from(views_buf),
+                    self.view_buffers,
+                    slot_count,
+                    nulls,
+                )?
+            }
+            ValuesLayout::Variable | ValuesLayout::LargeVariable => {
+                self.values.truncate(values_written);
+                let mut offs_buf = self
+                    .offsets
+                    .unwrap_or_else(|| MutableBuffer::from_len_zeroed(0));
+                let off_width = if matches!(self.layout, ValuesLayout::LargeVariable) {
+                    8
+                } else {
+                    4
+                };
+                offs_buf.truncate((slot_count + 1) * off_width);
+                wrap_variable_buffers(
+                    data_type,
+                    Buffer::from(self.values),
+                    Buffer::from(offs_buf),
+                    slot_count,
+                    nulls,
+                )?
+            }
+            ValuesLayout::Fixed { value_size } => {
+                self.values.truncate(slot_count * value_size as usize);
+                let converted = apply_conversion(self.values, slot_count, conversion);
+                wrap_fixed_buffer(data_type, converted, slot_count, nulls)?
+            }
+            ValuesLayout::Bitmap => {
+                self.values.truncate(slot_count.div_ceil(8));
+                wrap_bitmap_buffer(data_type, Buffer::from(self.values), slot_count, nulls)?
+            }
+            other => {
+                return Err(ArrowError::UnsupportedType {
+                    field: String::new(),
+                    reason: format!("unsupported parkay values layout {other:?}"),
+                });
+            }
+        };
+
+        let ancestors = ancestor_plans
+            .iter()
+            .zip(self.ancestor_bufs)
+            .zip(self.ancestor_states)
+            .map(|((plan, mut buf), state)| {
+                let slots = state.slot_count() as usize;
+                let byte_len = match plan.kind {
+                    AncestorPlanKind::Validity => slots.div_ceil(8),
+                    AncestorPlanKind::Offsets32 => (slots + 1) * 4,
+                    AncestorPlanKind::Offsets64 => (slots + 1) * 8,
+                };
+                buf.truncate(byte_len);
+                (
+                    plan.ancestor_id,
+                    DecodedAncestor {
+                        buffer: Buffer::from(buf),
+                        slot_count: slots,
+                        null_count: state.null_count() as usize,
+                        kind: plan.kind,
+                    },
+                )
+            })
+            .collect();
+
+        Ok(DecodedLeaf {
+            array,
+            row_count,
+            ancestors,
+        })
+    }
+}
+
+fn grown_capacity(current: usize, extra: usize) -> usize {
+    let needed = current.saturating_add(extra.max(1));
+    needed.max(current.saturating_mul(2))
+}
+
+/// Decodes up to `batch_rows` rows from `reader` into a zero-copy Arrow [`DecodedLeaf`].
+///
+/// When `selection` is `Some`, uses [`ColumnReader::read_selected`] (compacting only the
+/// selected rows into output buffers). Otherwise uses [`ColumnReader::read`].
+pub(crate) fn decode_leaf_batch(
+    reader: &mut ColumnReader,
+    chunk: &Chunk,
+    bytes: ChunkBytes<'_>,
+    codecs: &mut Codecs,
+    parquet_schema: &ParquetSchema,
+    plan: &LeafPlan,
+    window: BatchWindow<'_>,
+) -> Result<DecodedLeaf, ArrowError> {
+    let BatchWindow {
+        batch_rows,
+        selection,
+    } = window;
+    let layout = chunk.values_layout_for(plan.read_options);
+
+    // Fast path for flat `DataType::Null` with no ancestors: skip values directly.
+    if plan.conversion == LeafConversion::NullOnly
+        && plan.ancestors.is_empty()
+        && chunk.repetition_level_max() == 0
+    {
+        let rows = if let Some(sel) = selection {
+            let count = sel.row_count();
+            let _ = reader.skip(bytes, codecs, count)?;
+            sel.selected_count() as usize
+        } else {
+            let progress = reader.skip(bytes, codecs, batch_rows)?;
+            progress.row_count() as usize
+        };
+        return Ok(DecodedLeaf {
+            array: Arc::new(NullArray::new(rows)),
+            row_count: rows,
+            ancestors: Vec::new(),
+        });
+    }
+
+    let initial_rows = selection.map_or(batch_rows as usize, |sel| sel.selected_count() as usize);
+    let mut bufs = LeafBuffers::allocate(layout, plan.nullable, initial_rows, &plan.ancestors);
+    let mut selection_offset = 0_u32;
+
+    loop {
+        let mut ancestor_outputs: Vec<AncestorOutput<'_>> = plan
+            .ancestors
+            .iter()
+            .zip(bufs.ancestor_bufs.iter_mut())
+            .zip(bufs.ancestor_states.iter())
+            .map(|((anc_plan, buf), &anc_state)| {
+                let Some(node) = parquet_schema.node(anc_plan.node_index) else {
+                    panic!("ancestor node index {} out of bounds", anc_plan.node_index);
+                };
+                let slice = buf.as_slice_mut();
+                let out = match anc_plan.kind {
+                    AncestorPlanKind::Validity => AncestorOutput::validity(node, slice),
+                    AncestorPlanKind::Offsets32 => AncestorOutput::offsets(node, slice),
+                    AncestorPlanKind::Offsets64 => AncestorOutput::large_offsets(node, slice),
+                };
+                out.with_state(anc_state)
+            })
+            .collect();
+
+        let mut output = ColumnOutput::new(bufs.values.as_slice_mut())
+            .with_ancestors(&mut ancestor_outputs)
+            .with_view_buffer_index(bufs.view_buffer_index)
+            .with_state(bufs.state);
+        if let Some(ref mut offsets) = bufs.offsets {
+            output = match layout {
+                ValuesLayout::View => output.with_views(offsets.as_slice_mut()),
+                _ => output.with_offsets(offsets.as_slice_mut()),
+            };
+        }
+        if let Some(ref mut validity) = bufs.validity {
+            output = output.with_validity(validity.as_slice_mut());
+        }
+
+        let stopped = if let Some(sel) = selection {
+            let Some(rem) = sel.slice(selection_offset, sel.row_count() - selection_offset) else {
+                break;
+            };
+            if rem.is_empty() {
+                Stopped::Done
+            } else {
+                let progress = reader.read_selected(bytes, codecs, rem, &mut output)?;
+                selection_offset += progress.rows_consumed();
+                progress.stopped().unwrap_or(Stopped::Done)
+            }
+        } else {
+            let remaining = batch_rows.saturating_sub(bufs.state.row_count());
+            if remaining == 0 {
+                Stopped::Done
+            } else {
+                let progress = reader.read(bytes, codecs, &mut output, remaining)?;
+                progress.stopped()
+            }
+        };
+
+        bufs.state = output.state();
+        for (saved, out) in bufs.ancestor_states.iter_mut().zip(ancestor_outputs) {
+            *saved = out.state();
+        }
+
+        match stopped {
+            Stopped::Done | Stopped::ChunkEnd => break,
+            Stopped::OutputFull { buffer, needed } => bufs.grow(buffer, needed),
+            Stopped::MissingBytes { start, end } => {
+                return Err(ArrowError::MissingBytes {
+                    column: plan.column_index,
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+
+    let value_type = match &plan.data_type {
+        DataType::Dictionary(_, val) => val.as_ref(),
+        other => other,
+    };
+    bufs.finish(value_type, plan.conversion, &plan.ancestors)
+}
+
+fn wrap_bitmap_buffer(
+    data_type: &DataType,
+    buffer: Buffer,
+    slot_count: usize,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef, ArrowError> {
+    if *data_type != DataType::Boolean {
+        return Err(ArrowError::UnsupportedType {
+            field: String::new(),
+            reason: format!("bitmap layout cannot construct Arrow {data_type}"),
+        });
+    }
+    let bools = BooleanBuffer::new(buffer, 0, slot_count);
+    Ok(unchecked::into_ref(BooleanArray::new(bools, nulls)))
+}
+
+fn wrap_variable_buffers(
+    data_type: &DataType,
+    values: Buffer,
+    offsets_buf: Buffer,
+    slot_count: usize,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef, ArrowError> {
+    match data_type {
+        DataType::Utf8 => {
+            let offs = unchecked::offset_buffer::<i32>(offsets_buf, slot_count, values.len());
+            Ok(unchecked::into_ref(unchecked::byte_array::<Utf8Type>(
+                offs, values, nulls,
+            )))
+        }
+        DataType::LargeUtf8 => {
+            let offs = unchecked::offset_buffer::<i64>(offsets_buf, slot_count, values.len());
+            Ok(unchecked::into_ref(unchecked::byte_array::<LargeUtf8Type>(
+                offs, values, nulls,
+            )))
+        }
+        DataType::Binary => {
+            let offs = unchecked::offset_buffer::<i32>(offsets_buf, slot_count, values.len());
+            Ok(unchecked::into_ref(unchecked::byte_array::<BinaryType>(
+                offs, values, nulls,
+            )))
+        }
+        DataType::LargeBinary => {
+            let offs = unchecked::offset_buffer::<i64>(offsets_buf, slot_count, values.len());
+            Ok(unchecked::into_ref(
+                unchecked::byte_array::<LargeBinaryType>(offs, values, nulls),
+            ))
+        }
+        _ => Err(ArrowError::UnsupportedType {
+            field: String::new(),
+            reason: format!("variable layout cannot construct Arrow {data_type}"),
+        }),
+    }
+}
+
+fn wrap_view_buffers(
+    data_type: &DataType,
+    views_buf: Buffer,
+    data_buffers: Vec<Buffer>,
+    slot_count: usize,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef, ArrowError> {
+    let views = ScalarBuffer::<u128>::new(views_buf, 0, slot_count);
+    match data_type {
+        DataType::Utf8View => Ok(unchecked::into_ref(unchecked::byte_view_array::<
+            StringViewType,
+        >(views, data_buffers, nulls))),
+        DataType::BinaryView => Ok(unchecked::into_ref(unchecked::byte_view_array::<
+            BinaryViewType,
+        >(views, data_buffers, nulls))),
+        _ => Err(ArrowError::UnsupportedType {
+            field: String::new(),
+            reason: format!("view layout cannot construct Arrow {data_type}"),
+        }),
+    }
+}
+
+fn wrap_primitive<T: ArrowPrimitiveType>(
+    buffer: Buffer,
+    slot_count: usize,
+    nulls: Option<NullBuffer>,
+) -> PrimitiveArray<T> {
+    let scalar = ScalarBuffer::<T::Native>::new(buffer, 0, slot_count);
+    PrimitiveArray::<T>::new(scalar, nulls)
+}
+
+pub(crate) fn wrap_fixed_buffer(
+    data_type: &DataType,
+    buffer: Buffer,
+    slot_count: usize,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef, ArrowError> {
+    match data_type {
+        DataType::Null => Ok(Arc::new(NullArray::new(slot_count))),
+        DataType::Int8 => Ok(unchecked::into_ref(wrap_primitive::<Int8Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::Int16 => Ok(unchecked::into_ref(wrap_primitive::<Int16Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::Int32 => Ok(unchecked::into_ref(wrap_primitive::<Int32Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::Int64 => Ok(unchecked::into_ref(wrap_primitive::<Int64Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::UInt8 => Ok(unchecked::into_ref(wrap_primitive::<UInt8Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::UInt16 => Ok(unchecked::into_ref(wrap_primitive::<UInt16Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::UInt32 => Ok(unchecked::into_ref(wrap_primitive::<UInt32Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::UInt64 => Ok(unchecked::into_ref(wrap_primitive::<UInt64Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::Float16 => Ok(unchecked::into_ref(wrap_primitive::<Float16Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::Float32 => Ok(unchecked::into_ref(wrap_primitive::<Float32Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::Float64 => Ok(unchecked::into_ref(wrap_primitive::<Float64Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::Date32 => Ok(unchecked::into_ref(wrap_primitive::<Date32Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::Date64 => Ok(unchecked::into_ref(wrap_primitive::<Date64Type>(
+            buffer, slot_count, nulls,
+        ))),
+        DataType::FixedSizeBinary(size) => Ok(unchecked::into_ref(FixedSizeBinaryArray::try_new(
+            *size, buffer, nulls,
+        )?)),
+        other => wrap_temporal_or_decimal(other, buffer, slot_count, nulls),
+    }
+}
+
+fn wrap_temporal_or_decimal(
+    data_type: &DataType,
+    buffer: Buffer,
+    slot_count: usize,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef, ArrowError> {
+    match data_type {
+        DataType::Time32(TimeUnit::Second) => {
+            Ok(unchecked::into_ref(wrap_primitive::<Time32SecondType>(
+                buffer, slot_count, nulls,
+            )))
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            Ok(unchecked::into_ref(
+                wrap_primitive::<Time32MillisecondType>(buffer, slot_count, nulls),
+            ))
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            Ok(unchecked::into_ref(
+                wrap_primitive::<Time64MicrosecondType>(buffer, slot_count, nulls),
+            ))
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            Ok(unchecked::into_ref(wrap_primitive::<Time64NanosecondType>(
+                buffer, slot_count, nulls,
+            )))
+        }
+        DataType::Timestamp(TimeUnit::Second, tz) => Ok(unchecked::into_ref(
+            wrap_primitive::<TimestampSecondType>(buffer, slot_count, nulls)
+                .with_timezone_opt(tz.clone()),
+        )),
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => Ok(unchecked::into_ref(
+            wrap_primitive::<TimestampMillisecondType>(buffer, slot_count, nulls)
+                .with_timezone_opt(tz.clone()),
+        )),
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => Ok(unchecked::into_ref(
+            wrap_primitive::<TimestampMicrosecondType>(buffer, slot_count, nulls)
+                .with_timezone_opt(tz.clone()),
+        )),
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => Ok(unchecked::into_ref(
+            wrap_primitive::<TimestampNanosecondType>(buffer, slot_count, nulls)
+                .with_timezone_opt(tz.clone()),
+        )),
+        DataType::Duration(TimeUnit::Second) => {
+            Ok(unchecked::into_ref(wrap_primitive::<DurationSecondType>(
+                buffer, slot_count, nulls,
+            )))
+        }
+        DataType::Duration(TimeUnit::Millisecond) => {
+            Ok(unchecked::into_ref(
+                wrap_primitive::<DurationMillisecondType>(buffer, slot_count, nulls),
+            ))
+        }
+        DataType::Duration(TimeUnit::Microsecond) => {
+            Ok(unchecked::into_ref(
+                wrap_primitive::<DurationMicrosecondType>(buffer, slot_count, nulls),
+            ))
+        }
+        DataType::Duration(TimeUnit::Nanosecond) => {
+            Ok(unchecked::into_ref(
+                wrap_primitive::<DurationNanosecondType>(buffer, slot_count, nulls),
+            ))
+        }
+        DataType::Interval(IntervalUnit::YearMonth) => {
+            Ok(unchecked::into_ref(
+                wrap_primitive::<IntervalYearMonthType>(buffer, slot_count, nulls),
+            ))
+        }
+        DataType::Interval(IntervalUnit::DayTime) => {
+            Ok(unchecked::into_ref(wrap_primitive::<IntervalDayTimeType>(
+                buffer, slot_count, nulls,
+            )))
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) => {
+            Ok(unchecked::into_ref(wrap_primitive::<
+                IntervalMonthDayNanoType,
+            >(buffer, slot_count, nulls)))
+        }
+        DataType::Decimal32(p, s) => Ok(unchecked::into_ref(
+            wrap_primitive::<Decimal32Type>(buffer, slot_count, nulls)
+                .with_precision_and_scale(*p, *s)?,
+        )),
+        DataType::Decimal64(p, s) => Ok(unchecked::into_ref(
+            wrap_primitive::<Decimal64Type>(buffer, slot_count, nulls)
+                .with_precision_and_scale(*p, *s)?,
+        )),
+        DataType::Decimal128(p, s) => Ok(unchecked::into_ref(
+            wrap_primitive::<Decimal128Type>(buffer, slot_count, nulls)
+                .with_precision_and_scale(*p, *s)?,
+        )),
+        DataType::Decimal256(p, s) => Ok(unchecked::into_ref(
+            wrap_primitive::<Decimal256Type>(buffer, slot_count, nulls)
+                .with_precision_and_scale(*p, *s)?,
+        )),
+        _ => Err(ArrowError::UnsupportedType {
+            field: String::new(),
+            reason: format!("fixed layout cannot construct Arrow {data_type}"),
+        }),
+    }
+}
