@@ -402,7 +402,7 @@ fn nested_repeated_dictionary_list_matches_arrow_rs() {
             .unwrap(),
     );
     let actual = concat_batches(
-        &ParquetRecordBatchReaderBuilder::try_new(bytes)
+        &ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
             .unwrap()
             .with_batch_size(23)
             .build()
@@ -412,4 +412,41 @@ fn nested_repeated_dictionary_list_matches_arrow_rs() {
     );
     assert_eq!(actual.schema(), expected.schema());
     assert_eq!(actual.column(0).as_ref(), expected.column(0).as_ref());
+
+    // Also verify DictionaryPolicy::Materialize cleanly strips nested List<Dictionary>
+    // both in the resolved schema and in the decoded arrays!
+    let mat_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        bytes.clone(),
+        parkay::Limits::new(),
+        parkay_arrow::ArrowSchemaOptions::new()
+            .with_dictionary_policy(parkay_arrow::DictionaryPolicy::Materialize),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+    let mat = concat_batches(&mat_batches);
+    assert_eq!(
+        mat.schema().field(0).data_type(),
+        &DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
+    );
+    assert_eq!(mat.num_rows(), 80);
+
+    // Also verify RowGroupDecoder handles increasing batch_size across calls on a repeated column!
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap();
+    let mut decoder = parkay_arrow::RowGroupDecoder::try_new(
+        Arc::new(builder.plan().clone()),
+        Arc::new(builder.parquet_schema().clone()),
+        builder.metadata(),
+        0,
+        &parkay::Limits::new(),
+    )
+    .unwrap();
+    let raw_slice: &[u8] = bytes.as_ref();
+    let b1 = decoder.next_batch(&raw_slice, 4).unwrap().unwrap();
+    let b2 = decoder.next_batch(&raw_slice, 64).unwrap().unwrap();
+    let b3 = decoder.next_batch(&raw_slice, 64).unwrap().unwrap();
+    assert_eq!(b1.num_rows() + b2.num_rows() + b3.num_rows(), 80);
+    assert!(decoder.next_batch(&raw_slice, 64).unwrap().is_none());
 }

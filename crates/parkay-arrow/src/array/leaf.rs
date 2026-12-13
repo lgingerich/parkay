@@ -21,6 +21,7 @@ use parkay::column::{
     AncestorOutput, AncestorState, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
     OutputBuffer, OutputState, RowSelection, Stopped, ValuesLayout,
 };
+use parkay::errors::ReadError;
 use parkay::metadata::Schema as ParquetSchema;
 use parkay::pruning::OffsetIndex;
 
@@ -45,13 +46,29 @@ pub(crate) struct DecodedAncestor {
     pub(crate) kind: AncestorPlanKind,
 }
 
+/// Adaptive per-leaf initial buffer sizing hint carried across batches in a row group.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BatchSizing {
+    pub(crate) slots: usize,
+    pub(crate) var_bytes: usize,
+}
+
+impl BatchSizing {
+    pub(crate) fn for_rows(rows: usize) -> Self {
+        Self {
+            slots: rows.max(1),
+            var_bytes: VARIABLE_DATA_INIT_BYTES,
+        }
+    }
+}
+
 /// Output of decoding one leaf column for a batch, including any ancestor buffers it drove.
 #[derive(Debug)]
 pub(crate) struct DecodedLeaf {
     pub(crate) array: ArrayRef,
-    #[expect(dead_code, reason = "diagnostic top-level row count for decoded leaf")]
     pub(crate) row_count: usize,
     pub(crate) ancestors: Vec<(usize, DecodedAncestor)>,
+    pub(crate) var_bytes_written: usize,
 }
 
 /// Per-batch row budget and optional selection passed into [`decode_leaf_batch`].
@@ -59,6 +76,7 @@ pub(crate) struct DecodedLeaf {
 pub(crate) struct BatchWindow<'a> {
     pub(crate) batch_rows: u32,
     pub(crate) selection: Option<RowSelection<'a>>,
+    pub(crate) sizing: Option<BatchSizing>,
 }
 
 /// Active column reader, chunk metadata, optional `OffsetIndex`, and encoded chunk bytes
@@ -84,14 +102,15 @@ pub(crate) struct LeafBuffers {
 }
 
 impl LeafBuffers {
-    /// Allocates initial 64-byte-aligned `MutableBuffer`s sized for `batch_rows`.
+    /// Allocates initial 64-byte-aligned `MutableBuffer`s sized for `sizing`.
     pub(crate) fn allocate(
         layout: ValuesLayout,
         nullable: bool,
-        batch_rows: usize,
+        sizing: BatchSizing,
         ancestors: &[AncestorPlan],
     ) -> Self {
-        let initial_slots = batch_rows.max(1);
+        let initial_slots = sizing.slots.max(1);
+        let var_cap = sizing.var_bytes.max(4096);
         let (values, offsets) = match layout {
             ValuesLayout::Fixed { value_size } => (
                 MutableBuffer::from_len_zeroed(initial_slots * value_size as usize),
@@ -102,15 +121,15 @@ impl LeafBuffers {
                 None,
             ),
             ValuesLayout::Variable => (
-                MutableBuffer::from_len_zeroed(VARIABLE_DATA_INIT_BYTES),
+                MutableBuffer::from_len_zeroed(var_cap),
                 Some(MutableBuffer::from_len_zeroed((initial_slots + 1) * 4)),
             ),
             ValuesLayout::LargeVariable => (
-                MutableBuffer::from_len_zeroed(VARIABLE_DATA_INIT_BYTES),
+                MutableBuffer::from_len_zeroed(var_cap),
                 Some(MutableBuffer::from_len_zeroed((initial_slots + 1) * 8)),
             ),
             ValuesLayout::View => (
-                MutableBuffer::from_len_zeroed(VARIABLE_DATA_INIT_BYTES),
+                MutableBuffer::from_len_zeroed(var_cap.min(VIEW_DATA_BUFFER_BYTES)),
                 Some(MutableBuffer::from_len_zeroed(initial_slots * 16)),
             ),
             _ => (MutableBuffer::from_len_zeroed(0), None),
@@ -141,8 +160,8 @@ impl LeafBuffers {
         }
     }
 
-    /// Drives `reader.read_dictionary` until all dictionary entries are decoded, growing
-    /// buffers (or freezing `View` data buffers) on [`Stopped::OutputFull`].
+    /// Drives `reader.read_dictionary` until all dictionary entries are decoded, resizing
+    /// buffers on `OutputTooSmall` / `OffsetsTooSmall` / [`Stopped::OutputFull`].
     pub(crate) fn read_dictionary(
         &mut self,
         reader: &mut ColumnReader,
@@ -160,12 +179,29 @@ impl LeafBuffers {
                     _ => output.with_offsets(offsets.as_slice_mut()),
                 };
             }
-            let progress = reader.read_dictionary(bytes, codecs, &mut output)?;
+            let progress = match reader.read_dictionary(bytes, codecs, &mut output) {
+                Ok(progress) => progress,
+                Err(ReadError::OutputTooSmall { needed, .. }) => {
+                    let target = usize::try_from(needed)
+                        .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+                    self.values.resize(target, 0);
+                    continue;
+                }
+                Err(ReadError::OffsetsTooSmall { needed, .. }) => {
+                    let target = usize::try_from(needed)
+                        .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+                    if let Some(ref mut offsets) = self.offsets {
+                        offsets.resize(target, 0);
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
             self.state = output.state();
 
             match progress.stopped() {
                 Stopped::Done | Stopped::ChunkEnd => break,
-                Stopped::OutputFull { buffer, needed } => self.grow(buffer, needed),
+                Stopped::OutputFull { buffer, needed } => self.grow(buffer, needed)?,
                 Stopped::MissingBytes { start, end } => {
                     return Err(ArrowError::MissingBytes {
                         column: column_index,
@@ -269,7 +305,7 @@ impl LeafBuffers {
 
             match stopped {
                 Stopped::Done | Stopped::ChunkEnd => break,
-                Stopped::OutputFull { buffer, needed } => self.grow(buffer, needed),
+                Stopped::OutputFull { buffer, needed } => self.grow(buffer, needed)?,
                 Stopped::MissingBytes { start, end } => {
                     return Err(ArrowError::MissingBytes {
                         column: plan.column_index,
@@ -322,7 +358,7 @@ impl LeafBuffers {
 
     /// Grows (or freezes, for `BinaryLayout::View` data buffers) the buffer that hit
     /// [`Stopped::OutputFull`].
-    pub(crate) fn grow(&mut self, buffer: OutputBuffer, needed: u32) {
+    pub(crate) fn grow(&mut self, buffer: OutputBuffer, needed: u32) -> Result<(), ArrowError> {
         let extra = needed as usize;
         match buffer {
             OutputBuffer::Values => {
@@ -330,8 +366,14 @@ impl LeafBuffers {
                     let used = usize::try_from(self.state.values_size()).unwrap_or(0);
                     if used > 0 {
                         // Zero-copy multi-buffer streaming: freeze the filled buffer and
-                        // start a fresh buffer at the next view_buffer_index.
-                        let next_cap = VIEW_DATA_BUFFER_BYTES.max(extra);
+                        // start a fresh buffer at the next view_buffer_index. Grow
+                        // progressively up to 2 MiB so modest batches don't zero-fill 2 MiB.
+                        let next_cap = self
+                            .values
+                            .len()
+                            .saturating_mul(2)
+                            .min(VIEW_DATA_BUFFER_BYTES)
+                            .max(extra);
                         let mut frozen = std::mem::replace(
                             &mut self.values,
                             MutableBuffer::from_len_zeroed(next_cap),
@@ -340,8 +382,17 @@ impl LeafBuffers {
                         self.view_buffers.push(Buffer::from(frozen));
                         self.view_buffer_index += 1;
                         self.state = self.state.with_values_size(0);
-                        return;
+                        return Ok(());
                     }
+                }
+                if matches!(self.layout, ValuesLayout::Variable) {
+                    let total = self.state.values_size().saturating_add(u64::from(needed));
+                    if total > i32::MAX as u64 {
+                        return Err(ArrowError::Read(ReadError::OffsetsBeyondLimit));
+                    }
+                    let grown = grown_capacity(self.values.len(), extra).min(i32::MAX as usize);
+                    self.values.resize(grown, 0);
+                    return Ok(());
                 }
                 let grown = grown_capacity(self.values.len(), extra);
                 self.values.resize(grown, 0);
@@ -365,6 +416,7 @@ impl LeafBuffers {
                 }
             }
         }
+        Ok(())
     }
 
     /// Finalizes `self` into the Arrow [`ArrayRef`] plus any decoded ancestor buffers.
@@ -383,6 +435,12 @@ impl LeafBuffers {
         let row_count = self.state.row_count() as usize;
         let null_count = self.state.null_count() as usize;
         let values_written = usize::try_from(self.state.values_size()).unwrap_or(0);
+        let total_var_bytes = self
+            .view_buffers
+            .iter()
+            .map(Buffer::len)
+            .sum::<usize>()
+            .saturating_add(values_written);
 
         let nulls = if arrow_nullable {
             self.validity.and_then(|mut buf| {
@@ -454,6 +512,7 @@ impl LeafBuffers {
             array,
             row_count,
             ancestors,
+            var_bytes_written: total_var_bytes,
         })
     }
 }
@@ -507,6 +566,7 @@ pub(crate) fn decode_leaf_batch(
     let BatchWindow {
         batch_rows,
         selection,
+        sizing,
     } = window;
     let layout = input.chunk.values_layout_for(plan.read_options);
 
@@ -515,26 +575,46 @@ pub(crate) fn decode_leaf_batch(
         && plan.ancestors.is_empty()
         && input.chunk.repetition_level_max() == 0
     {
-        let rows = if let Some(sel) = selection {
+        let (rows, progress) = if let Some(sel) = selection {
             let count = sel.row_count();
-            let _ = input.reader.skip(input.bytes, codecs, count)?;
-            sel.selected_count() as usize
+            let progress = input.reader.skip(input.bytes, codecs, count)?;
+            (sel.selected_count() as usize, progress)
         } else {
             let progress = input.reader.skip(input.bytes, codecs, batch_rows)?;
-            progress.row_count() as usize
+            (progress.row_count() as usize, progress)
         };
+        if let Stopped::MissingBytes { start, end } = progress.stopped() {
+            return Err(ArrowError::MissingBytes {
+                column: plan.column_index,
+                start,
+                end,
+            });
+        }
+        let expected_consumed = selection.map_or(batch_rows, |sel| sel.row_count());
+        if progress.row_count() != expected_consumed {
+            return Err(ArrowError::IncompatibleSchema {
+                field: format!("column {}", plan.column_index),
+                arrow_type: DataType::Null,
+                reason: format!(
+                    "chunk ended early after {} rows (expected {expected_consumed})",
+                    progress.row_count()
+                ),
+            });
+        }
         return Ok(DecodedLeaf {
             array: Arc::new(NullArray::new(rows)),
             row_count: rows,
             ancestors: Vec::new(),
+            var_bytes_written: 0,
         });
     }
 
     let initial_rows = selection.map_or(batch_rows as usize, |sel| sel.selected_count() as usize);
+    let initial_sizing = sizing.unwrap_or_else(|| BatchSizing::for_rows(initial_rows));
     let mut bufs = LeafBuffers::allocate(
         layout,
         input.chunk.is_leaf_nullable(),
-        initial_rows,
+        initial_sizing,
         &plan.ancestors,
     );
     bufs.read_window(input, codecs, parquet_schema, plan, window)?;

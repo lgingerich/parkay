@@ -19,7 +19,9 @@ use arrow_schema::DataType;
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, ValuesLayout};
 use parkay::metadata::Schema as ParquetSchema;
 
-use super::leaf::{BatchWindow, DecodedLeaf, LeafBuffers, LeafInput, decode_leaf_batch};
+use super::leaf::{
+    BatchSizing, BatchWindow, DecodedLeaf, LeafBuffers, LeafInput, decode_leaf_batch,
+};
 use crate::ArrowError;
 use crate::schema::LeafPlan;
 use crate::unchecked;
@@ -41,7 +43,7 @@ pub(crate) fn load_dictionary(
     plan: &LeafPlan,
 ) -> Result<LoadedDictionary, ArrowError> {
     let layout = chunk.values_layout_for(plan.read_options);
-    let mut bufs = LeafBuffers::allocate(layout, false, 256, &[]);
+    let mut bufs = LeafBuffers::allocate(layout, false, BatchSizing::for_rows(256), &[]);
     bufs.read_dictionary(reader, bytes, codecs, plan.column_index)?;
 
     let code_size = reader.dictionary_code_size().unwrap_or(1);
@@ -73,16 +75,22 @@ pub(crate) fn decode_dictionary_batch(
     let initial_rows = window.selection.map_or(window.batch_rows as usize, |sel| {
         sel.selected_count() as usize
     });
+    let initial_sizing = window
+        .sizing
+        .unwrap_or_else(|| BatchSizing::for_rows(initial_rows));
     let mut bufs = LeafBuffers::allocate(
         code_layout,
         input.chunk.is_leaf_nullable(),
-        initial_rows,
+        initial_sizing,
         &plan.ancestors,
     );
     bufs.read_window(input, codecs, parquet_schema, plan, window)?;
 
+    // Preserve `nulls` even if `plan.nullable == false` (e.g. a required dictionary child
+    // inside an optional `Struct` whose row group has a 0-entry dictionary page), so
+    // masked-null slots never carry an out-of-bounds key `0`.
     let (raw_codes, slot_count, row_count, nulls, ancestors) =
-        bufs.into_raw_fixed(plan.nullable, &plan.ancestors);
+        bufs.into_raw_fixed(true, &plan.ancestors);
     let array = build_dictionary_from_codes(
         raw_codes,
         dict.code_size,
@@ -96,6 +104,7 @@ pub(crate) fn decode_dictionary_batch(
         array,
         row_count,
         ancestors,
+        var_bytes_written: 0,
     })
 }
 
@@ -212,17 +221,34 @@ fn check_key_range(
     Ok(())
 }
 
-fn read_code(bytes: &[u8], code_size: u32, idx: usize) -> u32 {
-    match code_size {
-        1 => u32::from(bytes[idx]),
-        2 => u32::from(u16::from_le_bytes([bytes[idx * 2], bytes[idx * 2 + 1]])),
-        _ => u32::from_le_bytes([
-            bytes[idx * 4],
-            bytes[idx * 4 + 1],
-            bytes[idx * 4 + 2],
-            bytes[idx * 4 + 3],
-        ]),
+fn cast_codes_1byte(
+    raw: MutableBuffer,
+    code_size: u32,
+    count: usize,
+    dict_len: usize,
+    max_entries: usize,
+    key_type: DataType,
+    column: u32,
+) -> Result<Buffer, ArrowError> {
+    check_key_range(dict_len, max_entries, key_type, column)?;
+    if code_size == 1 {
+        return Ok(Buffer::from(raw));
     }
+    let src = raw.as_slice();
+    let mut dst = MutableBuffer::from_len_zeroed(count);
+    let out = dst.as_slice_mut();
+    if code_size == 2 {
+        let (in_chunks, _) = src[..count * 2].as_chunks::<2>();
+        for (dst_byte, chunk) in out.iter_mut().zip(in_chunks) {
+            *dst_byte = u16::from_le_bytes(*chunk) as u8;
+        }
+    } else {
+        let (in_chunks, _) = src[..count * 4].as_chunks::<4>();
+        for (dst_byte, chunk) in out.iter_mut().zip(in_chunks) {
+            *dst_byte = u32::from_le_bytes(*chunk) as u8;
+        }
+    }
+    Ok(Buffer::from(dst))
 }
 
 fn cast_codes_u8(
@@ -232,16 +258,15 @@ fn cast_codes_u8(
     dict_len: usize,
     column: u32,
 ) -> Result<Buffer, ArrowError> {
-    check_key_range(dict_len, usize::from(u8::MAX) + 1, DataType::UInt8, column)?;
-    if code_size == 1 {
-        return Ok(Buffer::from(raw));
-    }
-    let src = raw.as_slice();
-    let mut dst = MutableBuffer::from_len_zeroed(count);
-    for (i, out) in dst.as_slice_mut().iter_mut().enumerate() {
-        *out = read_code(src, code_size, i) as u8;
-    }
-    Ok(Buffer::from(dst))
+    cast_codes_1byte(
+        raw,
+        code_size,
+        count,
+        dict_len,
+        usize::from(u8::MAX) + 1,
+        DataType::UInt8,
+        column,
+    )
 }
 
 fn cast_codes_i8(
@@ -251,14 +276,42 @@ fn cast_codes_i8(
     dict_len: usize,
     column: u32,
 ) -> Result<Buffer, ArrowError> {
-    check_key_range(dict_len, i8::MAX as usize + 1, DataType::Int8, column)?;
-    if code_size == 1 {
+    cast_codes_1byte(
+        raw,
+        code_size,
+        count,
+        dict_len,
+        i8::MAX as usize + 1,
+        DataType::Int8,
+        column,
+    )
+}
+
+fn cast_codes_2byte(
+    raw: MutableBuffer,
+    code_size: u32,
+    count: usize,
+    dict_len: usize,
+    max_entries: usize,
+    key_type: DataType,
+    column: u32,
+) -> Result<Buffer, ArrowError> {
+    check_key_range(dict_len, max_entries, key_type, column)?;
+    if code_size == 2 {
         return Ok(Buffer::from(raw));
     }
     let src = raw.as_slice();
-    let mut dst = MutableBuffer::from_len_zeroed(count);
-    for (i, out) in dst.as_slice_mut().iter_mut().enumerate() {
-        *out = read_code(src, code_size, i) as u8;
+    let mut dst = MutableBuffer::from_len_zeroed(count * 2);
+    let (out_chunks, _) = dst.as_slice_mut().as_chunks_mut::<2>();
+    if code_size == 1 {
+        for (out, &byte) in out_chunks.iter_mut().zip(&src[..count]) {
+            *out = u16::from(byte).to_le_bytes();
+        }
+    } else {
+        let (in_chunks, _) = src[..count * 4].as_chunks::<4>();
+        for (out, chunk) in out_chunks.iter_mut().zip(in_chunks) {
+            *out = (u32::from_le_bytes(*chunk) as u16).to_le_bytes();
+        }
     }
     Ok(Buffer::from(dst))
 }
@@ -270,22 +323,15 @@ fn cast_codes_u16(
     dict_len: usize,
     column: u32,
 ) -> Result<Buffer, ArrowError> {
-    check_key_range(
+    cast_codes_2byte(
+        raw,
+        code_size,
+        count,
         dict_len,
         usize::from(u16::MAX) + 1,
         DataType::UInt16,
         column,
-    )?;
-    if code_size == 2 {
-        return Ok(Buffer::from(raw));
-    }
-    let src = raw.as_slice();
-    let mut dst = MutableBuffer::from_len_zeroed(count * 2);
-    let (out_chunks, _) = dst.as_slice_mut().as_chunks_mut::<2>();
-    for (i, out) in out_chunks.iter_mut().enumerate() {
-        *out = (read_code(src, code_size, i) as u16).to_le_bytes();
-    }
-    Ok(Buffer::from(dst))
+    )
 }
 
 fn cast_codes_i16(
@@ -295,17 +341,15 @@ fn cast_codes_i16(
     dict_len: usize,
     column: u32,
 ) -> Result<Buffer, ArrowError> {
-    check_key_range(dict_len, i16::MAX as usize + 1, DataType::Int16, column)?;
-    if code_size == 2 {
-        return Ok(Buffer::from(raw));
-    }
-    let src = raw.as_slice();
-    let mut dst = MutableBuffer::from_len_zeroed(count * 2);
-    let (out_chunks, _) = dst.as_slice_mut().as_chunks_mut::<2>();
-    for (i, out) in out_chunks.iter_mut().enumerate() {
-        *out = (read_code(src, code_size, i) as i16).to_le_bytes();
-    }
-    Ok(Buffer::from(dst))
+    cast_codes_2byte(
+        raw,
+        code_size,
+        count,
+        dict_len,
+        i16::MAX as usize + 1,
+        DataType::Int16,
+        column,
+    )
 }
 
 fn cast_codes_u32(raw: MutableBuffer, code_size: u32, count: usize) -> Buffer {
@@ -343,8 +387,24 @@ fn cast_codes_u64(raw: &MutableBuffer, code_size: u32, count: usize) -> Buffer {
     let src = raw.as_slice();
     let mut dst = MutableBuffer::from_len_zeroed(count * 8);
     let (out_chunks, _) = dst.as_slice_mut().as_chunks_mut::<8>();
-    for (i, out) in out_chunks.iter_mut().enumerate() {
-        *out = u64::from(read_code(src, code_size, i)).to_le_bytes();
+    match code_size {
+        1 => {
+            for (out, &byte) in out_chunks.iter_mut().zip(&src[..count]) {
+                *out = u64::from(byte).to_le_bytes();
+            }
+        }
+        2 => {
+            let (in_chunks, _) = src[..count * 2].as_chunks::<2>();
+            for (out, chunk) in out_chunks.iter_mut().zip(in_chunks) {
+                *out = u64::from(u16::from_le_bytes(*chunk)).to_le_bytes();
+            }
+        }
+        _ => {
+            let (in_chunks, _) = src[..count * 4].as_chunks::<4>();
+            for (out, chunk) in out_chunks.iter_mut().zip(in_chunks) {
+                *out = u64::from(u32::from_le_bytes(*chunk)).to_le_bytes();
+            }
+        }
     }
     Buffer::from(dst)
 }
@@ -410,7 +470,11 @@ fn encode_array_as_dictionary(
         DataType::FixedSizeBinary(size) => {
             let a = downcast::<FixedSizeBinaryArray>(array)?;
             let (codes, uniq) = deduplicate_bytes(len, |i| (!a.is_null(i)).then(|| a.value(i)));
-            let dict = FixedSizeBinaryArray::try_from_iter(uniq.into_iter())?;
+            let dict = if uniq.is_empty() {
+                FixedSizeBinaryArray::try_new(*size, Buffer::from(&[]), None)?
+            } else {
+                FixedSizeBinaryArray::try_from_iter(uniq.into_iter())?
+            };
             debug_assert_eq!(dict.value_length(), *size);
             (codes, unchecked::into_ref(dict))
         }

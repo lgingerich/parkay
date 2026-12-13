@@ -233,9 +233,12 @@ pub(crate) fn fixed_size_list_array(
     let Ok(size_usize) = usize::try_from(size) else {
         panic!("fixed-size list size must be non-negative, found {size}");
     };
+    let expected_values = len
+        .checked_mul(size_usize)
+        .unwrap_or_else(|| panic!("fixed-size list child length overflow: {len} * {size_usize}"));
     assert_eq!(
         values.len(),
-        len * size_usize,
+        expected_values,
         "fixed-size list child length mismatch"
     );
     if let Some(ref null_buf) = nulls {
@@ -321,8 +324,12 @@ pub(crate) fn dictionary_array<K: ArrowDictionaryKeyType>(
     keys: PrimitiveArray<K>,
     values: ArrayRef,
 ) -> DictionaryArray<K> {
+    assert!(
+        !values.is_empty() || keys.null_count() == keys.len(),
+        "dictionary array has non-null keys with empty dictionary values"
+    );
     // SAFETY: `parkay` validates every non-null dictionary code `< values.len()` per block
-    // before writing it into `keys`.
+    // before writing it into `keys`, and above we verify an empty dictionary has only null keys.
     let array = unsafe { DictionaryArray::<K>::new_unchecked(keys, values) };
     debug_validate(&array.to_data());
     array

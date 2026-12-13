@@ -15,7 +15,7 @@ use parkay::metadata::{
 };
 
 use self::ipc::decode_arrow_schema;
-use self::merge::{PlanCompiler, attach_ancestor_to_first_leaf};
+use self::merge::PlanCompiler;
 use self::parquet::ParquetTree;
 use crate::ArrowError;
 
@@ -187,15 +187,31 @@ pub(crate) struct AncestorPlan {
     pub(crate) kind: AncestorPlanKind,
 }
 
-/// How dictionary encoding should be handled for one leaf column.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DictionaryMode {
-    /// Materialize into flat Arrow values.
-    Materialize,
-    /// Schema requires `DataType::Dictionary(key_type, value_type)`.
-    SchemaDictionary(DataType),
-    /// Preserve dictionary encoding if `chunk.is_dictionary_encoded()`, else materialize.
-    PreserveIfEncoded,
+/// List container kind, replacing interchangeable `(large, view)` booleans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListKind {
+    List,
+    LargeList,
+    ListView,
+    LargeListView,
+}
+
+impl ListKind {
+    pub(crate) fn data_type(self, item: FieldRef) -> DataType {
+        match self {
+            Self::List => DataType::List(item),
+            Self::LargeList => DataType::LargeList(item),
+            Self::ListView => DataType::ListView(item),
+            Self::LargeListView => DataType::LargeListView(item),
+        }
+    }
+
+    pub(crate) const fn offsets_kind(self) -> AncestorPlanKind {
+        match self {
+            Self::List | Self::ListView => AncestorPlanKind::Offsets32,
+            Self::LargeList | Self::LargeListView => AncestorPlanKind::Offsets64,
+        }
+    }
 }
 
 /// Post-decode conversion applied only when Arrow's physical layout differs from
@@ -241,7 +257,6 @@ pub(crate) struct LeafPlan {
     pub(crate) data_type: DataType,
     pub(crate) nullable: bool,
     pub(crate) read_options: ReadOptions,
-    pub(crate) dictionary_mode: DictionaryMode,
     pub(crate) conversion: LeafConversion,
     pub(crate) ancestors: Vec<AncestorPlan>,
 }
@@ -268,8 +283,7 @@ pub(crate) enum FieldPlan {
         item: Box<Self>,
         offsets_ancestor: usize,
         validity_ancestor: Option<usize>,
-        large: bool,
-        view: bool,
+        kind: ListKind,
         repeated_node: u32,
         outer_node: u32,
     },
@@ -336,87 +350,24 @@ impl ArrowSchemaPlan {
         } else {
             None
         };
-        let mut plan = Self::from_parts(parquet_schema, embedded, options)?;
-        if options.dictionary_policy() == DictionaryPolicy::Preserve {
-            plan.promote_all_dictionary_columns(metadata, parquet_schema)?;
-        }
-        Ok(plan)
-    }
-
-    fn promote_all_dictionary_columns(
-        &mut self,
-        metadata: &Metadata,
-        parquet_schema: &ParquetSchema,
-    ) -> Result<(), ArrowError> {
-        let rg_count = metadata.row_group_count();
-        let col_count = parquet_schema.column_count();
-        if rg_count == 0 || col_count == 0 {
-            return Ok(());
-        }
-        let mut facts = ChunkFacts::new();
-        let request = Request::new(Columns::All, 0..rg_count)
-            .with_location()
-            .with_data_page_encodings();
-        metadata.extract(&request, &mut facts)?;
-
-        let mut all_dict = vec![true; col_count as usize];
-        for col in 0..col_count {
-            let Some(node) = parquet_schema.column(col) else {
-                all_dict[col as usize] = false;
-                continue;
-            };
-            for rg in 0..rg_count {
-                let slot = ChunkSlot {
-                    row_group: rg,
-                    column: col,
-                };
-                let is_dict = facts
-                    .location(slot)
-                    .and_then(|loc| Chunk::new(node, loc).ok())
-                    .is_some_and(|chunk| chunk.is_dictionary_encoded());
-                if !is_dict {
-                    all_dict[col as usize] = false;
-                    break;
-                }
-            }
-        }
-
-        let mut changed = false;
-        for leaf in &mut self.leaves {
-            if leaf.dictionary_mode == DictionaryMode::PreserveIfEncoded {
-                if all_dict[leaf.column_index as usize]
-                    && !matches!(
-                        leaf.data_type,
-                        DataType::Boolean | DataType::Null | DataType::Dictionary(_, _)
-                    )
-                {
-                    let dict_dt = DataType::Dictionary(
-                        Box::new(DataType::Int32),
-                        Box::new(leaf.data_type.clone()),
-                    );
-                    leaf.data_type = dict_dt;
-                    leaf.dictionary_mode = DictionaryMode::SchemaDictionary(DataType::Int32);
-                    changed = true;
-                } else {
-                    leaf.dictionary_mode = DictionaryMode::Materialize;
-                }
-            }
-        }
-        if changed {
-            for plan in &mut self.fields {
-                sync_field_types_from_leaves(plan, &self.leaves);
-            }
-            let new_fields: Fields = self.fields.iter().map(|p| Arc::clone(p.field())).collect();
-            self.arrow_schema = Arc::new(ArrowSchema::new_with_metadata(
-                new_fields,
-                self.arrow_schema.metadata().clone(),
-            ));
-        }
-        Ok(())
+        let all_dict_columns = if options.dictionary_policy() == DictionaryPolicy::Preserve {
+            Some(detect_all_dictionary_columns(metadata, parquet_schema)?)
+        } else {
+            None
+        };
+        Self::from_parts(
+            parquet_schema,
+            embedded,
+            options,
+            all_dict_columns.as_deref(),
+        )
     }
 
     /// Resolves the Arrow schema and read plan from `parquet_schema` alone (ignoring any
     /// embedded `"ARROW:schema"` metadata).
+    ///
+    /// Without file metadata, `DictionaryPolicy::Preserve` has no per-row-group encoding
+    /// statistics to inspect, so columns decode materialized unless explicitly typed.
     ///
     /// # Errors
     ///
@@ -425,16 +376,17 @@ impl ArrowSchemaPlan {
         parquet_schema: &ParquetSchema,
         options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
-        Self::from_parts(parquet_schema, None, options)
+        Self::from_parts(parquet_schema, None, options, None)
     }
 
     fn from_parts(
         parquet_schema: &ParquetSchema,
         embedded: Option<ArrowSchema>,
         options: ArrowSchemaOptions,
+        all_dict_columns: Option<&[bool]>,
     ) -> Result<Self, ArrowError> {
         let tree = ParquetTree::new(parquet_schema);
-        let compiler = PlanCompiler::new(&tree, options);
+        let compiler = PlanCompiler::new(&tree, options, all_dict_columns);
         let (schema, fields, leaves) = compiler.compile(embedded)?;
         Ok(Self::finalize(Arc::new(schema), fields, leaves))
     }
@@ -583,69 +535,52 @@ impl ArrowSchemaPlan {
     }
 }
 
-fn with_data_type(field: &Field, data_type: DataType) -> FieldRef {
+pub(super) fn with_data_type(field: &Field, data_type: DataType) -> FieldRef {
     Arc::new(
         Field::new(field.name(), data_type, field.is_nullable())
             .with_metadata(field.metadata().clone()),
     )
 }
 
-fn sync_field_types_from_leaves(plan: &mut FieldPlan, leaves: &[LeafPlan]) {
-    match plan {
-        FieldPlan::Leaf { field, leaf_id } => {
-            let dt = &leaves[*leaf_id].data_type;
-            if field.data_type() != dt {
-                *field = with_data_type(field, dt.clone());
-            }
-        }
-        FieldPlan::Null { .. } => {}
-        FieldPlan::Struct {
-            field, children, ..
-        } => {
-            for child in children.iter_mut() {
-                sync_field_types_from_leaves(child, leaves);
-            }
-            let sub: Fields = children.iter().map(|c| Arc::clone(c.field())).collect();
-            *field = with_data_type(field, DataType::Struct(sub));
-        }
-        FieldPlan::List {
-            field,
-            item,
-            large,
-            view,
-            ..
-        } => {
-            sync_field_types_from_leaves(item, leaves);
-            let dt = match (*large, *view) {
-                (false, false) => DataType::List(Arc::clone(item.field())),
-                (true, false) => DataType::LargeList(Arc::clone(item.field())),
-                (false, true) => DataType::ListView(Arc::clone(item.field())),
-                (true, true) => DataType::LargeListView(Arc::clone(item.field())),
+/// Inspects footer `encoding_stats` across every row group to find leaf columns that are
+/// 100% dictionary-encoded throughout the file.
+fn detect_all_dictionary_columns(
+    metadata: &Metadata,
+    parquet_schema: &ParquetSchema,
+) -> Result<Vec<bool>, ArrowError> {
+    let rg_count = metadata.row_group_count();
+    let col_count = parquet_schema.column_count();
+    if rg_count == 0 || col_count == 0 {
+        return Ok(vec![false; col_count as usize]);
+    }
+    let mut facts = ChunkFacts::new();
+    let request = Request::new(Columns::All, 0..rg_count)
+        .with_location()
+        .with_data_page_encodings();
+    metadata.extract(&request, &mut facts)?;
+
+    let mut all_dict = vec![true; col_count as usize];
+    for col in 0..col_count {
+        let Some(node) = parquet_schema.column(col) else {
+            all_dict[col as usize] = false;
+            continue;
+        };
+        for rg in 0..rg_count {
+            let slot = ChunkSlot {
+                row_group: rg,
+                column: col,
             };
-            *field = with_data_type(field, dt);
-        }
-        FieldPlan::FixedSizeList {
-            field, item, size, ..
-        } => {
-            sync_field_types_from_leaves(item, leaves);
-            let dt = DataType::FixedSizeList(Arc::clone(item.field()), *size);
-            *field = with_data_type(field, dt);
-        }
-        FieldPlan::Map {
-            field,
-            entries_field,
-            key,
-            value,
-            ordered,
-            ..
-        } => {
-            sync_field_types_from_leaves(key, leaves);
-            sync_field_types_from_leaves(value, leaves);
-            let entry_sub = Fields::from(vec![Arc::clone(key.field()), Arc::clone(value.field())]);
-            *entries_field = with_data_type(entries_field, DataType::Struct(entry_sub));
-            *field = with_data_type(field, DataType::Map(Arc::clone(entries_field), *ordered));
+            let is_dict = facts
+                .location(slot)
+                .and_then(|loc| Chunk::new(node, loc).ok())
+                .is_some_and(|chunk| chunk.is_dictionary_encoded());
+            if !is_dict {
+                all_dict[col as usize] = false;
+                break;
+            }
         }
     }
+    Ok(all_dict)
 }
 
 fn prune_plan_by_leaves(
@@ -692,25 +627,18 @@ fn prune_plan_by_leaves(
             item,
             offsets_ancestor,
             validity_ancestor,
-            large,
-            view,
+            kind,
             repeated_node,
             outer_node,
         } => {
             let kept = prune_plan_by_leaves(item, old_leaves, keep_cols)?;
-            let dt = match (*large, *view) {
-                (false, false) => DataType::List(Arc::clone(kept.field())),
-                (true, false) => DataType::LargeList(Arc::clone(kept.field())),
-                (false, true) => DataType::ListView(Arc::clone(kept.field())),
-                (true, true) => DataType::LargeListView(Arc::clone(kept.field())),
-            };
+            let dt = kind.data_type(Arc::clone(kept.field()));
             Some(FieldPlan::List {
                 field: with_data_type(field, dt),
                 item: Box::new(kept),
                 offsets_ancestor: *offsets_ancestor,
                 validity_ancestor: *validity_ancestor,
-                large: *large,
-                view: *view,
+                kind: *kind,
                 repeated_node: *repeated_node,
                 outer_node: *outer_node,
             })
@@ -757,19 +685,17 @@ impl RemapContext<'_> {
         node_index: u32,
         kind: AncestorPlanKind,
     ) -> Option<usize> {
+        let leaf_id = subtrees
+            .iter()
+            .find_map(|sub| merge::first_leaf_id(std::slice::from_ref(*sub)))?;
         let id = self.next_ancestor_id;
         self.next_ancestor_id += 1;
-        let anc = AncestorPlan {
+        self.new_leaves[leaf_id].ancestors.push(AncestorPlan {
             ancestor_id: id,
             node_index,
             kind,
-        };
-        for &sub in subtrees {
-            if attach_ancestor_to_first_leaf(&mut self.new_leaves, std::slice::from_ref(sub), anc) {
-                return Some(id);
-            }
-        }
-        None
+        });
+        Some(id)
     }
 
     fn attach_repeated(
@@ -827,22 +753,17 @@ impl RemapContext<'_> {
                 item,
                 offsets_ancestor,
                 validity_ancestor,
-                large,
+                kind,
                 repeated_node,
                 outer_node,
                 ..
             } => {
                 self.remap_plan(item);
-                let kind = if *large {
-                    AncestorPlanKind::Offsets64
-                } else {
-                    AncestorPlanKind::Offsets32
-                };
                 self.attach_repeated(
                     &[item.as_ref()],
                     *repeated_node,
                     *outer_node,
-                    kind,
+                    kind.offsets_kind(),
                     offsets_ancestor,
                     validity_ancestor,
                 );

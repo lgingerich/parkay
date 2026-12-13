@@ -110,7 +110,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | **5** | **Pruning & selection-aware decode** | |
 | 5a | Index decoding & pruning *(done: [`pruning.md`](subsystems/pruning.md))* | Page index and Bloom filter decoding; row-group and page pruning under the statistics trust rules |
 | 5b | Selection-aware decode *(done: [`columns.md`](subsystems/columns.md))* | Bitmask selection, per-page skip vs. decode-then-compact, predicates on codes/runs, record selection across pages |
-| **6** | **Arrow layer** | Arrow adapter wrapping the core's caller buffers as arrays without copying |
+| **6** | **Arrow layer** *(done: `crates/parkay-arrow/`, [`arrow.md`](perf/arrow.md))* | Zero-copy Arrow adapter (`ParquetRecordBatchReaderBuilder`, sans-I/O `RowGroupDecoder`, `ARROW:schema` IPC + Parquet fallback, `Utf8`/`LargeUtf8`/`Utf8View`, preserved dictionaries, nested/repeated containers, and 4-stage pruning + late-materialization `RowFilter`) |
 | **7** | **Output levels & local scanner** | |
 | 7a | Output levels | Public output-level API (encoded blocks internal, dictionary-preserved, materialized) |
 | 7b | Local scanner | Local positioned-read scanner, staged as in [`scanner.md`](subsystems/scanner.md) |
@@ -155,7 +155,6 @@ When starting a step, check the matching tier in [`docs/github-performance-ideas
 
 | Idea | Condition to revisit |
 |---|---|
-| 64-bit string offsets (Arrow `LargeUtf8`) | Likely added later as a second offset width in the same layout; the core writes 32-bit offsets first ([`columns.md`](subsystems/columns.md)) |
 | Object storage, async I/O, direct/completion I/O | Scanner additions after local files work |
 | Zero-copy page/value views | Requires retained page buffers (a second buffering model) |
 | Range-based row selections | Only if bitmask proves costly on very sparse selections |

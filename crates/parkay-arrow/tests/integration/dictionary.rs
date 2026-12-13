@@ -254,6 +254,44 @@ fn dictionary_schema_with_plain_fallback_chunk_succeeds() {
     );
 }
 
+#[test]
+fn dictionary_over_256_entries_and_nested_materialize_policy() {
+    // 1. Dictionary with 600 distinct entries (> 256 initial buffer capacity in load_dictionary).
+    let rows = 1200;
+    let dict_large: DictionaryArray<Int32Type> = dict_strings(rows, 600);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "big_dict",
+        dict_large.data_type().clone(),
+        true,
+    )]));
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(dict_large.clone())]).unwrap();
+
+    let mut buf = Vec::new();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_dictionary_page_size_limit(1024 * 1024)
+        .build();
+    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let bytes = Bytes::from(buf);
+
+    let out_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_batch_size(128)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let out = concat_batches(&out_batches);
+    let expected_ref: ArrayRef = Arc::new(dict_large);
+    assert_eq!(
+        arrow_cast_dict_to_strings(out.column(0)),
+        arrow_cast_dict_to_strings(&expected_ref)
+    );
+}
+
 fn arrow_cast_dict_to_strings(arr: &ArrayRef) -> Vec<Option<String>> {
     macro_rules! unpack {
         ($ty:ty) => {{

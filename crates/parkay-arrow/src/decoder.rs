@@ -19,8 +19,8 @@ use crate::array::assemble::assemble_columns;
 use crate::array::dict::{
     LoadedDictionary, decode_dictionary_batch, decode_fallback_dictionary_batch, load_dictionary,
 };
-use crate::array::leaf::{BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
-use crate::schema::{ArrowSchemaPlan, DictionaryMode};
+use crate::array::leaf::{BatchSizing, BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
+use crate::schema::ArrowSchemaPlan;
 use crate::unchecked;
 
 /// Supplies already-fetched Parquet column chunk bytes to a [`RowGroupDecoder`].
@@ -72,6 +72,8 @@ struct LeafRuntime {
     chunk: Chunk,
     reader: ColumnReader,
     dictionary: LeafDictionary,
+    /// Adaptive buffer sizing hint updated after each decoded batch.
+    last_sizing: Option<BatchSizing>,
 }
 
 /// Sans-I/O decoder for one row group of a Parquet file.
@@ -154,13 +156,13 @@ impl RowGroupDecoder {
                 });
             };
             let chunk = Chunk::new(col_node, location)?;
-            let (read_options, dictionary) = match &leaf_plan.dictionary_mode {
-                DictionaryMode::SchemaDictionary(key_type) => {
+            let (read_options, dictionary) = match &leaf_plan.data_type {
+                DataType::Dictionary(key_type, _) => {
                     if chunk.is_dictionary_encoded() {
                         (
                             leaf_plan.read_options.with_dictionary_codes(true),
                             LeafDictionary::Preserved {
-                                key_type: key_type.clone(),
+                                key_type: (**key_type).clone(),
                                 loaded: None,
                             },
                         )
@@ -168,22 +170,7 @@ impl RowGroupDecoder {
                         (leaf_plan.read_options, LeafDictionary::Fallback)
                     }
                 }
-                DictionaryMode::PreserveIfEncoded => {
-                    if chunk.is_dictionary_encoded() {
-                        (
-                            leaf_plan.read_options.with_dictionary_codes(true),
-                            LeafDictionary::Preserved {
-                                key_type: DataType::Int32,
-                                loaded: None,
-                            },
-                        )
-                    } else {
-                        (leaf_plan.read_options, LeafDictionary::Materialized)
-                    }
-                }
-                DictionaryMode::Materialize => {
-                    (leaf_plan.read_options, LeafDictionary::Materialized)
-                }
+                _ => (leaf_plan.read_options, LeafDictionary::Materialized),
             };
             let mut reader = ColumnReader::new();
             reader.begin(&chunk, limits, read_options);
@@ -192,6 +179,7 @@ impl RowGroupDecoder {
                 chunk,
                 reader,
                 dictionary,
+                last_sizing: None,
             });
         }
 
@@ -302,66 +290,19 @@ impl RowGroupDecoder {
 
         let mut decoded_leaves: Vec<DecodedLeaf> = Vec::with_capacity(self.leaves.len());
         for (rt, leaf_plan) in self.leaves.iter_mut().zip(self.plan.leaves()) {
-            let Some(bytes) = source.chunk_bytes(rt.column_index) else {
-                let range = rt.chunk.byte_range();
-                return Err(ArrowError::MissingBytes {
-                    column: rt.column_index,
-                    start: range.start,
-                    end: range.end,
-                });
-            };
-            let window = BatchWindow {
-                batch_rows: step_rows,
-                selection: batch_selection,
-            };
-            let offset_index = self
-                .offset_indexes
-                .get(&rt.column_index)
-                .map(|oi| (oi, self.row_group_rows));
-            let input = LeafInput {
-                reader: &mut rt.reader,
-                chunk: &rt.chunk,
-                bytes,
-                offset_index,
-            };
-            let decoded = match &mut rt.dictionary {
-                LeafDictionary::Materialized => decode_leaf_batch(
-                    input,
-                    &mut self.codecs,
-                    &self.parquet_schema,
-                    leaf_plan,
-                    window,
-                )?,
-                LeafDictionary::Preserved { key_type, loaded } => {
-                    let dict = if let Some(existing) = loaded {
-                        existing
-                    } else {
-                        let loaded_dict = load_dictionary(
-                            input.reader,
-                            input.chunk,
-                            input.bytes,
-                            &mut self.codecs,
-                            leaf_plan,
-                        )?;
-                        loaded.insert(loaded_dict)
-                    };
-                    decode_dictionary_batch(
-                        input,
-                        &mut self.codecs,
-                        &self.parquet_schema,
-                        leaf_plan,
-                        (dict, key_type),
-                        window,
-                    )?
-                }
-                LeafDictionary::Fallback => decode_fallback_dictionary_batch(
-                    input,
-                    &mut self.codecs,
-                    &self.parquet_schema,
-                    leaf_plan,
-                    window,
-                )?,
-            };
+            let decoded = decode_one_leaf(
+                rt,
+                leaf_plan,
+                source,
+                &mut self.codecs,
+                &self.parquet_schema,
+                self.offset_indexes
+                    .get(&rt.column_index)
+                    .map(|oi| (oi, self.row_group_rows)),
+                step_rows,
+                output_rows,
+                batch_selection,
+            )?;
             decoded_leaves.push(decoded);
         }
 
@@ -376,6 +317,95 @@ impl RowGroupDecoder {
             unchecked::record_batch(Arc::clone(self.plan.arrow_schema()), columns, output_rows)?;
         Ok(Some(batch))
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-leaf decode dispatch helper borrowing disjoint decoder fields"
+)]
+fn decode_one_leaf(
+    rt: &mut LeafRuntime,
+    leaf_plan: &crate::schema::LeafPlan,
+    source: &impl ChunkDataSource,
+    codecs: &mut Codecs,
+    parquet_schema: &ParquetSchema,
+    offset_index: Option<(&OffsetIndex, u64)>,
+    step_rows: u32,
+    output_rows: usize,
+    batch_selection: Option<RowSelection<'_>>,
+) -> Result<DecodedLeaf, ArrowError> {
+    let Some(bytes) = source.chunk_bytes(rt.column_index) else {
+        let range = rt.chunk.byte_range();
+        return Err(ArrowError::MissingBytes {
+            column: rt.column_index,
+            start: range.start,
+            end: range.end,
+        });
+    };
+    let sizing = rt.last_sizing.map(|prev| BatchSizing {
+        slots: if rt.chunk.repetition_level_max() > 0 {
+            prev.slots.max(output_rows)
+        } else {
+            output_rows
+        },
+        var_bytes: prev.var_bytes,
+    });
+    let window = BatchWindow {
+        batch_rows: step_rows,
+        selection: batch_selection,
+        sizing,
+    };
+    let input = LeafInput {
+        reader: &mut rt.reader,
+        chunk: &rt.chunk,
+        bytes,
+        offset_index,
+    };
+    let decoded = match &mut rt.dictionary {
+        LeafDictionary::Materialized => {
+            decode_leaf_batch(input, codecs, parquet_schema, leaf_plan, window)?
+        }
+        LeafDictionary::Preserved { key_type, loaded } => {
+            let dict = if let Some(existing) = loaded {
+                existing
+            } else {
+                let loaded_dict =
+                    load_dictionary(input.reader, input.chunk, input.bytes, codecs, leaf_plan)?;
+                loaded.insert(loaded_dict)
+            };
+            decode_dictionary_batch(
+                input,
+                codecs,
+                parquet_schema,
+                leaf_plan,
+                (dict, key_type),
+                window,
+            )?
+        }
+        LeafDictionary::Fallback => {
+            decode_fallback_dictionary_batch(input, codecs, parquet_schema, leaf_plan, window)?
+        }
+    };
+    if decoded.row_count != output_rows {
+        return Err(ArrowError::IncompatibleSchema {
+            field: format!("column {}", leaf_plan.column_index),
+            arrow_type: leaf_plan.data_type.clone(),
+            reason: format!(
+                "column chunk ended early after {} rows (expected {output_rows})",
+                decoded.row_count
+            ),
+        });
+    }
+    // Add a small 12.5% headroom so subsequent batches avoid `OutputFull` reallocs.
+    let next_slots = decoded.array.len().saturating_add(decoded.array.len() / 8);
+    let next_var = decoded
+        .var_bytes_written
+        .saturating_add(decoded.var_bytes_written / 8);
+    rt.last_sizing = Some(BatchSizing {
+        slots: next_slots.max(output_rows),
+        var_bytes: next_var,
+    });
+    Ok(decoded)
 }
 
 /// Scans an LSB-first row-selection bitmask from `start_row` up to `total_rows`, returning
@@ -398,7 +428,7 @@ fn find_selection_window(
         let valid_bits = ((1_u16 << limit) - 1) as u8;
         let mut bits = (mask[byte_idx] >> bit_in_byte) & valid_bits;
         let ones = bits.count_ones();
-        if selected + ones < max_selected {
+        if ones < max_selected - selected {
             selected += ones;
             row += limit;
         } else {
@@ -416,7 +446,7 @@ fn find_selection_window(
     }
 
     // Whole aligned bytes (and u64 words when 8+ full bytes remain).
-    while row + 64 <= total_rows {
+    while total_rows - row >= 64 {
         let byte_idx = (row / 8) as usize;
         let word = u64::from_le_bytes([
             mask[byte_idx],
@@ -429,7 +459,7 @@ fn find_selection_window(
             mask[byte_idx + 7],
         ]);
         let ones = word.count_ones();
-        if selected + ones < max_selected {
+        if ones < max_selected - selected {
             selected += ones;
             row += 64;
         } else {
@@ -452,7 +482,7 @@ fn find_selection_window(
         let valid_bits = ((1_u16 << limit) - 1) as u8;
         let mut bits = mask[byte_idx] & valid_bits;
         let ones = bits.count_ones();
-        if selected + ones < max_selected {
+        if ones < max_selected - selected {
             selected += ones;
             row += limit;
         } else {

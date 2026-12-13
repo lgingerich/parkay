@@ -1,6 +1,8 @@
 //! Ergonomic synchronous [`ParquetRecordBatchReaderBuilder`] and
 //! [`ParquetRecordBatchReader`] layered cleanly over [`RowGroupDecoder`].
 
+mod filter;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -13,15 +15,15 @@ use bytes::Bytes;
 use parkay::Limits;
 use parkay::column::ChunkBytes;
 use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, Metadata, Opened, Request, Schema as ParquetSchema, open,
+    ChunkFacts, ChunkSlot, Columns, Metadata, Opened, PageIndexLocations, Request,
+    Schema as ParquetSchema, open,
 };
 use parkay::pruning::OffsetIndex;
 
+use self::filter::{ActiveFilter, RowGroupFilterOutcome, check_page_index_limit};
 use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
-use crate::filter::{
-    CompiledFilter, FilterScratch, RowFilter, RowGroupFilterOutcome, evaluate_row_group,
-};
+use crate::filter::{CompiledFilter, RowFilter};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
@@ -33,7 +35,7 @@ const SPECULATIVE_TAIL_BYTES: u64 = 64 * 1024;
 /// Synchronous random-access byte source for [`ParquetRecordBatchReaderBuilder`].
 ///
 /// Built-in implementations cover zero-copy in-memory buffers ([`Bytes`], `Arc<[u8]>`,
-/// `Vec<u8>`) and positioned file reads ([`std::fs::File`]).
+/// `Vec<u8>`) and positioned file reads ([`FileChunkReader`]).
 pub trait ChunkReader: Send + Sync {
     /// Total length of the Parquet file in bytes.
     fn len(&self) -> u64;
@@ -181,7 +183,7 @@ impl ChunkDataSource for FetchedRowGroup {
 /// Mirrors the ergonomics of `arrow-rs`'s `ParquetRecordBatchReaderBuilder`: opens the
 /// footer once with a speculative tail read, exposes the resolved Arrow schema and
 /// Parquet metadata before reading any data pages, and lets callers configure batch size,
-/// column projection, and row-group selection.
+/// column projection, row-group selection, and [`RowFilter`] predicate pushdown.
 #[derive(Debug)]
 pub struct ParquetRecordBatchReaderBuilder<R> {
     reader: R,
@@ -354,7 +356,6 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             }
             None => (0..rg_count).collect(),
         };
-        let filter_scratch = self.filter.as_ref().map(|_| FilterScratch::new());
         Ok(ParquetRecordBatchReader {
             reader: self.reader,
             metadata: self.metadata,
@@ -364,8 +365,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             batch_size: self.batch_size.max(1),
             row_groups,
             next_rg_pos: 0,
-            filter: self.filter,
-            filter_scratch,
+            filter: self.filter.map(ActiveFilter::new),
             active: None,
         })
     }
@@ -387,8 +387,7 @@ pub struct ParquetRecordBatchReader<R> {
     batch_size: usize,
     row_groups: Vec<usize>,
     next_rg_pos: usize,
-    filter: Option<CompiledFilter>,
-    filter_scratch: Option<FilterScratch>,
+    filter: Option<ActiveFilter>,
     active: Option<ActiveRowGroup>,
 }
 
@@ -418,17 +417,13 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
             self.next_rg_pos += 1;
 
             let (selection, mut prefetched_chunks, mut offset_indexes) =
-                if let (Some(filter), Some(scratch)) =
-                    (self.filter.as_ref(), self.filter_scratch.as_mut())
-                {
-                    match evaluate_row_group(
-                        filter,
+                if let Some(ref mut filter) = self.filter {
+                    match filter.evaluate(
                         &self.reader,
                         &self.metadata,
                         &self.parquet_schema,
                         rg_idx,
                         &self.limits,
-                        scratch,
                     )? {
                         RowGroupFilterOutcome::Skip => continue,
                         RowGroupFilterOutcome::AllRows { prefetched_chunks } => {
@@ -561,8 +556,9 @@ fn load_projected_offset_indexes<R: ChunkReader>(
         };
         if let Some(oi_range) = facts
             .page_index_locations(slot)
-            .and_then(parkay::metadata::PageIndexLocations::offset_index)
+            .and_then(PageIndexLocations::offset_index)
         {
+            check_page_index_limit(oi_range.size(), limits)?;
             let bytes = reader.get_bytes(oi_range.offset()..oi_range.end())?;
             let mut oi = OffsetIndex::new();
             oi.decode(&bytes, row_group_rows, limits)?;

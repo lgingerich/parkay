@@ -11,7 +11,7 @@ use arrow_schema::{DataType, FieldRef};
 
 use super::leaf::{DecodedAncestor, DecodedLeaf};
 use crate::ArrowError;
-use crate::schema::{AncestorPlanKind, FieldPlan};
+use crate::schema::{AncestorPlanKind, FieldPlan, ListKind};
 use crate::unchecked;
 
 /// Assembles every top-level Arrow column in `fields` from `decoded_leaves` and their
@@ -52,10 +52,16 @@ fn assemble_field(
     parent_slots: usize,
 ) -> Result<ArrayRef, ArrowError> {
     match plan {
-        FieldPlan::Leaf { leaf_id, .. } => Ok(take_leaf(leaves, *leaf_id)),
-        FieldPlan::Null { leaf_id, .. } => {
+        FieldPlan::Leaf { field, leaf_id } => {
+            let array = take_leaf(leaves, *leaf_id);
+            check_len(field, array.len(), parent_slots)?;
+            Ok(array)
+        }
+        FieldPlan::Null { field, leaf_id } => {
             if let Some(id) = leaf_id {
-                Ok(take_leaf(leaves, *id))
+                let array = take_leaf(leaves, *id);
+                check_len(field, array.len(), parent_slots)?;
+                Ok(array)
             } else {
                 Ok(Arc::new(NullArray::new(parent_slots)))
             }
@@ -65,39 +71,27 @@ fn assemble_field(
             children,
             validity_ancestor,
             ..
-        } => {
-            let DataType::Struct(sub_fields) = field.data_type() else {
-                return Err(ArrowError::UnsupportedType {
-                    field: field.name().clone(),
-                    reason: format!("expected Struct data type, found {}", field.data_type()),
-                });
-            };
-            let mut child_arrays = Vec::with_capacity(children.len());
-            for child in children {
-                child_arrays.push(assemble_field(child, leaves, ancestors, parent_slots)?);
-            }
-            let nulls = validity_ancestor.and_then(|id| take_validity(ancestors, id, parent_slots));
-            Ok(unchecked::into_ref(unchecked::struct_array(
-                sub_fields.clone(),
-                child_arrays,
-                nulls,
-                parent_slots,
-            )))
-        }
+        } => assemble_struct(
+            field,
+            children,
+            *validity_ancestor,
+            leaves,
+            ancestors,
+            parent_slots,
+        ),
         FieldPlan::List {
             field,
             item,
             offsets_ancestor,
             validity_ancestor,
-            large,
-            view,
+            kind,
             ..
         } => assemble_list(
             field,
             item,
             *offsets_ancestor,
             *validity_ancestor,
-            (*large, *view),
+            *kind,
             leaves,
             ancestors,
             parent_slots,
@@ -140,6 +134,81 @@ fn assemble_field(
     }
 }
 
+fn assemble_struct(
+    field: &FieldRef,
+    children: &[FieldPlan],
+    validity_ancestor: Option<usize>,
+    leaves: &mut [Option<ArrayRef>],
+    ancestors: &mut [Option<DecodedAncestor>],
+    parent_slots: usize,
+) -> Result<ArrayRef, ArrowError> {
+    let DataType::Struct(sub_fields) = field.data_type() else {
+        return Err(ArrowError::UnsupportedType {
+            field: field.name().clone(),
+            reason: format!("expected Struct data type, found {}", field.data_type()),
+        });
+    };
+    let mut child_arrays = Vec::with_capacity(children.len());
+    for child in children {
+        child_arrays.push(assemble_field(child, leaves, ancestors, parent_slots)?);
+    }
+    let nulls = match validity_ancestor {
+        Some(id) => take_validity(ancestors, id, parent_slots, field)?,
+        None => None,
+    };
+    for (sub_field, child_arr) in sub_fields.iter().zip(&child_arrays) {
+        check_len(sub_field, child_arr.len(), parent_slots)?;
+        if !sub_field.is_nullable() {
+            check_child_non_null(sub_field, child_arr, nulls.as_ref())?;
+        }
+    }
+    Ok(unchecked::into_ref(unchecked::struct_array(
+        sub_fields.clone(),
+        child_arrays,
+        nulls,
+        parent_slots,
+    )))
+}
+
+fn check_len(field: &FieldRef, found: usize, expected: usize) -> Result<(), ArrowError> {
+    if found != expected {
+        return Err(ArrowError::IncompatibleSchema {
+            field: field.name().clone(),
+            arrow_type: field.data_type().clone(),
+            reason: format!(
+                "decoded array length {found} does not match expected slot count {expected}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validates that a non-nullable child array has no nulls unmasked by `parent_nulls`.
+fn check_child_non_null(
+    field: &FieldRef,
+    child: &ArrayRef,
+    parent_nulls: Option<&NullBuffer>,
+) -> Result<(), ArrowError> {
+    let Some(child_nulls) = child.nulls() else {
+        return Ok(());
+    };
+    if child_nulls.null_count() == 0 {
+        return Ok(());
+    }
+    let unmasked = match parent_nulls {
+        None => true,
+        Some(parent) => (0..child.len()).any(|i| child_nulls.is_null(i) && parent.is_valid(i)),
+    };
+    if unmasked {
+        return Err(ArrowError::IncompatibleSchema {
+            field: field.name().clone(),
+            arrow_type: field.data_type().clone(),
+            reason: "non-nullable nested field contains null values".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn take_leaf(leaves: &mut [Option<ArrayRef>], leaf_id: usize) -> ArrayRef {
     let Some(array) = leaves[leaf_id].take() else {
         panic!("leaf {leaf_id} already consumed during assembly");
@@ -158,30 +227,96 @@ fn take_validity(
     ancestors: &mut [Option<DecodedAncestor>],
     id: usize,
     expected_slots: usize,
-) -> Option<NullBuffer> {
+    field: &FieldRef,
+) -> Result<Option<NullBuffer>, ArrowError> {
     let anc = take_ancestor(ancestors, id);
     debug_assert_eq!(anc.kind, AncestorPlanKind::Validity);
-    debug_assert_eq!(anc.slot_count, expected_slots);
-    unchecked::null_buffer(anc.buffer, expected_slots, anc.null_count)
+    check_len(field, anc.slot_count, expected_slots)?;
+    Ok(unchecked::null_buffer(
+        anc.buffer,
+        expected_slots,
+        anc.null_count,
+    ))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches list assembly state cleanly"
+    reason = "dispatches list assembly by ListKind"
 )]
 fn assemble_list(
     field: &FieldRef,
     item: &FieldPlan,
     offsets_ancestor: usize,
     validity_ancestor: Option<usize>,
-    flags: (bool, bool),
+    kind: ListKind,
     leaves: &mut [Option<ArrayRef>],
     ancestors: &mut [Option<DecodedAncestor>],
     parent_slots: usize,
 ) -> Result<ArrayRef, ArrowError> {
-    let (large, view) = flags;
+    match kind {
+        ListKind::List => assemble_list_typed::<i32>(
+            field,
+            item,
+            offsets_ancestor,
+            validity_ancestor,
+            false,
+            leaves,
+            ancestors,
+            parent_slots,
+        ),
+        ListKind::ListView => assemble_list_typed::<i32>(
+            field,
+            item,
+            offsets_ancestor,
+            validity_ancestor,
+            true,
+            leaves,
+            ancestors,
+            parent_slots,
+        ),
+        ListKind::LargeList => assemble_list_typed::<i64>(
+            field,
+            item,
+            offsets_ancestor,
+            validity_ancestor,
+            false,
+            leaves,
+            ancestors,
+            parent_slots,
+        ),
+        ListKind::LargeListView => assemble_list_typed::<i64>(
+            field,
+            item,
+            offsets_ancestor,
+            validity_ancestor,
+            true,
+            leaves,
+            ancestors,
+            parent_slots,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic list/list-view assembly helper"
+)]
+fn assemble_list_typed<O: OffsetSizeTrait>(
+    field: &FieldRef,
+    item: &FieldPlan,
+    offsets_ancestor: usize,
+    validity_ancestor: Option<usize>,
+    is_view: bool,
+    leaves: &mut [Option<ArrayRef>],
+    ancestors: &mut [Option<DecodedAncestor>],
+    parent_slots: usize,
+) -> Result<ArrayRef, ArrowError> {
     let offs_anc = take_ancestor(ancestors, offsets_ancestor);
-    let nulls = validity_ancestor.and_then(|id| take_validity(ancestors, id, parent_slots));
+    check_len(field, offs_anc.slot_count, parent_slots)?;
+    let nulls = match validity_ancestor {
+        Some(id) => take_validity(ancestors, id, parent_slots, field)?,
+        None => None,
+    };
 
     let item_field = match field.data_type() {
         DataType::List(f)
@@ -196,38 +331,22 @@ fn assemble_list(
         }
     };
 
-    if large {
-        debug_assert_eq!(offs_anc.kind, AncestorPlanKind::Offsets64);
-        let child_slots = last_offset::<i64>(&offs_anc.buffer, parent_slots);
-        let child = assemble_field(item, leaves, ancestors, child_slots)?;
-        if view {
-            let (offsets, sizes) = offsets_to_view_buffers::<i64>(&offs_anc.buffer, parent_slots);
-            Ok(unchecked::into_ref(unchecked::list_view_array::<i64>(
-                item_field, offsets, sizes, child, nulls,
-            )))
-        } else {
-            let offsets =
-                unchecked::offset_buffer::<i64>(offs_anc.buffer, parent_slots, child.len());
-            Ok(unchecked::into_ref(unchecked::list_array::<i64>(
-                item_field, offsets, child, nulls,
-            )))
-        }
+    let child_slots = last_offset::<O>(&offs_anc.buffer, parent_slots);
+    let child = assemble_field(item, leaves, ancestors, child_slots)?;
+    if !item_field.is_nullable() {
+        check_child_non_null(&item_field, &child, None)?;
+    }
+
+    if is_view {
+        let (offsets, sizes) = offsets_to_view_buffers::<O>(&offs_anc.buffer, parent_slots);
+        Ok(unchecked::into_ref(unchecked::list_view_array::<O>(
+            item_field, offsets, sizes, child, nulls,
+        )))
     } else {
-        debug_assert_eq!(offs_anc.kind, AncestorPlanKind::Offsets32);
-        let child_slots = last_offset::<i32>(&offs_anc.buffer, parent_slots);
-        let child = assemble_field(item, leaves, ancestors, child_slots)?;
-        if view {
-            let (offsets, sizes) = offsets_to_view_buffers::<i32>(&offs_anc.buffer, parent_slots);
-            Ok(unchecked::into_ref(unchecked::list_view_array::<i32>(
-                item_field, offsets, sizes, child, nulls,
-            )))
-        } else {
-            let offsets =
-                unchecked::offset_buffer::<i32>(offs_anc.buffer, parent_slots, child.len());
-            Ok(unchecked::into_ref(unchecked::list_array::<i32>(
-                item_field, offsets, child, nulls,
-            )))
-        }
+        let offsets = unchecked::offset_buffer::<O>(offs_anc.buffer, parent_slots, child.len());
+        Ok(unchecked::into_ref(unchecked::list_array::<O>(
+            item_field, offsets, child, nulls,
+        )))
     }
 }
 
@@ -255,7 +374,11 @@ fn assemble_fixed_size_list(
         });
     };
     let offs_anc = take_ancestor(ancestors, offsets_ancestor);
-    let nulls = validity_ancestor.and_then(|id| take_validity(ancestors, id, parent_slots));
+    check_len(field, offs_anc.slot_count, parent_slots)?;
+    let nulls = match validity_ancestor {
+        Some(id) => take_validity(ancestors, id, parent_slots, field)?,
+        None => None,
+    };
     let offs_scalar = ScalarBuffer::<i32>::new(offs_anc.buffer, 0, parent_slots + 1);
     let child_slots = offs_scalar[parent_slots].as_usize();
     let child = assemble_field(item, leaves, ancestors, child_slots)?;
@@ -265,7 +388,7 @@ fn assemble_fixed_size_list(
     for i in 0..parent_slots {
         let len_i = (offs_scalar[i + 1] - offs_scalar[i]).as_usize();
         let is_valid = nulls.as_ref().is_none_or(|n| n.is_valid(i));
-        if is_valid {
+        if is_valid || size_usize == 0 {
             if len_i != size_usize {
                 return Err(ArrowError::InvalidFixedSizeListLength {
                     field: field.name().clone(),
@@ -279,8 +402,9 @@ fn assemble_fixed_size_list(
         }
     }
 
-    let final_child = if needs_padding && size_usize > 0 {
+    let final_child = if needs_padding {
         pad_fixed_size_list_child(
+            field,
             &child,
             &offs_scalar,
             nulls.as_ref(),
@@ -290,6 +414,11 @@ fn assemble_fixed_size_list(
     } else {
         child
     };
+
+    if !item_field.is_nullable() {
+        let expanded_parent = nulls.as_ref().map(|n| n.expand(size_usize));
+        check_child_non_null(item_field, &final_child, expanded_parent.as_ref())?;
+    }
 
     Ok(unchecked::into_ref(unchecked::fixed_size_list_array(
         Arc::clone(item_field),
@@ -303,14 +432,29 @@ fn assemble_fixed_size_list(
 /// Inserts `size` null/default padding slots for every null `FixedSizeList` row (which
 /// Parquet stores with 0 elements) while preserving valid lists verbatim.
 fn pad_fixed_size_list_child(
+    field: &FieldRef,
     child: &ArrayRef,
     offsets: &ScalarBuffer<i32>,
     nulls: Option<&NullBuffer>,
     parent_slots: usize,
     size: usize,
 ) -> Result<ArrayRef, ArrowError> {
+    let Some(total_slots) = parent_slots.checked_mul(size) else {
+        return Err(ArrowError::IncompatibleSchema {
+            field: field.name().clone(),
+            arrow_type: field.data_type().clone(),
+            reason: format!("FixedSizeList padded length overflow: {parent_slots} * {size}"),
+        });
+    };
+    if total_slots > i32::MAX as usize {
+        return Err(ArrowError::IncompatibleSchema {
+            field: field.name().clone(),
+            arrow_type: field.data_type().clone(),
+            reason: format!("FixedSizeList padded length {total_slots} exceeds i32::MAX"),
+        });
+    }
     let data = child.to_data();
-    let mut mutable = MutableArrayData::new(vec![&data], true, parent_slots * size);
+    let mut mutable = MutableArrayData::new(vec![&data], true, total_slots);
     let mut i = 0;
     while i < parent_slots {
         let is_valid = nulls.is_none_or(|n| n.is_valid(i));
@@ -358,11 +502,21 @@ fn assemble_map(
         });
     };
     let offs_anc = take_ancestor(ancestors, offsets_ancestor);
-    let nulls = validity_ancestor.and_then(|id| take_validity(ancestors, id, parent_slots));
+    check_len(field, offs_anc.slot_count, parent_slots)?;
+    let nulls = match validity_ancestor {
+        Some(id) => take_validity(ancestors, id, parent_slots, field)?,
+        None => None,
+    };
     let child_slots = last_offset::<i32>(&offs_anc.buffer, parent_slots);
 
     let key_array = assemble_field(key_plan, leaves, ancestors, child_slots)?;
     let val_array = assemble_field(val_plan, leaves, ancestors, child_slots)?;
+    if !entry_fields[0].is_nullable() {
+        check_child_non_null(&entry_fields[0], &key_array, None)?;
+    }
+    if !entry_fields[1].is_nullable() {
+        check_child_non_null(&entry_fields[1], &val_array, None)?;
+    }
     let entries = unchecked::struct_array(
         entry_fields.clone(),
         vec![key_array, val_array],
@@ -395,7 +549,7 @@ fn offsets_to_view_buffers<O: OffsetSizeTrait>(
     for i in 0..slot_count {
         sizes_vec.push(full[i + 1] - full[i]);
     }
-    let offsets = ScalarBuffer::<O>::new(buffer.clone(), 0, slot_count);
+    let offsets = full.slice(0, slot_count);
     let sizes = ScalarBuffer::<O>::from(sizes_vec);
     (offsets, sizes)
 }
