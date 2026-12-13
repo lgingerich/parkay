@@ -69,9 +69,7 @@ pub struct ColumnIndex {
     max_values: ValueSlab,
     boundary_order: BoundaryOrder,
     null_counts: Vec<u64>,
-    has_null_counts: bool,
     nan_counts: Vec<u64>,
-    has_nan_counts: bool,
 }
 
 impl ColumnIndex {
@@ -84,9 +82,7 @@ impl ColumnIndex {
             max_values: ValueSlab::new(),
             boundary_order: BoundaryOrder::Unordered,
             null_counts: Vec::new(),
-            has_null_counts: false,
             nan_counts: Vec::new(),
-            has_nan_counts: false,
         }
     }
 
@@ -155,9 +151,6 @@ impl ColumnIndex {
     /// bounds.
     #[must_use]
     pub fn null_count(&self, page: u32) -> Option<u64> {
-        if !self.has_null_counts {
-            return None;
-        }
         self.null_counts.get(page as usize).copied()
     }
 
@@ -165,9 +158,6 @@ impl ColumnIndex {
     /// bounds.
     #[must_use]
     pub fn nan_count(&self, page: u32) -> Option<u64> {
-        if !self.has_nan_counts {
-            return None;
-        }
         self.nan_counts.get(page as usize).copied()
     }
 
@@ -177,9 +167,7 @@ impl ColumnIndex {
         self.max_values.clear();
         self.boundary_order = BoundaryOrder::Unordered;
         self.null_counts.clear();
-        self.has_null_counts = false;
         self.nan_counts.clear();
-        self.has_nan_counts = false;
     }
 
     fn decode_inner(&mut self, bytes: &[u8], limits: &Limits) -> Result<(), IndexError> {
@@ -217,7 +205,6 @@ impl ColumnIndex {
                     )?;
                 },
                 5: FieldType::List => {
-                    self.has_null_counts = true;
                     super::decode_non_negative_i64_list(
                         &mut reader,
                         IndexStructure::ColumnIndex,
@@ -226,7 +213,6 @@ impl ColumnIndex {
                     )?;
                 },
                 8: FieldType::List => {
-                    self.has_nan_counts = true;
                     super::decode_non_negative_i64_list(
                         &mut reader,
                         IndexStructure::ColumnIndex,
@@ -245,10 +231,10 @@ impl ColumnIndex {
         let page_count = self.null_pages.len();
         check_list_len(2, page_count, self.min_values.len())?;
         check_list_len(3, page_count, self.max_values.len())?;
-        if self.has_null_counts {
+        if seen.contains(5) {
             check_list_len(5, page_count, self.null_counts.len())?;
         }
-        if self.has_nan_counts {
+        if seen.contains(8) {
             check_list_len(8, page_count, self.nan_counts.len())?;
         }
 

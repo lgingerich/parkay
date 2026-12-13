@@ -25,13 +25,19 @@ fn decode(reader: &mut CompactReader<'_>, element_type: ElementType) -> Result<V
         ElementType::Binary => Value::Binary(reader.read_binary()?.to_vec()),
         ElementType::List | ElementType::Set => {
             let header = reader.read_list_header()?;
-            let items = (0..header.size())
-                .map(|_| decode(reader, header.element_type()))
-                .collect::<Result<_, _>>()?;
+            let (elem_ty, items) = match header.element_type() {
+                Some(elem_ty) => (
+                    elem_ty,
+                    (0..header.size())
+                        .map(|_| decode(reader, elem_ty))
+                        .collect::<Result<_, _>>()?,
+                ),
+                None => (ElementType::I32, Vec::new()),
+            };
             if element_type == ElementType::List {
-                Value::List(header.element_type(), items)
+                Value::List(elem_ty, items)
             } else {
-                Value::Set(header.element_type(), items)
+                Value::Set(elem_ty, items)
             }
         }
         ElementType::Map => decode_map(reader)?,
@@ -235,7 +241,9 @@ fn invalid_type_codes_are_rejected() {
 fn empty_list_with_type_zero_is_accepted() {
     // fastparquet writes empty lists as a single 0x00 byte (arrow-rs issue 8826).
     let header = reader_over(&[0x00]).read_list_header().unwrap();
+    assert!(header.is_empty());
     assert_eq!(header.size(), 0);
+    assert_eq!(header.element_type(), None);
     // Inside a struct: field 1 is such a list, then stop.
     let bytes = [0x19, 0x00, 0x00];
     let mut reader = reader_over(&bytes);
@@ -248,11 +256,17 @@ fn list_headers_decode_in_both_forms() {
     let mut bytes = vec![0xE5];
     bytes.extend([0; 14]);
     let short = reader_over(&bytes).read_list_header().unwrap();
-    assert_eq!((short.element_type(), short.size()), (ElementType::I32, 14));
+    assert_eq!(
+        (short.element_type(), short.size()),
+        (Some(ElementType::I32), 14)
+    );
     bytes = vec![0xF5, 0x0F];
     bytes.extend([0; 15]);
     let long = reader_over(&bytes).read_list_header().unwrap();
-    assert_eq!((long.element_type(), long.size()), (ElementType::I32, 15));
+    assert_eq!(
+        (long.element_type(), long.size()),
+        (Some(ElementType::I32), 15)
+    );
 }
 
 #[test]

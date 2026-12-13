@@ -69,8 +69,10 @@ fn walk(
         ElementType::List | ElementType::Set => {
             let header = reader.read_list_header()?;
             let mut sum = 0_u64;
-            for _ in 0..header.size() {
-                sum = sum.wrapping_add(walk(reader, header.element_type(), depth + 1)?);
+            if let Some(elem_type) = header.element_type() {
+                for _ in 0..header.size() {
+                    sum = sum.wrapping_add(walk(reader, elem_type, depth + 1)?);
+                }
             }
             sum
         }

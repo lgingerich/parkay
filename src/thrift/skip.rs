@@ -180,8 +180,11 @@ impl CompactReader<'_> {
         let header_start = self.position;
         let header = self.read_list_header()?;
         marker.run(self.position - header_start, Marks::STRUCTURE);
+        let Some(element_type) = header.element_type() else {
+            return Ok(());
+        };
         let size = header.size();
-        match header.element_type() {
+        match element_type {
             ElementType::Bool | ElementType::I8 => {
                 let bytes = self.advance_checked(size, 1);
                 marker.run(bytes, Marks::CONTENT);

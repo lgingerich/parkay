@@ -7,6 +7,7 @@
 pub(crate) mod bitmap;
 pub(crate) mod bitpack;
 pub(crate) mod bytes;
+pub(crate) mod float16;
 pub(crate) mod spread;
 pub(crate) mod varint;
 

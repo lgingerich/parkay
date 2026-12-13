@@ -113,8 +113,10 @@ fn walk(
             let header = reader.read_list_header()?;
             s.list_size.record(header.size() as usize);
             s.kind("list header", reader.position() - start);
-            for _ in 0..header.size() {
-                walk(reader, header.element_type(), depth + 1, s)?;
+            if let Some(item_type) = header.element_type() {
+                for _ in 0..header.size() {
+                    walk(reader, item_type, depth + 1, s)?;
+                }
             }
         }
         ElementType::Struct => {

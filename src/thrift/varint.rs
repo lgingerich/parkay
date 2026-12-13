@@ -17,7 +17,7 @@ fn varint_overflow(start: usize, target: VarintTarget) -> ThriftError {
 /// Builds the error for a varint at `start` of `input` that failed to read. Cold, to keep
 /// it out of hot loops.
 #[cold]
-fn varint_error(
+pub(super) fn varint_error(
     input: &[u8],
     start: usize,
     target: VarintTarget,
@@ -68,16 +68,4 @@ impl CompactReader<'_> {
             Err(error) => Err(varint_error(self.input, start, target, error)),
         }
     }
-}
-
-/// Diagnoses why [`crate::primitives::varint::decode_zigzag_i64`] failed at `start`.
-/// Kept cold so the hot varint path never builds a 16-byte `Result`.
-#[cold]
-#[inline(never)]
-pub(super) fn varint_i64_error(input: &[u8], start: usize) -> ThriftError {
-    if let Err(error) = read_uleb128::<u64>(input, start) {
-        return varint_error(input, start, VarintTarget::I64, error);
-    }
-    debug_assert!(false, "varint_i64_error called on valid varint");
-    varint_overflow(start, VarintTarget::I64)
 }

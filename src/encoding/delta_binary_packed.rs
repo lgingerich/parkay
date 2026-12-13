@@ -303,12 +303,14 @@ impl DeltaDecoder {
             DeltaValueType::Int32 => {
                 let (values, rest) = dst.as_chunks_mut::<4>();
                 assert_eq!(rest.len(), 0);
-                self.decode_typed::<u32>(input, values)
+                let count = values.len();
+                self.drive_typed::<u32, _>(input, count, &mut WriteValues { dst: values })
             }
             DeltaValueType::Int64 => {
                 let (values, rest) = dst.as_chunks_mut::<8>();
                 assert_eq!(rest.len(), 0);
-                self.decode_typed::<u64>(input, values)
+                let count = values.len();
+                self.drive_typed::<u64, _>(input, count, &mut WriteValues { dst: values })
             }
         }
     }
@@ -321,56 +323,37 @@ impl DeltaDecoder {
     /// Returns [`DeltaError`] as [`Self::decode`] does.
     pub(crate) fn skip(&mut self, input: &[u8], count: u32) -> Result<(), DeltaError> {
         match self.value_type {
-            DeltaValueType::Int32 => self.skip_typed::<u32>(input, count),
-            DeltaValueType::Int64 => self.skip_typed::<u64>(input, count),
+            DeltaValueType::Int32 => {
+                self.drive_typed::<u32, _>(input, count as usize, &mut SumValues)
+            }
+            DeltaValueType::Int64 => {
+                self.drive_typed::<u64, _>(input, count as usize, &mut SumValues)
+            }
         }
     }
 
-    fn decode_typed<T: DeltaInt>(
+    #[inline]
+    fn drive_typed<T: DeltaInt, S: DeltaSink<T>>(
         &mut self,
         input: &[u8],
-        dst: &mut [T::Bytes],
+        count: usize,
+        sink: &mut S,
     ) -> Result<(), DeltaError> {
-        let count = self.take_count(dst.len())?;
-        let mut rest = dst;
-        if self.is_first_pending()
-            && let Some((first, tail)) = std::mem::take(&mut rest).split_first_mut()
-        {
-            *first = T::from_bits(self.last_value).to_le();
-            rest = tail;
+        let count = self.take_count(count)?;
+        let mut rest = count;
+        if self.is_first_pending() && rest > 0 {
+            sink.first_value(T::from_bits(self.last_value));
+            rest -= 1;
         }
         // Zeroed once a call rather than once a miniblock.
         let mut deltas = [T::default(); UNPACK_VALUE_COUNT];
-        // Each pass reads at least one value of `dst`.
-        while !rest.is_empty() {
-            if self.miniblock_value_count_left == 0 {
-                self.next_miniblock::<T>(input)?;
-            }
-            let take = rest.len().min(self.miniblock_value_count_left as usize);
-            let (head, tail) = std::mem::take(&mut rest).split_at_mut(take);
-            let sink = &mut WriteValues::<T> { dst: head };
-            self.walk_miniblock::<T, _>(input, take, sink, &mut deltas)?;
-            rest = tail;
-        }
-        self.value_count_left -= count;
-        Ok(())
-    }
-
-    fn skip_typed<T: DeltaInt>(&mut self, input: &[u8], count: u32) -> Result<(), DeltaError> {
-        self.take_count(count as usize)?;
-        let mut rest = count;
-        if self.is_first_pending() && rest > 0 {
-            // The first value is already the last one.
-            rest -= 1;
-        }
-        let mut deltas = [T::default(); UNPACK_VALUE_COUNT];
-        // Each pass passes over at least one value.
+        // Each pass consumes at least one value.
         while rest > 0 {
             if self.miniblock_value_count_left == 0 {
                 self.next_miniblock::<T>(input)?;
             }
             let take = rest.min(self.miniblock_value_count_left);
-            self.walk_miniblock::<T, _>(input, take as usize, &mut SumValues, &mut deltas)?;
+            self.walk_miniblock::<T, _>(input, take as usize, sink, &mut deltas)?;
             rest -= take;
         }
         self.value_count_left -= count;
@@ -496,6 +479,8 @@ impl DeltaDecoder {
 /// What a walk over a miniblock does with its deltas: write the values they add up to,
 /// or only sum them.
 trait DeltaSink<T: DeltaInt> {
+    /// Handles the header's first value, which has no delta.
+    fn first_value(&mut self, value: T);
     /// Takes the next `deltas` (each less the min delta), and returns the last value
     /// after them.
     fn deltas(&mut self, deltas: &[T], min_delta: T, last: T) -> T;
@@ -511,6 +496,7 @@ struct WriteValues<'a, T: DeltaInt> {
 
 impl<T: DeltaInt> WriteValues<'_, T> {
     /// The next `count` values of `dst`, which are taken off it.
+    #[inline]
     fn next(&mut self, count: usize) -> &mut [T::Bytes] {
         let (head, tail) = std::mem::take(&mut self.dst).split_at_mut(count);
         self.dst = tail;
@@ -519,6 +505,12 @@ impl<T: DeltaInt> WriteValues<'_, T> {
 }
 
 impl<T: DeltaInt> DeltaSink<T> for WriteValues<'_, T> {
+    #[inline]
+    fn first_value(&mut self, value: T) {
+        self.next(1)[0] = value.to_le();
+    }
+
+    #[inline]
     fn deltas(&mut self, deltas: &[T], min_delta: T, last: T) -> T {
         let dst = self.next(deltas.len());
         let (groups, deltas_rest) = deltas.as_chunks::<GROUP_VALUE_COUNT>();
@@ -545,6 +537,7 @@ impl<T: DeltaInt> DeltaSink<T> for WriteValues<'_, T> {
         last
     }
 
+    #[inline]
     fn constant(&mut self, count: usize, min_delta: T, last: T) -> T {
         let mut last = last;
         for value in self.next(count) {
@@ -559,6 +552,10 @@ impl<T: DeltaInt> DeltaSink<T> for WriteValues<'_, T> {
 struct SumValues;
 
 impl<T: DeltaInt> DeltaSink<T> for SumValues {
+    #[inline]
+    fn first_value(&mut self, _value: T) {}
+
+    #[inline]
     fn deltas(&mut self, deltas: &[T], min_delta: T, last: T) -> T {
         let sum = deltas
             .iter()
@@ -567,6 +564,7 @@ impl<T: DeltaInt> DeltaSink<T> for SumValues {
             .wrapping_add(min_delta.wrapping_mul_count(deltas.len()))
     }
 
+    #[inline]
     fn constant(&mut self, count: usize, min_delta: T, last: T) -> T {
         last.wrapping_add(min_delta.wrapping_mul_count(count))
     }

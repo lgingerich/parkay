@@ -6,7 +6,8 @@
 //! does it end? The argument that a match is sound is on [`matched_end`].
 
 use super::Template;
-use crate::thrift::{CompactReader, Marks, varint_end};
+use crate::primitives::varint::varint_end;
+use crate::thrift::{CompactReader, Marks};
 
 /// The most lengths a template remembers as varying. A string column's statistics can
 /// have four binary bounds alongside varying sizes and null counts; packing [`Variable`]

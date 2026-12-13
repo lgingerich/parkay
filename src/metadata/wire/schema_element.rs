@@ -18,13 +18,13 @@ pub(in crate::metadata) fn schema_decode(
 ) -> Result<Schema, FooterError> {
     let list_offset = offset(reader);
     let header = reader.read_list_header()?;
-    if header.size() == 0 {
+    let Some(element_type) = header.element_type() else {
         return Err(FooterError::Schema {
             problem: SchemaProblem::Empty,
             element: 0,
         });
-    }
-    if header.element_type() != ElementType::Struct {
+    };
+    if element_type != ElementType::Struct {
         return Err(invalid_value(Structure::FileMetaData, 2, list_offset));
     }
     let mut builder = Builder::new(

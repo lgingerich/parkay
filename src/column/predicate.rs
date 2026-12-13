@@ -18,6 +18,7 @@ use super::layout::convert::{convert_decimal_at_128, convert_decimal_at_256, int
 use super::layout::dictionary::DictionaryBuffer;
 use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_SIXTEEN, WIDTH_THIRTY_TWO};
 use crate::errors::ReadError;
+use crate::primitives::float16::Float16;
 use crate::pruning::{Predicate, Value};
 use crate::types::PhysicalType;
 
@@ -67,7 +68,7 @@ pub(super) struct InScratch {
     u64s: Vec<u64>,
     f32s: Vec<f32>,
     f64s: Vec<f64>,
-    f16s: Vec<F16>,
+    f16s: Vec<Float16>,
     i128s: Vec<i128>,
     d256s: Vec<Decimal256Key>,
     byte_indices: Vec<usize>,
@@ -99,63 +100,6 @@ pub(super) enum FilterKind {
     Boolean(bool),
     /// General value predicate evaluated against decoded values or dictionary entries.
     Values,
-}
-
-/// IEEE 754 binary16 bit pattern with IEEE 754 / SQL partial ordering (`-0.0 == +0.0`,
-/// `NaN` unordered).
-#[derive(Debug, Clone, Copy)]
-struct F16(u16);
-
-impl F16 {
-    #[inline]
-    const fn is_nan(self) -> bool {
-        (self.0 & 0x7C00) == 0x7C00 && (self.0 & 0x03FF) != 0
-    }
-
-    #[inline]
-    const fn is_zero(self) -> bool {
-        self.0.trailing_zeros() >= 15
-    }
-
-    #[inline]
-    const fn normalize_zero(self) -> Self {
-        if self.is_zero() { Self(0) } else { self }
-    }
-
-    #[inline]
-    const fn total_order_key(self) -> i16 {
-        let mut signed = self.0.cast_signed();
-        signed ^= ((signed >> 15).cast_unsigned() >> 1).cast_signed();
-        signed
-    }
-
-    #[inline]
-    fn total_cmp(self, other: Self) -> Ordering {
-        self.total_order_key().cmp(&other.total_order_key())
-    }
-}
-
-impl PartialEq for F16 {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        if self.is_nan() || other.is_nan() {
-            return false;
-        }
-        (self.is_zero() && other.is_zero()) || self.0 == other.0
-    }
-}
-
-impl PartialOrd for F16 {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        if self.is_nan() || other.is_nan() {
-            return None;
-        }
-        if self.is_zero() && other.is_zero() {
-            return Some(Ordering::Equal);
-        }
-        Some(self.total_order_key().cmp(&other.total_order_key()))
-    }
 }
 
 /// 256-bit signed two's-complement integer stored as `(high_signed, low_unsigned)` so
@@ -223,7 +167,7 @@ enum FixedCompare {
     UnsignedInt64(CompareOp<u64>),
     Float(CompareOp<f32>),
     Double(CompareOp<f64>),
-    Float16(CompareOp<F16>),
+    Float16(CompareOp<Float16>),
     Decimal128(CompareOp<i128>),
     Decimal256(CompareOp<Decimal256Key>),
     Int96Nanos(CompareOp<i64>),
@@ -518,12 +462,12 @@ const fn extract_f64(v: Value<'_>) -> Option<f64> {
 }
 
 #[inline]
-fn extract_f16(v: Value<'_>) -> Option<F16> {
+fn extract_f16(v: Value<'_>) -> Option<Float16> {
     let Value::FixedLenByteArray(bytes) = v else {
         return None;
     };
     let raw: [u8; 2] = bytes.try_into().ok()?;
-    Some(F16(u16::from_le_bytes(raw)))
+    Some(Float16::from_le_bytes(raw))
 }
 
 #[inline]
@@ -880,8 +824,8 @@ fn prepare_value_kind<'a>(
                 &mut in_scratch.f16s,
                 extract_f16,
                 err,
-                F16::is_nan,
-                F16::normalize_zero,
+                Float16::is_nan,
+                Float16::normalize_zero,
                 |a, b| a.total_cmp(*b),
             )?,
             FixedCompare::Float16,
@@ -1059,9 +1003,9 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             &in_scratch.f16s,
-            |b| F16(u16::from_le_bytes(b)),
-            F16::is_nan,
-            F16::normalize_zero,
+            Float16::from_le_bytes,
+            Float16::is_nan,
+            Float16::normalize_zero,
             |a, b| a.total_cmp(*b),
             out_words,
         ),

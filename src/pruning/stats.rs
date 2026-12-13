@@ -11,6 +11,7 @@ use super::trust::{
 };
 use crate::errors::IndexError;
 use crate::metadata::{Metadata, Node, Statistics};
+use crate::primitives::float16::Float16;
 use crate::types::{ColumnOrder, LogicalType, PhysicalType};
 
 /// Maximum `Predicate::In` cardinality probed against a Bloom filter before short-
@@ -345,11 +346,11 @@ impl ColumnPruner {
                     return None;
                 }
                 if self.is_float16() {
-                    let bits = decode_le(bytes, u16::from_le_bytes)?;
+                    let f16 = decode_le(bytes, Float16::from_le_bytes)?;
                     return Some(bloom_probe_float(
                         bloom,
-                        f16_is_nan(bits),
-                        f16_is_zero(bits),
+                        f16.is_nan(),
+                        f16.is_zero(),
                         bytes,
                         &0x0000_u16.to_le_bytes(),
                         &0x8000_u16.to_le_bytes(),
@@ -873,41 +874,38 @@ macro_rules! impl_std_float_bound {
 impl_std_float_bound!(f32, Float);
 impl_std_float_bound!(f64, Double);
 
-#[derive(Debug, Clone, Copy)]
-struct Float16(u16);
-
 impl FloatBound for Float16 {
     #[inline]
     fn decode_bound(bytes: &[u8]) -> Option<Self> {
-        decode_le(bytes, u16::from_le_bytes).map(Self)
+        decode_le(bytes, Self::from_le_bytes)
     }
 
     #[inline]
     fn extract_value(value: Value<'_>) -> Option<Self> {
         match value {
-            Value::FixedLenByteArray(b) => decode_le(b, u16::from_le_bytes).map(Self),
+            Value::FixedLenByteArray(b) => decode_le(b, Self::from_le_bytes),
             _ => None,
         }
     }
 
     #[inline]
     fn is_nan(self) -> bool {
-        f16_is_nan(self.0)
+        self.is_nan()
     }
 
     #[inline]
     fn is_sign_negative(self) -> bool {
-        (self.0 & 0x8000) != 0
+        self.is_sign_negative()
     }
 
     #[inline]
     fn total_cmp(self, other: Self) -> Ordering {
-        f16_total_cmp(self.0, other.0)
+        self.total_cmp(other)
     }
 
     #[inline]
     fn partial_cmp(self, other: Self) -> Option<Ordering> {
-        f16_partial_cmp(self.0, other.0)
+        PartialOrd::partial_cmp(&self, &other)
     }
 }
 
@@ -1032,47 +1030,7 @@ fn prune_float<F: FloatBound>(
 }
 
 // ---------------------------------------------------------------------------------------
-// Physical value comparison helpers (Float16, INT96, signed big-endian DECIMAL).
-
-/// Returns `true` if IEEE 754 binary16 `bits` is NaN.
-#[inline]
-const fn f16_is_nan(bits: u16) -> bool {
-    (bits & 0x7C00) == 0x7C00 && (bits & 0x03FF) != 0
-}
-
-/// Returns `true` if IEEE 754 binary16 `bits` is `+0.0` or `-0.0`.
-#[inline]
-const fn f16_is_zero(bits: u16) -> bool {
-    bits.trailing_zeros() >= 15
-}
-
-/// Maps IEEE 754 binary16 `bits` to a signed integer key whose order matches IEEE 754
-/// `totalOrder` (matching `f32::total_cmp` / `f64::total_cmp`).
-#[inline]
-const fn f16_total_order_key(bits: u16) -> i16 {
-    let mut signed = bits.cast_signed();
-    signed ^= ((signed >> 15).cast_unsigned() >> 1).cast_signed();
-    signed
-}
-
-/// Compares two IEEE 754 binary16 bit patterns under IEEE 754 `totalOrder`.
-#[inline]
-fn f16_total_cmp(a: u16, b: u16) -> Ordering {
-    f16_total_order_key(a).cmp(&f16_total_order_key(b))
-}
-
-/// Compares two IEEE 754 binary16 bit patterns under IEEE 754 / SQL partial order
-/// (`-0.0 == +0.0`, `NaN` is unordered).
-#[inline]
-fn f16_partial_cmp(a: u16, b: u16) -> Option<Ordering> {
-    if f16_is_nan(a) || f16_is_nan(b) {
-        return None;
-    }
-    if f16_is_zero(a) && f16_is_zero(b) {
-        return Some(Ordering::Equal);
-    }
-    Some(f16_total_cmp(a, b))
-}
+// Physical value comparison helpers (INT96, signed big-endian DECIMAL).
 
 /// Compares two `INT96` timestamps in chronological order: signed 32-bit LE Julian day
 /// at bytes `8..12`, then signed 64-bit LE nanoseconds-in-day at bytes `0..8`.
@@ -1162,34 +1120,6 @@ mod tests {
             max_is_exact: Some(true),
             order: Some(order),
         }
-    }
-
-    #[test]
-    fn f16_ordering_matches_ieee754() {
-        let neg_nan: u16 = 0xFE00;
-        let neg_inf: u16 = 0xFC00;
-        let neg_one: u16 = 0xBC00;
-        let neg_zero: u16 = 0x8000;
-        let pos_zero: u16 = 0x0000;
-        let pos_one: u16 = 0x3C00;
-        let pos_inf: u16 = 0x7C00;
-        let pos_nan: u16 = 0x7E00;
-
-        let total = [
-            neg_nan, neg_inf, neg_one, neg_zero, pos_zero, pos_one, pos_inf, pos_nan,
-        ];
-        for i in 0..total.len() {
-            for j in 0..total.len() {
-                assert_eq!(f16_total_cmp(total[i], total[j]), i.cmp(&j));
-            }
-        }
-
-        assert_eq!(f16_partial_cmp(neg_zero, pos_zero), Some(Ordering::Equal));
-        assert_eq!(f16_partial_cmp(neg_one, pos_zero), Some(Ordering::Less));
-        assert_eq!(f16_partial_cmp(pos_one, neg_zero), Some(Ordering::Greater));
-        assert_eq!(f16_partial_cmp(neg_nan, pos_zero), None);
-        assert_eq!(f16_partial_cmp(pos_zero, pos_nan), None);
-        assert_eq!(f16_partial_cmp(neg_nan, pos_nan), None);
     }
 
     #[test]

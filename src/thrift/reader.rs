@@ -3,7 +3,7 @@
 
 use super::errors::{ThriftError, VarintTarget};
 use super::types::{ElementType, Field, FieldType, ListHeader};
-use super::varint::varint_i64_error;
+use super::varint::varint_error;
 use crate::primitives::varint::{Uleb128, decode_zigzag_i64};
 
 /// Largest container size or binary length the protocol allows (the maximum `i32`).
@@ -149,12 +149,13 @@ impl<'a> CompactReader<'a> {
             self.position = start + 1;
             return Ok(u64::from(first).zigzag_decode());
         }
-        let (value, len) = decode_zigzag_i64(self.input, start);
-        if len == 0 {
-            return Err(varint_i64_error(self.input, start));
+        match decode_zigzag_i64(self.input, start) {
+            Ok((value, len)) => {
+                self.position = start + usize::from(len.get());
+                Ok(value)
+            }
+            Err(error) => Err(varint_error(self.input, start, VarintTarget::I64, error)),
         }
-        self.position = start + usize::from(len);
-        Ok(value)
     }
 
     /// Reads a double, stored as 8 little-endian bytes.
@@ -248,11 +249,11 @@ impl<'a> CompactReader<'a> {
 
     /// Reads a list or set header.
     ///
-    /// A header byte of `0x00` (size 0, element type 0) is accepted as an empty list,
-    /// with [`ElementType::I8`] as a placeholder element type. Type 0 is not a valid
-    /// element type in the specification, but fastparquet writes empty lists this way
-    /// and other readers tolerate it. See arrow-rs
-    /// <https://github.com/apache/arrow-rs/issues/8826> and its fix,
+    /// A header byte of `0x00` (size 0, element type 0) is accepted as an empty list
+    /// (`element_type() == None`, `size() == 0`). Type 0 is not a valid element type in
+    /// the specification, but fastparquet writes empty lists this way and other readers
+    /// tolerate it. See arrow-rs <https://github.com/apache/arrow-rs/issues/8826> and
+    /// its fix,
     /// <https://github.com/apache/arrow-rs/blob/6fc14b60d76cd18e0c89c26a8643e2c5b370c185/parquet/src/parquet_thrift.rs#L305-L312>.
     /// A non-zero size with type 0 is still an error.
     ///
@@ -266,10 +267,7 @@ impl<'a> CompactReader<'a> {
         let start = self.position;
         let byte = self.read_byte()?;
         if byte == 0 {
-            return Ok(ListHeader {
-                element_type: ElementType::I8,
-                size: 0,
-            });
+            return Ok(ListHeader::EMPTY);
         }
         let element_type = ElementType::from_code(byte & 0x0F, start)?;
         let short_size = byte >> 4;
@@ -284,7 +282,7 @@ impl<'a> CompactReader<'a> {
             u64::from(size) * element_type.encoded_len_min()
                 <= u64::try_from(self.input.len() - self.position).unwrap_or(u64::MAX)
         );
-        Ok(ListHeader { element_type, size })
+        Ok(ListHeader::new(element_type, size))
     }
 
     /// Checks that `size` values of at least `element_len_min` bytes each fit in the

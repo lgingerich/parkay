@@ -1,5 +1,7 @@
 //! Wire-level type definitions and compact-protocol type codes.
 
+use std::num::NonZeroU32;
+
 use super::errors::ThriftError;
 use super::reader::invalid_type;
 
@@ -185,27 +187,55 @@ impl Field {
 }
 
 /// A list or set header.
+///
+/// Empty lists carry no element type because some writers emit header byte `0x00`
+/// (size 0, type code 0); see
+/// [`CompactReader::read_list_header`](super::CompactReader::read_list_header).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListHeader {
-    pub(super) element_type: ElementType,
-    pub(super) size: u32,
+    non_empty: Option<(ElementType, NonZeroU32)>,
 }
 
+// Niche optimization keeps `ListHeader` at 8 bytes, the same as `(ElementType, u32)`.
+const _: () = assert!(size_of::<ListHeader>() == 8);
+
 impl ListHeader {
-    /// The type of every element.
-    ///
-    /// For an empty list this may be a placeholder (see
-    /// [`CompactReader::read_list_header`](super::CompactReader::read_list_header)), so
-    /// callers checking the element type must skip the check when [`size`](Self::size) is
-    /// zero.
+    /// An empty list header.
+    pub(super) const EMPTY: Self = Self { non_empty: None };
+
+    /// A list header with `size` elements of `element_type` (or [`Self::EMPTY`] when
+    /// `size == 0`).
+    #[inline(always)]
+    pub(super) const fn new(element_type: ElementType, size: u32) -> Self {
+        match NonZeroU32::new(size) {
+            Some(count) => Self {
+                non_empty: Some((element_type, count)),
+            },
+            None => Self::EMPTY,
+        }
+    }
+
+    /// The type of every element, or `None` when the list is empty.
     #[must_use]
-    pub const fn element_type(self) -> ElementType {
-        self.element_type
+    pub const fn element_type(self) -> Option<ElementType> {
+        match self.non_empty {
+            Some((element_type, _)) => Some(element_type),
+            None => None,
+        }
     }
 
     /// The number of elements. Checked to fit in the remaining input.
     #[must_use]
     pub const fn size(self) -> u32 {
-        self.size
+        match self.non_empty {
+            Some((_, count)) => count.get(),
+            None => 0,
+        }
+    }
+
+    /// Whether the list has no elements.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.non_empty.is_none()
     }
 }

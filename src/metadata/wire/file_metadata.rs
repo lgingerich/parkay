@@ -243,7 +243,7 @@ impl<'a> Pass<'a> {
         const TYPE_DEFINED: [u8; 3] = [0x1C, 0x00, 0x00];
         let start = self.reader.position();
         if let Ok(header) = self.reader.read_list_header()
-            && header.element_type() == ElementType::Struct
+            && header.element_type() == Some(ElementType::Struct)
         {
             let count = header.size() as usize;
             let body_start = self.reader.position();

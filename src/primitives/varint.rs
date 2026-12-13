@@ -2,6 +2,8 @@
 //! compact protocol and Parquet's RLE/bit-packed hybrid and `DELTA_BINARY_PACKED`
 //! headers.
 
+use std::num::NonZeroU8;
+
 /// Why a varint could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VarintError {
@@ -37,14 +39,14 @@ pub(crate) trait Uleb128: Copy {
 /// Returns `Some((value, byte_len))` if the varint terminates within `word`, or `None` if
 /// all 8 bytes have their continuation bit set (a 9- or 10-byte varint, or overflow).
 #[inline(always)]
-fn decode_u64_word(word: u64) -> Option<(u64, u8)> {
+fn decode_u64_word(word: u64) -> Option<(u64, NonZeroU8)> {
     debug_assert!(word & 0x80 != 0);
     let mut raw = word & 0x7F;
     for byte_index in 1..8_u8 {
         let bit = u32::from(byte_index) * 8;
         raw |= ((word >> bit) & 0x7F) << (u32::from(byte_index) * 7);
         if word & (0x80_u64 << bit) == 0 {
-            return Some((raw, byte_index + 1));
+            return Some((raw, NonZeroU8::MIN.saturating_add(byte_index)));
         }
     }
     None
@@ -78,7 +80,7 @@ macro_rules! impl_uleb128 {
                 $(
                     #[inline(always)]
                     fn try_decode_word(word: u64) -> Option<(Self, u8)> {
-                        $word_fn(word)
+                        $word_fn(word).map(|(value, length)| (value, length.get()))
                     }
                 )?
             }
@@ -166,25 +168,31 @@ fn read_uleb128_byte_loop<T: Uleb128>(input: &[u8], start: usize) -> Result<(T, 
     }
 }
 
+// Niche optimization keeps the return value in two 64-bit registers, matching `(i64, u8)`.
+const _: () = assert!(size_of::<Result<(i64, NonZeroU8), VarintError>>() == 16);
+
 /// Decodes a zigzag `i64` varint from `input[start..]`, returning `(value, byte_len)` in
-/// registers, or `(0, 0)` on EOF or overflow.
+/// registers, or a [`VarintError`] on EOF or overflow.
 ///
 /// Reads eight bytes as one word for 2–8-byte varints and falls back out of line for
-/// 9–10-byte varints or short tails. Out of line so multi-field decoders stay compact and
-/// keep their reader in registers (benchmarked: ~25–35% faster on metadata `open_all`).
-/// Callers handle single-byte varints (`byte < 0x80`) inline before calling here.
+/// 9–10-byte varints, single-byte varints, or short tails. Out of line so multi-field
+/// decoders stay compact and keep their reader in registers (benchmarked: ~25–35% faster
+/// on metadata `open_all`). Callers handle single-byte varints (`byte < 0x80`) inline
+/// before calling here.
 #[inline(never)]
-pub(crate) fn decode_zigzag_i64(input: &[u8], start: usize) -> (i64, u8) {
+pub(crate) fn decode_zigzag_i64(
+    input: &[u8],
+    start: usize,
+) -> Result<(i64, NonZeroU8), VarintError> {
     let Some(rest) = input.get(start..) else {
-        return (0, 0);
+        return Err(VarintError::UnexpectedEof);
     };
     if let Some(&bytes) = rest.first_chunk::<8>() {
         let word = u64::from_le_bytes(bytes);
-        if word & 0x80 == 0 {
-            return ((word & 0x7F).zigzag_decode(), 1);
-        }
-        if let Some((raw, len)) = decode_u64_word(word) {
-            return (raw.zigzag_decode(), len);
+        if word & 0x80 != 0
+            && let Some((raw, len)) = decode_u64_word(word)
+        {
+            return Ok((raw.zigzag_decode(), len));
         }
     }
     decode_zigzag_i64_tail(rest)
@@ -194,11 +202,14 @@ pub(crate) fn decode_zigzag_i64(input: &[u8], start: usize) -> (i64, u8) {
 /// spans 9 or 10 bytes. Kept out of line so [`decode_zigzag_i64`] stays leaf/stackless.
 #[cold]
 #[inline(never)]
-fn decode_zigzag_i64_tail(rest: &[u8]) -> (i64, u8) {
-    match read_uleb128_byte_loop::<u64>(rest, 0) {
-        Ok((raw, length)) => (raw.zigzag_decode(), length),
-        Err(_) => (0, 0),
-    }
+fn decode_zigzag_i64_tail(rest: &[u8]) -> Result<(i64, NonZeroU8), VarintError> {
+    let (raw, length) = read_uleb128_byte_loop::<u64>(rest, 0)?;
+    // `read_uleb128_byte_loop` always consumes at least one byte on `Ok`.
+    let Some(length) = NonZeroU8::new(length) else {
+        debug_assert!(false, "decoded varint had zero length");
+        return Err(VarintError::UnexpectedEof);
+    };
+    Ok((raw.zigzag_decode(), length))
 }
 
 /// Where the varint starting at `start` in `input` ends: after its first byte, from
@@ -252,6 +263,7 @@ mod tests {
     use super::test_support::{write_uleb128, write_zigzag};
     use super::{Uleb128, VarintError, decode_zigzag_i64, read_uleb128, varint_end};
     use proptest::prelude::*;
+    use std::num::NonZeroU8;
 
     #[test]
     fn reads_every_length_at_an_offset() {
@@ -391,10 +403,10 @@ mod tests {
 
             let mut zigzag = Vec::new();
             write_zigzag(&mut zigzag, signed);
-            let zlen = u8::try_from(zigzag.len()).unwrap();
+            let zlen = NonZeroU8::new(u8::try_from(zigzag.len()).unwrap()).unwrap();
             let (raw, _) = read_uleb128::<u64>(&zigzag, 0).unwrap();
             prop_assert_eq!(raw.zigzag_decode(), signed);
-            prop_assert_eq!(decode_zigzag_i64(&zigzag, 0), (signed, zlen));
+            prop_assert_eq!(decode_zigzag_i64(&zigzag, 0), Ok((signed, zlen)));
 
             // Padded with >=8 trailing bytes so the 8-byte word fast path runs.
             let mut padded_u = bytes.clone();
@@ -403,7 +415,7 @@ mod tests {
 
             let mut padded_z = zigzag;
             padded_z.extend_from_slice(&[0xFF; 8]);
-            prop_assert_eq!(decode_zigzag_i64(&padded_z, 0), (signed, zlen));
+            prop_assert_eq!(decode_zigzag_i64(&padded_z, 0), Ok((signed, zlen)));
         }
     }
 
@@ -426,22 +438,31 @@ mod tests {
         ] {
             let mut tight = Vec::new();
             write_zigzag(&mut tight, value);
-            let len = u8::try_from(tight.len()).unwrap();
-            assert_eq!(decode_zigzag_i64(&tight, 0), (value, len));
+            let len = NonZeroU8::new(u8::try_from(tight.len()).unwrap()).unwrap();
+            assert_eq!(decode_zigzag_i64(&tight, 0), Ok((value, len)));
 
             let mut padded = vec![0xAA];
             padded.extend_from_slice(&tight);
             padded.extend_from_slice(&[0xFF; 8]);
-            assert_eq!(decode_zigzag_i64(&padded, 1), (value, len));
+            assert_eq!(decode_zigzag_i64(&padded, 1), Ok((value, len)));
         }
 
-        // Empty, out-of-range, truncated, and overflowing inputs return `(0, 0)`.
-        assert_eq!(decode_zigzag_i64(&[], 0), (0, 0));
-        assert_eq!(decode_zigzag_i64(&[0x00], 1), (0, 0));
-        assert_eq!(decode_zigzag_i64(&[0x80], 0), (0, 0));
-        assert_eq!(decode_zigzag_i64(&[0x80; 9], 0), (0, 0));
+        // Empty, out-of-range, truncated, and overflowing inputs return typed errors.
+        assert_eq!(decode_zigzag_i64(&[], 0), Err(VarintError::UnexpectedEof));
+        assert_eq!(
+            decode_zigzag_i64(&[0x00], 1),
+            Err(VarintError::UnexpectedEof)
+        );
+        assert_eq!(
+            decode_zigzag_i64(&[0x80], 0),
+            Err(VarintError::UnexpectedEof)
+        );
+        assert_eq!(
+            decode_zigzag_i64(&[0x80; 9], 0),
+            Err(VarintError::UnexpectedEof)
+        );
         let mut overflow = vec![0xFF; 9];
         overflow.push(0x02);
-        assert_eq!(decode_zigzag_i64(&overflow, 0), (0, 0));
+        assert_eq!(decode_zigzag_i64(&overflow, 0), Err(VarintError::Overflow));
     }
 }

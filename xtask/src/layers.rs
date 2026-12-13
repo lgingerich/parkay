@@ -114,7 +114,13 @@ const RULES: &[Rule] = &[
     Rule {
         unit: "metadata",
         isolate_children: false,
-        allow: &[&["types::**", "limits::**", "errors::**", "thrift::**"]],
+        allow: &[&[
+            "types::**",
+            "limits::**",
+            "errors::**",
+            "primitives::**",
+            "thrift::**",
+        ]],
         gated: &["simdutf8"],
     },
     Rule {
@@ -141,6 +147,7 @@ const RULES: &[Rule] = &[
             "types::**",
             "limits::**",
             "errors::**",
+            "primitives::**",
             "thrift::**",
             "metadata::*",
         ]],
