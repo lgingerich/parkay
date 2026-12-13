@@ -12,7 +12,7 @@ use super::page::StepTarget;
 use super::reader::{COMPACT_BITMAP_BYTES, CompactScratch};
 use super::selection::RowSelection;
 use crate::errors::ReadError;
-use crate::primitives::compact_bits;
+use crate::primitives::{Bits, BitsMut, compact_bits};
 
 /// Leaf-slot budget for one repeated step: either capped by the variable-width per-step
 /// bound (hitting it continues looping), or bounded by a real caller buffer (hitting it
@@ -291,13 +291,19 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             }
             BatchValues::Bitmap { values } => {
                 compact_bits(
-                    &compact.values,
-                    0,
-                    mask,
-                    mask_offset,
+                    Bits {
+                        bytes: &compact.values,
+                        bit_offset: 0,
+                    },
+                    Bits {
+                        bytes: mask,
+                        bit_offset: mask_offset as usize,
+                    },
+                    BitsMut {
+                        bytes: values,
+                        bit_offset: bit_offset as usize,
+                    },
                     staged_rows,
-                    values,
-                    bit_offset,
                 )
                 .0
             }

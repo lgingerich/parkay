@@ -12,7 +12,7 @@ use super::block::{
     write_trailing_offset,
 };
 use crate::errors::{PageReadError, RleError};
-use crate::primitives::{BitCursor, fill_bits};
+use crate::primitives::{BitCursor, BitsMut, fill_bits};
 
 /// A level decoder and the levels it reads.
 #[derive(Debug, Clone, Copy)]
@@ -239,8 +239,10 @@ impl AncestorOutput<'_> {
                 match cursor {
                     Some(cursor) => cursor.push_repeated(self.buffer, valid, run.count),
                     None => fill_bits(
-                        self.buffer,
-                        self.state.slot_count as usize,
+                        BitsMut {
+                            bytes: self.buffer,
+                            bit_offset: self.state.slot_count as usize,
+                        },
                         run.count,
                         valid,
                     ),
@@ -362,7 +364,7 @@ impl ValidityCursors {
     fn new(leaf_validity: Option<&LeafValidity<'_>>, buffers: &[AncestorOutput<'_>]) -> Self {
         let leaf = leaf_validity
             .map(|leaf_buf| BitCursor::new(leaf_buf.bitmap, leaf_buf.bit_offset as usize));
-        let mut ancestors = [BitCursor::default(); INLINE_ANCESTOR_CURSORS];
+        let mut ancestors = [const { BitCursor::EMPTY }; INLINE_ANCESTOR_CURSORS];
         let mut ancestor_indices = [0_usize; INLINE_ANCESTOR_CURSORS];
         let mut ancestor_count = 0_usize;
         for (buffer_index, buffer) in buffers.iter().enumerate() {
@@ -460,8 +462,10 @@ impl ValidityCursors {
         if let (Some(leaf_buf), Some(cursor)) = (leaf_validity.as_mut(), self.leaf) {
             cursor.finish(leaf_buf.bitmap);
         }
-        for (cursor, &buffer_index) in self.ancestors[..self.ancestor_count]
-            .iter()
+        for (cursor, &buffer_index) in self
+            .ancestors
+            .into_iter()
+            .take(self.ancestor_count)
             .zip(&self.ancestor_indices[..self.ancestor_count])
         {
             cursor.finish(buffers[buffer_index].buffer);

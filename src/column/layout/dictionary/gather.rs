@@ -1,0 +1,562 @@
+//! Fixed-width, narrow-code, and `BYTE_ARRAY` dictionary gather/fill/spread kernels.
+
+use super::INDEX_BLOCK_LEN;
+use super::buffer::SHORT_DICT_SLOT_SIZE;
+use crate::column::layout::blocks::{DENSE_BLOCK_SIZE, ensure_dense_staging};
+use crate::column::layout::byte_array::{ByteArrayOutput, byte_array_output_value_count};
+use crate::primitives::{
+    BitMaskSlice, copy_bytes_slack, for_each_set_run, spread_mapped, spread_values,
+};
+
+/// What decoded dictionary indices are written out as: the fixed-width values they index
+/// (of any width), or the indices themselves as narrow unsigned codes (`1 | 2 | 4` bytes).
+pub(super) trait DenseEmit {
+    /// Bytes each row takes in the output. A constant for every emitter but
+    /// [`FixedGatherWidth`].
+    fn width(&self) -> usize;
+    fn emit_repeated(&self, value: u32, dst: &mut [u8]);
+    fn emit_values(&self, indices: &[u32], dst: &mut [u8]);
+    /// Spreads `indices` (length = valid count in `row_count`, at most
+    /// [`INDEX_BLOCK_LEN`]) into `dst` according to `validity`, staging in
+    /// `dense_staging` where that avoids gathering dictionary values for null rows.
+    fn spread_indices(
+        &self,
+        indices: &[u32],
+        validity: &[u8],
+        bit_offset: usize,
+        dst: &mut [u8],
+        row_count: usize,
+        dense_staging: &mut Vec<u8>,
+    );
+}
+
+/// Emits the `W`-byte values of a power-of-two fixed-width dictionary.
+pub(super) struct FixedGather<'a, const W: usize>(pub(super) &'a [u8]);
+
+impl<const W: usize> DenseEmit for FixedGather<'_, W> {
+    fn width(&self) -> usize {
+        W
+    }
+    fn emit_repeated(&self, value: u32, dst: &mut [u8]) {
+        fill_fixed::<W>(self.0, value, dst);
+    }
+    fn emit_values(&self, indices: &[u32], dst: &mut [u8]) {
+        gather_fixed::<W>(self.0, indices, dst);
+    }
+    fn spread_indices(
+        &self,
+        indices: &[u32],
+        validity: &[u8],
+        bit_offset: usize,
+        dst: &mut [u8],
+        row_count: usize,
+        dense_staging: &mut Vec<u8>,
+    ) {
+        const { assert!(INDEX_BLOCK_LEN * W <= DENSE_BLOCK_SIZE) };
+        let dense = &mut ensure_dense_staging(dense_staging, DENSE_BLOCK_SIZE)[..indices.len() * W];
+        gather_fixed::<W>(self.0, indices, dense);
+        debug_assert_eq!(dst.len(), row_count * W);
+        let window = BitMaskSlice {
+            bytes: validity,
+            bit_offset,
+            // A step's rows are a `u32`, and its indices no more.
+            ones_count: u32::try_from(indices.len()).unwrap_or(u32::MAX),
+        };
+        spread_values::<W>(dense, window, dst);
+    }
+}
+
+/// Emits the values of a power-of-two fixed-width dictionary whose width is known only at
+/// run time.
+pub(super) struct FixedGatherWidth<'a> {
+    dictionary: &'a [u8],
+    width: usize,
+    mask: usize,
+}
+
+impl<'a> FixedGatherWidth<'a> {
+    /// Builds a run-time-width gather emitter, validating the power-of-two dictionary
+    /// entry count once so per-run / per-block gather kernels avoid `%` and `/`.
+    ///
+    /// An empty dictionary (permitted when every row in the page is null) gets `mask = 0`;
+    /// the RLE decoder rejects any index lookup against `dict_len = 0` before emitting.
+    pub(super) fn new(dictionary: &'a [u8], width: usize) -> Self {
+        assert_ne!(width, 0);
+        let mask = if dictionary.is_empty() {
+            0
+        } else {
+            power_of_two_entry_count(dictionary, width) - 1
+        };
+        Self {
+            dictionary,
+            width,
+            mask,
+        }
+    }
+}
+
+impl DenseEmit for FixedGatherWidth<'_> {
+    fn width(&self) -> usize {
+        self.width
+    }
+    fn emit_repeated(&self, value: u32, dst: &mut [u8]) {
+        fill_fixed_width(self.dictionary, self.width, self.mask, value, dst);
+    }
+    fn emit_values(&self, indices: &[u32], dst: &mut [u8]) {
+        gather_fixed_width(self.dictionary, self.width, self.mask, indices, dst);
+    }
+    fn spread_indices(
+        &self,
+        indices: &[u32],
+        validity: &[u8],
+        bit_offset: usize,
+        dst: &mut [u8],
+        row_count: usize,
+        _dense_staging: &mut Vec<u8>,
+    ) {
+        spread_gather_fixed_width(self, indices, validity, bit_offset, dst, row_count);
+    }
+}
+
+/// Emits the indices themselves as `W`-byte unsigned codes.
+pub(super) struct Codes<const W: usize>;
+
+impl<const W: usize> DenseEmit for Codes<W> {
+    fn width(&self) -> usize {
+        W
+    }
+    fn emit_repeated(&self, value: u32, dst: &mut [u8]) {
+        fill_codes::<W>(value, dst);
+    }
+    fn emit_values(&self, indices: &[u32], dst: &mut [u8]) {
+        write_codes::<W>(indices, dst);
+    }
+    fn spread_indices(
+        &self,
+        indices: &[u32],
+        validity: &[u8],
+        bit_offset: usize,
+        dst: &mut [u8],
+        row_count: usize,
+        _dense_staging: &mut Vec<u8>,
+    ) {
+        spread_codes::<W>(indices, validity, bit_offset, dst, row_count);
+    }
+}
+
+/// Gathers `indices.len()` fixed-width `W`-byte values from a power-of-two `dict` buffer
+/// into `dst`.
+///
+/// Callers must have already validated every index `< dict_len <= dict.len() / W`.
+///
+/// # Panics
+///
+/// Panics if `dict` does not hold a power-of-two number of `W`-byte entries or if
+/// `dst.len() != indices.len() * W`.
+fn gather_fixed<const W: usize>(dict: &[u8], indices: &[u32], dst: &mut [u8]) {
+    let (dict_vals, dict_rem) = dict.as_chunks::<W>();
+    assert_eq!(dict_rem.len(), 0);
+    assert!(dict_vals.len().is_power_of_two());
+    assert_eq!(dst.len(), indices.len() * W);
+
+    let mask = dict_vals.len() - 1;
+    let (dst_vals, _) = dst.as_chunks_mut::<W>();
+    let (idx_chunks, idx_tail) = indices.as_chunks::<8>();
+    let (dst_chunks, dst_tail) = dst_vals.as_chunks_mut::<8>();
+
+    for (idxs, out) in idx_chunks.iter().zip(dst_chunks.iter_mut()) {
+        *out = std::array::from_fn(|lane| dict_vals[(idxs[lane] as usize) & mask]);
+    }
+    for (&idx, out) in idx_tail.iter().zip(dst_tail.iter_mut()) {
+        *out = dict_vals[(idx as usize) & mask];
+    }
+}
+
+/// Fills `dst` with copies of the single `W`-byte dictionary entry at `index`.
+///
+/// # Panics
+///
+/// Panics if `dict` does not hold a power-of-two number of `W`-byte entries or if
+/// `dst.len()` is not a multiple of `W`.
+fn fill_fixed<const W: usize>(dict: &[u8], index: u32, dst: &mut [u8]) {
+    let (dict_vals, dict_rem) = dict.as_chunks::<W>();
+    assert_eq!(dict_rem.len(), 0);
+    assert!(dict_vals.len().is_power_of_two());
+    let (dst_vals, dst_rem) = dst.as_chunks_mut::<W>();
+    assert_eq!(dst_rem.len(), 0);
+
+    let value = dict_vals[(index as usize) & (dict_vals.len() - 1)];
+    dst_vals.fill(value);
+}
+
+/// The number of `width`-byte entries in `dict`, checked to be a power of two.
+pub(super) fn power_of_two_entry_count(dict: &[u8], width: usize) -> usize {
+    assert_ne!(width, 0);
+    assert!(dict.len().is_multiple_of(width));
+    let entry_count = dict.len() / width;
+    assert!(entry_count.is_power_of_two());
+    entry_count
+}
+
+/// Copies the `width`-byte entries of `dict` at `indices`, masked by `mask`, into `dst`.
+///
+/// An entry of at most 32 bytes is copied as a fixed 32-byte block where both sides have
+/// room, as short strings are: the bytes past the entry land on rows written next, and a
+/// copy of a length known only at run time would otherwise be a `memcpy` call per row.
+#[inline]
+fn gather_entries(dict: &[u8], width: usize, mask: usize, indices: &[u32], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), indices.len() * width);
+    for (row, &index) in indices.iter().enumerate() {
+        let start = (index as usize & mask) * width;
+        copy_bytes_slack(dict, start, dst, row * width, width);
+    }
+}
+
+/// Gathers the `width`-byte entries of a power-of-two `dict` (pre-validated `mask =
+/// entry_count - 1`) at validated `indices` into `dst`: the counterpart of
+/// [`gather_fixed`] for a width known only at run time.
+///
+/// # Panics
+///
+/// Panics if `dst.len() != indices.len() * width`.
+pub(super) fn gather_fixed_width(
+    dict: &[u8],
+    width: usize,
+    mask: usize,
+    indices: &[u32],
+    dst: &mut [u8],
+) {
+    debug_assert_ne!(width, 0);
+    debug_assert!(dict.is_empty() || (mask + 1).is_power_of_two());
+    debug_assert!(dict.is_empty() || dict.len() == (mask + 1) * width);
+    assert_eq!(dst.len(), indices.len() * width);
+    gather_entries(dict, width, mask, indices, dst);
+}
+
+/// Fills `dst` with repeated copies of `pattern` by exponential doubling (`copy_within`),
+/// so a fill is a few large copies however narrow `pattern` is.
+#[inline]
+fn fill_repeated_bytes(dst: &mut [u8], pattern: &[u8]) {
+    let len = pattern.len();
+    debug_assert_ne!(len, 0);
+    debug_assert!(dst.len().is_multiple_of(len));
+    if dst.is_empty() {
+        return;
+    }
+    dst[..len].copy_from_slice(pattern);
+    let mut filled = len;
+    // Bounded: `filled` at least doubles every pass, up to `dst.len()`.
+    while filled < dst.len() {
+        let count = filled.min(dst.len() - filled);
+        dst.copy_within(..count, filled);
+        filled += count;
+    }
+}
+
+/// Fills `dst` with copies of the `width`-byte entry of a power-of-two `dict`
+/// (pre-validated `mask = entry_count - 1`) at `index`: the counterpart of [`fill_fixed`]
+/// for a width known only at run time.
+pub(super) fn fill_fixed_width(dict: &[u8], width: usize, mask: usize, index: u32, dst: &mut [u8]) {
+    debug_assert_ne!(width, 0);
+    debug_assert!(dict.is_empty() || (mask + 1).is_power_of_two());
+    debug_assert!(dict.is_empty() || dict.len() == (mask + 1) * width);
+    debug_assert!(dst.len().is_multiple_of(width));
+    if dst.is_empty() {
+        return;
+    }
+    let start = (index as usize & mask) * width;
+    fill_repeated_bytes(dst, &dict[start..start + width]);
+}
+
+/// Gathers the `width`-byte entries of `gather`'s power-of-two dictionary at validated
+/// `indices` into the rows of `dst` whose bit in `validity` (from `bit_offset`) is `1`,
+/// one gather per run of valid rows. `dst` holds `row_count` rows, and `indices` one
+/// index per valid row. Null rows' bytes are unspecified.
+///
+/// Unlike [`spread_values`] after [`gather_fixed`], this needs no staging buffer for the
+/// dense values, whose size a run-time width does not bound.
+///
+/// # Panics
+///
+/// Panics if `dst.len() != row_count * gather.width` or if `validity` is shorter than the
+/// rows.
+pub(super) fn spread_gather_fixed_width(
+    gather: &FixedGatherWidth<'_>,
+    indices: &[u32],
+    validity: &[u8],
+    bit_offset: usize,
+    dst: &mut [u8],
+    row_count: usize,
+) {
+    let width = gather.width;
+    debug_assert_ne!(width, 0);
+    debug_assert!(gather.dictionary.is_empty() || (gather.mask + 1).is_power_of_two());
+    debug_assert!(
+        gather.dictionary.is_empty() || gather.dictionary.len() == (gather.mask + 1) * width
+    );
+    assert_eq!(dst.len(), row_count * width);
+    assert!((bit_offset + row_count).div_ceil(8) <= validity.len());
+    let valid_count = for_each_set_run(validity, bit_offset, row_count, |dense, row, count| {
+        gather_entries(
+            gather.dictionary,
+            width,
+            gather.mask,
+            &indices[dense..dense + count],
+            &mut dst[row * width..(row + count) * width],
+        );
+    });
+    debug_assert_eq!(valid_count, indices.len());
+}
+
+/// The low `W` bytes (`1`, `2`, or `4`) of a validated dictionary index: its `W`-byte
+/// little-endian unsigned code.
+#[inline]
+fn code_bytes<const W: usize>(index: u32) -> [u8; W] {
+    const { assert!(W <= 4) };
+    let bytes = index.to_le_bytes();
+    std::array::from_fn(|lane| bytes[lane])
+}
+
+/// Writes validated `indices` (`< 256^W`) as `W`-byte little-endian unsigned codes into
+/// `dst`.
+///
+/// # Panics
+///
+/// Panics if `dst.len() != indices.len() * W`.
+pub(super) fn write_codes<const W: usize>(indices: &[u32], dst: &mut [u8]) {
+    assert_eq!(dst.len(), indices.len() * W);
+    let (dst_chunks, _) = dst.as_chunks_mut::<W>();
+    for (&index, out) in indices.iter().zip(dst_chunks.iter_mut()) {
+        *out = code_bytes(index);
+    }
+}
+
+/// Fused `W`-byte code write + spread into `row_count` rows of `dst` according to
+/// `validity`.
+///
+/// # Panics
+///
+/// Panics if slice lengths do not match `row_count`, `indices.len()`, and `bit_offset`.
+pub(super) fn spread_codes<const W: usize>(
+    indices: &[u32],
+    validity: &[u8],
+    bit_offset: usize,
+    dst: &mut [u8],
+    row_count: usize,
+) {
+    spread_mapped::<W, u32, _>(
+        indices,
+        validity,
+        bit_offset,
+        dst,
+        row_count,
+        code_bytes::<W>,
+    );
+}
+
+/// Fills `dst` with `W`-byte little-endian unsigned codes equal to `value`.
+///
+/// # Panics
+///
+/// Panics if `dst.len()` is not a multiple of `W`.
+pub(super) fn fill_codes<const W: usize>(value: u32, dst: &mut [u8]) {
+    let (dst_chunks, rem) = dst.as_chunks_mut::<W>();
+    assert_eq!(rem.len(), 0);
+    dst_chunks.fill(code_bytes(value));
+}
+
+/// Outcome of gathering `BYTE_ARRAY` values from a dictionary into a [`ByteArrayOutput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ByteArrayGatherResult {
+    /// Number of values successfully written into `output.values` and `output.offsets`.
+    pub(super) count: u32,
+    /// Number of value bytes written into `output.values`.
+    pub(super) dst_written: u32,
+    /// If `output.values` lacked room for the next string, its byte length; otherwise `None`.
+    pub(super) next_value_size: Option<u32>,
+}
+
+/// Gathers `BYTE_ARRAY` strings for validated `indices` from a power-of-two `dict_entries`
+/// table (`[start, len]` pairs) and 32-byte-padded `dict_values` into `output`.
+///
+/// Stops before the first value whose bytes do not fit in `output.values`, reporting its
+/// length in [`ByteArrayGatherResult::next_value_size`].
+///
+/// Callers must validate `output` via `byte_array_output_value_count`, pass a non-empty
+/// power-of-two `dict_entries`, and size `output.offsets` to `indices.len() * 4`.
+#[must_use]
+#[inline(never)]
+pub(super) fn gather_byte_arrays(
+    dict_values: &[u8],
+    dict_entries: &[[u32; 2]],
+    indices: &[u32],
+    output: ByteArrayOutput<'_>,
+) -> ByteArrayGatherResult {
+    debug_assert!(dict_entries.len().is_power_of_two());
+    debug_assert_eq!(byte_array_output_value_count(&output), indices.len());
+    let Some(mask) = dict_entries.len().checked_sub(1) else {
+        return ByteArrayGatherResult {
+            count: 0,
+            dst_written: 0,
+            next_value_size: None,
+        };
+    };
+
+    let ByteArrayOutput {
+        values: dst_values,
+        offsets: dst_offsets,
+        base_offset,
+    } = output;
+    let row_count = indices.len();
+    let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
+    let mut dst_pos = 0_usize;
+    let mut cur_offset = base_offset;
+
+    for (i, (&idx, off_slot)) in indices.iter().zip(offset_chunks.iter_mut()).enumerate() {
+        let [start_u32, len_u32] = dict_entries[(idx as usize) & mask];
+        let len = len_u32 as usize;
+        if len > dst_values.len() - dst_pos {
+            return ByteArrayGatherResult {
+                count: i as u32,
+                dst_written: dst_pos as u32,
+                next_value_size: Some(len_u32),
+            };
+        }
+        copy_bytes_slack(dict_values, start_u32 as usize, dst_values, dst_pos, len);
+        dst_pos += len;
+        cur_offset += len_u32;
+        *off_slot = cur_offset.to_le_bytes();
+    }
+
+    ByteArrayGatherResult {
+        count: row_count as u32,
+        dst_written: dst_pos as u32,
+        next_value_size: None,
+    }
+}
+
+/// Repeats the single `entry` byte slice once per offset slot in `output`, filling
+/// `output.values` by exponential doubling (`copy_within`, matching [`fill_fixed_width`])
+/// and `output.offsets` in 8-lane blocks, stopping cleanly if `output.values` fills up.
+///
+/// Callers must validate `output` via `byte_array_output_value_count`.
+#[must_use]
+#[inline(never)]
+pub(super) fn fill_repeated_byte_array(
+    entry: &[u8],
+    output: ByteArrayOutput<'_>,
+) -> ByteArrayGatherResult {
+    debug_assert_eq!(
+        byte_array_output_value_count(&output),
+        output.offsets.len() / 4
+    );
+    let count = output.offsets.len() / 4;
+
+    let ByteArrayOutput {
+        values: dst_values,
+        offsets: dst_offsets,
+        base_offset,
+    } = output;
+    let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
+    let len = entry.len();
+    let len_u32 = u32::try_from(len).unwrap_or(u32::MAX);
+    if len == 0 {
+        offset_chunks.fill(base_offset.to_le_bytes());
+        return ByteArrayGatherResult {
+            count: count as u32,
+            dst_written: 0,
+            next_value_size: None,
+        };
+    }
+
+    let fit = (dst_values.len() / len).min(count);
+    let total_bytes = fit * len;
+    if fit > 0 {
+        fill_repeated_bytes(&mut dst_values[..total_bytes], entry);
+
+        let mut cur = base_offset;
+        let (groups, tail) = offset_chunks[..fit].as_chunks_mut::<8>();
+        for group in groups {
+            *group = std::array::from_fn(|lane| {
+                let n = u32::try_from(lane + 1).unwrap_or(0);
+                (cur + n * len_u32).to_le_bytes()
+            });
+            cur += 8 * len_u32;
+        }
+        for off_slot in tail {
+            cur += len_u32;
+            *off_slot = cur.to_le_bytes();
+        }
+    }
+
+    ByteArrayGatherResult {
+        count: fit as u32,
+        dst_written: total_bytes as u32,
+        next_value_size: (fit < count).then_some(len_u32),
+    }
+}
+
+/// Gathers `BYTE_ARRAY` strings for validated `indices` from power-of-two fixed 32-byte
+/// slots (`short_slots`) and lengths (`short_lens`, each `<= 32`) into `output`,
+/// eliminating the `[start, len]` indirection and per-entry length branch of
+/// [`gather_byte_arrays`].
+///
+/// Callers must validate `output` via `byte_array_output_value_count`, pass matching
+/// non-empty power-of-two `short_slots` and `short_lens`, and size `output.offsets` to
+/// `indices.len() * 4`.
+#[must_use]
+#[inline(never)]
+pub(super) fn gather_byte_arrays_short_slots(
+    short_slots: &[[u8; SHORT_DICT_SLOT_SIZE]],
+    short_lens: &[u8],
+    indices: &[u32],
+    output: ByteArrayOutput<'_>,
+) -> ByteArrayGatherResult {
+    debug_assert!(short_slots.len().is_power_of_two());
+    debug_assert_eq!(short_slots.len(), short_lens.len());
+    debug_assert_eq!(byte_array_output_value_count(&output), indices.len());
+    let Some(mask) = short_slots.len().min(short_lens.len()).checked_sub(1) else {
+        return ByteArrayGatherResult {
+            count: 0,
+            dst_written: 0,
+            next_value_size: None,
+        };
+    };
+
+    let ByteArrayOutput {
+        values: dst_values,
+        offsets: dst_offsets,
+        base_offset,
+    } = output;
+    let row_count = indices.len();
+    let (offset_chunks, _) = dst_offsets.as_chunks_mut::<4>();
+    let mut dst_pos = 0_usize;
+    let mut cur_offset = base_offset;
+
+    for (i, (&idx, off_slot)) in indices.iter().zip(offset_chunks.iter_mut()).enumerate() {
+        let slot_idx = (idx as usize) & mask;
+        let len_u8 = short_lens[slot_idx];
+        let len = usize::from(len_u8);
+        if let Some(dst_slot) = dst_values.get_mut(dst_pos..dst_pos + SHORT_DICT_SLOT_SIZE) {
+            dst_slot.copy_from_slice(&short_slots[slot_idx]);
+        } else {
+            if len > dst_values.len() - dst_pos {
+                return ByteArrayGatherResult {
+                    count: i as u32,
+                    dst_written: dst_pos as u32,
+                    next_value_size: Some(u32::from(len_u8)),
+                };
+            }
+            dst_values[dst_pos..dst_pos + len].copy_from_slice(&short_slots[slot_idx][..len]);
+        }
+        dst_pos += len;
+        cur_offset += u32::from(len_u8);
+        *off_slot = cur_offset.to_le_bytes();
+    }
+
+    ByteArrayGatherResult {
+        count: row_count as u32,
+        dst_written: dst_pos as u32,
+        next_value_size: None,
+    }
+}

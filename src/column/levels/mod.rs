@@ -433,10 +433,24 @@ impl PageLevels {
         slot_count: u32,
     ) {
         if let Some(validity) = target.leaf.as_deref_mut() {
-            fill_bits(validity, bit_offset, slot_count, true);
+            fill_bits(
+                BitsMut {
+                    bytes: validity,
+                    bit_offset,
+                },
+                slot_count,
+                true,
+            );
         }
         for ancestor in &mut *target.ancestors {
-            fill_bits(ancestor.buffer, bit_offset, slot_count, true);
+            fill_bits(
+                BitsMut {
+                    bytes: ancestor.buffer,
+                    bit_offset,
+                },
+                slot_count,
+                true,
+            );
         }
     }
 
@@ -460,11 +474,25 @@ impl PageLevels {
             }
             Self::AllNull { level } => {
                 if let Some(validity) = target.leaf.as_deref_mut() {
-                    fill_bits(validity, bit_offset, entry_count, false);
+                    fill_bits(
+                        BitsMut {
+                            bytes: validity,
+                            bit_offset,
+                        },
+                        entry_count,
+                        false,
+                    );
                 }
                 for ancestor in &mut *target.ancestors {
                     let is_valid = *level >= ancestor.validity_threshold();
-                    fill_bits(ancestor.buffer, bit_offset, entry_count, is_valid);
+                    fill_bits(
+                        BitsMut {
+                            bytes: ancestor.buffer,
+                            bit_offset,
+                        },
+                        entry_count,
+                        is_valid,
+                    );
                     if !is_valid {
                         ancestor.state.null_count += entry_count;
                     }
@@ -766,7 +794,7 @@ fn decode_nested<'a>(
         decoder.walk(levels, entry_count, &mut leaf)?;
     } else {
         let inline_count = ancestors.len().min(INLINE_ANCESTOR_CURSORS);
-        let mut cursors = [BitCursor::default(); INLINE_ANCESTOR_CURSORS];
+        let mut cursors = [const { BitCursor::EMPTY }; INLINE_ANCESTOR_CURSORS];
         for (cursor, ancestor) in cursors[..inline_count].iter_mut().zip(ancestors.iter()) {
             *cursor = BitCursor::new(ancestor.buffer, bit_offset);
         }
@@ -778,7 +806,11 @@ fn decode_nested<'a>(
         };
         decoder.walk(levels, entry_count, &mut sink)?;
         leaf = sink.leaf;
-        for (cursor, ancestor) in cursors[..inline_count].iter().zip(ancestors.iter_mut()) {
+        for (cursor, ancestor) in cursors
+            .into_iter()
+            .take(inline_count)
+            .zip(ancestors.iter_mut())
+        {
             cursor.finish(ancestor.buffer);
         }
     }
@@ -836,7 +868,14 @@ fn apply_run_to_ancestors(
             }
             for ancestor in overflow {
                 let is_valid = value >= ancestor.validity_threshold();
-                fill_bits(ancestor.buffer, bit_offset, count, is_valid);
+                fill_bits(
+                    BitsMut {
+                        bytes: ancestor.buffer,
+                        bit_offset,
+                    },
+                    count,
+                    is_valid,
+                );
                 if !is_valid {
                     ancestor.state.null_count += count;
                 }

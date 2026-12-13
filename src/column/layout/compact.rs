@@ -3,7 +3,7 @@
 //! Each kernel compacts rows selected by an LSB-first bitmask (`1` = keep, `0` = drop)
 //! from a dense staging block into the caller's Arrow-layout output buffers.
 
-use crate::primitives::{BITS_AT_WINDOW, bits_at, compact_bits, copy_bytes_slack};
+use crate::primitives::{BITS_AT_WINDOW, Bits, BitsMut, bits_at, compact_bits, copy_bytes_slack};
 
 /// Reads the `index`-th 32-bit little-endian unsigned offset from `offsets`.
 #[inline]
@@ -212,13 +212,19 @@ pub(in crate::column) fn compact_validity(
     dst_offset: u32,
 ) -> (u32, u32) {
     let (written, valid) = compact_bits(
-        src,
-        src_offset,
-        mask,
-        mask_offset,
+        Bits {
+            bytes: src,
+            bit_offset: src_offset as usize,
+        },
+        Bits {
+            bytes: mask,
+            bit_offset: mask_offset as usize,
+        },
+        BitsMut {
+            bytes: dst,
+            bit_offset: dst_offset as usize,
+        },
         row_count,
-        dst,
-        dst_offset,
     );
     (written, written - valid)
 }

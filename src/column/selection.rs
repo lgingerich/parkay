@@ -6,8 +6,8 @@
 
 use crate::errors::ReadError;
 use crate::primitives::{
-    SelectionStats, and_bits_in_place, any_bit_set, count_ones_bits, fill_bits_preserving,
-    next_bit_run, selection_stats,
+    Bits, BitsMut, SelectionStats, and_bits_in_place, any_bit_set, count_ones_bits,
+    fill_bits_preserving, next_bit_run, selection_stats,
 };
 
 /// Average selected run length (`selected_count / run_count`) below which fragmented
@@ -218,7 +218,14 @@ impl<'a> RowSelectionMut<'a> {
     /// (`selected = false`), preserving any bits outside
     /// `[bit_offset, bit_offset + row_count)`.
     pub fn fill(&mut self, selected: bool) {
-        fill_bits_preserving(self.bytes, self.bit_offset, self.row_count, selected);
+        fill_bits_preserving(
+            BitsMut {
+                bytes: self.bytes,
+                bit_offset: self.bit_offset as usize,
+            },
+            self.row_count,
+            selected,
+        );
     }
 
     /// Combines `other` into `self` with a bitwise AND over all `row_count` rows,
@@ -236,10 +243,14 @@ impl<'a> RowSelectionMut<'a> {
             });
         }
         and_bits_in_place(
-            self.bytes,
-            self.bit_offset,
-            other.bytes,
-            other.bit_offset,
+            BitsMut {
+                bytes: self.bytes,
+                bit_offset: self.bit_offset as usize,
+            },
+            Bits {
+                bytes: other.bytes,
+                bit_offset: other.bit_offset as usize,
+            },
             self.row_count,
         );
         Ok(())
@@ -266,14 +277,31 @@ impl<'a> RowSelectionMut<'a> {
     /// range.
     pub(super) fn fill_range(&mut self, offset: u32, count: u32, selected: bool) {
         debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
-        fill_bits_preserving(self.bytes, self.bit_offset + offset, count, selected);
+        fill_bits_preserving(
+            BitsMut {
+                bytes: self.bytes,
+                bit_offset: (self.bit_offset + offset) as usize,
+            },
+            count,
+            selected,
+        );
     }
 
     /// Bitwise-ANDs `rhs[rhs_offset..rhs_offset + count]` into `offset..offset + count`,
     /// preserving all bits outside that range.
     pub(super) fn and_range(&mut self, offset: u32, rhs: &[u8], rhs_offset: u32, count: u32) {
         debug_assert!(u64::from(offset) + u64::from(count) <= u64::from(self.row_count));
-        and_bits_in_place(self.bytes, self.bit_offset + offset, rhs, rhs_offset, count);
+        and_bits_in_place(
+            BitsMut {
+                bytes: self.bytes,
+                bit_offset: (self.bit_offset + offset) as usize,
+            },
+            Bits {
+                bytes: rhs,
+                bit_offset: rhs_offset as usize,
+            },
+            count,
+        );
     }
 }
 

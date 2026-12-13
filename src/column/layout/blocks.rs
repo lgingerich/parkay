@@ -151,7 +151,14 @@ where
     if window.ones_count == 0
         && let Ok(count) = u32::try_from(row_count)
     {
-        fill_bits(dst.bytes, dst.bit_offset, count, false);
+        fill_bits(
+            BitsMut {
+                bytes: &mut *dst.bytes,
+                bit_offset: dst.bit_offset,
+            },
+            count,
+            false,
+        );
         return Ok(());
     }
     if window.ones_count as usize == row_count {
@@ -186,12 +193,7 @@ where
             decode_dense(block_dst, valid_count)?;
         } else if valid_count == 0 {
             // `block_rows <= DENSE_BIT_BLOCK_SIZE * 8 == 2048`.
-            fill_bits(
-                block_dst.bytes,
-                block_dst.bit_offset,
-                u32::try_from(block_rows).unwrap_or(0),
-                false,
-            );
+            fill_bits(block_dst, u32::try_from(block_rows).unwrap_or(0), false);
         } else {
             let block_bits = BitsMut {
                 bytes: &mut block,

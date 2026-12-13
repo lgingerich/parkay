@@ -443,7 +443,7 @@ pub(crate) fn spread_bits(
     if valid_count == 0
         && let Ok(count) = u32::try_from(row_count)
     {
-        fill_bits(dst.bytes, dst.bit_offset, count, false);
+        fill_bits(dst, count, false);
         return;
     }
     if valid_count == row_count {

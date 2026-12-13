@@ -1,0 +1,534 @@
+//! Reusable reader-owned dictionary storage with explicit loaded-shape state.
+
+use super::gather::{
+    ByteArrayGatherResult, fill_repeated_byte_array, gather_byte_arrays,
+    gather_byte_arrays_short_slots,
+};
+use crate::column::layout::byte_array::{ByteArrayOutput, validate_utf8_dict_entries};
+use crate::column::layout::{check_values_read, truncated_byte_arrays};
+use crate::encoding::plain::next_plain_value;
+use crate::encoding::{ByteArrayTruncated, ValueWidth};
+use crate::errors::PageReadError;
+use crate::primitives::copy_bytes_slack;
+
+/// Trailing zero padding appended to `BYTE_ARRAY` dictionary value buffers so 32-byte
+/// fixed-block copies for short strings never read past the end of the buffer.
+pub(super) const DICT_VALUE_PAD: usize = 32;
+
+/// Fixed slot size (in bytes) for short-string dictionary entries.
+pub(super) const SHORT_DICT_SLOT_SIZE: usize = 32;
+
+/// Maximum dictionary entry count that builds fixed 32-byte short-string slots (caps
+/// slot storage at 2 MiB, where a dictionary would already be cache-miss bound).
+const SHORT_DICT_MAX_ENTRIES: usize = 65_536;
+
+/// Ensures `buf` is at least `len` elements long, only initializing any growth delta so
+/// reused dictionary buffers keep their high-water length without per-chunk full `memset`.
+#[inline]
+fn ensure_len<T: Clone>(buf: &mut Vec<T>, len: usize, fill: T) {
+    if buf.len() < len {
+        buf.resize(len, fill);
+    }
+}
+
+/// Power-of-two entry capacity for a committed non-zero `entry_count`.
+///
+/// `entry_count` is committed only after `checked_next_power_of_two` succeeded,
+/// so `next_power_of_two()` here cannot overflow.
+#[inline]
+const fn capacity_for_entry_count(entry_count: u32) -> usize {
+    debug_assert!(entry_count > 0);
+    (entry_count as usize).next_power_of_two()
+}
+
+/// Active shape and metadata of a [`DictionaryBuffer`].
+///
+/// Keeping these fields in one enum makes resetting on load or error a single assignment
+/// and lets shape-specific accessors assert the active dictionary kind rather than
+/// silently reading stale high-water backing vectors from a previous chunk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadedDictionary {
+    /// No dictionary is loaded (or a 0-entry dictionary was loaded).
+    #[default]
+    Empty,
+    /// A non-empty fixed-width dictionary is loaded in `values`.
+    Fixed {
+        /// Number of active entries.
+        entry_count: u32,
+    },
+    /// A non-empty `BYTE_ARRAY` dictionary is loaded in `values` and `entries` (and in
+    /// `short_slots` / `short_lens` when `has_short_slots` is true).
+    ByteArray {
+        /// Number of active entries.
+        entry_count: u32,
+        /// Active byte length in `values` (`bytes_written + DICT_VALUE_PAD`).
+        values_len: usize,
+        /// Whether `short_slots` and `short_lens` hold the current dictionary's entries
+        /// (true iff all entries are `<= SHORT_DICT_SLOT_SIZE` bytes and `entry_count <=
+        /// SHORT_DICT_MAX_ENTRIES`).
+        has_short_slots: bool,
+    },
+}
+
+/// Reusable reader-owned storage for the current chunk's decoded dictionary entries,
+/// for materialized reads.
+///
+/// Both fixed-width values and `BYTE_ARRAY` entry tables are padded up to a power-of-two
+/// entry count so gather kernels index via `index & (capacity - 1)` without per-element
+/// bounds checks after block-level validation.
+///
+/// Backing vectors keep their high-water length across chunks; only growth deltas and the
+/// small power-of-two/slack padding tails are zeroed on each load.
+#[derive(Debug, Default)]
+pub(in crate::column) struct DictionaryBuffer {
+    /// Active dictionary shape and metadata.
+    loaded: LoadedDictionary,
+    /// For fixed-width columns: power-of-two `entry_capacity * W` active bytes.
+    /// For `BYTE_ARRAY` columns: concatenated UTF-8/binary bytes plus `DICT_VALUE_PAD`
+    /// trailing zero bytes (active length `values_len`).
+    values: Vec<u8>,
+    /// For `BYTE_ARRAY` columns: power-of-two `[start, len]` pairs into `values`.
+    entries: Vec<[u32; 2]>,
+    /// Fixed 32-byte slots for short-string `BYTE_ARRAY` dictionaries (active when
+    /// `has_short_slots` is true). Gathering from them skips the `[start, len]`
+    /// indirection (measured at 19–29% of short-string dictionary reads;
+    /// `docs/perf/column-read.md`).
+    short_slots: Vec<[u8; SHORT_DICT_SLOT_SIZE]>,
+    /// Lengths matching `short_slots` (same active power-of-two length).
+    short_lens: Vec<u8>,
+}
+
+/// Maximum decoded byte capacity of a dictionary for a given `page_size_max`.
+///
+/// Allows up to 4× `page_size_max` plus 64 bytes of slack headroom, which covers
+/// power-of-two rounding on unconverted fixed-width dictionaries (< 2×),
+/// `FLBA(8) -> Decimal128` (< 4×), and `BYTE_ARRAY` entry tables (< 4× + 32 B pad),
+/// while capping worst-case `FLBA(1) -> Decimal256` amplification (64×) to 4×.
+pub(in crate::column) const fn dictionary_size_max(page_size_max: u32) -> u64 {
+    (page_size_max as u64).saturating_mul(4).saturating_add(64)
+}
+
+/// Validates `entry_count` and `value_size` for a non-empty fixed-width dictionary,
+/// returning `(entries_size, total_size)` in bytes where `total_size` is rounded up to a
+/// power-of-two entry count and bounded by `max_bytes` and `isize::MAX`.
+fn fixed_dictionary_sizes(
+    entry_count: u32,
+    value_size: u32,
+    max_bytes: u64,
+) -> Result<(usize, usize), PageReadError> {
+    let limit = max_bytes.min(isize::MAX as u64);
+    let Some(entry_capacity) = (entry_count as usize).checked_next_power_of_two() else {
+        return Err(PageReadError::DictionaryTooLarge {
+            size: u64::MAX,
+            limit,
+        });
+    };
+    let Some(total_size_u64) = u64::try_from(entry_capacity)
+        .ok()
+        .and_then(|cap| cap.checked_mul(u64::from(value_size)))
+    else {
+        return Err(PageReadError::DictionaryTooLarge {
+            size: u64::MAX,
+            limit,
+        });
+    };
+    if total_size_u64 > limit {
+        return Err(PageReadError::DictionaryTooLarge {
+            size: total_size_u64,
+            limit,
+        });
+    }
+    // `total_size_u64 <= limit <= isize::MAX as u64`, so both fit in `usize`.
+    let total_size = usize::try_from(total_size_u64).unwrap_or(usize::MAX);
+    let entries_size = entry_count as usize * value_size as usize;
+    Ok((entries_size, total_size))
+}
+
+impl DictionaryBuffer {
+    /// Resets the active dictionary state to empty while retaining backing allocations
+    /// for high-water reuse across chunks.
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.loaded = LoadedDictionary::Empty;
+    }
+
+    /// Number of entries in the currently loaded dictionary.
+    #[inline]
+    pub(in crate::column) const fn entry_count(&self) -> u32 {
+        match self.loaded {
+            LoadedDictionary::Empty => 0,
+            LoadedDictionary::Fixed { entry_count }
+            | LoadedDictionary::ByteArray { entry_count, .. } => entry_count,
+        }
+    }
+
+    /// Raw bytes of the loaded fixed-width dictionary (`entry_count * value_width` bytes).
+    #[inline]
+    pub(in crate::column) fn fixed_values(&self, value_width: ValueWidth) -> &[u8] {
+        match self.loaded {
+            LoadedDictionary::Empty => &[],
+            LoadedDictionary::Fixed { entry_count } => {
+                &self.values[..entry_count as usize * value_width.bytes_usize()]
+            }
+            LoadedDictionary::ByteArray { .. } => {
+                debug_assert!(false, "fixed_values called on a BYTE_ARRAY dictionary");
+                &[]
+            }
+        }
+    }
+
+    /// Power-of-two padded raw bytes of the loaded fixed-width dictionary
+    /// (`entry_capacity * value_width` bytes), or `&[]` when empty.
+    #[inline]
+    pub(super) fn fixed_padded_values(&self, value_width: ValueWidth) -> &[u8] {
+        match self.loaded {
+            LoadedDictionary::Empty => &[],
+            LoadedDictionary::Fixed { entry_count } => {
+                let active_size = capacity_for_entry_count(entry_count) * value_width.bytes_usize();
+                &self.values[..active_size]
+            }
+            LoadedDictionary::ByteArray { .. } => {
+                debug_assert!(
+                    false,
+                    "fixed_padded_values called on a BYTE_ARRAY dictionary"
+                );
+                &[]
+            }
+        }
+    }
+
+    /// Raw concatenated bytes and `[start, len]` entry table of the loaded `BYTE_ARRAY`
+    /// dictionary.
+    #[inline]
+    pub(in crate::column) fn byte_array_values(&self) -> (&[u8], &[[u32; 2]]) {
+        match self.loaded {
+            LoadedDictionary::Empty => (&[], &[]),
+            LoadedDictionary::ByteArray {
+                entry_count,
+                values_len,
+                ..
+            } => (
+                &self.values[..values_len],
+                &self.entries[..entry_count as usize],
+            ),
+            LoadedDictionary::Fixed { .. } => {
+                debug_assert!(
+                    false,
+                    "byte_array_values called on a fixed-width dictionary"
+                );
+                (&[], &[])
+            }
+        }
+    }
+
+    /// Reserves storage for `entry_count` fixed-width entries of `value_size` bytes each
+    /// (up to `max_bytes` including power-of-two padding), passes the active
+    /// `entry_count * value_size` byte slice to `decode`, and commits
+    /// [`LoadedDictionary::Fixed`] and the power-of-two tail padding only if `decode`
+    /// returns `Ok`.
+    ///
+    /// On any sizing failure or `decode` error, the dictionary remains
+    /// [`LoadedDictionary::Empty`].
+    pub(in crate::column) fn load_fixed<E>(
+        &mut self,
+        entry_count: u32,
+        value_size: u32,
+        max_bytes: u64,
+        decode: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<Result<(), E>, PageReadError> {
+        self.clear();
+        // A dictionary of no entries holds nothing, and no index can be looked up
+        // in it: padding it to one entry would allocate a whole value, which for a
+        // `FIXED_LEN_BYTE_ARRAY` the schema alone may make gigabytes wide.
+        if entry_count == 0 {
+            return Ok(decode(&mut []));
+        }
+        let (entries_size, total_size) =
+            fixed_dictionary_sizes(entry_count, value_size, max_bytes)?;
+        ensure_len(&mut self.values, total_size, 0);
+        if let Err(error) = decode(&mut self.values[..entries_size]) {
+            return Ok(Err(error));
+        }
+        self.values[entries_size..total_size].fill(0);
+        self.loaded = LoadedDictionary::Fixed { entry_count };
+        Ok(Ok(()))
+    }
+
+    /// Decodes `entry_count` PLAIN `BYTE_ARRAY` dictionary entries directly from `src`
+    /// into `self.values` and `self.entries`, validating UTF-8 when `validate_utf8` is
+    /// true, verifying no trailing bytes remain, and populating `short_slots` when every
+    /// entry fits.
+    pub(in crate::column) fn load_byte_arrays(
+        &mut self,
+        src: &[u8],
+        entry_count: u32,
+        validate_utf8: bool,
+        max_bytes: u64,
+    ) -> Result<(), PageReadError> {
+        self.clear();
+        if entry_count == 0 {
+            check_values_read(0, src, 0)?;
+            return Ok(());
+        }
+
+        let count = entry_count as usize;
+        let values_size = u32::try_from(src.len()).unwrap_or(u32::MAX);
+        // Each entry has a 4-byte length prefix; reject short input before allocating
+        // `self.entries`.
+        let Some(min_src_bytes) = count.checked_mul(4) else {
+            return Err(truncated_byte_arrays(entry_count, values_size));
+        };
+        if src.len() < min_src_bytes {
+            return Err(truncated_byte_arrays(entry_count, values_size));
+        }
+
+        let limit = max_bytes.min(isize::MAX as u64);
+        let Some(capacity) = count.checked_next_power_of_two() else {
+            return Err(PageReadError::DictionaryTooLarge {
+                size: u64::MAX,
+                limit,
+            });
+        };
+        let max_values_bytes = src.len() - min_src_bytes;
+        let entries_bytes = u64::try_from(capacity)
+            .ok()
+            .and_then(|cap| cap.checked_mul(size_of::<[u32; 2]>() as u64));
+        let values_bytes = u64::try_from(max_values_bytes)
+            .ok()
+            .and_then(|bytes| bytes.checked_add(DICT_VALUE_PAD as u64));
+        let total_bytes = entries_bytes
+            .zip(values_bytes)
+            .and_then(|(e, v)| e.checked_add(v));
+        match total_bytes {
+            Some(total) if total <= limit => {}
+            Some(total) => {
+                return Err(PageReadError::DictionaryTooLarge { size: total, limit });
+            }
+            None => {
+                return Err(PageReadError::DictionaryTooLarge {
+                    size: u64::MAX,
+                    limit,
+                });
+            }
+        }
+        // Each entry has a 4-byte length prefix, so the concatenated string bytes cannot
+        // exceed `src.len() - 4 * count`. Sizing once with `+ DICT_VALUE_PAD` avoids both
+        // the `4 * entry_count` over-allocation and a second resize for slack padding.
+        ensure_len(&mut self.values, max_values_bytes + DICT_VALUE_PAD, 0);
+        ensure_len(&mut self.entries, capacity, [0, 0]);
+        let mut src_pos = 0_usize;
+        let mut dst_pos = 0_usize;
+        let mut len_max = 0_u32;
+        for entry in &mut self.entries[..count] {
+            let (len_u32, data_start, data_end) = next_plain_value(src, src_pos)
+                .map_err(|ByteArrayTruncated| truncated_byte_arrays(entry_count, values_size))?;
+            let len = len_u32 as usize;
+            if len > max_values_bytes - dst_pos {
+                // More string bytes than `src.len() - 4 * count` means the remaining
+                // entries cannot even fit their 4-byte length prefixes in `src`.
+                return Err(truncated_byte_arrays(entry_count, values_size));
+            }
+            copy_bytes_slack(src, data_start, &mut self.values, dst_pos, len);
+            *entry = [dst_pos as u32, len_u32];
+            len_max = len_max.max(len_u32);
+            src_pos = data_end;
+            dst_pos += len;
+        }
+
+        if validate_utf8
+            && !validate_utf8_dict_entries(&self.values[..dst_pos], &self.entries[..count])
+        {
+            return Err(PageReadError::InvalidUtf8);
+        }
+        check_values_read(src_pos as u64, src, entry_count)?;
+
+        self.values[dst_pos..dst_pos + DICT_VALUE_PAD].fill(0);
+        let values_len = dst_pos + DICT_VALUE_PAD;
+        self.entries[count..capacity].fill([0, 0]);
+
+        let has_short_slots =
+            (len_max as usize) <= SHORT_DICT_SLOT_SIZE && count <= SHORT_DICT_MAX_ENTRIES;
+        if has_short_slots {
+            ensure_len(
+                &mut self.short_slots,
+                capacity,
+                [0_u8; SHORT_DICT_SLOT_SIZE],
+            );
+            ensure_len(&mut self.short_lens, capacity, 0);
+            for (index, &[entry_start, len]) in self.entries[..count].iter().enumerate() {
+                let len_usize = len as usize;
+                let start = entry_start as usize;
+                let mut slot = [0_u8; SHORT_DICT_SLOT_SIZE];
+                slot[..len_usize].copy_from_slice(&self.values[start..start + len_usize]);
+                self.short_slots[index] = slot;
+                self.short_lens[index] = u8::try_from(len).unwrap_or(0);
+            }
+            self.short_slots[count..capacity].fill([0_u8; SHORT_DICT_SLOT_SIZE]);
+            self.short_lens[count..capacity].fill(0);
+        }
+
+        self.loaded = LoadedDictionary::ByteArray {
+            entry_count,
+            values_len,
+            has_short_slots,
+        };
+        Ok(())
+    }
+
+    /// Gathers the strings at validated `indices` into `output`, from the short slots when
+    /// the dictionary has them.
+    pub(super) fn gather_byte_arrays(
+        &self,
+        indices: &[u32],
+        output: ByteArrayOutput<'_>,
+    ) -> ByteArrayGatherResult {
+        let LoadedDictionary::ByteArray {
+            entry_count,
+            values_len,
+            has_short_slots,
+        } = self.loaded
+        else {
+            debug_assert!(
+                false,
+                "gather_byte_arrays called without a loaded BYTE_ARRAY dictionary"
+            );
+            return ByteArrayGatherResult {
+                count: 0,
+                dst_written: 0,
+                next_value_size: None,
+            };
+        };
+        let capacity = capacity_for_entry_count(entry_count);
+        if has_short_slots {
+            gather_byte_arrays_short_slots(
+                &self.short_slots[..capacity],
+                &self.short_lens[..capacity],
+                indices,
+                output,
+            )
+        } else {
+            gather_byte_arrays(
+                &self.values[..values_len],
+                &self.entries[..capacity],
+                indices,
+                output,
+            )
+        }
+    }
+
+    /// Repeats the string at validated `index` once per entry of `output.offsets`.
+    pub(super) fn gather_byte_arrays_repeated(
+        &self,
+        index: u32,
+        output: ByteArrayOutput<'_>,
+    ) -> ByteArrayGatherResult {
+        let LoadedDictionary::ByteArray {
+            entry_count,
+            values_len,
+            ..
+        } = self.loaded
+        else {
+            debug_assert!(
+                false,
+                "gather_byte_arrays_repeated called without a loaded BYTE_ARRAY dictionary"
+            );
+            return ByteArrayGatherResult {
+                count: 0,
+                dst_written: 0,
+                next_value_size: None,
+            };
+        };
+        let capacity = capacity_for_entry_count(entry_count);
+        let slot_idx = (index as usize) & (capacity - 1);
+        let [start, len] = self.entries[slot_idx];
+        let entry = &self.values[..values_len][start as usize..(start + len) as usize];
+        fill_repeated_byte_array(entry, output)
+    }
+
+    /// Byte length of the `BYTE_ARRAY` entry at validated `index`.
+    #[inline]
+    pub(super) fn byte_array_entry_len(&self, index: u32) -> u32 {
+        let LoadedDictionary::ByteArray { entry_count, .. } = self.loaded else {
+            debug_assert!(
+                false,
+                "byte_array_entry_len called without a loaded BYTE_ARRAY dictionary"
+            );
+            return 0;
+        };
+        let capacity = capacity_for_entry_count(entry_count);
+        let slot_idx = (index as usize) & (capacity - 1);
+        self.entries[slot_idx][1]
+    }
+
+    /// Total byte length of the `BYTE_ARRAY` entries at validated `indices`.
+    #[cold]
+    pub(super) fn sum_byte_array_entry_lens(&self, indices: &[u32]) -> u64 {
+        let LoadedDictionary::ByteArray { entry_count, .. } = self.loaded else {
+            debug_assert!(
+                false,
+                "sum_byte_array_entry_lens called without a loaded BYTE_ARRAY dictionary"
+            );
+            return 0;
+        };
+        let capacity = capacity_for_entry_count(entry_count);
+        let mask = capacity - 1;
+        let entries = &self.entries[..capacity];
+        let mut total = 0_u64;
+        for &idx in indices {
+            total += u64::from(entries[(idx as usize) & mask][1]);
+        }
+        total
+    }
+
+    /// Bytes allocated for the entries' values.
+    #[cfg(test)]
+    pub(in crate::column) fn values_capacity(&self) -> usize {
+        self.values.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) const fn loaded(&self) -> LoadedDictionary {
+        self.loaded
+    }
+
+    #[cfg(test)]
+    pub(super) const fn has_short_slots(&self) -> bool {
+        matches!(
+            self.loaded,
+            LoadedDictionary::ByteArray {
+                has_short_slots: true,
+                ..
+            }
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn values_buf(&self) -> &[u8] {
+        &self.values
+    }
+
+    #[cfg(test)]
+    pub(super) fn entries_buf(&self) -> &[[u32; 2]] {
+        &self.entries
+    }
+
+    #[cfg(test)]
+    pub(super) fn entries_capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn short_slots_buf(&self) -> &[[u8; SHORT_DICT_SLOT_SIZE]] {
+        &self.short_slots
+    }
+
+    #[cfg(test)]
+    pub(super) fn short_slots_capacity(&self) -> usize {
+        self.short_slots.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn short_lens_buf(&self) -> &[u8] {
+        &self.short_lens
+    }
+}
