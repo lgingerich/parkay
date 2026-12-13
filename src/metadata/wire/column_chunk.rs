@@ -4,7 +4,7 @@
 use super::statistics::statistics_decode;
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::metadata::types::{
-    BloomFilterLocation, ByteRange, Location, PageIndexLocations, Statistics,
+    BloomFilterLocation, ByteRange, Location, PageIndexLocations, SizeStatistics, Statistics,
 };
 use crate::metadata::utils::{
     FooterBuffer, duplicate_field, invalid_value, missing_field, offset, read_enum, read_list_len,
@@ -26,6 +26,8 @@ const STATISTICS_FIELDS: u32 = 1 << 12;
 const DATA_PAGE_ENCODINGS_FIELDS: u32 = 1 << 13;
 /// The optional Bloom filter offset and length fields.
 const BLOOM_FILTER_FIELDS: u32 = (1 << 14) | (1 << 15);
+/// The optional size statistics field.
+const SIZE_STATISTICS_FIELDS: u32 = 1 << 16;
 
 /// One column chunk to decode: the footer, where the chunk starts in it, and the size of
 /// the file its offsets must fall within.
@@ -43,12 +45,16 @@ pub(in crate::metadata) struct ChunkTargets<'a> {
     pub(in crate::metadata) statistics: Option<&'a mut Statistics>,
     pub(in crate::metadata) page_index_locations: Option<&'a mut PageIndexLocations>,
     pub(in crate::metadata) bloom_filter_location: Option<&'a mut Option<BloomFilterLocation>>,
+    pub(in crate::metadata) size_statistics: Option<&'a mut SizeStatistics>,
     pub(in crate::metadata) want_data_page_encodings: bool,
 }
 
 impl ChunkTargets<'_> {
     const fn needs_column_metadata(&self) -> bool {
-        self.location.is_some() || self.statistics.is_some() || self.bloom_filter_location.is_some()
+        self.location.is_some()
+            || self.statistics.is_some()
+            || self.bloom_filter_location.is_some()
+            || self.size_statistics.is_some()
     }
 }
 
@@ -85,6 +91,9 @@ fn column_chunk_decode_inner(
     }
     if let Some(bloom_filter_location) = targets.bloom_filter_location.as_deref_mut() {
         *bloom_filter_location = None;
+    }
+    if let Some(size_statistics) = targets.size_statistics.as_deref_mut() {
+        *size_statistics = SizeStatistics::EMPTY;
     }
     let mut offset_index_offset = None;
     let mut offset_index_length = None;
@@ -156,29 +165,33 @@ fn column_chunk_decode_inner(
 /// (In Parquet modular encryption, plaintext-footer files with encrypted columns set
 /// `FileMetaData.encryption_algorithm` (field 8), which `open` rejects up front; chunks
 /// with encrypted metadata alone omit field 3 so outer fields 8/9 are still checked.)
+const fn wanted_metadata_fields(targets: &ChunkTargets<'_>) -> u32 {
+    let mut mask = 0_u32;
+    if targets.location.is_some() {
+        mask |= LOCATION_FIELDS;
+    }
+    if targets.statistics.is_some() {
+        mask |= STATISTICS_FIELDS;
+    }
+    if targets.want_data_page_encodings {
+        mask |= DATA_PAGE_ENCODINGS_FIELDS;
+    }
+    if targets.bloom_filter_location.is_some() {
+        mask |= BLOOM_FILTER_FIELDS;
+    }
+    if targets.size_statistics.is_some() {
+        mask |= SIZE_STATISTICS_FIELDS;
+    }
+    mask
+}
+
 fn column_metadata_decode(
     reader: &mut CompactReader<'_>,
     targets: &mut ChunkTargets<'_>,
 ) -> Result<bool, FooterError> {
     const STRUCTURE: Structure = Structure::ColumnMetaData;
     let can_break_early = targets.page_index_locations.is_none();
-    let mut wanted_fields = (if targets.location.is_some() {
-        LOCATION_FIELDS
-    } else {
-        0
-    }) | (if targets.statistics.is_some() {
-        STATISTICS_FIELDS
-    } else {
-        0
-    }) | (if targets.want_data_page_encodings {
-        DATA_PAGE_ENCODINGS_FIELDS
-    } else {
-        0
-    }) | (if targets.bloom_filter_location.is_some() {
-        BLOOM_FILTER_FIELDS
-    } else {
-        0
-    });
+    let mut wanted_fields = wanted_metadata_fields(targets);
     let mut bloom_filter_offset = None;
     let mut bloom_filter_length = None;
     let mut seen = Seen::new();
@@ -243,6 +256,12 @@ fn column_metadata_decode(
             (15, FieldType::I32) if targets.bloom_filter_location.is_some() => {
                 seen.mark(15, reader, |off| duplicate_field(STRUCTURE, 15, off))?;
                 bloom_filter_length = Some(read_positive_u32(reader, STRUCTURE, 15)?);
+            }
+            (16, FieldType::Struct)
+                if let Some(size_statistics) = targets.size_statistics.as_deref_mut() =>
+            {
+                seen.mark(16, reader, |off| duplicate_field(STRUCTURE, 16, off))?;
+                size_statistics_decode(reader, size_statistics)?;
             }
             (_, field_type) => {
                 reader.skip_field(field_type)?;
@@ -448,4 +467,25 @@ fn bloom_filter_check(
         15,
         chunk,
     )
+}
+
+/// Decodes a `SizeStatistics` structure, skipping histogram fields.
+fn size_statistics_decode(
+    reader: &mut CompactReader<'_>,
+    size_statistics: &mut SizeStatistics,
+) -> Result<(), FooterError> {
+    const STRUCTURE: Structure = Structure::ColumnMetaData;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::I64 => {
+                size_statistics.unencoded_byte_array_data_bytes =
+                    Some(read_u64(reader, STRUCTURE, 1)?);
+            },
+        }
+    );
+    Ok(())
 }

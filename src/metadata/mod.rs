@@ -26,11 +26,12 @@ mod utils;
 mod wire;
 
 pub use extract::{ChunkFacts, ChunkSlot, Columns, Request};
-pub use file::{ColumnOrders, KeyValues, Metadata};
+pub use file::{ColumnOrders, KeyValues, Metadata, SortingColumns};
 pub use open::{Opened, open};
 pub use schema::{Node, Schema};
 pub use types::{
-    BloomFilterLocation, ByteRange, KeyValue, Location, PageIndexLocations, Statistics,
+    BloomFilterLocation, ByteRange, KeyValue, Location, PageIndexLocations, SizeStatistics,
+    SortingColumn, Statistics,
 };
 
 pub use crate::errors::{

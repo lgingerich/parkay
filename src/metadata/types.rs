@@ -328,3 +328,51 @@ impl BloomFilterLocation {
         self.size
     }
 }
+
+/// Sort order of one leaf column within a row group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortingColumn {
+    pub(super) column_index: u32,
+    pub(super) descending: bool,
+    pub(super) nulls_first: bool,
+}
+
+impl SortingColumn {
+    /// The ordinal position of the leaf column in the row group.
+    #[must_use]
+    pub const fn column_index(&self) -> u32 {
+        self.column_index
+    }
+
+    /// Whether the column is sorted in descending order.
+    #[must_use]
+    pub const fn descending(&self) -> bool {
+        self.descending
+    }
+
+    /// Whether nulls come before non-null values (`false` means nulls come last).
+    #[must_use]
+    pub const fn nulls_first(&self) -> bool {
+        self.nulls_first
+    }
+}
+
+/// Size statistics for a column chunk, used to estimate unencoded in-memory size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SizeStatistics {
+    pub(super) unencoded_byte_array_data_bytes: Option<u64>,
+}
+
+impl SizeStatistics {
+    pub(super) const EMPTY: Self = Self {
+        unencoded_byte_array_data_bytes: None,
+    };
+
+    /// Total physical bytes of `BYTE_ARRAY` values assuming no encoding, excluding
+    /// 4-byte length prefixes. `None` if the footer omits it (for example, for
+    /// non-`BYTE_ARRAY` columns or older writers).
+    #[must_use]
+    pub const fn unencoded_byte_array_data_bytes(&self) -> Option<u64> {
+        self.unencoded_byte_array_data_bytes
+    }
+}

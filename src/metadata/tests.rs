@@ -17,7 +17,8 @@ use super::template::Templates;
 use super::{
     ChunkFacts, ChunkSlot, ColumnOrder, Columns, CompressionCodec, Encoding, ExtractError,
     FooterError, Location, LogicalType, Metadata, OpenError, Opened, PhysicalType, Repetition,
-    Request, Schema, SchemaProblem, Statistics, Structure, TimeUnit, Unsupported, open,
+    Request, Schema, SchemaProblem, SizeStatistics, SortingColumn, Statistics, Structure, TimeUnit,
+    Unsupported, open,
 };
 use crate::Limits;
 use crate::thrift::test_support::{Value, encoded};
@@ -185,6 +186,7 @@ fn everything(metadata: &Metadata) -> Request<'static> {
         .with_data_page_encodings()
         .with_page_index_locations()
         .with_bloom_filter_locations()
+        .with_size_statistics()
 }
 
 // ---------------------------------------------------------------------------
@@ -2134,16 +2136,7 @@ fn assert_chunks_match(name: &str, metadata: &Metadata, schema: &Schema, arrow: 
         .extract(&everything(metadata), &mut facts)
         .unwrap_or_else(|error| panic!("{name}: {error}"));
     for (row_group, arrow_row_group) in (0..).zip(arrow.row_groups()) {
-        assert_eq!(
-            metadata.row_group_row_count(row_group),
-            u64::try_from(arrow_row_group.num_rows()).ok(),
-            "{name}: row group {row_group} rows"
-        );
-        assert_eq!(
-            metadata.row_group_byte_size(row_group),
-            u64::try_from(arrow_row_group.total_byte_size()).ok(),
-            "{name}: row group {row_group} bytes"
-        );
+        assert_row_group_matches(name, metadata, row_group, arrow_row_group);
         for (column, theirs) in (0..).zip(arrow_row_group.columns()) {
             let context = format!("{name}: row group {row_group}, column {column}");
             let location = facts.location(slot(row_group, column)).unwrap();
@@ -2188,8 +2181,80 @@ fn assert_chunks_match(name: &str, metadata: &Metadata, schema: &Schema, arrow: 
                 )),
                 "{context}: bloom filter location"
             );
+            assert_eq!(
+                facts
+                    .size_statistics(slot(row_group, column))
+                    .unwrap()
+                    .unencoded_byte_array_data_bytes(),
+                theirs
+                    .unencoded_byte_array_data_bytes()
+                    .map(|bytes| u64::try_from(bytes).unwrap()),
+                "{context}: unencoded byte array data bytes"
+            );
         }
     }
+}
+
+fn assert_row_group_matches(
+    name: &str,
+    metadata: &Metadata,
+    row_group: u32,
+    arrow_row_group: &parquet::file::metadata::RowGroupMetaData,
+) {
+    assert_eq!(
+        metadata.row_group_row_count(row_group),
+        u64::try_from(arrow_row_group.num_rows()).ok(),
+        "{name}: row group {row_group} rows"
+    );
+    assert_eq!(
+        metadata.row_group_byte_size(row_group),
+        u64::try_from(arrow_row_group.total_byte_size()).ok(),
+        "{name}: row group {row_group} bytes"
+    );
+    assert_eq!(
+        metadata.row_group_file_offset(row_group),
+        arrow_row_group
+            .file_offset()
+            .and_then(|offset| u64::try_from(offset).ok()),
+        "{name}: row group {row_group} file offset"
+    );
+    // arrow-rs synthesizes `Some(row_group)` when a file omits Thrift field 7 (`ordinal`),
+    // while Parkay reports `None` when absent and the stored value when present.
+    if let Some(ordinal) = metadata.row_group_ordinal(row_group) {
+        assert_eq!(
+            Some(i32::from(ordinal)),
+            arrow_row_group.ordinal(),
+            "{name}: row group {row_group} ordinal"
+        );
+    }
+    let ours_sorting: Option<Vec<(u32, bool, bool)>> = metadata
+        .row_group_sorting_columns(row_group)
+        .unwrap_or_else(|error| panic!("{name}: row group {row_group} sorting: {error}"))
+        .map(|iter| {
+            iter.map(|item| {
+                let item = item.unwrap_or_else(|error| {
+                    panic!("{name}: row group {row_group} sorting item: {error}")
+                });
+                (item.column_index(), item.descending(), item.nulls_first())
+            })
+            .collect()
+        });
+    let theirs_sorting: Option<Vec<(u32, bool, bool)>> =
+        arrow_row_group.sorting_columns().map(|cols| {
+            cols.iter()
+                .map(|col| {
+                    (
+                        u32::try_from(col.column_idx).unwrap(),
+                        col.descending,
+                        col.nulls_first,
+                    )
+                })
+                .collect()
+        });
+    assert_eq!(
+        ours_sorting, theirs_sorting,
+        "{name}: row group {row_group} sorting columns"
+    );
 }
 
 fn assert_location_matches(context: &str, ours: &Location, theirs: &ColumnChunkMetaData) {
@@ -3289,4 +3354,425 @@ fn column_orders_fast_path_and_fallback_match_skip() {
         other => panic!("expected footer error, got {other:?}"),
     };
     assert_eq!(actual, expected);
+}
+
+fn sorting_col(column_idx: i32, descending: bool, nulls_first: bool) -> Value {
+    Value::Struct(vec![
+        (1, Value::I32(column_idx)),
+        (2, Value::Bool(descending)),
+        (3, Value::Bool(nulls_first)),
+    ])
+}
+
+#[test]
+fn row_group_optional_fields_and_sorting_columns_decode() {
+    let rg0 = Value::Struct(vec![
+        (
+            1,
+            structs(vec![
+                chunk(column_metadata(4, 10)),
+                chunk(column_metadata(14, 20)),
+            ]),
+        ),
+        (2, Value::I64(300)),
+        (3, Value::I64(10)),
+        (
+            4,
+            structs(vec![
+                sorting_col(1, true, false),
+                sorting_col(0, false, true),
+            ]),
+        ),
+        (5, Value::I64(4)),
+        (6, Value::I64(30)),
+        (7, Value::I16(0)),
+    ]);
+    let rg1 = row_group(
+        vec![
+            chunk(column_metadata(34, 10)),
+            chunk(column_metadata(44, 20)),
+        ],
+        5,
+    );
+    let schema = vec![root(2), leaf("a", 1, 0), leaf("b", 6, 1)];
+    let (metadata, _) = opened(vec![
+        (1, Value::I32(2)),
+        (2, structs(schema)),
+        (3, Value::I64(15)),
+        (4, structs(vec![rg0, rg1])),
+    ]);
+    // Canonical footer trims the schema prefix; sorting_columns offsets must be rebased.
+    assert!(metadata.footer.prefix_len() > 0);
+
+    assert_eq!(metadata.row_group_file_offset(0), Some(4));
+    assert_eq!(metadata.row_group_compressed_size(0), Some(30));
+    assert_eq!(metadata.row_group_ordinal(0), Some(0));
+
+    assert_eq!(metadata.row_group_file_offset(1), None);
+    assert_eq!(metadata.row_group_compressed_size(1), None);
+    assert_eq!(metadata.row_group_ordinal(1), None);
+    assert!(metadata.row_group_sorting_columns(1).unwrap().is_none());
+
+    // Out-of-range row group returns None / Ok(None).
+    assert_eq!(metadata.row_group_file_offset(2), None);
+    assert_eq!(metadata.row_group_compressed_size(2), None);
+    assert_eq!(metadata.row_group_ordinal(2), None);
+    assert!(metadata.row_group_sorting_columns(2).unwrap().is_none());
+
+    let mut sorting = metadata.row_group_sorting_columns(0).unwrap().unwrap();
+    assert_eq!(sorting.len(), 2);
+    assert_eq!(sorting.size_hint(), (2, Some(2)));
+    let first: SortingColumn = sorting.next().unwrap().unwrap();
+    assert_eq!(
+        (
+            first.column_index(),
+            first.descending(),
+            first.nulls_first()
+        ),
+        (1, true, false)
+    );
+    assert_eq!(sorting.len(), 1);
+    let second: SortingColumn = sorting.next().unwrap().unwrap();
+    assert_eq!(
+        (
+            second.column_index(),
+            second.descending(),
+            second.nulls_first()
+        ),
+        (0, false, true)
+    );
+    assert_eq!(sorting.len(), 0);
+    assert!(sorting.next().is_none());
+}
+
+#[test]
+fn row_group_optional_fields_and_sorting_columns_validate_errors() {
+    // Negative file_offset or total_compressed_size is rejected at open time.
+    for field_id in [5_i16, 6_i16] {
+        let bad_rg = Value::Struct(vec![
+            (1, structs(vec![chunk(column_metadata(4, 10))])),
+            (2, Value::I64(10)),
+            (3, Value::I64(1)),
+            (field_id, Value::I64(-1)),
+        ]);
+        let err = footer_error(vec![
+            (1, Value::I32(2)),
+            (2, structs(vec![root(1), leaf("a", 1, 0)])),
+            (3, Value::I64(1)),
+            (4, structs(vec![bad_rg])),
+        ]);
+        assert!(
+            matches!(
+                err,
+                FooterError::InvalidValue {
+                    structure: Structure::RowGroup,
+                    field,
+                    ..
+                } if i16::from(field) == field_id
+            ),
+            "expected InvalidValue for RowGroup field {field_id}, got {err:?}"
+        );
+    }
+
+    // Invalid negative column_idx and out-of-range column_idx are rejected lazily.
+    let schema = vec![root(2), leaf("a", 1, 0), leaf("b", 6, 1)];
+    for bad_idx in [-1_i32, 2_i32] {
+        let bad_rg = Value::Struct(vec![
+            (
+                1,
+                structs(vec![
+                    chunk(column_metadata(4, 10)),
+                    chunk(column_metadata(14, 20)),
+                ]),
+            ),
+            (2, Value::I64(30)),
+            (3, Value::I64(2)),
+            (
+                4,
+                structs(vec![
+                    sorting_col(bad_idx, false, false),
+                    sorting_col(0, false, false),
+                ]),
+            ),
+        ]);
+        let raw = footer_bytes(vec![
+            (1, Value::I32(2)),
+            (2, structs(schema.clone())),
+            (3, Value::I64(2)),
+            (4, structs(vec![bad_rg])),
+        ]);
+        let Opened::File { metadata, .. } =
+            open(&tail_of(&raw), FILE_SIZE, &Limits::new(), None).unwrap()
+        else {
+            panic!("expected Opened::File");
+        };
+        let mut iter = metadata.row_group_sorting_columns(0).unwrap().unwrap();
+        assert_eq!(iter.len(), 2);
+        let err = iter.next().unwrap().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FooterError::InvalidValue {
+                    structure: Structure::RowGroup,
+                    field: 1,
+                    offset,
+                } if offset >= metadata.footer.prefix_len() && (offset as usize) < raw.len()
+            ),
+            "expected shifted InvalidValue for column_idx={bad_idx}, got {err:?}"
+        );
+        assert_eq!(iter.len(), 0);
+        assert!(iter.next().is_none());
+    }
+}
+
+#[test]
+fn sorting_column_missing_required_field_is_rejected() {
+    let missing_rg = Value::Struct(vec![
+        (1, structs(vec![chunk(column_metadata(4, 10))])),
+        (2, Value::I64(10)),
+        (3, Value::I64(1)),
+        (
+            4,
+            structs(vec![Value::Struct(vec![
+                (1, Value::I32(0)),
+                (2, Value::Bool(true)),
+            ])]),
+        ),
+    ]);
+    let (missing_meta, _) = opened(vec![
+        (1, Value::I32(2)),
+        (2, structs(vec![root(1), leaf("a", 1, 0)])),
+        (3, Value::I64(1)),
+        (4, structs(vec![missing_rg])),
+    ]);
+    let err = missing_meta
+        .row_group_sorting_columns(0)
+        .unwrap()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FooterError::MissingField {
+            structure: Structure::RowGroup,
+            field: 3,
+        }
+    );
+}
+
+#[test]
+fn size_statistics_extracts_unencoded_byte_array_data_bytes_and_skips_histograms() {
+    let size_stats = Value::Struct(vec![
+        (1, Value::I64(1234)),
+        (
+            2,
+            Value::List(ElementType::I64, vec![Value::I64(10), Value::I64(20)]),
+        ),
+        (
+            3,
+            Value::List(ElementType::I64, vec![Value::I64(3), Value::I64(27)]),
+        ),
+    ]);
+    let mut with_stats = column_metadata(4, 50);
+    with_stats.push((16, size_stats));
+    let without_stats = column_metadata(54, 50);
+    let (metadata, _) = opened(vec![
+        (1, Value::I32(2)),
+        (2, structs(vec![root(2), leaf("s", 6, 1), leaf("i", 1, 0)])),
+        (3, Value::I64(30)),
+        (
+            4,
+            structs(vec![row_group(
+                vec![chunk(with_stats), chunk(without_stats)],
+                30,
+            )]),
+        ),
+    ]);
+
+    let mut facts = ChunkFacts::new();
+    // Location-only request does not populate size_statistics.
+    metadata
+        .extract(
+            &Request::new(Columns::All, 0..1).with_location(),
+            &mut facts,
+        )
+        .unwrap();
+    assert!(facts.size_statistics(slot(0, 0)).is_none());
+    assert!(facts.size_statistics(slot(0, 1)).is_none());
+
+    // Request with size_statistics populates both slots (empty when absent).
+    metadata
+        .extract(
+            &Request::new(Columns::All, 0..1).with_size_statistics(),
+            &mut facts,
+        )
+        .unwrap();
+    assert_eq!(
+        facts
+            .size_statistics(slot(0, 0))
+            .unwrap()
+            .unencoded_byte_array_data_bytes(),
+        Some(1234)
+    );
+    assert_eq!(
+        facts.size_statistics(slot(0, 1)),
+        Some(&SizeStatistics::default())
+    );
+    assert_eq!(
+        facts
+            .size_statistics(slot(0, 1))
+            .unwrap()
+            .unencoded_byte_array_data_bytes(),
+        None
+    );
+
+    // Negative unencoded_byte_array_data_bytes is rejected only when size_statistics is requested
+    // (confirming location-only early break does not scan field 16).
+    let mut bad_chunk = column_metadata(4, 50);
+    bad_chunk.push((16, Value::Struct(vec![(1, Value::I64(-5))])));
+    let bad_meta = one_chunk(bad_chunk);
+    bad_meta
+        .extract(
+            &Request::new(Columns::All, 0..1).with_location(),
+            &mut facts,
+        )
+        .unwrap();
+    let err = chunk_error(
+        &bad_meta,
+        &Request::new(Columns::All, 0..1).with_size_statistics(),
+    );
+    assert!(
+        matches!(
+            err,
+            FooterError::InvalidValue {
+                structure: Structure::ColumnMetaData,
+                field: 1,
+                ..
+            }
+        ),
+        "expected InvalidValue for SizeStatistics field 1, got {err:?}"
+    );
+}
+
+fn write_sorted_size_stats_fixture() -> Vec<u8> {
+    use std::sync::Arc;
+
+    use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
+    use parquet::file::metadata::SortingColumn as ArrowSortingColumn;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let schema = Arc::new(
+        parse_message_type(
+            "message schema { REQUIRED INT32 id; OPTIONAL BYTE_ARRAY name (UTF8); }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_sorting_columns(Some(vec![
+                ArrowSortingColumn {
+                    column_idx: 0,
+                    descending: false,
+                    nulls_first: false,
+                },
+                ArrowSortingColumn {
+                    column_idx: 1,
+                    descending: true,
+                    nulls_first: true,
+                },
+            ]))
+            .build(),
+    );
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
+    let batches: [(&[i32], &[&str]); 2] = [
+        (&[1, 2, 3], &["alpha", "beta", "gamma"]),
+        (&[4, 5], &["delta", "epsilon"]),
+    ];
+    for (ids, names) in batches {
+        let mut rg = writer.next_row_group().unwrap();
+        let mut col0 = rg.next_column().unwrap().unwrap();
+        col0.typed::<Int32Type>()
+            .write_batch(ids, None, None)
+            .unwrap();
+        col0.close().unwrap();
+        let mut col1 = rg.next_column().unwrap().unwrap();
+        let bytes: Vec<ByteArray> = names.iter().map(|s| ByteArray::from(*s)).collect();
+        let defs = vec![1_i16; names.len()];
+        col1.typed::<ByteArrayType>()
+            .write_batch(&bytes, Some(&defs), None)
+            .unwrap();
+        col1.close().unwrap();
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+    file
+}
+
+#[test]
+fn row_group_fields_sorting_columns_and_size_statistics_round_trip_with_arrow_rs() {
+    let file = write_sorted_size_stats_fixture();
+
+    let arrow = ParquetMetaDataReader::decode_metadata(footer_of(&file).unwrap()).unwrap();
+    let Opened::File { metadata, .. } =
+        open(&file, file.len() as u64, &Limits::new(), None).unwrap()
+    else {
+        panic!("expected Opened::File");
+    };
+    let mut facts = ChunkFacts::new();
+    metadata
+        .extract(
+            &Request::new(Columns::All, 0..metadata.row_group_count()).with_size_statistics(),
+            &mut facts,
+        )
+        .unwrap();
+
+    let expected_name_bytes = [14_u64, 12_u64];
+    for (rg_index, arrow_rg) in (0_u32..).zip(arrow.row_groups()) {
+        assert_eq!(
+            metadata.row_group_file_offset(rg_index),
+            arrow_rg.file_offset().map(|v| u64::try_from(v).unwrap())
+        );
+        assert!(metadata.row_group_file_offset(rg_index).is_some());
+        assert_eq!(
+            metadata.row_group_compressed_size(rg_index),
+            Some(u64::try_from(arrow_rg.compressed_size()).unwrap())
+        );
+        assert_eq!(
+            metadata.row_group_ordinal(rg_index),
+            Some(i16::try_from(rg_index).unwrap())
+        );
+        let sorting: Vec<(u32, bool, bool)> = metadata
+            .row_group_sorting_columns(rg_index)
+            .unwrap()
+            .unwrap()
+            .map(|res| {
+                let col = res.unwrap();
+                (col.column_index(), col.descending(), col.nulls_first())
+            })
+            .collect();
+        assert_eq!(sorting, vec![(0, false, false), (1, true, true)]);
+        assert_eq!(
+            facts
+                .size_statistics(slot(rg_index, 0))
+                .unwrap()
+                .unencoded_byte_array_data_bytes(),
+            None
+        );
+        let expected_bytes = expected_name_bytes[rg_index as usize];
+        assert_eq!(
+            facts
+                .size_statistics(slot(rg_index, 1))
+                .unwrap()
+                .unencoded_byte_array_data_bytes(),
+            Some(expected_bytes)
+        );
+        assert_eq!(
+            arrow_rg.column(1).unencoded_byte_array_data_bytes(),
+            Some(i64::try_from(expected_bytes).unwrap())
+        );
+    }
 }

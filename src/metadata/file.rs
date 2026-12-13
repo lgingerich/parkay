@@ -1,13 +1,13 @@
 //! [`Metadata`]: what is kept of one file after it is opened, and the accessors that
 //! read it.
 
-use super::types::KeyValue;
+use super::types::{KeyValue, SortingColumn};
 use super::utils::{FooterBuffer, footer_u32};
 use super::wire::file_metadata::{
-    Footer, RowGroup, StructList, column_order_decode, created_by_decode,
+    Footer, RowGroup, StructList, column_order_decode, created_by_decode, sorting_column_decode,
 };
 use super::wire::key_value::key_value_decode;
-use crate::errors::FooterError;
+use crate::errors::{FooterError, Structure};
 use crate::types::ColumnOrder;
 
 /// The metadata of one file: its footer, kept as bytes, and a directory of where each
@@ -46,9 +46,15 @@ impl Metadata {
     pub(super) fn new(footer: &[u8], decoded: Footer, file_size: u64, footer_offset: u64) -> Self {
         let footer = FooterBuffer::new(footer, decoded.prefix_len);
         let mut chunk_positions = decoded.chunk_positions;
+        let mut row_groups = decoded.row_groups;
         if footer.prefix_len() > 0 {
             for position in &mut chunk_positions {
                 *position = footer.relative_offset(*position);
+            }
+            for row_group in &mut row_groups {
+                if row_group.has(RowGroup::HAS_SORTING_COLUMNS) {
+                    row_group.sorting_columns = footer.relative_offset(row_group.sorting_columns);
+                }
             }
         }
         let rebase = |position: Option<u32>| position.map(|pos| footer.relative_offset(pos));
@@ -63,7 +69,7 @@ impl Metadata {
             row_count: decoded.row_count,
             column_count: decoded.column_count,
             chunk_positions: chunk_positions.into_boxed_slice(),
-            row_groups: decoded.row_groups.into_boxed_slice(),
+            row_groups: row_groups.into_boxed_slice(),
         }
     }
 
@@ -104,6 +110,58 @@ impl Metadata {
         Some(self.row_groups.get(row_group as usize)?.total_byte_size)
     }
 
+    /// Byte offset from the start of the file to the first page of a row group, where the
+    /// footer states it. `None` if the file has no such row group or the footer omits it.
+    #[must_use]
+    pub fn row_group_file_offset(&self, row_group: u32) -> Option<u64> {
+        let group = self.row_groups.get(row_group as usize)?;
+        group
+            .has(RowGroup::HAS_FILE_OFFSET)
+            .then_some(group.file_offset)
+    }
+
+    /// The compressed size of a row group's data, where the footer states it. `None` if
+    /// the file has no such row group or the footer omits it.
+    #[must_use]
+    pub fn row_group_compressed_size(&self, row_group: u32) -> Option<u64> {
+        let group = self.row_groups.get(row_group as usize)?;
+        group
+            .has(RowGroup::HAS_TOTAL_COMPRESSED_SIZE)
+            .then_some(group.total_compressed_size)
+    }
+
+    /// The ordinal of a row group in the file, where the footer states it. `None` if the
+    /// file has no such row group or the footer omits it.
+    #[must_use]
+    pub fn row_group_ordinal(&self, row_group: u32) -> Option<i16> {
+        let group = self.row_groups.get(row_group as usize)?;
+        group.has(RowGroup::HAS_ORDINAL).then_some(group.ordinal)
+    }
+
+    /// The sort order of a row group's rows, decoded as they are read. `None` if the
+    /// file has no such row group or the row group specifies no sorting columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sorting-columns list header is malformed. Opening a file
+    /// passes over the list without decoding it.
+    pub fn row_group_sorting_columns(
+        &self,
+        row_group: u32,
+    ) -> Result<Option<SortingColumns<'_>>, FooterError> {
+        let Some(group) = self.row_groups.get(row_group as usize) else {
+            return Ok(None);
+        };
+        if !group.has(RowGroup::HAS_SORTING_COLUMNS) {
+            return Ok(None);
+        }
+        let list = StructList::open(&self.footer, group.sorting_columns, Structure::RowGroup, 4)?;
+        Ok(Some(SortingColumns {
+            list,
+            column_count: self.column_count,
+        }))
+    }
+
     /// The name and version of the writer, where the file states it. Decoded from the
     /// footer on each call.
     ///
@@ -130,7 +188,7 @@ impl Metadata {
         let Some(position) = self.column_orders else {
             return Ok(None);
         };
-        let list = StructList::open(&self.footer, position, 7)?;
+        let list = StructList::open(&self.footer, position, Structure::FileMetaData, 7)?;
         if list.remaining() != self.column_count {
             return Err(FooterError::ColumnOrderCount {
                 found: list.remaining(),
@@ -198,6 +256,35 @@ impl Iterator for ColumnOrders<'_> {
     }
 }
 
+/// The sorting columns of a row group, decoded one at a time as they are read. See
+/// [`Metadata::row_group_sorting_columns`].
+///
+/// Opening a file passes over the sorting columns without decoding them, so a malformed
+/// entry or out-of-range column index is reported here, by the item that reaches it, and
+/// ends the iteration.
+#[derive(Debug, Clone)]
+pub struct SortingColumns<'a> {
+    list: StructList<'a>,
+    column_count: u32,
+}
+
+impl Iterator for SortingColumns<'_> {
+    type Item = Result<SortingColumn, FooterError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let column_count = self.column_count;
+        self.list
+            .decode_next(|reader| sorting_column_decode(reader, column_count))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.list.remaining() as usize;
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for SortingColumns<'_> {}
+
 /// Internal state of [`KeyValues`]: empty, decoding a list of pairs, or holding a
 /// deferred list-header error to yield once on the first `next()`.
 #[derive(Debug, Clone)]
@@ -218,7 +305,9 @@ pub struct KeyValues<'a> {
 
 impl<'a> KeyValues<'a> {
     fn new(footer: &'a FooterBuffer, position: Option<u32>) -> Self {
-        let state = match position.map(|position| StructList::open(footer, position, 5)) {
+        let state = match position
+            .map(|position| StructList::open(footer, position, Structure::FileMetaData, 5))
+        {
             Some(Ok(list)) => KeyValuesState::List(list),
             Some(Err(error)) => KeyValuesState::HeaderError(error),
             None => KeyValuesState::Empty,
@@ -258,7 +347,6 @@ impl<'a> Iterator for KeyValues<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::errors::Structure;
     use crate::thrift::ElementType;
     use crate::thrift::test_support::{Value, encoded};
 

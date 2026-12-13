@@ -9,7 +9,7 @@
 use std::ops::Range;
 
 use super::file::Metadata;
-use super::types::{BloomFilterLocation, Location, PageIndexLocations, Statistics};
+use super::types::{BloomFilterLocation, Location, PageIndexLocations, SizeStatistics, Statistics};
 use super::wire::column_chunk::{Chunk, ChunkTargets, column_chunk_decode};
 use crate::errors::ExtractError;
 
@@ -37,6 +37,7 @@ impl<'a> Request<'a> {
     const DATA_PAGE_ENCODINGS: u8 = 1 << 2;
     const PAGE_INDEX_LOCATIONS: u8 = 1 << 3;
     const BLOOM_FILTER_LOCATIONS: u8 = 1 << 4;
+    const SIZE_STATISTICS: u8 = 1 << 5;
 
     /// A request for `columns` in the row groups from `row_group_start` up to, but not
     /// including, `row_group_end`. It asks for no facts until one of the `with_`
@@ -91,6 +92,13 @@ impl<'a> Request<'a> {
     #[must_use]
     pub const fn with_bloom_filter_locations(mut self) -> Self {
         self.flags |= Self::BLOOM_FILTER_LOCATIONS;
+        self
+    }
+
+    /// Also extracts each chunk's [`SizeStatistics`].
+    #[must_use]
+    pub const fn with_size_statistics(mut self) -> Self {
+        self.flags |= Self::SIZE_STATISTICS;
         self
     }
 
@@ -158,6 +166,8 @@ pub struct ChunkFacts {
     page_index_locations: Vec<PageIndexLocations>,
     /// One per chunk, row group by row group. Empty when not requested.
     bloom_filter_locations: Vec<Option<BloomFilterLocation>>,
+    /// One per chunk, row group by row group. Empty when not requested.
+    size_statistics: Vec<SizeStatistics>,
 }
 
 impl ChunkFacts {
@@ -171,6 +181,7 @@ impl ChunkFacts {
             statistics: Vec::new(),
             page_index_locations: Vec::new(),
             bloom_filter_locations: Vec::new(),
+            size_statistics: Vec::new(),
         }
     }
 
@@ -215,6 +226,14 @@ impl ChunkFacts {
     #[must_use]
     pub fn bloom_filter_location(&self, slot: ChunkSlot) -> Option<BloomFilterLocation> {
         *self.bloom_filter_locations.get(self.index(slot)?)?
+    }
+
+    /// The size statistics of the chunk at `slot`. `None` if the last extraction did
+    /// not ask for size statistics or did not cover the slot. A chunk the footer records
+    /// no size statistics for has empty size statistics.
+    #[must_use]
+    pub fn size_statistics(&self, slot: ChunkSlot) -> Option<&SizeStatistics> {
+        self.size_statistics.get(self.index(slot)?)
     }
 
     fn index(&self, slot: ChunkSlot) -> Option<usize> {
@@ -274,6 +293,14 @@ impl ChunkFacts {
                 0
             },
             None,
+        );
+        self.size_statistics.resize(
+            if request.has(Request::SIZE_STATISTICS) {
+                chunk_count
+            } else {
+                0
+            },
+            SizeStatistics::EMPTY,
         );
     }
 
@@ -359,6 +386,7 @@ impl Metadata {
                     statistics: facts.statistics.get_mut(index),
                     page_index_locations: facts.page_index_locations.get_mut(index),
                     bloom_filter_location: facts.bloom_filter_locations.get_mut(index),
+                    size_statistics: facts.size_statistics.get_mut(index),
                     want_data_page_encodings: request.has(Request::DATA_PAGE_ENCODINGS),
                 };
                 self.extract_chunk(row_group, column, positions[column as usize], targets)?;

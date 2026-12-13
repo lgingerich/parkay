@@ -10,9 +10,10 @@ use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::limits::Limits;
 use crate::metadata::schema::Schema;
 use crate::metadata::template::{Templates, chunks_parse};
+use crate::metadata::types::SortingColumn;
 use crate::metadata::utils::{
     FooterBuffer, duplicate_field, invalid_value, missing_field, offset, read_list_len, read_str,
-    read_u64,
+    read_u32, read_u64,
 };
 use crate::thrift::{
     CompactReader, ElementType, Field, FieldCursor, FieldType, Seen, decode_struct,
@@ -24,13 +25,31 @@ use crate::types::ColumnOrder;
 pub(in crate::metadata) struct RowGroup {
     pub(in crate::metadata) row_count: u64,
     pub(in crate::metadata) total_byte_size: u64,
+    pub(in crate::metadata) file_offset: u64,
+    pub(in crate::metadata) total_compressed_size: u64,
+    /// Where the list of sorting columns starts in the footer.
+    pub(in crate::metadata) sorting_columns: u32,
+    pub(in crate::metadata) ordinal: i16,
+    pub(in crate::metadata) flags: u8,
 }
 
 impl RowGroup {
+    pub(in crate::metadata) const HAS_FILE_OFFSET: u8 = 1 << 0;
+    pub(in crate::metadata) const HAS_TOTAL_COMPRESSED_SIZE: u8 = 1 << 1;
+    pub(in crate::metadata) const HAS_SORTING_COLUMNS: u8 = 1 << 2;
+    pub(in crate::metadata) const HAS_ORDINAL: u8 = 1 << 3;
+
     /// The fewest bytes a row group can take in a footer: its three required fields,
     /// each a header and a byte, and its stop marker.
     const ENCODED_SIZE_MIN: usize = 7;
+
+    pub(in crate::metadata) const fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
 }
+
+// Keep `RowGroup` compact: one entry is retained per row group in `Metadata`.
+const _: () = assert!(size_of::<RowGroup>() == 40);
 
 /// What the pass found: the facts about the file as a whole, and the directory.
 #[derive(Debug)]
@@ -309,6 +328,23 @@ impl<'a> Pass<'a> {
                 1: FieldType::List => self.column_chunks_locate(index)?,
                 2: FieldType::I64 => row_group.total_byte_size = read_u64(&mut self.reader, STRUCTURE, 2)?,
                 3: FieldType::I64 => row_group.row_count = read_u64(&mut self.reader, STRUCTURE, 3)?,
+                4: FieldType::List => {
+                    row_group.sorting_columns = offset(&self.reader);
+                    row_group.flags |= RowGroup::HAS_SORTING_COLUMNS;
+                    self.reader.skip(ElementType::List)?;
+                },
+                5: FieldType::I64 => {
+                    row_group.file_offset = read_u64(&mut self.reader, STRUCTURE, 5)?;
+                    row_group.flags |= RowGroup::HAS_FILE_OFFSET;
+                },
+                6: FieldType::I64 => {
+                    row_group.total_compressed_size = read_u64(&mut self.reader, STRUCTURE, 6)?;
+                    row_group.flags |= RowGroup::HAS_TOTAL_COMPRESSED_SIZE;
+                },
+                7: FieldType::I16 => {
+                    row_group.ordinal = self.reader.read_i16()?;
+                    row_group.flags |= RowGroup::HAS_ORDINAL;
+                },
             }
         );
         seen.require(&[1, 2, 3], |field| missing_field(STRUCTURE, field))?;
@@ -424,6 +460,42 @@ pub(in crate::metadata) fn column_order_decode(
     Ok(column_order)
 }
 
+/// Decodes one `SortingColumn`, validating that `column_idx` is non-negative and less
+/// than `column_count`.
+pub(in crate::metadata) fn sorting_column_decode(
+    reader: &mut CompactReader<'_>,
+    column_count: u32,
+) -> Result<SortingColumn, FooterError> {
+    const STRUCTURE: Structure = Structure::RowGroup;
+    let mut column_index = 0_u32;
+    let mut column_index_offset = 0_u32;
+    let mut descending = false;
+    let mut nulls_first = false;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::I32 => {
+                column_index_offset = offset(reader);
+                column_index = read_u32(reader, STRUCTURE, 1)?;
+            },
+            2: FieldType::Bool(value) => descending = value,
+            3: FieldType::Bool(value) => nulls_first = value,
+        }
+    );
+    seen.require(&[1, 2, 3], |field| missing_field(STRUCTURE, field))?;
+    if column_index >= column_count {
+        return Err(invalid_value(STRUCTURE, 1, column_index_offset));
+    }
+    Ok(SortingColumn {
+        column_index,
+        descending,
+        nulls_first,
+    })
+}
+
 /// Reads the writer's name, the string field of the `FileMetaData` whose value starts
 /// at `position` in `footer`.
 pub(in crate::metadata) fn created_by_decode(
@@ -446,20 +518,16 @@ pub(in crate::metadata) struct StructList<'a> {
 
 impl<'a> StructList<'a> {
     /// The list that starts at `position` in `footer` and is the value of `field` of
-    /// the `FileMetaData`.
+    /// `structure`.
     pub(in crate::metadata) fn open(
         footer: &'a FooterBuffer,
         position: u32,
+        structure: Structure,
         field: u8,
     ) -> Result<Self, FooterError> {
         let mut reader = footer.reader_at(position);
-        let remaining = read_list_len(
-            &mut reader,
-            ElementType::Struct,
-            Structure::FileMetaData,
-            field,
-        )
-        .map_err(|error| footer.shift_error(error))?;
+        let remaining = read_list_len(&mut reader, ElementType::Struct, structure, field)
+            .map_err(|error| footer.shift_error(error))?;
         Ok(Self {
             footer,
             reader,
@@ -476,7 +544,7 @@ impl<'a> StructList<'a> {
     /// read, or after one has failed to decode: what follows it cannot be found.
     pub(in crate::metadata) fn decode_next<T>(
         &mut self,
-        decode: fn(&mut CompactReader<'a>) -> Result<T, FooterError>,
+        decode: impl FnOnce(&mut CompactReader<'a>) -> Result<T, FooterError>,
     ) -> Option<Result<T, FooterError>> {
         self.remaining = self.remaining.checked_sub(1)?;
         let element = decode(&mut self.reader).map_err(|error| self.footer.shift_error(error));
