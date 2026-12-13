@@ -16,6 +16,7 @@ mod fixed_len_byte_array;
 mod int96;
 mod lists;
 mod matrix;
+mod narrow_int;
 mod nested_structs;
 mod nullable;
 mod required;

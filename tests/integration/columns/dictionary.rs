@@ -786,6 +786,12 @@ pub(super) fn arrow_expected_rows(
     // decimals as its `Decimal128`/`Decimal256` integers.
     let slot = (rg, col);
     match (phys, is_decimal) {
+        (PhysicalType::Int32, _) if matches!(value_size, Some(1 | 2)) => {
+            let size = value_size.unwrap();
+            return arrow_rows_at::<Int32Type>(file, slot, nullable, |value| {
+                value.to_le_bytes()[..size].to_vec()
+            });
+        }
         (PhysicalType::Int96, _) => {
             return arrow_rows_at::<Int96Type>(file, slot, nullable, int96_output);
         }

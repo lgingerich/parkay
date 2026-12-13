@@ -262,7 +262,12 @@ fn decode_dict_fixed_slots(
 ) -> Result<(), PageReadError> {
     let values = dictionary.fixed_padded_values(value_width);
     match value_width.bytes() {
-        // Float16 and 2-byte `FIXED_LEN_BYTE_ARRAY`.
+        // Narrowed `INT_8`/`UINT_8` and 1-byte `FIXED_LEN_BYTE_ARRAY`.
+        1 => {
+            let emit = FixedGather::<1>(values);
+            decode_dict_emit(ctx, slot_validity, dst, row_count, &emit)
+        }
+        // Narrowed `INT_16`/`UINT_16`, `FLOAT16`, and 2-byte `FIXED_LEN_BYTE_ARRAY`.
         2 => {
             let emit = FixedGather::<2>(values);
             decode_dict_emit(ctx, slot_validity, dst, row_count, &emit)

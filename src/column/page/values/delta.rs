@@ -7,10 +7,11 @@ use crate::column::layout::byte_array::{
     decode_byte_array_slots, decode_delta_byte_arrays, decode_delta_length_byte_arrays,
 };
 use crate::column::layout::convert::{
-    decode_delta_byte_array_decimal_slots, decode_delta_length_decimal_slots,
+    convert_int32_to_narrow, decode_delta_byte_array_decimal_slots,
+    decode_delta_length_decimal_slots, decode_narrow_int_slots,
 };
 use crate::column::layout::{
-    DecimalWidth, DenseByteArrays, PageValues, SlotValidity, Step, ValuesTarget,
+    DecimalWidth, DenseByteArrays, NarrowIntWidth, PageValues, SlotValidity, Step, ValuesTarget,
     check_delta_header_value_count, check_values_read, values_size_error,
 };
 use crate::encoding::delta_binary_packed::{DeltaDecoder, DeltaValueType};
@@ -21,11 +22,23 @@ use crate::errors::DeltaError;
 use crate::errors::PageReadError;
 use crate::primitives::spread_values_width_in_place;
 
+/// What a `DELTA_BINARY_PACKED` page decodes to, settled when its header is parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::column) enum DeltaValues {
+    /// 4-byte `INT32` values written as stored.
+    Int32,
+    /// 4-byte `INT32` values narrowed to 1-byte (`INT_8`/`UINT_8`) or 2-byte (`INT_16`/`UINT_16`).
+    Int32Narrow(NarrowIntWidth),
+    /// 8-byte `INT64` values written as stored.
+    Int64,
+}
+
 /// Where a `DELTA_BINARY_PACKED` page's reads are in its values section: the stream's
-/// decoder.
+/// decoder and optional narrowing width for `INT_8`/`UINT_8`/`INT_16`/`UINT_16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::column::page) struct DeltaCursor {
     decoder: DeltaDecoder,
+    narrow: Option<NarrowIntWidth>,
 }
 
 impl DeltaCursor {
@@ -36,13 +49,18 @@ impl DeltaCursor {
     /// The stream of a page of nothing but nulls holds no values, and may be empty.
     pub(super) fn begin(
         stream: &[u8],
-        value_type: DeltaValueType,
+        values: DeltaValues,
         page_values: PageValues,
         page_entry_count: u32,
     ) -> Result<Self, PageReadError> {
+        let (value_type, narrow) = match values {
+            DeltaValues::Int32 => (DeltaValueType::Int32, None),
+            DeltaValues::Int32Narrow(width) => (DeltaValueType::Int32, Some(width)),
+            DeltaValues::Int64 => (DeltaValueType::Int64, None),
+        };
         let decoder = DeltaDecoder::new(stream, value_type)?;
         check_delta_header_value_count(&decoder, page_values, page_entry_count)?;
-        Ok(Self { decoder })
+        Ok(Self { decoder, narrow })
     }
 
     /// Passes over `value_count` values of `stream`, the page's values section.
@@ -82,31 +100,61 @@ impl DeltaCursor {
     ) -> Result<Step, PageReadError> {
         let slot_count = target.slot_count;
         let dst = target.values;
-        debug_assert_eq!(
-            dst.len(),
-            slot_count as usize * self.decoder.value_type().value_size()
-        );
-        match self.decoder.value_type() {
-            DeltaValueType::Int32 => {
-                decode_nullable_fixed_blocks::<4, DeltaError>(
-                    slot_validity,
-                    dst,
-                    dense_staging,
-                    |dense| self.decoder.decode(stream, dense),
-                )?;
-            }
-            DeltaValueType::Int64 => {
-                decode_nullable_fixed_blocks::<8, DeltaError>(
-                    slot_validity,
-                    dst,
-                    dense_staging,
-                    |dense| self.decoder.decode(stream, dense),
-                )?;
+        if let Some(output) = self.narrow {
+            debug_assert_eq!(
+                dst.len(),
+                slot_count as usize * output.value_width().bytes_usize()
+            );
+            decode_narrow_int_slots(output, slot_validity, dst, dense_staging, |dense| {
+                decode_delta_int32_narrow(&mut self.decoder, stream, output, dense)
+            })?;
+        } else {
+            debug_assert_eq!(
+                dst.len(),
+                slot_count as usize * self.decoder.value_type().value_size()
+            );
+            match self.decoder.value_type() {
+                DeltaValueType::Int32 => {
+                    decode_nullable_fixed_blocks::<4, DeltaError>(
+                        slot_validity,
+                        dst,
+                        dense_staging,
+                        |dense| self.decoder.decode(stream, dense),
+                    )?;
+                }
+                DeltaValueType::Int64 => {
+                    decode_nullable_fixed_blocks::<8, DeltaError>(
+                        slot_validity,
+                        dst,
+                        dense_staging,
+                        |dense| self.decoder.decode(stream, dense),
+                    )?;
+                }
             }
         }
         let value_count = slot_validity.value_count(slot_count);
         Ok(Step::whole(slot_count, value_count, dst.len()))
     }
+}
+
+/// Decodes dense `DELTA_BINARY_PACKED` `INT32` values into narrowed 1-byte or 2-byte
+/// output in `dst` using a small stack buffer.
+fn decode_delta_int32_narrow(
+    decoder: &mut DeltaDecoder,
+    stream: &[u8],
+    output: NarrowIntWidth,
+    dst: &mut [u8],
+) -> Result<(), DeltaError> {
+    const CHUNK_VALUES: usize = 128;
+    let out_width = output.value_width().bytes_usize();
+    let mut stack_i32 = [0_u8; CHUNK_VALUES * 4];
+    for dst_chunk in dst.chunks_mut(CHUNK_VALUES * out_width) {
+        let count = dst_chunk.len() / out_width;
+        let tmp = &mut stack_i32[..count * 4];
+        decoder.decode(stream, tmp)?;
+        convert_int32_to_narrow(tmp, output, dst_chunk);
+    }
+    Ok(())
 }
 
 /// What a `DELTA_LENGTH_BYTE_ARRAY` page decodes to, settled when its header is parsed.

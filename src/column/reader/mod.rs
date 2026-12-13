@@ -1389,7 +1389,9 @@ mod tests {
                 ) => TypeEncodings::DeltaByteArray,
                 ValuesDecode::Bits
                 | ValuesDecode::Fixed(_)
-                | ValuesDecode::Converted(Conversion::Int96ToNanoseconds) => TypeEncodings::None,
+                | ValuesDecode::Converted(
+                    Conversion::Int32ToNarrow(_) | Conversion::Int96ToNanoseconds,
+                ) => TypeEncodings::None,
             };
         }
     }

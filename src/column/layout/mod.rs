@@ -26,7 +26,10 @@ use byte_array::ByteArrayDecoded;
 
 use crate::encoding::delta_binary_packed::DeltaDecoder;
 use crate::encoding::plain::{plain_bits_start, plain_fixed_range};
-use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWELVE};
+use crate::encoding::{
+    ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE, WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWELVE,
+    WIDTH_TWO,
+};
 use crate::errors::DeltaError;
 use crate::errors::PageReadError;
 use crate::primitives::BitMaskSlice;
@@ -129,6 +132,25 @@ impl DecimalWidth {
     }
 }
 
+/// Narrowed Arrow byte width for `INT32` columns with 8-bit or 16-bit integer logical types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::column) enum NarrowIntWidth {
+    /// 1-byte `INT_8` or `UINT_8`.
+    One,
+    /// 2-byte `INT_16` or `UINT_16`.
+    Two,
+}
+
+impl NarrowIntWidth {
+    /// Output width in bytes.
+    pub(in crate::column) const fn value_width(self) -> ValueWidth {
+        match self {
+            Self::One => WIDTH_ONE,
+            Self::Two => WIDTH_TWO,
+        }
+    }
+}
+
 /// How a read turns a stored value into an output form that differs from it.
 ///
 /// Every output form a conversion makes is fixed-width. A PLAIN page's values are
@@ -137,6 +159,9 @@ impl DecimalWidth {
 /// dictionary's do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Conversion {
+    /// A 4-byte little-endian `INT32` narrowed to its low 1 byte (`INT_8` / `UINT_8`) or
+    /// low 2 bytes (`INT_16` / `UINT_16`).
+    Int32ToNarrow(NarrowIntWidth),
     /// An `INT96` timestamp (12 bytes: little-endian nanoseconds within the day, then the
     /// little-endian Julian day) to 8-byte little-endian signed nanoseconds since the
     /// Unix epoch, wrapping outside the years 1677 to 2262 as arrow-rs does.
@@ -158,6 +183,7 @@ impl Conversion {
     /// The width of each value as stored, or `None` for byte arrays.
     pub(super) const fn stored_width(self) -> Option<ValueWidth> {
         match self {
+            Self::Int32ToNarrow(_) => Some(WIDTH_FOUR),
             Self::Int96ToNanoseconds => Some(WIDTH_TWELVE),
             Self::DecimalFromFixed { stored_width, .. } => Some(stored_width),
             Self::DecimalFromByteArray { .. } => None,
@@ -167,6 +193,7 @@ impl Conversion {
     /// The width of each value once converted.
     pub(super) const fn output_width(self) -> ValueWidth {
         match self {
+            Self::Int32ToNarrow(width) => width.value_width(),
             Self::Int96ToNanoseconds => WIDTH_EIGHT,
             Self::DecimalFromFixed { output, .. } | Self::DecimalFromByteArray { output } => {
                 output.value_width()

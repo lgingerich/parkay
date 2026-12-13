@@ -1467,7 +1467,15 @@ fn eval_fixture_value(
             })
         }
         PhysicalType::Int32 => {
-            let v = i32::from_le_bytes(col.values[row * 4..(row + 1) * 4].try_into().unwrap());
+            let stride = col.values.len() / col.row_count as usize;
+            let v = match stride {
+                1 => i32::from(col.values[row].cast_signed()),
+                2 => i32::from(i16::from_le_bytes(
+                    col.values[row * 2..(row + 1) * 2].try_into().unwrap(),
+                )),
+                4 => i32::from_le_bytes(col.values[row * 4..(row + 1) * 4].try_into().unwrap()),
+                other => panic!("unexpected Int32 stride {other}"),
+            };
             eval_ord_predicate(v, predicate, |val| match val {
                 Value::Int32(x) => x,
                 _ => panic!("expected Int32"),

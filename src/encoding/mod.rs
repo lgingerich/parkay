@@ -53,6 +53,10 @@ impl ValueWidth {
     }
 }
 
+/// The width of 8-bit integers (`INT8`, `UINT8`) once narrowed from `INT32`.
+pub(crate) const WIDTH_ONE: ValueWidth = ValueWidth(NonZeroU32::MIN);
+/// The width of `FLOAT16` and of 16-bit integers (`INT16`, `UINT16`) once narrowed from `INT32`.
+pub(crate) const WIDTH_TWO: ValueWidth = ValueWidth(NonZeroU32::MIN.saturating_add(1));
 /// The width of `INT32` and `FLOAT` values.
 pub(crate) const WIDTH_FOUR: ValueWidth = ValueWidth(NonZeroU32::MIN.saturating_add(3));
 /// The width of `INT64` and `DOUBLE` values, and of `INT96` timestamps once converted.
@@ -64,6 +68,8 @@ pub(crate) const WIDTH_SIXTEEN: ValueWidth = ValueWidth(NonZeroU32::MIN.saturati
 /// The width of a decimal converted to Arrow's `Decimal256`.
 pub(crate) const WIDTH_THIRTY_TWO: ValueWidth = ValueWidth(NonZeroU32::MIN.saturating_add(31));
 
+const _: () = assert!(WIDTH_ONE.bytes() == 1);
+const _: () = assert!(WIDTH_TWO.bytes() == 2);
 const _: () = assert!(WIDTH_FOUR.bytes() == 4);
 const _: () = assert!(WIDTH_EIGHT.bytes() == 8);
 const _: () = assert!(WIDTH_TWELVE.bytes() == 12);

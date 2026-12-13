@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use super::layout::{CodesDecode, Conversion, DecimalWidth, StoredForm, ValuesDecode};
+use super::layout::{
+    CodesDecode, Conversion, DecimalWidth, NarrowIntWidth, StoredForm, ValuesDecode,
+};
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
 use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_FOUR};
@@ -56,9 +58,17 @@ impl ValueForm {
 pub(super) enum CompareOrder {
     /// `BOOLEAN`: `false < true`.
     Boolean,
+    /// Signed 8-bit integer (`INT32` with `INT_8`, narrowed to 1 byte).
+    SignedInt8,
+    /// Unsigned 8-bit integer (`INT32` with `UINT_8`, narrowed to 1 byte).
+    UnsignedInt8,
+    /// Signed 16-bit integer (`INT32` with `INT_16`, narrowed to 2 bytes).
+    SignedInt16,
+    /// Unsigned 16-bit integer (`INT32` with `UINT_16`, narrowed to 2 bytes).
+    UnsignedInt16,
     /// Signed 32-bit integer (`INT32`, `DATE`, `TIME_MILLIS`, `DECIMAL` on `INT32`, etc.).
     SignedInt32,
-    /// Unsigned 32-bit integer (`INT32` with `UINT_8` / `UINT_16` / `UINT_32`).
+    /// Unsigned 32-bit integer (`INT32` with `UINT_32`).
     UnsignedInt32,
     /// Signed 64-bit integer (`INT64`, `TIMESTAMP`, `TIME_MICROS`, `DECIMAL` on `INT64`, etc.).
     SignedInt64,
@@ -403,9 +413,16 @@ pub(super) fn repeated_definition_level(node: Node<'_>) -> u8 {
 /// for them: Arrow's physical layout for the column's physical and logical types.
 fn value_form(column: Node<'_>, physical_type: PhysicalType) -> Result<ValueForm, ChunkError> {
     Ok(match physical_type {
-        PhysicalType::Int32 | PhysicalType::Float => {
-            ValueForm::AsStored(StoredForm::Fixed(WIDTH_FOUR))
-        }
+        PhysicalType::Int32 => match column.logical_type() {
+            Some(LogicalType::Integer { bit_width: 8, .. }) => {
+                ValueForm::Converted(Conversion::Int32ToNarrow(NarrowIntWidth::One))
+            }
+            Some(LogicalType::Integer { bit_width: 16, .. }) => {
+                ValueForm::Converted(Conversion::Int32ToNarrow(NarrowIntWidth::Two))
+            }
+            _ => ValueForm::AsStored(StoredForm::Fixed(WIDTH_FOUR)),
+        },
+        PhysicalType::Float => ValueForm::AsStored(StoredForm::Fixed(WIDTH_FOUR)),
         PhysicalType::Int64 | PhysicalType::Double => {
             ValueForm::AsStored(StoredForm::Fixed(WIDTH_EIGHT))
         }
@@ -469,6 +486,22 @@ fn compare_order(
     match physical_type {
         PhysicalType::Boolean => CompareOrder::Boolean,
         PhysicalType::Int32 => match column.logical_type() {
+            Some(LogicalType::Integer {
+                bit_width: 8,
+                signed: true,
+            }) => CompareOrder::SignedInt8,
+            Some(LogicalType::Integer {
+                bit_width: 8,
+                signed: false,
+            }) => CompareOrder::UnsignedInt8,
+            Some(LogicalType::Integer {
+                bit_width: 16,
+                signed: true,
+            }) => CompareOrder::SignedInt16,
+            Some(LogicalType::Integer {
+                bit_width: 16,
+                signed: false,
+            }) => CompareOrder::UnsignedInt16,
             Some(LogicalType::Integer { signed: false, .. }) => CompareOrder::UnsignedInt32,
             _ => CompareOrder::SignedInt32,
         },
@@ -490,7 +523,9 @@ fn compare_order(
                 StoredForm::ByteArray | StoredForm::Fixed(_) | StoredForm::Bits,
             )
             | ValueForm::Converted(
-                Conversion::Int96ToNanoseconds | Conversion::DecimalFromFixed { .. },
+                Conversion::Int32ToNarrow(_)
+                | Conversion::Int96ToNanoseconds
+                | Conversion::DecimalFromFixed { .. },
             ) => CompareOrder::Bytes,
         },
         PhysicalType::FixedLenByteArray => match value_form {
@@ -511,7 +546,9 @@ fn compare_order(
                 StoredForm::Fixed(_) | StoredForm::ByteArray | StoredForm::Bits,
             )
             | ValueForm::Converted(
-                Conversion::Int96ToNanoseconds | Conversion::DecimalFromByteArray { .. },
+                Conversion::Int32ToNarrow(_)
+                | Conversion::Int96ToNanoseconds
+                | Conversion::DecimalFromByteArray { .. },
             ) => CompareOrder::Bytes,
         },
     }

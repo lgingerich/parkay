@@ -12,7 +12,9 @@ mod plain;
 mod rle_boolean;
 mod split;
 
-pub(in crate::column) use delta::{DeltaByteArrayState, DeltaByteArrayValues, DeltaLengthValues};
+pub(in crate::column) use delta::{
+    DeltaByteArrayState, DeltaByteArrayValues, DeltaLengthValues, DeltaValues,
+};
 pub(super) use plain::PlainCursor;
 pub(in crate::column) use split::SplitValues;
 

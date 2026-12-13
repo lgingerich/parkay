@@ -3,14 +3,18 @@
 use std::convert::Infallible;
 
 use crate::column::layout::blocks::decode_nullable_fixed_blocks;
-use crate::column::layout::convert::{convert_split_decimals, decode_decimal_slots};
-use crate::column::layout::{
-    DecimalWidth, SlotValidity, Step, ValuesTarget, advance_plain_fixed_values, values_size_error,
+use crate::column::layout::convert::{
+    convert_split_decimals, convert_split_int32_to_narrow, decode_decimal_slots,
+    decode_narrow_int_slots,
 };
-use crate::encoding::ValueWidth;
+use crate::column::layout::{
+    DecimalWidth, NarrowIntWidth, SlotValidity, Step, ValuesTarget, advance_plain_fixed_values,
+    values_size_error,
+};
 use crate::encoding::byte_stream_split::{
     decode_byte_stream_split, decode_byte_stream_split_width, spread_byte_stream_split_width,
 };
+use crate::encoding::{ValueWidth, WIDTH_FOUR};
 use crate::errors::PageReadError;
 
 /// What a read writes for a `BYTE_STREAM_SPLIT` page's values, settled from the chunk's
@@ -19,6 +23,8 @@ use crate::errors::PageReadError;
 pub(in crate::column) enum SplitValues {
     /// Values of this width, written as they are stored.
     AsStored(ValueWidth),
+    /// 4-byte `INT32` values narrowed to 1-byte or 2-byte little-endian integers.
+    Int32Narrow(NarrowIntWidth),
     /// Decimals in a `FIXED_LEN_BYTE_ARRAY` of `stored_width` bytes, converted to a
     /// little-endian integer of `output` bytes.
     Decimal {
@@ -32,6 +38,7 @@ impl SplitValues {
     const fn stored_width(self) -> ValueWidth {
         match self {
             Self::AsStored(stored_width) | Self::Decimal { stored_width, .. } => stored_width,
+            Self::Int32Narrow(_) => WIDTH_FOUR,
         }
     }
 }
@@ -122,6 +129,22 @@ impl SplitCursor {
                     dst,
                     dense_staging,
                 );
+            }
+            SplitValues::Int32Narrow(output) => {
+                decode_narrow_int_slots(output, slot_validity, dst, dense_staging, |dense| {
+                    let count = dense.len() >> output.value_width().bytes().trailing_zeros();
+                    let start = *cursor as usize;
+                    let count = u32::try_from(count).unwrap_or(u32::MAX);
+                    advance_plain_fixed_values(
+                        cursor,
+                        streams,
+                        count,
+                        WIDTH_FOUR,
+                        page_entry_count,
+                    )?;
+                    convert_split_int32_to_narrow(streams, start, output, dense);
+                    Ok::<(), PageReadError>(())
+                })?;
             }
             SplitValues::Decimal {
                 stored_width,

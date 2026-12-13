@@ -16,7 +16,8 @@
 
 use super::blocks::decode_nullable_fixed_blocks;
 use super::{
-    Conversion, DecimalWidth, SlotValidity, advance_plain_fixed_values, truncated_byte_arrays,
+    Conversion, DecimalWidth, NarrowIntWidth, SlotValidity, advance_plain_fixed_values,
+    truncated_byte_arrays,
 };
 use crate::encoding::delta_byte_array::{
     DeltaByteArrayDecoder, LengthBlocks, check_fixed_size, check_pair,
@@ -25,14 +26,15 @@ use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
 use crate::encoding::plain::next_plain_value;
 use crate::encoding::{
     ByteArrayTruncated, LENGTH_BLOCK_COUNT as DELTA_BYTE_ARRAY_LENGTH_BLOCK_COUNT, ValueWidth,
-    WIDTH_TWELVE,
+    WIDTH_FOUR, WIDTH_TWELVE,
 };
 use crate::errors::{DeltaByteArrayError, PageReadError};
 
-/// Output byte width of a conversion: 8 bytes (`INT96` nanoseconds) or a decimal width
-/// (16 or 32 bytes).
+/// Output byte width of a conversion: 1 or 2 bytes (narrowed `INT32`), 8 bytes (`INT96`
+/// nanoseconds), or a decimal width (16 or 32 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConvertedWidth {
+    Narrow(NarrowIntWidth),
     Eight,
     Decimal(DecimalWidth),
 }
@@ -40,6 +42,7 @@ enum ConvertedWidth {
 impl ConvertedWidth {
     const fn for_conversion(conversion: Conversion) -> Self {
         match conversion {
+            Conversion::Int32ToNarrow(width) => Self::Narrow(width),
             Conversion::Int96ToNanoseconds => Self::Eight,
             Conversion::DecimalFromFixed { output, .. }
             | Conversion::DecimalFromByteArray { output } => Self::Decimal(output),
@@ -120,11 +123,46 @@ fn decode_converted_slots(
     // Spreading while converting (`spread_mapped` over `[u8; 12]`) was measured 62%
     // slower for `INT96`: its branch-free table converts every row, nulls too.
     match output_width {
+        ConvertedWidth::Narrow(width) => {
+            decode_narrow_int_slots_inner(width, slot_validity, dst, dense_staging, convert_next)
+        }
         ConvertedWidth::Eight => {
             decode_nullable_fixed_blocks::<8, _>(slot_validity, dst, dense_staging, convert_next)
         }
         ConvertedWidth::Decimal(width) => {
             decode_decimal_slots_inner(width, slot_validity, dst, dense_staging, convert_next)
+        }
+    }
+}
+
+/// Decodes one step's narrowed `INT32` rows (`1` or `2` bytes) into `dst`, from the dense
+/// values `convert_next` writes: straight into `dst` when non-null, and through blocks in
+/// `dense_staging` spread over null slots otherwise.
+#[inline(never)]
+pub(in crate::column) fn decode_narrow_int_slots<E>(
+    output: NarrowIntWidth,
+    slot_validity: SlotValidity<'_>,
+    dst: &mut [u8],
+    dense_staging: &mut Vec<u8>,
+    convert_next: impl FnMut(&mut [u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    decode_narrow_int_slots_inner(output, slot_validity, dst, dense_staging, convert_next)
+}
+
+#[inline]
+fn decode_narrow_int_slots_inner<E>(
+    output: NarrowIntWidth,
+    slot_validity: SlotValidity<'_>,
+    dst: &mut [u8],
+    dense_staging: &mut Vec<u8>,
+    convert_next: impl FnMut(&mut [u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    match output {
+        NarrowIntWidth::One => {
+            decode_nullable_fixed_blocks::<1, _>(slot_validity, dst, dense_staging, convert_next)
+        }
+        NarrowIntWidth::Two => {
+            decode_nullable_fixed_blocks::<2, _>(slot_validity, dst, dense_staging, convert_next)
         }
     }
 }
@@ -176,11 +214,16 @@ fn convert_plain_values(
     page_entry_count: u32,
 ) -> Result<(), PageReadError> {
     let output_width = conversion.output_width();
-    // The output widths are 8, 16, and 32 bytes: a shift, not a division.
+    // The output widths are 1, 2, 8, 16, and 32 bytes: a shift, not a division.
     let count = dst.len() >> output_width.bytes().trailing_zeros();
     debug_assert_eq!(count * output_width.bytes_usize(), dst.len());
     let count = u32::try_from(count).unwrap_or(u32::MAX);
     match conversion {
+        Conversion::Int32ToNarrow(width) => {
+            let range =
+                advance_plain_fixed_values(cursor, values, count, WIDTH_FOUR, page_entry_count)?;
+            convert_int32_to_narrow(&values[range], width, dst);
+        }
         Conversion::Int96ToNanoseconds => {
             let range =
                 advance_plain_fixed_values(cursor, values, count, WIDTH_TWELVE, page_entry_count)?;
@@ -210,6 +253,66 @@ fn convert_plain_values(
         }
     }
     Ok(())
+}
+
+/// Narrows 4-byte little-endian `INT32` values in `src` to their low 1 byte (`INT_8` /
+/// `UINT_8`) or low 2 bytes (`INT_16` / `UINT_16`) into `dst`.
+pub(in crate::column) fn convert_int32_to_narrow(
+    src: &[u8],
+    output: NarrowIntWidth,
+    dst: &mut [u8],
+) {
+    debug_assert!(src.len().is_multiple_of(4));
+    let (src_words, _) = src.as_chunks::<4>();
+    match output {
+        NarrowIntWidth::One => {
+            debug_assert_eq!(dst.len(), src_words.len());
+            for (dst_byte, src_4) in dst.iter_mut().zip(src_words) {
+                *dst_byte = src_4[0];
+            }
+        }
+        NarrowIntWidth::Two => {
+            debug_assert!(dst.len().is_multiple_of(2));
+            let (dst_pairs, _) = dst.as_chunks_mut::<2>();
+            debug_assert_eq!(dst_pairs.len(), src_words.len());
+            for (dst_2, src_4) in dst_pairs.iter_mut().zip(src_words) {
+                dst_2[0] = src_4[0];
+                dst_2[1] = src_4[1];
+            }
+        }
+    }
+}
+
+/// Decodes `BYTE_STREAM_SPLIT` `INT32` values from `start` of `streams` directly into
+/// narrowed 1-byte or 2-byte little-endian integers in `dst`, touching only the low 1 or 2
+/// byte streams.
+pub(in crate::column) fn convert_split_int32_to_narrow(
+    streams: &[u8],
+    start: usize,
+    output: NarrowIntWidth,
+    dst: &mut [u8],
+) {
+    debug_assert!(streams.len().is_multiple_of(4));
+    let total = streams.len() / 4;
+    match output {
+        NarrowIntWidth::One => {
+            let count = dst.len();
+            dst.copy_from_slice(&streams[start..start + count]);
+        }
+        NarrowIntWidth::Two => {
+            debug_assert!(dst.len().is_multiple_of(2));
+            let (dst_pairs, _) = dst.as_chunks_mut::<2>();
+            let count = dst_pairs.len();
+            let low_stream = &streams[start..start + count];
+            let high_stream = &streams[total + start..total + start + count];
+            for (dst_2, (&low, &high)) in
+                dst_pairs.iter_mut().zip(low_stream.iter().zip(high_stream))
+            {
+                dst_2[0] = low;
+                dst_2[1] = high;
+            }
+        }
+    }
 }
 
 /// Decodes `BYTE_STREAM_SPLIT` decimals from value `start` of `streams`, `stored_width`

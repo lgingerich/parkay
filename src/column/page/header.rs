@@ -4,7 +4,7 @@
 
 use super::PendingDictionary;
 use super::prepare::{PendingPage, StoredBody};
-use super::values::{DeltaByteArrayValues, DeltaLengthValues, SplitValues};
+use super::values::{DeltaByteArrayValues, DeltaLengthValues, DeltaValues, SplitValues};
 use crate::column::chunk::{ChunkPlan, TypeEncodings};
 use crate::column::layout::dictionary::DictionaryValues;
 use crate::column::layout::{Conversion, PageValues, StoredForm, ValuesDecode};
@@ -29,7 +29,7 @@ pub(in crate::column) enum PageEncoding {
     ByteStreamSplit(SplitValues),
     /// `DELTA_BINARY_PACKED` `INT32` or `INT64` values: a header, then blocks of
     /// bit-packed deltas.
-    DeltaBinaryPacked(DeltaValueType),
+    DeltaBinaryPacked(DeltaValues),
     /// `DELTA_LENGTH_BYTE_ARRAY` `BYTE_ARRAY` values: a `DELTA_BINARY_PACKED` `INT32`
     /// stream of lengths followed by concatenated value bytes.
     DeltaLengthByteArray(DeltaLengthValues),
@@ -264,7 +264,8 @@ const fn delta_byte_array_encoding(plan: ChunkPlan) -> Option<PageEncoding> {
                 output,
             },
         )),
-        ValuesDecode::Converted(Conversion::Int96ToNanoseconds) | ValuesDecode::Bits => None,
+        ValuesDecode::Converted(Conversion::Int32ToNarrow(_) | Conversion::Int96ToNanoseconds)
+        | ValuesDecode::Bits => None,
     }
 }
 
@@ -298,6 +299,9 @@ const fn page_encoding(encoding: Encoding, plan: ChunkPlan) -> Result<PageEncodi
             ValuesDecode::Fixed(value_width) => Some(PageEncoding::ByteStreamSplit(
                 SplitValues::AsStored(value_width),
             )),
+            ValuesDecode::Converted(Conversion::Int32ToNarrow(output)) => Some(
+                PageEncoding::ByteStreamSplit(SplitValues::Int32Narrow(output)),
+            ),
             ValuesDecode::Converted(Conversion::DecimalFromFixed {
                 stored_width,
                 output,
@@ -312,8 +316,14 @@ const fn page_encoding(encoding: Encoding, plan: ChunkPlan) -> Result<PageEncodi
             | ValuesDecode::ByteArray { .. } => None,
         },
         Encoding::DeltaBinaryPacked => match plan.type_encodings {
-            TypeEncodings::DeltaBinaryPacked(value_type) => {
-                Some(PageEncoding::DeltaBinaryPacked(value_type))
+            TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int32) => match plan.values_decode {
+                ValuesDecode::Converted(Conversion::Int32ToNarrow(output)) => Some(
+                    PageEncoding::DeltaBinaryPacked(DeltaValues::Int32Narrow(output)),
+                ),
+                _ => Some(PageEncoding::DeltaBinaryPacked(DeltaValues::Int32)),
+            },
+            TypeEncodings::DeltaBinaryPacked(DeltaValueType::Int64) => {
+                Some(PageEncoding::DeltaBinaryPacked(DeltaValues::Int64))
             }
             TypeEncodings::Alp(_) | TypeEncodings::DeltaByteArray | TypeEncodings::None => None,
         },
@@ -328,7 +338,9 @@ const fn page_encoding(encoding: Encoding, plan: ChunkPlan) -> Result<PageEncodi
             ),
             ValuesDecode::Fixed(_)
             | ValuesDecode::Converted(
-                Conversion::Int96ToNanoseconds | Conversion::DecimalFromFixed { .. },
+                Conversion::Int32ToNarrow(_)
+                | Conversion::Int96ToNanoseconds
+                | Conversion::DecimalFromFixed { .. },
             )
             | ValuesDecode::Bits => None,
         },
@@ -590,7 +602,7 @@ mod tests {
             (
                 INT32,
                 Encoding::DeltaBinaryPacked,
-                Some(PageEncoding::DeltaBinaryPacked(DeltaValueType::Int32)),
+                Some(PageEncoding::DeltaBinaryPacked(DeltaValues::Int32)),
             ),
             (INT32, Encoding::DeltaLengthByteArray, None),
             (INT32, Encoding::DeltaByteArray, None),
