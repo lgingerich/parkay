@@ -138,6 +138,31 @@ fn check_bit_planes2(bit0: [u64; 2], bit1: [u64; 2], max_level: u8) -> Result<()
     Ok(())
 }
 
+/// Checks that every 2-bit level in compacted planes `(bit0, bit1)` is at most `max_level`.
+#[inline]
+fn check_bit_planes2_compacted(bit0: u64, bit1: u64, max_level: u8) -> Result<(), RleError> {
+    // Planes' bits at and above `count` are zero.
+    let above_max = match max_level {
+        0 => bit0 | bit1,
+        1 => bit1,
+        2 => bit0 & bit1,
+        _ => return Ok(()),
+    };
+    if above_max != 0 {
+        let value = if max_level == 2 {
+            3
+        } else {
+            let index = above_max.trailing_zeros();
+            (((bit0 >> index) & 1) | (((bit1 >> index) & 1) << 1)) as u8
+        };
+        return Err(RleError::ValueOutOfRange {
+            value: u32::from(value),
+            max: u32::from(max_level),
+        });
+    }
+    Ok(())
+}
+
 /// Checks that every level in `run` is at most `max_level`.
 ///
 /// `bounded`: every value of the stream's bit width is at most `max_level`, so unpacked
@@ -310,6 +335,15 @@ impl LevelBlock {
     pub(in super::super) fn set_repeated(&mut self, level: u8, count: u32) {
         debug_assert!(count <= BLOCK_ENTRY_COUNT_MAX);
         self.form = LevelForm::Repeated(level);
+        self.count = count;
+    }
+
+    /// Replaces the block with `count` (`<= 64`) two-bit levels in compacted bit-plane
+    /// form (bits at and above `count` must be zero).
+    #[inline]
+    fn set_bit_planes2(&mut self, bit0: u64, bit1: u64, count: u32) {
+        debug_assert!(count <= BLOCK_ENTRY_COUNT_MAX);
+        self.form = LevelForm::BitPlanes2 { bit0, bit1 };
         self.count = count;
     }
 
@@ -581,7 +615,30 @@ impl LevelSource for ByteRleDecoder {
         level_max: u8,
         block: &mut LevelBlock,
     ) -> Result<(), RleError> {
-        fill_byte_run_block(self, input, count, level_max, block)
+        if self.bit_width() == 2 {
+            debug_assert!(count <= BLOCK_ENTRY_COUNT_MAX);
+            if count == 0 {
+                block.clear();
+                return Ok(());
+            }
+            let (bit0, bit1, written) = match self.decode_word_2bit(input, count) {
+                Ok(decoded) => decoded,
+                Err(RleError::ValueOutOfRange { value, .. }) => {
+                    return Err(RleError::ValueOutOfRange {
+                        value,
+                        max: u32::from(level_max),
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+            if !levels_bounded(2, level_max) {
+                check_bit_planes2_compacted(bit0, bit1, level_max)?;
+            }
+            block.set_bit_planes2(bit0, bit1, written);
+            Ok(())
+        } else {
+            fill_byte_run_block(self, input, count, level_max, block)
+        }
     }
 
     #[inline]

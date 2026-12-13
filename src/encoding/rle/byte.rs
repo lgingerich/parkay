@@ -304,6 +304,120 @@ impl ByteRleDecoder {
         Ok(u32::from(step))
     }
 
+    /// Loads `take` (`1..=64`) 2-bit symbols from the current bit-packed run into the low
+    /// `take * 2` bits of a `u128` (higher bits are zero) and advances `(pos, lane,
+    /// run_remaining)`.
+    #[inline(always)]
+    fn take_bit_packed_2bit(&mut self, input: &[u8], take: u32) -> Result<u128, RleError> {
+        debug_assert_eq!(self.bit_width, 2);
+        debug_assert!(take > 0 && take <= 64);
+        debug_assert!(take <= self.run_remaining);
+        let start_lane = u32::from(self.lane);
+        let end_lane = start_lane + take;
+        let bit_offset = start_lane * 2;
+        let total_bits = end_lane * 2;
+        let needed_bytes = total_bits.div_ceil(8);
+        let _ = checked_span(input, self.pos, u64::from(needed_bytes))?;
+        let available = &input[self.pos as usize..];
+        let raw = if let Some((&low_bytes, tail)) = available.split_first_chunk::<16>() {
+            let low = u128::from_le_bytes(low_bytes) >> bit_offset;
+            if total_bits <= 128 {
+                low
+            } else {
+                // `total_bits > 128` with `take <= 64` implies `bit_offset` is in `2..=14`,
+                // so `needed_bytes` is `17` or `18` and `tail` has at least 1 byte (2 when
+                // `total_bits > 136`).
+                let high = if tail.len() >= 2 {
+                    u128::from(u16::from_le_bytes([tail[0], tail[1]]))
+                } else {
+                    u128::from(tail[0])
+                };
+                low | (high << (128 - bit_offset))
+            }
+        } else {
+            // Near the end of `input`: `available.len() < 16`, so `needed_bytes < 16`.
+            let byte_count = needed_bytes as usize;
+            let mut buf = [0_u8; 16];
+            buf[..byte_count].copy_from_slice(&available[..byte_count]);
+            u128::from_le_bytes(buf) >> bit_offset
+        };
+        let groups_advanced = end_lane / 8;
+        if groups_advanced > 0 {
+            advance_pos(&mut self.pos, u64::from(groups_advanced) * 2)?;
+        }
+        self.lane = (end_lane % 8) as u8;
+        self.run_remaining -= take;
+        let mask = u128::MAX >> (128 - take * 2);
+        Ok(raw & mask)
+    }
+
+    /// Decodes `max_count` (`<= 64`) 2-bit symbols across arbitrary repeated and
+    /// bit-packed runs directly into compacted `(bit0, bit1)` bit-planes, returning
+    /// `(bit0, bit1, written)`.
+    ///
+    /// Bits at and above `written` in both planes are zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is malformed or truncated, or if a repeated run
+    /// holds a value above `3`.
+    #[inline]
+    pub(crate) fn decode_word_2bit(
+        &mut self,
+        input: &[u8],
+        max_count: u32,
+    ) -> Result<(u64, u64, u32), RleError> {
+        const REPEAT_2BIT: u128 = u128::MAX / 3;
+        debug_assert_eq!(self.bit_width, 2);
+        debug_assert!(max_count <= 64);
+        if max_count == 0 {
+            return Ok((0, 0, 0));
+        }
+        let mut acc = 0_u128;
+        let mut written = 0_u32;
+        // Bounded: every iteration advances `written` by >= 1 up to `max_count <= 64`,
+        // and `load_next_run` consumes >= 1 byte per run header.
+        while written < max_count {
+            if self.run_remaining == 0 {
+                self.load_next_run(input)?;
+            }
+            let take = (max_count - written).min(self.run_remaining);
+            let chunk = match self.kind {
+                RunKind::Repeated => {
+                    let value = self.run_value;
+                    if value > 3 {
+                        return Err(RleError::ValueOutOfRange {
+                            value: u32::from(value),
+                            max: 3,
+                        });
+                    }
+                    self.run_remaining -= take;
+                    if value == 0 {
+                        0_u128
+                    } else {
+                        let mask = u128::MAX >> (128 - take * 2);
+                        (REPEAT_2BIT * u128::from(value)) & mask
+                    }
+                }
+                RunKind::BitPacked => self.take_bit_packed_2bit(input, take)?,
+            };
+            acc |= chunk << (written * 2);
+            written += take;
+        }
+        let lo = acc as u64;
+        let hi = (acc >> 64) as u64;
+        let (plane0, plane1) = split_2bit_words(lo, hi);
+        let (bit0, bit1) = if written <= 32 {
+            (
+                u64::from(compact_even_bits(plane0[0])),
+                u64::from(compact_even_bits(plane1[0])),
+            )
+        } else {
+            (compact_plane(plane0), compact_plane(plane1))
+        };
+        Ok((bit0, bit1, written))
+    }
+
     /// Walks the next `count` symbols of `input` across runs, passing each stretch to
     /// `emit` in order; an error from `emit` stops the walk and is returned.
     ///
@@ -455,6 +569,124 @@ mod tests {
                 lane: 0,
                 remaining: 72,
             })
+        );
+    }
+
+    #[test]
+    fn decode_word_2bit_matches_walk_runs_across_mixed_runs() {
+        fn pack_2bit_group(symbols: [u8; 8]) -> [u8; 2] {
+            let mut word = 0_u16;
+            for (index, symbol) in symbols.into_iter().enumerate() {
+                word |= u16::from(symbol & 0b11) << (index * 2);
+            }
+            word.to_le_bytes()
+        }
+
+        // Build a mixed stream: repeated runs of 0..=3, short 1-group bit-packed run,
+        // long 10-group (80-symbol) bit-packed run, another repeated run, and a 2-group
+        // bit-packed tail.
+        let mut stream = Vec::new();
+        // Repeated 3 x 5
+        stream.extend_from_slice(&[5 << 1, 3]);
+        // Bit-packed 1 group (8 symbols)
+        stream.push((1 << 1) | 1);
+        stream.extend_from_slice(&pack_2bit_group([0, 1, 2, 3, 3, 2, 1, 0]));
+        // Repeated 0 x 3, Repeated 1 x 7, Repeated 2 x 4
+        stream.extend_from_slice(&[3 << 1, 0, 7 << 1, 1, 4 << 1, 2]);
+        // Bit-packed 10 groups (80 symbols)
+        stream.push((10 << 1) | 1);
+        for group in 0_u8..10 {
+            let syms = std::array::from_fn(|i| (group.wrapping_add(i as u8)) & 0b11);
+            stream.extend_from_slice(&pack_2bit_group(syms));
+        }
+        // Repeated 2 x 40
+        stream.extend_from_slice(&[40 << 1, 2]);
+        // Bit-packed 2 groups (16 symbols) at the end of `stream` (< 16 bytes tail)
+        stream.push((2 << 1) | 1);
+        stream.extend_from_slice(&pack_2bit_group([1, 3, 0, 2, 2, 0, 3, 1]));
+        stream.extend_from_slice(&pack_2bit_group([3, 3, 1, 0, 2, 1, 0, 3]));
+        // Total symbols: 5 + 8 + 3 + 7 + 4 + 80 + 40 + 16 = 163.
+
+        // Reference via `walk_runs`.
+        let mut ref_decoder = ByteRleDecoder::new(2);
+        let mut expected = Vec::new();
+        ref_decoder
+            .walk_runs(&stream, 163, &mut |run: ByteRun<'_>| {
+                match run {
+                    ByteRun::Repeated { value, count } => {
+                        expected.extend(std::iter::repeat_n(value, count as usize));
+                    }
+                    ByteRun::BitPlanes2 { bit0, bit1, count } => {
+                        let b0 = compact_plane(bit0);
+                        let b1 = compact_plane(bit1);
+                        for i in 0..count {
+                            let sym = (((b0 >> i) & 1) | (((b1 >> i) & 1) << 1)) as u8;
+                            expected.push(sym);
+                        }
+                    }
+                    ByteRun::Symbols(s) => expected.extend_from_slice(s),
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(expected.len(), 163);
+
+        // Chunk sizes chosen to exercise 0, <=32, >32, mid-group starts, `lane > 0` with
+        // `take == 64` (crossing 128 bits), and short EOF tail.
+        let chunks = [0_u32, 3, 7, 19, 64, 32, 25, 13];
+        assert_eq!(chunks.iter().sum::<u32>(), 163);
+
+        let mut fast_decoder = ByteRleDecoder::new(2);
+        let mut actual = Vec::new();
+        for chunk_len in chunks {
+            let (bit0, bit1, written) = fast_decoder.decode_word_2bit(&stream, chunk_len).unwrap();
+            assert_eq!(written, chunk_len);
+            if written < 64 {
+                assert_eq!(bit0 >> written, 0);
+                assert_eq!(bit1 >> written, 0);
+            }
+            for i in 0..written {
+                let sym = (((bit0 >> i) & 1) | (((bit1 >> i) & 1) << 1)) as u8;
+                actual.push(sym);
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(fast_decoder.bit_packed_run(), None);
+    }
+
+    #[test]
+    fn decode_word_2bit_rejects_out_of_range_and_truncated_input() {
+        // Repeated value 4 is out of range for 2-bit symbols.
+        let bad_repeated = [4 << 1, 4];
+        let mut decoder = ByteRleDecoder::new(2);
+        assert_eq!(
+            decoder.decode_word_2bit(&bad_repeated, 4),
+            Err(RleError::ValueOutOfRange { value: 4, max: 3 })
+        );
+
+        // Truncated bit-packed run: header says 1 group (2 bytes), only 1 byte present,
+        // asking for 5 symbols requires 2 bytes.
+        let truncated_bp = [(1 << 1) | 1, 0xAA];
+        let mut trunc_dec = ByteRleDecoder::new(2);
+        assert_eq!(
+            trunc_dec.decode_word_2bit(&truncated_bp, 5),
+            Err(RleError::UnexpectedEof)
+        );
+
+        // Asking for only 4 symbols from that 1-byte tail succeeds (Parquet allows a
+        // truncated final group at the exact needed byte boundary).
+        let mut partial_dec = ByteRleDecoder::new(2);
+        let (bit0, bit1, written) = partial_dec.decode_word_2bit(&truncated_bp, 4).unwrap();
+        assert_eq!(written, 4);
+        assert_eq!(bit0, 0);
+        assert_eq!(bit1, 0b1111);
+
+        // Truncated repeated run (missing value byte).
+        let truncated_rep = [4 << 1];
+        let mut rep_dec = ByteRleDecoder::new(2);
+        assert_eq!(
+            rep_dec.decode_word_2bit(&truncated_rep, 2),
+            Err(RleError::UnexpectedEof)
         );
     }
 }

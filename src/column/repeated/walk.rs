@@ -643,6 +643,208 @@ fn try_walk_repeated_run<Repetition: LevelSource, Definition: LevelSource>(
     Ok(true)
 }
 
+/// Mutable walk state threaded between the uncut fast path and the checked tail path.
+struct WalkState<'a, 'leaf, 'buf> {
+    blocks: LevelBlocks,
+    progress: WalkProgress,
+    leaf_validity: &'a mut Option<LeafValidity<'leaf>>,
+    buffers: &'a mut [AncestorOutput<'buf>],
+    cursors: &'a mut ValidityCursors,
+}
+
+/// Minimum remaining room across entry, row, leaf-slot, and every ancestor buffer limit.
+/// Any block of at most this many entries is guaranteed never to be cut.
+#[inline]
+fn min_uncut_room(
+    budget: WalkBudget,
+    progress: WalkProgress,
+    buffers: &[AncestorOutput<'_>],
+) -> u32 {
+    let mut room = (budget.entry_count - progress.entry_count)
+        .min(budget.row_start_count - progress.row_start_count)
+        .min(budget.leaf_slot_count - progress.leaf_slot_count);
+    for buffer in buffers {
+        room = room.min(buffer.slot_room());
+        if matches!(buffer.kind, AncestorKind::Offsets { .. }) {
+            room = room.min(OFFSET_MAX - buffer.state.child_count);
+        }
+    }
+    room
+}
+
+/// Runs `safe_blocks` full (or aligning) blocks known to fit every budget and buffer
+/// limit without checking `Cut`, calling `limit_cut`, or snapshotting decoders.
+#[inline]
+fn walk_uncut_blocks<Repetition: LevelSource, Definition: LevelSource>(
+    streams: &mut LevelStreams<'_, Repetition, Definition>,
+    leaf: LeafLevels,
+    budget: WalkBudget,
+    state: &mut WalkState<'_, '_, '_>,
+    mut safe_blocks: u32,
+) -> Result<(), RleError> {
+    let repetition_level_max = leaf.slot.depth;
+    // Bounded: each iteration advances `state.progress.entry_count` by >= 1 up to
+    // `budget.entry_count`, and decrements or recomputes `safe_blocks`.
+    while safe_blocks > 0 {
+        if try_walk_repeated_run(
+            streams,
+            leaf,
+            budget,
+            &mut state.progress,
+            state.leaf_validity,
+            state.buffers,
+            state.cursors,
+        )? {
+            safe_blocks =
+                min_uncut_room(budget, state.progress, state.buffers) / BLOCK_ENTRY_COUNT_MAX;
+            continue;
+        }
+        // If a 2..=8-bit decoder is mid-group (resumed from an earlier cut or after a
+        // repeated run ended mid-group), take one short aligning block (`1..=7` entries,
+        // `< 64 <= min_uncut_room`) so subsequent 64-entry blocks hit the group-aligned
+        // fast path.
+        let align_hint = streams.bit_packed_align_hint();
+        let block_count = if align_hint > 0 {
+            align_hint
+        } else {
+            BLOCK_ENTRY_COUNT_MAX
+        };
+        streams.fill_blocks(
+            block_count,
+            repetition_level_max,
+            leaf.definition_level_max,
+            &mut state.blocks,
+        )?;
+
+        let row_starts = state.blocks.starts(0);
+        // `leaf.slot.depth == repetition_level_max`, so every entry starts a leaf slot
+        // whenever its definition level reaches `leaf.slot.definition_level`.
+        let leaf_slots = state.blocks.def_ge(leaf.slot.definition_level);
+        let valid_leaf = state.blocks.def_ge(leaf.definition_level_max);
+        let keep = below(block_count);
+        state.cursors.append_block(
+            state.leaf_validity,
+            ValidityMasks {
+                slots: leaf_slots,
+                valid: valid_leaf,
+            },
+            state.buffers,
+            &mut state.blocks,
+            keep,
+        );
+        state.progress.entry_count += block_count;
+        state.progress.row_start_count += row_starts.count_ones();
+        state.progress.leaf_slot_count += leaf_slots.count_ones();
+        state.progress.value_count += valid_leaf.count_ones();
+        safe_blocks -= 1;
+    }
+    Ok(())
+}
+
+/// Runs one repeated run or boundary block (`<= 64` entries) with full `Cut` checks and
+/// decoder rewind on early stop. Returns `Ok(Some(stop))` when a limit stopped the walk.
+#[inline]
+fn walk_checked_block<Repetition: LevelSource, Definition: LevelSource>(
+    streams: &mut LevelStreams<'_, Repetition, Definition>,
+    leaf: LeafLevels,
+    budget: WalkBudget,
+    state: &mut WalkState<'_, '_, '_>,
+) -> Result<Option<WalkStop>, RleError> {
+    let repetition_level_max = leaf.slot.depth;
+    let remaining = budget.entry_count - state.progress.entry_count;
+    let repetition_before = streams.repetition.decoder;
+    let definition_before = streams.definition.decoder;
+    if try_walk_repeated_run(
+        streams,
+        leaf,
+        budget,
+        &mut state.progress,
+        state.leaf_validity,
+        state.buffers,
+        state.cursors,
+    )? {
+        return Ok(None);
+    }
+    let align_hint = streams.bit_packed_align_hint();
+    let block_count = if align_hint > 0 && remaining > align_hint {
+        align_hint
+    } else {
+        remaining.min(BLOCK_ENTRY_COUNT_MAX)
+    };
+    streams.fill_blocks(
+        block_count,
+        repetition_level_max,
+        leaf.definition_level_max,
+        &mut state.blocks,
+    )?;
+
+    let row_starts = state.blocks.starts(0);
+    // `leaf.slot.depth == repetition_level_max`, so every entry starts a leaf slot
+    // whenever its definition level reaches `leaf.slot.definition_level`.
+    let leaf_slots = state.blocks.def_ge(leaf.slot.definition_level);
+    let mut cut = Cut::new(block_count);
+    let row_room = budget.row_start_count - state.progress.row_start_count;
+    if row_room < cut.entry_count() {
+        cut.limit(
+            CutLimit {
+                slots: row_starts,
+                room: row_room,
+            },
+            WalkStop::RowBudget,
+        );
+    }
+    let leaf_room = budget.leaf_slot_count - state.progress.leaf_slot_count;
+    if leaf_room < cut.entry_count() {
+        cut.limit(
+            CutLimit {
+                slots: leaf_slots,
+                room: leaf_room,
+            },
+            WalkStop::LeafSlotsFull,
+        );
+    }
+    for (index, buffer) in state.buffers.iter().enumerate() {
+        // A caller attaches a buffer per ancestor of one leaf, a handful, never
+        // `u32::MAX`; the index only names a buffer in a stop.
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        buffer.limit_cut(&mut state.blocks, &mut cut, index);
+    }
+
+    let keep = below(cut.entry_count());
+    let kept_leaf_slots = leaf_slots & keep;
+    let valid_leaf = state.blocks.def_ge(leaf.definition_level_max);
+    state.cursors.append_block(
+        state.leaf_validity,
+        ValidityMasks {
+            slots: kept_leaf_slots,
+            valid: valid_leaf,
+        },
+        state.buffers,
+        &mut state.blocks,
+        keep,
+    );
+    state.progress.entry_count += cut.entry_count();
+    state.progress.row_start_count += (row_starts & keep).count_ones();
+    state.progress.leaf_slot_count += kept_leaf_slots.count_ones();
+    state.progress.value_count += (valid_leaf & keep).count_ones();
+
+    if let Some(stop) = cut.stop() {
+        // Back to the block's start, a 12-byte copy each, and on to the cut.
+        streams.repetition.decoder = repetition_before;
+        streams.definition.decoder = definition_before;
+        if cut.entry_count() > 0 {
+            streams.fill_blocks(
+                cut.entry_count(),
+                repetition_level_max,
+                leaf.definition_level_max,
+                &mut state.blocks,
+            )?;
+        }
+        return Ok(Some(stop));
+    }
+    Ok(None)
+}
+
 /// Inner block loop of [`walk_levels_with`], separated so cursor flushing always runs on
 /// both normal exit and error paths.
 #[inline]
@@ -654,113 +856,32 @@ fn walk_levels_loop<Repetition: LevelSource, Definition: LevelSource>(
     buffers: &mut [AncestorOutput<'_>],
     cursors: &mut ValidityCursors,
 ) -> Result<WalkProgress, RleError> {
-    let repetition_level_max = leaf.slot.depth;
-    let mut blocks = LevelBlocks::default();
-    let mut progress = WalkProgress {
-        entry_count: 0,
-        row_start_count: 0,
-        leaf_slot_count: 0,
-        value_count: 0,
-        stop: WalkStop::EntriesExhausted,
+    let mut state = WalkState {
+        blocks: LevelBlocks::default(),
+        progress: WalkProgress {
+            entry_count: 0,
+            row_start_count: 0,
+            leaf_slot_count: 0,
+            value_count: 0,
+            stop: WalkStop::EntriesExhausted,
+        },
+        leaf_validity,
+        buffers,
+        cursors,
     };
-    // Bounded: each pass takes a repeated run or a block of `1..=64` entries of
-    // `budget.entry_count`, or ends the walk.
-    while progress.entry_count < budget.entry_count {
-        let remaining = budget.entry_count - progress.entry_count;
-        let repetition_before = streams.repetition.decoder;
-        let definition_before = streams.definition.decoder;
-        if try_walk_repeated_run(
-            streams,
-            leaf,
-            budget,
-            &mut progress,
-            leaf_validity,
-            buffers,
-            cursors,
-        )? {
+    // Bounded: each pass takes a repeated run or one or more blocks of `1..=64` entries
+    // of `budget.entry_count`, or ends the walk.
+    while state.progress.entry_count < budget.entry_count {
+        let safe_blocks =
+            min_uncut_room(budget, state.progress, state.buffers) / BLOCK_ENTRY_COUNT_MAX;
+        if safe_blocks > 0 {
+            walk_uncut_blocks(streams, leaf, budget, &mut state, safe_blocks)?;
             continue;
         }
-        // If a 2..=8-bit decoder is mid-group (resumed from an earlier cut or after a
-        // repeated run ended mid-group), take one short aligning block so subsequent
-        // 64-entry blocks hit the group-aligned fast path (`walk_full_groups`).
-        let align_hint = streams.bit_packed_align_hint();
-        let block_count = if align_hint > 0 && remaining > align_hint {
-            align_hint
-        } else {
-            remaining.min(BLOCK_ENTRY_COUNT_MAX)
-        };
-        streams.fill_blocks(
-            block_count,
-            repetition_level_max,
-            leaf.definition_level_max,
-            &mut blocks,
-        )?;
-
-        let row_starts = blocks.starts(0);
-        // `leaf.slot.depth == repetition_level_max`, so every entry starts a leaf slot
-        // whenever its definition level reaches `leaf.slot.definition_level`.
-        let leaf_slots = blocks.def_ge(leaf.slot.definition_level);
-        let mut cut = Cut::new(block_count);
-        let row_room = budget.row_start_count - progress.row_start_count;
-        if row_room < cut.entry_count() {
-            cut.limit(
-                CutLimit {
-                    slots: row_starts,
-                    room: row_room,
-                },
-                WalkStop::RowBudget,
-            );
-        }
-        let leaf_room = budget.leaf_slot_count - progress.leaf_slot_count;
-        if leaf_room < cut.entry_count() {
-            cut.limit(
-                CutLimit {
-                    slots: leaf_slots,
-                    room: leaf_room,
-                },
-                WalkStop::LeafSlotsFull,
-            );
-        }
-        for (index, buffer) in buffers.iter().enumerate() {
-            // A caller attaches a buffer per ancestor of one leaf, a handful, never
-            // `u32::MAX`; the index only names a buffer in a stop.
-            let index = u32::try_from(index).unwrap_or(u32::MAX);
-            buffer.limit_cut(&mut blocks, &mut cut, index);
-        }
-
-        let keep = below(cut.entry_count());
-        let kept_leaf_slots = leaf_slots & keep;
-        let valid_leaf = blocks.def_ge(leaf.definition_level_max);
-        cursors.append_block(
-            leaf_validity,
-            ValidityMasks {
-                slots: kept_leaf_slots,
-                valid: valid_leaf,
-            },
-            buffers,
-            &mut blocks,
-            keep,
-        );
-        progress.entry_count += cut.entry_count();
-        progress.row_start_count += (row_starts & keep).count_ones();
-        progress.leaf_slot_count += kept_leaf_slots.count_ones();
-        progress.value_count += (valid_leaf & keep).count_ones();
-
-        if let Some(stop) = cut.stop() {
-            // Back to the block's start, a 12-byte copy each, and on to the cut.
-            streams.repetition.decoder = repetition_before;
-            streams.definition.decoder = definition_before;
-            if cut.entry_count() > 0 {
-                streams.fill_blocks(
-                    cut.entry_count(),
-                    repetition_level_max,
-                    leaf.definition_level_max,
-                    &mut blocks,
-                )?;
-            }
-            progress.stop = stop;
+        if let Some(stop) = walk_checked_block(streams, leaf, budget, &mut state)? {
+            state.progress.stop = stop;
             break;
         }
     }
-    Ok(progress)
+    Ok(state.progress)
 }

@@ -82,17 +82,47 @@ pub(super) struct ValidityMasks {
     pub(super) valid: u64,
 }
 
-/// Packs the validity bits at the set positions of `masks.slots` into the low
-/// `masks.slots.count_ones()` bits of a `u64` (higher bits are zero).
+/// Packs the validity bits at the set positions of `slots` into the low `slot_count` bits
+/// of a `u64` (higher bits are zero).
 #[inline]
-fn pack_validity_bits(valid_slots: u64, slots: u64) -> u64 {
+fn pack_validity_bits(valid_slots: u64, slots: u64, slot_count: u32) -> u64 {
+    debug_assert_ne!(slots, 0);
+    debug_assert_eq!(slots.count_ones(), slot_count);
+    debug_assert_eq!(valid_slots & !slots, 0);
     // Slots that run from entry 0 with no gap (every block in which every entry opens a
     // slot at this depth, cut short or not) need no packing: the bits go in as they are.
     if slots & slots.wrapping_add(1) == 0 {
-        valid_slots
-    } else {
-        compress_bits(valid_slots, slots)
+        return valid_slots;
     }
+    // Sparse gaps below the highest set slot: stripping each gap is cheaper than the
+    // full 84-op `compress_bits`.
+    let mut gaps = !slots & (!0_u64 >> slots.leading_zeros());
+    if gaps.count_ones() <= 6 {
+        let mut valid = valid_slots;
+        // Bounded: at most 6 set bits in `gaps`.
+        while gaps != 0 {
+            let gap_bit = gaps.isolate_lowest_one();
+            let low_mask = gap_bit - 1;
+            valid = (valid & low_mask) | ((valid >> 1) & !low_mask);
+            gaps = (gaps ^ gap_bit) >> 1;
+        }
+        return valid;
+    }
+    // Sparse nulls: start with all `slot_count` bits set and clear each null's packed
+    // position.
+    let mut nulls = slots & !valid_slots;
+    if nulls.count_ones() <= 3 {
+        let mut packed = below(slot_count);
+        // Bounded: at most 3 set bits in `nulls`.
+        while nulls != 0 {
+            let null_bit = nulls.isolate_lowest_one();
+            let packed_index = (slots & (null_bit - 1)).count_ones();
+            packed &= !(1_u64 << packed_index);
+            nulls ^= null_bit;
+        }
+        return packed;
+    }
+    compress_bits(valid_slots, slots)
 }
 
 /// Appends a bit to `bitmap` for each set bit of `masks.slots`, the bit of `masks.valid`
@@ -118,7 +148,7 @@ pub(super) fn append_validity(
     } else if valid_slots == 0 {
         (0, slot_count)
     } else {
-        let packed = pack_validity_bits(valid_slots, masks.slots);
+        let packed = pack_validity_bits(valid_slots, masks.slots, slot_count);
         (packed, slot_count - packed.count_ones())
     };
     match cursor {
@@ -221,13 +251,29 @@ pub(super) fn append_offsets(
     let mut parents_left = masks.parents;
     // `parent_count > 0` guarantees `masks.parents != 0`, so `leading_zeros() <= 63`.
     let before_last_parent = (!0_u64 >> masks.parents.leading_zeros()) >> 1;
-    if (before_last_parent & !masks.children) == 0 {
+    let non_children_before = before_last_parent & !masks.children;
+    if non_children_before == 0 {
         // Bounded: `dst_chunks.len() == parent_count`, each pass clears one of at most 64
         // set bits.
         for chunk in dst_chunks {
             let offset = counts.child_count + parents_left.trailing_zeros();
             debug_assert!(offset <= OFFSET_MAX);
             *chunk = offset.to_le_bytes();
+            parents_left &= parents_left - 1;
+        }
+    } else if (non_children_before & !masks.parents) == 0 {
+        // Every non-child entry below the last parent is itself a parent (always true
+        // for `R = 1` lists): track how many visited parents were non-children instead
+        // of popcounting `masks.children` per parent.
+        let mut non_children_seen = 0_u32;
+        // Bounded: `dst_chunks.len() == parent_count`, each pass clears one of at most 64
+        // set bits.
+        for chunk in dst_chunks {
+            let parent_index = parents_left.trailing_zeros();
+            let offset = counts.child_count + (parent_index - non_children_seen);
+            debug_assert!(offset <= OFFSET_MAX);
+            *chunk = offset.to_le_bytes();
+            non_children_seen += ((!masks.children >> parent_index) & 1) as u32;
             parents_left &= parents_left - 1;
         }
     } else {
