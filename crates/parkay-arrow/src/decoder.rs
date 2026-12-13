@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
-use arrow_buffer::MutableBuffer;
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
+use arrow_buffer::{BooleanBuffer, Buffer, MutableBuffer};
 use arrow_schema::{DataType, SchemaRef};
 use parkay::Limits;
-use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, RowSelection};
+use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, RowSelection, Stopped};
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, Request, Schema as ParquetSchema,
 };
@@ -20,7 +20,9 @@ use crate::array::assemble::assemble_columns;
 use crate::array::dict::{
     LoadedDictionary, decode_dictionary_batch, decode_fallback_dictionary_batch, load_dictionary,
 };
+use crate::array::eval::eval_predicates_on_array;
 use crate::array::leaf::{BatchSizing, BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
+use crate::filter::FilterPredicate;
 use crate::schema::ArrowSchemaPlan;
 use crate::unchecked;
 
@@ -78,6 +80,16 @@ struct LeafRuntime {
     /// Reusable fixed-width decode scratch buffer for leaves whose [`LeafConversion`]
     /// allocates a separate Arrow output buffer (e.g. `INT64 -> Decimal128`).
     convert_scratch: Option<MutableBuffer>,
+    /// Rows consumed from this leaf's `ColumnReader` so far (used for lazy gap skipping
+    /// during batch-synchronous deferred filtering).
+    rows_consumed: u64,
+}
+
+/// Deferred predicates evaluated batch-synchronously on an already-decoded projected leaf.
+#[derive(Debug)]
+struct DeferredLeafFilter {
+    leaf_pos: usize,
+    predicates: Vec<FilterPredicate>,
 }
 
 /// Validated row-group selection bitmask paired with its `u32`-checked row count.
@@ -103,6 +115,7 @@ pub struct RowGroupDecoder {
     rows_read: u64,
     selection: Option<ValidatedSelection>,
     offset_indexes: HashMap<u32, OffsetIndex>,
+    deferred_filters: Vec<DeferredLeafFilter>,
 }
 
 impl RowGroupDecoder {
@@ -186,6 +199,7 @@ impl RowGroupDecoder {
                 dictionary,
                 last_sizing: None,
                 convert_scratch: None,
+                rows_consumed: 0,
             });
         }
 
@@ -198,6 +212,7 @@ impl RowGroupDecoder {
             rows_read: 0,
             selection: None,
             offset_indexes: HashMap::new(),
+            deferred_filters: Vec::new(),
         })
     }
 
@@ -232,6 +247,26 @@ impl RowGroupDecoder {
             total_rows: rows_u32,
         });
         Ok(self)
+    }
+
+    /// Attaches projected-column predicates to be evaluated batch-synchronously inside
+    /// [`Self::next_batch`] on already-decoded Arrow arrays, eliminating double decompression
+    /// of projected filter columns.
+    pub(crate) fn with_deferred_filters(
+        mut self,
+        filters: Vec<(u32, Vec<FilterPredicate>)>,
+    ) -> Self {
+        let mut resolved = Vec::with_capacity(filters.len());
+        for (col_idx, predicates) in filters {
+            if let Some(leaf_pos) = self.leaves.iter().position(|l| l.column_index == col_idx) {
+                resolved.push(DeferredLeafFilter {
+                    leaf_pos,
+                    predicates,
+                });
+            }
+        }
+        self.deferred_filters = resolved;
+        self
     }
 
     /// The resolved Arrow [`SchemaRef`] of batches emitted by this decoder.
@@ -273,6 +308,9 @@ impl RowGroupDecoder {
         batch_size: usize,
     ) -> Result<Option<RecordBatch>, ArrowError> {
         let batch_cap = batch_size.max(1);
+        if !self.deferred_filters.is_empty() {
+            return self.next_batch_deferred(source, batch_cap);
+        }
         let remaining = self.remaining_rows();
         if remaining == 0 {
             return Ok(None);
@@ -325,6 +363,442 @@ impl RowGroupDecoder {
             unchecked::record_batch(Arc::clone(self.plan.arrow_schema()), columns, output_rows)?;
         Ok(Some(batch))
     }
+
+    /// Batch-synchronous decode + filter loop for row groups with projected filter
+    /// columns: decodes each projected filter column once per window, refines the window
+    /// selection mask in place, coalesces sparse windows to avoid tiny batches, lazily
+    /// skips empty windows on payload columns, and decodes payload columns once per span.
+    fn next_batch_deferred(
+        &mut self,
+        source: &impl ChunkDataSource,
+        batch_cap: usize,
+    ) -> Result<Option<RecordBatch>, ArrowError> {
+        // Cap raw span length at 4M rows (512 KiB bitmask) on ultra-sparse filters.
+        const MAX_SPAN_ROWS: u32 = 1 << 22;
+
+        let target_min = batch_cap.div_ceil(2);
+        let mut eval_buf = Vec::new();
+        let mut span_start: Option<u64> = None;
+        let mut span_rows: u32 = 0;
+        let mut span_selected: usize = 0;
+        let mut span_mask: Vec<u8> = Vec::new();
+        let mut filter_chunks: Vec<Vec<ArrayRef>> = (0..self.deferred_filters.len())
+            .map(|_| Vec::new())
+            .collect();
+
+        while self.remaining_rows() > 0 {
+            let remaining_cap = batch_cap - span_selected;
+            let Some(window) = self.eval_deferred_window(source, remaining_cap, &mut eval_buf)?
+            else {
+                self.rows_read = self.row_group_rows;
+                break;
+            };
+
+            if window.selected == 0 {
+                if span_start.is_some() {
+                    append_zero_bits(&mut span_mask, span_rows, window.rows);
+                    span_rows += window.rows;
+                    if span_rows >= MAX_SPAN_ROWS {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if span_start.is_none() {
+                span_start = Some(window.start);
+                span_mask = window.mask;
+                span_rows = window.rows;
+            } else {
+                append_window_bits(&mut span_mask, span_rows, &window.mask, window.rows);
+                span_rows += window.rows;
+            }
+            span_selected += window.selected;
+            for (chunks, array) in filter_chunks.iter_mut().zip(window.filter_arrays) {
+                chunks.push(array);
+            }
+            if span_selected >= target_min || span_rows >= MAX_SPAN_ROWS {
+                break;
+            }
+        }
+
+        let Some(start) = span_start else {
+            return Ok(None);
+        };
+        self.finish_deferred_span(
+            source,
+            start,
+            span_rows,
+            span_selected,
+            &span_mask,
+            filter_chunks,
+        )
+        .map(Some)
+    }
+
+    fn eval_deferred_window(
+        &mut self,
+        source: &impl ChunkDataSource,
+        window_cap: usize,
+        eval_buf: &mut Vec<bool>,
+    ) -> Result<Option<EvaluatedWindow>, ArrowError> {
+        let window_start = self.rows_read;
+        let Some((window_rows, mut current_selected, mut window_mask)) =
+            self.init_deferred_window(window_cap)
+        else {
+            return Ok(None);
+        };
+
+        let mut decoded_filters: Vec<(ArrayRef, Option<Vec<u8>>)> =
+            Vec::with_capacity(self.deferred_filters.len());
+
+        for filter_idx in 0..self.deferred_filters.len() {
+            if current_selected == 0 {
+                break;
+            }
+            let leaf_pos = self.deferred_filters[filter_idx].leaf_pos;
+            let decoded_mask = if current_selected == window_rows as usize {
+                None
+            } else {
+                Some(window_mask.clone())
+            };
+            let decoded = self.decode_leaf_at_window(
+                leaf_pos,
+                source,
+                window_start,
+                window_rows,
+                current_selected,
+                &window_mask,
+            )?;
+
+            eval_buf.resize(decoded.array.len(), true);
+            eval_predicates_on_array(
+                decoded.array.as_ref(),
+                &self.deferred_filters[filter_idx].predicates,
+                eval_buf,
+            )?;
+            current_selected = apply_eval_to_window_mask(
+                decoded_mask.as_deref(),
+                eval_buf,
+                window_rows,
+                &mut window_mask,
+            );
+            decoded_filters.push((decoded.array, decoded_mask));
+        }
+
+        self.rows_read = window_start + u64::from(window_rows);
+        if current_selected == 0 {
+            return Ok(Some(EvaluatedWindow {
+                start: window_start,
+                rows: window_rows,
+                selected: 0,
+                mask: Vec::new(),
+                filter_arrays: Vec::new(),
+            }));
+        }
+
+        let mut filter_arrays = Vec::with_capacity(decoded_filters.len());
+        for (array, decoded_mask) in decoded_filters {
+            let compacted = if array.len() > current_selected {
+                let rel = build_relative_filter_mask(
+                    decoded_mask.as_deref(),
+                    &window_mask,
+                    window_rows,
+                    array.len(),
+                );
+                arrow_select::filter::filter(array.as_ref(), &rel)?
+            } else {
+                array
+            };
+            filter_arrays.push(compacted);
+        }
+
+        Ok(Some(EvaluatedWindow {
+            start: window_start,
+            rows: window_rows,
+            selected: current_selected,
+            mask: window_mask,
+            filter_arrays,
+        }))
+    }
+
+    fn finish_deferred_span(
+        &mut self,
+        source: &impl ChunkDataSource,
+        span_start: u64,
+        span_rows: u32,
+        span_selected: usize,
+        span_mask: &[u8],
+        filter_chunks: Vec<Vec<ArrayRef>>,
+    ) -> Result<RecordBatch, ArrowError> {
+        let mut decoded_by_leaf: Vec<Option<DecodedLeaf>> =
+            (0..self.leaves.len()).map(|_| None).collect();
+
+        for (filter_idx, mut chunks) in filter_chunks.into_iter().enumerate() {
+            let leaf_pos = self.deferred_filters[filter_idx].leaf_pos;
+            let array = if chunks.len() == 1 {
+                chunks.remove(0)
+            } else {
+                let refs: Vec<&dyn Array> = chunks.iter().map(Arc::as_ref).collect();
+                arrow_select::concat::concat(&refs)?
+            };
+            decoded_by_leaf[leaf_pos] = Some(DecodedLeaf {
+                array,
+                row_count: span_selected,
+                ancestors: Vec::new(),
+                var_bytes_written: 0,
+            });
+        }
+
+        for (leaf_pos, slot) in decoded_by_leaf.iter_mut().enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            let decoded = self.decode_leaf_at_window(
+                leaf_pos,
+                source,
+                span_start,
+                span_rows,
+                span_selected,
+                span_mask,
+            )?;
+            *slot = Some(decoded);
+        }
+
+        let mut decoded_leaves = Vec::with_capacity(self.leaves.len());
+        for slot in decoded_by_leaf {
+            let Some(leaf) = slot else {
+                unreachable!("every leaf decoded for non-empty deferred span");
+            };
+            decoded_leaves.push(leaf);
+        }
+        let columns = assemble_columns(
+            self.plan.fields(),
+            decoded_leaves,
+            self.plan.ancestor_count(),
+            span_selected,
+        )?;
+        Ok(unchecked::record_batch(
+            Arc::clone(self.plan.arrow_schema()),
+            columns,
+            span_selected,
+        )?)
+    }
+
+    fn init_deferred_window(&self, batch_cap: usize) -> Option<(u32, usize, Vec<u8>)> {
+        if let Some(ref sel) = self.selection {
+            let start_u32 = self.rows_read as u32;
+            let max_selected = batch_cap.min(u32::MAX as usize) as u32;
+            let (window_rows, selected_count) =
+                find_selection_window(&sel.bitmask, start_u32, sel.total_rows, max_selected);
+            if selected_count == 0 {
+                return None;
+            }
+            let mask = extract_window_mask(&sel.bitmask, start_u32, window_rows);
+            Some((window_rows, selected_count as usize, mask))
+        } else {
+            let step = self
+                .remaining_rows()
+                .min(batch_cap as u64)
+                .min(u64::from(u32::MAX)) as u32;
+            let byte_len = (step as usize).div_ceil(8);
+            let mut mask = vec![0xFF_u8; byte_len];
+            let rem = (step as usize) % 8;
+            if rem != 0 {
+                mask[byte_len - 1] = (1_u8 << rem) - 1;
+            }
+            Some((step, step as usize, mask))
+        }
+    }
+
+    fn decode_leaf_at_window(
+        &mut self,
+        leaf_pos: usize,
+        source: &impl ChunkDataSource,
+        window_start: u64,
+        window_rows: u32,
+        selected_count: usize,
+        window_mask: &[u8],
+    ) -> Result<DecodedLeaf, ArrowError> {
+        let rt = &mut self.leaves[leaf_pos];
+        let leaf_plan = &self.plan.leaves()[leaf_pos];
+        let gap = window_start.saturating_sub(rt.rows_consumed);
+        if gap > 0 {
+            skip_leaf_gap(rt, source, &mut self.codecs, gap)?;
+            rt.rows_consumed = window_start;
+        }
+        let batch_selection = if selected_count == window_rows as usize {
+            None
+        } else {
+            Some(RowSelection::new(window_mask, window_rows)?)
+        };
+        let decoded = decode_one_leaf(
+            rt,
+            leaf_plan,
+            source,
+            &mut self.codecs,
+            &self.parquet_schema,
+            self.offset_indexes
+                .get(&rt.column_index)
+                .map(|oi| (oi, self.row_group_rows)),
+            window_rows,
+            selected_count,
+            batch_selection,
+        )?;
+        rt.rows_consumed = window_start + u64::from(window_rows);
+        Ok(decoded)
+    }
+}
+
+fn skip_leaf_gap(
+    rt: &mut LeafRuntime,
+    source: &impl ChunkDataSource,
+    codecs: &mut Codecs,
+    mut gap: u64,
+) -> Result<(), ArrowError> {
+    let Some(bytes) = source.chunk_bytes(rt.column_index) else {
+        let range = rt.chunk.byte_range();
+        return Err(ArrowError::MissingBytes {
+            column: rt.column_index,
+            start: range.start,
+            end: range.end,
+        });
+    };
+    while gap > 0 {
+        let step = gap.min(u64::from(u32::MAX)) as u32;
+        let progress = rt.reader.skip(bytes, codecs, step)?;
+        if let Stopped::MissingBytes { start, end } = progress.stopped() {
+            return Err(ArrowError::MissingBytes {
+                column: rt.column_index,
+                start,
+                end,
+            });
+        }
+        gap -= u64::from(progress.row_count());
+        if progress.row_count() < step {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Extracts `window_rows` bits starting at `start_bit` from `src` into a fresh 0-aligned
+/// LSB-first bitmask.
+fn extract_window_mask(src: &[u8], start_bit: u32, window_rows: u32) -> Vec<u8> {
+    let rows = window_rows as usize;
+    let byte_len = rows.div_ceil(8);
+    let mut out = vec![0_u8; byte_len];
+    let bit_off = (start_bit as usize) % 8;
+    let byte_off = (start_bit as usize) / 8;
+    if bit_off == 0 {
+        out.copy_from_slice(&src[byte_off..byte_off + byte_len]);
+    } else {
+        let shift = bit_off;
+        let inv = 8 - shift;
+        for (i, dst) in out.iter_mut().enumerate() {
+            let lo = src[byte_off + i] >> shift;
+            let hi = src.get(byte_off + i + 1).copied().unwrap_or(0) << inv;
+            *dst = lo | hi;
+        }
+    }
+    let rem = rows % 8;
+    if rem != 0 {
+        out[byte_len - 1] &= (1_u8 << rem) - 1;
+    }
+    out
+}
+
+/// Clears bits in `window_mask` wherever `eval_results[k]` is `false` for the `k`-th
+/// selected row of `decoded_mask` (`None` means all `window_rows` were selected), returning
+/// the new surviving row count.
+fn apply_eval_to_window_mask(
+    decoded_mask: Option<&[u8]>,
+    eval_results: &[bool],
+    window_rows: u32,
+    window_mask: &mut [u8],
+) -> usize {
+    let rows = window_rows as usize;
+    let Some(orig_mask) = decoded_mask else {
+        debug_assert_eq!(eval_results.len(), rows);
+        let mut surviving = 0_usize;
+        for (out_byte, chunk) in window_mask.iter_mut().zip(eval_results.chunks(8)) {
+            let mut byte = 0_u8;
+            for (bit, &keep) in chunk.iter().enumerate() {
+                byte |= u8::from(keep) << bit;
+            }
+            *out_byte = byte;
+            surviving += byte.count_ones() as usize;
+        }
+        return surviving;
+    };
+
+    let mut k = 0_usize;
+    let mut surviving = 0_usize;
+    for (byte_idx, &orig_byte) in orig_mask.iter().enumerate() {
+        let mut bits = orig_byte;
+        let base_row = byte_idx * 8;
+        let mut out_byte = window_mask[byte_idx];
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            let row = base_row + tz;
+            if row >= rows {
+                break;
+            }
+            if eval_results[k] {
+                surviving += 1;
+            } else {
+                out_byte &= !(1_u8 << tz);
+            }
+            k += 1;
+            bits &= bits - 1;
+        }
+        window_mask[byte_idx] = out_byte;
+    }
+    debug_assert_eq!(k, eval_results.len());
+    surviving
+}
+
+/// Builds the relative [`BooleanArray`] compacting a leaf decoded under `decoded_mask`
+/// (`None` means all `window_rows` were decoded) down to the final `final_mask` subset.
+fn build_relative_filter_mask(
+    decoded_mask: Option<&[u8]>,
+    final_mask: &[u8],
+    window_rows: u32,
+    decoded_len: usize,
+) -> BooleanArray {
+    let rows = window_rows as usize;
+    let Some(orig_mask) = decoded_mask else {
+        debug_assert_eq!(decoded_len, rows);
+        let buf = BooleanBuffer::new(Buffer::from_slice_ref(final_mask), 0, rows);
+        return BooleanArray::new(buf, None);
+    };
+
+    let mut packed = MutableBuffer::with_capacity(decoded_len.div_ceil(8));
+    let mut out_byte = 0_u8;
+    let mut bit_pos = 0_u8;
+    for (byte_idx, (&orig_byte, &fin_byte)) in orig_mask.iter().zip(final_mask).enumerate() {
+        let mut bits = orig_byte;
+        let base_row = byte_idx * 8;
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            if base_row + tz >= rows {
+                break;
+            }
+            out_byte |= ((fin_byte >> tz) & 1) << bit_pos;
+            bit_pos += 1;
+            if bit_pos == 8 {
+                packed.push(out_byte);
+                out_byte = 0;
+                bit_pos = 0;
+            }
+            bits &= bits - 1;
+        }
+    }
+    if bit_pos != 0 {
+        packed.push(out_byte);
+    }
+    let buf = BooleanBuffer::new(packed.into(), 0, decoded_len);
+    BooleanArray::new(buf, None)
 }
 
 #[expect(
@@ -531,4 +1005,53 @@ fn scan_byte_bits(
         bits >>= 1;
     }
     Some((*row + limit - start_row, *selected))
+}
+
+struct EvaluatedWindow {
+    start: u64,
+    rows: u32,
+    selected: usize,
+    mask: Vec<u8>,
+    filter_arrays: Vec<ArrayRef>,
+}
+
+/// Appends `add_bits` zero bits onto `dst` (which currently holds `cur_bits` LSB-first bits).
+fn append_zero_bits(dst: &mut Vec<u8>, cur_bits: u32, add_bits: u32) {
+    let total_bytes = ((cur_bits + add_bits) as usize).div_ceil(8);
+    if dst.len() < total_bytes {
+        dst.resize(total_bytes, 0);
+    }
+}
+
+/// Appends `add_bits` LSB-first bits from `src` onto `dst` starting at bit `cur_bits`.
+fn append_window_bits(dst: &mut Vec<u8>, cur_bits: u32, src: &[u8], add_bits: u32) {
+    if add_bits == 0 {
+        return;
+    }
+    let src_bytes = (add_bits as usize).div_ceil(8);
+    let rem = (add_bits % 8) as usize;
+    let last_mask = if rem == 0 { 0xFF_u8 } else { (1_u8 << rem) - 1 };
+    let bit_offset = (cur_bits % 8) as usize;
+    if bit_offset == 0 {
+        dst.extend_from_slice(&src[..src_bytes]);
+        if let Some(last) = dst.last_mut() {
+            *last &= last_mask;
+        }
+        return;
+    }
+    let total_bytes = ((cur_bits + add_bits) as usize).div_ceil(8);
+    dst.resize(total_bytes, 0);
+    let start_byte = (cur_bits / 8) as usize;
+    let shift_right = 8 - bit_offset;
+    for (idx, &raw) in src[..src_bytes].iter().enumerate() {
+        let byte = if idx + 1 == src_bytes {
+            raw & last_mask
+        } else {
+            raw
+        };
+        dst[start_byte + idx] |= byte << bit_offset;
+        if start_byte + idx + 1 < total_bytes {
+            dst[start_byte + idx + 1] |= byte >> shift_right;
+        }
+    }
 }

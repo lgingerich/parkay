@@ -3,7 +3,7 @@
 
 mod filter;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
@@ -22,6 +22,7 @@ use parkay::pruning::OffsetIndex;
 
 use self::filter::{ActiveFilter, RowGroupFilterOutcome, check_page_index_limit};
 use crate::ArrowError;
+use crate::array::eval::supports_arrow_eval;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
 use crate::filter::{CompiledFilter, RowFilter};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
@@ -356,6 +357,17 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             }
             None => (0..rg_count).collect(),
         };
+        let deferred_columns: HashSet<u32> = self
+            .plan
+            .leaves()
+            .iter()
+            .filter(|leaf| {
+                self.parquet_schema
+                    .column(leaf.column_index)
+                    .is_some_and(|node| supports_arrow_eval(leaf, node))
+            })
+            .map(|leaf| leaf.column_index)
+            .collect();
         Ok(ParquetRecordBatchReader {
             reader: self.reader,
             metadata: self.metadata,
@@ -368,6 +380,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             filter: self
                 .filter
                 .map(|compiled| ActiveFilter::new(compiled, self.verify_checksums)),
+            deferred_columns,
             active: None,
         })
     }
@@ -390,6 +403,7 @@ pub struct ParquetRecordBatchReader<R> {
     row_groups: Vec<u32>,
     next_rg_pos: usize,
     filter: Option<ActiveFilter>,
+    deferred_columns: HashSet<u32>,
     active: Option<ActiveRowGroup>,
 }
 
@@ -418,7 +432,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
             };
             self.next_rg_pos += 1;
 
-            let (selection, mut prefetched_chunks, mut offset_indexes) =
+            let (selection, mut prefetched_chunks, mut offset_indexes, deferred_filters) =
                 if let Some(ref mut filter) = self.filter {
                     match filter.evaluate(
                         &self.reader,
@@ -426,19 +440,27 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                         &self.parquet_schema,
                         rg_idx,
                         &self.limits,
+                        &self.deferred_columns,
                     )? {
                         RowGroupFilterOutcome::Skip => continue,
-                        RowGroupFilterOutcome::AllRows { prefetched_chunks } => {
-                            (None, prefetched_chunks, HashMap::new())
-                        }
+                        RowGroupFilterOutcome::AllRows {
+                            prefetched_chunks,
+                            deferred_filters,
+                        } => (None, prefetched_chunks, HashMap::new(), deferred_filters),
                         RowGroupFilterOutcome::Selected {
                             bitmask,
                             prefetched_chunks,
                             offset_indexes,
-                        } => (Some(bitmask), prefetched_chunks, offset_indexes),
+                            deferred_filters,
+                        } => (
+                            Some(bitmask),
+                            prefetched_chunks,
+                            offset_indexes,
+                            deferred_filters,
+                        ),
                     }
                 } else {
-                    (None, HashMap::new(), HashMap::new())
+                    (None, HashMap::new(), HashMap::new(), Vec::new())
                 };
 
             let mut decoder = RowGroupDecoder::try_new(
@@ -449,8 +471,14 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 &self.limits,
             )?;
 
+            let has_selection_or_deferred = selection.is_some() || !deferred_filters.is_empty();
             if let Some(bitmask) = selection {
                 decoder = decoder.with_row_selection(bitmask)?;
+            }
+            if !deferred_filters.is_empty() {
+                decoder = decoder.with_deferred_filters(deferred_filters);
+            }
+            if has_selection_or_deferred {
                 load_projected_offset_indexes(
                     &self.reader,
                     &self.metadata,

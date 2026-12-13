@@ -30,13 +30,13 @@ arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 parkay = { version = "0.1.0", path = "../parkay", default-features = false }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-arrow-select = { workspace = true }
 criterion = { workspace = true }
 parquet = { workspace = true, features = ["arrow"] }
 

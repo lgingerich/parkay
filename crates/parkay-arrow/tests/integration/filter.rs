@@ -507,3 +507,111 @@ fn row_filter_stage4_honors_verify_checksums_false() {
     .unwrap();
     assert_ne!(batches.len(), 0);
 }
+
+#[test]
+fn hybrid_projected_and_non_projected_filters_with_empty_windows_and_dict() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("gate", DataType::Int32, false),
+        Field::new("metric", DataType::Int64, true),
+        Field::new("tag", DataType::Utf8, true),
+        Field::new("payload", DataType::Utf8, true),
+    ]));
+    let n = 2_500_usize;
+    let tags = ["MAIL", "SHIP", "AIR", "RAIL"];
+    let row_matches = |i: usize| {
+        (i % 5) == 2
+            && !i.is_multiple_of(11)
+            && !(400..1_200).contains(&i)
+            && (100..=300).contains(&(i % 500))
+            && !i.is_multiple_of(13)
+            && matches!(tags[i % tags.len()], "MAIL" | "SHIP")
+    };
+    let gate = Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i % 5).unwrap()));
+    let metric = Int64Array::from_iter((0..n).map(|i| {
+        if i.is_multiple_of(11) {
+            None
+        } else if (400..1_200).contains(&i) {
+            Some(9_999)
+        } else {
+            Some(i64::try_from(i % 500).unwrap())
+        }
+    }));
+    let tag = StringArray::from_iter(
+        (0..n).map(|i| (!i.is_multiple_of(13)).then(|| tags[i % tags.len()])),
+    );
+    let payload =
+        StringArray::from_iter((0..n).map(|i| (!i.is_multiple_of(7)).then(|| format!("row-{i}"))));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(gate),
+            Arc::new(metric),
+            Arc::new(tag),
+            Arc::new(payload),
+        ],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_data_page_row_count_limit(200)
+        .set_dictionary_enabled(true)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let bytes = write_batches(&[batch], props);
+
+    // `gate` is non-projected (Stage 4a); `metric` (2 predicates!) and `tag` are projected
+    // (Stage 4b); `payload` is payload-only (lazily skipped across empty windows).
+    let filter = RowFilter::new(vec![
+        ColumnFilter::eq("gate", 2_i32),
+        ColumnFilter::gt_eq("metric", 100_i64),
+        ColumnFilter::lt_eq("metric", 300_i64),
+        ColumnFilter::is_in("tag", ["MAIL", "SHIP"]),
+    ]);
+    let proj = Projection::Names(vec![
+        "metric".to_owned(),
+        "tag".to_owned(),
+        "payload".to_owned(),
+    ]);
+    let keep_mask = arrow_array::BooleanArray::from_iter((0..n).map(|i| Some(row_matches(i))));
+
+    for preserve_dict in [false, true] {
+        let mut opts = parkay_arrow::ArrowSchemaOptions::new();
+        if preserve_dict {
+            opts = opts.with_dictionary_policy(parkay_arrow::DictionaryPolicy::Preserve);
+        }
+        let filtered: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            bytes.clone(),
+            parkay::Limits::new(),
+            opts,
+        )
+        .unwrap()
+        .with_projection(&proj)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .with_batch_size(128)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+        let full_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            bytes.clone(),
+            parkay::Limits::new(),
+            opts,
+        )
+        .unwrap()
+        .with_batch_size(n)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+        let full = concat_batches(&full_batches[0].schema(), &full_batches);
+        let projected_full = full.project(&[1, 2, 3]).unwrap();
+        let expected =
+            arrow_select::filter::filter_record_batch(&projected_full, &keep_mask).unwrap();
+        let got = concat_batches(&filtered[0].schema(), &filtered);
+        assert!(got.num_rows() > 0);
+        assert_eq!(got, expected, "preserve_dict={preserve_dict}");
+    }
+}

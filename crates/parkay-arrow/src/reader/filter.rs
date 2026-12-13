@@ -6,8 +6,8 @@
 //! 4. **Late-materialization row-level filtering** via `ColumnReader::filter` /
 //!    `ColumnReader::filter_indexed` on filter columns only.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use parkay::Limits;
@@ -74,6 +74,7 @@ impl ActiveFilter {
         parquet_schema: &ParquetSchema,
         row_group_index: u32,
         limits: &Limits,
+        deferred_columns: &HashSet<u32>,
     ) -> Result<RowGroupFilterOutcome, ArrowError> {
         evaluate_row_group(
             &self.compiled,
@@ -83,24 +84,29 @@ impl ActiveFilter {
             row_group_index,
             limits,
             self.verify_checksums,
+            deferred_columns,
             &mut self.scratch,
         )
     }
 }
 
-/// Result of running Stages 1–4 filtering on one row group.
+/// Result of running Stages 1–4a filtering on one row group.
 pub(super) enum RowGroupFilterOutcome {
     /// Zero rows in this row group can match; skip fetching projected columns entirely.
     Skip,
-    /// Every row in this row group matched; decode without row-selection overhead.
+    /// Every row in this row group survived Stages 1–4a; any remaining projected-column
+    /// predicates are carried in `deferred_filters` for batch-synchronous Stage 4b.
     AllRows {
         prefetched_chunks: HashMap<u32, (u64, Bytes)>,
+        deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
     },
-    /// A strict non-empty subset of rows matched; decode only selected rows.
+    /// A strict non-empty subset of rows survived Stages 1–4a; decode only selected rows
+    /// and apply any `deferred_filters` batch-synchronously.
     Selected {
         bitmask: Vec<u8>,
         prefetched_chunks: HashMap<u32, (u64, Bytes)>,
         offset_indexes: HashMap<u32, OffsetIndex>,
+        deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
     },
 }
 
@@ -134,6 +140,7 @@ fn evaluate_row_group<R: ChunkReader>(
     row_group_index: u32,
     limits: &Limits,
     verify_checksums: bool,
+    deferred_columns: &HashSet<u32>,
     scratch: &mut FilterScratch,
 ) -> Result<RowGroupFilterOutcome, ArrowError> {
     let Some(rg_rows) = metadata.row_group_row_count(row_group_index) else {
@@ -168,6 +175,7 @@ fn evaluate_row_group<R: ChunkReader>(
     if states.iter().all(|s| !s.needs_eval()) {
         return Ok(RowGroupFilterOutcome::AllRows {
             prefetched_chunks: HashMap::new(),
+            deferred_filters: Vec::new(),
         });
     }
 
@@ -200,7 +208,9 @@ fn evaluate_row_group<R: ChunkReader>(
         return Ok(RowGroupFilterOutcome::Skip);
     }
 
-    // Stage 4: Late-materialization row-level filtering on filter columns only.
+    // Stage 4a: Late-materialization row-level filtering on non-deferred (non-projected)
+    // filter columns only; projected filter columns are deferred to batch-synchronous
+    // Stage 4b in `RowGroupDecoder` to avoid double decompression.
     let mut prefetched_chunks: HashMap<u32, (u64, Bytes)> = HashMap::new();
     if !stage_row_level_filter(
         filter,
@@ -211,6 +221,7 @@ fn evaluate_row_group<R: ChunkReader>(
         rg_rows_u32,
         limits,
         verify_checksums,
+        deferred_columns,
         scratch,
         &offset_indexes,
         &mut selection_bytes,
@@ -219,16 +230,47 @@ fn evaluate_row_group<R: ChunkReader>(
         return Ok(RowGroupFilterOutcome::Skip);
     }
 
+    let deferred_filters = collect_deferred_filters(filter, &states, deferred_columns);
+
     let final_sel = RowSelectionMut::new(&mut selection_bytes, rg_rows_u32)?;
     if final_sel.all_selected() {
-        Ok(RowGroupFilterOutcome::AllRows { prefetched_chunks })
+        Ok(RowGroupFilterOutcome::AllRows {
+            prefetched_chunks,
+            deferred_filters,
+        })
     } else {
         Ok(RowGroupFilterOutcome::Selected {
             bitmask: selection_bytes,
             prefetched_chunks,
             offset_indexes,
+            deferred_filters,
         })
     }
+}
+
+/// Groups remaining unresolved predicates on `deferred_columns` by leaf column index,
+/// preserving predicate order.
+fn collect_deferred_filters(
+    filter: &CompiledFilter,
+    states: &[PredicateState],
+    deferred_columns: &HashSet<u32>,
+) -> Vec<(u32, Vec<FilterPredicate>)> {
+    let mut grouped: Vec<(u32, Vec<FilterPredicate>)> = Vec::new();
+    for (compiled, state) in filter.predicates.iter().zip(states) {
+        if !state.needs_eval() {
+            continue;
+        }
+        let col_idx = filter.columns[compiled.column_pos].column_index;
+        if !deferred_columns.contains(&col_idx) {
+            continue;
+        }
+        if let Some((_, preds)) = grouped.iter_mut().find(|(c, _)| *c == col_idx) {
+            preds.push(compiled.predicate.clone());
+        } else {
+            grouped.push((col_idx, vec![compiled.predicate.clone()]));
+        }
+    }
+    grouped
 }
 
 /// Stage 1: evaluates every predicate against row-group statistics; returns `None` if any
@@ -438,6 +480,7 @@ fn stage_row_level_filter<R: ChunkReader>(
     rg_rows_u32: u32,
     limits: &Limits,
     verify_checksums: bool,
+    deferred_columns: &HashSet<u32>,
     scratch: &mut FilterScratch,
     offset_indexes: &HashMap<u32, OffsetIndex>,
     selection_bytes: &mut [u8],
@@ -449,6 +492,9 @@ fn stage_row_level_filter<R: ChunkReader>(
         }
         let col_pos = compiled.column_pos;
         let col_idx = filter.columns[col_pos].column_index;
+        if deferred_columns.contains(&col_idx) {
+            continue;
+        }
         let slot = ChunkSlot {
             row_group: 0,
             column: col_pos as u32,
