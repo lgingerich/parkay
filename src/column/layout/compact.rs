@@ -175,6 +175,91 @@ fearless_simd::kernel!(
     }
 );
 
+#[cfg(target_arch = "aarch64")]
+const fn build_compact8_shuffle() -> [[u8; 16]; 4] {
+    let mut table = [[0x80_u8; 16]; 4];
+    let mut mask = 0_usize;
+    // Bounded: 4 two-bit selection masks.
+    while mask < 4 {
+        let mut out_lane = 0_usize;
+        let mut bit = 0_usize;
+        // Bounded: 2 lanes per 128-bit vector of 8-byte elements.
+        while bit < 2 {
+            if (mask >> bit) & 1 != 0 {
+                let dst_base = out_lane * 8;
+                let src_base = (bit * 8) as u8;
+                let mut byte = 0_usize;
+                // Bounded: 8 bytes per element.
+                while byte < 8 {
+                    table[mask][dst_base + byte] = src_base + byte as u8;
+                    byte += 1;
+                }
+                out_lane += 1;
+            }
+            bit += 1;
+        }
+        mask += 1;
+    }
+    table
+}
+
+#[cfg(target_arch = "aarch64")]
+const COMPACT8_SHUFFLE: [[u8; 16]; 4] = build_compact8_shuffle();
+
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(size_of::<[[u8; 16]; 4]>() == 64);
+
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    fn compact_fixed_8_neon(
+        neon: Neon,
+        src: &[u8],
+        mask_bytes: &[u8],
+        dst: &mut [u8],
+    ) -> (usize, usize) {
+        use core::arch::aarch64::vqtbl1q_u8;
+        use fearless_simd::{SimdBase as _, SimdFrom as _, u8x16};
+
+        let (src_chunks, _) = src.as_chunks::<64>();
+        debug_assert!(mask_bytes.len() <= src_chunks.len());
+
+        let mut processed = 0_usize;
+        let mut dst_pos = 0_usize;
+
+        // Bounded: each iteration consumes one mask byte (8 rows = 64 source bytes) while at least
+        // 64 destination bytes remain so all four 16-byte SIMD stores stay strictly in bounds.
+        for (&byte, src_64) in mask_bytes.iter().zip(src_chunks) {
+            if dst.len() - dst_pos < 64 {
+                break;
+            }
+            processed += 1;
+            if byte == 0 {
+                continue;
+            }
+            if byte == 0xFF {
+                dst[dst_pos..dst_pos + 64].copy_from_slice(src_64);
+                dst_pos += 64;
+                continue;
+            }
+            let mut shift = 0_u32;
+            let mut src_off = 0_usize;
+            // Bounded: 4 two-row pairs per mask byte.
+            while src_off < 64 {
+                let pair = usize::from((byte >> shift) & 0x03);
+                let data = u8x16::from_slice(neon, &src_64[src_off..src_off + 16]);
+                let idx = u8x16::from_slice(neon, &COMPACT8_SHUFFLE[pair]);
+                let packed = u8x16::simd_from(neon, vqtbl1q_u8(data.into(), idx.into()));
+                packed.store_slice(&mut dst[dst_pos..dst_pos + 16]);
+                dst_pos += ((pair & 1) + (pair >> 1)) * 8;
+                shift += 2;
+                src_off += 16;
+            }
+        }
+
+        (processed, dst_pos)
+    }
+);
+
 /// Compacts `WIDTH`-byte fixed-width rows from `src` selected by
 /// `mask[mask_offset .. mask_offset + row_count]` into `dst`, returning the number of
 /// selected rows written.
@@ -201,20 +286,23 @@ fn compact_fixed<const WIDTH: usize>(
     let mut written = 0_usize;
     let mut pos = 0_usize;
 
-    // Fast path when `mask_start` is byte-aligned: NEON `vqtbl1q_u8` for 4-byte rows,
+    // Fast path when `mask_start` is byte-aligned: NEON `vqtbl1q_u8` for 4-byte and 8-byte rows,
     // then stream 64-bit mask words for remaining full words.
     if mask_start.is_multiple_of(8) {
         #[cfg(target_arch = "aarch64")]
-        if WIDTH == 4
+        if (WIDTH == 4 || WIDTH == 8)
             && count >= 8
             && let Some(neon) = fearless_simd::Level::new().as_neon()
         {
             let full_bytes = count >> 3;
             let mask_byte = mask_start >> 3;
-            let (bytes_processed, dst_bytes) =
-                compact_fixed_4_neon(neon, src, &mask[mask_byte..mask_byte + full_bytes], dst);
+            let (bytes_processed, dst_bytes) = if WIDTH == 4 {
+                compact_fixed_4_neon(neon, src, &mask[mask_byte..mask_byte + full_bytes], dst)
+            } else {
+                compact_fixed_8_neon(neon, src, &mask[mask_byte..mask_byte + full_bytes], dst)
+            };
             pos = bytes_processed * 8;
-            written = dst_bytes / 4;
+            written = dst_bytes / WIDTH;
         }
 
         let remaining = count - pos;
@@ -477,53 +565,58 @@ mod tests {
     }
 
     #[test]
-    fn compact_fixed_4_tight_buffers_all_byte_patterns() {
-        let check_tight = |mask: &[u8], mask_offset: u32, row_count: u32| {
-            let src: Vec<u8> = (0..row_count as usize * 4)
-                .map(|i| ((i * 29 + 13) & 0xFF) as u8)
-                .collect();
-            let mut expected = Vec::new();
-            let mut expected_rows = 0_u32;
-            for r in 0..row_count as usize {
-                if bit_at(mask, mask_offset as usize + r) {
-                    expected.extend_from_slice(&src[r * 4..(r + 1) * 4]);
-                    expected_rows += 1;
+    fn compact_fixed_simd_tight_buffers_all_byte_patterns() {
+        fn check_width<const WIDTH: usize>() {
+            let check_tight = |mask: &[u8], mask_offset: u32, row_count: u32| {
+                let src: Vec<u8> = (0..row_count as usize * WIDTH)
+                    .map(|i| ((i * 29 + 13) & 0xFF) as u8)
+                    .collect();
+                let mut expected = Vec::new();
+                let mut expected_rows = 0_u32;
+                for r in 0..row_count as usize {
+                    if bit_at(mask, mask_offset as usize + r) {
+                        expected.extend_from_slice(&src[r * WIDTH..(r + 1) * WIDTH]);
+                        expected_rows += 1;
+                    }
+                }
+                let mut dst = vec![0xAA_u8; expected.len()];
+                let written = compact_fixed::<WIDTH>(&src, mask, mask_offset, row_count, &mut dst);
+                assert_eq!(
+                    written,
+                    expected_rows,
+                    "w={WIDTH} off={mask_offset} n={row_count} mask_len={}",
+                    mask.len()
+                );
+                assert_eq!(
+                    dst,
+                    expected,
+                    "w={WIDTH} off={mask_offset} n={row_count} mask_len={}",
+                    mask.len()
+                );
+            };
+
+            // Every 8-bit mask pattern across tight buffers: < 1 byte, exact, and multi-word.
+            for pattern in 0_u8..=255 {
+                for repeats in [1_usize, 2, 9, 17] {
+                    let mask = vec![pattern; repeats];
+                    check_tight(&mask, 0, (repeats * 8) as u32);
+                }
+                // Dense prefix followed by every single-byte tail pattern to stress NEON -> scalar handoff.
+                let mask = [0xFF, 0xFF, 0xFF, 0xFF, pattern];
+                check_tight(&mask, 0, 40);
+            }
+
+            // Multi-word mask containing all 256 byte patterns with aligned offsets and non-byte tails.
+            let all_patterns: Vec<u8> = (0_u8..=255).collect();
+            for mask_offset in [0_u32, 8, 64] {
+                for row_count in [8_u32, 13, 64, 65, 255, 2048 - mask_offset] {
+                    check_tight(&all_patterns, mask_offset, row_count);
                 }
             }
-            let mut dst = vec![0xAA_u8; expected.len()];
-            let written = compact_fixed::<4>(&src, mask, mask_offset, row_count, &mut dst);
-            assert_eq!(
-                written,
-                expected_rows,
-                "off={mask_offset} n={row_count} mask_len={}",
-                mask.len()
-            );
-            assert_eq!(
-                dst,
-                expected,
-                "off={mask_offset} n={row_count} mask_len={}",
-                mask.len()
-            );
-        };
-
-        // Every 8-bit mask pattern across tight buffers: < 32 B, exact 32 B, and multi-word.
-        for pattern in 0_u8..=255 {
-            for repeats in [1_usize, 2, 9, 17] {
-                let mask = vec![pattern; repeats];
-                check_tight(&mask, 0, (repeats * 8) as u32);
-            }
-            // Dense prefix followed by every single-byte tail pattern to stress NEON -> scalar handoff.
-            let mask = [0xFF, 0xFF, 0xFF, 0xFF, pattern];
-            check_tight(&mask, 0, 40);
         }
 
-        // Multi-word mask containing all 256 byte patterns with aligned offsets and non-byte tails.
-        let all_patterns: Vec<u8> = (0_u8..=255).collect();
-        for mask_offset in [0_u32, 8, 64] {
-            for row_count in [8_u32, 13, 64, 65, 255, 2048 - mask_offset] {
-                check_tight(&all_patterns, mask_offset, row_count);
-            }
-        }
+        check_width::<4>();
+        check_width::<8>();
     }
 
     #[test]
