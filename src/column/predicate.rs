@@ -28,112 +28,9 @@ const WIDTH_TWO: ValueWidth = match ValueWidth::new(2) {
     None => unreachable!(),
 };
 
-/// Element count above which `Predicate::In` switches from linear scan to hash probing
-/// (for 32/64-bit numeric columns) or binary search (for wider/byte columns).
+/// Element count above which `Predicate::In` sorts, deduplicates, and evaluates via
+/// binary search instead of scanning the pre-decoded slice linearly.
 const IN_BINARY_SEARCH_THRESHOLD: usize = 8;
-
-/// 32-bit Fibonacci / Knuth multiplicative hash constant (`floor(2^32 / phi)`).
-const FIB_HASH_32: u32 = 0x9E37_79B9;
-
-/// 64-bit Fibonacci / Knuth multiplicative hash constant (`floor(2^64 / phi)`).
-const FIB_HASH_64: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// Reusable L1-resident open-addressed hash table for 32-bit and 64-bit `Predicate::In`
-/// value sets exceeding [`IN_BINARY_SEARCH_THRESHOLD`].
-///
-/// Sized to `(unique_len * 2).next_power_of_two()` (load factor <= 50%) so linear probing
-/// is guaranteed to terminate at an unoccupied slot.
-#[derive(Debug, Default)]
-struct InHashTable {
-    keys: Vec<u64>,
-    occupied: Vec<u64>,
-    mask: usize,
-    shift_32: u32,
-    shift_64: u32,
-}
-
-impl InHashTable {
-    fn reset(&mut self, unique_len: usize) {
-        debug_assert!(unique_len > 0);
-        let capacity = unique_len.saturating_mul(2).next_power_of_two();
-        debug_assert!(capacity >= 2);
-        let word_count = capacity.div_ceil(64);
-        self.keys.resize(capacity, 0);
-        self.occupied.clear();
-        self.occupied.resize(word_count, 0);
-        let log2_cap = capacity.trailing_zeros();
-        self.mask = capacity - 1;
-        self.shift_32 = 32_u32.saturating_sub(log2_cap);
-        self.shift_64 = 64_u32.saturating_sub(log2_cap);
-    }
-
-    fn build_32(&mut self, keys: impl Iterator<Item = u32>, unique_len: usize) {
-        self.reset(unique_len);
-        let mask = self.mask;
-        let shift = self.shift_32;
-        for key in keys {
-            let mut slot = ((key.wrapping_mul(FIB_HASH_32) >> shift) as usize) & mask;
-            // Bounded: load factor is <= 50%, so at least half the slots are unoccupied.
-            while (self.occupied[slot >> 6] & (1_u64 << (slot & 63))) != 0 {
-                slot = (slot + 1) & mask;
-            }
-            self.occupied[slot >> 6] |= 1_u64 << (slot & 63);
-            self.keys[slot] = u64::from(key);
-        }
-    }
-
-    fn build_64(&mut self, keys: impl Iterator<Item = u64>, unique_len: usize) {
-        self.reset(unique_len);
-        let mask = self.mask;
-        let shift = self.shift_64;
-        for key in keys {
-            let mut slot = ((key.wrapping_mul(FIB_HASH_64) >> shift) as usize) & mask;
-            // Bounded: load factor is <= 50%, so at least half the slots are unoccupied.
-            while (self.occupied[slot >> 6] & (1_u64 << (slot & 63))) != 0 {
-                slot = (slot + 1) & mask;
-            }
-            self.occupied[slot >> 6] |= 1_u64 << (slot & 63);
-            self.keys[slot] = key;
-        }
-    }
-
-    #[inline(always)]
-    fn contains_32(&self, key: u32) -> bool {
-        let key_u64 = u64::from(key);
-        let mask = self.mask;
-        let keys = self.keys.as_slice();
-        let occupied = self.occupied.as_slice();
-        let mut slot = ((key.wrapping_mul(FIB_HASH_32) >> self.shift_32) as usize) & mask;
-        // Bounded: load factor is <= 50%, so probing always reaches an unoccupied slot.
-        loop {
-            if (occupied[slot >> 6] & (1_u64 << (slot & 63))) == 0 {
-                return false;
-            }
-            if keys[slot] == key_u64 {
-                return true;
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-
-    #[inline(always)]
-    fn contains_64(&self, key: u64) -> bool {
-        let mask = self.mask;
-        let keys = self.keys.as_slice();
-        let occupied = self.occupied.as_slice();
-        let mut slot = ((key.wrapping_mul(FIB_HASH_64) >> self.shift_64) as usize) & mask;
-        // Bounded: load factor is <= 50%, so probing always reaches an unoccupied slot.
-        loop {
-            if (occupied[slot >> 6] & (1_u64 << (slot & 63))) == 0 {
-                return false;
-            }
-            if keys[slot] == key {
-                return true;
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-}
 
 /// `is_nan` callback for non-floating-point types.
 #[inline]
@@ -175,7 +72,6 @@ pub(super) struct InScratch {
     i128s: Vec<i128>,
     d256s: Vec<Decimal256Key>,
     byte_indices: Vec<usize>,
-    hash_table: InHashTable,
 }
 
 /// Summary of evaluating a [`PreparedPredicate`] across all entries of a loaded
@@ -867,272 +763,6 @@ fn eval_ord_chunks<const N: usize, T: Copy + Ord>(
     )
 }
 
-/// Populates `hash_table` for a 32-bit `Predicate::In` exceeding
-/// [`IN_BINARY_SEARCH_THRESHOLD`] and wraps `op` into [`PreparedKind`].
-fn prepare_hashed_32<'a, T: Copy>(
-    op: PreparedOp<T>,
-    in_values: &[T],
-    hash_table: &mut InHashTable,
-    to_key: impl Fn(T) -> u32,
-    wrap: impl FnOnce(CompareOp<T>) -> FixedCompare,
-) -> PreparedKind<'a> {
-    if matches!(op, PreparedOp::Op(CompareOp::In)) && in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
-        hash_table.build_32(in_values.iter().map(|&v| to_key(v)), in_values.len());
-    }
-    wrap_fixed_op(op, wrap)
-}
-
-/// Populates `hash_table` for a 64-bit `Predicate::In` exceeding
-/// [`IN_BINARY_SEARCH_THRESHOLD`] and wraps `op` into [`PreparedKind`].
-fn prepare_hashed_64<'a, T: Copy>(
-    op: PreparedOp<T>,
-    in_values: &[T],
-    hash_table: &mut InHashTable,
-    to_key: impl Fn(T) -> u64,
-    wrap: impl FnOnce(CompareOp<T>) -> FixedCompare,
-) -> PreparedKind<'a> {
-    if matches!(op, PreparedOp::Op(CompareOp::In)) && in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
-        hash_table.build_64(in_values.iter().map(|&v| to_key(v)), in_values.len());
-    }
-    wrap_fixed_op(op, wrap)
-}
-
-/// Evaluates a hashed `Predicate::In` over `count` fixed-width `N`-byte values in `values`.
-#[inline]
-fn eval_hashed_in_chunks<const N: usize, T: Copy>(
-    values: &[u8],
-    count: u32,
-    decode: impl Fn([u8; N]) -> T,
-    probe: impl Fn(T) -> bool,
-    out_words: &mut [u64],
-) -> u32 {
-    let (chunks, _) = values.as_chunks::<N>();
-    debug_assert!(chunks.len() >= count as usize);
-    pack_chunk_matches_scalar(&chunks[..count as usize], decode, probe, out_words)
-}
-
-/// Evaluates a 32-bit integer [`CompareOp`], probing `hash_table` for large `In` sets.
-#[inline]
-fn eval_ord_hashed_32<T: Copy + Ord>(
-    values: &[u8],
-    count: u32,
-    op: CompareOp<T>,
-    in_values: &[T],
-    hash_table: &InHashTable,
-    decode: impl Fn([u8; 4]) -> T,
-    out_words: &mut [u64],
-) -> u32 {
-    if matches!(op, CompareOp::In) && in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
-        debug_assert!(hash_table.keys.len().is_power_of_two());
-        debug_assert_eq!(hash_table.mask, hash_table.keys.len() - 1);
-        eval_hashed_in_chunks::<4, _>(
-            values,
-            count,
-            u32::from_le_bytes,
-            |k| hash_table.contains_32(k),
-            out_words,
-        )
-    } else {
-        eval_ord_chunks::<4, _>(values, count, op, in_values, decode, out_words)
-    }
-}
-
-/// Evaluates a 64-bit integer [`CompareOp`], probing `hash_table` for large `In` sets.
-#[inline]
-fn eval_ord_hashed_64<T: Copy + Ord>(
-    values: &[u8],
-    count: u32,
-    op: CompareOp<T>,
-    in_values: &[T],
-    hash_table: &InHashTable,
-    decode: impl Fn([u8; 8]) -> T,
-    out_words: &mut [u64],
-) -> u32 {
-    if matches!(op, CompareOp::In) && in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
-        debug_assert!(hash_table.keys.len().is_power_of_two());
-        debug_assert_eq!(hash_table.mask, hash_table.keys.len() - 1);
-        eval_hashed_in_chunks::<8, _>(
-            values,
-            count,
-            u64::from_le_bytes,
-            |k| hash_table.contains_64(k),
-            out_words,
-        )
-    } else {
-        eval_ord_chunks::<8, _>(values, count, op, in_values, decode, out_words)
-    }
-}
-
-/// Evaluates an `f32` [`CompareOp`], probing `hash_table` for large `In` sets while
-/// preserving SQL `NaN` and `-0.0 == +0.0` semantics.
-#[inline]
-fn eval_f32_hashed(
-    values: &[u8],
-    count: u32,
-    op: CompareOp<f32>,
-    in_values: &[f32],
-    hash_table: &InHashTable,
-    out_words: &mut [u64],
-) -> u32 {
-    if matches!(op, CompareOp::In) && in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
-        debug_assert!(hash_table.keys.len().is_power_of_two());
-        debug_assert_eq!(hash_table.mask, hash_table.keys.len() - 1);
-        eval_hashed_in_chunks::<4, _>(
-            values,
-            count,
-            f32::from_le_bytes,
-            |v| !v.is_nan() && hash_table.contains_32(normalize_f32(v).to_bits()),
-            out_words,
-        )
-    } else {
-        eval_fixed_chunks::<4, _>(
-            values,
-            count,
-            op,
-            in_values,
-            f32::from_le_bytes,
-            f32::is_nan,
-            normalize_f32,
-            f32::total_cmp,
-            out_words,
-        )
-    }
-}
-
-/// Evaluates an `f64` [`CompareOp`], probing `hash_table` for large `In` sets while
-/// preserving SQL `NaN` and `-0.0 == +0.0` semantics.
-#[inline]
-fn eval_f64_hashed(
-    values: &[u8],
-    count: u32,
-    op: CompareOp<f64>,
-    in_values: &[f64],
-    hash_table: &InHashTable,
-    out_words: &mut [u64],
-) -> u32 {
-    if matches!(op, CompareOp::In) && in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
-        debug_assert!(hash_table.keys.len().is_power_of_two());
-        debug_assert_eq!(hash_table.mask, hash_table.keys.len() - 1);
-        eval_hashed_in_chunks::<8, _>(
-            values,
-            count,
-            f64::from_le_bytes,
-            |v| !v.is_nan() && hash_table.contains_64(normalize_f64(v).to_bits()),
-            out_words,
-        )
-    } else {
-        eval_fixed_chunks::<8, _>(
-            values,
-            count,
-            op,
-            in_values,
-            f64::from_le_bytes,
-            f64::is_nan,
-            normalize_f64,
-            f64::total_cmp,
-            out_words,
-        )
-    }
-}
-
-/// Prepares a 32-bit or 64-bit numeric predicate into a [`PreparedKind`], building the
-/// open-addressed hash table in `in_scratch` when `Predicate::In` exceeds
-/// [`IN_BINARY_SEARCH_THRESHOLD`].
-fn prepare_hashed_numeric<'a>(
-    predicate: &Predicate<'a>,
-    order: CompareOrder,
-    in_scratch: &mut InScratch,
-    err: impl Fn(Value<'a>) -> ReadError,
-) -> Result<PreparedKind<'a>, ReadError> {
-    Ok(match order {
-        CompareOrder::SignedInt32 => {
-            let op = prepare_ord_op(predicate, &mut in_scratch.i32s, extract_i32, err)?;
-            prepare_hashed_32(
-                op,
-                &in_scratch.i32s,
-                &mut in_scratch.hash_table,
-                i32::cast_unsigned,
-                FixedCompare::SignedInt32,
-            )
-        }
-        CompareOrder::UnsignedInt32 => {
-            let op = prepare_ord_op(predicate, &mut in_scratch.u32s, extract_u32, err)?;
-            prepare_hashed_32(
-                op,
-                &in_scratch.u32s,
-                &mut in_scratch.hash_table,
-                identity,
-                FixedCompare::UnsignedInt32,
-            )
-        }
-        CompareOrder::SignedInt64 => {
-            let op = prepare_ord_op(predicate, &mut in_scratch.i64s, extract_i64, err)?;
-            prepare_hashed_64(
-                op,
-                &in_scratch.i64s,
-                &mut in_scratch.hash_table,
-                i64::cast_unsigned,
-                FixedCompare::SignedInt64,
-            )
-        }
-        CompareOrder::UnsignedInt64 => {
-            let op = prepare_ord_op(predicate, &mut in_scratch.u64s, extract_u64, err)?;
-            prepare_hashed_64(
-                op,
-                &in_scratch.u64s,
-                &mut in_scratch.hash_table,
-                identity,
-                FixedCompare::UnsignedInt64,
-            )
-        }
-        CompareOrder::Float => {
-            let op = prepare_fixed_op(
-                predicate,
-                &mut in_scratch.f32s,
-                extract_f32,
-                err,
-                f32::is_nan,
-                normalize_f32,
-                f32::total_cmp,
-            )?;
-            prepare_hashed_32(
-                op,
-                &in_scratch.f32s,
-                &mut in_scratch.hash_table,
-                f32::to_bits,
-                FixedCompare::Float,
-            )
-        }
-        CompareOrder::Double => {
-            let op = prepare_fixed_op(
-                predicate,
-                &mut in_scratch.f64s,
-                extract_f64,
-                err,
-                f64::is_nan,
-                normalize_f64,
-                f64::total_cmp,
-            )?;
-            prepare_hashed_64(
-                op,
-                &in_scratch.f64s,
-                &mut in_scratch.hash_table,
-                f64::to_bits,
-                FixedCompare::Double,
-            )
-        }
-        CompareOrder::Boolean
-        | CompareOrder::Int96Nanos
-        | CompareOrder::Float16
-        | CompareOrder::Bytes
-        | CompareOrder::Decimal128
-        | CompareOrder::Decimal256 => {
-            debug_assert!(false, "non-hashed order passed to prepare_hashed_numeric");
-            PreparedKind::AlwaysFalse
-        }
-    })
-}
-
 /// Prepares a value predicate for `order` and `stored_form` into a [`PreparedKind`],
 /// populating `in_scratch` for `Predicate::In`.
 fn prepare_value_kind<'a>(
@@ -1144,12 +774,46 @@ fn prepare_value_kind<'a>(
     let err = |v| type_mismatch(order, stored_form, v);
     Ok(match order {
         CompareOrder::Boolean => prepare_boolean_kind(predicate, err)?,
-        CompareOrder::SignedInt32
-        | CompareOrder::UnsignedInt32
-        | CompareOrder::SignedInt64
-        | CompareOrder::UnsignedInt64
-        | CompareOrder::Float
-        | CompareOrder::Double => prepare_hashed_numeric(predicate, order, in_scratch, err)?,
+        CompareOrder::SignedInt32 => wrap_fixed_op(
+            prepare_ord_op(predicate, &mut in_scratch.i32s, extract_i32, err)?,
+            FixedCompare::SignedInt32,
+        ),
+        CompareOrder::UnsignedInt32 => wrap_fixed_op(
+            prepare_ord_op(predicate, &mut in_scratch.u32s, extract_u32, err)?,
+            FixedCompare::UnsignedInt32,
+        ),
+        CompareOrder::SignedInt64 => wrap_fixed_op(
+            prepare_ord_op(predicate, &mut in_scratch.i64s, extract_i64, err)?,
+            FixedCompare::SignedInt64,
+        ),
+        CompareOrder::UnsignedInt64 => wrap_fixed_op(
+            prepare_ord_op(predicate, &mut in_scratch.u64s, extract_u64, err)?,
+            FixedCompare::UnsignedInt64,
+        ),
+        CompareOrder::Float => wrap_fixed_op(
+            prepare_fixed_op(
+                predicate,
+                &mut in_scratch.f32s,
+                extract_f32,
+                err,
+                f32::is_nan,
+                normalize_f32,
+                f32::total_cmp,
+            )?,
+            FixedCompare::Float,
+        ),
+        CompareOrder::Double => wrap_fixed_op(
+            prepare_fixed_op(
+                predicate,
+                &mut in_scratch.f64s,
+                extract_f64,
+                err,
+                f64::is_nan,
+                normalize_f64,
+                f64::total_cmp,
+            )?,
+            FixedCompare::Double,
+        ),
         CompareOrder::Int96Nanos => wrap_fixed_op(
             prepare_ord_op(predicate, &mut in_scratch.i64s, extract_int96_nanos, err)?,
             FixedCompare::Int96Nanos,
@@ -1280,34 +944,23 @@ fn eval_fixed_kind_to_words(
     out_words: &mut [u64],
 ) -> u32 {
     match fixed {
-        FixedCompare::SignedInt32(op) => eval_ord_hashed_32(
+        FixedCompare::SignedInt32(op) => eval_ord_chunks::<4, _>(
             values,
             count,
             op,
             &in_scratch.i32s,
-            &in_scratch.hash_table,
             i32::from_le_bytes,
             out_words,
         ),
-        FixedCompare::UnsignedInt32(op) => eval_ord_hashed_32(
+        FixedCompare::UnsignedInt32(op) => eval_ord_chunks::<4, _>(
             values,
             count,
             op,
             &in_scratch.u32s,
-            &in_scratch.hash_table,
             u32::from_le_bytes,
             out_words,
         ),
-        FixedCompare::SignedInt64(op) => eval_ord_hashed_64(
-            values,
-            count,
-            op,
-            &in_scratch.i64s,
-            &in_scratch.hash_table,
-            i64::from_le_bytes,
-            out_words,
-        ),
-        FixedCompare::Int96Nanos(op) => eval_ord_chunks::<8, _>(
+        FixedCompare::SignedInt64(op) | FixedCompare::Int96Nanos(op) => eval_ord_chunks::<8, _>(
             values,
             count,
             op,
@@ -1315,29 +968,34 @@ fn eval_fixed_kind_to_words(
             i64::from_le_bytes,
             out_words,
         ),
-        FixedCompare::UnsignedInt64(op) => eval_ord_hashed_64(
+        FixedCompare::UnsignedInt64(op) => eval_ord_chunks::<8, _>(
             values,
             count,
             op,
             &in_scratch.u64s,
-            &in_scratch.hash_table,
             u64::from_le_bytes,
             out_words,
         ),
-        FixedCompare::Float(op) => eval_f32_hashed(
+        FixedCompare::Float(op) => eval_fixed_chunks::<4, _>(
             values,
             count,
             op,
             &in_scratch.f32s,
-            &in_scratch.hash_table,
+            f32::from_le_bytes,
+            f32::is_nan,
+            normalize_f32,
+            f32::total_cmp,
             out_words,
         ),
-        FixedCompare::Double(op) => eval_f64_hashed(
+        FixedCompare::Double(op) => eval_fixed_chunks::<8, _>(
             values,
             count,
             op,
             &in_scratch.f64s,
-            &in_scratch.hash_table,
+            f64::from_le_bytes,
+            f64::is_nan,
+            normalize_f64,
+            f64::total_cmp,
             out_words,
         ),
         FixedCompare::Float16(op) => eval_fixed_chunks::<2, _>(
@@ -1583,254 +1241,4 @@ impl<'a> PreparedPredicate<'a> {
 pub(super) fn dict_match_bit(dict_match_bits: &[u64], index: u32) -> bool {
     let idx = index as usize;
     ((dict_match_bits[idx >> 6] >> (idx & 63)) & 1) != 0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn bit_at(mask: &[u8; 32], idx: usize) -> bool {
-        ((mask[idx >> 3] >> (idx & 7)) & 1) != 0
-    }
-
-    #[test]
-    fn in_hash_table_i32_and_u32_match_linear_search() {
-        // 100 values including boundary integers and duplicates.
-        let mut set: Vec<i32> = (0..96).map(|i| i * 17 - 500).collect();
-        set.extend([i32::MIN, i32::MAX, 0, -1, 0, i32::MIN]);
-        let values_lit: Vec<Value<'_>> = set.iter().map(|&v| Value::Int32(v)).collect();
-
-        // Build probe inputs including hits, misses, boundaries, and hash-slot neighbors.
-        let mut probes: Vec<i32> = (-20..120).map(|i| i * 17 - 500).collect();
-        probes.extend([i32::MIN, i32::MIN + 1, i32::MAX - 1, i32::MAX, -1, 0, 1]);
-        // Add keys guaranteed to collide in the 256-slot table (same top 8 bits after Fibonacci hash).
-        let shift = 32 - 8;
-        let target_slot = (0_u32.wrapping_mul(FIB_HASH_32) >> shift) as usize;
-        let mut collisions = 0;
-        for candidate in 1_u32..10_000 {
-            if ((candidate.wrapping_mul(FIB_HASH_32) >> shift) as usize) == target_slot {
-                probes.push(candidate.cast_signed());
-                collisions += 1;
-                if collisions >= 8 {
-                    break;
-                }
-            }
-        }
-        assert!(collisions >= 4);
-        probes.truncate(256);
-
-        let raw: Vec<u8> = probes.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut scratch = InScratch::default();
-
-        for order in [CompareOrder::SignedInt32, CompareOrder::UnsignedInt32] {
-            let pred = PreparedPredicate::new(
-                &Predicate::In(&values_lit),
-                order,
-                StoredForm::Fixed(WIDTH_FOUR),
-                false,
-                &mut scratch,
-            )
-            .unwrap();
-            assert_eq!(scratch.hash_table.keys.len(), 256);
-            let mut mask = [0_u8; 32];
-            pred.eval_staged_block(
-                &raw,
-                &[],
-                u32::try_from(probes.len()).unwrap(),
-                StoredForm::Fixed(WIDTH_FOUR),
-                &scratch,
-                &mut mask,
-            );
-            for (idx, &probe) in probes.iter().enumerate() {
-                assert_eq!(
-                    bit_at(&mask, idx),
-                    set.contains(&probe),
-                    "mismatch for {order:?} probe={probe} at idx={idx}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn in_hash_table_i64_and_u64_match_linear_search() {
-        let mut set: Vec<i64> = (0..96).map(|i| i * 1_000_003 - 50_000_000).collect();
-        set.extend([i64::MIN, i64::MAX, 0, -1, i64::MAX]);
-        let values_lit: Vec<Value<'_>> = set.iter().map(|&v| Value::Int64(v)).collect();
-
-        let mut probes: Vec<i64> = (-10..120).map(|i| i * 1_000_003 - 50_000_000).collect();
-        probes.extend([i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX, -1, 0, 1]);
-        // Force hash collisions in the 256-slot table.
-        let shift = 64 - 8;
-        let target_slot = (0_u64.wrapping_mul(FIB_HASH_64) >> shift) as usize;
-        let mut collisions = 0;
-        for candidate in 1_u64..10_000 {
-            if ((candidate.wrapping_mul(FIB_HASH_64) >> shift) as usize) == target_slot {
-                probes.push(candidate.cast_signed());
-                collisions += 1;
-                if collisions >= 8 {
-                    break;
-                }
-            }
-        }
-        assert!(collisions >= 4);
-        probes.truncate(256);
-
-        let raw: Vec<u8> = probes.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut scratch = InScratch::default();
-
-        for order in [CompareOrder::SignedInt64, CompareOrder::UnsignedInt64] {
-            let pred = PreparedPredicate::new(
-                &Predicate::In(&values_lit),
-                order,
-                StoredForm::Fixed(WIDTH_EIGHT),
-                false,
-                &mut scratch,
-            )
-            .unwrap();
-            assert_eq!(scratch.hash_table.keys.len(), 256);
-            let mut mask = [0_u8; 32];
-            pred.eval_staged_block(
-                &raw,
-                &[],
-                u32::try_from(probes.len()).unwrap(),
-                StoredForm::Fixed(WIDTH_EIGHT),
-                &scratch,
-                &mut mask,
-            );
-            for (idx, &probe) in probes.iter().enumerate() {
-                assert_eq!(
-                    bit_at(&mask, idx),
-                    set.contains(&probe),
-                    "mismatch for {order:?} probe={probe} at idx={idx}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn in_hash_table_f32_and_f64_preserve_signed_zero_and_nan_semantics() {
-        let mut set_f32: Vec<f32> = (1_u16..=20).map(|i| f32::from(i) * 0.5).collect();
-        set_f32.extend([-0.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
-        let lits_f32: Vec<Value<'_>> = set_f32.iter().map(|&v| Value::Float(v)).collect();
-        let probes_f32: Vec<f32> = vec![
-            0.0,
-            -0.0,
-            f32::NAN,
-            -f32::NAN,
-            f32::from_bits(0x7fc0_0001),
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            0.5,
-            1.0,
-            10.0,
-            10.5,
-            -1.0,
-        ];
-        let raw_f32: Vec<u8> = probes_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut scratch = InScratch::default();
-        let pred_f32 = PreparedPredicate::new(
-            &Predicate::In(&lits_f32),
-            CompareOrder::Float,
-            StoredForm::Fixed(WIDTH_FOUR),
-            false,
-            &mut scratch,
-        )
-        .unwrap();
-        let mut mask_f32 = [0_u8; 32];
-        pred_f32.eval_staged_block(
-            &raw_f32,
-            &[],
-            u32::try_from(probes_f32.len()).unwrap(),
-            StoredForm::Fixed(WIDTH_FOUR),
-            &scratch,
-            &mut mask_f32,
-        );
-        for (idx, &probe) in probes_f32.iter().enumerate() {
-            let expected = !probe.is_nan() && set_f32.contains(&probe);
-            assert_eq!(bit_at(&mask_f32, idx), expected, "f32 probe={probe:?}");
-        }
-
-        let mut set_f64: Vec<f64> = (1..=20).map(|i| f64::from(i) * 0.25).collect();
-        set_f64.extend([0.0_f64, f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
-        let lits_f64: Vec<Value<'_>> = set_f64.iter().map(|&v| Value::Double(v)).collect();
-        let probes_f64: Vec<f64> = vec![
-            0.0,
-            -0.0,
-            f64::NAN,
-            -f64::NAN,
-            f64::from_bits(0x7ff8_0000_0000_0001),
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            0.25,
-            5.0,
-            5.25,
-            -0.25,
-        ];
-        let raw_f64: Vec<u8> = probes_f64.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let pred_f64 = PreparedPredicate::new(
-            &Predicate::In(&lits_f64),
-            CompareOrder::Double,
-            StoredForm::Fixed(WIDTH_EIGHT),
-            false,
-            &mut scratch,
-        )
-        .unwrap();
-        let mut mask_f64 = [0_u8; 32];
-        pred_f64.eval_staged_block(
-            &raw_f64,
-            &[],
-            u32::try_from(probes_f64.len()).unwrap(),
-            StoredForm::Fixed(WIDTH_EIGHT),
-            &scratch,
-            &mut mask_f64,
-        );
-        for (idx, &probe) in probes_f64.iter().enumerate() {
-            let expected = !probe.is_nan() && set_f64.contains(&probe);
-            assert_eq!(bit_at(&mask_f64, idx), expected, "f64 probe={probe:?}");
-        }
-    }
-
-    #[test]
-    fn in_hash_table_reuses_scratch_buffers_without_stale_entries() {
-        let mut scratch = InScratch::default();
-        let first: Vec<Value<'_>> = (0..100_i32).map(Value::Int32).collect();
-        let _ = PreparedPredicate::new(
-            &Predicate::In(&first),
-            CompareOrder::SignedInt32,
-            StoredForm::Fixed(WIDTH_FOUR),
-            false,
-            &mut scratch,
-        )
-        .unwrap();
-        let keys_cap = scratch.hash_table.keys.capacity();
-        let occ_cap = scratch.hash_table.occupied.capacity();
-
-        let second_vals: Vec<i32> = (1000..1020_i32).collect();
-        let second: Vec<Value<'_>> = second_vals.iter().map(|&v| Value::Int32(v)).collect();
-        let pred = PreparedPredicate::new(
-            &Predicate::In(&second),
-            CompareOrder::SignedInt32,
-            StoredForm::Fixed(WIDTH_FOUR),
-            false,
-            &mut scratch,
-        )
-        .unwrap();
-        assert_eq!(scratch.hash_table.keys.capacity(), keys_cap);
-        assert_eq!(scratch.hash_table.occupied.capacity(), occ_cap);
-
-        let probes: Vec<i32> = (0..50).chain(1000..1030).collect();
-        let raw: Vec<u8> = probes.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut mask = [0_u8; 32];
-        pred.eval_staged_block(
-            &raw,
-            &[],
-            u32::try_from(probes.len()).unwrap(),
-            StoredForm::Fixed(WIDTH_FOUR),
-            &scratch,
-            &mut mask,
-        );
-        for (idx, &probe) in probes.iter().enumerate() {
-            assert_eq!(bit_at(&mask, idx), second_vals.contains(&probe));
-        }
-    }
 }

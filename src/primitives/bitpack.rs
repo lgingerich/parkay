@@ -132,38 +132,38 @@ pub(crate) fn unpack_groups_u32(src: &[u8], dst: &mut [u32], bit_width: u8) {
 
     match bit_width {
         0 => dst.fill(0),
-        1 => unpack_groups_w::<1, 1>(src, dst),
-        2 => unpack_groups_w::<2, 1>(src, dst),
-        3 => unpack_groups_w::<3, 1>(src, dst),
-        4 => unpack_groups_w::<4, 1>(src, dst),
-        5 => unpack_groups_w::<5, 1>(src, dst),
-        6 => unpack_groups_w::<6, 1>(src, dst),
-        7 => unpack_groups_w::<7, 1>(src, dst),
-        8 => unpack_groups_w::<8, 1>(src, dst),
-        9 => unpack_groups_w::<9, 2>(src, dst),
-        10 => unpack_groups_w::<10, 2>(src, dst),
-        11 => unpack_groups_w::<11, 2>(src, dst),
-        12 => unpack_groups_w::<12, 2>(src, dst),
-        13 => unpack_groups_w::<13, 2>(src, dst),
-        14 => unpack_groups_w::<14, 2>(src, dst),
-        15 => unpack_groups_w::<15, 2>(src, dst),
-        16 => unpack_groups_w::<16, 2>(src, dst),
-        17 => unpack_groups_w::<17, 3>(src, dst),
-        18 => unpack_groups_w::<18, 3>(src, dst),
-        19 => unpack_groups_w::<19, 3>(src, dst),
-        20 => unpack_groups_w::<20, 3>(src, dst),
-        21 => unpack_groups_w::<21, 3>(src, dst),
-        22 => unpack_groups_w::<22, 3>(src, dst),
-        23 => unpack_groups_w::<23, 3>(src, dst),
-        24 => unpack_groups_w::<24, 3>(src, dst),
-        25 => unpack_groups_w::<25, 4>(src, dst),
-        26 => unpack_groups_w::<26, 4>(src, dst),
-        27 => unpack_groups_w::<27, 4>(src, dst),
-        28 => unpack_groups_w::<28, 4>(src, dst),
-        29 => unpack_groups_w::<29, 4>(src, dst),
-        30 => unpack_groups_w::<30, 4>(src, dst),
-        31 => unpack_groups_w::<31, 4>(src, dst),
-        32 => unpack_groups_w::<32, 4>(src, dst),
+        1 => unpack_groups_w::<1>(src, dst),
+        2 => unpack_groups_w::<2>(src, dst),
+        3 => unpack_groups_w::<3>(src, dst),
+        4 => unpack_groups_w::<4>(src, dst),
+        5 => unpack_groups_w::<5>(src, dst),
+        6 => unpack_groups_w::<6>(src, dst),
+        7 => unpack_groups_w::<7>(src, dst),
+        8 => unpack_groups_w::<8>(src, dst),
+        9 => unpack_groups_w::<9>(src, dst),
+        10 => unpack_groups_w::<10>(src, dst),
+        11 => unpack_groups_w::<11>(src, dst),
+        12 => unpack_groups_w::<12>(src, dst),
+        13 => unpack_groups_w::<13>(src, dst),
+        14 => unpack_groups_w::<14>(src, dst),
+        15 => unpack_groups_w::<15>(src, dst),
+        16 => unpack_groups_w::<16>(src, dst),
+        17 => unpack_groups_w::<17>(src, dst),
+        18 => unpack_groups_w::<18>(src, dst),
+        19 => unpack_groups_w::<19>(src, dst),
+        20 => unpack_groups_w::<20>(src, dst),
+        21 => unpack_groups_w::<21>(src, dst),
+        22 => unpack_groups_w::<22>(src, dst),
+        23 => unpack_groups_w::<23>(src, dst),
+        24 => unpack_groups_w::<24>(src, dst),
+        25 => unpack_groups_w::<25>(src, dst),
+        26 => unpack_groups_w::<26>(src, dst),
+        27 => unpack_groups_w::<27>(src, dst),
+        28 => unpack_groups_w::<28>(src, dst),
+        29 => unpack_groups_w::<29>(src, dst),
+        30 => unpack_groups_w::<30>(src, dst),
+        31 => unpack_groups_w::<31>(src, dst),
+        32 => unpack_groups_w::<32>(src, dst),
         other => panic!("bit_width {other} exceeds 32"),
     }
 }
@@ -173,11 +173,6 @@ pub(crate) fn unpack_groups_u32(src: &[u8], dst: &mut [u32], bit_width: u8) {
 #[inline]
 fn unpack_group_w<const W: usize>(input: &[u8; W]) -> [u32; 8] {
     const { assert!(W >= 1 && W <= 32) };
-    if W == 4 {
-        let (quads, _) = input.as_chunks::<4>();
-        let word = u32::from_le_bytes(quads[0]);
-        return std::array::from_fn(|i| (word >> (i * 4)) & 0xF);
-    }
     if W == 8 {
         return std::array::from_fn(|i| u32::from(input[i]));
     }
@@ -219,55 +214,9 @@ const fn extract_lane<const W: usize, const WORDS: usize>(words: &[u64; WORDS], 
     }
 }
 
-/// Unpacks `dst.len()` values (a multiple of 8) of `W`-bit packed integers (`1 <= W <= 32`)
-/// using direct overlapping `u64` loads for every group whose `WORDS * 8` bytes fit in
-/// `src`, and [`unpack_group_w`] for the trailing groups at the end of `src`.
-#[inline]
-fn unpack_groups_u32_with<const W: usize, const WORDS: usize, T>(
-    src: &[u8],
-    dst: &mut [T],
-    convert: impl Fn([u32; 8]) -> [T; 8],
-) {
-    const { assert!(W >= 1 && W <= 32) };
-    const { assert!(WORDS == W.div_ceil(8)) };
-    if matches!(W, 4 | 8 | 16 | 32) {
-        unpack_groups_with::<W, T>(src, dst, |in_group| convert(unpack_group_w::<W>(in_group)));
-        return;
-    }
-
-    let group_count = dst.len() / 8;
-    let needed = group_count * W;
-    assert!(src.len() >= needed);
-
-    let load_size = WORDS * 8;
-    // Direct overlapping loads are valid for every group `g` with `g * W + load_size <= src.len()`.
-    let direct_groups = if src.len() >= load_size {
-        ((src.len() - load_size) / W + 1).min(group_count)
-    } else {
-        0
-    };
-
-    let (dst_chunks, _) = dst.as_chunks_mut::<8>();
-    let (direct_dst, tail_dst) = dst_chunks.split_at_mut(direct_groups);
-
-    let mut src_pos = 0_usize;
-    for out_group in direct_dst {
-        let (word_bytes, _) = src[src_pos..src_pos + load_size].as_chunks::<8>();
-        let words = std::array::from_fn(|k| u64::from_le_bytes(word_bytes[k]));
-        let group = std::array::from_fn(|i| extract_lane::<W, WORDS>(&words, i) as u32);
-        *out_group = convert(group);
-        src_pos += W;
-    }
-
-    let (tail_src, _) = src[src_pos..needed].as_chunks::<W>();
-    for (in_group, out_group) in tail_src.iter().zip(tail_dst) {
-        *out_group = convert(unpack_group_w::<W>(in_group));
-    }
-}
-
-/// [`unpack_groups_u32_with`] for `u32` lanes of widths `1..=32`.
-fn unpack_groups_w<const W: usize, const WORDS: usize>(src: &[u8], dst: &mut [u32]) {
-    unpack_groups_u32_with::<W, WORDS, u32>(src, dst, std::convert::identity);
+/// [`unpack_groups_with`] for `u32` lanes of widths `1..=32`.
+fn unpack_groups_w<const W: usize>(src: &[u8], dst: &mut [u32]) {
+    unpack_groups_with::<W, u32>(src, dst, unpack_group_w::<W>);
 }
 
 /// Unpacks `dst.len()` values (`dst.len()` must be a multiple of 8) packed at
@@ -282,38 +231,38 @@ pub(crate) fn unpack_groups_u64(src: &[u8], dst: &mut [u64], bit_width: u8) {
 
     match bit_width {
         0 => dst.fill(0),
-        1 => unpack_groups_widened::<1, 1>(src, dst),
-        2 => unpack_groups_widened::<2, 1>(src, dst),
-        3 => unpack_groups_widened::<3, 1>(src, dst),
-        4 => unpack_groups_widened::<4, 1>(src, dst),
-        5 => unpack_groups_widened::<5, 1>(src, dst),
-        6 => unpack_groups_widened::<6, 1>(src, dst),
-        7 => unpack_groups_widened::<7, 1>(src, dst),
-        8 => unpack_groups_widened::<8, 1>(src, dst),
-        9 => unpack_groups_widened::<9, 2>(src, dst),
-        10 => unpack_groups_widened::<10, 2>(src, dst),
-        11 => unpack_groups_widened::<11, 2>(src, dst),
-        12 => unpack_groups_widened::<12, 2>(src, dst),
-        13 => unpack_groups_widened::<13, 2>(src, dst),
-        14 => unpack_groups_widened::<14, 2>(src, dst),
-        15 => unpack_groups_widened::<15, 2>(src, dst),
-        16 => unpack_groups_widened::<16, 2>(src, dst),
-        17 => unpack_groups_widened::<17, 3>(src, dst),
-        18 => unpack_groups_widened::<18, 3>(src, dst),
-        19 => unpack_groups_widened::<19, 3>(src, dst),
-        20 => unpack_groups_widened::<20, 3>(src, dst),
-        21 => unpack_groups_widened::<21, 3>(src, dst),
-        22 => unpack_groups_widened::<22, 3>(src, dst),
-        23 => unpack_groups_widened::<23, 3>(src, dst),
-        24 => unpack_groups_widened::<24, 3>(src, dst),
-        25 => unpack_groups_widened::<25, 4>(src, dst),
-        26 => unpack_groups_widened::<26, 4>(src, dst),
-        27 => unpack_groups_widened::<27, 4>(src, dst),
-        28 => unpack_groups_widened::<28, 4>(src, dst),
-        29 => unpack_groups_widened::<29, 4>(src, dst),
-        30 => unpack_groups_widened::<30, 4>(src, dst),
-        31 => unpack_groups_widened::<31, 4>(src, dst),
-        32 => unpack_groups_widened::<32, 4>(src, dst),
+        1 => unpack_groups_widened::<1>(src, dst),
+        2 => unpack_groups_widened::<2>(src, dst),
+        3 => unpack_groups_widened::<3>(src, dst),
+        4 => unpack_groups_widened::<4>(src, dst),
+        5 => unpack_groups_widened::<5>(src, dst),
+        6 => unpack_groups_widened::<6>(src, dst),
+        7 => unpack_groups_widened::<7>(src, dst),
+        8 => unpack_groups_widened::<8>(src, dst),
+        9 => unpack_groups_widened::<9>(src, dst),
+        10 => unpack_groups_widened::<10>(src, dst),
+        11 => unpack_groups_widened::<11>(src, dst),
+        12 => unpack_groups_widened::<12>(src, dst),
+        13 => unpack_groups_widened::<13>(src, dst),
+        14 => unpack_groups_widened::<14>(src, dst),
+        15 => unpack_groups_widened::<15>(src, dst),
+        16 => unpack_groups_widened::<16>(src, dst),
+        17 => unpack_groups_widened::<17>(src, dst),
+        18 => unpack_groups_widened::<18>(src, dst),
+        19 => unpack_groups_widened::<19>(src, dst),
+        20 => unpack_groups_widened::<20>(src, dst),
+        21 => unpack_groups_widened::<21>(src, dst),
+        22 => unpack_groups_widened::<22>(src, dst),
+        23 => unpack_groups_widened::<23>(src, dst),
+        24 => unpack_groups_widened::<24>(src, dst),
+        25 => unpack_groups_widened::<25>(src, dst),
+        26 => unpack_groups_widened::<26>(src, dst),
+        27 => unpack_groups_widened::<27>(src, dst),
+        28 => unpack_groups_widened::<28>(src, dst),
+        29 => unpack_groups_widened::<29>(src, dst),
+        30 => unpack_groups_widened::<30>(src, dst),
+        31 => unpack_groups_widened::<31>(src, dst),
+        32 => unpack_groups_widened::<32>(src, dst),
         33 => unpack_groups_w64::<33>(src, dst),
         34 => unpack_groups_w64::<34>(src, dst),
         35 => unpack_groups_w64::<35>(src, dst),
@@ -350,10 +299,12 @@ pub(crate) fn unpack_groups_u64(src: &[u8], dst: &mut [u64], bit_width: u8) {
     }
 }
 
-/// [`unpack_groups_u32_with`] for `u64` lanes of widths `1..=32`: the 32-bit group kernel,
+/// [`unpack_groups_with`] for `u64` lanes of widths `1..=32`: the 32-bit group kernel,
 /// widened.
-fn unpack_groups_widened<const W: usize, const WORDS: usize>(src: &[u8], dst: &mut [u64]) {
-    unpack_groups_u32_with::<W, WORDS, u64>(src, dst, |group| group.map(u64::from));
+fn unpack_groups_widened<const W: usize>(src: &[u8], dst: &mut [u64]) {
+    unpack_groups_with::<W, u64>(src, dst, |in_group| {
+        unpack_group_w::<W>(in_group).map(u64::from)
+    });
 }
 
 /// [`unpack_groups_with`] for `u64` lanes of widths `33..=64`.
@@ -480,18 +431,8 @@ mod tests {
             let mut got = vec![0xDEAD_BEEF_u32; expected.len()];
             unpack_groups_u32(&packed, &mut got, bit_width);
             assert_eq!(got, expected, "bit_width={bit_width}");
-            // Exact-length slices from 0 through 8 groups (direct + tail boundaries).
-            for group_count in 0..=8 {
-                let value_count = group_count * 8;
-                let byte_count = group_count * usize::from(bit_width);
-                let mut exact = vec![0xDEAD_BEEF_u32; value_count];
-                unpack_groups_u32(&packed[..byte_count], &mut exact, bit_width);
-                assert_eq!(
-                    exact,
-                    expected[..value_count],
-                    "u32 exact bit_width={bit_width} groups={group_count}"
-                );
-            }
+            // No groups at all is a no-op at every width.
+            unpack_groups_u32(&[], &mut [], bit_width);
             // Full and truncated single groups.
             assert_eq!(
                 unpack_group_padded::<u32>(&packed[..usize::from(bit_width)], bit_width),
@@ -526,18 +467,7 @@ mod tests {
             let mut got = vec![0xDEAD_BEEF_u64; expected.len()];
             unpack_groups_u64(&packed, &mut got, bit_width);
             assert_eq!(got, expected, "bit_width={bit_width}");
-            // Exact-length slices from 0 through 8 groups (direct + tail boundaries).
-            for group_count in 0..=8 {
-                let value_count = group_count * 8;
-                let byte_count = group_count * usize::from(bit_width);
-                let mut exact = vec![0xDEAD_BEEF_u64; value_count];
-                unpack_groups_u64(&packed[..byte_count], &mut exact, bit_width);
-                assert_eq!(
-                    exact,
-                    expected[..value_count],
-                    "u64 exact bit_width={bit_width} groups={group_count}"
-                );
-            }
+            unpack_groups_u64(&[], &mut [], bit_width);
             // Full and truncated single groups.
             assert_eq!(
                 unpack_group_padded::<u64>(&packed[..usize::from(bit_width)], bit_width),
