@@ -530,8 +530,13 @@ impl<T: DeltaInt> DeltaSink<T> for WriteValues<'_, T> {
     fn deltas(&mut self, deltas: &[T], min_delta: T, last: T) -> T {
         let dst = self.next(deltas.len());
         let (groups, deltas_rest) = deltas.as_chunks::<GROUP_VALUE_COUNT>();
-        let (values_prefix, values_rest) = dst.split_at_mut(groups.len() * GROUP_VALUE_COUNT);
-        let mut last = T::write_delta_groups(groups, min_delta, last, values_prefix);
+        let (value_groups, values_rest) = dst.as_chunks_mut::<GROUP_VALUE_COUNT>();
+        let mut last = last;
+        // A group's sums are taken apart from `last`, so the chain from one value to the
+        // next is one add a group rather than one a value, and groups overlap.
+        for (&group, values) in groups.iter().zip(value_groups) {
+            last = write_delta_group(group, min_delta, last, values);
+        }
         for (delta, value) in deltas_rest.iter().zip(values_rest) {
             last = last.wrapping_add(min_delta.wrapping_add(*delta));
             *value = last.to_le();
@@ -547,7 +552,14 @@ impl<T: DeltaInt> DeltaSink<T> for WriteValues<'_, T> {
         last: T,
     ) -> T {
         let dst = self.next(groups.len() * GROUP_VALUE_COUNT);
-        T::write_full_width_groups(groups, min_delta, last, dst)
+        let (value_groups, values_rest) = dst.as_chunks_mut::<GROUP_VALUE_COUNT>();
+        debug_assert!(values_rest.is_empty());
+        let mut last = last;
+        for (raw_group, values) in groups.iter().zip(value_groups) {
+            let group = raw_group.map(T::from_le);
+            last = write_delta_group(group, min_delta, last, values);
+        }
+        last
     }
 
     #[inline]
@@ -599,130 +611,6 @@ impl<T: DeltaInt> DeltaSink<T> for SumValues {
         last.wrapping_add(min_delta.wrapping_mul_count(count))
     }
 }
-
-/// Writes whole 8-value delta groups into `dst` using the scalar depth-3 tree prefix sum.
-#[inline]
-fn write_delta_groups_scalar<T: DeltaInt>(
-    groups: &[[T; GROUP_VALUE_COUNT]],
-    min_delta: T,
-    last: T,
-    dst: &mut [T::Bytes],
-) -> T {
-    let (value_groups, values_rest) = dst.as_chunks_mut::<GROUP_VALUE_COUNT>();
-    debug_assert!(values_rest.is_empty());
-    let mut last = last;
-    // A group's sums are taken apart from `last`, so the chain from one value to the
-    // next is one add a group rather than one a value, and groups overlap.
-    for (&group, values) in groups.iter().zip(value_groups) {
-        last = write_delta_group(group, min_delta, last, values);
-    }
-    last
-}
-
-/// Writes whole 8-value full-width delta groups into `dst` using the scalar depth-3 tree
-/// prefix sum.
-#[inline]
-fn write_full_width_groups_scalar<T: DeltaInt>(
-    groups: &[[T::Bytes; GROUP_VALUE_COUNT]],
-    min_delta: T,
-    last: T,
-    dst: &mut [T::Bytes],
-) -> T {
-    let (value_groups, values_rest) = dst.as_chunks_mut::<GROUP_VALUE_COUNT>();
-    debug_assert!(values_rest.is_empty());
-    let mut last = last;
-    for (raw_group, values) in groups.iter().zip(value_groups) {
-        let group = raw_group.map(T::from_le);
-        last = write_delta_group(group, min_delta, last, values);
-    }
-    last
-}
-
-#[cfg(target_arch = "aarch64")]
-fearless_simd::kernel!(
-    /// Sums 8-value `u32` delta groups into little-endian bytes using NEON `u32x4`
-    /// Hillis-Steele prefix sums (two shift-adds per four lanes).
-    fn delta_prefix_sum_u32_neon(
-        neon: Neon,
-        groups: &[[u32; GROUP_VALUE_COUNT]],
-        min_delta: u32,
-        last: u32,
-        dst: &mut [[u8; 4]],
-    ) -> u32 {
-        use core::arch::aarch64::{
-            uint32x4_t, vaddq_u32, vdupq_laneq_u32, vdupq_n_u32, vextq_u32, vgetq_lane_u32,
-            vreinterpretq_u8_u32,
-        };
-        use fearless_simd::{SimdBase, SimdInto, u8x16, u32x4};
-
-        let (dst_groups, dst_rest) = dst.as_flattened_mut().as_chunks_mut::<32>();
-        debug_assert!(dst_rest.is_empty());
-        debug_assert_eq!(groups.len(), dst_groups.len());
-
-        let min_vector = vdupq_n_u32(min_delta);
-        let zero = vdupq_n_u32(0);
-        let mut carry = vdupq_n_u32(last);
-        for (group, dst_group) in groups.iter().zip(dst_groups) {
-            let (first_half, second_half) = group.split_at(4);
-            let (dst_first, dst_second) = dst_group.split_at_mut(16);
-            for (half, dst_half) in [(first_half, dst_first), (second_half, dst_second)] {
-                let values: uint32x4_t = u32x4::from_slice(neon, half).into();
-                let adjusted = vaddq_u32(values, min_vector);
-                let shifted_one = vaddq_u32(adjusted, vextq_u32::<3>(zero, adjusted));
-                let prefix = vaddq_u32(shifted_one, vextq_u32::<2>(zero, shifted_one));
-                let out = vaddq_u32(prefix, carry);
-                let out_bytes: u8x16<_> = vreinterpretq_u8_u32(out).simd_into(neon);
-                out_bytes.store_slice(dst_half);
-                carry = vdupq_laneq_u32::<3>(out);
-            }
-        }
-        vgetq_lane_u32::<3>(carry)
-    }
-);
-
-#[cfg(target_arch = "aarch64")]
-fearless_simd::kernel!(
-    /// Sums 8-value full-width `u32` delta groups directly from little-endian input bytes
-    /// into little-endian output bytes using NEON `u32x4` Hillis-Steele prefix sums.
-    fn delta_prefix_sum_u32_bytes_neon(
-        neon: Neon,
-        groups: &[[[u8; 4]; GROUP_VALUE_COUNT]],
-        min_delta: u32,
-        last: u32,
-        dst: &mut [[u8; 4]],
-    ) -> u32 {
-        use core::arch::aarch64::{
-            uint8x16_t, vaddq_u32, vdupq_laneq_u32, vdupq_n_u32, vextq_u32, vgetq_lane_u32,
-            vreinterpretq_u8_u32, vreinterpretq_u32_u8,
-        };
-        use fearless_simd::{SimdBase, SimdInto, u8x16};
-
-        let (dst_groups, dst_rest) = dst.as_flattened_mut().as_chunks_mut::<32>();
-        debug_assert!(dst_rest.is_empty());
-        debug_assert_eq!(groups.len(), dst_groups.len());
-
-        let min_vector = vdupq_n_u32(min_delta);
-        let zero = vdupq_n_u32(0);
-        let mut carry = vdupq_n_u32(last);
-        for (raw_group, dst_group) in groups.iter().zip(dst_groups) {
-            let group_bytes = raw_group.as_flattened();
-            let (first_half, second_half) = group_bytes.split_at(16);
-            let (dst_first, dst_second) = dst_group.split_at_mut(16);
-            for (half, dst_half) in [(first_half, dst_first), (second_half, dst_second)] {
-                let raw_bytes: uint8x16_t = u8x16::from_slice(neon, half).into();
-                let values = vreinterpretq_u32_u8(raw_bytes);
-                let adjusted = vaddq_u32(values, min_vector);
-                let shifted_one = vaddq_u32(adjusted, vextq_u32::<3>(zero, adjusted));
-                let prefix = vaddq_u32(shifted_one, vextq_u32::<2>(zero, shifted_one));
-                let out = vaddq_u32(prefix, carry);
-                let out_bytes: u8x16<_> = vreinterpretq_u8_u32(out).simd_into(neon);
-                out_bytes.store_slice(dst_half);
-                carry = vdupq_laneq_u32::<3>(out);
-            }
-        }
-        vgetq_lane_u32::<3>(carry)
-    }
-);
 
 /// Writes one 8-value group of `DELTA_BINARY_PACKED` values using an explicit depth-3
 /// tree prefix sum so the loop-carried dependency is one add per group rather than eight.
@@ -888,28 +776,6 @@ trait DeltaInt: Copy + Default {
     /// Unpacks one 8-value group of `bit_width` bits from `src`, zero-padding when `src`
     /// holds fewer than `bit_width` bytes.
     fn unpack_group_padded(src: &[u8], bit_width: u8) -> [Self; GROUP_VALUE_COUNT];
-    /// Writes whole 8-value delta groups into `dst` (which must hold
-    /// `groups.len() * GROUP_VALUE_COUNT` values) and returns the last value.
-    #[inline]
-    fn write_delta_groups(
-        groups: &[[Self; GROUP_VALUE_COUNT]],
-        min_delta: Self,
-        last: Self,
-        dst: &mut [Self::Bytes],
-    ) -> Self {
-        write_delta_groups_scalar(groups, min_delta, last, dst)
-    }
-    /// Writes whole 8-value full-width little-endian delta groups into `dst` (which must
-    /// hold `groups.len() * GROUP_VALUE_COUNT` values) and returns the last value.
-    #[inline]
-    fn write_full_width_groups(
-        groups: &[[Self::Bytes; GROUP_VALUE_COUNT]],
-        min_delta: Self,
-        last: Self,
-        dst: &mut [Self::Bytes],
-    ) -> Self {
-        write_full_width_groups_scalar(groups, min_delta, last, dst)
-    }
 }
 
 impl DeltaInt for u32 {
@@ -964,34 +830,6 @@ impl DeltaInt for u32 {
 
     fn unpack_group_padded(src: &[u8], bit_width: u8) -> [Self; GROUP_VALUE_COUNT] {
         unpack_group_padded(src, bit_width)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn write_delta_groups(
-        groups: &[[Self; GROUP_VALUE_COUNT]],
-        min_delta: Self,
-        last: Self,
-        dst: &mut [Self::Bytes],
-    ) -> Self {
-        if let Some(neon) = fearless_simd::Level::new().as_neon() {
-            return delta_prefix_sum_u32_neon(neon, groups, min_delta, last, dst);
-        }
-        write_delta_groups_scalar(groups, min_delta, last, dst)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn write_full_width_groups(
-        groups: &[[Self::Bytes; GROUP_VALUE_COUNT]],
-        min_delta: Self,
-        last: Self,
-        dst: &mut [Self::Bytes],
-    ) -> Self {
-        if let Some(neon) = fearless_simd::Level::new().as_neon() {
-            return delta_prefix_sum_u32_bytes_neon(neon, groups, min_delta, last, dst);
-        }
-        write_full_width_groups_scalar(groups, min_delta, last, dst)
     }
 }
 
@@ -1794,81 +1632,5 @@ mod tests {
         let mut decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int64).unwrap();
         let mut misaligned = [0_u8; 9];
         let _ = decoder.decode(&encoded, &mut misaligned);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn neon_u32_prefix_sum_matches_scalar() {
-        let neon = fearless_simd::Level::new().as_neon().unwrap();
-        let mut random = words(0x5EED_CAFE_1234_5678);
-        let random_groups: Vec<[u32; GROUP_VALUE_COUNT]> = (0..16)
-            .map(|_| std::array::from_fn(|_| random() as u32))
-            .collect();
-        let cases: &[(&[[u32; GROUP_VALUE_COUNT]], u32, u32)] = &[
-            (&[], 0, 42),
-            (&[], u32::MAX, u32::MAX),
-            (&[[0, 1, 2, 3, 4, 5, 6, 7]], 0, 0),
-            (
-                &[
-                    [0, 1, u32::MAX, 0x8000_0000, u32::MAX, 0, 1, 0x7FFF_FFFF],
-                    [u32::MAX; GROUP_VALUE_COUNT],
-                ],
-                u32::MAX,
-                u32::MAX,
-            ),
-            (
-                &[
-                    [0x8000_0000; GROUP_VALUE_COUNT],
-                    [
-                        0xFFFF_FFFF,
-                        1,
-                        0xFFFF_FFFE,
-                        2,
-                        0x7FFF_FFFF,
-                        0x8000_0001,
-                        0,
-                        3,
-                    ],
-                    [1, 2, 3, 4, 5, 6, 7, 8],
-                ],
-                0x8000_0000,
-                0x7FFF_FFFF,
-            ),
-            (&random_groups, u32::MAX, 0xDEAD_BEEF),
-            (&random_groups, 0x1234_5678, 0xFEDC_BA98),
-        ];
-
-        for &(groups, min_delta, last) in cases {
-            let value_count = groups.len() * GROUP_VALUE_COUNT;
-            let raw_groups: Vec<[[u8; 4]; GROUP_VALUE_COUNT]> = groups
-                .iter()
-                .map(|group| group.map(u32::to_le_bytes))
-                .collect();
-
-            let mut scalar_dst = vec![[0_u8; 4]; value_count];
-            let mut scalar_last = last;
-            for (&group, dst_group) in groups
-                .iter()
-                .zip(scalar_dst.as_chunks_mut::<GROUP_VALUE_COUNT>().0)
-            {
-                scalar_last = write_delta_group(group, min_delta, scalar_last, dst_group);
-            }
-
-            let mut neon_dst = vec![[0xA5_u8; 4]; value_count];
-            let neon_last = delta_prefix_sum_u32_neon(neon, groups, min_delta, last, &mut neon_dst);
-            assert_eq!(neon_last, scalar_last);
-            assert_eq!(neon_dst, scalar_dst);
-
-            let mut neon_bytes_dst = vec![[0x5A_u8; 4]; value_count];
-            let neon_bytes_last = delta_prefix_sum_u32_bytes_neon(
-                neon,
-                &raw_groups,
-                min_delta,
-                last,
-                &mut neon_bytes_dst,
-            );
-            assert_eq!(neon_bytes_last, scalar_last);
-            assert_eq!(neon_bytes_dst, scalar_dst);
-        }
     }
 }
