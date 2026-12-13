@@ -7,8 +7,9 @@ use std::sync::Arc;
 use parkay::Limits;
 use parkay::column::{
     AncestorOutput, BinaryLayout, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
-    ReadOptions, RowSelection, Stopped,
+    OutputBuffer, ReadOptions, RowSelection, RowSelectionMut, Stopped,
 };
+use parkay::pruning::{Predicate, Value};
 use parquet::basic::{Compression, Encoding};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::ByteArray;
@@ -314,4 +315,218 @@ fn large_list_ancestor_offsets_and_large_utf8_leaf() {
     assert!(bit_at(&leaf_validity, 1));
     assert!(!bit_at(&leaf_validity, 2));
     assert!(bit_at(&leaf_validity, 3));
+}
+
+#[test]
+fn large_offsets_filter_on_plain_page() {
+    let rows = [
+        Some("alpha"),
+        None,
+        Some("target-value"),
+        Some("beta"),
+        Some("target-value"),
+        Some("gamma-long-string-over-12-bytes"),
+    ];
+    let file = write_byte_array_file(&rows, true, false, Encoding::PLAIN);
+    let chunk = first_chunk(&file);
+
+    let options = ReadOptions::new()
+        .with_validate_utf8(true)
+        .with_binary_layout(BinaryLayout::Offsets64);
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), options);
+
+    let mut sel_bytes = vec![0xFF_u8; rows.len().div_ceil(8)];
+    let mut sel = RowSelectionMut::new(&mut sel_bytes, rows.len() as u32).unwrap();
+    let pred = Predicate::Eq(Value::ByteArray(b"target-value"));
+    let progress = reader
+        .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel)
+        .unwrap();
+    assert_eq!(progress.stopped(), None);
+    assert_eq!(progress.rows_consumed(), rows.len() as u32);
+    assert_eq!(progress.rows_matched(), 2);
+    for (i, &opt) in rows.iter().enumerate() {
+        assert_eq!(bit_at(&sel_bytes, i), opt == Some("target-value"));
+    }
+}
+
+#[test]
+fn large_offsets_output_full_needed_bytes() {
+    // Repeated `List<LargeUtf8>` with an undersized leaf offsets buffer (8 bytes holds
+    // only the leading 0 offset, 0 data slots): `OutputFull::needed` must be at least
+    // 16 bytes (2 * 8) and resizing to `needed` must make forward progress.
+    let schema = Arc::new(
+        parse_message_type(
+            "message schema {
+                REQUIRED group items (LIST) {
+                    REPEATED group list {
+                        REQUIRED BYTE_ARRAY element (UTF8);
+                    }
+                }
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_compression(Compression::UNCOMPRESSED)
+            .build(),
+    );
+    let dense = [
+        ByteArray::from("a"),
+        ByteArray::from("bb"),
+        ByteArray::from("ccc"),
+    ];
+    let defs = [1_i16, 1, 1];
+    let reps = [0_i16, 1, 0];
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() else {
+            panic!("expected ByteArrayColumnWriter");
+        };
+        w.write_batch(&dense, Some(&defs), Some(&reps)).unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let chunk = first_chunk(&file);
+    let options = ReadOptions::new().with_binary_layout(BinaryLayout::Offsets64);
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), options);
+
+    let mut values = vec![0_u8; 64];
+    let mut offsets = vec![0_u8; 8];
+    let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
+    let first = reader
+        .read(ChunkBytes::new(&file, 0), &mut codecs, &mut output, 2)
+        .unwrap();
+    let Stopped::OutputFull {
+        buffer: OutputBuffer::Offsets,
+        needed,
+    } = first.stopped()
+    else {
+        panic!("expected OutputFull on Offsets, got {:?}", first.stopped());
+    };
+    assert!(needed >= 8, "expected needed >= 8, got {needed}");
+    let state = output.state();
+    let grown = offsets.len() + usize::try_from(needed).unwrap();
+    offsets.resize(grown, 0);
+    let mut resumed = ColumnOutput::new(&mut values)
+        .with_offsets(&mut offsets)
+        .with_state(state);
+    let second = reader
+        .read(ChunkBytes::new(&file, 0), &mut codecs, &mut resumed, 2)
+        .unwrap();
+    assert_eq!(second.stopped(), Stopped::Done);
+    assert_eq!(resumed.row_count(), 2);
+    assert_eq!(resumed.slot_count(), 3);
+    assert_eq!(read_u64_offsets(&offsets, 3), vec![0, 1, 3, 6]);
+}
+
+#[test]
+fn large_list_ancestor_output_full_needed_bytes() {
+    // Nested `List<LargeList<Utf8>>`: the inner list has `parent_depth == 1`, so its
+    // offset count is not known up front and an undersized buffer triggers
+    // `Stopped::OutputFull { buffer: OutputBuffer::Ancestor { index: 1 }, needed }`.
+    let schema = Arc::new(
+        parse_message_type(
+            "message schema {
+                REQUIRED group outer (LIST) {
+                    REPEATED group list {
+                        REQUIRED group element (LIST) {
+                            REPEATED group list {
+                                REQUIRED BYTE_ARRAY element (UTF8);
+                            }
+                        }
+                    }
+                }
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_compression(Compression::UNCOMPRESSED)
+            .build(),
+    );
+    // 1 top-level row containing 2 inner lists: [["x"], ["yy"]]
+    let dense = [ByteArray::from("x"), ByteArray::from("yy")];
+    let defs = [2_i16, 2];
+    let reps = [0_i16, 1];
+    let mut list_file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut list_file, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() else {
+            panic!("expected ByteArrayColumnWriter");
+        };
+        w.write_batch(&dense, Some(&defs), Some(&reps)).unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let opened = open_file(&list_file);
+    let list_chunk = chunk_of(&opened, 0).unwrap();
+    let leaf = opened.schema.column(0).unwrap();
+    let inner_list_node = leaf.parent().unwrap();
+    let outer_list_node = inner_list_node.parent().unwrap().parent().unwrap();
+    let options = ReadOptions::new().with_binary_layout(BinaryLayout::Offsets64);
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    let mut outer_offsets = vec![0_u8; (1 + 1) * 4];
+    let mut inner_offsets = vec![0_u8; 8]; // Only fits leading 0 offset; 0 inner-list slots.
+    let mut ancestors = [
+        AncestorOutput::offsets(outer_list_node, &mut outer_offsets),
+        AncestorOutput::large_offsets(inner_list_node, &mut inner_offsets),
+    ];
+    let mut leaf_values = vec![0_u8; 64];
+    let mut leaf_offsets = vec![0_u8; (2 + 1) * 8];
+    let mut output = ColumnOutput::new(&mut leaf_values)
+        .with_offsets(&mut leaf_offsets)
+        .with_ancestors(&mut ancestors);
+    reader.begin(&list_chunk, &Limits::new(), options);
+    let first = reader
+        .read(ChunkBytes::new(&list_file, 0), &mut codecs, &mut output, 1)
+        .unwrap();
+    let Stopped::OutputFull {
+        buffer: OutputBuffer::Ancestor { index: 1 },
+        needed,
+    } = first.stopped()
+    else {
+        panic!(
+            "expected OutputFull on Ancestor 1, got {:?}",
+            first.stopped()
+        );
+    };
+    assert!(needed >= 16, "expected ancestor needed >= 16, got {needed}");
+    let out_state = output.state();
+    let outer_state = ancestors[0].state();
+    let inner_state = ancestors[1].state();
+    let grown = inner_offsets.len() + usize::try_from(needed).unwrap();
+    inner_offsets.resize(grown, 0);
+    let mut resumed_ancestors = [
+        AncestorOutput::offsets(outer_list_node, &mut outer_offsets).with_state(outer_state),
+        AncestorOutput::large_offsets(inner_list_node, &mut inner_offsets).with_state(inner_state),
+    ];
+    let mut resumed = ColumnOutput::new(&mut leaf_values)
+        .with_offsets(&mut leaf_offsets)
+        .with_ancestors(&mut resumed_ancestors)
+        .with_state(out_state);
+    let second = reader
+        .read(ChunkBytes::new(&list_file, 0), &mut codecs, &mut resumed, 1)
+        .unwrap();
+    assert_eq!(second.stopped(), Stopped::Done);
+    assert_eq!(read_u64_offsets(&inner_offsets, 2), vec![0, 1, 2]);
 }

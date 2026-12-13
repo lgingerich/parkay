@@ -107,7 +107,7 @@ impl AncestorState {
 /// the leaf's levels when attached to [`ColumnOutput`] via
 /// [`ColumnOutput::with_ancestors`].
 ///
-/// Both constructors take the ancestor's schema [`Node`] and read its levels from it, so
+/// All constructors take the ancestor's schema [`Node`] and read its levels from it, so
 /// no level can be given for the wrong node. The reader cannot check that the node is an
 /// ancestor of the leaf being read (or the leaf itself); a node that is not gives wrong
 /// but in-bounds output. Its levels are checked against the chunk's
@@ -118,8 +118,10 @@ impl AncestorState {
 ///   definition level is at least the group's
 ///   [`Node::definition_level_max`](crate::metadata::Node::definition_level_max). For a
 ///   column without repetition a slot is a row.
-/// - [`offsets`](Self::offsets): a repeated field's 32-bit little-endian offsets, one a
-///   slot of the depth above it, plus one.
+/// - [`offsets`](Self::offsets): a repeated field's 32-bit little-endian signed offsets
+///   (Arrow `List`), one per slot of the depth above it, plus one.
+/// - [`large_offsets`](Self::large_offsets): a repeated field's 64-bit little-endian
+///   signed offsets (Arrow `LargeList`), one per slot of the depth above it, plus one.
 ///
 /// Each [`ColumnReader::read`](super::ColumnReader::read) call appends after the slots
 /// already written and accumulates [`slot_count`](Self::slot_count) and
@@ -312,10 +314,16 @@ impl OutputState {
 ///   Each read writes its rows' bits from bit [`row_count`](Self::row_count) on and keeps
 ///   the bits of the rows before it, whatever bit a read starts at. A null row's bit is
 ///   unspecified.
-/// - Variable-width (`BYTE_ARRAY`) values pack every string's bytes back to back into
-///   `values` alongside `rows + 1` 32-bit little-endian signed offsets attached via
-///   [`with_offsets`](Self::with_offsets). A null row repeats the previous offset. One
-///   batch holds at most `i32::MAX` bytes of string data.
+/// - Variable-width (`BYTE_ARRAY`) values follow the chunk's
+///   [`BinaryLayout`](super::BinaryLayout):
+///   - `Offsets32` (default): `values` packs bytes back to back alongside `slots + 1`
+///     32-bit little-endian signed offsets via [`with_offsets`](Self::with_offsets)
+///     (at most `i32::MAX` bytes per batch). A null slot repeats the previous offset.
+///   - `Offsets64`: `values` packs bytes back to back alongside `slots + 1` 64-bit
+///     little-endian signed offsets via [`with_offsets`](Self::with_offsets).
+///   - `View`: `slots` 16-byte German-style views via [`with_views`](Self::with_views);
+///     values `<= 12` bytes are inlined and longer values are appended to `values` and
+///     referenced by `(view_buffer_index, offset)`. Null views are zeroed.
 /// - Validity, when provided via [`with_validity`](Self::with_validity), is one bit per
 ///   row, least significant bit first (`1` = present, `0` = null).
 /// - Ancestors' buffers, when attached via [`with_ancestors`](Self::with_ancestors), are
@@ -620,7 +628,8 @@ impl FilterProgress {
 pub enum OutputBuffer {
     /// The leaf's values buffer (`ColumnOutput::new`).
     Values,
-    /// The leaf's 32-bit offsets buffer (`ColumnOutput::with_offsets`, for variable-width
+    /// The leaf's offsets or views buffer (`ColumnOutput::with_offsets` for `Offsets32` /
+    /// `Offsets64`, or `ColumnOutput::with_views` for `View`, on variable-width
     /// `BYTE_ARRAY` leaves).
     Offsets,
     /// The leaf's validity bitmap (`ColumnOutput::with_validity`).

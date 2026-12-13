@@ -1,8 +1,10 @@
-//! Arrow variable-width `BYTE_ARRAY` materialization: 32-bit signed ending offsets,
-//! nullable offset spreading, UTF-8 validation (`simdutf8`), and dense byte-array decoders
-//! for PLAIN, `DELTA_LENGTH_BYTE_ARRAY`, and `DELTA_BYTE_ARRAY`.
+//! Arrow variable-width `BYTE_ARRAY` materialization: 32-bit/64-bit signed ending
+//! offsets, German-style 16-byte views (`BinaryView` / `Utf8View`), nullable offset/view
+//! spreading, UTF-8 validation (`simdutf8`), and dense byte-array decoders for PLAIN,
+//! `DELTA_LENGTH_BYTE_ARRAY`, and `DELTA_BYTE_ARRAY`.
 
 use super::{DenseByteArrays, SlotValidity, Step, ValuesTarget};
+use crate::column::options::BinaryLayout;
 use crate::encoding::delta_byte_array::{
     DeltaByteArrayDecoder, LengthBlocks, LengthPair, LengthPairs, check_pair, prefix_too_long,
 };
@@ -79,18 +81,22 @@ pub(in crate::column) fn decode_byte_array_slots(
     slot_validity: SlotValidity<'_>,
     target: ValuesTarget<'_>,
     validate_utf8: bool,
-    decode_dense: impl FnOnce(ByteArrayOutput<'_>) -> Result<DenseByteArrays, PageReadError>,
+    mut decode_dense: impl FnMut(ByteArrayOutput<'_>) -> Result<DenseByteArrays, PageReadError>,
 ) -> Result<Step, PageReadError> {
     let ValuesTarget {
         values: dst_values,
         offsets: dst_offsets,
         base_offset,
+        binary_layout,
         view_buffer_index,
         slot_count,
         ..
     } = target;
-    let is_view = dst_offsets.len() == slot_count as usize * 16;
-    if is_view {
+    debug_assert_eq!(
+        dst_offsets.len(),
+        slot_count as usize * binary_layout.slot_size()
+    );
+    if matches!(binary_layout, BinaryLayout::View) {
         return decode_byte_view_slots(
             slot_validity,
             dst_values,
@@ -102,8 +108,7 @@ pub(in crate::column) fn decode_byte_array_slots(
             decode_dense,
         );
     }
-    let large_offsets = dst_offsets.len() == slot_count as usize * 8;
-    debug_assert!(large_offsets || dst_offsets.len() == slot_count as usize * 4);
+    let large_offsets = matches!(binary_layout, BinaryLayout::Offsets64);
     let value_count = slot_validity.value_count(slot_count);
     if value_count == 0 {
         if large_offsets {
@@ -169,7 +174,7 @@ fn decode_byte_view_slots(
     buffer_index: u32,
     slot_count: u32,
     validate_utf8: bool,
-    decode_dense: impl FnOnce(ByteArrayOutput<'_>) -> Result<DenseByteArrays, PageReadError>,
+    mut decode_dense: impl FnMut(ByteArrayOutput<'_>) -> Result<DenseByteArrays, PageReadError>,
 ) -> Result<Step, PageReadError> {
     let value_count = slot_validity.value_count(slot_count);
     if value_count == 0 {
@@ -177,52 +182,76 @@ fn decode_byte_view_slots(
         return Ok(Step::whole(slot_count, 0, 0));
     }
 
-    // When `dst_values` has fewer than 12 bytes left (including empty `&mut []` for
-    // all-inline batches), decode one value into a 12-byte stack buffer so `<= 12`-byte
-    // inline strings still make progress without over-advancing on `> 12`-byte strings.
-    let (dense_count, bytes_written, output_full) = if dst_values.len() < 12 {
-        let mut inline_buf = [0_u8; 12];
-        let mut one_off = [0_u8; 4];
-        let dense = decode_dense(ByteArrayOutput {
-            values: &mut inline_buf,
-            offsets: &mut one_off,
-            base_offset: 0,
-        })?;
-        if dense.count == 1 {
-            let len = dense.bytes_written as usize;
-            if validate_utf8 && simdutf8::basic::from_utf8(&inline_buf[..len]).is_err() {
-                return Err(PageReadError::InvalidUtf8);
+    let mut dense_count = 0_u32;
+    let mut out_bytes = 0_usize;
+    let mut output_full = None;
+
+    // Bounded: every pass either advances `dense_count` by >= 1 (up to `value_count`) or
+    // breaks with `output_full = Some(...)`.
+    while dense_count < value_count {
+        let rem_values = (value_count - dense_count) as usize;
+        let view_start = dense_count as usize * 16;
+        let rem_data = &mut dst_values[out_bytes..];
+
+        // When fewer than 12 data bytes remain (including `&mut []` for all-inline
+        // columns), decode one inline value at a time into a 12-byte stack buffer so
+        // `<= 12`-byte strings keep advancing without over-advancing on `> 12`-byte ones.
+        if rem_data.len() < 12 {
+            let mut inline_buf = [0_u8; 12];
+            let mut one_off = [0_u8; 4];
+            let dense = decode_dense(ByteArrayOutput {
+                values: &mut inline_buf,
+                offsets: &mut one_off,
+                base_offset: 0,
+            })?;
+            if dense.count == 1 {
+                let len = dense.bytes_written as usize;
+                if validate_utf8 && simdutf8::basic::from_utf8(&inline_buf[..len]).is_err() {
+                    return Err(PageReadError::InvalidUtf8);
+                }
+                let mut view = [0_u8; 16];
+                view[..4].copy_from_slice(&(len as u32).to_le_bytes());
+                view[4..4 + len].copy_from_slice(&inline_buf[..len]);
+                dst_views[view_start..view_start + 16].copy_from_slice(&view);
+                dense_count += 1;
+                continue;
             }
-            let mut view = [0_u8; 16];
-            view[..4].copy_from_slice(&(len as u32).to_le_bytes());
-            view[4..4 + len].copy_from_slice(&inline_buf[..len]);
-            dst_views[..16].copy_from_slice(&view);
-            (1_u32, 0_usize, None)
-        } else {
-            (0_u32, 0_usize, dense.output_full)
+            output_full = dense.output_full;
+            break;
         }
-    } else {
+
         let dense = decode_dense(ByteArrayOutput {
-            values: &mut *dst_values,
-            offsets: &mut dst_views[..value_count as usize * 4],
+            values: &mut *rem_data,
+            offsets: &mut dst_views[view_start..view_start + rem_values * 4],
             base_offset: 0,
         })?;
         if validate_utf8 {
-            let offsets_end = dense.count as usize * 4;
-            let values = &dst_values[..dense.bytes_written as usize];
-            if !validate_utf8_byte_arrays(values, &dst_views[..offsets_end], 0) {
+            let offsets_end = view_start + dense.count as usize * 4;
+            let values = &rem_data[..dense.bytes_written as usize];
+            if !validate_utf8_byte_arrays(values, &dst_views[view_start..offsets_end], 0) {
                 return Err(PageReadError::InvalidUtf8);
             }
         }
-        let out_bytes = pack_views_in_place(
-            dst_values,
-            dst_views,
+        let packed_bytes = pack_views_in_place(
+            rem_data,
+            &mut dst_views[view_start..],
             dense.count as usize,
-            base_offset,
+            base_offset + out_bytes as u32,
             buffer_index,
         );
-        (dense.count, out_bytes, dense.output_full)
-    };
+        dense_count += dense.count;
+        out_bytes += packed_bytes;
+
+        if let Some(full) = dense.output_full {
+            let remaining_room = dst_values.len() - out_bytes;
+            let can_continue =
+                full.next_value_size <= 12 || remaining_room >= full.next_value_size as usize;
+            if !can_continue || (dense.count == 0 && remaining_room >= 12) {
+                output_full = Some(full);
+                break;
+            }
+        }
+    }
 
     let slots = match slot_validity {
         SlotValidity::AllValid => dense_count,
@@ -232,7 +261,7 @@ fn decode_byte_view_slots(
     Ok(Step {
         slots,
         values: dense_count,
-        bytes_written,
+        bytes_written: out_bytes,
         output_full,
     })
 }
@@ -1699,6 +1728,7 @@ mod tests {
                 offsets: &mut offsets,
                 bit_offset: 0,
                 base_offset: 42,
+                binary_layout: BinaryLayout::Offsets32,
                 view_buffer_index: 0,
                 slot_count: 4,
             };

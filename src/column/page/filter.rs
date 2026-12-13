@@ -161,6 +161,7 @@ impl ValueFilter for RleBooleanFilter {
             offsets: &mut [],
             bit_offset: 0,
             base_offset: 0,
+            binary_layout: crate::column::BinaryLayout::Offsets32,
             view_buffer_index: 0,
             slot_count: block,
         };

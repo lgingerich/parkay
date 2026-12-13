@@ -181,7 +181,7 @@ impl ActiveChunk {
         dict_summary: &mut Option<DictMatchSummary>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
-        let plan = self.chunk;
+        let plan = self.chunk.for_filter();
         let page_rows = selection.row_count();
         // 1. All-zero incoming selection page: skip without touching body bytes.
         if !selection.any_selected_in(0, page_rows) {
@@ -253,7 +253,7 @@ impl ActiveChunk {
         dict_summary: &mut Option<DictMatchSummary>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
-        let plan = self.chunk;
+        let plan = self.chunk.for_filter();
         let page_rows = selection.row_count();
         if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)? {
             return Ok((0, Some(stop)));
@@ -311,7 +311,7 @@ impl ActiveChunk {
         is_null: bool,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<Option<Stopped>, ReadError> {
-        let plan = self.chunk;
+        let plan = self.chunk.for_filter();
         // Whole-page nullness filtering finishes and drops `self.page`, so `scratch` is
         // never held past this call and the dictionary never needs to be loaded. Only a
         // partial-page nullness filter that leaves `self.page` prepared in `scratch`
@@ -352,7 +352,7 @@ impl ActiveChunk {
         prepared: &PreparedPredicate<'_>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
-        let plan = self.chunk;
+        let plan = self.chunk.for_filter();
         let max_block_rows = staged_block_rows(plan.values_layout());
         let page_rows = selection.row_count();
         let mut done = 0_u32;

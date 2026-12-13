@@ -15,6 +15,39 @@ pub enum BinaryLayout {
     View,
 }
 
+impl BinaryLayout {
+    /// Bytes per slot in the secondary metadata buffer (`4` for `Offsets32`, `8` for
+    /// `Offsets64`, `16` for `View`).
+    pub(super) const fn slot_size(self) -> usize {
+        match self {
+            Self::Offsets32 => 4,
+            Self::Offsets64 => 8,
+            Self::View => 16,
+        }
+    }
+
+    /// Leading slot count in the secondary metadata buffer (`1` for offset arrays, `0` for
+    /// 16-byte views).
+    pub(super) const fn leading_slots(self) -> usize {
+        match self {
+            Self::Offsets32 | Self::Offsets64 => 1,
+            Self::View => 0,
+        }
+    }
+
+    /// Total metadata buffer bytes required to hold `slot_count` slots.
+    pub(super) const fn buffer_size(self, slot_count: u64) -> u64 {
+        (slot_count + self.leading_slots() as u64) * self.slot_size() as u64
+    }
+
+    /// Maximum additional slots that fit in a metadata buffer of `buffer_bytes` given
+    /// `total_slots_used` slots already written.
+    pub(super) const fn slot_capacity(self, buffer_bytes: usize, total_slots_used: usize) -> usize {
+        (buffer_bytes / self.slot_size())
+            .saturating_sub(total_slots_used.saturating_add(self.leading_slots()))
+    }
+}
+
 /// Choices a caller makes when starting to read a column chunk with
 /// [`ColumnReader::begin`](super::ColumnReader::begin).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

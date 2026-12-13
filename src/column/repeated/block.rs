@@ -171,7 +171,7 @@ pub(super) struct OffsetMasks {
     pub(super) children: u64,
 }
 
-/// Writes offset `index` of `offsets` as 32-bit little endian.
+/// Encodes `offset` as a `W`-byte (`4` or `8`) little-endian integer.
 #[inline(always)]
 fn encode_offset<const W: usize>(offset: u32) -> [u8; W] {
     debug_assert!(offset <= OFFSET_MAX);

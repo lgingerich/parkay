@@ -248,6 +248,8 @@ pub(super) struct ValuesTarget<'a> {
     pub(super) bit_offset: usize,
     /// For byte arrays, the offset the first byte of `values` has.
     pub(super) base_offset: u64,
+    /// Output layout for byte arrays (`Offsets32`, `Offsets64`, or `View`).
+    pub(super) binary_layout: super::options::BinaryLayout,
     /// For [`BinaryLayout::View`](super::BinaryLayout::View), the buffer index written into
     /// out-of-line 16-byte views.
     pub(super) view_buffer_index: u32,

@@ -199,6 +199,30 @@ impl ChunkPlan {
             ..self
         }
     }
+
+    /// This plan normalized for internal predicate staging (`filter_page_staged`), where
+    /// `PreparedPredicate::eval_staged_block` always reads 32-bit offsets.
+    pub(super) const fn for_filter(self) -> Self {
+        let values_decode = match self.values_decode {
+            ValuesDecode::ByteArray { validate_utf8, .. } => ValuesDecode::ByteArray {
+                validate_utf8,
+                layout: BinaryLayout::Offsets32,
+            },
+            other => other,
+        };
+        Self {
+            values_decode,
+            ..self
+        }
+    }
+
+    /// The `BYTE_ARRAY` output layout for this plan (`Offsets32` for non-`BYTE_ARRAY` plans).
+    pub(super) const fn binary_layout(&self) -> BinaryLayout {
+        match self.values_decode {
+            ValuesDecode::ByteArray { layout, .. } => layout,
+            _ => BinaryLayout::Offsets32,
+        }
+    }
 }
 
 /// The type-specific encodings a chunk's physical type allows beyond what its value form
@@ -231,8 +255,9 @@ pub(super) enum TypeEncodings {
 pub enum ValuesLayout {
     /// Every row takes `value_size` bytes, back to back. A null row's bytes are
     /// unspecified. The bytes are little-endian:
-    /// - `INT32`, `FLOAT`, `INT64`, and `DOUBLE`: as stored (a decimal in `INT32` or
-    ///   `INT64` is Arrow's `Decimal32` or `Decimal64` as it is).
+    /// - `INT32` with `INT_8`/`UINT_8`: narrowed to 1 byte; with `INT_16`/`UINT_16`:
+    ///   narrowed to 2 bytes; other `INT32`, `FLOAT`, `INT64`, and `DOUBLE`: as stored (a
+    ///   decimal in `INT32` or `INT64` is Arrow's `Decimal32` or `Decimal64` as it is).
     /// - `INT96`: 8-byte signed nanoseconds since the Unix epoch (Arrow's
     ///   `Timestamp(Nanosecond)`), wrapping for dates outside the years 1677 to 2262 as
     ///   arrow-rs does.
@@ -381,13 +406,22 @@ impl Chunk {
         self.physical_type
     }
 
-    /// How a read lays out this chunk's values: the size of a row's bytes, a bit a row, or
-    /// bytes with offsets. Size the buffers of a [`ColumnOutput`](super::ColumnOutput) by
-    /// it.
+    /// How a read lays out this chunk's values with default
+    /// [`ReadOptions`](super::ReadOptions): the size of a row's bytes, a bit a row, or bytes
+    /// with 32-bit offsets. Size the buffers of a [`ColumnOutput`](super::ColumnOutput) by it
+    /// (or use [`values_layout_for`](Self::values_layout_for) when passing a non-default
+    /// [`BinaryLayout`]).
     #[must_use]
     pub const fn values_layout(&self) -> ValuesLayout {
-        // Default layout uses 32-bit offsets; validating UTF-8 changes no layout.
         self.plan(false, BinaryLayout::Offsets32).values_layout()
+    }
+
+    /// How a read lays out this chunk's values under `options` (reflecting
+    /// [`ReadOptions::binary_layout`](super::ReadOptions::binary_layout) for `BYTE_ARRAY`
+    /// columns).
+    #[must_use]
+    pub const fn values_layout_for(&self, options: super::ReadOptions) -> ValuesLayout {
+        self.plan(false, options.binary_layout()).values_layout()
     }
 
     /// The column's maximum definition level: `0` for a required column with no optional

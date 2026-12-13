@@ -419,13 +419,8 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             ..
         } = &self.values
         {
-            let total_slots = *self.slot_count as usize + self.slots_written as usize;
-            let full = match binary_layout {
-                BinaryLayout::Offsets32 => offsets.len() / 4 <= total_slots,
-                BinaryLayout::Offsets64 => offsets.len() / 8 <= total_slots,
-                BinaryLayout::View => offsets.len() / 16 < total_slots,
-            };
-            if full {
+            let total_slots = u64::from(*self.slot_count) + u64::from(self.slots_written);
+            if (offsets.len() as u64) < binary_layout.buffer_size(total_slots) {
                 return Some(self.output_full_for(OutputBuffer::Offsets, entries_left));
             }
         }
@@ -516,13 +511,19 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 BatchValues::Variable { .. } => entries,
             },
             OutputBuffer::Offsets => {
-                let found = match &self.values {
-                    BatchValues::Variable { offsets, .. } => offsets.len() as u64,
-                    _ => 0,
+                let (found, layout) = match &self.values {
+                    BatchValues::Variable {
+                        offsets,
+                        binary_layout,
+                        ..
+                    } => (offsets.len() as u64, *binary_layout),
+                    _ => (0, BinaryLayout::Offsets32),
                 };
-                ((total_slots + entries + 1) * 4)
+                let slot_size = layout.slot_size() as u64;
+                layout
+                    .buffer_size(total_slots + entries)
                     .saturating_sub(found)
-                    .max(4)
+                    .max(slot_size)
             }
             OutputBuffer::Validity => {
                 let found = self.validity.as_deref().map_or(0, <[u8]>::len) as u64;
@@ -542,7 +543,13 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                         AncestorKind::Validity { .. } => {
                             bitmap_size(slots + entries).saturating_sub(found).max(1)
                         }
-                        AncestorKind::Offsets { .. } | AncestorKind::InvalidOffsets { .. } => {
+                        AncestorKind::Offsets { large, .. } => {
+                            let width = if large { 8_u64 } else { 4_u64 };
+                            ((slots + entries + 1) * width)
+                                .saturating_sub(found)
+                                .max(width)
+                        }
+                        AncestorKind::InvalidOffsets { .. } => {
                             ((slots + entries + 1) * 4).saturating_sub(found).max(4)
                         }
                     }
@@ -563,55 +570,56 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     pub(super) fn step(&mut self, slot_count: u32) -> StepTarget<'_, 'b> {
         debug_assert!(self.repeated || slot_count <= self.slots_left());
         let slots_written = self.slots_written as usize;
-        let (values, offsets, base_offset, view_buffer_index) = match &mut self.values {
-            BatchValues::Fixed { values, value_size } => {
-                let start = slots_written * *value_size as usize;
-                let end = start + slot_count as usize * *value_size as usize;
-                (&mut values[start..end], &mut [][..], 0, 0)
-            }
-            BatchValues::Bitmap { values } => (&mut **values, &mut [][..], 0, 0),
-            BatchValues::Variable {
-                values,
-                base_offset,
-                size_written,
-                offsets,
-                binary_layout,
-                view_buffer_index,
-            } => {
-                let (start, end) = match binary_layout {
-                    BinaryLayout::Offsets32 => {
-                        let s = (*self.slot_count as usize + slots_written + 1) * 4;
-                        (s, s + slot_count as usize * 4)
-                    }
-                    BinaryLayout::Offsets64 => {
-                        let s = (*self.slot_count as usize + slots_written + 1) * 8;
-                        (s, s + slot_count as usize * 8)
-                    }
-                    BinaryLayout::View => {
-                        let s = (*self.slot_count as usize + slots_written) * 16;
-                        (s, s + slot_count as usize * 16)
-                    }
-                };
-                let offsets_len = offsets.len();
-                debug_assert!(end <= offsets_len);
-                let offset = *base_offset + *size_written as u64;
-                let step_values = &mut values[*size_written..];
-                // Cap one decode step's value room to `i32::MAX` so relative 32-bit offsets
-                // fit before in-place 64-bit widening or view packing.
-                let max_step = i32::MAX.cast_unsigned() as usize;
-                let step_values = if step_values.len() > max_step {
-                    &mut step_values[..max_step]
-                } else {
-                    step_values
-                };
-                (
-                    step_values,
-                    &mut offsets[start..end],
-                    offset,
-                    *view_buffer_index,
-                )
-            }
-        };
+        let (values, offsets, base_offset, binary_layout, view_buffer_index) =
+            match &mut self.values {
+                BatchValues::Fixed { values, value_size } => {
+                    let start = slots_written * *value_size as usize;
+                    let end = start + slot_count as usize * *value_size as usize;
+                    (
+                        &mut values[start..end],
+                        &mut [][..],
+                        0,
+                        BinaryLayout::Offsets32,
+                        0,
+                    )
+                }
+                BatchValues::Bitmap { values } => {
+                    (&mut **values, &mut [][..], 0, BinaryLayout::Offsets32, 0)
+                }
+                BatchValues::Variable {
+                    values,
+                    base_offset,
+                    size_written,
+                    offsets,
+                    binary_layout,
+                    view_buffer_index,
+                } => {
+                    let slot_size = binary_layout.slot_size();
+                    let start =
+                        (*self.slot_count as usize + slots_written + binary_layout.leading_slots())
+                            * slot_size;
+                    let end = start + slot_count as usize * slot_size;
+                    let offsets_len = offsets.len();
+                    debug_assert!(end <= offsets_len);
+                    let offset = *base_offset + *size_written as u64;
+                    let step_values = &mut values[*size_written..];
+                    // Cap one decode step's value room to `i32::MAX` so relative 32-bit offsets
+                    // fit before in-place 64-bit widening or view packing.
+                    let max_step = i32::MAX.cast_unsigned() as usize;
+                    let step_values = if step_values.len() > max_step {
+                        &mut step_values[..max_step]
+                    } else {
+                        step_values
+                    };
+                    (
+                        step_values,
+                        &mut offsets[start..end],
+                        offset,
+                        *binary_layout,
+                        *view_buffer_index,
+                    )
+                }
+            };
         StepTarget {
             levels: LevelsTarget {
                 // A required leaf's validity, if passed, is filled once in `commit`.
@@ -627,6 +635,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 offsets,
                 bit_offset: *self.slot_count as usize + slots_written,
                 base_offset,
+                binary_layout,
                 view_buffer_index,
                 slot_count,
             },
@@ -1093,23 +1102,16 @@ fn leaf_slot_capacity(buffers: &LeafBuffers) -> (u32, OutputBuffer) {
         }
     };
     let mut best = (values_cap, OutputBuffer::Values);
-    if matches!(
-        buffers.layout,
-        ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View
-    ) && let Some(offsets_size) = buffers.offsets_size
+    if let Some(binary_layout) = match buffers.layout {
+        ValuesLayout::Variable => Some(BinaryLayout::Offsets32),
+        ValuesLayout::LargeVariable => Some(BinaryLayout::Offsets64),
+        ValuesLayout::View => Some(BinaryLayout::View),
+        ValuesLayout::Fixed { .. } | ValuesLayout::Bitmap => None,
+    } && let Some(offsets_size) = buffers.offsets_size
     {
-        let offsets_cap = match buffers.layout {
-            ValuesLayout::Variable => (offsets_size / 4)
-                .saturating_sub(buffers.total_slots_used.saturating_add(1))
-                .min(max_extra) as u32,
-            ValuesLayout::LargeVariable => (offsets_size / 8)
-                .saturating_sub(buffers.total_slots_used.saturating_add(1))
-                .min(max_extra) as u32,
-            ValuesLayout::View => (offsets_size / 16)
-                .saturating_sub(buffers.total_slots_used)
-                .min(max_extra) as u32,
-            _ => unreachable!(),
-        };
+        let offsets_cap = binary_layout
+            .slot_capacity(offsets_size, buffers.total_slots_used)
+            .min(max_extra) as u32;
         if offsets_cap < best.0 {
             best = (offsets_cap, OutputBuffer::Offsets);
         }

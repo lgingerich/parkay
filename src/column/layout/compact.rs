@@ -588,18 +588,16 @@ pub(in crate::column) fn compact_validity(
 /// selected by `mask[mask_offset .. mask_offset + row_count]` into
 /// `(dst_values, dst_offsets)`.
 ///
-/// `src_offsets` holds `(row_count + 1)` 32-bit little-endian offsets starting at `0`.
-/// `dst_offsets` holds the ending offsets for the selected rows (4 bytes per selected
-/// row; the caller's leading offset `dst_base_offset` sits immediately before
-/// `dst_offsets`).
+/// `src_offsets` holds `(row_count + 1)` little-endian `OFF_BYTES`-byte (`4` or `8`)
+/// offsets starting at `0`. `dst_offsets` holds the ending offsets for the selected rows.
 ///
 /// Returns `Some((rows_written, bytes_written))`, or `None` if `dst_values` or
-/// `dst_offsets` does not have room or 32-bit offsets would exceed `i32::MAX`.
+/// `dst_offsets` does not have room or offsets would exceed the signed offset limit.
 #[expect(
     clippy::too_many_arguments,
     reason = "slice-based compaction kernel mirroring source and destination Arrow buffers"
 )]
-pub(in crate::column) fn compact_byte_array<const OFF_BYTES: usize>(
+fn compact_byte_array<const OFF_BYTES: usize>(
     src_values: &[u8],
     src_offsets: &[u8],
     mask: &[u8],

@@ -303,20 +303,15 @@ impl ReaderStorage {
         let block_rows = budget.rows;
         let mut buffers = self.page.buffers(codecs);
         let compact = &mut self.compact_scratch;
+        let binary_layout = plan.binary_layout();
         let (values_len, offsets_len, leading_zero_bytes) = match plan.values_layout() {
             ValuesLayout::Fixed { value_size } => (block_rows as usize * value_size as usize, 0, 0),
             ValuesLayout::Bitmap => ((block_rows as usize).div_ceil(8), 0, 0),
-            ValuesLayout::Variable => (
+            ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View => (
                 budget.variable_values_room,
-                (block_rows as usize + 1) * 4,
-                4,
+                (block_rows as usize + binary_layout.leading_slots()) * binary_layout.slot_size(),
+                binary_layout.leading_slots() * binary_layout.slot_size(),
             ),
-            ValuesLayout::LargeVariable => (
-                budget.variable_values_room,
-                (block_rows as usize + 1) * 8,
-                8,
-            ),
-            ValuesLayout::View => (budget.variable_values_room, block_rows as usize * 16, 0),
         };
         if compact.values.len() < values_len {
             compact.values.resize(values_len, 0);
@@ -337,6 +332,7 @@ impl ReaderStorage {
             offsets,
             bit_offset: 0,
             base_offset: 0,
+            binary_layout,
             view_buffer_index: 0,
             slot_count: block_rows,
         };
