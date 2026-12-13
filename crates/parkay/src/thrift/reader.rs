@@ -3,11 +3,10 @@
 
 use super::errors::{ThriftError, VarintTarget};
 use super::types::{ElementType, Field, FieldType, ListHeader};
-use super::varint::varint_error;
-use crate::primitives::varint::{Uleb128, decode_zigzag_i64};
+use crate::primitives::varint::{Uleb128, VarintError, decode_zigzag_i64, read_uleb128};
 
 /// Largest container size or binary length the protocol allows (the maximum `i32`).
-pub(super) const SIZE_MAX: u32 = i32::MAX.cast_unsigned();
+const SIZE_MAX: u32 = i32::MAX.cast_unsigned();
 
 /// The largest minimum length `check_fits` is ever given: one map entry whose key and
 /// value are both UUIDs.
@@ -103,7 +102,7 @@ impl<'a> CompactReader<'a> {
 
     /// The number of bytes not yet read.
     #[must_use]
-    pub const fn remaining_size(&self) -> usize {
+    pub(crate) const fn remaining_size(&self) -> usize {
         self.input.len() - self.position
     }
 
@@ -332,6 +331,69 @@ impl<'a> CompactReader<'a> {
     pub(crate) fn offset(&self) -> u32 {
         saturate_u32(self.position)
     }
+
+    /// Reads a non-zigzag varint holding a container size or binary length.
+    /// `header_start` is the offset of the header carrying this size (used for
+    /// `SizeOverflow`).
+    #[inline]
+    pub(super) fn read_size(&mut self, header_start: usize) -> Result<u32, ThriftError> {
+        let size = self.read_varint::<u32>(VarintTarget::U32)?;
+        if size > SIZE_MAX {
+            return Err(size_overflow(header_start, size));
+        }
+        Ok(size)
+    }
+
+    /// Reads an unsigned LEB128 varint whose value must fit in `T::BITS` bits (see
+    /// [`read_uleb128`] for what it accepts).
+    pub(super) fn read_varint<T: Uleb128>(
+        &mut self,
+        target: VarintTarget,
+    ) -> Result<T, ThriftError> {
+        let start = self.position;
+        match read_uleb128::<T>(self.input, start) {
+            Ok((value, length)) => {
+                self.position = start + usize::from(length);
+                Ok(value)
+            }
+            Err(error) => Err(varint_error(self.input, start, target, error)),
+        }
+    }
+}
+
+/// Builds a varint-overflow error. Cold, to keep it out of hot loops.
+#[cold]
+fn varint_overflow(start: usize, target: VarintTarget) -> ThriftError {
+    ThriftError::VarintOverflow {
+        offset: saturate_u32(start),
+        target,
+    }
+}
+
+/// Builds the error for a varint at `start` of `input` that failed to read. Cold, to keep
+/// it out of hot loops.
+#[cold]
+fn varint_error(
+    input: &[u8],
+    start: usize,
+    target: VarintTarget,
+    error: VarintError,
+) -> ThriftError {
+    match error {
+        // Bytes are read in order, so the first one missing is the input's end (or
+        // `start` itself, when the varint starts past it).
+        VarintError::UnexpectedEof => eof(input.len().max(start), 1),
+        VarintError::Overflow => varint_overflow(start, target),
+    }
+}
+
+/// Builds a size-overflow error. Cold, to keep it out of hot loops.
+#[cold]
+fn size_overflow(header_start: usize, size: u32) -> ThriftError {
+    ThriftError::SizeOverflow {
+        offset: saturate_u32(header_start),
+        size,
+    }
 }
 
 /// Builds an end-of-input error. Cold, to keep it out of hot loops (benchmarked).
@@ -362,7 +424,7 @@ fn field_id_overflow(offset: usize) -> ThriftError {
 
 /// Builds a size-exceeds-input error. Cold; see [`eof`].
 #[cold]
-pub(super) fn size_exceeds_input(header_start: usize, size: u32, remaining: usize) -> ThriftError {
+fn size_exceeds_input(header_start: usize, size: u32, remaining: usize) -> ThriftError {
     ThriftError::SizeExceedsInput {
         offset: saturate_u32(header_start),
         size,

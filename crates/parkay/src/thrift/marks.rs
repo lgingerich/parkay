@@ -55,7 +55,7 @@ impl Marks {
 
     /// Reserves capacity for at least `mask_bytes` additional mask bytes and `binaries`
     /// additional binary offsets.
-    pub fn reserve(&mut self, mask_bytes: usize, binaries: usize) {
+    pub(crate) fn reserve(&mut self, mask_bytes: usize, binaries: usize) {
         self.mask.reserve(mask_bytes);
         self.binaries.reserve(binaries);
     }

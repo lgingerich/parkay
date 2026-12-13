@@ -10,10 +10,10 @@ use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::limits::Limits;
 use crate::metadata::schema::Schema;
 use crate::metadata::template::{Templates, chunks_parse};
-use crate::metadata::types::SortingColumn;
+use crate::metadata::types::{KeyValue, SortingColumn};
 use crate::metadata::utils::{
-    FooterBuffer, duplicate_field, invalid_value, missing_field, offset, read_list_len, read_str,
-    read_u32, read_u64,
+    FooterBuffer, duplicate_field, invalid_value, missing_field, read_list_len, read_str, read_u32,
+    read_u64,
 };
 use crate::thrift::{
     CompactReader, ElementType, Field, FieldCursor, FieldType, Seen, decode_struct,
@@ -210,7 +210,7 @@ impl<'a> Pass<'a> {
         // A prefix is recorded only for a footer that begins with its version, field 1,
         // and then its schema, field 2.
         self.reader = CompactReader::new(self.footer, footer_prefix.len());
-        self.prefix_len = offset(&self.reader);
+        self.prefix_len = self.reader.offset();
         self.seen = Seen::of(&[1, 2]);
         self.field_count = 2;
         self.version = version;
@@ -245,7 +245,7 @@ impl<'a> Pass<'a> {
             (5, FieldType::List) => {
                 self.seen
                     .mark(5, &self.reader, |off| duplicate_field(STRUCTURE, 5, off))?;
-                self.key_value_metadata = Some(offset(&self.reader));
+                self.key_value_metadata = Some(self.reader.offset());
                 self.reader.skip(ElementType::List)?;
             }
             (6, FieldType::Binary) => {
@@ -255,13 +255,13 @@ impl<'a> Pass<'a> {
                 // are located here and decoded lazily from the retained footer bytes
                 // when a caller asks (for example, `ColumnPruner` reads `created_by` and
                 // `column_orders` once per file).
-                self.created_by = Some(offset(&self.reader));
+                self.created_by = Some(self.reader.offset());
                 self.reader.skip(ElementType::Binary)?;
             }
             (7, FieldType::List) => {
                 self.seen
                     .mark(7, &self.reader, |off| duplicate_field(STRUCTURE, 7, off))?;
-                self.column_orders = Some(offset(&self.reader));
+                self.column_orders = Some(self.reader.offset());
                 self.column_orders_skip()?;
             }
             // The encryption algorithm, and the key metadata that signs a plaintext
@@ -269,7 +269,7 @@ impl<'a> Pass<'a> {
             (8 | 9, _) => {
                 return Err(FooterError::Unsupported {
                     feature: Unsupported::Encryption,
-                    offset: offset(&self.reader),
+                    offset: self.reader.offset(),
                 });
             }
             (_, field_type) => self.reader.skip_field(field_type)?,
@@ -284,7 +284,7 @@ impl<'a> Pass<'a> {
         let mut schema = schema_decode(&mut self.reader, self.limits)?;
         if is_shareable {
             schema.set_footer_prefix(&self.footer[..self.reader.position()], self.version);
-            self.prefix_len = offset(&self.reader);
+            self.prefix_len = self.reader.offset();
         }
         if self.chunk_count.is_none() {
             self.chunk_count = Some(schema.column_count());
@@ -367,7 +367,7 @@ impl<'a> Pass<'a> {
                 2: FieldType::I64 => row_group.total_byte_size = read_u64(&mut self.reader, STRUCTURE, 2)?,
                 3: FieldType::I64 => row_group.row_count = read_u64(&mut self.reader, STRUCTURE, 3)?,
                 4: FieldType::List => {
-                    row_group.sorting_columns = offset(&self.reader);
+                    row_group.sorting_columns = self.reader.offset();
                     row_group.flags |= RowGroup::HAS_SORTING_COLUMNS;
                     self.reader.skip(ElementType::List)?;
                 },
@@ -479,7 +479,7 @@ fn skip_list_end(footer: &[u8], start: usize) -> Option<usize> {
 pub(in crate::metadata) fn column_order_decode(
     reader: &mut CompactReader<'_>,
 ) -> Result<ColumnOrder, FooterError> {
-    let union_offset = offset(reader);
+    let union_offset = reader.offset();
     let mut cursor = FieldCursor::default();
     let Some(member) = cursor.next(reader)? else {
         // An order the writer did not state is one this reader cannot use.
@@ -516,7 +516,7 @@ pub(in crate::metadata) fn sorting_column_decode(
         |field, off| duplicate_field(STRUCTURE, field, off),
         {
             1: FieldType::I32 => {
-                column_index_offset = offset(reader);
+                column_index_offset = reader.offset();
                 column_index = read_u32(reader, STRUCTURE, 1)?;
             },
             2: FieldType::Bool(value) => descending = value,
@@ -591,6 +591,29 @@ impl<'a> StructList<'a> {
         }
         Some(element)
     }
+}
+
+/// Decodes one `KeyValue` pair of a file's metadata.
+pub(in crate::metadata) fn key_value_decode<'a>(
+    reader: &mut CompactReader<'a>,
+) -> Result<KeyValue<'a>, FooterError> {
+    const STRUCTURE: Structure = Structure::KeyValue;
+    let mut pair = KeyValue {
+        key: "",
+        value: None,
+    };
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::Binary => pair.key = read_str(reader, STRUCTURE, 1)?,
+            2: FieldType::Binary => pair.value = Some(read_str(reader, STRUCTURE, 2)?),
+        }
+    );
+    seen.require(&[1], |field| missing_field(STRUCTURE, field))?;
+    Ok(pair)
 }
 
 #[cfg(test)]

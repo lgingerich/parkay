@@ -7,7 +7,7 @@
 //! [`CompactReader::skip_marking`] grows caller-owned [`Marks`].
 //!
 //! - `types.rs`: wire types ([`ElementType`], [`FieldType`], [`Field`]) and type codes.
-//! - `reader.rs` / `varint.rs`: [`CompactReader`], [`FieldCursor`], LEB128/zigzag decoding.
+//! - `reader.rs`: [`CompactReader`], [`FieldCursor`], LEB128/zigzag decoding.
 //! - `skip.rs` / `marks.rs`: recursive structural skipping and template bit-marking.
 //! - `wire.rs`: shared struct-decoding helpers (`Seen`, checked reads, `decode_struct!`).
 //! - `errors.rs`: [`ThriftError`] and [`VarintTarget`].
@@ -23,7 +23,6 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod types;
-mod varint;
 mod wire;
 
 pub use errors::{ThriftError, VarintTarget};

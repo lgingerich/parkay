@@ -1,15 +1,14 @@
 //! Decoding one `ColumnChunk` and its `ColumnMetaData`: the fields an extraction asks
 //! for, and nothing else.
 
-use super::statistics::statistics_decode;
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::metadata::types::{
-    BloomFilterLocation, ByteRange, HistogramSpan, Location, PageIndexLocations, SizeStatistics,
-    Statistics,
+    BloomFilterLocation, ByteRange, Bytes, HistogramSpan, Location, PageIndexLocations,
+    SizeStatistics, Statistics,
 };
 use crate::metadata::utils::{
-    FooterBuffer, duplicate_field, invalid_value, missing_field, offset, read_enum, read_list_len,
-    read_u32, read_u64,
+    FooterBuffer, duplicate_field, footer_u32, invalid_value, missing_field, read_enum,
+    read_list_len, read_u32, read_u64,
 };
 use crate::thrift::{CompactReader, ElementType, FieldCursor, FieldType, Seen, decode_struct};
 use crate::types::{CompressionCodec, Encoding, Encodings, PageType};
@@ -114,7 +113,7 @@ fn column_chunk_decode_inner(
     while let Some(field) = cursor.next(&mut reader)? {
         match (field.id(), field.field_type()) {
             (1, FieldType::Binary) => {
-                return Err(unsupported(Unsupported::ExternalFile, offset(&reader)));
+                return Err(unsupported(Unsupported::ExternalFile, reader.offset()));
             }
             (3, FieldType::Struct) => {
                 seen.mark(3, &reader, |off| duplicate_field(STRUCTURE, 3, off))?;
@@ -144,7 +143,7 @@ fn column_chunk_decode_inner(
             }
             // The crypto metadata of an encrypted column, or its encrypted metadata.
             (8 | 9, _) => {
-                return Err(unsupported(Unsupported::Encryption, offset(&reader)));
+                return Err(unsupported(Unsupported::Encryption, reader.offset()));
             }
             (_, field_type) => reader.skip_field(field_type)?,
         }
@@ -298,7 +297,7 @@ const fn unsupported(feature: Unsupported, offset: u32) -> FooterError {
 
 /// Decodes a list of `Encoding` into a set.
 fn encodings_decode(reader: &mut CompactReader<'_>) -> Result<Encodings, FooterError> {
-    let list_offset = offset(reader);
+    let list_offset = reader.offset();
     let count = read_list_len(reader, ElementType::I32, Structure::ColumnMetaData, 2)?;
     let mut encodings = 0_u16;
     // Bounded: the reader checked that `count` elements fit in the input that is left.
@@ -342,7 +341,7 @@ fn page_encoding_stats_decode(reader: &mut CompactReader<'_>) -> Result<u16, Foo
                 page_type = read_enum(reader, STRUCTURE, 1, PageType::from_code)?;
             },
             2: FieldType::I32 => {
-                let value_offset = offset(reader);
+                let value_offset = reader.offset();
                 let Some(bit) = Encodings::bit_from_code(reader.read_i32()?) else {
                     return Err(invalid_value(STRUCTURE, 2, value_offset));
                 };
@@ -387,7 +386,7 @@ fn read_positive_u32(
     structure: Structure,
     field: u8,
 ) -> Result<u32, FooterError> {
-    let value_offset = offset(reader);
+    let value_offset = reader.offset();
     let value = read_u32(reader, structure, field)?;
     if value == 0 {
         return Err(invalid_value(structure, field, value_offset));
@@ -518,7 +517,7 @@ fn histogram_decode(
     slab: &mut Vec<u64>,
 ) -> Result<HistogramSpan, FooterError> {
     const STRUCTURE: Structure = Structure::SizeStatistics;
-    let list_offset = offset(reader);
+    let list_offset = reader.offset();
     let count = read_list_len(reader, ElementType::I64, STRUCTURE, field)?;
     let Ok(start) = u32::try_from(slab.len()) else {
         return Err(invalid_value(STRUCTURE, field, list_offset));
@@ -532,4 +531,77 @@ fn histogram_decode(
         slab.push(read_u64(reader, STRUCTURE, field)?);
     }
     Ok(HistogramSpan { start, count })
+}
+
+/// Decodes a column chunk's `Statistics`.
+fn statistics_decode(
+    reader: &mut CompactReader<'_>,
+    statistics: &mut Statistics,
+) -> Result<(), FooterError> {
+    const STRUCTURE: Structure = Structure::Statistics;
+    // The older bounds are used only when the chunk has neither of the newer ones.
+    let mut min_deprecated = Bytes::default();
+    let mut max_deprecated = Bytes::default();
+    let mut flags = 0_u16;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::Binary => max_deprecated = bytes_locate(reader)?,
+            2: FieldType::Binary => min_deprecated = bytes_locate(reader)?,
+            3: FieldType::I64 => {
+                statistics.null_count = read_u64(reader, STRUCTURE, 3)?;
+                flags |= Statistics::HAS_NULL_COUNT;
+            },
+            4: FieldType::I64 => {
+                statistics.distinct_count = read_u64(reader, STRUCTURE, 4)?;
+                flags |= Statistics::HAS_DISTINCT_COUNT;
+            },
+            5: FieldType::Binary => {
+                statistics.max = bytes_locate(reader)?;
+                flags |= Statistics::HAS_MAX;
+            },
+            6: FieldType::Binary => {
+                statistics.min = bytes_locate(reader)?;
+                flags |= Statistics::HAS_MIN;
+            },
+            7: FieldType::Bool(is_exact) => {
+                flags |= Statistics::HAS_MAX_EXACT;
+                flags |= if is_exact { Statistics::MAX_EXACT } else { 0 };
+            },
+            8: FieldType::Bool(is_exact) => {
+                flags |= Statistics::HAS_MIN_EXACT;
+                flags |= if is_exact { Statistics::MIN_EXACT } else { 0 };
+            },
+            9: FieldType::I64 => {
+                statistics.nan_count = read_u64(reader, STRUCTURE, 9)?;
+                flags |= Statistics::HAS_NAN_COUNT;
+            },
+        }
+    );
+    if flags & (Statistics::HAS_MIN | Statistics::HAS_MAX) == 0 {
+        if seen.contains(2) {
+            statistics.min = min_deprecated;
+            flags |= Statistics::HAS_MIN | Statistics::BOUNDS_DEPRECATED;
+        }
+        if seen.contains(1) {
+            statistics.max = max_deprecated;
+            flags |= Statistics::HAS_MAX | Statistics::BOUNDS_DEPRECATED;
+        }
+    }
+    statistics.flags = flags;
+    Ok(())
+}
+
+/// Reads a binary field and returns where its bytes are in the footer.
+fn bytes_locate(reader: &mut CompactReader<'_>) -> Result<Bytes, FooterError> {
+    let size = reader.read_binary()?.len();
+    let end = reader.position();
+    debug_assert!(end >= size);
+    Ok(Bytes {
+        offset: footer_u32(end - size),
+        size: footer_u32(size),
+    })
 }

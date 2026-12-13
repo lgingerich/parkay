@@ -87,7 +87,7 @@ pub(in super::super) fn check_level(level: u8, max_level: u8) -> Result<(), RleE
 /// Checks every level in `levels` is at most `max_level`, folding the maximum so the
 /// loop auto-vectorizes and branches once per chunk.
 #[inline]
-pub(in super::super) fn check_levels(levels: &[u8], max_level: u8) -> Result<(), RleError> {
+fn check_levels(levels: &[u8], max_level: u8) -> Result<(), RleError> {
     check_level(levels.iter().copied().fold(0_u8, u8::max), max_level)
 }
 

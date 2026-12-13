@@ -99,12 +99,6 @@ const fn invalid_utf8(structure: Structure, field: u8, offset: u32) -> FooterErr
     }
 }
 
-/// The reader's position as an offset for an error.
-#[inline]
-pub(super) fn offset(reader: &CompactReader<'_>) -> u32 {
-    reader.offset()
-}
-
 /// A position or a size within a footer, or a count of things that each took at least
 /// a byte of one, as a `u32`. A footer's length is a `u32` in the file, so it fits.
 #[inline]
@@ -140,7 +134,7 @@ pub(super) fn read_str<'a>(
     structure: Structure,
     field: u8,
 ) -> Result<&'a str, FooterError> {
-    let start = offset(reader);
+    let start = reader.offset();
     let bytes = reader.read_binary()?;
     let Ok(text) = str::from_utf8(bytes) else {
         return Err(invalid_utf8(structure, field, start));

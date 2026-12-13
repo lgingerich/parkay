@@ -53,7 +53,7 @@ pub(super) enum RunHeader<V> {
 /// Returns [`RleError::UnexpectedEof`] if `input` ends first or holds a zero header, and
 /// [`RleError::HeaderOverflow`] if a header exceeds 32 bits or its count of values `u32`.
 #[inline]
-pub(super) fn read_run_header<V: RunValue>(
+fn read_run_header<V: RunValue>(
     input: &[u8],
     pos: &mut u32,
     bit_width: u8,

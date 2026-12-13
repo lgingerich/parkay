@@ -219,7 +219,7 @@ impl DeltaDecoder {
     /// Returns [`DeltaError`] if any block header is truncated, a 32-bit block's
     /// minimum delta overflows `i32`, an active miniblock's bit width exceeds the value
     /// width, or the active miniblocks extend past `input`.
-    pub(crate) fn end_offset(&self, input: &[u8]) -> Result<u32, DeltaError> {
+    pub(super) fn end_offset(&self, input: &[u8]) -> Result<u32, DeltaError> {
         match self.value_type {
             DeltaValueType::Int32 => self.end_offset_typed::<u32>(input),
             DeltaValueType::Int64 => self.end_offset_typed::<u64>(input),

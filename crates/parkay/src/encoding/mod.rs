@@ -122,7 +122,7 @@ pub(crate) fn sum_lengths(block: &[[u8; 4]]) -> (i32, u64) {
 /// The error for the first negative length of `block`, which [`sum_lengths`] found has
 /// one.
 #[cold]
-pub(crate) fn first_negative_length(block: &[[u8; 4]]) -> DeltaByteArrayError {
+fn first_negative_length(block: &[[u8; 4]]) -> DeltaByteArrayError {
     let length = block
         .iter()
         .map(|slot| i32::from_le_bytes(*slot))
@@ -134,7 +134,7 @@ pub(crate) fn first_negative_length(block: &[[u8; 4]]) -> DeltaByteArrayError {
 /// Decodes and sums the next `count` non-negative 32-bit lengths from `lengths` in
 /// `stream`, returning [`DeltaByteArrayError::Truncated`] if the running sum exceeds
 /// `max_sum` (when `Some`).
-pub(crate) fn sum_delta_lengths(
+fn sum_delta_lengths(
     lengths: &mut DeltaDecoder,
     stream: &[u8],
     count: u32,

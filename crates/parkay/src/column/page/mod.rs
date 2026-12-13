@@ -82,10 +82,10 @@ enum BodyStorage {
 
 /// The framed sections of a prepared page's body, resolved from `stored` and/or `scratch`.
 #[derive(Clone, Copy)]
-pub(super) struct BodySlices<'a> {
-    pub(super) repetition_levels: &'a [u8],
-    pub(super) definition_levels: &'a [u8],
-    pub(super) values: &'a [u8],
+struct BodySlices<'a> {
+    repetition_levels: &'a [u8],
+    definition_levels: &'a [u8],
+    values: &'a [u8],
 }
 
 impl BodyStorage {

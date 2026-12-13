@@ -3,10 +3,10 @@
 
 use super::types::{KeyValue, SortingColumn};
 use super::utils::{FooterBuffer, footer_u32};
+use super::wire::file_metadata::key_value_decode;
 use super::wire::file_metadata::{
     Footer, RowGroup, StructList, column_order_decode, created_by_decode, sorting_column_decode,
 };
-use super::wire::key_value::key_value_decode;
 use crate::errors::{FooterError, Structure};
 use crate::types::ColumnOrder;
 

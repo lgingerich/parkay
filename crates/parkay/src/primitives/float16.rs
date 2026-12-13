@@ -59,7 +59,7 @@ impl Float16 {
     /// `totalOrder` (matching `f32::total_cmp` / `f64::total_cmp`).
     #[inline]
     #[must_use]
-    pub(crate) const fn total_order_key(self) -> i16 {
+    const fn total_order_key(self) -> i16 {
         let mut signed = self.0.cast_signed();
         signed ^= ((signed >> 15).cast_unsigned() >> 1).cast_signed();
         signed

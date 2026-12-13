@@ -6,6 +6,4 @@
 
 pub(super) mod column_chunk;
 pub(super) mod file_metadata;
-pub(super) mod key_value;
 pub(super) mod schema_element;
-mod statistics;

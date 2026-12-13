@@ -27,7 +27,7 @@ pub use wire::page_header_decode;
 use self::header::PageHeader;
 #[cfg(not(feature = "internals"))]
 use self::wire::page_header_decode;
-pub use crate::errors::PageError;
+use crate::errors::PageError;
 use crate::limits::Limits;
 use crate::thrift::ThriftError;
 
