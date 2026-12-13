@@ -430,22 +430,30 @@ impl DeltaDecoder {
                     0
                 };
                 if group_count > 0 {
-                    // Whole groups whose bytes are all in `input`, unpacked a run at a
-                    // time.
-                    let mut groups_left = group_count;
-                    // Each pass unpacks at least one group.
-                    while groups_left > 0 {
-                        let run_groups = groups_left.min(UNPACK_VALUE_COUNT / GROUP_VALUE_COUNT);
-                        let run_size = run_groups * bit_width;
-                        let run_deltas = &mut deltas[..run_groups * GROUP_VALUE_COUNT];
-                        T::unpack(
-                            &input[position..position + run_size],
-                            run_deltas,
-                            self.bit_width,
-                        );
-                        last = sink.deltas(run_deltas, min_delta, last);
-                        position += run_size;
-                        groups_left -= run_groups;
+                    if self.bit_width == T::BIT_WIDTH_MAX {
+                        let total_size = group_count * bit_width;
+                        let groups = T::as_byte_groups(&input[position..position + total_size]);
+                        last = sink.full_width_groups(groups, min_delta, last);
+                        position += total_size;
+                    } else {
+                        // Whole groups whose bytes are all in `input`, unpacked a run at a
+                        // time.
+                        let mut groups_left = group_count;
+                        // Each pass unpacks at least one group.
+                        while groups_left > 0 {
+                            let run_groups =
+                                groups_left.min(UNPACK_VALUE_COUNT / GROUP_VALUE_COUNT);
+                            let run_size = run_groups * bit_width;
+                            let run_deltas = &mut deltas[..run_groups * GROUP_VALUE_COUNT];
+                            T::unpack(
+                                &input[position..position + run_size],
+                                run_deltas,
+                                self.bit_width,
+                            );
+                            last = sink.deltas(run_deltas, min_delta, last);
+                            position += run_size;
+                            groups_left -= run_groups;
+                        }
                     }
                     left -= group_count * GROUP_VALUE_COUNT;
                     continue;
@@ -484,6 +492,14 @@ trait DeltaSink<T: DeltaInt> {
     /// Takes the next `deltas` (each less the min delta), and returns the last value
     /// after them.
     fn deltas(&mut self, deltas: &[T], min_delta: T, last: T) -> T;
+    /// Takes whole 8-value groups of full-width little-endian raw deltas directly from
+    /// the input slice, and returns the last value after them.
+    fn full_width_groups(
+        &mut self,
+        groups: &[[T::Bytes; GROUP_VALUE_COUNT]],
+        min_delta: T,
+        last: T,
+    ) -> T;
     /// Takes the next `count` deltas of a miniblock of bit width 0, each the min delta,
     /// and returns the last value after them.
     fn constant(&mut self, count: usize, min_delta: T, last: T) -> T;
@@ -518,21 +534,30 @@ impl<T: DeltaInt> DeltaSink<T> for WriteValues<'_, T> {
         let mut last = last;
         // A group's sums are taken apart from `last`, so the chain from one value to the
         // next is one add a group rather than one a value, and groups overlap.
-        for (group, values) in groups.iter().zip(value_groups) {
-            let mut sums = [T::default(); GROUP_VALUE_COUNT];
-            let mut sum = T::default();
-            for (partial, delta) in sums.iter_mut().zip(group) {
-                sum = sum.wrapping_add(min_delta.wrapping_add(*delta));
-                *partial = sum;
-            }
-            for (value, partial) in values.iter_mut().zip(sums) {
-                *value = last.wrapping_add(partial).to_le();
-            }
-            last = last.wrapping_add(sum);
+        for (&group, values) in groups.iter().zip(value_groups) {
+            last = write_delta_group(group, min_delta, last, values);
         }
         for (delta, value) in deltas_rest.iter().zip(values_rest) {
             last = last.wrapping_add(min_delta.wrapping_add(*delta));
             *value = last.to_le();
+        }
+        last
+    }
+
+    #[inline]
+    fn full_width_groups(
+        &mut self,
+        groups: &[[T::Bytes; GROUP_VALUE_COUNT]],
+        min_delta: T,
+        last: T,
+    ) -> T {
+        let dst = self.next(groups.len() * GROUP_VALUE_COUNT);
+        let (value_groups, values_rest) = dst.as_chunks_mut::<GROUP_VALUE_COUNT>();
+        debug_assert!(values_rest.is_empty());
+        let mut last = last;
+        for (raw_group, values) in groups.iter().zip(value_groups) {
+            let group = raw_group.map(T::from_le);
+            last = write_delta_group(group, min_delta, last, values);
         }
         last
     }
@@ -565,9 +590,58 @@ impl<T: DeltaInt> DeltaSink<T> for SumValues {
     }
 
     #[inline]
+    fn full_width_groups(
+        &mut self,
+        groups: &[[T::Bytes; GROUP_VALUE_COUNT]],
+        min_delta: T,
+        last: T,
+    ) -> T {
+        let mut sum = T::default();
+        for raw_group in groups {
+            for &bytes in raw_group {
+                sum = sum.wrapping_add(T::from_le(bytes));
+            }
+        }
+        last.wrapping_add(sum)
+            .wrapping_add(min_delta.wrapping_mul_count(groups.len() * GROUP_VALUE_COUNT))
+    }
+
+    #[inline]
     fn constant(&mut self, count: usize, min_delta: T, last: T) -> T {
         last.wrapping_add(min_delta.wrapping_mul_count(count))
     }
+}
+
+/// Writes one 8-value group of `DELTA_BINARY_PACKED` values using an explicit depth-3
+/// tree prefix sum so the loop-carried dependency is one add per group rather than eight.
+#[inline]
+fn write_delta_group<T: DeltaInt>(
+    group: [T; GROUP_VALUE_COUNT],
+    min_delta: T,
+    last: T,
+    values: &mut [T::Bytes; GROUP_VALUE_COUNT],
+) -> T {
+    let adjusted = group.map(|delta| delta.wrapping_add(min_delta));
+    let sum_01 = adjusted[0].wrapping_add(adjusted[1]);
+    let sum_23 = adjusted[2].wrapping_add(adjusted[3]);
+    let sum_45 = adjusted[4].wrapping_add(adjusted[5]);
+    let sum_67 = adjusted[6].wrapping_add(adjusted[7]);
+    let sum_0123 = sum_01.wrapping_add(sum_23);
+    let sum_4567 = sum_45.wrapping_add(sum_67);
+    let partials = [
+        adjusted[0],
+        sum_01,
+        sum_01.wrapping_add(adjusted[2]),
+        sum_0123,
+        sum_0123.wrapping_add(adjusted[4]),
+        sum_0123.wrapping_add(sum_45),
+        sum_0123.wrapping_add(sum_45.wrapping_add(adjusted[6])),
+        sum_0123.wrapping_add(sum_4567),
+    ];
+    for (value, partial) in values.iter_mut().zip(partials) {
+        *value = last.wrapping_add(partial).to_le();
+    }
+    last.wrapping_add(partials[7])
 }
 
 /// How many of the `value_count / 8` whole groups at `position` of an input of
@@ -694,6 +768,9 @@ trait DeltaInt: Copy + Default {
     /// The value times `count`, wrapping.
     fn wrapping_mul_count(self, count: usize) -> Self;
     fn to_le(self) -> Self::Bytes;
+    fn from_le(bytes: Self::Bytes) -> Self;
+    /// Reinterprets a slice of whole 8-value full-width groups as little-endian raw bytes.
+    fn as_byte_groups(src: &[u8]) -> &[[Self::Bytes; GROUP_VALUE_COUNT]];
     /// Unpacks `dst.len()` (a multiple of 8) values of `bit_width` bits from `src`.
     fn unpack(src: &[u8], dst: &mut [Self], bit_width: u8);
     /// Unpacks one 8-value group of `bit_width` bits from `src`, zero-padding when `src`
@@ -735,6 +812,18 @@ impl DeltaInt for u32 {
         self.to_le_bytes()
     }
 
+    fn from_le(bytes: Self::Bytes) -> Self {
+        Self::from_le_bytes(bytes)
+    }
+
+    fn as_byte_groups(src: &[u8]) -> &[[Self::Bytes; GROUP_VALUE_COUNT]] {
+        let (values, rest) = src.as_chunks::<4>();
+        debug_assert_eq!(rest.len(), 0);
+        let (groups, tail) = values.as_chunks::<GROUP_VALUE_COUNT>();
+        debug_assert_eq!(tail.len(), 0);
+        groups
+    }
+
     fn unpack(src: &[u8], dst: &mut [Self], bit_width: u8) {
         unpack_groups_u32(src, dst, bit_width);
     }
@@ -770,6 +859,18 @@ impl DeltaInt for u64 {
 
     fn to_le(self) -> Self::Bytes {
         self.to_le_bytes()
+    }
+
+    fn from_le(bytes: Self::Bytes) -> Self {
+        Self::from_le_bytes(bytes)
+    }
+
+    fn as_byte_groups(src: &[u8]) -> &[[Self::Bytes; GROUP_VALUE_COUNT]] {
+        let (values, rest) = src.as_chunks::<8>();
+        debug_assert_eq!(rest.len(), 0);
+        let (groups, tail) = values.as_chunks::<GROUP_VALUE_COUNT>();
+        debug_assert_eq!(tail.len(), 0);
+        groups
     }
 
     fn unpack(src: &[u8], dst: &mut [Self], bit_width: u8) {
