@@ -374,6 +374,41 @@ fn build_int32_file(
     open_single_column(buf)
 }
 
+fn build_int64_plain_file(rows: usize, page_size_limit: usize) -> OpenedChunk {
+    let schema = Arc::new(parse_message_type("message schema { REQUIRED INT64 x; }").unwrap());
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PLAIN)
+            .set_data_page_size_limit(page_size_limit)
+            .set_write_batch_size(1024)
+            .set_compression(Compression::UNCOMPRESSED)
+            .build(),
+    );
+
+    let mut rng = Rng::new(0x1640_ABCD);
+    let mut vals = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        vals.push(i64::from((rng.next_u32() % 100_000).cast_signed()));
+    }
+
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let parquet::column::writer::ColumnWriter::Int64ColumnWriter(w) = col.untyped() else {
+            panic!("expected Int64ColumnWriter");
+        };
+        w.write_batch(&vals, None, None).unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    open_single_column(buf)
+}
+
 fn build_byte_array_file(rows: usize, dict: bool, page_size_limit: usize) -> OpenedChunk {
     let schema_str = "message schema { REQUIRED BYTE_ARRAY s (UTF8); }";
     let schema = Arc::new(parse_message_type(schema_str).unwrap());
@@ -959,6 +994,42 @@ fn bench_step5b_select(c: &mut Criterion) {
         let mut values = vec![0_u8; opened.row_count as usize * 4];
 
         let mut group = c.benchmark_group("pruning_select_int32_plain");
+        group.throughput(Throughput::Elements(u64::from(opened.row_count)));
+        for (name, mask) in &masks {
+            group.bench_function(*name, |b| {
+                b.iter(|| {
+                    black_box(run_read_selected_fixed(
+                        &opened,
+                        black_box(mask),
+                        &mut reader,
+                        &mut codecs,
+                        &mut values,
+                    ))
+                });
+            });
+        }
+        group.finish();
+    }
+
+    // 1b. select_int64_plain: 1M rows, 40 KB pages (5000 rows/page)
+    {
+        let opened = build_int64_plain_file(1_000_000, 40_000);
+        let masks = [
+            (
+                "50pct_fragmented",
+                build_mask(opened.row_count, |r| (r & 1) == 0),
+            ),
+            (
+                "90pct_dense",
+                build_mask(opened.row_count, |r| !r.is_multiple_of(10)),
+            ),
+        ];
+
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        let mut values = vec![0_u8; opened.row_count as usize * 8];
+
+        let mut group = c.benchmark_group("pruning_select_int64_plain");
         group.throughput(Throughput::Elements(u64::from(opened.row_count)));
         for (name, mask) in &masks {
             group.bench_function(*name, |b| {
