@@ -2181,15 +2181,41 @@ fn assert_chunks_match(name: &str, metadata: &Metadata, schema: &Schema, arrow: 
                 )),
                 "{context}: bloom filter location"
             );
+            let size_stats = facts.size_statistics(slot(row_group, column)).unwrap();
             assert_eq!(
-                facts
-                    .size_statistics(slot(row_group, column))
-                    .unwrap()
-                    .unencoded_byte_array_data_bytes(),
+                size_stats.unencoded_byte_array_data_bytes(),
                 theirs
                     .unencoded_byte_array_data_bytes()
                     .map(|bytes| u64::try_from(bytes).unwrap()),
                 "{context}: unencoded byte array data bytes"
+            );
+            assert_eq!(
+                size_stats.repetition_level_histogram(&facts),
+                theirs
+                    .repetition_level_histogram()
+                    .map(|histogram| {
+                        histogram
+                            .values()
+                            .iter()
+                            .map(|&count| u64::try_from(count).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                    .as_deref(),
+                "{context}: repetition level histogram"
+            );
+            assert_eq!(
+                size_stats.definition_level_histogram(&facts),
+                theirs
+                    .definition_level_histogram()
+                    .map(|histogram| {
+                        histogram
+                            .values()
+                            .iter()
+                            .map(|&count| u64::try_from(count).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                    .as_deref(),
+                "{context}: definition level histogram"
             );
         }
     }
@@ -3561,7 +3587,7 @@ fn sorting_column_missing_required_field_is_rejected() {
 }
 
 #[test]
-fn size_statistics_extracts_unencoded_byte_array_data_bytes_and_skips_histograms() {
+fn size_statistics_extracts_unencoded_byte_array_data_bytes_and_histograms() {
     let size_stats = Value::Struct(vec![
         (1, Value::I64(1234)),
         (
@@ -3607,51 +3633,67 @@ fn size_statistics_extracts_unencoded_byte_array_data_bytes_and_skips_histograms
             &mut facts,
         )
         .unwrap();
+    let stats0 = *facts.size_statistics(slot(0, 0)).unwrap();
+    assert_eq!(stats0.unencoded_byte_array_data_bytes(), Some(1234));
     assert_eq!(
-        facts
-            .size_statistics(slot(0, 0))
-            .unwrap()
-            .unencoded_byte_array_data_bytes(),
-        Some(1234)
+        stats0.repetition_level_histogram(&facts),
+        Some([10, 20].as_slice())
     );
     assert_eq!(
-        facts.size_statistics(slot(0, 1)),
-        Some(&SizeStatistics::default())
+        stats0.definition_level_histogram(&facts),
+        Some([3, 27].as_slice())
     );
-    assert_eq!(
-        facts
-            .size_statistics(slot(0, 1))
-            .unwrap()
-            .unencoded_byte_array_data_bytes(),
-        None
-    );
+    let stats1 = *facts.size_statistics(slot(0, 1)).unwrap();
+    assert_eq!(stats1, SizeStatistics::default());
+    assert_eq!(stats1.unencoded_byte_array_data_bytes(), None);
+    assert_eq!(stats1.repetition_level_histogram(&facts), None);
+    assert_eq!(stats1.definition_level_histogram(&facts), None);
 
-    // Negative unencoded_byte_array_data_bytes is rejected only when size_statistics is requested
-    // (confirming location-only early break does not scan field 16).
-    let mut bad_chunk = column_metadata(4, 50);
-    bad_chunk.push((16, Value::Struct(vec![(1, Value::I64(-5))])));
-    let bad_meta = one_chunk(bad_chunk);
-    bad_meta
-        .extract(
-            &Request::new(Columns::All, 0..1).with_location(),
-            &mut facts,
-        )
-        .unwrap();
-    let err = chunk_error(
-        &bad_meta,
-        &Request::new(Columns::All, 0..1).with_size_statistics(),
-    );
-    assert!(
-        matches!(
-            err,
-            FooterError::InvalidValue {
-                structure: Structure::SizeStatistics,
-                field: 1,
-                ..
-            }
+    // Negative values in fields 1, 2, and 3 are rejected only when size_statistics is
+    // requested (confirming location-only early break does not scan field 16).
+    let bad_cases = [
+        (1_u8, Value::Struct(vec![(1, Value::I64(-5))])),
+        (
+            2_u8,
+            Value::Struct(vec![(
+                2,
+                Value::List(ElementType::I64, vec![Value::I64(1), Value::I64(-2)]),
+            )]),
         ),
-        "expected InvalidValue for SizeStatistics field 1, got {err:?}"
-    );
+        (
+            3_u8,
+            Value::Struct(vec![(
+                3,
+                Value::List(ElementType::I64, vec![Value::I64(-1)]),
+            )]),
+        ),
+    ];
+    for (expected_field, bad_value) in bad_cases {
+        let mut bad_chunk = column_metadata(4, 50);
+        bad_chunk.push((16, bad_value));
+        let bad_meta = one_chunk(bad_chunk);
+        bad_meta
+            .extract(
+                &Request::new(Columns::All, 0..1).with_location(),
+                &mut facts,
+            )
+            .unwrap();
+        let err = chunk_error(
+            &bad_meta,
+            &Request::new(Columns::All, 0..1).with_size_statistics(),
+        );
+        assert!(
+            matches!(
+                err,
+                FooterError::InvalidValue {
+                    structure: Structure::SizeStatistics,
+                    field,
+                    ..
+                } if field == expected_field
+            ),
+            "expected InvalidValue for SizeStatistics field {expected_field}, got {err:?}"
+        );
+    }
 }
 
 fn write_sorted_size_stats_fixture() -> Vec<u8> {
@@ -3665,7 +3707,11 @@ fn write_sorted_size_stats_fixture() -> Vec<u8> {
 
     let schema = Arc::new(
         parse_message_type(
-            "message schema { REQUIRED INT32 id; OPTIONAL BYTE_ARRAY name (UTF8); }",
+            "message schema {
+                REQUIRED INT32 id;
+                OPTIONAL BYTE_ARRAY name (UTF8);
+                REPEATED INT32 tags;
+            }",
         )
         .unwrap(),
     );
@@ -3687,11 +3733,23 @@ fn write_sorted_size_stats_fixture() -> Vec<u8> {
     );
     let mut file = Vec::new();
     let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
-    let batches: [(&[i32], &[&str]); 2] = [
-        (&[1, 2, 3], &["alpha", "beta", "gamma"]),
-        (&[4, 5], &["delta", "epsilon"]),
+    let batches: [(&[i32], &[&str], &[i32], &[i16], &[i16]); 2] = [
+        (
+            &[1, 2, 3],
+            &["alpha", "beta", "gamma"],
+            &[10, 20, 30],
+            &[1, 1, 0, 1],
+            &[0, 1, 0, 0],
+        ),
+        (
+            &[4, 5],
+            &["delta", "epsilon"],
+            &[40, 50, 60, 70],
+            &[1, 1, 1, 1],
+            &[0, 1, 1, 0],
+        ),
     ];
-    for (ids, names) in batches {
+    for (ids, names, tags, tag_defs, tag_reps) in batches {
         let mut rg = writer.next_row_group().unwrap();
         let mut col0 = rg.next_column().unwrap().unwrap();
         col0.typed::<Int32Type>()
@@ -3705,6 +3763,11 @@ fn write_sorted_size_stats_fixture() -> Vec<u8> {
             .write_batch(&bytes, Some(&defs), None)
             .unwrap();
         col1.close().unwrap();
+        let mut col2 = rg.next_column().unwrap().unwrap();
+        col2.typed::<Int32Type>()
+            .write_batch(tags, Some(tag_defs), Some(tag_reps))
+            .unwrap();
+        col2.close().unwrap();
         rg.close().unwrap();
     }
     writer.close().unwrap();
@@ -3730,11 +3793,11 @@ fn row_group_fields_sorting_columns_and_size_statistics_round_trip_with_arrow_rs
         .unwrap();
 
     let expected_name_bytes = [14_u64, 12_u64];
+    let expected_name_defs: [&[u64]; 2] = [&[0, 3], &[0, 2]];
+    let expected_tag_reps: [&[u64]; 2] = [&[3, 1], &[2, 2]];
+    let expected_tag_defs: [&[u64]; 2] = [&[1, 3], &[0, 4]];
     for (rg_index, arrow_rg) in (0_u32..).zip(arrow.row_groups()) {
-        assert_eq!(
-            metadata.row_group_file_offset(rg_index),
-            arrow_rg.file_offset().map(|v| u64::try_from(v).unwrap())
-        );
+        assert_row_group_matches("sorted_size_stats", &metadata, rg_index, arrow_rg);
         assert!(metadata.row_group_file_offset(rg_index).is_some());
         assert_eq!(
             metadata.row_group_compressed_size(rg_index),
@@ -3744,34 +3807,72 @@ fn row_group_fields_sorting_columns_and_size_statistics_round_trip_with_arrow_rs
             metadata.row_group_ordinal(rg_index),
             Some(i16::try_from(rg_index).unwrap())
         );
-        let sorting: Vec<(u32, bool, bool)> = metadata
-            .row_group_sorting_columns(rg_index)
-            .unwrap()
-            .unwrap()
-            .map(|res| {
-                let col = res.unwrap();
-                (col.column_index(), col.descending(), col.nulls_first())
-            })
-            .collect();
-        assert_eq!(sorting, vec![(0, false, false), (1, true, true)]);
+        let col0 = *facts.size_statistics(slot(rg_index, 0)).unwrap();
+        assert_eq!(col0.unencoded_byte_array_data_bytes(), None);
+        assert_eq!(col0.repetition_level_histogram(&facts), None);
+        assert_eq!(col0.definition_level_histogram(&facts), None);
+
+        let rg = rg_index as usize;
+        let col1 = *facts.size_statistics(slot(rg_index, 1)).unwrap();
         assert_eq!(
-            facts
-                .size_statistics(slot(rg_index, 0))
-                .unwrap()
-                .unencoded_byte_array_data_bytes(),
-            None
-        );
-        let expected_bytes = expected_name_bytes[rg_index as usize];
-        assert_eq!(
-            facts
-                .size_statistics(slot(rg_index, 1))
-                .unwrap()
-                .unencoded_byte_array_data_bytes(),
-            Some(expected_bytes)
+            col1.unencoded_byte_array_data_bytes(),
+            Some(expected_name_bytes[rg])
         );
         assert_eq!(
             arrow_rg.column(1).unencoded_byte_array_data_bytes(),
-            Some(i64::try_from(expected_bytes).unwrap())
+            Some(i64::try_from(expected_name_bytes[rg]).unwrap())
+        );
+        assert_eq!(col1.repetition_level_histogram(&facts), None);
+        assert_eq!(
+            col1.definition_level_histogram(&facts),
+            Some(expected_name_defs[rg])
+        );
+        assert_eq!(
+            arrow_rg
+                .column(1)
+                .definition_level_histogram()
+                .map(|h| h
+                    .values()
+                    .iter()
+                    .map(|&v| u64::try_from(v).unwrap())
+                    .collect::<Vec<_>>())
+                .as_deref(),
+            Some(expected_name_defs[rg])
+        );
+
+        let col2 = *facts.size_statistics(slot(rg_index, 2)).unwrap();
+        assert_eq!(col2.unencoded_byte_array_data_bytes(), None);
+        assert_eq!(
+            col2.repetition_level_histogram(&facts),
+            Some(expected_tag_reps[rg])
+        );
+        assert_eq!(
+            col2.definition_level_histogram(&facts),
+            Some(expected_tag_defs[rg])
+        );
+        assert_eq!(
+            arrow_rg
+                .column(2)
+                .repetition_level_histogram()
+                .map(|h| h
+                    .values()
+                    .iter()
+                    .map(|&v| u64::try_from(v).unwrap())
+                    .collect::<Vec<_>>())
+                .as_deref(),
+            Some(expected_tag_reps[rg])
+        );
+        assert_eq!(
+            arrow_rg
+                .column(2)
+                .definition_level_histogram()
+                .map(|h| h
+                    .values()
+                    .iter()
+                    .map(|&v| u64::try_from(v).unwrap())
+                    .collect::<Vec<_>>())
+                .as_deref(),
+            Some(expected_tag_defs[rg])
         );
     }
 }

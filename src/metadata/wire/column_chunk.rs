@@ -4,7 +4,8 @@
 use super::statistics::statistics_decode;
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::metadata::types::{
-    BloomFilterLocation, ByteRange, Location, PageIndexLocations, SizeStatistics, Statistics,
+    BloomFilterLocation, ByteRange, HistogramSpan, Location, PageIndexLocations, SizeStatistics,
+    Statistics,
 };
 use crate::metadata::utils::{
     FooterBuffer, duplicate_field, invalid_value, missing_field, offset, read_enum, read_list_len,
@@ -38,6 +39,14 @@ pub(in crate::metadata) struct Chunk<'a> {
     pub(in crate::metadata) file_size: u64,
 }
 
+/// Caller-owned targets for decoding one `SizeStatistics` and its level histograms.
+#[derive(Debug)]
+pub(in crate::metadata) struct SizeStatisticsTarget<'a> {
+    pub(in crate::metadata) statistics: &'a mut SizeStatistics,
+    pub(in crate::metadata) repetition_level_histograms: &'a mut Vec<u64>,
+    pub(in crate::metadata) definition_level_histograms: &'a mut Vec<u64>,
+}
+
 /// Caller-owned targets for one `ColumnChunk` decode.
 #[derive(Debug)]
 pub(in crate::metadata) struct ChunkTargets<'a> {
@@ -45,7 +54,7 @@ pub(in crate::metadata) struct ChunkTargets<'a> {
     pub(in crate::metadata) statistics: Option<&'a mut Statistics>,
     pub(in crate::metadata) page_index_locations: Option<&'a mut PageIndexLocations>,
     pub(in crate::metadata) bloom_filter_location: Option<&'a mut Option<BloomFilterLocation>>,
-    pub(in crate::metadata) size_statistics: Option<&'a mut SizeStatistics>,
+    pub(in crate::metadata) size_statistics: Option<SizeStatisticsTarget<'a>>,
     pub(in crate::metadata) want_data_page_encodings: bool,
 }
 
@@ -92,8 +101,8 @@ fn column_chunk_decode_inner(
     if let Some(bloom_filter_location) = targets.bloom_filter_location.as_deref_mut() {
         *bloom_filter_location = None;
     }
-    if let Some(size_statistics) = targets.size_statistics.as_deref_mut() {
-        *size_statistics = SizeStatistics::EMPTY;
+    if let Some(size_statistics) = targets.size_statistics.as_mut() {
+        *size_statistics.statistics = SizeStatistics::EMPTY;
     }
     let mut offset_index_offset = None;
     let mut offset_index_length = None;
@@ -258,7 +267,7 @@ fn column_metadata_decode(
                 bloom_filter_length = Some(read_positive_u32(reader, STRUCTURE, 15)?);
             }
             (16, FieldType::Struct)
-                if let Some(size_statistics) = targets.size_statistics.as_deref_mut() =>
+                if let Some(size_statistics) = targets.size_statistics.as_mut() =>
             {
                 seen.mark(16, reader, |off| duplicate_field(STRUCTURE, 16, off))?;
                 size_statistics_decode(reader, size_statistics)?;
@@ -469,10 +478,11 @@ fn bloom_filter_check(
     )
 }
 
-/// Decodes a `SizeStatistics` structure, skipping histogram fields.
+/// Decodes a `SizeStatistics` structure, appending any level histograms into the target
+/// slabs.
 fn size_statistics_decode(
     reader: &mut CompactReader<'_>,
-    size_statistics: &mut SizeStatistics,
+    target: &mut SizeStatisticsTarget<'_>,
 ) -> Result<(), FooterError> {
     const STRUCTURE: Structure = Structure::SizeStatistics;
     let mut seen = Seen::new();
@@ -482,10 +492,44 @@ fn size_statistics_decode(
         |field, off| duplicate_field(STRUCTURE, field, off),
         {
             1: FieldType::I64 => {
-                size_statistics.unencoded_byte_array_data_bytes =
-                    Some(read_u64(reader, STRUCTURE, 1)?);
+                target.statistics.unencoded_byte_array_data_bytes =
+                    read_u64(reader, STRUCTURE, 1)?;
+                target.statistics.flags |= SizeStatistics::HAS_UNENCODED_BYTE_ARRAY_DATA_BYTES;
+            },
+            2: FieldType::List => {
+                target.statistics.repetition_level_histogram =
+                    histogram_decode(reader, 2, target.repetition_level_histograms)?;
+                target.statistics.flags |= SizeStatistics::HAS_REPETITION_LEVEL_HISTOGRAM;
+            },
+            3: FieldType::List => {
+                target.statistics.definition_level_histogram =
+                    histogram_decode(reader, 3, target.definition_level_histograms)?;
+                target.statistics.flags |= SizeStatistics::HAS_DEFINITION_LEVEL_HISTOGRAM;
             },
         }
     );
     Ok(())
+}
+
+/// Decodes one `SizeStatistics` level-histogram list (`list<i64>`) into `slab`.
+fn histogram_decode(
+    reader: &mut CompactReader<'_>,
+    field: u8,
+    slab: &mut Vec<u64>,
+) -> Result<HistogramSpan, FooterError> {
+    const STRUCTURE: Structure = Structure::SizeStatistics;
+    let list_offset = offset(reader);
+    let count = read_list_len(reader, ElementType::I64, STRUCTURE, field)?;
+    let Ok(start) = u32::try_from(slab.len()) else {
+        return Err(invalid_value(STRUCTURE, field, list_offset));
+    };
+    if start.checked_add(count).is_none() {
+        return Err(invalid_value(STRUCTURE, field, list_offset));
+    }
+    slab.reserve(count as usize);
+    // Bounded: `read_list_len` checked that `count` elements fit in the input that is left.
+    for _ in 0..count {
+        slab.push(read_u64(reader, STRUCTURE, field)?);
+    }
+    Ok(HistogramSpan { start, count })
 }

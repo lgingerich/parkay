@@ -357,22 +357,56 @@ impl SortingColumn {
     }
 }
 
-/// Size statistics for a column chunk, used to estimate unencoded in-memory size.
+/// A run of histogram entries in a [`ChunkFacts`](super::ChunkFacts) slab, by starting
+/// index and count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SizeStatistics {
-    pub(super) unencoded_byte_array_data_bytes: Option<u64>,
+pub(super) struct HistogramSpan {
+    pub(super) start: u32,
+    pub(super) count: u32,
 }
 
+/// Size statistics for a column chunk, used to estimate unencoded in-memory size.
+///
+/// The level histograms are kept as spans inside the [`ChunkFacts`](super::ChunkFacts)
+/// that produced these statistics and are read back through it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SizeStatistics {
+    pub(super) unencoded_byte_array_data_bytes: u64,
+    pub(super) repetition_level_histogram: HistogramSpan,
+    pub(super) definition_level_histogram: HistogramSpan,
+    pub(super) flags: u8,
+}
+
+// The level histograms are read through the `ChunkFacts` they came from, so their
+// accessors are in `extract.rs`. Keeping them there leaves this file below every
+// module that decodes or holds a footer.
 impl SizeStatistics {
     pub(super) const EMPTY: Self = Self {
-        unencoded_byte_array_data_bytes: None,
+        unencoded_byte_array_data_bytes: 0,
+        repetition_level_histogram: HistogramSpan { start: 0, count: 0 },
+        definition_level_histogram: HistogramSpan { start: 0, count: 0 },
+        flags: 0,
     };
+
+    pub(super) const HAS_UNENCODED_BYTE_ARRAY_DATA_BYTES: u8 = 1 << 0;
+    pub(super) const HAS_REPETITION_LEVEL_HISTOGRAM: u8 = 1 << 1;
+    pub(super) const HAS_DEFINITION_LEVEL_HISTOGRAM: u8 = 1 << 2;
+
+    pub(super) const fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
 
     /// Total physical bytes of `BYTE_ARRAY` values assuming no encoding, excluding
     /// 4-byte length prefixes. `None` if the footer omits it (for example, for
     /// non-`BYTE_ARRAY` columns or older writers).
     #[must_use]
     pub const fn unencoded_byte_array_data_bytes(&self) -> Option<u64> {
-        self.unencoded_byte_array_data_bytes
+        if self.has(Self::HAS_UNENCODED_BYTE_ARRAY_DATA_BYTES) {
+            Some(self.unencoded_byte_array_data_bytes)
+        } else {
+            None
+        }
     }
 }
+
+const _: () = assert!(size_of::<SizeStatistics>() == 32);

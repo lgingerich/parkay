@@ -1,6 +1,7 @@
 //! Row-group statistics, Bloom filter, and page-index pruning.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use super::bloom::BloomFilter;
 use super::column_index::ColumnIndex;
@@ -12,7 +13,7 @@ use super::trust::{
 use crate::errors::IndexError;
 use crate::metadata::{Metadata, Node, Statistics};
 use crate::primitives::float16::Float16;
-use crate::types::{ColumnOrder, LogicalType, PhysicalType};
+use crate::types::{BoundaryOrder, ColumnOrder, LogicalType, PhysicalType};
 
 /// Maximum `Predicate::In` cardinality probed against a Bloom filter before short-
 /// circuiting to [`PruneResult::MayMatch`].
@@ -90,6 +91,26 @@ impl PageSelection {
         }
         self.results.push(result);
     }
+
+    fn push_n(&mut self, count: u32, result: PruneResult) {
+        if count == 0 {
+            return;
+        }
+        match result {
+            PruneResult::Exclude => self.excluded_count += count,
+            PruneResult::AllMatch => self.all_match_count += count,
+            PruneResult::MayMatch => {}
+        }
+        self.results
+            .resize(self.results.len() + count as usize, result);
+    }
+}
+
+/// Borrowed page-index inputs passed through internal page-pruning helpers.
+struct PageIndexView<'a> {
+    column_index: &'a ColumnIndex,
+    offset_index: &'a OffsetIndex,
+    row_group_row_count: u64,
 }
 
 /// Statistics view of one prunable unit (a row group or a single data page).
@@ -284,26 +305,291 @@ impl ColumnPruner {
                 predicate_all_values(predicate, |v| v.physical_type() == physical_type)
             }),
         };
-        for page in 0..ci_pages {
-            let Some(range) = offset_index.page_row_range(page, row_group_row_count) else {
+        let view = PageIndexView {
+            column_index,
+            offset_index,
+            row_group_row_count,
+        };
+        if ci_pages > 0
+            && literals_valid
+            && !column_index.has_null_pages()
+            && matches!(
+                column_index.boundary_order(),
+                BoundaryOrder::Ascending | BoundaryOrder::Descending
+            )
+            && let Some(resolved_order) = order
+            && self.try_prune_pages_sorted(&view, predicate, resolved_order, out)
+        {
+            return Ok(());
+        }
+
+        out.clear();
+        self.prune_page_range_linear(&view, 0..ci_pages, predicate, order, literals_valid, out);
+        Ok(())
+    }
+
+    fn prune_page_range_linear(
+        &self,
+        view: &PageIndexView<'_>,
+        range: Range<u32>,
+        predicate: &Predicate<'_>,
+        order: Option<ValueOrder>,
+        literals_valid: bool,
+        out: &mut PageSelection,
+    ) {
+        let effective_order = if literals_valid { order } else { None };
+        for page in range {
+            let Some(row_range) = view
+                .offset_index
+                .page_row_range(page, view.row_group_row_count)
+            else {
                 out.push(PruneResult::MayMatch);
                 continue;
             };
             let unit = UnitStats {
-                row_count: range.end - range.start,
-                is_all_null: column_index.is_null_page(page),
-                null_count: column_index.null_count(page),
-                nan_count: column_index.nan_count(page),
-                min_bytes: column_index.min_value(page),
-                max_bytes: column_index.max_value(page),
+                row_count: row_range.end - row_range.start,
+                is_all_null: view.column_index.is_null_page(page),
+                null_count: view.column_index.null_count(page),
+                nan_count: view.column_index.nan_count(page),
+                min_bytes: view.column_index.min_value(page),
+                max_bytes: view.column_index.max_value(page),
                 min_is_exact: None,
                 max_is_exact: None,
-                order: if literals_valid { order } else { None },
+                order: effective_order,
             };
             out.push(self.prune_unit(&unit, predicate, literals_valid));
         }
+    }
 
-        Ok(())
+    fn try_prune_pages_sorted(
+        &self,
+        view: &PageIndexView<'_>,
+        predicate: &Predicate<'_>,
+        order: ValueOrder,
+        out: &mut PageSelection,
+    ) -> bool {
+        let page_count = view.column_index.page_count();
+        let ascending = match view.column_index.boundary_order() {
+            BoundaryOrder::Ascending => true,
+            BoundaryOrder::Descending => false,
+            BoundaryOrder::Unordered => return false,
+        };
+        if !matches!(
+            predicate,
+            Predicate::Eq(_)
+                | Predicate::Lt(_)
+                | Predicate::LtEq(_)
+                | Predicate::Gt(_)
+                | Predicate::GtEq(_)
+                | Predicate::Between { .. }
+        ) {
+            return false;
+        }
+        // `OffsetIndex` guarantees strictly increasing `first_row_index`, so verifying the
+        // last page in O(1) ensures every page has a valid non-empty row range.
+        let Some(last_range) = view
+            .offset_index
+            .page_row_range(page_count - 1, view.row_group_row_count)
+        else {
+            return false;
+        };
+        if last_range.is_empty() {
+            return false;
+        }
+
+        let Some(plan) = self.plan_sorted_pages(view.column_index, ascending, predicate, order)
+        else {
+            return false;
+        };
+
+        let is_float = matches!(
+            order,
+            ValueOrder::Float { .. } | ValueOrder::Double { .. } | ValueOrder::Float16 { .. }
+        );
+        out.push_n(plan.excl_prefix_end, PruneResult::Exclude);
+        self.prune_page_range_linear(
+            view,
+            plan.excl_prefix_end..plan.all_start,
+            predicate,
+            Some(order),
+            true,
+            out,
+        );
+        self.fill_all_match_band(view, plan.all_start..plan.all_end, is_float, out);
+        self.prune_page_range_linear(
+            view,
+            plan.all_end..plan.excl_suffix_start,
+            predicate,
+            Some(order),
+            true,
+            out,
+        );
+        out.push_n(page_count - plan.excl_suffix_start, PruneResult::Exclude);
+        debug_assert_eq!(out.page_count(), page_count);
+        true
+    }
+
+    fn plan_sorted_pages<'a>(
+        &self,
+        column_index: &'a ColumnIndex,
+        ascending: bool,
+        predicate: &Predicate<'a>,
+        order: ValueOrder,
+    ) -> Option<SortedPlan> {
+        let type_length = self.type_length;
+        let check_len = |b: &'a [u8]| match type_length {
+            Some(len) if b.len() != len as usize => None,
+            _ => Some(b),
+        };
+        macro_rules! plan_le {
+            ($from_le:path, $pat:pat => $val:expr) => {
+                plan_sorted_ordered(
+                    column_index,
+                    ascending,
+                    predicate,
+                    |b| decode_le(b, $from_le),
+                    |v| match v {
+                        $pat => Some($val),
+                        _ => None,
+                    },
+                    |a, b| a.cmp(&b),
+                )
+            };
+        }
+        match order {
+            ValueOrder::Boolean => plan_sorted_ordered(
+                column_index,
+                ascending,
+                predicate,
+                |b| match b {
+                    [0] => Some(false),
+                    [1] => Some(true),
+                    _ => None,
+                },
+                |v| match v {
+                    Value::Boolean(b) => Some(b),
+                    _ => None,
+                },
+                |a, b| a.cmp(&b),
+            ),
+            ValueOrder::SignedInt32 => plan_le!(i32::from_le_bytes, Value::Int32(n) => n),
+            ValueOrder::UnsignedInt32 => {
+                plan_le!(u32::from_le_bytes, Value::Int32(n) => n.cast_unsigned())
+            }
+            ValueOrder::SignedInt64 => plan_le!(i64::from_le_bytes, Value::Int64(n) => n),
+            ValueOrder::UnsignedInt64 => {
+                plan_le!(u64::from_le_bytes, Value::Int64(n) => n.cast_unsigned())
+            }
+            ValueOrder::Float { ieee_total } => {
+                plan_sorted_float::<f32>(column_index, ascending, ieee_total, predicate)
+            }
+            ValueOrder::Double { ieee_total } => {
+                plan_sorted_float::<f64>(column_index, ascending, ieee_total, predicate)
+            }
+            ValueOrder::Float16 { ieee_total } => {
+                plan_sorted_float::<Float16>(column_index, ascending, ieee_total, predicate)
+            }
+            ValueOrder::UnsignedBytes => plan_sorted_ordered(
+                column_index,
+                ascending,
+                predicate,
+                check_len,
+                |v| extract_bytes(v, type_length),
+                Ord::cmp,
+            ),
+            ValueOrder::SignedDecimalBytes => plan_sorted_ordered(
+                column_index,
+                ascending,
+                predicate,
+                |b| (!b.is_empty()).then_some(b).and_then(check_len),
+                |v| extract_bytes(v, type_length).filter(|b| !b.is_empty()),
+                |a, b| cmp_signed_be_decimal(a, b).unwrap_or(Ordering::Equal),
+            ),
+            ValueOrder::Int96Timestamp => plan_sorted_ordered(
+                column_index,
+                ascending,
+                predicate,
+                |b| b.try_into().ok(),
+                |v| match v {
+                    Value::Int96(b) => Some(b),
+                    _ => None,
+                },
+                |a, b| cmp_int96_timestamp(&a, &b),
+            ),
+        }
+    }
+
+    fn fill_all_match_band(
+        &self,
+        view: &PageIndexView<'_>,
+        range: Range<u32>,
+        is_float: bool,
+        out: &mut PageSelection,
+    ) {
+        let count = range.end - range.start;
+        if count == 0 {
+            return;
+        }
+        let has_null_counts = view.column_index.null_count(0).is_some();
+        let has_nan_counts = is_float && view.column_index.nan_count(0).is_some();
+
+        // Bulk-fill when per-page null/NaN counts cannot alter the outcome.
+        if !is_float {
+            if self.is_non_nullable() && (!has_null_counts || self.is_repeated()) {
+                out.push_n(count, PruneResult::AllMatch);
+                return;
+            }
+            if !self.is_non_nullable() && !has_null_counts {
+                out.push_n(count, PruneResult::MayMatch);
+                return;
+            }
+        } else if !has_nan_counts && (!has_null_counts || self.is_repeated()) {
+            out.push_n(count, PruneResult::MayMatch);
+            return;
+        }
+
+        // Check per-page null/NaN counts without decoding or comparing min/max bounds.
+        for page in range {
+            let Some(row_range) = view
+                .offset_index
+                .page_row_range(page, view.row_group_row_count)
+            else {
+                out.push(PruneResult::MayMatch);
+                continue;
+            };
+            let row_count = row_range.end - row_range.start;
+            let null_count = view.column_index.null_count(page);
+            if !self.is_repeated() && null_count == Some(row_count) {
+                out.push(PruneResult::Exclude);
+                continue;
+            }
+            let has_no_nulls = self.is_non_nullable() || null_count == Some(0);
+            if !is_float {
+                out.push(if has_no_nulls {
+                    PruneResult::AllMatch
+                } else {
+                    PruneResult::MayMatch
+                });
+                continue;
+            }
+            let nan_count = view.column_index.nan_count(page);
+            let non_null_count = if self.is_repeated() {
+                None
+            } else if self.is_non_nullable() {
+                Some(row_count)
+            } else {
+                null_count.and_then(|n| row_count.checked_sub(n))
+            };
+            let all_nans =
+                nan_count.is_some_and(|nans| non_null_count.is_some_and(|nn| nn > 0 && nans == nn));
+            if all_nans {
+                out.push(PruneResult::Exclude);
+            } else if has_no_nulls && nan_count == Some(0) {
+                out.push(PruneResult::AllMatch);
+            } else {
+                out.push(PruneResult::MayMatch);
+            }
+        }
     }
 
     fn bloom_might_contain(&self, bloom: &BloomFilter<'_>, value: Value<'_>) -> Option<bool> {
@@ -1078,6 +1364,333 @@ fn cmp_signed_be_decimal(a: &[u8], b: &[u8]) -> Option<Ordering> {
     Some(Ordering::Equal)
 }
 
+// ---------------------------------------------------------------------------------------
+// O(log P) sorted-page binary search planning.
+
+/// Partition of `0..page_count` into up to five contiguous bands computed in `O(log P)`:
+/// `0..excl_prefix_end` (Exclude), `excl_prefix_end..all_start` (linear),
+/// `all_start..all_end` (`AllMatch` band), `all_end..excl_suffix_start` (linear),
+/// `excl_suffix_start..page_count` (Exclude).
+struct SortedPlan {
+    excl_prefix_end: u32,
+    all_start: u32,
+    all_end: u32,
+    excl_suffix_start: u32,
+}
+
+/// Binary search for the first page index in `0..count` where `pred(page)` is `false`.
+///
+/// Assumes `pred` is `true` on a prefix `0..k` and `false` on `k..count`. Returns `None`
+/// if any probed page fails validation, triggering a fail-closed fallback to linear scan.
+fn partition_point_checked(count: u32, mut pred: impl FnMut(u32) -> Option<bool>) -> Option<u32> {
+    let mut lo = 0_u32;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pred(mid)? {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
+}
+
+fn plan_sorted_ordered<'a, T: Copy>(
+    column_index: &'a ColumnIndex,
+    ascending: bool,
+    predicate: &Predicate<'a>,
+    decode_bound: impl Fn(&'a [u8]) -> Option<T>,
+    extract_value: impl Fn(Value<'a>) -> Option<T>,
+    cmp: impl Fn(T, T) -> Ordering,
+) -> Option<SortedPlan> {
+    compute_sorted_plan(
+        column_index.page_count(),
+        ascending,
+        predicate,
+        |page| {
+            let lo = decode_bound(column_index.min_value(page)?)?;
+            let hi = decode_bound(column_index.max_value(page)?)?;
+            (cmp(lo, hi) != Ordering::Greater).then_some((lo, hi))
+        },
+        extract_value,
+        &cmp,
+    )
+}
+
+fn plan_sorted_float<F: FloatBound>(
+    column_index: &ColumnIndex,
+    ascending: bool,
+    ieee_total: bool,
+    predicate: &Predicate<'_>,
+) -> Option<SortedPlan> {
+    let cmp_non_nan = |a: F, b: F| {
+        debug_assert!(!a.is_nan() && !b.is_nan());
+        a.partial_cmp(b).unwrap_or(Ordering::Equal)
+    };
+    compute_sorted_plan(
+        column_index.page_count(),
+        ascending,
+        predicate,
+        |page| {
+            let lo = F::decode_bound(column_index.min_value(page)?)?;
+            let hi = F::decode_bound(column_index.max_value(page)?)?;
+            if lo.is_nan() || hi.is_nan() {
+                return None;
+            }
+            let inverted = if ieee_total {
+                lo.total_cmp(hi) == Ordering::Greater
+            } else {
+                lo.partial_cmp(hi) == Some(Ordering::Greater)
+            };
+            (!inverted).then_some((lo, hi))
+        },
+        |v| F::extract_value(v).filter(|x| !x.is_nan()),
+        cmp_non_nan,
+    )
+}
+
+fn compute_sorted_plan<'a, T: Copy>(
+    page_count: u32,
+    ascending: bool,
+    predicate: &Predicate<'a>,
+    decode_bounds: impl Fn(u32) -> Option<(T, T)>,
+    extract_non_nan: impl Fn(Value<'a>) -> Option<T>,
+    cmp: impl Fn(T, T) -> Ordering,
+) -> Option<SortedPlan> {
+    // Fail closed if either endpoint has missing, malformed, inverted, or NaN bounds.
+    // Under IEEE 754 totalOrder, any -NaN/+NaN bound in a sorted index sits at an endpoint.
+    let _ = decode_bounds(0)?;
+    if page_count > 1 {
+        let _ = decode_bounds(page_count - 1)?;
+    }
+
+    let plan = match predicate {
+        Predicate::Eq(v) => {
+            let x = extract_non_nan(*v)?;
+            let (start, end) = if ascending {
+                let start = partition_point_checked(page_count, |p| {
+                    Some(cmp(decode_bounds(p)?.1, x) == Ordering::Less)
+                })?;
+                let end = partition_point_checked(page_count, |p| {
+                    Some(cmp(decode_bounds(p)?.0, x) != Ordering::Greater)
+                })?;
+                (start, end)
+            } else {
+                let start = partition_point_checked(page_count, |p| {
+                    Some(cmp(decode_bounds(p)?.0, x) == Ordering::Greater)
+                })?;
+                let end = partition_point_checked(page_count, |p| {
+                    Some(cmp(decode_bounds(p)?.1, x) != Ordering::Less)
+                })?;
+                (start, end)
+            };
+            SortedPlan {
+                excl_prefix_end: start,
+                all_start: start,
+                all_end: start,
+                excl_suffix_start: end,
+            }
+        }
+        Predicate::Lt(_) | Predicate::LtEq(_) | Predicate::Gt(_) | Predicate::GtEq(_) => {
+            let (val, is_upper, inclusive) = match predicate {
+                Predicate::Lt(v) => (*v, true, false),
+                Predicate::LtEq(v) => (*v, true, true),
+                Predicate::Gt(v) => (*v, false, false),
+                Predicate::GtEq(v) => (*v, false, true),
+                _ => return None,
+            };
+            let x = extract_non_nan(val)?;
+            plan_inequality(
+                page_count,
+                ascending,
+                is_upper,
+                inclusive,
+                x,
+                &decode_bounds,
+                &cmp,
+            )?
+        }
+        Predicate::Between { low, high } => {
+            let lo = extract_non_nan(*low)?;
+            let hi = extract_non_nan(*high)?;
+            if cmp(lo, hi) == Ordering::Greater {
+                return None;
+            }
+            plan_between(page_count, ascending, lo, hi, &decode_bounds, &cmp)?
+        }
+        _ => return None,
+    };
+
+    if plan.excl_prefix_end <= plan.all_start
+        && plan.all_start <= plan.all_end
+        && plan.all_end <= plan.excl_suffix_start
+        && plan.excl_suffix_start <= page_count
+    {
+        Some(plan)
+    } else {
+        None
+    }
+}
+
+fn plan_inequality<T: Copy>(
+    page_count: u32,
+    ascending: bool,
+    is_upper: bool,
+    inclusive: bool,
+    x: T,
+    decode_bounds: &impl Fn(u32) -> Option<(T, T)>,
+    cmp: &impl Fn(T, T) -> Ordering,
+) -> Option<SortedPlan> {
+    if ascending && is_upper {
+        let all_end = partition_point_checked(page_count, |p| {
+            let ord = cmp(decode_bounds(p)?.1, x);
+            Some(if inclusive {
+                ord != Ordering::Greater
+            } else {
+                ord == Ordering::Less
+            })
+        })?;
+        let excl_start = partition_point_checked(page_count, |p| {
+            let ord = cmp(decode_bounds(p)?.0, x);
+            Some(if inclusive {
+                ord != Ordering::Greater
+            } else {
+                ord == Ordering::Less
+            })
+        })?;
+        Some(SortedPlan {
+            excl_prefix_end: 0,
+            all_start: 0,
+            all_end,
+            excl_suffix_start: excl_start,
+        })
+    } else if ascending {
+        let excl_end = partition_point_checked(page_count, |p| {
+            let ord = cmp(decode_bounds(p)?.1, x);
+            Some(if inclusive {
+                ord == Ordering::Less
+            } else {
+                ord != Ordering::Greater
+            })
+        })?;
+        let all_start = partition_point_checked(page_count, |p| {
+            let ord = cmp(decode_bounds(p)?.0, x);
+            Some(if inclusive {
+                ord == Ordering::Less
+            } else {
+                ord != Ordering::Greater
+            })
+        })?;
+        Some(SortedPlan {
+            excl_prefix_end: excl_end,
+            all_start,
+            all_end: page_count,
+            excl_suffix_start: page_count,
+        })
+    } else if is_upper {
+        let excl_end = partition_point_checked(page_count, |p| {
+            let ord = cmp(decode_bounds(p)?.0, x);
+            Some(if inclusive {
+                ord == Ordering::Greater
+            } else {
+                ord != Ordering::Less
+            })
+        })?;
+        let all_start = partition_point_checked(page_count, |p| {
+            let ord = cmp(decode_bounds(p)?.1, x);
+            Some(if inclusive {
+                ord == Ordering::Greater
+            } else {
+                ord != Ordering::Less
+            })
+        })?;
+        Some(SortedPlan {
+            excl_prefix_end: excl_end,
+            all_start,
+            all_end: page_count,
+            excl_suffix_start: page_count,
+        })
+    } else {
+        let all_end = partition_point_checked(page_count, |p| {
+            let ord = cmp(decode_bounds(p)?.0, x);
+            Some(if inclusive {
+                ord != Ordering::Less
+            } else {
+                ord == Ordering::Greater
+            })
+        })?;
+        let excl_start = partition_point_checked(page_count, |p| {
+            let ord = cmp(decode_bounds(p)?.1, x);
+            Some(if inclusive {
+                ord != Ordering::Less
+            } else {
+                ord == Ordering::Greater
+            })
+        })?;
+        Some(SortedPlan {
+            excl_prefix_end: 0,
+            all_start: 0,
+            all_end,
+            excl_suffix_start: excl_start,
+        })
+    }
+}
+
+fn plan_between<T: Copy>(
+    page_count: u32,
+    ascending: bool,
+    lo: T,
+    hi: T,
+    decode_bounds: &impl Fn(u32) -> Option<(T, T)>,
+    cmp: &impl Fn(T, T) -> Ordering,
+) -> Option<SortedPlan> {
+    let (start, end, all_start, all_end) = if ascending {
+        let start = partition_point_checked(page_count, |p| {
+            Some(cmp(decode_bounds(p)?.1, lo) == Ordering::Less)
+        })?;
+        let end = partition_point_checked(page_count, |p| {
+            Some(cmp(decode_bounds(p)?.0, hi) != Ordering::Greater)
+        })?;
+        let all_start = partition_point_checked(page_count, |p| {
+            Some(cmp(decode_bounds(p)?.0, lo) == Ordering::Less)
+        })?;
+        let all_end = partition_point_checked(page_count, |p| {
+            Some(cmp(decode_bounds(p)?.1, hi) != Ordering::Greater)
+        })?;
+        (start, end, all_start, all_end)
+    } else {
+        let start = partition_point_checked(page_count, |p| {
+            Some(cmp(decode_bounds(p)?.0, hi) == Ordering::Greater)
+        })?;
+        let end = partition_point_checked(page_count, |p| {
+            Some(cmp(decode_bounds(p)?.1, lo) != Ordering::Less)
+        })?;
+        let all_start = partition_point_checked(page_count, |p| {
+            Some(cmp(decode_bounds(p)?.1, hi) == Ordering::Greater)
+        })?;
+        let all_end = partition_point_checked(page_count, |p| {
+            Some(cmp(decode_bounds(p)?.0, lo) != Ordering::Less)
+        })?;
+        (start, end, all_start, all_end)
+    };
+    if all_start < all_end {
+        Some(SortedPlan {
+            excl_prefix_end: start,
+            all_start,
+            all_end,
+            excl_suffix_start: end,
+        })
+    } else {
+        Some(SortedPlan {
+            excl_prefix_end: start,
+            all_start: start,
+            all_end: start,
+            excl_suffix_start: end,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1449,5 +2062,475 @@ mod tests {
             ),
             PruneResult::MayMatch
         );
+    }
+
+    fn build_page_indexes(
+        mins: &[Vec<u8>],
+        maxs: &[Vec<u8>],
+        ascending: bool,
+        null_counts: Option<&[i64]>,
+        nan_counts: Option<&[i64]>,
+        rows_per_page: u32,
+    ) -> (ColumnIndex, OffsetIndex, u64) {
+        use crate::limits::Limits;
+        use crate::thrift::ElementType;
+        use crate::thrift::test_support::{Value as ThriftValue, encode};
+
+        let page_count = mins.len();
+        let mut ci_fields = vec![
+            (
+                1,
+                ThriftValue::List(
+                    ElementType::Bool,
+                    vec![ThriftValue::Bool(false); page_count],
+                ),
+            ),
+            (
+                2,
+                ThriftValue::List(
+                    ElementType::Binary,
+                    mins.iter().cloned().map(ThriftValue::Binary).collect(),
+                ),
+            ),
+            (
+                3,
+                ThriftValue::List(
+                    ElementType::Binary,
+                    maxs.iter().cloned().map(ThriftValue::Binary).collect(),
+                ),
+            ),
+            (4, ThriftValue::I32(if ascending { 1 } else { 2 })),
+        ];
+        if let Some(counts) = null_counts {
+            ci_fields.push((
+                5,
+                ThriftValue::List(
+                    ElementType::I64,
+                    counts.iter().copied().map(ThriftValue::I64).collect(),
+                ),
+            ));
+        }
+        if let Some(counts) = nan_counts {
+            ci_fields.push((
+                8,
+                ThriftValue::List(
+                    ElementType::I64,
+                    counts.iter().copied().map(ThriftValue::I64).collect(),
+                ),
+            ));
+        }
+        let mut ci_bytes = Vec::new();
+        encode(&ThriftValue::Struct(ci_fields), &mut ci_bytes);
+
+        let mut locations = Vec::with_capacity(page_count);
+        for i in 0..page_count as u32 {
+            let idx = i64::from(i);
+            locations.push(ThriftValue::Struct(vec![
+                (1, ThriftValue::I64(idx * 100)),
+                (2, ThriftValue::I32(100)),
+                (3, ThriftValue::I64(idx * i64::from(rows_per_page))),
+            ]));
+        }
+        let mut oi_bytes = Vec::new();
+        encode(
+            &ThriftValue::Struct(vec![(1, ThriftValue::List(ElementType::Struct, locations))]),
+            &mut oi_bytes,
+        );
+
+        let total_rows = page_count as u64 * u64::from(rows_per_page);
+        let mut ci = ColumnIndex::new();
+        assert_eq!(ci.decode(&ci_bytes, &Limits::default()), Ok(()));
+        let mut oi = OffsetIndex::new();
+        assert_eq!(oi.decode(&oi_bytes, total_rows, &Limits::default()), Ok(()));
+        (ci, oi, total_rows)
+    }
+
+    fn test_pruner(
+        physical_type: PhysicalType,
+        type_length: Option<u32>,
+        flags: u8,
+        order: ValueOrder,
+    ) -> ColumnPruner {
+        ColumnPruner {
+            physical_type: Some(physical_type),
+            type_length,
+            flags,
+            modern_order: Some(order),
+            deprecated_order: None,
+        }
+    }
+
+    fn assert_prune_pages_matches_linear(
+        pruner: ColumnPruner,
+        column_index: &ColumnIndex,
+        offset_index: &OffsetIndex,
+        row_group_row_count: u64,
+        predicates: &[Predicate<'_>],
+    ) {
+        let page_count = column_index.page_count();
+        let view = PageIndexView {
+            column_index,
+            offset_index,
+            row_group_row_count,
+        };
+        let mut fast = PageSelection::new();
+        let mut linear = PageSelection::new();
+        for pred in predicates {
+            assert_eq!(
+                pruner.prune_pages(
+                    column_index,
+                    offset_index,
+                    row_group_row_count,
+                    pred,
+                    &mut fast,
+                ),
+                Ok(())
+            );
+            linear.clear();
+            let literals_valid = match pred {
+                Predicate::IsNull | Predicate::IsNotNull => true,
+                _ => pruner
+                    .physical_type
+                    .is_some_and(|pt| predicate_all_values(pred, |v| v.physical_type() == pt)),
+            };
+            pruner.prune_page_range_linear(
+                &view,
+                0..page_count,
+                pred,
+                pruner.modern_order,
+                literals_valid,
+                &mut linear,
+            );
+            assert_eq!(fast.results(), linear.results(), "predicate={pred:?}");
+            assert_eq!(fast.excluded_count(), linear.excluded_count());
+            assert_eq!(fast.all_match(), linear.all_match());
+        }
+    }
+
+    fn make_sorted_pairs<T: Copy>(
+        mut mins: Vec<T>,
+        mut maxs: Vec<T>,
+        ascending: bool,
+        cmp: impl Fn(T, T) -> Ordering,
+    ) -> (Vec<T>, Vec<T>) {
+        mins.sort_by(|a, b| cmp(*a, *b));
+        maxs.sort_by(|a, b| cmp(*a, *b));
+        for (lo, hi) in mins.iter_mut().zip(maxs.iter_mut()) {
+            if cmp(*lo, *hi) == Ordering::Greater {
+                std::mem::swap(lo, hi);
+            }
+        }
+        if !ascending {
+            mins.reverse();
+            maxs.reverse();
+        }
+        (mins, maxs)
+    }
+
+    fn check_all_predicates<'a>(
+        pruner: ColumnPruner,
+        mins: &[Vec<u8>],
+        maxs: &[Vec<u8>],
+        ascending: bool,
+        null_counts: Option<&[i64]>,
+        nan_counts: Option<&[i64]>,
+        values: (Value<'a>, Value<'a>),
+    ) {
+        let (v1, v2) = values;
+        let (ci, oi, total_rows) =
+            build_page_indexes(mins, maxs, ascending, null_counts, nan_counts, 10);
+        let in_pair = [v1, v2];
+        let preds = [
+            Predicate::Eq(v1),
+            Predicate::NotEq(v1),
+            Predicate::Lt(v1),
+            Predicate::LtEq(v1),
+            Predicate::Gt(v1),
+            Predicate::GtEq(v1),
+            Predicate::Between { low: v1, high: v2 },
+            Predicate::Between { low: v2, high: v1 },
+            Predicate::In(&in_pair),
+            Predicate::In(&[]),
+            Predicate::IsNull,
+            Predicate::IsNotNull,
+        ];
+        assert_prune_pages_matches_linear(pruner, &ci, &oi, total_rows, &preds);
+    }
+
+    #[test]
+    fn sorted_pages_fail_closed_on_corrupt_bounds_and_signed_zeros() {
+        // Signed zeros in sorted float pages: [-1.0, -0.0], [+0.0, 1.0].
+        let mins = vec![
+            (-1.0_f32).to_le_bytes().to_vec(),
+            0.0_f32.to_le_bytes().to_vec(),
+        ];
+        let maxs = vec![
+            (-0.0_f32).to_le_bytes().to_vec(),
+            1.0_f32.to_le_bytes().to_vec(),
+        ];
+        for ieee_total in [false, true] {
+            let pruner = test_pruner(
+                PhysicalType::Float,
+                None,
+                ColumnPruner::FLAG_NON_NULLABLE,
+                ValueOrder::Float { ieee_total },
+            );
+            let (ci, oi, total_rows) =
+                build_page_indexes(&mins, &maxs, true, None, Some(&[0, 0]), 10);
+            let preds = [
+                Predicate::Eq(Value::Float(0.0)),
+                Predicate::Eq(Value::Float(-0.0)),
+                Predicate::Lt(Value::Float(0.0)),
+                Predicate::LtEq(Value::Float(-0.0)),
+                Predicate::Gt(Value::Float(-0.0)),
+                Predicate::GtEq(Value::Float(0.0)),
+                Predicate::Eq(Value::Float(f32::NAN)),
+            ];
+            assert_prune_pages_matches_linear(pruner, &ci, &oi, total_rows, &preds);
+        }
+
+        // Corrupt inverted endpoint bound and too-small row_group_row_count fall back safely.
+        let bad_mins = vec![10_i32.to_le_bytes().to_vec(), 20_i32.to_le_bytes().to_vec()];
+        let bad_maxs = vec![5_i32.to_le_bytes().to_vec(), 25_i32.to_le_bytes().to_vec()];
+        let pruner = test_pruner(PhysicalType::Int32, None, 0, ValueOrder::SignedInt32);
+        let (ci, oi, total_rows) = build_page_indexes(&bad_mins, &bad_maxs, true, None, None, 10);
+        let preds = [
+            Predicate::Eq(Value::Int32(15)),
+            Predicate::Lt(Value::Int32(20)),
+        ];
+        assert_prune_pages_matches_linear(pruner, &ci, &oi, total_rows, &preds);
+        // Smaller row_group_row_count makes the last page's row range None -> fallback.
+        assert_prune_pages_matches_linear(pruner, &ci, &oi, 5, &preds);
+    }
+
+    mod sorted_proptests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn opt_counts(len: usize, max_val: i64) -> impl Strategy<Value = Option<Vec<i64>>> {
+            prop_oneof![
+                Just(None),
+                proptest::collection::vec(0_i64..=max_val, len).prop_map(Some),
+            ]
+        }
+
+        fn flags_strategy() -> impl Strategy<Value = u8> {
+            prop_oneof![
+                Just(0_u8),
+                Just(ColumnPruner::FLAG_NON_NULLABLE),
+                Just(ColumnPruner::FLAG_REPEATED),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn sorted_i32_matches_linear(
+                (mins, maxs, nulls) in (1_usize..=20).prop_flat_map(|n| (
+                    proptest::collection::vec(-50_i32..=50, n),
+                    proptest::collection::vec(-50_i32..=50, n),
+                    opt_counts(n, 10),
+                )),
+                ascending in any::<bool>(),
+                unsigned in any::<bool>(),
+                flags in flags_strategy(),
+                v1 in -60_i32..=60,
+                v2 in -60_i32..=60,
+            ) {
+                let (order, cmp): (ValueOrder, fn(i32, i32) -> Ordering) = if unsigned {
+                    (ValueOrder::UnsignedInt32, |a, b| a.cast_unsigned().cmp(&b.cast_unsigned()))
+                } else {
+                    (ValueOrder::SignedInt32, |a, b| a.cmp(&b))
+                };
+                let (mins, maxs) = make_sorted_pairs(mins, maxs, ascending, cmp);
+                let min_bytes: Vec<Vec<u8>> = mins.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+                let max_bytes: Vec<Vec<u8>> = maxs.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+                let pruner = test_pruner(PhysicalType::Int32, None, flags, order);
+                check_all_predicates(
+                    pruner,
+                    &min_bytes,
+                    &max_bytes,
+                    ascending,
+                    nulls.as_deref(),
+                    None,
+                    (Value::Int32(v1), Value::Int32(v2)),
+                );
+            }
+
+            #[test]
+            fn sorted_i64_matches_linear(
+                (mins, maxs, nulls) in (1_usize..=20).prop_flat_map(|n| (
+                    proptest::collection::vec(-50_i64..=50, n),
+                    proptest::collection::vec(-50_i64..=50, n),
+                    opt_counts(n, 10),
+                )),
+                ascending in any::<bool>(),
+                flags in flags_strategy(),
+                v1 in -60_i64..=60,
+                v2 in -60_i64..=60,
+            ) {
+                let (mins, maxs) = make_sorted_pairs(mins, maxs, ascending, |a, b| a.cmp(&b));
+                let min_bytes: Vec<Vec<u8>> = mins.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+                let max_bytes: Vec<Vec<u8>> = maxs.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+                let pruner = test_pruner(PhysicalType::Int64, None, flags, ValueOrder::SignedInt64);
+                check_all_predicates(
+                    pruner,
+                    &min_bytes,
+                    &max_bytes,
+                    ascending,
+                    nulls.as_deref(),
+                    None,
+                    (Value::Int64(v1), Value::Int64(v2)),
+                );
+            }
+
+            #[test]
+            fn sorted_f32_matches_linear(
+                (mins, maxs, nulls, nans) in (1_usize..=20).prop_flat_map(|n| (
+                    proptest::collection::vec(-20_i16..=20, n),
+                    proptest::collection::vec(-20_i16..=20, n),
+                    opt_counts(n, 10),
+                    opt_counts(n, 10),
+                )),
+                ascending in any::<bool>(),
+                ieee_total in any::<bool>(),
+                flags in flags_strategy(),
+                v1 in -25_i16..=25,
+                v2 in -25_i16..=25,
+            ) {
+                let mins_f: Vec<f32> = mins.into_iter().map(f32::from).collect();
+                let maxs_f: Vec<f32> = maxs.into_iter().map(f32::from).collect();
+                let (mins_f, maxs_f) =
+                    make_sorted_pairs(mins_f, maxs_f, ascending, FloatBound::total_cmp);
+                let min_bytes: Vec<Vec<u8>> = mins_f.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+                let max_bytes: Vec<Vec<u8>> = maxs_f.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+                let pruner = test_pruner(
+                    PhysicalType::Float,
+                    None,
+                    flags,
+                    ValueOrder::Float { ieee_total },
+                );
+                check_all_predicates(
+                    pruner,
+                    &min_bytes,
+                    &max_bytes,
+                    ascending,
+                    nulls.as_deref(),
+                    nans.as_deref(),
+                    (Value::Float(f32::from(v1)), Value::Float(f32::from(v2))),
+                );
+            }
+
+            #[test]
+            fn sorted_f64_matches_linear(
+                (mins, maxs, nulls, nans) in (1_usize..=20).prop_flat_map(|n| (
+                    proptest::collection::vec(-20_i16..=20, n),
+                    proptest::collection::vec(-20_i16..=20, n),
+                    opt_counts(n, 10),
+                    opt_counts(n, 10),
+                )),
+                ascending in any::<bool>(),
+                ieee_total in any::<bool>(),
+                flags in flags_strategy(),
+                v1 in -25_i16..=25,
+                v2 in -25_i16..=25,
+            ) {
+                let mins_f: Vec<f64> = mins.into_iter().map(f64::from).collect();
+                let maxs_f: Vec<f64> = maxs.into_iter().map(f64::from).collect();
+                let (mins_f, maxs_f) =
+                    make_sorted_pairs(mins_f, maxs_f, ascending, FloatBound::total_cmp);
+                let min_bytes: Vec<Vec<u8>> = mins_f.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+                let max_bytes: Vec<Vec<u8>> = maxs_f.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+                let pruner = test_pruner(
+                    PhysicalType::Double,
+                    None,
+                    flags,
+                    ValueOrder::Double { ieee_total },
+                );
+                check_all_predicates(
+                    pruner,
+                    &min_bytes,
+                    &max_bytes,
+                    ascending,
+                    nulls.as_deref(),
+                    nans.as_deref(),
+                    (Value::Double(f64::from(v1)), Value::Double(f64::from(v2))),
+                );
+            }
+
+            #[test]
+            fn sorted_byte_array_matches_linear(
+                (mins, maxs, nulls) in (1_usize..=16).prop_flat_map(|n| (
+                    proptest::collection::vec(proptest::collection::vec(b'a'..=b'd', 0..=4), n),
+                    proptest::collection::vec(proptest::collection::vec(b'a'..=b'd', 0..=4), n),
+                    opt_counts(n, 10),
+                )),
+                ascending in any::<bool>(),
+                flags in flags_strategy(),
+                v1 in proptest::collection::vec(b'a'..=b'd', 0..=4),
+                v2 in proptest::collection::vec(b'a'..=b'd', 0..=4),
+            ) {
+                let mut mins = mins;
+                let mut maxs = maxs;
+                mins.sort();
+                maxs.sort();
+                for (lo, hi) in mins.iter_mut().zip(maxs.iter_mut()) {
+                    if *lo > *hi {
+                        std::mem::swap(lo, hi);
+                    }
+                }
+                if !ascending {
+                    mins.reverse();
+                    maxs.reverse();
+                }
+                let pruner = test_pruner(
+                    PhysicalType::ByteArray,
+                    None,
+                    flags,
+                    ValueOrder::UnsignedBytes,
+                );
+                check_all_predicates(
+                    pruner,
+                    &mins,
+                    &maxs,
+                    ascending,
+                    nulls.as_deref(),
+                    None,
+                    (Value::ByteArray(&v1), Value::ByteArray(&v2)),
+                );
+            }
+
+            #[test]
+            fn sorted_fixed_len_byte_array_matches_linear(
+                (mins, maxs, nulls) in (1_usize..=16).prop_flat_map(|n| (
+                    proptest::collection::vec(any::<[u8; 4]>(), n),
+                    proptest::collection::vec(any::<[u8; 4]>(), n),
+                    opt_counts(n, 10),
+                )),
+                ascending in any::<bool>(),
+                flags in flags_strategy(),
+                v1 in any::<[u8; 4]>(),
+                v2 in any::<[u8; 4]>(),
+            ) {
+                let (mins, maxs) = make_sorted_pairs(mins, maxs, ascending, |a, b| a.cmp(&b));
+                let min_bytes: Vec<Vec<u8>> = mins.iter().map(|b| b.to_vec()).collect();
+                let max_bytes: Vec<Vec<u8>> = maxs.iter().map(|b| b.to_vec()).collect();
+                let pruner = test_pruner(
+                    PhysicalType::FixedLenByteArray,
+                    Some(4),
+                    flags,
+                    ValueOrder::UnsignedBytes,
+                );
+                check_all_predicates(
+                    pruner,
+                    &min_bytes,
+                    &max_bytes,
+                    ascending,
+                    nulls.as_deref(),
+                    None,
+                    (Value::FixedLenByteArray(&v1), Value::FixedLenByteArray(&v2)),
+                );
+            }
+        }
     }
 }

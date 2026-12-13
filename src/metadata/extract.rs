@@ -9,8 +9,10 @@
 use std::ops::Range;
 
 use super::file::Metadata;
-use super::types::{BloomFilterLocation, Location, PageIndexLocations, SizeStatistics, Statistics};
-use super::wire::column_chunk::{Chunk, ChunkTargets, column_chunk_decode};
+use super::types::{
+    BloomFilterLocation, HistogramSpan, Location, PageIndexLocations, SizeStatistics, Statistics,
+};
+use super::wire::column_chunk::{Chunk, ChunkTargets, SizeStatisticsTarget, column_chunk_decode};
 use crate::errors::ExtractError;
 
 /// Which leaf columns a [`Request`] covers.
@@ -149,6 +151,46 @@ impl Statistics {
     }
 }
 
+// The rest of `SizeStatistics` is in `types.rs`, below the decoders. These two read the
+// level-histogram slabs through `ChunkFacts`, so they stay above it.
+impl SizeStatistics {
+    /// Repetition-level histogram for the column chunk, where the footer records it.
+    /// `facts` must be the [`ChunkFacts`] these statistics were extracted into; with any
+    /// other, the result is `None` or unrelated counts.
+    #[must_use]
+    pub fn repetition_level_histogram<'a>(&self, facts: &'a ChunkFacts) -> Option<&'a [u64]> {
+        if self.has(Self::HAS_REPETITION_LEVEL_HISTOGRAM) {
+            histogram_slice(
+                &facts.repetition_level_histograms,
+                self.repetition_level_histogram,
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Definition-level histogram for the column chunk, where the footer records it.
+    /// `facts` must be the [`ChunkFacts`] these statistics were extracted into; with any
+    /// other, the result is `None` or unrelated counts.
+    #[must_use]
+    pub fn definition_level_histogram<'a>(&self, facts: &'a ChunkFacts) -> Option<&'a [u64]> {
+        if self.has(Self::HAS_DEFINITION_LEVEL_HISTOGRAM) {
+            histogram_slice(
+                &facts.definition_level_histograms,
+                self.definition_level_histogram,
+            )
+        } else {
+            None
+        }
+    }
+}
+
+fn histogram_slice(slab: &[u64], span: HistogramSpan) -> Option<&[u64]> {
+    let start = span.start as usize;
+    let end = start.checked_add(span.count as usize)?;
+    slab.get(start..end)
+}
+
 /// The facts one extraction produced, in storage the caller owns.
 ///
 /// Reuse one value from file to file. It grows only when a request covers more column
@@ -168,6 +210,12 @@ pub struct ChunkFacts {
     bloom_filter_locations: Vec<Option<BloomFilterLocation>>,
     /// One per chunk, row group by row group. Empty when not requested.
     size_statistics: Vec<SizeStatistics>,
+    /// Concatenated repetition-level histograms for decoded chunks; spans live in
+    /// `size_statistics`.
+    repetition_level_histograms: Vec<u64>,
+    /// Concatenated definition-level histograms for decoded chunks; spans live in
+    /// `size_statistics`.
+    definition_level_histograms: Vec<u64>,
 }
 
 impl ChunkFacts {
@@ -182,6 +230,8 @@ impl ChunkFacts {
             page_index_locations: Vec::new(),
             bloom_filter_locations: Vec::new(),
             size_statistics: Vec::new(),
+            repetition_level_histograms: Vec::new(),
+            definition_level_histograms: Vec::new(),
         }
     }
 
@@ -302,6 +352,8 @@ impl ChunkFacts {
             },
             SizeStatistics::EMPTY,
         );
+        self.repetition_level_histograms.clear();
+        self.definition_level_histograms.clear();
     }
 
     /// Makes the facts readable, once every chunk has been decoded.
@@ -386,7 +438,13 @@ impl Metadata {
                     statistics: facts.statistics.get_mut(index),
                     page_index_locations: facts.page_index_locations.get_mut(index),
                     bloom_filter_location: facts.bloom_filter_locations.get_mut(index),
-                    size_statistics: facts.size_statistics.get_mut(index),
+                    size_statistics: facts.size_statistics.get_mut(index).map(|statistics| {
+                        SizeStatisticsTarget {
+                            statistics,
+                            repetition_level_histograms: &mut facts.repetition_level_histograms,
+                            definition_level_histograms: &mut facts.definition_level_histograms,
+                        }
+                    }),
                     want_data_page_encodings: request.has(Request::DATA_PAGE_ENCODINGS),
                 };
                 self.extract_chunk(row_group, column, positions[column as usize], targets)?;
