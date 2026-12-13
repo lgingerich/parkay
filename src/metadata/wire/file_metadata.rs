@@ -25,26 +25,64 @@ use crate::types::ColumnOrder;
 pub(in crate::metadata) struct RowGroup {
     pub(in crate::metadata) row_count: u64,
     pub(in crate::metadata) total_byte_size: u64,
-    pub(in crate::metadata) file_offset: u64,
-    pub(in crate::metadata) total_compressed_size: u64,
+    file_offset: u64,
+    total_compressed_size: u64,
     /// Where the list of sorting columns starts in the footer.
-    pub(in crate::metadata) sorting_columns: u32,
-    pub(in crate::metadata) ordinal: i16,
-    pub(in crate::metadata) flags: u8,
+    sorting_columns: u32,
+    ordinal: i16,
+    flags: u8,
 }
 
 impl RowGroup {
-    pub(in crate::metadata) const HAS_FILE_OFFSET: u8 = 1 << 0;
-    pub(in crate::metadata) const HAS_TOTAL_COMPRESSED_SIZE: u8 = 1 << 1;
-    pub(in crate::metadata) const HAS_SORTING_COLUMNS: u8 = 1 << 2;
-    pub(in crate::metadata) const HAS_ORDINAL: u8 = 1 << 3;
+    const HAS_FILE_OFFSET: u8 = 1 << 0;
+    const HAS_TOTAL_COMPRESSED_SIZE: u8 = 1 << 1;
+    const HAS_SORTING_COLUMNS: u8 = 1 << 2;
+    const HAS_ORDINAL: u8 = 1 << 3;
 
     /// The fewest bytes a row group can take in a footer: its three required fields,
     /// each a header and a byte, and its stop marker.
     const ENCODED_SIZE_MIN: usize = 7;
 
-    pub(in crate::metadata) const fn has(&self, flag: u8) -> bool {
+    const fn has(&self, flag: u8) -> bool {
         self.flags & flag != 0
+    }
+
+    pub(in crate::metadata) const fn file_offset(&self) -> Option<u64> {
+        if self.has(Self::HAS_FILE_OFFSET) {
+            Some(self.file_offset)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::metadata) const fn total_compressed_size(&self) -> Option<u64> {
+        if self.has(Self::HAS_TOTAL_COMPRESSED_SIZE) {
+            Some(self.total_compressed_size)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::metadata) const fn ordinal(&self) -> Option<i16> {
+        if self.has(Self::HAS_ORDINAL) {
+            Some(self.ordinal)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::metadata) const fn sorting_columns(&self) -> Option<u32> {
+        if self.has(Self::HAS_SORTING_COLUMNS) {
+            Some(self.sorting_columns)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::metadata) fn rebase_sorting_columns(&mut self, footer: &FooterBuffer) {
+        if self.has(Self::HAS_SORTING_COLUMNS) {
+            self.sorting_columns = footer.relative_offset(self.sorting_columns);
+        }
     }
 }
 
@@ -466,7 +504,7 @@ pub(in crate::metadata) fn sorting_column_decode(
     reader: &mut CompactReader<'_>,
     column_count: u32,
 ) -> Result<SortingColumn, FooterError> {
-    const STRUCTURE: Structure = Structure::RowGroup;
+    const STRUCTURE: Structure = Structure::SortingColumn;
     let mut column_index = 0_u32;
     let mut column_index_offset = 0_u32;
     let mut descending = false;

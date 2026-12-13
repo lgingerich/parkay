@@ -464,6 +464,7 @@ mod tests {
     }
 
     /// `page` with its body of `plain` compressed by Snappy, and that body.
+    #[cfg(feature = "snappy")]
     fn compressed(page: PendingPage, plain: &[u8]) -> (PendingPage, Vec<u8>) {
         let body = snap::raw::Encoder::new().compress_vec(plain).unwrap();
         let page = PendingPage {
@@ -506,23 +507,27 @@ mod tests {
             _ => panic!("the body is not all there"),
         }
 
-        // A compressed page is decompressed into the scratch...
-        let (compressed_page, body) = compressed(stored_page, &values);
-        assert_eq!(
-            ready(&buffers.prepare(compressed_page, &body, 4, 0, None)),
-            ReadyPage::plain(BodyStorage::ScratchWhole, layout, PageLevels::AllValid)
-        );
-        assert_eq!(buffers.scratch, values);
+        #[cfg(feature = "snappy")]
+        {
+            // A compressed page is decompressed into the scratch...
+            let (compressed_page, body) = compressed(stored_page, &values);
+            assert_eq!(
+                ready(&buffers.prepare(compressed_page, &body, 4, 0, None)),
+                ReadyPage::plain(BodyStorage::ScratchWhole, layout, PageLevels::AllValid)
+            );
+            assert_eq!(buffers.scratch, values);
 
-        // ...or straight into a caller values slice that takes it whole.
-        let mut direct_buffers = Buffers::new();
-        let mut output = [0_u8; 16];
-        let prepared = direct_buffers.prepare(compressed_page, &body, 4, 0, Some(&mut output));
-        assert!(matches!(prepared, Ok(Prepared::Written)));
-        assert_eq!(output[..], values[..]);
-        assert_eq!(direct_buffers.scratch, [0_u8; 0]);
+            // ...or straight into a caller values slice that takes it whole.
+            let mut direct_buffers = Buffers::new();
+            let mut output = [0_u8; 16];
+            let prepared = direct_buffers.prepare(compressed_page, &body, 4, 0, Some(&mut output));
+            assert!(matches!(prepared, Ok(Prepared::Written)));
+            assert_eq!(output[..], values[..]);
+            assert_eq!(direct_buffers.scratch, [0_u8; 0]);
+        }
     }
 
+    #[cfg(feature = "snappy")]
     #[test]
     fn compressed_v2_nullable_page_keeps_levels_out_of_scratch() {
         // 4 entries: [10, null, 20, 30] -> def levels bit-packed [1, 0, 1, 1] = 0b0000_1101.
@@ -558,6 +563,7 @@ mod tests {
         assert_eq!(buffers.scratch, plain_values);
     }
 
+    #[cfg(feature = "snappy")]
     #[test]
     fn compressed_v2_all_null_page_does_not_grow_scratch() {
         // 4 entries, all null: RLE run of 4 zeros = [0x08, 0x00], empty values section.
@@ -582,6 +588,7 @@ mod tests {
         assert_eq!(buffers.scratch.len(), 0);
     }
 
+    #[cfg(feature = "snappy")]
     #[test]
     fn compressed_v2_repeated_page_keeps_both_levels_out_of_scratch() {
         // 4 entries across 2 rows: rep [0, 1, 0, 1], def [1, 1, 1, 1], 4 INT32 values.

@@ -11,7 +11,9 @@ keywords = ["parquet", "columnar", "arrow", "analytics"]
 categories = ["encoding", "data-structures", "database"]
 exclude = [
     "bench-support/",
+    "benches/",
     "docs/",
+    "examples/",
     "format/",
     "fuzz/",
     "proptest-regressions/",
@@ -70,6 +72,7 @@ harness = false
 [[bench]]
 name = "column"
 harness = false
+required-features = ["snappy", "gzip", "lz4", "zstd"]
 
 [[bench]]
 name = "pruning"

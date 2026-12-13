@@ -123,6 +123,22 @@ impl Codecs {
     ///
     /// Returns an error if `input` is not well-formed for `codec`, or decompresses to
     /// any other size than `output`'s. `output` may then hold anything.
+    #[cfg_attr(
+        all(
+            feature = "lz4",
+            not(any(
+                feature = "snappy",
+                feature = "gzip",
+                feature = "brotli",
+                feature = "zstd"
+            ))
+        ),
+        expect(
+            clippy::unused_self,
+            clippy::needless_pass_by_ref_mut,
+            reason = "other codec features use &mut self"
+        )
+    )]
     pub(crate) fn decompress(
         &mut self,
         codec: Codec,
@@ -244,17 +260,30 @@ fn decompress_zstd(
 }
 
 #[cfg(test)]
-#[cfg(all(
-    feature = "snappy",
-    feature = "gzip",
-    feature = "lz4",
-    feature = "zstd"
-))]
+#[cfg(any(feature = "snappy", feature = "zstd"))]
 mod tests {
     use super::*;
+    #[cfg(all(
+        feature = "snappy",
+        feature = "gzip",
+        feature = "lz4",
+        feature = "zstd"
+    ))]
     use crate::page::codec::gzip::gzip_compress;
+    #[cfg(all(
+        feature = "snappy",
+        feature = "gzip",
+        feature = "lz4",
+        feature = "zstd"
+    ))]
     use crate::page::codec::lz4::{lz4_hadoop_frame, lz4_raw_compress};
 
+    #[cfg(all(
+        feature = "snappy",
+        feature = "gzip",
+        feature = "lz4",
+        feature = "zstd"
+    ))]
     fn test_payloads() -> [Vec<u8>; 3] {
         let repeated = vec![0x42_u8; 4096];
         let varied: Vec<u8> = (0..1024_u32)
@@ -263,6 +292,12 @@ mod tests {
         [Vec::new(), repeated, varied]
     }
 
+    #[cfg(all(
+        feature = "snappy",
+        feature = "gzip",
+        feature = "lz4",
+        feature = "zstd"
+    ))]
     #[test]
     fn every_codec_round_trips_empty_compressible_and_incompressible_blocks() {
         let compressors: [(Codec, fn(&[u8]) -> Vec<u8>); 5] = [
@@ -285,6 +320,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "snappy")]
     #[test]
     fn snappy_rejects_mismatched_decompressed_size_without_writing() {
         let plain = [7_u8; 64];
@@ -306,6 +342,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "snappy")]
     #[test]
     fn snappy_rejects_empty_truncated_and_corrupt_input() {
         let mut codecs = Codecs::new();
@@ -334,6 +371,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "zstd")]
     #[test]
     fn zstd_reads_concatenated_frames() {
         let mut codecs = Codecs::new();
@@ -345,6 +383,7 @@ mod tests {
         assert_eq!(&output, b"first second");
     }
 
+    #[cfg(feature = "zstd")]
     #[test]
     fn zstd_rejects_size_mismatch_and_corrupt_input_and_recovers() {
         let mut codecs = Codecs::new();

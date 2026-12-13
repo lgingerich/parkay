@@ -52,9 +52,7 @@ impl Metadata {
                 *position = footer.relative_offset(*position);
             }
             for row_group in &mut row_groups {
-                if row_group.has(RowGroup::HAS_SORTING_COLUMNS) {
-                    row_group.sorting_columns = footer.relative_offset(row_group.sorting_columns);
-                }
+                row_group.rebase_sorting_columns(&footer);
             }
         }
         let rebase = |position: Option<u32>| position.map(|pos| footer.relative_offset(pos));
@@ -114,28 +112,23 @@ impl Metadata {
     /// footer states it. `None` if the file has no such row group or the footer omits it.
     #[must_use]
     pub fn row_group_file_offset(&self, row_group: u32) -> Option<u64> {
-        let group = self.row_groups.get(row_group as usize)?;
-        group
-            .has(RowGroup::HAS_FILE_OFFSET)
-            .then_some(group.file_offset)
+        self.row_groups.get(row_group as usize)?.file_offset()
     }
 
     /// The compressed size of a row group's data, where the footer states it. `None` if
     /// the file has no such row group or the footer omits it.
     #[must_use]
     pub fn row_group_compressed_size(&self, row_group: u32) -> Option<u64> {
-        let group = self.row_groups.get(row_group as usize)?;
-        group
-            .has(RowGroup::HAS_TOTAL_COMPRESSED_SIZE)
-            .then_some(group.total_compressed_size)
+        self.row_groups
+            .get(row_group as usize)?
+            .total_compressed_size()
     }
 
     /// The ordinal of a row group in the file, where the footer states it. `None` if the
     /// file has no such row group or the footer omits it.
     #[must_use]
     pub fn row_group_ordinal(&self, row_group: u32) -> Option<i16> {
-        let group = self.row_groups.get(row_group as usize)?;
-        group.has(RowGroup::HAS_ORDINAL).then_some(group.ordinal)
+        self.row_groups.get(row_group as usize)?.ordinal()
     }
 
     /// The sort order of a row group's rows, decoded as they are read. `None` if the
@@ -149,13 +142,14 @@ impl Metadata {
         &self,
         row_group: u32,
     ) -> Result<Option<SortingColumns<'_>>, FooterError> {
-        let Some(group) = self.row_groups.get(row_group as usize) else {
+        let Some(sorting_columns) = self
+            .row_groups
+            .get(row_group as usize)
+            .and_then(RowGroup::sorting_columns)
+        else {
             return Ok(None);
         };
-        if !group.has(RowGroup::HAS_SORTING_COLUMNS) {
-            return Ok(None);
-        }
-        let list = StructList::open(&self.footer, group.sorting_columns, Structure::RowGroup, 4)?;
+        let list = StructList::open(&self.footer, sorting_columns, Structure::RowGroup, 4)?;
         Ok(Some(SortingColumns {
             list,
             column_count: self.column_count,
@@ -278,12 +272,9 @@ impl Iterator for SortingColumns<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.list.remaining() as usize;
-        (remaining, Some(remaining))
+        (0, Some(self.list.remaining() as usize))
     }
 }
-
-impl ExactSizeIterator for SortingColumns<'_> {}
 
 /// Internal state of [`KeyValues`]: empty, decoding a list of pairs, or holding a
 /// deferred list-header error to yield once on the first `next()`.

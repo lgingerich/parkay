@@ -17,12 +17,16 @@ pub enum Structure {
     LogicalType,
     /// One `RowGroup`.
     RowGroup,
+    /// One `SortingColumn` of a row group.
+    SortingColumn,
     /// One `ColumnChunk`.
     ColumnChunk,
     /// The `ColumnMetaData` of a column chunk.
     ColumnMetaData,
     /// The `Statistics` of a column chunk.
     Statistics,
+    /// The `SizeStatistics` of a column chunk.
+    SizeStatistics,
     /// One `PageEncodingStats` of a column chunk.
     PageEncodingStats,
     /// One `ColumnOrder`.
@@ -38,9 +42,11 @@ impl fmt::Display for Structure {
             Self::SchemaElement => "SchemaElement",
             Self::LogicalType => "LogicalType",
             Self::RowGroup => "RowGroup",
+            Self::SortingColumn => "SortingColumn",
             Self::ColumnChunk => "ColumnChunk",
             Self::ColumnMetaData => "ColumnMetaData",
             Self::Statistics => "Statistics",
+            Self::SizeStatistics => "SizeStatistics",
             Self::PageEncodingStats => "PageEncodingStats",
             Self::ColumnOrder => "ColumnOrder",
             Self::KeyValue => "KeyValue",

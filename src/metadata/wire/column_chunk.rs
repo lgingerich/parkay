@@ -474,7 +474,7 @@ fn size_statistics_decode(
     reader: &mut CompactReader<'_>,
     size_statistics: &mut SizeStatistics,
 ) -> Result<(), FooterError> {
-    const STRUCTURE: Structure = Structure::ColumnMetaData;
+    const STRUCTURE: Structure = Structure::SizeStatistics;
     let mut seen = Seen::new();
     decode_struct!(
         reader,

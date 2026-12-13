@@ -2,7 +2,7 @@
 //! in-place bitwise algebra (`AND`, `OR`, `NOT`, skip/limit).
 
 use super::{
-    BIT_COUNT_MAX, BITS_AT_WINDOW, BitCursor, Bits, BitsMut, bits_at, compress_bits, select_bit,
+    BIT_COUNT_MAX, BITS_AT_WINDOW, BitCursor, Bits, BitsMut, bits_at, compress_bits, select_nth_one,
 };
 
 /// Counts the number of set (`1`) bits in `bytes` using 8-byte chunks.
@@ -630,141 +630,16 @@ pub(crate) fn not_bits_in_place(dst: BitsMut<'_>, bit_count: u32) {
 ///
 /// Panics if `dst` does not hold `bit_count` bits from its offset.
 pub(crate) fn clear_first_n_ones(dst: BitsMut<'_>, bit_count: u32, skip: u32) {
-    if bit_count == 0 || skip == 0 {
+    if bit_count == 0 {
         return;
     }
     let count = bit_count as usize;
-    let BitsMut { bytes, bit_offset } = dst;
-    assert!((bit_offset + count).div_ceil(8) <= bytes.len());
-
-    let mut to_clear = skip;
-    let mut bit = bit_offset;
-    let mut remaining = count;
-
-    let sub = bit & 7;
-    if sub != 0 {
-        let take = (8 - sub).min(remaining);
-        let range_mask = ((1_u8 << take) - 1) << sub;
-        let masked = bytes[bit >> 3] & range_mask;
-        let ones = masked.count_ones();
-        if to_clear >= ones {
-            bytes[bit >> 3] &= !range_mask;
-            to_clear -= ones;
-            if to_clear == 0 {
-                return;
-            }
-        } else {
-            let cut = select_bit(u64::from(masked), to_clear);
-            debug_assert!(cut < 8);
-            let clear_mask = range_mask & ((1_u8 << cut) - 1);
-            bytes[bit >> 3] &= !clear_mask;
-            return;
-        }
-        bit += take;
-        remaining -= take;
-        if remaining == 0 {
-            return;
-        }
+    assert!((dst.bit_offset + count).div_ceil(8) <= dst.bytes.len());
+    if skip == 0 {
+        return;
     }
-
-    debug_assert_eq!(bit & 7, 0);
-    let byte = bit >> 3;
-    let full_bytes = remaining >> 3;
-    let (chunks, remainder) = bytes[byte..byte + full_bytes].as_chunks_mut::<8>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        let ones = word.count_ones();
-        if to_clear >= ones {
-            *chunk = [0_u8; 8];
-            to_clear -= ones;
-            if to_clear == 0 {
-                return;
-            }
-        } else {
-            let cut = select_bit(word, to_clear);
-            debug_assert!(cut < 64);
-            *chunk = (word & (u64::MAX << cut)).to_le_bytes();
-            return;
-        }
-    }
-    for b in remainder {
-        let val = *b;
-        let ones = val.count_ones();
-        if to_clear >= ones {
-            *b = 0;
-            to_clear -= ones;
-            if to_clear == 0 {
-                return;
-            }
-        } else {
-            let cut = select_bit(u64::from(val), to_clear);
-            debug_assert!(cut < 8);
-            *b = val & (u8::MAX << cut);
-            return;
-        }
-    }
-
-    let end_bits = remaining & 7;
-    if end_bits != 0 {
-        let range_mask = (1_u8 << end_bits) - 1;
-        let masked = bytes[byte + full_bytes] & range_mask;
-        let ones = masked.count_ones();
-        if to_clear >= ones {
-            bytes[byte + full_bytes] &= !range_mask;
-        } else {
-            let cut = select_bit(u64::from(masked), to_clear);
-            debug_assert!(cut < 8);
-            let clear_mask = range_mask & ((1_u8 << cut) - 1);
-            bytes[byte + full_bytes] &= !clear_mask;
-        }
-    }
-}
-
-/// Keeps up to `to_keep` set bits within `range_mask` of `byte`, returning `true` when
-/// the quota is reached (so all subsequent bits in the range must be cleared).
-#[inline]
-fn keep_masked_byte_ones(byte: &mut u8, range_mask: u8, to_keep: &mut u32) -> bool {
-    let masked = *byte & range_mask;
-    let ones = masked.count_ones();
-    if *to_keep < ones {
-        let cut = select_bit(u64::from(masked), *to_keep);
-        debug_assert!(cut < 8);
-        *byte &= !(range_mask & (u8::MAX << cut));
-        *to_keep = 0;
-        return true;
-    }
-    *to_keep -= ones;
-    *to_keep == 0
-}
-
-/// Scans byte-aligned `bytes` keeping at most `*to_keep` set bits, returning the bit
-/// index (relative to `start_bit`) from which remaining bits must be cleared, if reached.
-fn keep_aligned_ones(bytes: &mut [u8], start_bit: usize, to_keep: &mut u32) -> Option<usize> {
-    let (chunks, remainder) = bytes.as_chunks_mut::<8>();
-    let mut cursor_bit = start_bit;
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        let ones = word.count_ones();
-        if *to_keep < ones {
-            let cut = select_bit(word, *to_keep);
-            debug_assert!(cut < 64);
-            *chunk = (word & ((1_u64 << cut) - 1)).to_le_bytes();
-            *to_keep = 0;
-            return Some(cursor_bit + 64);
-        }
-        *to_keep -= ones;
-        cursor_bit += 64;
-        if *to_keep == 0 {
-            return Some(cursor_bit);
-        }
-    }
-    for b in remainder {
-        if keep_masked_byte_ones(b, u8::MAX, to_keep) {
-            return Some(cursor_bit + 8);
-        }
-        cursor_bit += 8;
-    }
-    None
+    let cut = select_nth_one(dst.bytes, dst.bit_offset, count, skip as usize);
+    fill_bits_preserving(dst, cut as u32, false);
 }
 
 /// Keeps at most the first `limit` set (`1`) bits in `[dst.bit_offset, dst.bit_offset + bit_count)`
@@ -775,67 +650,27 @@ fn keep_aligned_ones(bytes: &mut [u8], start_bit: usize, to_keep: &mut u32) -> O
 ///
 /// Panics if `dst` does not hold `bit_count` bits from its offset.
 pub(crate) fn keep_first_n_ones(dst: BitsMut<'_>, bit_count: u32, limit: u32) {
-    if bit_count == 0 || limit >= bit_count {
+    if bit_count == 0 {
         return;
     }
     let count = bit_count as usize;
-    let BitsMut { bytes, bit_offset } = dst;
-    let end_bit = bit_offset + count;
-    assert!(end_bit.div_ceil(8) <= bytes.len());
+    assert!((dst.bit_offset + count).div_ceil(8) <= dst.bytes.len());
+    if limit >= bit_count {
+        return;
+    }
     if limit == 0 {
-        fill_bits_preserving(BitsMut { bytes, bit_offset }, bit_count, false);
+        fill_bits_preserving(dst, bit_count, false);
         return;
     }
-
-    let mut to_keep = limit;
-    let mut bit = bit_offset;
-    let mut remaining = count;
-
-    let sub = bit & 7;
-    if sub != 0 {
-        let take = (8 - sub).min(remaining);
-        let range_mask = ((1_u8 << take) - 1) << sub;
-        let exhausted = keep_masked_byte_ones(&mut bytes[bit >> 3], range_mask, &mut to_keep);
-        bit += take;
-        remaining -= take;
-        if exhausted || remaining == 0 {
-            if remaining > 0 {
-                fill_bits_preserving(
-                    BitsMut {
-                        bytes,
-                        bit_offset: bit,
-                    },
-                    u32::try_from(remaining).unwrap_or(0),
-                    false,
-                );
-            }
-            return;
-        }
-    }
-
-    debug_assert_eq!(bit & 7, 0);
-    let byte = bit >> 3;
-    let full_bytes = remaining >> 3;
-    if let Some(clear_bit) =
-        keep_aligned_ones(&mut bytes[byte..byte + full_bytes], bit, &mut to_keep)
-    {
-        let clear_len = end_bit - clear_bit;
-        if clear_len > 0 {
-            fill_bits_preserving(
-                BitsMut {
-                    bytes,
-                    bit_offset: clear_bit,
-                },
-                u32::try_from(clear_len).unwrap_or(0),
-                false,
-            );
-        }
-        return;
-    }
-
-    let end_bits = remaining & 7;
-    if end_bits != 0 {
-        let range_mask = (1_u8 << end_bits) - 1;
-        let _ = keep_masked_byte_ones(&mut bytes[byte + full_bytes], range_mask, &mut to_keep);
+    let cut = select_nth_one(dst.bytes, dst.bit_offset, count, limit as usize);
+    if cut < count {
+        fill_bits_preserving(
+            BitsMut {
+                bytes: dst.bytes,
+                bit_offset: dst.bit_offset + cut,
+            },
+            bit_count - cut as u32,
+            false,
+        );
     }
 }

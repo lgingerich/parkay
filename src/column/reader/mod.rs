@@ -1301,6 +1301,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "snappy")]
     fn v2_nullable_page_header(
         value_count: i32,
         null_count: i32,
@@ -1429,6 +1430,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "snappy")]
     #[test]
     fn v2_page_with_is_compressed_false_in_snappy_chunk_is_read_in_place() {
         let values = [10_i32, -20, 30, 40];
@@ -1481,6 +1483,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "snappy")]
     #[test]
     fn v2_all_valid_compressed_nested_page_decompresses_direct_and_fills_ancestors() {
         let values: Vec<u8> = [11_i32, 22, 33, 44]
@@ -1582,6 +1585,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "snappy")]
     #[test]
     fn skipping_through_a_page_in_pieces_never_touches_its_body() {
         // A compressed page whose body is not valid Snappy and does not match its
@@ -1665,6 +1669,7 @@ mod tests {
         assert_eq!(reader.storage.page.dictionary.values_capacity(), 0);
     }
 
+    #[cfg(feature = "snappy")]
     #[test]
     fn a_compressed_converted_dictionary_is_allocated_only_once_it_decompresses() {
         // A compressed dictionary of 1-byte decimals whose header claims a million
@@ -1755,6 +1760,7 @@ mod tests {
         assert_eq!(i128::from_le_bytes(values), 5);
     }
 
+    #[cfg(feature = "snappy")]
     #[test]
     fn lazy_load_dictionary_skips_corrupt_dictionary_when_only_plain_pages_are_read() {
         // A compressed dictionary page with garbage body and invalid CRC-32, followed by a

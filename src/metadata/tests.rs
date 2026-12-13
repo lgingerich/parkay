@@ -3420,8 +3420,7 @@ fn row_group_optional_fields_and_sorting_columns_decode() {
     assert!(metadata.row_group_sorting_columns(2).unwrap().is_none());
 
     let mut sorting = metadata.row_group_sorting_columns(0).unwrap().unwrap();
-    assert_eq!(sorting.len(), 2);
-    assert_eq!(sorting.size_hint(), (2, Some(2)));
+    assert_eq!(sorting.size_hint(), (0, Some(2)));
     let first: SortingColumn = sorting.next().unwrap().unwrap();
     assert_eq!(
         (
@@ -3431,7 +3430,7 @@ fn row_group_optional_fields_and_sorting_columns_decode() {
         ),
         (1, true, false)
     );
-    assert_eq!(sorting.len(), 1);
+    assert_eq!(sorting.size_hint(), (0, Some(1)));
     let second: SortingColumn = sorting.next().unwrap().unwrap();
     assert_eq!(
         (
@@ -3441,7 +3440,7 @@ fn row_group_optional_fields_and_sorting_columns_decode() {
         ),
         (0, false, true)
     );
-    assert_eq!(sorting.len(), 0);
+    assert_eq!(sorting.size_hint(), (0, Some(0)));
     assert!(sorting.next().is_none());
 }
 
@@ -3507,20 +3506,20 @@ fn row_group_optional_fields_and_sorting_columns_validate_errors() {
             panic!("expected Opened::File");
         };
         let mut iter = metadata.row_group_sorting_columns(0).unwrap().unwrap();
-        assert_eq!(iter.len(), 2);
+        assert_eq!(iter.size_hint(), (0, Some(2)));
         let err = iter.next().unwrap().unwrap_err();
         assert!(
             matches!(
                 err,
                 FooterError::InvalidValue {
-                    structure: Structure::RowGroup,
+                    structure: Structure::SortingColumn,
                     field: 1,
                     offset,
                 } if offset >= metadata.footer.prefix_len() && (offset as usize) < raw.len()
             ),
             "expected shifted InvalidValue for column_idx={bad_idx}, got {err:?}"
         );
-        assert_eq!(iter.len(), 0);
+        assert_eq!(iter.size_hint(), (0, Some(0)));
         assert!(iter.next().is_none());
     }
 }
@@ -3555,7 +3554,7 @@ fn sorting_column_missing_required_field_is_rejected() {
     assert_eq!(
         err,
         FooterError::MissingField {
-            structure: Structure::RowGroup,
+            structure: Structure::SortingColumn,
             field: 3,
         }
     );
@@ -3646,7 +3645,7 @@ fn size_statistics_extracts_unencoded_byte_array_data_bytes_and_skips_histograms
         matches!(
             err,
             FooterError::InvalidValue {
-                structure: Structure::ColumnMetaData,
+                structure: Structure::SizeStatistics,
                 field: 1,
                 ..
             }
