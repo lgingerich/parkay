@@ -32,6 +32,11 @@ const WIDTH_TWO: ValueWidth = match ValueWidth::new(2) {
 /// binary search instead of scanning the pre-decoded slice linearly.
 const IN_BINARY_SEARCH_THRESHOLD: usize = 8;
 
+/// Maximum `Predicate::In` literal count evaluated via branchless SIMD linear-OR before
+/// falling back to `O(log K)` binary search.
+#[cfg(target_endian = "little")]
+const SIMD_IN_MAX_LEN: usize = 16;
+
 /// `is_nan` callback for non-floating-point types.
 #[inline]
 fn never_nan<T>(_: T) -> bool {
@@ -763,6 +768,244 @@ fn eval_ord_chunks<const N: usize, T: Copy + Ord>(
     )
 }
 
+#[cfg(target_endian = "little")]
+mod simd_eval {
+    use fearless_simd::{Level, dispatch, prelude::*};
+
+    use super::{CompareOp, SIMD_IN_MAX_LEN};
+
+    /// Narrows four SIMD masks (covering `4 * V::LEN` lanes) into a single LSB-first bitmask.
+    #[inline(always)]
+    fn pack_4_masks<S: Simd, M>(m0: M, m1: M, m2: M, m3: M) -> u64
+    where
+        M: MaskNarrow<S>,
+        M::Narrowed: MaskNarrow<S>,
+    {
+        m0.narrow(m1).narrow(m2.narrow(m3)).to_bitmask()
+    }
+
+    /// Evaluates `eval_4` across `full_words` 64-element blocks of little-endian `N`-byte
+    /// values in `values`, writing one `u64` match word per block into `out_words`.
+    #[inline(always)]
+    fn eval_blocks<S, V, const N: usize>(
+        simd: S,
+        values: &[u8],
+        full_words: usize,
+        out_words: &mut [u64],
+        mut eval_4: impl FnMut(V, V, V, V) -> (V::Mask, V::Mask, V::Mask, V::Mask),
+    ) -> u32
+    where
+        S: Simd,
+        V: SimdBase<S>,
+        V::ByteVector: SimdBase<S, Element = u8>,
+        V::Mask: MaskNarrow<S>,
+        <V::Mask as MaskNarrow<S>>::Narrowed: MaskNarrow<S>,
+    {
+        let vec_bytes = V::LEN * N;
+        let group_lanes = V::LEN * 4;
+        let group_bytes = vec_bytes * 4;
+        let word_bytes = 64 * N;
+        debug_assert!(full_words * word_bytes <= values.len());
+        debug_assert!(full_words <= out_words.len());
+        debug_assert!(64_usize.is_multiple_of(group_lanes));
+
+        let mut matched = 0_u32;
+        for (word_idx, word_out) in out_words[..full_words].iter_mut().enumerate() {
+            let mut off = word_idx * word_bytes;
+            let mut word = 0_u64;
+            let mut shift = 0_usize;
+            // Bounded: `group_lanes` is 8, 16, 32, or 64 (divides 64).
+            while shift < 64 {
+                let v0: V =
+                    V::ByteVector::from_slice(simd, &values[off..off + vec_bytes]).bitcast();
+                let v1: V = V::ByteVector::from_slice(
+                    simd,
+                    &values[off + vec_bytes..off + 2 * vec_bytes],
+                )
+                .bitcast();
+                let v2: V = V::ByteVector::from_slice(
+                    simd,
+                    &values[off + 2 * vec_bytes..off + 3 * vec_bytes],
+                )
+                .bitcast();
+                let v3: V = V::ByteVector::from_slice(
+                    simd,
+                    &values[off + 3 * vec_bytes..off + group_bytes],
+                )
+                .bitcast();
+                let (m0, m1, m2, m3) = eval_4(v0, v1, v2, v3);
+                word |= pack_4_masks(m0, m1, m2, m3) << shift;
+                shift += group_lanes;
+                off += group_bytes;
+            }
+            *word_out = word;
+            matched += word.count_ones();
+        }
+        matched
+    }
+
+    /// Evaluates `op` over `full_words * 64` little-endian `N`-byte elements using native
+    /// SIMD vectors `V`, returning the total number of matched elements.
+    #[inline(always)]
+    fn eval_op_blocks<S, V, const N: usize>(
+        simd: S,
+        values: &[u8],
+        full_words: usize,
+        op: CompareOp<V::Element>,
+        in_values: &[V::Element],
+        out_words: &mut [u64],
+    ) -> u32
+    where
+        S: Simd,
+        V: SimdBase<S>,
+        V::ByteVector: SimdBase<S, Element = u8>,
+        V::Mask: MaskNarrow<S>,
+        <V::Mask as MaskNarrow<S>>::Narrowed: MaskNarrow<S>,
+    {
+        match op {
+            CompareOp::Eq(lit) => {
+                let target = V::splat(simd, lit);
+                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
+                    (
+                        v0.simd_eq(target),
+                        v1.simd_eq(target),
+                        v2.simd_eq(target),
+                        v3.simd_eq(target),
+                    )
+                })
+            }
+            CompareOp::NotEq(lit) => {
+                let target = V::splat(simd, lit);
+                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
+                    (
+                        v0.simd_ne(target),
+                        v1.simd_ne(target),
+                        v2.simd_ne(target),
+                        v3.simd_ne(target),
+                    )
+                })
+            }
+            CompareOp::Lt(lit) => {
+                let target = V::splat(simd, lit);
+                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
+                    (
+                        v0.simd_lt(target),
+                        v1.simd_lt(target),
+                        v2.simd_lt(target),
+                        v3.simd_lt(target),
+                    )
+                })
+            }
+            CompareOp::LtEq(lit) => {
+                let target = V::splat(simd, lit);
+                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
+                    (
+                        v0.simd_le(target),
+                        v1.simd_le(target),
+                        v2.simd_le(target),
+                        v3.simd_le(target),
+                    )
+                })
+            }
+            CompareOp::Gt(lit) => {
+                let target = V::splat(simd, lit);
+                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
+                    (
+                        v0.simd_gt(target),
+                        v1.simd_gt(target),
+                        v2.simd_gt(target),
+                        v3.simd_gt(target),
+                    )
+                })
+            }
+            CompareOp::GtEq(lit) => {
+                let target = V::splat(simd, lit);
+                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
+                    (
+                        v0.simd_ge(target),
+                        v1.simd_ge(target),
+                        v2.simd_ge(target),
+                        v3.simd_ge(target),
+                    )
+                })
+            }
+            CompareOp::Between { low, high } => {
+                let lo = V::splat(simd, low);
+                let hi = V::splat(simd, high);
+                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
+                    (
+                        v0.simd_ge(lo) & v0.simd_le(hi),
+                        v1.simd_ge(lo) & v1.simd_le(hi),
+                        v2.simd_ge(lo) & v2.simd_le(hi),
+                        v3.simd_ge(lo) & v3.simd_le(hi),
+                    )
+                })
+            }
+            CompareOp::In => {
+                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
+                    let mut m0 = V::Mask::splat(simd, false);
+                    let mut m1 = V::Mask::splat(simd, false);
+                    let mut m2 = V::Mask::splat(simd, false);
+                    let mut m3 = V::Mask::splat(simd, false);
+                    for &lit in in_values {
+                        let target = V::splat(simd, lit);
+                        m0 |= v0.simd_eq(target);
+                        m1 |= v1.simd_eq(target);
+                        m2 |= v2.simd_eq(target);
+                        m3 |= v3.simd_eq(target);
+                    }
+                    (m0, m1, m2, m3)
+                })
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn should_use_simd<T>(count: u32, op: CompareOp<T>, in_values: &[T]) -> bool {
+        count >= 64 && (!matches!(op, CompareOp::In) || in_values.len() <= SIMD_IN_MAX_LEN)
+    }
+
+    macro_rules! define_dispatch {
+        ($fn_name:ident, $elem:ty, $vec_ty:ident, $width:literal) => {
+            pub(super) fn $fn_name(
+                values: &[u8],
+                full_words: usize,
+                op: CompareOp<$elem>,
+                in_values: &[$elem],
+                out_words: &mut [u64],
+            ) -> u32 {
+                #[inline(always)]
+                fn run<S: Simd>(
+                    simd: S,
+                    values: &[u8],
+                    full_words: usize,
+                    op: CompareOp<$elem>,
+                    in_values: &[$elem],
+                    out_words: &mut [u64],
+                ) -> u32 {
+                    eval_op_blocks::<S, S::$vec_ty, $width>(
+                        simd,
+                        values,
+                        full_words,
+                        op,
+                        in_values,
+                        out_words,
+                    )
+                }
+
+                dispatch!(Level::new(), simd => run(simd, values, full_words, op, in_values, out_words))
+            }
+        };
+    }
+
+    define_dispatch!(eval_i32_blocks, i32, i32s, 4);
+    define_dispatch!(eval_u32_blocks, u32, u32s, 4);
+    define_dispatch!(eval_i64_blocks, i64, i64s, 8);
+    define_dispatch!(eval_u64_blocks, u64, u64s, 8);
+    define_dispatch!(eval_f32_blocks, f32, f32s, 4);
+    define_dispatch!(eval_f64_blocks, f64, f64s, 8);
+}
+
 /// Prepares a value predicate for `order` and `stored_form` into a [`PreparedKind`],
 /// populating `in_scratch` for `Predicate::In`.
 fn prepare_value_kind<'a>(
@@ -943,61 +1186,210 @@ fn eval_fixed_kind_to_words(
     in_scratch: &InScratch,
     out_words: &mut [u64],
 ) -> u32 {
+    #[cfg(target_endian = "little")]
+    let full_words = (count as usize) / 64;
+    #[cfg(target_endian = "little")]
+    let tail_count = count - (full_words * 64) as u32;
+
     match fixed {
-        FixedCompare::SignedInt32(op) => eval_ord_chunks::<4, _>(
-            values,
-            count,
-            op,
-            &in_scratch.i32s,
-            i32::from_le_bytes,
-            out_words,
-        ),
-        FixedCompare::UnsignedInt32(op) => eval_ord_chunks::<4, _>(
-            values,
-            count,
-            op,
-            &in_scratch.u32s,
-            u32::from_le_bytes,
-            out_words,
-        ),
-        FixedCompare::SignedInt64(op) | FixedCompare::Int96Nanos(op) => eval_ord_chunks::<8, _>(
-            values,
-            count,
-            op,
-            &in_scratch.i64s,
-            i64::from_le_bytes,
-            out_words,
-        ),
-        FixedCompare::UnsignedInt64(op) => eval_ord_chunks::<8, _>(
-            values,
-            count,
-            op,
-            &in_scratch.u64s,
-            u64::from_le_bytes,
-            out_words,
-        ),
-        FixedCompare::Float(op) => eval_fixed_chunks::<4, _>(
-            values,
-            count,
-            op,
-            &in_scratch.f32s,
-            f32::from_le_bytes,
-            f32::is_nan,
-            normalize_f32,
-            f32::total_cmp,
-            out_words,
-        ),
-        FixedCompare::Double(op) => eval_fixed_chunks::<8, _>(
-            values,
-            count,
-            op,
-            &in_scratch.f64s,
-            f64::from_le_bytes,
-            f64::is_nan,
-            normalize_f64,
-            f64::total_cmp,
-            out_words,
-        ),
+        FixedCompare::SignedInt32(op) => {
+            #[cfg(target_endian = "little")]
+            if simd_eval::should_use_simd(count, op, &in_scratch.i32s) {
+                let mut matched = simd_eval::eval_i32_blocks(
+                    values,
+                    full_words,
+                    op,
+                    &in_scratch.i32s,
+                    out_words,
+                );
+                if tail_count > 0 {
+                    matched += eval_ord_chunks::<4, _>(
+                        &values[full_words * 64 * 4..],
+                        tail_count,
+                        op,
+                        &in_scratch.i32s,
+                        i32::from_le_bytes,
+                        &mut out_words[full_words..],
+                    );
+                }
+                return matched;
+            }
+            eval_ord_chunks::<4, _>(
+                values,
+                count,
+                op,
+                &in_scratch.i32s,
+                i32::from_le_bytes,
+                out_words,
+            )
+        }
+        FixedCompare::UnsignedInt32(op) => {
+            #[cfg(target_endian = "little")]
+            if simd_eval::should_use_simd(count, op, &in_scratch.u32s) {
+                let mut matched = simd_eval::eval_u32_blocks(
+                    values,
+                    full_words,
+                    op,
+                    &in_scratch.u32s,
+                    out_words,
+                );
+                if tail_count > 0 {
+                    matched += eval_ord_chunks::<4, _>(
+                        &values[full_words * 64 * 4..],
+                        tail_count,
+                        op,
+                        &in_scratch.u32s,
+                        u32::from_le_bytes,
+                        &mut out_words[full_words..],
+                    );
+                }
+                return matched;
+            }
+            eval_ord_chunks::<4, _>(
+                values,
+                count,
+                op,
+                &in_scratch.u32s,
+                u32::from_le_bytes,
+                out_words,
+            )
+        }
+        FixedCompare::SignedInt64(op) | FixedCompare::Int96Nanos(op) => {
+            #[cfg(target_endian = "little")]
+            if simd_eval::should_use_simd(count, op, &in_scratch.i64s) {
+                let mut matched = simd_eval::eval_i64_blocks(
+                    values,
+                    full_words,
+                    op,
+                    &in_scratch.i64s,
+                    out_words,
+                );
+                if tail_count > 0 {
+                    matched += eval_ord_chunks::<8, _>(
+                        &values[full_words * 64 * 8..],
+                        tail_count,
+                        op,
+                        &in_scratch.i64s,
+                        i64::from_le_bytes,
+                        &mut out_words[full_words..],
+                    );
+                }
+                return matched;
+            }
+            eval_ord_chunks::<8, _>(
+                values,
+                count,
+                op,
+                &in_scratch.i64s,
+                i64::from_le_bytes,
+                out_words,
+            )
+        }
+        FixedCompare::UnsignedInt64(op) => {
+            #[cfg(target_endian = "little")]
+            if simd_eval::should_use_simd(count, op, &in_scratch.u64s) {
+                let mut matched = simd_eval::eval_u64_blocks(
+                    values,
+                    full_words,
+                    op,
+                    &in_scratch.u64s,
+                    out_words,
+                );
+                if tail_count > 0 {
+                    matched += eval_ord_chunks::<8, _>(
+                        &values[full_words * 64 * 8..],
+                        tail_count,
+                        op,
+                        &in_scratch.u64s,
+                        u64::from_le_bytes,
+                        &mut out_words[full_words..],
+                    );
+                }
+                return matched;
+            }
+            eval_ord_chunks::<8, _>(
+                values,
+                count,
+                op,
+                &in_scratch.u64s,
+                u64::from_le_bytes,
+                out_words,
+            )
+        }
+        FixedCompare::Float(op) => {
+            #[cfg(target_endian = "little")]
+            if simd_eval::should_use_simd(count, op, &in_scratch.f32s) {
+                let mut matched = simd_eval::eval_f32_blocks(
+                    values,
+                    full_words,
+                    op,
+                    &in_scratch.f32s,
+                    out_words,
+                );
+                if tail_count > 0 {
+                    matched += eval_fixed_chunks::<4, _>(
+                        &values[full_words * 64 * 4..],
+                        tail_count,
+                        op,
+                        &in_scratch.f32s,
+                        f32::from_le_bytes,
+                        f32::is_nan,
+                        normalize_f32,
+                        f32::total_cmp,
+                        &mut out_words[full_words..],
+                    );
+                }
+                return matched;
+            }
+            eval_fixed_chunks::<4, _>(
+                values,
+                count,
+                op,
+                &in_scratch.f32s,
+                f32::from_le_bytes,
+                f32::is_nan,
+                normalize_f32,
+                f32::total_cmp,
+                out_words,
+            )
+        }
+        FixedCompare::Double(op) => {
+            #[cfg(target_endian = "little")]
+            if simd_eval::should_use_simd(count, op, &in_scratch.f64s) {
+                let mut matched = simd_eval::eval_f64_blocks(
+                    values,
+                    full_words,
+                    op,
+                    &in_scratch.f64s,
+                    out_words,
+                );
+                if tail_count > 0 {
+                    matched += eval_fixed_chunks::<8, _>(
+                        &values[full_words * 64 * 8..],
+                        tail_count,
+                        op,
+                        &in_scratch.f64s,
+                        f64::from_le_bytes,
+                        f64::is_nan,
+                        normalize_f64,
+                        f64::total_cmp,
+                        &mut out_words[full_words..],
+                    );
+                }
+                return matched;
+            }
+            eval_fixed_chunks::<8, _>(
+                values,
+                count,
+                op,
+                &in_scratch.f64s,
+                f64::from_le_bytes,
+                f64::is_nan,
+                normalize_f64,
+                f64::total_cmp,
+                out_words,
+            )
+        }
         FixedCompare::Float16(op) => eval_fixed_chunks::<2, _>(
             values,
             count,
@@ -1241,4 +1633,105 @@ impl<'a> PreparedPredicate<'a> {
 pub(super) fn dict_match_bit(dict_match_bits: &[u64], index: u32) -> bool {
     let idx = index as usize;
     ((dict_match_bits[idx >> 6] >> (idx & 63)) & 1) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simd_fixed_matches_scalar_all_ops_and_tails() {
+        for count in [0_u32, 1, 7, 63, 64, 65, 127, 128, 129, 256] {
+            let word_count = (count as usize).div_ceil(64);
+
+            // Signed i32: all ops + small/boundary/large In.
+            let i32_vals: Vec<i32> = (0..count as i32).map(|i| (i * 17 - 900) % 500).collect();
+            let i32_bytes: Vec<u8> = i32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut scratch = InScratch::default();
+            scratch.i32s = vec![-100, -17, 0, 17, 42, 100, 250, 499];
+            for op in [
+                CompareOp::Eq(17),
+                CompareOp::NotEq(17),
+                CompareOp::Lt(0),
+                CompareOp::LtEq(0),
+                CompareOp::Gt(100),
+                CompareOp::GtEq(100),
+                CompareOp::Between {
+                    low: -50,
+                    high: 150,
+                },
+                CompareOp::In,
+            ] {
+                let mut simd_words = vec![0_u64; word_count];
+                let mut scalar_words = vec![0_u64; word_count];
+                let simd_n = eval_fixed_kind_to_words(
+                    FixedCompare::SignedInt32(op),
+                    &i32_bytes,
+                    count,
+                    &scratch,
+                    &mut simd_words,
+                );
+                let scalar_n = eval_ord_chunks::<4, _>(
+                    &i32_bytes,
+                    count,
+                    op,
+                    &scratch.i32s,
+                    i32::from_le_bytes,
+                    &mut scalar_words,
+                );
+                assert_eq!(simd_n, scalar_n, "i32 count={count} op={op:?}");
+                assert_eq!(simd_words, scalar_words, "i32 count={count} op={op:?}");
+            }
+
+            // f64 with NaN, -0.0, +0.0, infinities.
+            let f64_vals: Vec<f64> = (0..count as usize)
+                .map(|i| match i % 7 {
+                    0 => f64::NAN,
+                    1 => -0.0,
+                    2 => 0.0,
+                    3 => f64::NEG_INFINITY,
+                    4 => f64::INFINITY,
+                    _ => (i as f64) * 0.5 - 20.0,
+                })
+                .collect();
+            let f64_bytes: Vec<u8> = f64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            scratch.f64s = vec![f64::NEG_INFINITY, -10.0, 0.0, 5.5, f64::INFINITY];
+            for op in [
+                CompareOp::Eq(0.0),
+                CompareOp::NotEq(0.0),
+                CompareOp::Lt(0.0),
+                CompareOp::LtEq(0.0),
+                CompareOp::Gt(0.0),
+                CompareOp::GtEq(0.0),
+                CompareOp::Between {
+                    low: -10.0,
+                    high: 10.0,
+                },
+                CompareOp::In,
+            ] {
+                let mut simd_words = vec![0_u64; word_count];
+                let mut scalar_words = vec![0_u64; word_count];
+                let simd_n = eval_fixed_kind_to_words(
+                    FixedCompare::Double(op),
+                    &f64_bytes,
+                    count,
+                    &scratch,
+                    &mut simd_words,
+                );
+                let scalar_n = eval_fixed_chunks::<8, _>(
+                    &f64_bytes,
+                    count,
+                    op,
+                    &scratch.f64s,
+                    f64::from_le_bytes,
+                    f64::is_nan,
+                    normalize_f64,
+                    f64::total_cmp,
+                    &mut scalar_words,
+                );
+                assert_eq!(simd_n, scalar_n, "f64 count={count} op={op:?}");
+                assert_eq!(simd_words, scalar_words, "f64 count={count} op={op:?}");
+            }
+        }
+    }
 }
