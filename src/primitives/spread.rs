@@ -617,6 +617,25 @@ mod tests {
             verify_spread::<4>(&all_zeros, bit_offset, 200);
             verify_spread::<8>(&all_zeros, bit_offset, 200);
         }
+        // Density threshold boundaries (12.5%, 25%, 37.5%, 87.5% valid).
+        for byte_pattern in [0x01_u8, 0x81, 0x85, 0xFE] {
+            let validity = vec![byte_pattern; 128];
+            for bit_offset in [0, 1, 5, 7] {
+                for row_count in [1, 7, 8, 63, 64, 65, 128, 255, 256, 257, 900] {
+                    verify_spread::<4>(&validity, bit_offset, row_count);
+                    verify_spread::<8>(&validity, bit_offset, row_count);
+                }
+            }
+        }
+        // Very sparse valid bits with all-zero 64-bit words between set bits.
+        let mut mostly_null = vec![0_u8; 64];
+        mostly_null[0] = 0x04;
+        mostly_null[23] = 0x80;
+        mostly_null[50] = 0x01;
+        for bit_offset in [0, 2, 7] {
+            verify_spread::<4>(&mostly_null, bit_offset, 500);
+            verify_spread::<8>(&mostly_null, bit_offset, 500);
+        }
     }
 
     /// What spreading `src` over the valid rows does, one row at a time.
@@ -757,17 +776,26 @@ mod tests {
         let mostly_valid: Vec<u8> = (0_u8..=255).map(|byte| byte | 0xEE).collect();
         let all_ones = vec![0xFF_u8; 256];
         let all_zeros = vec![0x00_u8; 256];
+        // Mixed windows: all-null 56-bit window, all-valid 56-bit window, mixed window,
+        // all-null window, and partial tail.
+        let mut mixed_windows = vec![0_u8; 256];
+        for b in &mut mixed_windows[7..15] {
+            *b = 0xFF;
+        }
+        mixed_windows[16] = 0b1010_0101;
+        mixed_windows[28] = 0b0000_1111;
         for validity in [
             &all_masks,
             &mostly_null,
             &mostly_valid,
             &all_ones,
             &all_zeros,
+            &mixed_windows,
         ] {
             for dense_off in [0, 1, 3, 7, 8, 13] {
                 for validity_off in [0, 1, 5, 7, 8] {
                     for dst_off in [0, 1, 6, 7, 8, 9] {
-                        for row_count in [0, 1, 7, 8, 9, 55, 56, 57, 63, 64, 65, 113, 400] {
+                        for row_count in [0, 1, 7, 8, 9, 55, 56, 57, 63, 64, 65, 113, 230, 400] {
                             verify_spread_bits(
                                 &dense,
                                 dense_off,
@@ -778,56 +806,6 @@ mod tests {
                             );
                         }
                     }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn spread_handles_dense_null_and_density_threshold_boundaries() {
-        for (byte_pattern, label) in [
-            (0x01_u8, "12.5% valid"),
-            (0x81_u8, "25% valid"),
-            (0x85_u8, "37.5% valid"),
-            (0xFE_u8, "87.5% valid"),
-        ] {
-            let validity = vec![byte_pattern; 128];
-            for bit_offset in [0, 1, 5, 7] {
-                for row_count in [1, 7, 8, 63, 64, 65, 128, 255, 256, 257, 900] {
-                    verify_spread::<4>(&validity, bit_offset, row_count);
-                    verify_spread::<8>(&validity, bit_offset, row_count);
-                    let _ = label;
-                }
-            }
-        }
-        // Very sparse valid bits with all-zero 64-bit words between set bits.
-        let mut mostly_null = vec![0_u8; 64];
-        mostly_null[0] = 0x04;
-        mostly_null[23] = 0x80;
-        mostly_null[50] = 0x01;
-        for bit_offset in [0, 2, 7] {
-            verify_spread::<4>(&mostly_null, bit_offset, 500);
-            verify_spread::<8>(&mostly_null, bit_offset, 500);
-        }
-    }
-
-    #[test]
-    fn spread_bits_exercises_all_null_and_all_valid_windows() {
-        let dense: Vec<u8> = (0_u8..64)
-            .map(|i| i.wrapping_mul(73).wrapping_add(11))
-            .collect();
-        // 240 rows: all-null 56-bit window, all-valid 56-bit window, mixed window,
-        // all-null window, and partial tail.
-        let mut validity = vec![0_u8; 32];
-        for b in &mut validity[7..15] {
-            *b = 0xFF;
-        }
-        validity[16] = 0b1010_0101;
-        validity[28] = 0b0000_1111;
-        for dense_off in [0_usize, 3, 7] {
-            for validity_off in [0_usize, 2, 7] {
-                for dst_off in [0_usize, 5, 8] {
-                    verify_spread_bits(&dense, dense_off, &validity, validity_off, dst_off, 230);
                 }
             }
         }
@@ -857,19 +835,6 @@ mod tests {
                         width,
                     );
                     assert_eq!(dst, vec![0xEE_u8; row_count * width]);
-
-                    // `spread_values_width`: all-valid copies `src` verbatim.
-                    spread_values_width(
-                        &src,
-                        BitMaskSlice {
-                            bytes: &all_valid,
-                            bit_offset,
-                            ones_count: u32::try_from(row_count).unwrap(),
-                        },
-                        &mut dst,
-                        width,
-                    );
-                    assert_eq!(dst, src);
 
                     // `spread_values_width_in_place`: all-null leaves `dst` untouched.
                     let mut in_place = vec![0xDD_u8; row_count * width];

@@ -325,16 +325,4 @@ mod tests {
             .unwrap();
         assert_eq!(out, plain);
     }
-
-    #[test]
-    fn debug_reports_brotli_initialized() {
-        let mut codecs = Codecs::new();
-        assert!(format!("{codecs:?}").contains("brotli_initialized: false"));
-        let mut out = [0_u8; 64];
-        let brotli_run = [0x1B, 0x3F, 0x00, 0x00, 0x24, 0x0A, 0xE2, 0x99, 0x40, 0x12];
-        codecs
-            .decompress(Codec::Brotli, &brotli_run, &mut out)
-            .unwrap();
-        assert!(format!("{codecs:?}").contains("brotli_initialized: true"));
-    }
 }

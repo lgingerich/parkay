@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn decoding_matches_a_value_by_value_reference_at_every_alignment() {
-        for width in (1..=33).chain([4, 8]) {
+        for width in 1..=33 {
             for value_count in [0, 1, 7, 64, 65, 200] {
                 for start in [0, 1, 3, 63, 64, value_count / 2, value_count] {
                     if start > value_count {
@@ -270,20 +270,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn decoding_nothing_from_no_streams_writes_nothing() {
-        for width in [1, 2, 4, 8, 16] {
-            check(width, 0, 0, 0);
-        }
-        let mut dst = [];
-        let validity = BitMaskSlice {
-            bytes: &[],
-            bit_offset: 0,
-            ones_count: 0,
-        };
-        spread_byte_stream_split_width(&[], 3, 0, validity, &mut dst);
     }
 
     fn check_spread(
@@ -321,6 +307,14 @@ mod tests {
 
     #[test]
     fn spreading_matches_a_row_by_row_reference() {
+        let mut empty_dst = [];
+        let empty_validity = BitMaskSlice {
+            bytes: &[],
+            bit_offset: 0,
+            ones_count: 0,
+        };
+        spread_byte_stream_split_width(&[], 3, 0, empty_validity, &mut empty_dst);
+
         let all_masks: Vec<u8> = (0_u8..=255).collect();
         let all_ones = vec![0xFF_u8; 40];
         let all_zeros = vec![0x00_u8; 40];

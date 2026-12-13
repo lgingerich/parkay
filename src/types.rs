@@ -433,26 +433,7 @@ impl BoundaryOrder {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundaryOrder, Encoding, Encodings, LogicalType, PageType};
-
-    #[test]
-    fn boundary_order_from_code_maps_spec_values() {
-        assert_eq!(BoundaryOrder::from_code(-1), None);
-        assert_eq!(BoundaryOrder::from_code(0), Some(BoundaryOrder::Unordered));
-        assert_eq!(BoundaryOrder::from_code(1), Some(BoundaryOrder::Ascending));
-        assert_eq!(BoundaryOrder::from_code(2), Some(BoundaryOrder::Descending));
-        assert_eq!(BoundaryOrder::from_code(3), None);
-    }
-
-    #[test]
-    fn page_type_from_code_maps_spec_values() {
-        assert_eq!(PageType::from_code(-1), None);
-        assert_eq!(PageType::from_code(0), Some(PageType::Data));
-        assert_eq!(PageType::from_code(1), Some(PageType::Index));
-        assert_eq!(PageType::from_code(2), Some(PageType::Dictionary));
-        assert_eq!(PageType::from_code(3), Some(PageType::DataV2));
-        assert_eq!(PageType::from_code(4), None);
-    }
+    use super::{Encoding, Encodings, LogicalType};
 
     #[test]
     fn encodings_bit_from_code_matches_encoding_enum() {

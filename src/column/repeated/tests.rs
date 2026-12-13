@@ -843,54 +843,6 @@ proptest! {
     }
 }
 
-#[test]
-fn append_offsets_one_to_one_ramp_and_general_path() {
-    // 1-to-1 ramp (`parents == children`) with non-zero starting slot and child counts.
-    let masks = OffsetMasks {
-        parents: 0x00FF_00AA_5555_0F0F,
-        children: 0x00FF_00AA_5555_0F0F,
-    };
-    let parent_count = masks.parents.count_ones();
-    let start_slot = 3_u32;
-    let base_child = 100_u32;
-    let mut offsets = vec![0xCC_u8; (start_slot as usize + parent_count as usize + 1) * 4];
-    let updated = append_offsets(
-        &mut offsets,
-        AncestorState {
-            slot_count: start_slot,
-            null_count: 0,
-            child_count: base_child,
-        },
-        masks,
-    );
-    assert_eq!(updated.slot_count, start_slot + parent_count);
-    assert_eq!(updated.child_count, base_child + parent_count);
-    let written = read_offsets(&offsets[start_slot as usize * 4..updated.slot_count as usize * 4]);
-    let expected: Vec<u32> = (0..parent_count).map(|i| base_child + i).collect();
-    assert_eq!(written, expected);
-
-    // General path: mixed empty, single, and multi-element lists with non-zero start.
-    let general_masks = OffsetMasks {
-        parents: 0b1010_0101,
-        children: 0b1111_0011,
-    };
-    let mut general_offsets = vec![0xDD_u8; (2 + 4 + 1) * 4];
-    let updated_general = append_offsets(
-        &mut general_offsets,
-        AncestorState {
-            slot_count: 2,
-            null_count: 0,
-            child_count: 10,
-        },
-        general_masks,
-    );
-    assert_eq!(updated_general.slot_count, 6);
-    assert_eq!(updated_general.child_count, 16);
-    // Parents at bits 0, 2, 5, 7; children at bits 0, 1, 4, 5, 6, 7 ->
-    // children before each parent: 0, 2, 3, 5.
-    assert_eq!(read_offsets(&general_offsets[8..24]), vec![10, 12, 13, 15]);
-}
-
 /// Reference oracle for [`append_offsets`] on a single 64-entry block.
 fn reference_offsets_for_block(masks: OffsetMasks, base: u32) -> Vec<u32> {
     let mut out = Vec::new();
@@ -909,6 +861,24 @@ fn reference_offsets_for_block(masks: OffsetMasks, base: u32) -> Vec<u32> {
 #[test]
 fn append_offsets_dense_and_mixed_split_half_cases() {
     let cases = [
+        // 1-to-1 ramp (`parents == children`) with non-zero starting slot and child counts.
+        (
+            OffsetMasks {
+                parents: 0x00FF_00AA_5555_0F0F,
+                children: 0x00FF_00AA_5555_0F0F,
+            },
+            3_u32,
+            100_u32,
+        ),
+        // General path: mixed empty, single, and multi-element lists with non-zero start.
+        (
+            OffsetMasks {
+                parents: 0b1010_0101,
+                children: 0b1111_0011,
+            },
+            2,
+            10,
+        ),
         // All-children-before-parents: dense children across both halves, unbalanced parent counts.
         (
             OffsetMasks {

@@ -433,6 +433,16 @@ mod tests {
             assert_eq!(got, expected, "bit_width={bit_width}");
             // No groups at all is a no-op at every width.
             unpack_groups_u32(&[], &mut [], bit_width);
+            // Full and truncated single groups.
+            assert_eq!(
+                unpack_group_padded::<u32>(&packed[..usize::from(bit_width)], bit_width),
+                expected[..8]
+            );
+            if bit_width > 0 {
+                let needed = (3 * usize::from(bit_width)).div_ceil(8);
+                let partial = unpack_group_padded::<u32>(&packed[..needed], bit_width);
+                assert_eq!(&partial[..3], &expected[..3], "u32 partial bw={bit_width}");
+            }
         }
     }
 
@@ -458,57 +468,15 @@ mod tests {
             unpack_groups_u64(&packed, &mut got, bit_width);
             assert_eq!(got, expected, "bit_width={bit_width}");
             unpack_groups_u64(&[], &mut [], bit_width);
-        }
-    }
-
-    #[test]
-    fn unpack_group_padded_handles_full_and_truncated_groups() {
-        for bit_width in [0_u8, 1, 3, 8, 13, 32] {
-            let max = if bit_width == 0 {
-                0
-            } else {
-                u32::MAX >> (32 - bit_width)
-            };
-            let values = [
-                1 & max,
-                max,
-                0,
-                5 & max,
-                max >> 1,
-                3 & max,
-                max.wrapping_sub(1) & max,
-                7 & max,
-            ];
-            let packed = pack_lsb_u32(&values, bit_width);
-            assert_eq!(unpack_group_padded::<u32>(&packed, bit_width), values);
+            // Full and truncated single groups.
+            assert_eq!(
+                unpack_group_padded::<u64>(&packed[..usize::from(bit_width)], bit_width),
+                expected[..8]
+            );
             if bit_width > 0 {
                 let needed = (3 * usize::from(bit_width)).div_ceil(8);
-                let got = unpack_group_padded::<u32>(&packed[..needed], bit_width);
-                assert_eq!(&got[..3], &values[..3], "u32 bit_width={bit_width}");
-            }
-        }
-        for bit_width in [0_u8, 1, 17, 33, 47, 64] {
-            let max = if bit_width == 0 {
-                0
-            } else {
-                u64::MAX >> (64 - bit_width)
-            };
-            let values = [
-                1 & max,
-                max,
-                0,
-                5 & max,
-                max >> 1,
-                3 & max,
-                max.wrapping_sub(1) & max,
-                7 & max,
-            ];
-            let packed = pack_lsb_u64(&values, bit_width);
-            assert_eq!(unpack_group_padded::<u64>(&packed, bit_width), values);
-            if bit_width > 0 {
-                let needed = (3 * usize::from(bit_width)).div_ceil(8);
-                let got = unpack_group_padded::<u64>(&packed[..needed], bit_width);
-                assert_eq!(&got[..3], &values[..3], "u64 bit_width={bit_width}");
+                let partial = unpack_group_padded::<u64>(&packed[..needed], bit_width);
+                assert_eq!(&partial[..3], &expected[..3], "u64 partial bw={bit_width}");
             }
         }
     }

@@ -1274,30 +1274,12 @@ mod tests {
 
     #[test]
     fn delta_byte_array_decimal_too_wide_does_not_truncate_size() {
+        use crate::encoding::delta_binary_packed::test_support::encode_i32_stream;
+
         // Construct a 1-value DELTA_BYTE_ARRAY section with prefix=1, suffix=i32::MAX
         // (total size = i32::MAX + 1 = 0x8000_0000), carried from a 1-byte `previous`.
-        fn delta_single(value: i32) -> Vec<u8> {
-            let mut out = Vec::new();
-            // block_size = 128 (0x80, 0x01), miniblocks = 4, value_count = 1
-            out.extend_from_slice(&[0x80, 0x01, 4, 1]);
-            // zigzag-encoded first_value as ULEB128
-            let mut zz = ((i64::from(value) << 1) ^ (i64::from(value) >> 63)).cast_unsigned();
-            loop {
-                let mut byte = (zz & 0x7F) as u8;
-                zz >>= 7;
-                if zz != 0 {
-                    byte |= 0x80;
-                }
-                out.push(byte);
-                if zz == 0 {
-                    break;
-                }
-            }
-            out
-        }
-
-        let mut section = delta_single(1);
-        section.extend_from_slice(&delta_single(i32::MAX));
+        let mut section = encode_i32_stream(&[1]);
+        section.extend_from_slice(&encode_i32_stream(&[i32::MAX]));
         let mut decoder = DeltaByteArrayDecoder::new(&section).unwrap();
         let mut previous = vec![0x01_u8];
         let mut dst = [0_u8; 16];

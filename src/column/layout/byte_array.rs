@@ -904,7 +904,7 @@ mod tests {
 
     use super::*;
     use crate::encoding::delta_binary_packed::test_support::{
-        encode_delta_byte_array, encode_delta_length_byte_array,
+        encode_delta_byte_array, encode_delta_length_byte_array, encode_i32_stream,
     };
     use crate::primitives::count_ones_bits;
 
@@ -1501,70 +1501,9 @@ mod tests {
 
     #[test]
     fn delta_byte_array_rejects_rebuilt_value_exceeding_i32_max() {
-        fn encode_delta_i32(values: &[i32]) -> Vec<u8> {
-            fn push_uleb128(out: &mut Vec<u8>, mut value: u64) {
-                loop {
-                    let mut byte = (value & 0x7F) as u8;
-                    value >>= 7;
-                    if value != 0 {
-                        byte |= 0x80;
-                    }
-                    out.push(byte);
-                    if value == 0 {
-                        break;
-                    }
-                }
-            }
-            fn push_zigzag(out: &mut Vec<u8>, value: i64) {
-                let zz = ((value << 1) ^ (value >> 63)).cast_unsigned();
-                push_uleb128(out, zz);
-            }
-
-            let mut out = Vec::new();
-            // block_size = 128, miniblocks = 4, value_count, first_value
-            push_uleb128(&mut out, 128);
-            push_uleb128(&mut out, 4);
-            push_uleb128(&mut out, values.len() as u64);
-            push_zigzag(&mut out, i64::from(values[0]));
-            if values.len() > 1 {
-                let deltas: Vec<i64> = values
-                    .windows(2)
-                    .map(|w| i64::from(w[1]) - i64::from(w[0]))
-                    .collect();
-                let min_delta = deltas.iter().copied().min().unwrap();
-                push_zigzag(&mut out, min_delta);
-                let adjusted: Vec<u64> = deltas
-                    .iter()
-                    .map(|&d| (d - min_delta).cast_unsigned())
-                    .collect();
-                let max_adj = adjusted.iter().copied().max().unwrap();
-                let bit_width = if max_adj == 0 {
-                    0_u8
-                } else {
-                    (64 - max_adj.leading_zeros()) as u8
-                };
-                // 4 miniblock bit widths
-                out.extend_from_slice(&[bit_width, 0, 0, 0]);
-                // Pack 32 values for miniblock 0 at `bit_width` bits each.
-                let total_bytes = (32 * usize::from(bit_width)) / 8;
-                let mut packed = vec![0_u8; total_bytes];
-                let mut bit_pos = 0_usize;
-                for &val in &adjusted {
-                    for b in 0..usize::from(bit_width) {
-                        if (val >> b) & 1 != 0 {
-                            packed[bit_pos / 8] |= 1 << (bit_pos % 8);
-                        }
-                        bit_pos += 1;
-                    }
-                }
-                out.extend_from_slice(&packed);
-            }
-            out
-        }
-
         // Case 1: first value in call (`rebuild_first_byte_array`) exceeds `i32::MAX`.
-        let mut section1 = encode_delta_i32(&[1]);
-        section1.extend_from_slice(&encode_delta_i32(&[i32::MAX]));
+        let mut section1 = encode_i32_stream(&[1]);
+        section1.extend_from_slice(&encode_i32_stream(&[i32::MAX]));
         let mut decoder1 = DeltaByteArrayDecoder::new(&section1).unwrap();
         let mut previous1 = vec![b'x'];
         let mut dst_offsets1 = [0_u8; 4];
@@ -1586,8 +1525,8 @@ mod tests {
         );
 
         // Case 2: second value in call (`rebuild_byte_arrays_checked`) exceeds `i32::MAX`.
-        let mut section2 = encode_delta_i32(&[0, 1]);
-        section2.extend_from_slice(&encode_delta_i32(&[1, i32::MAX]));
+        let mut section2 = encode_i32_stream(&[0, 1]);
+        section2.extend_from_slice(&encode_i32_stream(&[1, i32::MAX]));
         section2.push(b'a');
         let mut decoder2 = DeltaByteArrayDecoder::new(&section2).unwrap();
         let mut previous2 = Vec::new();
