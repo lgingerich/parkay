@@ -12,4 +12,5 @@
 
 mod dictionary;
 mod flat;
+mod nested;
 mod schema;

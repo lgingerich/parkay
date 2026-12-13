@@ -439,6 +439,18 @@ impl Chunk {
         self.repetition_level_max
     }
 
+    /// Whether the column's leaf slots can be null (`definition_level_max > D_R`), which
+    /// requires passing a validity bitmap via
+    /// [`ColumnOutput::with_validity`](super::ColumnOutput::with_validity).
+    ///
+    /// For a non-repeated column this is `definition_level_max > 0` (including required
+    /// leaves inside an optional struct). For a repeated column whose innermost element is
+    /// required (e.g. `list<required int32>`), this is `false`.
+    #[must_use]
+    pub const fn is_leaf_nullable(&self) -> bool {
+        self.definition_level_max > self.leaf_slot_definition_level
+    }
+
     /// Whether the footer's `encoding_stats` prove every data page in this chunk is
     /// dictionary-encoded.
     ///

@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, NullArray, RecordBatch};
+use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
 use parkay::Limits;
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, RowSelection};
@@ -13,11 +13,12 @@ use parkay::metadata::{
 };
 
 use crate::ArrowError;
+use crate::array::assemble::assemble_columns;
 use crate::array::dict::{
     LoadedDictionary, decode_dictionary_batch, decode_fallback_dictionary_batch, load_dictionary,
 };
-use crate::array::leaf::{BatchWindow, DecodedLeaf, decode_leaf_batch};
-use crate::schema::{ArrowSchemaPlan, DictionaryMode, FieldPlan};
+use crate::array::leaf::{BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
+use crate::schema::{ArrowSchemaPlan, DictionaryMode};
 use crate::unchecked;
 
 /// Supplies already-fetched Parquet column chunk bytes to a [`RowGroupDecoder`].
@@ -299,11 +300,14 @@ impl RowGroupDecoder {
                     batch_rows: step_rows,
                     selection: batch_selection,
                 };
+                let input = LeafInput {
+                    reader: &mut rt.reader,
+                    chunk: &rt.chunk,
+                    bytes,
+                };
                 let decoded = match &mut rt.dictionary {
                     LeafDictionary::Materialized => decode_leaf_batch(
-                        &mut rt.reader,
-                        &rt.chunk,
-                        bytes,
+                        input,
                         &mut self.codecs,
                         &self.parquet_schema,
                         leaf_plan,
@@ -314,17 +318,16 @@ impl RowGroupDecoder {
                             existing
                         } else {
                             let loaded_dict = load_dictionary(
-                                &mut rt.reader,
-                                &rt.chunk,
-                                bytes,
+                                input.reader,
+                                input.chunk,
+                                input.bytes,
                                 &mut self.codecs,
                                 leaf_plan,
                             )?;
                             loaded.insert(loaded_dict)
                         };
                         decode_dictionary_batch(
-                            &mut rt.reader,
-                            bytes,
+                            input,
                             &mut self.codecs,
                             &self.parquet_schema,
                             leaf_plan,
@@ -333,9 +336,7 @@ impl RowGroupDecoder {
                         )?
                     }
                     LeafDictionary::Fallback => decode_fallback_dictionary_batch(
-                        &mut rt.reader,
-                        &rt.chunk,
-                        bytes,
+                        input,
                         &mut self.codecs,
                         &self.parquet_schema,
                         leaf_plan,
@@ -348,7 +349,12 @@ impl RowGroupDecoder {
             self.rows_read += u64::from(step_rows);
             let output_rows =
                 batch_selection.map_or(step_rows as usize, |sel| sel.selected_count() as usize);
-            let columns = assemble_top_level(self.plan.fields(), &decoded_leaves, output_rows)?;
+            let columns = assemble_columns(
+                self.plan.fields(),
+                decoded_leaves,
+                self.plan.ancestor_count(),
+                output_rows,
+            )?;
             let batch = unchecked::record_batch(
                 Arc::clone(self.plan.arrow_schema()),
                 columns,
@@ -372,32 +378,4 @@ impl RowGroupDecoder {
         }
         Ok(())
     }
-}
-
-fn assemble_top_level(
-    fields: &[FieldPlan],
-    decoded_leaves: &[DecodedLeaf],
-    row_count: usize,
-) -> Result<Vec<ArrayRef>, ArrowError> {
-    let mut columns = Vec::with_capacity(fields.len());
-    for field_plan in fields {
-        let array = match field_plan {
-            FieldPlan::Leaf { leaf_id, .. } => Arc::clone(&decoded_leaves[*leaf_id].array),
-            FieldPlan::Null { leaf_id, .. } => {
-                if let Some(id) = leaf_id {
-                    Arc::clone(&decoded_leaves[*id].array)
-                } else {
-                    Arc::new(NullArray::new(row_count))
-                }
-            }
-            other => {
-                return Err(ArrowError::UnsupportedType {
-                    field: other.field().name().clone(),
-                    reason: "nested/repeated assembly arrives in Increment 3.5".to_owned(),
-                });
-            }
-        };
-        columns.push(array);
-    }
-    Ok(columns)
 }

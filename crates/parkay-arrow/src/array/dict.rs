@@ -19,7 +19,7 @@ use arrow_schema::DataType;
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, ValuesLayout};
 use parkay::metadata::Schema as ParquetSchema;
 
-use super::leaf::{BatchWindow, DecodedLeaf, LeafBuffers, decode_leaf_batch};
+use super::leaf::{BatchWindow, DecodedLeaf, LeafBuffers, LeafInput, decode_leaf_batch};
 use crate::ArrowError;
 use crate::schema::LeafPlan;
 use crate::unchecked;
@@ -49,7 +49,7 @@ pub(crate) fn load_dictionary(
         DataType::Dictionary(_, val) => val.as_ref(),
         other => other,
     };
-    let decoded = bufs.finish(value_type, plan.conversion, &[])?;
+    let decoded = bufs.finish(value_type, plan.conversion, false, &[])?;
     Ok(LoadedDictionary {
         values: decoded.array,
         code_size,
@@ -59,14 +59,18 @@ pub(crate) fn load_dictionary(
 /// Decodes one batch of narrow dictionary codes from `reader` and wraps them together
 /// with `dict.values` into an Arrow `DictionaryArray` matching `key_type`.
 pub(crate) fn decode_dictionary_batch(
-    reader: &mut ColumnReader,
-    bytes: ChunkBytes<'_>,
+    input: LeafInput<'_>,
     codecs: &mut Codecs,
     parquet_schema: &ParquetSchema,
     plan: &LeafPlan,
     dict: (&LoadedDictionary, &DataType),
     window: BatchWindow<'_>,
 ) -> Result<DecodedLeaf, ArrowError> {
+    let LeafInput {
+        reader,
+        chunk,
+        bytes,
+    } = input;
     let (dict, key_type) = dict;
     let code_layout = ValuesLayout::Fixed {
         value_size: dict.code_size,
@@ -74,10 +78,16 @@ pub(crate) fn decode_dictionary_batch(
     let initial_rows = window.selection.map_or(window.batch_rows as usize, |sel| {
         sel.selected_count() as usize
     });
-    let mut bufs = LeafBuffers::allocate(code_layout, plan.nullable, initial_rows, &plan.ancestors);
+    let mut bufs = LeafBuffers::allocate(
+        code_layout,
+        chunk.is_leaf_nullable(),
+        initial_rows,
+        &plan.ancestors,
+    );
     bufs.read_window(reader, bytes, codecs, parquet_schema, plan, window)?;
 
-    let (raw_codes, slot_count, row_count, nulls, ancestors) = bufs.into_raw_fixed(&plan.ancestors);
+    let (raw_codes, slot_count, row_count, nulls, ancestors) =
+        bufs.into_raw_fixed(plan.nullable, &plan.ancestors);
     let array = build_dictionary_from_codes(
         raw_codes,
         dict.code_size,
@@ -98,9 +108,7 @@ pub(crate) fn decode_dictionary_batch(
 /// dictionary-encodes the batch so it conforms to a schema requiring
 /// `DataType::Dictionary(key_type, value_type)`.
 pub(crate) fn decode_fallback_dictionary_batch(
-    reader: &mut ColumnReader,
-    chunk: &Chunk,
-    bytes: ChunkBytes<'_>,
+    input: LeafInput<'_>,
     codecs: &mut Codecs,
     parquet_schema: &ParquetSchema,
     plan: &LeafPlan,
@@ -110,8 +118,7 @@ pub(crate) fn decode_fallback_dictionary_batch(
         DataType::Dictionary(k, _) => k.as_ref(),
         _ => &DataType::Int32,
     };
-    let mut decoded =
-        decode_leaf_batch(reader, chunk, bytes, codecs, parquet_schema, plan, window)?;
+    let mut decoded = decode_leaf_batch(input, codecs, parquet_schema, plan, window)?;
     decoded.array = encode_array_as_dictionary(&decoded.array, key_type, plan.column_index)?;
     Ok(decoded)
 }

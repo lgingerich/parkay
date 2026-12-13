@@ -19,13 +19,6 @@ pub mod decoder;
 pub mod error;
 pub mod reader;
 pub mod schema;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nested and dictionary wrappers wired in Increments 3.4-3.5"
-    )
-)]
 pub(crate) mod unchecked;
 
 pub use decoder::{ChunkDataSource, RowGroupDecoder};

@@ -578,7 +578,6 @@ impl ArrowSchemaPlan {
         &self.leaves
     }
 
-    #[expect(dead_code, reason = "consumed by nested assembly in Increment 3.5")]
     pub(crate) const fn ancestor_count(&self) -> usize {
         self.ancestor_count
     }
