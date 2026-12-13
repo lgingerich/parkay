@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, NullArray, RecordBatch};
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use parkay::Limits;
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, RowSelection};
 use parkay::metadata::{
@@ -13,8 +13,11 @@ use parkay::metadata::{
 };
 
 use crate::ArrowError;
+use crate::array::dict::{
+    LoadedDictionary, decode_dictionary_batch, decode_fallback_dictionary_batch, load_dictionary,
+};
 use crate::array::leaf::{BatchWindow, DecodedLeaf, decode_leaf_batch};
-use crate::schema::{ArrowSchemaPlan, FieldPlan};
+use crate::schema::{ArrowSchemaPlan, DictionaryMode, FieldPlan};
 use crate::unchecked;
 
 /// Supplies already-fetched Parquet column chunk bytes to a [`RowGroupDecoder`].
@@ -43,12 +46,29 @@ impl ChunkDataSource for Vec<u8> {
     }
 }
 
+/// Per-leaf dictionary decoding state inside a [`RowGroupDecoder`].
+#[derive(Debug)]
+enum LeafDictionary {
+    /// Materialized flat values.
+    Materialized,
+    /// All pages in this chunk are dictionary-encoded: load once via `read_dictionary`,
+    /// then read narrow integer codes on each batch.
+    Preserved {
+        key_type: DataType,
+        loaded: Option<LoadedDictionary>,
+    },
+    /// Schema requires `Dictionary(key_type, V)` on a chunk whose Parquet pages fell back
+    /// from dictionary encoding: decode materialized values and dictionary-encode per batch.
+    Fallback,
+}
+
 /// Per-leaf runtime state inside a [`RowGroupDecoder`].
 #[derive(Debug)]
 struct LeafRuntime {
     column_index: u32,
     chunk: Chunk,
     reader: ColumnReader,
+    dictionary: LeafDictionary,
 }
 
 /// Sans-I/O decoder for one row group of a Parquet file.
@@ -130,12 +150,44 @@ impl RowGroupDecoder {
                 });
             };
             let chunk = Chunk::new(col_node, location)?;
+            let (read_options, dictionary) = match &leaf_plan.dictionary_mode {
+                DictionaryMode::SchemaDictionary(key_type) => {
+                    if chunk.is_dictionary_encoded() {
+                        (
+                            leaf_plan.read_options.with_dictionary_codes(true),
+                            LeafDictionary::Preserved {
+                                key_type: key_type.clone(),
+                                loaded: None,
+                            },
+                        )
+                    } else {
+                        (leaf_plan.read_options, LeafDictionary::Fallback)
+                    }
+                }
+                DictionaryMode::PreserveIfEncoded => {
+                    if chunk.is_dictionary_encoded() {
+                        (
+                            leaf_plan.read_options.with_dictionary_codes(true),
+                            LeafDictionary::Preserved {
+                                key_type: DataType::Int32,
+                                loaded: None,
+                            },
+                        )
+                    } else {
+                        (leaf_plan.read_options, LeafDictionary::Materialized)
+                    }
+                }
+                DictionaryMode::Materialize => {
+                    (leaf_plan.read_options, LeafDictionary::Materialized)
+                }
+            };
             let mut reader = ColumnReader::new();
-            reader.begin(&chunk, limits, leaf_plan.read_options);
+            reader.begin(&chunk, limits, read_options);
             leaves.push(LeafRuntime {
                 column_index: leaf_plan.column_index,
                 chunk,
                 reader,
+                dictionary,
             });
         }
 
@@ -243,18 +295,53 @@ impl RowGroupDecoder {
                         end: range.end,
                     });
                 };
-                let decoded = decode_leaf_batch(
-                    &mut rt.reader,
-                    &rt.chunk,
-                    bytes,
-                    &mut self.codecs,
-                    &self.parquet_schema,
-                    leaf_plan,
-                    BatchWindow {
-                        batch_rows: step_rows,
-                        selection: batch_selection,
-                    },
-                )?;
+                let window = BatchWindow {
+                    batch_rows: step_rows,
+                    selection: batch_selection,
+                };
+                let decoded = match &mut rt.dictionary {
+                    LeafDictionary::Materialized => decode_leaf_batch(
+                        &mut rt.reader,
+                        &rt.chunk,
+                        bytes,
+                        &mut self.codecs,
+                        &self.parquet_schema,
+                        leaf_plan,
+                        window,
+                    )?,
+                    LeafDictionary::Preserved { key_type, loaded } => {
+                        let dict = if let Some(existing) = loaded {
+                            existing
+                        } else {
+                            let loaded_dict = load_dictionary(
+                                &mut rt.reader,
+                                &rt.chunk,
+                                bytes,
+                                &mut self.codecs,
+                                leaf_plan,
+                            )?;
+                            loaded.insert(loaded_dict)
+                        };
+                        decode_dictionary_batch(
+                            &mut rt.reader,
+                            bytes,
+                            &mut self.codecs,
+                            &self.parquet_schema,
+                            leaf_plan,
+                            (dict, key_type),
+                            window,
+                        )?
+                    }
+                    LeafDictionary::Fallback => decode_fallback_dictionary_batch(
+                        &mut rt.reader,
+                        &rt.chunk,
+                        bytes,
+                        &mut self.codecs,
+                        &self.parquet_schema,
+                        leaf_plan,
+                        window,
+                    )?,
+                };
                 decoded_leaves.push(decoded);
             }
 

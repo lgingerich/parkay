@@ -9,8 +9,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef, TimeUnit};
-use parkay::column::{BinaryLayout, ReadOptions};
-use parkay::metadata::{Metadata, Schema as ParquetSchema};
+use parkay::column::{BinaryLayout, Chunk, ReadOptions};
+use parkay::metadata::{
+    ChunkFacts, ChunkSlot, Columns, Metadata, Request, Schema as ParquetSchema,
+};
 
 use self::ipc::decode_arrow_schema;
 use self::merge::{PlanCompiler, attach_ancestor_to_first_leaf};
@@ -334,7 +336,83 @@ impl ArrowSchemaPlan {
         } else {
             None
         };
-        Self::from_parts(parquet_schema, embedded, options)
+        let mut plan = Self::from_parts(parquet_schema, embedded, options)?;
+        if options.dictionary_policy() == DictionaryPolicy::Preserve {
+            plan.promote_all_dictionary_columns(metadata, parquet_schema)?;
+        }
+        Ok(plan)
+    }
+
+    fn promote_all_dictionary_columns(
+        &mut self,
+        metadata: &Metadata,
+        parquet_schema: &ParquetSchema,
+    ) -> Result<(), ArrowError> {
+        let rg_count = metadata.row_group_count();
+        let col_count = parquet_schema.column_count();
+        if rg_count == 0 || col_count == 0 {
+            return Ok(());
+        }
+        let mut facts = ChunkFacts::new();
+        let request = Request::new(Columns::All, 0..rg_count)
+            .with_location()
+            .with_data_page_encodings();
+        metadata.extract(&request, &mut facts)?;
+
+        let mut all_dict = vec![true; col_count as usize];
+        for col in 0..col_count {
+            let Some(node) = parquet_schema.column(col) else {
+                all_dict[col as usize] = false;
+                continue;
+            };
+            for rg in 0..rg_count {
+                let slot = ChunkSlot {
+                    row_group: rg,
+                    column: col,
+                };
+                let is_dict = facts
+                    .location(slot)
+                    .and_then(|loc| Chunk::new(node, loc).ok())
+                    .is_some_and(|chunk| chunk.is_dictionary_encoded());
+                if !is_dict {
+                    all_dict[col as usize] = false;
+                    break;
+                }
+            }
+        }
+
+        let mut changed = false;
+        for leaf in &mut self.leaves {
+            if leaf.dictionary_mode == DictionaryMode::PreserveIfEncoded {
+                if all_dict[leaf.column_index as usize]
+                    && !matches!(
+                        leaf.data_type,
+                        DataType::Boolean | DataType::Null | DataType::Dictionary(_, _)
+                    )
+                {
+                    let dict_dt = DataType::Dictionary(
+                        Box::new(DataType::Int32),
+                        Box::new(leaf.data_type.clone()),
+                    );
+                    leaf.data_type = dict_dt;
+                    leaf.dictionary_mode = DictionaryMode::SchemaDictionary(DataType::Int32);
+                    changed = true;
+                } else {
+                    leaf.dictionary_mode = DictionaryMode::Materialize;
+                }
+            }
+        }
+        if changed {
+            for plan in &mut self.fields {
+                sync_field_types_from_leaves(plan, &self.leaves);
+            }
+            let new_fields: Fields = self.fields.iter().map(|p| Arc::clone(p.field())).collect();
+            self.arrow_schema = Arc::new(ArrowSchema::new_with_metadata(
+                new_fields,
+                self.arrow_schema.metadata().clone(),
+            ));
+        }
+        Ok(())
     }
 
     /// Resolves the Arrow schema and read plan from `parquet_schema` alone (ignoring any
@@ -511,6 +589,64 @@ fn with_data_type(field: &Field, data_type: DataType) -> FieldRef {
         Field::new(field.name(), data_type, field.is_nullable())
             .with_metadata(field.metadata().clone()),
     )
+}
+
+fn sync_field_types_from_leaves(plan: &mut FieldPlan, leaves: &[LeafPlan]) {
+    match plan {
+        FieldPlan::Leaf { field, leaf_id } => {
+            let dt = &leaves[*leaf_id].data_type;
+            if field.data_type() != dt {
+                *field = with_data_type(field, dt.clone());
+            }
+        }
+        FieldPlan::Null { .. } => {}
+        FieldPlan::Struct {
+            field, children, ..
+        } => {
+            for child in children.iter_mut() {
+                sync_field_types_from_leaves(child, leaves);
+            }
+            let sub: Fields = children.iter().map(|c| Arc::clone(c.field())).collect();
+            *field = with_data_type(field, DataType::Struct(sub));
+        }
+        FieldPlan::List {
+            field,
+            item,
+            large,
+            view,
+            ..
+        } => {
+            sync_field_types_from_leaves(item, leaves);
+            let dt = match (*large, *view) {
+                (false, false) => DataType::List(Arc::clone(item.field())),
+                (true, false) => DataType::LargeList(Arc::clone(item.field())),
+                (false, true) => DataType::ListView(Arc::clone(item.field())),
+                (true, true) => DataType::LargeListView(Arc::clone(item.field())),
+            };
+            *field = with_data_type(field, dt);
+        }
+        FieldPlan::FixedSizeList {
+            field, item, size, ..
+        } => {
+            sync_field_types_from_leaves(item, leaves);
+            let dt = DataType::FixedSizeList(Arc::clone(item.field()), *size);
+            *field = with_data_type(field, dt);
+        }
+        FieldPlan::Map {
+            field,
+            entries_field,
+            key,
+            value,
+            ordered,
+            ..
+        } => {
+            sync_field_types_from_leaves(key, leaves);
+            sync_field_types_from_leaves(value, leaves);
+            let entry_sub = Fields::from(vec![Arc::clone(key.field()), Arc::clone(value.field())]);
+            *entries_field = with_data_type(entries_field, DataType::Struct(entry_sub));
+            *field = with_data_type(field, DataType::Map(Arc::clone(entries_field), *ordered));
+        }
+    }
 }
 
 fn prune_plan_by_leaves(

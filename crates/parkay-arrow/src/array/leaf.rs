@@ -133,6 +133,160 @@ impl LeafBuffers {
         }
     }
 
+    /// Drives `reader.read_dictionary` until all dictionary entries are decoded, growing
+    /// buffers (or freezing `View` data buffers) on [`Stopped::OutputFull`].
+    pub(crate) fn read_dictionary(
+        &mut self,
+        reader: &mut ColumnReader,
+        bytes: ChunkBytes<'_>,
+        codecs: &mut Codecs,
+        column_index: u32,
+    ) -> Result<(), ArrowError> {
+        loop {
+            let mut output = ColumnOutput::new(self.values.as_slice_mut())
+                .with_view_buffer_index(self.view_buffer_index)
+                .with_state(self.state);
+            if let Some(ref mut offsets) = self.offsets {
+                output = match self.layout {
+                    ValuesLayout::View => output.with_views(offsets.as_slice_mut()),
+                    _ => output.with_offsets(offsets.as_slice_mut()),
+                };
+            }
+            let progress = reader.read_dictionary(bytes, codecs, &mut output)?;
+            self.state = output.state();
+
+            match progress.stopped() {
+                Stopped::Done | Stopped::ChunkEnd => break,
+                Stopped::OutputFull { buffer, needed } => self.grow(buffer, needed),
+                Stopped::MissingBytes { start, end } => {
+                    return Err(ArrowError::MissingBytes {
+                        column: column_index,
+                        start,
+                        end,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drives `reader.read` (or `reader.read_selected`) until `window` completes or the
+    /// chunk ends, growing buffers on [`Stopped::OutputFull`].
+    pub(crate) fn read_window(
+        &mut self,
+        reader: &mut ColumnReader,
+        bytes: ChunkBytes<'_>,
+        codecs: &mut Codecs,
+        parquet_schema: &ParquetSchema,
+        plan: &LeafPlan,
+        window: BatchWindow<'_>,
+    ) -> Result<(), ArrowError> {
+        let mut selection_offset = 0_u32;
+        loop {
+            let mut ancestor_outputs: Vec<AncestorOutput<'_>> = plan
+                .ancestors
+                .iter()
+                .zip(self.ancestor_bufs.iter_mut())
+                .zip(self.ancestor_states.iter())
+                .map(|((anc_plan, buf), &anc_state)| {
+                    let Some(node) = parquet_schema.node(anc_plan.node_index) else {
+                        panic!("ancestor node index {} out of bounds", anc_plan.node_index);
+                    };
+                    let slice = buf.as_slice_mut();
+                    let out = match anc_plan.kind {
+                        AncestorPlanKind::Validity => AncestorOutput::validity(node, slice),
+                        AncestorPlanKind::Offsets32 => AncestorOutput::offsets(node, slice),
+                        AncestorPlanKind::Offsets64 => AncestorOutput::large_offsets(node, slice),
+                    };
+                    out.with_state(anc_state)
+                })
+                .collect();
+
+            let mut output = ColumnOutput::new(self.values.as_slice_mut())
+                .with_ancestors(&mut ancestor_outputs)
+                .with_view_buffer_index(self.view_buffer_index)
+                .with_state(self.state);
+            if let Some(ref mut offsets) = self.offsets {
+                output = match self.layout {
+                    ValuesLayout::View => output.with_views(offsets.as_slice_mut()),
+                    _ => output.with_offsets(offsets.as_slice_mut()),
+                };
+            }
+            if let Some(ref mut validity) = self.validity {
+                output = output.with_validity(validity.as_slice_mut());
+            }
+
+            let stopped = if let Some(sel) = window.selection {
+                let Some(rem) = sel.slice(selection_offset, sel.row_count() - selection_offset)
+                else {
+                    break;
+                };
+                if rem.is_empty() {
+                    Stopped::Done
+                } else {
+                    let progress = reader.read_selected(bytes, codecs, rem, &mut output)?;
+                    selection_offset += progress.rows_consumed();
+                    progress.stopped().unwrap_or(Stopped::Done)
+                }
+            } else {
+                let remaining = window.batch_rows.saturating_sub(self.state.row_count());
+                if remaining == 0 {
+                    Stopped::Done
+                } else {
+                    let progress = reader.read(bytes, codecs, &mut output, remaining)?;
+                    progress.stopped()
+                }
+            };
+
+            self.state = output.state();
+            for (saved, out) in self.ancestor_states.iter_mut().zip(ancestor_outputs) {
+                *saved = out.state();
+            }
+
+            match stopped {
+                Stopped::Done | Stopped::ChunkEnd => break,
+                Stopped::OutputFull { buffer, needed } => self.grow(buffer, needed),
+                Stopped::MissingBytes { start, end } => {
+                    return Err(ArrowError::MissingBytes {
+                        column: plan.column_index,
+                        start,
+                        end,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Consumes `self` (for a fixed-width layout such as dictionary codes) and returns
+    /// `(raw_values_buf, slot_count, row_count, nulls, decoded_ancestors)`.
+    pub(crate) fn into_raw_fixed(
+        mut self,
+        ancestor_plans: &[AncestorPlan],
+    ) -> (
+        MutableBuffer,
+        usize,
+        usize,
+        Option<NullBuffer>,
+        Vec<(usize, DecodedAncestor)>,
+    ) {
+        let slot_count = self.state.slot_count() as usize;
+        let row_count = self.state.row_count() as usize;
+        let null_count = self.state.null_count() as usize;
+        let value_size = match self.layout {
+            ValuesLayout::Fixed { value_size } => value_size as usize,
+            _ => 1,
+        };
+        self.values.truncate(slot_count * value_size);
+        let nulls = self.validity.and_then(|mut buf| {
+            buf.truncate(slot_count.div_ceil(8));
+            unchecked::null_buffer(Buffer::from(buf), slot_count, null_count)
+        });
+        let ancestors =
+            finalize_ancestors(ancestor_plans, self.ancestor_bufs, self.ancestor_states);
+        (self.values, slot_count, row_count, nulls, ancestors)
+    }
+
     /// Grows (or freezes, for `BinaryLayout::View` data buffers) the buffer that hit
     /// [`Stopped::OutputFull`].
     pub(crate) fn grow(&mut self, buffer: OutputBuffer, needed: u32) {
@@ -251,29 +405,8 @@ impl LeafBuffers {
             }
         };
 
-        let ancestors = ancestor_plans
-            .iter()
-            .zip(self.ancestor_bufs)
-            .zip(self.ancestor_states)
-            .map(|((plan, mut buf), state)| {
-                let slots = state.slot_count() as usize;
-                let byte_len = match plan.kind {
-                    AncestorPlanKind::Validity => slots.div_ceil(8),
-                    AncestorPlanKind::Offsets32 => (slots + 1) * 4,
-                    AncestorPlanKind::Offsets64 => (slots + 1) * 8,
-                };
-                buf.truncate(byte_len);
-                (
-                    plan.ancestor_id,
-                    DecodedAncestor {
-                        buffer: Buffer::from(buf),
-                        slot_count: slots,
-                        null_count: state.null_count() as usize,
-                        kind: plan.kind,
-                    },
-                )
-            })
-            .collect();
+        let ancestors =
+            finalize_ancestors(ancestor_plans, self.ancestor_bufs, self.ancestor_states);
 
         Ok(DecodedLeaf {
             array,
@@ -281,6 +414,36 @@ impl LeafBuffers {
             ancestors,
         })
     }
+}
+
+fn finalize_ancestors(
+    ancestor_plans: &[AncestorPlan],
+    ancestor_bufs: Vec<MutableBuffer>,
+    ancestor_states: Vec<AncestorState>,
+) -> Vec<(usize, DecodedAncestor)> {
+    ancestor_plans
+        .iter()
+        .zip(ancestor_bufs)
+        .zip(ancestor_states)
+        .map(|((plan, mut buf), state)| {
+            let slots = state.slot_count() as usize;
+            let byte_len = match plan.kind {
+                AncestorPlanKind::Validity => slots.div_ceil(8),
+                AncestorPlanKind::Offsets32 => (slots + 1) * 4,
+                AncestorPlanKind::Offsets64 => (slots + 1) * 8,
+            };
+            buf.truncate(byte_len);
+            (
+                plan.ancestor_id,
+                DecodedAncestor {
+                    buffer: Buffer::from(buf),
+                    slot_count: slots,
+                    null_count: state.null_count() as usize,
+                    kind: plan.kind,
+                },
+            )
+        })
+        .collect()
 }
 
 fn grown_capacity(current: usize, extra: usize) -> usize {
@@ -329,80 +492,7 @@ pub(crate) fn decode_leaf_batch(
 
     let initial_rows = selection.map_or(batch_rows as usize, |sel| sel.selected_count() as usize);
     let mut bufs = LeafBuffers::allocate(layout, plan.nullable, initial_rows, &plan.ancestors);
-    let mut selection_offset = 0_u32;
-
-    loop {
-        let mut ancestor_outputs: Vec<AncestorOutput<'_>> = plan
-            .ancestors
-            .iter()
-            .zip(bufs.ancestor_bufs.iter_mut())
-            .zip(bufs.ancestor_states.iter())
-            .map(|((anc_plan, buf), &anc_state)| {
-                let Some(node) = parquet_schema.node(anc_plan.node_index) else {
-                    panic!("ancestor node index {} out of bounds", anc_plan.node_index);
-                };
-                let slice = buf.as_slice_mut();
-                let out = match anc_plan.kind {
-                    AncestorPlanKind::Validity => AncestorOutput::validity(node, slice),
-                    AncestorPlanKind::Offsets32 => AncestorOutput::offsets(node, slice),
-                    AncestorPlanKind::Offsets64 => AncestorOutput::large_offsets(node, slice),
-                };
-                out.with_state(anc_state)
-            })
-            .collect();
-
-        let mut output = ColumnOutput::new(bufs.values.as_slice_mut())
-            .with_ancestors(&mut ancestor_outputs)
-            .with_view_buffer_index(bufs.view_buffer_index)
-            .with_state(bufs.state);
-        if let Some(ref mut offsets) = bufs.offsets {
-            output = match layout {
-                ValuesLayout::View => output.with_views(offsets.as_slice_mut()),
-                _ => output.with_offsets(offsets.as_slice_mut()),
-            };
-        }
-        if let Some(ref mut validity) = bufs.validity {
-            output = output.with_validity(validity.as_slice_mut());
-        }
-
-        let stopped = if let Some(sel) = selection {
-            let Some(rem) = sel.slice(selection_offset, sel.row_count() - selection_offset) else {
-                break;
-            };
-            if rem.is_empty() {
-                Stopped::Done
-            } else {
-                let progress = reader.read_selected(bytes, codecs, rem, &mut output)?;
-                selection_offset += progress.rows_consumed();
-                progress.stopped().unwrap_or(Stopped::Done)
-            }
-        } else {
-            let remaining = batch_rows.saturating_sub(bufs.state.row_count());
-            if remaining == 0 {
-                Stopped::Done
-            } else {
-                let progress = reader.read(bytes, codecs, &mut output, remaining)?;
-                progress.stopped()
-            }
-        };
-
-        bufs.state = output.state();
-        for (saved, out) in bufs.ancestor_states.iter_mut().zip(ancestor_outputs) {
-            *saved = out.state();
-        }
-
-        match stopped {
-            Stopped::Done | Stopped::ChunkEnd => break,
-            Stopped::OutputFull { buffer, needed } => bufs.grow(buffer, needed),
-            Stopped::MissingBytes { start, end } => {
-                return Err(ArrowError::MissingBytes {
-                    column: plan.column_index,
-                    start,
-                    end,
-                });
-            }
-        }
-    }
+    bufs.read_window(reader, bytes, codecs, parquet_schema, plan, window)?;
 
     let value_type = match &plan.data_type {
         DataType::Dictionary(_, val) => val.as_ref(),

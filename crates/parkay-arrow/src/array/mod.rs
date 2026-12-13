@@ -2,4 +2,5 @@
 //! assembly.
 
 pub(crate) mod convert;
+pub(crate) mod dict;
 pub(crate) mod leaf;
