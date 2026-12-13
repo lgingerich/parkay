@@ -6,7 +6,7 @@ This directory holds pre-implementation performance sketches, crate evaluations,
 
 The benchmark harness uses the 8-entry corpus in `bench-support/src/corpus.rs`
 (`small`, `medium`, `many_row_groups`, `wide`, `very_wide`, `nested`, `legacy`,
-`many_files`) with `benches/metadata.rs` and `benches/thrift.rs`. No static
+`many_files`) with `crates/parkay/benches/metadata.rs` and `crates/parkay/benches/thrift.rs`. No static
 numbers for the current corpus are committed here yet; generate fresh measurements
 on your machine with:
 
@@ -28,7 +28,7 @@ cargo xtask bench --bench column --reference          # arrow-rs & the copy floo
 cargo xtask bench --bench column --save column-base   # parkay column reads
 ```
 
-Pruning and filtered scans use `benches/pruning.rs` (Step 5a index/Bloom decoding, Step 5b `read_selected`/`filter`, and 5-column E2E filtered scan): `cargo xtask bench --bench pruning`.
+Pruning and filtered scans use `crates/parkay/benches/pruning.rs` (Step 5a index/Bloom decoding, Step 5b `read_selected`/`filter`, and 5-column E2E filtered scan): `cargo xtask bench --bench pruning`. End-to-end Arrow reads use `crates/parkay-arrow/benches/arrow_read.rs`.
 
 ## Time per case in paired rounds (2026-11-29)
 
@@ -51,6 +51,7 @@ Reads of milliseconds are as steady at the shorter times. Skips of tens of micro
 
 - [`data-page-encodings.md`](data-page-encodings.md) — What `Request::with_data_page_encodings` costs, why it is a request of its own, and the decoder's fast path.
 - [`column-read.md`](column-read.md) — Reading a column chunk: the cost sketch written before the code (page framing, decompression, levels, values), then the measurements of each piece as it was built through Step 4b (flat types, codecs, checksums, dictionaries, numeric/string/ALP encodings, optional structs, repeated lists/maps, the stack staging buffer alignment audit, and the pre-4b `src/column/` cleanup).
+- [`arrow.md`](arrow.md) — End-to-end `parkay-arrow` measurements and zero-copy boundary cost model.
 
 ## Crate evaluations
 

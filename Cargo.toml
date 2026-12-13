@@ -26,6 +26,7 @@ arrow-buffer = "60.2.0"
 arrow-data = "60.2.0"
 arrow-ipc = { version = "60.2.0", default-features = false }
 arrow-schema = "60.2.0"
+arrow-select = "60.2.0"
 base64 = "0.23.1"
 bytes = "1.12.2"
 crc32fast = "1.5.6"

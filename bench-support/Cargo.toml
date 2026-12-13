@@ -3,13 +3,13 @@
 [package]
 name = "bench-support"
 version = "0.0.0"
-edition = "2024"
+edition.workspace = true
 publish = false
-license = "Apache-2.0"
+license.workspace = true
 
 [dependencies]
-crc32fast = "1.5.6"
-parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "flate2", "flate2-zlib-rs", "brotli"] }
+crc32fast = { workspace = true }
+parquet = { workspace = true }
 
 [lints]
 workspace = true

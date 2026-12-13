@@ -95,7 +95,7 @@ impl Step {
     }
 }
 
-/// Every workspace crate (`parkay`, `bench-support`, `xtask`) in one build. Unifying
+/// Every workspace crate (`parkay`, `parkay-arrow`, `bench-support`, `xtask`) in one build. Unifying
 /// their features cannot hide a missing one: `bench-support` and `xtask` do not
 /// depend on `parkay`, and `parkay` builds with all of its features here anyway.
 const CLIPPY: Step = Step {
@@ -175,7 +175,7 @@ const FULL: &[Step] = &[
     },
 ];
 
-/// The edit loop: lint and unit-test every workspace crate (`parkay`, `bench-support`, `xtask`).
+/// The edit loop: lint and unit-test every workspace crate (`parkay`, `parkay-arrow`, `bench-support`, `xtask`).
 const FAST: &[Step] = &[
     CLIPPY,
     Step {
