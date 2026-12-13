@@ -17,12 +17,14 @@
 mod array;
 pub mod decoder;
 pub mod error;
+pub mod filter;
 pub mod reader;
 pub mod schema;
 pub(crate) mod unchecked;
 
 pub use decoder::{ChunkDataSource, RowGroupDecoder};
 pub use error::ArrowError;
+pub use filter::{ColumnFilter, FilterPredicate, FilterValue, RowFilter};
 pub use reader::{
     ChunkReader, FileChunkReader, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
 };
@@ -34,8 +36,12 @@ const _: () = {
     movable_and_shareable::<ArrowError>();
     movable_and_shareable::<ArrowSchemaOptions>();
     movable_and_shareable::<ArrowSchemaPlan>();
+    movable_and_shareable::<ColumnFilter>();
     movable_and_shareable::<DictionaryPolicy>();
+    movable_and_shareable::<FilterPredicate>();
+    movable_and_shareable::<FilterValue>();
     movable_and_shareable::<Projection>();
+    movable_and_shareable::<RowFilter>();
     movable_and_shareable::<RowGroupDecoder>();
     movable_and_shareable::<FileChunkReader>();
     movable_and_shareable::<ParquetRecordBatchReaderBuilder<bytes::Bytes>>();

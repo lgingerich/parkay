@@ -22,6 +22,7 @@ use parkay::column::{
     OutputBuffer, OutputState, RowSelection, Stopped, ValuesLayout,
 };
 use parkay::metadata::Schema as ParquetSchema;
+use parkay::pruning::OffsetIndex;
 
 use super::convert::apply_conversion;
 use crate::ArrowError;
@@ -60,11 +61,13 @@ pub(crate) struct BatchWindow<'a> {
     pub(crate) selection: Option<RowSelection<'a>>,
 }
 
-/// Active column reader, chunk metadata, and encoded chunk bytes for one leaf decode step.
+/// Active column reader, chunk metadata, optional `OffsetIndex`, and encoded chunk bytes
+/// for one leaf decode step.
 pub(crate) struct LeafInput<'a> {
     pub(crate) reader: &'a mut ColumnReader,
     pub(crate) chunk: &'a Chunk,
     pub(crate) bytes: ChunkBytes<'a>,
+    pub(crate) offset_index: Option<(&'a OffsetIndex, u64)>,
 }
 
 /// Mutable Arrow buffers accumulated across `OutputFull` resumes for a single leaf batch.
@@ -175,17 +178,22 @@ impl LeafBuffers {
         Ok(())
     }
 
-    /// Drives `reader.read` (or `reader.read_selected`) until `window` completes or the
-    /// chunk ends, growing buffers on [`Stopped::OutputFull`].
+    /// Drives `reader.read` (or `reader.read_selected` / `reader.read_selected_indexed`)
+    /// until `window` completes or the chunk ends, growing buffers on [`Stopped::OutputFull`].
     pub(crate) fn read_window(
         &mut self,
-        reader: &mut ColumnReader,
-        bytes: ChunkBytes<'_>,
+        input: LeafInput<'_>,
         codecs: &mut Codecs,
         parquet_schema: &ParquetSchema,
         plan: &LeafPlan,
         window: BatchWindow<'_>,
     ) -> Result<(), ArrowError> {
+        let LeafInput {
+            reader,
+            bytes,
+            offset_index,
+            ..
+        } = input;
         let mut selection_offset = 0_u32;
         loop {
             let mut ancestor_outputs: Vec<AncestorOutput<'_>> = plan
@@ -229,7 +237,18 @@ impl LeafBuffers {
                 if rem.is_empty() {
                     Stopped::Done
                 } else {
-                    let progress = reader.read_selected(bytes, codecs, rem, &mut output)?;
+                    let progress = if let Some((oi, rg_rows)) = offset_index {
+                        reader.read_selected_indexed(
+                            bytes,
+                            codecs,
+                            oi,
+                            rg_rows,
+                            rem,
+                            &mut output,
+                        )?
+                    } else {
+                        reader.read_selected(bytes, codecs, rem, &mut output)?
+                    };
                     selection_offset += progress.rows_consumed();
                     progress.stopped().unwrap_or(Stopped::Done)
                 }
@@ -485,28 +504,23 @@ pub(crate) fn decode_leaf_batch(
     plan: &LeafPlan,
     window: BatchWindow<'_>,
 ) -> Result<DecodedLeaf, ArrowError> {
-    let LeafInput {
-        reader,
-        chunk,
-        bytes,
-    } = input;
     let BatchWindow {
         batch_rows,
         selection,
     } = window;
-    let layout = chunk.values_layout_for(plan.read_options);
+    let layout = input.chunk.values_layout_for(plan.read_options);
 
     // Fast path for flat `DataType::Null` with no ancestors: skip values directly.
     if plan.conversion == LeafConversion::NullOnly
         && plan.ancestors.is_empty()
-        && chunk.repetition_level_max() == 0
+        && input.chunk.repetition_level_max() == 0
     {
         let rows = if let Some(sel) = selection {
             let count = sel.row_count();
-            let _ = reader.skip(bytes, codecs, count)?;
+            let _ = input.reader.skip(input.bytes, codecs, count)?;
             sel.selected_count() as usize
         } else {
-            let progress = reader.skip(bytes, codecs, batch_rows)?;
+            let progress = input.reader.skip(input.bytes, codecs, batch_rows)?;
             progress.row_count() as usize
         };
         return Ok(DecodedLeaf {
@@ -519,11 +533,11 @@ pub(crate) fn decode_leaf_batch(
     let initial_rows = selection.map_or(batch_rows as usize, |sel| sel.selected_count() as usize);
     let mut bufs = LeafBuffers::allocate(
         layout,
-        chunk.is_leaf_nullable(),
+        input.chunk.is_leaf_nullable(),
         initial_rows,
         &plan.ancestors,
     );
-    bufs.read_window(reader, bytes, codecs, parquet_schema, plan, window)?;
+    bufs.read_window(input, codecs, parquet_schema, plan, window)?;
 
     let value_type = match &plan.data_type {
         DataType::Dictionary(_, val) => val.as_ref(),

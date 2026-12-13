@@ -11,6 +11,7 @@
 )]
 
 mod dictionary;
+mod filter;
 mod flat;
 mod nested;
 mod schema;

@@ -1,6 +1,7 @@
 //! Sans-I/O row-group decoder producing Apache Arrow [`RecordBatch`]es directly from
 //! caller-supplied column-chunk bytes.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, RowSelection};
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, Request, Schema as ParquetSchema,
 };
+use parkay::pruning::OffsetIndex;
 
 use crate::ArrowError;
 use crate::array::assemble::assemble_columns;
@@ -87,6 +89,7 @@ pub struct RowGroupDecoder {
     row_group_rows: u64,
     rows_read: u64,
     selection: Option<Vec<u8>>,
+    offset_indexes: HashMap<u32, OffsetIndex>,
 }
 
 impl RowGroupDecoder {
@@ -200,7 +203,17 @@ impl RowGroupDecoder {
             row_group_rows,
             rows_read: 0,
             selection: None,
+            offset_indexes: HashMap::new(),
         })
+    }
+
+    /// Attaches decoded [`OffsetIndex`]es keyed by Parquet leaf column index so
+    /// selection-aware decoding skips all-zero pages via
+    /// [`ColumnReader::read_selected_indexed`].
+    #[must_use]
+    pub fn with_offset_indexes(mut self, offset_indexes: HashMap<u32, OffsetIndex>) -> Self {
+        self.offset_indexes = offset_indexes;
+        self
     }
 
     /// Attaches an LSB-first row-selection bitmask covering all [`Self::row_group_rows`]
@@ -263,109 +276,32 @@ impl RowGroupDecoder {
         batch_size: usize,
     ) -> Result<Option<RecordBatch>, ArrowError> {
         let batch_cap = batch_size.max(1);
-        loop {
-            let remaining = self.remaining_rows();
-            if remaining == 0 {
+        let remaining = self.remaining_rows();
+        if remaining == 0 {
+            return Ok(None);
+        }
+
+        let (step_rows, output_rows, batch_selection) = if let Some(ref mask) = self.selection {
+            let total_u32 = self.row_group_rows as u32;
+            let start_u32 = self.rows_read as u32;
+            let max_selected = batch_cap.min(u32::MAX as usize) as u32;
+            let (window_rows, selected_count) =
+                find_selection_window(mask, start_u32, total_u32, max_selected);
+            if selected_count == 0 {
+                // No more selected rows remain anywhere in this row group.
+                self.rows_read = self.row_group_rows;
                 return Ok(None);
             }
-            let step_rows = remaining.min(batch_cap as u64).min(u64::from(u32::MAX)) as u32;
-            let row_offset = self.rows_read;
+            let full = RowSelection::new(mask, total_u32)?;
+            let sub = full.slice(start_u32, window_rows);
+            (window_rows, selected_count as usize, sub)
+        } else {
+            let step = remaining.min(batch_cap as u64).min(u64::from(u32::MAX)) as u32;
+            (step, step as usize, None)
+        };
 
-            let batch_selection = if let Some(ref mask) = self.selection {
-                let total_u32 = self.row_group_rows as u32;
-                let full = RowSelection::new(mask, total_u32)?;
-                let sub = full.slice(row_offset as u32, step_rows);
-                if sub.is_none_or(|s| !s.any_selected()) {
-                    // Fast skip: no rows selected in this window.
-                    self.skip_leaves(source, step_rows)?;
-                    self.rows_read += u64::from(step_rows);
-                    continue;
-                }
-                sub
-            } else {
-                None
-            };
-
-            let mut decoded_leaves: Vec<DecodedLeaf> = Vec::with_capacity(self.leaves.len());
-            for (rt, leaf_plan) in self.leaves.iter_mut().zip(self.plan.leaves()) {
-                let Some(bytes) = source.chunk_bytes(rt.column_index) else {
-                    let range = rt.chunk.byte_range();
-                    return Err(ArrowError::MissingBytes {
-                        column: rt.column_index,
-                        start: range.start,
-                        end: range.end,
-                    });
-                };
-                let window = BatchWindow {
-                    batch_rows: step_rows,
-                    selection: batch_selection,
-                };
-                let input = LeafInput {
-                    reader: &mut rt.reader,
-                    chunk: &rt.chunk,
-                    bytes,
-                };
-                let decoded = match &mut rt.dictionary {
-                    LeafDictionary::Materialized => decode_leaf_batch(
-                        input,
-                        &mut self.codecs,
-                        &self.parquet_schema,
-                        leaf_plan,
-                        window,
-                    )?,
-                    LeafDictionary::Preserved { key_type, loaded } => {
-                        let dict = if let Some(existing) = loaded {
-                            existing
-                        } else {
-                            let loaded_dict = load_dictionary(
-                                input.reader,
-                                input.chunk,
-                                input.bytes,
-                                &mut self.codecs,
-                                leaf_plan,
-                            )?;
-                            loaded.insert(loaded_dict)
-                        };
-                        decode_dictionary_batch(
-                            input,
-                            &mut self.codecs,
-                            &self.parquet_schema,
-                            leaf_plan,
-                            (dict, key_type),
-                            window,
-                        )?
-                    }
-                    LeafDictionary::Fallback => decode_fallback_dictionary_batch(
-                        input,
-                        &mut self.codecs,
-                        &self.parquet_schema,
-                        leaf_plan,
-                        window,
-                    )?,
-                };
-                decoded_leaves.push(decoded);
-            }
-
-            self.rows_read += u64::from(step_rows);
-            let output_rows =
-                batch_selection.map_or(step_rows as usize, |sel| sel.selected_count() as usize);
-            let columns = assemble_columns(
-                self.plan.fields(),
-                decoded_leaves,
-                self.plan.ancestor_count(),
-                output_rows,
-            )?;
-            let batch = unchecked::record_batch(
-                Arc::clone(self.plan.arrow_schema()),
-                columns,
-                output_rows,
-            )?;
-            return Ok(Some(batch));
-        }
-    }
-
-    fn skip_leaves(&mut self, source: &impl ChunkDataSource, rows: u32) -> Result<(), ArrowError> {
-        for rt in &mut self.leaves {
+        let mut decoded_leaves: Vec<DecodedLeaf> = Vec::with_capacity(self.leaves.len());
+        for (rt, leaf_plan) in self.leaves.iter_mut().zip(self.plan.leaves()) {
             let Some(bytes) = source.chunk_bytes(rt.column_index) else {
                 let range = rt.chunk.byte_range();
                 return Err(ArrowError::MissingBytes {
@@ -374,8 +310,164 @@ impl RowGroupDecoder {
                     end: range.end,
                 });
             };
-            let _ = rt.reader.skip(bytes, &mut self.codecs, rows)?;
+            let window = BatchWindow {
+                batch_rows: step_rows,
+                selection: batch_selection,
+            };
+            let offset_index = self
+                .offset_indexes
+                .get(&rt.column_index)
+                .map(|oi| (oi, self.row_group_rows));
+            let input = LeafInput {
+                reader: &mut rt.reader,
+                chunk: &rt.chunk,
+                bytes,
+                offset_index,
+            };
+            let decoded = match &mut rt.dictionary {
+                LeafDictionary::Materialized => decode_leaf_batch(
+                    input,
+                    &mut self.codecs,
+                    &self.parquet_schema,
+                    leaf_plan,
+                    window,
+                )?,
+                LeafDictionary::Preserved { key_type, loaded } => {
+                    let dict = if let Some(existing) = loaded {
+                        existing
+                    } else {
+                        let loaded_dict = load_dictionary(
+                            input.reader,
+                            input.chunk,
+                            input.bytes,
+                            &mut self.codecs,
+                            leaf_plan,
+                        )?;
+                        loaded.insert(loaded_dict)
+                    };
+                    decode_dictionary_batch(
+                        input,
+                        &mut self.codecs,
+                        &self.parquet_schema,
+                        leaf_plan,
+                        (dict, key_type),
+                        window,
+                    )?
+                }
+                LeafDictionary::Fallback => decode_fallback_dictionary_batch(
+                    input,
+                    &mut self.codecs,
+                    &self.parquet_schema,
+                    leaf_plan,
+                    window,
+                )?,
+            };
+            decoded_leaves.push(decoded);
         }
-        Ok(())
+
+        self.rows_read += u64::from(step_rows);
+        let columns = assemble_columns(
+            self.plan.fields(),
+            decoded_leaves,
+            self.plan.ancestor_count(),
+            output_rows,
+        )?;
+        let batch =
+            unchecked::record_batch(Arc::clone(self.plan.arrow_schema()), columns, output_rows)?;
+        Ok(Some(batch))
     }
+}
+
+/// Scans an LSB-first row-selection bitmask from `start_row` up to `total_rows`, returning
+/// `(window_rows, selected_count)` where `selected_count <= max_selected` and `window_rows`
+/// ends immediately after the `max_selected`-th set bit (or at `total_rows`).
+fn find_selection_window(
+    mask: &[u8],
+    start_row: u32,
+    total_rows: u32,
+    max_selected: u32,
+) -> (u32, u32) {
+    let mut row = start_row;
+    let mut selected = 0_u32;
+
+    // Leading partial byte.
+    let bit_in_byte = row % 8;
+    if bit_in_byte != 0 && row < total_rows {
+        let byte_idx = (row / 8) as usize;
+        let limit = (total_rows - row).min(8 - bit_in_byte);
+        let valid_bits = ((1_u16 << limit) - 1) as u8;
+        let mut bits = (mask[byte_idx] >> bit_in_byte) & valid_bits;
+        let ones = bits.count_ones();
+        if selected + ones < max_selected {
+            selected += ones;
+            row += limit;
+        } else {
+            for offset in 0..limit {
+                if bits & 1 != 0 {
+                    selected += 1;
+                    if selected == max_selected {
+                        return (row + offset + 1 - start_row, selected);
+                    }
+                }
+                bits >>= 1;
+            }
+            return (row + limit - start_row, selected);
+        }
+    }
+
+    // Whole aligned bytes (and u64 words when 8+ full bytes remain).
+    while row + 64 <= total_rows {
+        let byte_idx = (row / 8) as usize;
+        let word = u64::from_le_bytes([
+            mask[byte_idx],
+            mask[byte_idx + 1],
+            mask[byte_idx + 2],
+            mask[byte_idx + 3],
+            mask[byte_idx + 4],
+            mask[byte_idx + 5],
+            mask[byte_idx + 6],
+            mask[byte_idx + 7],
+        ]);
+        let ones = word.count_ones();
+        if selected + ones < max_selected {
+            selected += ones;
+            row += 64;
+        } else {
+            let mut rem_word = word;
+            while rem_word != 0 {
+                let tz = rem_word.trailing_zeros();
+                selected += 1;
+                if selected == max_selected {
+                    return (row + tz + 1 - start_row, selected);
+                }
+                rem_word &= rem_word - 1;
+            }
+            return (row + 64 - start_row, selected);
+        }
+    }
+
+    while row < total_rows {
+        let byte_idx = (row / 8) as usize;
+        let limit = (total_rows - row).min(8);
+        let valid_bits = ((1_u16 << limit) - 1) as u8;
+        let mut bits = mask[byte_idx] & valid_bits;
+        let ones = bits.count_ones();
+        if selected + ones < max_selected {
+            selected += ones;
+            row += limit;
+        } else {
+            for offset in 0..limit {
+                if bits & 1 != 0 {
+                    selected += 1;
+                    if selected == max_selected {
+                        return (row + offset + 1 - start_row, selected);
+                    }
+                }
+                bits >>= 1;
+            }
+            return (row + limit - start_row, selected);
+        }
+    }
+
+    (total_rows - start_row, selected)
 }

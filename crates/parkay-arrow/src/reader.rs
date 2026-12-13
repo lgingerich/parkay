@@ -12,10 +12,16 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use parkay::Limits;
 use parkay::column::ChunkBytes;
-use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
+use parkay::metadata::{
+    ChunkFacts, ChunkSlot, Columns, Metadata, Opened, Request, Schema as ParquetSchema, open,
+};
+use parkay::pruning::OffsetIndex;
 
 use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
+use crate::filter::{
+    CompiledFilter, FilterScratch, RowFilter, RowGroupFilterOutcome, evaluate_row_group,
+};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
@@ -185,6 +191,7 @@ pub struct ParquetRecordBatchReaderBuilder<R> {
     limits: Limits,
     batch_size: usize,
     row_groups: Option<Vec<usize>>,
+    filter: Option<CompiledFilter>,
 }
 
 impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
@@ -251,6 +258,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             limits,
             batch_size: DEFAULT_BATCH_SIZE,
             row_groups: None,
+            filter: None,
         })
     }
 
@@ -276,6 +284,28 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     pub fn with_row_groups(mut self, row_groups: Vec<usize>) -> Self {
         self.row_groups = Some(row_groups);
         self
+    }
+
+    /// Attaches a [`RowFilter`] enabling row-group statistics pruning, Bloom-filter
+    /// pruning, page-index pruning, and late-materialization row-level filtering.
+    ///
+    /// Filter columns do not need to be included in the active [`Projection`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidFilter`] if any filter references an unknown or
+    /// repeated column.
+    pub fn with_filter(mut self, filter: &RowFilter) -> Result<Self, ArrowError> {
+        if filter.is_empty() {
+            self.filter = None;
+        } else {
+            self.filter = Some(CompiledFilter::try_new(
+                filter,
+                &self.parquet_schema,
+                &self.metadata,
+            )?);
+        }
+        Ok(self)
     }
 
     /// The resolved Arrow [`SchemaRef`] (reflecting any projection already applied).
@@ -324,6 +354,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             }
             None => (0..rg_count).collect(),
         };
+        let filter_scratch = self.filter.as_ref().map(|_| FilterScratch::new());
         Ok(ParquetRecordBatchReader {
             reader: self.reader,
             metadata: self.metadata,
@@ -333,6 +364,8 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             batch_size: self.batch_size.max(1),
             row_groups,
             next_rg_pos: 0,
+            filter: self.filter,
+            filter_scratch,
             active: None,
         })
     }
@@ -354,6 +387,8 @@ pub struct ParquetRecordBatchReader<R> {
     batch_size: usize,
     row_groups: Vec<usize>,
     next_rg_pos: usize,
+    filter: Option<CompiledFilter>,
+    filter_scratch: Option<FilterScratch>,
     active: Option<ActiveRowGroup>,
 }
 
@@ -375,30 +410,80 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
     }
 
     fn advance_row_group(&mut self) -> Result<bool, ArrowError> {
-        let Some(&rg_idx) = self.row_groups.get(self.next_rg_pos) else {
-            self.active = None;
-            return Ok(false);
-        };
-        self.next_rg_pos += 1;
+        loop {
+            let Some(&rg_idx) = self.row_groups.get(self.next_rg_pos) else {
+                self.active = None;
+                return Ok(false);
+            };
+            self.next_rg_pos += 1;
 
-        let decoder = RowGroupDecoder::try_new(
-            Arc::clone(&self.plan),
-            Arc::clone(&self.parquet_schema),
-            &self.metadata,
-            rg_idx,
-            &self.limits,
-        )?;
-        let mut chunks = HashMap::new();
-        for (col, range) in decoder.chunk_ranges() {
-            let start = range.start;
-            let bytes = self.reader.get_bytes(range)?;
-            chunks.insert(col, (start, bytes));
+            let (selection, mut prefetched_chunks, mut offset_indexes) =
+                if let (Some(filter), Some(scratch)) =
+                    (self.filter.as_ref(), self.filter_scratch.as_mut())
+                {
+                    match evaluate_row_group(
+                        filter,
+                        &self.reader,
+                        &self.metadata,
+                        &self.parquet_schema,
+                        rg_idx,
+                        &self.limits,
+                        scratch,
+                    )? {
+                        RowGroupFilterOutcome::Skip => continue,
+                        RowGroupFilterOutcome::AllRows { prefetched_chunks } => {
+                            (None, prefetched_chunks, HashMap::new())
+                        }
+                        RowGroupFilterOutcome::Selected {
+                            bitmask,
+                            prefetched_chunks,
+                            offset_indexes,
+                        } => (Some(bitmask), prefetched_chunks, offset_indexes),
+                    }
+                } else {
+                    (None, HashMap::new(), HashMap::new())
+                };
+
+            let mut decoder = RowGroupDecoder::try_new(
+                Arc::clone(&self.plan),
+                Arc::clone(&self.parquet_schema),
+                &self.metadata,
+                rg_idx,
+                &self.limits,
+            )?;
+
+            if let Some(bitmask) = selection {
+                decoder = decoder.with_row_selection(bitmask)?;
+                load_projected_offset_indexes(
+                    &self.reader,
+                    &self.metadata,
+                    &self.plan,
+                    rg_idx,
+                    decoder.row_group_rows(),
+                    &self.limits,
+                    &mut offset_indexes,
+                )?;
+                if !offset_indexes.is_empty() {
+                    decoder = decoder.with_offset_indexes(offset_indexes);
+                }
+            }
+
+            let mut chunks = HashMap::new();
+            for (col, range) in decoder.chunk_ranges() {
+                if let Some(existing) = prefetched_chunks.remove(&col) {
+                    chunks.insert(col, existing);
+                } else {
+                    let start = range.start;
+                    let bytes = self.reader.get_bytes(range)?;
+                    chunks.insert(col, (start, bytes));
+                }
+            }
+            self.active = Some(ActiveRowGroup {
+                decoder,
+                fetched: FetchedRowGroup { chunks },
+            });
+            return Ok(true);
         }
-        self.active = Some(ActiveRowGroup {
-            decoder,
-            fetched: FetchedRowGroup { chunks },
-        });
-        Ok(true)
     }
 
     fn next_batch_inner(&mut self) -> Result<Option<RecordBatch>, ArrowError> {
@@ -440,4 +525,49 @@ impl<R: ChunkReader> RecordBatchReader for ParquetRecordBatchReader<R> {
     fn schema(&self) -> SchemaRef {
         Arc::clone(self.plan.arrow_schema())
     }
+}
+
+/// Loads `OffsetIndex`es for projected leaf columns not already present in `offset_indexes`
+/// so sparse selection decoding skips all-zero pages via `read_selected_indexed`.
+fn load_projected_offset_indexes<R: ChunkReader>(
+    reader: &R,
+    metadata: &Metadata,
+    plan: &ArrowSchemaPlan,
+    row_group_index: usize,
+    row_group_rows: u64,
+    limits: &Limits,
+    offset_indexes: &mut HashMap<u32, OffsetIndex>,
+) -> Result<(), ArrowError> {
+    let missing_cols: Vec<u32> = plan
+        .leaves()
+        .iter()
+        .map(|leaf| leaf.column_index)
+        .filter(|col| !offset_indexes.contains_key(col))
+        .collect();
+    if missing_cols.is_empty() {
+        return Ok(());
+    }
+    let Ok(rg_u32) = u32::try_from(row_group_index) else {
+        return Ok(());
+    };
+    let mut facts = ChunkFacts::new();
+    let request = Request::new(Columns::Indices(&missing_cols), rg_u32..rg_u32 + 1)
+        .with_page_index_locations();
+    metadata.extract(&request, &mut facts)?;
+    for (pos, &col_idx) in missing_cols.iter().enumerate() {
+        let slot = ChunkSlot {
+            row_group: 0,
+            column: pos as u32,
+        };
+        if let Some(oi_range) = facts
+            .page_index_locations(slot)
+            .and_then(parkay::metadata::PageIndexLocations::offset_index)
+        {
+            let bytes = reader.get_bytes(oi_range.offset()..oi_range.end())?;
+            let mut oi = OffsetIndex::new();
+            oi.decode(&bytes, row_group_rows, limits)?;
+            offset_indexes.insert(col_idx, oi);
+        }
+    }
+    Ok(())
 }

@@ -105,6 +105,13 @@ pub enum ArrowError {
         end: u64,
     },
 
+    /// A caller-supplied row filter is invalid for the file's schema.
+    #[error("invalid row filter: {reason}")]
+    InvalidFilter {
+        /// Description of the bad filter.
+        reason: String,
+    },
+
     /// A row group index was out of range for the file.
     #[error("row group index {index} out of range for file with {row_group_count} row groups")]
     InvalidRowGroup {

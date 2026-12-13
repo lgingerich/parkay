@@ -66,11 +66,6 @@ pub(crate) fn decode_dictionary_batch(
     dict: (&LoadedDictionary, &DataType),
     window: BatchWindow<'_>,
 ) -> Result<DecodedLeaf, ArrowError> {
-    let LeafInput {
-        reader,
-        chunk,
-        bytes,
-    } = input;
     let (dict, key_type) = dict;
     let code_layout = ValuesLayout::Fixed {
         value_size: dict.code_size,
@@ -80,11 +75,11 @@ pub(crate) fn decode_dictionary_batch(
     });
     let mut bufs = LeafBuffers::allocate(
         code_layout,
-        chunk.is_leaf_nullable(),
+        input.chunk.is_leaf_nullable(),
         initial_rows,
         &plan.ancestors,
     );
-    bufs.read_window(reader, bytes, codecs, parquet_schema, plan, window)?;
+    bufs.read_window(input, codecs, parquet_schema, plan, window)?;
 
     let (raw_codes, slot_count, row_count, nulls, ancestors) =
         bufs.into_raw_fixed(plan.nullable, &plan.ancestors);

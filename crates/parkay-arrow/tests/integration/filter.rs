@@ -1,0 +1,458 @@
+//! Integration tests for Increment 3.6: row-group statistics pruning, Bloom filter
+//! pruning, page-index (`ColumnIndex` + `OffsetIndex`) pruning, and late-materialization
+//! row-level filtering with non-projected filter columns and nested projections.
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use arrow_array::builder::{Int32Builder, ListBuilder, StringBuilder};
+use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
+use parkay_arrow::{
+    ArrowError, ChunkReader, ColumnFilter, FilterPredicate, FilterValue,
+    ParquetRecordBatchReaderBuilder, Projection, RowFilter,
+};
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+
+/// `ChunkReader` wrapper counting bytes fetched beyond the initial footer open.
+struct CountingReader {
+    inner: Bytes,
+    bytes_read: Arc<AtomicU64>,
+    read_calls: Arc<AtomicU64>,
+}
+
+impl CountingReader {
+    fn new(inner: Bytes) -> (Self, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        let read_calls = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner,
+                bytes_read: Arc::clone(&bytes_read),
+                read_calls: Arc::clone(&read_calls),
+            },
+            bytes_read,
+            read_calls,
+        )
+    }
+}
+
+impl ChunkReader for CountingReader {
+    fn len(&self) -> u64 {
+        self.inner.len() as u64
+    }
+
+    fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError> {
+        self.bytes_read
+            .fetch_add(range.end - range.start, Ordering::Relaxed);
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_bytes(range)
+    }
+}
+
+fn write_batches(batches: &[RecordBatch], props: WriterProperties) -> Bytes {
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, batches[0].schema(), Some(props)).unwrap();
+    for batch in batches {
+        writer.write(batch).unwrap();
+    }
+    writer.close().unwrap();
+    Bytes::from(buf)
+}
+
+fn concat_batches(schema: &Arc<Schema>, batches: &[RecordBatch]) -> RecordBatch {
+    if batches.is_empty() {
+        return RecordBatch::new_empty(Arc::clone(schema));
+    }
+    arrow_select::concat::concat_batches(schema, batches).unwrap()
+}
+
+#[test]
+fn row_group_statistics_pruning_skips_excluded_row_groups_without_io() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("rg_key", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    // 4 disjoint row groups: [0..100), [100..200), [200..300), [300..400).
+    let mut batches = Vec::new();
+    for rg in 0..4_i64 {
+        let keys: Vec<i64> = (rg * 100..(rg + 1) * 100).collect();
+        let payloads: Vec<String> = keys
+            .iter()
+            .map(|k| format!("large-payload-record-number-{k:06}-padding-xxxxxxxx"))
+            .collect();
+        batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(keys)),
+                    Arc::new(StringArray::from(payloads)),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(100))
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let file_bytes = write_batches(&batches, props);
+
+    // Filter matching ONLY row group 2 (`rg_key >= 250 AND rg_key < 260`).
+    let filter = RowFilter::single(ColumnFilter::gt_eq("rg_key", 250_i64))
+        .and(ColumnFilter::lt("rg_key", 260_i64));
+    let (counting, bytes_read, _) = CountingReader::new(file_bytes.clone());
+    let builder = ParquetRecordBatchReaderBuilder::try_new(counting)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap();
+    let after_open_bytes = bytes_read.load(Ordering::Relaxed);
+    let out: Vec<RecordBatch> = builder.build().unwrap().collect::<Result<_, _>>().unwrap();
+    let data_bytes_read = bytes_read.load(Ordering::Relaxed) - after_open_bytes;
+
+    let combined = concat_batches(&schema, &out);
+    assert_eq!(combined.num_rows(), 10);
+    let keys = combined
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(keys.values(), &(250..260).collect::<Vec<i64>>());
+
+    // Verify we read far less than the total file size (3 of 4 RGs were skipped with 0 I/O).
+    assert!(
+        data_bytes_read < (file_bytes.len() as u64) / 2,
+        "expected <50% of file bytes read due to RG pruning, got {data_bytes_read} / {}",
+        file_bytes.len()
+    );
+
+    // Filter excluding ALL row groups (`rg_key > 999`) must do 0 data reads after open!
+    let empty_filter = RowFilter::single(ColumnFilter::gt("rg_key", 999_i64));
+    let (counting_empty, empty_bytes, _) = CountingReader::new(file_bytes);
+    let builder_empty = ParquetRecordBatchReaderBuilder::try_new(counting_empty)
+        .unwrap()
+        .with_filter(&empty_filter)
+        .unwrap();
+    let open_bytes = empty_bytes.load(Ordering::Relaxed);
+    let out_empty: Vec<RecordBatch> = builder_empty
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(out_empty.len(), 0);
+    assert_eq!(empty_bytes.load(Ordering::Relaxed) - open_bytes, 0);
+}
+
+#[test]
+fn bloom_filter_prunes_missing_key_inside_min_max_range() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("even_id", DataType::Int64, false),
+        Field::new("blob", DataType::Utf8, false),
+    ]));
+    // Only EVEN numbers 0, 2, 4, ..., 1998; min=0, max=1998 so stats CANNOT exclude 777!
+    let ids: Vec<i64> = (0..1000).map(|i| i * 2).collect();
+    let blobs: Vec<String> = (0..1000_u64)
+        .map(|i| {
+            format!(
+                "heavy-uncompressible-payload-{i:08}-{:032x}",
+                i * 2_654_435_761
+            )
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(blobs)),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_fpp(0.001)
+        .set_bloom_filter_max_ndv(1000)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+
+    // Search for an odd number inside [0, 1998] -> Bloom filter excludes the entire RG!
+    let filter = RowFilter::single(ColumnFilter::eq("even_id", 777_i64));
+    let (counting, bytes_read, _) = CountingReader::new(file_bytes.clone());
+    let builder = ParquetRecordBatchReaderBuilder::try_new(counting)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap();
+    let after_open = bytes_read.load(Ordering::Relaxed);
+    let out: Vec<RecordBatch> = builder.build().unwrap().collect::<Result<_, _>>().unwrap();
+    let post_open_bytes = bytes_read.load(Ordering::Relaxed) - after_open;
+    assert_eq!(out.len(), 0);
+    // Must only have fetched the Bloom filter (a few KiB), NOT the big `blob` chunk!
+    assert!(
+        post_open_bytes < (file_bytes.len() as u64) / 3,
+        "expected Bloom filter pruning to skip data chunks, read {post_open_bytes} / {}",
+        file_bytes.len()
+    );
+
+    // Verify an existing even key IS returned accurately.
+    let hit_filter = RowFilter::single(ColumnFilter::eq("even_id", 776_i64));
+    let hits: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_filter(&hit_filter)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let combined = concat_batches(&schema, &hits);
+    assert_eq!(combined.num_rows(), 1);
+    assert_eq!(
+        combined
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        776
+    );
+}
+
+#[test]
+fn page_index_pruning_with_all_match_exclude_and_may_match_pages() {
+    // Sorted column across many small pages so `ColumnIndex` + `OffsetIndex` have
+    // Exclude, MayMatch (boundary), and AllMatch pages!
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int32, false),
+        Field::new("val", DataType::Utf8, true),
+    ]));
+    let rows = 2000_i32;
+    let ts: Vec<i32> = (0..rows).collect();
+    let vals: Vec<Option<String>> = (0..rows)
+        .map(|i| (i % 5 != 0).then(|| format!("row-{i}")))
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(ts)),
+            Arc::new(StringArray::from(vals)),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_size_limit(256)
+        .set_write_batch_size(64)
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+
+    // Filter 1: `ts >= 1234` -> early pages Exclude, boundary page MayMatch, tail AllMatch!
+    let filter_ge = RowFilter::single(ColumnFilter::gt_eq("ts", 1234_i32));
+    let out_ge: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_batch_size(128)
+        .with_filter(&filter_ge)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let combined_ge = concat_batches(&schema, &out_ge);
+    let expected_ts: Vec<i32> = (1234..rows).collect();
+    assert_eq!(
+        combined_ge
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values(),
+        expected_ts.as_slice()
+    );
+
+    // Filter 2: `ts BETWEEN 410 AND 890 AND val IS NOT NULL` -> compound with page index!
+    let filter_compound = RowFilter::single(ColumnFilter::between("ts", 410_i32, 890_i32))
+        .and(ColumnFilter::is_not_null("val"));
+    let out_c: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_batch_size(64)
+        .with_filter(&filter_compound)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let combined_c = concat_batches(&schema, &out_c);
+    let expected_c: Vec<i32> = (410..=890).filter(|i| i % 5 != 0).collect();
+    assert_eq!(
+        combined_c
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values(),
+        expected_c.as_slice()
+    );
+    let out_vals = combined_c
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(out_vals.null_count(), 0);
+}
+
+#[test]
+fn late_materialization_non_projected_filters_nested_projection_and_zero_col_count() {
+    // Filter on dictionary-encoded `category` + nullable `score`, project ONLY `id` +
+    // repeated `tags: List<Int32>` (neither filter column is projected!).
+    let mut tags_builder = ListBuilder::new(Int32Builder::new());
+    let mut cat_builder = StringBuilder::new();
+    let cats = ["alpha", "beta", "gamma", "delta"];
+    let rows = 500_usize;
+    let mut ids = Vec::with_capacity(rows);
+    let mut scores: Vec<Option<i32>> = Vec::with_capacity(rows);
+
+    for i in 0..rows {
+        ids.push(i32::try_from(i).unwrap());
+        cat_builder.append_value(cats[i % cats.len()]);
+        scores.push((i % 3 != 0).then(|| i32::try_from(i % 50).unwrap()));
+        if i % 7 == 0 {
+            tags_builder.append_null();
+        } else {
+            for k in 0..(i % 3) {
+                tags_builder
+                    .values()
+                    .append_value(i32::try_from(i * 10 + k).unwrap());
+            }
+            tags_builder.append(true);
+        }
+    }
+    let tags_arr: ArrayRef = Arc::new(tags_builder.finish());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("category", DataType::Utf8, false),
+        Field::new("score", DataType::Int32, true),
+        Field::new("tags", tags_arr.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(cat_builder.finish()),
+            Arc::new(Int32Array::from(scores)),
+            tags_arr,
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(125))
+        .set_dictionary_enabled(true)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+
+    // Filter: `category IN ("beta", "delta") AND score >= 10 AND score != 25 AND score <= 40`
+    // Project: ONLY `id` and `tags`!
+    let filter = RowFilter::single(ColumnFilter::is_in("category", ["beta", "delta"]))
+        .and(ColumnFilter::gt_eq("score", 10_i32))
+        .and(ColumnFilter::not_eq("score", 25_i32))
+        .and(ColumnFilter::lt_eq("score", 40_i32));
+
+    let out: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_projection(&Projection::Names(vec!["id".into(), "tags".into()]))
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .with_batch_size(29)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    let expected_ids: Vec<i32> = (0..rows)
+        .filter(|&i| {
+            let cat = cats[i % cats.len()];
+            let score = (i % 3 != 0).then(|| i32::try_from(i % 50).unwrap());
+            (cat == "beta" || cat == "delta")
+                && score.is_some_and(|s| (10..=40).contains(&s) && s != 25)
+        })
+        .map(|i| i32::try_from(i).unwrap())
+        .collect();
+
+    let proj_schema = out[0].schema();
+    assert_eq!(proj_schema.fields().len(), 2);
+    let combined = concat_batches(&proj_schema, &out);
+    assert_eq!(
+        combined
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values(),
+        expected_ids.as_slice()
+    );
+
+    // Zero-column projection (`SELECT COUNT(*) WHERE ...`) with filter!
+    let count_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_projection(&Projection::Columns(vec![]))
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let total_rows: usize = count_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, expected_ids.len());
+    assert!(count_batches.iter().all(|b| b.num_columns() == 0));
+}
+
+#[test]
+fn invalid_filters_are_rejected_eagerly() {
+    let mut lb = ListBuilder::new(Int32Builder::new());
+    lb.values().append_value(1);
+    lb.append(true);
+    let list_arr: ArrayRef = Arc::new(lb.finish());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Int32, false),
+        Field::new("nums", list_arr.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![1])), list_arr],
+    )
+    .unwrap();
+    let file_bytes = write_batches(&[batch], WriterProperties::default());
+
+    // Unknown column name.
+    let err_unknown = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_filter(&RowFilter::single(ColumnFilter::eq(
+            "does_not_exist",
+            1_i32,
+        )))
+        .unwrap_err();
+    assert!(matches!(err_unknown, ArrowError::InvalidFilter { .. }));
+
+    // Out-of-bounds leaf index.
+    let err_oob = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_filter(&RowFilter::single(ColumnFilter::by_leaf(
+            99,
+            FilterPredicate::Eq(FilterValue::Int32(1)),
+        )))
+        .unwrap_err();
+    assert!(matches!(err_oob, ArrowError::InvalidFilter { .. }));
+
+    // Repeated column cannot be filtered.
+    let err_repeated = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_filter(&RowFilter::single(ColumnFilter::by_leaf(
+            1,
+            FilterPredicate::Eq(FilterValue::Int32(1)),
+        )))
+        .unwrap_err();
+    assert!(matches!(err_repeated, ArrowError::InvalidFilter { .. }));
+}
