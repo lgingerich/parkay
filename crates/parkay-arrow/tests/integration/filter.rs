@@ -439,3 +439,71 @@ fn invalid_filters_are_rejected_eagerly() {
         .unwrap_err();
     assert!(matches!(err_repeated, ArrowError::InvalidFilter { .. }));
 }
+
+#[test]
+fn row_filter_stage4_honors_verify_checksums_false() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/parquet-testing/data/rle-dict-uncompressed-corrupt-checksum.parquet");
+    let file_bytes = Bytes::from(std::fs::read(&path).unwrap());
+
+    // Read the first value with checksums disabled so we pick a value inside [min, max]
+    // that forces Stage 4 row-level filtering to decode the corrupt page.
+    let unverified: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        file_bytes.clone(),
+        parkay::Limits::new(),
+        parkay_arrow::ArrowSchemaOptions::new().with_verify_checksums(false),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+    let first_col = unverified[0].column(0);
+    let filter_val = match first_col.data_type() {
+        DataType::Int32 => FilterValue::Int32(
+            first_col
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+        ),
+        DataType::Int64 => FilterValue::Int64(
+            first_col
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+        ),
+        other => panic!("unexpected col0 type: {other}"),
+    };
+    let filter = RowFilter::single(ColumnFilter::by_leaf(0, FilterPredicate::Eq(filter_val)));
+
+    // Default (`verify_checksums = true`) must reject the corrupt page checksum.
+    let err = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<Vec<RecordBatch>, _>>()
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("checksum"),
+        "expected checksum error with verify_checksums=true, got {err}"
+    );
+
+    // With `verify_checksums(false)`, Stage 4 filtering must succeed too.
+    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        file_bytes,
+        parkay::Limits::new(),
+        parkay_arrow::ArrowSchemaOptions::new().with_verify_checksums(false),
+    )
+    .unwrap()
+    .with_filter(&filter)
+    .unwrap()
+    .build()
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+    assert_ne!(batches.len(), 0);
+}

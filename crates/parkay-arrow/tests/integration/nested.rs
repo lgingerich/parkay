@@ -402,3 +402,207 @@ fn nested_repeated_dictionary_list_matches_arrow_rs() {
     assert_eq!(b1.num_rows() + b2.num_rows() + b3.num_rows(), 80);
     assert!(decoder.next_batch(&raw_slice, 64).unwrap().is_none());
 }
+
+#[test]
+fn required_fixed_size_list_inside_optional_struct_pads_null_parent_rows() {
+    // Both nullable and non-nullable items inside a REQUIRED FixedSizeList inside an
+    // OPTIONAL Struct, with null enclosing struct rows.
+    for item_nullable in [true, false] {
+        let mut fsl_builder = FixedSizeListBuilder::new(Int32Builder::new(), 2);
+        let values: [Option<[i32; 2]>; 5] = [Some([1, 2]), None, Some([3, 4]), None, Some([5, 6])];
+        let mut struct_validity = Vec::with_capacity(values.len());
+        for entry in values {
+            if let Some([a, b]) = entry {
+                fsl_builder.values().append_value(a);
+                fsl_builder.values().append_value(b);
+                fsl_builder.append(true);
+                struct_validity.push(true);
+            } else {
+                fsl_builder.values().append_value(0);
+                fsl_builder.values().append_value(0);
+                fsl_builder.append(true);
+                struct_validity.push(false);
+            }
+        }
+        let raw_fsl = fsl_builder.finish();
+        let item_field = Arc::new(Field::new("item", DataType::Int32, item_nullable));
+        let fsl_array: ArrayRef = Arc::new(
+            arrow_array::FixedSizeListArray::try_new(
+                Arc::clone(&item_field),
+                2,
+                Arc::clone(raw_fsl.values()),
+                None,
+            )
+            .unwrap(),
+        );
+        let struct_fields = Fields::from(vec![Field::new(
+            "coords",
+            DataType::FixedSizeList(item_field, 2),
+            false,
+        )]);
+        let st = StructArray::try_new(
+            struct_fields,
+            vec![fsl_array],
+            Some(NullBuffer::from(struct_validity)),
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "outer",
+            st.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(st)]).unwrap();
+        let bytes = write_batch(&batch, None);
+
+        let actual = read_parkay(bytes.clone(), 2);
+        assert_eq!(actual.schema(), batch.schema());
+        assert_eq!(
+            actual.column(0).as_ref(),
+            batch.column(0).as_ref(),
+            "item_nullable={item_nullable}"
+        );
+        if item_nullable {
+            let expected = read_arrow_rs(bytes, 2);
+            assert_eq!(actual.column(0).as_ref(), expected.column(0).as_ref());
+        }
+    }
+}
+
+#[test]
+fn required_dictionary_inside_optional_then_required_struct_matches_arrow_rs() {
+    // OPTIONAL Struct outer { REQUIRED Struct inner { REQUIRED Dictionary(Int16, Utf8) tag } }
+    let mut dict_builder = StringDictionaryBuilder::<Int16Type>::new();
+    for val in ["alpha", "beta", "alpha", "gamma", "beta"] {
+        dict_builder.append_value(val);
+    }
+    let dict_arr: ArrayRef = Arc::new(dict_builder.finish());
+    let inner_fields = Fields::from(vec![Field::new("tag", dict_arr.data_type().clone(), false)]);
+    let inner = StructArray::try_new(inner_fields, vec![dict_arr], None).unwrap();
+    let outer_fields = Fields::from(vec![Field::new("inner", inner.data_type().clone(), false)]);
+    let outer_nulls = NullBuffer::from(vec![true, false, true, false, true]);
+    let outer =
+        StructArray::try_new(outer_fields, vec![Arc::new(inner)], Some(outer_nulls)).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "outer",
+        outer.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(outer)]).unwrap();
+
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .build();
+    let bytes = write_batch(&batch, Some(props));
+
+    let expected = read_arrow_rs(bytes.clone(), 3);
+    let actual = read_parkay(bytes, 3);
+    assert_eq!(actual.schema(), expected.schema());
+    assert_eq!(actual.column(0).as_ref(), expected.column(0).as_ref());
+}
+
+#[test]
+fn nested_null_field_backed_by_boolean_or_binary_and_non_nullable_null_rejected() {
+    // 1. Nested nullable DataType::Null backed by a Parquet BOOLEAN/BYTE_ARRAY column
+    //    (written via parquet-rs without ARROW:schema, or with LogicalType::Unknown).
+    let parquet_schema = Arc::new(
+        parquet::schema::parser::parse_message_type(
+            "message root { optional group s { optional boolean n (UNKNOWN); } }",
+        )
+        .unwrap(),
+    );
+    let mut buf = Vec::new();
+    let props = Arc::new(WriterProperties::builder().build());
+    let mut writer =
+        parquet::file::writer::SerializedFileWriter::new(&mut buf, parquet_schema, props).unwrap();
+    {
+        let mut rg = writer.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<parquet::data_type::BoolType>()
+            .write_batch(&[], Some(&[1, 0, 1]), None)
+            .unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+    let out = read_parkay(bytes::Bytes::from(buf), 8);
+    assert_eq!(out.num_rows(), 3);
+    let st = out
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(st.column(0).data_type(), &DataType::Null);
+    assert_eq!(st.column(0).len(), 3);
+
+    // 2. Non-nullable DataType::Null inside a Struct (with valid rows) must return
+    //    IncompatibleSchema rather than panicking in debug or producing an invalid array.
+    let bad_fields = Fields::from(vec![Field::new("n", DataType::Null, false)]);
+    let bad_struct = StructArray::try_new_with_length(
+        bad_fields,
+        vec![Arc::new(arrow_array::NullArray::new(0))],
+        None,
+        0,
+    )
+    .unwrap();
+    let bad_schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        bad_struct.data_type().clone(),
+        false,
+    )]));
+    // Write a 2-row file whose Parquet leaf is optional (all nulls), with ARROW:schema
+    // claiming `s.n` is non-nullable Null.
+    let ok_fields = Fields::from(vec![Field::new("n", DataType::Null, true)]);
+    let ok_struct = StructArray::try_new(
+        ok_fields,
+        vec![Arc::new(arrow_array::NullArray::new(2))],
+        None,
+    )
+    .unwrap();
+    let ok_schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        ok_struct.data_type().clone(),
+        false,
+    )]));
+    let ok_batch = RecordBatch::try_new(ok_schema, vec![Arc::new(ok_struct)]).unwrap();
+    // Serialize `bad_schema` into ARROW:schema IPC metadata on the 2-row file.
+    let mut ipc_writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &bad_schema).unwrap();
+    ipc_writer.finish().unwrap();
+    let ipc_bytes = ipc_writer.into_inner().unwrap();
+    let encoded_schema =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &ipc_bytes);
+    let props_with_bad_schema = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
+            "ARROW:schema".to_owned(),
+            Some(encoded_schema),
+        )]))
+        .build();
+    let mut bad_buf = Vec::new();
+    let options = parquet::arrow::arrow_writer::ArrowWriterOptions::new()
+        .with_properties(props_with_bad_schema)
+        .with_skip_arrow_metadata(true);
+    let mut arrow_writer =
+        parquet::arrow::ArrowWriter::try_new_with_options(&mut bad_buf, ok_batch.schema(), options)
+            .unwrap();
+    arrow_writer.write(&ok_batch).unwrap();
+    arrow_writer.close().unwrap();
+
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bad_buf)).unwrap();
+    let DataType::Struct(ref resolved_sub) = *builder.schema().field(0).data_type() else {
+        panic!("expected struct");
+    };
+    assert!(
+        !resolved_sub[0].is_nullable(),
+        "test setup bug: ARROW:schema did not preserve nullable=false on s.n: {:?}",
+        builder.schema()
+    );
+    let err = builder
+        .build()
+        .unwrap()
+        .collect::<Result<Vec<RecordBatch>, _>>()
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("non-nullable nested field contains null values"),
+        "expected IncompatibleSchema for non-nullable nested NullArray, got {msg}"
+    );
+}

@@ -86,11 +86,13 @@ pub(crate) fn decode_dictionary_batch(
     );
     bufs.read_window(input, codecs, parquet_schema, plan, window)?;
 
-    // Preserve `nulls` even if `plan.nullable == false` (e.g. a required dictionary child
-    // inside an optional `Struct` whose row group has a 0-entry dictionary page), so
-    // masked-null slots never carry an out-of-bounds key `0`.
+    // Drop `nulls` for non-nullable leaves when the dictionary is non-empty (so masked
+    // zero keys are in-bounds and a `REQUIRED Struct` parent sees no unmasked nulls).
+    // Only preserve `nulls` on a non-nullable leaf when the dictionary page has 0 entries
+    // (an all-null row group) so key `0` is never treated as a valid dictionary index.
+    let keep_nulls = plan.nullable || dict.values.is_empty();
     let (raw_codes, slot_count, row_count, nulls, ancestors) =
-        bufs.into_raw_fixed(true, &plan.ancestors);
+        bufs.into_raw_fixed(keep_nulls, &plan.ancestors);
     let array = build_dictionary_from_codes(
         raw_codes,
         dict.code_size,

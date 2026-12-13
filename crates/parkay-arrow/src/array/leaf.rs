@@ -451,57 +451,61 @@ impl LeafBuffers {
             None
         };
 
-        let array = match self.layout {
-            ValuesLayout::View => {
-                if values_written > 0 {
-                    self.values.truncate(values_written);
-                    self.view_buffers.push(Buffer::from(self.values));
+        let array = if *data_type == DataType::Null {
+            Arc::new(NullArray::new(slot_count))
+        } else {
+            match self.layout {
+                ValuesLayout::View => {
+                    if values_written > 0 {
+                        self.values.truncate(values_written);
+                        self.view_buffers.push(Buffer::from(self.values));
+                    }
+                    let mut views_buf = self
+                        .offsets
+                        .unwrap_or_else(|| MutableBuffer::from_len_zeroed(0));
+                    views_buf.truncate(slot_count * 16);
+                    wrap_view_buffers(
+                        data_type,
+                        Buffer::from(views_buf),
+                        self.view_buffers,
+                        slot_count,
+                        nulls,
+                    )?
                 }
-                let mut views_buf = self
-                    .offsets
-                    .unwrap_or_else(|| MutableBuffer::from_len_zeroed(0));
-                views_buf.truncate(slot_count * 16);
-                wrap_view_buffers(
-                    data_type,
-                    Buffer::from(views_buf),
-                    self.view_buffers,
-                    slot_count,
-                    nulls,
-                )?
-            }
-            ValuesLayout::Variable | ValuesLayout::LargeVariable => {
-                self.values.truncate(values_written);
-                let mut offs_buf = self
-                    .offsets
-                    .unwrap_or_else(|| MutableBuffer::from_len_zeroed(0));
-                let off_width = if matches!(self.layout, ValuesLayout::LargeVariable) {
-                    8
-                } else {
-                    4
-                };
-                offs_buf.truncate((slot_count + 1) * off_width);
-                wrap_variable_buffers(
-                    data_type,
-                    Buffer::from(self.values),
-                    Buffer::from(offs_buf),
-                    slot_count,
-                    nulls,
-                )?
-            }
-            ValuesLayout::Fixed { value_size } => {
-                self.values.truncate(slot_count * value_size as usize);
-                let converted = apply_conversion(self.values, slot_count, conversion);
-                wrap_fixed_buffer(data_type, converted, slot_count, nulls)?
-            }
-            ValuesLayout::Bitmap => {
-                self.values.truncate(slot_count.div_ceil(8));
-                wrap_bitmap_buffer(data_type, Buffer::from(self.values), slot_count, nulls)?
-            }
-            other => {
-                return Err(ArrowError::UnsupportedType {
-                    field: String::new(),
-                    reason: format!("unsupported parkay values layout {other:?}"),
-                });
+                ValuesLayout::Variable | ValuesLayout::LargeVariable => {
+                    self.values.truncate(values_written);
+                    let mut offs_buf = self
+                        .offsets
+                        .unwrap_or_else(|| MutableBuffer::from_len_zeroed(0));
+                    let off_width = if matches!(self.layout, ValuesLayout::LargeVariable) {
+                        8
+                    } else {
+                        4
+                    };
+                    offs_buf.truncate((slot_count + 1) * off_width);
+                    wrap_variable_buffers(
+                        data_type,
+                        Buffer::from(self.values),
+                        Buffer::from(offs_buf),
+                        slot_count,
+                        nulls,
+                    )?
+                }
+                ValuesLayout::Fixed { value_size } => {
+                    self.values.truncate(slot_count * value_size as usize);
+                    let converted = apply_conversion(self.values, slot_count, conversion);
+                    wrap_fixed_buffer(data_type, converted, slot_count, nulls)?
+                }
+                ValuesLayout::Bitmap => {
+                    self.values.truncate(slot_count.div_ceil(8));
+                    wrap_bitmap_buffer(data_type, Buffer::from(self.values), slot_count, nulls)?
+                }
+                other => {
+                    return Err(ArrowError::UnsupportedType {
+                        field: String::new(),
+                        reason: format!("unsupported parkay values layout {other:?}"),
+                    });
+                }
             }
         };
 

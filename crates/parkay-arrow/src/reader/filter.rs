@@ -55,13 +55,15 @@ impl FilterScratch {
 pub(super) struct ActiveFilter {
     compiled: CompiledFilter,
     scratch: FilterScratch,
+    verify_checksums: bool,
 }
 
 impl ActiveFilter {
-    pub(super) fn new(compiled: CompiledFilter) -> Self {
+    pub(super) fn new(compiled: CompiledFilter, verify_checksums: bool) -> Self {
         Self {
             compiled,
             scratch: FilterScratch::new(),
+            verify_checksums,
         }
     }
 
@@ -80,6 +82,7 @@ impl ActiveFilter {
             parquet_schema,
             row_group_index,
             limits,
+            self.verify_checksums,
             &mut self.scratch,
         )
     }
@@ -119,6 +122,10 @@ impl PredicateState {
 }
 
 /// Evaluates `filter` against row group `row_group_index` using Stages 1–4.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "will be unified into RowGroupFilterCtx in structural pass"
+)]
 fn evaluate_row_group<R: ChunkReader>(
     filter: &CompiledFilter,
     reader: &R,
@@ -126,6 +133,7 @@ fn evaluate_row_group<R: ChunkReader>(
     parquet_schema: &ParquetSchema,
     row_group_index: usize,
     limits: &Limits,
+    verify_checksums: bool,
     scratch: &mut FilterScratch,
 ) -> Result<RowGroupFilterOutcome, ArrowError> {
     if filter.is_empty() {
@@ -211,6 +219,7 @@ fn evaluate_row_group<R: ChunkReader>(
         rg_rows,
         rg_rows_u32,
         limits,
+        verify_checksums,
         scratch,
         &offset_indexes,
         &mut selection_bytes,
@@ -440,6 +449,7 @@ fn stage_row_level_filter<R: ChunkReader>(
     rg_rows: u64,
     rg_rows_u32: u32,
     limits: &Limits,
+    verify_checksums: bool,
     scratch: &mut FilterScratch,
     offset_indexes: &HashMap<u32, OffsetIndex>,
     selection_bytes: &mut [u8],
@@ -480,7 +490,11 @@ fn stage_row_level_filter<R: ChunkReader>(
         };
         let chunk_bytes = ChunkBytes::new(chunk_bytes_buf.as_ref(), chunk_offset);
 
-        scratch.reader.begin(&chunk, limits, ReadOptions::new());
+        scratch.reader.begin(
+            &chunk,
+            limits,
+            ReadOptions::new().with_verify_checksums(verify_checksums),
+        );
         let oi = offset_indexes.get(&col_idx);
 
         match state {

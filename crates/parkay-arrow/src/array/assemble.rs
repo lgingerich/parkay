@@ -40,6 +40,7 @@ pub(crate) fn assemble_columns(
             &mut leaf_arrays,
             &mut ancestors,
             row_count,
+            None,
         )?);
     }
     Ok(columns)
@@ -50,6 +51,7 @@ fn assemble_field(
     leaves: &mut [Option<ArrayRef>],
     ancestors: &mut [Option<DecodedAncestor>],
     parent_slots: usize,
+    enclosing_nulls: Option<&NullBuffer>,
 ) -> Result<ArrayRef, ArrowError> {
     match plan {
         FieldPlan::Leaf { field, leaf_id } => {
@@ -78,6 +80,7 @@ fn assemble_field(
             leaves,
             ancestors,
             parent_slots,
+            enclosing_nulls,
         ),
         FieldPlan::List {
             field,
@@ -112,6 +115,7 @@ fn assemble_field(
             leaves,
             ancestors,
             parent_slots,
+            enclosing_nulls,
         ),
         FieldPlan::Map {
             field,
@@ -141,6 +145,7 @@ fn assemble_struct(
     leaves: &mut [Option<ArrayRef>],
     ancestors: &mut [Option<DecodedAncestor>],
     parent_slots: usize,
+    enclosing_nulls: Option<&NullBuffer>,
 ) -> Result<ArrayRef, ArrowError> {
     let DataType::Struct(sub_fields) = field.data_type() else {
         return Err(ArrowError::UnsupportedType {
@@ -148,14 +153,23 @@ fn assemble_struct(
             reason: format!("expected Struct data type, found {}", field.data_type()),
         });
     };
-    let mut child_arrays = Vec::with_capacity(children.len());
-    for child in children {
-        child_arrays.push(assemble_field(child, leaves, ancestors, parent_slots)?);
-    }
     let nulls = match validity_ancestor {
         Some(id) => take_validity(ancestors, id, parent_slots, field)?,
         None => None,
     };
+    // In Parquet, an optional struct's validity bitmap already masks rows where any
+    // enclosing ancestor struct is null, so `nulls.or(enclosing_nulls)` is exact.
+    let child_enclosing = nulls.as_ref().or(enclosing_nulls);
+    let mut child_arrays = Vec::with_capacity(children.len());
+    for child in children {
+        child_arrays.push(assemble_field(
+            child,
+            leaves,
+            ancestors,
+            parent_slots,
+            child_enclosing,
+        )?);
+    }
     for (sub_field, child_arr) in sub_fields.iter().zip(&child_arrays) {
         check_len(sub_field, child_arr.len(), parent_slots)?;
         if !sub_field.is_nullable() {
@@ -189,17 +203,28 @@ fn check_child_non_null(
     child: &ArrayRef,
     parent_nulls: Option<&NullBuffer>,
 ) -> Result<(), ArrowError> {
-    let Some(child_nulls) = child.nulls() else {
-        return Ok(());
-    };
-    if child_nulls.null_count() == 0 {
+    if let Some(child_nulls) = child.nulls() {
+        if child_nulls.null_count() == 0 {
+            return Ok(());
+        }
+        let unmasked = match parent_nulls {
+            None => true,
+            Some(parent) => (0..child.len()).any(|i| child_nulls.is_null(i) && parent.is_valid(i)),
+        };
+        if unmasked {
+            return Err(ArrowError::IncompatibleSchema {
+                field: field.name().clone(),
+                arrow_type: field.data_type().clone(),
+                reason: "non-nullable nested field contains null values".to_owned(),
+            });
+        }
         return Ok(());
     }
-    let unmasked = match parent_nulls {
-        None => true,
-        Some(parent) => (0..child.len()).any(|i| child_nulls.is_null(i) && parent.is_valid(i)),
-    };
-    if unmasked {
+    // `NullArray` has `nulls() == None` and `null_count() == 0`, while every slot is
+    // logically null (`logical_null_count() == len()`).
+    if child.logical_null_count() > 0
+        && parent_nulls.is_none_or(|parent| parent.null_count() < child.len())
+    {
         return Err(ArrowError::IncompatibleSchema {
             field: field.name().clone(),
             arrow_type: field.data_type().clone(),
@@ -332,7 +357,7 @@ fn assemble_list_typed<O: OffsetSizeTrait>(
     };
 
     let child_slots = last_offset::<O>(&offs_anc.buffer, parent_slots);
-    let child = assemble_field(item, leaves, ancestors, child_slots)?;
+    let child = assemble_field(item, leaves, ancestors, child_slots, None)?;
     if !item_field.is_nullable() {
         check_child_non_null(&item_field, &child, None)?;
     }
@@ -363,6 +388,7 @@ fn assemble_fixed_size_list(
     leaves: &mut [Option<ArrayRef>],
     ancestors: &mut [Option<DecodedAncestor>],
     parent_slots: usize,
+    enclosing_nulls: Option<&NullBuffer>,
 ) -> Result<ArrayRef, ArrowError> {
     let DataType::FixedSizeList(item_field, _) = field.data_type() else {
         return Err(ArrowError::UnsupportedType {
@@ -381,13 +407,17 @@ fn assemble_fixed_size_list(
     };
     let offs_scalar = ScalarBuffer::<i32>::new(offs_anc.buffer, 0, parent_slots + 1);
     let child_slots = offs_scalar[parent_slots].as_usize();
-    let child = assemble_field(item, leaves, ancestors, child_slots)?;
+    let child = assemble_field(item, leaves, ancestors, child_slots, None)?;
 
+    // A required `FixedSizeList` inside an optional `Struct` has `nulls == None` on the
+    // list itself, yet Parquet writes 0 elements for rows where the enclosing struct is
+    // null; use `effective_nulls` to distinguish masked rows from malformed list lengths.
+    let effective_nulls = nulls.as_ref().or(enclosing_nulls);
     let size_usize = usize::try_from(size).unwrap_or(0);
     let mut needs_padding = false;
     for i in 0..parent_slots {
         let len_i = (offs_scalar[i + 1] - offs_scalar[i]).as_usize();
-        let is_valid = nulls.as_ref().is_none_or(|n| n.is_valid(i));
+        let is_valid = effective_nulls.is_none_or(|n| n.is_valid(i));
         if is_valid || size_usize == 0 {
             if len_i != size_usize {
                 return Err(ArrowError::InvalidFixedSizeListLength {
@@ -407,7 +437,8 @@ fn assemble_fixed_size_list(
             field,
             &child,
             &offs_scalar,
-            nulls.as_ref(),
+            effective_nulls,
+            item_field.is_nullable() || nulls.is_some(),
             parent_slots,
             size_usize,
         )?
@@ -436,6 +467,7 @@ fn pad_fixed_size_list_child(
     child: &ArrayRef,
     offsets: &ScalarBuffer<i32>,
     nulls: Option<&NullBuffer>,
+    use_nulls: bool,
     parent_slots: usize,
     size: usize,
 ) -> Result<ArrayRef, ArrowError> {
@@ -478,7 +510,16 @@ fn pad_fixed_size_list_child(
             i = j;
         }
     }
-    Ok(make_array(mutable.freeze()))
+    let frozen = mutable.freeze();
+    let frozen = if use_nulls {
+        frozen
+    } else {
+        // Non-nullable items inside a required `FixedSizeList` (masked by an enclosing
+        // optional `Struct`) must carry no null bitmap; `try_extend_nulls` already wrote
+        // zeroed default values for the padded slots.
+        frozen.into_builder().nulls(None).build()?
+    };
+    Ok(make_array(frozen))
 }
 
 fn assemble_map(
@@ -509,8 +550,8 @@ fn assemble_map(
     };
     let child_slots = last_offset::<i32>(&offs_anc.buffer, parent_slots);
 
-    let key_array = assemble_field(key_plan, leaves, ancestors, child_slots)?;
-    let val_array = assemble_field(val_plan, leaves, ancestors, child_slots)?;
+    let key_array = assemble_field(key_plan, leaves, ancestors, child_slots, None)?;
+    let val_array = assemble_field(val_plan, leaves, ancestors, child_slots, None)?;
     if !entry_fields[0].is_nullable() {
         check_child_non_null(&entry_fields[0], &key_array, None)?;
     }

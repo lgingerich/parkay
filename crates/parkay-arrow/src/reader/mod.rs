@@ -194,6 +194,7 @@ pub struct ParquetRecordBatchReaderBuilder<R> {
     batch_size: usize,
     row_groups: Option<Vec<usize>>,
     filter: Option<CompiledFilter>,
+    verify_checksums: bool,
 }
 
 impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
@@ -261,6 +262,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             batch_size: DEFAULT_BATCH_SIZE,
             row_groups: None,
             filter: None,
+            verify_checksums: schema_options.verify_checksums(),
         })
     }
 
@@ -365,7 +367,9 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             batch_size: self.batch_size.max(1),
             row_groups,
             next_rg_pos: 0,
-            filter: self.filter.map(ActiveFilter::new),
+            filter: self
+                .filter
+                .map(|compiled| ActiveFilter::new(compiled, self.verify_checksums)),
             active: None,
         })
     }
