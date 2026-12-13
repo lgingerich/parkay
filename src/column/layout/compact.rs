@@ -689,6 +689,82 @@ pub(in crate::column) fn compact_byte_array<const OFF_BYTES: usize>(
     Some((u32::try_from(written).unwrap_or(u32::MAX), dst_pos))
 }
 
+/// Compacts 16-byte German-style views (`BinaryView` / `Utf8View`) from staged
+/// `(src_values, src_views)` selected by `mask[mask_offset .. mask_offset + row_count]`
+/// into `(dst_values, dst_views)`.
+///
+/// Inline views (`len <= 12`) are copied verbatim without touching `dst_values`; out-of-line
+/// views (`len > 12`) have their bytes copied into `dst_values` and their `(buffer_index,
+/// offset)` updated.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "slice-based compaction kernel mirroring source and destination Arrow view buffers"
+)]
+pub(in crate::column) fn compact_byte_views(
+    src_values: &[u8],
+    src_views: &[u8],
+    mask: &[u8],
+    mask_offset: u32,
+    row_count: u32,
+    dst_values: &mut [u8],
+    dst_views: &mut [u8],
+    dst_base_offset: u32,
+    dst_buffer_index: u32,
+) -> Option<(u32, usize)> {
+    if row_count == 0 {
+        return Some((0, 0));
+    }
+    let count = row_count as usize;
+    let mask_start = mask_offset as usize;
+    assert!(count * 16 <= src_views.len());
+    assert!((u64::from(mask_offset) + u64::from(row_count)).div_ceil(8) <= mask.len() as u64);
+
+    let offset_max = u64::from(i32::MAX.cast_unsigned());
+    let buf_idx_bytes = dst_buffer_index.to_le_bytes();
+    let mut written = 0_usize;
+    let mut dst_pos = 0_usize;
+    let mut pos = 0_usize;
+
+    // Bounded: every pass advances `pos` by `1..=BITS_AT_WINDOW`.
+    while pos < count {
+        let window = (count - pos).min(BITS_AT_WINDOW);
+        let window_mask = (1_u64 << window) - 1;
+        let mut word = bits_at(mask, mask_start + pos) & window_mask;
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            let row = pos + bit;
+            if (written + 1) * 16 > dst_views.len() {
+                return None;
+            }
+            let src_base = row * 16;
+            let mut view = [0_u8; 16];
+            view.copy_from_slice(&src_views[src_base..src_base + 16]);
+            let len = u32::from_le_bytes([view[0], view[1], view[2], view[3]]) as usize;
+            if len > 12 {
+                let src_off = u32::from_le_bytes([view[12], view[13], view[14], view[15]]) as usize;
+                if dst_pos.checked_add(len)? > dst_values.len() {
+                    return None;
+                }
+                let new_off = u64::from(dst_base_offset) + dst_pos as u64;
+                if new_off + len as u64 > offset_max {
+                    return None;
+                }
+                copy_bytes_slack(src_values, src_off, dst_values, dst_pos, len);
+                view[8..12].copy_from_slice(&buf_idx_bytes);
+                view[12..16].copy_from_slice(&(new_off as u32).to_le_bytes());
+                dst_pos += len;
+            }
+            let dst_base = written * 16;
+            dst_views[dst_base..dst_base + 16].copy_from_slice(&view);
+            written += 1;
+        }
+        pos += window;
+    }
+
+    Some((u32::try_from(written).unwrap_or(u32::MAX), dst_pos))
+}
+
 /// Dispatches [`compact_byte_array`] to 32-bit or 64-bit offsets based on `large_offsets`.
 #[expect(
     clippy::too_many_arguments,

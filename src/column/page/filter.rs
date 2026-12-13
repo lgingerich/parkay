@@ -161,6 +161,7 @@ impl ValueFilter for RleBooleanFilter {
             offsets: &mut [],
             bit_offset: 0,
             base_offset: 0,
+            view_buffer_index: 0,
             slot_count: block,
         };
         let slot_validity = SlotValidity::from_counts(block, valid_count, validity_buf, 0);

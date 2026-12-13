@@ -289,6 +289,17 @@ impl OutputState {
     pub const fn values_size(self) -> u64 {
         self.values_size
     }
+
+    /// Returns a copy of this state with `values_size` replaced.
+    ///
+    /// Useful with [`BinaryLayout::View`](super::BinaryLayout::View) multi-buffer streaming:
+    /// freeze the full data buffer, reset `values_size` to `0`, increment
+    /// [`ColumnOutput::with_view_buffer_index`], and resume without copying old data bytes.
+    #[must_use]
+    pub const fn with_values_size(mut self, values_size: u64) -> Self {
+        self.values_size = values_size;
+        self
+    }
 }
 
 /// The caller's buffers for one batch of one column.
@@ -322,14 +333,16 @@ pub struct ColumnOutput<'a, 'b> {
     pub(super) slot_count: u32,
     pub(super) null_count: u32,
     pub(super) values_size: u64,
+    pub(super) view_buffer_index: u32,
 }
 
 impl<'a> ColumnOutput<'a, 'static> {
     /// An empty batch that writes values into `values`, with no offsets, validity, or
     /// ancestor buffers.
     ///
-    /// For a variable-width (`BYTE_ARRAY`) column, attach a 32-bit offsets buffer with
-    /// [`with_offsets`](Self::with_offsets). For a nullable column, attach a validity
+    /// For a variable-width (`BYTE_ARRAY`) column, attach an offsets buffer with
+    /// [`with_offsets`](Self::with_offsets) or a 16-byte views buffer with
+    /// [`with_views`](Self::with_views). For a nullable column, attach a validity
     /// buffer with [`with_validity`](Self::with_validity). For a leaf inside optional
     /// groups, attach their validity bitmaps with [`with_ancestors`](Self::with_ancestors).
     #[must_use]
@@ -343,18 +356,38 @@ impl<'a> ColumnOutput<'a, 'static> {
             slot_count: 0,
             null_count: 0,
             values_size: 0,
+            view_buffer_index: 0,
         }
     }
 }
 
 impl<'a, 'b> ColumnOutput<'a, 'b> {
-    /// Attaches a 32-bit little-endian offsets buffer (`(rows + 1) * 4` bytes) for a
-    /// variable-width (`BYTE_ARRAY`) column.
+    /// Attaches a 32-bit (`(rows + 1) * 4` bytes) or 64-bit (`(rows + 1) * 8` bytes)
+    /// little-endian offsets buffer for a variable-width (`BYTE_ARRAY`) column.
     ///
     /// Ignored for fixed-width columns.
     #[must_use]
     pub const fn with_offsets(mut self, offsets: &'a mut [u8]) -> Self {
         self.offsets = Some(offsets);
+        self
+    }
+
+    /// Attaches a 16-byte German-style views buffer (`rows * 16` bytes) for a
+    /// `BYTE_ARRAY` column read with [`BinaryLayout::View`](super::BinaryLayout::View).
+    ///
+    /// Out-of-line bytes (`len > 12`) are appended into `values`; inline values
+    /// (`len <= 12`) are stored directly in `views`.
+    #[must_use]
+    pub const fn with_views(mut self, views: &'a mut [u8]) -> Self {
+        self.offsets = Some(views);
+        self
+    }
+
+    /// Sets the `buffer_index` written into out-of-line 16-byte views (`len > 12`) when
+    /// reading with [`BinaryLayout::View`](super::BinaryLayout::View). Defaults to `0`.
+    #[must_use]
+    pub const fn with_view_buffer_index(mut self, buffer_index: u32) -> Self {
+        self.view_buffer_index = buffer_index;
         self
     }
 
@@ -389,6 +422,7 @@ impl<'a, 'b> ColumnOutput<'a, 'b> {
             slot_count: self.slot_count,
             null_count: self.null_count,
             values_size: self.values_size,
+            view_buffer_index: self.view_buffer_index,
         }
     }
 

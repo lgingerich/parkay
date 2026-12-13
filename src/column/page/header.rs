@@ -517,7 +517,7 @@ mod tests {
         stored_form: StoredForm::ByteArray,
         values_decode: ValuesDecode::ByteArray {
             validate_utf8: true,
-            large_offsets: false,
+            layout: crate::column::BinaryLayout::Offsets32,
         },
         type_encodings: TypeEncodings::DeltaByteArray,
         ..INT32

@@ -4,6 +4,7 @@ mod alp;
 mod boolean;
 mod byte_array;
 mod byte_stream_split;
+mod byte_view;
 mod checksums;
 mod decimal;
 mod delta_binary_packed;

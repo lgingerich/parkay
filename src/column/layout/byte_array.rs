@@ -85,9 +85,23 @@ pub(in crate::column) fn decode_byte_array_slots(
         values: dst_values,
         offsets: dst_offsets,
         base_offset,
+        view_buffer_index,
         slot_count,
         ..
     } = target;
+    let is_view = dst_offsets.len() == slot_count as usize * 16;
+    if is_view {
+        return decode_byte_view_slots(
+            slot_validity,
+            dst_values,
+            dst_offsets,
+            base_offset as u32,
+            view_buffer_index,
+            slot_count,
+            validate_utf8,
+            decode_dense,
+        );
+    }
     let large_offsets = dst_offsets.len() == slot_count as usize * 8;
     debug_assert!(large_offsets || dst_offsets.len() == slot_count as usize * 4);
     let value_count = slot_validity.value_count(slot_count);
@@ -138,6 +152,184 @@ pub(in crate::column) fn decode_byte_array_slots(
         bytes_written: dense.bytes_written as usize,
         output_full: dense.output_full,
     })
+}
+
+/// Decodes one step's byte arrays into 16-byte German-style views (`dst_views`) and
+/// out-of-line data bytes (`dst_values`), storing strings `<= 12` bytes inline with zero
+/// data-buffer bytes consumed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors decode_byte_array_slots target buffers and view metadata"
+)]
+fn decode_byte_view_slots(
+    slot_validity: SlotValidity<'_>,
+    dst_values: &mut [u8],
+    dst_views: &mut [u8],
+    base_offset: u32,
+    buffer_index: u32,
+    slot_count: u32,
+    validate_utf8: bool,
+    decode_dense: impl FnOnce(ByteArrayOutput<'_>) -> Result<DenseByteArrays, PageReadError>,
+) -> Result<Step, PageReadError> {
+    let value_count = slot_validity.value_count(slot_count);
+    if value_count == 0 {
+        dst_views.fill(0);
+        return Ok(Step::whole(slot_count, 0, 0));
+    }
+
+    // When `dst_values` has fewer than 12 bytes left (including empty `&mut []` for
+    // all-inline batches), decode one value into a 12-byte stack buffer so `<= 12`-byte
+    // inline strings still make progress without over-advancing on `> 12`-byte strings.
+    let (dense_count, bytes_written, output_full) = if dst_values.len() < 12 {
+        let mut inline_buf = [0_u8; 12];
+        let mut one_off = [0_u8; 4];
+        let dense = decode_dense(ByteArrayOutput {
+            values: &mut inline_buf,
+            offsets: &mut one_off,
+            base_offset: 0,
+        })?;
+        if dense.count == 1 {
+            let len = dense.bytes_written as usize;
+            if validate_utf8 && simdutf8::basic::from_utf8(&inline_buf[..len]).is_err() {
+                return Err(PageReadError::InvalidUtf8);
+            }
+            let mut view = [0_u8; 16];
+            view[..4].copy_from_slice(&(len as u32).to_le_bytes());
+            view[4..4 + len].copy_from_slice(&inline_buf[..len]);
+            dst_views[..16].copy_from_slice(&view);
+            (1_u32, 0_usize, None)
+        } else {
+            (0_u32, 0_usize, dense.output_full)
+        }
+    } else {
+        let dense = decode_dense(ByteArrayOutput {
+            values: &mut *dst_values,
+            offsets: &mut dst_views[..value_count as usize * 4],
+            base_offset: 0,
+        })?;
+        if validate_utf8 {
+            let offsets_end = dense.count as usize * 4;
+            let values = &dst_values[..dense.bytes_written as usize];
+            if !validate_utf8_byte_arrays(values, &dst_views[..offsets_end], 0) {
+                return Err(PageReadError::InvalidUtf8);
+            }
+        }
+        let out_bytes = pack_views_in_place(
+            dst_values,
+            dst_views,
+            dense.count as usize,
+            base_offset,
+            buffer_index,
+        );
+        (dense.count, out_bytes, dense.output_full)
+    };
+
+    let slots = match slot_validity {
+        SlotValidity::AllValid => dense_count,
+        SlotValidity::AllNull => slot_count,
+        SlotValidity::Mixed(window) => spread_views_in_place(dst_views, window, dense_count),
+    };
+    Ok(Step {
+        slots,
+        values: dense_count,
+        bytes_written,
+        output_full,
+    })
+}
+
+/// Converts `dense_count` dense strings in `dst_values` (with 32-bit ending offsets at
+/// `dst_views[..dense_count * 4]`) into 16-byte Arrow `ByteView`s in place in
+/// `dst_views[..dense_count * 16]`, compacting out `<= 12`-byte inline strings from
+/// `dst_values` and returning the out-of-line byte count written to `dst_values`.
+fn pack_views_in_place(
+    dst_values: &mut [u8],
+    dst_views: &mut [u8],
+    dense_count: usize,
+    base_offset: u32,
+    buffer_index: u32,
+) -> usize {
+    if dense_count == 0 {
+        return 0;
+    }
+    // Pass 1 (backwards, zero overlap): stash `(start, len)` in bytes `8..16` of each
+    // 16-byte view slot so pass 2 can walk forward without overwriting unread offsets.
+    for i in (0..dense_count).rev() {
+        let end = u32::from_le_bytes([
+            dst_views[i * 4],
+            dst_views[i * 4 + 1],
+            dst_views[i * 4 + 2],
+            dst_views[i * 4 + 3],
+        ]);
+        let start = if i == 0 {
+            0
+        } else {
+            u32::from_le_bytes([
+                dst_views[(i - 1) * 4],
+                dst_views[(i - 1) * 4 + 1],
+                dst_views[(i - 1) * 4 + 2],
+                dst_views[(i - 1) * 4 + 3],
+            ])
+        };
+        let len = end - start;
+        let slot_base = i * 16;
+        dst_views[slot_base + 8..slot_base + 12].copy_from_slice(&start.to_le_bytes());
+        dst_views[slot_base + 12..slot_base + 16].copy_from_slice(&len.to_le_bytes());
+    }
+
+    // Pass 2 (forwards): inline `<= 12`-byte strings, compact `> 12`-byte strings in place.
+    let buf_idx_bytes = buffer_index.to_le_bytes();
+    let mut out_pos = 0_usize;
+    for slot in dst_views[..dense_count * 16].as_chunks_mut::<16>().0 {
+        let start = u32::from_le_bytes([slot[8], slot[9], slot[10], slot[11]]) as usize;
+        let len = u32::from_le_bytes([slot[12], slot[13], slot[14], slot[15]]) as usize;
+        let mut view = [0_u8; 16];
+        view[..4].copy_from_slice(&(len as u32).to_le_bytes());
+        if len <= 12 {
+            view[4..4 + len].copy_from_slice(&dst_values[start..start + len]);
+        } else {
+            if out_pos != start {
+                dst_values.copy_within(start..start + len, out_pos);
+            }
+            view[4..8].copy_from_slice(&dst_values[out_pos..out_pos + 4]);
+            view[8..12].copy_from_slice(&buf_idx_bytes);
+            view[12..16].copy_from_slice(&(base_offset + out_pos as u32).to_le_bytes());
+            out_pos += len;
+        }
+        *slot = view;
+    }
+    out_pos
+}
+
+/// Spreads `dense_count` 16-byte views at the front of `views` across the covered slots of
+/// `validity`, writing `[0; 16]` into every null slot.
+fn spread_views_in_place(views: &mut [u8], validity: BitMaskSlice<'_>, dense_count: u32) -> u32 {
+    debug_assert!(views.len().is_multiple_of(16));
+    let (slots, _) = views.as_chunks_mut::<16>();
+    let row_count = slots.len();
+    let valid_count = validity.ones_count as usize;
+    let dense_count = dense_count as usize;
+    let covered = if dense_count == valid_count {
+        row_count
+    } else {
+        select_nth_one(validity.bytes, validity.bit_offset, row_count, dense_count)
+    };
+    if dense_count == 0 {
+        slots[..covered].fill([0_u8; 16]);
+        return covered as u32;
+    }
+    let mut src = dense_count;
+    for dst in (0..covered).rev() {
+        let bit_idx = validity.bit_offset + dst;
+        let is_valid = (validity.bytes[bit_idx >> 3] >> (bit_idx & 7)) & 1 != 0;
+        if is_valid {
+            src -= 1;
+            slots[dst] = slots[src];
+        } else {
+            slots[dst] = [0_u8; 16];
+        }
+    }
+    debug_assert_eq!(src, 0);
+    covered as u32
 }
 
 /// Fills every 8-byte slot in `dst_offsets` with `offset` as a little-endian `u64`.
@@ -1507,6 +1699,7 @@ mod tests {
                 offsets: &mut offsets,
                 bit_offset: 0,
                 base_offset: 42,
+                view_buffer_index: 0,
                 slot_count: 4,
             };
             let step = decode_byte_array_slots(slot_validity, target, true, |_| {

@@ -439,6 +439,11 @@ fn narrow_values_target(target: &mut ValuesTarget<'_>, layout: ValuesLayout, slo
             let offsets = std::mem::take(&mut target.offsets);
             target.offsets = &mut offsets[..bytes];
         }
+        ValuesLayout::View => {
+            let bytes = slot_count as usize * 16;
+            let offsets = std::mem::take(&mut target.offsets);
+            target.offsets = &mut offsets[..bytes];
+        }
     }
     target.slot_count = slot_count;
 }
@@ -459,8 +464,10 @@ enum AncestorSnapshot {
 impl AncestorSnapshot {
     #[inline]
     fn capture_if_variable(layout: ValuesLayout, ancestors: &[AncestorOutput<'_>]) -> Self {
-        if !matches!(layout, ValuesLayout::Variable | ValuesLayout::LargeVariable)
-            || ancestors.is_empty()
+        if !matches!(
+            layout,
+            ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View
+        ) || ancestors.is_empty()
         {
             return Self::Empty;
         }
@@ -1167,6 +1174,7 @@ mod tests {
                 offsets: &mut first_offsets,
                 bit_offset: 0,
                 base_offset: 0,
+                view_buffer_index: 0,
                 slot_count: 8,
             },
         };
@@ -1201,6 +1209,7 @@ mod tests {
                 offsets: &mut last_offsets,
                 bit_offset: 3,
                 base_offset: 2,
+                view_buffer_index: 0,
                 slot_count: 5,
             },
         };
@@ -1241,7 +1250,7 @@ mod tests {
             stored_form: StoredForm::ByteArray,
             values_decode: ValuesDecode::ByteArray {
                 validate_utf8: false,
-                large_offsets: false,
+                layout: crate::column::BinaryLayout::Offsets32,
             },
             codes: None,
             type_encodings: TypeEncodings::DeltaByteArray,
@@ -1299,6 +1308,7 @@ mod tests {
                         offsets: &mut offsets,
                         bit_offset: 0,
                         base_offset: 0,
+                        view_buffer_index: 0,
                         slot_count: 3,
                     },
                 },

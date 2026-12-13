@@ -140,9 +140,10 @@ const fn staged_block_rows(layout: ValuesLayout) -> u32 {
                 COMPACT_BLOCK_ROWS
             }
         }
-        ValuesLayout::Bitmap | ValuesLayout::Variable | ValuesLayout::LargeVariable => {
-            COMPACT_BLOCK_ROWS
-        }
+        ValuesLayout::Bitmap
+        | ValuesLayout::Variable
+        | ValuesLayout::LargeVariable
+        | ValuesLayout::View => COMPACT_BLOCK_ROWS,
     }
 }
 
@@ -302,7 +303,7 @@ impl ReaderStorage {
         let block_rows = budget.rows;
         let mut buffers = self.page.buffers(codecs);
         let compact = &mut self.compact_scratch;
-        let (values_len, offsets_len, off_bytes) = match plan.values_layout() {
+        let (values_len, offsets_len, leading_zero_bytes) = match plan.values_layout() {
             ValuesLayout::Fixed { value_size } => (block_rows as usize * value_size as usize, 0, 0),
             ValuesLayout::Bitmap => ((block_rows as usize).div_ceil(8), 0, 0),
             ValuesLayout::Variable => (
@@ -315,6 +316,7 @@ impl ReaderStorage {
                 (block_rows as usize + 1) * 8,
                 8,
             ),
+            ValuesLayout::View => (budget.variable_values_room, block_rows as usize * 16, 0),
         };
         if compact.values.len() < values_len {
             compact.values.resize(values_len, 0);
@@ -323,8 +325,10 @@ impl ReaderStorage {
             compact.offsets.resize(offsets_len, 0);
         }
         let offsets = if offsets_len > 0 {
-            compact.offsets[..off_bytes].fill(0);
-            &mut compact.offsets[off_bytes..offsets_len]
+            if leading_zero_bytes > 0 {
+                compact.offsets[..leading_zero_bytes].fill(0);
+            }
+            &mut compact.offsets[leading_zero_bytes..offsets_len]
         } else {
             &mut [][..]
         };
@@ -333,6 +337,7 @@ impl ReaderStorage {
             offsets,
             bit_offset: 0,
             base_offset: 0,
+            view_buffer_index: 0,
             slot_count: block_rows,
         };
         let leaf = plan.leaf_nullable().then_some(&mut compact.validity[..]);
@@ -1487,6 +1492,7 @@ mod tests {
             slot_count: u32::MAX - 1,
             null_count: 0,
             values_size: 0,
+            view_buffer_index: 0,
         };
         assert_eq!(
             reader.read(ChunkBytes::new(&[], 0), &mut codecs, &mut output, 2),
@@ -1568,7 +1574,7 @@ mod tests {
         let mut reader = reader_for_raw_chunk(chunk.len(), 1, None);
         reader.set_values_decode(ValuesDecode::ByteArray {
             validate_utf8: false,
-            large_offsets: false,
+            layout: crate::column::BinaryLayout::Offsets32,
         });
         let mut codecs = Codecs::new();
         let mut values = [0_u8; 16];
@@ -1582,6 +1588,7 @@ mod tests {
             slot_count: 1,
             null_count: 0,
             values_size: (i32::MAX as u64) - 2,
+            view_buffer_index: 0,
         };
         let progress = reader
             .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 1)

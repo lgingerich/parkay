@@ -216,10 +216,10 @@ pub(super) enum ValuesDecode {
     Converted(Conversion),
     /// One-bit values (`BOOLEAN`), as an Arrow bitmap.
     Bits,
-    /// Byte arrays, as Arrow offsets and bytes.
+    /// Byte arrays, as Arrow offsets and bytes or German-style 16-byte views.
     ByteArray {
         validate_utf8: bool,
-        large_offsets: bool,
+        layout: super::options::BinaryLayout,
     },
 }
 
@@ -240,14 +240,17 @@ pub(super) struct ValuesTarget<'a> {
     /// share bytes, the whole bitmap through the step's last slot, its slots from bit
     /// `bit_offset`. For byte arrays, all the room left for string bytes.
     pub(super) values: &'a mut [u8],
-    /// For byte arrays, four bytes (32-bit) or eight bytes (64-bit) per slot of the step.
-    /// Empty otherwise.
+    /// For byte arrays, four bytes (32-bit offsets), eight bytes (64-bit offsets), or
+    /// sixteen bytes (German-style views) per slot of the step. Empty otherwise.
     pub(super) offsets: &'a mut [u8],
     /// The bit of the step's first slot in every bitmap the step writes: bitmap
     /// `values`, and the validity and ancestor bitmaps its levels write.
     pub(super) bit_offset: usize,
     /// For byte arrays, the offset the first byte of `values` has.
     pub(super) base_offset: u64,
+    /// For [`BinaryLayout::View`](super::BinaryLayout::View), the buffer index written into
+    /// out-of-line 16-byte views.
+    pub(super) view_buffer_index: u32,
     pub(super) slot_count: u32,
 }
 

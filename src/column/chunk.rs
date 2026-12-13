@@ -45,7 +45,7 @@ impl ValueForm {
             Self::AsStored(StoredForm::Bits) => ValuesDecode::Bits,
             Self::AsStored(StoredForm::ByteArray) => ValuesDecode::ByteArray {
                 validate_utf8,
-                large_offsets: matches!(binary_layout, BinaryLayout::Offsets64),
+                layout: binary_layout,
             },
             // Every conversion's output is fixed-width, and never text, so UTF-8
             // validation does not apply to a `BYTE_ARRAY` decimal.
@@ -165,13 +165,17 @@ impl ChunkPlan {
                 },
                 ValuesDecode::Bits => ValuesLayout::Bitmap,
                 ValuesDecode::ByteArray {
-                    large_offsets: false,
+                    layout: BinaryLayout::Offsets32,
                     ..
                 } => ValuesLayout::Variable,
                 ValuesDecode::ByteArray {
-                    large_offsets: true,
+                    layout: BinaryLayout::Offsets64,
                     ..
                 } => ValuesLayout::LargeVariable,
+                ValuesDecode::ByteArray {
+                    layout: BinaryLayout::View,
+                    ..
+                } => ValuesLayout::View,
             },
         }
     }
@@ -254,6 +258,12 @@ pub enum ValuesLayout {
     /// with [`BinaryLayout::Offsets64`](super::BinaryLayout::Offsets64), Arrow's
     /// `LargeBinary` and `LargeUtf8`).
     LargeVariable,
+    /// German-style 16-byte views (`rows * 16` bytes) in
+    /// [`ColumnOutput::with_views`](super::ColumnOutput::with_views), with out-of-line
+    /// bytes (`len > 12`) appended to `values` (`BYTE_ARRAY` with
+    /// [`BinaryLayout::View`](super::BinaryLayout::View), Arrow's `BinaryView` and
+    /// `Utf8View`).
+    View,
 }
 
 /// One column chunk to read: where its bytes are and what they hold.
@@ -699,22 +709,19 @@ mod tests {
         );
         // Byte arrays as stored are validated as UTF-8 when a read asks.
         for validate_utf8 in [false, true] {
-            assert_eq!(
-                ValueForm::AsStored(StoredForm::ByteArray)
-                    .values_decode(validate_utf8, BinaryLayout::Offsets32),
-                ValuesDecode::ByteArray {
-                    validate_utf8,
-                    large_offsets: false,
-                }
-            );
-            assert_eq!(
-                ValueForm::AsStored(StoredForm::ByteArray)
-                    .values_decode(validate_utf8, BinaryLayout::Offsets64),
-                ValuesDecode::ByteArray {
-                    validate_utf8,
-                    large_offsets: true,
-                }
-            );
+            for layout in [
+                BinaryLayout::Offsets32,
+                BinaryLayout::Offsets64,
+                BinaryLayout::View,
+            ] {
+                assert_eq!(
+                    ValueForm::AsStored(StoredForm::ByteArray).values_decode(validate_utf8, layout),
+                    ValuesDecode::ByteArray {
+                        validate_utf8,
+                        layout,
+                    }
+                );
+            }
         }
         // A `DECIMAL` converted type, with a precision and without one.
         let decimal = |type_code, precision: Option<i32>| {

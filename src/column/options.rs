@@ -9,6 +9,10 @@ pub enum BinaryLayout {
     Offsets32,
     /// 64-bit little-endian `i64` offsets + contiguous bytes (Arrow `LargeBinary` / `LargeUtf8`).
     Offsets64,
+    /// 16-byte German-style views (`len <= 12` inline, `len > 12` prefix + buffer index +
+    /// offset) in [`ColumnOutput::with_views`](super::ColumnOutput::with_views) and
+    /// out-of-line bytes in `values` (Arrow `BinaryView` / `Utf8View`).
+    View,
 }
 
 /// Choices a caller makes when starting to read a column chunk with

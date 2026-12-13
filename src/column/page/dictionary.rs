@@ -188,7 +188,7 @@ impl PendingDictionary {
         let dict_size_max = dictionary_size_max(page_size_max);
         let value_size = match plan.values_layout() {
             ValuesLayout::Fixed { value_size } => value_size,
-            ValuesLayout::Variable | ValuesLayout::LargeVariable => {
+            ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View => {
                 let validate_utf8 = match plan.values_decode {
                     ValuesDecode::ByteArray { validate_utf8, .. } => validate_utf8,
                     ValuesDecode::Fixed(_) | ValuesDecode::Converted(_) | ValuesDecode::Bits => {
@@ -253,6 +253,7 @@ impl PendingDictionary {
                     offsets: &mut [],
                     bit_offset: 0,
                     base_offset: 0,
+                    view_buffer_index: 0,
                     slot_count: entry_count,
                 };
                 match self.read(bytes, plan, buffers, target) {

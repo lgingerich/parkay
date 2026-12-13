@@ -219,7 +219,7 @@ impl ActiveChunk {
             let stats = page_sel.stats(0, page_rows);
             let supports_compact = match plan.values_layout() {
                 ValuesLayout::Fixed { .. } | ValuesLayout::Bitmap => true,
-                ValuesLayout::Variable | ValuesLayout::LargeVariable => {
+                ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View => {
                     batch.variable_values_room() > 0
                 }
             };
@@ -396,7 +396,7 @@ impl ActiveChunk {
             }
             let variable_full = matches!(
                 plan.values_layout(),
-                ValuesLayout::Variable | ValuesLayout::LargeVariable
+                ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View
             ) && batch.variable_values_room() == 0;
             if block_selected > batch.slots_left() || variable_full {
                 break;
