@@ -6,7 +6,7 @@ use super::layout::{CodesDecode, Conversion, DecimalWidth, StoredForm, ValuesDec
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
 use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_FOUR};
-use crate::errors::{ChunkError, Unsupported};
+use crate::errors::{ChunkError, ColumnUnsupported as Unsupported};
 use crate::metadata::{Encodings, Location, Node};
 use crate::page::Codec;
 use crate::types::{LogicalType, PhysicalType, Repetition};

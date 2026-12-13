@@ -57,8 +57,8 @@ pub use selection::{RowSelection, RowSelectionMut};
 // A read takes the decompressors and can fail with chunk, read, page, RLE, delta, or ALP
 // errors, so those types are part of this module's API.
 pub use crate::errors::{
-    AlpError, ChunkError, DeltaByteArrayError, DeltaError, PageError, PageReadError, PageStructure,
-    ReadError, RleError, Unsupported,
+    AlpError, ChunkError, ColumnUnsupported as Unsupported, DeltaByteArrayError, DeltaError,
+    PageError, PageReadError, PageStructure, ReadError, RleError,
 };
 pub use crate::page::Codecs;
 

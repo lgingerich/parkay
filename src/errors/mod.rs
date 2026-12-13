@@ -13,7 +13,7 @@
 //! - `encoding.rs`: wire-level encoding decoder errors ([`RleError`], [`DeltaError`],
 //!   [`DeltaByteArrayError`], [`AlpError`]).
 //! - `column.rs`: column chunk and page read errors ([`ChunkError`], [`PageReadError`],
-//!   [`ReadError`], [`Unsupported`]).
+//!   [`ReadError`], [`ColumnUnsupported`]).
 //! - `pruning.rs`: page index and Bloom filter errors ([`IndexError`],
 //!   [`IndexStructure`]).
 
@@ -24,7 +24,7 @@ mod page;
 mod pruning;
 
 pub use crate::thrift::{ThriftError, VarintTarget};
-pub use column::{ChunkError, PageReadError, ReadError, Unsupported};
+pub use column::{ChunkError, ColumnUnsupported, PageReadError, ReadError};
 pub use encoding::{AlpError, DeltaByteArrayError, DeltaError, RleError};
 pub use metadata::{
     ExtractError, FooterError, FooterUnsupported, OpenError, SchemaProblem, Structure,

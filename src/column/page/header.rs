@@ -10,7 +10,7 @@ use crate::column::layout::dictionary::DictionaryValues;
 use crate::column::layout::{Conversion, PageValues, StoredForm, ValuesDecode};
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
-use crate::errors::{PageError, PageReadError, Unsupported};
+use crate::errors::{ColumnUnsupported as Unsupported, PageError, PageReadError};
 use crate::page::header::{PageHeader, PageKind};
 use crate::page::{LevelsEncoding, V2LevelsSizes};
 use crate::types::Encoding;

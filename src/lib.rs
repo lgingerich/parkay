@@ -98,4 +98,5 @@ const _: () = {
     movable_and_shareable::<errors::ChunkError>();
     movable_and_shareable::<errors::PageReadError>();
     movable_and_shareable::<errors::ReadError>();
+    movable_and_shareable::<errors::ColumnUnsupported>();
 };

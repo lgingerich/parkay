@@ -7,6 +7,20 @@ description = "A high-performance Parquet reader and writer"
 readme = "README.md"
 repository = "https://github.com/lgingerich/parkay"
 license = "Apache-2.0"
+keywords = ["parquet", "columnar", "arrow", "analytics"]
+categories = ["encoding", "data-structures", "database"]
+exclude = [
+    "bench-support/",
+    "docs/",
+    "format/",
+    "fuzz/",
+    "proptest-regressions/",
+    "testdata/",
+    "xtask/",
+]
+
+[package.metadata.docs.rs]
+features = ["snappy", "gzip", "brotli", "lz4", "zstd"]
 
 [workspace]
 # The root package is the default member, so plain `cargo build`/`test`/`clippy` act on
@@ -14,20 +28,26 @@ license = "Apache-2.0"
 members = ["bench-support", "xtask"]
 
 [features]
+default = ["snappy", "gzip", "brotli", "lz4", "zstd"]
+snappy = ["dep:snap"]
+gzip = ["dep:libdeflater"]
+brotli = ["dep:brotli-decompressor"]
+lz4 = ["dep:lzzzz"]
+zstd = ["dep:zstd"]
 # Makes internal modules public (and hidden from docs) so the fuzz targets and
 # benchmarks, which build as separate crates, can call them. Not a stable API.
 internals = []
 
 [dependencies]
-brotli-decompressor = "6.4.0"
+brotli-decompressor = { version = "6.4.0", optional = true }
 crc32fast = "1.5.6"
-libdeflater = "1.26.1"
-lzzzz = "2.0.0"
+libdeflater = { version = "1.26.1", optional = true }
+lzzzz = { version = "2.0.0", optional = true }
 simdutf8 = { version = "0.1.5", default-features = false, features = ["std"] }
-snap = "1.1.2"
+snap = { version = "1.1.2", optional = true }
 thiserror = "2.0.21"
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh64"] }
-zstd = { version = "0.14.4", default-features = false }
+zstd = { version = "0.14.4", default-features = false, optional = true }
 
 [dev-dependencies]
 arrow-array = "60.2.0"

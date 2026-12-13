@@ -11,7 +11,7 @@ use crate::types::{CompressionCodec, Encoding, LogicalType, PhysicalType};
 /// Something a column chunk uses that Parkay does not read yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Unsupported {
+pub enum ColumnUnsupported {
     /// A physical type.
     PhysicalType(PhysicalType),
     /// A logical type of a physical type that is read, whose values need a conversion
@@ -29,7 +29,7 @@ pub enum Unsupported {
     DictionaryCodesFilter,
 }
 
-impl fmt::Display for Unsupported {
+impl fmt::Display for ColumnUnsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PhysicalType(physical_type) => write!(f, "the physical type {physical_type:?}"),
@@ -53,7 +53,7 @@ pub enum ChunkError {
     NotAColumn,
     /// The column or the chunk uses something Parkay does not read yet.
     #[error("{0} is not supported")]
-    Unsupported(Unsupported),
+    Unsupported(ColumnUnsupported),
 }
 
 /// What went wrong framing, validating, or decoding one page of a column chunk.
@@ -152,7 +152,7 @@ pub enum PageReadError {
     },
     /// A page uses something Parkay does not read yet.
     #[error("uses {0}, which is not supported")]
-    Unsupported(Unsupported),
+    Unsupported(ColumnUnsupported),
 }
 
 // Returned along page decode paths; keep it compact so `Result<T, PageReadError>` stays
@@ -330,7 +330,7 @@ pub enum ReadError {
     },
     /// The operation uses something Parkay does not support yet.
     #[error("{0} is not supported")]
-    Unsupported(Unsupported),
+    Unsupported(ColumnUnsupported),
 }
 
 impl ReadError {

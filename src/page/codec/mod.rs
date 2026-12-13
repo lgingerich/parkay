@@ -1,14 +1,20 @@
 //! Decompressing a page's bytes: one interface over every codec, so a codec's crate can
 //! be changed without touching what calls it.
 
+#[cfg(feature = "brotli")]
 mod brotli;
+#[cfg(feature = "gzip")]
 mod gzip;
+#[cfg(feature = "lz4")]
 mod lz4;
 
 use std::fmt;
 
+#[cfg(feature = "brotli")]
 use brotli::{BrotliBuffers, decompress_brotli};
+#[cfg(feature = "gzip")]
 use gzip::decompress_gzip;
+#[cfg(feature = "lz4")]
 use lz4::{decompress_lz4_hadoop, decompress_lz4_raw};
 
 use crate::errors::PageError;
@@ -18,31 +24,54 @@ use crate::types::CompressionCodec;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Codec {
     /// Snappy, as a raw block.
+    #[cfg(feature = "snappy")]
     Snappy,
     /// Gzip: one member or several back to back.
+    #[cfg(feature = "gzip")]
     Gzip,
     /// LZ4 in the older Hadoop framing (with raw-block fallback for legacy writers).
+    #[cfg(feature = "lz4")]
     Lz4,
     /// Brotli.
+    #[cfg(feature = "brotli")]
     Brotli,
     /// Zstandard.
+    #[cfg(feature = "zstd")]
     Zstd,
     /// LZ4 raw block format.
+    #[cfg(feature = "lz4")]
     Lz4Raw,
 }
 
 impl Codec {
     /// The codec for a chunk's [`CompressionCodec`]: `Ok(None)` for pages stored as they
-    /// are, or `Err` with a codec that is not read yet.
+    /// are, or `Err` with a codec that is not supported or whose Cargo feature is
+    /// disabled.
     pub(crate) const fn of(codec: CompressionCodec) -> Result<Option<Self>, CompressionCodec> {
         match codec {
             CompressionCodec::Uncompressed => Ok(None),
+            #[cfg(feature = "snappy")]
             CompressionCodec::Snappy => Ok(Some(Self::Snappy)),
+            #[cfg(feature = "gzip")]
             CompressionCodec::Gzip => Ok(Some(Self::Gzip)),
+            #[cfg(feature = "lz4")]
             CompressionCodec::Lz4 => Ok(Some(Self::Lz4)),
+            #[cfg(feature = "brotli")]
             CompressionCodec::Brotli => Ok(Some(Self::Brotli)),
+            #[cfg(feature = "zstd")]
             CompressionCodec::Zstd => Ok(Some(Self::Zstd)),
+            #[cfg(feature = "lz4")]
             CompressionCodec::Lz4Raw => Ok(Some(Self::Lz4Raw)),
+            #[cfg(not(feature = "snappy"))]
+            CompressionCodec::Snappy => Err(codec),
+            #[cfg(not(feature = "gzip"))]
+            CompressionCodec::Gzip => Err(codec),
+            #[cfg(not(feature = "lz4"))]
+            CompressionCodec::Lz4 | CompressionCodec::Lz4Raw => Err(codec),
+            #[cfg(not(feature = "brotli"))]
+            CompressionCodec::Brotli => Err(codec),
+            #[cfg(not(feature = "zstd"))]
+            CompressionCodec::Zstd => Err(codec),
             CompressionCodec::Lzo => Err(codec),
         }
     }
@@ -54,22 +83,29 @@ impl Codec {
 /// one after another, and a caller reading on several threads keeps one for each.
 #[derive(Default)]
 pub struct Codecs {
+    #[cfg(feature = "snappy")]
     snappy: snap::raw::Decoder,
     /// Lazily allocated so callers reading uncompressed, Snappy, or LZ4 chunks never
     /// allocate a Zstd decompression context.
+    #[cfg(feature = "zstd")]
     zstd: Option<zstd::zstd_safe::DCtx<'static>>,
     /// Lazily allocated, as the Zstd context is.
+    #[cfg(feature = "gzip")]
     gzip: Option<libdeflater::Decompressor>,
+    #[cfg(feature = "brotli")]
     brotli: BrotliBuffers,
 }
 
 impl fmt::Debug for Codecs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Codecs")
-            .field("zstd_initialized", &self.zstd.is_some())
-            .field("gzip_initialized", &self.gzip.is_some())
-            .field("brotli_initialized", &self.brotli.is_initialized())
-            .finish_non_exhaustive()
+        let mut s = f.debug_struct("Codecs");
+        #[cfg(feature = "zstd")]
+        s.field("zstd_initialized", &self.zstd.is_some());
+        #[cfg(feature = "gzip")]
+        s.field("gzip_initialized", &self.gzip.is_some());
+        #[cfg(feature = "brotli")]
+        s.field("brotli_initialized", &self.brotli.is_initialized());
+        s.finish_non_exhaustive()
     }
 }
 
@@ -94,15 +130,29 @@ impl Codecs {
         output: &mut [u8],
     ) -> Result<(), PageError> {
         debug_assert!(u32::try_from(output.len()).is_ok());
+        #[cfg(not(any(
+            feature = "snappy",
+            feature = "gzip",
+            feature = "brotli",
+            feature = "lz4",
+            feature = "zstd"
+        )))]
+        let _ = (self, input, output);
         match codec {
+            #[cfg(feature = "snappy")]
             Codec::Snappy => decompress_snappy(&mut self.snappy, input, output),
+            #[cfg(feature = "lz4")]
             Codec::Lz4Raw => decompress_lz4_raw(input, output, CompressionCodec::Lz4Raw),
+            #[cfg(feature = "lz4")]
             Codec::Lz4 => decompress_lz4_hadoop(input, output),
+            #[cfg(feature = "brotli")]
             Codec::Brotli => decompress_brotli(&mut self.brotli, input, output),
+            #[cfg(feature = "gzip")]
             Codec::Gzip => {
                 let inflater = self.gzip.get_or_insert_with(libdeflater::Decompressor::new);
                 decompress_gzip(inflater, input, output)
             }
+            #[cfg(feature = "zstd")]
             Codec::Zstd => {
                 let decoder = self.zstd.get_or_insert_with(zstd::zstd_safe::DCtx::create);
                 decompress_zstd(decoder, input, output)
@@ -112,6 +162,13 @@ impl Codecs {
 }
 
 /// Builds [`PageError::DecompressedSize`] for a buffer whose length fits a `u32`.
+#[cfg(any(
+    feature = "snappy",
+    feature = "gzip",
+    feature = "brotli",
+    feature = "lz4",
+    feature = "zstd"
+))]
 #[cold]
 pub(super) fn decompressed_size_error(expected_len: usize, found: u64) -> PageError {
     PageError::DecompressedSize {
@@ -120,6 +177,7 @@ pub(super) fn decompressed_size_error(expected_len: usize, found: u64) -> PageEr
     }
 }
 
+#[cfg(feature = "snappy")]
 fn decompress_snappy(
     decoder: &mut snap::raw::Decoder,
     input: &[u8],
@@ -150,6 +208,7 @@ fn decompress_snappy(
     }
 }
 
+#[cfg(feature = "zstd")]
 fn decompress_zstd(
     decoder: &mut zstd::zstd_safe::DCtx<'static>,
     input: &[u8],
@@ -185,6 +244,12 @@ fn decompress_zstd(
 }
 
 #[cfg(test)]
+#[cfg(all(
+    feature = "snappy",
+    feature = "gzip",
+    feature = "lz4",
+    feature = "zstd"
+))]
 mod tests {
     use super::*;
     use crate::page::codec::gzip::gzip_compress;

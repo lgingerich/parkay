@@ -9,7 +9,7 @@ use crate::column::output::{ChunkBytes, FilterProgress, Stopped};
 use crate::column::page::ActivePage;
 use crate::column::predicate::{DictMatchSummary, FilterKind, PreparedPredicate};
 use crate::column::selection::RowSelectionMut;
-use crate::errors::{ReadError, Unsupported};
+use crate::errors::{ColumnUnsupported as Unsupported, ReadError};
 use crate::page::Codecs;
 use crate::pruning::{OffsetIndex, Predicate};
 
