@@ -110,12 +110,14 @@ pub(crate) fn decode_fallback_dictionary_batch(
     parquet_schema: &ParquetSchema,
     plan: &LeafPlan,
     window: BatchWindow<'_>,
+    convert_scratch: &mut Option<MutableBuffer>,
 ) -> Result<DecodedLeaf, ArrowError> {
     let key_type = match &plan.data_type {
         DataType::Dictionary(k, _) => k.as_ref(),
         _ => &DataType::Int32,
     };
-    let mut decoded = decode_leaf_batch(input, codecs, parquet_schema, plan, window)?;
+    let mut decoded =
+        decode_leaf_batch(input, codecs, parquet_schema, plan, window, convert_scratch)?;
     decoded.array = encode_array_as_dictionary(&decoded.array, key_type, plan.column_index)?;
     Ok(decoded)
 }
@@ -260,20 +262,20 @@ fn cast_codes_1byte(
         return Ok(Buffer::from(raw));
     }
     let src = raw.as_slice();
-    let mut dst = MutableBuffer::from_len_zeroed(count);
-    let out = dst.as_slice_mut();
-    if code_size == 2 {
+    let out: Vec<u8> = if code_size == 2 {
         let (in_chunks, _) = src[..count * 2].as_chunks::<2>();
-        for (dst_byte, chunk) in out.iter_mut().zip(in_chunks) {
-            *dst_byte = u16::from_le_bytes(*chunk) as u8;
-        }
+        in_chunks
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk) as u8)
+            .collect()
     } else {
         let (in_chunks, _) = src[..count * 4].as_chunks::<4>();
-        for (dst_byte, chunk) in out.iter_mut().zip(in_chunks) {
-            *dst_byte = u32::from_le_bytes(*chunk) as u8;
-        }
-    }
-    Ok(Buffer::from(dst))
+        in_chunks
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk) as u8)
+            .collect()
+    };
+    Ok(Buffer::from_vec(out))
 }
 
 fn cast_codes_2byte(
@@ -290,19 +292,16 @@ fn cast_codes_2byte(
         return Ok(Buffer::from(raw));
     }
     let src = raw.as_slice();
-    let mut dst = MutableBuffer::from_len_zeroed(count * 2);
-    let (out_chunks, _) = dst.as_slice_mut().as_chunks_mut::<2>();
-    if code_size == 1 {
-        for (out, &byte) in out_chunks.iter_mut().zip(&src[..count]) {
-            *out = u16::from(byte).to_le_bytes();
-        }
+    let out: Vec<u16> = if code_size == 1 {
+        src[..count].iter().map(|&byte| u16::from(byte)).collect()
     } else {
         let (in_chunks, _) = src[..count * 4].as_chunks::<4>();
-        for (out, chunk) in out_chunks.iter_mut().zip(in_chunks) {
-            *out = (u32::from_le_bytes(*chunk) as u16).to_le_bytes();
-        }
-    }
-    Ok(Buffer::from(dst))
+        in_chunks
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk) as u16)
+            .collect()
+    };
+    Ok(Buffer::from_vec(out))
 }
 
 fn cast_codes_u32(raw: MutableBuffer, code_size: u32, count: usize) -> Buffer {
@@ -310,19 +309,16 @@ fn cast_codes_u32(raw: MutableBuffer, code_size: u32, count: usize) -> Buffer {
         return Buffer::from(raw);
     }
     let src = raw.as_slice();
-    let mut dst = MutableBuffer::from_len_zeroed(count * 4);
-    let (out_chunks, _) = dst.as_slice_mut().as_chunks_mut::<4>();
-    if code_size == 1 {
-        for (out, &byte) in out_chunks.iter_mut().zip(&src[..count]) {
-            *out = u32::from(byte).to_le_bytes();
-        }
+    let out: Vec<u32> = if code_size == 1 {
+        src[..count].iter().map(|&byte| u32::from(byte)).collect()
     } else {
         let (in_chunks, _) = src[..count * 2].as_chunks::<2>();
-        for (out, chunk) in out_chunks.iter_mut().zip(in_chunks) {
-            *out = u32::from(u16::from_le_bytes(*chunk)).to_le_bytes();
-        }
-    }
-    Buffer::from(dst)
+        in_chunks
+            .iter()
+            .map(|chunk| u32::from(u16::from_le_bytes(*chunk)))
+            .collect()
+    };
+    Buffer::from_vec(out)
 }
 
 fn cast_codes_i32(
@@ -338,28 +334,24 @@ fn cast_codes_i32(
 
 fn cast_codes_u64(raw: &MutableBuffer, code_size: u32, count: usize) -> Buffer {
     let src = raw.as_slice();
-    let mut dst = MutableBuffer::from_len_zeroed(count * 8);
-    let (out_chunks, _) = dst.as_slice_mut().as_chunks_mut::<8>();
-    match code_size {
-        1 => {
-            for (out, &byte) in out_chunks.iter_mut().zip(&src[..count]) {
-                *out = u64::from(byte).to_le_bytes();
-            }
-        }
+    let out: Vec<u64> = match code_size {
+        1 => src[..count].iter().map(|&byte| u64::from(byte)).collect(),
         2 => {
             let (in_chunks, _) = src[..count * 2].as_chunks::<2>();
-            for (out, chunk) in out_chunks.iter_mut().zip(in_chunks) {
-                *out = u64::from(u16::from_le_bytes(*chunk)).to_le_bytes();
-            }
+            in_chunks
+                .iter()
+                .map(|chunk| u64::from(u16::from_le_bytes(*chunk)))
+                .collect()
         }
         _ => {
             let (in_chunks, _) = src[..count * 4].as_chunks::<4>();
-            for (out, chunk) in out_chunks.iter_mut().zip(in_chunks) {
-                *out = u64::from(u32::from_le_bytes(*chunk)).to_le_bytes();
-            }
+            in_chunks
+                .iter()
+                .map(|chunk| u64::from(u32::from_le_bytes(*chunk)))
+                .collect()
         }
-    }
-    Buffer::from(dst)
+    };
+    Buffer::from_vec(out)
 }
 
 /// Fallback per-batch dictionary encoder for chunks whose Parquet pages fell back from

@@ -233,8 +233,10 @@ pub(super) fn gather_fixed_width(
     gather_entries(dict, width, mask, indices, dst);
 }
 
-/// Fills `dst` with repeated copies of `pattern` by exponential doubling (`copy_within`),
-/// so a fill is a few large copies however narrow `pattern` is.
+/// Fills `dst` with repeated copies of `pattern`.
+///
+/// Power-of-two short patterns (`1`, `2`, `4`, `8` bytes) use typed chunk fills so LLVM
+/// emits inline stores/`memset` rather than calling `memmove` on every doubling step.
 #[inline]
 fn fill_repeated_bytes(dst: &mut [u8], pattern: &[u8]) {
     let len = pattern.len();
@@ -243,13 +245,33 @@ fn fill_repeated_bytes(dst: &mut [u8], pattern: &[u8]) {
     if dst.is_empty() {
         return;
     }
-    dst[..len].copy_from_slice(pattern);
-    let mut filled = len;
-    // Bounded: `filled` at least doubles every pass, up to `dst.len()`.
-    while filled < dst.len() {
-        let count = filled.min(dst.len() - filled);
-        dst.copy_within(..count, filled);
-        filled += count;
+    match len {
+        1 => dst.fill(pattern[0]),
+        2 => {
+            let (chunks, _) = dst.as_chunks_mut::<2>();
+            chunks.fill([pattern[0], pattern[1]]);
+        }
+        4 => {
+            let (chunks, _) = dst.as_chunks_mut::<4>();
+            chunks.fill([pattern[0], pattern[1], pattern[2], pattern[3]]);
+        }
+        8 => {
+            let (chunks, _) = dst.as_chunks_mut::<8>();
+            chunks.fill([
+                pattern[0], pattern[1], pattern[2], pattern[3], pattern[4], pattern[5], pattern[6],
+                pattern[7],
+            ]);
+        }
+        _ => {
+            dst[..len].copy_from_slice(pattern);
+            let mut filled = len;
+            // Bounded: `filled` at least doubles every pass, up to `dst.len()`.
+            while filled < dst.len() {
+                let count = filled.min(dst.len() - filled);
+                dst.copy_within(..count, filled);
+                filled += count;
+            }
+        }
     }
 }
 

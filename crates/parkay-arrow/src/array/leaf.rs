@@ -25,7 +25,7 @@ use parkay::errors::ReadError;
 use parkay::metadata::Schema as ParquetSchema;
 use parkay::pruning::OffsetIndex;
 
-use super::convert::apply_conversion;
+use super::convert::{apply_borrowed_conversion, apply_conversion};
 use crate::ArrowError;
 use crate::schema::{AncestorPlan, AncestorPlanKind, LeafConversion, LeafPlan};
 use crate::unchecked;
@@ -113,20 +113,32 @@ pub(crate) struct LeafBuffers {
 }
 
 impl LeafBuffers {
-    /// Allocates initial 64-byte-aligned `MutableBuffer`s sized for `sizing`.
-    pub(crate) fn allocate(
+    /// Allocates initial 64-byte-aligned `MutableBuffer`s sized for `sizing`, reusing
+    /// `reused_values` when provided for a fixed-width converting leaf so steady-state
+    /// batches neither allocate nor zero-fill the temporary decode buffer.
+    pub(crate) fn allocate_with_scratch(
         layout: ValuesLayout,
         nullable: bool,
         sizing: BatchSizing,
         ancestors: &[AncestorPlan],
+        reused_values: Option<MutableBuffer>,
     ) -> Self {
         let initial_slots = sizing.slots.max(1);
         let var_cap = sizing.var_bytes.max(4096);
         let (values, offsets) = match layout {
-            ValuesLayout::Fixed { value_size } => (
-                MutableBuffer::from_len_zeroed(initial_slots * value_size as usize),
-                None,
-            ),
+            ValuesLayout::Fixed { value_size } => {
+                let needed = initial_slots * value_size as usize;
+                let buf = match reused_values {
+                    Some(mut scratch) => {
+                        if scratch.len() < needed {
+                            scratch.resize(needed, 0);
+                        }
+                        scratch
+                    }
+                    None => MutableBuffer::from_len_zeroed(needed),
+                };
+                (buf, None)
+            }
             ValuesLayout::Bitmap => (
                 MutableBuffer::from_len_zeroed(initial_slots.div_ceil(8)),
                 None,
@@ -169,6 +181,16 @@ impl LeafBuffers {
             ancestor_bufs,
             ancestor_states,
         }
+    }
+
+    /// Allocates initial 64-byte-aligned `MutableBuffer`s sized for `sizing`.
+    pub(crate) fn allocate(
+        layout: ValuesLayout,
+        nullable: bool,
+        sizing: BatchSizing,
+        ancestors: &[AncestorPlan],
+    ) -> Self {
+        Self::allocate_with_scratch(layout, nullable, sizing, ancestors, None)
     }
 
     /// Drives `reader.read_dictionary` until all dictionary entries are decoded, resizing
@@ -445,11 +467,22 @@ impl LeafBuffers {
     /// `Struct`), any validity bitmap required by `parkay` is omitted from the returned
     /// Arrow child array so it satisfies Arrow's non-nullability invariant.
     pub(crate) fn finish(
+        self,
+        data_type: &DataType,
+        conversion: LeafConversion,
+        arrow_nullable: bool,
+        ancestor_plans: &[AncestorPlan],
+    ) -> Result<DecodedLeaf, ArrowError> {
+        self.finish_with_scratch(data_type, conversion, arrow_nullable, ancestor_plans, None)
+    }
+
+    pub(crate) fn finish_with_scratch(
         mut self,
         data_type: &DataType,
         conversion: LeafConversion,
         arrow_nullable: bool,
         ancestor_plans: &[AncestorPlan],
+        return_scratch: Option<&mut Option<MutableBuffer>>,
     ) -> Result<DecodedLeaf, ArrowError> {
         let slot_count = self.state.slot_count() as usize;
         let row_count = self.state.row_count() as usize;
@@ -505,8 +538,20 @@ impl LeafBuffers {
                     )?
                 }
                 ValuesLayout::Fixed { value_size } => {
-                    self.values.truncate(slot_count * value_size as usize);
-                    let converted = apply_conversion(self.values, slot_count, conversion);
+                    let converted = if conversion.allocates_output()
+                        && let Some(slot) = return_scratch
+                    {
+                        let buf = apply_borrowed_conversion(
+                            self.values.as_slice(),
+                            slot_count,
+                            conversion,
+                        );
+                        *slot = Some(self.values);
+                        buf
+                    } else {
+                        self.values.truncate(slot_count * value_size as usize);
+                        apply_conversion(self.values, slot_count, conversion)
+                    };
                     wrap_fixed_buffer(data_type, converted, slot_count, nulls)?
                 }
                 ValuesLayout::Bitmap => {
@@ -579,6 +624,7 @@ pub(crate) fn decode_leaf_batch(
     parquet_schema: &ParquetSchema,
     plan: &LeafPlan,
     window: BatchWindow<'_>,
+    convert_scratch: &mut Option<MutableBuffer>,
 ) -> Result<DecodedLeaf, ArrowError> {
     let BatchWindow {
         batch_rows,
@@ -626,19 +672,27 @@ pub(crate) fn decode_leaf_batch(
         });
     }
 
-    let mut bufs = LeafBuffers::allocate(
+    let reused =
+        if plan.conversion.allocates_output() && matches!(layout, ValuesLayout::Fixed { .. }) {
+            convert_scratch.take()
+        } else {
+            None
+        };
+    let mut bufs = LeafBuffers::allocate_with_scratch(
         layout,
         input.chunk.is_leaf_nullable(),
         window.initial_sizing(),
         &plan.ancestors,
+        reused,
     );
     bufs.read_window(input, codecs, parquet_schema, plan, window)?;
 
-    bufs.finish(
+    bufs.finish_with_scratch(
         plan.value_type(),
         plan.conversion,
         plan.nullable,
         &plan.ancestors,
+        Some(convert_scratch),
     )
 }
 

@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+use arrow_buffer::MutableBuffer;
 use arrow_schema::{DataType, SchemaRef};
 use parkay::Limits;
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, RowSelection};
@@ -74,6 +75,9 @@ struct LeafRuntime {
     dictionary: LeafDictionary,
     /// Adaptive buffer sizing hint updated after each decoded batch.
     last_sizing: Option<BatchSizing>,
+    /// Reusable fixed-width decode scratch buffer for leaves whose [`LeafConversion`]
+    /// allocates a separate Arrow output buffer (e.g. `INT64 -> Decimal128`).
+    convert_scratch: Option<MutableBuffer>,
 }
 
 /// Validated row-group selection bitmask paired with its `u32`-checked row count.
@@ -181,6 +185,7 @@ impl RowGroupDecoder {
                 reader,
                 dictionary,
                 last_sizing: None,
+                convert_scratch: None,
             });
         }
 
@@ -365,9 +370,14 @@ fn decode_one_leaf(
         offset_index,
     };
     let decoded = match &mut rt.dictionary {
-        LeafDictionary::Materialized => {
-            decode_leaf_batch(input, codecs, parquet_schema, leaf_plan, window)?
-        }
+        LeafDictionary::Materialized => decode_leaf_batch(
+            input,
+            codecs,
+            parquet_schema,
+            leaf_plan,
+            window,
+            &mut rt.convert_scratch,
+        )?,
         LeafDictionary::Preserved { key_type, loaded } => {
             let dict = if let Some(existing) = loaded {
                 existing
@@ -385,9 +395,14 @@ fn decode_one_leaf(
                 window,
             )?
         }
-        LeafDictionary::Fallback => {
-            decode_fallback_dictionary_batch(input, codecs, parquet_schema, leaf_plan, window)?
-        }
+        LeafDictionary::Fallback => decode_fallback_dictionary_batch(
+            input,
+            codecs,
+            parquet_schema,
+            leaf_plan,
+            window,
+            &mut rt.convert_scratch,
+        )?,
     };
     if decoded.row_count != output_rows {
         return Err(ArrowError::IncompatibleSchema {

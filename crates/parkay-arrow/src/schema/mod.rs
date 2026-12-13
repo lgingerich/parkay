@@ -252,6 +252,18 @@ pub(crate) enum LeafConversion {
     NullOnly,
 }
 
+impl LeafConversion {
+    /// Returns `true` when this conversion allocates a new Arrow output buffer rather than
+    /// handing the decoded `parkay` buffer directly to Arrow, allowing the caller to reuse
+    /// its decoded scratch buffer across batches.
+    pub(crate) const fn allocates_output(self) -> bool {
+        !matches!(
+            self,
+            Self::Identity | Self::NullOnly | Self::ScaleInt64Div(_)
+        )
+    }
+}
+
 /// Execution plan for one projected Parquet leaf column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeafPlan {

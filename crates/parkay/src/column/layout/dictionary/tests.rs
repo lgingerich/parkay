@@ -245,6 +245,33 @@ fn short_slot_gather_matches_general_including_output_full() {
 }
 
 #[test]
+fn fill_repeated_byte_array_short_patterns() {
+    for pat in [
+        &b"A"[..],
+        &b"AB"[..],
+        &b"ABC"[..],
+        &b"MAIL"[..],
+        &b"ABCDEFGH"[..],
+    ] {
+        let count = 19_usize;
+        let mut vals = vec![0_u8; pat.len() * count];
+        let mut rep_offs = vec![0_u8; count * 4];
+        let res = fill_repeated_byte_array(
+            pat,
+            ByteArrayOutput {
+                values: &mut vals,
+                offsets: &mut rep_offs,
+                base_offset: 0,
+            },
+        );
+        assert_eq!(res.count, count as u32);
+        assert_eq!(res.dst_written, (pat.len() * count) as u32);
+        assert_eq!(res.next_value_size, None);
+        assert_eq!(vals, pat.repeat(count));
+    }
+}
+
+#[test]
 fn width_two_dict_slots_round_trip_dense_nullable_and_empty_all_null() {
     let mut dict_buf = DictionaryBuffer::default();
     let entries: [[u8; 2]; 4] = [[0x01, 0x3C], [0x00, 0x40], [0xFF, 0x7B], [0x42, 0xC0]];
