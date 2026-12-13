@@ -192,7 +192,7 @@ pub struct ParquetRecordBatchReaderBuilder<R> {
     plan: ArrowSchemaPlan,
     limits: Limits,
     batch_size: usize,
-    row_groups: Option<Vec<usize>>,
+    row_groups: Option<Vec<u32>>,
     filter: Option<CompiledFilter>,
     verify_checksums: bool,
 }
@@ -273,7 +273,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
         self
     }
 
-    /// Applies a column [`Projection`], updating [`Self::schema`] immediately.
+    /// Applies a column [`Projection`], updating [`Self::arrow_schema`] immediately.
     ///
     /// # Errors
     ///
@@ -285,7 +285,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
 
     /// Restricts reading to the specified row group indices (in the given order).
     #[must_use]
-    pub fn with_row_groups(mut self, row_groups: Vec<usize>) -> Self {
+    pub fn with_row_groups(mut self, row_groups: Vec<u32>) -> Self {
         self.row_groups = Some(row_groups);
         self
     }
@@ -314,7 +314,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
 
     /// The resolved Arrow [`SchemaRef`] (reflecting any projection already applied).
     #[must_use]
-    pub fn schema(&self) -> &SchemaRef {
+    pub fn arrow_schema(&self) -> &SchemaRef {
         self.plan.arrow_schema()
     }
 
@@ -343,7 +343,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// Returns [`ArrowError::InvalidRowGroup`] if any requested row group index is out of
     /// range.
     pub fn build(self) -> Result<ParquetRecordBatchReader<R>, ArrowError> {
-        let rg_count = self.metadata.row_group_count() as usize;
+        let rg_count = self.metadata.row_group_count();
         let row_groups = match self.row_groups {
             Some(rgs) => {
                 for &idx in &rgs {
@@ -389,7 +389,7 @@ pub struct ParquetRecordBatchReader<R> {
     plan: Arc<ArrowSchemaPlan>,
     limits: Limits,
     batch_size: usize,
-    row_groups: Vec<usize>,
+    row_groups: Vec<u32>,
     next_rg_pos: usize,
     filter: Option<ActiveFilter>,
     active: Option<ActiveRowGroup>,
@@ -532,26 +532,26 @@ fn load_projected_offset_indexes<R: ChunkReader>(
     reader: &R,
     metadata: &Metadata,
     plan: &ArrowSchemaPlan,
-    row_group_index: usize,
+    row_group_index: u32,
     row_group_rows: u64,
     limits: &Limits,
     offset_indexes: &mut HashMap<u32, OffsetIndex>,
 ) -> Result<(), ArrowError> {
     let missing_cols: Vec<u32> = plan
-        .leaves()
+        .leaf_columns()
         .iter()
-        .map(|leaf| leaf.column_index)
+        .copied()
         .filter(|col| !offset_indexes.contains_key(col))
         .collect();
     if missing_cols.is_empty() {
         return Ok(());
     }
-    let Ok(rg_u32) = u32::try_from(row_group_index) else {
-        return Ok(());
-    };
     let mut facts = ChunkFacts::new();
-    let request = Request::new(Columns::Indices(&missing_cols), rg_u32..rg_u32 + 1)
-        .with_page_index_locations();
+    let request = Request::new(
+        Columns::Indices(&missing_cols),
+        row_group_index..row_group_index + 1,
+    )
+    .with_page_index_locations();
     metadata.extract(&request, &mut facts)?;
     for (pos, &col_idx) in missing_cols.iter().enumerate() {
         let slot = ChunkSlot {

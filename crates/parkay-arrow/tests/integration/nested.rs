@@ -587,13 +587,13 @@ fn nested_null_field_backed_by_boolean_or_binary_and_non_nullable_null_rejected(
     arrow_writer.close().unwrap();
 
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bad_buf)).unwrap();
-    let DataType::Struct(ref resolved_sub) = *builder.schema().field(0).data_type() else {
+    let DataType::Struct(ref resolved_sub) = *builder.arrow_schema().field(0).data_type() else {
         panic!("expected struct");
     };
     assert!(
         !resolved_sub[0].is_nullable(),
         "test setup bug: ARROW:schema did not preserve nullable=false on s.n: {:?}",
-        builder.schema()
+        builder.arrow_schema()
     );
     let err = builder
         .build()

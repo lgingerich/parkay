@@ -17,8 +17,8 @@ use super::parquet::{
     parquet_node_to_arrow_field,
 };
 use super::{
-    AncestorPlan, AncestorPlanKind, ArrowSchemaOptions, DictionaryPolicy, FieldPlan,
-    LeafConversion, LeafPlan, ListKind, with_data_type,
+    ArrowSchemaOptions, DictionaryPolicy, FieldPlan, LeafConversion, LeafPlan, ListKind,
+    SCHEMA_DEPTH_MAX, with_data_type,
 };
 use crate::ArrowError;
 
@@ -28,7 +28,6 @@ pub(crate) struct PlanCompiler<'a> {
     options: ArrowSchemaOptions,
     all_dict_columns: Option<&'a [bool]>,
     leaves: Vec<LeafPlan>,
-    next_ancestor_id: usize,
 }
 
 impl<'a> PlanCompiler<'a> {
@@ -42,7 +41,6 @@ impl<'a> PlanCompiler<'a> {
             options,
             all_dict_columns,
             leaves: Vec::new(),
-            next_ancestor_id: 0,
         }
     }
 
@@ -83,47 +81,10 @@ impl<'a> PlanCompiler<'a> {
         Ok((resolved_schema, plans, self.leaves))
     }
 
-    fn attach_ancestor(
-        &mut self,
-        plans: &[FieldPlan],
-        node_index: u32,
-        kind: AncestorPlanKind,
-    ) -> Option<usize> {
-        let leaf_id = first_leaf_id(plans)?;
-        let id = self.next_ancestor_id;
-        self.next_ancestor_id += 1;
-        self.leaves[leaf_id].ancestors.push(AncestorPlan {
-            ancestor_id: id,
-            node_index,
-            kind,
-        });
-        Some(id)
-    }
-
-    fn attach_optional_validity(&mut self, node_idx: u32, plans: &[FieldPlan]) -> Option<usize> {
-        if self.tree.node(node_idx).repetition() == Some(Repetition::Optional) {
-            self.attach_ancestor(plans, node_idx, AncestorPlanKind::Validity)
-        } else {
-            None
-        }
-    }
-
-    fn attach_repeated_ancestors(
-        &mut self,
-        field_name: &str,
-        outer_node: u32,
-        repeated_node: u32,
-        offsets_kind: AncestorPlanKind,
-        plans: &[FieldPlan],
-    ) -> Result<(usize, Option<usize>), ArrowError> {
-        let Some(offsets_id) = self.attach_ancestor(plans, repeated_node, offsets_kind) else {
-            return Err(ArrowError::UnsupportedType {
-                field: field_name.to_owned(),
-                reason: "repeated container subtree contains no Parquet leaf columns".to_owned(),
-            });
-        };
-        let validity = self.attach_optional_validity(outer_node, plans);
-        Ok((offsets_id, validity))
+    /// Placeholder marker for optional containers; [`super::wire_ancestors`] assigns the
+    /// final `ancestor_id` and driver leaf in `ArrowSchemaPlan::finalize`.
+    fn optional_validity_marker(&self, node_idx: u32) -> Option<usize> {
+        (self.tree.node(node_idx).repetition() == Some(Repetition::Optional)).then_some(0)
     }
 
     /// Matches a group's Parquet children against an Arrow `Fields` list: by
@@ -208,7 +169,7 @@ impl<'a> PlanCompiler<'a> {
         arrow_field: &FieldRef,
         depth: u16,
     ) -> Result<FieldPlan, ArrowError> {
-        if usize::from(depth) > usize::from(u8::MAX) + 1 {
+        if depth > SCHEMA_DEPTH_MAX {
             return Err(ArrowError::UnsupportedType {
                 field: arrow_field.name().clone(),
                 reason: "schema nesting depth exceeds maximum".to_owned(),
@@ -253,9 +214,7 @@ impl<'a> PlanCompiler<'a> {
         if let Some(col_idx) = self.tree.leaf_column(node_idx) {
             let leaf_id = self.leaves.len();
             self.leaves.push(LeafPlan {
-                leaf_id,
                 column_index: col_idx,
-                node_index: node_idx,
                 data_type: DataType::Null,
                 nullable: true,
                 read_options: ReadOptions::new()
@@ -297,7 +256,7 @@ impl<'a> PlanCompiler<'a> {
             depth + 1,
         )?;
         let rebuilt_field = with_data_type(arrow_field, DataType::Struct(matched_fields));
-        let validity_ancestor = self.attach_optional_validity(node_idx, &child_plans);
+        let validity_ancestor = self.optional_validity_marker(node_idx);
         Ok(FieldPlan::Struct {
             field: rebuilt_field,
             children: child_plans,
@@ -316,20 +275,13 @@ impl<'a> PlanCompiler<'a> {
     ) -> Result<FieldPlan, ArrowError> {
         let (repeated_node, item_plan) =
             self.compile_list_body(node_idx, arrow_field, item_field, depth)?;
-        let (offsets_ancestor, validity_ancestor) = self.attach_repeated_ancestors(
-            arrow_field.name(),
-            node_idx,
-            repeated_node,
-            kind.offsets_kind(),
-            std::slice::from_ref(&item_plan),
-        )?;
         let rebuilt_field =
             with_data_type(arrow_field, kind.data_type(Arc::clone(item_plan.field())));
         Ok(FieldPlan::List {
             field: rebuilt_field,
             item: Box::new(item_plan),
-            offsets_ancestor,
-            validity_ancestor,
+            offsets_ancestor: 0,
+            validity_ancestor: self.optional_validity_marker(node_idx),
             kind,
             repeated_node,
             outer_node: node_idx,
@@ -353,13 +305,6 @@ impl<'a> PlanCompiler<'a> {
         }
         let (repeated_node, item_plan) =
             self.compile_list_body(node_idx, arrow_field, item_field, depth)?;
-        let (offsets_ancestor, validity_ancestor) = self.attach_repeated_ancestors(
-            arrow_field.name(),
-            node_idx,
-            repeated_node,
-            AncestorPlanKind::Offsets32,
-            std::slice::from_ref(&item_plan),
-        )?;
         let rebuilt_field = with_data_type(
             arrow_field,
             DataType::FixedSizeList(Arc::clone(item_plan.field()), size),
@@ -368,8 +313,8 @@ impl<'a> PlanCompiler<'a> {
             field: rebuilt_field,
             item: Box::new(item_plan),
             size,
-            offsets_ancestor,
-            validity_ancestor,
+            offsets_ancestor: 0,
+            validity_ancestor: self.optional_validity_marker(node_idx),
             repeated_node,
             outer_node: node_idx,
         })
@@ -512,18 +457,10 @@ impl<'a> PlanCompiler<'a> {
         };
         let key_field = self.apply_policy_to_field(&entry_fields[0]);
         let val_field = self.apply_policy_to_field(&entry_fields[1]);
-        let key_plan = self.compile_node(key_idx, &key_field, depth + 1)?;
-        let val_plan = self.compile_node(val_idx, &val_field, depth + 1)?;
-
-        let entry_slice = [key_plan, val_plan];
-        let (offsets_ancestor, validity_ancestor) = self.attach_repeated_ancestors(
-            arrow_field.name(),
-            node_idx,
-            entries_idx,
-            AncestorPlanKind::Offsets32,
-            &entry_slice,
-        )?;
-        let [map_key_plan, map_val_plan] = entry_slice;
+        let map_key_plan = self.compile_node(key_idx, &key_field, depth + 1)?;
+        let map_val_plan = self.compile_node(val_idx, &val_field, depth + 1)?;
+        let offsets_ancestor = 0;
+        let validity_ancestor = self.optional_validity_marker(node_idx);
         let rebuilt_entries = with_data_type(
             entries_field,
             DataType::Struct(Fields::from(vec![
@@ -596,9 +533,7 @@ impl<'a> PlanCompiler<'a> {
             with_data_type(arrow_field, effective_dt.clone())
         };
         self.leaves.push(LeafPlan {
-            leaf_id,
             column_index: col_idx,
-            node_index: node_idx,
             data_type: effective_dt,
             nullable,
             read_options,
@@ -807,6 +742,34 @@ fn resolve_int96_mapping(
     Ok((BinaryLayout::Offsets32, false, conv))
 }
 
+fn resolve_wide_decimal_mapping(
+    node: Node<'_>,
+    physical: PhysicalType,
+    precision: i32,
+    arrow_type: &DataType,
+    field_name: &str,
+) -> Result<(BinaryLayout, bool, LeafConversion), ArrowError> {
+    match arrow_type {
+        DataType::Decimal128(p, _) if (1..=38).contains(&precision) && *p <= 38 => {
+            Ok((BinaryLayout::Offsets32, false, LeafConversion::Identity))
+        }
+        DataType::Decimal32(p, _) if (1..=38).contains(&precision) && *p <= 9 => Ok((
+            BinaryLayout::Offsets32,
+            false,
+            LeafConversion::Decimal128ToDecimal32,
+        )),
+        DataType::Decimal64(p, _) if (1..=38).contains(&precision) && *p <= 18 => Ok((
+            BinaryLayout::Offsets32,
+            false,
+            LeafConversion::Decimal128ToDecimal64,
+        )),
+        DataType::Decimal256(p, _) if (39..=76).contains(&precision) && *p <= 76 => {
+            Ok((BinaryLayout::Offsets32, false, LeafConversion::Identity))
+        }
+        _ => Err(incompat_leaf(node, physical, arrow_type, field_name)),
+    }
+}
+
 fn resolve_byte_array_mapping(
     node: Node<'_>,
     arrow_type: &DataType,
@@ -815,30 +778,13 @@ fn resolve_byte_array_mapping(
     // `parkay` converts `BYTE_ARRAY` with `LogicalType::Decimal` into fixed-width 16-byte
     // (`precision <= 38`) or 32-byte (`39..=76`) integers, not variable-width bytes.
     if let Some(LogicalType::Decimal { precision, .. }) = node.logical_type() {
-        return match arrow_type {
-            DataType::Decimal128(p, _) if (1..=38).contains(&precision) && *p <= 38 => {
-                Ok((BinaryLayout::Offsets32, false, LeafConversion::Identity))
-            }
-            DataType::Decimal32(p, _) if (1..=38).contains(&precision) && *p <= 9 => Ok((
-                BinaryLayout::Offsets32,
-                false,
-                LeafConversion::Decimal128ToDecimal32,
-            )),
-            DataType::Decimal64(p, _) if (1..=38).contains(&precision) && *p <= 18 => Ok((
-                BinaryLayout::Offsets32,
-                false,
-                LeafConversion::Decimal128ToDecimal64,
-            )),
-            DataType::Decimal256(p, _) if (39..=76).contains(&precision) && *p <= 76 => {
-                Ok((BinaryLayout::Offsets32, false, LeafConversion::Identity))
-            }
-            _ => Err(incompat_leaf(
-                node,
-                PhysicalType::ByteArray,
-                arrow_type,
-                field_name,
-            )),
-        };
+        return resolve_wide_decimal_mapping(
+            node,
+            PhysicalType::ByteArray,
+            precision,
+            arrow_type,
+            field_name,
+        );
     }
     match arrow_type {
         DataType::Utf8 => Ok((BinaryLayout::Offsets32, true, LeafConversion::Identity)),
@@ -869,30 +815,13 @@ fn resolve_flba_mapping(
     // `parkay` converts `FLBA` with `LogicalType::Decimal` into 16-byte (`precision <= 38`)
     // or 32-byte (`39..=76`) integers, never raw FLBA bytes.
     if let Some(LogicalType::Decimal { precision, .. }) = node.logical_type() {
-        return match arrow_type {
-            DataType::Decimal128(p, _) if (1..=38).contains(&precision) && *p <= 38 => {
-                Ok((BinaryLayout::Offsets32, false, LeafConversion::Identity))
-            }
-            DataType::Decimal32(p, _) if (1..=38).contains(&precision) && *p <= 9 => Ok((
-                BinaryLayout::Offsets32,
-                false,
-                LeafConversion::Decimal128ToDecimal32,
-            )),
-            DataType::Decimal64(p, _) if (1..=38).contains(&precision) && *p <= 18 => Ok((
-                BinaryLayout::Offsets32,
-                false,
-                LeafConversion::Decimal128ToDecimal64,
-            )),
-            DataType::Decimal256(p, _) if (39..=76).contains(&precision) && *p <= 76 => {
-                Ok((BinaryLayout::Offsets32, false, LeafConversion::Identity))
-            }
-            _ => Err(incompat_leaf(
-                node,
-                PhysicalType::FixedLenByteArray,
-                arrow_type,
-                field_name,
-            )),
-        };
+        return resolve_wide_decimal_mapping(
+            node,
+            PhysicalType::FixedLenByteArray,
+            precision,
+            arrow_type,
+            field_name,
+        );
     }
     match arrow_type {
         DataType::FixedSizeBinary(expected) => {

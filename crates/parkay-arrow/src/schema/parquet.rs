@@ -11,7 +11,7 @@ use parkay::column::BinaryLayout;
 use parkay::metadata::{Node, Schema as ParquetSchema};
 use parkay::types::{LogicalType, PhysicalType, Repetition, TimeUnit as ParquetTimeUnit};
 
-use super::ArrowSchemaOptions;
+use super::{ArrowSchemaOptions, SCHEMA_DEPTH_MAX};
 use crate::ArrowError;
 
 /// Arrow field metadata key preserving Parquet's numeric `field_id` (matches `arrow-rs`).
@@ -200,7 +200,7 @@ fn parquet_group_to_arrow_field(
     options: ArrowSchemaOptions,
     depth: u16,
 ) -> Result<Field, ArrowError> {
-    if usize::from(depth) > usize::from(u8::MAX) + 1 {
+    if depth > SCHEMA_DEPTH_MAX {
         return Err(ArrowError::UnsupportedType {
             field: tree.node(node_idx).name().to_owned(),
             reason: "schema nesting depth exceeds maximum".to_owned(),
@@ -305,7 +305,7 @@ fn convert_children(
 }
 
 /// Maps a single Parquet leaf [`Node`] to its default Arrow [`DataType`].
-pub(crate) fn parquet_leaf_to_arrow_type(
+fn parquet_leaf_to_arrow_type(
     node: Node<'_>,
     options: ArrowSchemaOptions,
 ) -> Result<DataType, ArrowError> {
@@ -490,7 +490,7 @@ fn flba_to_arrow(node: Node<'_>) -> Result<DataType, ArrowError> {
     }
 }
 
-pub(crate) const fn parquet_to_arrow_unit(unit: ParquetTimeUnit) -> ArrowTimeUnit {
+const fn parquet_to_arrow_unit(unit: ParquetTimeUnit) -> ArrowTimeUnit {
     match unit {
         ParquetTimeUnit::Milliseconds => ArrowTimeUnit::Millisecond,
         ParquetTimeUnit::Microseconds => ArrowTimeUnit::Microsecond,
@@ -528,7 +528,7 @@ fn decimal_type_wide(field: &str, precision: i32, scale: i32) -> Result<DataType
     }
 }
 
-pub(crate) fn attach_field_id(field: &mut Field, field_id: Option<i32>) {
+fn attach_field_id(field: &mut Field, field_id: Option<i32>) {
     if let Some(id) = field_id
         && !field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY)
     {

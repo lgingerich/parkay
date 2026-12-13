@@ -31,7 +31,7 @@ use crate::filter::{CompiledFilter, FilterPredicate};
 const BLOOM_HEADER_PROBE_BYTES: u64 = 64;
 
 /// Reusable scratch buffers for pruning and filtering row groups without per-RG allocations.
-pub(super) struct FilterScratch {
+struct FilterScratch {
     facts: ChunkFacts,
     column_index: ColumnIndex,
     page_selection: PageSelection,
@@ -72,7 +72,7 @@ impl ActiveFilter {
         reader: &R,
         metadata: &Metadata,
         parquet_schema: &ParquetSchema,
-        row_group_index: usize,
+        row_group_index: u32,
         limits: &Limits,
     ) -> Result<RowGroupFilterOutcome, ArrowError> {
         evaluate_row_group(
@@ -131,27 +131,15 @@ fn evaluate_row_group<R: ChunkReader>(
     reader: &R,
     metadata: &Metadata,
     parquet_schema: &ParquetSchema,
-    row_group_index: usize,
+    row_group_index: u32,
     limits: &Limits,
     verify_checksums: bool,
     scratch: &mut FilterScratch,
 ) -> Result<RowGroupFilterOutcome, ArrowError> {
-    if filter.is_empty() {
-        return Ok(RowGroupFilterOutcome::AllRows {
-            prefetched_chunks: HashMap::new(),
-        });
-    }
-
-    let Ok(rg_u32) = u32::try_from(row_group_index) else {
+    let Some(rg_rows) = metadata.row_group_row_count(row_group_index) else {
         return Err(ArrowError::InvalidRowGroup {
             index: row_group_index,
-            row_group_count: metadata.row_group_count() as usize,
-        });
-    };
-    let Some(rg_rows) = metadata.row_group_row_count(rg_u32) else {
-        return Err(ArrowError::InvalidRowGroup {
-            index: row_group_index,
-            row_group_count: metadata.row_group_count() as usize,
+            row_group_count: metadata.row_group_count(),
         });
     };
     if rg_rows == 0 {
@@ -163,11 +151,14 @@ fn evaluate_row_group<R: ChunkReader>(
         });
     };
 
-    let request = Request::new(Columns::Indices(&filter.column_indices), rg_u32..rg_u32 + 1)
-        .with_location()
-        .with_statistics()
-        .with_page_index_locations()
-        .with_bloom_filter_locations();
+    let request = Request::new(
+        Columns::Indices(&filter.column_indices),
+        row_group_index..row_group_index + 1,
+    )
+    .with_location()
+    .with_statistics()
+    .with_page_index_locations()
+    .with_bloom_filter_locations();
     metadata.extract(&request, &mut scratch.facts)?;
 
     // Stage 1: Row-group statistics pruning (zero I/O).

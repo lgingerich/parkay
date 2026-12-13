@@ -428,10 +428,6 @@ impl CompiledFilter {
             predicates,
         })
     }
-
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.predicates.is_empty()
-    }
 }
 
 fn resolve_filter_column(

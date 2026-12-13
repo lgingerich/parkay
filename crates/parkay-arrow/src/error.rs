@@ -116,9 +116,9 @@ pub enum ArrowError {
     #[error("row group index {index} out of range for file with {row_group_count} row groups")]
     InvalidRowGroup {
         /// Requested row group index.
-        index: usize,
+        index: u32,
         /// Total row groups in the file.
-        row_group_count: usize,
+        row_group_count: u32,
     },
 }
 

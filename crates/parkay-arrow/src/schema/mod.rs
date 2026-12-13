@@ -8,6 +8,10 @@ mod parquet;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// Maximum nesting depth permitted during Arrow/Parquet schema tree walks (matching
+/// Parquet's `u8` level encoding ceiling).
+pub(super) const SCHEMA_DEPTH_MAX: u16 = u8::MAX as u16 + 1;
+
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use parkay::column::{BinaryLayout, Chunk, ReadOptions};
 use parkay::metadata::{
@@ -168,7 +172,7 @@ pub enum Projection {
     Names(Vec<String>),
     /// Project by Parquet leaf column index (`0..schema.column_count()`), pruning any
     /// top-level or nested struct fields whose leaves are all excluded.
-    Leaves(Vec<usize>),
+    Leaves(Vec<u32>),
 }
 
 /// Which kind of [`parkay::column::AncestorOutput`] a driver leaf populates.
@@ -251,9 +255,7 @@ pub(crate) enum LeafConversion {
 /// Execution plan for one projected Parquet leaf column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeafPlan {
-    pub(crate) leaf_id: usize,
     pub(crate) column_index: u32,
-    pub(crate) node_index: u32,
     pub(crate) data_type: DataType,
     pub(crate) nullable: bool,
     pub(crate) read_options: ReadOptions,
@@ -388,25 +390,25 @@ impl ArrowSchemaPlan {
         let tree = ParquetTree::new(parquet_schema);
         let compiler = PlanCompiler::new(&tree, options, all_dict_columns);
         let (schema, fields, leaves) = compiler.compile(embedded)?;
-        Ok(Self::finalize(Arc::new(schema), fields, leaves))
+        Self::finalize(Arc::new(schema), fields, leaves)
     }
 
-    fn finalize(arrow_schema: SchemaRef, fields: Vec<FieldPlan>, leaves: Vec<LeafPlan>) -> Self {
+    fn finalize(
+        arrow_schema: SchemaRef,
+        mut fields: Vec<FieldPlan>,
+        mut leaves: Vec<LeafPlan>,
+    ) -> Result<Self, ArrowError> {
+        let ancestor_count = wire_ancestors(&mut fields, &mut leaves)?;
         let mut leaf_columns: Vec<u32> = leaves.iter().map(|l| l.column_index).collect();
         leaf_columns.sort_unstable();
         leaf_columns.dedup();
-        let ancestor_count = leaves
-            .iter()
-            .flat_map(|l| l.ancestors.iter().map(|a| a.ancestor_id + 1))
-            .max()
-            .unwrap_or(0);
-        Self {
+        Ok(Self {
             arrow_schema,
             fields,
             leaves,
             leaf_columns,
             ancestor_count,
-        }
+        })
     }
 
     /// The resolved Apache Arrow [`SchemaRef`].
@@ -475,23 +477,18 @@ impl ArrowSchemaPlan {
             }
             selected_plans.push(plan.clone());
         }
-        Ok(self.rebuild_projected(selected_plans))
+        self.rebuild_projected(selected_plans)
     }
 
-    fn project_leaves(&self, leaf_indices: &[usize]) -> Result<Self, ArrowError> {
+    fn project_leaves(&self, leaf_indices: &[u32]) -> Result<Self, ArrowError> {
         let mut keep_cols = HashSet::with_capacity(leaf_indices.len());
         for &col in leaf_indices {
-            let Ok(col_u32) = u32::try_from(col) else {
-                return Err(ArrowError::InvalidProjection {
-                    reason: format!("leaf index {col} exceeds u32::MAX"),
-                });
-            };
-            if self.leaf_columns.binary_search(&col_u32).is_err() {
+            if self.leaf_columns.binary_search(&col).is_err() {
                 return Err(ArrowError::InvalidProjection {
                     reason: format!("Parquet leaf column index {col} is not in this schema plan"),
                 });
             }
-            keep_cols.insert(col_u32);
+            keep_cols.insert(col);
         }
         let mut selected = Vec::new();
         for plan in &self.fields {
@@ -499,27 +496,23 @@ impl ArrowSchemaPlan {
                 selected.push(pruned);
             }
         }
-        Ok(self.rebuild_projected(selected))
+        self.rebuild_projected(selected)
     }
 
     /// Re-indexes leaves densely (`0..projected_leaves`) and re-assigns every ancestor's
-    /// driver leaf so projecting out the first child of a struct/map cleanly shifts
-    /// ancestor ownership to the first surviving leaf.
-    fn rebuild_projected(&self, mut plans: Vec<FieldPlan>) -> Self {
-        let mut ctx = RemapContext {
-            old_leaves: &self.leaves,
-            new_leaves: Vec::new(),
-            next_ancestor_id: 0,
-        };
+    /// driver leaf via [`wire_ancestors`] so projecting out the first child of a
+    /// struct/map cleanly shifts ancestor ownership to the first surviving leaf.
+    fn rebuild_projected(&self, mut plans: Vec<FieldPlan>) -> Result<Self, ArrowError> {
+        let mut new_leaves = Vec::new();
         for plan in &mut plans {
-            ctx.remap_plan(plan);
+            remap_leaf_ids(plan, &self.leaves, &mut new_leaves);
         }
         let new_fields: Fields = plans.iter().map(|p| Arc::clone(p.field())).collect();
         let new_schema = Arc::new(ArrowSchema::new_with_metadata(
             new_fields,
             self.arrow_schema.metadata().clone(),
         ));
-        Self::finalize(new_schema, plans, ctx.new_leaves)
+        Self::finalize(new_schema, plans, new_leaves)
     }
 
     pub(crate) fn fields(&self) -> &[FieldPlan] {
@@ -672,140 +665,199 @@ fn prune_plan_by_leaves(
     }
 }
 
-struct RemapContext<'a> {
-    old_leaves: &'a [LeafPlan],
-    new_leaves: Vec<LeafPlan>,
-    next_ancestor_id: usize,
+fn remap_leaf_ids(plan: &mut FieldPlan, old_leaves: &[LeafPlan], new_leaves: &mut Vec<LeafPlan>) {
+    let mut remap_one = |leaf_id: &mut usize| {
+        let mut leaf = old_leaves[*leaf_id].clone();
+        leaf.ancestors.clear();
+        *leaf_id = new_leaves.len();
+        new_leaves.push(leaf);
+    };
+    match plan {
+        FieldPlan::Leaf { leaf_id, .. } => remap_one(leaf_id),
+        FieldPlan::Null { leaf_id, .. } => {
+            if let Some(id) = leaf_id {
+                remap_one(id);
+            }
+        }
+        FieldPlan::Struct { children, .. } => {
+            for child in children {
+                remap_leaf_ids(child, old_leaves, new_leaves);
+            }
+        }
+        FieldPlan::List { item, .. } | FieldPlan::FixedSizeList { item, .. } => {
+            remap_leaf_ids(item, old_leaves, new_leaves);
+        }
+        FieldPlan::Map { key, value, .. } => {
+            remap_leaf_ids(key, old_leaves, new_leaves);
+            remap_leaf_ids(value, old_leaves, new_leaves);
+        }
+    }
 }
 
-impl RemapContext<'_> {
-    fn attach_ancestor(
-        &mut self,
-        subtrees: &[&FieldPlan],
-        node_index: u32,
-        kind: AncestorPlanKind,
-    ) -> Option<usize> {
-        let leaf_id = subtrees
-            .iter()
-            .find_map(|sub| merge::first_leaf_id(std::slice::from_ref(*sub)))?;
-        let id = self.next_ancestor_id;
-        self.next_ancestor_id += 1;
-        self.new_leaves[leaf_id].ancestors.push(AncestorPlan {
-            ancestor_id: id,
-            node_index,
-            kind,
-        });
-        Some(id)
-    }
-
-    fn attach_repeated(
-        &mut self,
-        subtrees: &[&FieldPlan],
-        repeated_node: u32,
-        outer_node: u32,
-        offsets_kind: AncestorPlanKind,
-        offsets_ancestor: &mut usize,
-        validity_ancestor: &mut Option<usize>,
-    ) {
-        if let Some(id) = self.attach_ancestor(subtrees, repeated_node, offsets_kind) {
-            *offsets_ancestor = id;
-        }
-        if validity_ancestor.is_some() {
-            *validity_ancestor =
-                self.attach_ancestor(subtrees, outer_node, AncestorPlanKind::Validity);
-        }
-    }
-
-    fn remap_leaf(&mut self, leaf_id: &mut usize) {
-        let mut leaf = self.old_leaves[*leaf_id].clone();
-        leaf.leaf_id = self.new_leaves.len();
+/// Canonical single-driver ancestor wiring pass shared by initial schema compilation and
+/// projection rebuilding.
+fn wire_ancestors(fields: &mut [FieldPlan], leaves: &mut [LeafPlan]) -> Result<usize, ArrowError> {
+    for leaf in leaves.iter_mut() {
         leaf.ancestors.clear();
-        *leaf_id = leaf.leaf_id;
-        self.new_leaves.push(leaf);
     }
+    let mut next_id = 0_usize;
+    for plan in fields {
+        wire_plan_ancestors(plan, leaves, &mut next_id)?;
+    }
+    Ok(next_id)
+}
 
-    fn remap_plan(&mut self, plan: &mut FieldPlan) {
-        match plan {
-            FieldPlan::Leaf { leaf_id, .. } => self.remap_leaf(leaf_id),
-            FieldPlan::Null { leaf_id, .. } => {
-                if let Some(id) = leaf_id {
-                    self.remap_leaf(id);
-                }
+fn attach_ancestor(
+    subtrees: &[&FieldPlan],
+    leaves: &mut [LeafPlan],
+    next_id: &mut usize,
+    node_index: u32,
+    kind: AncestorPlanKind,
+) -> Option<usize> {
+    let leaf_id = subtrees
+        .iter()
+        .find_map(|sub| merge::first_leaf_id(std::slice::from_ref(*sub)))?;
+    let id = *next_id;
+    *next_id += 1;
+    leaves[leaf_id].ancestors.push(AncestorPlan {
+        ancestor_id: id,
+        node_index,
+        kind,
+    });
+    Some(id)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper mutating repeated container ancestor slots in place"
+)]
+fn wire_repeated_ancestors(
+    field_name: &str,
+    subtrees: &[&FieldPlan],
+    leaves: &mut [LeafPlan],
+    next_id: &mut usize,
+    repeated_node: u32,
+    outer_node: u32,
+    offsets_kind: AncestorPlanKind,
+    offsets_ancestor: &mut usize,
+    validity_ancestor: &mut Option<usize>,
+) -> Result<(), ArrowError> {
+    let Some(id) = attach_ancestor(subtrees, leaves, next_id, repeated_node, offsets_kind) else {
+        return Err(ArrowError::UnsupportedType {
+            field: field_name.to_owned(),
+            reason: "repeated container subtree contains no Parquet leaf columns".to_owned(),
+        });
+    };
+    *offsets_ancestor = id;
+    if validity_ancestor.is_some() {
+        *validity_ancestor = attach_ancestor(
+            subtrees,
+            leaves,
+            next_id,
+            outer_node,
+            AncestorPlanKind::Validity,
+        );
+    }
+    Ok(())
+}
+
+fn wire_plan_ancestors(
+    plan: &mut FieldPlan,
+    leaves: &mut [LeafPlan],
+    next_id: &mut usize,
+) -> Result<(), ArrowError> {
+    match plan {
+        FieldPlan::Leaf { .. } | FieldPlan::Null { .. } => Ok(()),
+        FieldPlan::Struct {
+            children,
+            validity_ancestor,
+            parquet_node,
+            ..
+        } => {
+            for child in children.iter_mut() {
+                wire_plan_ancestors(child, leaves, next_id)?;
             }
-            FieldPlan::Struct {
-                children,
-                validity_ancestor,
-                parquet_node,
-                ..
-            } => {
-                for child in children.iter_mut() {
-                    self.remap_plan(child);
-                }
-                if validity_ancestor.is_some()
-                    && let Some(node_index) = *parquet_node
-                {
-                    let refs: Vec<&FieldPlan> = children.iter().collect();
-                    *validity_ancestor =
-                        self.attach_ancestor(&refs, node_index, AncestorPlanKind::Validity);
-                }
-            }
-            FieldPlan::List {
-                item,
-                offsets_ancestor,
-                validity_ancestor,
-                kind,
-                repeated_node,
-                outer_node,
-                ..
-            } => {
-                self.remap_plan(item);
-                self.attach_repeated(
-                    &[item.as_ref()],
-                    *repeated_node,
-                    *outer_node,
-                    kind.offsets_kind(),
-                    offsets_ancestor,
-                    validity_ancestor,
+            if validity_ancestor.is_some()
+                && let Some(node_index) = *parquet_node
+            {
+                let refs: Vec<&FieldPlan> = children.iter().collect();
+                *validity_ancestor = attach_ancestor(
+                    &refs,
+                    leaves,
+                    next_id,
+                    node_index,
+                    AncestorPlanKind::Validity,
                 );
             }
-            FieldPlan::FixedSizeList {
-                item,
+            Ok(())
+        }
+        FieldPlan::List {
+            field,
+            item,
+            offsets_ancestor,
+            validity_ancestor,
+            kind,
+            repeated_node,
+            outer_node,
+        } => {
+            wire_plan_ancestors(item, leaves, next_id)?;
+            wire_repeated_ancestors(
+                field.name(),
+                &[item.as_ref()],
+                leaves,
+                next_id,
+                *repeated_node,
+                *outer_node,
+                kind.offsets_kind(),
                 offsets_ancestor,
                 validity_ancestor,
-                repeated_node,
-                outer_node,
-                ..
-            } => {
-                self.remap_plan(item);
-                self.attach_repeated(
-                    &[item.as_ref()],
-                    *repeated_node,
-                    *outer_node,
-                    AncestorPlanKind::Offsets32,
-                    offsets_ancestor,
-                    validity_ancestor,
-                );
-            }
-            FieldPlan::Map {
-                key,
-                value,
+            )
+        }
+        FieldPlan::FixedSizeList {
+            field,
+            item,
+            offsets_ancestor,
+            validity_ancestor,
+            repeated_node,
+            outer_node,
+            ..
+        } => {
+            wire_plan_ancestors(item, leaves, next_id)?;
+            wire_repeated_ancestors(
+                field.name(),
+                &[item.as_ref()],
+                leaves,
+                next_id,
+                *repeated_node,
+                *outer_node,
+                AncestorPlanKind::Offsets32,
                 offsets_ancestor,
                 validity_ancestor,
-                entries_node,
-                outer_node,
-                ..
-            } => {
-                self.remap_plan(key);
-                self.remap_plan(value);
-                self.attach_repeated(
-                    &[key.as_ref(), value.as_ref()],
-                    *entries_node,
-                    *outer_node,
-                    AncestorPlanKind::Offsets32,
-                    offsets_ancestor,
-                    validity_ancestor,
-                );
-            }
+            )
+        }
+        FieldPlan::Map {
+            field,
+            key,
+            value,
+            offsets_ancestor,
+            validity_ancestor,
+            entries_node,
+            outer_node,
+            ..
+        } => {
+            wire_plan_ancestors(key, leaves, next_id)?;
+            wire_plan_ancestors(value, leaves, next_id)?;
+            wire_repeated_ancestors(
+                field.name(),
+                &[key.as_ref(), value.as_ref()],
+                leaves,
+                next_id,
+                *entries_node,
+                *outer_node,
+                AncestorPlanKind::Offsets32,
+                offsets_ancestor,
+                validity_ancestor,
+            )
         }
     }
 }

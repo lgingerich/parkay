@@ -105,17 +105,11 @@ impl RowGroupDecoder {
         plan: Arc<ArrowSchemaPlan>,
         parquet_schema: Arc<ParquetSchema>,
         metadata: &Metadata,
-        row_group: usize,
+        row_group: u32,
         limits: &Limits,
     ) -> Result<Self, ArrowError> {
-        let rg_count = metadata.row_group_count() as usize;
-        let Ok(rg_u32) = u32::try_from(row_group) else {
-            return Err(ArrowError::InvalidRowGroup {
-                index: row_group,
-                row_group_count: rg_count,
-            });
-        };
-        let Some(row_group_rows) = metadata.row_group_row_count(rg_u32) else {
+        let rg_count = metadata.row_group_count();
+        let Some(row_group_rows) = metadata.row_group_row_count(row_group) else {
             return Err(ArrowError::InvalidRowGroup {
                 index: row_group,
                 row_group_count: rg_count,
@@ -125,7 +119,7 @@ impl RowGroupDecoder {
         let leaf_cols = plan.leaf_columns();
         let mut facts = ChunkFacts::new();
         if !leaf_cols.is_empty() {
-            let request = Request::new(Columns::Indices(leaf_cols), rg_u32..rg_u32 + 1)
+            let request = Request::new(Columns::Indices(leaf_cols), row_group..row_group + 1)
                 .with_location()
                 .with_data_page_encodings();
             metadata.extract(&request, &mut facts)?;
