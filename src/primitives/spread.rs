@@ -61,6 +61,134 @@ pub(crate) const fn valid_in_byte(packed: u32) -> u32 {
     packed >> 21
 }
 
+/// Byte-shuffle table for 4-byte NEON `vqtbl1q_u8` spreading, indexed by a 4-bit
+/// validity nibble (`0..16`).
+///
+/// Output lane `i in 0..4` maps to dense slot `rank` (`[rank * 4 .. rank * 4 + 4]`) when
+/// bit `i` is set, or `[0x80; 4]` (zeroed by `vqtbl1q_u8`) when bit `i` is clear.
+#[cfg(target_arch = "aarch64")]
+const SPREAD4_SHUFFLE: [[u8; 16]; 16] = build_spread4_shuffle();
+
+#[cfg(target_arch = "aarch64")]
+const fn build_spread4_shuffle() -> [[u8; 16]; 16] {
+    let mut table = [[0x80_u8; 16]; 16];
+    let mut mask = 0_usize;
+    while mask < 16 {
+        let mut rank = 0_u8;
+        let mut lane = 0_usize;
+        while lane < 4 {
+            if (mask >> lane) & 1 != 0 {
+                let base = rank * 4;
+                let dst = lane * 4;
+                table[mask][dst] = base;
+                table[mask][dst + 1] = base + 1;
+                table[mask][dst + 2] = base + 2;
+                table[mask][dst + 3] = base + 3;
+                rank += 1;
+            }
+            lane += 1;
+        }
+        mask += 1;
+    }
+    table
+}
+
+// NEON `vqtbl1q_u8` 4-byte spread over whole byte-aligned validity bytes.
+//
+// Processes 8 rows (32 output bytes) per validity byte while at least 32 dense bytes
+// remain so both 16-byte nibble loads stay in bounds. Returns
+// `(bytes_processed, dense_bytes_consumed)`.
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    fn spread_values_4_neon(
+        neon: Neon,
+        dense: &[u8],
+        validity: &[u8],
+        dst: &mut [u8],
+    ) -> (usize, usize) {
+        use core::arch::aarch64::{uint8x16_t, vqtbl1q_u8};
+        use fearless_simd::{SimdBase, SimdInto, u8x16};
+
+        let (dst_32s, _) = dst.as_chunks_mut::<32>();
+        let mut bytes_processed = 0_usize;
+        let mut dense_pos = 0_usize;
+
+        for (&byte, dst_32) in validity.iter().zip(dst_32s.iter_mut()) {
+            if dense_pos + 32 > dense.len() {
+                break;
+            }
+            let (dst_lo, dst_hi) = dst_32.split_at_mut(16);
+
+            let m0 = usize::from(byte & 0x0F);
+            let v0: uint8x16_t = u8x16::from_slice(neon, &dense[dense_pos..dense_pos + 16]).into();
+            let tbl0: uint8x16_t = u8x16::load_array_ref(neon, &SPREAD4_SHUFFLE[m0]).into();
+            let out0: u8x16<_> = vqtbl1q_u8(v0, tbl0).simd_into(neon);
+            out0.store_slice(dst_lo);
+            dense_pos += (m0.count_ones() as usize) * 4;
+
+            let m1 = usize::from(byte >> 4);
+            let v1: uint8x16_t = u8x16::from_slice(neon, &dense[dense_pos..dense_pos + 16]).into();
+            let tbl1: uint8x16_t = u8x16::load_array_ref(neon, &SPREAD4_SHUFFLE[m1]).into();
+            let out1: u8x16<_> = vqtbl1q_u8(v1, tbl1).simd_into(neon);
+            out1.store_slice(dst_hi);
+            dense_pos += (m1.count_ones() as usize) * 4;
+
+            bytes_processed += 1;
+        }
+
+        (bytes_processed, dense_pos)
+    }
+);
+
+/// Runs [`spread_values_4_neon`] on the byte-aligned bulk of a 4-byte spread and finishes
+/// any remaining full bytes and partial trailing bits with the scalar kernels.
+#[cfg(target_arch = "aarch64")]
+fn spread_values_4_neon_with_tail(
+    neon: fearless_simd::Neon,
+    src: &[u8],
+    validity: BitMaskSlice<'_>,
+    dst: &mut [u8],
+) {
+    let row_count = dst.len() / 4;
+    let valid_count = validity.ones_count as usize;
+    debug_assert_eq!(validity.bit_offset & 7, 0);
+
+    let full_bytes = row_count >> 3;
+    let tail_bits = row_count & 7;
+    let validity_byte_start = validity.bit_offset >> 3;
+    let validity_bytes = &validity.bytes[validity_byte_start..validity_byte_start + full_bytes];
+
+    let (bytes_processed, dense_pos) = spread_values_4_neon(neon, src, validity_bytes, dst);
+    debug_assert_eq!(dense_pos & 3, 0);
+
+    let (src_vals, _) = src.as_chunks::<4>();
+    let (dst_vals, _) = dst.as_chunks_mut::<4>();
+    let mut src_idx = dense_pos >> 2;
+
+    if bytes_processed < full_bytes {
+        src_idx = spread_branchless::<4, [u8; 4], _>(
+            src_vals,
+            src_idx,
+            &validity_bytes[bytes_processed..],
+            &mut dst_vals[bytes_processed * 8..full_bytes * 8],
+            &|v| v,
+        );
+    }
+
+    if tail_bits != 0 {
+        let byte = validity.bytes[validity_byte_start + full_bytes];
+        src_idx = spread_tail_bits::<4, [u8; 4], _>(
+            src_vals,
+            src_idx,
+            &mut dst_vals[full_bytes * 8..],
+            byte,
+            &|v| v,
+        );
+    }
+
+    debug_assert_eq!(src_idx, valid_count);
+}
+
 /// Spreads the dense `W`-byte values of `src` into the rows of `dst`, placing values at
 /// the rows whose bit in `validity` is `1`.
 ///
@@ -89,6 +217,16 @@ pub(crate) fn spread_values<const W: usize>(
         return;
     }
     if valid_count == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if W == 4
+        && validity.bit_offset.is_multiple_of(8)
+        && row_count >= 16
+        && let Some(neon) = fearless_simd::Level::new().as_neon()
+    {
+        spread_values_4_neon_with_tail(neon, src, validity, dst);
         return;
     }
 
@@ -893,6 +1031,110 @@ mod tests {
                         }
                     }
                     assert_eq!(expected_src, valid_count);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn spread_values_4_neon_matches_scalar_branchless() {
+        let neon = fearless_simd::Level::new()
+            .as_neon()
+            .expect("aarch64 baseline supports NEON");
+
+        // Direct kernel check across all 256 validity byte patterns.
+        let all_masks: Vec<u8> = (0_u8..=255).collect();
+        let all_valid_count = count_ones_bits(&all_masks, 0, all_masks.len() * 8) as usize;
+        let all_src: Vec<u8> = (0..all_valid_count * 4)
+            .map(|i| u8::try_from((i.wrapping_mul(41).wrapping_add(13)) & 0xFF).unwrap())
+            .collect();
+        let (all_src_vals, _) = all_src.as_chunks::<4>();
+
+        let mut neon_dst = vec![0xCC_u8; all_masks.len() * 32];
+        let (bytes_processed, dense_pos) =
+            spread_values_4_neon(neon, &all_src, &all_masks, &mut neon_dst);
+        assert!(bytes_processed > 0);
+        assert_eq!(dense_pos & 3, 0);
+        let expected_dense_vals = count_ones_bits(&all_masks, 0, bytes_processed * 8) as usize;
+        assert_eq!(dense_pos, expected_dense_vals * 4);
+
+        let mut scalar_dst = vec![0xCC_u8; all_masks.len() * 32];
+        let (scalar_vals, _) = scalar_dst.as_chunks_mut::<4>();
+        let scalar_consumed =
+            spread_branchless::<4, [u8; 4], _>(all_src_vals, 0, &all_masks, scalar_vals, &|v| v);
+        assert_eq!(scalar_consumed, all_valid_count);
+
+        for row in 0..bytes_processed * 8 {
+            if bit_at(&all_masks, row) {
+                assert_eq!(
+                    &neon_dst[row * 4..(row + 1) * 4],
+                    &scalar_dst[row * 4..(row + 1) * 4],
+                    "direct neon mismatch at row {row}"
+                );
+            } else {
+                assert_eq!(
+                    &neon_dst[row * 4..(row + 1) * 4],
+                    &[0_u8; 4],
+                    "direct neon null slot not zeroed at row {row}"
+                );
+            }
+        }
+
+        // End-to-end `spread_values::<4>` vs scalar `spread_branchless::<4>` across
+        // all 256 single-byte patterns and tail lengths 0..64 rows.
+        for pattern in 0_u8..=255 {
+            let validity = [pattern; 10];
+            for bit_offset in [0_usize, 8] {
+                for row_count in 0_usize..64 {
+                    let valid_count = count_ones_bits(&validity, bit_offset, row_count) as usize;
+                    let src: Vec<u8> = (0..valid_count * 4)
+                        .map(|i| u8::try_from((i.wrapping_mul(53).wrapping_add(7)) & 0xFF).unwrap())
+                        .collect();
+
+                    let mut got = vec![0xAA_u8; row_count * 4];
+                    let window = BitMaskSlice {
+                        bytes: &validity,
+                        bit_offset,
+                        ones_count: u32::try_from(valid_count).unwrap(),
+                    };
+                    spread_values::<4>(&src, window, &mut got);
+
+                    let mut expected = vec![0xBB_u8; row_count * 4];
+                    if valid_count > 0 {
+                        let (src_vals, _) = src.as_chunks::<4>();
+                        let (exp_vals, _) = expected.as_chunks_mut::<4>();
+                        let full_bytes = row_count >> 3;
+                        let tail_bits = row_count & 7;
+                        let start = bit_offset >> 3;
+                        let mut src_idx = spread_branchless::<4, [u8; 4], _>(
+                            src_vals,
+                            0,
+                            &validity[start..start + full_bytes],
+                            &mut exp_vals[..full_bytes * 8],
+                            &|v| v,
+                        );
+                        if tail_bits != 0 {
+                            src_idx = spread_tail_bits::<4, [u8; 4], _>(
+                                src_vals,
+                                src_idx,
+                                &mut exp_vals[full_bytes * 8..],
+                                validity[start + full_bytes],
+                                &|v| v,
+                            );
+                        }
+                        assert_eq!(src_idx, valid_count);
+                    }
+
+                    for row in 0..row_count {
+                        if bit_at(&validity, bit_offset + row) {
+                            assert_eq!(
+                                &got[row * 4..(row + 1) * 4],
+                                &expected[row * 4..(row + 1) * 4],
+                                "pattern={pattern:#04x} bit_offset={bit_offset} row={row}/{row_count}"
+                            );
+                        }
+                    }
                 }
             }
         }
