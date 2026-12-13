@@ -1,0 +1,37 @@
+[package]
+name = "parkay-arrow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Zero-copy Apache Arrow adapter for the Parkay Parquet reader"
+readme = "../../README.md"
+repository.workspace = true
+license.workspace = true
+keywords = ["parquet", "arrow", "columnar", "analytics"]
+categories = ["encoding", "data-structures", "database"]
+exclude = [
+    "benches/",
+    "proptest-regressions/",
+]
+
+[package.metadata.docs.rs]
+features = ["snappy", "gzip", "brotli", "lz4", "zstd"]
+
+[features]
+default = ["snappy", "gzip", "brotli", "lz4", "zstd"]
+snappy = ["parkay/snappy"]
+gzip = ["parkay/gzip"]
+brotli = ["parkay/brotli"]
+lz4 = ["parkay/lz4"]
+zstd = ["parkay/zstd"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-data = { workspace = true }
+arrow-schema = { workspace = true }
+parkay = { version = "0.1.0", path = "../parkay", default-features = false }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

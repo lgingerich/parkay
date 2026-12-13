@@ -870,6 +870,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "parkay-arrow"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "parkay",
+ "thiserror",
+]
+
+[[package]]
 name = "parquet"
 version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

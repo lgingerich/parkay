@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/parkay",
+    "crates/parkay-arrow",
     "bench-support",
     "xtask",
 ]
@@ -9,6 +10,7 @@ members = [
 # target them without building dev tooling (`bench-support`, `xtask`).
 default-members = [
     "crates/parkay",
+    "crates/parkay-arrow",
 ]
 
 [workspace.package]
@@ -21,6 +23,8 @@ license = "Apache-2.0"
 [workspace.dependencies]
 arrow-array = "60.2.0"
 arrow-buffer = "60.2.0"
+arrow-data = "60.2.0"
+arrow-schema = "60.2.0"
 bytes = "1.12.2"
 crc32fast = "1.5.6"
 criterion = "0.8.2"
