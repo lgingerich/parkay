@@ -24,6 +24,42 @@ pub(crate) const SMOKE: bool = cfg!(debug_assertions);
 /// `xtask` uses this workload's drift to judge whether changes in the group are noise.
 pub const CONTROL_WORKLOAD: &str = "scan";
 
+/// Deterministic `SplitMix64` PRNG shared by benchmark corpus generators.
+#[derive(Debug, Clone, Copy)]
+pub struct SplitMix64(u64);
+
+impl SplitMix64 {
+    /// Creates a new generator seeded with `seed`.
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// Advances the state and returns the next 64-bit pseudorandom value.
+    pub const fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        value ^ (value >> 31)
+    }
+
+    /// Returns the high 32 bits of the next value.
+    pub const fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    /// Returns a value in `0..bound`.
+    pub const fn below(&mut self, bound: u64) -> u64 {
+        self.next_u64() % bound
+    }
+
+    /// True about once in `one_in` calls.
+    pub const fn one_in(&mut self, one_in: u64) -> bool {
+        self.below(one_in) == 0
+    }
+}
+
 /// Loads the benchmark corpus from `testdata_dir`, plus any `.parquet` files in
 /// `$PARKAY_BENCH_DIR` (set by `cargo xtask bench --files DIR`).
 ///

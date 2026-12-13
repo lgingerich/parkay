@@ -35,11 +35,6 @@ const VALUES_SIZE: usize = if crate::SMOKE { 1 << 20 } else { 64 << 20 };
 /// Row groups in every entry.
 const ROW_GROUP_COUNT: usize = 4;
 
-/// Rows in a page of the writer's default size. arrow-rs ends a page at 20,000 rows or
-/// 1 MiB, whichever comes first, and checks after each write batch of 1,024 rows, so a
-/// page of 4- or 8-byte values holds 20,480 rows: 80 KiB or 160 KiB.
-pub const PAGE_ROW_COUNT_DEFAULT: usize = 20_480;
-
 /// Which codec a fixture's pages are compressed with, used to run the matching
 /// decompression floor in `benches/column.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +139,7 @@ fn dict_fixture(
 /// The corpus of the column-read benchmarks.
 ///
 /// - `int32`: 4-byte values in pages of the writer's default size
-///   ([`PAGE_ROW_COUNT_DEFAULT`] rows, 80 KiB). The plainest read there is: a copy, with
+///   (20,480 rows, 80 KiB). The plainest read there is: a copy, with
 ///   a page header now and then.
 /// - `int32_small_pages`: 4-byte values in pages of 1,024 rows, so a page header every
 ///   4 KiB. Brings out what finding and checking a page costs.

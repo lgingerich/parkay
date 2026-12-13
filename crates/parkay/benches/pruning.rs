@@ -45,25 +45,7 @@ use parquet::schema::types::ColumnPath;
 // Deterministic PRNG (splitmix64) & mask generators
 // ---------------------------------------------------------------------------
 
-struct Rng(u64);
-
-impl Rng {
-    const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    const fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    const fn next_u32(&mut self) -> u32 {
-        (self.next_u64() >> 32) as u32
-    }
-}
+use bench_support::SplitMix64 as Rng;
 
 /// Builds a selection bitmask with `rows` bits where `predicate(row_index)` sets bit `1`.
 fn build_mask(rows: u32, mut predicate: impl FnMut(usize) -> bool) -> Vec<u8> {

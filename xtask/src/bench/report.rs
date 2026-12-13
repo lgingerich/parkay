@@ -629,7 +629,7 @@ struct ControlDrift {
 
 impl ControlDrift {
     fn for_row(&self, benchmark_name: &str) -> Option<f64> {
-        let group = benchmark_name.rsplit_once('/').map_or("", |(g, _)| g);
+        let group = super::group_of(benchmark_name);
         self.per_group.get(group).copied().or(self.global_max)
     }
 }
