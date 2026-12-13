@@ -13,7 +13,7 @@ use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
 
 use super::decimal::fixed_case;
 use super::dictionary::{arrow_expected_rows, dict_properties};
-use super::fixed_len_byte_array::case as flba_case;
+use super::fixed_width::flba_case;
 use super::matrix::{BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_skips_leave_rows_out};
 use super::support::{
     ParquetScalar, chunk_at, configs, data_page_encodings, open_file, parquet_testing_file,

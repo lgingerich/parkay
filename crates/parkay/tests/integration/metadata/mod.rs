@@ -2,9 +2,6 @@
 //! covering page index locations (`ColumnIndex` / `OffsetIndex`) and Bloom filter
 //! locations (`bloom_filter_offset` / `bloom_filter_length`).
 
-use std::fs;
-use std::path::Path;
-
 use bytes::Bytes;
 use parkay::Limits;
 use parkay::metadata::{
@@ -13,15 +10,8 @@ use parkay::metadata::{
 };
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
 
-fn fixture_bytes(name: &str) -> Vec<u8> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../testdata/parquet-testing/data")
-        .join(name);
-    fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-}
-
 fn open_both(name: &str) -> (Metadata, ParquetMetaData) {
-    let bytes = fixture_bytes(name);
+    let bytes = crate::parquet_testing_file(name);
     let Opened::File { metadata, .. } = open(&bytes, bytes.len() as u64, &Limits::default(), None)
         .unwrap_or_else(|error| panic!("{name}: parkay open failed: {error}"))
     else {

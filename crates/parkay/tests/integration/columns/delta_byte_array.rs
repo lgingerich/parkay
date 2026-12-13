@@ -15,12 +15,12 @@ use parquet::basic::{Compression, Encoding as ArrowEncoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterPropertiesBuilder, WriterVersion};
 
-use super::dictionary::dict_properties;
+use super::dictionary::{arrow_expected_rows, dict_properties};
 use super::matrix::{BATCH_ROW_COUNTS, ColumnCase, SKIPS, assert_skips_leave_rows_out};
 use super::support::{
-    assert_parquet_testing_file_matches, chunk_at, configs, data_page_encodings, open_file,
-    properties, read_byte_array_chunk, read_rows, sequence, unpack_byte_array_rows,
-    with_first_page_claimed, with_nulls, write_file,
+    assert_parquet_testing_file_matches, chunk_at, chunk_of, configs, data_page_encodings,
+    open_file, parquet_testing_file, properties, read_byte_array_chunk, read_rows, sequence,
+    unpack_byte_array_rows, value_size, with_first_page_claimed, with_nulls, write_file,
 };
 
 /// `DELTA_BYTE_ARRAY` in `parquet.thrift`.
@@ -349,4 +349,56 @@ fn delta_byte_array_repeated_output_full_reports_exact_remaining_bytes() {
     assert!(non_full_steps >= 1);
     assert_eq!(emitted_bytes, total_bytes);
     assert_eq!(collected, expected);
+}
+
+#[test]
+fn dictionary_fallback_to_delta_length_byte_array_reads_materialized() {
+    // A small dictionary limit falls back to `DELTA_LENGTH_BYTE_ARRAY` after page 0.
+    let values: Vec<ByteArray> = (0..1200)
+        .map(|index| ByteArray::from(format!("unique_value_{index:06}_payload").into_bytes()))
+        .collect();
+    let properties = dict_properties(Compression::UNCOMPRESSED, WriterVersion::PARQUET_2_0)
+        .set_encoding(ArrowEncoding::DELTA_LENGTH_BYTE_ARRAY)
+        .set_dictionary_page_size_limit(512);
+    let file = write_file(
+        "required binary a",
+        std::slice::from_ref(&values),
+        properties,
+    );
+    let encodings = data_page_encodings(&file, 0);
+    assert!(
+        encodings.contains(Encoding::DeltaLengthByteArray),
+        "expected a fallback to DELTA_LENGTH_BYTE_ARRAY, got {encodings:?}"
+    );
+    let chunk = chunk_of(&open_file(&file), 0).unwrap();
+    let options = ReadOptions::new().with_validate_utf8(true);
+    let rows = read_byte_array_chunk(&file, &chunk, 137, 4096, options).unwrap();
+    let expected: Vec<Vec<u8>> = values.iter().map(|value| value.data().to_vec()).collect();
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn parquet_testing_delta_length_byte_array_matches_arrow_rs() {
+    let file = parquet_testing_file("delta_length_byte_array.parquet");
+    let opened = open_file(&file);
+    assert_eq!(opened.metadata.row_group_count(), 1);
+    assert_eq!(opened.schema.column_count(), 1);
+    let chunk = chunk_at(&opened, 0, 0).unwrap();
+    assert!(data_page_encodings(&file, 0).contains(Encoding::DeltaLengthByteArray));
+    let expected = arrow_expected_rows(
+        &file,
+        0,
+        0,
+        chunk.physical_type(),
+        chunk.definition_level_max() > 0,
+        value_size(&chunk),
+        false,
+    );
+    assert_ne!(expected.len(), 0);
+    // Through a values buffer too small for most of its strings, too.
+    for (batch, values_capacity) in [(1, 1 << 16), (17, 1 << 16), (100_000, 1 << 16), (64, 32)] {
+        let (rows, _) =
+            read_rows(&file, &chunk, batch, values_capacity, ReadOptions::new()).unwrap();
+        assert_eq!(rows, expected, "batch {batch}, {values_capacity} bytes");
+    }
 }

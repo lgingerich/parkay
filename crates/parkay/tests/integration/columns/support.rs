@@ -1,7 +1,6 @@
 //! Shared fixture writers, arrow-rs reference readers, and Parkay test drivers for
 //! column chunk integration tests.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow_buffer::i256;
@@ -302,11 +301,7 @@ pub(super) fn boolean_output(value: bool) -> Vec<u8> {
 
 /// Loads a fixture file from the pinned `testdata/parquet-testing/data/` submodule.
 pub(super) fn parquet_testing_file(name: &str) -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../testdata/parquet-testing/data")
-        .join(name);
-    std::fs::read(&path)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
+    crate::parquet_testing_file(name)
 }
 
 /// Splits one CSV line into optional field values, respecting `"..."` quotes (which may

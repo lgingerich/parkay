@@ -4,9 +4,6 @@
 mod bloom;
 mod prune;
 
-use std::fs;
-use std::path::Path;
-
 use bytes::Bytes;
 use parkay::Limits;
 use parkay::errors::{IndexError, IndexStructure, ThriftError};
@@ -18,10 +15,7 @@ use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use proptest::prelude::*;
 
 fn fixture_bytes(name: &str) -> Vec<u8> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../testdata/parquet-testing/data")
-        .join(name);
-    fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    crate::parquet_testing_file(name)
 }
 
 fn open_file(bytes: &[u8], limits: &Limits) -> (Schema, Metadata) {

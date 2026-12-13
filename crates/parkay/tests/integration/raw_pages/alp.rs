@@ -7,9 +7,163 @@ use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
 use parkay::errors::AlpError;
 
 use super::support::{
-    AlpPageSpec, AlpType, AlpVectorSpec, CHUNK_OFFSET, CODEC_UNCOMPRESSED, ColumnSpec, LEVELS,
-    empty_alp_header, v2_values_page, wrap_raw_chunk,
+    CHUNK_OFFSET, CODEC_UNCOMPRESSED, ColumnSpec, LEVELS, TYPE_DOUBLE, TYPE_FLOAT, pack_lsb_u64,
+    v2_values_page, wrap_raw_chunk,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlpType {
+    Float,
+    Double,
+}
+
+impl AlpType {
+    const fn value_size(self) -> usize {
+        match self {
+            Self::Float => 4,
+            Self::Double => 8,
+        }
+    }
+
+    const fn physical_type(self) -> i32 {
+        match self {
+            Self::Float => TYPE_FLOAT,
+            Self::Double => TYPE_DOUBLE,
+        }
+    }
+}
+
+struct AlpVectorSpec {
+    exponent: u8,
+    factor: u8,
+    frame_of_reference: u64,
+    bit_width: u8,
+    deltas: Vec<u64>,
+    exceptions: Vec<(u16, u64)>,
+}
+
+impl AlpVectorSpec {
+    fn encode(&self, value_type: AlpType) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(self.exponent);
+        out.push(self.factor);
+        let num_exceptions = u16::try_from(self.exceptions.len()).unwrap();
+        out.extend_from_slice(&num_exceptions.to_le_bytes());
+        match value_type {
+            AlpType::Float => {
+                let for_u32 = u32::try_from(self.frame_of_reference).unwrap();
+                out.extend_from_slice(&for_u32.to_le_bytes());
+            }
+            AlpType::Double => {
+                out.extend_from_slice(&self.frame_of_reference.to_le_bytes());
+            }
+        }
+        out.push(self.bit_width);
+        out.extend_from_slice(&pack_lsb_u64(&self.deltas, self.bit_width));
+        for &(pos, _) in &self.exceptions {
+            out.extend_from_slice(&pos.to_le_bytes());
+        }
+        for &(_, bits) in &self.exceptions {
+            match value_type {
+                AlpType::Float => {
+                    let bits_u32 = u32::try_from(bits).unwrap();
+                    out.extend_from_slice(&bits_u32.to_le_bytes());
+                }
+                AlpType::Double => {
+                    out.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+}
+
+struct AlpPageSpec {
+    value_type: AlpType,
+    log_vector_size: u8,
+    vectors: Vec<AlpVectorSpec>,
+}
+
+impl AlpPageSpec {
+    fn from_raw_f32(values: &[u32], log_vector_size: u8) -> Self {
+        let vector_size = 1_usize << log_vector_size;
+        let vectors = values
+            .chunks(vector_size)
+            .map(|chunk| AlpVectorSpec {
+                exponent: 0,
+                factor: 0,
+                frame_of_reference: 0,
+                bit_width: 0,
+                deltas: vec![0; chunk.len()],
+                exceptions: chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &bits)| (u16::try_from(i).unwrap(), u64::from(bits)))
+                    .collect(),
+            })
+            .collect();
+        Self {
+            value_type: AlpType::Float,
+            log_vector_size,
+            vectors,
+        }
+    }
+
+    fn from_raw_f64(values: &[u64], log_vector_size: u8) -> Self {
+        let vector_size = 1_usize << log_vector_size;
+        let vectors = values
+            .chunks(vector_size)
+            .map(|chunk| AlpVectorSpec {
+                exponent: 0,
+                factor: 0,
+                frame_of_reference: 0,
+                bit_width: 0,
+                deltas: vec![0; chunk.len()],
+                exceptions: chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &bits)| (u16::try_from(i).unwrap(), bits))
+                    .collect(),
+            })
+            .collect();
+        Self {
+            value_type: AlpType::Double,
+            log_vector_size,
+            vectors,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let total: usize = self.vectors.iter().map(|v| v.deltas.len()).sum();
+        let num_elements = i32::try_from(total).unwrap();
+        let encoded_vectors: Vec<Vec<u8>> = self
+            .vectors
+            .iter()
+            .map(|v| v.encode(self.value_type))
+            .collect();
+        let offsets_size = u32::try_from(encoded_vectors.len() * 4).unwrap();
+
+        let mut out = Vec::new();
+        out.push(0); // ALP compression mode
+        out.push(0); // FOR+BitPack integer encoding
+        out.push(self.log_vector_size);
+        out.extend_from_slice(&num_elements.to_le_bytes());
+
+        let mut cursor = offsets_size;
+        for vec_bytes in &encoded_vectors {
+            out.extend_from_slice(&cursor.to_le_bytes());
+            cursor += u32::try_from(vec_bytes.len()).unwrap();
+        }
+        for vec_bytes in &encoded_vectors {
+            out.extend_from_slice(vec_bytes);
+        }
+        out
+    }
+}
+
+fn empty_alp_header(log_vector_size: u8) -> Vec<u8> {
+    vec![0, 0, log_vector_size, 0, 0, 0, 0]
+}
 
 /// `ALP` in `parquet.thrift`.
 const ALP_ENCODING: i32 = 10;
