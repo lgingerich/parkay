@@ -72,8 +72,10 @@ pub fn walk(reader: &mut CompactReader<'_>, element_type: ElementType, depth: u1
         ElementType::Map => return None,
         ElementType::List | ElementType::Set => {
             let header = reader.read_list_header().ok()?;
-            for _ in 0..header.size() {
-                walk(reader, header.element_type(), depth + 1)?;
+            if let Some(item_type) = header.element_type() {
+                for _ in 0..header.size() {
+                    walk(reader, item_type, depth + 1)?;
+                }
             }
         }
         ElementType::Struct => {
@@ -184,15 +186,14 @@ fn check(
         ElementType::Bool if matches!(mode, Check::ArrowComparable) => Ok(false),
         ElementType::List | ElementType::Set => {
             let header = reader.read_list_header().map_err(drop)?;
-            if matches!(mode, Check::ArrowComparable)
-                && header.size() > 0
-                && header.element_type() == ElementType::Bool
-            {
-                return Ok(false);
-            }
-            for _ in 0..header.size() {
-                if !check(reader, header.element_type(), depth + 1, mode)? {
+            if let Some(item_type) = header.element_type() {
+                if matches!(mode, Check::ArrowComparable) && item_type == ElementType::Bool {
                     return Ok(false);
+                }
+                for _ in 0..header.size() {
+                    if !check(reader, item_type, depth + 1, mode)? {
+                        return Ok(false);
+                    }
                 }
             }
             Ok(true)

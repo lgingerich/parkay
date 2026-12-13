@@ -241,7 +241,6 @@ fn invalid_type_codes_are_rejected() {
 fn empty_list_with_type_zero_is_accepted() {
     // fastparquet writes empty lists as a single 0x00 byte (arrow-rs issue 8826).
     let header = reader_over(&[0x00]).read_list_header().unwrap();
-    assert!(header.is_empty());
     assert_eq!(header.size(), 0);
     assert_eq!(header.element_type(), None);
     // Inside a struct: field 1 is such a list, then stop.

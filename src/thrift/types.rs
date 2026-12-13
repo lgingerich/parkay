@@ -232,10 +232,4 @@ impl ListHeader {
             None => 0,
         }
     }
-
-    /// Whether the list has no elements.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.non_empty.is_none()
-    }
 }

@@ -223,7 +223,9 @@ fn conforms(reader: &mut CompactReader<'_>, shape: Shape, depth: u16) -> Result<
         }
         List(element) => {
             let header = reader.read_list_header().map_err(drop)?;
-            if header.size() > 0 && header.element_type() != element.element_type() {
+            if let Some(item_type) = header.element_type()
+                && item_type != element.element_type()
+            {
                 return Ok(false);
             }
             for _ in 0..header.size() {
