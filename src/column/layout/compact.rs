@@ -89,23 +89,24 @@ fn compact_fixed_unaligned(
     written
 }
 
-#[cfg(target_arch = "aarch64")]
-const fn build_compact4_shuffle() -> [[u8; 16]; 16] {
+const fn build_compact_shuffle<const WIDTH: usize, const BASE_BYTE: u8>() -> [[u8; 16]; 16] {
     let mut table = [[0x80_u8; 16]; 16];
     let mut mask = 0_usize;
     // Bounded: 16 four-bit selection masks.
     while mask < 16 {
         let mut out_lane = 0_usize;
         let mut bit = 0_usize;
-        // Bounded: 4 lanes per 128-bit vector of 4-byte elements.
+        // Bounded: 4 lanes per nibble.
         while bit < 4 {
             if (mask >> bit) & 1 != 0 {
-                let dst_base = out_lane * 4;
-                let src_base = (bit * 4) as u8;
-                table[mask][dst_base] = src_base;
-                table[mask][dst_base + 1] = src_base + 1;
-                table[mask][dst_base + 2] = src_base + 2;
-                table[mask][dst_base + 3] = src_base + 3;
+                let dst_base = out_lane * WIDTH;
+                let src_base = BASE_BYTE + (bit * WIDTH) as u8;
+                let mut byte = 0_usize;
+                // Bounded: WIDTH bytes per element (1, 2, or 4).
+                while byte < WIDTH {
+                    table[mask][dst_base + byte] = src_base + byte as u8;
+                    byte += 1;
+                }
                 out_lane += 1;
             }
             bit += 1;
@@ -115,67 +116,13 @@ const fn build_compact4_shuffle() -> [[u8; 16]; 16] {
     table
 }
 
-#[cfg(target_arch = "aarch64")]
-const COMPACT4_SHUFFLE: [[u8; 16]; 16] = build_compact4_shuffle();
+const COMPACT1_SHUFFLE: [[u8; 16]; 16] = build_compact_shuffle::<1, 0>();
+const COMPACT2_LOW_SHUFFLE: [[u8; 16]; 16] = build_compact_shuffle::<2, 0>();
+const COMPACT2_HIGH_SHUFFLE: [[u8; 16]; 16] = build_compact_shuffle::<2, 8>();
+const COMPACT4_SHUFFLE: [[u8; 16]; 16] = build_compact_shuffle::<4, 0>();
 
-#[cfg(target_arch = "aarch64")]
 const _: () = assert!(size_of::<[[u8; 16]; 16]>() == 256);
 
-#[cfg(target_arch = "aarch64")]
-fearless_simd::kernel!(
-    fn compact_fixed_4_neon(
-        neon: Neon,
-        src: &[u8],
-        mask_bytes: &[u8],
-        dst: &mut [u8],
-    ) -> (usize, usize) {
-        use core::arch::aarch64::vqtbl1q_u8;
-        use fearless_simd::{SimdBase as _, SimdFrom as _, u8x16};
-
-        let (src_chunks, _) = src.as_chunks::<32>();
-        debug_assert!(mask_bytes.len() <= src_chunks.len());
-
-        let mut processed = 0_usize;
-        let mut dst_pos = 0_usize;
-
-        // Bounded: each iteration consumes one mask byte (8 rows = 32 source bytes) while at least
-        // 32 destination bytes remain so both 16-byte SIMD stores stay strictly in bounds.
-        for (&byte, src_32) in mask_bytes.iter().zip(src_chunks) {
-            if dst.len() - dst_pos < 32 {
-                break;
-            }
-            processed += 1;
-            if byte == 0 {
-                continue;
-            }
-            if byte == 0xFF {
-                dst[dst_pos..dst_pos + 32].copy_from_slice(src_32);
-                dst_pos += 32;
-                continue;
-            }
-            let low_nibble = usize::from(byte & 0x0F);
-            if low_nibble != 0 {
-                let data = u8x16::from_slice(neon, &src_32[..16]);
-                let idx = u8x16::from_slice(neon, &COMPACT4_SHUFFLE[low_nibble]);
-                let packed = u8x16::simd_from(neon, vqtbl1q_u8(data.into(), idx.into()));
-                packed.store_slice(&mut dst[dst_pos..dst_pos + 16]);
-                dst_pos += (low_nibble.count_ones() as usize) * 4;
-            }
-            let high_nibble = usize::from(byte >> 4);
-            if high_nibble != 0 {
-                let data = u8x16::from_slice(neon, &src_32[16..32]);
-                let idx = u8x16::from_slice(neon, &COMPACT4_SHUFFLE[high_nibble]);
-                let packed = u8x16::simd_from(neon, vqtbl1q_u8(data.into(), idx.into()));
-                packed.store_slice(&mut dst[dst_pos..dst_pos + 16]);
-                dst_pos += (high_nibble.count_ones() as usize) * 4;
-            }
-        }
-
-        (processed, dst_pos)
-    }
-);
-
-#[cfg(target_arch = "aarch64")]
 const fn build_compact8_shuffle() -> [[u8; 16]; 4] {
     let mut table = [[0x80_u8; 16]; 4];
     let mut mask = 0_usize;
@@ -203,62 +150,241 @@ const fn build_compact8_shuffle() -> [[u8; 16]; 4] {
     table
 }
 
-#[cfg(target_arch = "aarch64")]
 const COMPACT8_SHUFFLE: [[u8; 16]; 4] = build_compact8_shuffle();
 
-#[cfg(target_arch = "aarch64")]
 const _: () = assert!(size_of::<[[u8; 16]; 4]>() == 64);
 
-#[cfg(target_arch = "aarch64")]
-fearless_simd::kernel!(
-    fn compact_fixed_8_neon(
-        neon: Neon,
-        src: &[u8],
-        mask_bytes: &[u8],
-        dst: &mut [u8],
-    ) -> (usize, usize) {
-        use core::arch::aarch64::vqtbl1q_u8;
-        use fearless_simd::{SimdBase as _, SimdFrom as _, u8x16};
-
-        let (src_chunks, _) = src.as_chunks::<64>();
-        debug_assert!(mask_bytes.len() <= src_chunks.len());
-
-        let mut processed = 0_usize;
-        let mut dst_pos = 0_usize;
-
-        // Bounded: each iteration consumes one mask byte (8 rows = 64 source bytes) while at least
-        // 64 destination bytes remain so all four 16-byte SIMD stores stay strictly in bounds.
-        for (&byte, src_64) in mask_bytes.iter().zip(src_chunks) {
-            if dst.len() - dst_pos < 64 {
-                break;
-            }
-            processed += 1;
-            if byte == 0 {
-                continue;
-            }
-            if byte == 0xFF {
-                dst[dst_pos..dst_pos + 64].copy_from_slice(src_64);
-                dst_pos += 64;
-                continue;
-            }
-            let mut shift = 0_u32;
-            let mut src_off = 0_usize;
-            // Bounded: 4 two-row pairs per mask byte.
-            while src_off < 64 {
-                let pair = usize::from((byte >> shift) & 0x03);
-                let data = u8x16::from_slice(neon, &src_64[src_off..src_off + 16]);
-                let idx = u8x16::from_slice(neon, &COMPACT8_SHUFFLE[pair]);
-                let packed = u8x16::simd_from(neon, vqtbl1q_u8(data.into(), idx.into()));
-                packed.store_slice(&mut dst[dst_pos..dst_pos + 16]);
-                dst_pos += ((pair & 1) + (pair >> 1)) * 8;
-                shift += 2;
-                src_off += 16;
-            }
-        }
-
-        (processed, dst_pos)
+/// Returns whether the runtime SIMD level provides a fast hardware byte-shuffle
+/// (`vqtbl1q_u8` on NEON, `pshufb` on SSE4.2/AVX2/AVX-512, `i8x16.swizzle` on WASM SIMD128).
+#[inline]
+fn has_hardware_swizzle(level: fearless_simd::Level) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        !level.is_fallback() && level.as_sse2().is_none()
     }
-);
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        !level.is_fallback()
+    }
+}
+
+#[inline(always)]
+fn compact_fixed_1_simd<S: fearless_simd::Simd>(
+    simd: S,
+    src: &[u8],
+    mask_bytes: &[u8],
+    dst: &mut [u8],
+) -> (usize, usize) {
+    use fearless_simd::{SimdBase as _, u8x16};
+
+    let (src_chunks, _) = src.as_chunks::<16>();
+    let (mask_pairs, _) = mask_bytes.as_chunks::<2>();
+    debug_assert!(mask_pairs.len() <= src_chunks.len());
+
+    let mut processed_bytes = 0_usize;
+    let mut dst_pos = 0_usize;
+    let step4 = u8x16::splat(simd, 4);
+    let step8 = u8x16::splat(simd, 8);
+    let step12 = u8x16::splat(simd, 12);
+
+    // Bounded: each iteration consumes 2 mask bytes (16 rows = 16 source bytes) while at least
+    // 28 destination bytes remain so all four 16-byte SIMD stores stay strictly in bounds.
+    for (&[byte0, byte1], src_16) in mask_pairs.iter().zip(src_chunks) {
+        if dst.len() - dst_pos < 28 {
+            break;
+        }
+        processed_bytes += 2;
+        if (byte0 | byte1) == 0 {
+            continue;
+        }
+        if (byte0 & byte1) == 0xFF {
+            dst[dst_pos..dst_pos + 16].copy_from_slice(src_16);
+            dst_pos += 16;
+            continue;
+        }
+        let data = u8x16::from_slice(simd, src_16);
+
+        let n0 = usize::from(byte0 & 0x0F);
+        if n0 != 0 {
+            let idx = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n0]);
+            data.swizzle_dyn(idx)
+                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
+            dst_pos += n0.count_ones() as usize;
+        }
+        let n1 = usize::from(byte0 >> 4);
+        if n1 != 0 {
+            let idx = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n1]) + step4;
+            data.swizzle_dyn(idx)
+                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
+            dst_pos += n1.count_ones() as usize;
+        }
+        let n2 = usize::from(byte1 & 0x0F);
+        if n2 != 0 {
+            let idx = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n2]) + step8;
+            data.swizzle_dyn(idx)
+                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
+            dst_pos += n2.count_ones() as usize;
+        }
+        let n3 = usize::from(byte1 >> 4);
+        if n3 != 0 {
+            let idx = u8x16::from_slice(simd, &COMPACT1_SHUFFLE[n3]) + step12;
+            data.swizzle_dyn(idx)
+                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
+            dst_pos += n3.count_ones() as usize;
+        }
+    }
+
+    (processed_bytes, dst_pos)
+}
+
+#[inline(always)]
+fn compact_fixed_2_simd<S: fearless_simd::Simd>(
+    simd: S,
+    src: &[u8],
+    mask_bytes: &[u8],
+    dst: &mut [u8],
+) -> (usize, usize) {
+    use fearless_simd::{SimdBase as _, u8x16};
+
+    let (src_chunks, _) = src.as_chunks::<16>();
+    debug_assert!(mask_bytes.len() <= src_chunks.len());
+
+    let mut processed = 0_usize;
+    let mut dst_pos = 0_usize;
+
+    // Bounded: each iteration consumes one mask byte (8 rows = 16 source bytes) while at least
+    // 24 destination bytes remain so both 16-byte SIMD stores stay strictly in bounds.
+    for (&byte, src_16) in mask_bytes.iter().zip(src_chunks) {
+        if dst.len() - dst_pos < 24 {
+            break;
+        }
+        processed += 1;
+        if byte == 0 {
+            continue;
+        }
+        if byte == 0xFF {
+            dst[dst_pos..dst_pos + 16].copy_from_slice(src_16);
+            dst_pos += 16;
+            continue;
+        }
+        let data = u8x16::from_slice(simd, src_16);
+        let low_nibble = usize::from(byte & 0x0F);
+        if low_nibble != 0 {
+            let idx = u8x16::from_slice(simd, &COMPACT2_LOW_SHUFFLE[low_nibble]);
+            data.swizzle_dyn(idx)
+                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
+            dst_pos += (low_nibble.count_ones() as usize) * 2;
+        }
+        let high_nibble = usize::from(byte >> 4);
+        if high_nibble != 0 {
+            let idx = u8x16::from_slice(simd, &COMPACT2_HIGH_SHUFFLE[high_nibble]);
+            data.swizzle_dyn(idx)
+                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
+            dst_pos += (high_nibble.count_ones() as usize) * 2;
+        }
+    }
+
+    (processed, dst_pos)
+}
+
+#[inline(always)]
+fn compact_fixed_4_simd<S: fearless_simd::Simd>(
+    simd: S,
+    src: &[u8],
+    mask_bytes: &[u8],
+    dst: &mut [u8],
+) -> (usize, usize) {
+    use fearless_simd::{SimdBase as _, u8x16};
+
+    let (src_chunks, _) = src.as_chunks::<32>();
+    debug_assert!(mask_bytes.len() <= src_chunks.len());
+
+    let mut processed = 0_usize;
+    let mut dst_pos = 0_usize;
+
+    // Bounded: each iteration consumes one mask byte (8 rows = 32 source bytes) while at least
+    // 32 destination bytes remain so both 16-byte SIMD stores stay strictly in bounds.
+    for (&byte, src_32) in mask_bytes.iter().zip(src_chunks) {
+        if dst.len() - dst_pos < 32 {
+            break;
+        }
+        processed += 1;
+        if byte == 0 {
+            continue;
+        }
+        if byte == 0xFF {
+            dst[dst_pos..dst_pos + 32].copy_from_slice(src_32);
+            dst_pos += 32;
+            continue;
+        }
+        let low_nibble = usize::from(byte & 0x0F);
+        if low_nibble != 0 {
+            let data = u8x16::from_slice(simd, &src_32[..16]);
+            let idx = u8x16::from_slice(simd, &COMPACT4_SHUFFLE[low_nibble]);
+            data.swizzle_dyn(idx)
+                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
+            dst_pos += (low_nibble.count_ones() as usize) * 4;
+        }
+        let high_nibble = usize::from(byte >> 4);
+        if high_nibble != 0 {
+            let data = u8x16::from_slice(simd, &src_32[16..32]);
+            let idx = u8x16::from_slice(simd, &COMPACT4_SHUFFLE[high_nibble]);
+            data.swizzle_dyn(idx)
+                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
+            dst_pos += (high_nibble.count_ones() as usize) * 4;
+        }
+    }
+
+    (processed, dst_pos)
+}
+
+#[inline(always)]
+fn compact_fixed_8_simd<S: fearless_simd::Simd>(
+    simd: S,
+    src: &[u8],
+    mask_bytes: &[u8],
+    dst: &mut [u8],
+) -> (usize, usize) {
+    use fearless_simd::{SimdBase as _, u8x16};
+
+    let (src_chunks, _) = src.as_chunks::<64>();
+    debug_assert!(mask_bytes.len() <= src_chunks.len());
+
+    let mut processed = 0_usize;
+    let mut dst_pos = 0_usize;
+
+    // Bounded: each iteration consumes one mask byte (8 rows = 64 source bytes) while at least
+    // 64 destination bytes remain so all four 16-byte SIMD stores stay strictly in bounds.
+    for (&byte, src_64) in mask_bytes.iter().zip(src_chunks) {
+        if dst.len() - dst_pos < 64 {
+            break;
+        }
+        processed += 1;
+        if byte == 0 {
+            continue;
+        }
+        if byte == 0xFF {
+            dst[dst_pos..dst_pos + 64].copy_from_slice(src_64);
+            dst_pos += 64;
+            continue;
+        }
+        let mut shift = 0_u32;
+        let mut src_off = 0_usize;
+        // Bounded: 4 two-row pairs per mask byte.
+        while src_off < 64 {
+            let pair = usize::from((byte >> shift) & 0x03);
+            let data = u8x16::from_slice(simd, &src_64[src_off..src_off + 16]);
+            let idx = u8x16::from_slice(simd, &COMPACT8_SHUFFLE[pair]);
+            data.swizzle_dyn(idx)
+                .store_slice(&mut dst[dst_pos..dst_pos + 16]);
+            dst_pos += ((pair & 1) + (pair >> 1)) * 8;
+            shift += 2;
+            src_off += 16;
+        }
+    }
+
+    (processed, dst_pos)
+}
 
 /// Compacts `WIDTH`-byte fixed-width rows from `src` selected by
 /// `mask[mask_offset .. mask_offset + row_count]` into `dst`, returning the number of
@@ -286,23 +412,38 @@ fn compact_fixed<const WIDTH: usize>(
     let mut written = 0_usize;
     let mut pos = 0_usize;
 
-    // Fast path when `mask_start` is byte-aligned: NEON `vqtbl1q_u8` for 4-byte and 8-byte rows,
-    // then stream 64-bit mask words for remaining full words.
+    // Fast path when `mask_start` is byte-aligned: portable SIMD byte-shuffle for 1/2/4/8-byte
+    // rows when hardware shuffle is available, then stream 64-bit mask words for remaining words.
     if mask_start.is_multiple_of(8) {
-        #[cfg(target_arch = "aarch64")]
-        if (WIDTH == 4 || WIDTH == 8)
-            && count >= 8
-            && let Some(neon) = fearless_simd::Level::new().as_neon()
-        {
-            let full_bytes = count >> 3;
-            let mask_byte = mask_start >> 3;
-            let (bytes_processed, dst_bytes) = if WIDTH == 4 {
-                compact_fixed_4_neon(neon, src, &mask[mask_byte..mask_byte + full_bytes], dst)
-            } else {
-                compact_fixed_8_neon(neon, src, &mask[mask_byte..mask_byte + full_bytes], dst)
-            };
-            pos = bytes_processed * 8;
-            written = dst_bytes / WIDTH;
+        let min_rows = if WIDTH == 1 { 16 } else { 8 };
+        if matches!(WIDTH, 1 | 2 | 4 | 8) && count >= min_rows {
+            let level = fearless_simd::Level::new();
+            if has_hardware_swizzle(level) {
+                let full_bytes = count >> 3;
+                let mask_byte = mask_start >> 3;
+                let mask_slice = &mask[mask_byte..mask_byte + full_bytes];
+                let (bytes_processed, dst_bytes) = match WIDTH {
+                    1 => fearless_simd::dispatch!(
+                        level,
+                        simd => compact_fixed_1_simd(simd, src, mask_slice, dst)
+                    ),
+                    2 => fearless_simd::dispatch!(
+                        level,
+                        simd => compact_fixed_2_simd(simd, src, mask_slice, dst)
+                    ),
+                    4 => fearless_simd::dispatch!(
+                        level,
+                        simd => compact_fixed_4_simd(simd, src, mask_slice, dst)
+                    ),
+                    8 => fearless_simd::dispatch!(
+                        level,
+                        simd => compact_fixed_8_simd(simd, src, mask_slice, dst)
+                    ),
+                    _ => unreachable!(),
+                };
+                pos = bytes_processed * 8;
+                written = dst_bytes / WIDTH;
+            }
         }
 
         let remaining = count - pos;
@@ -615,6 +756,8 @@ mod tests {
             }
         }
 
+        check_width::<1>();
+        check_width::<2>();
         check_width::<4>();
         check_width::<8>();
     }
