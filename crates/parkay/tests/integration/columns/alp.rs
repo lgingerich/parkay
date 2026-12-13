@@ -353,7 +353,7 @@ fn an_alp_page_in_a_column_whose_type_does_not_allow_it_is_an_error() {
 #[test]
 fn parquet_testing_alp_extended_matches_plain_and_arrow_rs_bit_for_bit() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/parquet-testing/data/alp_extended.zstd.parquet");
+        .join("../../testdata/parquet-testing/data/alp_extended.zstd.parquet");
     let file = std::fs::read(&path).expect("alp_extended.zstd.parquet fixture must exist");
     let opened = open_file(&file);
     let rg_count = opened.metadata.row_group_count();

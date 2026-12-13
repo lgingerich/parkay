@@ -303,7 +303,7 @@ pub(super) fn boolean_output(value: bool) -> Vec<u8> {
 /// Loads a fixture file from the pinned `testdata/parquet-testing/data/` submodule.
 pub(super) fn parquet_testing_file(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/parquet-testing/data")
+        .join("../../testdata/parquet-testing/data")
         .join(name);
     std::fs::read(&path)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))

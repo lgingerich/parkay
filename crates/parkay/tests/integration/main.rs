@@ -5,6 +5,11 @@
     clippy::tests_outside_test_module,
     reason = "every module of an integration test crate is a test module"
 )]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "mirrors clippy.toml allow-{unwrap,expect}-in-tests for workspace member integration tests"
+)]
 
 mod columns;
 mod metadata;

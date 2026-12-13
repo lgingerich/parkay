@@ -170,10 +170,10 @@ const ROOT_REEXPORTS: &[(&str, &str)] = &[
 /// rule is enforced unconditionally, and no new exceptions may be added.
 const KNOWN_VIOLATIONS: &[&str] = &[];
 
-/// Checks every source file under `root/src` against [`RULES`] and [`KNOWN_VIOLATIONS`],
-/// printing a report. Returns how many known violations remain.
+/// Checks every source file under `root/crates/parkay/src` against [`RULES`] and
+/// [`KNOWN_VIOLATIONS`], printing a report. Returns how many known violations remain.
 pub fn check_layers(root: &Path) -> Result<usize, String> {
-    let report = scan_crate(&root.join("src"), KNOWN_VIOLATIONS)?;
+    let report = scan_crate(&root.join("crates/parkay/src"), KNOWN_VIOLATIONS)?;
     if report.new.is_empty() && report.stale.is_empty() {
         return Ok(KNOWN_VIOLATIONS.len());
     }

@@ -39,7 +39,7 @@ fn harness_paths(bench: BenchTarget) -> [String; 4] {
     [
         "Cargo.lock".to_owned(),
         "bench-support".to_owned(),
-        format!("benches/{bench}.rs"),
+        format!("crates/parkay/benches/{bench}.rs"),
         TESTDATA_PATH.to_owned(),
     ]
 }
@@ -366,12 +366,11 @@ fn probe_manifest(package: &Path) -> Result<String, String> {
     let metadata = output_checked(&mut metadata, "cargo metadata")?;
     let metadata: serde_json::Value =
         serde_json::from_str(&metadata).map_err(|e| format!("cargo metadata: {e}"))?;
-    let manifest_text = manifest.to_string_lossy();
     let parquet = metadata["packages"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|member| member["manifest_path"].as_str() == Some(&manifest_text))
+        .filter(|member| member["name"].as_str() == Some("parkay"))
         .flat_map(|member| member["dependencies"].as_array().into_iter().flatten())
         .find(|dependency| dependency["name"] == "parquet");
     let mut text = String::from(

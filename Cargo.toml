@@ -1,87 +1,32 @@
-[package]
-name = "parkay"
+[workspace]
+resolver = "3"
+members = [
+    "crates/parkay",
+    "bench-support",
+    "xtask",
+]
+# Only publishable library crates are default members, so plain `cargo build`/`test`/`doc`
+# target them without building dev tooling (`bench-support`, `xtask`).
+default-members = [
+    "crates/parkay",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
-description = "A high-performance Parquet reader and writer"
-readme = "README.md"
 repository = "https://github.com/lgingerich/parkay"
 license = "Apache-2.0"
-keywords = ["parquet", "columnar", "arrow", "analytics"]
-categories = ["encoding", "data-structures", "database"]
-exclude = [
-    "bench-support/",
-    "benches/",
-    "docs/",
-    "examples/",
-    "format/",
-    "fuzz/",
-    "proptest-regressions/",
-    "testdata/",
-    "xtask/",
-]
 
-[package.metadata.docs.rs]
-features = ["snappy", "gzip", "brotli", "lz4", "zstd"]
-
-[workspace]
-# The root package is the default member, so plain `cargo build`/`test`/`clippy` act on
-# parkay only. `bench-support` and `xtask` are development tooling.
-members = ["bench-support", "xtask"]
-
-[features]
-default = ["snappy", "gzip", "brotli", "lz4", "zstd"]
-snappy = ["dep:snap"]
-gzip = ["dep:libdeflater"]
-brotli = ["dep:brotli-decompressor"]
-lz4 = ["dep:lzzzz"]
-zstd = ["dep:zstd"]
-# Makes internal modules public (and hidden from docs) so the fuzz targets and
-# benchmarks, which build as separate crates, can call them. Not a stable API.
-internals = []
-
-[dependencies]
-brotli-decompressor = { version = "6.4.0", optional = true }
-crc32fast = "1.5.6"
-fearless_simd = "1.3.0"
-libdeflater = { version = "1.26.1", optional = true }
-lzzzz = { version = "2.0.0", optional = true }
-simdutf8 = { version = "0.1.5", default-features = false, features = ["std"] }
-snap = { version = "1.1.2", optional = true }
-thiserror = "2.0.21"
-xxhash-rust = { version = "0.8", default-features = false, features = ["xxh64"] }
-zstd = { version = "0.14.4", default-features = false, optional = true }
-
-[dev-dependencies]
+[workspace.dependencies]
 arrow-array = "60.2.0"
 arrow-buffer = "60.2.0"
-bench-support = { path = "bench-support" }
 bytes = "1.12.2"
+crc32fast = "1.5.6"
 criterion = "0.8.2"
 parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "crc", "flate2", "flate2-zlib-rs", "brotli"] }
 proptest = "1.12.0"
-
-[[bench]]
-name = "thrift"
-harness = false
-required-features = ["internals"]
-
-[[bench]]
-name = "metadata"
-harness = false
-
-[[bench]]
-name = "column"
-harness = false
-required-features = ["snappy", "gzip", "lz4", "zstd"]
-
-[[bench]]
-name = "pruning"
-harness = false
-
-[[example]]
-name = "footer_stats"
-required-features = ["internals"]
+thiserror = "2.0.21"
 
 [profile.release]
 codegen-units = 1
@@ -122,9 +67,6 @@ strip = false
 [profile.dev.package."*"]
 debug = false
 opt-level = 2
-
-[lints]
-workspace = true
 
 [workspace.lints.rust]
 # Levels: `deny` fails every build, for code that is unsound or definitely wrong.

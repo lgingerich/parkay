@@ -298,7 +298,7 @@ fn bench_entry(c: &mut Criterion, fixture: &Fixture) {
 }
 
 fn benches(c: &mut Criterion) {
-    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
     for fixture in &load_footer_fixtures(&testdata) {
         bench_entry(c, fixture);
     }

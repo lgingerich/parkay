@@ -2371,7 +2371,8 @@ fn assert_statistics_match(
 
 /// The files of parquet-testing, by name, with their bytes.
 fn parquet_testing_files() -> Vec<(String, Vec<u8>)> {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/parquet-testing/data");
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/parquet-testing/data");
     let mut paths: Vec<_> = fs::read_dir(&directory)
         .unwrap_or_else(|error| {
             panic!(

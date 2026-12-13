@@ -1195,8 +1195,8 @@ fn verify_parquet_testing_optional_structs(name: &str, file: &[u8]) -> u32 {
 
 #[test]
 fn parquet_testing_all_optional_struct_columns_match_arrow_rs_and_ancestors() {
-    let dir =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/parquet-testing/data");
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/parquet-testing/data");
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(Result::ok)

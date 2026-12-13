@@ -335,7 +335,7 @@ fn coverage(targets: &[String], logs: &Path) -> Result<(), String> {
         .arg("--ignore-filename-regex=(tests\\.rs|test_support\\.rs)")
         .arg("--");
     let mut sources = Vec::new();
-    collect_rs_files(&repo.join("src"), &mut sources);
+    collect_rs_files(&repo.join("crates/parkay/src"), &mut sources);
     sources.sort();
     report.args(&sources);
     run(&mut report)

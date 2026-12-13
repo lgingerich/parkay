@@ -505,7 +505,7 @@ fn resolve_trees(args: &Args) -> Result<Trees, String> {
         }
         if tree.hash != working.hash && same_codegen_inputs(&tree, &working) {
             println!(
-                "warning: side a and side b have different trees, but `src/`, `Cargo.toml`, and \
+                "warning: side a and side b have different trees, but `crates/`, `Cargo.toml`, and \
                  `Cargo.lock` are identical (no codegen change expected in `{}`)",
                 args.bench
             );
@@ -560,10 +560,10 @@ fn build_sides(
     Ok(vec![side_a, side_b])
 }
 
-/// True when `src/`, `Cargo.toml`, and `Cargo.lock` have identical git tree/blob hashes
+/// True when `crates/`, `Cargo.toml`, and `Cargo.lock` have identical git tree/blob hashes
 /// between `a` and `b` (for example, when only docs, tests, or `xtask/` changed).
 fn same_codegen_inputs(a: &Tree, b: &Tree) -> bool {
-    ["src", "Cargo.toml", "Cargo.lock"].iter().all(|path| {
+    ["crates", "Cargo.toml", "Cargo.lock"].iter().all(|path| {
         let rev_a = run_git(&["rev-parse", &format!("{}:{path}", a.hash)]).ok();
         let rev_b = run_git(&["rev-parse", &format!("{}:{path}", b.hash)]).ok();
         rev_a.is_some() && rev_a == rev_b

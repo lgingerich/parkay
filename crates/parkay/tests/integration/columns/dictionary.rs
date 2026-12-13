@@ -885,8 +885,8 @@ fn booleans_match_arrow_rs(
 
 #[test]
 fn parquet_testing_all_supported_columns_match_arrow_rs() {
-    let dir =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/parquet-testing/data");
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/parquet-testing/data");
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(Result::ok)

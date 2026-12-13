@@ -709,7 +709,7 @@ fn footer(file: &[u8]) -> Option<&[u8]> {
 
 #[test]
 fn every_parquet_testing_footer_skips_to_its_exact_end() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/parquet-testing/data");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/parquet-testing/data");
     let mut checked = 0;
     for entry in fs::read_dir(&dir).expect("run `git submodule update --init`") {
         let path = entry.unwrap().path();
