@@ -15,15 +15,10 @@ use arrow_array::types::Int16Type;
 use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray, StructArray};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
-use bytes::Bytes;
 use parkay_arrow::{ParquetRecordBatchReaderBuilder, Projection};
-use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder as ArrowRsBuilder;
 use parquet::file::properties::{WriterProperties, WriterVersion};
 
-fn concat_batches(batches: &[RecordBatch]) -> RecordBatch {
-    arrow_select::concat::concat_batches(&batches[0].schema(), batches).unwrap()
-}
+use crate::support::{concat_batches, read_arrow_rs, read_parkay, write_batch};
 
 fn build_struct_column(rows: usize) -> ArrayRef {
     let struct_fields = Fields::from(vec![
@@ -252,35 +247,15 @@ fn build_nested_batch(rows: usize) -> RecordBatch {
 #[test]
 fn nested_all_container_types_match_arrow_rs_across_batches_and_row_groups() {
     let input = build_nested_batch(140);
-    let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_max_row_group_row_count(Some(55))
         .set_data_page_size_limit(256)
         .set_writer_version(WriterVersion::PARQUET_2_0)
         .build();
-    let mut writer = ArrowWriter::try_new(&mut buf, input.schema(), Some(props)).unwrap();
-    writer.write(&input).unwrap();
-    writer.close().unwrap();
-    let bytes = Bytes::from(buf);
+    let bytes = write_batch(&input, Some(props));
 
-    let expected = concat_batches(
-        &ArrowRsBuilder::try_new(bytes.clone())
-            .unwrap()
-            .with_batch_size(17)
-            .build()
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-    );
-    let actual = concat_batches(
-        &ParquetRecordBatchReaderBuilder::try_new(bytes)
-            .unwrap()
-            .with_batch_size(17)
-            .build()
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-    );
+    let expected = read_arrow_rs(bytes.clone(), 17);
+    let actual = read_parkay(bytes, 17);
 
     assert_eq!(actual.schema(), expected.schema());
     assert_eq!(actual.num_rows(), expected.num_rows());
@@ -319,12 +294,9 @@ fn nested_sub_struct_leaf_projection_shifts_ancestor_driver_cleanly() {
     )]));
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(st)]).unwrap();
 
-    let mut buf = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    let bytes = write_batch(&batch, None);
 
-    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buf))
+    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
         .unwrap()
         .with_projection(&Projection::Leaves(vec![1]))
         .unwrap()
@@ -383,33 +355,13 @@ fn nested_repeated_dictionary_list_matches_arrow_rs() {
     )]));
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(col)]).unwrap();
 
-    let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_dictionary_enabled(true)
         .build();
-    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    let bytes = Bytes::from(buf);
+    let bytes = write_batch(&batch, Some(props));
 
-    let expected = concat_batches(
-        &ArrowRsBuilder::try_new(bytes.clone())
-            .unwrap()
-            .with_batch_size(23)
-            .build()
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-    );
-    let actual = concat_batches(
-        &ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
-            .unwrap()
-            .with_batch_size(23)
-            .build()
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-    );
+    let expected = read_arrow_rs(bytes.clone(), 23);
+    let actual = read_parkay(bytes.clone(), 23);
     assert_eq!(actual.schema(), expected.schema());
     assert_eq!(actual.column(0).as_ref(), expected.column(0).as_ref());
 

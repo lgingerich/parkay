@@ -18,7 +18,7 @@ use parkay::metadata::Metadata;
 use crate::ArrowError;
 
 /// Parquet `FileMetaData.key_value_metadata` key carrying the embedded Arrow IPC schema.
-pub(crate) const ARROW_SCHEMA_KEY: &str = "ARROW:schema";
+const ARROW_SCHEMA_KEY: &str = "ARROW:schema";
 
 /// Upper bound on decoded `"ARROW:schema"` bytes (64 MiB) to bound allocations on
 /// untrusted footers.
@@ -88,7 +88,7 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>, ArrowError> {
 }
 
 /// Decodes an Arrow IPC `Schema` from raw (post-Base64) bytes.
-pub(crate) fn decode_ipc_schema(bytes: &[u8]) -> Result<Schema, ArrowError> {
+fn decode_ipc_schema(bytes: &[u8]) -> Result<Schema, ArrowError> {
     // 1. Modern Arrow IPC encapsulated message: `[0xFF; 4]` + `meta_len: u32 LE` + FlatBuffers Message.
     if let Some(rest) = bytes.strip_prefix(&IPC_CONTINUATION) {
         let Some((len_bytes, body)) = rest.split_first_chunk::<4>() else {

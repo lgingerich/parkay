@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::support::{concat_batches_or_empty as concat_batches, write_batches};
 use arrow_array::builder::{Int32Builder, ListBuilder, StringBuilder};
 use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -14,7 +15,6 @@ use parkay_arrow::{
     ArrowError, ChunkReader, ColumnFilter, FilterPredicate, FilterValue,
     ParquetRecordBatchReaderBuilder, Projection, RowFilter,
 };
-use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 
 /// `ChunkReader` wrapper counting bytes fetched beyond the initial footer open.
@@ -51,23 +51,6 @@ impl ChunkReader for CountingReader {
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.get_bytes(range)
     }
-}
-
-fn write_batches(batches: &[RecordBatch], props: WriterProperties) -> Bytes {
-    let mut buf = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buf, batches[0].schema(), Some(props)).unwrap();
-    for batch in batches {
-        writer.write(batch).unwrap();
-    }
-    writer.close().unwrap();
-    Bytes::from(buf)
-}
-
-fn concat_batches(schema: &Arc<Schema>, batches: &[RecordBatch]) -> RecordBatch {
-    if batches.is_empty() {
-        return RecordBatch::new_empty(Arc::clone(schema));
-    }
-    arrow_select::concat::concat_batches(schema, batches).unwrap()
 }
 
 #[test]

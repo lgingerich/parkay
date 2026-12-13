@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use crate::support::{concat_batches, read_arrow_rs, read_parkay, write_batch};
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BinaryViewArray, BooleanArray, Date32Array,
     Date64Array, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
@@ -26,8 +27,6 @@ use parkay_arrow::{
     ArrowSchemaOptions, ArrowSchemaPlan, FileChunkReader, ParquetRecordBatchReaderBuilder,
     Projection, RowGroupDecoder,
 };
-use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder as ArrowRsBuilder;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::properties::{WriterProperties, WriterVersion};
 
@@ -266,7 +265,6 @@ fn binary_and_null_columns(rows: u16) -> Vec<ArrayRef> {
 }
 
 fn write_parquet_multi_rg(batch: &RecordBatch, dict: bool, version: WriterVersion) -> Bytes {
-    let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_dictionary_enabled(dict)
         .set_max_row_group_row_count(Some(60))
@@ -274,14 +272,7 @@ fn write_parquet_multi_rg(batch: &RecordBatch, dict: bool, version: WriterVersio
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
         .set_writer_version(version)
         .build();
-    let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
-    writer.write(batch).unwrap();
-    writer.close().unwrap();
-    Bytes::from(buf)
-}
-
-fn concat_batches(batches: &[RecordBatch]) -> RecordBatch {
-    arrow_select::concat::concat_batches(&batches[0].schema(), batches).unwrap()
+    write_batch(batch, Some(props))
 }
 
 #[test]
@@ -293,25 +284,10 @@ fn flat_all_types_match_arrow_rs_across_batches_and_row_groups() {
     ] {
         let bytes = write_parquet_multi_rg(&input, dict, version);
 
-        // Read with arrow-rs oracle.
-        let arrow_batches: Vec<RecordBatch> = ArrowRsBuilder::try_new(bytes.clone())
-            .unwrap()
-            .with_batch_size(23)
-            .build()
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let expected = concat_batches(&arrow_batches);
-
-        // Read with parkay-arrow using a small odd batch size to exercise cross-page & multi-RG boundaries.
-        let parkay_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
-            .unwrap()
-            .with_batch_size(23)
-            .build()
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let actual = concat_batches(&parkay_batches);
+        // Read with arrow-rs oracle and parkay-arrow using a small odd batch size to
+        // exercise cross-page & multi-RG boundaries.
+        let expected = read_arrow_rs(bytes.clone(), 23);
+        let actual = read_parkay(bytes, 23);
 
         assert_eq!(actual.schema(), expected.schema());
         assert_eq!(actual.num_rows(), expected.num_rows());
@@ -408,16 +384,13 @@ fn utf8_view_multi_buffer_streaming_over_two_mib() {
     )
     .unwrap();
 
-    let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_dictionary_enabled(false)
         .set_encoding(Encoding::PLAIN)
         .build();
-    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    let bytes = write_batch(&batch, Some(props));
 
-    let out: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buf))
+    let out: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
         .unwrap()
         .with_batch_size(rows)
         .build()
@@ -451,13 +424,10 @@ fn sans_io_row_group_decoder_with_row_selection() {
     let batch =
         RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(labels)]).unwrap();
 
-    let mut file = Vec::new();
     let props = WriterProperties::builder()
         .set_dictionary_enabled(false)
         .build();
-    let mut writer = ArrowWriter::try_new(&mut file, schema, Some(props)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    let file = write_batch(&batch, Some(props));
 
     let Opened::File {
         metadata,

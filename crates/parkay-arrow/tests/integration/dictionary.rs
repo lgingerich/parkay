@@ -18,12 +18,9 @@ use parkay::Limits;
 use parkay::column::BinaryLayout;
 use parkay_arrow::{ArrowSchemaOptions, DictionaryPolicy, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder as ArrowRsBuilder;
 use parquet::file::properties::{WriterProperties, WriterVersion};
 
-fn concat_batches(batches: &[RecordBatch]) -> RecordBatch {
-    arrow_select::concat::concat_batches(&batches[0].schema(), batches).unwrap()
-}
+use crate::support::{concat_batches, read_arrow_rs, read_parkay, write_batch};
 
 fn dict_strings<K: arrow_array::types::ArrowDictionaryKeyType>(
     rows: usize,
@@ -80,36 +77,16 @@ fn dictionary_preserved_all_key_widths_match_arrow_rs() {
     ];
     let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
 
-    let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_dictionary_enabled(true)
         .set_max_row_group_row_count(Some(70))
         .set_data_page_size_limit(256)
         .set_writer_version(WriterVersion::PARQUET_2_0)
         .build();
-    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    let bytes = Bytes::from(buf);
+    let bytes = write_batch(&batch, Some(props));
 
-    let expected = concat_batches(
-        &ArrowRsBuilder::try_new(bytes.clone())
-            .unwrap()
-            .with_batch_size(29)
-            .build()
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-    );
-    let actual = concat_batches(
-        &ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
-            .unwrap()
-            .with_batch_size(29)
-            .build()
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-    );
+    let expected = read_arrow_rs(bytes.clone(), 29);
+    let actual = read_parkay(bytes.clone(), 29);
 
     assert_eq!(actual.schema(), expected.schema());
     assert_eq!(actual.num_rows(), expected.num_rows());
@@ -230,22 +207,10 @@ fn dictionary_schema_with_plain_fallback_chunk_succeeds() {
         RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(dict_col.clone())]).unwrap();
 
     // Disable Parquet dictionary encoding so the chunk is PLAIN while ARROW:schema says Dictionary!
-    let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_dictionary_enabled(false)
         .build();
-    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-
-    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buf))
-        .unwrap()
-        .with_batch_size(25)
-        .build()
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    let out = concat_batches(&batches);
+    let out = read_parkay(write_batch(&batch, Some(props)), 25);
     assert_eq!(out.schema().field(0).data_type(), dict_col.data_type());
     let expected_ref: ArrayRef = Arc::new(dict_col);
     assert_eq!(
@@ -267,24 +232,11 @@ fn dictionary_over_256_entries_and_nested_materialize_policy() {
     let batch =
         RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(dict_large.clone())]).unwrap();
 
-    let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_dictionary_enabled(true)
         .set_dictionary_page_size_limit(1024 * 1024)
         .build();
-    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    let bytes = Bytes::from(buf);
-
-    let out_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
-        .unwrap()
-        .with_batch_size(128)
-        .build()
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    let out = concat_batches(&out_batches);
+    let out = read_parkay(write_batch(&batch, Some(props)), 128);
     let expected_ref: ArrayRef = Arc::new(dict_large);
     assert_eq!(
         arrow_cast_dict_to_strings(out.column(0)),

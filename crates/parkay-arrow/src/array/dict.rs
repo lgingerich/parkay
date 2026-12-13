@@ -139,25 +139,57 @@ fn build_dictionary_from_codes(
     let dict_len = values.len();
     match key_type {
         DataType::UInt8 => Ok(wrap_dict_keys::<UInt8Type>(
-            cast_codes_u8(raw_codes, code_size, slot_count, dict_len, column)?,
+            cast_codes_1byte(
+                raw_codes,
+                code_size,
+                slot_count,
+                dict_len,
+                usize::from(u8::MAX) + 1,
+                DataType::UInt8,
+                column,
+            )?,
             slot_count,
             nulls,
             values,
         )),
         DataType::Int8 => Ok(wrap_dict_keys::<Int8Type>(
-            cast_codes_i8(raw_codes, code_size, slot_count, dict_len, column)?,
+            cast_codes_1byte(
+                raw_codes,
+                code_size,
+                slot_count,
+                dict_len,
+                i8::MAX as usize + 1,
+                DataType::Int8,
+                column,
+            )?,
             slot_count,
             nulls,
             values,
         )),
         DataType::UInt16 => Ok(wrap_dict_keys::<UInt16Type>(
-            cast_codes_u16(raw_codes, code_size, slot_count, dict_len, column)?,
+            cast_codes_2byte(
+                raw_codes,
+                code_size,
+                slot_count,
+                dict_len,
+                usize::from(u16::MAX) + 1,
+                DataType::UInt16,
+                column,
+            )?,
             slot_count,
             nulls,
             values,
         )),
         DataType::Int16 => Ok(wrap_dict_keys::<Int16Type>(
-            cast_codes_i16(raw_codes, code_size, slot_count, dict_len, column)?,
+            cast_codes_2byte(
+                raw_codes,
+                code_size,
+                slot_count,
+                dict_len,
+                i16::MAX as usize + 1,
+                DataType::Int16,
+                column,
+            )?,
             slot_count,
             nulls,
             values,
@@ -251,42 +283,6 @@ fn cast_codes_1byte(
     Ok(Buffer::from(dst))
 }
 
-fn cast_codes_u8(
-    raw: MutableBuffer,
-    code_size: u32,
-    count: usize,
-    dict_len: usize,
-    column: u32,
-) -> Result<Buffer, ArrowError> {
-    cast_codes_1byte(
-        raw,
-        code_size,
-        count,
-        dict_len,
-        usize::from(u8::MAX) + 1,
-        DataType::UInt8,
-        column,
-    )
-}
-
-fn cast_codes_i8(
-    raw: MutableBuffer,
-    code_size: u32,
-    count: usize,
-    dict_len: usize,
-    column: u32,
-) -> Result<Buffer, ArrowError> {
-    cast_codes_1byte(
-        raw,
-        code_size,
-        count,
-        dict_len,
-        i8::MAX as usize + 1,
-        DataType::Int8,
-        column,
-    )
-}
-
 fn cast_codes_2byte(
     raw: MutableBuffer,
     code_size: u32,
@@ -314,42 +310,6 @@ fn cast_codes_2byte(
         }
     }
     Ok(Buffer::from(dst))
-}
-
-fn cast_codes_u16(
-    raw: MutableBuffer,
-    code_size: u32,
-    count: usize,
-    dict_len: usize,
-    column: u32,
-) -> Result<Buffer, ArrowError> {
-    cast_codes_2byte(
-        raw,
-        code_size,
-        count,
-        dict_len,
-        usize::from(u16::MAX) + 1,
-        DataType::UInt16,
-        column,
-    )
-}
-
-fn cast_codes_i16(
-    raw: MutableBuffer,
-    code_size: u32,
-    count: usize,
-    dict_len: usize,
-    column: u32,
-) -> Result<Buffer, ArrowError> {
-    cast_codes_2byte(
-        raw,
-        code_size,
-        count,
-        dict_len,
-        i16::MAX as usize + 1,
-        DataType::Int16,
-        column,
-    )
 }
 
 fn cast_codes_u32(raw: MutableBuffer, code_size: u32, count: usize) -> Buffer {

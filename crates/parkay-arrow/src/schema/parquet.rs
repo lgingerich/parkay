@@ -15,7 +15,7 @@ use super::ArrowSchemaOptions;
 use crate::ArrowError;
 
 /// Arrow field metadata key preserving Parquet's numeric `field_id` (matches `arrow-rs`).
-pub(crate) const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
+const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
 
 /// Pre-indexed view of a [`ParquetSchema`] providing O(1) child lookup and leaf column
 /// index resolution without modifying `parkay` core.

@@ -712,7 +712,7 @@ fn wrap_primitive<T: ArrowPrimitiveType>(
     PrimitiveArray::<T>::new(scalar, nulls)
 }
 
-pub(crate) fn wrap_fixed_buffer(
+fn wrap_fixed_buffer(
     data_type: &DataType,
     buffer: Buffer,
     slot_count: usize,
