@@ -76,6 +76,13 @@ struct LeafRuntime {
     last_sizing: Option<BatchSizing>,
 }
 
+/// Validated row-group selection bitmask paired with its `u32`-checked row count.
+#[derive(Debug)]
+struct ValidatedSelection {
+    bitmask: Vec<u8>,
+    total_rows: u32,
+}
+
 /// Sans-I/O decoder for one row group of a Parquet file.
 ///
 /// Extracts only the projected columns' chunk metadata (`O(projected)` on wide tables),
@@ -90,7 +97,7 @@ pub struct RowGroupDecoder {
     codecs: Codecs,
     row_group_rows: u64,
     rows_read: u64,
-    selection: Option<Vec<u8>>,
+    selection: Option<ValidatedSelection>,
     offset_indexes: HashMap<u32, OffsetIndex>,
 }
 
@@ -215,7 +222,10 @@ impl RowGroupDecoder {
             });
         };
         let _ = RowSelection::new(&bitmask, rows_u32)?;
-        self.selection = Some(bitmask);
+        self.selection = Some(ValidatedSelection {
+            bitmask,
+            total_rows: rows_u32,
+        });
         Ok(self)
     }
 
@@ -263,18 +273,17 @@ impl RowGroupDecoder {
             return Ok(None);
         }
 
-        let (step_rows, output_rows, batch_selection) = if let Some(ref mask) = self.selection {
-            let total_u32 = self.row_group_rows as u32;
+        let (step_rows, output_rows, batch_selection) = if let Some(ref sel) = self.selection {
             let start_u32 = self.rows_read as u32;
             let max_selected = batch_cap.min(u32::MAX as usize) as u32;
             let (window_rows, selected_count) =
-                find_selection_window(mask, start_u32, total_u32, max_selected);
+                find_selection_window(&sel.bitmask, start_u32, sel.total_rows, max_selected);
             if selected_count == 0 {
                 // No more selected rows remain anywhere in this row group.
                 self.rows_read = self.row_group_rows;
                 return Ok(None);
             }
-            let full = RowSelection::new(mask, total_u32)?;
+            let full = RowSelection::new(&sel.bitmask, sel.total_rows)?;
             let sub = full.slice(start_u32, window_rows);
             (window_rows, selected_count as usize, sub)
         } else {
@@ -417,25 +426,17 @@ fn find_selection_window(
     // Leading partial byte.
     let bit_in_byte = row % 8;
     if bit_in_byte != 0 && row < total_rows {
-        let byte_idx = (row / 8) as usize;
         let limit = (total_rows - row).min(8 - bit_in_byte);
-        let valid_bits = ((1_u16 << limit) - 1) as u8;
-        let mut bits = (mask[byte_idx] >> bit_in_byte) & valid_bits;
-        let ones = bits.count_ones();
-        if ones < max_selected - selected {
-            selected += ones;
-            row += limit;
-        } else {
-            for offset in 0..limit {
-                if bits & 1 != 0 {
-                    selected += 1;
-                    if selected == max_selected {
-                        return (row + offset + 1 - start_row, selected);
-                    }
-                }
-                bits >>= 1;
-            }
-            return (row + limit - start_row, selected);
+        let bits = (mask[(row / 8) as usize] >> bit_in_byte) & ((1_u16 << limit) - 1) as u8;
+        if let Some(done) = scan_byte_bits(
+            bits,
+            limit,
+            start_row,
+            &mut row,
+            &mut selected,
+            max_selected,
+        ) {
+            return done;
         }
     }
 
@@ -471,27 +472,48 @@ fn find_selection_window(
     }
 
     while row < total_rows {
-        let byte_idx = (row / 8) as usize;
         let limit = (total_rows - row).min(8);
-        let valid_bits = ((1_u16 << limit) - 1) as u8;
-        let mut bits = mask[byte_idx] & valid_bits;
-        let ones = bits.count_ones();
-        if ones < max_selected - selected {
-            selected += ones;
-            row += limit;
-        } else {
-            for offset in 0..limit {
-                if bits & 1 != 0 {
-                    selected += 1;
-                    if selected == max_selected {
-                        return (row + offset + 1 - start_row, selected);
-                    }
-                }
-                bits >>= 1;
-            }
-            return (row + limit - start_row, selected);
+        let bits = mask[(row / 8) as usize] & ((1_u16 << limit) - 1) as u8;
+        if let Some(done) = scan_byte_bits(
+            bits,
+            limit,
+            start_row,
+            &mut row,
+            &mut selected,
+            max_selected,
+        ) {
+            return done;
         }
     }
 
     (total_rows - start_row, selected)
+}
+
+/// Scans `limit` (`<= 8`) low bits of `bits`, advancing `*row` and `*selected` or returning
+/// `Some((window_rows, selected))` once `max_selected` set bits have been reached.
+#[inline]
+fn scan_byte_bits(
+    mut bits: u8,
+    limit: u32,
+    start_row: u32,
+    row: &mut u32,
+    selected: &mut u32,
+    max_selected: u32,
+) -> Option<(u32, u32)> {
+    let ones = bits.count_ones();
+    if ones < max_selected - *selected {
+        *selected += ones;
+        *row += limit;
+        return None;
+    }
+    for offset in 0..limit {
+        if bits & 1 != 0 {
+            *selected += 1;
+            if *selected == max_selected {
+                return Some((*row + offset + 1 - start_row, *selected));
+            }
+        }
+        bits >>= 1;
+    }
+    Some((*row + limit - start_row, *selected))
 }

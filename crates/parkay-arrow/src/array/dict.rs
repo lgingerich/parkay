@@ -47,10 +47,7 @@ pub(crate) fn load_dictionary(
     bufs.read_dictionary(reader, bytes, codecs, plan.column_index)?;
 
     let code_size = reader.dictionary_code_size().unwrap_or(1);
-    let value_type = match &plan.data_type {
-        DataType::Dictionary(_, val) => val.as_ref(),
-        other => other,
-    };
+    let value_type = plan.value_type();
     let decoded = bufs.finish(value_type, plan.conversion, false, &[])?;
     Ok(LoadedDictionary {
         values: decoded.array,
@@ -72,16 +69,10 @@ pub(crate) fn decode_dictionary_batch(
     let code_layout = ValuesLayout::Fixed {
         value_size: dict.code_size,
     };
-    let initial_rows = window.selection.map_or(window.batch_rows as usize, |sel| {
-        sel.selected_count() as usize
-    });
-    let initial_sizing = window
-        .sizing
-        .unwrap_or_else(|| BatchSizing::for_rows(initial_rows));
     let mut bufs = LeafBuffers::allocate(
         code_layout,
         input.chunk.is_leaf_nullable(),
-        initial_sizing,
+        window.initial_sizing(),
         &plan.ancestors,
     );
     bufs.read_window(input, codecs, parquet_schema, plan, window)?;

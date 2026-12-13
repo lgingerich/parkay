@@ -345,10 +345,7 @@ fn stage_page_indexes<R: ChunkReader>(
         };
 
         if let Entry::Vacant(entry) = offset_indexes.entry(col_idx) {
-            check_page_index_limit(oi_range.size(), limits)?;
-            let oi_bytes = reader.get_bytes(oi_range.offset()..oi_range.end())?;
-            let mut oi = OffsetIndex::new();
-            oi.decode(&oi_bytes, rg_rows, limits)?;
+            let oi = super::fetch_offset_index(reader, oi_range, rg_rows, limits)?;
             entry.insert(oi);
         }
         let ci_raw = if let Some(cached) = column_index_bytes.get(&col_idx) {

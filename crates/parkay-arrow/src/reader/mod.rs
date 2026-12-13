@@ -219,37 +219,35 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
         schema_options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
         let file_size = reader.len();
-        let initial_len = file_size.min(SPECULATIVE_TAIL_BYTES);
-        let tail_start = file_size - initial_len;
-        let tail = reader.get_bytes(tail_start..file_size)?;
-
-        let (metadata, parquet_schema) = match open(&tail, file_size, &limits, None)? {
-            Opened::File {
-                metadata,
-                schema: Some(schema),
-            } => (metadata, schema),
-            Opened::File { schema: None, .. } => {
-                unreachable!("passing schema = None always yields Some(schema)")
-            }
-            Opened::MissingBytes { start, .. } => {
-                let full_tail = reader.get_bytes(start..file_size)?;
-                match open(&full_tail, file_size, &limits, None)? {
-                    Opened::File {
-                        metadata,
-                        schema: Some(schema),
-                    } => (metadata, schema),
-                    Opened::File { schema: None, .. } => {
-                        unreachable!("passing schema = None always yields Some(schema)")
-                    }
-                    Opened::MissingBytes { .. } => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "footer remained incomplete after fetching requested tail",
-                        )
-                        .into());
-                    }
+        let mut tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
+        let mut opened = None;
+        for attempt in 0..2 {
+            let tail = reader.get_bytes(tail_start..file_size)?;
+            match open(&tail, file_size, &limits, None)? {
+                Opened::File {
+                    metadata,
+                    schema: Some(schema),
+                } => {
+                    opened = Some((metadata, schema));
+                    break;
+                }
+                Opened::File { schema: None, .. } => {
+                    unreachable!("passing schema = None always yields Some(schema)")
+                }
+                Opened::MissingBytes { start, .. } if attempt == 0 => {
+                    tail_start = start;
+                }
+                Opened::MissingBytes { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "footer remained incomplete after fetching requested tail",
+                    )
+                    .into());
                 }
             }
+        }
+        let Some((metadata, parquet_schema)) = opened else {
+            unreachable!("loop either returns Err or sets `opened`")
         };
 
         let plan = ArrowSchemaPlan::try_new(&metadata, &parquet_schema, schema_options)?;
@@ -562,12 +560,24 @@ fn load_projected_offset_indexes<R: ChunkReader>(
             .page_index_locations(slot)
             .and_then(PageIndexLocations::offset_index)
         {
-            check_page_index_limit(oi_range.size(), limits)?;
-            let bytes = reader.get_bytes(oi_range.offset()..oi_range.end())?;
-            let mut oi = OffsetIndex::new();
-            oi.decode(&bytes, row_group_rows, limits)?;
+            let oi = fetch_offset_index(reader, oi_range, row_group_rows, limits)?;
             offset_indexes.insert(col_idx, oi);
         }
     }
     Ok(())
+}
+
+/// Fetches and decodes one column chunk's [`OffsetIndex`] while enforcing
+/// `limits.page_index_size_max()`.
+pub(super) fn fetch_offset_index<R: ChunkReader>(
+    reader: &R,
+    range: parkay::metadata::ByteRange,
+    row_group_rows: u64,
+    limits: &Limits,
+) -> Result<OffsetIndex, ArrowError> {
+    check_page_index_limit(range.size(), limits)?;
+    let bytes = reader.get_bytes(range.offset()..range.end())?;
+    let mut oi = OffsetIndex::new();
+    oi.decode(&bytes, row_group_rows, limits)?;
+    Ok(oi)
 }

@@ -263,6 +263,16 @@ pub(crate) struct LeafPlan {
     pub(crate) ancestors: Vec<AncestorPlan>,
 }
 
+impl LeafPlan {
+    /// Returns the underlying value [`DataType`] (unwrapping `Dictionary(_, value)`).
+    pub(crate) fn value_type(&self) -> &DataType {
+        match &self.data_type {
+            DataType::Dictionary(_, val) => val.as_ref(),
+            other => other,
+        }
+    }
+}
+
 /// Recursive assembly plan mirroring one Arrow [`Field`] in the output schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FieldPlan {

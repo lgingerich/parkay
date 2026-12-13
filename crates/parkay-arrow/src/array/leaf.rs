@@ -79,6 +79,17 @@ pub(crate) struct BatchWindow<'a> {
     pub(crate) sizing: Option<BatchSizing>,
 }
 
+impl BatchWindow<'_> {
+    /// Returns the initial buffer sizing hint for this batch window.
+    pub(crate) fn initial_sizing(&self) -> BatchSizing {
+        let initial_rows = self.selection.map_or(self.batch_rows as usize, |sel| {
+            sel.selected_count() as usize
+        });
+        self.sizing
+            .unwrap_or_else(|| BatchSizing::for_rows(initial_rows))
+    }
+}
+
 /// Active column reader, chunk metadata, optional `OffsetIndex`, and encoded chunk bytes
 /// for one leaf decode step.
 pub(crate) struct LeafInput<'a> {
@@ -324,6 +335,22 @@ impl LeafBuffers {
     /// When `arrow_nullable` is `false` (for example, a required child field inside an
     /// optional `Struct`), the validity buffer required by `parkay` is discarded so the
     /// Arrow child array carries no `NullBuffer`.
+    fn take_nulls(
+        &mut self,
+        arrow_nullable: bool,
+        slot_count: usize,
+        null_count: usize,
+    ) -> Option<NullBuffer> {
+        if arrow_nullable {
+            self.validity.take().and_then(|mut buf| {
+                buf.truncate(slot_count.div_ceil(8));
+                unchecked::null_buffer(Buffer::from(buf), slot_count, null_count)
+            })
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn into_raw_fixed(
         mut self,
         arrow_nullable: bool,
@@ -343,14 +370,7 @@ impl LeafBuffers {
             _ => 1,
         };
         self.values.truncate(slot_count * value_size);
-        let nulls = if arrow_nullable {
-            self.validity.and_then(|mut buf| {
-                buf.truncate(slot_count.div_ceil(8));
-                unchecked::null_buffer(Buffer::from(buf), slot_count, null_count)
-            })
-        } else {
-            None
-        };
+        let nulls = self.take_nulls(arrow_nullable, slot_count, null_count);
         let ancestors =
             finalize_ancestors(ancestor_plans, self.ancestor_bufs, self.ancestor_states);
         (self.values, slot_count, row_count, nulls, ancestors)
@@ -442,14 +462,7 @@ impl LeafBuffers {
             .sum::<usize>()
             .saturating_add(values_written);
 
-        let nulls = if arrow_nullable {
-            self.validity.and_then(|mut buf| {
-                buf.truncate(slot_count.div_ceil(8));
-                unchecked::null_buffer(Buffer::from(buf), slot_count, null_count)
-            })
-        } else {
-            None
-        };
+        let nulls = self.take_nulls(arrow_nullable, slot_count, null_count);
 
         let array = if *data_type == DataType::Null {
             Arc::new(NullArray::new(slot_count))
@@ -570,7 +583,7 @@ pub(crate) fn decode_leaf_batch(
     let BatchWindow {
         batch_rows,
         selection,
-        sizing,
+        sizing: _,
     } = window;
     let layout = input.chunk.values_layout_for(plan.read_options);
 
@@ -613,21 +626,20 @@ pub(crate) fn decode_leaf_batch(
         });
     }
 
-    let initial_rows = selection.map_or(batch_rows as usize, |sel| sel.selected_count() as usize);
-    let initial_sizing = sizing.unwrap_or_else(|| BatchSizing::for_rows(initial_rows));
     let mut bufs = LeafBuffers::allocate(
         layout,
         input.chunk.is_leaf_nullable(),
-        initial_sizing,
+        window.initial_sizing(),
         &plan.ancestors,
     );
     bufs.read_window(input, codecs, parquet_schema, plan, window)?;
 
-    let value_type = match &plan.data_type {
-        DataType::Dictionary(_, val) => val.as_ref(),
-        other => other,
-    };
-    bufs.finish(value_type, plan.conversion, plan.nullable, &plan.ancestors)
+    bufs.finish(
+        plan.value_type(),
+        plan.conversion,
+        plan.nullable,
+        &plan.ancestors,
+    )
 }
 
 fn wrap_bitmap_buffer(
