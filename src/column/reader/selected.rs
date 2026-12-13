@@ -219,7 +219,9 @@ impl ActiveChunk {
             let stats = page_sel.stats(0, page_rows);
             let supports_compact = match plan.values_layout() {
                 ValuesLayout::Fixed { .. } | ValuesLayout::Bitmap => true,
-                ValuesLayout::Variable => batch.variable_values_room() > 0,
+                ValuesLayout::Variable | ValuesLayout::LargeVariable => {
+                    batch.variable_values_room() > 0
+                }
             };
             let (done, stop) = match choose_page_strategy(stats, page_rows, supports_compact) {
                 PageStrategy::SkipAll => {
@@ -392,8 +394,10 @@ impl ActiveChunk {
                 }
                 continue;
             }
-            let variable_full = matches!(plan.values_layout(), ValuesLayout::Variable)
-                && batch.variable_values_room() == 0;
+            let variable_full = matches!(
+                plan.values_layout(),
+                ValuesLayout::Variable | ValuesLayout::LargeVariable
+            ) && batch.variable_values_room() == 0;
             if block_selected > batch.slots_left() || variable_full {
                 break;
             }

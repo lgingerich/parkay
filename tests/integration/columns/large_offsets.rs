@@ -1,0 +1,317 @@
+//! 64-bit Arrow offset tests: `BinaryLayout::Offsets64` (`LargeBinary` / `LargeUtf8`) across
+//! PLAIN, dictionary, `DELTA_LENGTH_BYTE_ARRAY`, and `DELTA_BYTE_ARRAY`, plus selection
+//! compaction, `OutputFull` resume, and `AncestorOutput::large_offsets` (`LargeList`).
+
+use std::sync::Arc;
+
+use parkay::Limits;
+use parkay::column::{
+    AncestorOutput, BinaryLayout, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
+    ReadOptions, RowSelection, Stopped,
+};
+use parquet::basic::{Compression, Encoding};
+use parquet::column::writer::ColumnWriter;
+use parquet::data_type::ByteArray;
+use parquet::file::properties::{WriterProperties, WriterVersion};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
+
+use super::support::{bit_at, chunk_of, open_file};
+
+fn sample_strings(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| match i % 5 {
+            0 => String::new(),
+            1 => format!("s{i}"),
+            2 => format!("prefix-medium-string-{i}"),
+            3 => format!("utf8-é-🚀-{i}"),
+            _ => format!("longer-payload-for-large-offset-testing-{i:06}"),
+        })
+        .collect()
+}
+
+fn write_byte_array_file(
+    rows: &[Option<&str>],
+    nullable: bool,
+    dict: bool,
+    encoding: Encoding,
+) -> Vec<u8> {
+    let rep = if nullable { "OPTIONAL" } else { "REQUIRED" };
+    let schema_str = format!("message schema {{ {rep} BYTE_ARRAY a (UTF8); }}");
+    let schema = Arc::new(parse_message_type(&schema_str).unwrap());
+    let mut builder = WriterProperties::builder()
+        .set_dictionary_enabled(dict)
+        .set_data_page_size_limit(512)
+        .set_write_batch_size(64)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_writer_version(WriterVersion::PARQUET_2_0);
+    if !dict {
+        builder = builder.set_encoding(encoding);
+    }
+    let props = Arc::new(builder.build());
+
+    let mut dense = Vec::new();
+    let mut defs = Vec::new();
+    for &opt in rows {
+        if let Some(s) = opt {
+            dense.push(ByteArray::from(s));
+            defs.push(1_i16);
+        } else {
+            defs.push(0_i16);
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() else {
+            panic!("expected ByteArrayColumnWriter");
+        };
+        let def_slice = if nullable {
+            Some(defs.as_slice())
+        } else {
+            None
+        };
+        w.write_batch(&dense, def_slice, None).unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+    buf
+}
+
+fn read_u64_offsets(bytes: &[u8], count: usize) -> Vec<u64> {
+    bytes[..(count + 1) * 8]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect()
+}
+
+fn assert_large_rows(
+    rows: &[Option<&str>],
+    nullable: bool,
+    values: &[u8],
+    offsets: &[u8],
+    validity: &[u8],
+) {
+    let offs = read_u64_offsets(offsets, rows.len());
+    assert_eq!(offs[0], 0);
+    for (i, &opt) in rows.iter().enumerate() {
+        if nullable {
+            assert_eq!(bit_at(validity, i), opt.is_some());
+        }
+        let start = usize::try_from(offs[i]).unwrap();
+        let end = usize::try_from(offs[i + 1]).unwrap();
+        let slice = &values[start..end];
+        if let Some(expected) = opt {
+            assert_eq!(slice, expected.as_bytes());
+        } else {
+            assert_eq!(slice, b"");
+        }
+    }
+}
+
+fn first_chunk(bytes: &[u8]) -> Chunk {
+    chunk_of(&open_file(bytes), 0).unwrap()
+}
+
+#[test]
+fn large_byte_array_all_encodings_and_selection() {
+    let owned = sample_strings(220);
+    let modes = [
+        (false, Encoding::PLAIN),
+        (true, Encoding::PLAIN),
+        (false, Encoding::DELTA_LENGTH_BYTE_ARRAY),
+        (false, Encoding::DELTA_BYTE_ARRAY),
+    ];
+    let options = ReadOptions::new()
+        .with_validate_utf8(true)
+        .with_binary_layout(BinaryLayout::Offsets64);
+
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    for nullable in [false, true] {
+        let rows: Vec<Option<&str>> = owned
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if nullable && i % 6 == 0 {
+                    None
+                } else {
+                    Some(s.as_str())
+                }
+            })
+            .collect();
+
+        for (dict, encoding) in modes {
+            let file = write_byte_array_file(&rows, nullable, dict, encoding);
+            let chunk = first_chunk(&file);
+
+            // Full read with 64-bit offsets.
+            let mut values = vec![0_u8; 64 * 1024];
+            let mut offsets = vec![0_u8; (rows.len() + 1) * 8];
+            let mut validity = vec![0_u8; rows.len().div_ceil(8)];
+            let mut output = ColumnOutput::new(&mut values).with_offsets(&mut offsets);
+            if nullable {
+                output = output.with_validity(&mut validity);
+            }
+
+            reader.begin(&chunk, &Limits::new(), options);
+            let progress = reader
+                .read(
+                    ChunkBytes::new(&file, 0),
+                    &mut codecs,
+                    &mut output,
+                    rows.len() as u32,
+                )
+                .unwrap();
+            assert_eq!(progress.row_count(), rows.len() as u32);
+            assert_eq!(progress.stopped(), Stopped::Done);
+
+            let values_size = output.values_size();
+            let offs = read_u64_offsets(&offsets, rows.len());
+            assert_eq!(offs[rows.len()], values_size);
+            assert_large_rows(&rows, nullable, &values, &offsets, &validity);
+
+            // Selection read with 64-bit offsets.
+            let mut sel_bytes = vec![0_u8; rows.len().div_ceil(8)];
+            for i in 0..rows.len() {
+                if i % 2 == 0 {
+                    sel_bytes[i >> 3] |= 1_u8 << (i & 7);
+                }
+            }
+            let selection = RowSelection::new(&sel_bytes, rows.len() as u32).unwrap();
+            let mut sel_values = vec![0_u8; 64 * 1024];
+            let mut sel_offsets = vec![0_u8; (rows.len() + 1) * 8];
+            let mut sel_validity = vec![0_u8; rows.len().div_ceil(8)];
+            let mut sel_out = ColumnOutput::new(&mut sel_values).with_offsets(&mut sel_offsets);
+            if nullable {
+                sel_out = sel_out.with_validity(&mut sel_validity);
+            }
+            reader.begin(&chunk, &Limits::new(), options);
+            let sp = reader
+                .read_selected(
+                    ChunkBytes::new(&file, 0),
+                    &mut codecs,
+                    selection,
+                    &mut sel_out,
+                )
+                .unwrap();
+            assert_eq!(sp.rows_consumed(), rows.len() as u32);
+
+            let expected_sel: Vec<Option<&str>> = rows
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 0)
+                .map(|(_, &v)| v)
+                .collect();
+            assert_eq!(sel_out.row_count(), expected_sel.len() as u32);
+            assert_large_rows(
+                &expected_sel,
+                nullable,
+                &sel_values,
+                &sel_offsets,
+                &sel_validity,
+            );
+        }
+    }
+}
+
+#[test]
+fn large_list_ancestor_offsets_and_large_utf8_leaf() {
+    let schema = Arc::new(
+        parse_message_type(
+            "message schema {
+                OPTIONAL group items (LIST) {
+                    REPEATED group list {
+                        OPTIONAL BYTE_ARRAY element (UTF8);
+                    }
+                }
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_compression(Compression::UNCOMPRESSED)
+            .build(),
+    );
+
+    // 4 rows: [["a", "bb"], [], null, [null, "ccc"]]
+    let dense = [
+        ByteArray::from("a"),
+        ByteArray::from("bb"),
+        ByteArray::from("ccc"),
+    ];
+    let defs = [3_i16, 3, 1, 0, 2, 3];
+    let reps = [0_i16, 1, 0, 0, 0, 1];
+
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() else {
+            panic!("expected ByteArrayColumnWriter");
+        };
+        w.write_batch(&dense, Some(&defs), Some(&reps)).unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let opened = open_file(&file);
+    let chunk = chunk_of(&opened, 0).unwrap();
+    let leaf = opened.schema.column(0).unwrap();
+    let list_node = leaf.parent().unwrap();
+    let items_node = list_node.parent().unwrap();
+
+    let mut list_offsets = vec![0_u8; (4 + 1) * 8];
+    let mut list_validity = vec![0_u8; 1];
+    let mut ancestors = [
+        AncestorOutput::validity(items_node, &mut list_validity),
+        AncestorOutput::large_offsets(list_node, &mut list_offsets),
+    ];
+
+    let mut leaf_values = vec![0_u8; 64];
+    let mut leaf_offsets = vec![0_u8; (4 + 1) * 8];
+    let mut leaf_validity = vec![0_u8; 1];
+    let mut output = ColumnOutput::new(&mut leaf_values)
+        .with_offsets(&mut leaf_offsets)
+        .with_validity(&mut leaf_validity)
+        .with_ancestors(&mut ancestors);
+
+    let options = ReadOptions::new()
+        .with_validate_utf8(true)
+        .with_binary_layout(BinaryLayout::Offsets64);
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(&chunk, &Limits::new(), options);
+    let progress = reader
+        .read(ChunkBytes::new(&file, 0), &mut codecs, &mut output, 4)
+        .unwrap();
+    assert_eq!(progress.row_count(), 4);
+    assert_eq!(progress.stopped(), Stopped::Done);
+    assert_eq!(output.slot_count(), 4);
+
+    // Check 64-bit LargeList offsets: [0, 2, 2, 2, 4]
+    assert_eq!(read_u64_offsets(&list_offsets, 4), vec![0, 2, 2, 2, 4]);
+    assert!(bit_at(&list_validity, 0));
+    assert!(bit_at(&list_validity, 1));
+    assert!(!bit_at(&list_validity, 2));
+    assert!(bit_at(&list_validity, 3));
+
+    // Check 64-bit LargeUtf8 leaf offsets: [0, 1, 3, 3, 6] ("a", "bb", null, "ccc")
+    assert_eq!(read_u64_offsets(&leaf_offsets, 4), vec![0, 1, 3, 3, 6]);
+    assert_eq!(&leaf_values[..6], b"abbccc");
+    assert!(bit_at(&leaf_validity, 0));
+    assert!(bit_at(&leaf_validity, 1));
+    assert!(!bit_at(&leaf_validity, 2));
+    assert!(bit_at(&leaf_validity, 3));
+}

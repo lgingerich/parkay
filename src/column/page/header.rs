@@ -241,7 +241,7 @@ fn parse_v2_levels(
 /// or decimal). Fixed-width values as stored are the one form other types share.
 const fn delta_byte_array_encoding(plan: ChunkPlan) -> Option<PageEncoding> {
     match plan.values_decode {
-        ValuesDecode::ByteArray { validate_utf8 } => Some(PageEncoding::DeltaByteArray(
+        ValuesDecode::ByteArray { validate_utf8, .. } => Some(PageEncoding::DeltaByteArray(
             DeltaByteArrayValues::ByteArray { validate_utf8 },
         )),
         ValuesDecode::Fixed(value_width) => match plan.type_encodings {
@@ -330,9 +330,9 @@ const fn page_encoding(encoding: Encoding, plan: ChunkPlan) -> Result<PageEncodi
         // `DELTA_LENGTH_BYTE_ARRAY` is allowed for `BYTE_ARRAY` only (as stored or
         // decimal).
         Encoding::DeltaLengthByteArray => match plan.values_decode {
-            ValuesDecode::ByteArray { validate_utf8 } => Some(PageEncoding::DeltaLengthByteArray(
-                DeltaLengthValues::ByteArray { validate_utf8 },
-            )),
+            ValuesDecode::ByteArray { validate_utf8, .. } => Some(
+                PageEncoding::DeltaLengthByteArray(DeltaLengthValues::ByteArray { validate_utf8 }),
+            ),
             ValuesDecode::Converted(Conversion::DecimalFromByteArray { output }) => Some(
                 PageEncoding::DeltaLengthByteArray(DeltaLengthValues::Decimal(output)),
             ),
@@ -517,6 +517,7 @@ mod tests {
         stored_form: StoredForm::ByteArray,
         values_decode: ValuesDecode::ByteArray {
             validate_utf8: true,
+            large_offsets: false,
         },
         type_encodings: TypeEncodings::DeltaByteArray,
         ..INT32

@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use super::chunk::{ChunkPlan, ValuesLayout};
-use super::layout::compact::{compact_byte_array, compact_fixed_bytes, compact_validity};
+use super::layout::compact::{compact_byte_array_bytes, compact_fixed_bytes, compact_validity};
 use super::layout::{Step, ValuesTarget};
 use super::levels::{LevelsTarget, PageLevels};
 use super::output::{AncestorKind, AncestorOutput, ColumnOutput, OutputBuffer, Progress, Stopped};
@@ -54,12 +54,13 @@ enum BatchValues<'a> {
     Bitmap { values: &'a mut [u8] },
     /// All the room the call has for string bytes, of which `size_written` are written,
     /// the first at Arrow offset `base_offset`, and the call's ending offsets, four bytes
-    /// a slot.
+    /// (32-bit) or eight bytes (64-bit) a slot.
     Variable {
         values: &'a mut [u8],
-        base_offset: u32,
+        base_offset: u64,
         size_written: usize,
         offsets: &'a mut [u8],
+        large_offsets: bool,
     },
 }
 
@@ -312,11 +313,13 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 base_offset,
                 size_written,
                 offsets,
+                large_offsets,
             } => {
-                let src_offsets = &compact.offsets[..(staged_rows as usize + 1) * 4];
-                let dst_off_start = (bit_offset as usize + 1) * 4;
-                let cur_offset = *base_offset + *size_written as u32;
-                let compacted = compact_byte_array(
+                let off_bytes = if *large_offsets { 8 } else { 4 };
+                let src_offsets = &compact.offsets[..(staged_rows as usize + 1) * off_bytes];
+                let dst_off_start = (bit_offset as usize + 1) * off_bytes;
+                let cur_offset = *base_offset + *size_written as u64;
+                let compacted = compact_byte_array_bytes(
                     &compact.values,
                     src_offsets,
                     mask,
@@ -325,6 +328,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                     &mut values[*size_written..],
                     &mut offsets[dst_off_start..],
                     cur_offset,
+                    *large_offsets,
                 );
                 debug_assert!(compacted.is_some());
                 let (rows, bytes_written) = compacted.unwrap_or((0, 0));
@@ -408,20 +412,29 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     }
 
     /// Checks that leaf `offsets` (for variable-width columns) and every ancestor offsets
-    /// buffer have room for `(slot_count + 1) * 4` bytes before stepping.
+    /// buffer have room for `(slot_count + 1)` offsets before stepping.
     pub(super) fn check_slot_offsets_room(&self, entries_left: u32) -> Option<Stopped> {
-        if let BatchValues::Variable { offsets, .. } = &self.values {
+        if let BatchValues::Variable {
+            offsets,
+            large_offsets,
+            ..
+        } = &self.values
+        {
+            let off_bytes = if *large_offsets { 8 } else { 4 };
             let total_slots = *self.slot_count as usize + self.slots_written as usize;
-            if offsets.len() / 4 <= total_slots {
+            if offsets.len() / off_bytes <= total_slots {
                 return Some(self.output_full_for(OutputBuffer::Offsets, entries_left));
             }
         }
         for (index, ancestor) in self.ancestors.iter().enumerate() {
-            if matches!(ancestor.kind, AncestorKind::Offsets { .. })
-                && ancestor.buffer.len() / 4 <= ancestor.state.slot_count as usize
-            {
-                let index = u32::try_from(index).unwrap_or(u32::MAX);
-                return Some(self.output_full_for(OutputBuffer::Ancestor { index }, entries_left));
+            if let AncestorKind::Offsets { large, .. } = ancestor.kind {
+                let off_bytes = if large { 8 } else { 4 };
+                if ancestor.buffer.len() / off_bytes <= ancestor.state.slot_count as usize {
+                    let index = u32::try_from(index).unwrap_or(u32::MAX);
+                    return Some(
+                        self.output_full_for(OutputBuffer::Ancestor { index }, entries_left),
+                    );
+                }
             }
         }
         None
@@ -456,8 +469,19 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             ),
             BatchValues::Bitmap { values } => (ValuesLayout::Bitmap, values.len(), None),
             BatchValues::Variable {
-                values, offsets, ..
-            } => (ValuesLayout::Variable, values.len(), Some(offsets.len())),
+                values,
+                offsets,
+                large_offsets,
+                ..
+            } => (
+                if *large_offsets {
+                    ValuesLayout::LargeVariable
+                } else {
+                    ValuesLayout::Variable
+                },
+                values.len(),
+                Some(offsets.len()),
+            ),
         };
         leaf_slot_capacity(&LeafBuffers {
             layout,
@@ -548,18 +572,24 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 base_offset,
                 size_written,
                 offsets,
+                large_offsets,
             } => {
-                let start = (*self.slot_count as usize + slots_written + 1) * 4;
-                let end = start + slot_count as usize * 4;
+                let off_bytes = if *large_offsets { 8 } else { 4 };
+                let start = (*self.slot_count as usize + slots_written + 1) * off_bytes;
+                let end = start + slot_count as usize * off_bytes;
                 let offsets_len = offsets.len();
                 debug_assert!(end <= offsets_len);
-                // At most `i32::MAX` past `base_offset`: `reserve` capped the room there.
-                let offset = *base_offset + *size_written as u32;
-                (
-                    &mut values[*size_written..],
-                    &mut offsets[start..end],
-                    offset,
-                )
+                let offset = *base_offset + *size_written as u64;
+                let step_values = &mut values[*size_written..];
+                // Cap one decode step's value room to `i32::MAX` so relative 32-bit offsets
+                // fit before in-place 64-bit widening.
+                let max_step = i32::MAX.cast_unsigned() as usize;
+                let step_values = if step_values.len() > max_step {
+                    &mut step_values[..max_step]
+                } else {
+                    step_values
+                };
+                (step_values, &mut offsets[start..end], offset)
             }
         };
         StepTarget {
@@ -697,16 +727,20 @@ fn reserve_values<'a>(
                 false,
             ))
         }
-        (ValuesLayout::Variable, Some(offsets)) => {
+        (layout @ (ValuesLayout::Variable | ValuesLayout::LargeVariable), Some(offsets)) => {
+            let large_offsets = matches!(layout, ValuesLayout::LargeVariable);
+            let off_bytes = if large_offsets { 8 } else { 4 };
             let (offsets, (room, base_offset, capped)) = if repeated {
-                if output_slot_count == 0 && offsets.len() >= 4 {
-                    offsets[..4].copy_from_slice(&0_i32.to_le_bytes());
+                if output_slot_count == 0 && offsets.len() >= off_bytes {
+                    offsets[..off_bytes].fill(0);
                 }
-                let value_room = reserve_byte_array_values(values.len(), values_size)?;
+                let value_room =
+                    reserve_byte_array_values(values.len(), values_size, large_offsets)?;
                 (offsets, value_room)
             } else {
-                let offsets = reserve_offsets(offsets, rows)?;
-                let value_room = reserve_byte_array_values(values.len(), values_size)?;
+                let offsets = reserve_offsets(offsets, rows, off_bytes)?;
+                let value_room =
+                    reserve_byte_array_values(values.len(), values_size, large_offsets)?;
                 (offsets, value_room)
             };
             Ok((
@@ -715,11 +749,14 @@ fn reserve_values<'a>(
                     base_offset,
                     size_written: 0,
                     offsets,
+                    large_offsets,
                 },
                 capped,
             ))
         }
-        (ValuesLayout::Variable, None) => Err(ReadError::OffsetsMissing),
+        (ValuesLayout::Variable | ValuesLayout::LargeVariable, None) => {
+            Err(ReadError::OffsetsMissing)
+        }
     }
 }
 
@@ -768,32 +805,42 @@ fn reserve_values_bits(values_len: usize, slot_count: u64) -> Result<usize, Read
 fn reserve_byte_array_values(
     values_len: usize,
     values_size: u64,
-) -> Result<(Range<usize>, u32, bool), ReadError> {
-    let offset_max = i32::MAX.cast_unsigned();
-    if values_size > u64::from(offset_max) {
+    large_offsets: bool,
+) -> Result<(Range<usize>, u64, bool), ReadError> {
+    let offset_max = if large_offsets {
+        i64::MAX.cast_unsigned()
+    } else {
+        u64::from(i32::MAX.cast_unsigned())
+    };
+    if values_size > offset_max {
         return Err(ReadError::ValuesBeyondOffsets { values_size });
     }
-    // At most `i32::MAX`, just checked.
-    let base_offset = values_size as u32;
-    let start = (base_offset as usize).min(values_len);
-    let max_room = (offset_max - base_offset) as usize;
+    let start = usize::try_from(values_size)
+        .unwrap_or(values_len)
+        .min(values_len);
+    let max_room = usize::try_from(offset_max - values_size).unwrap_or(usize::MAX);
     let available = values_len - start;
     let capped = available > max_room;
     let room = max_room.min(available);
-    Ok((start..start + room, base_offset, capped))
+    Ok((start..start + room, values_size, capped))
 }
 
-/// Validates that `offsets` holds an ending offset for every slot through `slots` (from
-/// the output's first) after the leading one, initializes that leading `0` when `slots`
-/// start the output, and returns the offsets slice through `slots.end`.
-fn reserve_offsets(offsets: &mut [u8], slots: Range<u64>) -> Result<&mut [u8], ReadError> {
-    let needed = (slots.end + 1) * 4;
+/// Validates that `offsets` holds an ending offset (`off_bytes` = 4 or 8) for every slot
+/// through `slots` (from the output's first) after the leading one, initializes that
+/// leading `0` when `slots` start the output, and returns the offsets slice through
+/// `slots.end`.
+fn reserve_offsets(
+    offsets: &mut [u8],
+    slots: Range<u64>,
+    off_bytes: usize,
+) -> Result<&mut [u8], ReadError> {
+    let needed = (slots.end + 1) * off_bytes as u64;
     let found = offsets.len() as u64;
     if needed > found {
         return Err(ReadError::OffsetsTooSmall { needed, found });
     }
     if slots.start == 0 {
-        offsets[..4].copy_from_slice(&0_i32.to_le_bytes());
+        offsets[..off_bytes].fill(0);
     }
     // At most `offsets.len()`, just checked.
     Ok(&mut offsets[..needed as usize])
@@ -818,6 +865,7 @@ const fn is_ancestor_in_chunk(ancestor: &AncestorOutput<'_>, plan: ChunkPlan) ->
             parent_depth,
             parent_definition_level,
             child_definition_level,
+            ..
         } => {
             let Some(child_depth) = parent_depth.checked_add(1) else {
                 return false;
@@ -867,7 +915,9 @@ fn validate_ancestors(
                 };
                 bitmap_size(min_slots)
             }
-            AncestorKind::Offsets { .. } if ancestor.is_row_indexed() => (rows_end + 1) * 4,
+            AncestorKind::Offsets { large, .. } if ancestor.is_row_indexed() => {
+                (rows_end + 1) * if large { 8 } else { 4 }
+            }
             AncestorKind::Offsets { .. } | AncestorKind::InvalidOffsets { .. } => 0,
         };
         let found = ancestor.buffer.len() as u64;
@@ -878,11 +928,11 @@ fn validate_ancestors(
                 found,
             });
         }
-        if matches!(ancestor.kind, AncestorKind::Offsets { .. })
-            && ancestor.state.slot_count == 0
-            && ancestor.buffer.len() >= 4
-        {
-            ancestor.buffer[..4].copy_from_slice(&0_i32.to_le_bytes());
+        if let AncestorKind::Offsets { large, .. } = ancestor.kind {
+            let off_bytes = if large { 8 } else { 4 };
+            if ancestor.state.slot_count == 0 && ancestor.buffer.len() >= off_bytes {
+                ancestor.buffer[..off_bytes].fill(0);
+            }
         }
     }
     Ok(())
@@ -925,13 +975,20 @@ fn leaf_slot_capacity(buffers: &LeafBuffers) -> (u32, OutputBuffer) {
             .saturating_mul(8)
             .saturating_sub(buffers.total_slots_used)
             .min(max_extra) as u32,
-        ValuesLayout::Variable => max_extra as u32,
+        ValuesLayout::Variable | ValuesLayout::LargeVariable => max_extra as u32,
     };
     let mut best = (values_cap, OutputBuffer::Values);
-    if matches!(buffers.layout, ValuesLayout::Variable)
-        && let Some(offsets_size) = buffers.offsets_size
+    if matches!(
+        buffers.layout,
+        ValuesLayout::Variable | ValuesLayout::LargeVariable
+    ) && let Some(offsets_size) = buffers.offsets_size
     {
-        let offsets_cap = (offsets_size / 4)
+        let off_bytes = if matches!(buffers.layout, ValuesLayout::LargeVariable) {
+            8
+        } else {
+            4
+        };
+        let offsets_cap = (offsets_size / off_bytes)
             .saturating_sub(buffers.total_slots_used.saturating_add(1))
             .min(max_extra) as u32;
         if offsets_cap < best.0 {
@@ -1015,13 +1072,18 @@ mod tests {
     fn byte_array_values_past_an_offset_are_an_error() {
         let offset_max = u64::from(i32::MAX.cast_unsigned());
         assert!(matches!(
-            reserve_byte_array_values(8, offset_max + 1),
+            reserve_byte_array_values(8, offset_max + 1, false),
             Err(ReadError::ValuesBeyondOffsets { values_size }) if values_size == offset_max + 1
         ));
-        let (full_room, full_offset, _) = reserve_byte_array_values(8, offset_max).unwrap();
-        assert_eq!(full_offset, i32::MAX.cast_unsigned());
+        let (full_room, full_offset, _) = reserve_byte_array_values(8, offset_max, false).unwrap();
+        assert_eq!(full_offset, offset_max);
         assert!(full_room.is_empty());
-        assert_eq!(reserve_byte_array_values(8, 3), Ok((3..8, 3, false)));
+        assert_eq!(reserve_byte_array_values(8, 3, false), Ok((3..8, 3, false)));
+        // 64-bit offsets allow values past `i32::MAX`.
+        assert_eq!(
+            reserve_byte_array_values(8, offset_max + 1, true),
+            Ok((8..8, offset_max + 1, false))
+        );
     }
 
     #[test]
@@ -1068,6 +1130,7 @@ mod tests {
                 base_offset: 0,
                 size_written: 0,
                 offsets: &mut var_offsets,
+                large_offsets: false,
             },
             validity: None,
             ancestors: &mut [],
@@ -1162,6 +1225,7 @@ mod tests {
             stored_form: StoredForm::ByteArray,
             values_decode: ValuesDecode::ByteArray {
                 validate_utf8: false,
+                large_offsets: false,
             },
             type_encodings: TypeEncodings::DeltaByteArray,
             compare_order: CompareOrder::Boolean,

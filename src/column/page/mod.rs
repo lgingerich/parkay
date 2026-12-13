@@ -434,6 +434,11 @@ fn narrow_values_target(target: &mut ValuesTarget<'_>, layout: ValuesLayout, slo
             let offsets = std::mem::take(&mut target.offsets);
             target.offsets = &mut offsets[..bytes];
         }
+        ValuesLayout::LargeVariable => {
+            let bytes = slot_count as usize * 8;
+            let offsets = std::mem::take(&mut target.offsets);
+            target.offsets = &mut offsets[..bytes];
+        }
     }
     target.slot_count = slot_count;
 }
@@ -454,7 +459,9 @@ enum AncestorSnapshot {
 impl AncestorSnapshot {
     #[inline]
     fn capture_if_variable(layout: ValuesLayout, ancestors: &[AncestorOutput<'_>]) -> Self {
-        if !matches!(layout, ValuesLayout::Variable) || ancestors.is_empty() {
+        if !matches!(layout, ValuesLayout::Variable | ValuesLayout::LargeVariable)
+            || ancestors.is_empty()
+        {
             return Self::Empty;
         }
         Self::capture_non_empty(ancestors)
@@ -1234,6 +1241,7 @@ mod tests {
             stored_form: StoredForm::ByteArray,
             values_decode: ValuesDecode::ByteArray {
                 validate_utf8: false,
+                large_offsets: false,
             },
             codes: None,
             type_encodings: TypeEncodings::DeltaByteArray,

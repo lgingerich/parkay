@@ -1,5 +1,16 @@
 //! Explicit options for reading one column chunk.
 
+/// Output buffer layout for variable-width `BYTE_ARRAY` columns (`Binary` / `Utf8`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BinaryLayout {
+    /// 32-bit little-endian `i32` offsets + contiguous bytes (Arrow `Binary` / `Utf8`).
+    #[default]
+    Offsets32,
+    /// 64-bit little-endian `i64` offsets + contiguous bytes (Arrow `LargeBinary` / `LargeUtf8`).
+    Offsets64,
+}
+
 /// Choices a caller makes when starting to read a column chunk with
 /// [`ColumnReader::begin`](super::ColumnReader::begin).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7,18 +18,20 @@ pub struct ReadOptions {
     verify_checksums: bool,
     validate_utf8: bool,
     dictionary_codes: bool,
+    binary_layout: BinaryLayout,
 }
 
 impl ReadOptions {
     /// The default options: page CRC-32 checksums are verified whenever a page header
-    /// carries one, `BYTE_ARRAY` values are read as raw bytes without UTF-8 validation,
-    /// and dictionary-encoded pages are materialized into values.
+    /// carries one, `BYTE_ARRAY` values are read as raw bytes with 32-bit offsets without
+    /// UTF-8 validation, and dictionary-encoded pages are materialized into values.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             verify_checksums: true,
             validate_utf8: false,
             dictionary_codes: false,
+            binary_layout: BinaryLayout::Offsets32,
         }
     }
 
@@ -79,6 +92,22 @@ impl ReadOptions {
     #[must_use]
     pub const fn dictionary_codes(&self) -> bool {
         self.dictionary_codes
+    }
+
+    /// Sets the output buffer layout for `BYTE_ARRAY` columns (other than decimals).
+    ///
+    /// Defaults to [`BinaryLayout::Offsets32`] (32-bit `i32` offsets). Ignored for
+    /// fixed-width and boolean columns.
+    #[must_use]
+    pub const fn with_binary_layout(mut self, binary_layout: BinaryLayout) -> Self {
+        self.binary_layout = binary_layout;
+        self
+    }
+
+    /// Output buffer layout selected for `BYTE_ARRAY` columns.
+    #[must_use]
+    pub const fn binary_layout(&self) -> BinaryLayout {
+        self.binary_layout
     }
 }
 

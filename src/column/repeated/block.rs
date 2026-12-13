@@ -172,40 +172,63 @@ pub(super) struct OffsetMasks {
 }
 
 /// Writes offset `index` of `offsets` as 32-bit little endian.
-#[inline]
-fn write_offset(offsets: &mut [u8], index: usize, offset: u32) {
+#[inline(always)]
+fn encode_offset<const W: usize>(offset: u32) -> [u8; W] {
     debug_assert!(offset <= OFFSET_MAX);
-    offsets[index * 4..index * 4 + 4].copy_from_slice(&offset.to_le_bytes());
+    let mut bytes = [0_u8; W];
+    if W == 4 {
+        bytes.copy_from_slice(&offset.to_le_bytes());
+    } else {
+        debug_assert_eq!(W, 8);
+        bytes.copy_from_slice(&u64::from(offset).to_le_bytes());
+    }
+    bytes
 }
 
-/// Fills `count` 32-bit little-endian offsets starting at `slot_offset` with the constant
-/// `value` (empty or null list runs).
+#[inline]
+fn write_offset<const W: usize>(offsets: &mut [u8], index: usize, offset: u32) {
+    offsets[index * W..index * W + W].copy_from_slice(&encode_offset::<W>(offset));
+}
+
+/// Fills `count` `W`-byte (`4` or `8`) little-endian offsets starting at `slot_offset`
+/// with the constant `value` (empty or null list runs).
 #[inline(never)]
-pub(super) fn fill_constant_offsets(offsets: &mut [u8], slot_offset: u32, count: u32, value: u32) {
+pub(super) fn fill_constant_offsets<const W: usize>(
+    offsets: &mut [u8],
+    slot_offset: u32,
+    count: u32,
+    value: u32,
+) {
     debug_assert!(value <= OFFSET_MAX);
     let start = slot_offset as usize;
-    let dst = &mut offsets[start * 4..(start + count as usize) * 4];
-    let bytes = value.to_le_bytes();
-    for chunk in dst.as_chunks_mut::<4>().0 {
+    let dst = &mut offsets[start * W..(start + count as usize) * W];
+    let bytes = encode_offset::<W>(value);
+    for chunk in dst.as_chunks_mut::<W>().0 {
         *chunk = bytes;
     }
 }
 
-/// Fills `count` 32-bit little-endian offsets starting at `slot_offset` with the 1-to-1
-/// ramp `base, base + 1, ..., base + count - 1`.
+/// Fills `count` `W`-byte (`4` or `8`) little-endian offsets starting at `slot_offset`
+/// with the 1-to-1 ramp `base, base + 1, ..., base + count - 1`.
 #[inline(never)]
-pub(super) fn fill_ramp_offsets(offsets: &mut [u8], slot_offset: u32, count: u32, base: u32) {
+pub(super) fn fill_ramp_offsets<const W: usize>(
+    offsets: &mut [u8],
+    slot_offset: u32,
+    count: u32,
+    base: u32,
+) {
     debug_assert!(base + count <= OFFSET_MAX);
     let start = slot_offset as usize;
-    let dst = &mut offsets[start * 4..(start + count as usize) * 4];
-    for (index, chunk) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        *chunk = (base + index as u32).to_le_bytes();
+    let dst = &mut offsets[start * W..(start + count as usize) * W];
+    for (index, chunk) in dst.as_chunks_mut::<W>().0.iter_mut().enumerate() {
+        *chunk = encode_offset::<W>(base + index as u32);
     }
 }
 
-/// Appends an offset to `offsets` for each set bit `p` of `masks.parents`, the child
-/// slots before it (`counts.child_count` plus the children of the block below `p`), from
-/// offset `counts.slot_count`; returns the counts with the parents and children added.
+/// Appends a `W`-byte (`4` or `8`) offset to `offsets` for each set bit `p` of
+/// `masks.parents`, the child slots before it (`counts.child_count` plus the children of
+/// the block below `p`), from offset `counts.slot_count`; returns the counts with the
+/// parents and children added.
 ///
 /// One store a list, nothing a value: a block inside one long list writes nothing. The
 /// offset after the last parent is the returned `child_count`, written by
@@ -213,7 +236,7 @@ pub(super) fn fill_ramp_offsets(offsets: &mut [u8], slot_offset: u32, count: u32
 /// masks.parents.count_ones()` offsets, and the children must keep `child_count` at most
 /// [`OFFSET_MAX`].
 #[inline]
-pub(super) fn append_offsets(
+pub(super) fn append_offsets<const W: usize>(
     offsets: &mut [u8],
     counts: AncestorState,
     masks: OffsetMasks,
@@ -229,7 +252,7 @@ pub(super) fn append_offsets(
     if child_count == 0 {
         // Every parent in this block has zero children (null/empty list runs): fill with
         // the constant current `child_count` without per-bit popcounts.
-        fill_constant_offsets(offsets, counts.slot_count, parent_count, counts.child_count);
+        fill_constant_offsets::<W>(offsets, counts.slot_count, parent_count, counts.child_count);
         return AncestorState {
             slot_count: counts.slot_count + parent_count,
             ..counts
@@ -238,7 +261,7 @@ pub(super) fn append_offsets(
     if masks.parents == masks.children {
         // Every parent has exactly one child (1-to-1 lists): emit the ramp
         // `base, base + 1, ...` without serial isolate/popcount loops.
-        fill_ramp_offsets(offsets, counts.slot_count, parent_count, counts.child_count);
+        fill_ramp_offsets::<W>(offsets, counts.slot_count, parent_count, counts.child_count);
         return AncestorState {
             slot_count: counts.slot_count + parent_count,
             child_count: counts.child_count + child_count,
@@ -246,8 +269,8 @@ pub(super) fn append_offsets(
         };
     }
     let start = counts.slot_count as usize;
-    let dst = &mut offsets[start * 4..(start + parent_count as usize) * 4];
-    let dst_chunks = dst.as_chunks_mut::<4>().0;
+    let dst = &mut offsets[start * W..(start + parent_count as usize) * W];
+    let dst_chunks = dst.as_chunks_mut::<W>().0;
     let mut parents_left = masks.parents;
     // `parent_count > 0` guarantees `masks.parents != 0`, so `leading_zeros() <= 63`.
     let before_last_parent = (!0_u64 >> masks.parents.leading_zeros()) >> 1;
@@ -257,8 +280,7 @@ pub(super) fn append_offsets(
         // set bits.
         for chunk in dst_chunks {
             let offset = counts.child_count + parents_left.trailing_zeros();
-            debug_assert!(offset <= OFFSET_MAX);
-            *chunk = offset.to_le_bytes();
+            *chunk = encode_offset::<W>(offset);
             parents_left &= parents_left - 1;
         }
     } else if (non_children_before & !masks.parents) == 0 {
@@ -271,8 +293,7 @@ pub(super) fn append_offsets(
         for chunk in dst_chunks {
             let parent_index = parents_left.trailing_zeros();
             let offset = counts.child_count + (parent_index - non_children_seen);
-            debug_assert!(offset <= OFFSET_MAX);
-            *chunk = offset.to_le_bytes();
+            *chunk = encode_offset::<W>(offset);
             non_children_seen += ((!masks.children >> parent_index) & 1) as u32;
             parents_left &= parents_left - 1;
         }
@@ -283,8 +304,7 @@ pub(super) fn append_offsets(
             let low_bit = parents_left.isolate_lowest_one();
             let children_before = (masks.children & (low_bit - 1)).count_ones();
             let offset = counts.child_count + children_before;
-            debug_assert!(offset <= OFFSET_MAX);
-            *chunk = offset.to_le_bytes();
+            *chunk = encode_offset::<W>(offset);
             parents_left ^= low_bit;
         }
     }
@@ -296,11 +316,11 @@ pub(super) fn append_offsets(
     }
 }
 
-/// Writes the offset after the last parent slot of `counts`: the child slots so far.
-/// `offsets` must hold `counts.slot_count + 1` offsets.
+/// Writes the `W`-byte (`4` or `8`) offset after the last parent slot of `counts`: the
+/// child slots so far. `offsets` must hold `counts.slot_count + 1` offsets.
 #[inline]
-pub(super) fn write_trailing_offset(offsets: &mut [u8], counts: AncestorState) {
-    write_offset(offsets, counts.slot_count as usize, counts.child_count);
+pub(super) fn write_trailing_offset<const W: usize>(offsets: &mut [u8], counts: AncestorState) {
+    write_offset::<W>(offsets, counts.slot_count as usize, counts.child_count);
 }
 
 /// Why a repeated level walk stopped.

@@ -217,7 +217,10 @@ pub(super) enum ValuesDecode {
     /// One-bit values (`BOOLEAN`), as an Arrow bitmap.
     Bits,
     /// Byte arrays, as Arrow offsets and bytes.
-    ByteArray { validate_utf8: bool },
+    ByteArray {
+        validate_utf8: bool,
+        large_offsets: bool,
+    },
 }
 
 /// The dictionary indices a read writes in place of values, as narrow unsigned codes.
@@ -237,13 +240,14 @@ pub(super) struct ValuesTarget<'a> {
     /// share bytes, the whole bitmap through the step's last slot, its slots from bit
     /// `bit_offset`. For byte arrays, all the room left for string bytes.
     pub(super) values: &'a mut [u8],
-    /// For byte arrays, four bytes per slot of the step. Empty otherwise.
+    /// For byte arrays, four bytes (32-bit) or eight bytes (64-bit) per slot of the step.
+    /// Empty otherwise.
     pub(super) offsets: &'a mut [u8],
     /// The bit of the step's first slot in every bitmap the step writes: bitmap
     /// `values`, and the validity and ancestor bitmaps its levels write.
     pub(super) bit_offset: usize,
     /// For byte arrays, the offset the first byte of `values` has.
-    pub(super) base_offset: u32,
+    pub(super) base_offset: u64,
     pub(super) slot_count: u32,
 }
 

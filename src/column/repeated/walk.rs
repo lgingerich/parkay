@@ -163,7 +163,8 @@ impl AncestorOutput<'_> {
     fn slot_room(&self) -> u32 {
         let capacity = match self.kind {
             AncestorKind::Validity { .. } => self.buffer.len().saturating_mul(8),
-            AncestorKind::Offsets { .. } => (self.buffer.len() / 4).saturating_sub(1),
+            AncestorKind::Offsets { large: false, .. } => (self.buffer.len() / 4).saturating_sub(1),
+            AncestorKind::Offsets { large: true, .. } => (self.buffer.len() / 8).saturating_sub(1),
             AncestorKind::InvalidOffsets { .. } => 0,
         };
         u32::try_from(capacity)
@@ -237,6 +238,7 @@ impl AncestorOutput<'_> {
             AncestorKind::Offsets {
                 parent_depth,
                 child_definition_level,
+                large,
                 ..
             } => {
                 let child = SlotLevel {
@@ -246,15 +248,31 @@ impl AncestorOutput<'_> {
                 let produces_child = child.opens(run.repetition, run.definition);
                 if produces_slot {
                     if produces_child {
-                        fill_ramp_offsets(
+                        if large {
+                            fill_ramp_offsets::<8>(
+                                self.buffer,
+                                self.state.slot_count,
+                                run.count,
+                                self.state.child_count,
+                            );
+                        } else {
+                            fill_ramp_offsets::<4>(
+                                self.buffer,
+                                self.state.slot_count,
+                                run.count,
+                                self.state.child_count,
+                            );
+                        }
+                        self.state.child_count += run.count;
+                    } else if large {
+                        fill_constant_offsets::<8>(
                             self.buffer,
                             self.state.slot_count,
                             run.count,
                             self.state.child_count,
                         );
-                        self.state.child_count += run.count;
                     } else {
-                        fill_constant_offsets(
+                        fill_constant_offsets::<4>(
                             self.buffer,
                             self.state.slot_count,
                             run.count,
@@ -296,20 +314,22 @@ impl AncestorOutput<'_> {
             AncestorKind::Offsets {
                 parent_depth,
                 child_definition_level,
+                large,
                 ..
             } => {
                 let child = SlotLevel {
                     depth: parent_depth + 1,
                     definition_level: child_definition_level,
                 };
-                append_offsets(
-                    self.buffer,
-                    self.state,
-                    OffsetMasks {
-                        parents: slots,
-                        children: blocks.slots(child) & keep,
-                    },
-                )
+                let masks = OffsetMasks {
+                    parents: slots,
+                    children: blocks.slots(child) & keep,
+                };
+                if large {
+                    append_offsets::<8>(self.buffer, self.state, masks)
+                } else {
+                    append_offsets::<4>(self.buffer, self.state, masks)
+                }
             }
             AncestorKind::InvalidOffsets { .. } => {
                 debug_assert!(false, "InvalidOffsets rejected by BatchTarget::reserve");
@@ -320,10 +340,14 @@ impl AncestorOutput<'_> {
 
     /// Writes the trailing offset if this buffer holds offsets and has room for it.
     fn finish_offsets(&mut self) {
-        if matches!(self.kind, AncestorKind::Offsets { .. })
-            && self.buffer.len() / 4 > self.state.slot_count as usize
-        {
-            write_trailing_offset(self.buffer, self.state);
+        if let AncestorKind::Offsets { large, .. } = self.kind {
+            if large {
+                if self.buffer.len() / 8 > self.state.slot_count as usize {
+                    write_trailing_offset::<8>(self.buffer, self.state);
+                }
+            } else if self.buffer.len() / 4 > self.state.slot_count as usize {
+                write_trailing_offset::<4>(self.buffer, self.state);
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ use std::ops::Range;
 use super::layout::{
     CodesDecode, Conversion, DecimalWidth, NarrowIntWidth, StoredForm, ValuesDecode,
 };
+use super::options::BinaryLayout;
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
 use crate::encoding::{ValueWidth, WIDTH_EIGHT, WIDTH_FOUR};
@@ -38,11 +39,14 @@ impl ValueForm {
     }
 
     /// The materialized output form for this chunk.
-    const fn values_decode(self, validate_utf8: bool) -> ValuesDecode {
+    const fn values_decode(self, validate_utf8: bool, binary_layout: BinaryLayout) -> ValuesDecode {
         match self {
             Self::AsStored(StoredForm::Fixed(value_width)) => ValuesDecode::Fixed(value_width),
             Self::AsStored(StoredForm::Bits) => ValuesDecode::Bits,
-            Self::AsStored(StoredForm::ByteArray) => ValuesDecode::ByteArray { validate_utf8 },
+            Self::AsStored(StoredForm::ByteArray) => ValuesDecode::ByteArray {
+                validate_utf8,
+                large_offsets: matches!(binary_layout, BinaryLayout::Offsets64),
+            },
             // Every conversion's output is fixed-width, and never text, so UTF-8
             // validation does not apply to a `BYTE_ARRAY` decimal.
             Self::Converted(conversion) => ValuesDecode::Converted(conversion),
@@ -160,7 +164,14 @@ impl ChunkPlan {
                     value_size: conversion.output_width().bytes(),
                 },
                 ValuesDecode::Bits => ValuesLayout::Bitmap,
-                ValuesDecode::ByteArray { .. } => ValuesLayout::Variable,
+                ValuesDecode::ByteArray {
+                    large_offsets: false,
+                    ..
+                } => ValuesLayout::Variable,
+                ValuesDecode::ByteArray {
+                    large_offsets: true,
+                    ..
+                } => ValuesLayout::LargeVariable,
             },
         }
     }
@@ -238,6 +249,11 @@ pub enum ValuesLayout {
     /// [`ColumnOutput::with_offsets`](super::ColumnOutput::with_offsets) (`BYTE_ARRAY`
     /// other than decimals, Arrow's `Binary` and `Utf8`).
     Variable,
+    /// Every row's bytes back to back, with `rows + 1` 64-bit offsets in
+    /// [`ColumnOutput::with_offsets`](super::ColumnOutput::with_offsets) (`BYTE_ARRAY`
+    /// with [`BinaryLayout::Offsets64`](super::BinaryLayout::Offsets64), Arrow's
+    /// `LargeBinary` and `LargeUtf8`).
+    LargeVariable,
 }
 
 /// One column chunk to read: where its bytes are and what they hold.
@@ -303,10 +319,10 @@ impl Chunk {
     }
 
     /// Builds the chunk's decoding plan once when a read begins.
-    pub(super) const fn plan(&self, validate_utf8: bool) -> ChunkPlan {
+    pub(super) const fn plan(&self, validate_utf8: bool, binary_layout: BinaryLayout) -> ChunkPlan {
         ChunkPlan {
             stored_form: self.value_form.stored_form(),
-            values_decode: self.value_form.values_decode(validate_utf8),
+            values_decode: self.value_form.values_decode(validate_utf8, binary_layout),
             codes: None,
             type_encodings: self.type_encodings(),
             compare_order: self.compare_order,
@@ -360,8 +376,8 @@ impl Chunk {
     /// it.
     #[must_use]
     pub const fn values_layout(&self) -> ValuesLayout {
-        // Validating UTF-8 changes no layout.
-        self.plan(false).values_layout()
+        // Default layout uses 32-bit offsets; validating UTF-8 changes no layout.
+        self.plan(false, BinaryLayout::Offsets32).values_layout()
     }
 
     /// The column's maximum definition level: `0` for a required column with no optional
@@ -673,19 +689,31 @@ mod tests {
         let int96 = only_chunk(&minimal_file(3, 0, &[]));
         assert_eq!(int96.values_layout(), ValuesLayout::Fixed { value_size: 8 });
         assert_eq!(
-            int96.plan(false).stored_form,
+            int96.plan(false, BinaryLayout::Offsets32).stored_form,
             StoredForm::Fixed(WIDTH_TWELVE)
         );
         // Every conversion's output is fixed-width, and never text.
         assert_eq!(
-            int96.plan(true).values_decode,
+            int96.plan(true, BinaryLayout::Offsets32).values_decode,
             ValuesDecode::Converted(Conversion::Int96ToNanoseconds)
         );
         // Byte arrays as stored are validated as UTF-8 when a read asks.
         for validate_utf8 in [false, true] {
             assert_eq!(
-                ValueForm::AsStored(StoredForm::ByteArray).values_decode(validate_utf8),
-                ValuesDecode::ByteArray { validate_utf8 }
+                ValueForm::AsStored(StoredForm::ByteArray)
+                    .values_decode(validate_utf8, BinaryLayout::Offsets32),
+                ValuesDecode::ByteArray {
+                    validate_utf8,
+                    large_offsets: false,
+                }
+            );
+            assert_eq!(
+                ValueForm::AsStored(StoredForm::ByteArray)
+                    .values_decode(validate_utf8, BinaryLayout::Offsets64),
+                ValuesDecode::ByteArray {
+                    validate_utf8,
+                    large_offsets: true,
+                }
             );
         }
         // A `DECIMAL` converted type, with a precision and without one.
@@ -833,6 +861,7 @@ mod tests {
                 parent_depth: 0,
                 parent_definition_level: 0,
                 child_definition_level: 2,
+                large: false,
             }
         );
         let values = AncestorOutput::offsets(node(5), &mut buffer);
@@ -842,6 +871,7 @@ mod tests {
                 parent_depth: 1,
                 parent_definition_level: 2,
                 child_definition_level: 4,
+                large: false,
             }
         );
         // A field that is not repeated has no depth offsets are indexed by.

@@ -46,7 +46,7 @@ mod repeated;
 mod selection;
 
 pub use chunk::{Chunk, ValuesLayout};
-pub use options::ReadOptions;
+pub use options::{BinaryLayout, ReadOptions};
 pub use output::{
     AncestorOutput, AncestorState, ChunkBytes, ColumnOutput, FilterProgress, OutputBuffer,
     OutputState, Progress, SelectionProgress, Stopped,

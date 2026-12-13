@@ -105,6 +105,7 @@ fn test_offsets(
             parent_depth: parent.depth,
             parent_definition_level: parent.definition_level,
             child_definition_level,
+            large: false,
         },
         state,
     }
@@ -948,7 +949,7 @@ fn append_offsets_dense_and_mixed_split_half_cases() {
         let parent_count = masks.parents.count_ones();
         let child_count = masks.children.count_ones();
         let mut offsets = vec![0xEE_u8; (start_slot as usize + parent_count as usize + 1) * 4];
-        let updated = append_offsets(
+        let updated = append_offsets::<4>(
             &mut offsets,
             AncestorState {
                 slot_count: start_slot,

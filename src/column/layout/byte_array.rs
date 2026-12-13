@@ -88,22 +88,36 @@ pub(in crate::column) fn decode_byte_array_slots(
         slot_count,
         ..
     } = target;
-    debug_assert_eq!(dst_offsets.len(), slot_count as usize * 4);
+    let large_offsets = dst_offsets.len() == slot_count as usize * 8;
+    debug_assert!(large_offsets || dst_offsets.len() == slot_count as usize * 4);
     let value_count = slot_validity.value_count(slot_count);
     if value_count == 0 {
-        fill_offsets(dst_offsets, base_offset);
+        if large_offsets {
+            fill_offsets_64(dst_offsets, base_offset);
+        } else {
+            fill_offsets(dst_offsets, base_offset as u32);
+        }
         return Ok(Step::whole(slot_count, 0, 0));
     }
+    let (offsets_32, step_base_offset) = if large_offsets {
+        (&mut dst_offsets[..slot_count as usize * 4], 0_u32)
+    } else {
+        (&mut *dst_offsets, base_offset as u32)
+    };
     let dense_start = (slot_count - value_count) as usize * 4;
     let dense = decode_dense(ByteArrayOutput {
         values: &mut *dst_values,
-        offsets: &mut dst_offsets[dense_start..],
-        base_offset,
+        offsets: &mut offsets_32[dense_start..],
+        base_offset: step_base_offset,
     })?;
     if validate_utf8 {
         let dense_end = dense_start + dense.count as usize * 4;
         let values = &dst_values[..dense.bytes_written as usize];
-        if !validate_utf8_byte_arrays(values, &dst_offsets[dense_start..dense_end], base_offset) {
+        if !validate_utf8_byte_arrays(
+            values,
+            &offsets_32[dense_start..dense_end],
+            step_base_offset,
+        ) {
             return Err(PageReadError::InvalidUtf8);
         }
     }
@@ -112,15 +126,42 @@ pub(in crate::column) fn decode_byte_array_slots(
         // `value_count == 0` returned early above.
         SlotValidity::AllNull => slot_count,
         SlotValidity::Mixed(window) => {
-            spread_offsets_in_place(dst_offsets, window, dense.count, base_offset)
+            spread_offsets_in_place(offsets_32, window, dense.count, step_base_offset)
         }
     };
+    if large_offsets {
+        widen_offsets_in_place(dst_offsets, slots as usize, base_offset);
+    }
     Ok(Step {
         slots,
         values: dense.count,
         bytes_written: dense.bytes_written as usize,
         output_full: dense.output_full,
     })
+}
+
+/// Fills every 8-byte slot in `dst_offsets` with `offset` as a little-endian `u64`.
+fn fill_offsets_64(dst_offsets: &mut [u8], offset: u64) {
+    let bytes = offset.to_le_bytes();
+    for slot in dst_offsets.as_chunks_mut::<8>().0 {
+        *slot = bytes;
+    }
+}
+
+/// Widens `count` relative 32-bit offsets in `dst_offsets[..count * 4]` in place (back to
+/// front) into absolute 64-bit offsets `base_offset + rel` in `dst_offsets[..count * 8]`.
+fn widen_offsets_in_place(dst_offsets: &mut [u8], count: usize, base_offset: u64) {
+    debug_assert!(count * 8 <= dst_offsets.len());
+    for i in (0..count).rev() {
+        let rel = u32::from_le_bytes([
+            dst_offsets[i * 4],
+            dst_offsets[i * 4 + 1],
+            dst_offsets[i * 4 + 2],
+            dst_offsets[i * 4 + 3],
+        ]);
+        let abs = base_offset + u64::from(rel);
+        dst_offsets[i * 8..i * 8 + 8].copy_from_slice(&abs.to_le_bytes());
+    }
 }
 
 /// Decodes PLAIN `BYTE_ARRAY` values, stored back to back in `src`, into `output`: one

@@ -5,24 +5,44 @@
 
 use crate::primitives::{BITS_AT_WINDOW, Bits, BitsMut, bits_at, compact_bits, copy_bytes_slack};
 
-/// Reads the `index`-th 32-bit little-endian unsigned offset from `offsets`.
+/// Reads the `index`-th little-endian unsigned offset (`4` or `8` bytes) from `offsets`.
 #[inline]
-fn read_offset(offsets: &[u8], index: usize) -> usize {
-    let base = index * 4;
-    let bytes = [
-        offsets[base],
-        offsets[base + 1],
-        offsets[base + 2],
-        offsets[base + 3],
-    ];
-    u32::from_le_bytes(bytes) as usize
+fn read_offset<const OFF_BYTES: usize>(offsets: &[u8], index: usize) -> usize {
+    let base = index * OFF_BYTES;
+    if OFF_BYTES == 4 {
+        let bytes = [
+            offsets[base],
+            offsets[base + 1],
+            offsets[base + 2],
+            offsets[base + 3],
+        ];
+        u32::from_le_bytes(bytes) as usize
+    } else {
+        debug_assert_eq!(OFF_BYTES, 8);
+        let bytes = [
+            offsets[base],
+            offsets[base + 1],
+            offsets[base + 2],
+            offsets[base + 3],
+            offsets[base + 4],
+            offsets[base + 5],
+            offsets[base + 6],
+            offsets[base + 7],
+        ];
+        u64::from_le_bytes(bytes) as usize
+    }
 }
 
-/// Writes `offset` as a 32-bit little-endian integer into slot `index` of `offsets`.
+/// Writes `offset` as a `4`- or `8`-byte little-endian integer into slot `index` of `offsets`.
 #[inline]
-fn write_offset(offsets: &mut [u8], index: usize, offset: u32) {
-    let base = index * 4;
-    offsets[base..base + 4].copy_from_slice(&offset.to_le_bytes());
+fn write_offset<const OFF_BYTES: usize>(offsets: &mut [u8], index: usize, offset: u64) {
+    let base = index * OFF_BYTES;
+    if OFF_BYTES == 4 {
+        offsets[base..base + 4].copy_from_slice(&(offset as u32).to_le_bytes());
+    } else {
+        debug_assert_eq!(OFF_BYTES, 8);
+        offsets[base..base + 8].copy_from_slice(&offset.to_le_bytes());
+    }
 }
 
 /// Compacts up to `window` fixed-width rows of `width` bytes from the front of `src`
@@ -579,7 +599,7 @@ pub(in crate::column) fn compact_validity(
     clippy::too_many_arguments,
     reason = "slice-based compaction kernel mirroring source and destination Arrow buffers"
 )]
-pub(in crate::column) fn compact_byte_array(
+pub(in crate::column) fn compact_byte_array<const OFF_BYTES: usize>(
     src_values: &[u8],
     src_offsets: &[u8],
     mask: &[u8],
@@ -587,17 +607,21 @@ pub(in crate::column) fn compact_byte_array(
     row_count: u32,
     dst_values: &mut [u8],
     dst_offsets: &mut [u8],
-    dst_base_offset: u32,
+    dst_base_offset: u64,
 ) -> Option<(u32, usize)> {
     if row_count == 0 {
         return Some((0, 0));
     }
     let count = row_count as usize;
     let mask_start = mask_offset as usize;
-    assert!((count + 1) * 4 <= src_offsets.len());
+    assert!((count + 1) * OFF_BYTES <= src_offsets.len());
     assert!((u64::from(mask_offset) + u64::from(row_count)).div_ceil(8) <= mask.len() as u64);
 
-    let offset_max = u64::from(i32::MAX.cast_unsigned());
+    let offset_max = if OFF_BYTES == 4 {
+        u64::from(i32::MAX.cast_unsigned())
+    } else {
+        i64::MAX.cast_unsigned()
+    };
     let mut written = 0_usize;
     let mut dst_pos = 0_usize;
     let mut pos = 0_usize;
@@ -612,24 +636,24 @@ pub(in crate::column) fn compact_byte_array(
             continue;
         }
         if word == window_mask {
-            let start = read_offset(src_offsets, pos);
-            let end = read_offset(src_offsets, pos + window);
+            let start = read_offset::<OFF_BYTES>(src_offsets, pos);
+            let end = read_offset::<OFF_BYTES>(src_offsets, pos + window);
             let run_bytes = end.checked_sub(start)?;
             if dst_pos.checked_add(run_bytes)? > dst_values.len()
-                || (written + window) * 4 > dst_offsets.len()
+                || (written + window) * OFF_BYTES > dst_offsets.len()
             {
                 return None;
             }
-            let new_end_offset = u64::from(dst_base_offset) + (dst_pos + run_bytes) as u64;
+            let new_end_offset = dst_base_offset.checked_add((dst_pos + run_bytes) as u64)?;
             if new_end_offset > offset_max {
                 return None;
             }
             dst_values[dst_pos..dst_pos + run_bytes].copy_from_slice(&src_values[start..end]);
-            let base = u64::from(dst_base_offset) + dst_pos as u64;
+            let base = dst_base_offset + dst_pos as u64;
             for i in 0..window {
-                let row_end = read_offset(src_offsets, pos + i + 1);
+                let row_end = read_offset::<OFF_BYTES>(src_offsets, pos + i + 1);
                 let shifted = base + (row_end - start) as u64;
-                write_offset(dst_offsets, written + i, shifted as u32);
+                write_offset::<OFF_BYTES>(dst_offsets, written + i, shifted);
             }
             dst_pos += run_bytes;
             written += window;
@@ -640,14 +664,15 @@ pub(in crate::column) fn compact_byte_array(
             let bit = word.trailing_zeros() as usize;
             word &= word - 1;
             let row = pos + bit;
-            let start = read_offset(src_offsets, row);
-            let end = read_offset(src_offsets, row + 1);
+            let start = read_offset::<OFF_BYTES>(src_offsets, row);
+            let end = read_offset::<OFF_BYTES>(src_offsets, row + 1);
             let len = end.checked_sub(start)?;
-            if dst_pos.checked_add(len)? > dst_values.len() || (written + 1) * 4 > dst_offsets.len()
+            if dst_pos.checked_add(len)? > dst_values.len()
+                || (written + 1) * OFF_BYTES > dst_offsets.len()
             {
                 return None;
             }
-            let new_end_offset = u64::from(dst_base_offset) + (dst_pos + len) as u64;
+            let new_end_offset = dst_base_offset.checked_add((dst_pos + len) as u64)?;
             if new_end_offset > offset_max {
                 return None;
             }
@@ -655,13 +680,55 @@ pub(in crate::column) fn compact_byte_array(
                 copy_bytes_slack(src_values, start, dst_values, dst_pos, len);
             }
             dst_pos += len;
-            write_offset(dst_offsets, written, new_end_offset as u32);
+            write_offset::<OFF_BYTES>(dst_offsets, written, new_end_offset);
             written += 1;
         }
         pos += window;
     }
 
     Some((u32::try_from(written).unwrap_or(u32::MAX), dst_pos))
+}
+
+/// Dispatches [`compact_byte_array`] to 32-bit or 64-bit offsets based on `large_offsets`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "slice-based compaction dispatcher mirroring source and destination Arrow buffers"
+)]
+#[inline]
+pub(in crate::column) fn compact_byte_array_bytes(
+    src_values: &[u8],
+    src_offsets: &[u8],
+    mask: &[u8],
+    mask_offset: u32,
+    row_count: u32,
+    dst_values: &mut [u8],
+    dst_offsets: &mut [u8],
+    dst_base_offset: u64,
+    large_offsets: bool,
+) -> Option<(u32, usize)> {
+    if large_offsets {
+        compact_byte_array::<8>(
+            src_values,
+            src_offsets,
+            mask,
+            mask_offset,
+            row_count,
+            dst_values,
+            dst_offsets,
+            dst_base_offset,
+        )
+    } else {
+        compact_byte_array::<4>(
+            src_values,
+            src_offsets,
+            mask,
+            mask_offset,
+            row_count,
+            dst_values,
+            dst_offsets,
+            dst_base_offset,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -836,7 +903,7 @@ mod tests {
             let exp_rows = u32::try_from(exp_offsets.len() / 4).unwrap();
             let mut dst_values = vec![0_u8; exp_values.len()];
             let mut dst_offsets = vec![0_u8; exp_offsets.len()];
-            let (rows, bytes) = compact_byte_array(
+            let (rows, bytes) = compact_byte_array::<4>(
                 &src_values,
                 &src_offsets,
                 &mask,
@@ -844,7 +911,7 @@ mod tests {
                 70,
                 &mut dst_values,
                 &mut dst_offsets,
-                base_offset,
+                u64::from(base_offset),
             )
             .unwrap();
             assert_eq!(rows, exp_rows);
@@ -857,7 +924,7 @@ mod tests {
                 let mut short_values = vec![0_u8; exp_values.len() - 1];
                 let mut dst_offsets2 = vec![0_u8; exp_offsets.len()];
                 assert_eq!(
-                    compact_byte_array(
+                    compact_byte_array::<4>(
                         &src_values,
                         &src_offsets,
                         &mask,
@@ -865,7 +932,7 @@ mod tests {
                         70,
                         &mut short_values,
                         &mut dst_offsets2,
-                        base_offset,
+                        u64::from(base_offset),
                     ),
                     None
                 );

@@ -81,7 +81,7 @@ impl PlainCursor {
                 // A bitmap is handed whole to every step, so a step moves no values start.
                 Ok(Step::whole(slot_count, value_count, 0))
             }
-            ValuesDecode::ByteArray { validate_utf8 } => {
+            ValuesDecode::ByteArray { validate_utf8, .. } => {
                 decode_byte_array_slots(slot_validity, target, validate_utf8, |output| {
                     decode_plain_dense_byte_arrays(cursor, values, output, page)
                 })

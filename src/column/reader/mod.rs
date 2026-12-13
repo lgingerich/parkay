@@ -140,7 +140,9 @@ const fn staged_block_rows(layout: ValuesLayout) -> u32 {
                 COMPACT_BLOCK_ROWS
             }
         }
-        ValuesLayout::Bitmap | ValuesLayout::Variable => COMPACT_BLOCK_ROWS,
+        ValuesLayout::Bitmap | ValuesLayout::Variable | ValuesLayout::LargeVariable => {
+            COMPACT_BLOCK_ROWS
+        }
     }
 }
 
@@ -300,10 +302,19 @@ impl ReaderStorage {
         let block_rows = budget.rows;
         let mut buffers = self.page.buffers(codecs);
         let compact = &mut self.compact_scratch;
-        let (values_len, offsets_len) = match plan.values_layout() {
-            ValuesLayout::Fixed { value_size } => (block_rows as usize * value_size as usize, 0),
-            ValuesLayout::Bitmap => ((block_rows as usize).div_ceil(8), 0),
-            ValuesLayout::Variable => (budget.variable_values_room, (block_rows as usize + 1) * 4),
+        let (values_len, offsets_len, off_bytes) = match plan.values_layout() {
+            ValuesLayout::Fixed { value_size } => (block_rows as usize * value_size as usize, 0, 0),
+            ValuesLayout::Bitmap => ((block_rows as usize).div_ceil(8), 0, 0),
+            ValuesLayout::Variable => (
+                budget.variable_values_room,
+                (block_rows as usize + 1) * 4,
+                4,
+            ),
+            ValuesLayout::LargeVariable => (
+                budget.variable_values_room,
+                (block_rows as usize + 1) * 8,
+                8,
+            ),
         };
         if compact.values.len() < values_len {
             compact.values.resize(values_len, 0);
@@ -312,8 +323,8 @@ impl ReaderStorage {
             compact.offsets.resize(offsets_len, 0);
         }
         let offsets = if offsets_len > 0 {
-            compact.offsets[..4].copy_from_slice(&0_i32.to_le_bytes());
-            &mut compact.offsets[4..offsets_len]
+            compact.offsets[..off_bytes].fill(0);
+            &mut compact.offsets[off_bytes..offsets_len]
         } else {
             &mut [][..]
         };
@@ -400,7 +411,7 @@ impl ColumnReader {
             chunk_end: range.end,
             chunk_value_count: value_count,
             remaining_entries: RemainingEntries::Exact(value_count),
-            chunk: chunk.plan(options.validate_utf8()),
+            chunk: chunk.plan(options.validate_utf8(), options.binary_layout()),
             dictionary_codes: options.dictionary_codes() && chunk.is_dictionary_encoded(),
             seen_data_page: false,
             row_state: RowState::Closed,
@@ -1557,6 +1568,7 @@ mod tests {
         let mut reader = reader_for_raw_chunk(chunk.len(), 1, None);
         reader.set_values_decode(ValuesDecode::ByteArray {
             validate_utf8: false,
+            large_offsets: false,
         });
         let mut codecs = Codecs::new();
         let mut values = [0_u8; 16];

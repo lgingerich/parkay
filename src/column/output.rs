@@ -48,7 +48,8 @@ pub(super) enum AncestorKind {
         /// (`node.definition_level_max()`).
         threshold: u8,
     },
-    /// The 32-bit offsets of a repeated field at `parent_depth + 1` (`depth >= 1`).
+    /// The 32-bit (`large = false`) or 64-bit (`large = true`) offsets of a repeated field
+    /// at `parent_depth + 1` (`depth >= 1`).
     Offsets {
         /// Depth of the parent slots this buffer is indexed by (`child_depth - 1`).
         parent_depth: u8,
@@ -58,6 +59,9 @@ pub(super) enum AncestorKind {
         /// `D_{parent_depth + 1}`: the definition level at which an entry opens a child
         /// slot (`node.definition_level_max()`).
         child_definition_level: u8,
+        /// `false` for 32-bit `i32` offsets (Arrow `List`), `true` for 64-bit `i64`
+        /// offsets (Arrow `LargeList`).
+        large: bool,
     },
     /// Constructed by [`AncestorOutput::offsets`] for a node that is not repeated;
     /// rejected by `BatchTarget::reserve` with `ReadError::InvalidAncestor`.
@@ -143,10 +147,21 @@ impl<'a> AncestorOutput<'a> {
         }
     }
 
-    /// The offsets of the repeated field `node`, which may be the leaf itself, written
-    /// into `offsets`.
+    /// The 32-bit offsets (Arrow `List`) of the repeated field `node`, which may be the
+    /// leaf itself, written into `offsets`.
     #[must_use]
     pub fn offsets(node: Node<'_>, offsets: &'a mut [u8]) -> Self {
+        Self::offsets_with_width(node, offsets, false)
+    }
+
+    /// The 64-bit offsets (Arrow `LargeList`) of the repeated field `node`, which may be
+    /// the leaf itself, written into `offsets`.
+    #[must_use]
+    pub fn large_offsets(node: Node<'_>, offsets: &'a mut [u8]) -> Self {
+        Self::offsets_with_width(node, offsets, true)
+    }
+
+    fn offsets_with_width(node: Node<'_>, offsets: &'a mut [u8], large: bool) -> Self {
         let kind = if node.repetition() == Some(Repetition::Repeated)
             && let Some(parent_depth) = node.repetition_level_max().checked_sub(1)
         {
@@ -155,6 +170,7 @@ impl<'a> AncestorOutput<'a> {
                 // The slots of the depth above: those of the repeated field above this one.
                 parent_definition_level: node.parent().map_or(0, repeated_definition_level),
                 child_definition_level: node.definition_level_max(),
+                large,
             }
         } else {
             AncestorKind::InvalidOffsets {

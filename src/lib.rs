@@ -67,6 +67,7 @@ const _: () = {
     movable_and_shareable::<metadata::SortingColumn>();
     movable_and_shareable::<metadata::SizeStatistics>();
     movable_and_shareable::<column::Chunk>();
+    movable_and_shareable::<column::BinaryLayout>();
     movable_and_shareable::<column::ReadOptions>();
     movable_and_shareable::<column::ColumnReader>();
     movable_and_shareable::<column::Codecs>();

@@ -14,6 +14,7 @@ mod errors;
 mod filter;
 mod fixed_len_byte_array;
 mod int96;
+mod large_offsets;
 mod lists;
 mod matrix;
 mod narrow_int;
