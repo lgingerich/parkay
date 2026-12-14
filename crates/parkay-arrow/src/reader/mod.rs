@@ -3,7 +3,7 @@
 
 mod filter;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
@@ -20,9 +20,10 @@ use parkay::metadata::{
 };
 use parkay::pruning::OffsetIndex;
 
-use self::filter::{ActiveFilter, RowGroupFilterOutcome, check_page_index_limit};
+use self::filter::{
+    ActiveFilter, RowGroupFilterOutcome, RowGroupFilterPlan, check_page_index_limit,
+};
 use crate::ArrowError;
-use crate::array::eval::supports_arrow_eval;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
 use crate::filter::{CompiledFilter, RowFilter};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
@@ -357,17 +358,14 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             }
             None => (0..rg_count).collect(),
         };
-        let deferred_columns: HashSet<u32> = self
-            .plan
-            .leaves()
-            .iter()
-            .filter(|leaf| {
-                self.parquet_schema
-                    .column(leaf.column_index)
-                    .is_some_and(|node| supports_arrow_eval(leaf, node))
-            })
-            .map(|leaf| leaf.column_index)
-            .collect();
+        let filter = self.filter.map(|compiled| {
+            ActiveFilter::new(
+                compiled,
+                &self.plan,
+                &self.parquet_schema,
+                self.verify_checksums,
+            )
+        });
         Ok(ParquetRecordBatchReader {
             reader: self.reader,
             metadata: self.metadata,
@@ -377,10 +375,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             batch_size: self.batch_size.max(1),
             row_groups,
             next_rg_pos: 0,
-            filter: self
-                .filter
-                .map(|compiled| ActiveFilter::new(compiled, self.verify_checksums)),
-            deferred_columns,
+            filter,
             active: None,
         })
     }
@@ -403,7 +398,6 @@ pub struct ParquetRecordBatchReader<R> {
     row_groups: Vec<u32>,
     next_rg_pos: usize,
     filter: Option<ActiveFilter>,
-    deferred_columns: HashSet<u32>,
     active: Option<ActiveRowGroup>,
 }
 
@@ -432,36 +426,25 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
             };
             self.next_rg_pos += 1;
 
-            let (selection, mut prefetched_chunks, mut offset_indexes, deferred_filters) =
-                if let Some(ref mut filter) = self.filter {
-                    match filter.evaluate(
-                        &self.reader,
-                        &self.metadata,
-                        &self.parquet_schema,
-                        rg_idx,
-                        &self.limits,
-                        &self.deferred_columns,
-                    )? {
-                        RowGroupFilterOutcome::Skip => continue,
-                        RowGroupFilterOutcome::AllRows {
-                            prefetched_chunks,
-                            deferred_filters,
-                        } => (None, prefetched_chunks, HashMap::new(), deferred_filters),
-                        RowGroupFilterOutcome::Selected {
-                            bitmask,
-                            prefetched_chunks,
-                            offset_indexes,
-                            deferred_filters,
-                        } => (
-                            Some(bitmask),
-                            prefetched_chunks,
-                            offset_indexes,
-                            deferred_filters,
-                        ),
-                    }
-                } else {
-                    (None, HashMap::new(), HashMap::new(), Vec::new())
-                };
+            let RowGroupFilterPlan {
+                selection,
+                mut prefetched_chunks,
+                mut offset_indexes,
+                deferred_filters,
+            } = if let Some(ref mut filter) = self.filter {
+                match filter.evaluate(
+                    &self.reader,
+                    &self.metadata,
+                    &self.parquet_schema,
+                    rg_idx,
+                    &self.limits,
+                )? {
+                    RowGroupFilterOutcome::Skip => continue,
+                    RowGroupFilterOutcome::Decode(plan) => plan,
+                }
+            } else {
+                RowGroupFilterPlan::default()
+            };
 
             let mut decoder = RowGroupDecoder::try_new(
                 Arc::clone(&self.plan),

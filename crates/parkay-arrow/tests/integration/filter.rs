@@ -615,3 +615,214 @@ fn hybrid_projected_and_non_projected_filters_with_empty_windows_and_dict() {
         assert_eq!(got, expected, "preserve_dict={preserve_dict}");
     }
 }
+
+#[test]
+fn deferred_narrow_integers_do_not_truncate_literals() {
+    use arrow_array::{Int8Array, Int16Array, UInt8Array, UInt16Array};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("i8_col", DataType::Int8, false),
+        Field::new("u8_col", DataType::UInt8, false),
+        Field::new("i16_col", DataType::Int16, false),
+        Field::new("u16_col", DataType::UInt16, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int8Array::from(vec![-100, 0, 100])),
+            Arc::new(UInt8Array::from(vec![0, 128, 255])),
+            Arc::new(Int16Array::from(vec![-1000, 0, 1000])),
+            Arc::new(UInt16Array::from(vec![0, 30_000, 65_535])),
+        ],
+    )
+    .unwrap();
+    // Disable statistics so Stage 1 cannot prune and Stage 4b evaluates every predicate.
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    let bytes = write_batches(&[batch], props);
+
+    let run = |filter: RowFilter| -> usize {
+        ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+            .unwrap()
+            .with_filter(&filter)
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<Result<Vec<RecordBatch>, _>>()
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum()
+    };
+
+    // 256 as i8 == 0: must NOT match row 0!
+    assert_eq!(
+        run(RowFilter::single(ColumnFilter::eq("i8_col", 256_i32))),
+        0
+    );
+    // 200 as i8 == -56: must match all 3 rows, not only -100!
+    assert_eq!(
+        run(RowFilter::single(ColumnFilter::lt("i8_col", 200_i32))),
+        3
+    );
+    // u32::MAX (-1_i32) as u8 == 255: must match all 3 rows including 255!
+    assert_eq!(
+        run(RowFilter::single(ColumnFilter::lt("u8_col", -1_i32))),
+        3
+    );
+    // 65_536 as i16 == 0: must NOT match row 0!
+    assert_eq!(
+        run(RowFilter::single(ColumnFilter::eq("i16_col", 65_536_i32))),
+        0
+    );
+    // 70_000 as u16 == 4464: must match all 3 rows!
+    assert_eq!(
+        run(RowFilter::single(ColumnFilter::lt("u16_col", 70_000_i32))),
+        3
+    );
+}
+
+#[test]
+fn deferred_empty_leading_windows_skip_repeated_v1_dict_payload() {
+    use arrow_array::builder::{ListBuilder, StringBuilder};
+    use parquet::file::properties::WriterVersion;
+
+    let item_field = Arc::new(Field::new("item", DataType::Utf8, true));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("tags", DataType::List(Arc::clone(&item_field)), true),
+    ]));
+    let n = 300_usize;
+    let ids = Int32Array::from_iter_values((0..n).map(|i| {
+        if i < 200 {
+            i32::try_from(i).unwrap()
+        } else {
+            1_000 + i32::try_from(i).unwrap()
+        }
+    }));
+    let dict_vals = ["alpha", "beta", "gamma"];
+    let mut list_builder = ListBuilder::new(StringBuilder::new()).with_field(item_field);
+    for i in 0..n {
+        list_builder.values().append_value(dict_vals[i % 3]);
+        list_builder.values().append_value(dict_vals[(i + 1) % 3]);
+        list_builder.append(true);
+    }
+    let tags = list_builder.finish();
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(tags)]).unwrap();
+
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_1_0)
+        .set_dictionary_enabled(true)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_data_page_row_count_limit(100)
+        .build();
+    let bytes = write_batches(&[batch], props);
+
+    let filter = RowFilter::single(ColumnFilter::gt_eq("id", 1_000_i32));
+    let opts = parkay_arrow::ArrowSchemaOptions::new()
+        .with_dictionary_policy(parkay_arrow::DictionaryPolicy::Preserve);
+    let batches: Vec<RecordBatch> =
+        ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, parkay::Limits::new(), opts)
+            .unwrap()
+            .with_filter(&filter)
+            .unwrap()
+            .with_batch_size(64)
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 100);
+}
+
+#[test]
+fn deferred_rejects_mismatched_physical_and_fixed_width_literals() {
+    use arrow_array::FixedSizeBinaryArray;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, false),
+        Field::new("flba", DataType::FixedSizeBinary(4), false),
+        Field::new("i64_col", DataType::Int64, false),
+    ]));
+    let flba = FixedSizeBinaryArray::try_from_iter(
+        [b"aaaa".as_slice(), b"bbbb".as_slice(), b"cccc".as_slice()].into_iter(),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec!["aaaa", "bbbb", "cccc"])),
+            Arc::new(flba),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    let bytes = write_batches(&[batch], props);
+
+    let eval_err = |filter: RowFilter| {
+        ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+            .unwrap()
+            .with_filter(&filter)
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<Result<Vec<RecordBatch>, _>>()
+            .unwrap_err()
+    };
+
+    // FixedLenByteArray literal on ByteArray column -> error.
+    assert!(
+        eval_err(RowFilter::single(ColumnFilter::new(
+            "s",
+            FilterPredicate::Eq(FilterValue::FixedLenByteArray(b"bbbb".to_vec())),
+        )))
+        .to_string()
+        .contains("filter literal")
+    );
+    // ByteArray literal on FixedSizeBinary(4) column -> error.
+    assert!(
+        eval_err(RowFilter::single(ColumnFilter::new(
+            "flba",
+            FilterPredicate::Eq(FilterValue::ByteArray(b"bbbb".to_vec())),
+        )))
+        .to_string()
+        .contains("filter literal")
+    );
+    // Wrong-length FixedLenByteArray literal on FixedSizeBinary(4) -> error.
+    assert!(
+        eval_err(RowFilter::single(ColumnFilter::new(
+            "flba",
+            FilterPredicate::Eq(FilterValue::FixedLenByteArray(b"bb".to_vec())),
+        )))
+        .to_string()
+        .contains("filter literal")
+    );
+    // Int32 literal on Int64 column -> error.
+    assert!(
+        eval_err(RowFilter::single(ColumnFilter::new(
+            "i64_col",
+            FilterPredicate::Eq(FilterValue::Int32(20)),
+        )))
+        .to_string()
+        .contains("filter literal")
+    );
+    // Valid FixedLenByteArray(4) literal succeeds and matches exact row.
+    let ok_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_filter(&RowFilter::single(ColumnFilter::new(
+            "flba",
+            FilterPredicate::Eq(FilterValue::FixedLenByteArray(b"bbbb".to_vec())),
+        )))
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let ok_rows: usize = ok_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(ok_rows, 1);
+}

@@ -32,23 +32,36 @@ pub(crate) fn supports_arrow_eval(leaf: &LeafPlan, node: Node<'_>) -> bool {
     let Some(phys) = node.physical_type() else {
         return false;
     };
-    let is_decimal = matches!(node.logical_type(), Some(LogicalType::Decimal { .. }));
+    let is_special_flba = matches!(
+        node.logical_type(),
+        Some(LogicalType::Decimal { .. } | LogicalType::Float16)
+    );
+    let is_unsigned_parquet = matches!(
+        node.logical_type(),
+        Some(LogicalType::Integer { signed: false, .. })
+    );
     match (phys, leaf.value_type(), leaf.conversion) {
         (PhysicalType::Boolean, DataType::Boolean, LeafConversion::Identity)
         | (
             PhysicalType::Int32,
-            DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::Date32
-            | DataType::Time32(_)
-            | DataType::Decimal32(_, _),
+            DataType::Int8 | DataType::Int16 | DataType::Int32,
             LeafConversion::Identity
             | LeafConversion::Int32ToNarrow1
             | LeafConversion::Int32ToNarrow2,
+        )
+        | (PhysicalType::Int64, DataType::Int64, LeafConversion::Identity) => !is_unsigned_parquet,
+        (
+            PhysicalType::Int32,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32,
+            LeafConversion::Identity
+            | LeafConversion::Int32ToNarrow1
+            | LeafConversion::Int32ToNarrow2,
+        )
+        | (PhysicalType::Int64, DataType::UInt64, LeafConversion::Identity) => is_unsigned_parquet,
+        (
+            PhysicalType::Int32,
+            DataType::Date32 | DataType::Time32(_) | DataType::Decimal32(_, _),
+            LeafConversion::Identity,
         )
         | (
             PhysicalType::Int32,
@@ -57,9 +70,7 @@ pub(crate) fn supports_arrow_eval(leaf: &LeafPlan, node: Node<'_>) -> bool {
         )
         | (
             PhysicalType::Int64,
-            DataType::Int64
-            | DataType::UInt64
-            | DataType::Date64
+            DataType::Date64
             | DataType::Time64(_)
             | DataType::Timestamp(_, _)
             | DataType::Duration(_)
@@ -83,7 +94,7 @@ pub(crate) fn supports_arrow_eval(leaf: &LeafPlan, node: Node<'_>) -> bool {
             PhysicalType::FixedLenByteArray,
             DataType::FixedSizeBinary(_),
             LeafConversion::Identity,
-        ) => !is_decimal,
+        ) => !is_special_flba,
         _ => false,
     }
 }
@@ -95,6 +106,7 @@ pub(crate) fn supports_arrow_eval(leaf: &LeafPlan, node: Node<'_>) -> bool {
 /// unique values and looks up each row's key in O(1).
 pub(crate) fn eval_predicates_on_array(
     array: &dyn Array,
+    conversion: LeafConversion,
     predicates: &[FilterPredicate],
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
@@ -105,21 +117,21 @@ pub(crate) fn eval_predicates_on_array(
     }
     if let DataType::Dictionary(key_type, _) = array.data_type() {
         match key_type.as_ref() {
-            DataType::Int8 => eval_dict::<Int8Type>(array, predicates, out),
-            DataType::Int16 => eval_dict::<Int16Type>(array, predicates, out),
-            DataType::Int32 => eval_dict::<Int32Type>(array, predicates, out),
-            DataType::Int64 => eval_dict::<Int64Type>(array, predicates, out),
-            DataType::UInt8 => eval_dict::<UInt8Type>(array, predicates, out),
-            DataType::UInt16 => eval_dict::<UInt16Type>(array, predicates, out),
-            DataType::UInt32 => eval_dict::<UInt32Type>(array, predicates, out),
-            DataType::UInt64 => eval_dict::<UInt64Type>(array, predicates, out),
+            DataType::Int8 => eval_dict::<Int8Type>(array, conversion, predicates, out),
+            DataType::Int16 => eval_dict::<Int16Type>(array, conversion, predicates, out),
+            DataType::Int32 => eval_dict::<Int32Type>(array, conversion, predicates, out),
+            DataType::Int64 => eval_dict::<Int64Type>(array, conversion, predicates, out),
+            DataType::UInt8 => eval_dict::<UInt8Type>(array, conversion, predicates, out),
+            DataType::UInt16 => eval_dict::<UInt16Type>(array, conversion, predicates, out),
+            DataType::UInt32 => eval_dict::<UInt32Type>(array, conversion, predicates, out),
+            DataType::UInt64 => eval_dict::<UInt64Type>(array, conversion, predicates, out),
             other => Err(ArrowError::InvalidFilter {
                 reason: format!("unsupported dictionary key type {other} in batch filter"),
             }),
         }
     } else {
         for pred in predicates {
-            eval_one_flat(array, pred, out)?;
+            eval_one_flat(array, conversion, pred, out)?;
         }
         Ok(())
     }
@@ -127,6 +139,7 @@ pub(crate) fn eval_predicates_on_array(
 
 fn eval_dict<K: ArrowDictionaryKeyType>(
     array: &dyn Array,
+    conversion: LeafConversion,
     predicates: &[FilterPredicate],
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
@@ -145,7 +158,7 @@ fn eval_dict<K: ArrowDictionaryKeyType>(
             FilterPredicate::IsNotNull => need_non_null = true,
             value_pred => {
                 need_non_null = true;
-                eval_one_flat(values.as_ref(), value_pred, &mut dict_matches)?;
+                eval_one_flat(values.as_ref(), conversion, value_pred, &mut dict_matches)?;
             }
         }
     }
@@ -183,6 +196,7 @@ fn eval_dict<K: ArrowDictionaryKeyType>(
 )]
 fn eval_one_flat(
     array: &dyn Array,
+    conversion: LeafConversion,
     pred: &FilterPredicate,
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
@@ -214,8 +228,10 @@ fn eval_one_flat(
 
     match array.data_type() {
         DataType::Boolean => eval_bool(array, pred, out),
-        DataType::Int8 => eval_prim::<Int8Type, _>(array, pred, out, parse_i8),
-        DataType::Int16 => eval_prim::<Int16Type, _>(array, pred, out, parse_i16),
+        DataType::Int8 => eval_prim_as::<Int8Type, i32, _>(array, pred, out, i32::from, parse_i32),
+        DataType::Int16 => {
+            eval_prim_as::<Int16Type, i32, _>(array, pred, out, i32::from, parse_i32)
+        }
         DataType::Int32 => eval_prim::<Int32Type, _>(array, pred, out, parse_i32),
         DataType::Date32 => eval_prim::<Date32Type, _>(array, pred, out, parse_i32),
         DataType::Time32(TimeUnit::Second) => {
@@ -225,8 +241,12 @@ fn eval_one_flat(
             eval_prim::<Time32MillisecondType, _>(array, pred, out, parse_i32)
         }
         DataType::Decimal32(_, _) => eval_prim::<Decimal32Type, _>(array, pred, out, parse_i32),
-        DataType::UInt8 => eval_prim::<UInt8Type, _>(array, pred, out, parse_u8),
-        DataType::UInt16 => eval_prim::<UInt16Type, _>(array, pred, out, parse_u16),
+        DataType::UInt8 => {
+            eval_prim_as::<UInt8Type, u32, _>(array, pred, out, u32::from, parse_u32)
+        }
+        DataType::UInt16 => {
+            eval_prim_as::<UInt16Type, u32, _>(array, pred, out, u32::from, parse_u32)
+        }
         DataType::UInt32 => eval_prim::<UInt32Type, _>(array, pred, out, parse_u32),
         DataType::Int64 => eval_prim::<Int64Type, _>(array, pred, out, parse_i64),
         DataType::Date64 => eval_prim::<Date64Type, _>(array, pred, out, parse_i64),
@@ -260,44 +280,71 @@ fn eval_one_flat(
         DataType::Duration(TimeUnit::Nanosecond) => {
             eval_prim::<DurationNanosecondType, _>(array, pred, out, parse_i64)
         }
-        DataType::Decimal64(_, _) => eval_prim::<Decimal64Type, _>(array, pred, out, parse_i64),
+        DataType::Decimal64(_, _) => {
+            if matches!(conversion, LeafConversion::Int32ToDecimal64) {
+                eval_prim::<Decimal64Type, _>(array, pred, out, parse_i32_as_i64)
+            } else {
+                eval_prim::<Decimal64Type, _>(array, pred, out, parse_i64)
+            }
+        }
         DataType::UInt64 => eval_prim::<UInt64Type, _>(array, pred, out, parse_u64),
-        DataType::Decimal128(_, _) => eval_prim::<Decimal128Type, _>(array, pred, out, parse_i128),
+        DataType::Decimal128(_, _) => {
+            if matches!(conversion, LeafConversion::Int32ToDecimal128) {
+                eval_prim::<Decimal128Type, _>(array, pred, out, parse_i32_as_i128)
+            } else {
+                eval_prim::<Decimal128Type, _>(array, pred, out, parse_i64_as_i128)
+            }
+        }
         DataType::Float32 => eval_float::<Float32Type, _>(array, pred, out, parse_f32),
         DataType::Float64 => eval_float::<Float64Type, _>(array, pred, out, parse_f64),
-        DataType::Utf8 => eval_bytes(array, pred, out, |a, i| {
-            a.as_any()
-                .downcast_ref::<StringArray>()
-                .map(|s| s.value(i).as_bytes())
-        }),
-        DataType::LargeUtf8 => eval_bytes(array, pred, out, |a, i| {
-            a.as_any()
-                .downcast_ref::<LargeStringArray>()
-                .map(|s| s.value(i).as_bytes())
-        }),
-        DataType::Utf8View => eval_bytes(array, pred, out, |a, i| {
-            a.as_any()
-                .downcast_ref::<StringViewArray>()
-                .map(|s| s.value(i).as_bytes())
-        }),
-        DataType::Binary => eval_bytes(array, pred, out, |a, i| {
-            a.as_any().downcast_ref::<BinaryArray>().map(|s| s.value(i))
-        }),
-        DataType::LargeBinary => eval_bytes(array, pred, out, |a, i| {
-            a.as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .map(|s| s.value(i))
-        }),
-        DataType::BinaryView => eval_bytes(array, pred, out, |a, i| {
-            a.as_any()
-                .downcast_ref::<BinaryViewArray>()
-                .map(|s| s.value(i))
-        }),
-        DataType::FixedSizeBinary(_) => eval_bytes(array, pred, out, |a, i| {
-            a.as_any()
-                .downcast_ref::<FixedSizeBinaryArray>()
-                .map(|s| s.value(i))
-        }),
+        DataType::Utf8 => eval_bytes_array::<StringArray>(
+            array,
+            pred,
+            out,
+            |s, i| s.value(i).as_bytes(),
+            parse_byte_array,
+        ),
+        DataType::LargeUtf8 => eval_bytes_array::<LargeStringArray>(
+            array,
+            pred,
+            out,
+            |s, i| s.value(i).as_bytes(),
+            parse_byte_array,
+        ),
+        DataType::Utf8View => eval_bytes_array::<StringViewArray>(
+            array,
+            pred,
+            out,
+            |s, i| s.value(i).as_bytes(),
+            parse_byte_array,
+        ),
+        DataType::Binary => {
+            eval_bytes_array::<BinaryArray>(array, pred, out, BinaryArray::value, parse_byte_array)
+        }
+        DataType::LargeBinary => eval_bytes_array::<LargeBinaryArray>(
+            array,
+            pred,
+            out,
+            LargeBinaryArray::value,
+            parse_byte_array,
+        ),
+        DataType::BinaryView => eval_bytes_array::<BinaryViewArray>(
+            array,
+            pred,
+            out,
+            BinaryViewArray::value,
+            parse_byte_array,
+        ),
+        DataType::FixedSizeBinary(width) => {
+            let expected_len = usize::try_from(*width).unwrap_or(0);
+            eval_bytes_array::<FixedSizeBinaryArray>(
+                array,
+                pred,
+                out,
+                FixedSizeBinaryArray::value,
+                |v| parse_fixed_bytes(v, expected_len),
+            )
+        }
         other => Err(ArrowError::InvalidFilter {
             reason: format!("unsupported Arrow type {other} for batch-synchronous filter"),
         }),
@@ -343,6 +390,21 @@ where
     T::Native: Ord + Copy,
     F: Fn(&FilterValue) -> Result<T::Native, ArrowError>,
 {
+    eval_prim_as::<T, T::Native, _>(array, pred, out, |v| v, parse)
+}
+
+fn eval_prim_as<T, W, F>(
+    array: &dyn Array,
+    pred: &FilterPredicate,
+    out: &mut [bool],
+    widen: impl Fn(T::Native) -> W,
+    parse: F,
+) -> Result<(), ArrowError>
+where
+    T: ArrowPrimitiveType,
+    W: Ord + Copy,
+    F: Fn(&FilterValue) -> Result<W, ArrowError>,
+{
     let Some(arr) = array.as_any().downcast_ref::<PrimitiveArray<T>>() else {
         return Err(ArrowError::InvalidFilter {
             reason: format!("unexpected primitive array type {}", array.data_type()),
@@ -354,7 +416,30 @@ where
         arr.len(),
         has_nulls,
         |i| arr.is_null(i),
-        |i| vals[i],
+        |i| widen(vals[i]),
+        pred,
+        parse,
+        out,
+    )
+}
+
+fn eval_bytes_array<'a, A: Array + 'static>(
+    array: &'a dyn Array,
+    pred: &'a FilterPredicate,
+    out: &mut [bool],
+    get: impl Fn(&'a A, usize) -> &'a [u8],
+    parse: impl Fn(&'a FilterValue) -> Result<&'a [u8], ArrowError>,
+) -> Result<(), ArrowError> {
+    let Some(arr) = array.as_any().downcast_ref::<A>() else {
+        return Err(ArrowError::InvalidFilter {
+            reason: format!("unexpected byte array type {}", array.data_type()),
+        });
+    };
+    eval_ord_loop(
+        arr.len(),
+        arr.null_count() > 0,
+        |i| arr.is_null(i),
+        |i| get(arr, i),
         pred,
         parse,
         out,
@@ -382,18 +467,18 @@ fn apply_mask(
     }
 }
 
-fn eval_ord_loop<V, F>(
+fn eval_ord_loop<'p, V, F>(
     len: usize,
     has_nulls: bool,
     is_null: impl Fn(usize) -> bool,
     get: impl Fn(usize) -> V,
-    pred: &FilterPredicate,
+    pred: &'p FilterPredicate,
     parse: F,
     out: &mut [bool],
 ) -> Result<(), ArrowError>
 where
     V: Ord + Copy,
-    F: Fn(&FilterValue) -> Result<V, ArrowError>,
+    F: Fn(&'p FilterValue) -> Result<V, ArrowError>,
 {
     match pred {
         FilterPredicate::Eq(v) => {
@@ -526,133 +611,29 @@ where
     Ok(())
 }
 
-fn parse_bytes(v: &FilterValue) -> Result<&[u8], ArrowError> {
+fn parse_byte_array(v: &FilterValue) -> Result<&[u8], ArrowError> {
     match v {
-        FilterValue::ByteArray(b) | FilterValue::FixedLenByteArray(b) => Ok(b.as_slice()),
+        FilterValue::ByteArray(b) => Ok(b.as_slice()),
         other => Err(type_mismatch("ByteArray", other)),
     }
 }
 
-fn eval_bytes<'a>(
-    array: &'a dyn Array,
-    pred: &FilterPredicate,
-    out: &mut [bool],
-    get: impl Fn(&'a dyn Array, usize) -> Option<&'a [u8]>,
-) -> Result<(), ArrowError> {
-    let parse_b = parse_bytes;
-    let len = array.len();
-    let has_nulls = array.null_count() > 0;
-    let is_null = |i| array.is_null(i);
-    match pred {
-        FilterPredicate::Eq(v) => {
-            let t = parse_b(v)?;
-            apply_mask(len, has_nulls, is_null, |i| get(array, i) == Some(t), out);
-        }
-        FilterPredicate::NotEq(v) => {
-            let t = parse_b(v)?;
-            apply_mask(
-                len,
-                has_nulls,
-                is_null,
-                |i| get(array, i).is_some_and(|x| x != t),
-                out,
-            );
-        }
-        FilterPredicate::Lt(v) => {
-            let t = parse_b(v)?;
-            apply_mask(
-                len,
-                has_nulls,
-                is_null,
-                |i| get(array, i).is_some_and(|x| x < t),
-                out,
-            );
-        }
-        FilterPredicate::LtEq(v) => {
-            let t = parse_b(v)?;
-            apply_mask(
-                len,
-                has_nulls,
-                is_null,
-                |i| get(array, i).is_some_and(|x| x <= t),
-                out,
-            );
-        }
-        FilterPredicate::Gt(v) => {
-            let t = parse_b(v)?;
-            apply_mask(
-                len,
-                has_nulls,
-                is_null,
-                |i| get(array, i).is_some_and(|x| x > t),
-                out,
-            );
-        }
-        FilterPredicate::GtEq(v) => {
-            let t = parse_b(v)?;
-            apply_mask(
-                len,
-                has_nulls,
-                is_null,
-                |i| get(array, i).is_some_and(|x| x >= t),
-                out,
-            );
-        }
-        FilterPredicate::Between { low, high } => {
-            let lo = parse_b(low)?;
-            let hi = parse_b(high)?;
-            apply_mask(
-                len,
-                has_nulls,
-                is_null,
-                |i| get(array, i).is_some_and(|x| x >= lo && x <= hi),
-                out,
-            );
-        }
-        FilterPredicate::In(list) => {
-            let mut set: Vec<&[u8]> = list.iter().map(parse_b).collect::<Result<_, _>>()?;
-            if set.len() <= 8 {
-                apply_mask(
-                    len,
-                    has_nulls,
-                    is_null,
-                    |i| get(array, i).is_some_and(|x| set.contains(&x)),
-                    out,
-                );
-            } else {
-                set.sort_unstable();
-                set.dedup();
-                apply_mask(
-                    len,
-                    has_nulls,
-                    is_null,
-                    |i| get(array, i).is_some_and(|x| set.binary_search(&x).is_ok()),
-                    out,
-                );
-            }
-        }
-        FilterPredicate::IsNull | FilterPredicate::IsNotNull => {}
+fn parse_fixed_bytes(v: &FilterValue, expected_len: usize) -> Result<&[u8], ArrowError> {
+    match v {
+        FilterValue::FixedLenByteArray(b) if b.len() == expected_len => Ok(b.as_slice()),
+        FilterValue::FixedLenByteArray(b) => Err(ArrowError::InvalidFilter {
+            reason: format!(
+                "filter literal FixedLenByteArray length {} does not match column width {expected_len}",
+                b.len()
+            ),
+        }),
+        other => Err(type_mismatch("FixedLenByteArray", other)),
     }
-    Ok(())
 }
 
 fn type_mismatch(expected: &str, found: &FilterValue) -> ArrowError {
     ArrowError::InvalidFilter {
         reason: format!("filter literal {found:?} incompatible with {expected} column"),
-    }
-}
-
-fn parse_i8(v: &FilterValue) -> Result<i8, ArrowError> {
-    match v {
-        FilterValue::Int32(n) => Ok(*n as i8),
-        other => Err(type_mismatch("Int8", other)),
-    }
-}
-
-fn parse_i16(v: &FilterValue) -> Result<i16, ArrowError> {
-    match v {
-        FilterValue::Int32(n) => Ok(*n as i16),
-        other => Err(type_mismatch("Int16", other)),
     }
 }
 
@@ -663,20 +644,6 @@ fn parse_i32(v: &FilterValue) -> Result<i32, ArrowError> {
     }
 }
 
-fn parse_u8(v: &FilterValue) -> Result<u8, ArrowError> {
-    match v {
-        FilterValue::Int32(n) => Ok(n.cast_unsigned() as u8),
-        other => Err(type_mismatch("UInt8", other)),
-    }
-}
-
-fn parse_u16(v: &FilterValue) -> Result<u16, ArrowError> {
-    match v {
-        FilterValue::Int32(n) => Ok(n.cast_unsigned() as u16),
-        other => Err(type_mismatch("UInt16", other)),
-    }
-}
-
 fn parse_u32(v: &FilterValue) -> Result<u32, ArrowError> {
     match v {
         FilterValue::Int32(n) => Ok(n.cast_unsigned()),
@@ -684,10 +651,16 @@ fn parse_u32(v: &FilterValue) -> Result<u32, ArrowError> {
     }
 }
 
+fn parse_i32_as_i64(v: &FilterValue) -> Result<i64, ArrowError> {
+    match v {
+        FilterValue::Int32(n) => Ok(i64::from(*n)),
+        other => Err(type_mismatch("Int32", other)),
+    }
+}
+
 fn parse_i64(v: &FilterValue) -> Result<i64, ArrowError> {
     match v {
         FilterValue::Int64(n) => Ok(*n),
-        FilterValue::Int32(n) => Ok(i64::from(*n)),
         other => Err(type_mismatch("Int64", other)),
     }
 }
@@ -699,11 +672,17 @@ fn parse_u64(v: &FilterValue) -> Result<u64, ArrowError> {
     }
 }
 
-fn parse_i128(v: &FilterValue) -> Result<i128, ArrowError> {
+fn parse_i32_as_i128(v: &FilterValue) -> Result<i128, ArrowError> {
+    match v {
+        FilterValue::Int32(n) => Ok(i128::from(*n)),
+        other => Err(type_mismatch("Int32", other)),
+    }
+}
+
+fn parse_i64_as_i128(v: &FilterValue) -> Result<i128, ArrowError> {
     match v {
         FilterValue::Int64(n) => Ok(i128::from(*n)),
-        FilterValue::Int32(n) => Ok(i128::from(*n)),
-        other => Err(type_mismatch("Decimal128", other)),
+        other => Err(type_mismatch("Int64", other)),
     }
 }
 
