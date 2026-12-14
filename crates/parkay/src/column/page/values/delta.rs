@@ -7,8 +7,8 @@ use crate::column::layout::byte_array::{
     decode_byte_array_slots, decode_delta_byte_arrays, decode_delta_length_byte_arrays,
 };
 use crate::column::layout::convert::{
-    convert_int32_to_narrow, decode_delta_byte_array_decimal_slots,
-    decode_delta_length_decimal_slots, decode_narrow_int_slots,
+    decode_delta_byte_array_decimal_slots, decode_delta_length_decimal_slots,
+    decode_narrow_int_slots,
 };
 use crate::column::layout::{
     DecimalWidth, DenseByteArrays, NarrowIntWidth, PageValues, SlotValidity, Step, ValuesTarget,
@@ -137,24 +137,18 @@ impl DeltaCursor {
     }
 }
 
-/// Decodes dense `DELTA_BINARY_PACKED` `INT32` values into narrowed 1-byte or 2-byte
-/// output in `dst` using a small stack buffer.
+/// Decodes dense `DELTA_BINARY_PACKED` `INT32` values directly into narrowed 1-byte or
+/// 2-byte output in `dst`.
 fn decode_delta_int32_narrow(
     decoder: &mut DeltaDecoder,
     stream: &[u8],
     output: NarrowIntWidth,
     dst: &mut [u8],
 ) -> Result<(), DeltaError> {
-    const CHUNK_VALUES: usize = 128;
-    let out_width = output.value_width().bytes_usize();
-    let mut stack_i32 = [0_u8; CHUNK_VALUES * 4];
-    for dst_chunk in dst.chunks_mut(CHUNK_VALUES * out_width) {
-        let count = dst_chunk.len() / out_width;
-        let tmp = &mut stack_i32[..count * 4];
-        decoder.decode(stream, tmp)?;
-        convert_int32_to_narrow(tmp, output, dst_chunk);
+    match output {
+        NarrowIntWidth::One => decoder.decode_narrow_1(stream, dst),
+        NarrowIntWidth::Two => decoder.decode_narrow_2(stream, dst),
     }
-    Ok(())
 }
 
 /// What a `DELTA_LENGTH_BYTE_ARRAY` page decodes to, settled when its header is parsed.

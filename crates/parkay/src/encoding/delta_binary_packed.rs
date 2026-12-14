@@ -315,6 +315,45 @@ impl DeltaDecoder {
         }
     }
 
+    /// Decodes the next `INT32` values of `input` directly into 1-byte (`INT_8`/`UINT_8`)
+    /// little-endian slots in `dst`, avoiding an intermediate 4-byte staging pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError`] as [`Self::decode`] does.
+    pub(crate) fn decode_narrow_1(
+        &mut self,
+        input: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), DeltaError> {
+        debug_assert_eq!(self.value_type, DeltaValueType::Int32);
+        let (values, _) = dst.as_chunks_mut::<1>();
+        let count = values.len();
+        self.drive_typed::<u32, _>(input, count, &mut WriteNarrowValues::<1> { dst: values })
+    }
+
+    /// Decodes the next `INT32` values of `input` directly into 2-byte (`INT_16`/`UINT_16`)
+    /// little-endian slots in `dst`, avoiding an intermediate 4-byte staging pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dst.len()` is not a multiple of 2.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError`] as [`Self::decode`] does.
+    pub(crate) fn decode_narrow_2(
+        &mut self,
+        input: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), DeltaError> {
+        debug_assert_eq!(self.value_type, DeltaValueType::Int32);
+        let (values, rest) = dst.as_chunks_mut::<2>();
+        assert_eq!(rest.len(), 0);
+        let count = values.len();
+        self.drive_typed::<u32, _>(input, count, &mut WriteNarrowValues::<2> { dst: values })
+    }
+
     /// Passes over the next `count` values of `input`, summing their deltas to keep the
     /// last value without writing any.
     ///
@@ -573,6 +612,91 @@ impl<T: DeltaInt> DeltaSink<T> for WriteValues<'_, T> {
     }
 }
 
+/// Writes narrowed 1-byte (`INT_8`/`UINT_8`) or 2-byte (`INT_16`/`UINT_16`) little-endian
+/// values from an `INT32` `DELTA_BINARY_PACKED` stream directly into `dst`.
+struct WriteNarrowValues<'a, const W: usize> {
+    dst: &'a mut [[u8; W]],
+}
+
+impl<const W: usize> WriteNarrowValues<'_, W> {
+    #[inline]
+    fn next(&mut self, count: usize) -> &mut [[u8; W]] {
+        let (head, tail) = std::mem::take(&mut self.dst).split_at_mut(count);
+        self.dst = tail;
+        head
+    }
+}
+
+#[inline]
+fn narrow_u32_le<const W: usize>(value: u32) -> [u8; W] {
+    const { assert!(W == 1 || W == 2) };
+    let le = value.to_le_bytes();
+    std::array::from_fn(|i| le[i])
+}
+
+impl<const W: usize> DeltaSink<u32> for WriteNarrowValues<'_, W> {
+    #[inline]
+    fn first_value(&mut self, value: u32) {
+        self.next(1)[0] = narrow_u32_le::<W>(value);
+    }
+
+    #[inline]
+    fn deltas(&mut self, deltas: &[u32], min_delta: u32, last: u32) -> u32 {
+        let dst = self.next(deltas.len());
+        let (groups, deltas_rest) = deltas.as_chunks::<GROUP_VALUE_COUNT>();
+        let (value_groups, values_rest) = dst.as_chunks_mut::<GROUP_VALUE_COUNT>();
+        let mut last = last;
+        for (&group, values) in groups.iter().zip(value_groups) {
+            let partials = delta_group_partials(group, min_delta);
+            for (value, partial) in values.iter_mut().zip(partials) {
+                *value = narrow_u32_le::<W>(last.wrapping_add(partial));
+            }
+            last = last.wrapping_add(partials[7]);
+        }
+        for (delta, value) in deltas_rest.iter().zip(values_rest) {
+            last = last.wrapping_add(min_delta.wrapping_add(*delta));
+            *value = narrow_u32_le::<W>(last);
+        }
+        last
+    }
+
+    #[inline]
+    fn full_width_groups(
+        &mut self,
+        groups: &[[[u8; 4]; GROUP_VALUE_COUNT]],
+        min_delta: u32,
+        last: u32,
+    ) -> u32 {
+        let dst = self.next(groups.len() * GROUP_VALUE_COUNT);
+        let (value_groups, values_rest) = dst.as_chunks_mut::<GROUP_VALUE_COUNT>();
+        debug_assert_eq!(values_rest.len(), 0);
+        let mut last = last;
+        for (raw_group, values) in groups.iter().zip(value_groups) {
+            let group = raw_group.map(u32::from_le_bytes);
+            let partials = delta_group_partials(group, min_delta);
+            for (value, partial) in values.iter_mut().zip(partials) {
+                *value = narrow_u32_le::<W>(last.wrapping_add(partial));
+            }
+            last = last.wrapping_add(partials[7]);
+        }
+        last
+    }
+
+    #[inline]
+    fn constant(&mut self, count: usize, min_delta: u32, last: u32) -> u32 {
+        if min_delta == 0 {
+            self.next(count).fill(narrow_u32_le::<W>(last));
+            return last;
+        }
+        let mut last = last;
+        for value in self.next(count) {
+            last = last.wrapping_add(min_delta);
+            *value = narrow_u32_le::<W>(last);
+        }
+        last
+    }
+}
+
 /// Sums the deltas into the last value, writing nothing.
 struct SumValues;
 
@@ -612,6 +736,32 @@ impl<T: DeltaInt> DeltaSink<T> for SumValues {
     }
 }
 
+/// Computes the depth-3 tree prefix sums of one 8-value group of `DELTA_BINARY_PACKED`
+/// deltas (each adjusted by `min_delta`), independent of `last`.
+#[inline]
+fn delta_group_partials<T: DeltaInt>(
+    group: [T; GROUP_VALUE_COUNT],
+    min_delta: T,
+) -> [T; GROUP_VALUE_COUNT] {
+    let adjusted = group.map(|delta| delta.wrapping_add(min_delta));
+    let sum_01 = adjusted[0].wrapping_add(adjusted[1]);
+    let sum_23 = adjusted[2].wrapping_add(adjusted[3]);
+    let sum_45 = adjusted[4].wrapping_add(adjusted[5]);
+    let sum_67 = adjusted[6].wrapping_add(adjusted[7]);
+    let sum_0123 = sum_01.wrapping_add(sum_23);
+    let sum_4567 = sum_45.wrapping_add(sum_67);
+    [
+        adjusted[0],
+        sum_01,
+        sum_01.wrapping_add(adjusted[2]),
+        sum_0123,
+        sum_0123.wrapping_add(adjusted[4]),
+        sum_0123.wrapping_add(sum_45),
+        sum_0123.wrapping_add(sum_45.wrapping_add(adjusted[6])),
+        sum_0123.wrapping_add(sum_4567),
+    ]
+}
+
 /// Writes one 8-value group of `DELTA_BINARY_PACKED` values using an explicit depth-3
 /// tree prefix sum so the loop-carried dependency is one add per group rather than eight.
 #[inline]
@@ -621,23 +771,7 @@ fn write_delta_group<T: DeltaInt>(
     last: T,
     values: &mut [T::Bytes; GROUP_VALUE_COUNT],
 ) -> T {
-    let adjusted = group.map(|delta| delta.wrapping_add(min_delta));
-    let sum_01 = adjusted[0].wrapping_add(adjusted[1]);
-    let sum_23 = adjusted[2].wrapping_add(adjusted[3]);
-    let sum_45 = adjusted[4].wrapping_add(adjusted[5]);
-    let sum_67 = adjusted[6].wrapping_add(adjusted[7]);
-    let sum_0123 = sum_01.wrapping_add(sum_23);
-    let sum_4567 = sum_45.wrapping_add(sum_67);
-    let partials = [
-        adjusted[0],
-        sum_01,
-        sum_01.wrapping_add(adjusted[2]),
-        sum_0123,
-        sum_0123.wrapping_add(adjusted[4]),
-        sum_0123.wrapping_add(sum_45),
-        sum_0123.wrapping_add(sum_45.wrapping_add(adjusted[6])),
-        sum_0123.wrapping_add(sum_4567),
-    ];
+    let partials = delta_group_partials(group, min_delta);
     for (value, partial) in values.iter_mut().zip(partials) {
         *value = last.wrapping_add(partial).to_le();
     }
@@ -1632,5 +1766,56 @@ mod tests {
         let mut decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int64).unwrap();
         let mut misaligned = [0_u8; 9];
         let _ = decoder.decode(&encoded, &mut misaligned);
+    }
+
+    #[test]
+    fn decode_narrow_matches_truncated_int32_across_widths_and_batches() {
+        // Covers constant zero-delta, constant non-zero delta, narrow bit-packed deltas,
+        // full-width 32-bit deltas, negative values, and partial-group resumption.
+        let mut values: Vec<i64> = Vec::new();
+        values.extend(std::iter::repeat_n(42_i64, 96));
+        values.extend((0..96_i64).map(|i| -100 + i * 3));
+        values.extend((0..96_i64).map(|i| (i * 137) % 30_000 - 15_000));
+        values.extend((0..64_i64).map(|i| if i % 2 == 0 { 10_000 } else { -10_000 }));
+        let encoded = DeltaStream::of_values(&values, DeltaValueType::Int32).encode();
+
+        let expected_1: Vec<u8> = values
+            .iter()
+            .map(|&v| (v as i32).to_le_bytes()[0])
+            .collect();
+        let expected_2: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| {
+                let le = (v as i32).to_le_bytes();
+                [le[0], le[1]]
+            })
+            .collect();
+
+        for batch in [1_usize, 3, 7, 13, 32, 128, values.len()] {
+            let mut d1 = DeltaDecoder::new(&encoded, DeltaValueType::Int32).unwrap();
+            let mut got_1 = vec![0_u8; values.len()];
+            for chunk in got_1.chunks_mut(batch) {
+                d1.decode_narrow_1(&encoded, chunk).unwrap();
+            }
+            assert_eq!(got_1, expected_1, "narrow_1 batch={batch}");
+            d1.check_values_read().unwrap();
+
+            let mut d2 = DeltaDecoder::new(&encoded, DeltaValueType::Int32).unwrap();
+            let mut got_2 = vec![0_u8; values.len() * 2];
+            for chunk in got_2.chunks_mut(batch * 2) {
+                d2.decode_narrow_2(&encoded, chunk).unwrap();
+            }
+            assert_eq!(got_2, expected_2, "narrow_2 batch={batch}");
+            d2.check_values_read().unwrap();
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn decode_narrow_2_panics_on_misaligned_dst() {
+        let encoded = DeltaStream::of_values(&[1, 2], DeltaValueType::Int32).encode();
+        let mut decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int32).unwrap();
+        let mut misaligned = [0_u8; 3];
+        let _ = decoder.decode_narrow_2(&encoded, &mut misaligned);
     }
 }
