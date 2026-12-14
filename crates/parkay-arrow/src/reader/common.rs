@@ -15,9 +15,9 @@ use parkay::pruning::OffsetIndex;
 
 use crate::ArrowError;
 use crate::decoder::RowGroupDecoder;
-use crate::filter::FilterPredicate;
 use crate::filter::pipeline::check_page_index_limit;
-use crate::schema::ArrowSchemaPlan;
+use crate::filter::{BatchPredicate, FilterPredicate};
+use crate::schema::{ArrowSchemaPlan, FieldPlan};
 
 /// Plans `OffsetIndex` byte-range fetches for projected leaf columns in `rg_idx` that are
 /// not already cached in `offset_indexes`, enforcing `limits.page_index_size_max()`.
@@ -76,23 +76,80 @@ pub(crate) fn decode_projected_offset_indexes(
     Ok(())
 }
 
+/// Validates that a [`BatchPredicate`] references at least one projected field and that
+/// every referenced field is a flat, non-repeated leaf column in `plan`.
+pub(crate) fn validate_batch_predicate(
+    plan: &ArrowSchemaPlan,
+    parquet_schema: &ParquetSchema,
+    predicate: &dyn BatchPredicate,
+) -> Result<(), ArrowError> {
+    let indices = predicate.projected_field_indices();
+    if indices.is_empty() {
+        return Err(ArrowError::InvalidFilter {
+            reason: "batch predicate must reference at least one projected field".to_string(),
+        });
+    }
+    let fields = plan.fields();
+    let leaves = plan.leaves();
+    for &field_idx in indices {
+        let Some(field_plan) = fields.get(field_idx) else {
+            return Err(ArrowError::InvalidFilter {
+                reason: format!(
+                    "batch predicate field index {field_idx} out of range \
+                     (projected schema has {} fields)",
+                    fields.len()
+                ),
+            });
+        };
+        let FieldPlan::Leaf { field, leaf_id } = field_plan else {
+            return Err(ArrowError::InvalidFilter {
+                reason: format!(
+                    "batch predicate field index {field_idx} is not a flat leaf column"
+                ),
+            });
+        };
+        let leaf_plan = &leaves[*leaf_id];
+        let is_repeated = parquet_schema
+            .column(leaf_plan.column_index)
+            .is_none_or(|node| node.repetition_level_max() > 0);
+        if !leaf_plan.ancestors.is_empty() || is_repeated {
+            return Err(ArrowError::InvalidFilter {
+                reason: format!(
+                    "batch predicate field `{}` (index {field_idx}) cannot be nested or repeated",
+                    field.name()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Filter and selection configuration attached to a [`RowGroupDecoder`].
+pub(crate) struct RowGroupDecodeConfig<'a> {
+    pub(crate) selection: Option<Vec<u8>>,
+    pub(crate) deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
+    pub(crate) batch_predicates: &'a [Arc<dyn BatchPredicate>],
+}
+
 /// Constructs a [`RowGroupDecoder`] for `rg_idx` and attaches any Stage 4a selection
-/// bitmask and Stage 4b deferred filters.
+/// bitmask, Stage 4b deferred filters, and arbitrary [`BatchPredicate`]s.
 pub(crate) fn prepare_row_group_decoder(
     plan: Arc<ArrowSchemaPlan>,
     parquet_schema: Arc<ParquetSchema>,
     metadata: &Metadata,
     rg_idx: u32,
     limits: &Limits,
-    selection: Option<Vec<u8>>,
-    deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
+    config: RowGroupDecodeConfig<'_>,
 ) -> Result<RowGroupDecoder, ArrowError> {
     let mut decoder = RowGroupDecoder::try_new(plan, parquet_schema, metadata, rg_idx, limits)?;
-    if let Some(bitmask) = selection {
+    if let Some(bitmask) = config.selection {
         decoder = decoder.with_row_selection(bitmask)?;
     }
-    if !deferred_filters.is_empty() {
-        decoder = decoder.with_deferred_filters(deferred_filters);
+    if !config.deferred_filters.is_empty() {
+        decoder = decoder.with_deferred_filters(config.deferred_filters);
+    }
+    if !config.batch_predicates.is_empty() {
+        decoder = decoder.with_batch_predicates(config.batch_predicates.to_vec())?;
     }
     Ok(decoder)
 }

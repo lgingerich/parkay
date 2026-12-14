@@ -435,9 +435,35 @@ fn eval_bytes_array<'a, A: Array + 'static>(
             reason: format!("unexpected byte array type {}", array.data_type()),
         });
     };
+    let len = arr.len();
+    let has_nulls = arr.null_count() > 0;
+    // Avoid per-row libc `memcmp(..., 0)` calls on empty-string / empty-binary predicates.
+    match pred {
+        FilterPredicate::Eq(v) if parse(v)?.is_empty() => {
+            apply_mask(
+                len,
+                has_nulls,
+                |i| arr.is_null(i),
+                |i| get(arr, i).is_empty(),
+                out,
+            );
+            return Ok(());
+        }
+        FilterPredicate::NotEq(v) if parse(v)?.is_empty() => {
+            apply_mask(
+                len,
+                has_nulls,
+                |i| arr.is_null(i),
+                |i| !get(arr, i).is_empty(),
+                out,
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
     eval_ord_loop(
-        arr.len(),
-        arr.null_count() > 0,
+        len,
+        has_nulls,
         |i| arr.is_null(i),
         |i| get(arr, i),
         pred,

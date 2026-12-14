@@ -8,15 +8,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow_array::{Array, Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, BooleanArray, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures_core::Stream;
 use parkay::Limits;
 use parkay_arrow::async_reader::BoxFuture;
 use parkay_arrow::{
-    ArrowError, ArrowSchemaOptions, AsyncFileReader, ColumnFilter, DictionaryPolicy,
-    ParquetRecordBatchReaderBuilder, ParquetRecordBatchStreamBuilder, Projection, RowFilter,
+    ArrowError, ArrowSchemaOptions, AsyncFileReader, BatchPredicate, ColumnFilter,
+    DictionaryPolicy, ParquetRecordBatchReaderBuilder, ParquetRecordBatchStreamBuilder, Projection,
+    RowFilter,
 };
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
@@ -518,4 +519,252 @@ async fn async_stream_concurrent_row_group_tasks() {
     }
     let actual = concat_batches(&schema, &all_batches);
     assert_eq!(actual, expected);
+}
+
+struct AsyncContainsPredicate {
+    field_indices: [usize; 1],
+    needle: String,
+}
+
+impl BatchPredicate for AsyncContainsPredicate {
+    fn projected_field_indices(&self) -> &[usize] {
+        &self.field_indices
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
+        let strings = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        Ok((0..strings.len())
+            .map(|i| (!strings.is_null(i)).then(|| strings.value(i).contains(&self.needle)))
+            .collect())
+    }
+}
+
+struct AsyncLessThanPredicate {
+    field_indices: [usize; 2],
+}
+
+impl BatchPredicate for AsyncLessThanPredicate {
+    fn projected_field_indices(&self) -> &[usize] {
+        &self.field_indices
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
+        let left = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let right = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        Ok((0..batch.num_rows())
+            .map(|i| Some(left.value(i) < right.value(i)))
+            .collect())
+    }
+}
+
+struct AsyncBadLengthPredicate {
+    field_indices: Vec<usize>,
+    extra_rows: usize,
+}
+
+impl BatchPredicate for AsyncBadLengthPredicate {
+    fn projected_field_indices(&self) -> &[usize] {
+        &self.field_indices
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
+        Ok(BooleanArray::from(vec![
+            true;
+            batch.num_rows() + self.extra_rows
+        ]))
+    }
+}
+
+#[tokio::test]
+async fn async_batch_predicate_single_column_and_empty_windows() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("url", DataType::Utf8, true),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let n = 900_usize;
+    let matches = [7_usize, 444, 888];
+    let ids = Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i).unwrap()));
+    let urls: StringArray = (0..n)
+        .map(|i| {
+            if matches.contains(&i) {
+                Some(format!("https://maps.google.com/item/{i}"))
+            } else if i % 9 == 0 {
+                None
+            } else {
+                Some(format!("https://example.net/item/{i}"))
+            }
+        })
+        .collect();
+    let payloads: StringArray = (0..n).map(|i| Some(format!("payload-{i:05}"))).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(ids), Arc::new(urls), Arc::new(payloads)],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(300))
+        .set_write_batch_size(50)
+        .set_data_page_row_count_limit(50)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+
+    let stream = ParquetRecordBatchStreamBuilder::try_new(file_bytes.clone())
+        .await
+        .unwrap()
+        .with_batch_predicate(Arc::new(AsyncContainsPredicate {
+            field_indices: [1],
+            needle: "google".to_string(),
+        }))
+        .unwrap()
+        .with_batch_size(64)
+        .build()
+        .unwrap();
+    let out = collect_stream(stream).await.unwrap();
+    let got = concat_batches(&schema, &out);
+    assert_eq!(got.num_rows(), 3);
+    let got_ids = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(got_ids.values(), &[7, 444, 888]);
+
+    let empty_stream = ParquetRecordBatchStreamBuilder::try_new(file_bytes)
+        .await
+        .unwrap()
+        .with_batch_predicate(Arc::new(AsyncContainsPredicate {
+            field_indices: [1],
+            needle: "missing-host".to_string(),
+        }))
+        .unwrap()
+        .with_batch_size(64)
+        .build()
+        .unwrap();
+    assert_eq!(collect_stream(empty_stream).await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn async_batch_predicate_multi_column_combined_with_row_filter() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+        Field::new("c", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let n = 400_usize;
+    let a_vals: Vec<i32> = (0..n)
+        .map(|i| i32::try_from((i * 5) % 40).unwrap())
+        .collect();
+    let b_vals: Vec<i32> = (0..n)
+        .map(|i| i32::try_from((i * 11) % 40).unwrap())
+        .collect();
+    let c_vals: Vec<i32> = (0..n).map(|i| i32::try_from(i % 20).unwrap()).collect();
+    let payloads: Vec<String> = (0..n).map(|i| format!("async-row-{i:04}")).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(a_vals.clone())),
+            Arc::new(Int32Array::from(b_vals.clone())),
+            Arc::new(Int32Array::from(c_vals.clone())),
+            Arc::new(StringArray::from(payloads.clone())),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(200))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+
+    let row_filter = RowFilter::single(ColumnFilter::gt_eq("c", 10_i32));
+    let stream = ParquetRecordBatchStreamBuilder::try_new(file_bytes)
+        .await
+        .unwrap()
+        .with_filter(&row_filter)
+        .unwrap()
+        .with_batch_predicate(Arc::new(AsyncLessThanPredicate {
+            field_indices: [0, 1],
+        }))
+        .unwrap()
+        .with_batch_size(45)
+        .build()
+        .unwrap();
+    let out = collect_stream(stream).await.unwrap();
+    let got = concat_batches(&schema, &out);
+
+    let expected: Vec<usize> = (0..n)
+        .filter(|&i| c_vals[i] >= 10 && a_vals[i] < b_vals[i])
+        .collect();
+    assert_eq!(got.num_rows(), expected.len());
+    let got_a = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    let got_b = got.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+    let got_c = got.column(2).as_any().downcast_ref::<Int32Array>().unwrap();
+    let got_p = got
+        .column(3)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    for (out_row, &src_row) in expected.iter().enumerate() {
+        assert_eq!(got_a.value(out_row), a_vals[src_row]);
+        assert_eq!(got_b.value(out_row), b_vals[src_row]);
+        assert_eq!(got_c.value(out_row), c_vals[src_row]);
+        assert_eq!(got_p.value(out_row), payloads[src_row]);
+    }
+}
+
+#[tokio::test]
+async fn async_batch_predicate_validation_errors() {
+    let file_bytes = build_multi_rg_fixture(1, 32);
+
+    let empty_err = ParquetRecordBatchStreamBuilder::try_new(file_bytes.clone())
+        .await
+        .unwrap()
+        .with_batch_predicate(Arc::new(AsyncBadLengthPredicate {
+            field_indices: vec![],
+            extra_rows: 0,
+        }))
+        .unwrap_err();
+    assert!(
+        matches!(empty_err, ArrowError::InvalidFilter { .. }),
+        "{empty_err}"
+    );
+
+    let oob_err = ParquetRecordBatchStreamBuilder::try_new(file_bytes.clone())
+        .await
+        .unwrap()
+        .with_batch_predicate(Arc::new(AsyncBadLengthPredicate {
+            field_indices: vec![99],
+            extra_rows: 0,
+        }))
+        .unwrap_err();
+    assert!(
+        matches!(oob_err, ArrowError::InvalidFilter { .. }),
+        "{oob_err}"
+    );
+
+    let stream = ParquetRecordBatchStreamBuilder::try_new(file_bytes)
+        .await
+        .unwrap()
+        .with_batch_predicate(Arc::new(AsyncBadLengthPredicate {
+            field_indices: vec![0],
+            extra_rows: 2,
+        }))
+        .unwrap()
+        .build()
+        .unwrap();
+    let len_err = collect_stream(stream).await.unwrap_err();
+    assert!(
+        len_err.to_string().contains("BooleanArray of length"),
+        "unexpected error: {len_err}"
+    );
 }

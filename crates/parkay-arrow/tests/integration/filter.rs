@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::support::{concat_batches_or_empty as concat_batches, write_batches};
 use arrow_array::builder::{Int32Builder, ListBuilder, StringBuilder};
-use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Int32Array, Int64Array, RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parkay_arrow::{
-    ArrowError, ChunkReader, ColumnFilter, FilterPredicate, FilterValue,
+    ArrowError, BatchPredicate, ChunkReader, ColumnFilter, FilterPredicate, FilterValue,
     ParquetRecordBatchReaderBuilder, Projection, RowFilter,
 };
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
@@ -573,7 +575,7 @@ fn hybrid_projected_and_non_projected_filters_with_empty_windows_and_dict() {
         "tag".to_owned(),
         "payload".to_owned(),
     ]);
-    let keep_mask = arrow_array::BooleanArray::from_iter((0..n).map(|i| Some(row_matches(i))));
+    let keep_mask = BooleanArray::from_iter((0..n).map(|i| Some(row_matches(i))));
 
     for preserve_dict in [false, true] {
         let mut opts = parkay_arrow::ArrowSchemaOptions::new();
@@ -985,4 +987,338 @@ fn sparse_offset_index_fetch_on_projected_null_column() {
     assert_eq!(got.column(1).data_type(), &DataType::Null);
     assert_eq!(got.column(1).len(), 2);
     assert_eq!(got.column(1).logical_null_count(), 2);
+}
+
+struct SubstringPredicate {
+    field_indices: [usize; 1],
+    needle: String,
+    null_on_null: bool,
+}
+
+impl BatchPredicate for SubstringPredicate {
+    fn projected_field_indices(&self) -> &[usize] {
+        &self.field_indices
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
+        let strings = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mask: BooleanArray = (0..strings.len())
+            .map(|i| {
+                if strings.is_null(i) {
+                    if self.null_on_null { None } else { Some(false) }
+                } else {
+                    Some(strings.value(i).contains(&self.needle))
+                }
+            })
+            .collect();
+        Ok(mask)
+    }
+}
+
+struct LessThanColumnsPredicate {
+    field_indices: [usize; 2],
+}
+
+impl BatchPredicate for LessThanColumnsPredicate {
+    fn projected_field_indices(&self) -> &[usize] {
+        &self.field_indices
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
+        let left = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let right = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let mask: BooleanArray = (0..batch.num_rows())
+            .map(|i| {
+                if left.is_null(i) || right.is_null(i) {
+                    None
+                } else {
+                    Some(left.value(i) < right.value(i))
+                }
+            })
+            .collect();
+        Ok(mask)
+    }
+}
+
+struct BadLengthPredicate {
+    field_indices: Vec<usize>,
+    extra_rows: usize,
+}
+
+impl BatchPredicate for BadLengthPredicate {
+    fn projected_field_indices(&self) -> &[usize] {
+        &self.field_indices
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
+        Ok(BooleanArray::from(vec![
+            true;
+            batch.num_rows() + self.extra_rows
+        ]))
+    }
+}
+
+#[test]
+fn batch_predicate_single_column_substring_and_empty_window_skipping() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("url", DataType::Utf8, true),
+        Field::new("payload_a", DataType::Utf8, false),
+        Field::new("payload_b", DataType::Int64, false),
+    ]));
+    let n = 1_200_usize;
+    let matching_rows = [15_usize, 650, 1_150];
+    let ids = Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i).unwrap()));
+    let urls: StringArray = (0..n)
+        .map(|i| {
+            if matching_rows.contains(&i) {
+                Some(format!("https://www.google.com/search?q={i}"))
+            } else if i % 11 == 0 {
+                None
+            } else {
+                Some(format!("https://example.org/page/{i}"))
+            }
+        })
+        .collect();
+    let payload_a: StringArray = (0..n)
+        .map(|i| Some(format!("wide-payload-column-a-row-{i:06}-padding")))
+        .collect();
+    let payload_b = Int64Array::from_iter_values((0..n).map(|i| i64::try_from(i * 100).unwrap()));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(ids),
+            Arc::new(urls),
+            Arc::new(payload_a),
+            Arc::new(payload_b),
+        ],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_write_batch_size(100)
+        .set_data_page_row_count_limit(100)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let bytes = write_batches(&[batch], props);
+
+    // Small batch size forces many empty windows between rows 15, 650, and 1150.
+    let pred = Arc::new(SubstringPredicate {
+        field_indices: [1],
+        needle: "google".to_string(),
+        null_on_null: true,
+    });
+    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+        .unwrap()
+        .with_batch_predicate(pred)
+        .unwrap()
+        .with_batch_size(64)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let got = concat_batches(&schema, &batches);
+    assert_eq!(got.num_rows(), 3);
+    let got_ids = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(got_ids.values(), &[15, 650, 1_150]);
+    let got_urls = got
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    for (row, &expected_id) in matching_rows.iter().enumerate() {
+        assert_eq!(
+            got_urls.value(row),
+            format!("https://www.google.com/search?q={expected_id}")
+        );
+    }
+    let got_payload_b = got.column(3).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(got_payload_b.values(), &[1_500, 65_000, 115_000]);
+
+    // All-empty predicate must yield zero batches.
+    let never_pred = Arc::new(SubstringPredicate {
+        field_indices: [1],
+        needle: "no-such-domain".to_string(),
+        null_on_null: false,
+    });
+    let empty_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_batch_predicate(never_pred)
+        .unwrap()
+        .with_batch_size(64)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(empty_batches.len(), 0);
+}
+
+#[test]
+fn batch_predicate_multi_column_combined_with_row_filter() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+        Field::new("c", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let n = 600_usize;
+    let a_vals: Vec<i32> = (0..n)
+        .map(|i| i32::try_from((i * 7) % 50).unwrap())
+        .collect();
+    let b_vals: Vec<i32> = (0..n)
+        .map(|i| i32::try_from((i * 13) % 50).unwrap())
+        .collect();
+    let c_vals: Vec<i32> = (0..n).map(|i| i32::try_from(i % 25).unwrap()).collect();
+    let payloads: Vec<String> = (0..n).map(|i| format!("row-{i:04}")).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(a_vals.clone())),
+            Arc::new(Int32Array::from(b_vals.clone())),
+            Arc::new(Int32Array::from(c_vals.clone())),
+            Arc::new(StringArray::from(payloads.clone())),
+        ],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(200))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let bytes = write_batches(&[batch], props);
+
+    // Project in reordered layout [b, a, c, payload] so `a < b` references projected indices [1, 0].
+    let projection = Projection::Names(vec!["b".into(), "a".into(), "c".into(), "payload".into()]);
+    let row_filter = RowFilter::single(ColumnFilter::gt_eq("c", 10_i32));
+    let batch_pred = Arc::new(LessThanColumnsPredicate {
+        field_indices: [1, 0],
+    });
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_projection(&projection)
+        .unwrap()
+        .with_filter(&row_filter)
+        .unwrap()
+        .with_batch_predicate(batch_pred)
+        .unwrap()
+        .with_batch_size(53)
+        .build()
+        .unwrap();
+    let projected_schema = Arc::clone(reader.arrow_schema());
+    let out: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
+    let got = concat_batches(&projected_schema, &out);
+
+    let expected_indices: Vec<usize> = (0..n)
+        .filter(|&i| c_vals[i] >= 10 && a_vals[i] < b_vals[i])
+        .collect();
+    assert_eq!(got.num_rows(), expected_indices.len());
+    let got_b = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    let got_a = got.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+    let got_c = got.column(2).as_any().downcast_ref::<Int32Array>().unwrap();
+    let got_p = got
+        .column(3)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    for (out_row, &src_row) in expected_indices.iter().enumerate() {
+        assert_eq!(got_b.value(out_row), b_vals[src_row]);
+        assert_eq!(got_a.value(out_row), a_vals[src_row]);
+        assert_eq!(got_c.value(out_row), c_vals[src_row]);
+        assert_eq!(got_p.value(out_row), payloads[src_row]);
+    }
+}
+
+#[test]
+fn batch_predicate_validation_errors() {
+    let mut list_builder = ListBuilder::new(Int32Builder::new());
+    for i in 0..10_i32 {
+        list_builder.values().append_value(i);
+        list_builder.append(true);
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+            true,
+        ),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..10)),
+            Arc::new(list_builder.finish()),
+        ],
+    )
+    .unwrap();
+    let bytes = write_batches(&[batch], WriterProperties::builder().build());
+
+    // 1. Empty projected_field_indices.
+    let empty_err = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+        .unwrap()
+        .with_batch_predicate(Arc::new(BadLengthPredicate {
+            field_indices: vec![],
+            extra_rows: 0,
+        }))
+        .unwrap_err();
+    assert!(
+        matches!(empty_err, ArrowError::InvalidFilter { .. }),
+        "{empty_err}"
+    );
+
+    // 2. Out-of-bounds projected field index.
+    let oob_err = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+        .unwrap()
+        .with_batch_predicate(Arc::new(BadLengthPredicate {
+            field_indices: vec![5],
+            extra_rows: 0,
+        }))
+        .unwrap_err();
+    assert!(
+        matches!(oob_err, ArrowError::InvalidFilter { .. }),
+        "{oob_err}"
+    );
+
+    // 3. Non-flat (List) projected field index.
+    let nested_err = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+        .unwrap()
+        .with_batch_predicate(Arc::new(BadLengthPredicate {
+            field_indices: vec![1],
+            extra_rows: 0,
+        }))
+        .unwrap_err();
+    assert!(
+        matches!(nested_err, ArrowError::InvalidFilter { .. }),
+        "{nested_err}"
+    );
+
+    // 4. Wrong BooleanArray length returned from evaluate.
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_batch_predicate(Arc::new(BadLengthPredicate {
+            field_indices: vec![0],
+            extra_rows: 1,
+        }))
+        .unwrap()
+        .build()
+        .unwrap();
+    let len_err = reader.next().unwrap().unwrap_err();
+    assert!(
+        len_err.to_string().contains("BooleanArray of length"),
+        "unexpected error: {len_err}"
+    );
 }

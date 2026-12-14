@@ -37,6 +37,16 @@ enum EvaluatedWindow {
     },
 }
 
+/// Mutable per-window decode and filter state shared across built-in deferred filters and
+/// arbitrary [`BatchPredicate`](crate::BatchPredicate)s.
+struct WindowState {
+    start: u64,
+    rows: u32,
+    selected: usize,
+    mask: Vec<u8>,
+    slots: Vec<Option<(ArrayRef, Option<Vec<u8>>)>>,
+}
+
 /// Coalesced span of one or more non-empty deferred windows awaiting payload decode.
 struct DeferredSpan {
     start: u64,
@@ -155,66 +165,42 @@ impl RowGroupDecoder {
         eval_buf: &mut Vec<bool>,
     ) -> Result<Option<EvaluatedWindow>, ArrowError> {
         let window_start = self.rows_read;
-        let Some((window_rows, mut current_selected, mut window_mask)) =
+        let Some((window_rows, current_selected, window_mask)) =
             self.init_deferred_window(window_cap)
         else {
             return Ok(None);
         };
 
-        let mut decoded_filters: Vec<(ArrayRef, Option<Vec<u8>>)> =
-            Vec::with_capacity(self.deferred_filters.len());
+        let mut state = WindowState {
+            start: window_start,
+            rows: window_rows,
+            selected: current_selected,
+            mask: window_mask,
+            slots: vec![None; self.filter_leaf_positions.len()],
+        };
 
-        for filter_idx in 0..self.deferred_filters.len() {
-            if current_selected == 0 {
-                break;
-            }
-            let leaf_pos = self.deferred_filters[filter_idx].leaf_pos;
-            let conversion = self.plan.leaves()[leaf_pos].conversion;
-            let decoded_mask = if current_selected == window_rows as usize {
-                None
-            } else {
-                Some(window_mask.clone())
+        self.eval_typed_deferred_filters(source, &mut state, eval_buf)?;
+        self.eval_batch_predicates(source, &mut state, eval_buf)?;
+
+        self.rows_read = state.start + u64::from(state.rows);
+        if state.selected == 0 {
+            return Ok(Some(EvaluatedWindow::Empty { rows: state.rows }));
+        }
+
+        let mut filter_arrays = Vec::with_capacity(state.slots.len());
+        for slot in state.slots {
+            let Some((array, decoded_mask)) = slot else {
+                return Err(ArrowError::InvalidFilter {
+                    reason: "internal error: filter leaf missing for non-empty window".to_string(),
+                });
             };
-            let decoded = self.decode_leaf_at_window(
-                leaf_pos,
-                source,
-                window_start,
-                window_rows,
-                current_selected,
-                &window_mask,
-            )?;
-
-            eval_buf.resize(decoded.array.len(), true);
-            eval_predicates_on_array(
-                decoded.array.as_ref(),
-                conversion,
-                &self.deferred_filters[filter_idx].predicates,
-                eval_buf,
-            )?;
-            current_selected = apply_eval_to_window_mask(
-                decoded_mask.as_deref(),
-                eval_buf,
-                window_rows,
-                &mut window_mask,
-            );
-            decoded_filters.push((decoded.array, decoded_mask));
-        }
-
-        self.rows_read = window_start + u64::from(window_rows);
-        if current_selected == 0 {
-            return Ok(Some(EvaluatedWindow::Empty { rows: window_rows }));
-        }
-
-        let mut filter_arrays = Vec::with_capacity(decoded_filters.len());
-        for (array, decoded_mask) in decoded_filters {
-            let compacted = if array.len() > current_selected {
-                let rel = build_relative_filter_mask(
+            let compacted = if array.len() > state.selected {
+                compact_window_array(
+                    array.as_ref(),
                     decoded_mask.as_deref(),
-                    &window_mask,
-                    window_rows,
-                    array.len(),
-                );
-                arrow_select::filter::filter(array.as_ref(), &rel)?
+                    &state.mask,
+                    state.rows,
+                )?
             } else {
                 array
             };
@@ -222,12 +208,144 @@ impl RowGroupDecoder {
         }
 
         Ok(Some(EvaluatedWindow::Matched {
-            start: window_start,
-            rows: window_rows,
-            selected: current_selected,
-            mask: window_mask,
+            start: state.start,
+            rows: state.rows,
+            selected: state.selected,
+            mask: state.mask,
             filter_arrays,
         }))
+    }
+
+    fn eval_typed_deferred_filters(
+        &mut self,
+        source: &impl ChunkDataSource,
+        state: &mut WindowState,
+        eval_buf: &mut Vec<bool>,
+    ) -> Result<(), ArrowError> {
+        for filter_idx in 0..self.deferred_filters.len() {
+            if state.selected == 0 {
+                break;
+            }
+            let leaf_pos = self.deferred_filters[filter_idx].leaf_pos;
+            let slot_idx = self.ensure_window_leaf(source, state, leaf_pos)?;
+            let conversion = self.plan.leaves()[leaf_pos].conversion;
+            if let Some((array, decoded_mask)) = &state.slots[slot_idx] {
+                eval_buf.resize(array.len(), true);
+                eval_predicates_on_array(
+                    array.as_ref(),
+                    conversion,
+                    &self.deferred_filters[filter_idx].predicates,
+                    eval_buf,
+                )?;
+                state.selected = apply_eval_to_window_mask(
+                    decoded_mask.as_deref(),
+                    eval_buf,
+                    state.rows,
+                    &mut state.mask,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_batch_predicates(
+        &mut self,
+        source: &impl ChunkDataSource,
+        state: &mut WindowState,
+        eval_buf: &mut Vec<bool>,
+    ) -> Result<(), ArrowError> {
+        for pred_idx in 0..self.batch_predicates.len() {
+            if state.selected == 0 {
+                break;
+            }
+            let leaf_count = self.batch_predicates[pred_idx].leaf_positions.len();
+            let mut cols = Vec::with_capacity(leaf_count);
+            for col_idx in 0..leaf_count {
+                let leaf_pos = self.batch_predicates[pred_idx].leaf_positions[col_idx];
+                let slot_idx = self.ensure_window_leaf(source, state, leaf_pos)?;
+                if let Some((array, _)) = &state.slots[slot_idx] {
+                    cols.push(Arc::clone(array));
+                }
+            }
+
+            let bp = &self.batch_predicates[pred_idx];
+            let mini_batch = unchecked::record_batch(Arc::clone(&bp.schema), cols, state.selected)?;
+            let mask_arr = bp.predicate.evaluate(&mini_batch)?;
+            if mask_arr.len() != state.selected {
+                return Err(ArrowError::InvalidFilter {
+                    reason: format!(
+                        "batch predicate returned BooleanArray of length {}, expected {}",
+                        mask_arr.len(),
+                        state.selected
+                    ),
+                });
+            }
+
+            let eval_decoded_mask = if state.selected == state.rows as usize {
+                None
+            } else {
+                Some(state.mask.clone())
+            };
+            eval_buf.clear();
+            eval_buf.extend((0..state.selected).map(|i| mask_arr.is_valid(i) && mask_arr.value(i)));
+            state.selected = apply_eval_to_window_mask(
+                eval_decoded_mask.as_deref(),
+                eval_buf,
+                state.rows,
+                &mut state.mask,
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_window_leaf(
+        &mut self,
+        source: &impl ChunkDataSource,
+        state: &mut WindowState,
+        leaf_pos: usize,
+    ) -> Result<usize, ArrowError> {
+        let Some(slot_idx) = self
+            .filter_leaf_positions
+            .iter()
+            .position(|&pos| pos == leaf_pos)
+        else {
+            return Err(ArrowError::InvalidFilter {
+                reason: format!("internal error: filter leaf {leaf_pos} not registered"),
+            });
+        };
+
+        if let Some((array, decoded_mask)) = state.slots[slot_idx].as_mut() {
+            if array.len() > state.selected {
+                *array = compact_window_array(
+                    array.as_ref(),
+                    decoded_mask.as_deref(),
+                    &state.mask,
+                    state.rows,
+                )?;
+                *decoded_mask = if state.selected == state.rows as usize {
+                    None
+                } else {
+                    Some(state.mask.clone())
+                };
+            }
+        } else {
+            let decoded_mask = if state.selected == state.rows as usize {
+                None
+            } else {
+                Some(state.mask.clone())
+            };
+            let decoded = self.decode_leaf_at_window(
+                leaf_pos,
+                source,
+                state.start,
+                state.rows,
+                state.selected,
+                &state.mask,
+            )?;
+            state.slots[slot_idx] = Some((decoded.array, decoded_mask));
+        }
+
+        Ok(slot_idx)
     }
 
     fn finish_deferred_span(
@@ -238,8 +356,8 @@ impl RowGroupDecoder {
         let mut pre_decoded: Vec<Option<DecodedLeaf>> =
             (0..self.leaves.len()).map(|_| None).collect();
 
-        for (filter_idx, mut chunks) in span.filter_chunks.into_iter().enumerate() {
-            let leaf_pos = self.deferred_filters[filter_idx].leaf_pos;
+        for (slot_idx, mut chunks) in span.filter_chunks.into_iter().enumerate() {
+            let leaf_pos = self.filter_leaf_positions[slot_idx];
             let array = if chunks.len() == 1 {
                 chunks.remove(0)
             } else {
@@ -356,6 +474,16 @@ impl RowGroupDecoder {
         rt.rows_consumed = window_start + u64::from(window_rows);
         Ok(decoded)
     }
+}
+
+fn compact_window_array(
+    array: &dyn Array,
+    decoded_mask: Option<&[u8]>,
+    window_mask: &[u8],
+    window_rows: u32,
+) -> Result<ArrayRef, ArrowError> {
+    let rel = build_relative_filter_mask(decoded_mask, window_mask, window_rows, array.len());
+    Ok(arrow_select::filter::filter(array, &rel)?)
 }
 
 fn skip_leaf_gap(

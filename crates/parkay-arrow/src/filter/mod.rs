@@ -9,10 +9,34 @@ pub(crate) mod pipeline;
 
 use std::collections::HashMap;
 
+use arrow_array::{BooleanArray, RecordBatch};
 use parkay::metadata::{Metadata, Schema as ParquetSchema};
 use parkay::pruning::{ColumnPruner, Predicate, Value};
 
 use crate::ArrowError;
+
+/// Arbitrary caller-supplied predicate evaluated during late-materialization filtering.
+///
+/// Enables query engines to push expressions (such as `URL LIKE '%google%'` or cross-column
+/// comparisons like `l_commitdate < l_receiptdate`) into
+/// [`RowGroupDecoder`](crate::RowGroupDecoder)'s deferred filter loop without decoding
+/// unreferenced payload columns for rejected rows.
+pub trait BatchPredicate: Send + Sync {
+    /// Top-level Arrow field indices in the reader's projected `arrow_schema()` required to
+    /// evaluate this predicate.
+    fn projected_field_indices(&self) -> &[usize];
+
+    /// Evaluates this predicate on a [`RecordBatch`] containing only the fields named by
+    /// [`Self::projected_field_indices`] (in that exact order).
+    ///
+    /// Returns a [`BooleanArray`] of length `batch.num_rows()` where `true` keeps the row
+    /// and `false` or null drops the row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if predicate evaluation fails.
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError>;
+}
 
 /// Owned typed literal value for a [`FilterPredicate`].
 #[derive(Debug, Clone, PartialEq)]

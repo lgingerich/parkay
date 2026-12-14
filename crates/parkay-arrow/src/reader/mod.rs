@@ -19,7 +19,7 @@ use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterMachine, RowGroupFilterPlan};
-use crate::filter::{CompiledFilter, RowFilter};
+use crate::filter::{BatchPredicate, CompiledFilter, RowFilter};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
@@ -202,7 +202,6 @@ impl ChunkDataSource for FetchedRowGroup {
 /// footer once with a speculative tail read, exposes the resolved Arrow schema and
 /// Parquet metadata before reading any data pages, and lets callers configure batch size,
 /// column projection, row-group selection, and [`RowFilter`] predicate pushdown.
-#[derive(Debug)]
 pub struct ParquetRecordBatchReaderBuilder<R> {
     reader: R,
     metadata: Metadata,
@@ -212,7 +211,20 @@ pub struct ParquetRecordBatchReaderBuilder<R> {
     batch_size: usize,
     row_groups: Option<Vec<u32>>,
     filter: Option<CompiledFilter>,
+    batch_predicates: Vec<Arc<dyn BatchPredicate>>,
     verify_checksums: bool,
+}
+
+impl<R> std::fmt::Debug for ParquetRecordBatchReaderBuilder<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParquetRecordBatchReaderBuilder")
+            .field("batch_size", &self.batch_size)
+            .field("row_groups", &self.row_groups)
+            .field("has_filter", &self.filter.is_some())
+            .field("batch_predicates_count", &self.batch_predicates.len())
+            .field("verify_checksums", &self.verify_checksums)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
@@ -278,6 +290,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             batch_size: DEFAULT_BATCH_SIZE,
             row_groups: None,
             filter: None,
+            batch_predicates: Vec::new(),
             verify_checksums: schema_options.verify_checksums(),
         })
     }
@@ -325,6 +338,24 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
                 &self.metadata,
             )?);
         }
+        Ok(self)
+    }
+
+    /// Attaches an arbitrary [`BatchPredicate`] evaluated during late-materialization
+    /// filtering on the active projected [`Self::arrow_schema`].
+    ///
+    /// Multiple calls accumulate conjunctive (`AND`) predicates in registration order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidFilter`] if the predicate references no fields, an
+    /// out-of-range projected field index, or a nested / repeated field.
+    pub fn with_batch_predicate(
+        mut self,
+        predicate: Arc<dyn BatchPredicate>,
+    ) -> Result<Self, ArrowError> {
+        common::validate_batch_predicate(&self.plan, &self.parquet_schema, predicate.as_ref())?;
+        self.batch_predicates.push(predicate);
         Ok(self)
     }
 
@@ -392,6 +423,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             row_groups,
             next_rg_pos: 0,
             filter,
+            batch_predicates: self.batch_predicates,
             active: None,
         })
     }
@@ -420,6 +452,7 @@ pub struct ParquetRecordBatchReader<R> {
     row_groups: Vec<u32>,
     next_rg_pos: usize,
     filter: Option<RowGroupFilterMachine>,
+    batch_predicates: Vec<Arc<dyn BatchPredicate>>,
     active: Option<ActiveRowGroup>,
 }
 
@@ -478,15 +511,20 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 RowGroupFilterPlan::default()
             };
 
-            let has_selection_or_deferred = selection.is_some() || !deferred_filters.is_empty();
+            let has_selection_or_deferred = selection.is_some()
+                || !deferred_filters.is_empty()
+                || !self.batch_predicates.is_empty();
             let mut decoder = common::prepare_row_group_decoder(
                 Arc::clone(&self.plan),
                 Arc::clone(&self.parquet_schema),
                 &self.metadata,
                 rg_idx,
                 &self.limits,
-                selection,
-                deferred_filters,
+                common::RowGroupDecodeConfig {
+                    selection,
+                    deferred_filters,
+                    batch_predicates: &self.batch_predicates,
+                },
             )?;
             if has_selection_or_deferred {
                 let to_fetch = common::plan_projected_offset_index_fetches(
