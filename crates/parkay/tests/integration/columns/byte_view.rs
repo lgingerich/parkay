@@ -11,7 +11,8 @@ use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use parkay::Limits;
 use parkay::column::{
     AncestorOutput, BinaryLayout, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
-    OutputBuffer, ReadOptions, RowSelection, RowSelectionMut, Stopped,
+    OutputBuffer, PageReadError, ReadError, ReadOptions, RowSelection, RowSelectionMut, Stopped,
+    ViewBuffer,
 };
 use parkay::pruning::{Predicate, Value};
 use parquet::basic::{Compression, Encoding};
@@ -646,4 +647,394 @@ fn byte_view_output_full_needed_bytes_for_views_buffer() {
     let written = usize::try_from(resumed_output.values_size()).unwrap();
     let expected = [Some("a"), Some("long-string-over-12-bytes"), Some("bb")];
     assert_arrow_string_view(&expected, false, &views[..3 * 16], &[&data[..written]], &[]);
+}
+
+#[cfg(feature = "snappy")]
+fn write_compressed_plain_bytes_file(
+    rows: &[Option<&[u8]>],
+    nullable: bool,
+    version: WriterVersion,
+    page_size_limit: usize,
+) -> Vec<u8> {
+    let rep = if nullable { "OPTIONAL" } else { "REQUIRED" };
+    let schema_str = format!("message schema {{ {rep} BYTE_ARRAY a (UTF8); }}");
+    let schema = Arc::new(parse_message_type(&schema_str).unwrap());
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PLAIN)
+            .set_compression(Compression::SNAPPY)
+            .set_writer_version(version)
+            .set_data_page_size_limit(page_size_limit)
+            .set_write_batch_size(32)
+            .build(),
+    );
+
+    let mut dense = Vec::new();
+    let mut defs = Vec::new();
+    for &opt in rows {
+        if let Some(b) = opt {
+            dense.push(ByteArray::from(b.to_vec()));
+            defs.push(1_i16);
+        } else {
+            defs.push(0_i16);
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() else {
+            panic!("expected ByteArrayColumnWriter");
+        };
+        let def_slice = nullable.then_some(defs.as_slice());
+        w.write_batch(&dense, def_slice, None).unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+    buf
+}
+
+#[cfg(feature = "snappy")]
+fn assert_zero_copy_views_resolve(
+    expected: &[Option<&[u8]>],
+    views: &[u8],
+    validity: Option<&[u8]>,
+    view_buffers: &[ViewBuffer],
+    base_index: u32,
+) {
+    assert_eq!(views.len(), expected.len() * 16);
+    for (i, want) in expected.iter().enumerate() {
+        let slot = &views[i * 16..(i + 1) * 16];
+        if let Some(val_bits) = validity {
+            let is_valid = bit_at(val_bits, i);
+            assert_eq!(is_valid, want.is_some(), "validity mismatch at row {i}");
+        }
+        let Some(want_bytes) = want else {
+            assert_eq!(slot, &[0_u8; 16], "null view must be zeroed at row {i}");
+            continue;
+        };
+        let len = u32::from_le_bytes(slot[0..4].try_into().unwrap()) as usize;
+        assert_eq!(len, want_bytes.len(), "length mismatch at row {i}");
+        if len <= 12 {
+            assert_eq!(&slot[4..4 + len], *want_bytes, "inline mismatch at row {i}");
+            assert_eq!(
+                &slot[4 + len..16],
+                &vec![0_u8; 12 - len][..],
+                "inline zero-pad mismatch at row {i}"
+            );
+        } else {
+            assert_eq!(&slot[4..8], &want_bytes[..4], "prefix mismatch at row {i}");
+            let buf_idx = u32::from_le_bytes(slot[8..12].try_into().unwrap());
+            let offset = u32::from_le_bytes(slot[12..16].try_into().unwrap()) as usize;
+            let rel_idx = usize::try_from(buf_idx - base_index).unwrap();
+            let page_slice = view_buffers[rel_idx].as_slice();
+            assert_eq!(
+                &page_slice[offset..offset + len],
+                *want_bytes,
+                "out-of-line mismatch at row {i} (buf_idx={buf_idx}, offset={offset})"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "snappy")]
+#[test]
+fn zero_copy_plain_byte_view_multiple_pages_v1_and_v2() {
+    let owned = sample_strings(240);
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        for nullable in [false, true] {
+            let rows_str: Vec<Option<&str>> = owned
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    if nullable && i % 5 == 0 {
+                        None
+                    } else {
+                        Some(s.as_str())
+                    }
+                })
+                .collect();
+            let rows_bytes: Vec<Option<&[u8]>> =
+                rows_str.iter().map(|opt| opt.map(str::as_bytes)).collect();
+            // Small page size forces multiple compressed PLAIN pages in one batch.
+            let file = write_compressed_plain_bytes_file(&rows_bytes, nullable, version, 512);
+            let chunk = first_chunk(&file);
+            let options = ReadOptions::new()
+                .with_validate_utf8(true)
+                .with_binary_layout(BinaryLayout::View);
+
+            let mut reader = ColumnReader::new();
+            let mut codecs = Codecs::new();
+            reader.begin(&chunk, &Limits::new(), options);
+
+            // Empty values buffer proves zero bytes are copied into `values`.
+            let mut empty_values = [];
+            let mut views = vec![0_u8; rows_str.len() * 16];
+            let mut validity = vec![0_u8; rows_str.len().div_ceil(8)];
+            let mut page_buffers: Vec<ViewBuffer> = Vec::new();
+            let mut output = ColumnOutput::new(&mut empty_values)
+                .with_views(&mut views)
+                .with_view_page_buffers(&mut page_buffers, 0);
+            if nullable {
+                output = output.with_validity(&mut validity);
+            }
+            let progress = reader
+                .read(
+                    ChunkBytes::new(&file, 0),
+                    &mut codecs,
+                    &mut output,
+                    u32::try_from(rows_str.len()).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(progress.stopped(), Stopped::Done);
+            assert_eq!(output.row_count(), u32::try_from(rows_str.len()).unwrap());
+            assert_eq!(output.values_size(), 0);
+            assert!(
+                page_buffers.len() >= 2,
+                "expected >= 2 borrowed pages for {version:?} nullable={nullable}, got {}",
+                page_buffers.len()
+            );
+
+            assert_zero_copy_views_resolve(
+                &rows_bytes,
+                &views,
+                nullable.then_some(validity.as_slice()),
+                &page_buffers,
+                0,
+            );
+            let data_slices: Vec<&[u8]> = page_buffers.iter().map(ViewBuffer::as_slice).collect();
+            assert_arrow_string_view(&rows_str, nullable, &views, &data_slices, &validity);
+        }
+    }
+}
+
+#[cfg(feature = "snappy")]
+#[test]
+fn zero_copy_plain_byte_view_single_page_across_two_batches() {
+    let owned = sample_strings(100);
+    let rows_bytes: Vec<Option<&[u8]>> = owned.iter().map(|s| Some(s.as_bytes())).collect();
+    // Large page size keeps all 100 rows in a single compressed PLAIN page.
+    let file =
+        write_compressed_plain_bytes_file(&rows_bytes, false, WriterVersion::PARQUET_2_0, 1 << 20);
+    let chunk = first_chunk(&file);
+    let options = ReadOptions::new()
+        .with_validate_utf8(true)
+        .with_binary_layout(BinaryLayout::View);
+
+    // Case A: read 40 rows into batch 1, then 60 rows into batch 2 with separate buffer lists
+    // and non-zero base_index on batch 2.
+    {
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        reader.begin(&chunk, &Limits::new(), options);
+
+        let mut empty1 = [];
+        let mut views1 = vec![0_u8; 40 * 16];
+        let mut bufs1 = Vec::new();
+        let mut out1 = ColumnOutput::new(&mut empty1)
+            .with_views(&mut views1)
+            .with_view_page_buffers(&mut bufs1, 0);
+        let p1 = reader
+            .read(ChunkBytes::new(&file, 0), &mut codecs, &mut out1, 40)
+            .unwrap();
+        assert_eq!(p1.stopped(), Stopped::Done);
+        assert_eq!(out1.values_size(), 0);
+        assert_eq!(bufs1.len(), 1);
+
+        let mut empty2 = [];
+        let mut views2 = vec![0_u8; 60 * 16];
+        let mut bufs2 = Vec::new();
+        let mut out2 = ColumnOutput::new(&mut empty2)
+            .with_views(&mut views2)
+            .with_view_page_buffers(&mut bufs2, 3);
+        let p2 = reader
+            .read(ChunkBytes::new(&file, 0), &mut codecs, &mut out2, 60)
+            .unwrap();
+        assert_eq!(p2.stopped(), Stopped::Done);
+        assert_eq!(out2.values_size(), 0);
+        assert_eq!(bufs2.len(), 1);
+
+        assert_zero_copy_views_resolve(&rows_bytes[..40], &views1, None, &bufs1, 0);
+        assert_zero_copy_views_resolve(&rows_bytes[40..], &views2, None, &bufs2, 3);
+    }
+
+    // Case B: two reads from the same page sharing one `Vec<ViewBuffer>` deduplicate to 1 entry.
+    {
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        reader.begin(&chunk, &Limits::new(), options);
+
+        let mut empty = [];
+        let mut views = vec![0_u8; 100 * 16];
+        let mut shared_bufs = Vec::new();
+        let mut out = ColumnOutput::new(&mut empty)
+            .with_views(&mut views)
+            .with_view_page_buffers(&mut shared_bufs, 0);
+        assert_eq!(
+            reader
+                .read(ChunkBytes::new(&file, 0), &mut codecs, &mut out, 37)
+                .unwrap()
+                .stopped(),
+            Stopped::Done
+        );
+        assert_eq!(
+            reader
+                .read(ChunkBytes::new(&file, 0), &mut codecs, &mut out, 63)
+                .unwrap()
+                .stopped(),
+            Stopped::Done
+        );
+        assert_eq!(out.values_size(), 0);
+        assert_eq!(
+            shared_bufs.len(),
+            1,
+            "same page read in two calls must deduplicate ViewBuffer"
+        );
+        assert_zero_copy_views_resolve(&rows_bytes, &views, None, &shared_bufs, 0);
+    }
+}
+
+#[cfg(feature = "snappy")]
+#[test]
+fn zero_copy_plain_byte_view_validates_utf8() {
+    let invalid_long = b"valid-prefix-\xff-invalid-utf8-suffix";
+    let rows: Vec<Option<&[u8]>> = vec![
+        Some(b"short-ok"),
+        Some(b"long-valid-ascii-string-over-12-bytes"),
+        Some(invalid_long.as_slice()),
+    ];
+    let file = write_compressed_plain_bytes_file(&rows, false, WriterVersion::PARQUET_2_0, 1 << 20);
+    let chunk = first_chunk(&file);
+
+    // With UTF-8 validation enabled, zero-copy decode rejects invalid UTF-8 in place.
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    reader.begin(
+        &chunk,
+        &Limits::new(),
+        ReadOptions::new()
+            .with_validate_utf8(true)
+            .with_binary_layout(BinaryLayout::View),
+    );
+    let mut empty = [];
+    let mut views = vec![0_u8; rows.len() * 16];
+    let mut bufs = Vec::new();
+    let mut out = ColumnOutput::new(&mut empty)
+        .with_views(&mut views)
+        .with_view_page_buffers(&mut bufs, 0);
+    let err = reader
+        .read(ChunkBytes::new(&file, 0), &mut codecs, &mut out, 3)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ReadError::Page {
+                source: PageReadError::InvalidUtf8,
+                ..
+            }
+        ),
+        "expected InvalidUtf8, got {err:?}"
+    );
+
+    // With UTF-8 validation disabled, the same bytes decode zero-copy cleanly.
+    reader.begin(
+        &chunk,
+        &Limits::new(),
+        ReadOptions::new()
+            .with_validate_utf8(false)
+            .with_binary_layout(BinaryLayout::View),
+    );
+    bufs.clear();
+    views.fill(0);
+    let mut out_unchecked = ColumnOutput::new(&mut empty)
+        .with_views(&mut views)
+        .with_view_page_buffers(&mut bufs, 0);
+    let progress = reader
+        .read(
+            ChunkBytes::new(&file, 0),
+            &mut codecs,
+            &mut out_unchecked,
+            3,
+        )
+        .unwrap();
+    assert_eq!(progress.stopped(), Stopped::Done);
+    assert_eq!(out_unchecked.values_size(), 0);
+    assert_eq!(bufs.len(), 1);
+    assert_zero_copy_views_resolve(&rows, &views, None, &bufs, 0);
+}
+
+#[cfg(feature = "snappy")]
+#[test]
+fn zero_copy_plain_byte_view_selection_density_policy() {
+    let owned = sample_strings(100);
+    let rows_bytes: Vec<Option<&[u8]>> = owned.iter().map(|s| Some(s.as_bytes())).collect();
+    let file =
+        write_compressed_plain_bytes_file(&rows_bytes, false, WriterVersion::PARQUET_2_0, 1 << 20);
+    let chunk = first_chunk(&file);
+    let options = ReadOptions::new()
+        .with_validate_utf8(true)
+        .with_binary_layout(BinaryLayout::View);
+
+    // Sparse selection (10 / 100 = 10% < 50%): must NOT pin the whole page buffer.
+    {
+        let mut mask = vec![0_u8; 100_usize.div_ceil(8)];
+        for i in 0..10 {
+            mask[i >> 3] |= 1 << (i & 7);
+        }
+        let sel = RowSelection::new(&mask, 100).unwrap();
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        reader.begin(&chunk, &Limits::new(), options);
+
+        let mut data = vec![0_u8; 4096];
+        let mut views = vec![0_u8; 10 * 16];
+        let mut bufs = Vec::new();
+        let mut out = ColumnOutput::new(&mut data)
+            .with_views(&mut views)
+            .with_view_page_buffers(&mut bufs, 1);
+        let progress = reader
+            .read_selected(ChunkBytes::new(&file, 0), &mut codecs, sel, &mut out)
+            .unwrap();
+        assert_eq!(progress.stopped(), None);
+        assert_eq!(progress.rows_written(), 10);
+        let written = usize::try_from(out.values_size()).unwrap();
+        assert!(written > 0);
+        assert!(
+            bufs.is_empty(),
+            "sparse selection (<50%) must not pin whole page ViewBuffer"
+        );
+        let expected: Vec<Option<&str>> = owned[..10].iter().map(|s| Some(s.as_str())).collect();
+        assert_arrow_string_view(&expected, false, &views, &[&data[..written]], &[]);
+    }
+
+    // Dense selection (80 / 100 = 80% >= 50%, contiguous run -> SkipRuns): borrows page zero-copy.
+    {
+        let mut mask = vec![0_u8; 100_usize.div_ceil(8)];
+        for i in 10..90 {
+            mask[i >> 3] |= 1 << (i & 7);
+        }
+        let sel = RowSelection::new(&mask, 100).unwrap();
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+        reader.begin(&chunk, &Limits::new(), options);
+
+        let mut empty = [];
+        let mut views = vec![0_u8; 80 * 16];
+        let mut bufs = Vec::new();
+        let mut out = ColumnOutput::new(&mut empty)
+            .with_views(&mut views)
+            .with_view_page_buffers(&mut bufs, 0);
+        let progress = reader
+            .read_selected(ChunkBytes::new(&file, 0), &mut codecs, sel, &mut out)
+            .unwrap();
+        assert_eq!(progress.stopped(), None);
+        assert_eq!(progress.rows_written(), 80);
+        assert_eq!(out.values_size(), 0);
+        assert_eq!(bufs.len(), 1);
+        assert_zero_copy_views_resolve(&rows_bytes[10..90], &views, None, &bufs, 0);
+    }
 }

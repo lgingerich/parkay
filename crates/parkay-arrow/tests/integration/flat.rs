@@ -536,3 +536,159 @@ fn parquet_interval_flba12_decodes_to_month_day_nano() {
     assert_eq!(col.value(0), IntervalMonthDayNano::new(3, 5, 250_000_000));
     assert!(col.is_null(1));
 }
+
+fn make_zero_copy_view_batch(rows: usize) -> RecordBatch {
+    let plain_utf8: Vec<Option<String>> = (0..rows)
+        .map(|i| {
+            if i % 11 == 0 {
+                None
+            } else if i % 7 == 0 {
+                Some(format!("short-{i}"))
+            } else {
+                Some(format!(
+                    "zero-copy-plain-utf8-payload-row-{i:05}-padding-for-multi-page"
+                ))
+            }
+        })
+        .collect();
+    let plain_bin: Vec<Option<Vec<u8>>> = (0..rows)
+        .map(|i| {
+            if i % 13 == 0 {
+                None
+            } else if i % 5 == 0 {
+                Some(vec![(i & 0xFF) as u8; 8])
+            } else {
+                let mut buf = vec![(i & 0xFF) as u8; 40 + (i % 24)];
+                buf[0] = (i & 0xFF) as u8;
+                buf[1] = ((i >> 8) & 0xFF) as u8;
+                Some(buf)
+            }
+        })
+        .collect();
+    // First 80 rows repeat 4 distinct strings (fits in tiny dictionary -> RLE_DICTIONARY pages);
+    // remaining rows are unique >12-byte strings (overflows dictionary -> PLAIN fallback pages).
+    let dict_fallback: Vec<Option<String>> = (0..rows)
+        .map(|i| {
+            if i % 17 == 0 {
+                None
+            } else if i < 80 {
+                Some(format!("dict-entry-repeated-value-slot-{}", i % 4))
+            } else {
+                Some(format!(
+                    "plain-fallback-unique-value-row-{i:05}-exceeds-dict-limit"
+                ))
+            }
+        })
+        .collect();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("plain_utf8", DataType::Utf8View, true),
+        Field::new("plain_bin", DataType::BinaryView, true),
+        Field::new("dict_fallback", DataType::Utf8View, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringViewArray::from_iter(
+                plain_utf8.iter().map(|s| s.as_deref()),
+            )),
+            Arc::new(BinaryViewArray::from_iter(
+                plain_bin.iter().map(|b| b.as_deref()),
+            )),
+            Arc::new(StringViewArray::from_iter(
+                dict_fallback.iter().map(|s| s.as_deref()),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn zero_copy_plain_utf8_and_binary_view_multi_page_and_mixed_dict() {
+    use parquet::schema::types::ColumnPath;
+
+    let input = make_zero_copy_view_batch(320);
+
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_writer_version(version)
+            .set_write_batch_size(16)
+            .set_data_page_size_limit(512)
+            .set_dictionary_page_size_limit(256)
+            .set_column_dictionary_enabled(ColumnPath::from("plain_utf8"), false)
+            .set_column_encoding(ColumnPath::from("plain_utf8"), Encoding::PLAIN)
+            .set_column_dictionary_enabled(ColumnPath::from("plain_bin"), false)
+            .set_column_encoding(ColumnPath::from("plain_bin"), Encoding::PLAIN)
+            .set_column_dictionary_enabled(ColumnPath::from("dict_fallback"), true)
+            .build();
+        let bytes = write_batch(&input, Some(props));
+        let expected = read_arrow_rs(bytes.clone(), 64);
+
+        // Exercise:
+        // - batch_size = 11: 1 page spans 2+ batches
+        // - batch_size = 128: straddles dict -> PLAIN fallback boundary in one batch
+        // - batch_size = 320: multiple pages (and both dict + PLAIN fallback) in one batch
+        for batch_size in [11, 128, 320] {
+            let options = ArrowSchemaOptions::new()
+                .with_use_arrow_schema(false)
+                .with_binary_layout(BinaryLayout::View);
+            let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                bytes.clone(),
+                Limits::new(),
+                options,
+            )
+            .unwrap()
+            .with_batch_size(batch_size)
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+            assert_ne!(batches.len(), 0);
+            for batch in &batches {
+                for col_idx in 0..batch.num_columns() {
+                    batch.column(col_idx).to_data().validate_full().unwrap();
+                }
+                let s_view = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                assert!(
+                    !s_view.data_buffers().is_empty(),
+                    "expected non-empty StringViewArray data_buffers (version={version:?}, batch_size={batch_size})"
+                );
+                let b_view = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .unwrap();
+                assert!(
+                    !b_view.data_buffers().is_empty(),
+                    "expected non-empty BinaryViewArray data_buffers (version={version:?}, batch_size={batch_size})"
+                );
+                let d_view = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                assert!(
+                    !d_view.data_buffers().is_empty(),
+                    "expected non-empty dict_fallback StringViewArray data_buffers (version={version:?}, batch_size={batch_size})"
+                );
+            }
+
+            let actual = concat_batches(&batches);
+            assert_eq!(actual.num_rows(), expected.num_rows());
+            for col in 0..actual.num_columns() {
+                assert_eq!(
+                    actual.column(col).as_ref(),
+                    expected.column(col).as_ref(),
+                    "mismatch on column {} (version={version:?}, batch_size={batch_size})",
+                    actual.schema().field(col).name()
+                );
+            }
+        }
+    }
+}

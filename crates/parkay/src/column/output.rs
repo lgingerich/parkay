@@ -1,9 +1,70 @@
 //! What a read takes and gives back: the chunk's bytes, the caller's buffers, and how
 //! far a call got.
 
+use std::sync::Arc;
+
 use super::chunk::repeated_definition_level;
 use crate::metadata::Node;
 use crate::types::Repetition;
+
+/// A shared reference to a decompressed Parquet page's values section, backing
+/// out-of-line 16-byte German-style views (`BinaryLayout::View`) without copying string
+/// bytes out of the reader's scratch buffer.
+///
+/// Attached to [`ColumnOutput`] via [`ColumnOutput::with_view_page_buffers`]. Dropping
+/// every `ViewBuffer` referencing a page lets [`ColumnReader`](super::ColumnReader) reuse
+/// its scratch allocation in place on subsequent pages.
+#[derive(Debug, Clone)]
+pub struct ViewBuffer {
+    bytes: Arc<Vec<u8>>,
+    offset: u32,
+    len: u32,
+}
+
+impl ViewBuffer {
+    /// Creates a view buffer over `bytes[offset..offset + len]`.
+    pub(super) const fn new(bytes: Arc<Vec<u8>>, offset: u32, len: u32) -> Self {
+        Self { bytes, offset, len }
+    }
+
+    /// Returns whether this buffer references the exact same `scratch` allocation and byte
+    /// range `(offset, len)`.
+    pub(super) fn matches_scratch(&self, scratch: &Arc<Vec<u8>>, offset: u32, len: u32) -> bool {
+        Arc::ptr_eq(&self.bytes, scratch) && self.offset == offset && self.len == len
+    }
+
+    /// The values-section bytes referenced by out-of-line views pointing to this buffer.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        let start = self.offset as usize;
+        let end = start + self.len as usize;
+        &self.bytes[start..end]
+    }
+
+    /// Byte length of the referenced values section.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Whether the referenced values section is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl AsRef<[u8]> for ViewBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// Optional sink for zero-copy `PLAIN` `ByteView` page buffers, lent to a page step.
+pub(super) struct ViewPageSink<'a> {
+    pub(super) buffers: &'a mut Vec<ViewBuffer>,
+    pub(super) base_index: u32,
+}
 
 /// Some bytes of the file, and where in the file they start.
 ///
@@ -342,6 +403,8 @@ pub struct ColumnOutput<'a, 'b> {
     pub(super) null_count: u32,
     pub(super) values_size: u64,
     pub(super) view_buffer_index: u32,
+    pub(super) view_page_buffers: Option<&'a mut Vec<ViewBuffer>>,
+    pub(super) view_page_buffer_base: u32,
 }
 
 impl<'a> ColumnOutput<'a, 'static> {
@@ -365,6 +428,8 @@ impl<'a> ColumnOutput<'a, 'static> {
             null_count: 0,
             values_size: 0,
             view_buffer_index: 0,
+            view_page_buffers: None,
+            view_page_buffer_base: 0,
         }
     }
 }
@@ -396,6 +461,22 @@ impl<'a, 'b> ColumnOutput<'a, 'b> {
     #[must_use]
     pub const fn with_view_buffer_index(mut self, buffer_index: u32) -> Self {
         self.view_buffer_index = buffer_index;
+        self
+    }
+
+    /// Attaches a sink for shared decompressed page buffers used by zero-copy `PLAIN`
+    /// [`BinaryLayout::View`](super::BinaryLayout::View) decoding.
+    ///
+    /// Out-of-line views (`len > 12`) reference pushed [`ViewBuffer`]s at buffer indices
+    /// `base_index + i` instead of copying string bytes into `values`.
+    #[must_use]
+    pub const fn with_view_page_buffers(
+        mut self,
+        buffers: &'a mut Vec<ViewBuffer>,
+        base_index: u32,
+    ) -> Self {
+        self.view_page_buffers = Some(buffers);
+        self.view_page_buffer_base = base_index;
         self
     }
 
@@ -431,6 +512,8 @@ impl<'a, 'b> ColumnOutput<'a, 'b> {
             null_count: self.null_count,
             values_size: self.values_size,
             view_buffer_index: self.view_buffer_index,
+            view_page_buffers: self.view_page_buffers,
+            view_page_buffer_base: self.view_page_buffer_base,
         }
     }
 

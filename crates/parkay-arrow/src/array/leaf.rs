@@ -19,7 +19,7 @@ use arrow_buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer, ScalarBuffe
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use parkay::column::{
     AncestorOutput, AncestorState, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
-    OutputBuffer, OutputState, RowSelection, Stopped, ValuesLayout,
+    OutputBuffer, OutputState, RowSelection, Stopped, ValuesLayout, ViewBuffer,
 };
 use parkay::errors::ReadError;
 use parkay::metadata::Schema as ParquetSchema;
@@ -127,6 +127,7 @@ pub(crate) struct LeafBuffers {
     validity: Option<MutableBuffer>,
     view_buffers: Vec<Buffer>,
     view_buffer_index: u32,
+    borrowed_page_buffers: Vec<ViewBuffer>,
     state: OutputState,
     ancestor_bufs: Vec<MutableBuffer>,
     ancestor_states: Vec<AncestorState>,
@@ -171,10 +172,17 @@ impl LeafBuffers {
                 MutableBuffer::from_len_zeroed(var_cap),
                 Some(MutableBuffer::from_len_zeroed((initial_slots + 1) * 8)),
             ),
-            ValuesLayout::View => (
-                MutableBuffer::from_len_zeroed(var_cap.min(VIEW_DATA_BUFFER_BYTES)),
-                Some(MutableBuffer::from_len_zeroed(initial_slots * 16)),
-            ),
+            ValuesLayout::View => {
+                let view_values = if sizing.var_bytes == 0 {
+                    MutableBuffer::new(0)
+                } else {
+                    MutableBuffer::from_len_zeroed(var_cap.min(VIEW_DATA_BUFFER_BYTES))
+                };
+                (
+                    view_values,
+                    Some(MutableBuffer::from_len_zeroed(initial_slots * 16)),
+                )
+            }
             _ => (MutableBuffer::from_len_zeroed(0), None),
         };
         let validity = nullable.then(|| MutableBuffer::from_len_zeroed(initial_slots.div_ceil(8)));
@@ -190,13 +198,19 @@ impl LeafBuffers {
             })
             .collect();
         let ancestor_states = vec![AncestorState::default(); ancestors.len()];
+        let view_buffers = if matches!(layout, ValuesLayout::View) {
+            vec![Buffer::from(&[][..])]
+        } else {
+            Vec::new()
+        };
         Self {
             layout,
             values,
             offsets,
             validity,
-            view_buffers: Vec::new(),
+            view_buffers,
             view_buffer_index: 0,
+            borrowed_page_buffers: Vec::new(),
             state: OutputState::default(),
             ancestor_bufs,
             ancestor_states,
@@ -309,6 +323,11 @@ impl LeafBuffers {
                 .with_ancestors(&mut ancestor_outputs)
                 .with_view_buffer_index(self.view_buffer_index)
                 .with_state(self.state);
+            if matches!(self.layout, ValuesLayout::View) {
+                let base_index = u32::try_from(self.view_buffers.len())
+                    .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+                output = output.with_view_page_buffers(&mut self.borrowed_page_buffers, base_index);
+            }
             if let Some(ref mut offsets) = self.offsets {
                 output = match self.layout {
                     ValuesLayout::View => output.with_views(offsets.as_slice_mut()),
@@ -430,9 +449,10 @@ impl LeafBuffers {
                 if matches!(self.layout, ValuesLayout::View) {
                     let used = usize::try_from(self.state.values_size()).unwrap_or(0);
                     if used > 0 {
-                        // Zero-copy multi-buffer streaming: freeze the filled buffer and
-                        // start a fresh buffer at the next view_buffer_index. Grow
-                        // progressively up to 2 MiB so modest batches don't zero-fill 2 MiB.
+                        // Zero-copy multi-buffer streaming: freeze the filled buffer into
+                        // its reserved slot, flush any borrowed page buffers so their
+                        // indices stay stable, and reserve a fresh slot for the new buffer.
+                        // Grow progressively up to 2 MiB so modest batches don't zero-fill 2 MiB.
                         let next_cap = self
                             .values
                             .len()
@@ -444,11 +464,22 @@ impl LeafBuffers {
                             MutableBuffer::from_len_zeroed(next_cap),
                         );
                         frozen.truncate(used);
-                        self.view_buffers.push(Buffer::from(frozen));
-                        self.view_buffer_index += 1;
+                        self.view_buffers[self.view_buffer_index as usize] = Buffer::from(frozen);
+                        for vb in self.borrowed_page_buffers.drain(..) {
+                            self.view_buffers
+                                .push(Buffer::from(bytes::Bytes::from_owner(vb)));
+                        }
+                        self.view_buffer_index = u32::try_from(self.view_buffers.len())
+                            .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+                        self.view_buffers.push(Buffer::from(&[][..]));
                         self.state = self.state.with_values_size(0);
                         return Ok(());
                     }
+                    let grown = grown_capacity(self.values.len(), extra)
+                        .max(4096)
+                        .min(VIEW_DATA_BUFFER_BYTES.max(extra));
+                    self.values.resize(grown, 0);
+                    return Ok(());
                 }
                 if matches!(self.layout, ValuesLayout::Variable) {
                     let total = self.state.values_size().saturating_add(u64::from(needed));
@@ -527,7 +558,15 @@ impl LeafBuffers {
                 ValuesLayout::View => {
                     if values_written > 0 {
                         self.values.truncate(values_written);
-                        self.view_buffers.push(Buffer::from(self.values));
+                        self.view_buffers[self.view_buffer_index as usize] =
+                            Buffer::from(self.values);
+                    }
+                    for vb in self.borrowed_page_buffers.drain(..) {
+                        self.view_buffers
+                            .push(Buffer::from(bytes::Bytes::from_owner(vb)));
+                    }
+                    if values_written == 0 && self.view_buffers.len() == 1 {
+                        self.view_buffers.clear();
                     }
                     let mut views_buf = self
                         .offsets

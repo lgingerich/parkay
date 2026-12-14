@@ -11,6 +11,8 @@ mod filter;
 mod indexed;
 mod selected;
 
+use std::sync::Arc;
+
 use indexed::{IndexedPages, PageAdvance, V1RowCountCheck};
 
 use super::batch::{BatchTarget, LeafSlotLimit};
@@ -235,8 +237,9 @@ pub(super) struct CompactScratch {
 #[derive(Debug, Default)]
 struct PageScratch {
     /// A decompressed page. Kept at its high-water length so pages after the first do
-    /// not reallocate or zero-fill.
-    scratch: Vec<u8>,
+    /// not reallocate or zero-fill unless a live [`ViewBuffer`](super::ViewBuffer) still
+    /// shares the previous page's buffer.
+    scratch: Arc<Vec<u8>>,
     /// Reusable storage for the decoded entries of a materialized dictionary.
     dictionary: DictionaryBuffer,
     /// The decoder of a `DELTA_BYTE_ARRAY` page, and reusable storage for the value before
@@ -334,6 +337,7 @@ impl ReaderStorage {
             base_offset: 0,
             binary_layout,
             view_buffer_index: 0,
+            borrowed_view_buffer_index: None,
             slot_count: block_rows,
         };
         let leaf = plan.leaf_nullable().then_some(&mut compact.validity[..]);
@@ -344,6 +348,7 @@ impl ReaderStorage {
                     ancestors: &mut [],
                 },
                 values: values_target,
+                view_page_sink: None,
             };
             return page.read(bytes, plan, &mut buffers, target);
         }
@@ -371,6 +376,7 @@ impl ReaderStorage {
                     ancestors: &mut staging[..ancestors.len()],
                 },
                 values: values_target,
+                view_page_sink: None,
             };
             page.read(bytes, plan, &mut buffers, target)
         } else {
@@ -389,6 +395,7 @@ impl ReaderStorage {
                     ancestors: &mut staging,
                 },
                 values: values_target,
+                view_page_sink: None,
             };
             page.read(bytes, plan, &mut buffers, target)
         }
@@ -536,7 +543,7 @@ impl ColumnReader {
                 bytes,
                 dictionary_plan,
                 &mut buffers,
-                batch.step(entry_count).values,
+                batch.step(entry_count, false).values,
             )? {
                 Ok(step) => {
                     batch.advance(&step);
@@ -825,7 +832,7 @@ impl ActiveChunk {
                 ctx.bytes,
                 plan,
                 &mut buffers,
-                batch.step(slot_limit.slot_count()),
+                batch.step(slot_limit.slot_count(), true),
                 row_start_budget,
                 must_start_row,
             )? {
@@ -914,7 +921,8 @@ impl ActiveChunk {
                 .min(page.entries_left())
                 .min(batch.variable_step_slot_cap());
             let mut buffers = ctx.storage.page.buffers(ctx.codecs);
-            let step_stop = read_step(page, ctx.bytes, plan, &mut buffers, batch, slot_count)?;
+            let step_stop =
+                read_step(page, ctx.bytes, plan, &mut buffers, batch, slot_count, true)?;
             if page.entries_left() == 0 {
                 self.clear_page();
             }
@@ -1251,8 +1259,14 @@ fn read_step(
     buffers: &mut ReaderBuffers<'_>,
     batch: &mut BatchTarget<'_, '_>,
     slot_count: u32,
+    allow_borrowed_view: bool,
 ) -> Result<Option<Stopped>, ReadError> {
-    let step = match page.read(bytes, plan, buffers, batch.step(slot_count))? {
+    let step = match page.read(
+        bytes,
+        plan,
+        buffers,
+        batch.step(slot_count, allow_borrowed_view),
+    )? {
         Ok(step) => step,
         Err(stop) => return Ok(Some(stop)),
     };
@@ -1471,7 +1485,7 @@ mod tests {
             (4, 0, Stopped::Done)
         );
         assert_eq!(batch, body.as_slice());
-        assert_eq!(reader.storage.page.scratch, [0_u8; 0]);
+        assert_eq!(reader.storage.page.scratch.as_slice(), [0_u8; 0]);
     }
 
     #[test]
@@ -1489,6 +1503,8 @@ mod tests {
             null_count: 0,
             values_size: 0,
             view_buffer_index: 0,
+            view_page_buffers: None,
+            view_page_buffer_base: 0,
         };
         assert_eq!(
             reader.read(ChunkBytes::new(&[], 0), &mut codecs, &mut output, 2),
@@ -1585,6 +1601,8 @@ mod tests {
             null_count: 0,
             values_size: (i32::MAX as u64) - 2,
             view_buffer_index: 0,
+            view_page_buffers: None,
+            view_page_buffer_base: 0,
         };
         let progress = reader
             .read(ChunkBytes::new(&chunk, 0), &mut codecs, &mut output, 1)
@@ -1635,7 +1653,7 @@ mod tests {
                     (count, Stopped::Done)
                 );
             }
-            assert_eq!(reader.storage.page.scratch, [0_u8; 0]);
+            assert_eq!(reader.storage.page.scratch.as_slice(), [0_u8; 0]);
             let mut batch = [0_u8; 8];
             let mut output = ColumnOutput::new(&mut batch);
             let progress = reader
@@ -1825,7 +1843,7 @@ mod tests {
         );
         assert_eq!(batch, expected.as_slice());
         assert_eq!(reader.storage.page.dictionary.values_capacity(), 0);
-        assert_eq!(reader.storage.page.scratch, [0_u8; 0]);
+        assert_eq!(reader.storage.page.scratch.as_slice(), [0_u8; 0]);
         assert!(matches!(
             reader.active.as_ref().unwrap().dict_state,
             DictionaryState::Pending(_)

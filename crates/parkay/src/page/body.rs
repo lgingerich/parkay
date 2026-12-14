@@ -2,6 +2,7 @@
 //! Parquet pages.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::errors::PageError;
 use crate::page::codec::{Codec, Codecs};
@@ -56,6 +57,11 @@ impl PageLayout {
             values_start: values.start,
             values_end: values.end,
         }
+    }
+
+    /// Byte offset of the values section within the uncompressed page body.
+    pub(crate) const fn values_start(self) -> u32 {
+        self.values_start
     }
 
     /// Bytes of the values section.
@@ -124,6 +130,25 @@ pub(crate) fn ensure_scratch(scratch: &mut Vec<u8>, size: usize) -> &mut [u8] {
         scratch.resize(size, 0);
     }
     &mut scratch[..size]
+}
+
+/// Ensures `scratch` is uniquely owned and at least `size` bytes long, returning
+/// `&mut scratch[..size]`.
+///
+/// When `Arc::get_mut` succeeds (`strong_count == 1`), reuses the existing `Vec<u8>` in
+/// place via [`ensure_scratch`] with zero allocations and zero zero-fill. When a live
+/// `ViewBuffer` still shares the previous page (`strong_count > 1`), allocates a fresh
+/// `Arc<Vec<u8>>` of `size` bytes.
+pub(crate) fn ensure_scratch_arc(scratch: &mut Arc<Vec<u8>>, size: usize) -> &mut [u8] {
+    if Arc::get_mut(scratch).is_none() {
+        *scratch = Arc::new(vec![0_u8; size]);
+    }
+    if let Some(vec) = Arc::get_mut(scratch) {
+        ensure_scratch(vec, size)
+    } else {
+        debug_assert!(false, "freshly allocated Arc has strong_count == 1");
+        &mut []
+    }
 }
 
 /// How a V1 data page stores a level section ahead of its values.

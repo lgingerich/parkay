@@ -223,14 +223,17 @@ impl ActiveChunk {
                     batch.variable_values_room() > 0
                 }
             };
+            let dense_enough = u64::from(stats.selected_count) * 2 >= u64::from(page_rows);
             let (done, stop) = match choose_page_strategy(stats, page_rows, supports_compact) {
                 PageStrategy::SkipAll => {
                     self.skip_active_page_rows(page_rows);
                     (page_rows, None)
                 }
-                PageStrategy::ReadAll => self.read_selected_all(ctx, plan, batch, page_rows)?,
+                PageStrategy::ReadAll => {
+                    self.read_selected_all(ctx, plan, batch, page_rows, true)?
+                }
                 PageStrategy::SkipRuns => {
-                    self.read_selected_skip_runs(ctx, plan, page_sel, batch)?
+                    self.read_selected_skip_runs(ctx, plan, page_sel, batch, dense_enough)?
                 }
                 PageStrategy::DecodeThenCompact => {
                     self.read_selected_decode_compact(ctx, plan, page_sel, batch)?
@@ -251,6 +254,7 @@ impl ActiveChunk {
         plan: ChunkPlan,
         batch: &mut BatchTarget<'_, '_>,
         count: u32,
+        allow_borrowed_view: bool,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
         let mut done = 0_u32;
         while done < count {
@@ -270,7 +274,15 @@ impl ActiveChunk {
                 .min(batch.variable_step_slot_cap());
             let before = batch.slots_written();
             let mut buffers = ctx.storage.page.buffers(ctx.codecs);
-            let step_stop = read_step(page, ctx.bytes, plan, &mut buffers, batch, slot_count)?;
+            let step_stop = read_step(
+                page,
+                ctx.bytes,
+                plan,
+                &mut buffers,
+                batch,
+                slot_count,
+                allow_borrowed_view,
+            )?;
             let written = batch.slots_written() - before;
             done += written;
             if page.entries_left() == 0 {
@@ -292,6 +304,7 @@ impl ActiveChunk {
         plan: ChunkPlan,
         page_selection: RowSelection<'_>,
         batch: &mut BatchTarget<'_, '_>,
+        allow_borrowed_view: bool,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
         let page_rows = page_selection.row_count();
         let mut done = 0_u32;
@@ -339,7 +352,7 @@ impl ActiveChunk {
                 let slot_count = remaining
                     .min(batch.slots_left())
                     .min(batch.variable_step_slot_cap());
-                let decoded = run.read_step(plan, batch.step(slot_count))?;
+                let decoded = run.read_step(plan, batch.step(slot_count, allow_borrowed_view))?;
                 batch.advance(&decoded);
                 run_done += decoded.slots;
                 done += decoded.slots;
@@ -387,7 +400,8 @@ impl ActiveChunk {
                 continue;
             }
             if block_selected == block_rows {
-                let (written, stop) = self.read_selected_all(ctx, plan, batch, block_rows)?;
+                let (written, stop) =
+                    self.read_selected_all(ctx, plan, batch, block_rows, false)?;
                 done += written;
                 if stop.is_some() {
                     return Ok((done, stop));
@@ -440,7 +454,7 @@ impl ActiveChunk {
         if done < page_rows
             && let Some(tail) = page_selection.slice(done, page_rows - done)
         {
-            let (tail_done, stop) = self.read_selected_skip_runs(ctx, plan, tail, batch)?;
+            let (tail_done, stop) = self.read_selected_skip_runs(ctx, plan, tail, batch, false)?;
             return Ok((done + tail_done, stop));
         }
         Ok((done, None))

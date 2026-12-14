@@ -41,10 +41,15 @@ pub enum DictionaryPolicy {
 }
 
 /// Configuration governing Parquet-to-Arrow schema resolution and leaf read options.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public schema options bag with independent boolean flags"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArrowSchemaOptions {
     use_arrow_schema: bool,
     binary_layout: BinaryLayout,
+    force_view_types: bool,
     dictionary_policy: DictionaryPolicy,
     int96_time_unit: TimeUnit,
     preserve_narrow_decimals: bool,
@@ -64,6 +69,7 @@ impl ArrowSchemaOptions {
         Self {
             use_arrow_schema: true,
             binary_layout: BinaryLayout::Offsets32,
+            force_view_types: false,
             dictionary_policy: DictionaryPolicy::FollowSchema,
             int96_time_unit: TimeUnit::Nanosecond,
             preserve_narrow_decimals: false,
@@ -97,6 +103,22 @@ impl ArrowSchemaOptions {
     #[must_use]
     pub const fn binary_layout(&self) -> BinaryLayout {
         self.binary_layout
+    }
+
+    /// When `true`, rewrites `Utf8`/`LargeUtf8` to `Utf8View` and `Binary`/`LargeBinary` to
+    /// `BinaryView` even when embedded `"ARROW:schema"` metadata is present (mirroring
+    /// `DataFusion`'s `schema_force_view_types`).
+    #[must_use]
+    pub const fn with_force_view_types(mut self, force: bool) -> Self {
+        self.force_view_types = force;
+        self
+    }
+
+    /// Whether string/binary types are forced to `Utf8View`/`BinaryView` even with
+    /// embedded `"ARROW:schema"` metadata.
+    #[must_use]
+    pub const fn force_view_types(&self) -> bool {
+        self.force_view_types
     }
 
     /// Sets the [`DictionaryPolicy`].
@@ -409,8 +431,16 @@ impl ArrowSchemaPlan {
         options: ArrowSchemaOptions,
         all_dict_columns: Option<&[bool]>,
     ) -> Result<Self, ArrowError> {
+        let (embedded, effective_options) = if options.force_view_types {
+            (
+                embedded.as_ref().map(force_view_types_in_schema),
+                options.with_binary_layout(BinaryLayout::View),
+            )
+        } else {
+            (embedded, options)
+        };
         let tree = ParquetTree::new(parquet_schema);
-        let compiler = PlanCompiler::new(&tree, options, all_dict_columns);
+        let compiler = PlanCompiler::new(&tree, effective_options, all_dict_columns);
         let (schema, fields, leaves) = compiler.compile(embedded)?;
         Self::finalize(Arc::new(schema), fields, leaves)
     }
@@ -881,5 +911,54 @@ fn wire_plan_ancestors(
                 validity_ancestor,
             )
         }
+    }
+}
+
+fn force_view_types_in_schema(schema: &ArrowSchema) -> ArrowSchema {
+    let fields: Vec<FieldRef> = schema
+        .fields()
+        .iter()
+        .map(|f| force_view_types_in_field(f, 0))
+        .collect();
+    ArrowSchema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+fn force_view_types_in_field(field: &FieldRef, depth: u16) -> FieldRef {
+    if depth >= SCHEMA_DEPTH_MAX {
+        return Arc::clone(field);
+    }
+    let new_ty = force_view_types_in_type(field.data_type(), depth + 1);
+    if &new_ty == field.data_type() {
+        Arc::clone(field)
+    } else {
+        Arc::new(field.as_ref().clone().with_data_type(new_ty))
+    }
+}
+
+fn force_view_types_in_type(dt: &DataType, depth: u16) -> DataType {
+    if depth >= SCHEMA_DEPTH_MAX {
+        return dt.clone();
+    }
+    match dt {
+        DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8View,
+        DataType::Binary | DataType::LargeBinary => DataType::BinaryView,
+        DataType::List(item) => DataType::List(force_view_types_in_field(item, depth)),
+        DataType::LargeList(item) => DataType::LargeList(force_view_types_in_field(item, depth)),
+        DataType::FixedSizeList(item, len) => {
+            DataType::FixedSizeList(force_view_types_in_field(item, depth), *len)
+        }
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| force_view_types_in_field(f, depth))
+                .collect(),
+        ),
+        DataType::Map(entries, sorted) => {
+            DataType::Map(force_view_types_in_field(entries, depth), *sorted)
+        }
+        DataType::Dictionary(k, v) => {
+            DataType::Dictionary(k.clone(), Box::new(force_view_types_in_type(v, depth + 1)))
+        }
+        other => other.clone(),
     }
 }

@@ -13,7 +13,7 @@ use crate::encoding::rle::bit_width_for_max;
 use crate::errors::{PageReadError, ReadError};
 use crate::page::{
     Codec, LevelsEncoding, PageLayout, V1Levels, V1LevelsFormat, decompress_section,
-    ensure_scratch, frame_v1_body, frame_v2_body, verify_checksum,
+    ensure_scratch_arc, frame_v1_body, frame_v2_body, verify_checksum,
 };
 
 /// Where a page's stored body is in the file, and the checksum it must match.
@@ -229,11 +229,11 @@ impl PendingPage {
             let compressed = &body[compressed_start as usize..];
             if compressed_start > 0 {
                 let values_size = (self.uncompressed_size - compressed_start) as usize;
-                let scratch_values = ensure_scratch(buffers.scratch, values_size);
+                let scratch_values = ensure_scratch_arc(buffers.scratch, values_size);
                 decompress_section(buffers.codecs, codec, compressed, scratch_values)?;
                 BodyStorage::ScratchValues
             } else {
-                let scratch = ensure_scratch(buffers.scratch, self.uncompressed_size as usize);
+                let scratch = ensure_scratch_arc(buffers.scratch, self.uncompressed_size as usize);
                 decompress_section(buffers.codecs, codec, compressed, scratch)?;
                 BodyStorage::ScratchWhole
             }
@@ -337,6 +337,8 @@ impl PendingPage {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::column::chunk::TypeEncodings;
     use crate::column::layout::dictionary::{DictionaryBuffer, IndexBuf};
@@ -358,7 +360,7 @@ mod tests {
     /// The reader's buffers a page is prepared with.
     struct Buffers {
         codecs: Codecs,
-        scratch: Vec<u8>,
+        scratch: Arc<Vec<u8>>,
         dictionary: DictionaryBuffer,
         delta_byte_array: DeltaByteArrayState,
         dense_staging: Vec<u8>,
@@ -370,7 +372,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 codecs: Codecs::new(),
-                scratch: Vec::new(),
+                scratch: Arc::new(Vec::new()),
                 dictionary: DictionaryBuffer::default(),
                 delta_byte_array: DeltaByteArrayState::default(),
                 dense_staging: Vec::new(),
@@ -501,7 +503,7 @@ mod tests {
             ready(&buffers.prepare(stored_page, &values, 4, 0, None)),
             ReadyPage::plain(BodyStorage::Stored, layout, PageLevels::AllValid)
         );
-        assert_eq!(buffers.scratch, [0_u8; 0]);
+        assert_eq!(buffers.scratch.as_slice(), [0_u8; 0]);
         match buffers.prepare(stored_page, &values[..15], 4, 0, None) {
             Ok(Prepared::Missing(stop)) => assert_eq!(stop, stored_page.body.missing_bytes()),
             _ => panic!("the body is not all there"),
@@ -515,7 +517,7 @@ mod tests {
                 ready(&buffers.prepare(compressed_page, &body, 4, 0, None)),
                 ReadyPage::plain(BodyStorage::ScratchWhole, layout, PageLevels::AllValid)
             );
-            assert_eq!(buffers.scratch, values);
+            assert_eq!(buffers.scratch.as_slice(), values.as_slice());
 
             // ...or straight into a caller values slice that takes it whole.
             let mut direct_buffers = Buffers::new();
@@ -523,7 +525,7 @@ mod tests {
             let prepared = direct_buffers.prepare(compressed_page, &body, 4, 0, Some(&mut output));
             assert!(matches!(prepared, Ok(Prepared::Written)));
             assert_eq!(output[..], values[..]);
-            assert_eq!(direct_buffers.scratch, [0_u8; 0]);
+            assert_eq!(direct_buffers.scratch.as_slice(), [0_u8; 0]);
         }
     }
 
@@ -560,7 +562,7 @@ mod tests {
         // Only the 12-byte values section is decompressed into scratch, never the levels.
         assert_eq!(buffers.scratch.len(), plain_values.len());
         assert!(buffers.scratch.len() < uncompressed_size as usize);
-        assert_eq!(buffers.scratch, plain_values);
+        assert_eq!(buffers.scratch.as_slice(), plain_values.as_slice());
     }
 
     #[cfg(feature = "snappy")]
@@ -634,6 +636,6 @@ mod tests {
         assert_eq!(ready.storage, BodyStorage::ScratchValues);
         assert_eq!(buffers.scratch.len(), plain_values.len());
         assert!(buffers.scratch.len() < uncompressed_size as usize);
-        assert_eq!(buffers.scratch, plain_values);
+        assert_eq!(buffers.scratch.as_slice(), plain_values.as_slice());
     }
 }

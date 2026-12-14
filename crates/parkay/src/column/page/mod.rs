@@ -25,10 +25,13 @@ pub(super) use header::{PageEncoding, ParsedHeader, parse_page_header};
 pub(super) use prepare::StoredBody;
 pub(super) use values::{DeltaByteArrayState, ValuesBuffers};
 
+use std::sync::Arc;
+
 use super::chunk::{ChunkPlan, ValuesLayout};
 use super::layout::{PageEntries, SlotValidity, Step, ValuesDecode, ValuesTarget};
 use super::levels::{LevelsTarget, PageLevels, RepeatedSkip, RepetitionLevels};
-use super::output::{AncestorOutput, AncestorState, ChunkBytes, Stopped};
+use super::options::BinaryLayout;
+use super::output::{AncestorOutput, AncestorState, ChunkBytes, Stopped, ViewBuffer, ViewPageSink};
 use super::repeated::{
     LeafLevels, RepeatedLevelsInput, SlotLevel, WalkBudget, WalkProgress, WalkStop, decode_repeated,
 };
@@ -42,7 +45,7 @@ use values::ValuesState;
 pub(in crate::column) struct ReaderBuffers<'a> {
     pub(in crate::column) codecs: &'a mut Codecs,
     /// A page decompressed to be read.
-    pub(in crate::column) scratch: &'a mut Vec<u8>,
+    pub(in crate::column) scratch: &'a mut Arc<Vec<u8>>,
     pub(in crate::column) values: ValuesBuffers<'a>,
 }
 
@@ -51,6 +54,7 @@ pub(in crate::column) struct ReaderBuffers<'a> {
 pub(super) struct StepTarget<'a, 'b> {
     pub(super) levels: LevelsTarget<'a, 'b>,
     pub(super) values: ValuesTarget<'a>,
+    pub(super) view_page_sink: Option<ViewPageSink<'a>>,
 }
 
 /// What one repeated decode step consumed and wrote.
@@ -140,11 +144,54 @@ impl ReadyPage {
         }
     }
 
+    /// Registers `scratch` into `view_page_sink` when zero-copy `PLAIN` `ByteView`
+    /// decoding applies to this page, returning the Arrow view buffer index to write into
+    /// out-of-line views, or `None` to use the standard copy path.
+    fn resolve_borrowed_view_buffer(
+        &self,
+        plan: ChunkPlan,
+        scratch: &Arc<Vec<u8>>,
+        view_page_sink: Option<ViewPageSink<'_>>,
+    ) -> Option<u32> {
+        let sink = view_page_sink?;
+        if !matches!(self.values, ValuesState::Plain(_)) {
+            return None;
+        }
+        if !matches!(
+            plan.values_decode,
+            ValuesDecode::ByteArray {
+                layout: BinaryLayout::View,
+                ..
+            }
+        ) {
+            return None;
+        }
+        let (offset, len) = match self.storage {
+            BodyStorage::ScratchWhole => (self.layout.values_start(), self.layout.values_size()),
+            BodyStorage::ScratchValues => (0, self.layout.values_size()),
+            BodyStorage::Stored => return None,
+        };
+        if let Some(last) = sink.buffers.last()
+            && last.matches_scratch(scratch, offset, len)
+        {
+            return u32::try_from(sink.buffers.len() - 1)
+                .ok()
+                .and_then(|n| sink.base_index.checked_add(n));
+        }
+        let buf_idx = u32::try_from(sink.buffers.len())
+            .ok()
+            .and_then(|n| sink.base_index.checked_add(n))?;
+        sink.buffers
+            .push(ViewBuffer::new(Arc::clone(scratch), offset, len));
+        Some(buf_idx)
+    }
+
     /// Decodes the entries of `target`'s slots from `body`, into `target`, fewer only
     /// when byte arrays fill the values buffer.
     fn decode_step(
         &mut self,
         body: BodySlices<'_>,
+        scratch: &Arc<Vec<u8>>,
         plan: ChunkPlan,
         target: StepTarget<'_, '_>,
         values_buffers: &mut ValuesBuffers<'_>,
@@ -152,8 +199,11 @@ impl ReadyPage {
     ) -> Result<Step, PageReadError> {
         let StepTarget {
             levels: mut levels_target,
-            values: values_target,
+            values: mut values_target,
+            view_page_sink,
         } = target;
+        values_target.borrowed_view_buffer_index =
+            self.resolve_borrowed_view_buffer(plan, scratch, view_page_sink);
         // Every entry of a column without repetition fills one slot.
         let entry_count = values_target.slot_count;
         let bit_offset = values_target.bit_offset;
@@ -206,6 +256,7 @@ impl ReadyPage {
     fn decode_repeated_step(
         &mut self,
         body: BodySlices<'_>,
+        scratch: &Arc<Vec<u8>>,
         plan: ChunkPlan,
         target: StepTarget<'_, '_>,
         values_buffers: &mut ValuesBuffers<'_>,
@@ -217,6 +268,7 @@ impl ReadyPage {
         let StepTarget {
             levels: mut levels_target,
             values: mut values_target,
+            view_page_sink,
         } = target;
         let at_page = |source| ReadError::page(page_offset, source);
         if must_start_row {
@@ -256,6 +308,8 @@ impl ReadyPage {
                 plan.values_layout(),
                 walk.leaf_slot_count,
             );
+            values_target.borrowed_view_buffer_index =
+                self.resolve_borrowed_view_buffer(plan, scratch, view_page_sink);
             let step_page = PageEntries {
                 count: page.count,
                 left: walk.leaf_slot_count,
@@ -512,6 +566,7 @@ pub(super) struct PreparedPageRun<'p, 'b, 'c> {
     all_valid_page: bool,
     ready: &'p mut ReadyPage,
     body: BodySlices<'b>,
+    scratch: &'b Arc<Vec<u8>>,
     values_buffers: &'b mut ValuesBuffers<'c>,
 }
 
@@ -554,7 +609,14 @@ impl PreparedPageRun<'_, '_, '_> {
         };
         let step = self
             .ready
-            .decode_step(self.body, plan, target, self.values_buffers, page)
+            .decode_step(
+                self.body,
+                self.scratch,
+                plan,
+                target,
+                self.values_buffers,
+                page,
+            )
             .map_err(|source| ReadError::page(self.page_offset, source))?;
         *self.entry_count_left -= step.slots;
         Ok(step)
@@ -568,7 +630,7 @@ fn resolve_ready_body<'b, 'c>(
     ready: &ReadyPage,
     bytes: ChunkBytes<'b>,
     buffers: &'b mut ReaderBuffers<'c>,
-) -> Result<(BodySlices<'b>, &'b mut ValuesBuffers<'c>), Stopped> {
+) -> Result<(BodySlices<'b>, &'b Arc<Vec<u8>>, &'b mut ValuesBuffers<'c>), Stopped> {
     let ReaderBuffers {
         scratch,
         values: values_buffers,
@@ -583,8 +645,9 @@ fn resolve_ready_body<'b, 'c>(
         }
         BodyStorage::ScratchWhole => &[],
     };
-    let body = ready.storage.resolve(ready.layout, stored, scratch);
-    Ok((body, values_buffers))
+    let scratch_ref: &Arc<Vec<u8>> = scratch;
+    let body = ready.storage.resolve(ready.layout, stored, scratch_ref);
+    Ok((body, scratch_ref, values_buffers))
 }
 
 /// Preparation state of an [`ActivePage`].
@@ -791,7 +854,15 @@ impl ActivePage {
         buffers: &'b mut ReaderBuffers<'c>,
         flush_skip: bool,
     ) -> Result<
-        Result<(&'s mut ReadyPage, BodySlices<'b>, &'b mut ValuesBuffers<'c>), Stopped>,
+        Result<
+            (
+                &'s mut ReadyPage,
+                BodySlices<'b>,
+                &'b Arc<Vec<u8>>,
+                &'b mut ValuesBuffers<'c>,
+            ),
+            Stopped,
+        >,
         ReadError,
     > {
         let ready = match &mut self.state {
@@ -810,11 +881,11 @@ impl ActivePage {
                 }
             }
         };
-        let (body, values_buffers) = match resolve_ready_body(&self.pending, ready, bytes, buffers)
-        {
-            Ok(resolved) => resolved,
-            Err(stop) => return Ok(Err(stop)),
-        };
+        let (body, scratch, values_buffers) =
+            match resolve_ready_body(&self.pending, ready, bytes, buffers) {
+                Ok(resolved) => resolved,
+                Err(stop) => return Ok(Err(stop)),
+            };
         if flush_skip && self.skip_pending > 0 {
             ready
                 .skip_entries(
@@ -827,7 +898,7 @@ impl ActivePage {
                 .map_err(|source| ReadError::page(self.pending.body.page_offset, source))?;
             self.skip_pending = 0;
         }
-        Ok(Ok((ready, body, values_buffers)))
+        Ok(Ok((ready, body, scratch, values_buffers)))
     }
 
     /// Prepares this page (if pending) and resolves its body slices once so a caller can
@@ -857,11 +928,11 @@ impl ActivePage {
                 }
             }
         };
-        let (body, values_buffers) = match resolve_ready_body(&self.pending, ready, bytes, buffers)
-        {
-            Ok(resolved) => resolved,
-            Err(stop) => return Ok(Err(stop)),
-        };
+        let (body, scratch, values_buffers) =
+            match resolve_ready_body(&self.pending, ready, bytes, buffers) {
+                Ok(resolved) => resolved,
+                Err(stop) => return Ok(Err(stop)),
+            };
         let all_valid_page = matches!(ready.levels, PageLevels::AllValid);
         Ok(Ok(PreparedPageRun {
             page_offset: self.pending.body.page_offset,
@@ -871,6 +942,7 @@ impl ActivePage {
             all_valid_page,
             ready,
             body,
+            scratch,
             values_buffers,
         }))
     }
@@ -926,17 +998,18 @@ impl ActivePage {
         let page_offset = self.pending.body.page_offset;
         let page_entry_count = self.entry_count;
         let page_entry_count_left = self.entry_count_left;
-        let (ready, buf, values_buffers) = match self.resolve_body(bytes, plan, buffers, true)? {
-            Ok(resolved) => resolved,
-            Err(stop) => return Ok(Err(stop)),
-        };
+        let (ready, buf, scratch, values_buffers) =
+            match self.resolve_body(bytes, plan, buffers, true)? {
+                Ok(resolved) => resolved,
+                Err(stop) => return Ok(Err(stop)),
+            };
         let page = PageEntries {
             count: page_entry_count,
             left: page_entry_count_left,
             all_valid_page: matches!(ready.levels, PageLevels::AllValid),
         };
         let step = ready
-            .decode_step(buf, plan, target, values_buffers, page)
+            .decode_step(buf, scratch, plan, target, values_buffers, page)
             .map_err(|source| ReadError::page(page_offset, source))?;
         // A step's slots are as many of the page's entries.
         self.entry_count_left -= step.slots;
@@ -966,12 +1039,14 @@ impl ActivePage {
             left: self.entry_count_left,
             all_valid_page: false,
         };
-        let (ready, buf, values_buffers) = match self.resolve_body(bytes, plan, buffers, true)? {
-            Ok(resolved) => resolved,
-            Err(stop) => return Ok(Err(stop)),
-        };
+        let (ready, buf, scratch, values_buffers) =
+            match self.resolve_body(bytes, plan, buffers, true)? {
+                Ok(resolved) => resolved,
+                Err(stop) => return Ok(Err(stop)),
+            };
         let repeated = ready.decode_repeated_step(
             buf,
+            scratch,
             plan,
             target,
             values_buffers,
@@ -1031,7 +1106,7 @@ impl ActivePage {
             let page_offset = self.pending.body.page_offset;
             let entry_count_left = self.entry_count_left;
             let must_check_row_start = self.needs_row_start_check(must_start_row);
-            let (ready, body, _) = match self.resolve_body(bytes, plan, buffers, false)? {
+            let (ready, body, _, _) = match self.resolve_body(bytes, plan, buffers, false)? {
                 Ok(resolved) => resolved,
                 Err(stop) => return Ok(Err(stop)),
             };
@@ -1141,7 +1216,7 @@ mod tests {
         let pending = v2_plain_byte_array_pending(&body, 2);
         let mut page = ActivePage::new(8, 8, pending);
         let bytes = ChunkBytes::new(&body, 0);
-        let (mut codecs, mut scratch) = (Codecs::new(), Vec::new());
+        let (mut codecs, mut scratch) = (Codecs::new(), Arc::new(Vec::new()));
         let dictionary = DictionaryBuffer::default();
         let mut delta_byte_array = DeltaByteArrayState::default();
         let (mut dense_staging, mut index_buf, mut alp_unsorted_scratch) =
@@ -1174,10 +1249,12 @@ mod tests {
                 offsets: &mut first_offsets,
                 bit_offset: 0,
                 base_offset: 0,
-                binary_layout: crate::column::BinaryLayout::Offsets32,
+                binary_layout: BinaryLayout::Offsets32,
                 view_buffer_index: 0,
+                borrowed_view_buffer_index: None,
                 slot_count: 8,
             },
+            view_page_sink: None,
         };
         assert_eq!(
             page.read(bytes, plan, &mut buffers, first_step),
@@ -1210,10 +1287,12 @@ mod tests {
                 offsets: &mut last_offsets,
                 bit_offset: 3,
                 base_offset: 2,
-                binary_layout: crate::column::BinaryLayout::Offsets32,
+                binary_layout: BinaryLayout::Offsets32,
                 view_buffer_index: 0,
+                borrowed_view_buffer_index: None,
                 slot_count: 5,
             },
+            view_page_sink: None,
         };
         assert_eq!(
             page.read(bytes, plan, &mut buffers, last_step),
@@ -1252,7 +1331,7 @@ mod tests {
             stored_form: StoredForm::ByteArray,
             values_decode: ValuesDecode::ByteArray {
                 validate_utf8: false,
-                layout: crate::column::BinaryLayout::Offsets32,
+                layout: BinaryLayout::Offsets32,
             },
             codes: None,
             type_encodings: TypeEncodings::DeltaByteArray,
@@ -1277,7 +1356,7 @@ mod tests {
             body.extend_from_slice(value);
         }
         let mut page = ActivePage::new(16, 16, v2_plain_byte_array_pending(&body, 3));
-        let (mut codecs, mut scratch) = (Codecs::new(), Vec::new());
+        let (mut codecs, mut scratch) = (Codecs::new(), Arc::new(Vec::new()));
         let dictionary = DictionaryBuffer::default();
         let mut delta_byte_array = DeltaByteArrayState::default();
         let (mut dense_staging, mut index_buf, mut alp_unsorted_scratch) =
@@ -1310,10 +1389,12 @@ mod tests {
                         offsets: &mut offsets,
                         bit_offset: 0,
                         base_offset: 0,
-                        binary_layout: crate::column::BinaryLayout::Offsets32,
+                        binary_layout: BinaryLayout::Offsets32,
                         view_buffer_index: 0,
+                        borrowed_view_buffer_index: None,
                         slot_count: 3,
                     },
+                    view_page_sink: None,
                 },
             )
             .unwrap()

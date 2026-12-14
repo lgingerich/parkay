@@ -10,7 +10,10 @@ use super::layout::compact::{
 use super::layout::{Step, ValuesTarget};
 use super::levels::{LevelsTarget, PageLevels};
 use super::options::BinaryLayout;
-use super::output::{AncestorKind, AncestorOutput, ColumnOutput, OutputBuffer, Progress, Stopped};
+use super::output::{
+    AncestorKind, AncestorOutput, ColumnOutput, OutputBuffer, Progress, Stopped, ViewBuffer,
+    ViewPageSink,
+};
 use super::page::StepTarget;
 use super::reader::{COMPACT_BITMAP_BYTES, CompactScratch};
 use super::selection::RowSelection;
@@ -82,6 +85,9 @@ pub(super) struct BatchTarget<'a, 'b> {
     /// When a non-repeated selection read reserved fewer rows than `selected_count`, the
     /// tightest caller buffer to report in [`Stopped::OutputFull`].
     limiting_buffer: Option<OutputBuffer>,
+    /// Optional sink for zero-copy `PLAIN` `ByteView` page buffers.
+    view_page_buffers: Option<&'a mut Vec<ViewBuffer>>,
+    view_page_buffer_base: u32,
     /// The output's counts, which `commit` adds the call's to. Until then `*slot_count`
     /// is the bit of the call's first leaf slot in leaf bitmaps.
     row_count: &'a mut u32,
@@ -140,6 +146,8 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             null_count,
             values_size,
             view_buffer_index,
+            view_page_buffers,
+            view_page_buffer_base,
         } = output;
         let (repeated, leaf_nullable) = (plan.repeated(), plan.leaf_nullable());
         if leaf_nullable && validity.is_none() {
@@ -212,6 +220,8 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             repeated,
             variable_capped_by_i32_max,
             limiting_buffer,
+            view_page_buffers: view_page_buffers.as_deref_mut(),
+            view_page_buffer_base: *view_page_buffer_base,
             row_count: output_row_count,
             slot_count: output_slot_count,
             null_count,
@@ -394,8 +404,12 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             BatchValues::Variable {
                 values,
                 size_written,
+                binary_layout,
                 ..
             } => {
+                if matches!(binary_layout, BinaryLayout::View) && self.view_page_buffers.is_some() {
+                    return u32::MAX;
+                }
                 let room = values.len() - *size_written;
                 let cap = room / 4;
                 if cap < VARIABLE_STEP_SLOTS_MIN as usize {
@@ -565,9 +579,15 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     }
 
     /// Slices the levels and values targets for the next `slot_count` slots (`<= slots_left`
-    /// for a non-repeated call, or up to the available leaf-slot room for a repeated call).
+    /// for a non-repeated call, or up to the available leaf-slot room for a repeated call),
+    /// attaching the caller's zero-copy view page buffer sink when `allow_borrowed_view` is
+    /// `true`.
     #[inline]
-    pub(super) fn step(&mut self, slot_count: u32) -> StepTarget<'_, 'b> {
+    pub(super) fn step(
+        &mut self,
+        slot_count: u32,
+        allow_borrowed_view: bool,
+    ) -> StepTarget<'_, 'b> {
         debug_assert!(self.repeated || slot_count <= self.slots_left());
         let slots_written = self.slots_written as usize;
         let (values, offsets, base_offset, binary_layout, view_buffer_index) =
@@ -620,6 +640,16 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                     )
                 }
             };
+        let view_page_sink = if allow_borrowed_view {
+            self.view_page_buffers
+                .as_deref_mut()
+                .map(|buffers| ViewPageSink {
+                    buffers,
+                    base_index: self.view_page_buffer_base,
+                })
+        } else {
+            None
+        };
         StepTarget {
             levels: LevelsTarget {
                 // A required leaf's validity, if passed, is filled once in `commit`.
@@ -637,8 +667,10 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 base_offset,
                 binary_layout,
                 view_buffer_index,
+                borrowed_view_buffer_index: None,
                 slot_count,
             },
+            view_page_sink,
         }
     }
 
@@ -1229,6 +1261,8 @@ mod tests {
             repeated: true,
             variable_capped_by_i32_max: false,
             limiting_buffer: None,
+            view_page_buffers: None,
+            view_page_buffer_base: 0,
             row_count: &mut row_count,
             slot_count: &mut slot_count,
             null_count: &mut null_count,
@@ -1260,6 +1294,8 @@ mod tests {
             repeated: true,
             variable_capped_by_i32_max: false,
             limiting_buffer: None,
+            view_page_buffers: None,
+            view_page_buffer_base: 0,
             row_count: &mut row_count,
             slot_count: &mut slot_count,
             null_count: &mut null_count,
@@ -1289,6 +1325,8 @@ mod tests {
             repeated: true,
             variable_capped_by_i32_max: false,
             limiting_buffer: None,
+            view_page_buffers: None,
+            view_page_buffer_base: 0,
             row_count: &mut row_count,
             slot_count: &mut slot_count,
             null_count: &mut null_count,

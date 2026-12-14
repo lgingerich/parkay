@@ -2,6 +2,7 @@
 
 use crate::column::layout::byte_array::{
     ByteArrayOutput, decode_byte_array_slots, decode_plain_byte_arrays,
+    decode_plain_byte_views_zero_copy,
 };
 use crate::column::layout::convert::decode_plain_converted_slots;
 use crate::column::layout::{
@@ -82,9 +83,22 @@ impl PlainCursor {
                 Ok(Step::whole(slot_count, value_count, 0))
             }
             ValuesDecode::ByteArray { validate_utf8, .. } => {
-                decode_byte_array_slots(slot_validity, target, validate_utf8, |output| {
-                    decode_plain_dense_byte_arrays(cursor, values, output, page)
-                })
+                if let Some(buf_idx) = target.borrowed_view_buffer_index {
+                    decode_plain_byte_views_zero_copy(
+                        cursor,
+                        values,
+                        slot_validity,
+                        target.offsets,
+                        slot_count,
+                        buf_idx,
+                        validate_utf8,
+                        page.count,
+                    )
+                } else {
+                    decode_byte_array_slots(slot_validity, target, validate_utf8, |output| {
+                        decode_plain_dense_byte_arrays(cursor, values, output, page)
+                    })
+                }
             }
         }
     }

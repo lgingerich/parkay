@@ -3,7 +3,7 @@
 //! spreading, UTF-8 validation (`simdutf8`), and dense byte-array decoders for PLAIN,
 //! `DELTA_LENGTH_BYTE_ARRAY`, and `DELTA_BYTE_ARRAY`.
 
-use super::{DenseByteArrays, SlotValidity, Step, ValuesTarget};
+use super::{DenseByteArrays, SlotValidity, Step, ValuesTarget, truncated_byte_arrays};
 use crate::column::options::BinaryLayout;
 use crate::encoding::delta_byte_array::{
     DeltaByteArrayDecoder, LengthBlocks, LengthPair, LengthPairs, check_pair, prefix_too_long,
@@ -157,6 +157,84 @@ pub(in crate::column) fn decode_byte_array_slots(
         bytes_written: dense.bytes_written as usize,
         output_full: dense.output_full,
     })
+}
+
+/// Decodes `slot_count` PLAIN `BYTE_ARRAY` slots from `values[*cursor as usize..]` into
+/// 16-byte German-style Arrow views (`dst_views`) without copying out-of-line string bytes
+/// out of `values`.
+///
+/// Strings `<= 12` bytes are inlined directly in the 16-byte view. Strings `> 12` bytes
+/// reference `(buf_idx, data_start)` where `data_start` is the byte offset within `values`
+/// (matching [`ViewBuffer::as_slice`](crate::column::ViewBuffer::as_slice)). Writes zero
+/// bytes to any caller data buffer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors decode_byte_view_slots target buffers and view metadata"
+)]
+pub(in crate::column) fn decode_plain_byte_views_zero_copy(
+    cursor: &mut u32,
+    values: &[u8],
+    slot_validity: SlotValidity<'_>,
+    dst_views: &mut [u8],
+    slot_count: u32,
+    buf_idx: u32,
+    validate_utf8: bool,
+    page_entry_count: u32,
+) -> Result<Step, PageReadError> {
+    debug_assert_eq!(dst_views.len(), slot_count as usize * 16);
+    let value_count = slot_validity.value_count(slot_count);
+    if value_count == 0 {
+        dst_views.fill(0);
+        return Ok(Step::whole(slot_count, 0, 0));
+    }
+
+    let values_size = u32::try_from(values.len()).unwrap_or(u32::MAX);
+    let mut pos = *cursor as usize;
+    let buf_idx_bytes = buf_idx.to_le_bytes();
+    let (view_slots, _) = dst_views.as_chunks_mut::<16>();
+    // Bulk UTF-8 validation: any 4-byte LE length prefix with `len < 128` consists solely
+    // of ASCII bytes (`0x00..=0x7F`), which can neither repair an invalid UTF-8 sequence
+    // nor invalidate a valid one. We therefore validate contiguous spans across `< 128`
+    // length prefixes in one NEON `simdutf8` pass and only break a span around `>= 128`
+    // length prefixes.
+    let mut utf8_span_start = pos;
+    for slot in &mut view_slots[..value_count as usize] {
+        let (len_u32, data_start, data_end) = next_plain_value(values, pos)
+            .map_err(|ByteArrayTruncated| truncated_byte_arrays(page_entry_count, values_size))?;
+        if validate_utf8 && len_u32 >= 128 {
+            if utf8_span_start < pos && validate_utf8_buffer(&values[utf8_span_start..pos]).is_err()
+            {
+                return Err(PageReadError::InvalidUtf8);
+            }
+            utf8_span_start = data_start;
+        }
+        let bytes = &values[data_start..data_end];
+        let mut view = [0_u8; 16];
+        view[..4].copy_from_slice(&len_u32.to_le_bytes());
+        let len = len_u32 as usize;
+        if len <= 12 {
+            view[4..4 + len].copy_from_slice(bytes);
+        } else {
+            view[4..8].copy_from_slice(&bytes[..4]);
+            view[8..12].copy_from_slice(&buf_idx_bytes);
+            view[12..16].copy_from_slice(&(data_start as u32).to_le_bytes());
+        }
+        *slot = view;
+        pos = data_end;
+    }
+    if validate_utf8
+        && utf8_span_start < pos
+        && validate_utf8_buffer(&values[utf8_span_start..pos]).is_err()
+    {
+        return Err(PageReadError::InvalidUtf8);
+    }
+    *cursor = pos as u32;
+
+    if let SlotValidity::Mixed(window) = slot_validity {
+        let covered = spread_views_in_place(dst_views, window, value_count);
+        debug_assert_eq!(covered, slot_count);
+    }
+    Ok(Step::whole(slot_count, value_count, 0))
 }
 
 /// Decodes one step's byte arrays into 16-byte German-style views (`dst_views`) and
@@ -1730,6 +1808,7 @@ mod tests {
                 base_offset: 42,
                 binary_layout: BinaryLayout::Offsets32,
                 view_buffer_index: 0,
+                borrowed_view_buffer_index: None,
                 slot_count: 4,
             };
             let step = decode_byte_array_slots(slot_validity, target, true, |_| {

@@ -163,6 +163,7 @@ impl ValueFilter for RleBooleanFilter {
             base_offset: 0,
             binary_layout: crate::column::BinaryLayout::Offsets32,
             view_buffer_index: 0,
+            borrowed_view_buffer_index: None,
             slot_count: block,
         };
         let slot_validity = SlotValidity::from_counts(block, valid_count, validity_buf, 0);
@@ -216,10 +217,11 @@ impl ActivePage {
                 validity_buf,
             );
         }
-        let (ready, body, values_buffers) = match self.resolve_body(bytes, plan, buffers, true)? {
-            Ok(resolved) => resolved,
-            Err(stop) => return Ok(Some(stop)),
-        };
+        let (ready, body, _, values_buffers) =
+            match self.resolve_body(bytes, plan, buffers, true)? {
+                Ok(resolved) => resolved,
+                Err(stop) => return Ok(Some(stop)),
+            };
         match apply_nullness_levels(
             &mut ready.levels,
             body.definition_levels,
@@ -376,10 +378,11 @@ impl ActivePage {
         let page_offset = self.pending.body.page_offset;
         let page_entry_count = self.entry_count;
         let remaining_after = self.entry_count_left - row_count;
-        let (ready, body, values_buffers) = match self.resolve_body(bytes, plan, buffers, true)? {
-            Ok(resolved) => resolved,
-            Err(stop) => return Ok(Some(stop)),
-        };
+        let (ready, body, _, values_buffers) =
+            match self.resolve_body(bytes, plan, buffers, true)? {
+                Ok(resolved) => resolved,
+                Err(stop) => return Ok(Some(stop)),
+            };
         match ready.levels {
             PageLevels::AllNull { .. } => {
                 selection.fill(false);

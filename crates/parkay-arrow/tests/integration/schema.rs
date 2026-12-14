@@ -424,3 +424,77 @@ fn projection_by_columns_names_and_nested_leaves() {
         Err(ArrowError::InvalidProjection { .. })
     ));
 }
+
+#[test]
+fn force_view_types_rewrites_embedded_arrow_schema() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, true),
+        Field::new("ls", DataType::LargeUtf8, false),
+        Field::new("b", DataType::Binary, true),
+        Field::new("lb", DataType::LargeBinary, false),
+        Field::new(
+            "dict_s",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        ),
+        Field::new(
+            "nested",
+            DataType::Struct(Fields::from(vec![
+                Field::new("inner_s", DataType::Utf8, true),
+                Field::new(
+                    "inner_list",
+                    DataType::List(Arc::new(Field::new("item", DataType::Binary, true))),
+                    true,
+                ),
+            ])),
+            true,
+        ),
+    ]));
+
+    // Write WITH embedded ARROW:schema metadata.
+    let buf = write_empty_arrow_parquet(Arc::clone(&schema), false);
+    let (metadata, parquet_schema) = open_parkay(&buf);
+
+    // Without force_view_types, BinaryLayout::View only affects pure-Parquet fallback,
+    // so embedded ARROW:schema keeps Utf8/Binary.
+    let default_plan = ArrowSchemaPlan::try_new(
+        &metadata,
+        &parquet_schema,
+        ArrowSchemaOptions::new().with_binary_layout(BinaryLayout::View),
+    )
+    .unwrap();
+    assert_eq!(
+        default_plan.arrow_schema().field(0).data_type(),
+        &DataType::Utf8
+    );
+    assert_eq!(
+        default_plan.arrow_schema().field(2).data_type(),
+        &DataType::Binary
+    );
+
+    // With force_view_types(true), embedded Utf8/LargeUtf8/Binary/LargeBinary are rewritten
+    // to Utf8View/BinaryView, including inside Dictionary values, Structs, and Lists.
+    let forced_plan = ArrowSchemaPlan::try_new(
+        &metadata,
+        &parquet_schema,
+        ArrowSchemaOptions::new().with_force_view_types(true),
+    )
+    .unwrap();
+    let out = forced_plan.arrow_schema();
+    assert_eq!(out.field(0).data_type(), &DataType::Utf8View);
+    assert_eq!(out.field(1).data_type(), &DataType::Utf8View);
+    assert_eq!(out.field(2).data_type(), &DataType::BinaryView);
+    assert_eq!(out.field(3).data_type(), &DataType::BinaryView);
+    assert_eq!(
+        out.field(4).data_type(),
+        &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View))
+    );
+    let DataType::Struct(sub) = out.field(5).data_type() else {
+        panic!("expected Struct");
+    };
+    assert_eq!(sub[0].data_type(), &DataType::Utf8View);
+    let DataType::List(item) = sub[1].data_type() else {
+        panic!("expected List");
+    };
+    assert_eq!(item.data_type(), &DataType::BinaryView);
+}

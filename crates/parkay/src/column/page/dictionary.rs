@@ -1,5 +1,7 @@
 //! Dictionary page state and loading ([`PendingDictionary`], [`DictionaryState`]).
 
+use std::sync::Arc;
+
 use super::ReaderBuffers;
 use super::prepare::StoredBody;
 use super::values::PlainCursor;
@@ -8,7 +10,7 @@ use crate::column::layout::dictionary::{DictionaryBuffer, dictionary_size_max};
 use crate::column::layout::{PageEntries, SlotValidity, Step, ValuesDecode, ValuesTarget};
 use crate::column::output::{ChunkBytes, Stopped};
 use crate::errors::{PageReadError, ReadError};
-use crate::page::{Codec, Codecs, decompress_section, ensure_scratch};
+use crate::page::{Codec, Codecs, decompress_section, ensure_scratch_arc};
 
 /// Where a prepared dictionary page's body lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +79,7 @@ impl PendingDictionary {
         &mut self,
         bytes: ChunkBytes<'a>,
         codecs: &mut Codecs,
-        scratch: &'a mut Vec<u8>,
+        scratch: &'a mut Arc<Vec<u8>>,
     ) -> Result<Result<&'a [u8], Stopped>, ReadError> {
         match self.state {
             DictionaryBodyState::Pending => {
@@ -85,7 +87,7 @@ impl PendingDictionary {
                     return Ok(Err(self.body.missing_bytes()));
                 };
                 if let Some(codec) = self.codec {
-                    let target = ensure_scratch(scratch, self.uncompressed_size as usize);
+                    let target = ensure_scratch_arc(scratch, self.uncompressed_size as usize);
                     decompress_section(codecs, codec, body, target)
                         .map_err(|source| ReadError::page(self.body.page_offset, source))?;
                     self.state = DictionaryBodyState::Scratch;
@@ -255,6 +257,7 @@ impl PendingDictionary {
                     base_offset: 0,
                     binary_layout: crate::column::BinaryLayout::Offsets32,
                     view_buffer_index: 0,
+                    borrowed_view_buffer_index: None,
                     slot_count: entry_count,
                 };
                 match self.read(bytes, plan, buffers, target) {
