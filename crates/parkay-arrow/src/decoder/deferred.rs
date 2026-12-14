@@ -16,7 +16,7 @@ use super::{
 use crate::ArrowError;
 use crate::array::assemble::assemble_columns;
 use crate::array::eval::eval_predicates_on_array;
-use crate::array::leaf::DecodedLeaf;
+use crate::array::leaf::{DecodedLeaf, resolve_missing_bytes};
 use crate::schema::LeafPlan;
 use crate::unchecked;
 
@@ -320,9 +320,21 @@ impl RowGroupDecoder {
     ) -> Result<DecodedLeaf, ArrowError> {
         let rt = &mut self.leaves[leaf_pos];
         let leaf_plan = &self.plan.leaves()[leaf_pos];
+        let offset_index = self
+            .offset_indexes
+            .get(&rt.column_index)
+            .map(|oi| (oi, self.row_group_rows));
         let gap = window_start.saturating_sub(rt.rows_consumed);
         if gap > 0 {
-            skip_leaf_gap(rt, leaf_plan, source, &mut self.codecs, gap)?;
+            skip_leaf_gap(
+                rt,
+                leaf_plan,
+                source,
+                &mut self.codecs,
+                &self.parquet_schema,
+                offset_index,
+                gap,
+            )?;
             rt.rows_consumed = window_start;
         }
         let batch_selection = if selected_count == window_rows as usize {
@@ -336,9 +348,7 @@ impl RowGroupDecoder {
             source,
             &mut self.codecs,
             &self.parquet_schema,
-            self.offset_indexes
-                .get(&rt.column_index)
-                .map(|oi| (oi, self.row_group_rows)),
+            offset_index,
             window_rows,
             selected_count,
             batch_selection,
@@ -353,21 +363,46 @@ fn skip_leaf_gap(
     leaf_plan: &LeafPlan,
     source: &impl ChunkDataSource,
     codecs: &mut Codecs,
+    parquet_schema: &parkay::metadata::Schema,
+    offset_index: Option<(&parkay::pruning::OffsetIndex, u64)>,
     mut gap: u64,
 ) -> Result<(), ArrowError> {
-    let bytes = chunk_bytes_or_err(rt, source)?;
-    ensure_dictionary_loaded(rt, leaf_plan, bytes, codecs)?;
+    if offset_index.is_some() {
+        // When an `OffsetIndex` is attached, skip via `read_selected_indexed` with an
+        // all-zero mask so pruned pages that were never fetched are jumped over without
+        // reading their headers.
+        const MAX_SKIP_STEP: u64 = 1 << 20;
+        let zero_len = (gap.min(MAX_SKIP_STEP) as usize).div_ceil(8);
+        let zero_mask = vec![0_u8; zero_len];
+        while gap > 0 {
+            let step = gap.min(MAX_SKIP_STEP) as u32;
+            let sel = RowSelection::new(&zero_mask, step)?;
+            drop(decode_one_leaf(
+                rt,
+                leaf_plan,
+                source,
+                codecs,
+                parquet_schema,
+                offset_index,
+                step,
+                0,
+                Some(sel),
+            )?);
+            gap -= u64::from(step);
+        }
+        return Ok(());
+    }
+    let mut bytes = chunk_bytes_or_err(rt, source)?;
+    ensure_dictionary_loaded(rt, leaf_plan, bytes, source, codecs)?;
+    let mut last_missing = None;
     while gap > 0 {
         let step = gap.min(u64::from(u32::MAX)) as u32;
         let progress = rt.reader.skip(bytes, codecs, step)?;
-        if let Stopped::MissingBytes { start, end } = progress.stopped() {
-            return Err(ArrowError::MissingBytes {
-                column: rt.column_index,
-                start,
-                end,
-            });
-        }
         gap -= u64::from(progress.row_count());
+        if let Stopped::MissingBytes { start, end } = progress.stopped() {
+            bytes = resolve_missing_bytes(source, rt.column_index, start, end, &mut last_missing)?;
+            continue;
+        }
         if progress.row_count() < step {
             break;
         }

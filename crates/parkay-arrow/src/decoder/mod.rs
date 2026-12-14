@@ -39,6 +39,16 @@ pub trait ChunkDataSource {
     /// Returning `None` causes [`RowGroupDecoder::next_batch`] to fail with
     /// [`ArrowError::MissingBytes`].
     fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>>;
+
+    /// Returns fetched bytes covering `offset` within `column`'s chunk.
+    ///
+    /// The default implementation delegates to [`Self::chunk_bytes`], which works whenever
+    /// the caller fetched the column chunk as a single contiguous buffer. Override this
+    /// for sparse page-range fetches obtained from [`RowGroupDecoder::required_byte_ranges`].
+    #[inline]
+    fn chunk_bytes_at(&self, column: u32, _offset: u64) -> Option<ChunkBytes<'_>> {
+        self.chunk_bytes(column)
+    }
 }
 
 impl ChunkDataSource for &[u8] {
@@ -302,6 +312,70 @@ impl RowGroupDecoder {
             .map(|leaf| (leaf.column_index, leaf.chunk.byte_range()))
     }
 
+    /// Exact file byte ranges needed to decode every projected column in this row group.
+    ///
+    /// When a row-group selection bitmask and a column's [`OffsetIndex`] are both attached,
+    /// emits only the dictionary page (if present) plus surviving data pages, coalescing
+    /// adjacent surviving pages into contiguous ranges. Otherwise emits the full column
+    /// chunk range.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the attached selection bitmask fails validation.
+    pub fn required_byte_ranges(&self) -> Result<Vec<(u32, Range<u64>)>, ArrowError> {
+        let full_sel = match &self.selection {
+            Some(sel) => Some(RowSelection::new(&sel.bitmask, sel.total_rows)?),
+            None => None,
+        };
+        let mut ranges = Vec::with_capacity(self.leaves.len());
+        for leaf in &self.leaves {
+            let col = leaf.column_index;
+            let chunk_range = leaf.chunk.byte_range();
+            let Some(sel) = full_sel else {
+                ranges.push((col, chunk_range));
+                continue;
+            };
+            let Some(oi) = self.offset_indexes.get(&col) else {
+                ranges.push((col, chunk_range));
+                continue;
+            };
+            let locations = oi.locations();
+            if locations.is_empty() {
+                ranges.push((col, chunk_range));
+                continue;
+            }
+            // Include the dictionary page prefix if one precedes the first data page.
+            let first_data_offset = locations[0].offset();
+            if chunk_range.start < first_data_offset {
+                ranges.push((col, chunk_range.start..first_data_offset));
+            }
+            for (page_idx, loc) in locations.iter().enumerate() {
+                let Some(row_range) = oi.page_row_range(page_idx as u32, self.row_group_rows)
+                else {
+                    continue;
+                };
+                let count = (row_range.end - row_range.start) as u32;
+                let selected = sel
+                    .slice(row_range.start as u32, count)
+                    .is_some_and(|sub| sub.any_selected());
+                if !selected {
+                    continue;
+                }
+                let page_start = loc.offset();
+                let page_end = page_start.saturating_add(u64::from(loc.compressed_size()));
+                if let Some((prev_col, prev_range)) = ranges.last_mut()
+                    && *prev_col == col
+                    && prev_range.end == page_start
+                {
+                    prev_range.end = page_end;
+                } else {
+                    ranges.push((col, page_start..page_end));
+                }
+            }
+        }
+        Ok(ranges)
+    }
+
     /// Decodes the next [`RecordBatch`] of up to `batch_size` rows from `source`.
     ///
     /// Returns `Ok(None)` when every row in the row group has been consumed.
@@ -390,16 +464,18 @@ pub(super) fn chunk_bytes_or_err<'a>(
 /// Ensures a preserved-dictionary leaf has loaded its dictionary page before any
 /// `ColumnReader::skip` or `decode_dictionary_batch` call (required by Parquet V1
 /// repeated dictionary pages when skipping).
-pub(super) fn ensure_dictionary_loaded(
+pub(super) fn ensure_dictionary_loaded<'a, S: ChunkDataSource>(
     rt: &mut LeafRuntime,
     leaf_plan: &LeafPlan,
-    bytes: ChunkBytes<'_>,
+    bytes: ChunkBytes<'a>,
+    source: &'a S,
     codecs: &mut Codecs,
 ) -> Result<(), ArrowError> {
     if let LeafDictionary::Preserved { loaded, .. } = &mut rt.dictionary
         && loaded.is_none()
     {
-        let loaded_dict = load_dictionary(&mut rt.reader, &rt.chunk, bytes, codecs, leaf_plan)?;
+        let loaded_dict =
+            load_dictionary(&mut rt.reader, &rt.chunk, bytes, source, codecs, leaf_plan)?;
         *loaded = Some(loaded_dict);
     }
     Ok(())
@@ -438,6 +514,7 @@ pub(super) fn decode_one_leaf(
         reader: &mut rt.reader,
         chunk: &rt.chunk,
         bytes,
+        source,
         offset_index,
     };
     let decoded = match &mut rt.dictionary {
@@ -453,8 +530,14 @@ pub(super) fn decode_one_leaf(
             let dict = if let Some(existing) = loaded {
                 existing
             } else {
-                let loaded_dict =
-                    load_dictionary(input.reader, input.chunk, input.bytes, codecs, leaf_plan)?;
+                let loaded_dict = load_dictionary(
+                    input.reader,
+                    input.chunk,
+                    input.bytes,
+                    input.source,
+                    codecs,
+                    leaf_plan,
+                )?;
                 loaded.insert(loaded_dict)
             };
             decode_dictionary_batch(

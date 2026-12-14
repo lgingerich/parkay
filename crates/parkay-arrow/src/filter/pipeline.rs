@@ -1,0 +1,829 @@
+//! Sans-I/O 4-stage row-group filtering state machine shared by synchronous and
+//! asynchronous Parquet readers:
+//!
+//! 1. **Row-group statistics pruning** via `ColumnPruner::prune_row_group` (zero I/O).
+//! 2. **Bloom filter pruning** via `ColumnPruner::prune_bloom` for `Eq`/`In` predicates.
+//! 3. **Page-index pruning** via `ColumnPruner::prune_pages` (`ColumnIndex` + `OffsetIndex`).
+//! 4. **Late-materialization row-level filtering** (Stage 4a) via `ColumnReader::filter` /
+//!    `ColumnReader::filter_indexed` on non-deferred filter columns only; supported projected
+//!    filter columns are handed off to [`RowGroupDecoder`](crate::RowGroupDecoder) for
+//!    batch-synchronous Stage 4b filtering without double decompression.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use bytes::Bytes;
+use parkay::Limits;
+use parkay::column::{
+    Chunk, ChunkBytes, Codecs, ColumnReader, ReadOptions, RowSelectionMut, Stopped,
+};
+use parkay::errors::IndexError;
+use parkay::metadata::{
+    ChunkFacts, ChunkSlot, Columns, Metadata, Request, Schema as ParquetSchema,
+};
+use parkay::pruning::{
+    BloomFilter, BloomFilterHeader, ColumnIndex, OffsetIndex, PageSelection, PruneResult,
+};
+
+use super::{CompiledFilter, FilterPredicate};
+use crate::ArrowError;
+use crate::array::eval::supports_arrow_eval;
+use crate::schema::ArrowSchemaPlan;
+
+/// Initial prefix bytes fetched when probing a pre-Parquet-2.10 Bloom filter that omits
+/// `bloom_filter_length` in column metadata.
+const BLOOM_HEADER_PROBE_BYTES: u64 = 64;
+
+/// Reusable scratch buffers for pruning and filtering row groups without per-RG allocations.
+struct FilterScratch {
+    facts: ChunkFacts,
+    column_index: ColumnIndex,
+    page_selection: PageSelection,
+    codecs: Codecs,
+    reader: ColumnReader,
+}
+
+impl FilterScratch {
+    fn new() -> Self {
+        Self {
+            facts: ChunkFacts::new(),
+            column_index: ColumnIndex::new(),
+            page_selection: PageSelection::new(),
+            codecs: Codecs::new(),
+            reader: ColumnReader::new(),
+        }
+    }
+}
+
+/// Per-row-group filter plan produced by Stages 1–4a for [`RowGroupDecoder`](crate::RowGroupDecoder).
+#[derive(Default)]
+pub(crate) struct RowGroupFilterPlan {
+    pub(crate) selection: Option<Vec<u8>>,
+    pub(crate) prefetched_chunks: HashMap<u32, (u64, Bytes)>,
+    pub(crate) offset_indexes: HashMap<u32, OffsetIndex>,
+    pub(crate) deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
+}
+
+/// Outcome of one sans-I/O step of [`RowGroupFilterMachine`].
+pub(crate) enum FilterStep {
+    /// Fetch these file byte ranges (in any parallel/coalesced order) and pass the
+    /// matching `Vec<Bytes>` (same length & order) to [`RowGroupFilterMachine::feed`].
+    NeedBytes(Vec<Range<u64>>),
+    /// Zero rows in this row group can match; skip fetching projected columns entirely.
+    Skip,
+    /// One or more rows survived Stages 1–4a; decode according to the returned plan.
+    Done(RowGroupFilterPlan),
+}
+
+/// Explicit per-predicate evaluation state across Stages 1–4 within one row group.
+enum PredicateState {
+    /// Already satisfied for every surviving row in the selection (no Stage 4 work needed).
+    Resolved,
+    /// Must evaluate on all rows currently selected in the row-group selection bitmask.
+    EvalAllSelected,
+    /// Must evaluate only on `MayMatch` pages recorded in this mask, bypassing `AllMatch`
+    /// pages without decompressing them.
+    EvalMasked(Vec<u8>),
+}
+
+impl PredicateState {
+    #[inline]
+    const fn needs_eval(&self) -> bool {
+        !matches!(self, Self::Resolved)
+    }
+}
+
+enum BloomFetch {
+    /// Known-size Bloom filter fetched in one range.
+    Full { col_pos: usize },
+    /// Pre-Parquet-2.10 Bloom filter whose header is being probed first.
+    Probe { col_pos: usize, offset: u64 },
+}
+
+enum FilterPhase {
+    Bloom(Vec<BloomFetch>),
+    /// Each entry corresponds to 2 ranges in `NeedBytes`: `[offset_index, column_index]`.
+    PageIndexes(Vec<usize>),
+    /// Waiting for one non-deferred filter column chunk's bytes.
+    RowLevel {
+        pred_idx: usize,
+        col_idx: u32,
+        chunk_start: u64,
+    },
+}
+
+/// Per-row-group state held between [`RowGroupFilterMachine::start`] and [`FilterStep::Done`].
+struct ActiveRg {
+    rg_rows: u64,
+    rg_rows_u32: u32,
+    states: Vec<PredicateState>,
+    selection_bytes: Vec<u8>,
+    offset_indexes: HashMap<u32, OffsetIndex>,
+    prefetched_chunks: HashMap<u32, (u64, Bytes)>,
+    phase: FilterPhase,
+}
+
+/// Sans-I/O 4-stage row-group filter state machine reused across every row group in a file.
+pub(crate) struct RowGroupFilterMachine {
+    compiled: CompiledFilter,
+    /// Per-`CompiledFilter::columns` flag indicating whether Stage 4 evaluation is deferred
+    /// to batch-synchronous Stage 4b in `RowGroupDecoder` (projected, supported leaf).
+    deferred: Vec<bool>,
+    scratch: FilterScratch,
+    verify_checksums: bool,
+    active: Option<ActiveRg>,
+}
+
+impl RowGroupFilterMachine {
+    pub(crate) fn new(
+        compiled: CompiledFilter,
+        plan: &ArrowSchemaPlan,
+        parquet_schema: &ParquetSchema,
+        verify_checksums: bool,
+    ) -> Self {
+        let deferred = compiled
+            .columns
+            .iter()
+            .map(|col| {
+                plan.leaves()
+                    .iter()
+                    .find(|leaf| leaf.column_index == col.column_index)
+                    .is_some_and(|leaf| {
+                        parquet_schema
+                            .column(col.column_index)
+                            .is_some_and(|node| supports_arrow_eval(leaf, node))
+                    })
+            })
+            .collect();
+        Self {
+            compiled,
+            deferred,
+            scratch: FilterScratch::new(),
+            verify_checksums,
+            active: None,
+        }
+    }
+
+    /// Starts Stages 1–4a for `row_group_index`. Returns [`FilterStep::Skip`] or
+    /// [`FilterStep::Done`] immediately when Stage 1 resolves the row group with zero I/O,
+    /// or [`FilterStep::NeedBytes`] with the first batch of byte ranges to fetch.
+    pub(crate) fn start(
+        &mut self,
+        metadata: &Metadata,
+        parquet_schema: &ParquetSchema,
+        row_group_index: u32,
+        file_len: u64,
+        limits: &Limits,
+    ) -> Result<FilterStep, ArrowError> {
+        self.active = None;
+        let Some(rg_rows) = metadata.row_group_row_count(row_group_index) else {
+            return Err(ArrowError::InvalidRowGroup {
+                index: row_group_index,
+                row_group_count: metadata.row_group_count(),
+            });
+        };
+        if rg_rows == 0 {
+            return Ok(FilterStep::Skip);
+        }
+        let Ok(rg_rows_u32) = u32::try_from(rg_rows) else {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!("row group {row_group_index} row count {rg_rows} exceeds u32::MAX"),
+            });
+        };
+
+        let request = Request::new(
+            Columns::Indices(&self.compiled.column_indices),
+            row_group_index..row_group_index + 1,
+        )
+        .with_location()
+        .with_statistics()
+        .with_page_index_locations()
+        .with_bloom_filter_locations();
+        metadata.extract(&request, &mut self.scratch.facts)?;
+
+        // Stage 1: Row-group statistics pruning (zero I/O).
+        let Some(states) =
+            stage_row_group_stats(&self.compiled, metadata, rg_rows, &self.scratch.facts)
+        else {
+            return Ok(FilterStep::Skip);
+        };
+        if states.iter().all(|s| !s.needs_eval()) {
+            return Ok(FilterStep::Done(RowGroupFilterPlan::default()));
+        }
+
+        let byte_len = (rg_rows_u32 as usize).div_ceil(8);
+        let mut selection_bytes = vec![0_u8; byte_len];
+        {
+            let mut sel = RowSelectionMut::new(&mut selection_bytes, rg_rows_u32)?;
+            sel.fill(true);
+        }
+
+        let rg = ActiveRg {
+            rg_rows,
+            rg_rows_u32,
+            states,
+            selection_bytes,
+            offset_indexes: HashMap::new(),
+            prefetched_chunks: HashMap::new(),
+            phase: FilterPhase::Bloom(Vec::new()),
+        };
+        self.begin_bloom_stage(rg, parquet_schema, file_len, limits)
+    }
+
+    /// Feeds the bytes fetched for the previous [`FilterStep::NeedBytes`] and advances
+    /// the filter pipeline to the next I/O request, [`FilterStep::Skip`], or
+    /// [`FilterStep::Done`].
+    pub(crate) fn feed(
+        &mut self,
+        fetched: Vec<Bytes>,
+        parquet_schema: &ParquetSchema,
+        limits: &Limits,
+    ) -> Result<FilterStep, ArrowError> {
+        let Some(mut rg) = self.active.take() else {
+            return Err(ArrowError::InvalidFilter {
+                reason: "RowGroupFilterMachine::feed called with no pending I/O".to_owned(),
+            });
+        };
+        let phase = std::mem::replace(&mut rg.phase, FilterPhase::Bloom(Vec::new()));
+        match phase {
+            FilterPhase::Bloom(pending) => {
+                self.finish_bloom_stage(rg, pending, fetched, parquet_schema, limits)
+            }
+            FilterPhase::PageIndexes(cols) => {
+                self.finish_page_index_stage(rg, cols, fetched, parquet_schema, limits)
+            }
+            FilterPhase::RowLevel {
+                pred_idx,
+                col_idx,
+                chunk_start,
+            } => {
+                let Some(bytes) = fetched.into_iter().next() else {
+                    return Err(ArrowError::InvalidFilter {
+                        reason: format!("missing fetched chunk bytes for filter column {col_idx}"),
+                    });
+                };
+                rg.prefetched_chunks.insert(col_idx, (chunk_start, bytes));
+                self.advance_row_level(rg, pred_idx, parquet_schema, limits)
+            }
+        }
+    }
+
+    fn begin_bloom_stage(
+        &mut self,
+        mut rg: ActiveRg,
+        parquet_schema: &ParquetSchema,
+        file_len: u64,
+        limits: &Limits,
+    ) -> Result<FilterStep, ArrowError> {
+        let mut seen_cols: Vec<usize> = Vec::new();
+        let mut pending: Vec<BloomFetch> = Vec::new();
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        let limit = limits.bloom_filter_size_max();
+
+        for (compiled, state) in self.compiled.predicates.iter().zip(&rg.states) {
+            if !state.needs_eval() || !compiled.predicate.supports_bloom() {
+                continue;
+            }
+            let col_pos = compiled.column_pos;
+            if seen_cols.contains(&col_pos) {
+                continue;
+            }
+            seen_cols.push(col_pos);
+            let slot = ChunkSlot {
+                row_group: 0,
+                column: col_pos as u32,
+            };
+            let Some(loc) = self.scratch.facts.bloom_filter_location(slot) else {
+                continue;
+            };
+            let offset = loc.offset();
+            if let Some(sz) = loc.size() {
+                if sz > limit {
+                    return Err(IndexError::TooLarge {
+                        size: u64::from(sz),
+                        limit,
+                    }
+                    .into());
+                }
+                ranges.push(offset..offset.saturating_add(u64::from(sz)));
+                pending.push(BloomFetch::Full { col_pos });
+            } else {
+                let probe_end = offset
+                    .saturating_add(BLOOM_HEADER_PROBE_BYTES)
+                    .min(file_len);
+                ranges.push(offset..probe_end);
+                pending.push(BloomFetch::Probe { col_pos, offset });
+            }
+        }
+
+        if ranges.is_empty() {
+            return self.begin_page_index_stage(rg, parquet_schema, limits);
+        }
+        rg.phase = FilterPhase::Bloom(pending);
+        self.active = Some(rg);
+        Ok(FilterStep::NeedBytes(ranges))
+    }
+
+    fn finish_bloom_stage(
+        &mut self,
+        mut rg: ActiveRg,
+        pending: Vec<BloomFetch>,
+        fetched: Vec<Bytes>,
+        parquet_schema: &ParquetSchema,
+        limits: &Limits,
+    ) -> Result<FilterStep, ArrowError> {
+        if pending.len() != fetched.len() {
+            return Err(ArrowError::InvalidFilter {
+                reason: format!(
+                    "Bloom filter feed count mismatch: expected {}, got {}",
+                    pending.len(),
+                    fetched.len()
+                ),
+            });
+        }
+        let mut follow_up: Vec<BloomFetch> = Vec::new();
+        let mut follow_up_ranges: Vec<Range<u64>> = Vec::new();
+        let mut ready: Vec<(usize, Bytes)> = Vec::new();
+
+        for (fetch, bytes) in pending.into_iter().zip(fetched) {
+            match fetch {
+                BloomFetch::Full { col_pos } => ready.push((col_pos, bytes)),
+                BloomFetch::Probe { col_pos, offset } => {
+                    let header = BloomFilterHeader::decode(&bytes, limits)?;
+                    let total = header.total_size();
+                    if total <= bytes.len() as u64 {
+                        ready.push((col_pos, bytes));
+                    } else {
+                        follow_up_ranges.push(offset..offset.saturating_add(total));
+                        follow_up.push(BloomFetch::Full { col_pos });
+                    }
+                }
+            }
+        }
+
+        // Probe every ready Bloom filter immediately so we can short-circuit before follow-ups.
+        for (col_pos, bytes) in ready {
+            if !probe_bloom_for_column(&self.compiled, &rg.states, col_pos, &bytes, limits)? {
+                return Ok(FilterStep::Skip);
+            }
+        }
+
+        if !follow_up.is_empty() {
+            rg.phase = FilterPhase::Bloom(follow_up);
+            self.active = Some(rg);
+            return Ok(FilterStep::NeedBytes(follow_up_ranges));
+        }
+
+        self.begin_page_index_stage(rg, parquet_schema, limits)
+    }
+
+    fn begin_page_index_stage(
+        &mut self,
+        mut rg: ActiveRg,
+        parquet_schema: &ParquetSchema,
+        limits: &Limits,
+    ) -> Result<FilterStep, ArrowError> {
+        let mut cols: Vec<usize> = Vec::new();
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+
+        for (compiled, state) in self.compiled.predicates.iter().zip(&rg.states) {
+            if !state.needs_eval() {
+                continue;
+            }
+            let col_pos = compiled.column_pos;
+            if cols.contains(&col_pos) {
+                continue;
+            }
+            let slot = ChunkSlot {
+                row_group: 0,
+                column: col_pos as u32,
+            };
+            let Some(locs) = self.scratch.facts.page_index_locations(slot) else {
+                continue;
+            };
+            let (Some(ci_range), Some(oi_range)) = (locs.column_index(), locs.offset_index())
+            else {
+                continue;
+            };
+            check_page_index_limit(oi_range.size(), limits)?;
+            check_page_index_limit(ci_range.size(), limits)?;
+            cols.push(col_pos);
+            ranges.push(oi_range.offset()..oi_range.end());
+            ranges.push(ci_range.offset()..ci_range.end());
+        }
+
+        if ranges.is_empty() {
+            return self.advance_row_level(rg, 0, parquet_schema, limits);
+        }
+        rg.phase = FilterPhase::PageIndexes(cols);
+        self.active = Some(rg);
+        Ok(FilterStep::NeedBytes(ranges))
+    }
+
+    fn finish_page_index_stage(
+        &mut self,
+        mut rg: ActiveRg,
+        cols: Vec<usize>,
+        fetched: Vec<Bytes>,
+        parquet_schema: &ParquetSchema,
+        limits: &Limits,
+    ) -> Result<FilterStep, ArrowError> {
+        if fetched.len() != cols.len() * 2 {
+            return Err(ArrowError::InvalidFilter {
+                reason: format!(
+                    "page index feed count mismatch: expected {}, got {}",
+                    cols.len() * 2,
+                    fetched.len()
+                ),
+            });
+        }
+        let byte_len = rg.selection_bytes.len();
+        let mut iter = fetched.into_iter();
+        for col_pos in cols {
+            let (Some(oi_raw), Some(ci_raw)) = (iter.next(), iter.next()) else {
+                break;
+            };
+            let col_idx = self.compiled.columns[col_pos].column_index;
+            let mut oi = OffsetIndex::new();
+            oi.decode(&oi_raw, rg.rg_rows, limits)?;
+            self.scratch.column_index.decode(&ci_raw, limits)?;
+            let pruner = &self.compiled.columns[col_pos].pruner;
+
+            for (compiled, state) in self.compiled.predicates.iter().zip(rg.states.iter_mut()) {
+                if compiled.column_pos != col_pos || !state.needs_eval() {
+                    continue;
+                }
+                compiled.predicate.with_borrowed(|pred| {
+                    pruner.prune_pages(
+                        &self.scratch.column_index,
+                        &oi,
+                        rg.rg_rows,
+                        pred,
+                        &mut self.scratch.page_selection,
+                    )
+                })?;
+                if self.scratch.page_selection.all_excluded() {
+                    return Ok(FilterStep::Skip);
+                }
+                if self.scratch.page_selection.all_match() {
+                    *state = PredicateState::Resolved;
+                    continue;
+                }
+
+                let (has_may_match, has_all_match, any_left) = apply_page_exclusions(
+                    self.scratch.page_selection.results(),
+                    &oi,
+                    rg.rg_rows,
+                    rg.rg_rows_u32,
+                    &mut rg.selection_bytes,
+                )?;
+                if !any_left {
+                    return Ok(FilterStep::Skip);
+                }
+
+                if !has_may_match {
+                    *state = PredicateState::Resolved;
+                } else if has_all_match && !self.deferred[col_pos] {
+                    let may_mask = build_may_match_mask(
+                        self.scratch.page_selection.results(),
+                        &oi,
+                        rg.rg_rows,
+                        rg.rg_rows_u32,
+                        byte_len,
+                    )?;
+                    *state = PredicateState::EvalMasked(may_mask);
+                }
+            }
+            rg.offset_indexes.insert(col_idx, oi);
+        }
+
+        self.advance_row_level(rg, 0, parquet_schema, limits)
+    }
+
+    fn advance_row_level(
+        &mut self,
+        mut rg: ActiveRg,
+        mut pred_idx: usize,
+        parquet_schema: &ParquetSchema,
+        limits: &Limits,
+    ) -> Result<FilterStep, ArrowError> {
+        while pred_idx < self.compiled.predicates.len() {
+            let compiled = &self.compiled.predicates[pred_idx];
+            let state = &rg.states[pred_idx];
+            if !state.needs_eval() || self.deferred[compiled.column_pos] {
+                pred_idx += 1;
+                continue;
+            }
+            let col_pos = compiled.column_pos;
+            let col_idx = self.compiled.columns[col_pos].column_index;
+            let slot = ChunkSlot {
+                row_group: 0,
+                column: col_pos as u32,
+            };
+            let Some(location) = self.scratch.facts.location(slot) else {
+                return Err(ArrowError::InvalidFilter {
+                    reason: format!("missing chunk location for filter column {col_idx}"),
+                });
+            };
+            let Some(col_node) = parquet_schema.column(col_idx) else {
+                return Err(ArrowError::InvalidFilter {
+                    reason: format!("missing schema node for filter column {col_idx}"),
+                });
+            };
+            let chunk = Chunk::new(col_node, location)?;
+
+            let Some((chunk_offset, chunk_bytes_buf)) = rg.prefetched_chunks.get(&col_idx) else {
+                let range = chunk.byte_range();
+                rg.phase = FilterPhase::RowLevel {
+                    pred_idx,
+                    col_idx,
+                    chunk_start: range.start,
+                };
+                self.active = Some(rg);
+                return Ok(FilterStep::NeedBytes(vec![range]));
+            };
+            let chunk_bytes = ChunkBytes::new(chunk_bytes_buf.as_ref(), *chunk_offset);
+
+            self.scratch.reader.begin(
+                &chunk,
+                limits,
+                ReadOptions::new().with_verify_checksums(self.verify_checksums),
+            );
+            let oi = rg.offset_indexes.get(&col_idx);
+            eval_one_row_level_predicate(
+                &mut self.scratch.reader,
+                chunk_bytes,
+                &mut self.scratch.codecs,
+                oi,
+                rg.rg_rows,
+                rg.rg_rows_u32,
+                col_idx,
+                &compiled.predicate,
+                state,
+                &mut rg.selection_bytes,
+            )?;
+
+            let sel_check = RowSelectionMut::new(&mut rg.selection_bytes, rg.rg_rows_u32)?;
+            if !sel_check.any_selected() {
+                return Ok(FilterStep::Skip);
+            }
+            pred_idx += 1;
+        }
+
+        let deferred_filters = collect_deferred_filters(&self.compiled, &self.deferred, &rg.states);
+        let final_sel = RowSelectionMut::new(&mut rg.selection_bytes, rg.rg_rows_u32)?;
+        let selection = if final_sel.all_selected() {
+            None
+        } else {
+            Some(rg.selection_bytes)
+        };
+        Ok(FilterStep::Done(RowGroupFilterPlan {
+            selection,
+            prefetched_chunks: rg.prefetched_chunks,
+            offset_indexes: rg.offset_indexes,
+            deferred_filters,
+        }))
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-predicate Stage 4a evaluation helper"
+)]
+fn eval_one_row_level_predicate(
+    reader: &mut ColumnReader,
+    chunk_bytes: ChunkBytes<'_>,
+    codecs: &mut Codecs,
+    oi: Option<&OffsetIndex>,
+    rg_rows: u64,
+    rg_rows_u32: u32,
+    col_idx: u32,
+    predicate: &FilterPredicate,
+    state: &PredicateState,
+    selection_bytes: &mut [u8],
+) -> Result<(), ArrowError> {
+    match state {
+        PredicateState::Resolved => Ok(()),
+        PredicateState::EvalMasked(may_mask) => {
+            let mut eval_bytes: Vec<u8> = selection_bytes
+                .iter()
+                .zip(may_mask)
+                .map(|(&s, &m)| s & m)
+                .collect();
+            let any_to_eval = {
+                let check = RowSelectionMut::new(&mut eval_bytes, rg_rows_u32)?;
+                check.any_selected()
+            };
+            if any_to_eval {
+                run_column_filter(
+                    reader,
+                    chunk_bytes,
+                    codecs,
+                    oi,
+                    rg_rows,
+                    predicate,
+                    &mut eval_bytes,
+                    rg_rows_u32,
+                    col_idx,
+                )?;
+                for ((sel_byte, &may_byte), &eval_byte) in
+                    selection_bytes.iter_mut().zip(may_mask).zip(&eval_bytes)
+                {
+                    *sel_byte = (*sel_byte & !may_byte) | eval_byte;
+                }
+            }
+            Ok(())
+        }
+        PredicateState::EvalAllSelected => run_column_filter(
+            reader,
+            chunk_bytes,
+            codecs,
+            oi,
+            rg_rows,
+            predicate,
+            selection_bytes,
+            rg_rows_u32,
+            col_idx,
+        ),
+    }
+}
+
+/// Groups remaining unresolved predicates on deferred columns by leaf column index,
+/// preserving predicate order.
+fn collect_deferred_filters(
+    filter: &CompiledFilter,
+    deferred: &[bool],
+    states: &[PredicateState],
+) -> Vec<(u32, Vec<FilterPredicate>)> {
+    let mut grouped: Vec<(u32, Vec<FilterPredicate>)> = Vec::new();
+    for (compiled, state) in filter.predicates.iter().zip(states) {
+        if !state.needs_eval() || !deferred[compiled.column_pos] {
+            continue;
+        }
+        let col_idx = filter.columns[compiled.column_pos].column_index;
+        if let Some((_, preds)) = grouped.iter_mut().find(|(c, _)| *c == col_idx) {
+            preds.push(compiled.predicate.clone());
+        } else {
+            grouped.push((col_idx, vec![compiled.predicate.clone()]));
+        }
+    }
+    grouped
+}
+
+/// Stage 1: evaluates every predicate against row-group statistics; returns `None` if any
+/// predicate excludes the entire row group.
+fn stage_row_group_stats(
+    filter: &CompiledFilter,
+    metadata: &Metadata,
+    rg_rows: u64,
+    facts: &ChunkFacts,
+) -> Option<Vec<PredicateState>> {
+    let mut states: Vec<PredicateState> = Vec::with_capacity(filter.predicates.len());
+    for compiled in &filter.predicates {
+        let slot = ChunkSlot {
+            row_group: 0,
+            column: compiled.column_pos as u32,
+        };
+        let pruner = &filter.columns[compiled.column_pos].pruner;
+        let outcome = if let Some(stats) = facts.statistics(slot) {
+            compiled
+                .predicate
+                .with_borrowed(|pred| pruner.prune_row_group(stats, metadata, rg_rows, pred))
+        } else {
+            PruneResult::MayMatch
+        };
+        match outcome {
+            PruneResult::Exclude => return None,
+            PruneResult::AllMatch => states.push(PredicateState::Resolved),
+            PruneResult::MayMatch => states.push(PredicateState::EvalAllSelected),
+        }
+    }
+    Some(states)
+}
+
+fn probe_bloom_for_column(
+    filter: &CompiledFilter,
+    states: &[PredicateState],
+    col_pos: usize,
+    bytes: &[u8],
+    limits: &Limits,
+) -> Result<bool, ArrowError> {
+    let bloom = BloomFilter::decode(bytes, limits)?;
+    let pruner = &filter.columns[col_pos].pruner;
+    for (compiled, state) in filter.predicates.iter().zip(states) {
+        if compiled.column_pos != col_pos
+            || !state.needs_eval()
+            || !compiled.predicate.supports_bloom()
+        {
+            continue;
+        }
+        let outcome = compiled
+            .predicate
+            .with_borrowed(|pred| pruner.prune_bloom(&bloom, pred));
+        if outcome == PruneResult::Exclude {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn apply_page_exclusions(
+    results: &[PruneResult],
+    oi: &OffsetIndex,
+    rg_rows: u64,
+    rg_rows_u32: u32,
+    selection_bytes: &mut [u8],
+) -> Result<(bool, bool, bool), ArrowError> {
+    let mut has_may_match = false;
+    let mut has_all_match = false;
+    let mut sel_mut = RowSelectionMut::new(selection_bytes, rg_rows_u32)?;
+    for (page_idx, &result) in results.iter().enumerate() {
+        match result {
+            PruneResult::Exclude => {
+                if let Some(range) = oi.page_row_range(page_idx as u32, rg_rows)
+                    && let Some(mut slice) =
+                        sel_mut.slice_mut(range.start as u32, (range.end - range.start) as u32)
+                {
+                    slice.fill(false);
+                }
+            }
+            PruneResult::AllMatch => has_all_match = true,
+            PruneResult::MayMatch => has_may_match = true,
+        }
+    }
+    Ok((has_may_match, has_all_match, sel_mut.any_selected()))
+}
+
+fn build_may_match_mask(
+    results: &[PruneResult],
+    oi: &OffsetIndex,
+    rg_rows: u64,
+    rg_rows_u32: u32,
+    byte_len: usize,
+) -> Result<Vec<u8>, ArrowError> {
+    let mut may_mask = vec![0_u8; byte_len];
+    let mut mask_mut = RowSelectionMut::new(&mut may_mask, rg_rows_u32)?;
+    for (page_idx, &result) in results.iter().enumerate() {
+        if result == PruneResult::MayMatch
+            && let Some(range) = oi.page_row_range(page_idx as u32, rg_rows)
+            && let Some(mut slice) =
+                mask_mut.slice_mut(range.start as u32, (range.end - range.start) as u32)
+        {
+            slice.fill(true);
+        }
+    }
+    Ok(may_mask)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-column filter loop helper with explicit inputs"
+)]
+fn run_column_filter(
+    reader: &mut ColumnReader,
+    bytes: ChunkBytes<'_>,
+    codecs: &mut Codecs,
+    offset_index: Option<&OffsetIndex>,
+    rg_rows: u64,
+    predicate: &FilterPredicate,
+    selection_bytes: &mut [u8],
+    rg_rows_u32: u32,
+    column_index: u32,
+) -> Result<(), ArrowError> {
+    let mut sel = RowSelectionMut::new(selection_bytes, rg_rows_u32)?;
+    let progress = predicate.with_borrowed(|pred| {
+        if let Some(oi) = offset_index {
+            reader.filter_indexed(bytes, codecs, oi, rg_rows, pred, &mut sel)
+        } else {
+            reader.filter(bytes, codecs, pred, &mut sel)
+        }
+    })?;
+    if let Some(Stopped::MissingBytes { start, end }) = progress.stopped() {
+        return Err(ArrowError::MissingBytes {
+            column: column_index,
+            start,
+            end,
+        });
+    }
+    if progress.rows_consumed() != rg_rows_u32 {
+        return Err(ArrowError::InvalidFilter {
+            reason: format!(
+                "filter column {column_index} ended early after {} rows (expected {rg_rows_u32})",
+                progress.rows_consumed()
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_page_index_limit(size: u32, limits: &Limits) -> Result<(), ArrowError> {
+    let limit = limits.page_index_size_max();
+    if u64::from(size) > u64::from(limit) {
+        return Err(IndexError::TooLarge {
+            size: u64::from(size),
+            limit,
+        }
+        .into());
+    }
+    Ok(())
+}

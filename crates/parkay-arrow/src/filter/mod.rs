@@ -5,6 +5,8 @@
 //! predicates evaluated during row-group statistics pruning, Bloom-filter pruning,
 //! page-index pruning, and late-materialization row-level filtering.
 
+pub(crate) mod pipeline;
+
 use std::collections::HashMap;
 
 use parkay::metadata::{Metadata, Schema as ParquetSchema};

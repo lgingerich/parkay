@@ -23,6 +23,7 @@ use super::leaf::{
     BatchSizing, BatchWindow, DecodedLeaf, LeafBuffers, LeafInput, decode_leaf_batch,
 };
 use crate::ArrowError;
+use crate::decoder::ChunkDataSource;
 use crate::schema::LeafPlan;
 use crate::unchecked;
 
@@ -35,16 +36,17 @@ pub(crate) struct LoadedDictionary {
 
 /// Decodes a chunk's dictionary page once into an Arrow [`ArrayRef`] and returns it
 /// alongside `parkay`'s narrow code width (`1`, `2`, or `4` bytes).
-pub(crate) fn load_dictionary(
+pub(crate) fn load_dictionary<'a, S: ChunkDataSource>(
     reader: &mut ColumnReader,
     chunk: &Chunk,
-    bytes: ChunkBytes<'_>,
+    bytes: ChunkBytes<'a>,
+    source: &'a S,
     codecs: &mut Codecs,
     plan: &LeafPlan,
 ) -> Result<LoadedDictionary, ArrowError> {
     let layout = chunk.values_layout_for(plan.read_options);
     let mut bufs = LeafBuffers::allocate(layout, false, BatchSizing::for_rows(256), &[]);
-    bufs.read_dictionary(reader, bytes, codecs, plan.column_index)?;
+    bufs.read_dictionary(reader, bytes, source, codecs, plan.column_index)?;
 
     let code_size = reader.dictionary_code_size().unwrap_or(1);
     let value_type = plan.value_type();
@@ -57,8 +59,8 @@ pub(crate) fn load_dictionary(
 
 /// Decodes one batch of narrow dictionary codes from `reader` and wraps them together
 /// with `dict.values` into an Arrow `DictionaryArray` matching `key_type`.
-pub(crate) fn decode_dictionary_batch(
-    input: LeafInput<'_>,
+pub(crate) fn decode_dictionary_batch<S: ChunkDataSource>(
+    input: LeafInput<'_, S>,
     codecs: &mut Codecs,
     parquet_schema: &ParquetSchema,
     plan: &LeafPlan,
@@ -104,8 +106,8 @@ pub(crate) fn decode_dictionary_batch(
 /// Decodes a non-dictionary (or dictionary-fallback) chunk as materialized values, then
 /// dictionary-encodes the batch so it conforms to a schema requiring
 /// `DataType::Dictionary(key_type, value_type)`.
-pub(crate) fn decode_fallback_dictionary_batch(
-    input: LeafInput<'_>,
+pub(crate) fn decode_fallback_dictionary_batch<S: ChunkDataSource>(
+    input: LeafInput<'_, S>,
     codecs: &mut Codecs,
     parquet_schema: &ParquetSchema,
     plan: &LeafPlan,

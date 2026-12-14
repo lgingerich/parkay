@@ -1,8 +1,6 @@
 //! Ergonomic synchronous [`ParquetRecordBatchReaderBuilder`] and
 //! [`ParquetRecordBatchReader`] layered cleanly over [`RowGroupDecoder`].
 
-mod filter;
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -20,11 +18,11 @@ use parkay::metadata::{
 };
 use parkay::pruning::OffsetIndex;
 
-use self::filter::{
-    ActiveFilter, RowGroupFilterOutcome, RowGroupFilterPlan, check_page_index_limit,
-};
 use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
+use crate::filter::pipeline::{
+    FilterStep, RowGroupFilterMachine, RowGroupFilterPlan, check_page_index_limit,
+};
 use crate::filter::{CompiledFilter, RowFilter};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
@@ -167,16 +165,26 @@ fn read_exact_at_platform(file: &File, buf: &mut [u8], offset: u64) -> io::Resul
     handle.read_exact(buf)
 }
 
-/// Fetched column chunks for a single row group, backed by [`Bytes`] slices.
+/// Fetched column chunks (contiguous or sparse page ranges) for a single row group,
+/// backed by [`Bytes`] slices sorted by starting file offset per column.
 struct FetchedRowGroup {
-    chunks: HashMap<u32, (u64, Bytes)>,
+    chunks: HashMap<u32, Vec<(u64, Bytes)>>,
 }
 
 impl ChunkDataSource for FetchedRowGroup {
     #[inline]
     fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
-        let (offset, bytes) = self.chunks.get(&column)?;
+        let (offset, bytes) = self.chunks.get(&column)?.first()?;
         Some(ChunkBytes::new(bytes.as_ref(), *offset))
+    }
+
+    #[inline]
+    fn chunk_bytes_at(&self, column: u32, offset: u64) -> Option<ChunkBytes<'_>> {
+        let slices = self.chunks.get(&column)?;
+        let idx = slices.partition_point(|(start, _)| *start <= offset);
+        let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
+        let end = start.saturating_add(bytes.len() as u64);
+        (offset < end).then(|| ChunkBytes::new(bytes.as_ref(), *start))
     }
 }
 
@@ -359,7 +367,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             None => (0..rg_count).collect(),
         };
         let filter = self.filter.map(|compiled| {
-            ActiveFilter::new(
+            RowGroupFilterMachine::new(
                 compiled,
                 &self.plan,
                 &self.parquet_schema,
@@ -397,7 +405,7 @@ pub struct ParquetRecordBatchReader<R> {
     batch_size: usize,
     row_groups: Vec<u32>,
     next_rg_pos: usize,
-    filter: Option<ActiveFilter>,
+    filter: Option<RowGroupFilterMachine>,
     active: Option<ActiveRowGroup>,
 }
 
@@ -419,7 +427,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
     }
 
     fn advance_row_group(&mut self) -> Result<bool, ArrowError> {
-        loop {
+        'rg: loop {
             let Some(&rg_idx) = self.row_groups.get(self.next_rg_pos) else {
                 self.active = None;
                 return Ok(false);
@@ -428,19 +436,29 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
 
             let RowGroupFilterPlan {
                 selection,
-                mut prefetched_chunks,
+                prefetched_chunks,
                 mut offset_indexes,
                 deferred_filters,
             } = if let Some(ref mut filter) = self.filter {
-                match filter.evaluate(
-                    &self.reader,
+                let mut step = filter.start(
                     &self.metadata,
                     &self.parquet_schema,
                     rg_idx,
+                    self.reader.len(),
                     &self.limits,
-                )? {
-                    RowGroupFilterOutcome::Skip => continue,
-                    RowGroupFilterOutcome::Decode(plan) => plan,
+                )?;
+                loop {
+                    match step {
+                        FilterStep::NeedBytes(ranges) => {
+                            let mut fetched = Vec::with_capacity(ranges.len());
+                            for range in ranges {
+                                fetched.push(self.reader.get_bytes(range)?);
+                            }
+                            step = filter.feed(fetched, &self.parquet_schema, &self.limits)?;
+                        }
+                        FilterStep::Skip => continue 'rg,
+                        FilterStep::Done(plan) => break plan,
+                    }
                 }
             } else {
                 RowGroupFilterPlan::default()
@@ -476,14 +494,16 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 }
             }
 
-            let mut chunks = HashMap::new();
-            for (col, range) in decoder.chunk_ranges() {
-                if let Some(existing) = prefetched_chunks.remove(&col) {
-                    chunks.insert(col, existing);
+            let mut chunks: HashMap<u32, Vec<(u64, Bytes)>> = HashMap::new();
+            for (col, range) in decoder.required_byte_ranges()? {
+                if let Some(existing) = prefetched_chunks.get(&col) {
+                    chunks
+                        .entry(col)
+                        .or_insert_with(|| vec![(existing.0, existing.1.clone())]);
                 } else {
                     let start = range.start;
                     let bytes = self.reader.get_bytes(range)?;
-                    chunks.insert(col, (start, bytes));
+                    chunks.entry(col).or_default().push((start, bytes));
                 }
             }
             self.active = Some(ActiveRowGroup {

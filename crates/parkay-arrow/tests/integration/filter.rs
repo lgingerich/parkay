@@ -826,3 +826,91 @@ fn deferred_rejects_mismatched_physical_and_fixed_width_literals() {
     let ok_rows: usize = ok_batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(ok_rows, 1);
 }
+
+#[test]
+fn sparse_page_range_fetching_skips_pruned_page_io() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct ByteCountingReader {
+        inner: Bytes,
+        bytes_read: Arc<AtomicU64>,
+    }
+
+    impl ChunkReader for ByteCountingReader {
+        fn len(&self) -> u64 {
+            self.inner.len() as u64
+        }
+
+        fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError> {
+            self.bytes_read
+                .fetch_add(range.end - range.start, Ordering::Relaxed);
+            self.inner.get_bytes(range)
+        }
+    }
+
+    // 20 pages x 100 rows = 2,000 rows in one row group; monotonic `id` with wide `payload`
+    // and dictionary-encoded `tag` so middle pages dominate file size.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let n = 2_000_usize;
+    let ids = Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i).unwrap()));
+    let payloads =
+        StringArray::from_iter_values((0..n).map(|i| format!("payload-{i:06}-{}", "x".repeat(64))));
+    let tags = ["alpha", "beta", "gamma", "delta"];
+    let tag_arr = StringArray::from_iter_values((0..n).map(|i| tags[i % tags.len()]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(ids), Arc::new(payloads), Arc::new(tag_arr)],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_write_batch_size(100)
+        .set_data_page_row_count_limit(100)
+        .set_dictionary_enabled(true)
+        .set_column_dictionary_enabled("id".into(), false)
+        .set_column_dictionary_enabled("payload".into(), false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let bytes = write_batches(&[batch], props);
+
+    // Filter selects only rows in page 1 (100..110) and page 18 (1850..1860) — leaving a
+    // huge pruned gap across pages 2..17 that must NOT be fetched from `ChunkReader`.
+    let filter = RowFilter::single(ColumnFilter::is_in("id", [105_i32, 1855_i32]));
+
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let reader = ByteCountingReader {
+        inner: bytes.clone(),
+        bytes_read: Arc::clone(&bytes_read),
+    };
+    let opts = parkay_arrow::ArrowSchemaOptions::new()
+        .with_dictionary_policy(parkay_arrow::DictionaryPolicy::Preserve);
+    let batch_reader =
+        ParquetRecordBatchReaderBuilder::try_new_with_options(reader, parkay::Limits::new(), opts)
+            .unwrap()
+            .with_filter(&filter)
+            .unwrap()
+            .with_batch_size(64)
+            .build()
+            .unwrap();
+    // Reset counter after the 64 KiB speculative footer read to measure row-group I/O only.
+    bytes_read.store(0, Ordering::Relaxed);
+    let batches: Vec<RecordBatch> = batch_reader.collect::<Result<_, _>>().unwrap();
+    let got = concat_batches(&batches[0].schema(), &batches);
+    assert_eq!(got.num_rows(), 2);
+    let got_ids = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(got_ids.values(), &[105, 1855]);
+
+    // Row-group bytes fetched (page indexes + dictionary + 2 surviving pages out of 20)
+    // must be far smaller than the full file size (~175 KiB).
+    let fetched = bytes_read.load(Ordering::Relaxed);
+    let total = bytes.len() as u64;
+    assert!(
+        fetched * 4 < total,
+        "expected sparse page fetching to read <25% of file ({fetched} bytes vs {total} total)"
+    );
+}

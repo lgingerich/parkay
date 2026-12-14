@@ -27,6 +27,7 @@ use parkay::pruning::OffsetIndex;
 
 use super::convert::{apply_borrowed_conversion, apply_conversion};
 use crate::ArrowError;
+use crate::decoder::ChunkDataSource;
 use crate::schema::{AncestorPlan, AncestorPlanKind, LeafConversion, LeafPlan};
 use crate::unchecked;
 
@@ -92,11 +93,30 @@ impl BatchWindow<'_> {
 
 /// Active column reader, chunk metadata, optional `OffsetIndex`, and encoded chunk bytes
 /// for one leaf decode step.
-pub(crate) struct LeafInput<'a> {
+pub(crate) struct LeafInput<'a, S: ChunkDataSource> {
     pub(crate) reader: &'a mut ColumnReader,
     pub(crate) chunk: &'a Chunk,
     pub(crate) bytes: ChunkBytes<'a>,
+    pub(crate) source: &'a S,
     pub(crate) offset_index: Option<(&'a OffsetIndex, u64)>,
+}
+
+/// Resolves a `Stopped::MissingBytes` pause against a sparse [`ChunkDataSource`], guarding
+/// against infinite loops if the source cannot cover `(start, end)`.
+pub(crate) fn resolve_missing_bytes<'a, S: ChunkDataSource>(
+    source: &'a S,
+    column: u32,
+    start: u64,
+    end: u64,
+    last_missing: &mut Option<(u64, u64)>,
+) -> Result<ChunkBytes<'a>, ArrowError> {
+    if *last_missing == Some((start, end)) {
+        return Err(ArrowError::MissingBytes { column, start, end });
+    }
+    *last_missing = Some((start, end));
+    source
+        .chunk_bytes_at(column, start)
+        .ok_or(ArrowError::MissingBytes { column, start, end })
 }
 
 /// Mutable Arrow buffers accumulated across `OutputFull` resumes for a single leaf batch.
@@ -195,13 +215,15 @@ impl LeafBuffers {
 
     /// Drives `reader.read_dictionary` until all dictionary entries are decoded, resizing
     /// buffers on `OutputTooSmall` / `OffsetsTooSmall` / [`Stopped::OutputFull`].
-    pub(crate) fn read_dictionary(
+    pub(crate) fn read_dictionary<'a, S: ChunkDataSource>(
         &mut self,
         reader: &mut ColumnReader,
-        bytes: ChunkBytes<'_>,
+        mut bytes: ChunkBytes<'a>,
+        source: &'a S,
         codecs: &mut Codecs,
         column_index: u32,
     ) -> Result<(), ArrowError> {
+        let mut last_missing = None;
         loop {
             let mut output = ColumnOutput::new(self.values.as_slice_mut())
                 .with_view_buffer_index(self.view_buffer_index)
@@ -236,11 +258,8 @@ impl LeafBuffers {
                 Stopped::Done | Stopped::ChunkEnd => break,
                 Stopped::OutputFull { buffer, needed } => self.grow(buffer, needed)?,
                 Stopped::MissingBytes { start, end } => {
-                    return Err(ArrowError::MissingBytes {
-                        column: column_index,
-                        start,
-                        end,
-                    });
+                    bytes =
+                        resolve_missing_bytes(source, column_index, start, end, &mut last_missing)?;
                 }
             }
         }
@@ -249,9 +268,9 @@ impl LeafBuffers {
 
     /// Drives `reader.read` (or `reader.read_selected` / `reader.read_selected_indexed`)
     /// until `window` completes or the chunk ends, growing buffers on [`Stopped::OutputFull`].
-    pub(crate) fn read_window(
+    pub(crate) fn read_window<S: ChunkDataSource>(
         &mut self,
-        input: LeafInput<'_>,
+        input: LeafInput<'_, S>,
         codecs: &mut Codecs,
         parquet_schema: &ParquetSchema,
         plan: &LeafPlan,
@@ -259,11 +278,13 @@ impl LeafBuffers {
     ) -> Result<(), ArrowError> {
         let LeafInput {
             reader,
-            bytes,
+            mut bytes,
+            source,
             offset_index,
             ..
         } = input;
         let mut selection_offset = 0_u32;
+        let mut last_missing = None;
         loop {
             let mut ancestor_outputs: Vec<AncestorOutput<'_>> = plan
                 .ancestors
@@ -340,11 +361,13 @@ impl LeafBuffers {
                 Stopped::Done | Stopped::ChunkEnd => break,
                 Stopped::OutputFull { buffer, needed } => self.grow(buffer, needed)?,
                 Stopped::MissingBytes { start, end } => {
-                    return Err(ArrowError::MissingBytes {
-                        column: plan.column_index,
+                    bytes = resolve_missing_bytes(
+                        source,
+                        plan.column_index,
                         start,
                         end,
-                    });
+                        &mut last_missing,
+                    )?;
                 }
             }
         }
@@ -618,8 +641,8 @@ fn grown_capacity(current: usize, extra: usize) -> usize {
 ///
 /// When `selection` is `Some`, uses [`ColumnReader::read_selected`] (compacting only the
 /// selected rows into output buffers). Otherwise uses [`ColumnReader::read`].
-pub(crate) fn decode_leaf_batch(
-    input: LeafInput<'_>,
+pub(crate) fn decode_leaf_batch<S: ChunkDataSource>(
+    input: LeafInput<'_, S>,
     codecs: &mut Codecs,
     parquet_schema: &ParquetSchema,
     plan: &LeafPlan,
@@ -638,32 +661,37 @@ pub(crate) fn decode_leaf_batch(
         && plan.ancestors.is_empty()
         && input.chunk.repetition_level_max() == 0
     {
-        let (rows, progress) = if let Some(sel) = selection {
-            let count = sel.row_count();
-            let progress = input.reader.skip(input.bytes, codecs, count)?;
-            (sel.selected_count() as usize, progress)
-        } else {
-            let progress = input.reader.skip(input.bytes, codecs, batch_rows)?;
-            (progress.row_count() as usize, progress)
-        };
-        if let Stopped::MissingBytes { start, end } = progress.stopped() {
-            return Err(ArrowError::MissingBytes {
-                column: plan.column_index,
-                start,
-                end,
-            });
-        }
         let expected_consumed = selection.map_or(batch_rows, |sel| sel.row_count());
-        if progress.row_count() != expected_consumed {
+        let mut remaining = expected_consumed;
+        let mut bytes = input.bytes;
+        let mut last_missing = None;
+        while remaining > 0 {
+            let progress = input.reader.skip(bytes, codecs, remaining)?;
+            remaining -= progress.row_count();
+            match progress.stopped() {
+                Stopped::MissingBytes { start, end } => {
+                    bytes = resolve_missing_bytes(
+                        input.source,
+                        plan.column_index,
+                        start,
+                        end,
+                        &mut last_missing,
+                    )?;
+                }
+                _ => break,
+            }
+        }
+        let consumed = expected_consumed - remaining;
+        if consumed != expected_consumed {
             return Err(ArrowError::IncompatibleSchema {
                 field: format!("column {}", plan.column_index),
                 arrow_type: DataType::Null,
                 reason: format!(
-                    "chunk ended early after {} rows (expected {expected_consumed})",
-                    progress.row_count()
+                    "chunk ended early after {consumed} rows (expected {expected_consumed})"
                 ),
             });
         }
+        let rows = selection.map_or(consumed as usize, |sel| sel.selected_count() as usize);
         return Ok(DecodedLeaf {
             array: Arc::new(NullArray::new(rows)),
             row_count: rows,
