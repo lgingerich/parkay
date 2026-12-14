@@ -26,7 +26,7 @@ use parkay::pruning::OffsetIndex;
 pub use self::coalesce::CoalesceConfig;
 use self::coalesce::coalesce_ranges;
 use crate::ArrowError;
-use crate::decoder::RowGroupDecoder;
+use crate::decoder::{CompiledBatchPredicate, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterMachine, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, CompiledFilter, RowFilter};
 use crate::reader::{
@@ -117,7 +117,7 @@ pub struct ParquetRecordBatchStreamBuilder<R> {
     batch_size: usize,
     row_groups: Option<Vec<u32>>,
     filter: Option<CompiledFilter>,
-    batch_predicates: Vec<Arc<dyn BatchPredicate>>,
+    batch_predicates: Vec<CompiledBatchPredicate>,
     verify_checksums: bool,
     coalesce: CoalesceConfig,
     prefetch_row_groups: bool,
@@ -187,8 +187,16 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     ///
     /// # Errors
     ///
-    /// Returns [`ArrowError::InvalidProjection`] if the projection is invalid.
+    /// Returns [`ArrowError::InvalidProjection`] if the projection is invalid or if a
+    /// [`BatchPredicate`] has already been registered on this builder.
     pub fn with_projection(mut self, projection: &Projection) -> Result<Self, ArrowError> {
+        if !self.batch_predicates.is_empty() {
+            return Err(ArrowError::InvalidProjection {
+                reason: "cannot change projection after registering a BatchPredicate \
+                         (call with_projection before with_batch_predicate)"
+                    .to_owned(),
+            });
+        }
         self.plan = self.plan.project(projection)?;
         Ok(self)
     }
@@ -235,8 +243,9 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         mut self,
         predicate: Arc<dyn BatchPredicate>,
     ) -> Result<Self, ArrowError> {
-        common::validate_batch_predicate(&self.plan, &self.parquet_schema, predicate.as_ref())?;
-        self.batch_predicates.push(predicate);
+        let compiled =
+            CompiledBatchPredicate::try_new(&self.plan, &self.parquet_schema, predicate)?;
+        self.batch_predicates.push(compiled);
         Ok(self)
     }
 
@@ -290,21 +299,8 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     where
         R: 'static,
     {
-        let rg_count = self.metadata.row_group_count();
-        let row_groups = match self.row_groups {
-            Some(rgs) => {
-                for &idx in &rgs {
-                    if idx >= rg_count {
-                        return Err(ArrowError::InvalidRowGroup {
-                            index: idx,
-                            row_group_count: rg_count,
-                        });
-                    }
-                }
-                rgs
-            }
-            None => (0..rg_count).collect(),
-        };
+        let row_groups =
+            common::resolve_row_groups(self.row_groups, self.metadata.row_group_count())?;
         let filter = self.filter.map(|compiled| {
             RowGroupFilterMachine::new(
                 compiled,
@@ -347,7 +343,7 @@ struct RgFetcher<R> {
     row_groups: Vec<u32>,
     next_rg_pos: usize,
     filter: Option<RowGroupFilterMachine>,
-    batch_predicates: Vec<Arc<dyn BatchPredicate>>,
+    batch_predicates: Vec<CompiledBatchPredicate>,
     coalesce: CoalesceConfig,
 }
 
@@ -566,9 +562,6 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
             deferred_filters,
         } = filter_plan;
 
-        let has_selection_or_deferred = selection.is_some()
-            || !deferred_filters.is_empty()
-            || !fetcher.batch_predicates.is_empty();
         let mut decoder = common::prepare_row_group_decoder(
             Arc::clone(&fetcher.plan),
             Arc::clone(&fetcher.parquet_schema),
@@ -581,7 +574,7 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
                 batch_predicates: &fetcher.batch_predicates,
             },
         )?;
-        if has_selection_or_deferred {
+        if decoder.has_selection_or_deferred() {
             load_projected_offset_indexes_async(
                 &mut fetcher,
                 rg_idx,

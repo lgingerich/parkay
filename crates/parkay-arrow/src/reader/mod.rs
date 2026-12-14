@@ -17,7 +17,7 @@ use parkay::column::ChunkBytes;
 use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 
 use crate::ArrowError;
-use crate::decoder::{ChunkDataSource, RowGroupDecoder};
+use crate::decoder::{ChunkDataSource, CompiledBatchPredicate, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterMachine, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, CompiledFilter, RowFilter};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
@@ -211,7 +211,7 @@ pub struct ParquetRecordBatchReaderBuilder<R> {
     batch_size: usize,
     row_groups: Option<Vec<u32>>,
     filter: Option<CompiledFilter>,
-    batch_predicates: Vec<Arc<dyn BatchPredicate>>,
+    batch_predicates: Vec<CompiledBatchPredicate>,
     verify_checksums: bool,
 }
 
@@ -306,8 +306,16 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     ///
     /// # Errors
     ///
-    /// Returns [`ArrowError::InvalidProjection`] if the projection is invalid.
+    /// Returns [`ArrowError::InvalidProjection`] if the projection is invalid or if a
+    /// [`BatchPredicate`] has already been registered on this builder.
     pub fn with_projection(mut self, projection: &Projection) -> Result<Self, ArrowError> {
+        if !self.batch_predicates.is_empty() {
+            return Err(ArrowError::InvalidProjection {
+                reason: "cannot change projection after registering a BatchPredicate \
+                         (call with_projection before with_batch_predicate)"
+                    .to_owned(),
+            });
+        }
         self.plan = self.plan.project(projection)?;
         Ok(self)
     }
@@ -354,8 +362,9 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
         mut self,
         predicate: Arc<dyn BatchPredicate>,
     ) -> Result<Self, ArrowError> {
-        common::validate_batch_predicate(&self.plan, &self.parquet_schema, predicate.as_ref())?;
-        self.batch_predicates.push(predicate);
+        let compiled =
+            CompiledBatchPredicate::try_new(&self.plan, &self.parquet_schema, predicate)?;
+        self.batch_predicates.push(compiled);
         Ok(self)
     }
 
@@ -390,21 +399,8 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// Returns [`ArrowError::InvalidRowGroup`] if any requested row group index is out of
     /// range.
     pub fn build(self) -> Result<ParquetRecordBatchReader<R>, ArrowError> {
-        let rg_count = self.metadata.row_group_count();
-        let row_groups = match self.row_groups {
-            Some(rgs) => {
-                for &idx in &rgs {
-                    if idx >= rg_count {
-                        return Err(ArrowError::InvalidRowGroup {
-                            index: idx,
-                            row_group_count: rg_count,
-                        });
-                    }
-                }
-                rgs
-            }
-            None => (0..rg_count).collect(),
-        };
+        let row_groups =
+            common::resolve_row_groups(self.row_groups, self.metadata.row_group_count())?;
         let filter = self.filter.map(|compiled| {
             RowGroupFilterMachine::new(
                 compiled,
@@ -452,7 +448,7 @@ pub struct ParquetRecordBatchReader<R> {
     row_groups: Vec<u32>,
     next_rg_pos: usize,
     filter: Option<RowGroupFilterMachine>,
-    batch_predicates: Vec<Arc<dyn BatchPredicate>>,
+    batch_predicates: Vec<CompiledBatchPredicate>,
     active: Option<ActiveRowGroup>,
 }
 
@@ -511,9 +507,6 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 RowGroupFilterPlan::default()
             };
 
-            let has_selection_or_deferred = selection.is_some()
-                || !deferred_filters.is_empty()
-                || !self.batch_predicates.is_empty();
             let mut decoder = common::prepare_row_group_decoder(
                 Arc::clone(&self.plan),
                 Arc::clone(&self.parquet_schema),
@@ -526,7 +519,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                     batch_predicates: &self.batch_predicates,
                 },
             )?;
-            if has_selection_or_deferred {
+            if decoder.has_selection_or_deferred() {
                 let to_fetch = common::plan_projected_offset_index_fetches(
                     &self.metadata,
                     &self.plan,

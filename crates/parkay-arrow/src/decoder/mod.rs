@@ -102,22 +102,137 @@ pub(super) struct LeafRuntime {
 #[derive(Debug)]
 pub(super) struct DeferredLeafFilter {
     pub(super) leaf_pos: usize,
+    pub(super) slot_idx: usize,
     pub(super) predicates: Vec<FilterPredicate>,
 }
 
 /// Precompiled arbitrary callback predicate evaluated during late-materialization filtering.
-pub(super) struct CompiledBatchPredicate {
+#[derive(Clone)]
+pub(crate) struct CompiledBatchPredicate {
     pub(super) leaf_positions: Vec<usize>,
+    pub(super) slot_indices: Vec<usize>,
     pub(super) schema: SchemaRef,
     pub(super) predicate: Arc<dyn BatchPredicate>,
+}
+
+impl CompiledBatchPredicate {
+    /// Validates `predicate` against `plan` and `parquet_schema` and compiles its projected
+    /// leaf indices and mini-batch [`SchemaRef`] once for reuse across row groups.
+    pub(crate) fn try_new(
+        plan: &ArrowSchemaPlan,
+        parquet_schema: &ParquetSchema,
+        predicate: Arc<dyn BatchPredicate>,
+    ) -> Result<Self, ArrowError> {
+        let indices = predicate.projected_field_indices();
+        if indices.is_empty() {
+            return Err(ArrowError::InvalidFilter {
+                reason: "batch predicate must reference at least one projected field".to_string(),
+            });
+        }
+        let fields = plan.fields();
+        let leaf_plans = plan.leaves();
+        let mut leaf_positions = Vec::with_capacity(indices.len());
+        let mut schema_fields = Vec::with_capacity(indices.len());
+        for &field_idx in indices {
+            let Some(field_plan) = fields.get(field_idx) else {
+                return Err(ArrowError::InvalidFilter {
+                    reason: format!(
+                        "batch predicate field index {field_idx} out of range \
+                         (projected schema has {} fields)",
+                        fields.len()
+                    ),
+                });
+            };
+            let FieldPlan::Leaf { field, leaf_id } = field_plan else {
+                return Err(ArrowError::InvalidFilter {
+                    reason: format!(
+                        "batch predicate field index {field_idx} is not a flat leaf column"
+                    ),
+                });
+            };
+            let leaf_pos = *leaf_id;
+            let is_repeated = parquet_schema
+                .column(leaf_plans[leaf_pos].column_index)
+                .is_none_or(|node| node.repetition_level_max() > 0);
+            if !leaf_plans[leaf_pos].ancestors.is_empty() || is_repeated {
+                return Err(ArrowError::InvalidFilter {
+                    reason: format!(
+                        "batch predicate field `{}` (index {field_idx}) cannot be nested \
+                         or repeated",
+                        field.name()
+                    ),
+                });
+            }
+            leaf_positions.push(leaf_pos);
+            schema_fields.push(Arc::clone(field));
+        }
+        Ok(Self {
+            leaf_positions,
+            slot_indices: Vec::new(),
+            schema: Arc::new(Schema::new(schema_fields)),
+            predicate,
+        })
+    }
 }
 
 impl std::fmt::Debug for CompiledBatchPredicate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompiledBatchPredicate")
             .field("leaf_positions", &self.leaf_positions)
+            .field("slot_indices", &self.slot_indices)
             .field("schema", &self.schema)
             .finish_non_exhaustive()
+    }
+}
+
+/// Unified late-materialization filter plan mapping projected filter leaves to dense window
+/// slot indices.
+#[derive(Debug, Default)]
+pub(super) struct DeferredFilterPlan {
+    pub(super) deferred_filters: Vec<DeferredLeafFilter>,
+    pub(super) batch_predicates: Vec<CompiledBatchPredicate>,
+    pub(super) filter_leaf_positions: Vec<usize>,
+}
+
+impl DeferredFilterPlan {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.deferred_filters.is_empty() && self.batch_predicates.is_empty()
+    }
+
+    fn intern_leaf(&mut self, leaf_pos: usize) -> usize {
+        if let Some(slot_idx) = self
+            .filter_leaf_positions
+            .iter()
+            .position(|&pos| pos == leaf_pos)
+        {
+            slot_idx
+        } else {
+            let slot_idx = self.filter_leaf_positions.len();
+            self.filter_leaf_positions.push(leaf_pos);
+            slot_idx
+        }
+    }
+
+    pub(super) fn add_deferred_filter(
+        &mut self,
+        leaf_pos: usize,
+        predicates: Vec<FilterPredicate>,
+    ) {
+        let slot_idx = self.intern_leaf(leaf_pos);
+        self.deferred_filters.push(DeferredLeafFilter {
+            leaf_pos,
+            slot_idx,
+            predicates,
+        });
+    }
+
+    pub(super) fn add_batch_predicate(&mut self, mut predicate: CompiledBatchPredicate) {
+        predicate.slot_indices = predicate
+            .leaf_positions
+            .iter()
+            .map(|&leaf_pos| self.intern_leaf(leaf_pos))
+            .collect();
+        self.batch_predicates.push(predicate);
     }
 }
 
@@ -144,9 +259,7 @@ pub struct RowGroupDecoder {
     pub(super) rows_read: u64,
     pub(super) selection: Option<ValidatedSelection>,
     pub(super) offset_indexes: HashMap<u32, OffsetIndex>,
-    pub(super) deferred_filters: Vec<DeferredLeafFilter>,
-    pub(super) batch_predicates: Vec<CompiledBatchPredicate>,
-    pub(super) filter_leaf_positions: Vec<usize>,
+    pub(super) deferred_plan: DeferredFilterPlan,
 }
 
 impl RowGroupDecoder {
@@ -243,9 +356,7 @@ impl RowGroupDecoder {
             rows_read: 0,
             selection: None,
             offset_indexes: HashMap::new(),
-            deferred_filters: Vec::new(),
-            batch_predicates: Vec::new(),
-            filter_leaf_positions: Vec::new(),
+            deferred_plan: DeferredFilterPlan::default(),
         })
     }
 
@@ -289,7 +400,6 @@ impl RowGroupDecoder {
         mut self,
         filters: Vec<(u32, Vec<FilterPredicate>)>,
     ) -> Self {
-        let mut resolved = Vec::with_capacity(filters.len());
         for (col_idx, predicates) in filters {
             let leaf_pos = self.leaves.iter().position(|l| l.column_index == col_idx);
             debug_assert!(
@@ -297,14 +407,21 @@ impl RowGroupDecoder {
                 "deferred filter column {col_idx} must be projected"
             );
             if let Some(leaf_pos) = leaf_pos {
-                resolved.push(DeferredLeafFilter {
-                    leaf_pos,
-                    predicates,
-                });
+                self.deferred_plan.add_deferred_filter(leaf_pos, predicates);
             }
         }
-        self.deferred_filters = resolved;
-        self.rebuild_filter_leaf_positions();
+        self
+    }
+
+    /// Attaches precompiled [`CompiledBatchPredicate`]s without re-validating or
+    /// re-allocating their mini-batch schemas.
+    pub(crate) fn with_compiled_batch_predicates(
+        mut self,
+        predicates: &[CompiledBatchPredicate],
+    ) -> Self {
+        for predicate in predicates {
+            self.deferred_plan.add_batch_predicate(predicate.clone());
+        }
         self
     }
 
@@ -319,79 +436,19 @@ impl RowGroupDecoder {
         mut self,
         predicates: Vec<Arc<dyn BatchPredicate>>,
     ) -> Result<Self, ArrowError> {
-        let fields = self.plan.fields();
-        let leaf_plans = self.plan.leaves();
-        let mut compiled = Vec::with_capacity(predicates.len());
-
         for predicate in predicates {
-            let indices = predicate.projected_field_indices();
-            if indices.is_empty() {
-                return Err(ArrowError::InvalidFilter {
-                    reason: "batch predicate must reference at least one projected field"
-                        .to_string(),
-                });
-            }
-            let mut leaf_positions = Vec::with_capacity(indices.len());
-            let mut schema_fields = Vec::with_capacity(indices.len());
-            for &field_idx in indices {
-                let Some(field_plan) = fields.get(field_idx) else {
-                    return Err(ArrowError::InvalidFilter {
-                        reason: format!(
-                            "batch predicate field index {field_idx} out of range \
-                             (projected schema has {} fields)",
-                            fields.len()
-                        ),
-                    });
-                };
-                let FieldPlan::Leaf { field, leaf_id } = field_plan else {
-                    return Err(ArrowError::InvalidFilter {
-                        reason: format!(
-                            "batch predicate field index {field_idx} is not a flat leaf column"
-                        ),
-                    });
-                };
-                let leaf_pos = *leaf_id;
-                if !leaf_plans[leaf_pos].ancestors.is_empty()
-                    || self.leaves[leaf_pos].chunk.repetition_level_max() > 0
-                {
-                    return Err(ArrowError::InvalidFilter {
-                        reason: format!(
-                            "batch predicate field `{}` (index {field_idx}) cannot be nested \
-                             or repeated",
-                            field.name()
-                        ),
-                    });
-                }
-                leaf_positions.push(leaf_pos);
-                schema_fields.push(Arc::clone(field));
-            }
-            compiled.push(CompiledBatchPredicate {
-                leaf_positions,
-                schema: Arc::new(Schema::new(schema_fields)),
-                predicate,
-            });
+            let compiled =
+                CompiledBatchPredicate::try_new(&self.plan, &self.parquet_schema, predicate)?;
+            self.deferred_plan.add_batch_predicate(compiled);
         }
-
-        self.batch_predicates = compiled;
-        self.rebuild_filter_leaf_positions();
         Ok(self)
     }
 
-    fn rebuild_filter_leaf_positions(&mut self) {
-        let mut positions = Vec::new();
-        for filter in &self.deferred_filters {
-            if !positions.contains(&filter.leaf_pos) {
-                positions.push(filter.leaf_pos);
-            }
-        }
-        for bp in &self.batch_predicates {
-            for &leaf_pos in &bp.leaf_positions {
-                if !positions.contains(&leaf_pos) {
-                    positions.push(leaf_pos);
-                }
-            }
-        }
-        self.filter_leaf_positions = positions;
+    /// Returns `true` if a row-selection bitmask or any deferred / batch-level filter
+    /// predicates are attached to this decoder.
+    #[must_use]
+    pub(crate) const fn has_selection_or_deferred(&self) -> bool {
+        self.selection.is_some() || !self.deferred_plan.is_empty()
     }
 
     /// The resolved Arrow [`SchemaRef`] of batches emitted by this decoder.
@@ -524,7 +581,7 @@ impl RowGroupDecoder {
         batch_size: usize,
     ) -> Result<Option<RecordBatch>, ArrowError> {
         let batch_cap = batch_size.max(1);
-        if !self.deferred_filters.is_empty() || !self.batch_predicates.is_empty() {
+        if !self.deferred_plan.is_empty() {
             return self.next_batch_deferred(source, batch_cap);
         }
         let remaining = self.remaining_rows();

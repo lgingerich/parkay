@@ -30,16 +30,16 @@ pub(super) fn extract_window_mask(src: &[u8], start_bit: u32, window_rows: u32) 
 }
 
 /// Clears bits in `window_mask` wherever `eval_results[k]` is `false` for the `k`-th
-/// selected row of `decoded_mask` (`None` means all `window_rows` were selected), returning
+/// currently selected row (`all_selected` means all `window_rows` bits are set), returning
 /// the new surviving row count.
 pub(super) fn apply_eval_to_window_mask(
-    decoded_mask: Option<&[u8]>,
+    all_selected: bool,
     eval_results: &[bool],
     window_rows: u32,
     window_mask: &mut [u8],
 ) -> usize {
     let rows = window_rows as usize;
-    let Some(orig_mask) = decoded_mask else {
+    if all_selected {
         debug_assert_eq!(eval_results.len(), rows);
         let mut surviving = 0_usize;
         for (out_byte, chunk) in window_mask.iter_mut().zip(eval_results.chunks(8)) {
@@ -51,14 +51,14 @@ pub(super) fn apply_eval_to_window_mask(
             surviving += byte.count_ones() as usize;
         }
         return surviving;
-    };
+    }
 
     let mut k = 0_usize;
     let mut surviving = 0_usize;
-    for (byte_idx, &orig_byte) in orig_mask.iter().enumerate() {
-        let mut bits = orig_byte;
+    for (byte_idx, out_byte) in window_mask.iter_mut().enumerate() {
+        let mut bits = *out_byte;
         let base_row = byte_idx * 8;
-        let mut out_byte = window_mask[byte_idx];
+        let mut new_byte = bits;
         while bits != 0 {
             let tz = bits.trailing_zeros() as usize;
             let row = base_row + tz;
@@ -68,12 +68,12 @@ pub(super) fn apply_eval_to_window_mask(
             if eval_results[k] {
                 surviving += 1;
             } else {
-                out_byte &= !(1_u8 << tz);
+                new_byte &= !(1_u8 << tz);
             }
             k += 1;
             bits &= bits - 1;
         }
-        window_mask[byte_idx] = out_byte;
+        *out_byte = new_byte;
     }
     debug_assert_eq!(k, eval_results.len());
     surviving

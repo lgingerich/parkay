@@ -1322,3 +1322,33 @@ fn batch_predicate_validation_errors() {
         "unexpected error: {len_err}"
     );
 }
+
+#[test]
+fn projection_after_batch_predicate_is_rejected() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(Int32Array::from(vec![4, 5, 6])),
+        ],
+    )
+    .unwrap();
+    let bytes = write_batches(&[batch], WriterProperties::builder().build());
+
+    let err = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_batch_predicate(Arc::new(LessThanColumnsPredicate {
+            field_indices: [0, 1],
+        }))
+        .unwrap()
+        .with_projection(&Projection::Columns(vec![0]))
+        .unwrap_err();
+    assert!(
+        matches!(err, ArrowError::InvalidProjection { .. }),
+        "expected InvalidProjection, got {err}"
+    );
+}
