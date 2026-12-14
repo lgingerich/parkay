@@ -165,7 +165,7 @@ pub(in crate::column) fn decode_byte_array_slots(
 ///
 /// Strings `<= 12` bytes are inlined directly in the 16-byte view. Strings `> 12` bytes
 /// reference `(buf_idx, data_start)` where `data_start` is the byte offset within `values`
-/// (matching [`ViewBuffer::as_slice`](crate::column::ViewBuffer::as_slice)). Writes zero
+/// (matching [`ViewBuffer::as_slice_in`](crate::column::ViewBuffer::as_slice_in)). Writes zero
 /// bytes to any caller data buffer.
 #[expect(
     clippy::too_many_arguments,
@@ -409,7 +409,11 @@ fn pack_views_in_place(
 
 /// Spreads `dense_count` 16-byte views at the front of `views` across the covered slots of
 /// `validity`, writing `[0; 16]` into every null slot.
-fn spread_views_in_place(views: &mut [u8], validity: BitMaskSlice<'_>, dense_count: u32) -> u32 {
+pub(super) fn spread_views_in_place(
+    views: &mut [u8],
+    validity: BitMaskSlice<'_>,
+    dense_count: u32,
+) -> u32 {
     debug_assert!(views.len().is_multiple_of(16));
     let (slots, _) = views.as_chunks_mut::<16>();
     let row_count = slots.len();

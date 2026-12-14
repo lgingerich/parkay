@@ -194,6 +194,16 @@ impl ChunkDataSource for FetchedRowGroup {
         let end = start.saturating_add(bytes.len() as u64);
         (offset < end).then(|| ChunkBytes::new(bytes.as_ref(), *start))
     }
+
+    #[inline]
+    fn chunk_bytes_owned_at(&self, column: u32, offset: u64, len: usize) -> Option<Bytes> {
+        let slices = self.chunks.get(&column)?;
+        let idx = slices.partition_point(|(start, _)| *start <= offset);
+        let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
+        let rel_start = usize::try_from(offset.checked_sub(*start)?).ok()?;
+        let rel_end = rel_start.checked_add(len)?;
+        (rel_end <= bytes.len()).then(|| bytes.slice(rel_start..rel_end))
+    }
 }
 
 /// Builder configuring a synchronous [`ParquetRecordBatchReader`].

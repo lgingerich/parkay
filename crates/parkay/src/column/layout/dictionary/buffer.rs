@@ -1,14 +1,18 @@
 //! Reusable reader-owned dictionary storage with explicit loaded-shape state.
 
+use std::sync::Arc;
+
 use super::gather::{
-    ByteArrayGatherResult, fill_repeated_byte_array, gather_byte_arrays,
-    gather_byte_arrays_short_slots,
+    ByteArrayGatherResult, fill_repeated_byte_array, fill_repeated_byte_view, gather_byte_arrays,
+    gather_byte_arrays_short_slots, gather_byte_views,
 };
 use crate::column::layout::byte_array::{ByteArrayOutput, validate_utf8_dict_entries};
 use crate::column::layout::{check_values_read, truncated_byte_arrays};
+use crate::column::options::BinaryLayout;
 use crate::encoding::plain::next_plain_value;
 use crate::encoding::{ByteArrayTruncated, ValueWidth};
 use crate::errors::PageReadError;
+use crate::page::ensure_scratch_arc;
 use crate::primitives::copy_bytes_slack;
 
 /// Trailing zero padding appended to `BYTE_ARRAY` dictionary value buffers so 32-byte
@@ -21,6 +25,55 @@ pub(super) const SHORT_DICT_SLOT_SIZE: usize = 32;
 /// Maximum dictionary entry count that builds fixed 32-byte short-string slots (caps
 /// slot storage at 2 MiB, where a dictionary would already be cache-miss bound).
 const SHORT_DICT_MAX_ENTRIES: usize = 65_536;
+
+/// Populates power-of-two 16-byte Arrow `ByteView` templates from decoded dictionary
+/// `entries` and concatenated `values_buf`.
+fn populate_view_templates(
+    view_templates: &mut Vec<[u8; 16]>,
+    values_buf: &[u8],
+    entries: &[[u32; 2]],
+    capacity: usize,
+) {
+    ensure_len(view_templates, capacity, [0_u8; 16]);
+    for (index, &[entry_start, len]) in entries.iter().enumerate() {
+        let len_usize = len as usize;
+        let start = entry_start as usize;
+        let bytes = &values_buf[start..start + len_usize];
+        let mut view = [0_u8; 16];
+        view[..4].copy_from_slice(&len.to_le_bytes());
+        if len_usize <= 12 {
+            view[4..4 + len_usize].copy_from_slice(bytes);
+        } else {
+            view[4..8].copy_from_slice(&bytes[..4]);
+            view[12..16].copy_from_slice(&entry_start.to_le_bytes());
+        }
+        view_templates[index] = view;
+    }
+    view_templates[entries.len()..capacity].fill([0_u8; 16]);
+}
+
+/// Populates power-of-two fixed 32-byte short-string slots from decoded dictionary
+/// `entries` and concatenated `values_buf`.
+fn populate_short_slots(
+    short_slots: &mut Vec<[u8; SHORT_DICT_SLOT_SIZE]>,
+    short_lens: &mut Vec<u8>,
+    values_buf: &[u8],
+    entries: &[[u32; 2]],
+    capacity: usize,
+) {
+    ensure_len(short_slots, capacity, [0_u8; SHORT_DICT_SLOT_SIZE]);
+    ensure_len(short_lens, capacity, 0);
+    for (index, &[entry_start, len]) in entries.iter().enumerate() {
+        let len_usize = len as usize;
+        let start = entry_start as usize;
+        let mut slot = [0_u8; SHORT_DICT_SLOT_SIZE];
+        slot[..len_usize].copy_from_slice(&values_buf[start..start + len_usize]);
+        short_slots[index] = slot;
+        short_lens[index] = u8::try_from(len).unwrap_or(0);
+    }
+    short_slots[entries.len()..capacity].fill([0_u8; SHORT_DICT_SLOT_SIZE]);
+    short_lens[entries.len()..capacity].fill(0);
+}
 
 /// Ensures `buf` is at least `len` elements long, only initializing any growth delta so
 /// reused dictionary buffers keep their high-water length without per-chunk full `memset`.
@@ -57,17 +110,36 @@ pub(super) enum LoadedDictionary {
         entry_count: u32,
     },
     /// A non-empty `BYTE_ARRAY` dictionary is loaded in `values` and `entries` (and in
-    /// `short_slots` / `short_lens` when `has_short_slots` is true).
+    /// `short_slots` / `short_lens` when `has_short_slots` is true, or `view_templates`
+    /// when `has_view_templates` is true).
     ByteArray {
         /// Number of active entries.
         entry_count: u32,
-        /// Active byte length in `values` (`bytes_written + DICT_VALUE_PAD`).
+        /// Active byte length in `values` (`values_data_len + DICT_VALUE_PAD`).
         values_len: usize,
+        /// Exact concatenated string bytes in `values` (excluding `DICT_VALUE_PAD`).
+        values_data_len: u32,
         /// Whether `short_slots` and `short_lens` hold the current dictionary's entries
-        /// (true iff all entries are `<= SHORT_DICT_SLOT_SIZE` bytes and `entry_count <=
-        /// SHORT_DICT_MAX_ENTRIES`).
+        /// (true iff all entries are `<= SHORT_DICT_SLOT_SIZE` bytes, `entry_count <=
+        /// SHORT_DICT_MAX_ENTRIES`, and `view_templates` was not built).
         has_short_slots: bool,
+        /// Whether `view_templates` holds precomputed 16-byte Arrow `ByteView` templates
+        /// for zero-copy `BinaryLayout::View` dictionary gathers.
+        has_view_templates: bool,
+        /// Whether any entry in the dictionary exceeds 12 bytes (requiring an out-of-line
+        /// view buffer reference).
+        has_out_of_line: bool,
     },
+}
+
+/// Backing buffer requirement for zero-copy `BinaryLayout::View` dictionary gathers.
+pub(in crate::column) enum DictViewBacking<'a> {
+    /// Every entry in the dictionary is `<= 12` bytes (inlined directly in each view);
+    /// no data buffer needs to be pushed.
+    InlineOnly,
+    /// At least one entry exceeds 12 bytes; views reference `(buf_idx, offset)` into this
+    /// shared `Arc<Vec<u8>>` slice `0..len`.
+    Buffer(&'a Arc<Vec<u8>>, u32),
 }
 
 /// Reusable reader-owned storage for the current chunk's decoded dictionary entries,
@@ -85,8 +157,10 @@ pub(in crate::column) struct DictionaryBuffer {
     loaded: LoadedDictionary,
     /// For fixed-width columns: power-of-two `entry_capacity * W` active bytes.
     /// For `BYTE_ARRAY` columns: concatenated UTF-8/binary bytes plus `DICT_VALUE_PAD`
-    /// trailing zero bytes (active length `values_len`).
-    values: Vec<u8>,
+    /// trailing zero bytes (active length `values_len`). Wrapped in `Arc` so zero-copy
+    /// `BinaryLayout::View` batches can share the dictionary bytes without copying; when
+    /// `strong_count == 1`, `ensure_scratch_arc` reuses the allocation in place.
+    values: Arc<Vec<u8>>,
     /// For `BYTE_ARRAY` columns: power-of-two `[start, len]` pairs into `values`.
     entries: Vec<[u32; 2]>,
     /// Fixed 32-byte slots for short-string `BYTE_ARRAY` dictionaries (active when
@@ -96,6 +170,11 @@ pub(in crate::column) struct DictionaryBuffer {
     short_slots: Vec<[u8; SHORT_DICT_SLOT_SIZE]>,
     /// Lengths matching `short_slots` (same active power-of-two length).
     short_lens: Vec<u8>,
+    /// Precomputed power-of-two 16-byte Arrow `ByteView` templates (active when
+    /// `has_view_templates` is true). Inline entries (`len <= 12`) are complete views;
+    /// out-of-line entries (`len > 12`) store `[len, prefix4, 0, start]` and only patch
+    /// `buf_idx` during gather.
+    view_templates: Vec<[u8; 16]>,
 }
 
 /// Maximum decoded byte capacity of a dictionary for a given `page_size_max`.
@@ -106,6 +185,48 @@ pub(in crate::column) struct DictionaryBuffer {
 /// while capping worst-case `FLBA(1) -> Decimal256` amplification (64×) to 4×.
 pub(in crate::column) const fn dictionary_size_max(page_size_max: u32) -> u64 {
     (page_size_max as u64).saturating_mul(4).saturating_add(64)
+}
+
+/// Validates `entry_count` and `src.len()` for a non-empty `BYTE_ARRAY` dictionary,
+/// returning `(capacity, max_values_bytes)` bounded by `max_bytes` and `isize::MAX`.
+fn byte_array_dictionary_sizes(
+    entry_count: u32,
+    src_len: usize,
+    max_bytes: u64,
+) -> Result<(usize, usize), PageReadError> {
+    let count = entry_count as usize;
+    let values_size = u32::try_from(src_len).unwrap_or(u32::MAX);
+    let Some(min_src_bytes) = count.checked_mul(4) else {
+        return Err(truncated_byte_arrays(entry_count, values_size));
+    };
+    if src_len < min_src_bytes {
+        return Err(truncated_byte_arrays(entry_count, values_size));
+    }
+    let limit = max_bytes.min(isize::MAX as u64);
+    let Some(capacity) = count.checked_next_power_of_two() else {
+        return Err(PageReadError::DictionaryTooLarge {
+            size: u64::MAX,
+            limit,
+        });
+    };
+    let max_values_bytes = src_len - min_src_bytes;
+    let entries_bytes = u64::try_from(capacity)
+        .ok()
+        .and_then(|cap| cap.checked_mul(size_of::<[u32; 2]>() as u64));
+    let values_bytes = u64::try_from(max_values_bytes)
+        .ok()
+        .and_then(|bytes| bytes.checked_add(DICT_VALUE_PAD as u64));
+    let total_bytes = entries_bytes
+        .zip(values_bytes)
+        .and_then(|(e, v)| e.checked_add(v));
+    match total_bytes {
+        Some(total) if total <= limit => Ok((capacity, max_values_bytes)),
+        Some(total) => Err(PageReadError::DictionaryTooLarge { size: total, limit }),
+        None => Err(PageReadError::DictionaryTooLarge {
+            size: u64::MAX,
+            limit,
+        }),
+    }
 }
 
 /// Validates `entry_count` and `value_size` for a non-empty fixed-width dictionary,
@@ -245,24 +366,25 @@ impl DictionaryBuffer {
         }
         let (entries_size, total_size) =
             fixed_dictionary_sizes(entry_count, value_size, max_bytes)?;
-        ensure_len(&mut self.values, total_size, 0);
-        if let Err(error) = decode(&mut self.values[..entries_size]) {
+        let values = ensure_scratch_arc(&mut self.values, total_size);
+        if let Err(error) = decode(&mut values[..entries_size]) {
             return Ok(Err(error));
         }
-        self.values[entries_size..total_size].fill(0);
+        values[entries_size..total_size].fill(0);
         self.loaded = LoadedDictionary::Fixed { entry_count };
         Ok(Ok(()))
     }
 
     /// Decodes `entry_count` PLAIN `BYTE_ARRAY` dictionary entries directly from `src`
     /// into `self.values` and `self.entries`, validating UTF-8 when `validate_utf8` is
-    /// true, verifying no trailing bytes remain, and populating `short_slots` when every
-    /// entry fits.
+    /// true, verifying no trailing bytes remain, and populating `view_templates` (for
+    /// [`BinaryLayout::View`]) or `short_slots` (when every entry fits).
     pub(in crate::column) fn load_byte_arrays(
         &mut self,
         src: &[u8],
         entry_count: u32,
         validate_utf8: bool,
+        layout: BinaryLayout,
         max_bytes: u64,
     ) -> Result<(), PageReadError> {
         self.clear();
@@ -273,48 +395,12 @@ impl DictionaryBuffer {
 
         let count = entry_count as usize;
         let values_size = u32::try_from(src.len()).unwrap_or(u32::MAX);
-        // Each entry has a 4-byte length prefix; reject short input before allocating
-        // `self.entries`.
-        let Some(min_src_bytes) = count.checked_mul(4) else {
-            return Err(truncated_byte_arrays(entry_count, values_size));
-        };
-        if src.len() < min_src_bytes {
-            return Err(truncated_byte_arrays(entry_count, values_size));
-        }
-
-        let limit = max_bytes.min(isize::MAX as u64);
-        let Some(capacity) = count.checked_next_power_of_two() else {
-            return Err(PageReadError::DictionaryTooLarge {
-                size: u64::MAX,
-                limit,
-            });
-        };
-        let max_values_bytes = src.len() - min_src_bytes;
-        let entries_bytes = u64::try_from(capacity)
-            .ok()
-            .and_then(|cap| cap.checked_mul(size_of::<[u32; 2]>() as u64));
-        let values_bytes = u64::try_from(max_values_bytes)
-            .ok()
-            .and_then(|bytes| bytes.checked_add(DICT_VALUE_PAD as u64));
-        let total_bytes = entries_bytes
-            .zip(values_bytes)
-            .and_then(|(e, v)| e.checked_add(v));
-        match total_bytes {
-            Some(total) if total <= limit => {}
-            Some(total) => {
-                return Err(PageReadError::DictionaryTooLarge { size: total, limit });
-            }
-            None => {
-                return Err(PageReadError::DictionaryTooLarge {
-                    size: u64::MAX,
-                    limit,
-                });
-            }
-        }
+        let (capacity, max_values_bytes) =
+            byte_array_dictionary_sizes(entry_count, src.len(), max_bytes)?;
         // Each entry has a 4-byte length prefix, so the concatenated string bytes cannot
         // exceed `src.len() - 4 * count`. Sizing once with `+ DICT_VALUE_PAD` avoids both
         // the `4 * entry_count` over-allocation and a second resize for slack padding.
-        ensure_len(&mut self.values, max_values_bytes + DICT_VALUE_PAD, 0);
+        let values_buf = ensure_scratch_arc(&mut self.values, max_values_bytes + DICT_VALUE_PAD);
         ensure_len(&mut self.entries, capacity, [0, 0]);
         let mut src_pos = 0_usize;
         let mut dst_pos = 0_usize;
@@ -328,7 +414,7 @@ impl DictionaryBuffer {
                 // entries cannot even fit their 4-byte length prefixes in `src`.
                 return Err(truncated_byte_arrays(entry_count, values_size));
             }
-            copy_bytes_slack(src, data_start, &mut self.values, dst_pos, len);
+            copy_bytes_slack(src, data_start, values_buf, dst_pos, len);
             *entry = [dst_pos as u32, len_u32];
             len_max = len_max.max(len_u32);
             src_pos = data_end;
@@ -336,43 +422,113 @@ impl DictionaryBuffer {
         }
 
         if validate_utf8
-            && !validate_utf8_dict_entries(&self.values[..dst_pos], &self.entries[..count])
+            && !validate_utf8_dict_entries(&values_buf[..dst_pos], &self.entries[..count])
         {
             return Err(PageReadError::InvalidUtf8);
         }
         check_values_read(src_pos as u64, src, entry_count)?;
 
-        self.values[dst_pos..dst_pos + DICT_VALUE_PAD].fill(0);
+        values_buf[dst_pos..dst_pos + DICT_VALUE_PAD].fill(0);
         let values_len = dst_pos + DICT_VALUE_PAD;
+        let values_data_len = u32::try_from(dst_pos).unwrap_or(u32::MAX);
         self.entries[count..capacity].fill([0, 0]);
 
-        let has_short_slots =
-            (len_max as usize) <= SHORT_DICT_SLOT_SIZE && count <= SHORT_DICT_MAX_ENTRIES;
-        if has_short_slots {
-            ensure_len(
-                &mut self.short_slots,
+        let has_view_templates = matches!(layout, BinaryLayout::View);
+        let has_out_of_line = len_max > 12;
+        if has_view_templates {
+            populate_view_templates(
+                &mut self.view_templates,
+                values_buf,
+                &self.entries[..count],
                 capacity,
-                [0_u8; SHORT_DICT_SLOT_SIZE],
             );
-            ensure_len(&mut self.short_lens, capacity, 0);
-            for (index, &[entry_start, len]) in self.entries[..count].iter().enumerate() {
-                let len_usize = len as usize;
-                let start = entry_start as usize;
-                let mut slot = [0_u8; SHORT_DICT_SLOT_SIZE];
-                slot[..len_usize].copy_from_slice(&self.values[start..start + len_usize]);
-                self.short_slots[index] = slot;
-                self.short_lens[index] = u8::try_from(len).unwrap_or(0);
-            }
-            self.short_slots[count..capacity].fill([0_u8; SHORT_DICT_SLOT_SIZE]);
-            self.short_lens[count..capacity].fill(0);
+        }
+
+        let has_short_slots = !has_view_templates
+            && (len_max as usize) <= SHORT_DICT_SLOT_SIZE
+            && count <= SHORT_DICT_MAX_ENTRIES;
+        if has_short_slots {
+            populate_short_slots(
+                &mut self.short_slots,
+                &mut self.short_lens,
+                values_buf,
+                &self.entries[..count],
+                capacity,
+            );
         }
 
         self.loaded = LoadedDictionary::ByteArray {
             entry_count,
             values_len,
+            values_data_len,
             has_short_slots,
+            has_view_templates,
+            has_out_of_line,
         };
         Ok(())
+    }
+
+    /// Returns the shared backing buffer required for zero-copy `BinaryLayout::View`
+    /// dictionary gathers, or `None` if no view templates are loaded.
+    #[inline]
+    pub(in crate::column) const fn byte_array_view_backing(&self) -> Option<DictViewBacking<'_>> {
+        match self.loaded {
+            LoadedDictionary::ByteArray {
+                has_view_templates: true,
+                has_out_of_line: false,
+                ..
+            } => Some(DictViewBacking::InlineOnly),
+            LoadedDictionary::ByteArray {
+                has_view_templates: true,
+                has_out_of_line: true,
+                values_data_len,
+                ..
+            } => Some(DictViewBacking::Buffer(&self.values, values_data_len)),
+            _ => None,
+        }
+    }
+
+    /// Gathers 16-byte Arrow `ByteView`s for validated `indices` directly from
+    /// `self.view_templates`, patching out-of-line entries with `buf_idx`.
+    pub(super) fn gather_byte_views(&self, indices: &[u32], buf_idx: u32, dst_views: &mut [u8]) {
+        let LoadedDictionary::ByteArray {
+            entry_count,
+            has_view_templates: true,
+            ..
+        } = self.loaded
+        else {
+            debug_assert!(
+                false,
+                "gather_byte_views called without loaded BYTE_ARRAY view templates"
+            );
+            return;
+        };
+        let capacity = capacity_for_entry_count(entry_count);
+        gather_byte_views(
+            &self.view_templates[..capacity],
+            indices,
+            buf_idx,
+            dst_views,
+        );
+    }
+
+    /// Fills `dst_views` with repeated copies of the 16-byte Arrow `ByteView` at
+    /// validated `index`, patching `buf_idx` when out-of-line.
+    pub(super) fn fill_repeated_byte_view(&self, index: u32, buf_idx: u32, dst_views: &mut [u8]) {
+        let LoadedDictionary::ByteArray {
+            entry_count,
+            has_view_templates: true,
+            ..
+        } = self.loaded
+        else {
+            debug_assert!(
+                false,
+                "fill_repeated_byte_view called without loaded BYTE_ARRAY view templates"
+            );
+            return;
+        };
+        let capacity = capacity_for_entry_count(entry_count);
+        fill_repeated_byte_view(&self.view_templates[..capacity], index, buf_idx, dst_views);
     }
 
     /// Gathers the strings at validated `indices` into `output`, from the short slots when
@@ -386,6 +542,7 @@ impl DictionaryBuffer {
             entry_count,
             values_len,
             has_short_slots,
+            ..
         } = self.loaded
         else {
             debug_assert!(

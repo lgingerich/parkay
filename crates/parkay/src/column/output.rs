@@ -11,18 +11,18 @@ use crate::types::Repetition;
 /// out-of-line 16-byte German-style views (`BinaryLayout::View`) without copying string
 /// bytes out of the reader's scratch buffer.
 ///
-/// Attached to [`ColumnOutput`] via [`ColumnOutput::with_view_page_buffers`]. Dropping
-/// every `ViewBuffer` referencing a page lets [`ColumnReader`](super::ColumnReader) reuse
-/// its scratch allocation in place on subsequent pages.
+/// Dropping every `OwnedViewBuffer` referencing a page lets
+/// [`ColumnReader`](super::ColumnReader) reuse its scratch allocation in place on
+/// subsequent pages.
 #[derive(Debug, Clone)]
-pub struct ViewBuffer {
+pub struct OwnedViewBuffer {
     bytes: Arc<Vec<u8>>,
     offset: u32,
     len: u32,
 }
 
-impl ViewBuffer {
-    /// Creates a view buffer over `bytes[offset..offset + len]`.
+impl OwnedViewBuffer {
+    /// Creates an owned view buffer over `bytes[offset..offset + len]`.
     pub(super) const fn new(bytes: Arc<Vec<u8>>, offset: u32, len: u32) -> Self {
         Self { bytes, offset, len }
     }
@@ -54,9 +54,86 @@ impl ViewBuffer {
     }
 }
 
-impl AsRef<[u8]> for ViewBuffer {
+impl AsRef<[u8]> for OwnedViewBuffer {
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
+    }
+}
+
+/// Backing buffer for zero-copy `PLAIN` `ByteView` (`BinaryLayout::View`) decoding,
+/// pushed into the caller's `Vec<ViewBuffer>` via
+/// [`ColumnOutput::with_view_page_buffers`].
+#[derive(Debug, Clone)]
+pub enum ViewBuffer {
+    /// Shared reference to a decompressed page in `ColumnReader`'s scratch buffer.
+    Owned(OwnedViewBuffer),
+    /// Uncompressed page values stored directly in the caller's [`ChunkBytes`] at
+    /// `offset..offset + len` (in Parquet file coordinates).
+    Stored {
+        /// Starting byte offset in the Parquet file.
+        offset: u64,
+        /// Byte length of the values section.
+        len: u32,
+    },
+}
+
+impl ViewBuffer {
+    /// Creates an owned view buffer over `bytes[offset..offset + len]`.
+    pub(super) const fn owned(bytes: Arc<Vec<u8>>, offset: u32, len: u32) -> Self {
+        Self::Owned(OwnedViewBuffer::new(bytes, offset, len))
+    }
+
+    /// Creates a stored view buffer referencing `offset..offset + len` in the caller's
+    /// chunk bytes.
+    pub(super) const fn stored(offset: u64, len: u32) -> Self {
+        Self::Stored { offset, len }
+    }
+
+    /// Returns whether this buffer references the exact same `scratch` allocation and byte
+    /// range `(offset, len)`.
+    pub(super) fn matches_scratch(&self, scratch: &Arc<Vec<u8>>, offset: u32, len: u32) -> bool {
+        match self {
+            Self::Owned(owned) => owned.matches_scratch(scratch, offset, len),
+            Self::Stored { .. } => false,
+        }
+    }
+
+    /// Returns whether this buffer references the exact same stored file range
+    /// `(offset, len)`.
+    pub(super) const fn matches_stored(&self, offset: u64, len: u32) -> bool {
+        match self {
+            Self::Stored {
+                offset: cur_offset,
+                len: cur_len,
+            } => *cur_offset == offset && *cur_len == len,
+            Self::Owned(_) => false,
+        }
+    }
+
+    /// Resolves the referenced values-section bytes, slicing `chunk` for
+    /// [`Self::Stored`] buffers. Returns `None` only if a [`Self::Stored`] range is not
+    /// covered by `chunk`.
+    #[must_use]
+    pub fn as_slice_in<'a>(&'a self, chunk: ChunkBytes<'a>) -> Option<&'a [u8]> {
+        match self {
+            Self::Owned(owned) => Some(owned.as_slice()),
+            Self::Stored { offset, len } => chunk.slice(*offset, *len as usize),
+        }
+    }
+
+    /// Byte length of the referenced values section.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Owned(owned) => owned.len(),
+            Self::Stored { len, .. } => *len as usize,
+        }
+    }
+
+    /// Whether the referenced values section is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -92,6 +169,15 @@ impl<'a> ChunkBytes<'a> {
             .and_then(|start| usize::try_from(start).ok())
             .and_then(|start| self.data.get(start..))
             .unwrap_or(&[])
+    }
+
+    /// Returns the exact `len`-byte slice starting at file `position`, or `None` if this
+    /// buffer does not cover `position..position + len`.
+    #[must_use]
+    pub fn slice(&self, position: u64, len: usize) -> Option<&'a [u8]> {
+        let start = usize::try_from(position.checked_sub(self.offset)?).ok()?;
+        let end = start.checked_add(len)?;
+        self.data.get(start..end)
     }
 }
 

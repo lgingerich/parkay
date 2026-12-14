@@ -191,15 +191,18 @@ impl PendingDictionary {
         let value_size = match plan.values_layout() {
             ValuesLayout::Fixed { value_size } => value_size,
             ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View => {
-                let validate_utf8 = match plan.values_decode {
-                    ValuesDecode::ByteArray { validate_utf8, .. } => validate_utf8,
+                let (validate_utf8, layout) = match plan.values_decode {
+                    ValuesDecode::ByteArray {
+                        validate_utf8,
+                        layout,
+                    } => (validate_utf8, layout),
                     ValuesDecode::Fixed(_) | ValuesDecode::Converted(_) | ValuesDecode::Bits => {
-                        false
+                        (false, crate::column::BinaryLayout::Offsets32)
                     }
                 };
                 if entry_count == 0 {
                     dictionary
-                        .load_byte_arrays(&[], 0, validate_utf8, dict_size_max)
+                        .load_byte_arrays(&[], 0, validate_utf8, layout, dict_size_max)
                         .map_err(|source| ReadError::page(page_offset, source))?;
                     return Ok(None);
                 }
@@ -208,7 +211,7 @@ impl PendingDictionary {
                     Err(stop) => return Ok(Some(stop)),
                 };
                 dictionary
-                    .load_byte_arrays(values, entry_count, validate_utf8, dict_size_max)
+                    .load_byte_arrays(values, entry_count, validate_utf8, layout, dict_size_max)
                     .map_err(|source| ReadError::page(page_offset, source))?;
                 return Ok(None);
             }

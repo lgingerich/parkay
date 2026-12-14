@@ -11,6 +11,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_buffer::MutableBuffer;
 use arrow_schema::{DataType, Schema, SchemaRef};
+use bytes::Bytes;
 use parkay::Limits;
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, RowSelection};
 use parkay::metadata::{
@@ -48,6 +49,14 @@ pub trait ChunkDataSource {
     #[inline]
     fn chunk_bytes_at(&self, column: u32, _offset: u64) -> Option<ChunkBytes<'_>> {
         self.chunk_bytes(column)
+    }
+
+    /// Returns a reference-counted [`Bytes`] slice covering `offset..offset + len` within
+    /// `column`'s chunk when this source is backed by [`Bytes`], enabling zero-copy
+    /// `Utf8View` / `BinaryView` decoding on uncompressed `PLAIN` pages.
+    #[inline]
+    fn chunk_bytes_owned_at(&self, _column: u32, _offset: u64, _len: usize) -> Option<Bytes> {
+        None
     }
 }
 

@@ -582,3 +582,69 @@ pub(super) fn gather_byte_arrays_short_slots(
         next_value_size: None,
     }
 }
+
+/// Resolves a single 16-byte view template, patching `buf_idx_bytes` into bytes `8..12`
+/// when the entry is out-of-line (`len > 12`).
+#[inline]
+fn materialize_view(mut view: [u8; 16], buf_idx_bytes: [u8; 4]) -> [u8; 16] {
+    let len = u32::from_le_bytes([view[0], view[1], view[2], view[3]]);
+    if len > 12 {
+        view[8..12].copy_from_slice(&buf_idx_bytes);
+    }
+    view
+}
+
+/// Gathers 16-byte Arrow `ByteView`s for validated `indices` from a power-of-two
+/// `view_templates` table into `dst_views`, patching out-of-line entries with `buf_idx`.
+///
+/// # Panics
+///
+/// Panics if `view_templates` does not have a power-of-two length or if
+/// `dst_views.len() != indices.len() * 16`.
+#[inline(never)]
+pub(super) fn gather_byte_views(
+    view_templates: &[[u8; 16]],
+    indices: &[u32],
+    buf_idx: u32,
+    dst_views: &mut [u8],
+) {
+    assert!(view_templates.len().is_power_of_two());
+    assert_eq!(dst_views.len(), indices.len() * 16);
+    let mask = view_templates.len() - 1;
+    let buf_idx_bytes = buf_idx.to_le_bytes();
+    let (dst_slots, _) = dst_views.as_chunks_mut::<16>();
+    let (idx_chunks, idx_tail) = indices.as_chunks::<8>();
+    let (dst_chunks, dst_tail) = dst_slots.as_chunks_mut::<8>();
+
+    for (idxs, out) in idx_chunks.iter().zip(dst_chunks.iter_mut()) {
+        *out = std::array::from_fn(|lane| {
+            materialize_view(view_templates[(idxs[lane] as usize) & mask], buf_idx_bytes)
+        });
+    }
+    for (&idx, out) in idx_tail.iter().zip(dst_tail.iter_mut()) {
+        *out = materialize_view(view_templates[(idx as usize) & mask], buf_idx_bytes);
+    }
+}
+
+/// Fills `dst_views` with repeated copies of the 16-byte Arrow `ByteView` at validated
+/// `index`, patching `buf_idx` when out-of-line.
+///
+/// # Panics
+///
+/// Panics if `view_templates` does not have a power-of-two length or if `dst_views.len()`
+/// is not a multiple of 16.
+pub(super) fn fill_repeated_byte_view(
+    view_templates: &[[u8; 16]],
+    index: u32,
+    buf_idx: u32,
+    dst_views: &mut [u8],
+) {
+    assert!(view_templates.len().is_power_of_two());
+    let (dst_slots, rem) = dst_views.as_chunks_mut::<16>();
+    assert_eq!(rem.len(), 0);
+    let view = materialize_view(
+        view_templates[(index as usize) & (view_templates.len() - 1)],
+        buf_idx.to_le_bytes(),
+    );
+    dst_slots.fill(view);
+}

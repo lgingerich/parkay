@@ -8,6 +8,7 @@ use super::gather::{
 };
 use super::*;
 use crate::column::layout::blocks::DENSE_BLOCK_SIZE;
+use crate::column::options::BinaryLayout;
 use crate::primitives::BitMaskSlice;
 
 /// A power-of-two dictionary of `entry_count` distinct `width`-byte entries.
@@ -440,9 +441,11 @@ fn dictionary_buffer_high_water_reuse_across_byte_array_and_empty_loads() {
     })
     .unwrap()
     .unwrap();
+    let layout = BinaryLayout::Offsets32;
     assert_eq!(buf.loaded(), LoadedDictionary::Empty);
     assert_eq!(buf.values_capacity(), 0);
-    buf.load_byte_arrays(&[], 0, true, u64::MAX).unwrap();
+    buf.load_byte_arrays(&[], 0, true, layout, u64::MAX)
+        .unwrap();
     assert_eq!(
         (
             buf.values_capacity(),
@@ -456,7 +459,8 @@ fn dictionary_buffer_high_water_reuse_across_byte_array_and_empty_loads() {
 
     // Load 6 short strings (power-of-two capacity 8).
     let six = encode_plain_dict(&[b"one", b"two", b"three", b"four", b"five", b"six"]);
-    buf.load_byte_arrays(&six, 6, true, u64::MAX).unwrap();
+    buf.load_byte_arrays(&six, 6, true, layout, u64::MAX)
+        .unwrap();
     let values_ptr = buf.values_buf().as_ptr();
     let high_water = (
         buf.values_buf().len(),
@@ -475,7 +479,8 @@ fn dictionary_buffer_high_water_reuse_across_byte_array_and_empty_loads() {
 
     // Load 3 smaller short strings: reuses allocations and keeps high-water lengths.
     let three = encode_plain_dict(&[b"a", b"bb", b"ccc"]);
-    buf.load_byte_arrays(&three, 3, true, u64::MAX).unwrap();
+    buf.load_byte_arrays(&three, 3, true, layout, u64::MAX)
+        .unwrap();
     assert_eq!(buf.values_buf().as_ptr(), values_ptr);
     assert_eq!(
         (
@@ -495,25 +500,16 @@ fn dictionary_buffer_high_water_reuse_across_byte_array_and_empty_loads() {
         (3, true, [0, 0], 0)
     );
 
-    let mut dst_values = vec![0_u8; 32];
-    let mut dst_offsets = vec![0_u8; 3 * 4];
-    let res = buf.gather_byte_arrays(
-        &[2, 0, 1],
-        ByteArrayOutput {
-            values: &mut dst_values,
-            offsets: &mut dst_offsets,
-            base_offset: 0,
-        },
-    );
+    let (res, dst_values) = gather_bytes_test(&buf, &[2, 0, 1], 32);
     assert_eq!(
         (res.count, &dst_values[..res.dst_written as usize]),
         (3, b"cccabb".as_slice())
     );
 
-    // Load a >32-byte entry: disables `has_short_slots` while keeping backing storage.
     let long_str = [b'L'; 40];
     let with_long = encode_plain_dict(&[b"hi", &long_str]);
-    buf.load_byte_arrays(&with_long, 2, true, u64::MAX).unwrap();
+    buf.load_byte_arrays(&with_long, 2, true, layout, u64::MAX)
+        .unwrap();
     assert_eq!(
         (
             buf.entry_count(),
@@ -522,28 +518,43 @@ fn dictionary_buffer_high_water_reuse_across_byte_array_and_empty_loads() {
         ),
         (2, false, high_water.2)
     );
-    let mut long_dst = vec![0_u8; 64];
-    let mut long_offs = vec![0_u8; 2 * 4];
-    let long_res = buf.gather_byte_arrays(
-        &[1, 0],
-        ByteArrayOutput {
-            values: &mut long_dst,
-            offsets: &mut long_offs,
-            base_offset: 0,
-        },
-    );
+    let (long_res, long_dst) = gather_bytes_test(&buf, &[1, 0], 64);
     assert_eq!(
         (long_res.count, &long_dst[..40], &long_dst[40..42]),
         (2, long_str.as_slice(), b"hi".as_slice())
     );
 }
 
+fn gather_bytes_test(
+    buf: &DictionaryBuffer,
+    indices: &[u32],
+    values_cap: usize,
+) -> (ByteArrayGatherResult, Vec<u8>) {
+    let mut dst_values = vec![0_u8; values_cap];
+    let mut dst_offsets = vec![0_u8; indices.len() * 4];
+    let res = buf.gather_byte_arrays(
+        indices,
+        ByteArrayOutput {
+            values: &mut dst_values,
+            offsets: &mut dst_offsets,
+            base_offset: 0,
+        },
+    );
+    (res, dst_values)
+}
+
 #[test]
 fn dictionary_buffer_reuses_high_water_for_fixed_and_clears_on_errors() {
     let mut buf = DictionaryBuffer::default();
     let long_str = [b'L'; 40];
-    buf.load_byte_arrays(&encode_plain_dict(&[b"hi", &long_str]), 2, true, u64::MAX)
-        .unwrap();
+    buf.load_byte_arrays(
+        &encode_plain_dict(&[b"hi", &long_str]),
+        2,
+        true,
+        BinaryLayout::Offsets32,
+        u64::MAX,
+    )
+    .unwrap();
     let fixed_hw = buf.values_buf().len();
 
     // Reuse the larger byte-array buffer for a 3-entry fixed-width dictionary.
@@ -588,7 +599,7 @@ fn dictionary_buffer_reuses_high_water_for_fixed_and_clears_on_errors() {
 
     // Failed loads (empty trailing, invalid UTF-8, truncated, trailing bytes) reset state.
     assert_eq!(
-        buf.load_byte_arrays(&[0xAA], 0, false, u64::MAX),
+        buf.load_byte_arrays(&[0xAA], 0, false, BinaryLayout::Offsets32, u64::MAX),
         Err(PageReadError::ValuesSize {
             values: 0,
             expected: 0,
@@ -599,7 +610,7 @@ fn dictionary_buffer_reuses_high_water_for_fixed_and_clears_on_errors() {
 
     let bad_utf8 = encode_plain_dict(&[b"ok", &[0xC2], &[0xA2]]);
     assert_eq!(
-        buf.load_byte_arrays(&bad_utf8, 3, true, u64::MAX),
+        buf.load_byte_arrays(&bad_utf8, 3, true, BinaryLayout::Offsets32, u64::MAX),
         Err(PageReadError::InvalidUtf8)
     );
     assert_eq!(buf.entry_count(), 0);
@@ -608,7 +619,7 @@ fn dictionary_buffer_reuses_high_water_for_fixed_and_clears_on_errors() {
     let mut truncated = 6_u32.to_le_bytes().to_vec();
     truncated.extend_from_slice(b"abcdef");
     assert_eq!(
-        buf.load_byte_arrays(&truncated, 2, false, u64::MAX),
+        buf.load_byte_arrays(&truncated, 2, false, BinaryLayout::Offsets32, u64::MAX),
         Err(PageReadError::ValuesSize {
             values: 2,
             expected: 11,
@@ -621,7 +632,7 @@ fn dictionary_buffer_reuses_high_water_for_fixed_and_clears_on_errors() {
     let mut trailing = encode_plain_dict(&[b"x"]);
     trailing.push(0xFF);
     assert_eq!(
-        buf.load_byte_arrays(&trailing, 1, false, u64::MAX),
+        buf.load_byte_arrays(&trailing, 1, false, BinaryLayout::Offsets32, u64::MAX),
         Err(PageReadError::ValuesSize {
             values: 1,
             expected: 5,
@@ -722,6 +733,7 @@ fn gather_byte_arrays_repeated_edges_and_short_slots_vs_general() {
             &encode_plain_dict(&[b"", b"alpha", b"xy"]),
             3,
             true,
+            BinaryLayout::Offsets32,
             u64::MAX,
         )
         .unwrap();
@@ -734,6 +746,7 @@ fn gather_byte_arrays_repeated_edges_and_short_slots_vs_general() {
             &encode_plain_dict(&[b"", b"alpha", &long_str]),
             3,
             true,
+            BinaryLayout::Offsets32,
             u64::MAX,
         )
         .unwrap();
@@ -801,7 +814,13 @@ fn load_byte_arrays_guards_short_input_and_size_bounds_before_allocating() {
     let mut buf = DictionaryBuffer::default();
     // Huge `entry_count` against tiny `src`: rejected before allocating `self.entries`.
     assert_eq!(
-        buf.load_byte_arrays(&[0_u8; 4], 1_000_000, false, u64::MAX),
+        buf.load_byte_arrays(
+            &[0_u8; 4],
+            1_000_000,
+            false,
+            BinaryLayout::Offsets32,
+            u64::MAX
+        ),
         Err(PageReadError::ValuesSize {
             values: 1_000_000,
             expected: 5,
@@ -813,7 +832,7 @@ fn load_byte_arrays_guards_short_input_and_size_bounds_before_allocating() {
 
     // `count * 4` overflow on 32-bit or huge `entry_count`: also rejected without allocating.
     assert_eq!(
-        buf.load_byte_arrays(&[], u32::MAX, false, u64::MAX),
+        buf.load_byte_arrays(&[], u32::MAX, false, BinaryLayout::Offsets32, u64::MAX),
         Err(PageReadError::ValuesSize {
             values: u32::MAX,
             expected: 1,
@@ -825,7 +844,7 @@ fn load_byte_arrays_guards_short_input_and_size_bounds_before_allocating() {
     // Decoded storage exceeding `max_bytes` is rejected before allocating.
     let src = encode_plain_dict(&[b"", b"", b"", b"", b""]);
     assert_eq!(
-        buf.load_byte_arrays(&src, 5, false, 64),
+        buf.load_byte_arrays(&src, 5, false, BinaryLayout::Offsets32, 64),
         Err(PageReadError::DictionaryTooLarge {
             size: 8 * 8 + DICT_VALUE_PAD as u64,
             limit: 64,
@@ -838,8 +857,14 @@ fn load_byte_arrays_guards_short_input_and_size_bounds_before_allocating() {
 #[test]
 fn clear_resets_loaded_state_while_preserving_capacity() {
     let mut buf = DictionaryBuffer::default();
-    buf.load_byte_arrays(&encode_plain_dict(&[b"alpha", b"beta"]), 2, true, u64::MAX)
-        .unwrap();
+    buf.load_byte_arrays(
+        &encode_plain_dict(&[b"alpha", b"beta"]),
+        2,
+        true,
+        BinaryLayout::Offsets32,
+        u64::MAX,
+    )
+    .unwrap();
     let values_cap = buf.values_capacity();
     let entries_cap = buf.entries_capacity();
     assert!(values_cap > 0);
@@ -859,8 +884,14 @@ fn clear_resets_loaded_state_while_preserving_capacity() {
 #[should_panic(expected = "fixed_values called on a BYTE_ARRAY dictionary")]
 fn fixed_values_panics_in_debug_on_byte_array_dictionary() {
     let mut buf = DictionaryBuffer::default();
-    buf.load_byte_arrays(&encode_plain_dict(&[b"alpha"]), 1, true, u64::MAX)
-        .unwrap();
+    buf.load_byte_arrays(
+        &encode_plain_dict(&[b"alpha"]),
+        1,
+        true,
+        BinaryLayout::Offsets32,
+        u64::MAX,
+    )
+    .unwrap();
     let _ = buf.fixed_values(ValueWidth::new(4).unwrap());
 }
 

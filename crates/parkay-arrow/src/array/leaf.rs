@@ -128,6 +128,9 @@ pub(crate) struct LeafBuffers {
     view_buffers: Vec<Buffer>,
     view_buffer_index: u32,
     borrowed_page_buffers: Vec<ViewBuffer>,
+    /// Cumulative copied bytes frozen into `view_buffers` (excluding zero-copy borrowed
+    /// page buffers) so adaptive batch sizing does not over-allocate on zero-copy reads.
+    copied_var_bytes: usize,
     state: OutputState,
     ancestor_bufs: Vec<MutableBuffer>,
     ancestor_states: Vec<AncestorState>,
@@ -211,6 +214,7 @@ impl LeafBuffers {
             view_buffers,
             view_buffer_index: 0,
             borrowed_page_buffers: Vec::new(),
+            copied_var_bytes: 0,
             state: OutputState::default(),
             ancestor_bufs,
             ancestor_states,
@@ -378,7 +382,9 @@ impl LeafBuffers {
 
             match stopped {
                 Stopped::Done | Stopped::ChunkEnd => break,
-                Stopped::OutputFull { buffer, needed } => self.grow(buffer, needed)?,
+                Stopped::OutputFull { buffer, needed } => {
+                    self.grow_with_source(buffer, needed, Some((source, plan.column_index)))?;
+                }
                 Stopped::MissingBytes { start, end } => {
                     bytes = resolve_missing_bytes(
                         source,
@@ -389,6 +395,42 @@ impl LeafBuffers {
                     )?;
                 }
             }
+        }
+        self.flush_borrowed_page_buffers(source, plan.column_index)?;
+        Ok(())
+    }
+
+    /// Resolves any pending [`ViewBuffer`]s pushed during a read step into Arrow
+    /// [`Buffer`]s in `self.view_buffers`, using zero-copy [`Bytes::slice`] for stored
+    /// uncompressed pages when `source` supports it.
+    fn flush_borrowed_page_buffers<S: ChunkDataSource>(
+        &mut self,
+        source: &S,
+        column_index: u32,
+    ) -> Result<(), ArrowError> {
+        for vb in self.borrowed_page_buffers.drain(..) {
+            let buf = match vb {
+                ViewBuffer::Owned(owned) => Buffer::from(bytes::Bytes::from_owner(owned)),
+                ViewBuffer::Stored { len: 0, .. } => Buffer::from(&[][..]),
+                ViewBuffer::Stored { offset, len } => {
+                    let size = len as usize;
+                    if let Some(owned) = source.chunk_bytes_owned_at(column_index, offset, size) {
+                        Buffer::from(owned)
+                    } else if let Some(slice) = source
+                        .chunk_bytes_at(column_index, offset)
+                        .and_then(|chunk| chunk.slice(offset, size))
+                    {
+                        Buffer::from_slice_ref(slice)
+                    } else {
+                        return Err(ArrowError::MissingBytes {
+                            column: column_index,
+                            start: offset,
+                            end: offset.saturating_add(u64::from(len)),
+                        });
+                    }
+                }
+            };
+            self.view_buffers.push(buf);
         }
         Ok(())
     }
@@ -443,6 +485,15 @@ impl LeafBuffers {
     /// Grows (or freezes, for `BinaryLayout::View` data buffers) the buffer that hit
     /// [`Stopped::OutputFull`].
     pub(crate) fn grow(&mut self, buffer: OutputBuffer, needed: u32) -> Result<(), ArrowError> {
+        self.grow_with_source::<&[u8]>(buffer, needed, None)
+    }
+
+    fn grow_with_source<S: ChunkDataSource>(
+        &mut self,
+        buffer: OutputBuffer,
+        needed: u32,
+        source: Option<(&S, u32)>,
+    ) -> Result<(), ArrowError> {
         let extra = needed as usize;
         match buffer {
             OutputBuffer::Values => {
@@ -464,10 +515,12 @@ impl LeafBuffers {
                             MutableBuffer::from_len_zeroed(next_cap),
                         );
                         frozen.truncate(used);
+                        self.copied_var_bytes = self.copied_var_bytes.saturating_add(used);
                         self.view_buffers[self.view_buffer_index as usize] = Buffer::from(frozen);
-                        for vb in self.borrowed_page_buffers.drain(..) {
-                            self.view_buffers
-                                .push(Buffer::from(bytes::Bytes::from_owner(vb)));
+                        if let Some((src, col_idx)) = source {
+                            self.flush_borrowed_page_buffers(src, col_idx)?;
+                        } else {
+                            debug_assert!(self.borrowed_page_buffers.is_empty());
                         }
                         self.view_buffer_index = u32::try_from(self.view_buffers.len())
                             .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
@@ -542,12 +595,7 @@ impl LeafBuffers {
         let row_count = self.state.row_count() as usize;
         let null_count = self.state.null_count() as usize;
         let values_written = usize::try_from(self.state.values_size()).unwrap_or(0);
-        let total_var_bytes = self
-            .view_buffers
-            .iter()
-            .map(Buffer::len)
-            .sum::<usize>()
-            .saturating_add(values_written);
+        let total_var_bytes = self.copied_var_bytes.saturating_add(values_written);
 
         let nulls = self.take_nulls(arrow_nullable, slot_count, null_count);
 
@@ -561,10 +609,7 @@ impl LeafBuffers {
                         self.view_buffers[self.view_buffer_index as usize] =
                             Buffer::from(self.values);
                     }
-                    for vb in self.borrowed_page_buffers.drain(..) {
-                        self.view_buffers
-                            .push(Buffer::from(bytes::Bytes::from_owner(vb)));
-                    }
+                    debug_assert!(self.borrowed_page_buffers.is_empty());
                     if values_written == 0 && self.view_buffers.len() == 1 {
                         self.view_buffers.clear();
                     }

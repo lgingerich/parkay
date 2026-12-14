@@ -649,11 +649,11 @@ fn byte_view_output_full_needed_bytes_for_views_buffer() {
     assert_arrow_string_view(&expected, false, &views[..3 * 16], &[&data[..written]], &[]);
 }
 
-#[cfg(feature = "snappy")]
-fn write_compressed_plain_bytes_file(
+fn write_plain_bytes_file(
     rows: &[Option<&[u8]>],
     nullable: bool,
     version: WriterVersion,
+    compression: Compression,
     page_size_limit: usize,
 ) -> Vec<u8> {
     let rep = if nullable { "OPTIONAL" } else { "REQUIRED" };
@@ -663,7 +663,7 @@ fn write_compressed_plain_bytes_file(
         WriterProperties::builder()
             .set_dictionary_enabled(false)
             .set_encoding(Encoding::PLAIN)
-            .set_compression(Compression::SNAPPY)
+            .set_compression(compression)
             .set_writer_version(version)
             .set_data_page_size_limit(page_size_limit)
             .set_write_batch_size(32)
@@ -699,11 +699,27 @@ fn write_compressed_plain_bytes_file(
 }
 
 #[cfg(feature = "snappy")]
+fn write_compressed_plain_bytes_file(
+    rows: &[Option<&[u8]>],
+    nullable: bool,
+    version: WriterVersion,
+    page_size_limit: usize,
+) -> Vec<u8> {
+    write_plain_bytes_file(
+        rows,
+        nullable,
+        version,
+        Compression::SNAPPY,
+        page_size_limit,
+    )
+}
+
 fn assert_zero_copy_views_resolve(
     expected: &[Option<&[u8]>],
     views: &[u8],
     validity: Option<&[u8]>,
     view_buffers: &[ViewBuffer],
+    chunk: ChunkBytes<'_>,
     base_index: u32,
 ) {
     assert_eq!(views.len(), expected.len() * 16);
@@ -731,7 +747,9 @@ fn assert_zero_copy_views_resolve(
             let buf_idx = u32::from_le_bytes(slot[8..12].try_into().unwrap());
             let offset = u32::from_le_bytes(slot[12..16].try_into().unwrap()) as usize;
             let rel_idx = usize::try_from(buf_idx - base_index).unwrap();
-            let page_slice = view_buffers[rel_idx].as_slice();
+            let page_slice = view_buffers[rel_idx]
+                .as_slice_in(chunk)
+                .expect("view buffer must resolve");
             assert_eq!(
                 &page_slice[offset..offset + len],
                 *want_bytes,
@@ -804,9 +822,13 @@ fn zero_copy_plain_byte_view_multiple_pages_v1_and_v2() {
                 &views,
                 nullable.then_some(validity.as_slice()),
                 &page_buffers,
+                ChunkBytes::new(&file, 0),
                 0,
             );
-            let data_slices: Vec<&[u8]> = page_buffers.iter().map(ViewBuffer::as_slice).collect();
+            let data_slices: Vec<&[u8]> = page_buffers
+                .iter()
+                .map(|vb| vb.as_slice_in(ChunkBytes::new(&file, 0)).unwrap())
+                .collect();
             assert_arrow_string_view(&rows_str, nullable, &views, &data_slices, &validity);
         }
     }
@@ -858,8 +880,9 @@ fn zero_copy_plain_byte_view_single_page_across_two_batches() {
         assert_eq!(out2.values_size(), 0);
         assert_eq!(bufs2.len(), 1);
 
-        assert_zero_copy_views_resolve(&rows_bytes[..40], &views1, None, &bufs1, 0);
-        assert_zero_copy_views_resolve(&rows_bytes[40..], &views2, None, &bufs2, 3);
+        let chunk_bytes = ChunkBytes::new(&file, 0);
+        assert_zero_copy_views_resolve(&rows_bytes[..40], &views1, None, &bufs1, chunk_bytes, 0);
+        assert_zero_copy_views_resolve(&rows_bytes[40..], &views2, None, &bufs2, chunk_bytes, 3);
     }
 
     // Case B: two reads from the same page sharing one `Vec<ViewBuffer>` deduplicate to 1 entry.
@@ -894,7 +917,14 @@ fn zero_copy_plain_byte_view_single_page_across_two_batches() {
             1,
             "same page read in two calls must deduplicate ViewBuffer"
         );
-        assert_zero_copy_views_resolve(&rows_bytes, &views, None, &shared_bufs, 0);
+        assert_zero_copy_views_resolve(
+            &rows_bytes,
+            &views,
+            None,
+            &shared_bufs,
+            ChunkBytes::new(&file, 0),
+            0,
+        );
     }
 }
 
@@ -964,7 +994,7 @@ fn zero_copy_plain_byte_view_validates_utf8() {
     assert_eq!(progress.stopped(), Stopped::Done);
     assert_eq!(out_unchecked.values_size(), 0);
     assert_eq!(bufs.len(), 1);
-    assert_zero_copy_views_resolve(&rows, &views, None, &bufs, 0);
+    assert_zero_copy_views_resolve(&rows, &views, None, &bufs, ChunkBytes::new(&file, 0), 0);
 }
 
 #[cfg(feature = "snappy")]
@@ -1035,6 +1065,221 @@ fn zero_copy_plain_byte_view_selection_density_policy() {
         assert_eq!(progress.rows_written(), 80);
         assert_eq!(out.values_size(), 0);
         assert_eq!(bufs.len(), 1);
-        assert_zero_copy_views_resolve(&rows_bytes[10..90], &views, None, &bufs, 0);
+        assert_zero_copy_views_resolve(
+            &rows_bytes[10..90],
+            &views,
+            None,
+            &bufs,
+            ChunkBytes::new(&file, 0),
+            0,
+        );
+    }
+}
+
+#[test]
+fn zero_copy_plain_byte_view_uncompressed_v1_and_v2() {
+    let owned = sample_strings(240);
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        for nullable in [false, true] {
+            let rows_str: Vec<Option<&str>> = owned
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    if nullable && i % 5 == 0 {
+                        None
+                    } else {
+                        Some(s.as_str())
+                    }
+                })
+                .collect();
+            let rows_bytes: Vec<Option<&[u8]>> =
+                rows_str.iter().map(|opt| opt.map(str::as_bytes)).collect();
+            let file = write_plain_bytes_file(
+                &rows_bytes,
+                nullable,
+                version,
+                Compression::UNCOMPRESSED,
+                512,
+            );
+            let chunk = first_chunk(&file);
+            let options = ReadOptions::new()
+                .with_validate_utf8(true)
+                .with_binary_layout(BinaryLayout::View);
+
+            let mut reader = ColumnReader::new();
+            let mut codecs = Codecs::new();
+            reader.begin(&chunk, &Limits::new(), options);
+
+            let mut empty_values = [];
+            let mut views = vec![0_u8; rows_str.len() * 16];
+            let mut validity = vec![0_u8; rows_str.len().div_ceil(8)];
+            let mut page_buffers: Vec<ViewBuffer> = Vec::new();
+            let mut output = ColumnOutput::new(&mut empty_values)
+                .with_views(&mut views)
+                .with_view_page_buffers(&mut page_buffers, 0);
+            if nullable {
+                output = output.with_validity(&mut validity);
+            }
+            let chunk_bytes = ChunkBytes::new(&file, 0);
+            let progress = reader
+                .read(
+                    chunk_bytes,
+                    &mut codecs,
+                    &mut output,
+                    u32::try_from(rows_str.len()).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(progress.stopped(), Stopped::Done);
+            assert_eq!(output.row_count(), u32::try_from(rows_str.len()).unwrap());
+            assert_eq!(output.values_size(), 0);
+            assert!(
+                page_buffers.len() >= 2,
+                "expected >= 2 stored pages for {version:?} nullable={nullable}, got {}",
+                page_buffers.len()
+            );
+            assert!(
+                page_buffers
+                    .iter()
+                    .all(|vb| matches!(vb, ViewBuffer::Stored { .. })),
+                "uncompressed PLAIN pages must emit ViewBuffer::Stored"
+            );
+
+            assert_zero_copy_views_resolve(
+                &rows_bytes,
+                &views,
+                nullable.then_some(validity.as_slice()),
+                &page_buffers,
+                chunk_bytes,
+                0,
+            );
+            let data_slices: Vec<&[u8]> = page_buffers
+                .iter()
+                .map(|vb| vb.as_slice_in(chunk_bytes).unwrap())
+                .collect();
+            assert_arrow_string_view(&rows_str, nullable, &views, &data_slices, &validity);
+        }
+    }
+}
+
+fn write_dict_bytes_file(
+    rows: &[Option<&[u8]>],
+    nullable: bool,
+    version: WriterVersion,
+    page_size_limit: usize,
+) -> Vec<u8> {
+    let rep = if nullable { "OPTIONAL" } else { "REQUIRED" };
+    let schema_str = format!("message schema {{ {rep} BYTE_ARRAY a (UTF8); }}");
+    let schema = Arc::new(parse_message_type(&schema_str).unwrap());
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_writer_version(version)
+            .set_data_page_size_limit(page_size_limit)
+            .set_write_batch_size(32)
+            .build(),
+    );
+    let mut dense = Vec::new();
+    let mut defs = Vec::new();
+    for &opt in rows {
+        if let Some(b) = opt {
+            dense.push(ByteArray::from(b.to_vec()));
+            defs.push(1_i16);
+        } else {
+            defs.push(0_i16);
+        }
+    }
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() else {
+            panic!("expected ByteArrayColumnWriter");
+        };
+        w.write_batch(&dense, nullable.then_some(defs.as_slice()), None)
+            .unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+    file
+}
+
+#[test]
+fn zero_copy_dict_byte_view_v1_and_v2() {
+    let vocab = [
+        "",
+        "short",
+        "exactly_12ch",
+        "thirteen_char",
+        "https://example.com/some/longer/dictionary/url?param=12345",
+        "another-long-dictionary-entry-exceeding-twelve-bytes",
+    ];
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        for nullable in [false, true] {
+            let rows_str: Vec<Option<&str>> = (0..300)
+                .map(|i| {
+                    if nullable && i % 7 == 0 {
+                        None
+                    } else if i % 25 < 10 {
+                        Some(vocab[4])
+                    } else {
+                        Some(vocab[i % vocab.len()])
+                    }
+                })
+                .collect();
+            let rows_bytes: Vec<Option<&[u8]>> =
+                rows_str.iter().map(|opt| opt.map(str::as_bytes)).collect();
+            let file = write_dict_bytes_file(&rows_bytes, nullable, version, 128);
+            let chunk = first_chunk(&file);
+            let options = ReadOptions::new()
+                .with_validate_utf8(true)
+                .with_binary_layout(BinaryLayout::View);
+            let mut reader = ColumnReader::new();
+            let mut codecs = Codecs::new();
+            reader.begin(&chunk, &Limits::new(), options);
+
+            let mut empty_values = [];
+            let mut views = vec![0_u8; rows_str.len() * 16];
+            let mut validity = vec![0_u8; rows_str.len().div_ceil(8)];
+            let mut page_buffers: Vec<ViewBuffer> = Vec::new();
+            let mut output = ColumnOutput::new(&mut empty_values)
+                .with_views(&mut views)
+                .with_view_page_buffers(&mut page_buffers, 0);
+            if nullable {
+                output = output.with_validity(&mut validity);
+            }
+            let chunk_bytes = ChunkBytes::new(&file, 0);
+            let progress = reader
+                .read(
+                    chunk_bytes,
+                    &mut codecs,
+                    &mut output,
+                    u32::try_from(rows_str.len()).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(progress.stopped(), Stopped::Done);
+            assert_eq!(output.row_count(), u32::try_from(rows_str.len()).unwrap());
+            assert_eq!(output.values_size(), 0);
+            assert_eq!(
+                page_buffers.len(),
+                1,
+                "all dictionary pages in one batch must share a single ViewBuffer"
+            );
+            assert_zero_copy_views_resolve(
+                &rows_bytes,
+                &views,
+                nullable.then_some(validity.as_slice()),
+                &page_buffers,
+                chunk_bytes,
+                0,
+            );
+            let data_slices: Vec<&[u8]> = page_buffers
+                .iter()
+                .map(|vb| vb.as_slice_in(chunk_bytes).unwrap())
+                .collect();
+            assert_arrow_string_view(&rows_str, nullable, &views, &data_slices, &validity);
+        }
     }
 }

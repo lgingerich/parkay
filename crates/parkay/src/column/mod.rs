@@ -49,7 +49,7 @@ pub use chunk::{Chunk, ValuesLayout};
 pub use options::{BinaryLayout, ReadOptions};
 pub use output::{
     AncestorOutput, AncestorState, ChunkBytes, ColumnOutput, FilterProgress, OutputBuffer,
-    OutputState, Progress, SelectionProgress, Stopped, ViewBuffer,
+    OutputState, OwnedViewBuffer, Progress, SelectionProgress, Stopped, ViewBuffer,
 };
 pub use reader::ColumnReader;
 pub use selection::{RowSelection, RowSelectionMut};

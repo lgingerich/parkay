@@ -11,11 +11,13 @@ mod gather;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::column) use buffer::{DictionaryBuffer, dictionary_size_max};
+pub(in crate::column) use buffer::{DictViewBacking, DictionaryBuffer, dictionary_size_max};
 
 use gather::{Codes, DenseEmit, FixedGather, FixedGatherWidth};
 
-use super::byte_array::{ByteArrayOutput, byte_array_output_value_count, decode_byte_array_slots};
+use super::byte_array::{
+    ByteArrayOutput, byte_array_output_value_count, decode_byte_array_slots, spread_views_in_place,
+};
 use super::{
     CodeWidth, CodesDecode, DenseByteArrays, PageValues, SlotValidity, Step, ValuesTarget,
 };
@@ -221,9 +223,28 @@ pub(in crate::column) fn decode_dictionary_step(
         }
         // A dictionary's entries were validated as UTF-8, if asked, when it was loaded.
         DictionaryOutput::Values(DictionaryValues::ByteArray) => {
-            decode_byte_array_slots(slot_validity, target, false, |dense| {
-                decode_dict_byte_arrays(rle, indices, buffers.dictionary, dense, buffers.index_buf)
-            })
+            if let Some(buf_idx) = target.borrowed_view_buffer_index {
+                decode_dict_byte_views_zero_copy(
+                    rle,
+                    indices,
+                    buffers.dictionary,
+                    slot_validity,
+                    target.offsets,
+                    slot_count,
+                    buf_idx,
+                    buffers.index_buf,
+                )
+            } else {
+                decode_byte_array_slots(slot_validity, target, false, |dense| {
+                    decode_dict_byte_arrays(
+                        rle,
+                        indices,
+                        buffers.dictionary,
+                        dense,
+                        buffers.index_buf,
+                    )
+                })
+            }
         }
         DictionaryOutput::Codes(codes) => {
             let dst = target.values;
@@ -480,4 +501,64 @@ fn decode_dict_byte_arrays(
         bytes_written,
         output_full: None,
     })
+}
+
+/// Decodes one step's `BYTE_ARRAY` dictionary-encoded slots directly into 16-byte Arrow
+/// `ByteView`s (`dst_views`) referencing the shared dictionary buffer at `buf_idx`, with
+/// zero string-byte copies.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors decode_plain_byte_views_zero_copy target buffers and dictionary state"
+)]
+#[inline(never)]
+fn decode_dict_byte_views_zero_copy(
+    rle: &mut IntRleDecoder,
+    rle_data: &[u8],
+    dictionary: &DictionaryBuffer,
+    slot_validity: SlotValidity<'_>,
+    dst_views: &mut [u8],
+    slot_count: u32,
+    buf_idx: u32,
+    index_buf: &mut Option<Box<IndexBuf>>,
+) -> Result<Step, PageReadError> {
+    debug_assert_eq!(dst_views.len(), slot_count as usize * 16);
+    let value_count = slot_validity.value_count(slot_count);
+    if value_count == 0 {
+        dst_views.fill(0);
+        return Ok(Step::whole(slot_count, 0, 0));
+    }
+
+    let dict_len = dictionary.entry_count();
+    let index_buf = IndexBuf::get_or_init(index_buf);
+    let mut done = 0_usize;
+    let total = value_count as usize;
+    while done < total {
+        let remaining = (total - done) as u32;
+        match rle.decode_next_run(rle_data, index_buf, remaining, dict_len)? {
+            RleChunk::Repeated { value, count: n } => {
+                let n = n as usize;
+                dictionary.fill_repeated_byte_view(
+                    value,
+                    buf_idx,
+                    &mut dst_views[done * 16..(done + n) * 16],
+                );
+                done += n;
+            }
+            RleChunk::Values { count: n } => {
+                let n = n as usize;
+                dictionary.gather_byte_views(
+                    &index_buf[..n],
+                    buf_idx,
+                    &mut dst_views[done * 16..(done + n) * 16],
+                );
+                done += n;
+            }
+        }
+    }
+
+    if let SlotValidity::Mixed(window) = slot_validity {
+        let covered = spread_views_in_place(dst_views, window, value_count);
+        debug_assert_eq!(covered, slot_count);
+    }
+    Ok(Step::whole(slot_count, value_count, 0))
 }
