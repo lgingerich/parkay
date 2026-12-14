@@ -15,7 +15,7 @@ Module boundaries and repo-wide invariants.
 - **Layer 2 (Parquet page & encoding mechanics):** `page/`, `encoding/`. May import Layers 0–1; neither imports `metadata/` or `column/`.
 - **Layer 3 (public sans-I/O subsystems):** `metadata/`, `column/`, `pruning/`. Composes Layers 0–2; `pruning/` consumes `metadata/`'s public API only, and `column/` consumes `metadata/` and `pruning/` (`OffsetIndex`, `Predicate`, `Value`) through their public APIs.
 
-`cargo xtask check` enforces the allowed imports per layer unconditionally (`RULES` in `xtask/src/layers.rs`, including that encodings do not import sibling encodings beyond spec compositions; `KNOWN_VIOLATIONS` is empty).
+`cargo xtask check` enforces the allowed imports per layer unconditionally (`RULES` in `xtask/src/layers.rs`, including that encodings do not import sibling encodings beyond spec compositions).
 
 | Path | Visibility / scope | Boundary rule |
 |---|---|---|

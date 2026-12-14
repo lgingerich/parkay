@@ -196,8 +196,8 @@ pub fn check(args: &Args) -> Result<(), String> {
     }
     // A file scan taking milliseconds, so the edit loop catches a new layer leak too.
     if args.filter.is_none() {
-        let known = crate::layers::check_layers(&crate::root())?;
-        println!("ok   layers ({known} known violations left)");
+        crate::layers::check_layers(&crate::root())?;
+        println!("ok   layers");
     }
     let steps = select_steps(all_steps, args.filter.is_some());
     for step in steps {

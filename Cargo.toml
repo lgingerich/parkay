@@ -130,7 +130,7 @@ type_complexity                 = "allow"
 # (AGENTS.md, "Integer types").
 cast_possible_truncation        = "allow"
 # Forced inlining is allowed, but every `#[inline]`, `#[inline(always)]`, and `#[cold]`
-# must be backed by a benchmark (see ARCHITECTURE.md, "Performance tooling").
+# must be backed by a benchmark (see AGENTS.md, "Performance vs. Complexity").
 inline_always                   = "allow"
 
 # === Deny: unsafe code and pointers ===

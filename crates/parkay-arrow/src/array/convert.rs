@@ -11,9 +11,8 @@ use crate::schema::LeafConversion;
 /// layout.
 ///
 /// For [`LeafConversion::Identity`], this is a zero-copy `Buffer::from(values_buf)`.
-/// All allocating conversions use [`Buffer::from_iter`] over exact-length chunk iterators
-/// so `arrow-buffer` writes directly into uninitialized 64-byte-aligned storage without
-/// upfront zero-filling.
+/// All allocating conversions collect into a `Vec` and wrap it with [`Buffer::from_vec`]
+/// without upfront zero-filling.
 pub(crate) fn apply_conversion(
     mut values_buf: MutableBuffer,
     slot_count: usize,
@@ -25,33 +24,7 @@ pub(crate) fn apply_conversion(
             scale_i64_in_place(values_buf.as_slice_mut(), slot_count, divisor);
             Buffer::from(values_buf)
         }
-        LeafConversion::Int32ToNarrow1 => narrow_i32_to_1(values_buf.as_slice(), slot_count),
-        LeafConversion::Int32ToNarrow2 => narrow_i32_to_2(values_buf.as_slice(), slot_count),
-        LeafConversion::Int32ToDate64 => widen_i32_to_date64(values_buf.as_slice(), slot_count),
-        LeafConversion::Int32ToDecimal64 => {
-            sign_extend_i32_to_i64(values_buf.as_slice(), slot_count)
-        }
-        LeafConversion::Int32ToDecimal128 => {
-            sign_extend_i32_to_i128(values_buf.as_slice(), slot_count)
-        }
-        LeafConversion::Int64ToDecimal128 => {
-            sign_extend_i64_to_i128(values_buf.as_slice(), slot_count)
-        }
-        LeafConversion::Decimal128ToDecimal32 => {
-            narrow_i128_to_i32(values_buf.as_slice(), slot_count)
-        }
-        LeafConversion::Decimal128ToDecimal64 => {
-            narrow_i128_to_i64(values_buf.as_slice(), slot_count)
-        }
-        LeafConversion::IntervalFlba12ToYearMonth => {
-            convert_interval_year_month(values_buf.as_slice(), slot_count)
-        }
-        LeafConversion::IntervalFlba12ToDayTime => {
-            convert_interval_day_time(values_buf.as_slice(), slot_count)
-        }
-        LeafConversion::IntervalFlba12ToMonthDayNano => {
-            convert_interval_month_day_nano(values_buf.as_slice(), slot_count)
-        }
+        other => apply_borrowed_conversion(values_buf.as_slice(), slot_count, other),
     }
 }
 

@@ -17,7 +17,7 @@ cargo xtask report baseline --markdown                # markdown table with refe
 cargo xtask bench --bench thrift --reference          # arrow-rs & scan floors (thrift)
 cargo xtask bench --bench thrift --save thrift-base   # parkay thrift skip suite
 cargo run --release --example metadata_memory         # retained heap footprint
-cargo run --release --example footer_stats            # corpus footer shape & field counts
+cargo run --release --features internals --example footer_stats  # corpus footer shape & field counts
 ```
 
 Column reads have their own corpus, written in memory when a benchmark starts

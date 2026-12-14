@@ -110,7 +110,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | **5** | **Pruning & selection-aware decode** | |
 | 5a | Index decoding & pruning *(done: [`pruning.md`](subsystems/pruning.md))* | Page index and Bloom filter decoding; row-group and page pruning under the statistics trust rules |
 | 5b | Selection-aware decode *(done: [`columns.md`](subsystems/columns.md))* | Bitmask selection, per-page skip vs. decode-then-compact, predicates on codes/runs, record selection across pages |
-| **6** | **Arrow layer** *(done: `crates/parkay-arrow/`, [`arrow.md`](perf/arrow.md))* | Zero-copy Arrow adapter (`ParquetRecordBatchReaderBuilder`, sans-I/O `RowGroupDecoder`, `ARROW:schema` IPC + Parquet fallback, `Utf8`/`LargeUtf8`/`Utf8View`, preserved dictionaries, nested/repeated containers, and 4-stage pruning + late-materialization `RowFilter`) |
+| **6** | **Arrow layer** *(done: `crates/parkay-arrow/`, [`arrow.md`](perf/arrow.md))* | Zero-copy Arrow adapter (`ParquetRecordBatchReaderBuilder`, `async_reader` behind the `async` feature, sans-I/O `RowGroupDecoder`, `ARROW:schema` IPC + Parquet fallback, `Utf8`/`LargeUtf8`/`Utf8View`, preserved dictionaries, nested/repeated containers, and 4-stage pruning + late-materialization `RowFilter` with `BatchPredicate`) |
 | **7** | **Output levels & local scanner** | |
 | 7a | Output levels | Public output-level API (encoded blocks internal, dictionary-preserved, materialized) |
 | 7b | Local scanner | Local positioned-read scanner, staged as in [`scanner.md`](subsystems/scanner.md) |

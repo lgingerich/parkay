@@ -5,9 +5,8 @@
 //! A tiny lexer drops comments, string and char literals, `pub(...)` visibility paths, and
 //! `#[cfg(test)]` items, so doc links and test helpers never count as dependencies.
 //!
-//! [`KNOWN_VIOLATIONS`] is empty: the layer DAG is enforced with no exceptions.
+//! The layer DAG is enforced unconditionally with no exceptions.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::rel_path;
@@ -166,37 +165,28 @@ const ROOT_REEXPORTS: &[(&str, &str)] = &[
     ("SCHEMA_DEPTH_MAX_DEFAULT", "limits"),
 ];
 
-/// Historical allowlist from the layer-DAG cleanup, now empty: every layer
-/// rule is enforced unconditionally, and no new exceptions may be added.
-const KNOWN_VIOLATIONS: &[&str] = &[];
-
-/// Checks every source file under `root/crates/parkay/src` against [`RULES`] and
-/// [`KNOWN_VIOLATIONS`], printing a report. Returns how many known violations remain.
-pub fn check_layers(root: &Path) -> Result<usize, String> {
-    let report = scan_crate(&root.join("crates/parkay/src"), KNOWN_VIOLATIONS)?;
-    if report.new.is_empty() && report.stale.is_empty() {
-        return Ok(KNOWN_VIOLATIONS.len());
+/// Checks every source file under `root/crates/parkay/src` against [`RULES`], printing a
+/// report on failure.
+pub fn check_layers(root: &Path) -> Result<(), String> {
+    let violations = scan_crate(&root.join("crates/parkay/src"))?;
+    if violations.is_empty() {
+        return Ok(());
     }
     println!("FAIL layers");
-    for violation in &report.new {
+    for violation in &violations {
         println!(
             "  {}:{}: `{}` may not use `{}`",
             violation.file, violation.line, violation.unit, violation.target
         );
     }
-    for entry in &report.stale {
-        println!("  fixed: `{entry}` no longer occurs; remove it from KNOWN_VIOLATIONS");
-    }
-    if !report.new.is_empty() {
-        println!(
-            "  hint: the allowed imports per layer are `RULES` in {}; see ARCHITECTURE.md",
-            rel_path(&crate::root().join("xtask/src/layers.rs"))
-        );
-    }
+    println!(
+        "  hint: the allowed imports per layer are `RULES` in {}; see ARCHITECTURE.md",
+        rel_path(&crate::root().join("xtask/src/layers.rs"))
+    );
     Err("check failed at `layers`".into())
 }
 
-/// A use of a target that no rule allows and [`KNOWN_VIOLATIONS`] does not list.
+/// A use of a target that no rule allows.
 #[derive(Debug, PartialEq, Eq)]
 struct Violation {
     /// Repository-relative file, such as `src/encoding/plain.rs`.
@@ -206,14 +196,7 @@ struct Violation {
     target: String,
 }
 
-#[derive(Debug, Default)]
-struct Report {
-    new: Vec<Violation>,
-    /// Known violations (`file: target`) that no longer occur.
-    stale: Vec<String>,
-}
-
-fn scan_crate(src: &Path, known: &[&str]) -> Result<Report, String> {
+fn scan_crate(src: &Path) -> Result<Vec<Violation>, String> {
     let files = source_files(src)?;
     let mut test_modules = Vec::new();
     let mut scanned = Vec::new();
@@ -232,18 +215,14 @@ fn scan_crate(src: &Path, known: &[&str]) -> Result<Report, String> {
         scanned.push((file, module, scan));
     }
 
-    let mut collector = Collector {
-        known,
-        report: Report::default(),
-        seen: BTreeSet::new(),
-    };
+    let mut violations = Vec::new();
     for (file, module, scan) in scanned {
         if test_modules.iter().any(|test| module.starts_with(test)) {
             continue;
         }
         let file_name = format!("src/{}", relative_display(src, file));
         let Some((unit, rule)) = rule_for(&module) else {
-            collector.report.new.push(Violation {
+            violations.push(Violation {
                 file: file_name,
                 line: 1,
                 unit: module.join("::"),
@@ -256,7 +235,7 @@ fn scan_crate(src: &Path, known: &[&str]) -> Result<Report, String> {
             let target = match resolve(src, &reference.segments) {
                 Ok(target) => target,
                 Err(message) => {
-                    collector.report.new.push(Violation {
+                    violations.push(Violation {
                         file: file_name.clone(),
                         line: reference.line,
                         unit: unit_name.clone(),
@@ -268,7 +247,7 @@ fn scan_crate(src: &Path, known: &[&str]) -> Result<Report, String> {
             if target.module.starts_with(&unit) || rule_allows(rule, &target) {
                 continue;
             }
-            collector.record(Violation {
+            violations.push(Violation {
                 file: file_name.clone(),
                 line: reference.line,
                 unit: unit_name.clone(),
@@ -279,7 +258,7 @@ fn scan_crate(src: &Path, known: &[&str]) -> Result<Report, String> {
             if rule.gated.contains(&name.as_str()) {
                 continue;
             }
-            collector.record(Violation {
+            violations.push(Violation {
                 file: file_name.clone(),
                 line,
                 unit: unit_name.clone(),
@@ -287,31 +266,7 @@ fn scan_crate(src: &Path, known: &[&str]) -> Result<Report, String> {
             });
         }
     }
-    let mut report = collector.report;
-    report.stale = known
-        .iter()
-        .filter(|entry| !collector.seen.contains(**entry))
-        .map(|entry| (*entry).to_owned())
-        .collect();
-    Ok(report)
-}
-
-/// Gathers disallowed uses, reporting each `file: target` once unless it is known.
-struct Collector<'a> {
-    known: &'a [&'a str],
-    report: Report,
-    /// Every disallowed `file: target` found so far, known or new.
-    seen: BTreeSet<String>,
-}
-
-impl Collector<'_> {
-    fn record(&mut self, violation: Violation) {
-        let key = format!("{}: {}", violation.file, violation.target);
-        let is_known = self.known.contains(&key.as_str());
-        if self.seen.insert(key) && !is_known {
-            self.report.new.push(violation);
-        }
-    }
+    Ok(violations)
 }
 
 /// Every `.rs` file under `src`, sorted, so reports are stable.
@@ -1120,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn crate_scan_reports_new_and_stale_violations() {
+    fn crate_scan_reports_violations() {
         let base = TempDir::new("layers");
         let src = base.join("src");
         write(&src, "lib.rs", "mod errors; mod encoding; mod primitives;");
@@ -1148,9 +1103,8 @@ mod tests {
             "use crate::encoding::plain::Anything;",
         );
 
-        let report = scan_crate(&src, &[]).expect("scan");
-        let found: Vec<_> = report
-            .new
+        let violations = scan_crate(&src).expect("scan");
+        let found: Vec<_> = violations
             .iter()
             .map(|v| (v.file.as_str(), v.line, v.unit.as_str(), v.target.as_str()))
             .collect();
@@ -1171,18 +1125,6 @@ mod tests {
                 ),
             ]
         );
-
-        let known = [
-            "src/encoding/plain.rs: encoding::rle::Decoder",
-            "src/encoding/plain.rs: errors::DecodeError",
-            "src/encoding/rle.rs: errors::DecodeError",
-        ];
-        let known_report = scan_crate(&src, &known).expect("scan");
-        assert!(known_report.new.is_empty(), "{:?}", known_report.new);
-        assert_eq!(
-            known_report.stale,
-            vec!["src/encoding/rle.rs: errors::DecodeError"]
-        );
     }
 
     #[test]
@@ -1192,8 +1134,8 @@ mod tests {
         write(&src, "lib.rs", "mod brand_new; mod column;");
         write(&src, "brand_new.rs", "");
         write(&src, "column/mod.rs", "use crate::Mystery;");
-        let report = scan_crate(&src, &[]).expect("scan");
-        let targets: Vec<_> = report.new.iter().map(|v| v.target.as_str()).collect();
+        let violations = scan_crate(&src).expect("scan");
+        let targets: Vec<_> = violations.iter().map(|v| v.target.as_str()).collect();
         assert_eq!(
             targets,
             vec![
