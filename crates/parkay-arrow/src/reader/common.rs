@@ -1,0 +1,120 @@
+//! Shared sans-I/O row-group preparation helpers used by both synchronous
+//! [`ParquetRecordBatchReader`](super::ParquetRecordBatchReader) and asynchronous
+//! `ParquetRecordBatchStream`.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use parkay::Limits;
+use parkay::metadata::{
+    ChunkFacts, ChunkSlot, Columns, Metadata, PageIndexLocations, Request, Schema as ParquetSchema,
+};
+use parkay::pruning::OffsetIndex;
+
+use crate::ArrowError;
+use crate::decoder::RowGroupDecoder;
+use crate::filter::FilterPredicate;
+use crate::filter::pipeline::check_page_index_limit;
+use crate::schema::ArrowSchemaPlan;
+
+/// Plans `OffsetIndex` byte-range fetches for projected leaf columns in `rg_idx` that are
+/// not already cached in `offset_indexes`, enforcing `limits.page_index_size_max()`.
+pub(crate) fn plan_projected_offset_index_fetches(
+    metadata: &Metadata,
+    plan: &ArrowSchemaPlan,
+    rg_idx: u32,
+    limits: &Limits,
+    offset_indexes: &HashMap<u32, OffsetIndex>,
+) -> Result<Vec<(u32, Range<u64>)>, ArrowError> {
+    let missing_cols: Vec<u32> = plan
+        .leaf_columns()
+        .iter()
+        .copied()
+        .filter(|col| !offset_indexes.contains_key(col))
+        .collect();
+    if missing_cols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut facts = ChunkFacts::new();
+    let request = Request::new(Columns::Indices(&missing_cols), rg_idx..rg_idx + 1)
+        .with_page_index_locations();
+    metadata.extract(&request, &mut facts)?;
+
+    let mut to_fetch: Vec<(u32, Range<u64>)> = Vec::new();
+    for (pos, &col_idx) in missing_cols.iter().enumerate() {
+        let slot = ChunkSlot {
+            row_group: 0,
+            column: pos as u32,
+        };
+        if let Some(oi_range) = facts
+            .page_index_locations(slot)
+            .and_then(PageIndexLocations::offset_index)
+        {
+            check_page_index_limit(oi_range.size(), limits)?;
+            to_fetch.push((col_idx, oi_range.offset()..oi_range.end()));
+        }
+    }
+    Ok(to_fetch)
+}
+
+/// Decodes fetched `OffsetIndex` buffers for `cols` and inserts them into `offset_indexes`.
+pub(crate) fn decode_projected_offset_indexes(
+    cols: &[u32],
+    fetched: Vec<Bytes>,
+    rg_rows: u64,
+    limits: &Limits,
+    offset_indexes: &mut HashMap<u32, OffsetIndex>,
+) -> Result<(), ArrowError> {
+    debug_assert_eq!(cols.len(), fetched.len());
+    for (&col_idx, bytes) in cols.iter().zip(fetched) {
+        let mut oi = OffsetIndex::new();
+        oi.decode(&bytes, rg_rows, limits)?;
+        offset_indexes.insert(col_idx, oi);
+    }
+    Ok(())
+}
+
+/// Constructs a [`RowGroupDecoder`] for `rg_idx` and attaches any Stage 4a selection
+/// bitmask and Stage 4b deferred filters.
+pub(crate) fn prepare_row_group_decoder(
+    plan: Arc<ArrowSchemaPlan>,
+    parquet_schema: Arc<ParquetSchema>,
+    metadata: &Metadata,
+    rg_idx: u32,
+    limits: &Limits,
+    selection: Option<Vec<u8>>,
+    deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
+) -> Result<RowGroupDecoder, ArrowError> {
+    let mut decoder = RowGroupDecoder::try_new(plan, parquet_schema, metadata, rg_idx, limits)?;
+    if let Some(bitmask) = selection {
+        decoder = decoder.with_row_selection(bitmask)?;
+    }
+    if !deferred_filters.is_empty() {
+        decoder = decoder.with_deferred_filters(deferred_filters);
+    }
+    Ok(decoder)
+}
+
+/// Partitions `decoder.required_byte_ranges()` into already-prefetched column chunks and
+/// remaining `(column_index, byte_range)` pairs to fetch from I/O.
+pub(crate) fn partition_required_ranges(
+    decoder: &RowGroupDecoder,
+    prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
+) -> Result<(HashMap<u32, Vec<(u64, Bytes)>>, Vec<(u32, Range<u64>)>), ArrowError> {
+    let mut chunks: HashMap<u32, Vec<(u64, Bytes)>> = HashMap::new();
+    let mut to_fetch: Vec<(u32, Range<u64>)> = Vec::new();
+
+    for (col, range) in decoder.required_byte_ranges()? {
+        if let Some(existing) = prefetched_chunks.get(&col) {
+            chunks
+                .entry(col)
+                .or_insert_with(|| vec![(existing.0, existing.1.clone())]);
+        } else {
+            to_fetch.push((col, range));
+        }
+    }
+
+    Ok((chunks, to_fetch))
+}

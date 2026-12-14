@@ -1,6 +1,8 @@
 //! Ergonomic synchronous [`ParquetRecordBatchReaderBuilder`] and
 //! [`ParquetRecordBatchReader`] layered cleanly over [`RowGroupDecoder`].
 
+pub(crate) mod common;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -12,17 +14,11 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use parkay::Limits;
 use parkay::column::ChunkBytes;
-use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, Metadata, Opened, PageIndexLocations, Request,
-    Schema as ParquetSchema, open,
-};
-use parkay::pruning::OffsetIndex;
+use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 
 use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
-use crate::filter::pipeline::{
-    FilterStep, RowGroupFilterMachine, RowGroupFilterPlan, check_page_index_limit,
-};
+use crate::filter::pipeline::{FilterStep, RowGroupFilterMachine, RowGroupFilterPlan};
 use crate::filter::{CompiledFilter, RowFilter};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
@@ -172,7 +168,13 @@ pub(crate) struct FetchedRowGroup {
 }
 
 impl FetchedRowGroup {
-    pub(crate) const fn new(chunks: HashMap<u32, Vec<(u64, Bytes)>>) -> Self {
+    pub(crate) fn new(chunks: HashMap<u32, Vec<(u64, Bytes)>>) -> Self {
+        debug_assert!(
+            chunks
+                .values()
+                .all(|slices| slices.windows(2).all(|w| w[0].0 <= w[1].0)),
+            "FetchedRowGroup column slices must be sorted by ascending start offset"
+        );
         Self { chunks }
     }
 }
@@ -476,47 +478,50 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 RowGroupFilterPlan::default()
             };
 
-            let mut decoder = RowGroupDecoder::try_new(
+            let has_selection_or_deferred = selection.is_some() || !deferred_filters.is_empty();
+            let mut decoder = common::prepare_row_group_decoder(
                 Arc::clone(&self.plan),
                 Arc::clone(&self.parquet_schema),
                 &self.metadata,
                 rg_idx,
                 &self.limits,
+                selection,
+                deferred_filters,
             )?;
-
-            let has_selection_or_deferred = selection.is_some() || !deferred_filters.is_empty();
-            if let Some(bitmask) = selection {
-                decoder = decoder.with_row_selection(bitmask)?;
-            }
-            if !deferred_filters.is_empty() {
-                decoder = decoder.with_deferred_filters(deferred_filters);
-            }
             if has_selection_or_deferred {
-                load_projected_offset_indexes(
-                    &self.reader,
+                let to_fetch = common::plan_projected_offset_index_fetches(
                     &self.metadata,
                     &self.plan,
                     rg_idx,
-                    decoder.row_group_rows(),
                     &self.limits,
-                    &mut offset_indexes,
+                    &offset_indexes,
                 )?;
+                if !to_fetch.is_empty() {
+                    let mut cols = Vec::with_capacity(to_fetch.len());
+                    let mut fetched = Vec::with_capacity(to_fetch.len());
+                    for (col_idx, range) in to_fetch {
+                        cols.push(col_idx);
+                        fetched.push(self.reader.get_bytes(range)?);
+                    }
+                    common::decode_projected_offset_indexes(
+                        &cols,
+                        fetched,
+                        decoder.row_group_rows(),
+                        &self.limits,
+                        &mut offset_indexes,
+                    )?;
+                }
                 if !offset_indexes.is_empty() {
                     decoder = decoder.with_offset_indexes(offset_indexes);
                 }
             }
 
-            let mut chunks: HashMap<u32, Vec<(u64, Bytes)>> = HashMap::new();
-            for (col, range) in decoder.required_byte_ranges()? {
-                if let Some(existing) = prefetched_chunks.get(&col) {
-                    chunks
-                        .entry(col)
-                        .or_insert_with(|| vec![(existing.0, existing.1.clone())]);
-                } else {
-                    let start = range.start;
-                    let bytes = self.reader.get_bytes(range)?;
-                    chunks.entry(col).or_default().push((start, bytes));
-                }
+            let (mut chunks, to_fetch) =
+                common::partition_required_ranges(&decoder, &prefetched_chunks)?;
+            for (col, range) in to_fetch {
+                let start = range.start;
+                let bytes = self.reader.get_bytes(range)?;
+                chunks.entry(col).or_default().push((start, bytes));
             }
             self.active = Some(ActiveRowGroup::new(decoder, FetchedRowGroup::new(chunks)));
             return Ok(true);
@@ -562,62 +567,4 @@ impl<R: ChunkReader> RecordBatchReader for ParquetRecordBatchReader<R> {
     fn schema(&self) -> SchemaRef {
         Arc::clone(self.plan.arrow_schema())
     }
-}
-
-/// Loads `OffsetIndex`es for projected leaf columns not already present in `offset_indexes`
-/// so sparse selection decoding skips all-zero pages via `read_selected_indexed`.
-fn load_projected_offset_indexes<R: ChunkReader>(
-    reader: &R,
-    metadata: &Metadata,
-    plan: &ArrowSchemaPlan,
-    row_group_index: u32,
-    row_group_rows: u64,
-    limits: &Limits,
-    offset_indexes: &mut HashMap<u32, OffsetIndex>,
-) -> Result<(), ArrowError> {
-    let missing_cols: Vec<u32> = plan
-        .leaf_columns()
-        .iter()
-        .copied()
-        .filter(|col| !offset_indexes.contains_key(col))
-        .collect();
-    if missing_cols.is_empty() {
-        return Ok(());
-    }
-    let mut facts = ChunkFacts::new();
-    let request = Request::new(
-        Columns::Indices(&missing_cols),
-        row_group_index..row_group_index + 1,
-    )
-    .with_page_index_locations();
-    metadata.extract(&request, &mut facts)?;
-    for (pos, &col_idx) in missing_cols.iter().enumerate() {
-        let slot = ChunkSlot {
-            row_group: 0,
-            column: pos as u32,
-        };
-        if let Some(oi_range) = facts
-            .page_index_locations(slot)
-            .and_then(PageIndexLocations::offset_index)
-        {
-            let oi = fetch_offset_index(reader, oi_range, row_group_rows, limits)?;
-            offset_indexes.insert(col_idx, oi);
-        }
-    }
-    Ok(())
-}
-
-/// Fetches and decodes one column chunk's [`OffsetIndex`] while enforcing
-/// `limits.page_index_size_max()`.
-pub(super) fn fetch_offset_index<R: ChunkReader>(
-    reader: &R,
-    range: parkay::metadata::ByteRange,
-    row_group_rows: u64,
-    limits: &Limits,
-) -> Result<OffsetIndex, ArrowError> {
-    check_page_index_limit(range.size(), limits)?;
-    let bytes = reader.get_bytes(range.offset()..range.end())?;
-    let mut oi = OffsetIndex::new();
-    oi.decode(&bytes, row_group_rows, limits)?;
-    Ok(oi)
 }

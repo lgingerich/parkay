@@ -20,22 +20,18 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use futures_core::Stream;
 use parkay::Limits;
-use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, Metadata, Opened, PageIndexLocations, Request,
-    Schema as ParquetSchema, open,
-};
+use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 use parkay::pruning::OffsetIndex;
 
 pub use self::coalesce::CoalesceConfig;
 use self::coalesce::coalesce_ranges;
 use crate::ArrowError;
 use crate::decoder::RowGroupDecoder;
-use crate::filter::pipeline::{
-    FilterStep, RowGroupFilterMachine, RowGroupFilterPlan, check_page_index_limit,
-};
+use crate::filter::pipeline::{FilterStep, RowGroupFilterMachine, RowGroupFilterPlan};
 use crate::filter::{CompiledFilter, RowFilter};
 use crate::reader::{
-    ActiveRowGroup, DEFAULT_BATCH_SIZE, FetchedRowGroup, SPECULATIVE_TAIL_BYTES, slice_range,
+    ActiveRowGroup, DEFAULT_BATCH_SIZE, FetchedRowGroup, SPECULATIVE_TAIL_BYTES, common,
+    slice_range,
 };
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
@@ -371,7 +367,12 @@ impl<R: AsyncFileReader + 'static> ParquetRecordBatchStream<R> {
     /// yielding batches, overlapping I/O for row group `i + 1` with CPU decoding of `i`.
     fn drive_prefetch_nonblocking(&mut self, cx: &mut Context<'_>) {
         let mut fut = match std::mem::replace(&mut self.fetch_state, FetchState::Done) {
-            FetchState::Idle(fetcher) => Box::pin(fetch_next_row_group(fetcher)),
+            FetchState::Idle(fetcher) => {
+                if fetcher.next_rg_pos >= fetcher.row_groups.len() {
+                    return;
+                }
+                Box::pin(fetch_next_row_group(fetcher))
+            }
             FetchState::InFlight(fut) => fut,
             other @ (FetchState::Prefetched(_) | FetchState::Done) => {
                 self.fetch_state = other;
@@ -530,21 +531,16 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
             deferred_filters,
         } = filter_plan;
 
-        let mut decoder = RowGroupDecoder::try_new(
+        let has_selection_or_deferred = selection.is_some() || !deferred_filters.is_empty();
+        let mut decoder = common::prepare_row_group_decoder(
             Arc::clone(&fetcher.plan),
             Arc::clone(&fetcher.parquet_schema),
             &fetcher.metadata,
             rg_idx,
             &fetcher.limits,
+            selection,
+            deferred_filters,
         )?;
-
-        let has_selection_or_deferred = selection.is_some() || !deferred_filters.is_empty();
-        if let Some(bitmask) = selection {
-            decoder = decoder.with_row_selection(bitmask)?;
-        }
-        if !deferred_filters.is_empty() {
-            decoder = decoder.with_deferred_filters(deferred_filters);
-        }
         if has_selection_or_deferred {
             load_projected_offset_indexes_async(
                 &mut fetcher,
@@ -601,50 +597,25 @@ async fn load_projected_offset_indexes_async<R: AsyncFileReader>(
     row_group_rows: u64,
     offset_indexes: &mut HashMap<u32, OffsetIndex>,
 ) -> Result<(), ArrowError> {
-    let missing_cols: Vec<u32> = fetcher
-        .plan
-        .leaf_columns()
-        .iter()
-        .copied()
-        .filter(|col| !offset_indexes.contains_key(col))
-        .collect();
-    if missing_cols.is_empty() {
-        return Ok(());
-    }
-    let mut facts = ChunkFacts::new();
-    let request = Request::new(
-        Columns::Indices(&missing_cols),
-        row_group_index..row_group_index + 1,
-    )
-    .with_page_index_locations();
-    fetcher.metadata.extract(&request, &mut facts)?;
-
-    let mut to_fetch: Vec<(u32, Range<u64>)> = Vec::new();
-    for (pos, &col_idx) in missing_cols.iter().enumerate() {
-        let slot = ChunkSlot {
-            row_group: 0,
-            column: pos as u32,
-        };
-        if let Some(oi_range) = facts
-            .page_index_locations(slot)
-            .and_then(PageIndexLocations::offset_index)
-        {
-            check_page_index_limit(oi_range.size(), &fetcher.limits)?;
-            to_fetch.push((col_idx, oi_range.offset()..oi_range.end()));
-        }
-    }
+    let to_fetch = common::plan_projected_offset_index_fetches(
+        &fetcher.metadata,
+        &fetcher.plan,
+        row_group_index,
+        &fetcher.limits,
+        offset_indexes,
+    )?;
     if to_fetch.is_empty() {
         return Ok(());
     }
-
-    let ranges: Vec<Range<u64>> = to_fetch.iter().map(|(_, range)| range.clone()).collect();
+    let (cols, ranges): (Vec<u32>, Vec<Range<u64>>) = to_fetch.into_iter().unzip();
     let buffers = fetch_coalesced(&mut fetcher.reader, &ranges, fetcher.coalesce).await?;
-    for ((col_idx, _), bytes) in to_fetch.into_iter().zip(buffers) {
-        let mut oi = OffsetIndex::new();
-        oi.decode(&bytes, row_group_rows, &fetcher.limits)?;
-        offset_indexes.insert(col_idx, oi);
-    }
-    Ok(())
+    common::decode_projected_offset_indexes(
+        &cols,
+        buffers,
+        row_group_rows,
+        &fetcher.limits,
+        offset_indexes,
+    )
 }
 
 async fn fetch_required_chunks_async<R: AsyncFileReader>(
@@ -652,26 +623,13 @@ async fn fetch_required_chunks_async<R: AsyncFileReader>(
     decoder: &RowGroupDecoder,
     prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
 ) -> Result<FetchedRowGroup, ArrowError> {
-    let mut chunks: HashMap<u32, Vec<(u64, Bytes)>> = HashMap::new();
-    let mut to_fetch_meta: Vec<(u32, u64)> = Vec::new();
-    let mut to_fetch_ranges: Vec<Range<u64>> = Vec::new();
+    let (mut chunks, to_fetch) = common::partition_required_ranges(decoder, prefetched_chunks)?;
 
-    for (col, range) in decoder.required_byte_ranges()? {
-        if let Some(existing) = prefetched_chunks.get(&col) {
-            chunks
-                .entry(col)
-                .or_insert_with(|| vec![(existing.0, existing.1.clone())]);
-        } else {
-            to_fetch_meta.push((col, range.start));
-            to_fetch_ranges.push(range);
-        }
-    }
-
-    if !to_fetch_ranges.is_empty() {
-        let buffers =
-            fetch_coalesced(&mut fetcher.reader, &to_fetch_ranges, fetcher.coalesce).await?;
-        for ((col, start), bytes) in to_fetch_meta.into_iter().zip(buffers) {
-            chunks.entry(col).or_default().push((start, bytes));
+    if !to_fetch.is_empty() {
+        let ranges: Vec<Range<u64>> = to_fetch.iter().map(|(_, range)| range.clone()).collect();
+        let buffers = fetch_coalesced(&mut fetcher.reader, &ranges, fetcher.coalesce).await?;
+        for ((col, range), bytes) in to_fetch.into_iter().zip(buffers) {
+            chunks.entry(col).or_default().push((range.start, bytes));
         }
     }
 

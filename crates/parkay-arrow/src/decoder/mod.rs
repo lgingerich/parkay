@@ -321,7 +321,8 @@ impl RowGroupDecoder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the attached selection bitmask fails validation.
+    /// Returns an error if the attached selection bitmask fails validation or an attached
+    /// [`OffsetIndex`] references bytes outside the column chunk.
     pub fn required_byte_ranges(&self) -> Result<Vec<(u32, Range<u64>)>, ArrowError> {
         let full_sel = match &self.selection {
             Some(sel) => Some(RowSelection::new(&sel.bitmask, sel.total_rows)?),
@@ -343,6 +344,32 @@ impl RowGroupDecoder {
             if locations.is_empty() {
                 ranges.push((col, chunk_range));
                 continue;
+            }
+            // Validate OffsetIndex page bounds against `chunk_range` before emitting any range.
+            let first = &locations[0];
+            if first.offset() < chunk_range.start {
+                return Err(ArrowError::Read(
+                    parkay::errors::ReadError::OffsetIndexOutOfChunk {
+                        page: 0,
+                        offset: first.offset(),
+                        size: first.compressed_size(),
+                    },
+                ));
+            }
+            let last_idx = locations.len() - 1;
+            let last = &locations[last_idx];
+            if last
+                .offset()
+                .checked_add(u64::from(last.compressed_size()))
+                .is_none_or(|end| end > chunk_range.end)
+            {
+                return Err(ArrowError::Read(
+                    parkay::errors::ReadError::OffsetIndexOutOfChunk {
+                        page: last_idx as u32,
+                        offset: last.offset(),
+                        size: last.compressed_size(),
+                    },
+                ));
             }
             // Include the dictionary page prefix if one precedes the first data page.
             let first_data_offset = locations[0].offset();
@@ -568,14 +595,16 @@ pub(super) fn decode_one_leaf(
             ),
         });
     }
-    // Add a small 12.5% headroom so subsequent batches avoid `OutputFull` reallocs.
-    let next_slots = decoded.array.len().saturating_add(decoded.array.len() / 8);
-    let next_var = decoded
-        .var_bytes_written
-        .saturating_add(decoded.var_bytes_written / 8);
-    rt.last_sizing = Some(BatchSizing {
-        slots: next_slots.max(output_rows),
-        var_bytes: next_var,
-    });
+    if output_rows > 0 {
+        // Add a small 12.5% headroom so subsequent batches avoid `OutputFull` reallocs.
+        let next_slots = decoded.array.len().saturating_add(decoded.array.len() / 8);
+        let next_var = decoded
+            .var_bytes_written
+            .saturating_add(decoded.var_bytes_written / 8);
+        rt.last_sizing = Some(BatchSizing {
+            slots: next_slots.max(output_rows),
+            var_bytes: next_var,
+        });
+    }
     Ok(decoded)
 }

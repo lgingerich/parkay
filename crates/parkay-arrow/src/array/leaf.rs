@@ -656,10 +656,13 @@ pub(crate) fn decode_leaf_batch<S: ChunkDataSource>(
     } = window;
     let layout = input.chunk.values_layout_for(plan.read_options);
 
-    // Fast path for flat `DataType::Null` with no ancestors: skip values directly.
+    // Fast path for flat `DataType::Null` with no ancestors: skip values directly unless
+    // a sparse `OffsetIndex` selection is active (in which case `read_selected_indexed`
+    // must jump over unfetched pages instead of scanning them sequentially).
     if plan.conversion == LeafConversion::NullOnly
         && plan.ancestors.is_empty()
         && input.chunk.repetition_level_max() == 0
+        && !(input.offset_index.is_some() && selection.is_some())
     {
         let expected_consumed = selection.map_or(batch_rows, |sel| sel.row_count());
         let mut remaining = expected_consumed;

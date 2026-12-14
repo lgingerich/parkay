@@ -26,7 +26,8 @@ pub(crate) mod unchecked;
 
 #[cfg(feature = "async")]
 pub use async_reader::{
-    AsyncFileReader, CoalesceConfig, ParquetRecordBatchStream, ParquetRecordBatchStreamBuilder,
+    AsyncFileReader, BoxFuture, CoalesceConfig, ParquetRecordBatchStream,
+    ParquetRecordBatchStreamBuilder,
 };
 pub use decoder::{ChunkDataSource, RowGroupDecoder};
 pub use error::ArrowError;

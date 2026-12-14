@@ -114,13 +114,12 @@ enum FilterPhase {
 
 /// Per-row-group state held between [`RowGroupFilterMachine::start`] and [`FilterStep::Done`].
 struct ActiveRg {
-    rg_rows: u64,
     rg_rows_u32: u32,
+    file_len: u64,
     states: Vec<PredicateState>,
     selection_bytes: Vec<u8>,
     offset_indexes: HashMap<u32, OffsetIndex>,
     prefetched_chunks: HashMap<u32, (u64, Bytes)>,
-    phase: FilterPhase,
 }
 
 /// Sans-I/O 4-stage row-group filter state machine reused across every row group in a file.
@@ -131,7 +130,7 @@ pub(crate) struct RowGroupFilterMachine {
     deferred: Vec<bool>,
     scratch: FilterScratch,
     verify_checksums: bool,
-    active: Option<ActiveRg>,
+    active: Option<(ActiveRg, FilterPhase)>,
 }
 
 impl RowGroupFilterMachine {
@@ -219,15 +218,14 @@ impl RowGroupFilterMachine {
         }
 
         let rg = ActiveRg {
-            rg_rows,
             rg_rows_u32,
+            file_len,
             states,
             selection_bytes,
             offset_indexes: HashMap::new(),
             prefetched_chunks: HashMap::new(),
-            phase: FilterPhase::Bloom(Vec::new()),
         };
-        self.begin_bloom_stage(rg, parquet_schema, file_len, limits)
+        self.begin_bloom_stage(rg, parquet_schema, limits)
     }
 
     /// Feeds the bytes fetched for the previous [`FilterStep::NeedBytes`] and advances
@@ -239,12 +237,11 @@ impl RowGroupFilterMachine {
         parquet_schema: &ParquetSchema,
         limits: &Limits,
     ) -> Result<FilterStep, ArrowError> {
-        let Some(mut rg) = self.active.take() else {
+        let Some((mut rg, phase)) = self.active.take() else {
             return Err(ArrowError::InvalidFilter {
                 reason: "RowGroupFilterMachine::feed called with no pending I/O".to_owned(),
             });
         };
-        let phase = std::mem::replace(&mut rg.phase, FilterPhase::Bloom(Vec::new()));
         match phase {
             FilterPhase::Bloom(pending) => {
                 self.finish_bloom_stage(rg, pending, fetched, parquet_schema, limits)
@@ -257,9 +254,12 @@ impl RowGroupFilterMachine {
                 col_idx,
                 chunk_start,
             } => {
-                let Some(bytes) = fetched.into_iter().next() else {
+                let got = fetched.len();
+                let Ok([bytes]) = <[Bytes; 1]>::try_from(fetched) else {
                     return Err(ArrowError::InvalidFilter {
-                        reason: format!("missing fetched chunk bytes for filter column {col_idx}"),
+                        reason: format!(
+                            "row-level filter feed count mismatch for column {col_idx}: expected 1, got {got}"
+                        ),
                     });
                 };
                 rg.prefetched_chunks.insert(col_idx, (chunk_start, bytes));
@@ -270,9 +270,8 @@ impl RowGroupFilterMachine {
 
     fn begin_bloom_stage(
         &mut self,
-        mut rg: ActiveRg,
+        rg: ActiveRg,
         parquet_schema: &ParquetSchema,
-        file_len: u64,
         limits: &Limits,
     ) -> Result<FilterStep, ArrowError> {
         let mut seen_cols: Vec<usize> = Vec::new();
@@ -297,6 +296,16 @@ impl RowGroupFilterMachine {
                 continue;
             };
             let offset = loc.offset();
+            if offset >= rg.file_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "Bloom filter offset {offset} out of bounds for file length {}",
+                        rg.file_len
+                    ),
+                )
+                .into());
+            }
             if let Some(sz) = loc.size() {
                 if sz > limit {
                     return Err(IndexError::TooLarge {
@@ -305,12 +314,24 @@ impl RowGroupFilterMachine {
                     }
                     .into());
                 }
-                ranges.push(offset..offset.saturating_add(u64::from(sz)));
+                let end = offset
+                    .checked_add(u64::from(sz))
+                    .filter(|&end| end <= rg.file_len)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "Bloom filter range {offset}..+{sz} exceeds file length {}",
+                                rg.file_len
+                            ),
+                        )
+                    })?;
+                ranges.push(offset..end);
                 pending.push(BloomFetch::Full { col_pos });
             } else {
                 let probe_end = offset
                     .saturating_add(BLOOM_HEADER_PROBE_BYTES)
-                    .min(file_len);
+                    .min(rg.file_len);
                 ranges.push(offset..probe_end);
                 pending.push(BloomFetch::Probe { col_pos, offset });
             }
@@ -319,14 +340,13 @@ impl RowGroupFilterMachine {
         if ranges.is_empty() {
             return self.begin_page_index_stage(rg, parquet_schema, limits);
         }
-        rg.phase = FilterPhase::Bloom(pending);
-        self.active = Some(rg);
+        self.active = Some((rg, FilterPhase::Bloom(pending)));
         Ok(FilterStep::NeedBytes(ranges))
     }
 
     fn finish_bloom_stage(
         &mut self,
-        mut rg: ActiveRg,
+        rg: ActiveRg,
         pending: Vec<BloomFetch>,
         fetched: Vec<Bytes>,
         parquet_schema: &ParquetSchema,
@@ -354,7 +374,19 @@ impl RowGroupFilterMachine {
                     if total <= bytes.len() as u64 {
                         ready.push((col_pos, bytes));
                     } else {
-                        follow_up_ranges.push(offset..offset.saturating_add(total));
+                        let end = offset
+                            .checked_add(total)
+                            .filter(|&end| end <= rg.file_len)
+                            .ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "Bloom filter range {offset}..+{total} exceeds file length {}",
+                                        rg.file_len
+                                    ),
+                                )
+                            })?;
+                        follow_up_ranges.push(offset..end);
                         follow_up.push(BloomFetch::Full { col_pos });
                     }
                 }
@@ -369,8 +401,7 @@ impl RowGroupFilterMachine {
         }
 
         if !follow_up.is_empty() {
-            rg.phase = FilterPhase::Bloom(follow_up);
-            self.active = Some(rg);
+            self.active = Some((rg, FilterPhase::Bloom(follow_up)));
             return Ok(FilterStep::NeedBytes(follow_up_ranges));
         }
 
@@ -379,7 +410,7 @@ impl RowGroupFilterMachine {
 
     fn begin_page_index_stage(
         &mut self,
-        mut rg: ActiveRg,
+        rg: ActiveRg,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
     ) -> Result<FilterStep, ArrowError> {
@@ -415,8 +446,7 @@ impl RowGroupFilterMachine {
         if ranges.is_empty() {
             return self.advance_row_level(rg, 0, parquet_schema, limits);
         }
-        rg.phase = FilterPhase::PageIndexes(cols);
-        self.active = Some(rg);
+        self.active = Some((rg, FilterPhase::PageIndexes(cols)));
         Ok(FilterStep::NeedBytes(ranges))
     }
 
@@ -437,6 +467,7 @@ impl RowGroupFilterMachine {
                 ),
             });
         }
+        let rg_rows = u64::from(rg.rg_rows_u32);
         let byte_len = rg.selection_bytes.len();
         let mut iter = fetched.into_iter();
         for col_pos in cols {
@@ -445,7 +476,7 @@ impl RowGroupFilterMachine {
             };
             let col_idx = self.compiled.columns[col_pos].column_index;
             let mut oi = OffsetIndex::new();
-            oi.decode(&oi_raw, rg.rg_rows, limits)?;
+            oi.decode(&oi_raw, rg_rows, limits)?;
             self.scratch.column_index.decode(&ci_raw, limits)?;
             let pruner = &self.compiled.columns[col_pos].pruner;
 
@@ -457,7 +488,7 @@ impl RowGroupFilterMachine {
                     pruner.prune_pages(
                         &self.scratch.column_index,
                         &oi,
-                        rg.rg_rows,
+                        rg_rows,
                         pred,
                         &mut self.scratch.page_selection,
                     )
@@ -473,7 +504,7 @@ impl RowGroupFilterMachine {
                 let (has_may_match, has_all_match, any_left) = apply_page_exclusions(
                     self.scratch.page_selection.results(),
                     &oi,
-                    rg.rg_rows,
+                    rg_rows,
                     rg.rg_rows_u32,
                     &mut rg.selection_bytes,
                 )?;
@@ -487,7 +518,7 @@ impl RowGroupFilterMachine {
                     let may_mask = build_may_match_mask(
                         self.scratch.page_selection.results(),
                         &oi,
-                        rg.rg_rows,
+                        rg_rows,
                         rg.rg_rows_u32,
                         byte_len,
                     )?;
@@ -509,8 +540,7 @@ impl RowGroupFilterMachine {
     ) -> Result<FilterStep, ArrowError> {
         while pred_idx < self.compiled.predicates.len() {
             let compiled = &self.compiled.predicates[pred_idx];
-            let state = &rg.states[pred_idx];
-            if !state.needs_eval() || self.deferred[compiled.column_pos] {
+            if !rg.states[pred_idx].needs_eval() || self.deferred[compiled.column_pos] {
                 pred_idx += 1;
                 continue;
             }
@@ -532,35 +562,36 @@ impl RowGroupFilterMachine {
             };
             let chunk = Chunk::new(col_node, location)?;
 
-            let Some((chunk_offset, chunk_bytes_buf)) = rg.prefetched_chunks.get(&col_idx) else {
+            let Some((chunk_offset, chunk_bytes_buf)) = rg
+                .prefetched_chunks
+                .get(&col_idx)
+                .map(|(off, buf)| (*off, buf.clone()))
+            else {
                 let range = chunk.byte_range();
-                rg.phase = FilterPhase::RowLevel {
-                    pred_idx,
-                    col_idx,
-                    chunk_start: range.start,
-                };
-                self.active = Some(rg);
+                self.active = Some((
+                    rg,
+                    FilterPhase::RowLevel {
+                        pred_idx,
+                        col_idx,
+                        chunk_start: range.start,
+                    },
+                ));
                 return Ok(FilterStep::NeedBytes(vec![range]));
             };
-            let chunk_bytes = ChunkBytes::new(chunk_bytes_buf.as_ref(), *chunk_offset);
+            let chunk_bytes = ChunkBytes::new(chunk_bytes_buf.as_ref(), chunk_offset);
 
             self.scratch.reader.begin(
                 &chunk,
                 limits,
                 ReadOptions::new().with_verify_checksums(self.verify_checksums),
             );
-            let oi = rg.offset_indexes.get(&col_idx);
             eval_one_row_level_predicate(
-                &mut self.scratch.reader,
+                &mut self.scratch,
                 chunk_bytes,
-                &mut self.scratch.codecs,
-                oi,
-                rg.rg_rows,
-                rg.rg_rows_u32,
                 col_idx,
                 &compiled.predicate,
-                state,
-                &mut rg.selection_bytes,
+                pred_idx,
+                &mut rg,
             )?;
 
             let sel_check = RowSelectionMut::new(&mut rg.selection_bytes, rg.rg_rows_u32)?;
@@ -586,48 +617,40 @@ impl RowGroupFilterMachine {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal single-predicate Stage 4a evaluation helper"
-)]
 fn eval_one_row_level_predicate(
-    reader: &mut ColumnReader,
+    scratch: &mut FilterScratch,
     chunk_bytes: ChunkBytes<'_>,
-    codecs: &mut Codecs,
-    oi: Option<&OffsetIndex>,
-    rg_rows: u64,
-    rg_rows_u32: u32,
     col_idx: u32,
     predicate: &FilterPredicate,
-    state: &PredicateState,
-    selection_bytes: &mut [u8],
+    pred_idx: usize,
+    rg: &mut ActiveRg,
 ) -> Result<(), ArrowError> {
-    match state {
+    let oi = rg.offset_indexes.get(&col_idx);
+    match &rg.states[pred_idx] {
         PredicateState::Resolved => Ok(()),
         PredicateState::EvalMasked(may_mask) => {
-            let mut eval_bytes: Vec<u8> = selection_bytes
+            let mut eval_bytes: Vec<u8> = rg
+                .selection_bytes
                 .iter()
                 .zip(may_mask)
                 .map(|(&s, &m)| s & m)
                 .collect();
             let any_to_eval = {
-                let check = RowSelectionMut::new(&mut eval_bytes, rg_rows_u32)?;
+                let check = RowSelectionMut::new(&mut eval_bytes, rg.rg_rows_u32)?;
                 check.any_selected()
             };
             if any_to_eval {
                 run_column_filter(
-                    reader,
+                    scratch,
                     chunk_bytes,
-                    codecs,
                     oi,
-                    rg_rows,
                     predicate,
                     &mut eval_bytes,
-                    rg_rows_u32,
+                    rg.rg_rows_u32,
                     col_idx,
                 )?;
                 for ((sel_byte, &may_byte), &eval_byte) in
-                    selection_bytes.iter_mut().zip(may_mask).zip(&eval_bytes)
+                    rg.selection_bytes.iter_mut().zip(may_mask).zip(&eval_bytes)
                 {
                     *sel_byte = (*sel_byte & !may_byte) | eval_byte;
                 }
@@ -635,14 +658,12 @@ fn eval_one_row_level_predicate(
             Ok(())
         }
         PredicateState::EvalAllSelected => run_column_filter(
-            reader,
+            scratch,
             chunk_bytes,
-            codecs,
             oi,
-            rg_rows,
             predicate,
-            selection_bytes,
-            rg_rows_u32,
+            &mut rg.selection_bytes,
+            rg.rg_rows_u32,
             col_idx,
         ),
     }
@@ -775,16 +796,10 @@ fn build_may_match_mask(
     Ok(may_mask)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal single-column filter loop helper with explicit inputs"
-)]
 fn run_column_filter(
-    reader: &mut ColumnReader,
+    scratch: &mut FilterScratch,
     bytes: ChunkBytes<'_>,
-    codecs: &mut Codecs,
     offset_index: Option<&OffsetIndex>,
-    rg_rows: u64,
     predicate: &FilterPredicate,
     selection_bytes: &mut [u8],
     rg_rows_u32: u32,
@@ -793,9 +808,18 @@ fn run_column_filter(
     let mut sel = RowSelectionMut::new(selection_bytes, rg_rows_u32)?;
     let progress = predicate.with_borrowed(|pred| {
         if let Some(oi) = offset_index {
-            reader.filter_indexed(bytes, codecs, oi, rg_rows, pred, &mut sel)
+            scratch.reader.filter_indexed(
+                bytes,
+                &mut scratch.codecs,
+                oi,
+                u64::from(rg_rows_u32),
+                pred,
+                &mut sel,
+            )
         } else {
-            reader.filter(bytes, codecs, pred, &mut sel)
+            scratch
+                .reader
+                .filter(bytes, &mut scratch.codecs, pred, &mut sel)
         }
     })?;
     if let Some(Stopped::MissingBytes { start, end }) = progress.stopped() {

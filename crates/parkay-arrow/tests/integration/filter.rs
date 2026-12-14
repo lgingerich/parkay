@@ -914,3 +914,75 @@ fn sparse_page_range_fetching_skips_pruned_page_io() {
         "expected sparse page fetching to read <25% of file ({fetched} bytes vs {total} total)"
     );
 }
+
+#[test]
+fn sparse_offset_index_fetch_on_projected_null_column() {
+    // 20 pages x 100 rows = 2,000 rows in one row group with a `DataType::Null` column so
+    // `OffsetIndex` records multiple pages and sparse fetching skips unfetched middle pages.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("nulls", DataType::Null, true),
+    ]));
+    let n = 2_000_usize;
+    let ids = Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i).unwrap()));
+    let nulls = arrow_array::NullArray::new(n);
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(nulls)]).unwrap();
+
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_write_batch_size(100)
+        .set_data_page_row_count_limit(100)
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let bytes = write_batches(&[batch], props);
+
+    // Filter selects rows only in page 1 and page 18, leaving an unfetched gap across pages 2..17.
+    let filter = RowFilter::single(ColumnFilter::is_in("id", [105_i32, 1855_i32]));
+
+    // Project only `nulls` (non-projected filter column -> Stage 4a selection + sparse OffsetIndex).
+    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+        .unwrap()
+        .with_projection(&Projection::Names(vec!["nulls".into()]))
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .with_batch_size(64)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 2);
+    for b in &batches {
+        assert_eq!(b.num_columns(), 1);
+        assert_eq!(b.column(0).data_type(), &DataType::Null);
+        assert_eq!(b.column(0).len(), b.num_rows());
+        assert_eq!(b.column(0).logical_null_count(), b.num_rows());
+    }
+
+    // Also verify projecting both `id` and `nulls` (Stage 4b deferred filter + sparse OffsetIndex).
+    let full_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .with_batch_size(64)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let got = concat_batches(&schema, &full_batches);
+    assert_eq!(got.num_rows(), 2);
+    assert_eq!(
+        got.column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values(),
+        &[105, 1855]
+    );
+    assert_eq!(got.column(1).data_type(), &DataType::Null);
+    assert_eq!(got.column(1).len(), 2);
+    assert_eq!(got.column(1).logical_null_count(), 2);
+}
