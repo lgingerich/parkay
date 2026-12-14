@@ -15,6 +15,8 @@
 )]
 
 mod array;
+#[cfg(feature = "async")]
+pub mod async_reader;
 pub mod decoder;
 pub mod error;
 pub mod filter;
@@ -22,6 +24,10 @@ pub mod reader;
 pub mod schema;
 pub(crate) mod unchecked;
 
+#[cfg(feature = "async")]
+pub use async_reader::{
+    AsyncFileReader, CoalesceConfig, ParquetRecordBatchStream, ParquetRecordBatchStreamBuilder,
+};
 pub use decoder::{ChunkDataSource, RowGroupDecoder};
 pub use error::ArrowError;
 pub use filter::{ColumnFilter, FilterPredicate, FilterValue, RowFilter};
@@ -46,4 +52,13 @@ const _: () = {
     movable_and_shareable::<FileChunkReader>();
     movable_and_shareable::<ParquetRecordBatchReaderBuilder<bytes::Bytes>>();
     movable_and_shareable::<ParquetRecordBatchReader<bytes::Bytes>>();
+};
+
+#[cfg(feature = "async")]
+const _: () = {
+    const fn movable<T: Send>() {}
+    const fn unpin_stream<T: Send + Unpin>() {}
+    movable::<CoalesceConfig>();
+    movable::<ParquetRecordBatchStreamBuilder<bytes::Bytes>>();
+    unpin_stream::<ParquetRecordBatchStream<bytes::Bytes>>();
 };

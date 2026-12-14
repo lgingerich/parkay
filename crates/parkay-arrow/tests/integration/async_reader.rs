@@ -1,0 +1,521 @@
+//! Integration tests for the runtime-agnostic asynchronous Parquet reader
+//! (`ParquetRecordBatchStreamBuilder` / `ParquetRecordBatchStream`).
+
+use std::future::poll_fn;
+use std::io;
+use std::ops::Range;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use arrow_array::{Array, Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
+use futures_core::Stream;
+use parkay::Limits;
+use parkay_arrow::async_reader::BoxFuture;
+use parkay_arrow::{
+    ArrowError, ArrowSchemaOptions, AsyncFileReader, ColumnFilter, DictionaryPolicy,
+    ParquetRecordBatchReaderBuilder, ParquetRecordBatchStreamBuilder, Projection, RowFilter,
+};
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+use crate::support::{concat_batches_or_empty as concat_batches, write_batches};
+
+async fn next_item<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
+    poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+async fn collect_stream<S>(mut stream: S) -> Result<Vec<RecordBatch>, arrow_schema::ArrowError>
+where
+    S: Stream<Item = Result<RecordBatch, arrow_schema::ArrowError>> + Unpin,
+{
+    let mut batches = Vec::new();
+    while let Some(item) = next_item(&mut stream).await {
+        batches.push(item?);
+    }
+    Ok(batches)
+}
+
+/// `AsyncFileReader` wrapper counting bytes read and `get_byte_ranges` calls.
+struct CountingAsyncReader {
+    inner: Bytes,
+    bytes_read: Arc<AtomicU64>,
+    range_calls: Arc<AtomicU64>,
+    yield_on_ranges: bool,
+}
+
+impl CountingAsyncReader {
+    fn new(inner: Bytes, yield_on_ranges: bool) -> (Self, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        let range_calls = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner,
+                bytes_read: Arc::clone(&bytes_read),
+                range_calls: Arc::clone(&range_calls),
+                yield_on_ranges,
+            },
+            bytes_read,
+            range_calls,
+        )
+    }
+}
+
+impl AsyncFileReader for CountingAsyncReader {
+    fn len(&self) -> u64 {
+        self.inner.len() as u64
+    }
+
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>> {
+        self.bytes_read
+            .fetch_add(range.end - range.start, Ordering::Relaxed);
+        self.inner.get_bytes(range)
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+        let total_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+        self.bytes_read.fetch_add(total_bytes, Ordering::Relaxed);
+        self.range_calls.fetch_add(1, Ordering::Relaxed);
+        let should_yield = self.yield_on_ranges;
+        Box::pin(async move {
+            if should_yield {
+                tokio::task::yield_now().await;
+            }
+            self.inner.get_byte_ranges(ranges).await
+        })
+    }
+}
+
+/// `AsyncFileReader` that opens the footer cleanly and fails on data range fetches.
+struct FailingDataAsyncReader {
+    inner: Bytes,
+}
+
+impl AsyncFileReader for FailingDataAsyncReader {
+    fn len(&self) -> u64 {
+        self.inner.len() as u64
+    }
+
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>> {
+        self.inner.get_bytes(range)
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        _ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+        Box::pin(std::future::ready(Err(ArrowError::Io(io::Error::other(
+            "simulated async read failure",
+        )))))
+    }
+}
+
+fn build_multi_rg_fixture(num_rgs: usize, rows_per_rg: usize) -> Bytes {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("opt_val", DataType::Int64, true),
+        Field::new("label", DataType::Utf8, false),
+        Field::new("category", DataType::Utf8, true),
+    ]));
+    let categories = ["alpha", "beta", "gamma", "delta"];
+    let mut batches = Vec::with_capacity(num_rgs);
+    for rg in 0..num_rgs {
+        let base = rg * rows_per_rg;
+        let ids: Vec<i32> = (0..rows_per_rg)
+            .map(|i| i32::try_from(base + i).unwrap())
+            .collect();
+        let opt_vals: Vec<Option<i64>> = (0..rows_per_rg)
+            .map(|i| {
+                let idx = base + i;
+                (!idx.is_multiple_of(4)).then(|| i64::try_from(idx * 10).unwrap())
+            })
+            .collect();
+        let labels: Vec<String> = (0..rows_per_rg)
+            .map(|i| format!("row-{:05}-payload", base + i))
+            .collect();
+        let cats: Vec<Option<&str>> = (0..rows_per_rg)
+            .map(|i| {
+                let idx = base + i;
+                (!idx.is_multiple_of(7)).then(|| categories[idx % categories.len()])
+            })
+            .collect();
+        batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int64Array::from(opt_vals)),
+                    Arc::new(StringArray::from(labels)),
+                    Arc::new(StringArray::from(cats)),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .set_dictionary_enabled(true)
+        .set_column_dictionary_enabled("id".into(), false)
+        .set_column_dictionary_enabled("opt_val".into(), false)
+        .set_column_dictionary_enabled("label".into(), false)
+        .build();
+    write_batches(&batches, props)
+}
+
+#[tokio::test]
+async fn async_stream_matches_sync_reader_across_row_groups_and_prefetch_modes() {
+    let file_bytes = build_multi_rg_fixture(4, 120);
+    let opts = ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve);
+    let projection = Projection::Names(vec!["id".into(), "opt_val".into(), "category".into()]);
+
+    let sync_reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        file_bytes.clone(),
+        Limits::new(),
+        opts,
+    )
+    .unwrap()
+    .with_projection(&projection)
+    .unwrap()
+    .with_batch_size(47)
+    .build()
+    .unwrap();
+    let expected_schema = Arc::clone(sync_reader.arrow_schema());
+    let sync_batches: Vec<RecordBatch> = sync_reader.collect::<Result<_, _>>().unwrap();
+    let sync_combined = concat_batches(&expected_schema, &sync_batches);
+    assert_eq!(sync_combined.num_rows(), 480);
+    assert!(matches!(
+        expected_schema.field(2).data_type(),
+        DataType::Dictionary(_, _)
+    ));
+
+    for prefetch in [true, false] {
+        let stream = ParquetRecordBatchStreamBuilder::try_new_with_options(
+            file_bytes.clone(),
+            Limits::new(),
+            opts,
+        )
+        .await
+        .unwrap()
+        .with_projection(&projection)
+        .unwrap()
+        .with_batch_size(47)
+        .with_prefetch_row_groups(prefetch)
+        .build()
+        .unwrap();
+        assert_eq!(stream.arrow_schema(), &expected_schema);
+
+        let async_batches = collect_stream(stream).await.unwrap();
+        let async_combined = concat_batches(&expected_schema, &async_batches);
+        assert_eq!(
+            async_combined, sync_combined,
+            "mismatch for prefetch={prefetch}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn async_stream_pipelines_next_row_group_prefetch_while_decoding() {
+    let file_bytes = build_multi_rg_fixture(3, 100);
+
+    // With prefetch enabled, RG 1's range fetch starts while RG 0 is still yielding.
+    let (reader_on, _, calls_on) = CountingAsyncReader::new(file_bytes.clone(), true);
+    let mut stream_on = ParquetRecordBatchStreamBuilder::try_new(reader_on)
+        .await
+        .unwrap()
+        .with_batch_size(25)
+        .with_prefetch_row_groups(true)
+        .build()
+        .unwrap();
+    calls_on.store(0, Ordering::Relaxed);
+
+    let first_batch = next_item(&mut stream_on).await.unwrap().unwrap();
+    assert_eq!(first_batch.num_rows(), 25);
+    assert!(
+        calls_on.load(Ordering::Relaxed) >= 2,
+        "expected RG 1 prefetch to start during RG 0 decoding, saw {} range calls",
+        calls_on.load(Ordering::Relaxed)
+    );
+    let mut rows_on = first_batch.num_rows();
+    while let Some(batch) = next_item(&mut stream_on).await {
+        rows_on += batch.unwrap().num_rows();
+    }
+    assert_eq!(rows_on, 300);
+
+    // With prefetch disabled, RG 1 must NOT be fetched until all 4 batches of RG 0 finish.
+    let (reader_off, _, calls_off) = CountingAsyncReader::new(file_bytes, true);
+    let mut stream_off = ParquetRecordBatchStreamBuilder::try_new(reader_off)
+        .await
+        .unwrap()
+        .with_batch_size(25)
+        .with_prefetch_row_groups(false)
+        .build()
+        .unwrap();
+    calls_off.store(0, Ordering::Relaxed);
+
+    let mut rows_off = 0_usize;
+    for batch_idx in 0..4_usize {
+        let batch = next_item(&mut stream_off).await.unwrap().unwrap();
+        rows_off += batch.num_rows();
+        assert_eq!(
+            calls_off.load(Ordering::Relaxed),
+            1,
+            "prefetch=false should not fetch RG 1 during RG 0 batch {batch_idx}"
+        );
+    }
+    let rg1_first = next_item(&mut stream_off).await.unwrap().unwrap();
+    rows_off += rg1_first.num_rows();
+    assert_eq!(calls_off.load(Ordering::Relaxed), 2);
+
+    while let Some(batch) = next_item(&mut stream_off).await {
+        rows_off += batch.unwrap().num_rows();
+    }
+    assert_eq!(rows_off, 300);
+}
+
+#[tokio::test]
+async fn async_stream_coalesces_ranges_and_skips_pruned_pages_via_offset_index() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let n = 2_000_usize;
+    let ids = Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i).unwrap()));
+    let payloads = StringArray::from_iter_values(
+        (0..n).map(|i| format!("payload-{i:06}-{}", "x".repeat(192))),
+    );
+    let tags = ["alpha", "beta", "gamma", "delta"];
+    let tag_arr = StringArray::from_iter_values((0..n).map(|i| tags[i % tags.len()]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(ids), Arc::new(payloads), Arc::new(tag_arr)],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_write_batch_size(100)
+        .set_data_page_row_count_limit(100)
+        .set_dictionary_enabled(true)
+        .set_column_dictionary_enabled("id".into(), false)
+        .set_column_dictionary_enabled("payload".into(), false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+
+    let filter = RowFilter::single(ColumnFilter::is_in("id", [105_i32, 1855_i32]));
+    let (counting, bytes_read, range_calls) = CountingAsyncReader::new(file_bytes.clone(), false);
+    let opts = ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve);
+    let stream =
+        ParquetRecordBatchStreamBuilder::try_new_with_options(counting, Limits::new(), opts)
+            .await
+            .unwrap()
+            .with_filter(&filter)
+            .unwrap()
+            .with_batch_size(64)
+            .build()
+            .unwrap();
+    let out_schema = Arc::clone(stream.arrow_schema());
+    bytes_read.store(0, Ordering::Relaxed);
+    range_calls.store(0, Ordering::Relaxed);
+
+    let batches = collect_stream(stream).await.unwrap();
+    let got = concat_batches(&out_schema, &batches);
+    assert_eq!(got.num_rows(), 2);
+    let got_ids = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(got_ids.values(), &[105, 1855]);
+
+    let fetched = bytes_read.load(Ordering::Relaxed);
+    let file_len = file_bytes.len() as u64;
+    assert!(
+        fetched * 4 < file_len,
+        "expected <25% of file read via OffsetIndex pruning, got {fetched} / {file_len}"
+    );
+    let calls = range_calls.load(Ordering::Relaxed);
+    assert!(
+        (1..=6).contains(&calls),
+        "expected coalesced multi-range fetches, got {calls} get_byte_ranges calls"
+    );
+}
+
+#[tokio::test]
+async fn async_stream_hybrid_projected_and_non_projected_filters_with_bloom_and_stats() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("rg_key", DataType::Int64, false),
+        Field::new("even_id", DataType::Int64, false),
+        Field::new("secret_tag", DataType::Utf8, false),
+        Field::new("score", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let tags = ["keep_a", "drop_x", "keep_b", "drop_y"];
+    let mut batches = Vec::new();
+    for rg in 0..4_i64 {
+        let keys: Vec<i64> = (rg * 200..(rg + 1) * 200).collect();
+        let even_ids: Vec<i64> = keys.iter().map(|k| k * 2).collect();
+        let secret_tags: Vec<&str> = keys
+            .iter()
+            .map(|k| tags[usize::try_from(k % 4).unwrap()])
+            .collect();
+        let scores: Vec<i32> = keys
+            .iter()
+            .map(|k| i32::try_from(k % 50).unwrap())
+            .collect();
+        let payloads: Vec<String> = keys
+            .iter()
+            .map(|k| format!("payload-record-{k:05}"))
+            .collect();
+        batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(keys)),
+                    Arc::new(Int64Array::from(even_ids)),
+                    Arc::new(StringArray::from(secret_tags)),
+                    Arc::new(Int32Array::from(scores)),
+                    Arc::new(StringArray::from(payloads)),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(200))
+        .set_write_batch_size(50)
+        .set_data_page_row_count_limit(50)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_fpp(0.001)
+        .set_bloom_filter_max_ndv(256)
+        .build();
+    let file_bytes = write_batches(&batches, props);
+
+    // Project only `rg_key`, `score`, `payload`:
+    // - `rg_key` prunes RG 0 & RG 3 via stats and is projected (Stage 4b)
+    // - `score` is projected (Stage 4b)
+    // - `secret_tag` is non-projected (Stage 4a)
+    let projection = Projection::Names(vec!["rg_key".into(), "score".into(), "payload".into()]);
+    let hybrid_filter = RowFilter::single(ColumnFilter::gt_eq("rg_key", 200_i64))
+        .and(ColumnFilter::lt("rg_key", 600_i64))
+        .and(ColumnFilter::is_in("secret_tag", ["keep_a", "keep_b"]))
+        .and(ColumnFilter::between("score", 15_i32, 35_i32));
+
+    let sync_reader = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_projection(&projection)
+        .unwrap()
+        .with_filter(&hybrid_filter)
+        .unwrap()
+        .with_batch_size(31)
+        .build()
+        .unwrap();
+    let proj_schema = Arc::clone(sync_reader.arrow_schema());
+    let sync_batches: Vec<RecordBatch> = sync_reader.collect::<Result<_, _>>().unwrap();
+    let sync_combined = concat_batches(&proj_schema, &sync_batches);
+
+    let async_stream = ParquetRecordBatchStreamBuilder::try_new(file_bytes.clone())
+        .await
+        .unwrap()
+        .with_projection(&projection)
+        .unwrap()
+        .with_filter(&hybrid_filter)
+        .unwrap()
+        .with_batch_size(31)
+        .build()
+        .unwrap();
+    let async_batches = collect_stream(async_stream).await.unwrap();
+    let async_combined = concat_batches(&proj_schema, &async_batches);
+
+    assert_eq!(async_combined, sync_combined);
+    let expected_keys: Vec<i64> = (200..600_i64)
+        .filter(|&k| k % 2 == 0 && (15..=35).contains(&(k % 50)))
+        .collect();
+    let got_keys = async_combined
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(got_keys.values(), expected_keys.as_slice());
+
+    // Bloom filter miss inside [min, max] (odd value on an even-only column) yields 0 rows.
+    let bloom_miss = RowFilter::single(ColumnFilter::eq("even_id", 555_i64));
+    let miss_stream = ParquetRecordBatchStreamBuilder::try_new(file_bytes)
+        .await
+        .unwrap()
+        .with_projection(&projection)
+        .unwrap()
+        .with_filter(&bloom_miss)
+        .unwrap()
+        .build()
+        .unwrap();
+    let miss_batches = collect_stream(miss_stream).await.unwrap();
+    assert_eq!(miss_batches.len(), 0);
+}
+
+#[tokio::test]
+async fn async_stream_error_terminates_cleanly() {
+    let file_bytes = build_multi_rg_fixture(2, 64);
+    let failing = FailingDataAsyncReader { inner: file_bytes };
+    let mut stream = ParquetRecordBatchStreamBuilder::try_new(failing)
+        .await
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let first = next_item(&mut stream).await;
+    let err = first
+        .expect("stream must yield an error item")
+        .expect_err("expected I/O error from failing async reader");
+    assert!(
+        err.to_string().contains("simulated async read failure"),
+        "unexpected error: {err}"
+    );
+
+    assert!(
+        next_item(&mut stream).await.is_none(),
+        "stream must terminate with None after yielding an error"
+    );
+    assert!(
+        next_item(&mut stream).await.is_none(),
+        "subsequent polls must keep returning None"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_stream_concurrent_row_group_tasks() {
+    let file_bytes = build_multi_rg_fixture(4, 150);
+
+    let sync_reader = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_batch_size(40)
+        .build()
+        .unwrap();
+    let schema = Arc::clone(sync_reader.arrow_schema());
+    let sync_batches: Vec<RecordBatch> = sync_reader.collect::<Result<_, _>>().unwrap();
+    let expected = concat_batches(&schema, &sync_batches);
+
+    let mut handles = Vec::with_capacity(4);
+    for rg in 0..4_u32 {
+        let bytes = file_bytes.clone();
+        handles.push(tokio::spawn(async move {
+            let stream = ParquetRecordBatchStreamBuilder::try_new(bytes)
+                .await
+                .unwrap()
+                .with_row_groups(vec![rg])
+                .with_batch_size(40)
+                .build()
+                .unwrap();
+            collect_stream(stream).await.unwrap()
+        }));
+    }
+
+    let mut all_batches = Vec::new();
+    for handle in handles {
+        all_batches.extend(handle.await.unwrap());
+    }
+    let actual = concat_batches(&schema, &all_batches);
+    assert_eq!(actual, expected);
+}

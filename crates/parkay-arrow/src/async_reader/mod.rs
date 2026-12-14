@@ -1,0 +1,679 @@
+//! Runtime-agnostic asynchronous Parquet reader layered over [`RowGroupDecoder`].
+//!
+//! [`ParquetRecordBatchStreamBuilder`] and [`ParquetRecordBatchStream`] work with any
+//! async runtime (`tokio`, `smol`, `async-std`, custom executors) by depending only on
+//! [`std::future::Future`] and [`futures_core::Stream`]. Nearby byte ranges within each
+//! row group are coalesced via [`CoalesceConfig`], and row group `i + 1` can be
+//! prefetched concurrently while row group `i` is decoded into Arrow [`RecordBatch`]es.
+
+mod coalesce;
+
+use std::collections::HashMap;
+use std::io;
+use std::ops::Range;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use bytes::Bytes;
+use futures_core::Stream;
+use parkay::Limits;
+use parkay::metadata::{
+    ChunkFacts, ChunkSlot, Columns, Metadata, Opened, PageIndexLocations, Request,
+    Schema as ParquetSchema, open,
+};
+use parkay::pruning::OffsetIndex;
+
+pub use self::coalesce::CoalesceConfig;
+use self::coalesce::coalesce_ranges;
+use crate::ArrowError;
+use crate::decoder::RowGroupDecoder;
+use crate::filter::pipeline::{
+    FilterStep, RowGroupFilterMachine, RowGroupFilterPlan, check_page_index_limit,
+};
+use crate::filter::{CompiledFilter, RowFilter};
+use crate::reader::{
+    ActiveRowGroup, DEFAULT_BATCH_SIZE, FetchedRowGroup, SPECULATIVE_TAIL_BYTES, slice_range,
+};
+use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
+
+/// Heap-allocated, `Send` future returned by [`AsyncFileReader`] methods.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Asynchronous random-access byte source for [`ParquetRecordBatchStreamBuilder`].
+///
+/// Implementors supply positioned byte reads over any async I/O backend (object storage,
+/// HTTP range requests, async files, or in-memory [`Bytes`]). Override
+/// [`Self::get_byte_ranges`] to execute coalesced multi-range requests concurrently.
+pub trait AsyncFileReader: Send {
+    /// Total length of the Parquet file in bytes.
+    fn len(&self) -> u64;
+
+    /// Returns `true` if the file has length 0.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reads the exact byte range `range` (`start..end`).
+    ///
+    /// # Errors
+    ///
+    /// The returned future resolves to an error if `range` is out of bounds or reading
+    /// fails.
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>>;
+
+    /// Reads multiple byte ranges, returning buffers in the same order as `ranges`.
+    ///
+    /// The default implementation fetches each range sequentially via [`Self::get_bytes`].
+    /// Backends that support concurrent or batched range reads should override this method.
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                out.push(self.get_bytes(range).await?);
+            }
+            Ok(out)
+        })
+    }
+}
+
+impl AsyncFileReader for Bytes {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>> {
+        let res = slice_range(self.len(), range).map(|bounds| self.slice(bounds));
+        Box::pin(std::future::ready(res))
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+        let res = ranges
+            .into_iter()
+            .map(|range| slice_range(self.len(), range).map(|bounds| self.slice(bounds)))
+            .collect();
+        Box::pin(std::future::ready(res))
+    }
+}
+
+/// Builder configuring an asynchronous [`ParquetRecordBatchStream`].
+///
+/// Mirrors [`ParquetRecordBatchReaderBuilder`](crate::ParquetRecordBatchReaderBuilder):
+/// opens the footer once with a speculative tail read, exposes the resolved Arrow schema
+/// and Parquet metadata before reading any data pages, and lets callers configure batch
+/// size, column projection, row-group selection, [`RowFilter`] pushdown, byte-range
+/// coalescing, and pipelined row-group prefetching.
+#[derive(Debug)]
+pub struct ParquetRecordBatchStreamBuilder<R> {
+    reader: R,
+    metadata: Metadata,
+    parquet_schema: Arc<ParquetSchema>,
+    plan: ArrowSchemaPlan,
+    limits: Limits,
+    batch_size: usize,
+    row_groups: Option<Vec<u32>>,
+    filter: Option<CompiledFilter>,
+    verify_checksums: bool,
+    coalesce: CoalesceConfig,
+    prefetch_row_groups: bool,
+}
+
+impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
+    /// Opens a Parquet file from `reader` with default [`Limits`] and
+    /// [`ArrowSchemaOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the footer fails or the schema is invalid.
+    pub async fn try_new(reader: R) -> Result<Self, ArrowError> {
+        Self::try_new_with_options(reader, Limits::new(), ArrowSchemaOptions::new()).await
+    }
+
+    /// Opens a Parquet file from `reader` with explicit `limits` and `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the footer fails or the schema is invalid.
+    pub async fn try_new_with_options(
+        mut reader: R,
+        limits: Limits,
+        options: ArrowSchemaOptions,
+    ) -> Result<Self, ArrowError> {
+        let (metadata, parquet_schema) = open_footer_async(&mut reader, &limits).await?;
+        let plan = ArrowSchemaPlan::try_new(&metadata, &parquet_schema, options)?;
+        Ok(Self {
+            reader,
+            metadata,
+            parquet_schema: Arc::new(parquet_schema),
+            plan,
+            limits,
+            batch_size: DEFAULT_BATCH_SIZE,
+            row_groups: None,
+            filter: None,
+            verify_checksums: options.verify_checksums(),
+            coalesce: CoalesceConfig::default(),
+            prefetch_row_groups: true,
+        })
+    }
+
+    /// Sets the maximum number of rows per emitted [`RecordBatch`] (default: `8192`).
+    #[must_use]
+    pub const fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Applies a column [`Projection`], updating [`Self::arrow_schema`] immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidProjection`] if the projection is invalid.
+    pub fn with_projection(mut self, projection: &Projection) -> Result<Self, ArrowError> {
+        self.plan = self.plan.project(projection)?;
+        Ok(self)
+    }
+
+    /// Restricts reading to the specified row group indices (in the given order).
+    #[must_use]
+    pub fn with_row_groups(mut self, row_groups: Vec<u32>) -> Self {
+        self.row_groups = Some(row_groups);
+        self
+    }
+
+    /// Attaches a [`RowFilter`] enabling row-group statistics pruning, Bloom-filter
+    /// pruning, page-index pruning, and late-materialization row-level filtering.
+    ///
+    /// Filter columns do not need to be included in the active [`Projection`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidFilter`] if any filter references an unknown or
+    /// repeated column.
+    pub fn with_filter(mut self, filter: &RowFilter) -> Result<Self, ArrowError> {
+        if filter.is_empty() {
+            self.filter = None;
+        } else {
+            self.filter = Some(CompiledFilter::try_new(
+                filter,
+                &self.parquet_schema,
+                &self.metadata,
+            )?);
+        }
+        Ok(self)
+    }
+
+    /// Configures how nearby byte ranges are coalesced before calling
+    /// [`AsyncFileReader::get_byte_ranges`].
+    #[must_use]
+    pub const fn with_coalesce_config(mut self, coalesce: CoalesceConfig) -> Self {
+        self.coalesce = coalesce;
+        self
+    }
+
+    /// Enables or disables pipelined prefetching of the next row group while the current
+    /// row group is being decoded (default: `true`).
+    #[must_use]
+    pub const fn with_prefetch_row_groups(mut self, prefetch: bool) -> Self {
+        self.prefetch_row_groups = prefetch;
+        self
+    }
+
+    /// The resolved Arrow [`SchemaRef`] (reflecting any projection already applied).
+    #[must_use]
+    pub fn arrow_schema(&self) -> &SchemaRef {
+        self.plan.arrow_schema()
+    }
+
+    /// The opened Parquet [`Metadata`].
+    #[must_use]
+    pub const fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    /// The opened Parquet [`ParquetSchema`].
+    #[must_use]
+    pub fn parquet_schema(&self) -> &ParquetSchema {
+        &self.parquet_schema
+    }
+
+    /// The compiled [`ArrowSchemaPlan`].
+    #[must_use]
+    pub const fn plan(&self) -> &ArrowSchemaPlan {
+        &self.plan
+    }
+
+    /// Builds an asynchronous [`ParquetRecordBatchStream`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidRowGroup`] if any requested row group index is out of
+    /// range.
+    pub fn build(self) -> Result<ParquetRecordBatchStream<R>, ArrowError>
+    where
+        R: 'static,
+    {
+        let rg_count = self.metadata.row_group_count();
+        let row_groups = match self.row_groups {
+            Some(rgs) => {
+                for &idx in &rgs {
+                    if idx >= rg_count {
+                        return Err(ArrowError::InvalidRowGroup {
+                            index: idx,
+                            row_group_count: rg_count,
+                        });
+                    }
+                }
+                rgs
+            }
+            None => (0..rg_count).collect(),
+        };
+        let filter = self.filter.map(|compiled| {
+            RowGroupFilterMachine::new(
+                compiled,
+                &self.plan,
+                &self.parquet_schema,
+                self.verify_checksums,
+            )
+        });
+        let plan = Arc::new(self.plan);
+        let fetcher = Box::new(RgFetcher {
+            reader: self.reader,
+            metadata: self.metadata,
+            parquet_schema: self.parquet_schema,
+            plan: Arc::clone(&plan),
+            limits: self.limits,
+            row_groups,
+            next_rg_pos: 0,
+            filter,
+            coalesce: self.coalesce,
+        });
+        Ok(ParquetRecordBatchStream {
+            plan,
+            batch_size: self.batch_size.max(1),
+            prefetch_row_groups: self.prefetch_row_groups,
+            active: None,
+            fetch_state: FetchState::Idle(fetcher),
+        })
+    }
+}
+
+/// Owned state moved into the async row-group fetch future so I/O for row group `i + 1`
+/// can overlap with CPU decoding of row group `i`.
+struct RgFetcher<R> {
+    reader: R,
+    metadata: Metadata,
+    parquet_schema: Arc<ParquetSchema>,
+    plan: Arc<ArrowSchemaPlan>,
+    limits: Limits,
+    row_groups: Vec<u32>,
+    next_rg_pos: usize,
+    filter: Option<RowGroupFilterMachine>,
+    coalesce: CoalesceConfig,
+}
+
+type FetchOutput<R> = Result<(Box<RgFetcher<R>>, Option<Box<ActiveRowGroup>>), ArrowError>;
+type FetchFuture<R> = Pin<Box<dyn Future<Output = FetchOutput<R>> + Send>>;
+
+enum FetchState<R> {
+    /// Fetcher is idle and ready to start the next row group.
+    Idle(Box<RgFetcher<R>>),
+    /// Row group fetch is currently in flight.
+    InFlight(FetchFuture<R>),
+    /// Prefetched row group (or EOF / error) completed while `active` was still yielding.
+    Prefetched(FetchOutput<R>),
+    /// Stream has reached EOF or terminated after an error.
+    Done,
+}
+
+/// Runtime-agnostic asynchronous Parquet reader implementing [`futures_core::Stream`].
+pub struct ParquetRecordBatchStream<R: AsyncFileReader + 'static> {
+    plan: Arc<ArrowSchemaPlan>,
+    batch_size: usize,
+    prefetch_row_groups: bool,
+    active: Option<Box<ActiveRowGroup>>,
+    fetch_state: FetchState<R>,
+}
+
+impl<R: AsyncFileReader + 'static> std::fmt::Debug for ParquetRecordBatchStream<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match &self.fetch_state {
+            FetchState::Idle(_) => "Idle",
+            FetchState::InFlight(_) => "InFlight",
+            FetchState::Prefetched(_) => "Prefetched",
+            FetchState::Done => "Done",
+        };
+        f.debug_struct("ParquetRecordBatchStream")
+            .field("batch_size", &self.batch_size)
+            .field("prefetch_row_groups", &self.prefetch_row_groups)
+            .field("has_active_row_group", &self.active.is_some())
+            .field("fetch_state", &state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: AsyncFileReader + 'static> ParquetRecordBatchStream<R> {
+    /// The Arrow [`SchemaRef`] of every [`RecordBatch`] produced by this stream.
+    #[must_use]
+    pub fn arrow_schema(&self) -> &SchemaRef {
+        self.plan.arrow_schema()
+    }
+
+    /// Starts and non-blockingly polls the next row-group fetch while `active` is still
+    /// yielding batches, overlapping I/O for row group `i + 1` with CPU decoding of `i`.
+    fn drive_prefetch_nonblocking(&mut self, cx: &mut Context<'_>) {
+        let mut fut = match std::mem::replace(&mut self.fetch_state, FetchState::Done) {
+            FetchState::Idle(fetcher) => Box::pin(fetch_next_row_group(fetcher)),
+            FetchState::InFlight(fut) => fut,
+            other @ (FetchState::Prefetched(_) | FetchState::Done) => {
+                self.fetch_state = other;
+                return;
+            }
+        };
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(output) => {
+                self.fetch_state = FetchState::Prefetched(output);
+            }
+            Poll::Pending => {
+                self.fetch_state = FetchState::InFlight(fut);
+            }
+        }
+    }
+
+    /// Transitions the stream to a permanently stopped state after an error.
+    fn fail(&mut self) {
+        self.active = None;
+        self.fetch_state = FetchState::Done;
+    }
+
+    /// Applies a completed row-group fetch output when `self.active` is `None`.
+    fn apply_fetch_output(
+        &mut self,
+        output: FetchOutput<R>,
+    ) -> Option<Poll<Option<Result<RecordBatch, arrow_schema::ArrowError>>>> {
+        match output {
+            Ok((fetcher, Some(next_active))) => {
+                self.active = Some(next_active);
+                self.fetch_state = FetchState::Idle(fetcher);
+                None
+            }
+            Ok((_fetcher, None)) => {
+                self.fetch_state = FetchState::Done;
+                Some(Poll::Ready(None))
+            }
+            Err(err) => {
+                self.fail();
+                Some(Poll::Ready(Some(Err(err.into()))))
+            }
+        }
+    }
+}
+
+impl<R: AsyncFileReader + 'static> Stream for ParquetRecordBatchStream<R> {
+    type Item = Result<RecordBatch, arrow_schema::ArrowError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if this.active.is_some() && this.prefetch_row_groups {
+                this.drive_prefetch_nonblocking(cx);
+            }
+
+            if let Some(ref mut active) = this.active {
+                match active.decoder.next_batch(&active.fetched, this.batch_size) {
+                    Ok(Some(batch)) => return Poll::Ready(Some(Ok(batch))),
+                    Ok(None) => {
+                        this.active = None;
+                    }
+                    Err(err) => {
+                        this.fail();
+                        return Poll::Ready(Some(Err(err.into())));
+                    }
+                }
+            }
+
+            match std::mem::replace(&mut this.fetch_state, FetchState::Done) {
+                FetchState::Done => return Poll::Ready(None),
+                FetchState::Idle(fetcher) => {
+                    this.fetch_state =
+                        FetchState::InFlight(Box::pin(fetch_next_row_group(fetcher)));
+                }
+                FetchState::Prefetched(output) => {
+                    if let Some(poll) = this.apply_fetch_output(output) {
+                        return poll;
+                    }
+                }
+                FetchState::InFlight(mut fut) => match fut.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        this.fetch_state = FetchState::InFlight(fut);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(output) => {
+                        if let Some(poll) = this.apply_fetch_output(output) {
+                            return poll;
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+async fn open_footer_async<R: AsyncFileReader>(
+    reader: &mut R,
+    limits: &Limits,
+) -> Result<(Metadata, ParquetSchema), ArrowError> {
+    let file_size = reader.len();
+    let mut tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
+    for attempt in 0..2 {
+        let tail = reader.get_bytes(tail_start..file_size).await?;
+        match open(&tail, file_size, limits, None)? {
+            Opened::File {
+                metadata,
+                schema: Some(schema),
+            } => return Ok((metadata, schema)),
+            Opened::File { schema: None, .. } => {
+                unreachable!("passing schema = None always yields Some(schema)")
+            }
+            Opened::MissingBytes { start, .. } if attempt == 0 => {
+                tail_start = start;
+            }
+            Opened::MissingBytes { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "footer remained incomplete after fetching requested tail",
+                )
+                .into());
+            }
+        }
+    }
+    unreachable!("loop either returns Ok/Err on attempt 0 or 1")
+}
+
+async fn fetch_coalesced<R: AsyncFileReader>(
+    reader: &mut R,
+    ranges: &[Range<u64>],
+    config: CoalesceConfig,
+) -> Result<Vec<Bytes>, ArrowError> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let coalesced = coalesce_ranges(ranges, config);
+    let fetched = reader.get_byte_ranges(coalesced.fetch_ranges()).await?;
+    coalesced.scatter(&fetched)
+}
+
+async fn fetch_next_row_group<R: AsyncFileReader>(
+    mut fetcher: Box<RgFetcher<R>>,
+) -> FetchOutput<R> {
+    'rg: loop {
+        let Some(&rg_idx) = fetcher.row_groups.get(fetcher.next_rg_pos) else {
+            return Ok((fetcher, None));
+        };
+        fetcher.next_rg_pos += 1;
+
+        let Some(filter_plan) = run_filter_machine(&mut fetcher, rg_idx).await? else {
+            continue 'rg;
+        };
+        let RowGroupFilterPlan {
+            selection,
+            prefetched_chunks,
+            mut offset_indexes,
+            deferred_filters,
+        } = filter_plan;
+
+        let mut decoder = RowGroupDecoder::try_new(
+            Arc::clone(&fetcher.plan),
+            Arc::clone(&fetcher.parquet_schema),
+            &fetcher.metadata,
+            rg_idx,
+            &fetcher.limits,
+        )?;
+
+        let has_selection_or_deferred = selection.is_some() || !deferred_filters.is_empty();
+        if let Some(bitmask) = selection {
+            decoder = decoder.with_row_selection(bitmask)?;
+        }
+        if !deferred_filters.is_empty() {
+            decoder = decoder.with_deferred_filters(deferred_filters);
+        }
+        if has_selection_or_deferred {
+            load_projected_offset_indexes_async(
+                &mut fetcher,
+                rg_idx,
+                decoder.row_group_rows(),
+                &mut offset_indexes,
+            )
+            .await?;
+            if !offset_indexes.is_empty() {
+                decoder = decoder.with_offset_indexes(offset_indexes);
+            }
+        }
+
+        let chunk_data =
+            fetch_required_chunks_async(&mut fetcher, &decoder, &prefetched_chunks).await?;
+        return Ok((
+            fetcher,
+            Some(Box::new(ActiveRowGroup::new(decoder, chunk_data))),
+        ));
+    }
+}
+
+async fn run_filter_machine<R: AsyncFileReader>(
+    fetcher: &mut RgFetcher<R>,
+    rg_idx: u32,
+) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
+    let Some(ref mut filter) = fetcher.filter else {
+        return Ok(Some(RowGroupFilterPlan::default()));
+    };
+    let file_len = fetcher.reader.len();
+    let mut step = filter.start(
+        &fetcher.metadata,
+        &fetcher.parquet_schema,
+        rg_idx,
+        file_len,
+        &fetcher.limits,
+    )?;
+    loop {
+        match step {
+            FilterStep::NeedBytes(ranges) => {
+                let buffers =
+                    fetch_coalesced(&mut fetcher.reader, &ranges, fetcher.coalesce).await?;
+                step = filter.feed(buffers, &fetcher.parquet_schema, &fetcher.limits)?;
+            }
+            FilterStep::Skip => return Ok(None),
+            FilterStep::Done(plan) => return Ok(Some(plan)),
+        }
+    }
+}
+
+async fn load_projected_offset_indexes_async<R: AsyncFileReader>(
+    fetcher: &mut RgFetcher<R>,
+    row_group_index: u32,
+    row_group_rows: u64,
+    offset_indexes: &mut HashMap<u32, OffsetIndex>,
+) -> Result<(), ArrowError> {
+    let missing_cols: Vec<u32> = fetcher
+        .plan
+        .leaf_columns()
+        .iter()
+        .copied()
+        .filter(|col| !offset_indexes.contains_key(col))
+        .collect();
+    if missing_cols.is_empty() {
+        return Ok(());
+    }
+    let mut facts = ChunkFacts::new();
+    let request = Request::new(
+        Columns::Indices(&missing_cols),
+        row_group_index..row_group_index + 1,
+    )
+    .with_page_index_locations();
+    fetcher.metadata.extract(&request, &mut facts)?;
+
+    let mut to_fetch: Vec<(u32, Range<u64>)> = Vec::new();
+    for (pos, &col_idx) in missing_cols.iter().enumerate() {
+        let slot = ChunkSlot {
+            row_group: 0,
+            column: pos as u32,
+        };
+        if let Some(oi_range) = facts
+            .page_index_locations(slot)
+            .and_then(PageIndexLocations::offset_index)
+        {
+            check_page_index_limit(oi_range.size(), &fetcher.limits)?;
+            to_fetch.push((col_idx, oi_range.offset()..oi_range.end()));
+        }
+    }
+    if to_fetch.is_empty() {
+        return Ok(());
+    }
+
+    let ranges: Vec<Range<u64>> = to_fetch.iter().map(|(_, range)| range.clone()).collect();
+    let buffers = fetch_coalesced(&mut fetcher.reader, &ranges, fetcher.coalesce).await?;
+    for ((col_idx, _), bytes) in to_fetch.into_iter().zip(buffers) {
+        let mut oi = OffsetIndex::new();
+        oi.decode(&bytes, row_group_rows, &fetcher.limits)?;
+        offset_indexes.insert(col_idx, oi);
+    }
+    Ok(())
+}
+
+async fn fetch_required_chunks_async<R: AsyncFileReader>(
+    fetcher: &mut RgFetcher<R>,
+    decoder: &RowGroupDecoder,
+    prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
+) -> Result<FetchedRowGroup, ArrowError> {
+    let mut chunks: HashMap<u32, Vec<(u64, Bytes)>> = HashMap::new();
+    let mut to_fetch_meta: Vec<(u32, u64)> = Vec::new();
+    let mut to_fetch_ranges: Vec<Range<u64>> = Vec::new();
+
+    for (col, range) in decoder.required_byte_ranges()? {
+        if let Some(existing) = prefetched_chunks.get(&col) {
+            chunks
+                .entry(col)
+                .or_insert_with(|| vec![(existing.0, existing.1.clone())]);
+        } else {
+            to_fetch_meta.push((col, range.start));
+            to_fetch_ranges.push(range);
+        }
+    }
+
+    if !to_fetch_ranges.is_empty() {
+        let buffers =
+            fetch_coalesced(&mut fetcher.reader, &to_fetch_ranges, fetcher.coalesce).await?;
+        for ((col, start), bytes) in to_fetch_meta.into_iter().zip(buffers) {
+            chunks.entry(col).or_default().push((start, bytes));
+        }
+    }
+
+    Ok(FetchedRowGroup::new(chunks))
+}

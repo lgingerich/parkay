@@ -27,10 +27,10 @@ use crate::filter::{CompiledFilter, RowFilter};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
-const DEFAULT_BATCH_SIZE: usize = 8192;
+pub(crate) const DEFAULT_BATCH_SIZE: usize = 8192;
 
 /// Initial speculative tail read when opening a Parquet footer (64 KiB).
-const SPECULATIVE_TAIL_BYTES: u64 = 64 * 1024;
+pub(crate) const SPECULATIVE_TAIL_BYTES: u64 = 64 * 1024;
 
 /// Synchronous random-access byte source for [`ParquetRecordBatchReaderBuilder`].
 ///
@@ -53,7 +53,7 @@ pub trait ChunkReader: Send + Sync {
     fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError>;
 }
 
-fn slice_range(len: usize, range: Range<u64>) -> Result<Range<usize>, ArrowError> {
+pub(crate) fn slice_range(len: usize, range: Range<u64>) -> Result<Range<usize>, ArrowError> {
     let start = usize::try_from(range.start)
         .map_err(|err| io::Error::new(io::ErrorKind::UnexpectedEof, err))?;
     let end = usize::try_from(range.end)
@@ -167,8 +167,14 @@ fn read_exact_at_platform(file: &File, buf: &mut [u8], offset: u64) -> io::Resul
 
 /// Fetched column chunks (contiguous or sparse page ranges) for a single row group,
 /// backed by [`Bytes`] slices sorted by starting file offset per column.
-struct FetchedRowGroup {
+pub(crate) struct FetchedRowGroup {
     chunks: HashMap<u32, Vec<(u64, Bytes)>>,
+}
+
+impl FetchedRowGroup {
+    pub(crate) const fn new(chunks: HashMap<u32, Vec<(u64, Bytes)>>) -> Self {
+        Self { chunks }
+    }
 }
 
 impl ChunkDataSource for FetchedRowGroup {
@@ -390,9 +396,15 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
 }
 
 /// Active row-group decoder paired with its fetched column chunk bytes.
-struct ActiveRowGroup {
-    decoder: RowGroupDecoder,
-    fetched: FetchedRowGroup,
+pub(crate) struct ActiveRowGroup {
+    pub(crate) decoder: RowGroupDecoder,
+    pub(crate) fetched: FetchedRowGroup,
+}
+
+impl ActiveRowGroup {
+    pub(crate) const fn new(decoder: RowGroupDecoder, fetched: FetchedRowGroup) -> Self {
+        Self { decoder, fetched }
+    }
 }
 
 /// Synchronous streaming Parquet reader yielding Apache Arrow [`RecordBatch`]es.
@@ -506,10 +518,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                     chunks.entry(col).or_default().push((start, bytes));
                 }
             }
-            self.active = Some(ActiveRowGroup {
-                decoder,
-                fetched: FetchedRowGroup { chunks },
-            });
+            self.active = Some(ActiveRowGroup::new(decoder, FetchedRowGroup::new(chunks)));
             return Ok(true);
         }
     }

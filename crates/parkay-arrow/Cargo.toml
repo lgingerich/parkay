@@ -14,10 +14,11 @@ exclude = [
 ]
 
 [package.metadata.docs.rs]
-features = ["snappy", "gzip", "brotli", "lz4", "zstd"]
+features = ["snappy", "gzip", "brotli", "lz4", "zstd", "async"]
 
 [features]
 default = ["snappy", "gzip", "brotli", "lz4", "zstd"]
+async = ["dep:futures-core"]
 snappy = ["parkay/snappy"]
 gzip = ["parkay/gzip"]
 brotli = ["parkay/brotli"]
@@ -33,12 +34,14 @@ arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
+futures-core = { workspace = true, optional = true }
 parkay = { version = "0.1.0", path = "../parkay", default-features = false }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
 parquet = { workspace = true, features = ["arrow"] }
+tokio = { workspace = true }
 
 [[bench]]
 name = "arrow_read"

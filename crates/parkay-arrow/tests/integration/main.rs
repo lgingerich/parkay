@@ -10,6 +10,8 @@
     reason = "mirrors clippy.toml allow-unwrap-in-tests for workspace member integration tests"
 )]
 
+#[cfg(feature = "async")]
+mod async_reader;
 mod dictionary;
 mod filter;
 mod flat;
