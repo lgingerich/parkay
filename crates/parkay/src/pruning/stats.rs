@@ -437,59 +437,19 @@ impl ColumnPruner {
         order: ValueOrder,
     ) -> Option<SortedPlan> {
         let type_length = self.type_length;
-        let check_len = |b: &'a [u8]| match type_length {
-            Some(len) if b.len() != len as usize => None,
-            _ => Some(b),
-        };
-        macro_rules! plan_le {
-            ($from_le:path, $pat:pat => $val:expr) => {
-                plan_sorted_ordered(
-                    column_index,
-                    ascending,
-                    predicate,
-                    |b| decode_le(b, $from_le),
-                    |v| match v {
-                        $pat => Some($val),
-                        _ => None,
-                    },
-                    |a, b| a.cmp(&b),
-                )
-            };
-        }
-        match order {
-            ValueOrder::Boolean => plan_sorted_ordered(
+        dispatch_value_order!(
+            'a,
+            order,
+            type_length,
+            ordered: |decode, extract, cmp| plan_sorted_ordered(
                 column_index,
                 ascending,
                 predicate,
-                |b| match b {
-                    [0] => Some(false),
-                    [1] => Some(true),
-                    _ => None,
-                },
-                |v| match v {
-                    Value::Boolean(b) => Some(b),
-                    _ => None,
-                },
-                |a, b| a.cmp(&b),
+                decode,
+                extract,
+                cmp,
             ),
-            ValueOrder::SignedInt32 => plan_le!(i32::from_le_bytes, Value::Int32(n) => n),
-            ValueOrder::UnsignedInt32 => {
-                plan_le!(u32::from_le_bytes, Value::Int32(n) => n.cast_unsigned())
-            }
-            ValueOrder::SignedInt64 => plan_le!(i64::from_le_bytes, Value::Int64(n) => n),
-            ValueOrder::UnsignedInt64 => {
-                plan_le!(u64::from_le_bytes, Value::Int64(n) => n.cast_unsigned())
-            }
-            ValueOrder::Float { ieee_total } => {
-                plan_sorted_float::<f32>(column_index, ascending, ieee_total, predicate)
-            }
-            ValueOrder::Double { ieee_total } => {
-                plan_sorted_float::<f64>(column_index, ascending, ieee_total, predicate)
-            }
-            ValueOrder::Float16 { ieee_total } => {
-                plan_sorted_float::<Float16>(column_index, ascending, ieee_total, predicate)
-            }
-            ValueOrder::UnsignedBytes => plan_sorted_ordered(
+            unsigned_bytes: |check_len| plan_sorted_ordered(
                 column_index,
                 ascending,
                 predicate,
@@ -497,26 +457,10 @@ impl ColumnPruner {
                 |v| extract_bytes(v, type_length),
                 Ord::cmp,
             ),
-            ValueOrder::SignedDecimalBytes => plan_sorted_ordered(
-                column_index,
-                ascending,
-                predicate,
-                |b| (!b.is_empty()).then_some(b).and_then(check_len),
-                |v| extract_bytes(v, type_length).filter(|b| !b.is_empty()),
-                |a, b| cmp_signed_be_decimal(a, b).unwrap_or(Ordering::Equal),
-            ),
-            ValueOrder::Int96Timestamp => plan_sorted_ordered(
-                column_index,
-                ascending,
-                predicate,
-                |b| b.try_into().ok(),
-                |v| match v {
-                    Value::Int96(b) => Some(b),
-                    _ => None,
-                },
-                |a, b| cmp_int96_timestamp(&a, &b),
-            ),
-        }
+            float: |F, ieee_total| {
+                plan_sorted_float::<F>(column_index, ascending, ieee_total, predicate)
+            },
+        )
     }
 
     fn fill_all_match_band(
@@ -736,30 +680,74 @@ impl ColumnPruner {
 
         let exact = unit.min_is_exact != Some(false) && unit.max_is_exact != Some(false);
         let type_length = self.type_length;
-        let check_len = |b: &'a [u8]| match type_length {
+        dispatch_value_order!(
+            'a,
+            order,
+            type_length,
+            ordered: |decode, extract, cmp| prune_ordered(
+                unit.min_bytes,
+                unit.max_bytes,
+                exact,
+                predicate,
+                decode,
+                extract,
+                cmp,
+            ),
+            unsigned_bytes: |check_len| {
+                if let Some(result) = prune_unsigned_bytes_pattern(unit, predicate, check_len) {
+                    result
+                } else {
+                    prune_ord(unit, exact, predicate, check_len, |v| {
+                        extract_bytes(v, type_length)
+                    })
+                }
+            },
+            float: |F, ieee_total| {
+                prune_float::<F>(unit, non_null_count, exact, ieee_total, predicate)
+            },
+        )
+    }
+}
+
+/// Dispatches a [`ValueOrder`] across its canonical byte decoder, literal extractor, and
+/// comparator, shared between linear statistics pruning and sorted `ColumnIndex` planning.
+macro_rules! dispatch_value_order {
+    (
+        $lt:lifetime,
+        $order:expr,
+        $type_length:expr,
+        ordered: |$decode:ident, $extract:ident, $cmp:ident| $ordered:expr,
+        unsigned_bytes: |$ub_check_len:ident| $unsigned_bytes:expr,
+        float: |$float_ty:ident, $ieee_total:ident| $float_arm:expr $(,)?
+    ) => {{
+        let type_length = $type_length;
+        let check_len = |b: &$lt [u8]| match type_length {
             Some(len) if b.len() != len as usize => None,
             _ => Some(b),
         };
-        macro_rules! prune_le {
+        macro_rules! on_ordered {
+            ($d:expr, $e:expr, $c:expr) => {{
+                let $decode = $d;
+                let $extract = $e;
+                let $cmp = $c;
+                $ordered
+            }};
+        }
+        macro_rules! on_le {
             ($from_le:path, $pat:pat => $val:expr) => {
-                prune_ord(
-                    unit,
-                    exact,
-                    predicate,
-                    |b| decode_le(b, $from_le),
+                on_ordered!(
+                    |b: &[u8]| decode_le(b, $from_le),
                     |v| match v {
                         $pat => Some($val),
                         _ => None,
                     },
+                    |a, b| Ord::cmp(&a, &b)
                 )
             };
         }
-        match order {
-            ValueOrder::Boolean => prune_ord(
-                unit,
-                exact,
-                predicate,
-                |b| match b {
+        match $order {
+            ValueOrder::Boolean => on_ordered!(
+                |b: &[u8]| match b {
                     [0] => Some(false),
                     [1] => Some(true),
                     _ => None,
@@ -768,57 +756,55 @@ impl ColumnPruner {
                     Value::Boolean(b) => Some(b),
                     _ => None,
                 },
+                |a, b| Ord::cmp(&a, &b)
             ),
-            ValueOrder::SignedInt32 => prune_le!(i32::from_le_bytes, Value::Int32(n) => n),
+            ValueOrder::SignedInt32 => on_le!(i32::from_le_bytes, Value::Int32(n) => n),
             ValueOrder::UnsignedInt32 => {
-                prune_le!(u32::from_le_bytes, Value::Int32(n) => n.cast_unsigned())
+                on_le!(u32::from_le_bytes, Value::Int32(n) => n.cast_unsigned())
             }
-            ValueOrder::SignedInt64 => prune_le!(i64::from_le_bytes, Value::Int64(n) => n),
+            ValueOrder::SignedInt64 => on_le!(i64::from_le_bytes, Value::Int64(n) => n),
             ValueOrder::UnsignedInt64 => {
-                prune_le!(u64::from_le_bytes, Value::Int64(n) => n.cast_unsigned())
+                on_le!(u64::from_le_bytes, Value::Int64(n) => n.cast_unsigned())
             }
-            ValueOrder::Float { ieee_total } => {
-                prune_float::<f32>(unit, non_null_count, exact, ieee_total, predicate)
+            ValueOrder::Float {
+                ieee_total: $ieee_total,
+            } => {
+                type $float_ty = f32;
+                $float_arm
             }
-            ValueOrder::Double { ieee_total } => {
-                prune_float::<f64>(unit, non_null_count, exact, ieee_total, predicate)
+            ValueOrder::Double {
+                ieee_total: $ieee_total,
+            } => {
+                type $float_ty = f64;
+                $float_arm
             }
-            ValueOrder::Float16 { ieee_total } => {
-                prune_float::<Float16>(unit, non_null_count, exact, ieee_total, predicate)
+            ValueOrder::Float16 {
+                ieee_total: $ieee_total,
+            } => {
+                type $float_ty = Float16;
+                $float_arm
             }
             ValueOrder::UnsignedBytes => {
-                if let Some(result) = prune_unsigned_bytes_pattern(unit, predicate, check_len) {
-                    result
-                } else {
-                    prune_ord(unit, exact, predicate, check_len, |v| {
-                        extract_bytes(v, type_length)
-                    })
-                }
+                let $ub_check_len = check_len;
+                $unsigned_bytes
             }
-            ValueOrder::SignedDecimalBytes => prune_ordered(
-                unit.min_bytes,
-                unit.max_bytes,
-                exact,
-                predicate,
-                |b| (!b.is_empty()).then_some(b).and_then(check_len),
+            ValueOrder::SignedDecimalBytes => on_ordered!(
+                |b: &$lt [u8]| (!b.is_empty()).then_some(b).and_then(check_len),
                 |v| extract_bytes(v, type_length).filter(|b| !b.is_empty()),
-                |a, b| cmp_signed_be_decimal(a, b).unwrap_or(Ordering::Equal),
+                |a, b| cmp_signed_be_decimal(a, b).unwrap_or(Ordering::Equal)
             ),
-            ValueOrder::Int96Timestamp => prune_ordered(
-                unit.min_bytes,
-                unit.max_bytes,
-                exact,
-                predicate,
-                |b| b.try_into().ok(),
+            ValueOrder::Int96Timestamp => on_ordered!(
+                |b: &[u8]| b.try_into().ok(),
                 |v| match v {
                     Value::Int96(b) => Some(b),
                     _ => None,
                 },
-                |a, b| cmp_int96_timestamp(&a, &b),
+                |a, b| cmp_int96_timestamp(&a, &b)
             ),
         }
-    }
+    }};
 }
+use dispatch_value_order;
 
 #[inline]
 fn decode_le<const N: usize, T>(bytes: &[u8], from_le: fn([u8; N]) -> T) -> Option<T> {
@@ -1113,7 +1099,7 @@ fn prune_ord<'a, T: Copy + Ord>(
         predicate,
         decode_bound,
         extract_value,
-        |a, b| a.cmp(&b),
+        |a, b| Ord::cmp(&a, &b),
     )
 }
 
@@ -1684,26 +1670,23 @@ fn compute_sorted_plan<'a, T: Copy>(
         let _ = decode_bounds(page_count - 1)?;
     }
 
+    // Normalize descending indexes to ascending by swapping each page's `(lo, hi)` bounds
+    // and reversing `cmp`, so all binary-search planners handle one monotonic direction.
+    let norm_bounds = |p: u32| {
+        let (lo, hi) = decode_bounds(p)?;
+        Some(if ascending { (lo, hi) } else { (hi, lo) })
+    };
+    let norm_cmp = |a: T, b: T| if ascending { cmp(a, b) } else { cmp(b, a) };
+
     let plan = match predicate {
         Predicate::Eq(v) => {
             let x = extract_non_nan(*v)?;
-            let (start, end) = if ascending {
-                let start = partition_point_checked(page_count, |p| {
-                    Some(cmp(decode_bounds(p)?.1, x) == Ordering::Less)
-                })?;
-                let end = partition_point_checked(page_count, |p| {
-                    Some(cmp(decode_bounds(p)?.0, x) != Ordering::Greater)
-                })?;
-                (start, end)
-            } else {
-                let start = partition_point_checked(page_count, |p| {
-                    Some(cmp(decode_bounds(p)?.0, x) == Ordering::Greater)
-                })?;
-                let end = partition_point_checked(page_count, |p| {
-                    Some(cmp(decode_bounds(p)?.1, x) != Ordering::Less)
-                })?;
-                (start, end)
-            };
+            let start = partition_point_checked(page_count, |p| {
+                Some(norm_cmp(norm_bounds(p)?.1, x) == Ordering::Less)
+            })?;
+            let end = partition_point_checked(page_count, |p| {
+                Some(norm_cmp(norm_bounds(p)?.0, x) != Ordering::Greater)
+            })?;
             SortedPlan {
                 excl_prefix_end: start,
                 all_start: start,
@@ -1722,12 +1705,11 @@ fn compute_sorted_plan<'a, T: Copy>(
             let x = extract_non_nan(val)?;
             plan_inequality(
                 page_count,
-                ascending,
-                is_upper,
+                is_upper == ascending,
                 inclusive,
                 x,
-                &decode_bounds,
-                &cmp,
+                &norm_bounds,
+                &norm_cmp,
             )?
         }
         Predicate::Between { low, high } => {
@@ -1736,7 +1718,8 @@ fn compute_sorted_plan<'a, T: Copy>(
             if cmp(lo, hi) == Ordering::Greater {
                 return None;
             }
-            plan_between(page_count, ascending, lo, hi, &decode_bounds, &cmp)?
+            let (norm_lo, norm_hi) = if ascending { (lo, hi) } else { (hi, lo) };
+            plan_between(page_count, norm_lo, norm_hi, &norm_bounds, &norm_cmp)?
         }
         _ => return None,
     };
@@ -1754,14 +1737,13 @@ fn compute_sorted_plan<'a, T: Copy>(
 
 fn plan_inequality<T: Copy>(
     page_count: u32,
-    ascending: bool,
     is_upper: bool,
     inclusive: bool,
     x: T,
     decode_bounds: &impl Fn(u32) -> Option<(T, T)>,
     cmp: &impl Fn(T, T) -> Ordering,
 ) -> Option<SortedPlan> {
-    if ascending && is_upper {
+    if is_upper {
         let all_end = partition_point_checked(page_count, |p| {
             let ord = cmp(decode_bounds(p)?.1, x);
             Some(if inclusive {
@@ -1783,116 +1765,52 @@ fn plan_inequality<T: Copy>(
             all_start: 0,
             all_end,
             excl_suffix_start: excl_start,
-        })
-    } else if ascending {
-        let excl_end = partition_point_checked(page_count, |p| {
-            let ord = cmp(decode_bounds(p)?.1, x);
-            Some(if inclusive {
-                ord == Ordering::Less
-            } else {
-                ord != Ordering::Greater
-            })
-        })?;
-        let all_start = partition_point_checked(page_count, |p| {
-            let ord = cmp(decode_bounds(p)?.0, x);
-            Some(if inclusive {
-                ord == Ordering::Less
-            } else {
-                ord != Ordering::Greater
-            })
-        })?;
-        Some(SortedPlan {
-            excl_prefix_end: excl_end,
-            all_start,
-            all_end: page_count,
-            excl_suffix_start: page_count,
-        })
-    } else if is_upper {
-        let excl_end = partition_point_checked(page_count, |p| {
-            let ord = cmp(decode_bounds(p)?.0, x);
-            Some(if inclusive {
-                ord == Ordering::Greater
-            } else {
-                ord != Ordering::Less
-            })
-        })?;
-        let all_start = partition_point_checked(page_count, |p| {
-            let ord = cmp(decode_bounds(p)?.1, x);
-            Some(if inclusive {
-                ord == Ordering::Greater
-            } else {
-                ord != Ordering::Less
-            })
-        })?;
-        Some(SortedPlan {
-            excl_prefix_end: excl_end,
-            all_start,
-            all_end: page_count,
-            excl_suffix_start: page_count,
         })
     } else {
-        let all_end = partition_point_checked(page_count, |p| {
-            let ord = cmp(decode_bounds(p)?.0, x);
-            Some(if inclusive {
-                ord != Ordering::Less
-            } else {
-                ord == Ordering::Greater
-            })
-        })?;
-        let excl_start = partition_point_checked(page_count, |p| {
+        let excl_end = partition_point_checked(page_count, |p| {
             let ord = cmp(decode_bounds(p)?.1, x);
             Some(if inclusive {
-                ord != Ordering::Less
+                ord == Ordering::Less
             } else {
-                ord == Ordering::Greater
+                ord != Ordering::Greater
+            })
+        })?;
+        let all_start = partition_point_checked(page_count, |p| {
+            let ord = cmp(decode_bounds(p)?.0, x);
+            Some(if inclusive {
+                ord == Ordering::Less
+            } else {
+                ord != Ordering::Greater
             })
         })?;
         Some(SortedPlan {
-            excl_prefix_end: 0,
-            all_start: 0,
-            all_end,
-            excl_suffix_start: excl_start,
+            excl_prefix_end: excl_end,
+            all_start,
+            all_end: page_count,
+            excl_suffix_start: page_count,
         })
     }
 }
 
 fn plan_between<T: Copy>(
     page_count: u32,
-    ascending: bool,
     lo: T,
     hi: T,
     decode_bounds: &impl Fn(u32) -> Option<(T, T)>,
     cmp: &impl Fn(T, T) -> Ordering,
 ) -> Option<SortedPlan> {
-    let (start, end, all_start, all_end) = if ascending {
-        let start = partition_point_checked(page_count, |p| {
-            Some(cmp(decode_bounds(p)?.1, lo) == Ordering::Less)
-        })?;
-        let end = partition_point_checked(page_count, |p| {
-            Some(cmp(decode_bounds(p)?.0, hi) != Ordering::Greater)
-        })?;
-        let all_start = partition_point_checked(page_count, |p| {
-            Some(cmp(decode_bounds(p)?.0, lo) == Ordering::Less)
-        })?;
-        let all_end = partition_point_checked(page_count, |p| {
-            Some(cmp(decode_bounds(p)?.1, hi) != Ordering::Greater)
-        })?;
-        (start, end, all_start, all_end)
-    } else {
-        let start = partition_point_checked(page_count, |p| {
-            Some(cmp(decode_bounds(p)?.0, hi) == Ordering::Greater)
-        })?;
-        let end = partition_point_checked(page_count, |p| {
-            Some(cmp(decode_bounds(p)?.1, lo) != Ordering::Less)
-        })?;
-        let all_start = partition_point_checked(page_count, |p| {
-            Some(cmp(decode_bounds(p)?.1, hi) == Ordering::Greater)
-        })?;
-        let all_end = partition_point_checked(page_count, |p| {
-            Some(cmp(decode_bounds(p)?.0, lo) != Ordering::Less)
-        })?;
-        (start, end, all_start, all_end)
-    };
+    let start = partition_point_checked(page_count, |p| {
+        Some(cmp(decode_bounds(p)?.1, lo) == Ordering::Less)
+    })?;
+    let end = partition_point_checked(page_count, |p| {
+        Some(cmp(decode_bounds(p)?.0, hi) != Ordering::Greater)
+    })?;
+    let all_start = partition_point_checked(page_count, |p| {
+        Some(cmp(decode_bounds(p)?.0, lo) == Ordering::Less)
+    })?;
+    let all_end = partition_point_checked(page_count, |p| {
+        Some(cmp(decode_bounds(p)?.1, hi) != Ordering::Greater)
+    })?;
     if all_start < all_end {
         Some(SortedPlan {
             excl_prefix_end: start,
@@ -1930,7 +1848,7 @@ mod tests {
                 Value::Int32(n) => Some(n),
                 _ => None,
             },
-            |a, b| a.cmp(&b),
+            |a, b| Ord::cmp(&a, &b),
         )
     }
 
@@ -2057,7 +1975,7 @@ mod tests {
                     Value::Boolean(b) => Some(b),
                     _ => None,
                 },
-                |a, b| a.cmp(&b),
+                |a, b| Ord::cmp(&a, &b),
             ),
             PruneResult::MayMatch
         );
@@ -2559,7 +2477,7 @@ mod tests {
                 let (order, cmp): (ValueOrder, fn(i32, i32) -> Ordering) = if unsigned {
                     (ValueOrder::UnsignedInt32, |a, b| a.cast_unsigned().cmp(&b.cast_unsigned()))
                 } else {
-                    (ValueOrder::SignedInt32, |a, b| a.cmp(&b))
+                    (ValueOrder::SignedInt32, |a, b| Ord::cmp(&a, &b))
                 };
                 let (mins, maxs) = make_sorted_pairs(mins, maxs, ascending, cmp);
                 let min_bytes: Vec<Vec<u8>> = mins.iter().map(|v| v.to_le_bytes().to_vec()).collect();
@@ -2588,7 +2506,7 @@ mod tests {
                 v1 in -60_i64..=60,
                 v2 in -60_i64..=60,
             ) {
-                let (mins, maxs) = make_sorted_pairs(mins, maxs, ascending, |a, b| a.cmp(&b));
+                let (mins, maxs) = make_sorted_pairs(mins, maxs, ascending, |a, b| Ord::cmp(&a, &b));
                 let min_bytes: Vec<Vec<u8>> = mins.iter().map(|v| v.to_le_bytes().to_vec()).collect();
                 let max_bytes: Vec<Vec<u8>> = maxs.iter().map(|v| v.to_le_bytes().to_vec()).collect();
                 let pruner = test_pruner(PhysicalType::Int64, None, flags, ValueOrder::SignedInt64);
@@ -2731,7 +2649,7 @@ mod tests {
                 v1 in any::<[u8; 4]>(),
                 v2 in any::<[u8; 4]>(),
             ) {
-                let (mins, maxs) = make_sorted_pairs(mins, maxs, ascending, |a, b| a.cmp(&b));
+                let (mins, maxs) = make_sorted_pairs(mins, maxs, ascending, |a, b| Ord::cmp(&a, &b));
                 let min_bytes: Vec<Vec<u8>> = mins.iter().map(|b| b.to_vec()).collect();
                 let max_bytes: Vec<Vec<u8>> = maxs.iter().map(|b| b.to_vec()).collect();
                 let pruner = test_pruner(
