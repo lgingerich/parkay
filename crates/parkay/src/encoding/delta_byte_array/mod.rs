@@ -12,7 +12,7 @@
 use super::delta_binary_packed::{DeltaDecoder, DeltaValueType};
 use super::{DeltaValuesError, LENGTH_BLOCK_COUNT, sum_delta_lengths};
 use crate::errors::{DeltaByteArrayError, DeltaError};
-use crate::primitives::{BitsMut, any_bit_set};
+use crate::primitives::{BitsMut, FIXED_COPY_LEN, any_bit_set, copy_bytes_slack};
 
 mod fixed;
 
@@ -158,7 +158,7 @@ impl DeltaByteArrayDecoder {
     /// `previous` holding the last. Values of a `FIXED_LEN_BYTE_ARRAY` (`fixed_width`
     /// `Some`) are held to its width, as a read holds them.
     ///
-    /// A block of values has its lengths checked ([`check_skipped_lengths`]), and only its
+    /// A block of values has its lengths checked ([`check_block_lengths`]), and only its
     /// last value is rebuilt, back to front ([`rebuild_last_value`]). Rebuilding every
     /// value front to back measured 1.9 to 4.4 times slower on `read_sparse`
     /// (`docs/perf/column-read.md`).
@@ -175,38 +175,15 @@ impl DeltaByteArrayDecoder {
         fixed_width: Option<u32>,
         count: u32,
     ) -> Result<(), DeltaValuesError> {
-        let suffixes = self.remaining_suffixes(section)?;
-        let mut suffix_position = 0_usize;
-        let mut lengths = LengthBlocks::new();
-        let mut count_left = count as usize;
-        // Bounded: every pass takes `block_count >= 1` off `count_left`.
-        while count_left > 0 {
-            let block_count = count_left.min(LENGTH_BLOCK_COUNT);
-            let pairs = self.decode_lengths(section, &mut lengths, block_count)?;
-            let skipped = check_skipped_lengths(pairs, previous.len(), fixed_width)?;
-            let suffix_size_left = (suffixes.len() - suffix_position) as u64;
-            if skipped.suffix_size > suffix_size_left {
-                return Err(DeltaByteArrayError::Truncated.into());
-            }
-            let block_suffix_size = usize::try_from(skipped.suffix_size)
-                .ok()
-                .ok_or(DeltaByteArrayError::Truncated)?;
-            let block_end = suffix_position
-                .checked_add(block_suffix_size)
-                .ok_or(DeltaByteArrayError::Truncated)?;
-            let block_suffixes = &suffixes[suffix_position..block_end];
-            rebuild_last_value(pairs, block_suffixes, previous, skipped.last_size);
-            suffix_position = block_end;
-            count_left -= block_count;
-        }
-        let suffix_consumed = u32::try_from(suffix_position)
-            .ok()
-            .ok_or(DeltaByteArrayError::Truncated)?;
-        self.suffixes_offset = self
-            .suffixes_offset
-            .checked_add(suffix_consumed)
-            .ok_or(DeltaByteArrayError::Truncated)?;
-        Ok(())
+        self.for_each_checked_block(
+            section,
+            previous,
+            fixed_width,
+            count,
+            |_done, pairs, block_suffixes, checked, previous| {
+                rebuild_last_value(pairs, block_suffixes, previous, checked.last_size);
+            },
+        )
     }
 
     /// Evaluates `matches(value)` directly over the next `count` prefix-encoded values in
@@ -232,7 +209,6 @@ impl DeltaByteArrayDecoder {
         if count == 0 {
             return Ok(());
         }
-        let suffixes = self.remaining_suffixes(section)?;
         let BitsMut {
             bytes: sel_bytes,
             bit_offset: sel_bit_offset,
@@ -241,15 +217,64 @@ impl DeltaByteArrayDecoder {
         debug_assert!(u32::try_from(sel_bit_offset).is_ok());
         let sel_bit_offset_u32 = sel_bit_offset as u32;
 
+        self.for_each_checked_block(
+            section,
+            previous,
+            fixed_width,
+            count,
+            |done, pairs, block_suffixes, checked, previous| {
+                let block_count_u32 = pairs.prefixes().len() as u32;
+                if !any_bit_set(sel_bytes, sel_bit_offset_u32 + done, block_count_u32) {
+                    rebuild_last_value(pairs, block_suffixes, previous, checked.last_size);
+                    return;
+                }
+                // Grow `previous` once per 512-row block with `FIXED_COPY_LEN` bytes of
+                // slack so short suffixes (`<= 32` bytes) copy via `copy_bytes_slack`.
+                let needed = checked.value_size_max + FIXED_COPY_LEN;
+                if previous.len() < needed {
+                    previous.resize(needed, 0);
+                }
+                let buf = previous.as_mut_slice();
+                let base_bit = sel_bit_offset + done as usize;
+                let mut local_pos = 0_usize;
+                for (idx, pair) in pairs.iter().enumerate() {
+                    let prefix_size = pair.prefix.cast_unsigned() as usize;
+                    let suffix_size = pair.suffix.cast_unsigned() as usize;
+                    let value_len = prefix_size + suffix_size;
+                    copy_bytes_slack(block_suffixes, local_pos, buf, prefix_size, suffix_size);
+                    local_pos += suffix_size;
+                    let bit = base_bit + idx;
+                    let byte_idx = bit >> 3;
+                    let mask = 1_u8 << (bit & 7);
+                    if sel_bytes[byte_idx] & mask != 0 && !matches(&buf[..value_len]) {
+                        sel_bytes[byte_idx] &= !mask;
+                    }
+                }
+                previous.truncate(checked.last_size);
+            },
+        )
+    }
+
+    /// Walks `count` values of `section` in validated 512-value blocks, invoking
+    /// `on_block` for each checked block and committing `self.suffixes_offset` at the end.
+    #[inline]
+    fn for_each_checked_block(
+        &mut self,
+        section: &[u8],
+        previous: &mut Vec<u8>,
+        fixed_width: Option<u32>,
+        count: u32,
+        mut on_block: impl FnMut(u32, LengthPairs<'_>, &[u8], BlockLengths, &mut Vec<u8>),
+    ) -> Result<(), DeltaValuesError> {
+        let suffixes = self.remaining_suffixes(section)?;
         let mut suffix_position = 0_usize;
         let mut lengths = LengthBlocks::new();
         let mut done = 0_u32;
-
         // Bounded: every pass takes `block_count >= 1` off `count - done`.
         while done < count {
-            let block_count_u32 = (count - done).min(LENGTH_BLOCK_COUNT as u32);
-            let pairs = self.decode_lengths(section, &mut lengths, block_count_u32 as usize)?;
-            let checked = check_skipped_lengths(pairs, previous.len(), fixed_width)?;
+            let block_count = (count - done).min(LENGTH_BLOCK_COUNT as u32);
+            let pairs = self.decode_lengths(section, &mut lengths, block_count as usize)?;
+            let checked = check_block_lengths(pairs, previous.len(), fixed_width)?;
             let suffix_size_left = (suffixes.len() - suffix_position) as u64;
             if checked.suffix_size > suffix_size_left {
                 return Err(DeltaByteArrayError::Truncated.into());
@@ -261,50 +286,18 @@ impl DeltaByteArrayDecoder {
                 .checked_add(block_suffix_size)
                 .ok_or(DeltaByteArrayError::Truncated)?;
             let block_suffixes = &suffixes[suffix_position..block_end];
-
-            if !any_bit_set(sel_bytes, sel_bit_offset_u32 + done, block_count_u32) {
-                rebuild_last_value(pairs, block_suffixes, previous, checked.last_size);
-                suffix_position = block_end;
-                done += block_count_u32;
-                continue;
-            }
-
-            // Grow `previous` once per 512-row block with 16 bytes of slack so short
-            // suffixes (`<= 16` bytes) copy in one 16-byte register load/store instead of
-            // calling libc `memmove` per row.
-            let needed = checked.value_size_max + 16;
-            if previous.len() < needed {
-                previous.resize(needed, 0);
-            }
-            let buf = previous.as_mut_slice();
-            let base_bit = sel_bit_offset + done as usize;
-            let mut local_pos = 0_usize;
-            for (idx, pair) in pairs.iter().enumerate() {
-                let prefix_size = pair.prefix.cast_unsigned() as usize;
-                let suffix_size = pair.suffix.cast_unsigned() as usize;
-                let value_len = prefix_size + suffix_size;
-                let suffix_end = local_pos + suffix_size;
-                if suffix_size <= 16 && local_pos + 16 <= block_suffixes.len() {
-                    buf[prefix_size..prefix_size + 16]
-                        .copy_from_slice(&block_suffixes[local_pos..local_pos + 16]);
-                } else {
-                    buf[prefix_size..value_len]
-                        .copy_from_slice(&block_suffixes[local_pos..suffix_end]);
-                }
-                local_pos = suffix_end;
-                let bit = base_bit + idx;
-                let byte_idx = bit >> 3;
-                let mask = 1_u8 << (bit & 7);
-                if sel_bytes[byte_idx] & mask != 0 && !matches(&buf[..value_len]) {
-                    sel_bytes[byte_idx] &= !mask;
-                }
-            }
-            previous.truncate(checked.last_size);
+            on_block(done, pairs, block_suffixes, checked, previous);
             suffix_position = block_end;
-            done += block_count_u32;
+            done += block_count;
         }
+        self.commit_suffixes(suffix_position)?;
+        Ok(())
+    }
 
-        let suffix_consumed = u32::try_from(suffix_position)
+    /// Advances `self.suffixes_offset` by `consumed` bytes with overflow checking.
+    #[inline]
+    fn commit_suffixes(&mut self, consumed: usize) -> Result<(), DeltaByteArrayError> {
+        let suffix_consumed = u32::try_from(consumed)
             .ok()
             .ok_or(DeltaByteArrayError::Truncated)?;
         self.suffixes_offset = self
@@ -448,8 +441,8 @@ pub(crate) fn prefix_too_long(prefix_size: usize, previous_size: usize) -> Delta
     }
 }
 
-/// What a block of skipped values' lengths add up to.
-struct SkippedLengths {
+/// What a block of checked values' lengths add up to.
+struct BlockLengths {
     /// Bytes of the block's last value.
     last_size: usize,
     /// Maximum byte length of any value in the block.
@@ -458,23 +451,23 @@ struct SkippedLengths {
     suffix_size: u64,
 }
 
-/// Checks the lengths of a block of skipped values, the first after a value of
-/// `previous_size` bytes, as a read checks them, but for whether the suffixes are there.
+/// Checks the lengths of a block of values, the first after a value of `previous_size`
+/// bytes, as a read checks them, but for whether the suffixes are there.
 ///
 /// Values of a `FIXED_LEN_BYTE_ARRAY` (`fixed_width` `Some`) are checked a block at a
 /// time: when every one is the width, no prefix is longer than the value before it but
 /// perhaps the first's, before which may be none. Any other block, or one that fails
 /// that check, is checked a value at a time, to find which is malformed.
-fn check_skipped_lengths(
+fn check_block_lengths(
     pairs: LengthPairs<'_>,
     previous_size: usize,
     fixed_width: Option<u32>,
-) -> Result<SkippedLengths, DeltaByteArrayError> {
+) -> Result<BlockLengths, DeltaByteArrayError> {
     if let Some(width) = fixed_width {
         check_pair(pairs.get(0), previous_size)?;
         let width = width as usize;
         if let Some(suffix_size) = fixed::fixed_suffix_size(pairs, width) {
-            return Ok(SkippedLengths {
+            return Ok(BlockLengths {
                 last_size: width,
                 value_size_max: width,
                 suffix_size,
@@ -493,7 +486,7 @@ fn check_skipped_lengths(
         }
         suffix_size += value_suffix_size as u64;
     }
-    Ok(SkippedLengths {
+    Ok(BlockLengths {
         last_size: size,
         value_size_max: max_size,
         suffix_size,
@@ -501,8 +494,8 @@ fn check_skipped_lengths(
 }
 
 /// Rebuilds in `previous`, which holds the value before a block of values whose lengths
-/// [`check_skipped_lengths`] passed, the block's last value, `size` bytes, from
-/// `suffixes`, the block's suffixes back to back.
+/// [`check_block_lengths`] passed, the block's last value, `size` bytes, from `suffixes`,
+/// the block's suffixes back to back.
 ///
 /// Back to front: the last value's bytes from its prefix on are its suffix's; those
 /// before, the value before it's, as far back as a shorter prefix; and so on, down to
