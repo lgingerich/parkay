@@ -1088,6 +1088,112 @@ trait AlpFloat<const W: usize>: Copy + PartialOrd {
     fn unpack_group_padded(src: &[u8], bit_width: u8) -> [Self::Int; GROUP_VALUE_COUNT];
 }
 
+/// Evaluates `low <= delta <= high` (optionally inverted) across a delta slice into an
+/// LSB-first bitmask byte slice.
+#[inline]
+fn eval_delta_range_impl<I: Copy + Ord>(
+    deltas: &[I],
+    lo: I,
+    span: I,
+    wrapping_sub: impl Fn(I, I) -> I,
+    invert: bool,
+    out: &mut [u8],
+) {
+    let flip = if invert { 0xFF_u8 } else { 0_u8 };
+    let (octets, tail) = deltas.as_chunks::<8>();
+    for (dst, o) in out.iter_mut().zip(octets) {
+        let b = u8::from(wrapping_sub(o[0], lo) <= span)
+            | (u8::from(wrapping_sub(o[1], lo) <= span) << 1)
+            | (u8::from(wrapping_sub(o[2], lo) <= span) << 2)
+            | (u8::from(wrapping_sub(o[3], lo) <= span) << 3)
+            | (u8::from(wrapping_sub(o[4], lo) <= span) << 4)
+            | (u8::from(wrapping_sub(o[5], lo) <= span) << 5)
+            | (u8::from(wrapping_sub(o[6], lo) <= span) << 6)
+            | (u8::from(wrapping_sub(o[7], lo) <= span) << 7);
+        *dst = b ^ flip;
+    }
+    if !tail.is_empty() {
+        let mut b = 0_u8;
+        for (bit, &d) in tail.iter().enumerate() {
+            let matched = (wrapping_sub(d, lo) <= span) ^ invert;
+            b |= u8::from(matched) << bit;
+        }
+        out[octets.len()] = b;
+    }
+}
+
+/// Shared scalar decode and byte-conversion methods for `AlpFloat` (`f32` and `f64`).
+macro_rules! impl_alp_float_scalar_methods {
+    ($int:ty, $width:literal) => {
+        #[inline]
+        fn decode_value(delta: u64, active: ActiveVector) -> Self {
+            let for_bits = Self::for_bits_from_u64(active.frame_of_reference);
+            let encoded = Self::for_bits_from_u64(delta)
+                .wrapping_add(for_bits)
+                .cast_signed();
+            let scale1 = Self::scale1(active.exponent);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "ALP normative decode converts signed integer to IEEE-754 float"
+            )]
+            if active.factor == 0 {
+                (encoded as Self) * scale1
+            } else {
+                ((encoded as Self) * Self::scale0(active.factor)) * scale1
+            }
+        }
+
+        #[inline]
+        fn from_le_bytes(bytes: [u8; $width]) -> Self {
+            Self::from_le_bytes(bytes)
+        }
+
+        #[inline]
+        fn is_nan(self) -> bool {
+            Self::is_nan(self)
+        }
+
+        #[inline]
+        fn eval_delta_range(deltas: &[$int], low: u64, high: u64, invert: bool, out: &mut [u8]) {
+            eval_delta_range_impl(
+                deltas,
+                Self::for_bits_from_u64(low),
+                Self::for_bits_from_u64(high - low),
+                <$int>::wrapping_sub,
+                invert,
+                out,
+            );
+        }
+
+        #[inline]
+        fn decode_scalar(delta: $int, for_bits: $int, scale0: Self, scale1: Self) -> [u8; $width] {
+            let encoded = delta.wrapping_add(for_bits).cast_signed();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "ALP normative decode converts signed integer to IEEE-754 float"
+            )]
+            let value = ((encoded as Self) * scale0) * scale1;
+            value.to_le_bytes()
+        }
+
+        #[inline]
+        fn decode_scalar_no_factor(delta: $int, for_bits: $int, scale1: Self) -> [u8; $width] {
+            let encoded = delta.wrapping_add(for_bits).cast_signed();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "ALP normative decode converts signed integer to IEEE-754 float"
+            )]
+            let value = (encoded as Self) * scale1;
+            value.to_le_bytes()
+        }
+
+        #[inline]
+        fn unpack_group_padded(src: &[u8], bit_width: u8) -> [$int; GROUP_VALUE_COUNT] {
+            unpack_group_padded(src, bit_width)
+        }
+    };
+}
+
 impl AlpFloat<4> for f32 {
     type Int = u32;
 
@@ -1123,32 +1229,6 @@ impl AlpFloat<4> for f32 {
     }
 
     #[inline]
-    fn decode_value(delta: u64, active: ActiveVector) -> Self {
-        let for_bits = Self::for_bits_from_u64(active.frame_of_reference);
-        let encoded = (delta as u32).wrapping_add(for_bits).cast_signed();
-        let scale1 = Self::scale1(active.exponent);
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "ALP normative decode converts i32 to f32"
-        )]
-        if active.factor == 0 {
-            (encoded as Self) * scale1
-        } else {
-            ((encoded as Self) * Self::scale0(active.factor)) * scale1
-        }
-    }
-
-    #[inline]
-    fn from_le_bytes(bytes: [u8; 4]) -> Self {
-        Self::from_le_bytes(bytes)
-    }
-
-    #[inline]
-    fn is_nan(self) -> bool {
-        Self::is_nan(self)
-    }
-
-    #[inline]
     fn approx_delta(target: Self, active: ActiveVector, max_delta: u64) -> Option<u64> {
         if !target.is_finite() {
             return None;
@@ -1166,63 +1246,11 @@ impl AlpFloat<4> for f32 {
     }
 
     #[inline]
-    fn eval_delta_range(deltas: &[u32], low: u64, high: u64, invert: bool, out: &mut [u8]) {
-        let lo = low as u32;
-        let span = (high - low) as u32;
-        let flip = if invert { 0xFF_u8 } else { 0_u8 };
-        let (octets, tail) = deltas.as_chunks::<8>();
-        for (dst, o) in out.iter_mut().zip(octets) {
-            let b = u8::from(o[0].wrapping_sub(lo) <= span)
-                | (u8::from(o[1].wrapping_sub(lo) <= span) << 1)
-                | (u8::from(o[2].wrapping_sub(lo) <= span) << 2)
-                | (u8::from(o[3].wrapping_sub(lo) <= span) << 3)
-                | (u8::from(o[4].wrapping_sub(lo) <= span) << 4)
-                | (u8::from(o[5].wrapping_sub(lo) <= span) << 5)
-                | (u8::from(o[6].wrapping_sub(lo) <= span) << 6)
-                | (u8::from(o[7].wrapping_sub(lo) <= span) << 7);
-            *dst = b ^ flip;
-        }
-        if !tail.is_empty() {
-            let mut b = 0_u8;
-            for (bit, &d) in tail.iter().enumerate() {
-                let matched = (d.wrapping_sub(lo) <= span) ^ invert;
-                b |= u8::from(matched) << bit;
-            }
-            out[octets.len()] = b;
-        }
-    }
-
-    #[inline]
-    fn decode_scalar(delta: u32, for_bits: u32, scale0: Self, scale1: Self) -> [u8; 4] {
-        let encoded = delta.wrapping_add(for_bits).cast_signed();
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "ALP normative decode converts i32 to f32"
-        )]
-        let value = ((encoded as Self) * scale0) * scale1;
-        value.to_le_bytes()
-    }
-
-    #[inline]
-    fn decode_scalar_no_factor(delta: u32, for_bits: u32, scale1: Self) -> [u8; 4] {
-        let encoded = delta.wrapping_add(for_bits).cast_signed();
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "ALP normative decode converts i32 to f32"
-        )]
-        let value = (encoded as Self) * scale1;
-        value.to_le_bytes()
-    }
-
-    #[inline]
     fn unpack_groups(src: &[u8], dst: &mut [u32], bit_width: u8) {
         unpack_groups_u32(src, dst, bit_width);
     }
 
-    #[inline]
-    fn unpack_group_padded(src: &[u8], bit_width: u8) -> [u32; GROUP_VALUE_COUNT] {
-        unpack_group_padded(src, bit_width)
-    }
+    impl_alp_float_scalar_methods!(u32, 4);
 }
 
 impl AlpFloat<8> for f64 {
@@ -1259,32 +1287,6 @@ impl AlpFloat<8> for f64 {
     }
 
     #[inline]
-    fn decode_value(delta: u64, active: ActiveVector) -> Self {
-        let for_bits = Self::for_bits_from_u64(active.frame_of_reference);
-        let encoded = delta.wrapping_add(for_bits).cast_signed();
-        let scale1 = Self::scale1(active.exponent);
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "ALP normative decode converts i64 to f64"
-        )]
-        if active.factor == 0 {
-            (encoded as Self) * scale1
-        } else {
-            ((encoded as Self) * Self::scale0(active.factor)) * scale1
-        }
-    }
-
-    #[inline]
-    fn from_le_bytes(bytes: [u8; 8]) -> Self {
-        Self::from_le_bytes(bytes)
-    }
-
-    #[inline]
-    fn is_nan(self) -> bool {
-        Self::is_nan(self)
-    }
-
-    #[inline]
     fn approx_delta(target: Self, active: ActiveVector, max_delta: u64) -> Option<u64> {
         if !target.is_finite() {
             return None;
@@ -1306,62 +1308,11 @@ impl AlpFloat<8> for f64 {
     }
 
     #[inline]
-    fn eval_delta_range(deltas: &[u64], low: u64, high: u64, invert: bool, out: &mut [u8]) {
-        let span = high - low;
-        let flip = if invert { 0xFF_u8 } else { 0_u8 };
-        let (octets, tail) = deltas.as_chunks::<8>();
-        for (dst, o) in out.iter_mut().zip(octets) {
-            let b = u8::from(o[0].wrapping_sub(low) <= span)
-                | (u8::from(o[1].wrapping_sub(low) <= span) << 1)
-                | (u8::from(o[2].wrapping_sub(low) <= span) << 2)
-                | (u8::from(o[3].wrapping_sub(low) <= span) << 3)
-                | (u8::from(o[4].wrapping_sub(low) <= span) << 4)
-                | (u8::from(o[5].wrapping_sub(low) <= span) << 5)
-                | (u8::from(o[6].wrapping_sub(low) <= span) << 6)
-                | (u8::from(o[7].wrapping_sub(low) <= span) << 7);
-            *dst = b ^ flip;
-        }
-        if !tail.is_empty() {
-            let mut b = 0_u8;
-            for (bit, &d) in tail.iter().enumerate() {
-                let matched = (d.wrapping_sub(low) <= span) ^ invert;
-                b |= u8::from(matched) << bit;
-            }
-            out[octets.len()] = b;
-        }
-    }
-
-    #[inline]
-    fn decode_scalar(delta: u64, for_bits: u64, scale0: Self, scale1: Self) -> [u8; 8] {
-        let encoded = delta.wrapping_add(for_bits).cast_signed();
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "ALP normative decode converts i64 to f64"
-        )]
-        let value = ((encoded as Self) * scale0) * scale1;
-        value.to_le_bytes()
-    }
-
-    #[inline]
-    fn decode_scalar_no_factor(delta: u64, for_bits: u64, scale1: Self) -> [u8; 8] {
-        let encoded = delta.wrapping_add(for_bits).cast_signed();
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "ALP normative decode converts i64 to f64"
-        )]
-        let value = (encoded as Self) * scale1;
-        value.to_le_bytes()
-    }
-
-    #[inline]
     fn unpack_groups(src: &[u8], dst: &mut [u64], bit_width: u8) {
         unpack_groups_u64(src, dst, bit_width);
     }
 
-    #[inline]
-    fn unpack_group_padded(src: &[u8], bit_width: u8) -> [u64; GROUP_VALUE_COUNT] {
-        unpack_group_padded(src, bit_width)
-    }
+    impl_alp_float_scalar_methods!(u64, 8);
 }
 
 /// Resolves `op` over a vector's non-exception deltas `0..=max_delta` into a

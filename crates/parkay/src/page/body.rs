@@ -125,7 +125,7 @@ pub(crate) fn decompress_section(
 }
 
 /// Ensures `scratch` is at least `size` bytes long and returns `&mut scratch[..size]`.
-pub(crate) fn ensure_scratch(scratch: &mut Vec<u8>, size: usize) -> &mut [u8] {
+fn ensure_scratch(scratch: &mut Vec<u8>, size: usize) -> &mut [u8] {
     if scratch.len() < size {
         scratch.resize(size, 0);
     }

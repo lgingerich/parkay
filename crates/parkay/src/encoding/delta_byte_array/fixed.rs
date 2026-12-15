@@ -88,13 +88,7 @@ impl DeltaByteArrayDecoder {
         }
         previous.clear();
         previous.extend_from_slice(&dst[dst.len() - width_usize..]);
-        let suffix_consumed = u32::try_from(rebuild.suffix_position)
-            .ok()
-            .ok_or(DeltaByteArrayError::Truncated)?;
-        self.suffixes_offset = self
-            .suffixes_offset
-            .checked_add(suffix_consumed)
-            .ok_or(DeltaByteArrayError::Truncated)?;
+        self.commit_suffixes(rebuild.suffix_position)?;
         Ok(())
     }
 }

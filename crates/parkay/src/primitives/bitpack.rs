@@ -328,16 +328,15 @@ fn unpack_group_w64<const W: usize>(input: &[u8; W]) -> [u64; 8] {
     std::array::from_fn(|i| extract_lane::<W, 8>(&words, i))
 }
 
-/// Packs `values` LSB-first at `bit_width` (`0..=32`) bits per value into
-/// `ceil(values.len() * bit_width / 8)` bytes.
 #[cfg(test)]
-pub(crate) fn pack_lsb_u32(values: &[u32], bit_width: u8) -> Vec<u8> {
+fn pack_lsb<T: Copy + Into<u64>>(values: &[T], bit_width: u8) -> Vec<u8> {
     let width = usize::from(bit_width);
     let mut out = vec![0_u8; (values.len() * width).div_ceil(8)];
     let mut bit_pos = 0_usize;
     for &value in values {
+        let bits: u64 = value.into();
         for bit in 0..width {
-            if (value >> bit) & 1 != 0 {
+            if (bits >> bit) & 1 != 0 {
                 out[bit_pos >> 3] |= 1_u8 << (bit_pos & 7);
             }
             bit_pos += 1;
@@ -346,22 +345,18 @@ pub(crate) fn pack_lsb_u32(values: &[u32], bit_width: u8) -> Vec<u8> {
     out
 }
 
+/// Packs `values` LSB-first at `bit_width` (`0..=32`) bits per value into
+/// `ceil(values.len() * bit_width / 8)` bytes.
+#[cfg(test)]
+pub(crate) fn pack_lsb_u32(values: &[u32], bit_width: u8) -> Vec<u8> {
+    pack_lsb(values, bit_width)
+}
+
 /// Packs `values` LSB-first at `bit_width` (`0..=64`) bits per value into
 /// `ceil(values.len() * bit_width / 8)` bytes.
 #[cfg(test)]
 pub(crate) fn pack_lsb_u64(values: &[u64], bit_width: u8) -> Vec<u8> {
-    let width = usize::from(bit_width);
-    let mut out = vec![0_u8; (values.len() * width).div_ceil(8)];
-    let mut bit_pos = 0_usize;
-    for &value in values {
-        for bit in 0..width {
-            if (value >> bit) & 1 != 0 {
-                out[bit_pos >> 3] |= 1_u8 << (bit_pos & 7);
-            }
-            bit_pos += 1;
-        }
-    }
-    out
+    pack_lsb(values, bit_width)
 }
 
 #[cfg(test)]

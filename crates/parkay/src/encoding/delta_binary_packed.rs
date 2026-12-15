@@ -342,7 +342,7 @@ impl DeltaDecoder {
         debug_assert_eq!(self.value_type, DeltaValueType::Int32);
         let (values, _) = dst.as_chunks_mut::<1>();
         let count = values.len();
-        self.drive_typed::<u32, _>(input, count, &mut WriteNarrowValues::<1> { dst: values })
+        self.drive_typed::<u32, _>(input, count, &mut WriteValues { dst: values })
     }
 
     /// Decodes the next `INT32` values of `input` directly into 2-byte (`INT_16`/`UINT_16`)
@@ -364,7 +364,7 @@ impl DeltaDecoder {
         let (values, rest) = dst.as_chunks_mut::<2>();
         assert_eq!(rest.len(), 0);
         let count = values.len();
-        self.drive_typed::<u32, _>(input, count, &mut WriteNarrowValues::<2> { dst: values })
+        self.drive_typed::<u32, _>(input, count, &mut WriteValues { dst: values })
     }
 
     /// Passes over the next `count` values of `input`, summing their deltas to keep the
@@ -606,25 +606,60 @@ trait DeltaSink<T: DeltaInt> {
     fn finish(&mut self) {}
 }
 
-/// Writes the values the deltas add up to into `dst`, front to back.
-struct WriteValues<'a, T: DeltaInt> {
-    dst: &'a mut [T::Bytes],
+/// Encodes a decoded `DeltaInt` into an output little-endian slot (`[u8; W]`).
+trait DeltaSlot<T: DeltaInt>: Copy {
+    fn encode(value: T) -> Self;
 }
 
-impl<T: DeltaInt> WriteValues<'_, T> {
+impl DeltaSlot<u32> for [u8; 4] {
+    #[inline]
+    fn encode(value: u32) -> Self {
+        value.to_le_bytes()
+    }
+}
+
+impl DeltaSlot<u64> for [u8; 8] {
+    #[inline]
+    fn encode(value: u64) -> Self {
+        value.to_le_bytes()
+    }
+}
+
+impl DeltaSlot<u32> for [u8; 1] {
+    #[inline]
+    fn encode(value: u32) -> Self {
+        [value.to_le_bytes()[0]]
+    }
+}
+
+impl DeltaSlot<u32> for [u8; 2] {
+    #[inline]
+    fn encode(value: u32) -> Self {
+        let le = value.to_le_bytes();
+        [le[0], le[1]]
+    }
+}
+
+/// Writes the values the deltas add up to into `dst`, front to back (both full-width
+/// 4/8-byte slots and narrowed 1/2-byte `INT_8`/`INT_16` slots).
+struct WriteValues<'a, S> {
+    dst: &'a mut [S],
+}
+
+impl<S> WriteValues<'_, S> {
     /// The next `count` values of `dst`, which are taken off it.
     #[inline]
-    fn next(&mut self, count: usize) -> &mut [T::Bytes] {
+    fn next(&mut self, count: usize) -> &mut [S] {
         let (head, tail) = std::mem::take(&mut self.dst).split_at_mut(count);
         self.dst = tail;
         head
     }
 }
 
-impl<T: DeltaInt> DeltaSink<T> for WriteValues<'_, T> {
+impl<T: DeltaInt, S: DeltaSlot<T>> DeltaSink<T> for WriteValues<'_, S> {
     #[inline]
     fn first_value(&mut self, value: T) {
-        self.next(1)[0] = value.to_le();
+        self.next(1)[0] = S::encode(value);
     }
 
     #[inline]
@@ -640,7 +675,7 @@ impl<T: DeltaInt> DeltaSink<T> for WriteValues<'_, T> {
         }
         for (delta, value) in deltas_rest.iter().zip(values_rest) {
             last = last.wrapping_add(min_delta.wrapping_add(*delta));
-            *value = last.to_le();
+            *value = S::encode(last);
         }
         last
     }
@@ -665,95 +700,14 @@ impl<T: DeltaInt> DeltaSink<T> for WriteValues<'_, T> {
 
     #[inline]
     fn constant(&mut self, count: usize, min_delta: T, last: T) -> T {
-        let mut last = last;
-        for value in self.next(count) {
-            last = last.wrapping_add(min_delta);
-            *value = last.to_le();
-        }
-        last
-    }
-}
-
-/// Writes narrowed 1-byte (`INT_8`/`UINT_8`) or 2-byte (`INT_16`/`UINT_16`) little-endian
-/// values from an `INT32` `DELTA_BINARY_PACKED` stream directly into `dst`.
-struct WriteNarrowValues<'a, const W: usize> {
-    dst: &'a mut [[u8; W]],
-}
-
-impl<const W: usize> WriteNarrowValues<'_, W> {
-    #[inline]
-    fn next(&mut self, count: usize) -> &mut [[u8; W]] {
-        let (head, tail) = std::mem::take(&mut self.dst).split_at_mut(count);
-        self.dst = tail;
-        head
-    }
-}
-
-#[inline]
-fn narrow_u32_le<const W: usize>(value: u32) -> [u8; W] {
-    const { assert!(W == 1 || W == 2) };
-    let le = value.to_le_bytes();
-    std::array::from_fn(|i| le[i])
-}
-
-impl<const W: usize> DeltaSink<u32> for WriteNarrowValues<'_, W> {
-    #[inline]
-    fn first_value(&mut self, value: u32) {
-        self.next(1)[0] = narrow_u32_le::<W>(value);
-    }
-
-    #[inline]
-    fn deltas(&mut self, deltas: &[u32], min_delta: u32, last: u32) -> u32 {
-        let dst = self.next(deltas.len());
-        let (groups, deltas_rest) = deltas.as_chunks::<GROUP_VALUE_COUNT>();
-        let (value_groups, values_rest) = dst.as_chunks_mut::<GROUP_VALUE_COUNT>();
-        let mut last = last;
-        for (&group, values) in groups.iter().zip(value_groups) {
-            let partials = delta_group_partials(group, min_delta);
-            for (value, partial) in values.iter_mut().zip(partials) {
-                *value = narrow_u32_le::<W>(last.wrapping_add(partial));
-            }
-            last = last.wrapping_add(partials[7]);
-        }
-        for (delta, value) in deltas_rest.iter().zip(values_rest) {
-            last = last.wrapping_add(min_delta.wrapping_add(*delta));
-            *value = narrow_u32_le::<W>(last);
-        }
-        last
-    }
-
-    #[inline]
-    fn full_width_groups(
-        &mut self,
-        groups: &[[[u8; 4]; GROUP_VALUE_COUNT]],
-        min_delta: u32,
-        last: u32,
-    ) -> u32 {
-        let dst = self.next(groups.len() * GROUP_VALUE_COUNT);
-        let (value_groups, values_rest) = dst.as_chunks_mut::<GROUP_VALUE_COUNT>();
-        debug_assert_eq!(values_rest.len(), 0);
-        let mut last = last;
-        for (raw_group, values) in groups.iter().zip(value_groups) {
-            let group = raw_group.map(u32::from_le_bytes);
-            let partials = delta_group_partials(group, min_delta);
-            for (value, partial) in values.iter_mut().zip(partials) {
-                *value = narrow_u32_le::<W>(last.wrapping_add(partial));
-            }
-            last = last.wrapping_add(partials[7]);
-        }
-        last
-    }
-
-    #[inline]
-    fn constant(&mut self, count: usize, min_delta: u32, last: u32) -> u32 {
-        if min_delta == 0 {
-            self.next(count).fill(narrow_u32_le::<W>(last));
+        if min_delta == T::default() {
+            self.next(count).fill(S::encode(last));
             return last;
         }
         let mut last = last;
         for value in self.next(count) {
             last = last.wrapping_add(min_delta);
-            *value = narrow_u32_le::<W>(last);
+            *value = S::encode(last);
         }
         last
     }
@@ -1219,15 +1173,15 @@ fn delta_group_partials<T: DeltaInt>(
 /// Writes one 8-value group of `DELTA_BINARY_PACKED` values using an explicit depth-3
 /// tree prefix sum so the loop-carried dependency is one add per group rather than eight.
 #[inline]
-fn write_delta_group<T: DeltaInt>(
+fn write_delta_group<T: DeltaInt, S: DeltaSlot<T>>(
     group: [T; GROUP_VALUE_COUNT],
     min_delta: T,
     last: T,
-    values: &mut [T::Bytes; GROUP_VALUE_COUNT],
+    values: &mut [S; GROUP_VALUE_COUNT],
 ) -> T {
     let partials = delta_group_partials(group, min_delta);
     for (value, partial) in values.iter_mut().zip(partials) {
-        *value = last.wrapping_add(partial).to_le();
+        *value = S::encode(last.wrapping_add(partial));
     }
     last.wrapping_add(partials[7])
 }
@@ -1341,7 +1295,7 @@ fn miniblock_value_count(block_size: u32, miniblock_count: u32) -> Result<u32, D
 
 /// An unsigned integer the stream's values are summed in, wrapping as the signed values
 /// of the same width do: `u32` for `INT32`, `u64` for `INT64`.
-trait DeltaInt: Copy + Default {
+trait DeltaInt: Copy + Default + Eq {
     /// A value's little-endian bytes.
     type Bytes: Copy;
     /// The widest bit width a miniblock of these values may have.
@@ -1357,7 +1311,6 @@ trait DeltaInt: Copy + Default {
     fn wrapping_add(self, other: Self) -> Self;
     /// The value times `count`, wrapping.
     fn wrapping_mul_count(self, count: usize) -> Self;
-    fn to_le(self) -> Self::Bytes;
     fn from_le(bytes: Self::Bytes) -> Self;
     /// Reinterprets a slice of whole 8-value full-width groups as little-endian raw bytes.
     fn as_byte_groups(src: &[u8]) -> &[[Self::Bytes; GROUP_VALUE_COUNT]];
@@ -1400,10 +1353,6 @@ impl DeltaInt for u32 {
     fn wrapping_mul_count(self, count: usize) -> Self {
         // Only the count's low 32 bits matter to a product that wraps at 32.
         self.wrapping_mul(Self::from_bits(count as u64))
-    }
-
-    fn to_le(self) -> Self::Bytes {
-        self.to_le_bytes()
     }
 
     fn from_le(bytes: Self::Bytes) -> Self {
@@ -1453,10 +1402,6 @@ impl DeltaInt for u64 {
 
     fn wrapping_mul_count(self, count: usize) -> Self {
         self.wrapping_mul(count as Self)
-    }
-
-    fn to_le(self) -> Self::Bytes {
-        self.to_le_bytes()
     }
 
     fn from_le(bytes: Self::Bytes) -> Self {
