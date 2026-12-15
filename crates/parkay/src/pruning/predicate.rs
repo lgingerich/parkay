@@ -182,6 +182,43 @@ pub enum Predicate<'a> {
     IsNull,
     /// Column value is not null (`col IS NOT NULL`).
     IsNotNull,
+    /// Byte/string column starts with `prefix` (`LIKE 'prefix%'` / `ILIKE 'prefix%'`).
+    StartsWith {
+        /// Prefix bytes to match.
+        prefix: &'a [u8],
+        /// When `true`, compares ASCII letters (`A-Z` / `a-z`) case-insensitively.
+        ignore_ascii_case: bool,
+    },
+    /// Byte/string column ends with `suffix` (`LIKE '%suffix'` / `ILIKE '%suffix'`).
+    EndsWith {
+        /// Suffix bytes to match.
+        suffix: &'a [u8],
+        /// When `true`, compares ASCII letters (`A-Z` / `a-z`) case-insensitively.
+        ignore_ascii_case: bool,
+    },
+    /// Byte/string column contains `needle` (`LIKE '%needle%'` / `ILIKE '%needle%'`).
+    Contains {
+        /// Substring bytes to match.
+        needle: &'a [u8],
+        /// When `true`, compares ASCII letters (`A-Z` / `a-z`) case-insensitively.
+        ignore_ascii_case: bool,
+    },
+    /// Byte/string column matches a SQL `LIKE` / `ILIKE` pattern (`%` matches 0+ bytes,
+    /// `_` matches 1 UTF-8 character or 1 invalid byte, `\` escapes the next byte).
+    Like {
+        /// SQL `LIKE` pattern bytes.
+        pattern: &'a [u8],
+        /// When `true`, compares ASCII letters (`A-Z` / `a-z`) case-insensitively.
+        ignore_ascii_case: bool,
+    },
+    /// Byte/string column equals the literal under ASCII case-insensitive comparison.
+    EqIgnoreAsciiCase(&'a [u8]),
+    /// Byte/string column does not equal the literal under ASCII case-insensitive
+    /// comparison.
+    NotEqIgnoreAsciiCase(&'a [u8]),
+    /// Byte/string column equals at least one literal in the slice under ASCII
+    /// case-insensitive comparison.
+    InIgnoreAsciiCase(&'a [&'a [u8]]),
 }
 
 /// Three-valued outcome of pruning a row group or data page against a [`Predicate`].

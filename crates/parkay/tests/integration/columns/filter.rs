@@ -2348,3 +2348,206 @@ fn filter_large_in_sets_decimal_and_bytes_match_oracle() {
         });
     }
 }
+
+fn string_pattern_fixture() -> Vec<Option<ByteArray>> {
+    let raw_rows: &[Option<&str>] = &[
+        Some("https://shop.example.com/checkout/cart"),
+        Some("HTTPS://SHOP.EXAMPLE.COM/CHECKOUT/PAY"),
+        Some("https://shop.example.com/products/4410"),
+        Some("caf\u{00e9}_100%"),
+        Some("caf\u{00e9}_200_ok"),
+        None,
+        Some(""),
+        Some("alpha"),
+        Some("ALPHA"),
+        Some("beta"),
+    ];
+    let mut expanded = Vec::with_capacity(raw_rows.len() * 40);
+    for _ in 0..40 {
+        for &r in raw_rows {
+            expanded.push(r.map(ByteArray::from));
+        }
+    }
+    expanded
+}
+
+fn check_string_pattern_cases(
+    expanded: &[Option<ByteArray>],
+    cases: &[(&str, Predicate<'_>, fn(&str) -> bool)],
+) {
+    let row_count = expanded.len();
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    ] {
+        let file = write_file("optional binary a (UTF8)", &[expanded.to_vec()], props);
+        let chunk = first_chunk(&file);
+        let mut reader = ColumnReader::new();
+        let mut codecs = Codecs::new();
+
+        for &(label, pred, oracle) in cases {
+            let mut mask = vec![0xFF_u8; row_count.div_ceil(8)];
+            let mut sel = RowSelectionMut::new(&mut mask, row_count as u32).unwrap();
+            reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+            let prog = reader
+                .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel)
+                .unwrap();
+            assert_eq!(prog.rows_consumed(), row_count as u32, "{label}");
+            assert_eq!(prog.stopped(), None, "{label}");
+
+            let mut expected_matched = 0_u32;
+            for (r, opt) in expanded.iter().enumerate() {
+                let expected = opt
+                    .as_ref()
+                    .and_then(|b| std::str::from_utf8(b.data()).ok())
+                    .is_some_and(oracle);
+                assert_eq!(
+                    bit_at(sel.as_ref().bytes(), r),
+                    expected,
+                    "{label}: row {r}"
+                );
+                expected_matched += u32::from(expected);
+            }
+            assert_eq!(prog.rows_matched(), expected_matched, "{label}");
+        }
+    }
+}
+
+#[test]
+fn filter_string_patterns_plain_and_dict() {
+    let expanded = string_pattern_fixture();
+    let cases: &[(&str, Predicate<'_>, fn(&str) -> bool)] = &[
+        (
+            "starts_with_cs",
+            Predicate::StartsWith {
+                prefix: b"https://shop.example.com/checkout/",
+                ignore_ascii_case: false,
+            },
+            |s| s.starts_with("https://shop.example.com/checkout/"),
+        ),
+        (
+            "starts_with_ci",
+            Predicate::StartsWith {
+                prefix: b"https://shop.example.com/checkout/",
+                ignore_ascii_case: true,
+            },
+            |s| {
+                s.to_ascii_lowercase()
+                    .starts_with("https://shop.example.com/checkout/")
+            },
+        ),
+        (
+            "ends_with_cs",
+            Predicate::EndsWith {
+                suffix: b"/cart",
+                ignore_ascii_case: false,
+            },
+            |s| s.ends_with("/cart"),
+        ),
+        (
+            "ends_with_ci",
+            Predicate::EndsWith {
+                suffix: b"/pay",
+                ignore_ascii_case: true,
+            },
+            |s| s.to_ascii_lowercase().ends_with("/pay"),
+        ),
+        (
+            "contains_cs",
+            Predicate::Contains {
+                needle: b"checkout",
+                ignore_ascii_case: false,
+            },
+            |s| s.contains("checkout"),
+        ),
+        (
+            "contains_ci",
+            Predicate::Contains {
+                needle: b"CHECKOUT",
+                ignore_ascii_case: true,
+            },
+            |s| s.to_ascii_lowercase().contains("checkout"),
+        ),
+    ];
+    check_string_pattern_cases(&expanded, cases);
+}
+
+#[test]
+fn filter_like_and_ascii_case_insensitive_plain_and_dict() {
+    let expanded = string_pattern_fixture();
+    let in_ci_set: [&[u8]; 2] = [b"alpha", b"BETA"];
+    let cases: &[(&str, Predicate<'_>, fn(&str) -> bool)] = &[
+        (
+            "like_prefix",
+            Predicate::Like {
+                pattern: b"https://shop.example.com/products/%",
+                ignore_ascii_case: false,
+            },
+            |s| s.starts_with("https://shop.example.com/products/"),
+        ),
+        (
+            "like_utf8_underscore_and_escape",
+            Predicate::Like {
+                pattern: b"caf__100\\%",
+                ignore_ascii_case: false,
+            },
+            |s| s == "caf\u{00e9}_100%",
+        ),
+        (
+            "like_multi_wildcard_ci",
+            Predicate::Like {
+                pattern: b"https://%example%/checkout/%",
+                ignore_ascii_case: true,
+            },
+            |s| {
+                let l = s.to_ascii_lowercase();
+                l.starts_with("https://") && l.contains("example") && l.contains("/checkout/")
+            },
+        ),
+        (
+            "like_all_pct",
+            Predicate::Like {
+                pattern: b"%%",
+                ignore_ascii_case: false,
+            },
+            |_| true,
+        ),
+        ("eq_ci", Predicate::EqIgnoreAsciiCase(b"alpha"), |s| {
+            s.eq_ignore_ascii_case("alpha")
+        }),
+        ("ne_ci", Predicate::NotEqIgnoreAsciiCase(b"alpha"), |s| {
+            !s.eq_ignore_ascii_case("alpha")
+        }),
+        ("in_ci", Predicate::InIgnoreAsciiCase(&in_ci_set), |s| {
+            s.eq_ignore_ascii_case("alpha") || s.eq_ignore_ascii_case("beta")
+        }),
+        ("in_ci_empty", Predicate::InIgnoreAsciiCase(&[]), |_| false),
+    ];
+    check_string_pattern_cases(&expanded, cases);
+
+    // String pattern predicate on INT32 returns PredicateTypeMismatch.
+    let int_rows: Vec<Option<i32>> = vec![Some(1), Some(2), None];
+    let int_file = write_file(
+        "optional int32 a",
+        &[int_rows],
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+    );
+    let int_chunk = first_chunk(&int_file);
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    let mut mask = vec![0xFF_u8; 1];
+    let mut sel = RowSelectionMut::new(&mut mask, 3).unwrap();
+    reader.begin(&int_chunk, &Limits::new(), ReadOptions::new());
+    let err = reader
+        .filter(
+            ChunkBytes::new(&int_file, 0),
+            &mut codecs,
+            &Predicate::StartsWith {
+                prefix: b"abc",
+                ignore_ascii_case: false,
+            },
+            &mut sel,
+        )
+        .unwrap_err();
+    assert!(matches!(err, ReadError::PredicateTypeMismatch { .. }));
+}

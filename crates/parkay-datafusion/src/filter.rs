@@ -11,7 +11,8 @@ use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr,
+    Literal,
 };
 use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use parkay::metadata::Schema as ParquetSchema;
@@ -284,6 +285,13 @@ pub(crate) fn translate_phys_expr_to_column_filters(
             continue;
         }
 
+        if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+            if !translate_like(like, parquet_schema, out) {
+                all_exact = false;
+            }
+            continue;
+        }
+
         all_exact = false;
     }
 
@@ -364,6 +372,42 @@ fn translate_in_list(
         values.push(val);
     }
     out.push(ColumnFilter::by_leaf(leaf_idx, FilterPredicate::In(values)));
+    true
+}
+
+fn translate_like(
+    like: &LikeExpr,
+    parquet_schema: &ParquetSchema,
+    out: &mut Vec<ColumnFilter>,
+) -> bool {
+    // Only translate non-negated, case-sensitive `LIKE`: DataFusion `ILIKE` uses Unicode
+    // case folding whereas Parkay `Predicate::Like { ignore_ascii_case: true }` is ASCII-only.
+    if like.negated() || like.case_insensitive() {
+        return false;
+    }
+    let Some(col) = like.expr().downcast_ref::<Column>() else {
+        return false;
+    };
+    let Some(lit) = like.pattern().downcast_ref::<Literal>() else {
+        return false;
+    };
+    let Some((leaf_idx, phys, logical)) = find_leaf(parquet_schema, col.name()) else {
+        return false;
+    };
+    if phys != PhysicalType::ByteArray {
+        return false;
+    }
+    let Some(FilterValue::ByteArray(pattern)) = scalar_to_filter_value(lit.value(), phys, logical)
+    else {
+        return false;
+    };
+    out.push(ColumnFilter::by_leaf(
+        leaf_idx,
+        FilterPredicate::Like {
+            pattern,
+            ignore_ascii_case: false,
+        },
+    ));
     true
 }
 

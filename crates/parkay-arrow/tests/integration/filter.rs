@@ -2145,3 +2145,87 @@ fn row_group_decoder_try_new_morsel_and_with_row_range() {
     .unwrap_err();
     assert!(matches!(oob_err, ArrowError::InvalidRowSelection { .. }));
 }
+
+#[test]
+fn row_filter_string_patterns_and_ascii_case_insensitive() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("url", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])),
+            Arc::new(StringArray::from(vec![
+                Some("https://shop.example.com/checkout/cart"),
+                Some("HTTPS://SHOP.EXAMPLE.COM/CHECKOUT/PAY"),
+                Some("https://shop.example.com/products/4410"),
+                Some("alpha"),
+                Some("ALPHA"),
+                None,
+            ])),
+        ],
+    )
+    .unwrap();
+
+    for dict_enabled in [false, true] {
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(dict_enabled)
+            .build();
+        let file_bytes = write_batches(std::slice::from_ref(&batch), props);
+
+        let run = |filter: RowFilter| -> Vec<i32> {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+                .unwrap()
+                .with_filter(&filter)
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut ids = Vec::new();
+            for b in reader {
+                let b = b.unwrap();
+                let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                ids.extend(col.values().iter().copied());
+            }
+            ids
+        };
+
+        assert_eq!(
+            run(RowFilter::new(vec![ColumnFilter::starts_with(
+                "url",
+                "https://shop.example.com/checkout/",
+            )])),
+            vec![0]
+        );
+        assert_eq!(
+            run(RowFilter::new(vec![ColumnFilter::ends_with(
+                "url", "/cart"
+            )])),
+            vec![0]
+        );
+        assert_eq!(
+            run(RowFilter::new(vec![ColumnFilter::contains("url", "4410")])),
+            vec![2]
+        );
+        assert_eq!(
+            run(RowFilter::new(vec![ColumnFilter::like(
+                "url",
+                "https://%example%/products/____",
+            )])),
+            vec![2]
+        );
+        assert_eq!(
+            run(RowFilter::new(vec![ColumnFilter::ilike(
+                "url",
+                "https://shop.example.com/checkout/%",
+            )])),
+            vec![0, 1]
+        );
+        assert_eq!(
+            run(RowFilter::new(vec![ColumnFilter::eq_ignore_ascii_case(
+                "url", "alpha",
+            )])),
+            vec![3, 4]
+        );
+    }
+}

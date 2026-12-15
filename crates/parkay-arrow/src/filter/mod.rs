@@ -247,6 +247,43 @@ pub enum FilterPredicate {
     IsNull,
     /// Column value is not null (`col IS NOT NULL`).
     IsNotNull,
+    /// Byte/string column starts with `prefix` (`LIKE 'prefix%'` / `ILIKE 'prefix%'`).
+    StartsWith {
+        /// Prefix bytes to match.
+        prefix: Vec<u8>,
+        /// When `true`, compares ASCII letters (`A-Z` / `a-z`) case-insensitively.
+        ignore_ascii_case: bool,
+    },
+    /// Byte/string column ends with `suffix` (`LIKE '%suffix'` / `ILIKE '%suffix'`).
+    EndsWith {
+        /// Suffix bytes to match.
+        suffix: Vec<u8>,
+        /// When `true`, compares ASCII letters (`A-Z` / `a-z`) case-insensitively.
+        ignore_ascii_case: bool,
+    },
+    /// Byte/string column contains `needle` (`LIKE '%needle%'` / `ILIKE '%needle%'`).
+    Contains {
+        /// Substring bytes to match.
+        needle: Vec<u8>,
+        /// When `true`, compares ASCII letters (`A-Z` / `a-z`) case-insensitively.
+        ignore_ascii_case: bool,
+    },
+    /// Byte/string column matches a SQL `LIKE` / `ILIKE` pattern (`%` matches 0+ bytes,
+    /// `_` matches 1 UTF-8 character or 1 invalid byte, `\` escapes the next byte).
+    Like {
+        /// SQL `LIKE` pattern bytes.
+        pattern: Vec<u8>,
+        /// When `true`, compares ASCII letters (`A-Z` / `a-z`) case-insensitively.
+        ignore_ascii_case: bool,
+    },
+    /// Byte/string column equals the literal under ASCII case-insensitive comparison.
+    EqIgnoreAsciiCase(Vec<u8>),
+    /// Byte/string column does not equal the literal under ASCII case-insensitive
+    /// comparison.
+    NotEqIgnoreAsciiCase(Vec<u8>),
+    /// Byte/string column equals at least one literal in the list under ASCII
+    /// case-insensitive comparison.
+    InIgnoreAsciiCase(Vec<Vec<u8>>),
 }
 
 impl FilterPredicate {
@@ -268,6 +305,40 @@ impl FilterPredicate {
             }
             Self::IsNull => f(&Predicate::IsNull),
             Self::IsNotNull => f(&Predicate::IsNotNull),
+            Self::StartsWith {
+                prefix,
+                ignore_ascii_case,
+            } => f(&Predicate::StartsWith {
+                prefix: prefix.as_slice(),
+                ignore_ascii_case: *ignore_ascii_case,
+            }),
+            Self::EndsWith {
+                suffix,
+                ignore_ascii_case,
+            } => f(&Predicate::EndsWith {
+                suffix: suffix.as_slice(),
+                ignore_ascii_case: *ignore_ascii_case,
+            }),
+            Self::Contains {
+                needle,
+                ignore_ascii_case,
+            } => f(&Predicate::Contains {
+                needle: needle.as_slice(),
+                ignore_ascii_case: *ignore_ascii_case,
+            }),
+            Self::Like {
+                pattern,
+                ignore_ascii_case,
+            } => f(&Predicate::Like {
+                pattern: pattern.as_slice(),
+                ignore_ascii_case: *ignore_ascii_case,
+            }),
+            Self::EqIgnoreAsciiCase(lit) => f(&Predicate::EqIgnoreAsciiCase(lit.as_slice())),
+            Self::NotEqIgnoreAsciiCase(lit) => f(&Predicate::NotEqIgnoreAsciiCase(lit.as_slice())),
+            Self::InIgnoreAsciiCase(values) => {
+                let borrowed: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+                f(&Predicate::InIgnoreAsciiCase(&borrowed))
+            }
         }
     }
 
@@ -387,6 +458,72 @@ impl ColumnFilter {
     #[must_use]
     pub fn is_not_null(column: impl Into<String>) -> Self {
         Self::new(column, FilterPredicate::IsNotNull)
+    }
+
+    /// Shorthand for case-sensitive `col LIKE 'prefix%'`.
+    #[must_use]
+    pub fn starts_with(column: impl Into<String>, prefix: impl Into<Vec<u8>>) -> Self {
+        Self::new(
+            column,
+            FilterPredicate::StartsWith {
+                prefix: prefix.into(),
+                ignore_ascii_case: false,
+            },
+        )
+    }
+
+    /// Shorthand for case-sensitive `col LIKE '%suffix'`.
+    #[must_use]
+    pub fn ends_with(column: impl Into<String>, suffix: impl Into<Vec<u8>>) -> Self {
+        Self::new(
+            column,
+            FilterPredicate::EndsWith {
+                suffix: suffix.into(),
+                ignore_ascii_case: false,
+            },
+        )
+    }
+
+    /// Shorthand for case-sensitive `col LIKE '%needle%'`.
+    #[must_use]
+    pub fn contains(column: impl Into<String>, needle: impl Into<Vec<u8>>) -> Self {
+        Self::new(
+            column,
+            FilterPredicate::Contains {
+                needle: needle.into(),
+                ignore_ascii_case: false,
+            },
+        )
+    }
+
+    /// Shorthand for case-sensitive SQL `col LIKE pattern`.
+    #[must_use]
+    pub fn like(column: impl Into<String>, pattern: impl Into<Vec<u8>>) -> Self {
+        Self::new(
+            column,
+            FilterPredicate::Like {
+                pattern: pattern.into(),
+                ignore_ascii_case: false,
+            },
+        )
+    }
+
+    /// Shorthand for ASCII case-insensitive SQL `col ILIKE pattern`.
+    #[must_use]
+    pub fn ilike(column: impl Into<String>, pattern: impl Into<Vec<u8>>) -> Self {
+        Self::new(
+            column,
+            FilterPredicate::Like {
+                pattern: pattern.into(),
+                ignore_ascii_case: true,
+            },
+        )
+    }
+
+    /// Shorthand for ASCII case-insensitive `col = value`.
+    #[must_use]
+    pub fn eq_ignore_ascii_case(column: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
+        Self::new(column, FilterPredicate::EqIgnoreAsciiCase(value.into()))
     }
 
     /// The predicate applied to the target column.

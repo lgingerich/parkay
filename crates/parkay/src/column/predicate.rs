@@ -149,8 +149,30 @@ enum BytesCompare<'a> {
     LtEq(&'a [u8]),
     Gt(&'a [u8]),
     GtEq(&'a [u8]),
-    Between { low: &'a [u8], high: &'a [u8] },
+    Between {
+        low: &'a [u8],
+        high: &'a [u8],
+    },
     In(&'a [Value<'a>]),
+    StartsWith {
+        prefix: &'a [u8],
+        ignore_ascii_case: bool,
+    },
+    EndsWith {
+        suffix: &'a [u8],
+        ignore_ascii_case: bool,
+    },
+    Contains {
+        needle: &'a [u8],
+        ignore_ascii_case: bool,
+    },
+    Like {
+        pattern: &'a [u8],
+        ignore_ascii_case: bool,
+    },
+    EqIgnoreAsciiCase(&'a [u8]),
+    NotEqIgnoreAsciiCase(&'a [u8]),
+    InIgnoreAsciiCase(&'a [&'a [u8]]),
 }
 
 /// Outcome of preparing a value predicate for a specific fixed-width column type.
@@ -330,6 +352,15 @@ fn prepare_fixed_op<'a, T: Copy + PartialOrd>(
                 PreparedOp::Op(CompareOp::In)
             }
         }
+        Predicate::StartsWith { .. }
+        | Predicate::EndsWith { .. }
+        | Predicate::Contains { .. }
+        | Predicate::Like { .. }
+        | Predicate::EqIgnoreAsciiCase(_)
+        | Predicate::NotEqIgnoreAsciiCase(_)
+        | Predicate::InIgnoreAsciiCase(_) => {
+            return Err(on_mismatch(Value::ByteArray(&[])));
+        }
     })
 }
 
@@ -389,6 +420,143 @@ fn prepare_bytes_kind<'a>(
                     }
                 }
                 PreparedKind::Bytes(BytesCompare::In(values))
+            }
+        }
+        Predicate::StartsWith { .. }
+        | Predicate::EndsWith { .. }
+        | Predicate::Contains { .. }
+        | Predicate::Like { .. }
+        | Predicate::EqIgnoreAsciiCase(_)
+        | Predicate::NotEqIgnoreAsciiCase(_)
+        | Predicate::InIgnoreAsciiCase(_) => prepare_bytes_pattern(predicate),
+    })
+}
+
+/// Prepares a string pattern or ASCII case-insensitive predicate on a byte-slice column.
+fn prepare_bytes_pattern<'a>(predicate: &Predicate<'a>) -> PreparedKind<'a> {
+    match *predicate {
+        Predicate::StartsWith {
+            prefix,
+            ignore_ascii_case,
+        } => {
+            if prefix.is_empty() {
+                PreparedKind::IsNotNull
+            } else {
+                PreparedKind::Bytes(BytesCompare::StartsWith {
+                    prefix,
+                    ignore_ascii_case,
+                })
+            }
+        }
+        Predicate::EndsWith {
+            suffix,
+            ignore_ascii_case,
+        } => {
+            if suffix.is_empty() {
+                PreparedKind::IsNotNull
+            } else {
+                PreparedKind::Bytes(BytesCompare::EndsWith {
+                    suffix,
+                    ignore_ascii_case,
+                })
+            }
+        }
+        Predicate::Contains {
+            needle,
+            ignore_ascii_case,
+        } => {
+            if needle.is_empty() {
+                PreparedKind::IsNotNull
+            } else {
+                PreparedKind::Bytes(BytesCompare::Contains {
+                    needle,
+                    ignore_ascii_case,
+                })
+            }
+        }
+        Predicate::Like {
+            pattern,
+            ignore_ascii_case,
+        } => fold_like_pattern(pattern, ignore_ascii_case),
+        Predicate::EqIgnoreAsciiCase(lit) => {
+            PreparedKind::Bytes(BytesCompare::EqIgnoreAsciiCase(lit))
+        }
+        Predicate::NotEqIgnoreAsciiCase(lit) => {
+            PreparedKind::Bytes(BytesCompare::NotEqIgnoreAsciiCase(lit))
+        }
+        Predicate::InIgnoreAsciiCase(values) => {
+            if values.is_empty() {
+                PreparedKind::AlwaysFalse
+            } else if values.len() == 1 {
+                PreparedKind::Bytes(BytesCompare::EqIgnoreAsciiCase(values[0]))
+            } else {
+                PreparedKind::Bytes(BytesCompare::InIgnoreAsciiCase(values))
+            }
+        }
+        _ => {
+            debug_assert!(
+                false,
+                "non-pattern predicate passed to prepare_bytes_pattern"
+            );
+            PreparedKind::AlwaysFalse
+        }
+    }
+}
+
+/// Folds simple escape-free, underscore-free `LIKE` patterns into `IsNotNull`, `Eq`,
+/// `StartsWith`, `EndsWith`, or `Contains` so downstream filters take direct fast paths.
+fn fold_like_pattern(pattern: &[u8], ignore_ascii_case: bool) -> PreparedKind<'_> {
+    if pattern.contains(&b'_') || pattern.contains(&b'\\') {
+        return PreparedKind::Bytes(BytesCompare::Like {
+            pattern,
+            ignore_ascii_case,
+        });
+    }
+    let Some(first_pct) = pattern.iter().position(|&b| b == b'%') else {
+        return PreparedKind::Bytes(if ignore_ascii_case {
+            BytesCompare::EqIgnoreAsciiCase(pattern)
+        } else {
+            BytesCompare::Eq(pattern)
+        });
+    };
+    let trimmed_start = pattern
+        .iter()
+        .position(|&b| b != b'%')
+        .unwrap_or(pattern.len());
+    if trimmed_start == pattern.len() {
+        return PreparedKind::IsNotNull;
+    }
+    let trimmed_end = pattern
+        .iter()
+        .rposition(|&b| b != b'%')
+        .map_or(trimmed_start, |i| i + 1);
+    let inner = &pattern[trimmed_start..trimmed_end];
+    if inner.contains(&b'%') {
+        return PreparedKind::Bytes(BytesCompare::Like {
+            pattern,
+            ignore_ascii_case,
+        });
+    }
+    let has_leading = first_pct == 0;
+    let has_trailing = trimmed_end < pattern.len();
+    PreparedKind::Bytes(match (has_leading, has_trailing) {
+        (false, true) => BytesCompare::StartsWith {
+            prefix: inner,
+            ignore_ascii_case,
+        },
+        (true, false) => BytesCompare::EndsWith {
+            suffix: inner,
+            ignore_ascii_case,
+        },
+        (true, true) => BytesCompare::Contains {
+            needle: inner,
+            ignore_ascii_case,
+        },
+        (false, false) => {
+            if ignore_ascii_case {
+                BytesCompare::EqIgnoreAsciiCase(inner)
+            } else {
+                BytesCompare::Eq(inner)
             }
         }
     })
@@ -643,7 +811,164 @@ fn eval_bytes_op(op: BytesCompare<'_>, value: &[u8], in_indices: &[usize]) -> bo
                     .any(|&v| extract_bytes(v).is_some_and(|lit| value == lit))
             }
         }
+        BytesCompare::StartsWith {
+            prefix,
+            ignore_ascii_case,
+        } => {
+            if ignore_ascii_case {
+                value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+            } else {
+                value.starts_with(prefix)
+            }
+        }
+        BytesCompare::EndsWith {
+            suffix,
+            ignore_ascii_case,
+        } => {
+            if ignore_ascii_case {
+                value.len() >= suffix.len()
+                    && value[value.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+            } else {
+                value.ends_with(suffix)
+            }
+        }
+        BytesCompare::Contains {
+            needle,
+            ignore_ascii_case,
+        } => bytes_contains(value, needle, ignore_ascii_case),
+        BytesCompare::Like {
+            pattern,
+            ignore_ascii_case,
+        } => bytes_like_match(value, pattern, ignore_ascii_case),
+        BytesCompare::EqIgnoreAsciiCase(lit) => value.eq_ignore_ascii_case(lit),
+        BytesCompare::NotEqIgnoreAsciiCase(lit) => !value.eq_ignore_ascii_case(lit),
+        BytesCompare::InIgnoreAsciiCase(values) => {
+            values.iter().any(|lit| value.eq_ignore_ascii_case(lit))
+        }
     }
+}
+
+/// Returns `true` if `haystack` contains `needle` (optionally ASCII case-insensitive).
+#[inline]
+fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let first = needle[0];
+    let limit = haystack.len() - needle.len();
+    if ignore_ascii_case {
+        let mut i = 0;
+        while i <= limit {
+            if haystack[i].eq_ignore_ascii_case(&first)
+                && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+            {
+                return true;
+            }
+            i += 1;
+        }
+    } else {
+        let mut i = 0;
+        while i <= limit {
+            if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Byte length of the leading UTF-8 scalar value at `bytes[0..]` (or `1` if invalid UTF-8).
+#[inline]
+fn utf8_char_len(bytes: &[u8]) -> usize {
+    let b0 = bytes[0];
+    if b0 < 0x80 {
+        return 1;
+    }
+    let len = match b0 {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return 1,
+    };
+    if bytes.len() >= len && std::str::from_utf8(&bytes[..len]).is_ok() {
+        len
+    } else {
+        1
+    }
+}
+
+/// Zero-allocation SQL `LIKE` / `ILIKE` matcher (`%` matches 0+ UTF-8 characters / bytes,
+/// `_` matches 1 UTF-8 character or 1 invalid byte, `\` escapes the next byte).
+fn bytes_like_match(haystack: &[u8], pattern: &[u8], ignore_ascii_case: bool) -> bool {
+    let mut h = 0_usize;
+    let mut p = 0_usize;
+    let mut star_p: Option<usize> = None;
+    let mut star_h = 0_usize;
+
+    while h < haystack.len() {
+        if p < pattern.len() {
+            match pattern[p] {
+                b'%' => {
+                    while p < pattern.len() && pattern[p] == b'%' {
+                        p += 1;
+                    }
+                    star_p = Some(p);
+                    star_h = h;
+                    continue;
+                }
+                b'_' => {
+                    h += utf8_char_len(&haystack[h..]);
+                    p += 1;
+                    continue;
+                }
+                b'\\' => {
+                    let (lit, step) = if p + 1 < pattern.len() {
+                        (pattern[p + 1], 2)
+                    } else {
+                        (b'\\', 1)
+                    };
+                    let matched = if ignore_ascii_case {
+                        haystack[h].eq_ignore_ascii_case(&lit)
+                    } else {
+                        haystack[h] == lit
+                    };
+                    if matched {
+                        h += 1;
+                        p += step;
+                        continue;
+                    }
+                }
+                lit => {
+                    let matched = if ignore_ascii_case {
+                        haystack[h].eq_ignore_ascii_case(&lit)
+                    } else {
+                        haystack[h] == lit
+                    };
+                    if matched {
+                        h += 1;
+                        p += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(sp) = star_p {
+            star_h += utf8_char_len(&haystack[star_h..]);
+            h = star_h;
+            p = sp;
+        } else {
+            return false;
+        }
+    }
+
+    while p < pattern.len() && pattern[p] == b'%' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 /// Evaluates `pred` over `count` items from `iter`, packing LSB-first results into
@@ -1208,6 +1533,15 @@ fn prepare_boolean_kind<'a>(
             }
             (has_false, has_true)
         }
+        Predicate::StartsWith { .. }
+        | Predicate::EndsWith { .. }
+        | Predicate::Contains { .. }
+        | Predicate::Like { .. }
+        | Predicate::EqIgnoreAsciiCase(_)
+        | Predicate::NotEqIgnoreAsciiCase(_)
+        | Predicate::InIgnoreAsciiCase(_) => {
+            return Err(err(Value::ByteArray(&[])));
+        }
     };
     Ok(match (m_false, m_true) {
         (false, false) => PreparedKind::AlwaysFalse,
@@ -1487,7 +1821,16 @@ impl<'a> PreparedPredicate<'a> {
             | Predicate::Gt(_)
             | Predicate::GtEq(_)
             | Predicate::Between { .. }
-            | Predicate::In(_) => prepare_value_kind(predicate, order, stored_form, in_scratch)?,
+            | Predicate::In(_)
+            | Predicate::StartsWith { .. }
+            | Predicate::EndsWith { .. }
+            | Predicate::Contains { .. }
+            | Predicate::Like { .. }
+            | Predicate::EqIgnoreAsciiCase(_)
+            | Predicate::NotEqIgnoreAsciiCase(_)
+            | Predicate::InIgnoreAsciiCase(_) => {
+                prepare_value_kind(predicate, order, stored_form, in_scratch)?
+            }
         };
         Ok(Self(kind))
     }

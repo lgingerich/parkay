@@ -789,4 +789,66 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn sql_like_pushdown_and_ilike_fallback() -> DFResult<()> {
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("like_pushdown.parquet");
+        let batch = make_sample_batch(
+            &[1, 2, 3, 4, 5],
+            &[10, 20, 30, 40, 50],
+            &["foo_1", "foo_2", "FOO_3", "bar_end", "mid_ok"],
+            &[
+                Some("https://a.test/cart"),
+                Some("https://a.test/pay"),
+                Some("HTTPS://A.TEST/PAY"),
+                Some("other"),
+                None,
+            ],
+        )?;
+        write_parquet_file(&file_path, &[batch], 5)?;
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), &file_path).await?;
+        ctx.register_table("like_t", Arc::new(table))?;
+
+        let prefix_ids = collect_i64_col(
+            &ctx.sql("SELECT id FROM like_t WHERE category LIKE 'foo_%' ORDER BY id")
+                .await?
+                .collect()
+                .await?,
+            0,
+        )?;
+        assert_eq!(prefix_ids, vec![1, 2]);
+
+        let suffix_ids = collect_i64_col(
+            &ctx.sql("SELECT id FROM like_t WHERE text LIKE '%/pay' ORDER BY id")
+                .await?
+                .collect()
+                .await?,
+            0,
+        )?;
+        assert_eq!(suffix_ids, vec![2]);
+
+        let underscore_ids = collect_i64_col(
+            &ctx.sql("SELECT id FROM like_t WHERE category LIKE 'mid___' ORDER BY id")
+                .await?
+                .collect()
+                .await?,
+            0,
+        )?;
+        assert_eq!(underscore_ids, vec![5]);
+
+        // ILIKE falls back cleanly to DataFusion's Unicode-exact BatchPredicate.
+        let ilike_ids = collect_i64_col(
+            &ctx.sql("SELECT id FROM like_t WHERE category ILIKE 'foo_%' ORDER BY id")
+                .await?
+                .collect()
+                .await?,
+            0,
+        )?;
+        assert_eq!(ilike_ids, vec![1, 2, 3]);
+
+        Ok(())
+    }
 }

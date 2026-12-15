@@ -302,7 +302,7 @@ impl ColumnPruner {
         let literals_valid = match predicate {
             Predicate::IsNull | Predicate::IsNotNull => true,
             _ => self.physical_type.is_some_and(|physical_type| {
-                predicate_all_values(predicate, |v| v.physical_type() == physical_type)
+                predicate_matches_physical_type(predicate, physical_type)
             }),
         };
         let view = PageIndexView {
@@ -690,9 +690,10 @@ impl ColumnPruner {
                 if all_null {
                     return PruneResult::Exclude;
                 }
-                if let Predicate::In(values) = predicate
-                    && values.is_empty()
-                {
+                if matches!(
+                    predicate,
+                    Predicate::In([]) | Predicate::InIgnoreAsciiCase([])
+                ) {
                     return PruneResult::Exclude;
                 }
                 let non_null_count = if self.is_repeated() {
@@ -729,9 +730,7 @@ impl ColumnPruner {
         let Some(order) = unit.order else {
             return PruneResult::MayMatch;
         };
-        if !literals_prevalidated
-            && !predicate_all_values(predicate, |v| v.physical_type() == physical_type)
-        {
+        if !literals_prevalidated && !predicate_matches_physical_type(predicate, physical_type) {
             return PruneResult::MayMatch;
         }
 
@@ -787,9 +786,15 @@ impl ColumnPruner {
             ValueOrder::Float16 { ieee_total } => {
                 prune_float::<Float16>(unit, non_null_count, exact, ieee_total, predicate)
             }
-            ValueOrder::UnsignedBytes => prune_ord(unit, exact, predicate, check_len, |v| {
-                extract_bytes(v, type_length)
-            }),
+            ValueOrder::UnsignedBytes => {
+                if let Some(result) = prune_unsigned_bytes_pattern(unit, predicate, check_len) {
+                    result
+                } else {
+                    prune_ord(unit, exact, predicate, check_len, |v| {
+                        extract_bytes(v, type_length)
+                    })
+                }
+            }
             ValueOrder::SignedDecimalBytes => prune_ordered(
                 unit.min_bytes,
                 unit.max_bytes,
@@ -848,6 +853,24 @@ fn extract_bytes(v: Value<'_>, type_length: Option<u32>) -> Option<&[u8]> {
     }
 }
 
+fn predicate_matches_physical_type(predicate: &Predicate<'_>, physical_type: PhysicalType) -> bool {
+    match predicate {
+        Predicate::StartsWith { .. }
+        | Predicate::EndsWith { .. }
+        | Predicate::Contains { .. }
+        | Predicate::Like { .. }
+        | Predicate::EqIgnoreAsciiCase(_)
+        | Predicate::NotEqIgnoreAsciiCase(_)
+        | Predicate::InIgnoreAsciiCase(_) => {
+            matches!(
+                physical_type,
+                PhysicalType::ByteArray | PhysicalType::FixedLenByteArray
+            )
+        }
+        _ => predicate_all_values(predicate, |v| v.physical_type() == physical_type),
+    }
+}
+
 fn predicate_all_values<'a>(
     predicate: &Predicate<'a>,
     mut check: impl FnMut(Value<'a>) -> bool,
@@ -861,8 +884,151 @@ fn predicate_all_values<'a>(
         | Predicate::GtEq(v) => check(*v),
         Predicate::Between { low, high } => check(*low) && check(*high),
         Predicate::In(values) => values.iter().all(|&v| check(v)),
-        Predicate::IsNull | Predicate::IsNotNull => true,
+        Predicate::IsNull
+        | Predicate::IsNotNull
+        | Predicate::StartsWith { .. }
+        | Predicate::EndsWith { .. }
+        | Predicate::Contains { .. }
+        | Predicate::Like { .. }
+        | Predicate::EqIgnoreAsciiCase(_)
+        | Predicate::NotEqIgnoreAsciiCase(_)
+        | Predicate::InIgnoreAsciiCase(_) => true,
     }
+}
+
+/// Evaluates string pattern / ASCII case-insensitive predicates against `UnsignedBytes`
+/// min/max bounds, returning `None` for standard comparison predicates.
+fn prune_unsigned_bytes_pattern<'a>(
+    unit: &UnitStats<'a>,
+    predicate: &Predicate<'a>,
+    check_len: impl Fn(&'a [u8]) -> Option<&'a [u8]>,
+) -> Option<PruneResult> {
+    match *predicate {
+        Predicate::StartsWith {
+            prefix,
+            ignore_ascii_case,
+        } => {
+            if prefix.is_empty() {
+                return Some(PruneResult::AllMatch);
+            }
+            if ignore_ascii_case {
+                return Some(PruneResult::MayMatch);
+            }
+            Some(prune_bytes_prefix(unit, prefix, true, &check_len))
+        }
+        Predicate::EndsWith { suffix, .. } => Some(if suffix.is_empty() {
+            PruneResult::AllMatch
+        } else {
+            PruneResult::MayMatch
+        }),
+        Predicate::Contains { needle, .. } => Some(if needle.is_empty() {
+            PruneResult::AllMatch
+        } else {
+            PruneResult::MayMatch
+        }),
+        Predicate::Like {
+            pattern,
+            ignore_ascii_case,
+        } => {
+            if ignore_ascii_case {
+                return Some(PruneResult::MayMatch);
+            }
+            // Extract any unescaped leading literal prefix before the first `%` or `_`.
+            let mut prefix_buf = Vec::new();
+            let mut bytes = pattern.iter().copied();
+            let mut pure_prefix = false;
+            let mut saw_any_wildcard = false;
+            while let Some(b) = bytes.next() {
+                match b {
+                    b'%' => {
+                        saw_any_wildcard = true;
+                        // Pure `prefix%...%` only if every remaining byte is `%`.
+                        pure_prefix = bytes.all(|rest| rest == b'%');
+                        break;
+                    }
+                    b'_' => {
+                        saw_any_wildcard = true;
+                        break;
+                    }
+                    b'\\' => prefix_buf.push(bytes.next().unwrap_or(b'\\')),
+                    _ => prefix_buf.push(b),
+                }
+            }
+            if saw_any_wildcard && pure_prefix && prefix_buf.is_empty() {
+                return Some(PruneResult::AllMatch);
+            }
+            if prefix_buf.is_empty() {
+                return Some(PruneResult::MayMatch);
+            }
+            // Only a pure `prefix%` pattern can prove `AllMatch`; a literal with
+            // additional constraints can still prove `Exclude` via its leading prefix.
+            Some(prune_bytes_prefix(
+                unit,
+                &prefix_buf,
+                saw_any_wildcard && pure_prefix,
+                &check_len,
+            ))
+        }
+        Predicate::EqIgnoreAsciiCase(_)
+        | Predicate::NotEqIgnoreAsciiCase(_)
+        | Predicate::InIgnoreAsciiCase(_) => Some(PruneResult::MayMatch),
+        Predicate::Eq(_)
+        | Predicate::NotEq(_)
+        | Predicate::Lt(_)
+        | Predicate::LtEq(_)
+        | Predicate::Gt(_)
+        | Predicate::GtEq(_)
+        | Predicate::Between { .. }
+        | Predicate::In(_)
+        | Predicate::IsNull
+        | Predicate::IsNotNull => None,
+    }
+}
+
+/// Prunes `UnsignedBytes` min/max bounds against a case-sensitive leading `prefix`
+/// (`[prefix, next_prefix_upper_bound(prefix))`).
+fn prune_bytes_prefix<'a>(
+    unit: &UnitStats<'a>,
+    prefix: &[u8],
+    can_prove_all_match: bool,
+    check_len: &impl Fn(&'a [u8]) -> Option<&'a [u8]>,
+) -> PruneResult {
+    let Ok(min) = decode_opt_bound(unit.min_bytes, check_len) else {
+        return PruneResult::MayMatch;
+    };
+    let Ok(max) = decode_opt_bound(unit.max_bytes, check_len) else {
+        return PruneResult::MayMatch;
+    };
+    if let (Some(lo), Some(hi)) = (min, max)
+        && lo > hi
+    {
+        return PruneResult::MayMatch;
+    }
+    if max.is_some_and(|hi| hi < prefix) {
+        return PruneResult::Exclude;
+    }
+    // Compute the smallest byte slice strictly greater than every slice starting with
+    // `prefix` (increment the rightmost byte < 0xFF and truncate there).
+    let upper = prefix.iter().rposition(|&b| b < u8::MAX).map(|idx| {
+        let mut buf = prefix[..=idx].to_vec();
+        buf[idx] += 1;
+        buf
+    });
+    if let Some(ref hi_bound) = upper
+        && min.is_some_and(|lo| lo >= hi_bound.as_slice())
+    {
+        return PruneResult::Exclude;
+    }
+    if can_prove_all_match
+        && min.is_some_and(|lo| lo >= prefix)
+        && match upper {
+            Some(ref hi_bound) => max.is_some_and(|hi| hi < hi_bound.as_slice()),
+            None => true,
+        }
+    {
+        return PruneResult::AllMatch;
+    }
+    PruneResult::MayMatch
 }
 
 /// Decodes an optional bound slice, returning `Err(())` if a present bound is malformed.
@@ -1003,7 +1169,15 @@ fn eval_interval_predicate<'a, T: Copy>(
             is_nan,
             cmp,
         ),
-        Predicate::IsNull | Predicate::IsNotNull => PruneResult::MayMatch,
+        Predicate::IsNull
+        | Predicate::IsNotNull
+        | Predicate::StartsWith { .. }
+        | Predicate::EndsWith { .. }
+        | Predicate::Contains { .. }
+        | Predicate::Like { .. }
+        | Predicate::EqIgnoreAsciiCase(_)
+        | Predicate::NotEqIgnoreAsciiCase(_)
+        | Predicate::InIgnoreAsciiCase(_) => PruneResult::MayMatch,
     }
 }
 
@@ -2532,5 +2706,143 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unsigned_bytes_starts_with_pruning() {
+        let pruner = test_pruner(
+            PhysicalType::ByteArray,
+            None,
+            ColumnPruner::FLAG_NON_NULLABLE,
+            ValueOrder::UnsignedBytes,
+        );
+        let unit = UnitStats {
+            row_count: 10,
+            is_all_null: false,
+            null_count: Some(0),
+            nan_count: None,
+            min_bytes: Some(b"foo_a"),
+            max_bytes: Some(b"foo_z"),
+            min_is_exact: Some(true),
+            max_is_exact: Some(true),
+            order: Some(ValueOrder::UnsignedBytes),
+        };
+
+        let cases = [
+            (b"bar".as_slice(), false, PruneResult::Exclude),
+            (b"zzz", false, PruneResult::Exclude),
+            (b"foo_", false, PruneResult::AllMatch),
+            (b"foo_m", false, PruneResult::MayMatch),
+            (b"", false, PruneResult::AllMatch),
+            (b"FOO_", true, PruneResult::MayMatch),
+        ];
+        for (prefix, ignore_ascii_case, expected) in cases {
+            assert_eq!(
+                pruner.prune_unit(
+                    &unit,
+                    &Predicate::StartsWith {
+                        prefix,
+                        ignore_ascii_case,
+                    },
+                    false,
+                ),
+                expected
+            );
+        }
+
+        // All-0xFF prefix has unbounded upper end: min >= [0xFF] proves AllMatch without overflow.
+        let ff_unit = UnitStats {
+            min_bytes: Some(&[0xFF, 0x01]),
+            max_bytes: Some(&[0xFF, 0xFE]),
+            ..unit
+        };
+        assert_eq!(
+            pruner.prune_unit(
+                &ff_unit,
+                &Predicate::StartsWith {
+                    prefix: &[0xFF],
+                    ignore_ascii_case: false,
+                },
+                false,
+            ),
+            PruneResult::AllMatch
+        );
+
+        // Nullable column downgrades AllMatch to MayMatch when nulls may exist.
+        let nullable_pruner =
+            test_pruner(PhysicalType::ByteArray, None, 0, ValueOrder::UnsignedBytes);
+        let nullable_unit = UnitStats {
+            null_count: Some(2),
+            ..unit
+        };
+        assert_eq!(
+            nullable_pruner.prune_unit(
+                &nullable_unit,
+                &Predicate::StartsWith {
+                    prefix: b"foo_",
+                    ignore_ascii_case: false,
+                },
+                false,
+            ),
+            PruneResult::MayMatch
+        );
+    }
+
+    #[test]
+    fn unsigned_bytes_like_and_pattern_pruning() {
+        let pruner = test_pruner(
+            PhysicalType::ByteArray,
+            None,
+            ColumnPruner::FLAG_NON_NULLABLE,
+            ValueOrder::UnsignedBytes,
+        );
+        let unit = UnitStats {
+            row_count: 10,
+            is_all_null: false,
+            null_count: Some(0),
+            nan_count: None,
+            min_bytes: Some(b"foo_a"),
+            max_bytes: Some(b"foo_z"),
+            min_is_exact: Some(true),
+            max_is_exact: Some(true),
+            order: Some(ValueOrder::UnsignedBytes),
+        };
+
+        let like_cases = [
+            (b"foo%".as_slice(), false, PruneResult::AllMatch),
+            (b"foo\\_%bar", false, PruneResult::MayMatch),
+            (b"bar%baz", false, PruneResult::Exclude),
+            (b"%%", false, PruneResult::AllMatch),
+            (b"FOO%", true, PruneResult::MayMatch),
+        ];
+        for (pattern, ignore_ascii_case, expected) in like_cases {
+            assert_eq!(
+                pruner.prune_unit(
+                    &unit,
+                    &Predicate::Like {
+                        pattern,
+                        ignore_ascii_case,
+                    },
+                    false,
+                ),
+                expected
+            );
+        }
+
+        assert_eq!(
+            pruner.prune_unit(&unit, &Predicate::InIgnoreAsciiCase(&[]), false),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            pruner.prune_unit(
+                &unit,
+                &Predicate::Contains {
+                    needle: b"",
+                    ignore_ascii_case: false,
+                },
+                false,
+            ),
+            PruneResult::AllMatch
+        );
     }
 }
