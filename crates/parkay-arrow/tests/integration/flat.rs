@@ -1090,3 +1090,151 @@ fn empty_parquet_file_empty_row_group_and_zero_column_projection() {
         assert_eq!(b.schema().fields().len(), 0);
     }
 }
+
+#[test]
+fn ergonomic_builders_projections_sources_and_validation() {
+    use parkay_arrow::{ArrowError, ChunkReader, FileChunkReader};
+
+    let batch = make_flat_batch(50);
+    let bytes = write_parquet_multi_rg(&batch, true, WriterVersion::PARQUET_2_0);
+    let expected = read_arrow_rs(bytes.clone(), 16);
+
+    // 1. `from_path`, `from_path_with_options`, `FileChunkReader::open`, `TryFrom<File>`.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "parkay-arrow-from-path-test-{}.parquet",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &bytes).unwrap();
+
+    let from_path_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::from_path(&tmp_path)
+        .unwrap()
+        .with_batch_size(16)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(concat_batches(&from_path_batches), expected);
+
+    let from_path_opts = ParquetRecordBatchReaderBuilder::from_path_with_options(
+        &tmp_path,
+        Limits::new(),
+        ArrowSchemaOptions::new(),
+    )
+    .unwrap()
+    .with_row_groups([0_u32])
+    .build()
+    .unwrap();
+    let rg0_batches: Vec<RecordBatch> = from_path_opts.collect::<Result<_, _>>().unwrap();
+    assert!(rg0_batches.iter().map(RecordBatch::num_rows).sum::<usize>() > 0);
+
+    let fcr_from_file = FileChunkReader::try_from(std::fs::File::open(&tmp_path).unwrap()).unwrap();
+    assert_eq!(fcr_from_file.len(), bytes.len() as u64);
+    drop(std::fs::remove_file(&tmp_path));
+
+    // 2. `batch_size == 0` returns `ArrowError::InvalidBatchSize`.
+    let zero_err = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_batch_size(0)
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(zero_err, ArrowError::InvalidBatchSize { batch_size: 0 }),
+        "expected InvalidBatchSize(0), got {zero_err}"
+    );
+}
+
+#[test]
+fn ergonomic_projections_sources_and_filter_conversions() {
+    use parkay::pruning::Value;
+    use parkay_arrow::{ChunkDataSource, ColumnFilter, FilterValue, RowFilter, RowGroupDecoder};
+
+    let batch = make_flat_batch(50);
+    let bytes = write_parquet_multi_rg(&batch, true, WriterVersion::PARQUET_2_0);
+
+    // 1. `Projection::names`, `Projection::columns`, `Projection::leaves`.
+    let p_names = Projection::names(["i32", "utf8"]);
+    let p_cols = Projection::columns([1, 2]);
+    let p_leaves = Projection::leaves([0_u32, 1]);
+    assert_eq!(
+        p_names,
+        Projection::Names(vec!["i32".into(), "utf8".into()])
+    );
+    assert_eq!(p_cols, Projection::Columns(vec![1, 2]));
+    assert_eq!(p_leaves, Projection::Leaves(vec![0, 1]));
+
+    let proj_reader = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+        .unwrap()
+        .with_projection(&p_names)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(proj_reader.arrow_schema().fields().len(), 2);
+    assert_eq!(proj_reader.arrow_schema().field(0).name(), "i32");
+    assert_eq!(proj_reader.arrow_schema().field(1).name(), "utf8");
+
+    // 4. `ChunkDataSource` for `Bytes` (with zero-copy `chunk_bytes_owned_at`) and `Arc<[u8]>`.
+    let owned_slice = bytes.chunk_bytes_owned_at(0, 0, 4).unwrap();
+    assert_eq!(owned_slice.as_ref(), b"PAR1");
+    assert!(
+        bytes
+            .chunk_bytes_owned_at(0, bytes.len() as u64, 1)
+            .is_none()
+    );
+
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap();
+    let mut decoder = RowGroupDecoder::try_new(
+        Arc::new(builder.plan().clone()),
+        Arc::new(builder.parquet_schema().clone()),
+        builder.metadata(),
+        0,
+        &Limits::new(),
+    )
+    .unwrap();
+    let batch_from_bytes = decoder.next_batch(&bytes, 16).unwrap().unwrap();
+    assert!(batch_from_bytes.num_rows() > 0);
+
+    let arc_bytes: Arc<[u8]> = Arc::from(bytes.as_ref());
+    let mut decoder2 = RowGroupDecoder::try_new(
+        Arc::new(builder.plan().clone()),
+        Arc::new(builder.parquet_schema().clone()),
+        builder.metadata(),
+        0,
+        &Limits::new(),
+    )
+    .unwrap();
+    let batch_from_arc = decoder2.next_batch(&arc_bytes, 16).unwrap().unwrap();
+    assert_eq!(batch_from_bytes, batch_from_arc);
+
+    // 5. Integer `From` impls on `FilterValue` and `parkay::pruning::Value`, and `RowFilter` traits.
+    assert_eq!(FilterValue::from(-5_i8), FilterValue::Int32(-5));
+    assert_eq!(FilterValue::from(-500_i16), FilterValue::Int32(-500));
+    assert_eq!(FilterValue::from(200_u8), FilterValue::Int32(200));
+    assert_eq!(FilterValue::from(60_000_u16), FilterValue::Int32(60_000));
+    assert_eq!(
+        FilterValue::from(u32::MAX),
+        FilterValue::Int32(u32::MAX.cast_signed())
+    );
+    assert_eq!(
+        FilterValue::from(u64::MAX),
+        FilterValue::Int64(u64::MAX.cast_signed())
+    );
+
+    assert_eq!(Value::from(-5_i8), Value::Int32(-5));
+    assert_eq!(Value::from(-500_i16), Value::Int32(-500));
+    assert_eq!(Value::from(200_u8), Value::Int32(200));
+    assert_eq!(Value::from(60_000_u16), Value::Int32(60_000));
+    assert_eq!(Value::from(u32::MAX), Value::Int32(u32::MAX.cast_signed()));
+    assert_eq!(Value::from(u64::MAX), Value::Int64(u64::MAX.cast_signed()));
+
+    let mut rf: RowFilter = ColumnFilter::eq("i32", 1_i8).into();
+    rf.extend([ColumnFilter::lt("i32", 10_u8)]);
+    assert_eq!(rf.predicates().len(), 2);
+    let rf2: RowFilter = [ColumnFilter::gt("i32", 0_u16)].into_iter().collect();
+    assert_eq!(rf2.predicates().len(), 1);
+
+    // 6. `Schema::columns()` and `Schema::column_by_path()` on opened metadata.
+    let ps = builder.parquet_schema();
+    assert_eq!(ps.columns().len(), ps.column_count() as usize);
+    assert!(ps.column_by_path(&["i32"]).is_some());
+    assert!(ps.column_by_path(&["does_not_exist"]).is_none());
+}

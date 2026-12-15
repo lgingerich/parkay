@@ -19,7 +19,8 @@ use parkay::metadata::{
 };
 use parkay::pruning::OffsetIndex;
 
-pub use self::deferred::DeferredSpan;
+#[cfg(feature = "async")]
+pub(crate) use self::deferred::DeferredSpan;
 use self::mask::{find_selection_window, last_set_bit};
 use crate::ArrowError;
 use crate::array::assemble::assemble_columns;
@@ -72,6 +73,30 @@ impl ChunkDataSource for Vec<u8> {
     #[inline]
     fn chunk_bytes(&self, _column: u32) -> Option<ChunkBytes<'_>> {
         Some(ChunkBytes::new(self.as_slice(), 0))
+    }
+}
+
+impl ChunkDataSource for Bytes {
+    #[inline]
+    fn chunk_bytes(&self, _column: u32) -> Option<ChunkBytes<'_>> {
+        Some(ChunkBytes::new(self.as_ref(), 0))
+    }
+
+    #[inline]
+    fn chunk_bytes_owned_at(&self, _column: u32, offset: u64, len: usize) -> Option<Bytes> {
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(len)?;
+        if end > self.len() {
+            return None;
+        }
+        Some(self.slice(start..end))
+    }
+}
+
+impl ChunkDataSource for Arc<[u8]> {
+    #[inline]
+    fn chunk_bytes(&self, _column: u32) -> Option<ChunkBytes<'_>> {
+        Some(ChunkBytes::new(self.as_ref(), 0))
     }
 }
 
@@ -381,7 +406,8 @@ impl RowGroupDecoder {
 
     /// Merges additional decoded [`OffsetIndex`]es keyed by Parquet leaf column index into
     /// this decoder.
-    pub fn extend_offset_indexes(&mut self, offset_indexes: HashMap<u32, OffsetIndex>) {
+    #[cfg(feature = "async")]
+    pub(crate) fn extend_offset_indexes(&mut self, offset_indexes: HashMap<u32, OffsetIndex>) {
         self.offset_indexes.extend(offset_indexes);
     }
 
@@ -460,14 +486,15 @@ impl RowGroupDecoder {
         Ok(self)
     }
 
-    /// Returns `true` if any Stage 4b deferred filters or [`BatchPredicate`]s are attached
+    /// Returns `true` if any deferred filters or [`BatchPredicate`]s are attached
     /// to this decoder.
+    #[cfg(feature = "async")]
     #[must_use]
-    pub const fn has_deferred_filters(&self) -> bool {
+    pub(crate) const fn has_deferred_filters(&self) -> bool {
         !self.deferred_plan.is_empty()
     }
 
-    /// Returns `true` if a Stage 4a row-selection bitmask is attached to this decoder.
+    /// Returns `true` if a row-selection bitmask is attached to this decoder.
     #[must_use]
     pub const fn has_selection(&self) -> bool {
         self.selection.is_some()
@@ -481,9 +508,10 @@ impl RowGroupDecoder {
     }
 
     /// Returns the sorted, deduplicated Parquet leaf column indices referenced by attached
-    /// Stage 4b deferred filters and [`BatchPredicate`]s.
+    /// deferred filters and [`BatchPredicate`]s.
+    #[cfg(feature = "async")]
     #[must_use]
-    pub fn filter_columns(&self) -> Vec<u32> {
+    pub(crate) fn filter_columns(&self) -> Vec<u32> {
         let mut cols: Vec<u32> = self
             .deferred_plan
             .filter_leaf_positions
@@ -496,9 +524,10 @@ impl RowGroupDecoder {
     }
 
     /// Returns the sorted, deduplicated Parquet leaf column indices in this projection that
-    /// are not referenced by attached Stage 4b deferred filters or [`BatchPredicate`]s.
+    /// are not referenced by attached deferred filters or [`BatchPredicate`]s.
+    #[cfg(feature = "async")]
     #[must_use]
-    pub fn payload_columns(&self) -> Vec<u32> {
+    pub(crate) fn payload_columns(&self) -> Vec<u32> {
         let filter_cols = self.filter_columns();
         let mut cols: Vec<u32> = self
             .leaves

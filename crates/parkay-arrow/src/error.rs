@@ -120,6 +120,13 @@ pub enum ArrowError {
         /// Total row groups in the file.
         row_group_count: u32,
     },
+
+    /// A caller-supplied batch size was invalid (for example, `0`).
+    #[error("invalid batch size {batch_size}: must be at least 1")]
+    InvalidBatchSize {
+        /// The invalid batch size provided by the caller.
+        batch_size: usize,
+    },
 }
 
 impl From<ArrowError> for arrow_schema::ArrowError {

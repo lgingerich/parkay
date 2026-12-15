@@ -280,6 +280,13 @@ impl ByteRange {
     }
 }
 
+impl From<ByteRange> for std::ops::Range<u64> {
+    #[inline]
+    fn from(range: ByteRange) -> Self {
+        range.offset()..range.end()
+    }
+}
+
 /// Where a column chunk's page indexes are in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageIndexLocations {
@@ -410,3 +417,17 @@ impl SizeStatistics {
 }
 
 const _: () = assert!(size_of::<SizeStatistics>() == 32);
+
+#[cfg(test)]
+mod tests {
+    use super::ByteRange;
+
+    #[test]
+    fn byte_range_converts_to_std_range() {
+        let range = ByteRange {
+            offset: 128,
+            size: 64,
+        };
+        assert_eq!(std::ops::Range::<u64>::from(range), 128..192);
+    }
+}

@@ -113,6 +113,34 @@ impl From<bool> for FilterValue {
     }
 }
 
+impl From<i8> for FilterValue {
+    #[inline]
+    fn from(value: i8) -> Self {
+        Self::Int32(i32::from(value))
+    }
+}
+
+impl From<i16> for FilterValue {
+    #[inline]
+    fn from(value: i16) -> Self {
+        Self::Int32(i32::from(value))
+    }
+}
+
+impl From<u8> for FilterValue {
+    #[inline]
+    fn from(value: u8) -> Self {
+        Self::Int32(i32::from(value))
+    }
+}
+
+impl From<u16> for FilterValue {
+    #[inline]
+    fn from(value: u16) -> Self {
+        Self::Int32(i32::from(value))
+    }
+}
+
 impl From<i32> for FilterValue {
     #[inline]
     fn from(value: i32) -> Self {
@@ -120,10 +148,24 @@ impl From<i32> for FilterValue {
     }
 }
 
+impl From<u32> for FilterValue {
+    #[inline]
+    fn from(value: u32) -> Self {
+        Self::Int32(value.cast_signed())
+    }
+}
+
 impl From<i64> for FilterValue {
     #[inline]
     fn from(value: i64) -> Self {
         Self::Int64(value)
+    }
+}
+
+impl From<u64> for FilterValue {
+    #[inline]
+    fn from(value: u64) -> Self {
+        Self::Int64(value.cast_signed())
     }
 }
 
@@ -398,6 +440,26 @@ impl RowFilter {
     }
 }
 
+impl From<ColumnFilter> for RowFilter {
+    fn from(predicate: ColumnFilter) -> Self {
+        Self::single(predicate)
+    }
+}
+
+impl FromIterator<ColumnFilter> for RowFilter {
+    fn from_iter<T: IntoIterator<Item = ColumnFilter>>(iter: T) -> Self {
+        Self {
+            predicates: iter.into_iter().collect(),
+        }
+    }
+}
+
+impl Extend<ColumnFilter> for RowFilter {
+    fn extend<T: IntoIterator<Item = ColumnFilter>>(&mut self, iter: T) {
+        self.predicates.extend(iter);
+    }
+}
+
 /// Precompiled per-column pruning metadata for a [`CompiledFilter`].
 #[derive(Debug)]
 pub(crate) struct CompiledFilterColumn {
@@ -503,11 +565,9 @@ fn resolve_filter_column(
             Ok(*idx)
         }
         ColumnTarget::Name(name) => {
-            for col_idx in 0..parquet_schema.column_count() {
-                if let Some(node) = parquet_schema.column(col_idx)
-                    && node.path().join(".") == *name
-                {
-                    return Ok(col_idx);
+            for (col_idx, node) in parquet_schema.columns().enumerate() {
+                if node.matches_dotted_path(name) {
+                    return Ok(col_idx as u32);
                 }
             }
             Err(ArrowError::InvalidFilter {

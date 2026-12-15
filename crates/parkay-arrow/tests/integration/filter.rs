@@ -1123,8 +1123,7 @@ fn batch_predicate_single_column_substring_and_empty_window_skipping() {
     });
     let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
         .unwrap()
-        .with_batch_predicate(pred)
-        .unwrap()
+        .add_batch_predicate(pred)
         .with_batch_size(64)
         .build()
         .unwrap()
@@ -1156,8 +1155,7 @@ fn batch_predicate_single_column_substring_and_empty_window_skipping() {
     });
     let empty_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
         .unwrap()
-        .with_batch_predicate(never_pred)
-        .unwrap()
+        .add_batch_predicate(never_pred)
         .with_batch_size(64)
         .build()
         .unwrap()
@@ -1213,8 +1211,7 @@ fn batch_predicate_multi_column_combined_with_row_filter() {
         .unwrap()
         .with_filter(&row_filter)
         .unwrap()
-        .with_batch_predicate(batch_pred)
-        .unwrap()
+        .add_batch_predicate(batch_pred)
         .with_batch_size(53)
         .build()
         .unwrap();
@@ -1270,10 +1267,11 @@ fn batch_predicate_validation_errors() {
     // 1. Empty projected_field_indices.
     let empty_err = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
         .unwrap()
-        .with_batch_predicate(Arc::new(BadLengthPredicate {
+        .add_batch_predicate(Arc::new(BadLengthPredicate {
             field_indices: vec![],
             extra_rows: 0,
         }))
+        .build()
         .unwrap_err();
     assert!(
         matches!(empty_err, ArrowError::InvalidFilter { .. }),
@@ -1283,10 +1281,11 @@ fn batch_predicate_validation_errors() {
     // 2. Out-of-bounds projected field index.
     let oob_err = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
         .unwrap()
-        .with_batch_predicate(Arc::new(BadLengthPredicate {
+        .add_batch_predicate(Arc::new(BadLengthPredicate {
             field_indices: vec![5],
             extra_rows: 0,
         }))
+        .build()
         .unwrap_err();
     assert!(
         matches!(oob_err, ArrowError::InvalidFilter { .. }),
@@ -1296,10 +1295,11 @@ fn batch_predicate_validation_errors() {
     // 3. Non-flat (List) projected field index.
     let nested_err = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
         .unwrap()
-        .with_batch_predicate(Arc::new(BadLengthPredicate {
+        .add_batch_predicate(Arc::new(BadLengthPredicate {
             field_indices: vec![1],
             extra_rows: 0,
         }))
+        .build()
         .unwrap_err();
     assert!(
         matches!(nested_err, ArrowError::InvalidFilter { .. }),
@@ -1309,11 +1309,10 @@ fn batch_predicate_validation_errors() {
     // 4. Wrong BooleanArray length returned from evaluate.
     let mut reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
         .unwrap()
-        .with_batch_predicate(Arc::new(BadLengthPredicate {
+        .add_batch_predicate(Arc::new(BadLengthPredicate {
             field_indices: vec![0],
             extra_rows: 1,
         }))
-        .unwrap()
         .build()
         .unwrap();
     let len_err = reader.next().unwrap().unwrap_err();
@@ -1324,32 +1323,54 @@ fn batch_predicate_validation_errors() {
 }
 
 #[test]
-fn projection_after_batch_predicate_is_rejected() {
+fn projection_after_batch_predicate_succeeds() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int32, false),
         Field::new("b", DataType::Int32, false),
+        Field::new("c", DataType::Int32, false),
     ]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Int32Array::from(vec![1, 2, 3])),
-            Arc::new(Int32Array::from(vec![4, 5, 6])),
+            Arc::new(Int32Array::from(vec![1, 5, 3])),
+            Arc::new(Int32Array::from(vec![4, 2, 6])),
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
         ],
     )
     .unwrap();
     let bytes = write_batches(&[batch], WriterProperties::builder().build());
 
-    let err = ParquetRecordBatchReaderBuilder::try_new(bytes)
+    // Register BatchPredicate BEFORE with_projection: compiled at build() against the
+    // final projected schema [a, b].
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
         .unwrap()
-        .with_batch_predicate(Arc::new(LessThanColumnsPredicate {
+        .add_batch_predicate(Arc::new(LessThanColumnsPredicate {
             field_indices: [0, 1],
         }))
+        .with_projection(&Projection::names(["a", "b"]))
         .unwrap()
-        .with_projection(&Projection::Columns(vec![0]))
+        .build()
+        .unwrap();
+    let projected_schema = Arc::clone(reader.arrow_schema());
+    let batches: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
+    let got = concat_batches(&projected_schema, &batches);
+    assert_eq!(got.num_rows(), 2);
+    let got_a = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(got_a.values(), &[1, 3]);
+
+    // If projection narrows out a referenced index, build() reports InvalidFilter.
+    let err = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .add_batch_predicate(Arc::new(LessThanColumnsPredicate {
+            field_indices: [0, 1],
+        }))
+        .with_projection(&Projection::columns([0]))
+        .unwrap()
+        .build()
         .unwrap_err();
     assert!(
-        matches!(err, ArrowError::InvalidProjection { .. }),
-        "expected InvalidProjection, got {err}"
+        matches!(err, ArrowError::InvalidFilter { .. }),
+        "expected InvalidFilter, got {err}"
     );
 }
 
@@ -1743,8 +1764,7 @@ fn morsels_combine_with_deferred_filter_batch_predicate_and_dynamic_filter() {
                 .with_morsels(vec![morsel.clone()])
                 .with_filter(&deferred_filter)
                 .unwrap()
-                .with_batch_predicate(Arc::new(EvenIdPredicate))
-                .unwrap()
+                .add_batch_predicate(Arc::new(EvenIdPredicate))
                 .build()
                 .unwrap()
                 .collect::<Result<_, _>>()

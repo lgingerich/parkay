@@ -197,6 +197,27 @@ pub enum Projection {
     Leaves(Vec<u32>),
 }
 
+impl Projection {
+    /// Projects top-level Arrow fields by zero-based index (preserving order).
+    #[must_use]
+    pub fn columns(indices: impl IntoIterator<Item = usize>) -> Self {
+        Self::Columns(indices.into_iter().collect())
+    }
+
+    /// Projects top-level Arrow fields by name (preserving order).
+    #[must_use]
+    pub fn names(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self::Names(names.into_iter().map(Into::into).collect())
+    }
+
+    /// Projects by Parquet leaf column index (`0..schema.column_count()`), pruning any
+    /// top-level or nested struct fields whose leaves are all excluded.
+    #[must_use]
+    pub fn leaves(leaf_indices: impl IntoIterator<Item = u32>) -> Self {
+        Self::Leaves(leaf_indices.into_iter().collect())
+    }
+}
+
 /// Which kind of [`parkay::column::AncestorOutput`] a driver leaf populates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AncestorPlanKind {

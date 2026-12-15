@@ -101,6 +101,59 @@ impl AsyncFileReader for Bytes {
     }
 }
 
+impl AsyncFileReader for Vec<u8> {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>> {
+        let res =
+            slice_range(self.len(), range).map(|bounds| Bytes::copy_from_slice(&self[bounds]));
+        Box::pin(std::future::ready(res))
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+        let res = ranges
+            .into_iter()
+            .map(|range| {
+                slice_range(self.len(), range).map(|bounds| Bytes::copy_from_slice(&self[bounds]))
+            })
+            .collect();
+        Box::pin(std::future::ready(res))
+    }
+}
+
+impl AsyncFileReader for Arc<[u8]> {
+    #[inline]
+    fn len(&self) -> u64 {
+        <[u8]>::len(self) as u64
+    }
+
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>> {
+        let res = slice_range(<[u8]>::len(self), range)
+            .map(|bounds| Bytes::copy_from_slice(&self[bounds]));
+        Box::pin(std::future::ready(res))
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+        let res = ranges
+            .into_iter()
+            .map(|range| {
+                slice_range(<[u8]>::len(self), range)
+                    .map(|bounds| Bytes::copy_from_slice(&self[bounds]))
+            })
+            .collect();
+        Box::pin(std::future::ready(res))
+    }
+}
+
 /// Builder configuring an asynchronous [`ParquetRecordBatchStream`].
 ///
 /// Mirrors [`ParquetRecordBatchReaderBuilder`](crate::ParquetRecordBatchReaderBuilder):
@@ -118,7 +171,7 @@ pub struct ParquetRecordBatchStreamBuilder<R> {
     row_selection: common::RowGroupSelection,
     filter: Option<(RowFilter, CompiledFilter)>,
     dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
-    batch_predicates: Vec<CompiledBatchPredicate>,
+    batch_predicates: Vec<Arc<dyn BatchPredicate>>,
     verify_checksums: bool,
     coalesce: CoalesceConfig,
     prefetch_row_groups: bool,
@@ -180,6 +233,9 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     }
 
     /// Sets the maximum number of rows per emitted [`RecordBatch`] (default: `8192`).
+    ///
+    /// Must be at least `1`; [`Self::build`] returns [`ArrowError::InvalidBatchSize`] if
+    /// set to `0`.
     #[must_use]
     pub const fn with_batch_size(mut self, batch_size: usize) -> Self {
         self.batch_size = batch_size;
@@ -190,16 +246,8 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     ///
     /// # Errors
     ///
-    /// Returns [`ArrowError::InvalidProjection`] if the projection is invalid or if a
-    /// [`BatchPredicate`] has already been registered on this builder.
+    /// Returns [`ArrowError::InvalidProjection`] if the projection is invalid.
     pub fn with_projection(mut self, projection: &Projection) -> Result<Self, ArrowError> {
-        if !self.batch_predicates.is_empty() {
-            return Err(ArrowError::InvalidProjection {
-                reason: "cannot change projection after registering a BatchPredicate \
-                         (call with_projection before with_batch_predicate)"
-                    .to_owned(),
-            });
-        }
         self.plan = self.plan.project(projection)?;
         Ok(self)
     }
@@ -208,8 +256,8 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     ///
     /// Supersedes any previous [`Self::with_row_groups`] or [`Self::with_morsels`] call.
     #[must_use]
-    pub fn with_row_groups(mut self, row_groups: Vec<u32>) -> Self {
-        self.row_selection = common::RowGroupSelection::RowGroups(row_groups);
+    pub fn with_row_groups(mut self, row_groups: impl IntoIterator<Item = u32>) -> Self {
+        self.row_selection = common::RowGroupSelection::RowGroups(row_groups.into_iter().collect());
         self
     }
 
@@ -218,8 +266,8 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     ///
     /// Supersedes any previous [`Self::with_row_groups`] or [`Self::with_morsels`] call.
     #[must_use]
-    pub fn with_morsels(mut self, morsels: Vec<RowGroupMorsel>) -> Self {
-        self.row_selection = common::RowGroupSelection::Morsels(morsels);
+    pub fn with_morsels(mut self, morsels: impl IntoIterator<Item = RowGroupMorsel>) -> Self {
+        self.row_selection = common::RowGroupSelection::Morsels(morsels.into_iter().collect());
         self
     }
 
@@ -261,23 +309,17 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         self
     }
 
-    /// Attaches an arbitrary [`BatchPredicate`] evaluated during late-materialization
+    /// Appends an arbitrary [`BatchPredicate`] evaluated during late-materialization
     /// filtering on the active projected [`Self::arrow_schema`].
     ///
     /// Multiple calls accumulate conjunctive (`AND`) predicates in registration order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ArrowError::InvalidFilter`] if the predicate references no fields, an
-    /// out-of-range projected field index, or a nested / repeated field.
-    pub fn with_batch_predicate(
-        mut self,
-        predicate: Arc<dyn BatchPredicate>,
-    ) -> Result<Self, ArrowError> {
-        let compiled =
-            CompiledBatchPredicate::try_new(&self.plan, &self.parquet_schema, predicate)?;
-        self.batch_predicates.push(compiled);
-        Ok(self)
+    /// Predicates are validated against the final projection when [`Self::build`] is called,
+    /// so [`Self::add_batch_predicate`] and [`Self::with_projection`] may be called in any
+    /// order.
+    #[must_use]
+    pub fn add_batch_predicate(mut self, predicate: Arc<dyn BatchPredicate>) -> Self {
+        self.batch_predicates.push(predicate);
+        self
     }
 
     /// Configures how nearby byte ranges are coalesced before calling
@@ -324,13 +366,27 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     ///
     /// # Errors
     ///
-    /// Returns [`ArrowError::InvalidRowGroup`] if any requested row group index is out of
-    /// range, or [`ArrowError::InvalidRowSelection`] if any [`RowGroupMorsel`] row range is
-    /// inverted or out of bounds.
+    /// Returns [`ArrowError::InvalidBatchSize`] if `batch_size` is `0`,
+    /// [`ArrowError::InvalidRowGroup`] if any requested row group index is out of range,
+    /// [`ArrowError::InvalidRowSelection`] if any [`RowGroupMorsel`] row range is inverted
+    /// or out of bounds, or [`ArrowError::InvalidFilter`] if any attached [`BatchPredicate`]
+    /// is invalid for the final projection.
     pub fn build(self) -> Result<ParquetRecordBatchStream<R>, ArrowError>
     where
         R: 'static,
     {
+        if self.batch_size == 0 {
+            return Err(ArrowError::InvalidBatchSize {
+                batch_size: self.batch_size,
+            });
+        }
+        let batch_predicates = self
+            .batch_predicates
+            .into_iter()
+            .map(|predicate| {
+                CompiledBatchPredicate::try_new(&self.plan, &self.parquet_schema, predicate)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let morsels = common::resolve_morsels(self.row_selection, &self.metadata)?;
         let filter = RowGroupFilterController::new(
             self.filter,
@@ -340,7 +396,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             self.verify_checksums,
         );
         let plan = Arc::new(self.plan);
-        let batch_size = self.batch_size.max(1);
+        let batch_size = self.batch_size;
         let fetcher = Box::new(RgFetcher {
             reader: self.reader,
             metadata: self.metadata,
@@ -351,7 +407,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             morsels,
             next_morsel_pos: 0,
             filter,
-            batch_predicates: self.batch_predicates,
+            batch_predicates,
             coalesce: self.coalesce,
         });
         Ok(ParquetRecordBatchStream {

@@ -400,9 +400,7 @@ fn configure_builder_filters(
             if let Some(pred) =
                 DynamicBatchPredicate::try_new(dyn_expr, &read_file_indices, file_schema)
             {
-                builder = builder
-                    .with_batch_predicate(pred)
-                    .map_err(parkay_err_to_df)?;
+                builder = builder.add_batch_predicate(pred);
             }
         }
     }
@@ -416,9 +414,7 @@ fn configure_builder_filters(
                     ))
                 },
             )?;
-        builder = builder
-            .with_batch_predicate(pred)
-            .map_err(parkay_err_to_df)?;
+        builder = builder.add_batch_predicate(pred);
     }
 
     Ok((builder, read_file_indices))

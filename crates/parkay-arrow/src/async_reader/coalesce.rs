@@ -54,13 +54,13 @@ impl CoalesceConfig {
 
     /// Maximum gap in bytes bridged between adjacent ranges.
     #[must_use]
-    pub const fn max_gap_bytes(self) -> u64 {
+    pub const fn max_gap_bytes(&self) -> u64 {
         self.max_gap_bytes
     }
 
     /// Maximum length in bytes of a coalesced range.
     #[must_use]
-    pub const fn max_range_bytes(self) -> u64 {
+    pub const fn max_range_bytes(&self) -> u64 {
         self.max_range_bytes
     }
 }

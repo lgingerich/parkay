@@ -90,6 +90,37 @@ impl Schema {
         self.node(leaf)
     }
 
+    /// Iterates over every leaf column in the order column chunks are stored.
+    pub fn columns(&self) -> impl ExactSizeIterator<Item = Node<'_>> {
+        self.leaves.iter().map(|&index| Node {
+            schema: self,
+            index,
+        })
+    }
+
+    /// The first leaf column whose path from the top-level field matches `path`.
+    ///
+    /// Returns `None` if `path` is empty or no leaf column has that exact path.
+    #[must_use]
+    pub fn column_by_path(&self, path: &[&str]) -> Option<Node<'_>> {
+        if path.is_empty() {
+            return None;
+        }
+        self.columns().find(|node| {
+            let mut current = *node;
+            for &segment in path.iter().rev() {
+                let Some(parent) = current.parent() else {
+                    return false;
+                };
+                if current.name() != segment {
+                    return false;
+                }
+                current = parent;
+            }
+            current.parent().is_none()
+        })
+    }
+
     /// The bytes of memory this schema holds.
     #[must_use]
     pub fn memory_size(&self) -> u64 {
@@ -166,6 +197,34 @@ impl<'a> Node<'a> {
         }
         names.reverse();
         names
+    }
+
+    /// Returns `true` if this node's path from the top-level field, joined by `'.'`,
+    /// equals `dotted_path`, without allocating.
+    #[must_use]
+    pub fn matches_dotted_path(&self, dotted_path: &str) -> bool {
+        let mut remaining = dotted_path;
+        let mut current = *self;
+        let Some(mut parent) = current.parent() else {
+            return remaining.is_empty();
+        };
+        loop {
+            let Some(prefix) = remaining.strip_suffix(current.name()) else {
+                return false;
+            };
+            remaining = prefix;
+            current = parent;
+            match current.parent() {
+                Some(next_parent) => {
+                    let Some(before_dot) = remaining.strip_suffix('.') else {
+                        return false;
+                    };
+                    remaining = before_dot;
+                    parent = next_parent;
+                }
+                None => return remaining.is_empty(),
+            }
+        }
     }
 
     /// The node this one is a child of. `None` for the root.
@@ -282,5 +341,119 @@ mod tests {
         let mut different_name = sample_schema(vec![0x15, 0x02], 1);
         different_name.names = String::from("rootb");
         assert_ne!(v1_cached, different_name);
+    }
+
+    fn nested_schema() -> Schema {
+        // root -> { a (leaf 0), user -> { id (leaf 1), name (leaf 2) } }
+        Schema {
+            names: String::from("rootauseridname"),
+            nodes: vec![
+                NodeData {
+                    name_end: 4, // "root"
+                    parent: 0,
+                    child_count: 2,
+                    type_length: None,
+                    field_id: None,
+                    logical_type: None,
+                    physical_type: None,
+                    repetition: None,
+                    definition_level: 0,
+                    repetition_level: 0,
+                },
+                NodeData {
+                    name_end: 5, // "a"
+                    parent: 0,
+                    child_count: 0,
+                    type_length: None,
+                    field_id: None,
+                    logical_type: None,
+                    physical_type: Some(PhysicalType::Int32),
+                    repetition: Some(Repetition::Required),
+                    definition_level: 0,
+                    repetition_level: 0,
+                },
+                NodeData {
+                    name_end: 9, // "user"
+                    parent: 0,
+                    child_count: 2,
+                    type_length: None,
+                    field_id: None,
+                    logical_type: None,
+                    physical_type: None,
+                    repetition: Some(Repetition::Optional),
+                    definition_level: 1,
+                    repetition_level: 0,
+                },
+                NodeData {
+                    name_end: 11, // "id"
+                    parent: 2,
+                    child_count: 0,
+                    type_length: None,
+                    field_id: None,
+                    logical_type: None,
+                    physical_type: Some(PhysicalType::Int64),
+                    repetition: Some(Repetition::Required),
+                    definition_level: 1,
+                    repetition_level: 0,
+                },
+                NodeData {
+                    name_end: 15, // "name"
+                    parent: 2,
+                    child_count: 0,
+                    type_length: None,
+                    field_id: None,
+                    logical_type: None,
+                    physical_type: Some(PhysicalType::ByteArray),
+                    repetition: Some(Repetition::Optional),
+                    definition_level: 2,
+                    repetition_level: 0,
+                },
+            ],
+            leaves: vec![1, 3, 4],
+            footer_prefix: Vec::new(),
+            version: 0,
+            depth_max: 2,
+        }
+    }
+
+    #[test]
+    fn columns_and_path_lookups() {
+        let schema = nested_schema();
+        let cols: Vec<_> = schema.columns().collect();
+        assert_eq!(schema.columns().len(), 3);
+        assert_eq!(cols[0].name(), "a");
+        assert_eq!(cols[1].name(), "id");
+        assert_eq!(cols[2].name(), "name");
+
+        assert_eq!(schema.column_by_path(&["a"]).map(|n| n.index()), Some(1));
+        assert_eq!(
+            schema.column_by_path(&["user", "id"]).map(|n| n.index()),
+            Some(3)
+        );
+        assert_eq!(
+            schema.column_by_path(&["user", "name"]).map(|n| n.index()),
+            Some(4)
+        );
+        assert!(schema.column_by_path(&[]).is_none());
+        assert!(schema.column_by_path(&["user"]).is_none());
+        assert!(schema.column_by_path(&["id"]).is_none());
+        assert!(schema.column_by_path(&["extra", "user", "id"]).is_none());
+
+        assert!(cols[0].matches_dotted_path("a"));
+        assert!(!cols[0].matches_dotted_path("user.a"));
+        assert!(cols[1].matches_dotted_path("user.id"));
+        assert!(!cols[1].matches_dotted_path("id"));
+        assert!(!cols[1].matches_dotted_path("extra.user.id"));
+        assert!(!cols[1].matches_dotted_path("user.id.extra"));
+        assert!(
+            schema
+                .node(0)
+                .is_some_and(|root| root.matches_dotted_path(""))
+        );
+        assert!(
+            schema
+                .node(0)
+                .is_some_and(|root| !root.matches_dotted_path("root"))
+        );
     }
 }

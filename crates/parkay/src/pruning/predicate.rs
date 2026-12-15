@@ -55,6 +55,34 @@ impl From<bool> for Value<'_> {
     }
 }
 
+impl From<i8> for Value<'_> {
+    #[inline]
+    fn from(value: i8) -> Self {
+        Self::Int32(i32::from(value))
+    }
+}
+
+impl From<i16> for Value<'_> {
+    #[inline]
+    fn from(value: i16) -> Self {
+        Self::Int32(i32::from(value))
+    }
+}
+
+impl From<u8> for Value<'_> {
+    #[inline]
+    fn from(value: u8) -> Self {
+        Self::Int32(i32::from(value))
+    }
+}
+
+impl From<u16> for Value<'_> {
+    #[inline]
+    fn from(value: u16) -> Self {
+        Self::Int32(i32::from(value))
+    }
+}
+
 impl From<i32> for Value<'_> {
     #[inline]
     fn from(value: i32) -> Self {
@@ -62,10 +90,24 @@ impl From<i32> for Value<'_> {
     }
 }
 
+impl From<u32> for Value<'_> {
+    #[inline]
+    fn from(value: u32) -> Self {
+        Self::Int32(value.cast_signed())
+    }
+}
+
 impl From<i64> for Value<'_> {
     #[inline]
     fn from(value: i64) -> Self {
         Self::Int64(value)
+    }
+}
+
+impl From<u64> for Value<'_> {
+    #[inline]
+    fn from(value: u64) -> Self {
+        Self::Int64(value.cast_signed())
     }
 }
 

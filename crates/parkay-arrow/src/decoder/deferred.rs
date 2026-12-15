@@ -1,18 +1,21 @@
 //! Batch-synchronous Stage 4b deferred filtering for projected filter columns.
 
+#[cfg(feature = "async")]
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use parkay::column::{Codecs, RowSelection, Stopped};
 
+#[cfg(feature = "async")]
+use super::collect_selected_page_ranges;
 use super::mask::{
     append_window_bits, append_zero_bits, apply_eval_to_window_mask, build_relative_filter_mask,
     extract_window_mask, find_selection_window, first_set_bit, last_set_bit,
 };
 use super::{
-    ChunkDataSource, LeafRuntime, RowGroupDecoder, chunk_bytes_or_err,
-    collect_selected_page_ranges, decode_one_leaf, ensure_dictionary_loaded,
+    ChunkDataSource, LeafRuntime, RowGroupDecoder, chunk_bytes_or_err, decode_one_leaf,
+    ensure_dictionary_loaded,
 };
 use crate::ArrowError;
 use crate::array::assemble::assemble_columns;
@@ -78,7 +81,7 @@ struct WindowState {
 
 /// Coalesced span of one or more non-empty deferred windows awaiting payload decode.
 #[derive(Debug)]
-pub struct DeferredSpan {
+pub(crate) struct DeferredSpan {
     start: u64,
     rows: u32,
     selected: usize,
@@ -87,13 +90,8 @@ pub struct DeferredSpan {
 }
 
 impl DeferredSpan {
-    /// Returns the number of surviving rows selected in this span.
-    #[must_use]
-    pub const fn selected_rows(&self) -> usize {
-        self.selected
-    }
-
     /// Exclusive row index at the end of this span (`start + rows`).
+    #[cfg(feature = "async")]
     const fn end(&self) -> u64 {
         self.start + self.rows as u64
     }
@@ -148,7 +146,7 @@ impl RowGroupDecoder {
     ///
     /// Returns an error if `source` is missing bytes for a filter column, if Parquet decoding
     /// fails, or if a deferred filter or [`BatchPredicate`](crate::BatchPredicate) fails.
-    pub fn next_deferred_span(
+    pub(crate) fn next_deferred_span(
         &mut self,
         source: &impl ChunkDataSource,
         batch_size: usize,
@@ -220,7 +218,8 @@ impl RowGroupDecoder {
     ///
     /// Returns an error if an attached [`OffsetIndex`](parkay::pruning::OffsetIndex)
     /// references bytes outside the column chunk or a span selection bitmask fails validation.
-    pub fn required_payload_byte_ranges(
+    #[cfg(feature = "async")]
+    pub(crate) fn required_payload_byte_ranges(
         &self,
         spans: &[DeferredSpan],
     ) -> Result<Vec<(u32, Range<u64>)>, ArrowError> {
@@ -481,7 +480,7 @@ impl RowGroupDecoder {
     ///
     /// Returns an error if `source` is missing bytes for a payload column, if Parquet
     /// decoding fails, or if Arrow batch assembly fails.
-    pub fn finish_deferred_span(
+    pub(crate) fn finish_deferred_span(
         &mut self,
         source: &impl ChunkDataSource,
         span: DeferredSpan,
