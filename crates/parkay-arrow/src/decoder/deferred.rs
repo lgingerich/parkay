@@ -11,8 +11,8 @@ use super::mask::{
     extract_window_mask, find_selection_window, first_set_bit, last_set_bit,
 };
 use super::{
-    ChunkDataSource, LeafRuntime, RowGroupDecoder, chunk_bytes_or_err, decode_one_leaf,
-    ensure_dictionary_loaded, push_coalesced_range, validate_offset_index_bounds,
+    ChunkDataSource, LeafRuntime, RowGroupDecoder, chunk_bytes_or_err,
+    collect_selected_page_ranges, decode_one_leaf, ensure_dictionary_loaded,
 };
 use crate::ArrowError;
 use crate::array::assemble::assemble_columns;
@@ -242,60 +242,37 @@ impl RowGroupDecoder {
             if is_filter_leaf[leaf_pos] {
                 continue;
             }
-            let col = leaf.column_index;
-            let chunk_range = leaf.chunk.byte_range();
-            let Some(oi) = self.offset_indexes.get(&col) else {
-                ranges.push((col, chunk_range));
-                continue;
-            };
-            let locations = oi.locations();
-            if locations.is_empty() {
-                ranges.push((col, chunk_range));
-                continue;
-            }
-            validate_offset_index_bounds(oi, &chunk_range)?;
-            // Include the dictionary page prefix if one precedes the first data page.
-            let first_data_offset = locations[0].offset();
-            if chunk_range.start < first_data_offset {
-                ranges.push((col, chunk_range.start..first_data_offset));
-            }
-
             let mut span_idx = 0_usize;
-            for (page_idx, loc) in locations.iter().enumerate() {
-                let Some(page_rows) = oi.page_row_range(page_idx as u32, self.row_group_rows)
-                else {
-                    continue;
-                };
-                while span_idx < spans.len() && spans[span_idx].end() <= page_rows.start {
-                    span_idx += 1;
-                }
-                let mut page_selected = false;
-                let mut scan = span_idx;
-                while scan < spans.len() && spans[scan].start < page_rows.end {
-                    let s = &spans[scan];
-                    let overlap_start = page_rows.start.max(s.start);
-                    let overlap_end = page_rows.end.min(s.end());
-                    if overlap_start < overlap_end {
-                        let rel_start = (overlap_start - s.start) as u32;
-                        let rel_count = (overlap_end - overlap_start) as u32;
-                        let sel = RowSelection::new(&s.mask, s.rows)?;
-                        if sel
-                            .slice(rel_start, rel_count)
-                            .is_some_and(|sub| sub.any_selected())
-                        {
-                            page_selected = true;
-                            break;
-                        }
+            collect_selected_page_ranges(
+                leaf,
+                self.offset_indexes.get(&leaf.column_index),
+                self.row_group_rows,
+                &mut ranges,
+                |page_rows| {
+                    while span_idx < spans.len() && spans[span_idx].end() <= page_rows.start {
+                        span_idx += 1;
                     }
-                    scan += 1;
-                }
-                if !page_selected {
-                    continue;
-                }
-                let page_start = loc.offset();
-                let page_end = page_start.saturating_add(u64::from(loc.compressed_size()));
-                push_coalesced_range(&mut ranges, col, page_start..page_end);
-            }
+                    let mut scan = span_idx;
+                    while scan < spans.len() && spans[scan].start < page_rows.end {
+                        let s = &spans[scan];
+                        let overlap_start = page_rows.start.max(s.start);
+                        let overlap_end = page_rows.end.min(s.end());
+                        if overlap_start < overlap_end {
+                            let rel_start = (overlap_start - s.start) as u32;
+                            let rel_count = (overlap_end - overlap_start) as u32;
+                            let sel = RowSelection::new(&s.mask, s.rows)?;
+                            if sel
+                                .slice(rel_start, rel_count)
+                                .is_some_and(|sub| sub.any_selected())
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        scan += 1;
+                    }
+                    Ok(false)
+                },
+            )?;
         }
         Ok(ranges)
     }

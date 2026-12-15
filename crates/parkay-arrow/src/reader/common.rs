@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use parkay::Limits;
+use parkay::column::ChunkBytes;
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, PageIndexLocations, Request, Schema as ParquetSchema,
 };
@@ -147,4 +148,27 @@ pub(crate) fn partition_required_ranges(
     }
 
     (chunks, to_fetch)
+}
+
+#[inline]
+pub(crate) fn slice_first(slices: &[(u64, Bytes)]) -> Option<ChunkBytes<'_>> {
+    let (offset, bytes) = slices.first()?;
+    Some(ChunkBytes::new(bytes.as_ref(), *offset))
+}
+
+#[inline]
+pub(crate) fn slice_at(slices: &[(u64, Bytes)], offset: u64) -> Option<ChunkBytes<'_>> {
+    let idx = slices.partition_point(|(start, _)| *start <= offset);
+    let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
+    let end = start.saturating_add(bytes.len() as u64);
+    (offset < end).then(|| ChunkBytes::new(bytes.as_ref(), *start))
+}
+
+#[inline]
+pub(crate) fn slice_owned_at(slices: &[(u64, Bytes)], offset: u64, len: usize) -> Option<Bytes> {
+    let idx = slices.partition_point(|(start, _)| *start <= offset);
+    let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
+    let rel_start = usize::try_from(offset.checked_sub(*start)?).ok()?;
+    let rel_end = rel_start.checked_add(len)?;
+    (rel_end <= bytes.len()).then(|| bytes.slice(rel_start..rel_end))
 }

@@ -353,8 +353,20 @@ fn configure_builder_filters(
     let prefetch = options.prefetch_row_groups() && dynamic_filters.is_empty();
     builder = builder.with_prefetch_row_groups(prefetch);
 
+    let file_arrow_schema = builder.arrow_schema();
+    let mut per_file_indices = Vec::with_capacity(read_file_indices.len());
+    for &idx in &read_file_indices {
+        let col_name = file_schema.field(idx).name();
+        let file_col_idx = file_arrow_schema.index_of(col_name).map_err(|err| {
+            DataFusionError::Plan(format!(
+                "column `{col_name}` not found in Parquet file schema: {err}"
+            ))
+        })?;
+        per_file_indices.push(file_col_idx);
+    }
+
     builder = builder
-        .with_projection(&Projection::Columns(read_file_indices.clone()))
+        .with_projection(&Projection::Columns(per_file_indices))
         .map_err(parkay_err_to_df)?;
 
     if !static_row_filters.is_empty() {
@@ -460,10 +472,7 @@ fn select_row_groups_in_range(
                 })
                 .map(parkay::metadata::Location::start)
         });
-        let Some(start_offset) = start else {
-            selected.push(rg);
-            continue;
-        };
+        let start_offset = start.unwrap_or(0);
         let compressed_size = metadata
             .row_group_compressed_size(rg)
             .or_else(|| metadata.row_group_byte_size(rg))

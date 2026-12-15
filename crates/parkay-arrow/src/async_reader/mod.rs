@@ -20,19 +20,17 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use futures_core::Stream;
 use parkay::Limits;
+use parkay::column::ChunkBytes;
 use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 use parkay::pruning::OffsetIndex;
 
 pub use self::coalesce::CoalesceConfig;
 use self::coalesce::coalesce_ranges;
 use crate::ArrowError;
-use crate::decoder::{CompiledBatchPredicate, RowGroupDecoder};
+use crate::decoder::{ChunkDataSource, CompiledBatchPredicate, DeferredSpan, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, CompiledFilter, DynamicRowFilter, RowFilter};
-use crate::reader::{
-    ActiveRowGroup, DEFAULT_BATCH_SIZE, FetchedRowGroup, SPECULATIVE_TAIL_BYTES, common,
-    slice_range,
-};
+use crate::reader::{DEFAULT_BATCH_SIZE, SPECULATIVE_TAIL_BYTES, common, slice_range};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
 /// Heap-allocated, `Send` future returned by [`AsyncFileReader`] methods.
@@ -352,6 +350,72 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     }
 }
 
+/// Fetched column chunks (contiguous or sparse page ranges) for a single row group,
+/// backed by [`Bytes`] slices sorted by starting file offset per column.
+struct FetchedRowGroup {
+    chunks: HashMap<u32, Vec<(u64, Bytes)>>,
+}
+
+impl FetchedRowGroup {
+    fn new(chunks: HashMap<u32, Vec<(u64, Bytes)>>) -> Self {
+        debug_assert!(
+            chunks
+                .values()
+                .all(|slices| slices.windows(2).all(|w| w[0].0 <= w[1].0)),
+            "FetchedRowGroup column slices must be sorted by ascending start offset"
+        );
+        Self { chunks }
+    }
+}
+
+impl ChunkDataSource for FetchedRowGroup {
+    #[inline]
+    fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
+        common::slice_first(self.chunks.get(&column)?)
+    }
+
+    #[inline]
+    fn chunk_bytes_at(&self, column: u32, offset: u64) -> Option<ChunkBytes<'_>> {
+        common::slice_at(self.chunks.get(&column)?, offset)
+    }
+
+    #[inline]
+    fn chunk_bytes_owned_at(&self, column: u32, offset: u64, len: usize) -> Option<Bytes> {
+        common::slice_owned_at(self.chunks.get(&column)?, offset, len)
+    }
+}
+
+/// Active row-group decoder paired with its fetched column chunk bytes.
+enum ActiveRowGroup {
+    Direct {
+        decoder: RowGroupDecoder,
+        fetched: FetchedRowGroup,
+    },
+    Deferred {
+        decoder: RowGroupDecoder,
+        fetched: FetchedRowGroup,
+        spans: VecDeque<DeferredSpan>,
+    },
+}
+
+impl ActiveRowGroup {
+    fn next_batch(&mut self, batch_size: usize) -> Result<Option<RecordBatch>, ArrowError> {
+        match self {
+            Self::Direct { decoder, fetched } => decoder.next_batch(fetched, batch_size),
+            Self::Deferred {
+                decoder,
+                fetched,
+                spans,
+            } => {
+                let Some(span) = spans.pop_front() else {
+                    return Ok(None);
+                };
+                decoder.finish_deferred_span(fetched, span).map(Some)
+            }
+        }
+    }
+}
+
 /// Owned state moved into the async row-group fetch future so I/O for row group `i + 1`
 /// can overlap with CPU decoding of row group `i`.
 struct RgFetcher<R> {
@@ -629,7 +693,10 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
         let chunk_data = fetch_ranges_async(&mut fetcher, ranges, &prefetched_chunks).await?;
         return Ok((
             fetcher,
-            Some(Box::new(ActiveRowGroup::new(decoder, chunk_data))),
+            Some(Box::new(ActiveRowGroup::Direct {
+                decoder,
+                fetched: chunk_data,
+            })),
         ));
     }
 }
@@ -694,11 +761,11 @@ async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
 
     let payload_ranges = decoder.required_payload_byte_ranges(&spans)?;
     let payload_fetched = fetch_ranges_async(fetcher, payload_ranges, prefetched_chunks).await?;
-    Ok(Some(Box::new(ActiveRowGroup::with_deferred_spans(
+    Ok(Some(Box::new(ActiveRowGroup::Deferred {
         decoder,
-        payload_fetched,
-        VecDeque::from(spans),
-    ))))
+        fetched: payload_fetched,
+        spans: VecDeque::from(spans),
+    })))
 }
 
 async fn run_filter_machine<R: AsyncFileReader>(

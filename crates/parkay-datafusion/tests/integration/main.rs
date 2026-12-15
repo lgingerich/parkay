@@ -4,7 +4,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::prelude::SessionContext;
@@ -356,6 +356,191 @@ mod tests {
         assert_eq!(
             view_batches[0].schema().field(1).data_type(),
             &DataType::Utf8View
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn float_nan_comparisons_match_native_parquet() -> DFResult<()> {
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("floats_nan.parquet");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8, 9])),
+                Arc::new(Float64Array::from(vec![
+                    Some(-2.5),
+                    Some(0.0),
+                    Some(f64::NAN),
+                    Some(1.0),
+                    Some(2.5),
+                    None,
+                    Some(f64::NAN),
+                    Some(f64::NEG_INFINITY),
+                    Some(f64::INFINITY),
+                ])),
+            ],
+        )?;
+        write_parquet_file(&file_path, std::slice::from_ref(&batch), 3)?;
+
+        let ctx = SessionContext::new();
+        let path_str = file_path
+            .to_str()
+            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
+        let table = ParkayTable::try_new(&ctx.state(), path_str).await?;
+        ctx.register_table("parkay_floats", Arc::new(table))?;
+        ctx.register_batch("native_floats", batch)?;
+
+        let collect_rows = |batches: &[RecordBatch]| -> DFResult<Vec<(i64, Option<u64>)>> {
+            let mut out = Vec::new();
+            for b in batches {
+                let ids = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?;
+                let fs = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| DataFusionError::Internal("expected Float64Array".to_owned()))?;
+                for i in 0..b.num_rows() {
+                    let val = if fs.is_null(i) {
+                        None
+                    } else {
+                        let v = fs.value(i);
+                        Some(if v.is_nan() {
+                            f64::NAN.to_bits()
+                        } else {
+                            v.to_bits()
+                        })
+                    };
+                    out.push((ids.value(i), val));
+                }
+            }
+            Ok(out)
+        };
+
+        let predicates = [
+            "f > 1.0", "f >= 1.0", "1.0 < f", "f = f", "f != 1.0", "f < 1.0",
+        ];
+
+        for pred in predicates {
+            let parkay_batches = ctx
+                .sql(&format!(
+                    "SELECT id, f FROM parkay_floats WHERE {pred} ORDER BY id"
+                ))
+                .await?
+                .collect()
+                .await?;
+            let native_batches = ctx
+                .sql(&format!(
+                    "SELECT id, f FROM native_floats WHERE {pred} ORDER BY id"
+                ))
+                .await?
+                .collect()
+                .await?;
+            let parkay_rows = collect_rows(&parkay_batches)?;
+            let native_rows = collect_rows(&native_batches)?;
+            assert_eq!(parkay_rows, native_rows, "mismatch for WHERE {pred}");
+            if pred == "f > 1.0" {
+                let ids: Vec<i64> = parkay_rows.iter().map(|(id, _)| *id).collect();
+                assert!(
+                    ids.contains(&3) && ids.contains(&7),
+                    "expected NaN rows in f > 1.0, got {ids:?}"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_file_reordered_columns() -> DFResult<()> {
+        let dir = TempDir::new()?;
+        let file_a = dir.path().join("part-0.parquet");
+        let file_b = dir.path().join("part-1.parquet");
+
+        let schema_ab = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch_a = RecordBatch::try_new(
+            schema_ab,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 5, 10])),
+                Arc::new(Int64Array::from(vec![100, 500, 1000])),
+            ],
+        )?;
+
+        let schema_ba = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Int64, false),
+            Field::new("a", DataType::Int64, false),
+        ]));
+        let batch_b = RecordBatch::try_new(
+            schema_ba,
+            vec![
+                Arc::new(Int64Array::from(vec![200, 600, 2000])),
+                Arc::new(Int64Array::from(vec![2, 6, 20])),
+            ],
+        )?;
+
+        write_parquet_file(&file_a, &[batch_a], 2)?;
+        write_parquet_file(&file_b, &[batch_b], 2)?;
+
+        let ctx = SessionContext::new();
+        let dir_path = dir
+            .path()
+            .to_str()
+            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
+        let dir_str = format!("{dir_path}/");
+        let table = ParkayTable::try_new(&ctx.state(), &dir_str).await?;
+        ctx.register_table("reordered", Arc::new(table))?;
+
+        let collect_pairs = |batches: &[RecordBatch]| -> DFResult<Vec<(i64, i64)>> {
+            let mut rows = Vec::new();
+            for batch in batches {
+                let c0 = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?;
+                let c1 = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?;
+                for i in 0..batch.num_rows() {
+                    rows.push((c0.value(i), c1.value(i)));
+                }
+            }
+            Ok(rows)
+        };
+
+        let batches = ctx
+            .sql("SELECT a, b FROM reordered WHERE a > 4 ORDER BY a")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            collect_pairs(&batches)?,
+            vec![(5, 500), (6, 600), (10, 1000), (20, 2000)]
+        );
+
+        let batch_pred_batches = ctx
+            .sql("SELECT b, a FROM reordered WHERE a + b > 600 ORDER BY a")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            collect_pairs(&batch_pred_batches)?,
+            vec![(600, 6), (1000, 10), (2000, 20)]
         );
 
         Ok(())

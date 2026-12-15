@@ -548,21 +548,7 @@ impl RowGroupDecoder {
     /// Returns an error if the attached selection bitmask fails validation or an attached
     /// [`OffsetIndex`] references bytes outside the column chunk.
     pub fn required_byte_ranges(&self) -> Result<Vec<(u32, Range<u64>)>, ArrowError> {
-        let full_sel = match &self.selection {
-            Some(sel) => Some(RowSelection::new(&sel.bitmask, sel.total_rows)?),
-            None => None,
-        };
-        let mut ranges = Vec::with_capacity(self.leaves.len());
-        for leaf in &self.leaves {
-            leaf_required_byte_ranges(
-                leaf,
-                full_sel,
-                self.offset_indexes.get(&leaf.column_index),
-                self.row_group_rows,
-                &mut ranges,
-            )?;
-        }
-        Ok(ranges)
+        self.collect_required_byte_ranges(None)
     }
 
     /// Exact file byte ranges needed to decode only the projected columns listed in
@@ -584,13 +570,23 @@ impl RowGroupDecoder {
         }
         let mut sorted_cols = columns.to_vec();
         sorted_cols.sort_unstable();
+        self.collect_required_byte_ranges(Some(&sorted_cols))
+    }
+
+    fn collect_required_byte_ranges(
+        &self,
+        filter_sorted_cols: Option<&[u32]>,
+    ) -> Result<Vec<(u32, Range<u64>)>, ArrowError> {
         let full_sel = match &self.selection {
             Some(sel) => Some(RowSelection::new(&sel.bitmask, sel.total_rows)?),
             None => None,
         };
-        let mut ranges = Vec::with_capacity(sorted_cols.len());
+        let cap = filter_sorted_cols.map_or(self.leaves.len(), <[u32]>::len);
+        let mut ranges = Vec::with_capacity(cap);
         for leaf in &self.leaves {
-            if sorted_cols.binary_search(&leaf.column_index).is_err() {
+            if let Some(cols) = filter_sorted_cols
+                && cols.binary_search(&leaf.column_index).is_err()
+            {
                 continue;
             }
             leaf_required_byte_ranges(
@@ -675,7 +671,7 @@ impl RowGroupDecoder {
     }
 }
 
-pub(super) fn validate_offset_index_bounds(
+fn validate_offset_index_bounds(
     oi: &OffsetIndex,
     chunk_range: &Range<u64>,
 ) -> Result<(), ArrowError> {
@@ -709,7 +705,7 @@ pub(super) fn validate_offset_index_bounds(
     Ok(())
 }
 
-pub(super) fn push_coalesced_range(out: &mut Vec<(u32, Range<u64>)>, col: u32, range: Range<u64>) {
+fn push_coalesced_range(out: &mut Vec<(u32, Range<u64>)>, col: u32, range: Range<u64>) {
     if let Some((prev_col, prev_range)) = out.last_mut()
         && *prev_col == col
         && prev_range.end == range.start
@@ -720,19 +716,19 @@ pub(super) fn push_coalesced_range(out: &mut Vec<(u32, Range<u64>)>, col: u32, r
     }
 }
 
-fn leaf_required_byte_ranges(
+/// Emits the required byte ranges for `leaf`: when an [`OffsetIndex`] is present and
+/// non-empty, emits the dictionary page prefix (if any) followed by coalesced ranges for
+/// data pages where `page_selected(page_rows)` returns `Ok(true)`. Otherwise emits the
+/// full column chunk range.
+pub(super) fn collect_selected_page_ranges(
     leaf: &LeafRuntime,
-    full_sel: Option<RowSelection<'_>>,
     offset_index: Option<&OffsetIndex>,
     row_group_rows: u64,
     out: &mut Vec<(u32, Range<u64>)>,
+    mut page_selected: impl FnMut(Range<u64>) -> Result<bool, ArrowError>,
 ) -> Result<(), ArrowError> {
     let col = leaf.column_index;
     let chunk_range = leaf.chunk.byte_range();
-    let Some(sel) = full_sel else {
-        out.push((col, chunk_range));
-        return Ok(());
-    };
     let Some(oi) = offset_index else {
         out.push((col, chunk_range));
         return Ok(());
@@ -749,14 +745,10 @@ fn leaf_required_byte_ranges(
         out.push((col, chunk_range.start..first_data_offset));
     }
     for (page_idx, loc) in locations.iter().enumerate() {
-        let Some(row_range) = oi.page_row_range(page_idx as u32, row_group_rows) else {
+        let Some(page_rows) = oi.page_row_range(page_idx as u32, row_group_rows) else {
             continue;
         };
-        let count = (row_range.end - row_range.start) as u32;
-        let selected = sel
-            .slice(row_range.start as u32, count)
-            .is_some_and(|sub| sub.any_selected());
-        if !selected {
+        if !page_selected(page_rows)? {
             continue;
         }
         let page_start = loc.offset();
@@ -764,6 +756,25 @@ fn leaf_required_byte_ranges(
         push_coalesced_range(out, col, page_start..page_end);
     }
     Ok(())
+}
+
+fn leaf_required_byte_ranges(
+    leaf: &LeafRuntime,
+    full_sel: Option<RowSelection<'_>>,
+    offset_index: Option<&OffsetIndex>,
+    row_group_rows: u64,
+    out: &mut Vec<(u32, Range<u64>)>,
+) -> Result<(), ArrowError> {
+    let Some(sel) = full_sel else {
+        out.push((leaf.column_index, leaf.chunk.byte_range()));
+        return Ok(());
+    };
+    collect_selected_page_ranges(leaf, offset_index, row_group_rows, out, |page_rows| {
+        let count = (page_rows.end - page_rows.start) as u32;
+        Ok(sel
+            .slice(page_rows.start as u32, count)
+            .is_some_and(|sub| sub.any_selected()))
+    })
 }
 
 pub(super) fn chunk_bytes_or_err<'a>(

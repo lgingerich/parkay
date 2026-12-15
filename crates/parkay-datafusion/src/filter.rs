@@ -59,11 +59,15 @@ pub(crate) fn scalar_to_filter_value(
         PhysicalType::Int32 => scalar_to_int32(scalar, logical),
         PhysicalType::Int64 => scalar_to_int64(scalar, logical),
         PhysicalType::Float => match scalar {
-            ScalarValue::Float32(Some(value)) => Some(FilterValue::Float(*value)),
+            ScalarValue::Float32(Some(value)) if !value.is_nan() => {
+                Some(FilterValue::Float(*value))
+            }
             _ => None,
         },
         PhysicalType::Double => match scalar {
-            ScalarValue::Float64(Some(value)) => Some(FilterValue::Double(*value)),
+            ScalarValue::Float64(Some(value)) if !value.is_nan() => {
+                Some(FilterValue::Double(*value))
+            }
             _ => None,
         },
         PhysicalType::ByteArray => match scalar {
@@ -86,13 +90,15 @@ pub(crate) fn scalar_to_filter_value(
 }
 
 fn scalar_to_int32(scalar: &ScalarValue, logical: Option<LogicalType>) -> Option<FilterValue> {
+    let is_unsigned = matches!(logical, Some(LogicalType::Integer { signed: false, .. }));
     match scalar {
-        ScalarValue::Int8(Some(v)) => Some(FilterValue::Int32(i32::from(*v))),
-        ScalarValue::Int16(Some(v)) => Some(FilterValue::Int32(i32::from(*v))),
-        ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => Some(FilterValue::Int32(*v)),
+        ScalarValue::Int8(Some(v)) if !is_unsigned => Some(FilterValue::Int32(i32::from(*v))),
+        ScalarValue::Int16(Some(v)) if !is_unsigned => Some(FilterValue::Int32(i32::from(*v))),
+        ScalarValue::Int32(Some(v)) if !is_unsigned => Some(FilterValue::Int32(*v)),
+        ScalarValue::Date32(Some(v)) => Some(FilterValue::Int32(*v)),
         ScalarValue::UInt8(Some(v)) => Some(FilterValue::Int32(i32::from(*v))),
         ScalarValue::UInt16(Some(v)) => Some(FilterValue::Int32(i32::from(*v))),
-        ScalarValue::UInt32(Some(v)) => Some(FilterValue::Int32(v.cast_signed())),
+        ScalarValue::UInt32(Some(v)) if is_unsigned => Some(FilterValue::Int32(v.cast_signed())),
         ScalarValue::Time32Millisecond(Some(v))
             if matches!(
                 logical,
@@ -115,9 +121,11 @@ fn scalar_to_int32(scalar: &ScalarValue, logical: Option<LogicalType>) -> Option
 }
 
 fn scalar_to_int64(scalar: &ScalarValue, logical: Option<LogicalType>) -> Option<FilterValue> {
+    let is_unsigned = matches!(logical, Some(LogicalType::Integer { signed: false, .. }));
     match scalar {
-        ScalarValue::Int64(Some(v)) | ScalarValue::Date64(Some(v)) => Some(FilterValue::Int64(*v)),
-        ScalarValue::UInt64(Some(v)) => Some(FilterValue::Int64(v.cast_signed())),
+        ScalarValue::Int64(Some(v)) if !is_unsigned => Some(FilterValue::Int64(*v)),
+        ScalarValue::Date64(Some(v)) => Some(FilterValue::Int64(*v)),
+        ScalarValue::UInt64(Some(v)) if is_unsigned => Some(FilterValue::Int64(v.cast_signed())),
         ScalarValue::TimestampMillisecond(Some(v), _)
             if matches!(
                 logical,
@@ -307,6 +315,14 @@ fn translate_binary_comparison(
     let Some((leaf_idx, phys, logical)) = find_leaf(parquet_schema, col_name) else {
         return false;
     };
+    // Arrow/DataFusion uses total-order float comparison where `NaN > x` is `true`, whereas
+    // Parquet `ColumnFilter` uses IEEE 754 semantics (`NaN > x` is `false`). Fall back to
+    // `DataFusionBatchPredicate` for float `Gt`/`GtEq` predicates to preserve exact semantics.
+    if matches!(phys, PhysicalType::Float | PhysicalType::Double)
+        && matches!(op, Operator::Gt | Operator::GtEq)
+    {
+        return false;
+    }
     let Some(val) = scalar_to_filter_value(scalar, phys, logical) else {
         return false;
     };
@@ -432,7 +448,17 @@ impl DynamicRowFilter for DataFusionDynamicRowFilter {
     }
 }
 
-type CachedDynamicExpr = Option<(u64, Option<Arc<dyn PhysicalExpr>>)>;
+#[derive(Debug)]
+enum DynamicExprCache {
+    Uninitialized,
+    AlwaysTrue {
+        generation: u64,
+    },
+    Expr {
+        generation: u64,
+        expr: Arc<dyn PhysicalExpr>,
+    },
+}
 
 /// Bridges a `DataFusion` [`DynamicFilterPhysicalExpr`] to Parkay's [`BatchPredicate`]
 /// (Stage 4b), caching remapped expressions by `snapshot_generation()` and short-circuiting
@@ -442,7 +468,7 @@ pub(crate) struct DynamicBatchPredicate {
     field_indices: Vec<usize>,
     file_to_local: HashMap<usize, usize>,
     dyn_expr: Arc<DynamicFilterPhysicalExpr>,
-    cached: Mutex<CachedDynamicExpr>,
+    cached: Mutex<DynamicExprCache>,
 }
 
 impl DynamicBatchPredicate {
@@ -459,7 +485,7 @@ impl DynamicBatchPredicate {
             field_indices,
             file_to_local,
             dyn_expr,
-            cached: Mutex::new(None),
+            cached: Mutex::new(DynamicExprCache::Uninitialized),
         }))
     }
 
@@ -491,7 +517,13 @@ impl BatchPredicate for DynamicBatchPredicate {
                     reason: format!("dynamic batch predicate cache lock poisoned: {err}"),
                 })?;
             match &*guard {
-                Some((cached_gen, expr_opt)) if *cached_gen == generation => expr_opt.clone(),
+                DynamicExprCache::AlwaysTrue {
+                    generation: cached_gen,
+                } if *cached_gen == generation => None,
+                DynamicExprCache::Expr {
+                    generation: cached_gen,
+                    expr,
+                } if *cached_gen == generation => Some(Arc::clone(expr)),
                 _ => {
                     let current =
                         self.dyn_expr
@@ -500,7 +532,13 @@ impl BatchPredicate for DynamicBatchPredicate {
                                 reason: format!("dynamic batch predicate current() error: {err}"),
                             })?;
                     let remapped = self.remap_current(current)?;
-                    *guard = Some((generation, remapped.clone()));
+                    *guard = match &remapped {
+                        Some(expr) => DynamicExprCache::Expr {
+                            generation,
+                            expr: Arc::clone(expr),
+                        },
+                        None => DynamicExprCache::AlwaysTrue { generation },
+                    };
                     remapped
                 }
             }

@@ -676,7 +676,7 @@ fn resolve_int32_mapping(
             DataType::Date64 => LeafConversion::Int32ToDate64,
             DataType::Decimal64(_, _) => LeafConversion::Int32ToDecimal64,
             DataType::Decimal128(_, _) => LeafConversion::Int32ToDecimal128,
-            DataType::Decimal256(p, s) if *p <= 38 && decimal_scale_matches(node, *s) => {
+            DataType::Decimal256(p, s) if *p <= 76 && decimal_scale_matches(node, *s) => {
                 LeafConversion::Int32ToDecimal256
             }
             _ => {
@@ -754,7 +754,7 @@ fn resolve_int64_mapping(
             resolve_timestamp_conversion(node.logical_type(), *arrow_unit)
         }
         DataType::Decimal128(_, _) => LeafConversion::Int64ToDecimal128,
-        DataType::Decimal256(p, s) if *p <= 38 && decimal_scale_matches(node, *s) => {
+        DataType::Decimal256(p, s) if *p <= 76 && decimal_scale_matches(node, *s) => {
             LeafConversion::Int64ToDecimal256
         }
         _ => {
@@ -842,7 +842,7 @@ fn resolve_wide_decimal_mapping(
             LeafConversion::Decimal128ToDecimal64,
         )),
         DataType::Decimal256(p, s)
-            if (1..=38).contains(&precision) && *p <= 38 && decimal_scale_matches(node, *s) =>
+            if (1..=38).contains(&precision) && *p <= 76 && decimal_scale_matches(node, *s) =>
         {
             Ok((
                 BinaryLayout::Offsets32,

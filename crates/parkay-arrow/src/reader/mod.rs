@@ -5,8 +5,6 @@ pub(crate) mod common;
 
 use std::cell::Cell;
 use std::collections::HashMap;
-#[cfg(feature = "async")]
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
@@ -20,8 +18,6 @@ use parkay::column::ChunkBytes;
 use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 
 use crate::ArrowError;
-#[cfg(feature = "async")]
-use crate::decoder::DeferredSpan;
 use crate::decoder::{ChunkDataSource, CompiledBatchPredicate, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, CompiledFilter, DynamicRowFilter, RowFilter};
@@ -164,67 +160,6 @@ fn read_exact_at_platform(file: &File, buf: &mut [u8], offset: u64) -> io::Resul
     let mut handle = file.try_clone()?;
     handle.seek(SeekFrom::Start(offset))?;
     handle.read_exact(buf)
-}
-
-#[inline]
-fn slice_first(slices: &[(u64, Bytes)]) -> Option<ChunkBytes<'_>> {
-    let (offset, bytes) = slices.first()?;
-    Some(ChunkBytes::new(bytes.as_ref(), *offset))
-}
-
-#[inline]
-fn slice_at(slices: &[(u64, Bytes)], offset: u64) -> Option<ChunkBytes<'_>> {
-    let idx = slices.partition_point(|(start, _)| *start <= offset);
-    let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
-    let end = start.saturating_add(bytes.len() as u64);
-    (offset < end).then(|| ChunkBytes::new(bytes.as_ref(), *start))
-}
-
-#[inline]
-fn slice_owned_at(slices: &[(u64, Bytes)], offset: u64, len: usize) -> Option<Bytes> {
-    let idx = slices.partition_point(|(start, _)| *start <= offset);
-    let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
-    let rel_start = usize::try_from(offset.checked_sub(*start)?).ok()?;
-    let rel_end = rel_start.checked_add(len)?;
-    (rel_end <= bytes.len()).then(|| bytes.slice(rel_start..rel_end))
-}
-
-/// Fetched column chunks (contiguous or sparse page ranges) for a single row group,
-/// backed by [`Bytes`] slices sorted by starting file offset per column.
-#[cfg(feature = "async")]
-pub(crate) struct FetchedRowGroup {
-    chunks: HashMap<u32, Vec<(u64, Bytes)>>,
-}
-
-#[cfg(feature = "async")]
-impl FetchedRowGroup {
-    pub(crate) fn new(chunks: HashMap<u32, Vec<(u64, Bytes)>>) -> Self {
-        debug_assert!(
-            chunks
-                .values()
-                .all(|slices| slices.windows(2).all(|w| w[0].0 <= w[1].0)),
-            "FetchedRowGroup column slices must be sorted by ascending start offset"
-        );
-        Self { chunks }
-    }
-}
-
-#[cfg(feature = "async")]
-impl ChunkDataSource for FetchedRowGroup {
-    #[inline]
-    fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
-        slice_first(self.chunks.get(&column)?)
-    }
-
-    #[inline]
-    fn chunk_bytes_at(&self, column: u32, offset: u64) -> Option<ChunkBytes<'_>> {
-        slice_at(self.chunks.get(&column)?, offset)
-    }
-
-    #[inline]
-    fn chunk_bytes_owned_at(&self, column: u32, offset: u64, len: usize) -> Option<Bytes> {
-        slice_owned_at(self.chunks.get(&column)?, offset, len)
-    }
 }
 
 /// Builder configuring a synchronous [`ParquetRecordBatchReader`].
@@ -468,54 +403,6 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     }
 }
 
-/// Active row-group decoder paired with its fetched column chunk bytes (used by async
-/// readers that prefetch full row groups asynchronously).
-#[cfg(feature = "async")]
-pub(crate) struct ActiveRowGroup {
-    decoder: RowGroupDecoder,
-    fetched: FetchedRowGroup,
-    pending_spans: Option<VecDeque<DeferredSpan>>,
-}
-
-#[cfg(feature = "async")]
-impl ActiveRowGroup {
-    pub(crate) const fn new(decoder: RowGroupDecoder, fetched: FetchedRowGroup) -> Self {
-        Self {
-            decoder,
-            fetched,
-            pending_spans: None,
-        }
-    }
-
-    pub(crate) const fn with_deferred_spans(
-        decoder: RowGroupDecoder,
-        fetched: FetchedRowGroup,
-        spans: VecDeque<DeferredSpan>,
-    ) -> Self {
-        Self {
-            decoder,
-            fetched,
-            pending_spans: Some(spans),
-        }
-    }
-
-    pub(crate) fn next_batch(
-        &mut self,
-        batch_size: usize,
-    ) -> Result<Option<RecordBatch>, ArrowError> {
-        if let Some(spans) = self.pending_spans.as_mut() {
-            let Some(span) = spans.pop_front() else {
-                return Ok(None);
-            };
-            self.decoder
-                .finish_deferred_span(&self.fetched, span)
-                .map(Some)
-        } else {
-            self.decoder.next_batch(&self.fetched, batch_size)
-        }
-    }
-}
-
 /// Lazily fetched column chunk ranges for a synchronous row group.
 ///
 /// Columns already fetched during Stage 4a start initialized; remaining columns are read
@@ -590,19 +477,19 @@ impl<R: ChunkReader> ChunkDataSource for LazyRowGroupSource<'_, R> {
     #[inline]
     fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
         let col = self.columns.get(&column)?;
-        slice_first(col.get_or_load(self.reader, &self.error)?)
+        common::slice_first(col.get_or_load(self.reader, &self.error)?)
     }
 
     #[inline]
     fn chunk_bytes_at(&self, column: u32, offset: u64) -> Option<ChunkBytes<'_>> {
         let col = self.columns.get(&column)?;
-        slice_at(col.get_or_load(self.reader, &self.error)?, offset)
+        common::slice_at(col.get_or_load(self.reader, &self.error)?, offset)
     }
 
     #[inline]
     fn chunk_bytes_owned_at(&self, column: u32, offset: u64, len: usize) -> Option<Bytes> {
         let col = self.columns.get(&column)?;
-        slice_owned_at(col.get_or_load(self.reader, &self.error)?, offset, len)
+        common::slice_owned_at(col.get_or_load(self.reader, &self.error)?, offset, len)
     }
 }
 
