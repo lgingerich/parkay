@@ -277,7 +277,8 @@ fn eval_nullable_blocks(
         validity_buf,
         |validity, validity_buf, block_sel| {
             let block_rows = block_sel.row_count();
-            if !block_sel.any_selected_in(0, block_rows) {
+            let selected = block_sel.selected_count();
+            if selected == 0 {
                 let valid_count = match validity {
                     BlockValidity::AllNull => 0,
                     BlockValidity::AllValid => block_rows,
@@ -303,32 +304,37 @@ fn eval_nullable_blocks(
                     values.eval_predicate(value_bytes, values_buffers, filter, block_sel)
                 }
                 BlockValidity::Mixed { valid_count } => {
-                    let mut dense_mask = [0_u8; 32];
-                    let (written, selected_valid) = compact_bits(
-                        block_sel.bits(),
-                        Bits {
-                            bytes: validity_buf,
-                            bit_offset: 0,
-                        },
-                        BitsMut {
-                            bytes: &mut dense_mask,
-                            bit_offset: 0,
-                        },
-                        block_rows,
-                    );
-                    debug_assert_eq!(written, valid_count);
-                    if selected_valid == 0 {
-                        // Every selected row in this block is null.
-                        block_sel.fill(false);
-                        values.skip(
-                            value_bytes,
-                            valid_count,
-                            plan.stored_form,
-                            page_entry_count,
-                            values_buffers.delta_byte_array,
-                        )?;
-                        return Ok(());
-                    }
+                    let mut dense_mask = if selected == block_rows {
+                        [0xFF_u8; 32]
+                    } else {
+                        let mut mask = [0_u8; 32];
+                        let (written, selected_valid) = compact_bits(
+                            block_sel.bits(),
+                            Bits {
+                                bytes: validity_buf,
+                                bit_offset: 0,
+                            },
+                            BitsMut {
+                                bytes: &mut mask,
+                                bit_offset: 0,
+                            },
+                            block_rows,
+                        );
+                        debug_assert_eq!(written, valid_count);
+                        if selected_valid == 0 {
+                            // Every selected row in this block is null.
+                            block_sel.fill(false);
+                            values.skip(
+                                value_bytes,
+                                valid_count,
+                                plan.stored_form,
+                                page_entry_count,
+                                values_buffers.delta_byte_array,
+                            )?;
+                            return Ok(());
+                        }
+                        mask
+                    };
                     let mut dense_sel = RowSelectionMut::new(&mut dense_mask, valid_count)
                         .unwrap_or_else(|_| {
                             unreachable!("valid_count <= 256 fits in 32-byte stack buffer")
