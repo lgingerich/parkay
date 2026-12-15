@@ -7,21 +7,19 @@ use std::sync::Arc;
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use futures_util::TryStreamExt;
 use parkay_datafusion::{ParkayOptions, ParkayTable};
 use parquet::arrow::ArrowWriter;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use tempfile::TempDir;
 
-fn write_parquet_file(
+fn write_parquet_file_with_props(
     path: &Path,
     batches: &[RecordBatch],
-    max_row_group_row_count: usize,
+    props: WriterProperties,
 ) -> DFResult<()> {
     let file = File::create(path)?;
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(max_row_group_row_count))
-        .build();
     let mut writer = ArrowWriter::try_new(file, batches[0].schema(), Some(props))
         .map_err(|err| DataFusionError::External(Box::new(err)))?;
     for batch in batches {
@@ -33,6 +31,17 @@ fn write_parquet_file(
         .close()
         .map_err(|err| DataFusionError::External(Box::new(err)))?;
     Ok(())
+}
+
+fn write_parquet_file(
+    path: &Path,
+    batches: &[RecordBatch],
+    max_row_group_row_count: usize,
+) -> DFResult<()> {
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(max_row_group_row_count))
+        .build();
+    write_parquet_file_with_props(path, batches, props)
 }
 
 fn make_sample_batch(
@@ -542,6 +551,197 @@ mod tests {
             collect_pairs(&batch_pred_batches)?,
             vec![(600, 6), (1000, 10), (2000, 20)]
         );
+
+        Ok(())
+    }
+
+    fn make_large_single_rg_batch(row_count: usize) -> DFResult<RecordBatch> {
+        let mut ids = Vec::with_capacity(row_count);
+        let mut ts = Vec::with_capacity(row_count);
+        let mut categories = Vec::with_capacity(row_count);
+        let mut owned_texts = Vec::with_capacity(row_count);
+
+        for i in 0..row_count {
+            let id = i64::try_from(i)
+                .map_err(|err| DataFusionError::Internal(format!("row index overflow: {err}")))?;
+            ids.push(id);
+            ts.push(id * 17 + 42);
+            categories.push(if i % 3 == 0 {
+                "a"
+            } else if i % 3 == 1 {
+                "b"
+            } else {
+                "c"
+            });
+            if i % 11 == 0 {
+                owned_texts.push(Some(format!(
+                    "row-{i:06}-needle-payload-padding-0123456789"
+                )));
+            } else {
+                owned_texts.push(Some(format!(
+                    "row-{i:06}-regular-payload-padding-0123456789"
+                )));
+            }
+        }
+        let text_refs: Vec<Option<&str>> = owned_texts.iter().map(|s| s.as_deref()).collect();
+        make_sample_batch(&ids, &ts, &categories, &text_refs)
+    }
+
+    fn collect_i64_col(batches: &[RecordBatch], col_idx: usize) -> DFResult<Vec<i64>> {
+        let mut out = Vec::new();
+        for batch in batches {
+            let arr = batch
+                .column(col_idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?;
+            out.extend(arr.values().iter().copied());
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn single_row_group_byte_range_split_with_offset_index() -> DFResult<()> {
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("single_rg_with_oi.parquet");
+        let row_count = 16_384_usize;
+        let batch = make_large_single_rg_batch(row_count)?;
+
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(100_000))
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(1024)
+            .set_data_page_row_count_limit(512)
+            .set_write_batch_size(64)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        write_parquet_file_with_props(&file_path, &[batch], props)?;
+
+        let path_str = file_path
+            .to_str()
+            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
+
+        let multi_config = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_repartition_file_scans(true)
+            .with_repartition_file_min_size(0);
+        let ctx_multi = SessionContext::new_with_config(multi_config);
+        let table_multi = ParkayTable::try_new(&ctx_multi.state(), path_str).await?;
+        ctx_multi.register_table("t", Arc::new(table_multi))?;
+
+        let single_config = SessionConfig::new().with_target_partitions(1);
+        let ctx_single = SessionContext::new_with_config(single_config);
+        let table_single = ParkayTable::try_new(&ctx_single.state(), path_str).await?;
+        ctx_single.register_table("t", Arc::new(table_single))?;
+
+        // Verify via execute_stream_partitioned that work is actually split across >= 2 partitions.
+        // A volatile `random() >= 0.0` predicate keeps a `FilterExec` above `DataSourceExec` so
+        // DataFusion's `EnforceDistribution` rule repartitions the file scan into 4 byte-range
+        // `FileRange` partitions. Poll partitions concurrently so DataFusion's work-stealing
+        // `FileScanConfig` does not let partition 0 steal all ranges before others are polled.
+        let streams = ctx_multi
+            .sql("SELECT id, text FROM t WHERE random() >= 0.0")
+            .await?
+            .execute_stream_partitioned()
+            .await?;
+        assert_eq!(streams.len(), 4, "expected 4 scan partitions");
+        let handles: Vec<_> = streams
+            .into_iter()
+            .map(|stream| {
+                tokio::spawn(async move { stream.try_collect::<Vec<RecordBatch>>().await })
+            })
+            .collect();
+        let mut non_empty_partitions = 0_usize;
+        let mut total_rows = 0_usize;
+        let mut per_part = Vec::new();
+        for handle in handles {
+            let part_batches = handle.await.map_err(|err| {
+                DataFusionError::Internal(format!("partition task failed: {err}"))
+            })??;
+            let part_rows: usize = part_batches.iter().map(RecordBatch::num_rows).sum();
+            if part_rows > 0 {
+                non_empty_partitions += 1;
+            }
+            per_part.push(part_rows);
+            total_rows += part_rows;
+        }
+        assert!(
+            non_empty_partitions >= 2,
+            "expected at least 2 non-empty partitions, got {non_empty_partitions} (per_part={per_part:?})"
+        );
+        assert_eq!(total_rows, row_count);
+
+        // Compare aggregates, filtered queries, LIKE pushdown, and 0-column COUNT(*) against single-partition.
+        let queries = [
+            "SELECT COUNT(*) FROM t",
+            "SELECT SUM(id) FROM t",
+            "SELECT id FROM t WHERE id >= 1500 AND id < 6500 AND category = 'a' ORDER BY id",
+            "SELECT id FROM t WHERE text LIKE '%needle%' ORDER BY id",
+        ];
+        for sql in queries {
+            let multi_batches = ctx_multi.sql(sql).await?.collect().await?;
+            let single_batches = ctx_single.sql(sql).await?.collect().await?;
+            let multi_vals = collect_i64_col(&multi_batches, 0)?;
+            let single_vals = collect_i64_col(&single_batches, 0)?;
+            assert_eq!(multi_vals, single_vals, "mismatch for SQL: {sql}");
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_row_group_byte_range_midpoint_fallback_without_offset_index() -> DFResult<()> {
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("single_rg_no_oi.parquet");
+        let row_count = 16_384_usize;
+        let batch = make_large_single_rg_batch(row_count)?;
+
+        // `EnabledStatistics::Chunk` omits page-level ColumnIndex/OffsetIndex.
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(100_000))
+            .set_data_page_size_limit(1024)
+            .set_write_batch_size(64)
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        write_parquet_file_with_props(&file_path, &[batch], props)?;
+
+        let path_str = file_path
+            .to_str()
+            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
+
+        let multi_config = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_repartition_file_scans(true)
+            .with_repartition_file_min_size(0);
+        let ctx_multi = SessionContext::new_with_config(multi_config);
+        let table_multi = ParkayTable::try_new(&ctx_multi.state(), path_str).await?;
+        ctx_multi.register_table("t", Arc::new(table_multi))?;
+
+        let single_config = SessionConfig::new().with_target_partitions(1);
+        let ctx_single = SessionContext::new_with_config(single_config);
+        let table_single = ParkayTable::try_new(&ctx_single.state(), path_str).await?;
+        ctx_single.register_table("t", Arc::new(table_single))?;
+
+        let queries = [
+            "SELECT COUNT(*) FROM t",
+            "SELECT SUM(id) FROM t",
+            "SELECT id FROM t WHERE id >= 1000 AND id < 3000 ORDER BY id",
+        ];
+        for sql in queries {
+            let multi_batches = ctx_multi.sql(sql).await?.collect().await?;
+            let single_batches = ctx_single.sql(sql).await?.collect().await?;
+            let multi_vals = collect_i64_col(&multi_batches, 0)?;
+            let single_vals = collect_i64_col(&single_batches, 0)?;
+            assert_eq!(multi_vals, single_vals, "mismatch for SQL: {sql}");
+        }
+
+        let count_batches = ctx_multi
+            .sql("SELECT COUNT(*) FROM t")
+            .await?
+            .collect()
+            .await?;
+        let count = collect_i64_col(&count_batches, 0)?;
+        assert_eq!(count, vec![i64::try_from(row_count).unwrap_or(0)]);
 
         Ok(())
     }
