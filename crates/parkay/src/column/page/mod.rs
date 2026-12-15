@@ -9,8 +9,8 @@
 //!   `match` a step on how the page encodes its values.
 //! - `dictionary.rs`: the chunk's dictionary page ([`PendingDictionary`],
 //!   [`DictionaryState`]) and loading it.
-//! - `filter.rs`: page-level predicate filtering on [`ActivePage`] (nullness, dictionary
-//!   bitset, and `RLE` `BOOLEAN`).
+//! - `filter.rs`: page-level predicate filtering on [`ActivePage`] (definition-level
+//!   nullness and unified encoded pushdown via `ValuesState::eval_predicate`).
 //! - `mod.rs`: the page being read ([`ActivePage`]) and a ready page's steps,
 //!   [`ReaderBuffers`], [`StepTarget`], and [`RepeatedStep`].
 

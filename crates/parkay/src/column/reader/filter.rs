@@ -46,7 +46,7 @@ enum LevelsFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValuesFilter {
     /// Decode 256-row blocks into Arrow layout, then evaluate [`PreparedPredicate`].
-    /// Used when `ReadOptions::encoded_pushdown() == false` or for converted chunks.
+    /// Used when `ReadOptions::encoded_pushdown() == false`.
     Materialized,
     /// Use encoding-native pushdown on any page whose static [`PushdownCapabilities`]
     /// satisfy `required_capabilities`.
@@ -81,8 +81,7 @@ enum PageFilterAction {
     Skip { clear_selection: bool },
     /// Evaluate definition levels only (V2 raw-level fast path when unprepared).
     LevelsOnly { is_null: bool },
-    /// Evaluate directly on [`ValuesState`](crate::column::page::ValuesState) via encoded
-    /// pushdown.
+    /// Evaluate directly on the page's values cursor via encoded pushdown.
     EncodedPushdown(EncodedAction),
     /// Decode 256-row blocks into Arrow layout, then evaluate [`PreparedPredicate`].
     Materialized,
@@ -125,7 +124,7 @@ impl ColumnReader {
     /// `IsNull` / `IsNotNull` predicates evaluate from definition levels without decoding
     /// values; when [`ReadOptions::encoded_pushdown`] is enabled (the default), encodings
     /// whose static capabilities cover `predicate` evaluate directly on encoded data
-    /// (dictionary bitsets/single-code checks and `RLE` `BOOLEAN` runs).
+    /// (dictionary bitsets/single-code checks, `RLE` `BOOLEAN` runs, and `ALP` vectors).
     ///
     /// If `bytes` does not hold the next page header or body, this returns
     /// [`FilterProgress::stopped`] as `Some(Stopped::MissingBytes { .. })`. Resume with
