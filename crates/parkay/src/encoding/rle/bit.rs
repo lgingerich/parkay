@@ -3,7 +3,7 @@
 use super::core::{RunHeader, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
 use crate::primitives::{
-    BitCursor, Bits, BitsMut, and_bits_in_place, any_bit_set, count_ones_bits, fill_bits_preserving,
+    BitCursor, BitsMut, and_bits_word, any_bit_set, count_ones_bits, fill_bits_preserving,
 };
 
 /// The kind of run a [`BitRleDecoder`] is in, its bit folded in: one byte both picks the
@@ -402,17 +402,7 @@ impl BitRleDecoder {
                 if any_bit_set(sel_bytes, sel_base + done, take) {
                     let bits = self.decode_word(input, take)?;
                     let mask = if target { bits } else { !bits };
-                    and_bits_in_place(
-                        BitsMut {
-                            bytes: sel_bytes,
-                            bit_offset: sel_bit_offset + done as usize,
-                        },
-                        Bits {
-                            bytes: &mask.to_le_bytes(),
-                            bit_offset: 0,
-                        },
-                        take,
-                    );
+                    and_bits_word(sel_bytes, sel_bit_offset + done as usize, mask, take);
                 } else {
                     self.skip_bits(input, take)?;
                 }

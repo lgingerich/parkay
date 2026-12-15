@@ -566,6 +566,21 @@ pub(crate) fn and_bits_in_place(dst: BitsMut<'_>, rhs: Bits<'_>, bit_count: u32)
     combine_bits_in_place::<false>(dst, rhs, bit_count);
 }
 
+/// Bitwise-ANDs the low `bit_count` (`<= 64`) bits of `word` into
+/// `bytes[bit_offset .. bit_offset + bit_count]` without disturbing surrounding bits.
+#[inline(always)]
+pub(crate) fn and_bits_word(bytes: &mut [u8], bit_offset: usize, word: u64, bit_count: u32) {
+    debug_assert!(bit_count <= 64);
+    and_bits_in_place(
+        BitsMut { bytes, bit_offset },
+        Bits {
+            bytes: &word.to_le_bytes(),
+            bit_offset: 0,
+        },
+        bit_count,
+    );
+}
+
 /// Bitwise-ORs `rhs[rhs.bit_offset .. rhs.bit_offset + bit_count]` into
 /// `dst[dst.bit_offset .. dst.bit_offset + bit_count]` word-at-a-time, without disturbing
 /// any bits outside `[dst.bit_offset, dst.bit_offset + bit_count)`.

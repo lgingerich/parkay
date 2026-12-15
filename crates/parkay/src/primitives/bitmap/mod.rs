@@ -14,9 +14,9 @@ mod tests;
 
 pub(crate) use cursor::{BitCursor, write_word_bits};
 pub(crate) use selection::{
-    SelectionStats, and_bits_in_place, any_bit_set, clear_first_n_ones, compact_bits,
-    count_ones_bits, fill_bits, fill_bits_preserving, keep_first_n_ones, next_bit_run,
-    not_bits_in_place, or_bits_in_place, selection_stats,
+    SelectionStats, and_bits_in_place, and_bits_word, any_bit_set, clear_first_n_ones,
+    compact_bits, count_ones_bits, fill_bits, fill_bits_preserving, keep_first_n_ones,
+    next_bit_run, not_bits_in_place, or_bits_in_place, selection_stats,
 };
 
 /// Maximum bit count whose popcount is guaranteed to fit in a `u32`.

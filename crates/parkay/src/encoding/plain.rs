@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use super::{ByteArrayTruncated, ValueWidth};
-use crate::primitives::{BITS_AT_WINDOW, Bits, BitsMut, and_bits_in_place, bits_at};
+use crate::primitives::{BITS_AT_WINDOW, Bits, BitsMut, and_bits_in_place, and_bits_word, bits_at};
 
 /// Parses one PLAIN `BYTE_ARRAY` value header at `pos` in `src`, returning
 /// `(len_u32, data_start, data_end)`.
@@ -120,17 +120,7 @@ pub(crate) fn eval_plain_bits(
         while done < count {
             let take = (count - done).min(BITS_AT_WINDOW as u32);
             let inverted = !bits_at(values, start_bit + done as usize);
-            and_bits_in_place(
-                BitsMut {
-                    bytes: sel_bytes,
-                    bit_offset: sel_bit_offset + done as usize,
-                },
-                Bits {
-                    bytes: &inverted.to_le_bytes(),
-                    bit_offset: 0,
-                },
-                take,
-            );
+            and_bits_word(sel_bytes, sel_bit_offset + done as usize, inverted, take);
             done += take;
         }
     }
@@ -174,17 +164,7 @@ pub(crate) fn eval_plain_byte_arrays(
                     out_word |= 1_u64 << bit;
                 }
             }
-            and_bits_in_place(
-                BitsMut {
-                    bytes: sel_bytes,
-                    bit_offset: sel_bit_offset + done as usize,
-                },
-                Bits {
-                    bytes: &out_word.to_le_bytes(),
-                    bit_offset: 0,
-                },
-                take,
-            );
+            and_bits_word(sel_bytes, sel_bit_offset + done as usize, out_word, take);
         }
         done += take;
     }

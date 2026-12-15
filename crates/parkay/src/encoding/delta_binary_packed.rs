@@ -18,7 +18,7 @@ use crate::encoding::ScalarCompareOp;
 use crate::errors::DeltaError;
 use crate::primitives::varint::{Uleb128, VarintError, read_uleb128};
 use crate::primitives::{
-    Bits, BitsMut, and_bits_in_place, any_bit_set, fill_bits_preserving, unpack_group_padded,
+    BitsMut, and_bits_word, any_bit_set, fill_bits_preserving, unpack_group_padded,
     unpack_groups_u32, unpack_groups_u64,
 };
 
@@ -1018,17 +1018,7 @@ impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
         let rem_align = bit_pos & 7;
         if rem_align != 0 {
             let align = (8 - rem_align).min(self.pending_bits as usize) as u32;
-            and_bits_in_place(
-                BitsMut {
-                    bytes: self.sel_bytes,
-                    bit_offset: bit_pos,
-                },
-                Bits {
-                    bytes: &self.pending.to_le_bytes(),
-                    bit_offset: 0,
-                },
-                align,
-            );
+            and_bits_word(self.sel_bytes, bit_pos, self.pending, align);
             self.pending >>= align;
             self.pending_bits -= align;
             self.flushed += align;
@@ -1053,15 +1043,10 @@ impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
     fn flush(&mut self) {
         self.flush_aligned();
         if self.pending_bits > 0 {
-            and_bits_in_place(
-                BitsMut {
-                    bytes: self.sel_bytes,
-                    bit_offset: self.sel_bit_offset + self.flushed as usize,
-                },
-                Bits {
-                    bytes: &self.pending.to_le_bytes(),
-                    bit_offset: 0,
-                },
+            and_bits_word(
+                self.sel_bytes,
+                self.sel_bit_offset + self.flushed as usize,
+                self.pending,
                 self.pending_bits,
             );
             self.flushed += self.pending_bits;

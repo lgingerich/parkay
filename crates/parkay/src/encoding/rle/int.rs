@@ -4,7 +4,7 @@
 use super::core::{RunHeader, RunKind, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
 use crate::primitives::{
-    Bits, BitsMut, and_bits_in_place, any_bit_set, fill_bits_preserving, unpack_group_padded,
+    BitsMut, and_bits_word, any_bit_set, fill_bits_preserving, unpack_group_padded,
     unpack_groups_u32,
 };
 
@@ -441,15 +441,10 @@ impl IntRleDecoder {
                                 word |= 1_u64 << bit;
                             }
                         }
-                        and_bits_in_place(
-                            BitsMut {
-                                bytes: sel_bytes,
-                                bit_offset: sel_bit_offset + done as usize + offset,
-                            },
-                            Bits {
-                                bytes: &word.to_le_bytes(),
-                                bit_offset: 0,
-                            },
+                        and_bits_word(
+                            sel_bytes,
+                            sel_bit_offset + done as usize + offset,
+                            word,
                             take as u32,
                         );
                         offset += take;
