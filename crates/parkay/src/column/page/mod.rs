@@ -21,6 +21,7 @@ mod prepare;
 mod values;
 
 pub(super) use dictionary::{DictionaryState, PendingDictionary};
+pub(super) use filter::{DictionaryMatch, EncodedFilterContext};
 pub(super) use header::{PageEncoding, ParsedHeader, parse_page_header};
 pub(super) use prepare::StoredBody;
 pub(super) use values::{DeltaByteArrayState, ValuesBuffers};
@@ -818,14 +819,14 @@ impl ActivePage {
         self.pending.is_v2()
     }
 
+    /// The resolved data-page values encoding.
+    pub(super) const fn encoding(&self) -> PageEncoding {
+        self.pending.encoding
+    }
+
     /// Whether this data page's values are dictionary-encoded.
     pub(super) const fn uses_dictionary(&self) -> bool {
         matches!(self.pending.encoding, PageEncoding::Dictionary(_))
-    }
-
-    /// Whether this data page's values use `RLE` `BOOLEAN` encoding.
-    pub(super) const fn is_rle_boolean(&self) -> bool {
-        matches!(self.pending.encoding, PageEncoding::RleBoolean)
     }
 
     /// Whether this page currently holds decompressed bytes in `ColumnReader`'s `scratch`.

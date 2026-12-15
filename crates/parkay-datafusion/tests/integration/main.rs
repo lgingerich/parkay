@@ -725,7 +725,8 @@ mod tests {
         let schema_opts = ArrowSchemaOptions::new()
             .with_force_view_types(true)
             .with_dictionary_policy(DictionaryPolicy::Preserve)
-            .with_verify_checksums(false);
+            .with_verify_checksums(false)
+            .with_encoded_pushdown(false);
         let opts = ParkayOptions::new()
             .with_schema_options(schema_opts)
             .with_batch_size(4096);
@@ -733,6 +734,8 @@ mod tests {
         assert!(opts.force_view_types());
         assert!(opts.preserve_dictionary());
         assert!(!opts.verify_checksums());
+        assert!(!opts.encoded_pushdown());
+        assert!(opts.clone().with_encoded_pushdown(true).encoded_pushdown());
         assert_eq!(opts.batch_size(), Some(4096));
 
         let opts_cleared = opts.with_batch_size(None);

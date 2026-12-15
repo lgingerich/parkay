@@ -76,17 +76,56 @@ pub(super) struct InScratch {
     byte_indices: Vec<usize>,
 }
 
+/// Static pushdown feature set supported by a data-page encoding or required by a
+/// [`PreparedPredicate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::column) struct PushdownCapabilities(u16);
+
+impl PushdownCapabilities {
+    /// No encoded pushdown capabilities (routes to materialized decode-then-evaluate).
+    pub(in crate::column) const NONE: Self = Self(0);
+    /// `O(1)` / `O(log D)` whole-page reject before scanning rows (e.g., dictionary summary).
+    pub(in crate::column) const PAGE_PRUNE: Self = Self(1 << 0);
+    /// `O(1)` evaluation of repeated/constant runs (RLE runs, `DELTA_BINARY_PACKED` `bit_width == 0`).
+    pub(in crate::column) const RUN_EVAL: Self = Self(1 << 1);
+    /// Direct evaluation of `Eq`/`NotEq`/`Lt`/`LtEq`/`Gt`/`GtEq`/`Between` without materializing.
+    pub(in crate::column) const DIRECT_COMPARE: Self = Self(1 << 2);
+    /// Direct evaluation of `In` without materializing.
+    pub(in crate::column) const DIRECT_IN: Self = Self(1 << 3);
+    /// Native `StartsWith`/`EndsWith`/`Contains`/`Like` evaluation.
+    pub(in crate::column) const STRING_PATTERN: Self = Self(1 << 4);
+    /// Native ASCII case-insensitive (`ignore_ascii_case`) evaluation.
+    pub(in crate::column) const IGNORE_ASCII_CASE: Self = Self(1 << 5);
+    /// Honors incoming `RowSelection` mask during encoded filtering.
+    pub(in crate::column) const SELECTION_MASK_FILTER: Self = Self(1 << 6);
+
+    /// Combines two capability sets.
+    #[inline]
+    pub(in crate::column) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `true` when `self` satisfies every capability bit in `required`.
+    #[inline]
+    pub(in crate::column) const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+}
+
 /// Summary of evaluating a [`PreparedPredicate`] across all entries of a loaded
 /// dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DictMatchSummary {
+pub(super) enum DictionaryMatchSummary {
     /// Zero dictionary entries match; every dictionary-encoded page can be cleared
     /// without fetching or decompressing its body.
     AllFalse,
     /// Every dictionary entry matches; dictionary-encoded pages reduce to `IsNotNull`.
     AllTrue,
-    /// Some dictionary entries match and some do not; look up each index in the bitset.
-    Mixed,
+    /// Exactly one dictionary entry matches; compare each index directly against `code`
+    /// without bitset lookup.
+    SingleCode { code: u32 },
+    /// Multiple dictionary entries match; look up each index in the bitset.
+    Bitset,
 }
 
 /// High-level dispatch category of a [`PreparedPredicate`] for page-level fast paths.
@@ -1847,18 +1886,89 @@ impl<'a> PreparedPredicate<'a> {
         }
     }
 
+    /// Static [`PushdownCapabilities`] an encoding must advertise to evaluate this
+    /// predicate via encoded pushdown instead of materialized block evaluation.
+    #[inline]
+    pub(super) const fn required_capabilities(&self) -> PushdownCapabilities {
+        match self.0 {
+            PreparedKind::AlwaysFalse | PreparedKind::IsNull | PreparedKind::IsNotNull => {
+                PushdownCapabilities::NONE
+            }
+            PreparedKind::Boolean(_) => PushdownCapabilities::DIRECT_COMPARE,
+            PreparedKind::Fixed(fixed) => {
+                if matches!(
+                    fixed,
+                    FixedCompare::SignedInt8(CompareOp::In)
+                        | FixedCompare::UnsignedInt8(CompareOp::In)
+                        | FixedCompare::SignedInt16(CompareOp::In)
+                        | FixedCompare::UnsignedInt16(CompareOp::In)
+                        | FixedCompare::SignedInt32(CompareOp::In)
+                        | FixedCompare::UnsignedInt32(CompareOp::In)
+                        | FixedCompare::SignedInt64(CompareOp::In)
+                        | FixedCompare::UnsignedInt64(CompareOp::In)
+                        | FixedCompare::Float(CompareOp::In)
+                        | FixedCompare::Double(CompareOp::In)
+                        | FixedCompare::Float16(CompareOp::In)
+                        | FixedCompare::Decimal128(CompareOp::In)
+                        | FixedCompare::Decimal256(CompareOp::In)
+                        | FixedCompare::Int96Nanos(CompareOp::In)
+                ) {
+                    PushdownCapabilities::DIRECT_IN
+                } else {
+                    PushdownCapabilities::DIRECT_COMPARE
+                }
+            }
+            PreparedKind::Bytes(op) => match op {
+                BytesCompare::Eq(_)
+                | BytesCompare::NotEq(_)
+                | BytesCompare::Lt(_)
+                | BytesCompare::LtEq(_)
+                | BytesCompare::Gt(_)
+                | BytesCompare::GtEq(_)
+                | BytesCompare::Between { .. } => PushdownCapabilities::DIRECT_COMPARE,
+                BytesCompare::In(_) => PushdownCapabilities::DIRECT_IN,
+                BytesCompare::StartsWith {
+                    ignore_ascii_case, ..
+                }
+                | BytesCompare::EndsWith {
+                    ignore_ascii_case, ..
+                }
+                | BytesCompare::Contains {
+                    ignore_ascii_case, ..
+                }
+                | BytesCompare::Like {
+                    ignore_ascii_case, ..
+                } => {
+                    if ignore_ascii_case {
+                        PushdownCapabilities::STRING_PATTERN
+                            .union(PushdownCapabilities::IGNORE_ASCII_CASE)
+                    } else {
+                        PushdownCapabilities::STRING_PATTERN
+                    }
+                }
+                BytesCompare::EqIgnoreAsciiCase(_) | BytesCompare::NotEqIgnoreAsciiCase(_) => {
+                    PushdownCapabilities::DIRECT_COMPARE
+                        .union(PushdownCapabilities::IGNORE_ASCII_CASE)
+                }
+                BytesCompare::InIgnoreAsciiCase(_) => {
+                    PushdownCapabilities::DIRECT_IN.union(PushdownCapabilities::IGNORE_ASCII_CASE)
+                }
+            },
+        }
+    }
+
     /// Evaluates this predicate over every entry of `dictionary` into `out_bits`,
-    /// returning whether zero, all, or some entries matched.
+    /// returning whether zero, all, one, or multiple entries matched.
     pub(super) fn eval_dictionary(
         &self,
         dictionary: &DictionaryBuffer,
         stored_form: StoredForm,
         in_scratch: &InScratch,
         out_bits: &mut Vec<u64>,
-    ) -> DictMatchSummary {
+    ) -> DictionaryMatchSummary {
         let count = dictionary.entry_count();
         if count == 0 {
-            return DictMatchSummary::AllFalse;
+            return DictionaryMatchSummary::AllFalse;
         }
         let word_count = (count as usize).div_ceil(64);
         if out_bits.len() < word_count {
@@ -1867,12 +1977,12 @@ impl<'a> PreparedPredicate<'a> {
         let out = &mut out_bits[..word_count];
         let matched = match self.0 {
             PreparedKind::AlwaysFalse | PreparedKind::IsNull => {
-                return DictMatchSummary::AllFalse;
+                return DictionaryMatchSummary::AllFalse;
             }
-            PreparedKind::IsNotNull => return DictMatchSummary::AllTrue,
+            PreparedKind::IsNotNull => return DictionaryMatchSummary::AllTrue,
             PreparedKind::Boolean(_) => {
                 debug_assert!(false, "boolean column cannot have a dictionary");
-                return DictMatchSummary::AllFalse;
+                return DictionaryMatchSummary::AllFalse;
             }
             PreparedKind::Bytes(op) => match stored_form {
                 StoredForm::ByteArray => {
@@ -1911,11 +2021,20 @@ impl<'a> PreparedPredicate<'a> {
             }
         };
         if matched == 0 {
-            DictMatchSummary::AllFalse
+            DictionaryMatchSummary::AllFalse
         } else if matched == count {
-            DictMatchSummary::AllTrue
+            DictionaryMatchSummary::AllTrue
+        } else if matched == 1 {
+            let code = out
+                .iter()
+                .enumerate()
+                .find_map(|(word_index, &word)| {
+                    (word != 0).then_some((word_index as u32) * 64 + word.trailing_zeros())
+                })
+                .unwrap_or(0);
+            DictionaryMatchSummary::SingleCode { code }
         } else {
-            DictMatchSummary::Mixed
+            DictionaryMatchSummary::Bitset
         }
     }
 

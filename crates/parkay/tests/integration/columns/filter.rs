@@ -2551,3 +2551,139 @@ fn filter_like_and_ascii_case_insensitive_plain_and_dict() {
         .unwrap_err();
     assert!(matches!(err, ReadError::PredicateTypeMismatch { .. }));
 }
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_across_dict_and_rle_bool() {
+    assert!(ReadOptions::new().encoded_pushdown());
+    assert!(
+        !ReadOptions::new()
+            .with_encoded_pushdown(false)
+            .encoded_pushdown()
+    );
+
+    // Dictionary-encoded nullable INT32 exercising AllFalse, AllTrue, SingleCode, Bitset,
+    // and sparse incoming selection with all-zero 256-row gaps.
+    let int_rows: Vec<i32> = (0..1_200).map(|i| i % 25).collect();
+    let int_file = write_file(
+        "optional int32 a",
+        &[nullable_rows(&int_rows, 701)],
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    );
+    let int_chunk = first_chunk(&int_file);
+    let in_vals = [Value::Int32(3), Value::Int32(11), Value::Int32(24)];
+    let int_preds = [
+        Predicate::Eq(Value::Int32(999)), // AllFalse
+        Predicate::Lt(Value::Int32(100)), // AllTrue
+        Predicate::Eq(Value::Int32(7)),   // SingleCode
+        Predicate::Between {
+            low: Value::Int32(4),
+            high: Value::Int32(12),
+        }, // Bitset
+        Predicate::In(&in_vals),          // Bitset
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    let mut sparse_init = vec![0_u8; 1_200_usize.div_ceil(8)];
+    // Leave rows 256..512 completely unselected to exercise all-zero block skipping.
+    for r in (0..256).chain(512..900).step_by(3) {
+        sparse_init[r / 8] |= 1_u8 << (r % 8);
+    }
+
+    for pred in &int_preds {
+        let mut mask_on = sparse_init.clone();
+        let mut mask_off = sparse_init.clone();
+        let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_200).unwrap();
+        let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_200).unwrap();
+
+        reader.begin(
+            &int_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(true),
+        );
+        let prog_on = reader
+            .filter(
+                ChunkBytes::new(&int_file, 0),
+                &mut codecs,
+                pred,
+                &mut sel_on,
+            )
+            .unwrap();
+
+        reader.begin(
+            &int_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(false),
+        );
+        let prog_off = reader
+            .filter(
+                ChunkBytes::new(&int_file, 0),
+                &mut codecs,
+                pred,
+                &mut sel_off,
+            )
+            .unwrap();
+
+        assert_eq!(prog_on.rows_consumed(), prog_off.rows_consumed());
+        assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+        assert_eq!(mask_on, mask_off, "mismatch for {pred:?}");
+    }
+}
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_rle_bool() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    // RLE BOOLEAN (V2) parity between encoded_pushdown(true) and encoded_pushdown(false).
+    let bool_rows: Vec<bool> = (0..1_000).map(|i| (i / 37) % 2 == 0).collect();
+    let bool_file = write_file(
+        "optional boolean a",
+        &[nullable_rows(&bool_rows, 709)],
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::RLE),
+    );
+    let bool_chunk = first_chunk(&bool_file);
+    for target in [false, true] {
+        let pred = Predicate::Eq(Value::Boolean(target));
+        let mut mask_on = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
+        let mut mask_off = mask_on.clone();
+        let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_000).unwrap();
+        let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_000).unwrap();
+
+        reader.begin(
+            &bool_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(true),
+        );
+        let prog_on = reader
+            .filter(
+                ChunkBytes::new(&bool_file, 0),
+                &mut codecs,
+                &pred,
+                &mut sel_on,
+            )
+            .unwrap();
+
+        reader.begin(
+            &bool_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(false),
+        );
+        let prog_off = reader
+            .filter(
+                ChunkBytes::new(&bool_file, 0),
+                &mut codecs,
+                &pred,
+                &mut sel_off,
+            )
+            .unwrap();
+
+        assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+        assert_eq!(
+            mask_on, mask_off,
+            "RLE boolean mismatch for target={target}"
+        );
+    }
+}

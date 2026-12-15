@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use parkay::Limits;
+use parkay::column::ReadOptions;
 use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 
 use super::{ChunkReader, FileChunkReader, SPECULATIVE_TAIL_BYTES};
@@ -29,7 +30,7 @@ pub struct ParquetFile {
     parquet_schema: Arc<ParquetSchema>,
     plan: Arc<ArrowSchemaPlan>,
     limits: Limits,
-    verify_checksums: bool,
+    read_options: ReadOptions,
 }
 
 impl ParquetFile {
@@ -148,7 +149,9 @@ impl ParquetFile {
             parquet_schema,
             plan: Arc::new(plan),
             limits,
-            verify_checksums: options.verify_checksums(),
+            read_options: ReadOptions::new()
+                .with_verify_checksums(options.verify_checksums())
+                .with_encoded_pushdown(options.encoded_pushdown()),
         })
     }
 
@@ -203,7 +206,13 @@ impl ParquetFile {
     /// Whether page CRC32 checksums are verified on read.
     #[must_use]
     pub const fn verify_checksums(&self) -> bool {
-        self.verify_checksums
+        self.read_options.verify_checksums()
+    }
+
+    /// Whether encoded pushdown is enabled on read.
+    #[must_use]
+    pub const fn encoded_pushdown(&self) -> bool {
+        self.read_options.encoded_pushdown()
     }
 
     pub(crate) fn into_parts(
@@ -213,14 +222,14 @@ impl ParquetFile {
         Arc<ParquetSchema>,
         Arc<ArrowSchemaPlan>,
         Limits,
-        bool,
+        ReadOptions,
     ) {
         (
             self.metadata,
             self.parquet_schema,
             self.plan,
             self.limits,
-            self.verify_checksums,
+            self.read_options,
         )
     }
 }

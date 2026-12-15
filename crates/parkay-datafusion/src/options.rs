@@ -109,6 +109,22 @@ impl ParkayOptions {
         self.schema_options.verify_checksums()
     }
 
+    /// Sets whether encoded pushdown is enabled during Parquet filtering and selective reads.
+    ///
+    /// Shorthand for updating [`ArrowSchemaOptions::with_encoded_pushdown`] on
+    /// [`Self::schema_options`].
+    #[must_use]
+    pub const fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
+        self.schema_options = self.schema_options.with_encoded_pushdown(encoded_pushdown);
+        self
+    }
+
+    /// Whether encoded pushdown is enabled during Parquet filtering and selective reads.
+    #[must_use]
+    pub const fn encoded_pushdown(&self) -> bool {
+        self.schema_options.encoded_pushdown()
+    }
+
     /// Sets whether `DataFusion` filters are pushed down into Parkay's pruning and
     /// late-materialization pipeline.
     #[must_use]

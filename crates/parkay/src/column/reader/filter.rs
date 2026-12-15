@@ -1,17 +1,115 @@
-//! Single-column predicate filtering (`filter` and `filter_indexed`).
+//! Single-column predicate filtering (`filter` and `filter_indexed`) driven by the
+//! two-level [`ChunkFilter`] → [`PageFilterAction`] state machine.
 
 use super::indexed::PageAdvance;
 use super::{
     ActiveChunk, BlockBudget, COMPACT_BITMAP_BYTES, COMPACT_VARIABLE_BYTES_MAX, ColumnReader,
     DecodeContext, DictionaryUse, staged_block_rows,
 };
+use crate::column::chunk::ChunkPlan;
+use crate::column::options::ReadOptions;
 use crate::column::output::{ChunkBytes, FilterProgress, Stopped};
-use crate::column::page::ActivePage;
-use crate::column::predicate::{DictMatchSummary, FilterKind, PreparedPredicate};
+use crate::column::page::{ActivePage, DictionaryMatch, EncodedFilterContext, PageEncoding};
+use crate::column::predicate::{
+    DictionaryMatchSummary, FilterKind, PreparedPredicate, PushdownCapabilities,
+};
 use crate::column::selection::RowSelectionMut;
 use crate::errors::{ColumnUnsupported as Unsupported, ReadError};
 use crate::page::Codecs;
 use crate::pruning::{OffsetIndex, Predicate};
+
+/// Chunk-level filter execution plan, resolved once at [`ColumnReader::filter`] start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkFilter {
+    /// Predicate is decided without reading any encoded values.
+    LevelsOnly(LevelsFilter),
+    /// Predicate requires inspecting column values.
+    Values(ValuesFilter),
+}
+
+/// Level-only filter modes that never inspect encoded values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LevelsFilter {
+    /// Zero rows can match (e.g., `col = NaN`, `IN ()`, `IS NULL` on required column).
+    AlwaysFalse,
+    /// Every row matches (`IS NOT NULL` on required column); keep selection and skip pages.
+    AlwaysTrue,
+    /// Match null rows only via definition levels.
+    IsNull,
+    /// Match non-null rows only via definition levels.
+    IsNotNull,
+}
+
+/// Value-level filter modes for chunks whose predicates depend on column values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValuesFilter {
+    /// Decode 256-row blocks into Arrow layout, then evaluate [`PreparedPredicate`].
+    /// Used when `ReadOptions::encoded_pushdown() == false` or for converted chunks.
+    Materialized,
+    /// Use encoding-native pushdown on any page whose static [`PushdownCapabilities`]
+    /// satisfy `required_capabilities`.
+    Pushdown {
+        required_capabilities: PushdownCapabilities,
+        dictionary: DictionaryFilterState,
+    },
+}
+
+/// Lazy dictionary evaluation state shared across all dictionary pages in one chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DictionaryFilterState {
+    /// Dictionary has not been loaded or evaluated yet.
+    Unloaded,
+    /// Zero dictionary entries match; skip every dictionary page without reading its body.
+    AllFalse,
+    /// Every dictionary entry matches; dictionary pages reduce to `IsNotNull`.
+    AllTrue,
+    /// Exactly one dictionary entry matches; compare each index directly against `code`.
+    SingleCode { code: u32 },
+    /// Multiple dictionary entries match; look up each index in `dict_match_bits`.
+    Bitset,
+}
+
+/// Per-page filter action, resolved once when a data page begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageFilterAction {
+    /// Skip the page without fetching, checksumming, or decompressing its body.
+    Skip { clear_selection: bool },
+    /// Evaluate definition levels only (V2 raw-level fast path when unprepared).
+    LevelsOnly { is_null: bool },
+    /// Evaluate directly on [`ValuesState`](crate::column::page::ValuesState) via encoded
+    /// pushdown.
+    EncodedPushdown,
+    /// Decode 256-row blocks into Arrow layout, then evaluate [`PreparedPredicate`].
+    Materialized,
+}
+
+impl ChunkFilter {
+    /// Resolves the chunk-level filter plan once from `(prepared, plan, options)`.
+    #[inline]
+    const fn new(prepared: &PreparedPredicate<'_>, plan: ChunkPlan, options: ReadOptions) -> Self {
+        match prepared.kind() {
+            FilterKind::AlwaysFalse => Self::LevelsOnly(LevelsFilter::AlwaysFalse),
+            FilterKind::IsNull => Self::LevelsOnly(LevelsFilter::IsNull),
+            FilterKind::IsNotNull => {
+                if plan.leaf_nullable() {
+                    Self::LevelsOnly(LevelsFilter::IsNotNull)
+                } else {
+                    Self::LevelsOnly(LevelsFilter::AlwaysTrue)
+                }
+            }
+            FilterKind::Boolean(_) | FilterKind::Values => {
+                if options.encoded_pushdown() {
+                    Self::Values(ValuesFilter::Pushdown {
+                        required_capabilities: prepared.required_capabilities(),
+                        dictionary: DictionaryFilterState::Unloaded,
+                    })
+                } else {
+                    Self::Values(ValuesFilter::Materialized)
+                }
+            }
+        }
+    }
+}
 
 impl ColumnReader {
     /// Evaluates `predicate` over the rows currently selected (`1`) in `selection`,
@@ -20,9 +118,9 @@ impl ColumnReader {
     /// Supports multi-column filter chaining: pages whose incoming selection bits are all
     /// `0` are skipped without fetching, checksumming, or decompressing their bodies.
     /// `IsNull` / `IsNotNull` predicates evaluate from definition levels without decoding
-    /// values; dictionary-encoded pages evaluate the predicate once per dictionary into a
-    /// reusable bitset and evaluate repeated RLE runs once per run; `RLE` `BOOLEAN` pages
-    /// evaluate repeated runs once per run.
+    /// values; when [`ReadOptions::encoded_pushdown`] is enabled (the default), encodings
+    /// whose static capabilities cover `predicate` evaluate directly on encoded data
+    /// (dictionary bitsets/single-code checks and `RLE` `BOOLEAN` runs).
     ///
     /// If `bytes` does not hold the next page header or body, this returns
     /// [`FilterProgress::stopped`] as `Some(Stopped::MissingBytes { .. })`. Resume with
@@ -111,6 +209,7 @@ impl ColumnReader {
             plan.leaf_nullable(),
             &mut self.storage.in_scratch,
         )?;
+        let mut chunk_filter = ChunkFilter::new(&prepared, plan, active.options);
         let mut ctx = DecodeContext {
             bytes,
             codecs,
@@ -119,7 +218,6 @@ impl ColumnReader {
 
         let total_rows = selection.row_count();
         let mut consumed = 0_u32;
-        let mut dict_summary: Option<DictMatchSummary> = None;
 
         // Bounded: every pass consumes at least one row, starts a page, or leaves the loop.
         let stopped = loop {
@@ -153,7 +251,7 @@ impl ColumnReader {
                 break None;
             };
             let (done, stop) =
-                active.filter_active_page(&mut ctx, &prepared, &mut dict_summary, &mut page_sel)?;
+                active.filter_active_page(&mut ctx, &prepared, &mut chunk_filter, &mut page_sel)?;
             consumed += done;
             if let Some(stop) = stop {
                 break Some(stop);
@@ -170,127 +268,76 @@ impl ColumnReader {
 }
 
 impl ActiveChunk {
-    /// Dispatches predicate filtering for `selection.row_count()` rows of `self.page`
-    /// across the fast paths (all-zero skip, constant/nullness, dictionary bitset,
-    /// `RLE` `BOOLEAN`, and canonical 256-row block-staged decode). Returns
+    /// Resolves the [`PageFilterAction`] for `self.page` once and executes it, returning
     /// `(rows_consumed, stop)`.
     fn filter_active_page(
         &mut self,
         ctx: &mut DecodeContext<'_>,
         prepared: &PreparedPredicate<'_>,
-        dict_summary: &mut Option<DictMatchSummary>,
+        chunk_filter: &mut ChunkFilter,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
         let plan = self.chunk.for_filter();
         let page_rows = selection.row_count();
-        // 1. All-zero incoming selection page: skip without touching body bytes.
-        if !selection.any_selected_in(0, page_rows) {
-            self.skip_active_page_rows(page_rows);
-            return Ok((page_rows, None));
-        }
+        let has_selected_rows = selection.any_selected_in(0, page_rows);
+        let Some(page_encoding) = self.page.as_ref().map(ActivePage::encoding) else {
+            return Ok((0, None));
+        };
 
-        // 2. Constant-false or nullness predicates.
-        match prepared.kind() {
-            FilterKind::AlwaysFalse => {
-                selection.fill(false);
-                self.skip_active_page_rows(page_rows);
-                return Ok((page_rows, None));
-            }
-            FilterKind::IsNull => {
-                let stop = self.filter_page_nullness(ctx, true, selection)?;
-                let done = if stop.is_none() { page_rows } else { 0 };
-                return Ok((done, stop));
-            }
-            FilterKind::IsNotNull => {
-                if !plan.leaf_nullable() {
-                    self.skip_active_page_rows(page_rows);
-                    return Ok((page_rows, None));
+        let action = match self.resolve_page_filter_action(
+            ctx,
+            plan,
+            prepared,
+            chunk_filter,
+            page_encoding,
+            has_selected_rows,
+        )? {
+            Ok(action) => action,
+            Err(stop) => return Ok((0, Some(stop))),
+        };
+
+        match action {
+            PageFilterAction::Skip { clear_selection } => {
+                if clear_selection {
+                    selection.fill(false);
                 }
-                let stop = self.filter_page_nullness(ctx, false, selection)?;
-                let done = if stop.is_none() { page_rows } else { 0 };
-                return Ok((done, stop));
-            }
-            FilterKind::Boolean(target)
-                if self.page.as_ref().is_some_and(ActivePage::is_rle_boolean) =>
-            {
-                let Some(page) = &mut self.page else {
-                    return Ok((0, None));
-                };
-                let mut buffers = ctx.storage.page.buffers(ctx.codecs);
-                let stop = page.filter_rle_boolean(
-                    ctx.bytes,
-                    plan,
-                    &mut buffers,
-                    target,
-                    selection,
-                    &mut ctx.storage.compact_scratch.validity,
-                )?;
-                if page.entries_left() == 0 {
-                    self.clear_page();
-                }
-                let done = if stop.is_none() { page_rows } else { 0 };
-                return Ok((done, stop));
-            }
-            FilterKind::Boolean(_) | FilterKind::Values => {}
-        }
-
-        // 3. Dictionary-encoded page: evaluate once per dictionary into reusable bitset.
-        if self.page.as_ref().is_some_and(ActivePage::uses_dictionary) {
-            return self.filter_page_dictionary(ctx, prepared, dict_summary, selection);
-        }
-
-        // 4. All other encodings: canonical 256-row block-staged decode + compare.
-        self.filter_page_staged(ctx, prepared, selection)
-    }
-
-    /// Evaluates a value predicate over `selection.row_count()` rows of a
-    /// dictionary-encoded page, lazily evaluating the dictionary once per `filter()` call
-    /// into `dict_match_bits`.
-    fn filter_page_dictionary(
-        &mut self,
-        ctx: &mut DecodeContext<'_>,
-        prepared: &PreparedPredicate<'_>,
-        dict_summary: &mut Option<DictMatchSummary>,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(u32, Option<Stopped>), ReadError> {
-        let plan = self.chunk.for_filter();
-        let page_rows = selection.row_count();
-        if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)? {
-            return Ok((0, Some(stop)));
-        }
-        let summary = *dict_summary.get_or_insert_with(|| {
-            prepared.eval_dictionary(
-                &ctx.storage.page.dictionary,
-                plan.stored_form,
-                &ctx.storage.in_scratch,
-                &mut ctx.storage.dict_match_bits,
-            )
-        });
-        match summary {
-            DictMatchSummary::AllFalse => {
-                selection.fill(false);
                 self.skip_active_page_rows(page_rows);
                 Ok((page_rows, None))
             }
-            DictMatchSummary::AllTrue => {
-                if !plan.leaf_nullable() {
-                    self.skip_active_page_rows(page_rows);
-                    return Ok((page_rows, None));
-                }
-                let stop = self.filter_page_nullness(ctx, false, selection)?;
+            PageFilterAction::LevelsOnly { is_null } => {
+                let stop = self.filter_page_nullness(ctx, is_null, selection)?;
                 let done = if stop.is_none() { page_rows } else { 0 };
                 Ok((done, stop))
             }
-            DictMatchSummary::Mixed => {
+            PageFilterAction::EncodedPushdown => {
+                let dictionary_match = match *chunk_filter {
+                    ChunkFilter::Values(ValuesFilter::Pushdown {
+                        dictionary: DictionaryFilterState::SingleCode { code },
+                        ..
+                    }) if matches!(page_encoding, PageEncoding::Dictionary(_)) => {
+                        DictionaryMatch::SingleCode { code }
+                    }
+                    ChunkFilter::Values(ValuesFilter::Pushdown {
+                        dictionary: DictionaryFilterState::Bitset,
+                        ..
+                    }) if matches!(page_encoding, PageEncoding::Dictionary(_)) => {
+                        DictionaryMatch::Bitset(&ctx.storage.dict_match_bits)
+                    }
+                    _ => DictionaryMatch::None,
+                };
                 let Some(page) = &mut self.page else {
                     return Ok((0, None));
                 };
+                let context = EncodedFilterContext {
+                    predicate: prepared,
+                    dictionary_match,
+                };
                 let mut buffers = ctx.storage.page.buffers(ctx.codecs);
-                let stop = page.filter_dictionary(
+                let stop = page.filter_encoded(
                     ctx.bytes,
                     plan,
                     &mut buffers,
-                    &ctx.storage.dict_match_bits,
+                    context,
                     selection,
                     &mut ctx.storage.compact_scratch.validity,
                 )?;
@@ -299,6 +346,93 @@ impl ActiveChunk {
                 }
                 let done = if stop.is_none() { page_rows } else { 0 };
                 Ok((done, stop))
+            }
+            PageFilterAction::Materialized => {
+                self.filter_page_materialized(ctx, prepared, selection)
+            }
+        }
+    }
+
+    /// Resolves the [`PageFilterAction`] for the current page, lazily loading and
+    /// evaluating the chunk dictionary once if needed for a dictionary-encoded page.
+    fn resolve_page_filter_action(
+        &mut self,
+        ctx: &mut DecodeContext<'_>,
+        plan: ChunkPlan,
+        prepared: &PreparedPredicate<'_>,
+        chunk_filter: &mut ChunkFilter,
+        page_encoding: PageEncoding,
+        has_selected_rows: bool,
+    ) -> Result<Result<PageFilterAction, Stopped>, ReadError> {
+        if !has_selected_rows {
+            return Ok(Ok(PageFilterAction::Skip {
+                clear_selection: false,
+            }));
+        }
+        match chunk_filter {
+            ChunkFilter::LevelsOnly(LevelsFilter::AlwaysFalse) => Ok(Ok(PageFilterAction::Skip {
+                clear_selection: true,
+            })),
+            ChunkFilter::LevelsOnly(LevelsFilter::AlwaysTrue) => Ok(Ok(PageFilterAction::Skip {
+                clear_selection: false,
+            })),
+            ChunkFilter::LevelsOnly(LevelsFilter::IsNull) => {
+                Ok(Ok(PageFilterAction::LevelsOnly { is_null: true }))
+            }
+            ChunkFilter::LevelsOnly(LevelsFilter::IsNotNull) => {
+                Ok(Ok(PageFilterAction::LevelsOnly { is_null: false }))
+            }
+            ChunkFilter::Values(ValuesFilter::Materialized) => {
+                Ok(Ok(PageFilterAction::Materialized))
+            }
+            ChunkFilter::Values(ValuesFilter::Pushdown {
+                required_capabilities,
+                dictionary,
+            }) => {
+                let page_capabilities = page_encoding.pushdown_capabilities();
+                if !page_capabilities.contains(*required_capabilities) {
+                    return Ok(Ok(PageFilterAction::Materialized));
+                }
+                if matches!(page_encoding, PageEncoding::Dictionary(_)) {
+                    if *dictionary == DictionaryFilterState::Unloaded {
+                        if let Some(stop) =
+                            self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)?
+                        {
+                            return Ok(Err(stop));
+                        }
+                        *dictionary = match prepared.eval_dictionary(
+                            &ctx.storage.page.dictionary,
+                            plan.stored_form,
+                            &ctx.storage.in_scratch,
+                            &mut ctx.storage.dict_match_bits,
+                        ) {
+                            DictionaryMatchSummary::AllFalse => DictionaryFilterState::AllFalse,
+                            DictionaryMatchSummary::AllTrue => DictionaryFilterState::AllTrue,
+                            DictionaryMatchSummary::SingleCode { code } => {
+                                DictionaryFilterState::SingleCode { code }
+                            }
+                            DictionaryMatchSummary::Bitset => DictionaryFilterState::Bitset,
+                        };
+                    }
+                    return Ok(Ok(match *dictionary {
+                        DictionaryFilterState::AllFalse => PageFilterAction::Skip {
+                            clear_selection: true,
+                        },
+                        DictionaryFilterState::AllTrue => {
+                            if plan.leaf_nullable() {
+                                PageFilterAction::LevelsOnly { is_null: false }
+                            } else {
+                                PageFilterAction::Skip {
+                                    clear_selection: false,
+                                }
+                            }
+                        }
+                        DictionaryFilterState::SingleCode { .. }
+                        | DictionaryFilterState::Bitset => PageFilterAction::EncodedPushdown,
+                        DictionaryFilterState::Unloaded => PageFilterAction::Materialized,
+                    }));
+                }
+                Ok(Ok(PageFilterAction::EncodedPushdown))
             }
         }
     }
@@ -344,15 +478,19 @@ impl ActiveChunk {
         Ok(stop)
     }
 
-    /// Canonical 256-row block-staged predicate evaluation for non-dictionary,
-    /// non-RLE-boolean pages (`PLAIN`, `DELTA_*`, `BYTE_STREAM_SPLIT`, `ALP`).
-    fn filter_page_staged(
+    /// Canonical 256-row materialized block decode + predicate evaluation.
+    fn filter_page_materialized(
         &mut self,
         ctx: &mut DecodeContext<'_>,
         prepared: &PreparedPredicate<'_>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
         let plan = self.chunk.for_filter();
+        if self.page.as_ref().is_some_and(ActivePage::uses_dictionary)
+            && let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)?
+        {
+            return Ok((0, Some(stop)));
+        }
         let max_block_rows = staged_block_rows(plan.values_layout());
         let page_rows = selection.row_count();
         let mut done = 0_u32;

@@ -54,6 +54,7 @@ pub struct ArrowSchemaOptions {
     int96_time_unit: TimeUnit,
     preserve_narrow_decimals: bool,
     verify_checksums: bool,
+    encoded_pushdown: bool,
 }
 
 impl ArrowSchemaOptions {
@@ -74,6 +75,7 @@ impl ArrowSchemaOptions {
             int96_time_unit: TimeUnit::Nanosecond,
             preserve_narrow_decimals: false,
             verify_checksums: true,
+            encoded_pushdown: true,
         }
     }
 
@@ -173,6 +175,21 @@ impl ArrowSchemaOptions {
     #[must_use]
     pub const fn verify_checksums(&self) -> bool {
         self.verify_checksums
+    }
+
+    /// Sets whether encoded pushdown is enabled during filtering and selective reads.
+    ///
+    /// On by default.
+    #[must_use]
+    pub const fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
+        self.encoded_pushdown = encoded_pushdown;
+        self
+    }
+
+    /// Whether encoded pushdown is enabled during filtering and selective reads.
+    #[must_use]
+    pub const fn encoded_pushdown(&self) -> bool {
+        self.encoded_pushdown
     }
 }
 

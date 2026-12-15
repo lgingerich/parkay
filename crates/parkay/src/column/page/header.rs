@@ -8,6 +8,7 @@ use super::values::{DeltaByteArrayValues, DeltaLengthValues, DeltaValues, SplitV
 use crate::column::chunk::{ChunkPlan, TypeEncodings};
 use crate::column::layout::dictionary::DictionaryValues;
 use crate::column::layout::{Conversion, PageValues, StoredForm, ValuesDecode};
+use crate::column::predicate::PushdownCapabilities;
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
 use crate::errors::{ColumnUnsupported as Unsupported, PageError, PageReadError};
@@ -42,6 +43,31 @@ pub(in crate::column) enum PageEncoding {
     /// `RLE` `BOOLEAN` values: a 4-byte little-endian length, then an RLE/bit-packed
     /// hybrid stream of bit width 1.
     RleBoolean,
+}
+
+impl PageEncoding {
+    /// Static [`PushdownCapabilities`] currently implemented for this data-page encoding.
+    #[inline]
+    pub(in crate::column) const fn pushdown_capabilities(self) -> PushdownCapabilities {
+        match self {
+            Self::Dictionary(_) => PushdownCapabilities::PAGE_PRUNE
+                .union(PushdownCapabilities::RUN_EVAL)
+                .union(PushdownCapabilities::DIRECT_COMPARE)
+                .union(PushdownCapabilities::DIRECT_IN)
+                .union(PushdownCapabilities::STRING_PATTERN)
+                .union(PushdownCapabilities::IGNORE_ASCII_CASE)
+                .union(PushdownCapabilities::SELECTION_MASK_FILTER),
+            Self::RleBoolean => PushdownCapabilities::RUN_EVAL
+                .union(PushdownCapabilities::DIRECT_COMPARE)
+                .union(PushdownCapabilities::SELECTION_MASK_FILTER),
+            Self::Plain
+            | Self::ByteStreamSplit(_)
+            | Self::DeltaBinaryPacked(_)
+            | Self::DeltaLengthByteArray(_)
+            | Self::DeltaByteArray(_)
+            | Self::Alp(_) => PushdownCapabilities::NONE,
+        }
+    }
 }
 
 /// How a page's body is laid out on disk: its version. Whether it has levels, and how

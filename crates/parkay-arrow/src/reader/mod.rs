@@ -204,7 +204,7 @@ pub struct ParquetRecordBatchReaderBuilder<R> {
     filter: Option<(RowFilter, CompiledFilter)>,
     dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
     batch_predicates: Vec<Arc<dyn BatchPredicate>>,
-    verify_checksums: bool,
+    read_options: parkay::column::ReadOptions,
 }
 
 impl<R> std::fmt::Debug for ParquetRecordBatchReaderBuilder<R> {
@@ -215,7 +215,7 @@ impl<R> std::fmt::Debug for ParquetRecordBatchReaderBuilder<R> {
             .field("has_filter", &self.filter.is_some())
             .field("has_dynamic_filter", &self.dynamic_filter.is_some())
             .field("batch_predicates_count", &self.batch_predicates.len())
-            .field("verify_checksums", &self.verify_checksums)
+            .field("read_options", &self.read_options)
             .finish_non_exhaustive()
     }
 }
@@ -276,7 +276,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// footer I/O, Thrift parsing, or schema compilation.
     #[must_use]
     pub fn from_file(reader: R, file: ParquetFile) -> Self {
-        let (metadata, parquet_schema, plan, limits, verify_checksums) = file.into_parts();
+        let (metadata, parquet_schema, plan, limits, read_options) = file.into_parts();
         Self {
             reader,
             metadata,
@@ -289,7 +289,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             filter: None,
             dynamic_filter: None,
             batch_predicates: Vec::new(),
-            verify_checksums,
+            read_options,
         }
     }
 
@@ -499,7 +499,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             self.dynamic_filter,
             &self.plan,
             &self.parquet_schema,
-            self.verify_checksums,
+            self.read_options,
         );
         Ok(ParquetRecordBatchReader {
             reader: self.reader,

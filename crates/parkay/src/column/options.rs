@@ -50,11 +50,16 @@ impl BinaryLayout {
 
 /// Choices a caller makes when starting to read a column chunk with
 /// [`ColumnReader::begin`](super::ColumnReader::begin).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public column read options bag with independent boolean flags"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadOptions {
     verify_checksums: bool,
     validate_utf8: bool,
     dictionary_codes: bool,
+    encoded_pushdown: bool,
     binary_layout: BinaryLayout,
 }
 
@@ -68,6 +73,7 @@ impl ReadOptions {
             verify_checksums: true,
             validate_utf8: false,
             dictionary_codes: false,
+            encoded_pushdown: true,
             binary_layout: BinaryLayout::Offsets32,
         }
     }
@@ -145,6 +151,23 @@ impl ReadOptions {
     #[must_use]
     pub const fn binary_layout(&self) -> BinaryLayout {
         self.binary_layout
+    }
+
+    /// Enables or disables encoded pushdown during filtering and selective reads.
+    ///
+    /// On by default. When `false`, value predicates bypass encoding-native pushdown
+    /// kernels (including dictionary bitsets and run-level filters) and evaluate through
+    /// the canonical materialized block path instead.
+    #[must_use]
+    pub const fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
+        self.encoded_pushdown = encoded_pushdown;
+        self
+    }
+
+    /// Whether encoded pushdown is enabled.
+    #[must_use]
+    pub const fn encoded_pushdown(&self) -> bool {
+        self.encoded_pushdown
     }
 }
 

@@ -1,5 +1,5 @@
-//! Page-level predicate filtering for [`ActivePage`]: nullness (`IsNull` / `IsNotNull`),
-//! dictionary bitset matching, and `RLE` `BOOLEAN` equality.
+//! Page-level predicate filtering for [`ActivePage`]: definition-level nullness
+//! (`IsNull` / `IsNotNull`) and encoding-native pushdown (`ActivePage::filter_encoded`).
 
 use super::header::PageFormat;
 use super::values::{ValuesBuffers, ValuesState, dictionary_indices};
@@ -9,7 +9,7 @@ use crate::column::layout::dictionary::{INDEX_BLOCK_LEN, IndexBuf, decode_indice
 use crate::column::layout::{SlotValidity, ValuesTarget};
 use crate::column::levels::{LevelsTarget, PageLevels};
 use crate::column::output::{ChunkBytes, Stopped};
-use crate::column::predicate::dict_match_bit;
+use crate::column::predicate::{FilterKind, PreparedPredicate, dict_match_bit};
 use crate::column::selection::RowSelectionMut;
 use crate::encoding::rle::{IntRleDecoder, RleChunk};
 use crate::errors::{PageError, PageReadError, ReadError};
@@ -34,152 +34,41 @@ enum NullnessOutcome {
     Mixed { values_passed: u32 },
 }
 
+/// Active dictionary match representation for a dictionary-encoded page.
+#[derive(Clone, Copy)]
+pub(in crate::column) enum DictionaryMatch<'a> {
+    /// Non-dictionary page.
+    None,
+    /// Exactly one dictionary entry matches (`index == code`).
+    SingleCode { code: u32 },
+    /// Multiple dictionary entries match (look up each index in the bitset).
+    Bitset(&'a [u64]),
+}
+
+impl DictionaryMatch<'_> {
+    #[inline]
+    fn matches(self, index: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::SingleCode { code } => index == code,
+            Self::Bitset(match_bits) => dict_match_bit(match_bits, index),
+        }
+    }
+}
+
+/// Predicate context handed to [`ActivePage::filter_encoded`].
+#[derive(Clone, Copy)]
+pub(in crate::column) struct EncodedFilterContext<'a> {
+    pub(in crate::column) predicate: &'a PreparedPredicate<'a>,
+    pub(in crate::column) dictionary_match: DictionaryMatch<'a>,
+}
+
 /// Immutable context shared across dictionary filter calls on one page.
 #[derive(Clone, Copy)]
-struct DictFilter<'a> {
-    indices: &'a [u8],
-    dict_len: u32,
-    match_bits: &'a [u64],
-}
-
-/// Per-encoding predicate kernel dispatched by [`ActivePage::filter_values`].
-trait ValueFilter: Copy {
-    fn filter_dense(
-        self,
-        values: &mut ValuesState,
-        value_bytes: &[u8],
-        buffers: &mut ValuesBuffers<'_>,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(), PageReadError>;
-
-    fn filter_mixed_block(
-        self,
-        values: &mut ValuesState,
-        value_bytes: &[u8],
-        buffers: &mut ValuesBuffers<'_>,
-        validity_buf: &[u8; 32],
-        valid_count: u32,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(), PageReadError>;
-}
-
-#[derive(Clone, Copy)]
 struct DictionaryFilter<'a> {
-    match_bits: &'a [u64],
-}
-
-impl ValueFilter for DictionaryFilter<'_> {
-    #[inline]
-    fn filter_dense(
-        self,
-        values: &mut ValuesState,
-        value_bytes: &[u8],
-        buffers: &mut ValuesBuffers<'_>,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(), PageReadError> {
-        let ValuesState::Dictionary { rle, .. } = values else {
-            debug_assert!(false, "filter_dictionary called on non-dictionary page");
-            return Ok(());
-        };
-        let dict_filter = DictFilter {
-            indices: dictionary_indices(value_bytes),
-            dict_len: buffers.dictionary.entry_count(),
-            match_bits: self.match_bits,
-        };
-        filter_dict_dense(rle, dict_filter, buffers.index_buf, selection)
-    }
-
-    #[inline]
-    fn filter_mixed_block(
-        self,
-        values: &mut ValuesState,
-        value_bytes: &[u8],
-        buffers: &mut ValuesBuffers<'_>,
-        validity_buf: &[u8; 32],
-        valid_count: u32,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(), PageReadError> {
-        let ValuesState::Dictionary { rle, .. } = values else {
-            debug_assert!(false, "filter_dictionary called on non-dictionary page");
-            return Ok(());
-        };
-        let dict_filter = DictFilter {
-            indices: dictionary_indices(value_bytes),
-            dict_len: buffers.dictionary.entry_count(),
-            match_bits: self.match_bits,
-        };
-        filter_dict_mixed_block(
-            rle,
-            dict_filter,
-            buffers.index_buf,
-            validity_buf,
-            valid_count,
-            selection,
-        )
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RleBooleanFilter {
-    target: bool,
-}
-
-impl ValueFilter for RleBooleanFilter {
-    #[inline]
-    fn filter_dense(
-        self,
-        values: &mut ValuesState,
-        value_bytes: &[u8],
-        _buffers: &mut ValuesBuffers<'_>,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(), PageReadError> {
-        let ValuesState::RleBoolean(rle) = values else {
-            debug_assert!(false, "filter_rle_boolean called on non-RLE-boolean page");
-            return Ok(());
-        };
-        rle.filter_dense(value_bytes, self.target, selection)
-    }
-
-    #[inline]
-    fn filter_mixed_block(
-        self,
-        values: &mut ValuesState,
-        value_bytes: &[u8],
-        _buffers: &mut ValuesBuffers<'_>,
-        validity_buf: &[u8; 32],
-        valid_count: u32,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(), PageReadError> {
-        let ValuesState::RleBoolean(rle) = values else {
-            debug_assert!(false, "filter_rle_boolean called on non-RLE-boolean page");
-            return Ok(());
-        };
-        let block = selection.row_count();
-        let mut bool_buf = [0_u8; 32];
-        let values_target = ValuesTarget {
-            values: &mut bool_buf,
-            offsets: &mut [],
-            bit_offset: 0,
-            base_offset: 0,
-            binary_layout: crate::column::BinaryLayout::Offsets32,
-            view_buffer_index: 0,
-            borrowed_view_buffer_index: None,
-            slot_count: block,
-        };
-        let slot_validity = SlotValidity::from_counts(block, valid_count, validity_buf, 0);
-        rle.decode_step(value_bytes, slot_validity, values_target)?;
-        let byte_count = (block as usize).div_ceil(8);
-        for i in 0..byte_count {
-            let matched = if self.target {
-                bool_buf[i]
-            } else {
-                !bool_buf[i]
-            };
-            bool_buf[i] = validity_buf[i] & matched;
-        }
-        selection.and_range(0, &bool_buf, 0, block);
-        Ok(())
-    }
+    indices: &'a [u8],
+    dictionary_len: u32,
+    dictionary_match: DictionaryMatch<'a>,
 }
 
 impl ActivePage {
@@ -311,67 +200,17 @@ impl ActivePage {
         Ok(None)
     }
 
-    /// Evaluates a mixed-match dictionary predicate over `selection.row_count()`
-    /// (`<= entries_left`) rows of this dictionary-encoded page using `dict_match_bits`,
-    /// evaluating `RleChunk::Repeated` once per run and `RleChunk::Values` via bitset
-    /// lookup.
-    pub(in crate::column) fn filter_dictionary(
+    /// Resolves this page's body and evaluates `context` directly on [`ValuesState`] over
+    /// `selection.row_count()` (`<= entries_left`) rows, handling `AllNull`, `AllValid`,
+    /// incoming-selection block skipping, and nullable-block dispatch uniformly.
+    pub(in crate::column) fn filter_encoded(
         &mut self,
         bytes: ChunkBytes<'_>,
         plan: ChunkPlan,
         buffers: &mut ReaderBuffers<'_>,
-        dict_match_bits: &[u64],
+        context: EncodedFilterContext<'_>,
         selection: &mut RowSelectionMut<'_>,
         validity_buf: &mut [u8; 32],
-    ) -> Result<Option<Stopped>, ReadError> {
-        debug_assert!(self.uses_dictionary());
-        self.filter_values(
-            bytes,
-            plan,
-            buffers,
-            selection,
-            validity_buf,
-            DictionaryFilter {
-                match_bits: dict_match_bits,
-            },
-        )
-    }
-
-    /// Evaluates a `BOOLEAN` equality predicate (`col == target`) over
-    /// `selection.row_count()` (`<= entries_left`) rows of this `RLE` `BOOLEAN` page,
-    /// evaluating repeated runs once per run.
-    pub(in crate::column) fn filter_rle_boolean(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        plan: ChunkPlan,
-        buffers: &mut ReaderBuffers<'_>,
-        target: bool,
-        selection: &mut RowSelectionMut<'_>,
-        validity_buf: &mut [u8; 32],
-    ) -> Result<Option<Stopped>, ReadError> {
-        debug_assert!(self.is_rle_boolean());
-        self.filter_values(
-            bytes,
-            plan,
-            buffers,
-            selection,
-            validity_buf,
-            RleBooleanFilter { target },
-        )
-    }
-
-    /// Resolves this page's body and evaluates `filter` over `selection.row_count()`
-    /// (`<= entries_left`) rows, handling `AllNull`, `AllValid`, and nullable-block
-    /// dispatch uniformly.
-    #[inline]
-    fn filter_values(
-        &mut self,
-        bytes: ChunkBytes<'_>,
-        plan: ChunkPlan,
-        buffers: &mut ReaderBuffers<'_>,
-        selection: &mut RowSelectionMut<'_>,
-        validity_buf: &mut [u8; 32],
-        filter: impl ValueFilter,
     ) -> Result<Option<Stopped>, ReadError> {
         let row_count = selection.row_count();
         debug_assert!(row_count > 0 && row_count <= self.entry_count_left);
@@ -390,9 +229,16 @@ impl ActivePage {
                 return Ok(None);
             }
             PageLevels::AllValid => {
-                filter
-                    .filter_dense(&mut ready.values, body.values, values_buffers, selection)
-                    .map_err(|source| ReadError::page(page_offset, source))?;
+                filter_all_valid_blocks(
+                    &mut ready.values,
+                    body.values,
+                    plan,
+                    page_entry_count,
+                    values_buffers,
+                    context,
+                    selection,
+                )
+                .map_err(|source| ReadError::page(page_offset, source))?;
             }
             PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
                 let values = &mut ready.values;
@@ -402,22 +248,47 @@ impl ActivePage {
                     page_offset,
                     selection,
                     validity_buf,
-                    |validity, validity_buf, block_sel| match validity {
-                        BlockValidity::AllNull => {
-                            block_sel.fill(false);
-                            Ok(())
+                    |validity, validity_buf, block_sel| {
+                        let block_rows = block_sel.row_count();
+                        if !block_sel.any_selected_in(0, block_rows) {
+                            let valid_count = match validity {
+                                BlockValidity::AllNull => 0,
+                                BlockValidity::AllValid => block_rows,
+                                BlockValidity::Mixed { valid_count } => valid_count,
+                            };
+                            if valid_count > 0 {
+                                values.skip(
+                                    body.values,
+                                    valid_count,
+                                    plan.stored_form,
+                                    page_entry_count,
+                                    values_buffers.delta_byte_array,
+                                )?;
+                            }
+                            return Ok(());
                         }
-                        BlockValidity::AllValid => {
-                            filter.filter_dense(values, body.values, values_buffers, block_sel)
+                        match validity {
+                            BlockValidity::AllNull => {
+                                block_sel.fill(false);
+                                Ok(())
+                            }
+                            BlockValidity::AllValid => filter_values_dense(
+                                values,
+                                body.values,
+                                values_buffers,
+                                context,
+                                block_sel,
+                            ),
+                            BlockValidity::Mixed { valid_count } => filter_values_mixed_block(
+                                values,
+                                body.values,
+                                values_buffers,
+                                context,
+                                validity_buf,
+                                valid_count,
+                                block_sel,
+                            ),
                         }
-                        BlockValidity::Mixed { valid_count } => filter.filter_mixed_block(
-                            values,
-                            body.values,
-                            values_buffers,
-                            validity_buf,
-                            valid_count,
-                            block_sel,
-                        ),
                     },
                 )?;
             }
@@ -435,6 +306,152 @@ impl ActivePage {
         }
         self.entry_count_left = remaining_after;
         Ok(None)
+    }
+}
+
+/// Filters an `AllValid` page slice in 256-row blocks, skipping all-zero incoming
+/// selection blocks without evaluating values.
+fn filter_all_valid_blocks(
+    values: &mut ValuesState,
+    value_bytes: &[u8],
+    plan: ChunkPlan,
+    page_entry_count: u32,
+    buffers: &mut ValuesBuffers<'_>,
+    context: EncodedFilterContext<'_>,
+    selection: &mut RowSelectionMut<'_>,
+) -> Result<(), PageReadError> {
+    let row_count = selection.row_count();
+    let mut done = 0_u32;
+    while done < row_count {
+        let block = (row_count - done).min(256);
+        if !selection.any_selected_in(done, block) {
+            values.skip(
+                value_bytes,
+                block,
+                plan.stored_form,
+                page_entry_count,
+                buffers.delta_byte_array,
+            )?;
+            done += block;
+            continue;
+        }
+        let Some(mut block_sel) = selection.slice_mut(done, block) else {
+            debug_assert!(false, "block within selection bounds");
+            break;
+        };
+        filter_values_dense(values, value_bytes, buffers, context, &mut block_sel)?;
+        done += block;
+    }
+    Ok(())
+}
+
+/// Dispatches dense (all-valid) encoded pushdown filtering onto [`ValuesState`].
+#[inline]
+fn filter_values_dense(
+    values: &mut ValuesState,
+    value_bytes: &[u8],
+    buffers: &mut ValuesBuffers<'_>,
+    context: EncodedFilterContext<'_>,
+    selection: &mut RowSelectionMut<'_>,
+) -> Result<(), PageReadError> {
+    match values {
+        ValuesState::Dictionary { rle, .. } => {
+            let dictionary_filter = DictionaryFilter {
+                indices: dictionary_indices(value_bytes),
+                dictionary_len: buffers.dictionary.entry_count(),
+                dictionary_match: context.dictionary_match,
+            };
+            filter_dictionary_dense(rle, dictionary_filter, buffers.index_buf, selection)
+        }
+        ValuesState::RleBoolean(rle) => {
+            let FilterKind::Boolean(target) = context.predicate.kind() else {
+                debug_assert!(false, "RLE boolean filter requires boolean predicate");
+                return Ok(());
+            };
+            rle.filter_dense(value_bytes, target, selection)
+        }
+        ValuesState::Plain(_)
+        | ValuesState::ByteStreamSplit(_)
+        | ValuesState::DeltaBinaryPacked(_)
+        | ValuesState::DeltaLengthByteArray(_)
+        | ValuesState::DeltaByteArray(_)
+        | ValuesState::Alp(_) => {
+            debug_assert!(
+                false,
+                "filter_encoded called on encoding without native pushdown support"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Dispatches nullable mixed-block (`<= 256` rows) encoded pushdown filtering onto
+/// [`ValuesState`].
+#[inline]
+fn filter_values_mixed_block(
+    values: &mut ValuesState,
+    value_bytes: &[u8],
+    buffers: &mut ValuesBuffers<'_>,
+    context: EncodedFilterContext<'_>,
+    validity_buf: &[u8; 32],
+    valid_count: u32,
+    selection: &mut RowSelectionMut<'_>,
+) -> Result<(), PageReadError> {
+    match values {
+        ValuesState::Dictionary { rle, .. } => {
+            let dictionary_filter = DictionaryFilter {
+                indices: dictionary_indices(value_bytes),
+                dictionary_len: buffers.dictionary.entry_count(),
+                dictionary_match: context.dictionary_match,
+            };
+            filter_dictionary_mixed_block(
+                rle,
+                dictionary_filter,
+                buffers.index_buf,
+                validity_buf,
+                valid_count,
+                selection,
+            )
+        }
+        ValuesState::RleBoolean(rle) => {
+            let FilterKind::Boolean(target) = context.predicate.kind() else {
+                debug_assert!(false, "RLE boolean filter requires boolean predicate");
+                return Ok(());
+            };
+            let block = selection.row_count();
+            let mut bool_buf = [0_u8; 32];
+            let values_target = ValuesTarget {
+                values: &mut bool_buf,
+                offsets: &mut [],
+                bit_offset: 0,
+                base_offset: 0,
+                binary_layout: crate::column::BinaryLayout::Offsets32,
+                view_buffer_index: 0,
+                borrowed_view_buffer_index: None,
+                slot_count: block,
+            };
+            let slot_validity = SlotValidity::from_counts(block, valid_count, validity_buf, 0);
+            rle.decode_step(value_bytes, slot_validity, values_target)?;
+            let byte_count = (block as usize).div_ceil(8);
+            for i in 0..byte_count {
+                let matched = if target { bool_buf[i] } else { !bool_buf[i] };
+                bool_buf[i] = validity_buf[i] & matched;
+            }
+            selection.and_range(0, &bool_buf, 0, block);
+            Ok(())
+        }
+        ValuesState::Plain(_)
+        | ValuesState::ByteStreamSplit(_)
+        | ValuesState::DeltaBinaryPacked(_)
+        | ValuesState::DeltaLengthByteArray(_)
+        | ValuesState::DeltaByteArray(_)
+        | ValuesState::Alp(_) => {
+            debug_assert!(
+                false,
+                "filter_encoded called on encoding without native pushdown support"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -571,11 +588,11 @@ fn filter_levels_nullness(
 }
 
 /// Filters one nullable mixed block (`<= 256` rows) of dictionary-encoded values against
-/// `dict.match_bits`, clearing null rows and combining matching valid rows into
-/// `selection`.
-fn filter_dict_mixed_block(
+/// `dictionary.dictionary_match`, clearing null rows and combining matching valid rows
+/// into `selection`.
+fn filter_dictionary_mixed_block(
     rle: &mut IntRleDecoder,
-    dict: DictFilter<'_>,
+    dictionary: DictionaryFilter<'_>,
     index_buf: &mut Option<Box<IndexBuf>>,
     validity_buf: &[u8; 32],
     valid_count: u32,
@@ -583,13 +600,13 @@ fn filter_dict_mixed_block(
 ) -> Result<(), PageReadError> {
     let block = selection.row_count();
     let buf = IndexBuf::get_or_init(index_buf);
-    if let Some(repeated_idx) = decode_indices_into(
+    if let Some(repeated_index) = decode_indices_into(
         rle,
-        dict.indices,
-        dict.dict_len,
+        dictionary.indices,
+        dictionary.dictionary_len,
         &mut buf[..valid_count as usize],
     )? {
-        if dict_match_bit(dict.match_bits, repeated_idx) {
+        if dictionary.dictionary_match.matches(repeated_index) {
             selection.and_range(0, validity_buf, 0, block);
         } else {
             selection.fill(false);
@@ -619,7 +636,7 @@ fn filter_dict_mixed_block(
         while valid_bits != 0 {
             let bit = valid_bits.trailing_zeros();
             valid_bits &= valid_bits - 1;
-            if dict_match_bit(dict.match_bits, buf[val_cursor]) {
+            if dictionary.dictionary_match.matches(buf[val_cursor]) {
                 matched |= 1_u64 << bit;
             }
             val_cursor += 1;
@@ -632,11 +649,11 @@ fn filter_dict_mixed_block(
 }
 
 /// Filters `selection.row_count()` dense (non-null) dictionary-encoded rows against
-/// `dict.match_bits` directly from `rle`, evaluating `RleChunk::Repeated` once per run
-/// and `RleChunk::Values` via bitset lookup.
-fn filter_dict_dense(
+/// `dictionary.dictionary_match` directly from `rle`, evaluating `RleChunk::Repeated`
+/// once per run and `RleChunk::Values` via single-code comparison or bitset lookup.
+fn filter_dictionary_dense(
     rle: &mut IntRleDecoder,
-    dict: DictFilter<'_>,
+    dictionary: DictionaryFilter<'_>,
     index_buf: &mut Option<Box<IndexBuf>>,
     selection: &mut RowSelectionMut<'_>,
 ) -> Result<(), PageReadError> {
@@ -645,9 +662,14 @@ fn filter_dict_dense(
     let mut done = 0_u32;
     while done < count {
         let remaining = count - done;
-        match rle.decode_next_run(dict.indices, buf, remaining, dict.dict_len)? {
+        match rle.decode_next_run(
+            dictionary.indices,
+            buf,
+            remaining,
+            dictionary.dictionary_len,
+        )? {
             RleChunk::Repeated { value, count: n } => {
-                if !dict_match_bit(dict.match_bits, value) {
+                if !dictionary.dictionary_match.matches(value) {
                     selection.fill_range(done, n, false);
                 }
                 done += n;
@@ -656,17 +678,40 @@ fn filter_dict_dense(
                 let mut mask = [0_u8; INDEX_BLOCK_LEN / 8];
                 let mut offset = 0_usize;
                 let n_usize = n as usize;
-                while offset < n_usize {
-                    let take = (n_usize - offset).min(64);
-                    let mut word = 0_u64;
-                    for bit in 0..take {
-                        if dict_match_bit(dict.match_bits, buf[offset + bit]) {
-                            word |= 1_u64 << bit;
+                match dictionary.dictionary_match {
+                    DictionaryMatch::SingleCode { code } => {
+                        while offset < n_usize {
+                            let take = (n_usize - offset).min(64);
+                            let mut word = 0_u64;
+                            for bit in 0..take {
+                                if buf[offset + bit] == code {
+                                    word |= 1_u64 << bit;
+                                }
+                            }
+                            let byte_pos = offset >> 3;
+                            mask[byte_pos..byte_pos + 8].copy_from_slice(&word.to_le_bytes());
+                            offset += take;
                         }
                     }
-                    let byte_pos = offset >> 3;
-                    mask[byte_pos..byte_pos + 8].copy_from_slice(&word.to_le_bytes());
-                    offset += take;
+                    DictionaryMatch::Bitset(match_bits) => {
+                        while offset < n_usize {
+                            let take = (n_usize - offset).min(64);
+                            let mut word = 0_u64;
+                            for bit in 0..take {
+                                if dict_match_bit(match_bits, buf[offset + bit]) {
+                                    word |= 1_u64 << bit;
+                                }
+                            }
+                            let byte_pos = offset >> 3;
+                            mask[byte_pos..byte_pos + 8].copy_from_slice(&word.to_le_bytes());
+                            offset += take;
+                        }
+                    }
+                    DictionaryMatch::None => {
+                        selection.fill_range(done, n, false);
+                        done += n;
+                        continue;
+                    }
                 }
                 selection.and_range(done, &mask, 0, n);
                 done += n;

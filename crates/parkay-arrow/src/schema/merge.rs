@@ -218,7 +218,8 @@ impl<'a> PlanCompiler<'a> {
                 data_type: DataType::Null,
                 nullable: true,
                 read_options: ReadOptions::new()
-                    .with_verify_checksums(self.options.verify_checksums()),
+                    .with_verify_checksums(self.options.verify_checksums())
+                    .with_encoded_pushdown(self.options.encoded_pushdown()),
                 conversion: LeafConversion::NullOnly,
                 ancestors: Vec::new(),
             });
@@ -522,6 +523,7 @@ impl<'a> PlanCompiler<'a> {
 
         let read_options = ReadOptions::new()
             .with_verify_checksums(self.options.verify_checksums())
+            .with_encoded_pushdown(self.options.encoded_pushdown())
             .with_validate_utf8(validate_utf8)
             .with_binary_layout(binary_layout);
 

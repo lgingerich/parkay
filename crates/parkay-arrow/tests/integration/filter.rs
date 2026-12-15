@@ -2229,3 +2229,52 @@ fn row_filter_string_patterns_and_ascii_case_insensitive() {
         );
     }
 }
+
+#[test]
+fn row_filter_encoded_pushdown_disabled_matches_enabled() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("url", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            Arc::new(StringArray::from(vec![
+                Some("https://shop.example.com/checkout/cart"),
+                Some("HTTPS://SHOP.EXAMPLE.COM/CHECKOUT/PAY"),
+                Some("https://shop.example.com/products/4410"),
+                None,
+            ])),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .build();
+    let file_bytes = write_batches(std::slice::from_ref(&batch), props);
+
+    let file_no_pushdown = ParquetFile::open(
+        &file_bytes,
+        parkay::Limits::new(),
+        parkay_arrow::ArrowSchemaOptions::new().with_encoded_pushdown(false),
+    )
+    .unwrap();
+    assert!(!file_no_pushdown.encoded_pushdown());
+    let filter = RowFilter::new(vec![ColumnFilter::ilike(
+        "url",
+        "https://shop.example.com/checkout/%",
+    )]);
+    let reader_off = ParquetRecordBatchReaderBuilder::from_file(file_bytes, file_no_pushdown)
+        .with_filter(&filter)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut ids_off = Vec::new();
+    for b in reader_off {
+        let b = b.unwrap();
+        let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        ids_off.extend(col.values().iter().copied());
+    }
+    assert_eq!(ids_off, vec![0, 1]);
+}

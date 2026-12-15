@@ -131,7 +131,7 @@ pub(crate) struct RowGroupFilterMachine {
     /// to batch-synchronous Stage 4b in `RowGroupDecoder` (projected, supported leaf).
     deferred: Vec<bool>,
     scratch: FilterScratch,
-    verify_checksums: bool,
+    read_options: ReadOptions,
     active: Option<(ActiveRg, FilterPhase)>,
 }
 
@@ -168,7 +168,7 @@ pub(crate) enum RowGroupFilterController {
         static_filter: Option<RowFilter>,
         dynamic_filter: Arc<dyn DynamicRowFilter>,
         last_generation: Option<u64>,
-        verify_checksums: bool,
+        read_options: ReadOptions,
     },
 }
 
@@ -178,7 +178,7 @@ impl RowGroupFilterController {
         dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
         plan: &ArrowSchemaPlan,
         parquet_schema: &ParquetSchema,
-        verify_checksums: bool,
+        read_options: ReadOptions,
     ) -> Self {
         let (static_rf, machine) = match static_filter {
             Some((rf, compiled)) => (
@@ -187,7 +187,7 @@ impl RowGroupFilterController {
                     compiled,
                     plan,
                     parquet_schema,
-                    verify_checksums,
+                    read_options,
                 )),
             ),
             None => (None, None),
@@ -199,7 +199,7 @@ impl RowGroupFilterController {
                 static_filter: static_rf,
                 dynamic_filter,
                 last_generation: None,
-                verify_checksums,
+                read_options,
             },
         }
     }
@@ -212,21 +212,20 @@ impl RowGroupFilterController {
         parquet_schema: &ParquetSchema,
         plan: &ArrowSchemaPlan,
     ) -> Result<Option<&mut RowGroupFilterMachine>, ArrowError> {
-        let (machine, static_filter, dynamic_filter, last_generation, verify_checksums) = match self
-        {
+        let (machine, static_filter, dynamic_filter, last_generation, read_options) = match self {
             Self::Static(machine) => return Ok(machine.as_mut()),
             Self::Dynamic {
                 machine,
                 static_filter,
                 dynamic_filter,
                 last_generation,
-                verify_checksums,
+                read_options,
             } => (
                 machine,
                 static_filter,
                 dynamic_filter,
                 last_generation,
-                verify_checksums,
+                read_options,
             ),
         };
 
@@ -254,7 +253,7 @@ impl RowGroupFilterController {
                         compiled,
                         plan,
                         parquet_schema,
-                        *verify_checksums,
+                        *read_options,
                     ));
                 }
             }
@@ -290,14 +289,14 @@ impl RowGroupFilterMachine {
         compiled: CompiledFilter,
         plan: &ArrowSchemaPlan,
         parquet_schema: &ParquetSchema,
-        verify_checksums: bool,
+        read_options: ReadOptions,
     ) -> Self {
         let deferred = compute_deferred_flags(&compiled, plan, parquet_schema);
         Self {
             compiled,
             deferred,
             scratch: FilterScratch::new(),
-            verify_checksums,
+            read_options,
             active: None,
         }
     }
@@ -745,11 +744,7 @@ impl RowGroupFilterMachine {
             };
             let chunk_bytes = ChunkBytes::new(chunk_bytes_buf.as_ref(), chunk_offset);
 
-            self.scratch.reader.begin(
-                &chunk,
-                limits,
-                ReadOptions::new().with_verify_checksums(self.verify_checksums),
-            );
+            self.scratch.reader.begin(&chunk, limits, self.read_options);
             eval_one_row_level_predicate(
                 &mut self.scratch,
                 chunk_bytes,
