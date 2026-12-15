@@ -20,7 +20,7 @@ use parkay::metadata::{
 use parkay::pruning::OffsetIndex;
 
 pub use self::deferred::DeferredSpan;
-use self::mask::find_selection_window;
+use self::mask::{find_selection_window, last_set_bit};
 use crate::ArrowError;
 use crate::array::assemble::assemble_columns;
 use crate::array::dict::{
@@ -622,23 +622,38 @@ impl RowGroupDecoder {
             return Ok(None);
         }
 
-        let (step_rows, output_rows, batch_selection) = if let Some(ref sel) = self.selection {
-            let start_u32 = self.rows_read as u32;
-            let max_selected = batch_cap.min(u32::MAX as usize) as u32;
-            let (window_rows, selected_count) =
-                find_selection_window(&sel.bitmask, start_u32, sel.total_rows, max_selected);
-            if selected_count == 0 {
-                // No more selected rows remain anywhere in this row group.
-                self.rows_read = self.row_group_rows;
-                return Ok(None);
-            }
-            let full = RowSelection::new(&sel.bitmask, sel.total_rows)?;
-            let sub = full.slice(start_u32, window_rows);
-            (window_rows, selected_count as usize, sub)
-        } else {
-            let step = remaining.min(batch_cap as u64).min(u64::from(u32::MAX)) as u32;
-            (step, step as usize, None)
-        };
+        let (step_rows, output_rows, batch_selection, reached_end) =
+            if let Some(ref sel) = self.selection {
+                let start_u32 = self.rows_read as u32;
+                let max_selected = batch_cap.min(u32::MAX as usize) as u32;
+                let (window_rows, selected_count) =
+                    find_selection_window(&sel.bitmask, start_u32, sel.total_rows, max_selected);
+                if selected_count == 0 {
+                    // No more selected rows remain anywhere in this row group.
+                    self.rows_read = self.row_group_rows;
+                    return Ok(None);
+                }
+                let reached_end = start_u32 + window_rows == sel.total_rows;
+                let effective_window = if reached_end {
+                    // Trim trailing zeros so `read_selected` (without OffsetIndex) stops
+                    // right after the last selected row instead of skipping the tail.
+                    match last_set_bit(&sel.bitmask, sel.total_rows) {
+                        Some(last) => {
+                            debug_assert!(last >= start_u32);
+                            last + 1 - start_u32
+                        }
+                        None => window_rows,
+                    }
+                } else {
+                    window_rows
+                };
+                let full = RowSelection::new(&sel.bitmask, sel.total_rows)?;
+                let sub = full.slice(start_u32, effective_window);
+                (effective_window, selected_count as usize, sub, reached_end)
+            } else {
+                let step = remaining.min(batch_cap as u64).min(u64::from(u32::MAX)) as u32;
+                (step, step as usize, None, false)
+            };
 
         let mut decoded_leaves: Vec<DecodedLeaf> = Vec::with_capacity(self.leaves.len());
         for (rt, leaf_plan) in self.leaves.iter_mut().zip(self.plan.leaves()) {
@@ -658,7 +673,11 @@ impl RowGroupDecoder {
             decoded_leaves.push(decoded);
         }
 
-        self.rows_read += u64::from(step_rows);
+        if reached_end {
+            self.rows_read = self.row_group_rows;
+        } else {
+            self.rows_read += u64::from(step_rows);
+        }
         let columns = assemble_columns(
             self.plan.fields(),
             decoded_leaves,

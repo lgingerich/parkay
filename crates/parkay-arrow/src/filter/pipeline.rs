@@ -29,6 +29,7 @@ use parkay::pruning::{
 use super::{CompiledFilter, DynamicRowFilter, FilterPredicate, RowFilter};
 use crate::ArrowError;
 use crate::array::eval::supports_arrow_eval;
+use crate::reader::common::build_range_bitmask;
 use crate::schema::ArrowSchemaPlan;
 
 /// Initial prefix bytes fetched when probing a pre-Parquet-2.10 Bloom filter that omits
@@ -313,14 +314,16 @@ impl RowGroupFilterMachine {
         self.active = None;
     }
 
-    /// Starts Stages 1–4a for `row_group_index`. Returns [`FilterStep::Skip`] or
-    /// [`FilterStep::Done`] immediately when Stage 1 resolves the row group with zero I/O,
-    /// or [`FilterStep::NeedBytes`] with the first batch of byte ranges to fetch.
+    /// Starts Stages 1–4a for `row_group_index` (optionally restricted to `row_range`).
+    /// Returns [`FilterStep::Skip`] or [`FilterStep::Done`] immediately when Stage 1 resolves
+    /// the row group with zero I/O, or [`FilterStep::NeedBytes`] with the first batch of byte
+    /// ranges to fetch.
     pub(crate) fn start(
         &mut self,
         metadata: &Metadata,
         parquet_schema: &ParquetSchema,
         row_group_index: u32,
+        row_range: Option<Range<u32>>,
         file_len: u64,
         limits: &Limits,
     ) -> Result<FilterStep, ArrowError> {
@@ -331,7 +334,7 @@ impl RowGroupFilterMachine {
                 row_group_count: metadata.row_group_count(),
             });
         };
-        if rg_rows == 0 {
+        if rg_rows == 0 || row_range.as_ref().is_some_and(Range::is_empty) {
             return Ok(FilterStep::Skip);
         }
         let Ok(rg_rows_u32) = u32::try_from(rg_rows) else {
@@ -357,15 +360,27 @@ impl RowGroupFilterMachine {
             return Ok(FilterStep::Skip);
         };
         if states.iter().all(|s| !s.needs_eval()) {
-            return Ok(FilterStep::Done(RowGroupFilterPlan::default()));
+            let selection = match row_range {
+                Some(range) => Some(build_range_bitmask(rg_rows_u32, range)?),
+                None => None,
+            };
+            return Ok(FilterStep::Done(RowGroupFilterPlan {
+                selection,
+                ..RowGroupFilterPlan::default()
+            }));
         }
 
-        let byte_len = (rg_rows_u32 as usize).div_ceil(8);
-        let mut selection_bytes = vec![0_u8; byte_len];
-        {
-            let mut sel = RowSelectionMut::new(&mut selection_bytes, rg_rows_u32)?;
-            sel.fill(true);
-        }
+        let selection_bytes = if let Some(range) = row_range {
+            build_range_bitmask(rg_rows_u32, range)?
+        } else {
+            let byte_len = (rg_rows_u32 as usize).div_ceil(8);
+            let mut bytes = vec![0_u8; byte_len];
+            {
+                let mut sel = RowSelectionMut::new(&mut bytes, rg_rows_u32)?;
+                sel.fill(true);
+            }
+            bytes
+        };
 
         let rg = ActiveRg {
             rg_rows_u32,
@@ -909,17 +924,35 @@ fn apply_page_exclusions(
     let mut has_all_match = false;
     let mut sel_mut = RowSelectionMut::new(selection_bytes, rg_rows_u32)?;
     for (page_idx, &result) in results.iter().enumerate() {
+        let Some(range) = oi.page_row_range(page_idx as u32, rg_rows) else {
+            continue;
+        };
+        let start = range.start as u32;
+        let len = (range.end - range.start) as u32;
         match result {
             PruneResult::Exclude => {
-                if let Some(range) = oi.page_row_range(page_idx as u32, rg_rows)
-                    && let Some(mut slice) =
-                        sel_mut.slice_mut(range.start as u32, (range.end - range.start) as u32)
-                {
+                if let Some(mut slice) = sel_mut.slice_mut(start, len) {
                     slice.fill(false);
                 }
             }
-            PruneResult::AllMatch => has_all_match = true,
-            PruneResult::MayMatch => has_may_match = true,
+            PruneResult::AllMatch => {
+                if sel_mut
+                    .as_ref()
+                    .slice(start, len)
+                    .is_some_and(|sub| sub.any_selected())
+                {
+                    has_all_match = true;
+                }
+            }
+            PruneResult::MayMatch => {
+                if sel_mut
+                    .as_ref()
+                    .slice(start, len)
+                    .is_some_and(|sub| sub.any_selected())
+                {
+                    has_may_match = true;
+                }
+            }
         }
     }
     Ok((has_may_match, has_all_match, sel_mut.any_selected()))

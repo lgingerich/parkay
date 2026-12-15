@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use parkay::Limits;
-use parkay::column::ChunkBytes;
+use parkay::column::{ChunkBytes, RowSelectionMut};
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, PageIndexLocations, Request, Schema as ParquetSchema,
 };
 use parkay::pruning::OffsetIndex;
 
+use super::morsel::RowGroupMorsel;
 use crate::ArrowError;
 use crate::decoder::{CompiledBatchPredicate, RowGroupDecoder};
 use crate::filter::FilterPredicate;
@@ -76,26 +77,146 @@ pub(crate) fn decode_projected_offset_indexes(
     Ok(())
 }
 
-/// Validates caller-supplied row group indices against `rg_count`, defaulting to all
-/// row groups `0..rg_count` when `row_groups` is `None`.
-pub(crate) fn resolve_row_groups(
-    row_groups: Option<Vec<u32>>,
-    rg_count: u32,
-) -> Result<Vec<u32>, ArrowError> {
-    match row_groups {
-        Some(rgs) => {
-            for &idx in &rgs {
+/// Caller-configured selection of row groups or sub-row-group morsels.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum RowGroupSelection {
+    #[default]
+    All,
+    RowGroups(Vec<u32>),
+    Morsels(Vec<RowGroupMorsel>),
+}
+
+/// Validated row-group work unit with an optional sub-row-group row range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedMorsel {
+    pub(crate) row_group: u32,
+    pub(crate) sub_range: Option<Range<u32>>,
+}
+
+/// Validates and resolves caller-supplied row-group or morsel selection against `metadata`.
+pub(crate) fn resolve_morsels(
+    selection: RowGroupSelection,
+    metadata: &Metadata,
+) -> Result<Vec<ResolvedMorsel>, ArrowError> {
+    let rg_count = metadata.row_group_count();
+    match selection {
+        RowGroupSelection::All => Ok((0..rg_count)
+            .map(|row_group| ResolvedMorsel {
+                row_group,
+                sub_range: None,
+            })
+            .collect()),
+        RowGroupSelection::RowGroups(rgs) => {
+            let mut out = Vec::with_capacity(rgs.len());
+            for idx in rgs {
                 if idx >= rg_count {
                     return Err(ArrowError::InvalidRowGroup {
                         index: idx,
                         row_group_count: rg_count,
                     });
                 }
+                out.push(ResolvedMorsel {
+                    row_group: idx,
+                    sub_range: None,
+                });
             }
-            Ok(rgs)
+            Ok(out)
         }
-        None => Ok((0..rg_count).collect()),
+        RowGroupSelection::Morsels(morsels) => {
+            let mut out = Vec::with_capacity(morsels.len());
+            for morsel in morsels {
+                let row_group = morsel.row_group();
+                let Some(rg_rows) = metadata.row_group_row_count(row_group) else {
+                    return Err(ArrowError::InvalidRowGroup {
+                        index: row_group,
+                        row_group_count: rg_count,
+                    });
+                };
+                let rows = morsel.rows();
+                if rows.start > rows.end {
+                    return Err(ArrowError::InvalidRowSelection {
+                        reason: format!(
+                            "morsel row range {}..{} is inverted for row group {row_group}",
+                            rows.start, rows.end
+                        ),
+                    });
+                }
+                if rows.end > rg_rows {
+                    return Err(ArrowError::InvalidRowSelection {
+                        reason: format!(
+                            "morsel row range {}..{} exceeds row group {row_group} row count {rg_rows}",
+                            rows.start, rows.end
+                        ),
+                    });
+                }
+                if rows.start == rows.end {
+                    continue;
+                }
+                if rows.start == 0 && rows.end == rg_rows {
+                    out.push(ResolvedMorsel {
+                        row_group,
+                        sub_range: None,
+                    });
+                } else {
+                    if u32::try_from(rg_rows).is_err() {
+                        return Err(ArrowError::InvalidRowSelection {
+                            reason: format!(
+                                "row group {row_group} row count {rg_rows} exceeds u32::MAX"
+                            ),
+                        });
+                    }
+                    out.push(ResolvedMorsel {
+                        row_group,
+                        sub_range: Some((rows.start as u32)..(rows.end as u32)),
+                    });
+                }
+            }
+            Ok(out)
+        }
     }
+}
+
+/// Builds an LSB-first row-selection bitmask for a row group of `rg_rows_u32` rows with
+/// only bits in `range` (`start..end`) set to `1`.
+pub(crate) fn build_range_bitmask(
+    rg_rows_u32: u32,
+    range: Range<u32>,
+) -> Result<Vec<u8>, ArrowError> {
+    if range.start > range.end || range.end > rg_rows_u32 {
+        return Err(ArrowError::InvalidRowSelection {
+            reason: format!(
+                "morsel row range {}..{} out of bounds for row group with {rg_rows_u32} rows",
+                range.start, range.end
+            ),
+        });
+    }
+    let byte_len = (rg_rows_u32 as usize).div_ceil(8);
+    let mut bitmask = vec![0_u8; byte_len];
+    {
+        let mut sel = RowSelectionMut::new(&mut bitmask, rg_rows_u32)?;
+        if let Some(mut slice) = sel.slice_mut(range.start, range.end - range.start) {
+            slice.fill(true);
+        }
+    }
+    Ok(bitmask)
+}
+
+/// Builds an optional row-selection bitmask for an unfiltered morsel `sub_range`.
+pub(crate) fn selection_for_sub_range(
+    metadata: &Metadata,
+    rg_idx: u32,
+    sub_range: Option<Range<u32>>,
+) -> Result<Option<Vec<u8>>, ArrowError> {
+    let Some(range) = sub_range else {
+        return Ok(None);
+    };
+    let rg_rows = metadata.row_group_row_count(rg_idx).unwrap_or(0);
+    let Ok(rg_rows_u32) = u32::try_from(rg_rows) else {
+        return Err(ArrowError::InvalidRowSelection {
+            reason: format!("row group {rg_idx} row count {rg_rows} exceeds u32::MAX"),
+        });
+    };
+    build_range_bitmask(rg_rows_u32, range).map(Some)
 }
 
 /// Filter and selection configuration attached to a [`RowGroupDecoder`].

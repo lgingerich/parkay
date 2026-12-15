@@ -2,6 +2,9 @@
 //! [`ParquetRecordBatchReader`] layered cleanly over [`RowGroupDecoder`].
 
 pub(crate) mod common;
+mod morsel;
+
+pub use self::morsel::{RowGroupMorsel, plan_row_group_morsels};
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -175,7 +178,7 @@ pub struct ParquetRecordBatchReaderBuilder<R> {
     plan: ArrowSchemaPlan,
     limits: Limits,
     batch_size: usize,
-    row_groups: Option<Vec<u32>>,
+    row_selection: common::RowGroupSelection,
     filter: Option<(RowFilter, CompiledFilter)>,
     dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
     batch_predicates: Vec<CompiledBatchPredicate>,
@@ -186,7 +189,7 @@ impl<R> std::fmt::Debug for ParquetRecordBatchReaderBuilder<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ParquetRecordBatchReaderBuilder")
             .field("batch_size", &self.batch_size)
-            .field("row_groups", &self.row_groups)
+            .field("row_selection", &self.row_selection)
             .field("has_filter", &self.filter.is_some())
             .field("has_dynamic_filter", &self.dynamic_filter.is_some())
             .field("batch_predicates_count", &self.batch_predicates.len())
@@ -256,7 +259,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             plan,
             limits,
             batch_size: DEFAULT_BATCH_SIZE,
-            row_groups: None,
+            row_selection: common::RowGroupSelection::All,
             filter: None,
             dynamic_filter: None,
             batch_predicates: Vec::new(),
@@ -290,9 +293,21 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     }
 
     /// Restricts reading to the specified row group indices (in the given order).
+    ///
+    /// Supersedes any previous [`Self::with_row_groups`] or [`Self::with_morsels`] call.
     #[must_use]
     pub fn with_row_groups(mut self, row_groups: Vec<u32>) -> Self {
-        self.row_groups = Some(row_groups);
+        self.row_selection = common::RowGroupSelection::RowGroups(row_groups);
+        self
+    }
+
+    /// Restricts reading to the specified sub-row-group [`RowGroupMorsel`]s (in the given
+    /// order).
+    ///
+    /// Supersedes any previous [`Self::with_row_groups`] or [`Self::with_morsels`] call.
+    #[must_use]
+    pub fn with_morsels(mut self, morsels: Vec<RowGroupMorsel>) -> Self {
+        self.row_selection = common::RowGroupSelection::Morsels(morsels);
         self
     }
 
@@ -376,10 +391,10 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// # Errors
     ///
     /// Returns [`ArrowError::InvalidRowGroup`] if any requested row group index is out of
-    /// range.
+    /// range, or [`ArrowError::InvalidRowSelection`] if any [`RowGroupMorsel`] row range is
+    /// inverted or out of bounds.
     pub fn build(self) -> Result<ParquetRecordBatchReader<R>, ArrowError> {
-        let row_groups =
-            common::resolve_row_groups(self.row_groups, self.metadata.row_group_count())?;
+        let morsels = common::resolve_morsels(self.row_selection, &self.metadata)?;
         let filter = RowGroupFilterController::new(
             self.filter,
             self.dynamic_filter,
@@ -394,8 +409,8 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             plan: Arc::new(self.plan),
             limits: self.limits,
             batch_size: self.batch_size.max(1),
-            row_groups,
-            next_rg_pos: 0,
+            morsels,
+            next_morsel_pos: 0,
             filter,
             batch_predicates: self.batch_predicates,
             active: None,
@@ -501,8 +516,8 @@ pub struct ParquetRecordBatchReader<R> {
     plan: Arc<ArrowSchemaPlan>,
     limits: Limits,
     batch_size: usize,
-    row_groups: Vec<u32>,
-    next_rg_pos: usize,
+    morsels: Vec<common::ResolvedMorsel>,
+    next_morsel_pos: usize,
     filter: RowGroupFilterController,
     batch_predicates: Vec<CompiledBatchPredicate>,
     active: Option<SyncActiveRowGroup>,
@@ -512,8 +527,8 @@ impl<R> std::fmt::Debug for ParquetRecordBatchReader<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ParquetRecordBatchReader")
             .field("batch_size", &self.batch_size)
-            .field("row_groups", &self.row_groups)
-            .field("next_rg_pos", &self.next_rg_pos)
+            .field("morsels", &self.morsels)
+            .field("next_morsel_pos", &self.next_morsel_pos)
             .finish_non_exhaustive()
     }
 }
@@ -525,46 +540,61 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
         self.plan.arrow_schema()
     }
 
+    fn run_filter_machine(
+        &mut self,
+        rg_idx: u32,
+        sub_range: Option<Range<u32>>,
+    ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
+        let Some(filter) =
+            self.filter
+                .prepare_for_row_group(&self.metadata, &self.parquet_schema, &self.plan)?
+        else {
+            let selection = common::selection_for_sub_range(&self.metadata, rg_idx, sub_range)?;
+            return Ok(Some(RowGroupFilterPlan {
+                selection,
+                ..RowGroupFilterPlan::default()
+            }));
+        };
+        let mut step = filter.start(
+            &self.metadata,
+            &self.parquet_schema,
+            rg_idx,
+            sub_range,
+            self.reader.len(),
+            &self.limits,
+        )?;
+        loop {
+            match step {
+                FilterStep::NeedBytes(ranges) => {
+                    let mut fetched = Vec::with_capacity(ranges.len());
+                    for range in ranges {
+                        fetched.push(self.reader.get_bytes(range)?);
+                    }
+                    step = filter.feed(fetched, &self.parquet_schema, &self.limits)?;
+                }
+                FilterStep::Skip => return Ok(None),
+                FilterStep::Done(plan) => return Ok(Some(plan)),
+            }
+        }
+    }
+
     fn advance_row_group(&mut self) -> Result<bool, ArrowError> {
         'rg: loop {
-            let Some(&rg_idx) = self.row_groups.get(self.next_rg_pos) else {
+            let Some(morsel) = self.morsels.get(self.next_morsel_pos).cloned() else {
                 self.active = None;
                 return Ok(false);
             };
-            self.next_rg_pos += 1;
+            self.next_morsel_pos += 1;
+            let rg_idx = morsel.row_group;
 
-            let RowGroupFilterPlan {
+            let Some(RowGroupFilterPlan {
                 selection,
                 prefetched_chunks,
                 mut offset_indexes,
                 deferred_filters,
-            } = if let Some(filter) = self.filter.prepare_for_row_group(
-                &self.metadata,
-                &self.parquet_schema,
-                &self.plan,
-            )? {
-                let mut step = filter.start(
-                    &self.metadata,
-                    &self.parquet_schema,
-                    rg_idx,
-                    self.reader.len(),
-                    &self.limits,
-                )?;
-                loop {
-                    match step {
-                        FilterStep::NeedBytes(ranges) => {
-                            let mut fetched = Vec::with_capacity(ranges.len());
-                            for range in ranges {
-                                fetched.push(self.reader.get_bytes(range)?);
-                            }
-                            step = filter.feed(fetched, &self.parquet_schema, &self.limits)?;
-                        }
-                        FilterStep::Skip => continue 'rg,
-                        FilterStep::Done(plan) => break plan,
-                    }
-                }
-            } else {
-                RowGroupFilterPlan::default()
+            }) = self.run_filter_machine(rg_idx, morsel.sub_range)?
+            else {
+                continue 'rg;
             };
 
             let mut decoder = common::prepare_row_group_decoder(
@@ -661,7 +691,7 @@ impl<R: ChunkReader> Iterator for ParquetRecordBatchReader<R> {
             Err(err) => {
                 // Stop iteration on error so callers don't spin on a broken reader.
                 self.active = None;
-                self.next_rg_pos = self.row_groups.len();
+                self.next_morsel_pos = self.morsels.len();
                 Some(Err(err.into()))
             }
         }

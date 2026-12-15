@@ -30,7 +30,9 @@ use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, CompiledBatchPredicate, DeferredSpan, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, CompiledFilter, DynamicRowFilter, RowFilter};
-use crate::reader::{DEFAULT_BATCH_SIZE, SPECULATIVE_TAIL_BYTES, common, slice_range};
+use crate::reader::{
+    DEFAULT_BATCH_SIZE, RowGroupMorsel, SPECULATIVE_TAIL_BYTES, common, slice_range,
+};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
 /// Heap-allocated, `Send` future returned by [`AsyncFileReader`] methods.
@@ -113,7 +115,7 @@ pub struct ParquetRecordBatchStreamBuilder<R> {
     plan: ArrowSchemaPlan,
     limits: Limits,
     batch_size: usize,
-    row_groups: Option<Vec<u32>>,
+    row_selection: common::RowGroupSelection,
     filter: Option<(RowFilter, CompiledFilter)>,
     dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
     batch_predicates: Vec<CompiledBatchPredicate>,
@@ -126,7 +128,7 @@ impl<R> std::fmt::Debug for ParquetRecordBatchStreamBuilder<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ParquetRecordBatchStreamBuilder")
             .field("batch_size", &self.batch_size)
-            .field("row_groups", &self.row_groups)
+            .field("row_selection", &self.row_selection)
             .field("has_filter", &self.filter.is_some())
             .field("has_dynamic_filter", &self.dynamic_filter.is_some())
             .field("batch_predicates_count", &self.batch_predicates.len())
@@ -167,7 +169,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             plan,
             limits,
             batch_size: DEFAULT_BATCH_SIZE,
-            row_groups: None,
+            row_selection: common::RowGroupSelection::All,
             filter: None,
             dynamic_filter: None,
             batch_predicates: Vec::new(),
@@ -203,9 +205,21 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     }
 
     /// Restricts reading to the specified row group indices (in the given order).
+    ///
+    /// Supersedes any previous [`Self::with_row_groups`] or [`Self::with_morsels`] call.
     #[must_use]
     pub fn with_row_groups(mut self, row_groups: Vec<u32>) -> Self {
-        self.row_groups = Some(row_groups);
+        self.row_selection = common::RowGroupSelection::RowGroups(row_groups);
+        self
+    }
+
+    /// Restricts reading to the specified sub-row-group [`RowGroupMorsel`]s (in the given
+    /// order).
+    ///
+    /// Supersedes any previous [`Self::with_row_groups`] or [`Self::with_morsels`] call.
+    #[must_use]
+    pub fn with_morsels(mut self, morsels: Vec<RowGroupMorsel>) -> Self {
+        self.row_selection = common::RowGroupSelection::Morsels(morsels);
         self
     }
 
@@ -311,13 +325,13 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     /// # Errors
     ///
     /// Returns [`ArrowError::InvalidRowGroup`] if any requested row group index is out of
-    /// range.
+    /// range, or [`ArrowError::InvalidRowSelection`] if any [`RowGroupMorsel`] row range is
+    /// inverted or out of bounds.
     pub fn build(self) -> Result<ParquetRecordBatchStream<R>, ArrowError>
     where
         R: 'static,
     {
-        let row_groups =
-            common::resolve_row_groups(self.row_groups, self.metadata.row_group_count())?;
+        let morsels = common::resolve_morsels(self.row_selection, &self.metadata)?;
         let filter = RowGroupFilterController::new(
             self.filter,
             self.dynamic_filter,
@@ -334,8 +348,8 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             plan: Arc::clone(&plan),
             limits: self.limits,
             batch_size,
-            row_groups,
-            next_rg_pos: 0,
+            morsels,
+            next_morsel_pos: 0,
             filter,
             batch_predicates: self.batch_predicates,
             coalesce: self.coalesce,
@@ -425,8 +439,8 @@ struct RgFetcher<R> {
     plan: Arc<ArrowSchemaPlan>,
     limits: Limits,
     batch_size: usize,
-    row_groups: Vec<u32>,
-    next_rg_pos: usize,
+    morsels: Vec<common::ResolvedMorsel>,
+    next_morsel_pos: usize,
     filter: RowGroupFilterController,
     batch_predicates: Vec<CompiledBatchPredicate>,
     coalesce: CoalesceConfig,
@@ -484,7 +498,7 @@ impl<R: AsyncFileReader + 'static> ParquetRecordBatchStream<R> {
     fn drive_prefetch_nonblocking(&mut self, cx: &mut Context<'_>) {
         let mut fut = match std::mem::replace(&mut self.fetch_state, FetchState::Done) {
             FetchState::Idle(fetcher) => {
-                if fetcher.next_rg_pos >= fetcher.row_groups.len() {
+                if fetcher.next_morsel_pos >= fetcher.morsels.len() {
                     return;
                 }
                 Box::pin(fetch_next_row_group(fetcher))
@@ -632,12 +646,14 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
     mut fetcher: Box<RgFetcher<R>>,
 ) -> FetchOutput<R> {
     'rg: loop {
-        let Some(&rg_idx) = fetcher.row_groups.get(fetcher.next_rg_pos) else {
+        let Some(morsel) = fetcher.morsels.get(fetcher.next_morsel_pos).cloned() else {
             return Ok((fetcher, None));
         };
-        fetcher.next_rg_pos += 1;
+        fetcher.next_morsel_pos += 1;
+        let rg_idx = morsel.row_group;
 
-        let Some(filter_plan) = run_filter_machine(&mut fetcher, rg_idx).await? else {
+        let Some(filter_plan) = run_filter_machine(&mut fetcher, rg_idx, morsel.sub_range).await?
+        else {
             continue 'rg;
         };
         let RowGroupFilterPlan {
@@ -771,6 +787,7 @@ async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
 async fn run_filter_machine<R: AsyncFileReader>(
     fetcher: &mut RgFetcher<R>,
     rg_idx: u32,
+    sub_range: Option<Range<u32>>,
 ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
     let Some(filter) = fetcher.filter.prepare_for_row_group(
         &fetcher.metadata,
@@ -778,13 +795,18 @@ async fn run_filter_machine<R: AsyncFileReader>(
         &fetcher.plan,
     )?
     else {
-        return Ok(Some(RowGroupFilterPlan::default()));
+        let selection = common::selection_for_sub_range(&fetcher.metadata, rg_idx, sub_range)?;
+        return Ok(Some(RowGroupFilterPlan {
+            selection,
+            ..RowGroupFilterPlan::default()
+        }));
     };
     let file_len = fetcher.reader.len();
     let mut step = filter.start(
         &fetcher.metadata,
         &fetcher.parquet_schema,
         rg_idx,
+        sub_range,
         file_len,
         &fetcher.limits,
     )?;

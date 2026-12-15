@@ -15,7 +15,7 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parkay_arrow::{
     ArrowError, BatchPredicate, ChunkReader, ColumnFilter, FilterPredicate, FilterValue,
-    ParquetRecordBatchReaderBuilder, Projection, RowFilter,
+    ParquetRecordBatchReaderBuilder, Projection, RowFilter, RowGroupMorsel, plan_row_group_morsels,
 };
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 
@@ -1453,4 +1453,455 @@ fn dynamic_row_filter_prunes_later_row_groups_and_merges_static_filter() {
     assert_eq!(collected_ts, expected);
     // Generation 0 (RG 0) and generation 1 (RG 1); RG 2 and RG 3 reuse generation 1.
     assert_eq!(dyn_filter.calls.load(Ordering::Relaxed), 2);
+}
+
+fn decode_rg0_offset_index(
+    file_bytes: &Bytes,
+    metadata: &parkay::metadata::Metadata,
+    col_idx: u32,
+) -> Option<parkay::pruning::OffsetIndex> {
+    use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, PageIndexLocations, Request};
+    let mut facts = ChunkFacts::new();
+    let cols = [col_idx];
+    let req = Request::new(Columns::Indices(&cols), 0..1).with_page_index_locations();
+    metadata.extract(&req, &mut facts).unwrap();
+    let oi_loc = facts
+        .page_index_locations(ChunkSlot {
+            row_group: 0,
+            column: 0,
+        })
+        .and_then(PageIndexLocations::offset_index)?;
+    let raw = file_bytes.get_bytes(oi_loc.offset()..oi_loc.end()).unwrap();
+    let mut oi = parkay::pruning::OffsetIndex::new();
+    oi.decode(
+        &raw,
+        metadata.row_group_row_count(0).unwrap(),
+        &parkay::Limits::new(),
+    )
+    .unwrap();
+    Some(oi)
+}
+
+fn build_morsel_rich_fixture(with_page_index: bool) -> (Arc<Schema>, Bytes) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("tag", DataType::Utf8, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+            true,
+        ),
+    ]));
+    let n = 1_200_usize;
+    let ids = Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i).unwrap()));
+    let tag_values = ["alpha", "beta", "gamma", "delta"];
+    let tags = StringArray::from_iter_values((0..n).map(|i| tag_values[i % tag_values.len()]));
+    let payloads = StringArray::from_iter_values(
+        (0..n).map(|i| format!("payload-{i:06}-{}", "z".repeat(128))),
+    );
+    let mut list_builder = ListBuilder::new(Int32Builder::new());
+    for i in 0..n {
+        if i % 7 == 0 {
+            list_builder.append_null();
+        } else {
+            let count = i32::try_from(i % 4).unwrap();
+            let base = i32::try_from(i).unwrap() * 10;
+            for j in 0..count {
+                list_builder.values().append_value(base + j);
+            }
+            list_builder.append(true);
+        }
+    }
+    let items = list_builder.finish();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(ids),
+            Arc::new(tags),
+            Arc::new(payloads),
+            Arc::new(items),
+        ],
+    )
+    .unwrap();
+
+    let stats = if with_page_index {
+        EnabledStatistics::Page
+    } else {
+        EnabledStatistics::Chunk
+    };
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_write_batch_size(100)
+        .set_data_page_row_count_limit(100)
+        .set_dictionary_enabled(true)
+        .set_column_dictionary_enabled("id".into(), false)
+        .set_column_dictionary_enabled("payload".into(), false)
+        .set_statistics_enabled(stats)
+        .build();
+    (schema, write_batches(&[batch], props))
+}
+
+#[test]
+fn morsel_partitioning_matches_full_scan_with_and_without_offset_index() {
+    for with_page_index in [true, false] {
+        let (schema, file_bytes) = build_morsel_rich_fixture(with_page_index);
+        let full_builder = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone()).unwrap();
+        let rg_rows = full_builder.metadata().row_group_row_count(0).unwrap();
+        let oi = if with_page_index {
+            decode_rg0_offset_index(&file_bytes, full_builder.metadata(), 0)
+        } else {
+            None
+        };
+        if with_page_index {
+            assert!(oi.is_some(), "expected OffsetIndex when Page stats enabled");
+        }
+        let full_batches: Vec<RecordBatch> = full_builder
+            .with_batch_size(137)
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected = concat_batches(&schema, &full_batches);
+
+        let morsels = plan_row_group_morsels(0, rg_rows, oi.as_ref(), 250);
+        assert!(
+            morsels.len() >= 4,
+            "expected multiple morsels, got {}",
+            morsels.len()
+        );
+
+        // 1. All morsels passed in one reader.
+        let one_reader_batches: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+                .unwrap()
+                .with_batch_size(97)
+                .with_morsels(morsels.clone())
+                .build()
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        assert_eq!(concat_batches(&schema, &one_reader_batches), expected);
+
+        // 2. Each morsel read by an independent reader, then concatenated.
+        let mut separate_batches = Vec::new();
+        for morsel in &morsels {
+            let mut batches: Vec<RecordBatch> =
+                ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+                    .unwrap()
+                    .with_batch_size(97)
+                    .with_morsels(vec![morsel.clone()])
+                    .build()
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+            separate_batches.append(&mut batches);
+        }
+        assert_eq!(concat_batches(&schema, &separate_batches), expected);
+    }
+}
+
+struct EvenIdPredicate;
+
+impl BatchPredicate for EvenIdPredicate {
+    fn projected_field_indices(&self) -> &[usize] {
+        &[0]
+    }
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        Ok((0..ids.len())
+            .map(|i| Some(ids.value(i) % 2 == 0))
+            .collect())
+    }
+}
+
+struct DynamicIdThreshold {
+    generation: AtomicU64,
+    max_exclusive: std::sync::atomic::AtomicI32,
+}
+
+impl parkay_arrow::DynamicRowFilter for DynamicIdThreshold {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+    fn current_filter(&self) -> Result<Option<RowFilter>, ArrowError> {
+        let limit = self.max_exclusive.load(Ordering::Acquire);
+        if limit == i32::MAX {
+            Ok(None)
+        } else {
+            Ok(Some(RowFilter::single(ColumnFilter::lt("id", limit))))
+        }
+    }
+}
+
+#[test]
+fn morsels_combine_with_stage1_stage3_and_stage4a_filters() {
+    let (schema, file_bytes) = build_morsel_rich_fixture(true);
+
+    // Stage 1 AllMatch: id >= 0 matches every row in the RG; morsel must still restrict rows!
+    let all_match_filter = RowFilter::single(ColumnFilter::gt_eq("id", 0_i32));
+    let out_stage1: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_morsels(vec![RowGroupMorsel::new(0, 300..600)])
+        .with_filter(&all_match_filter)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let got_stage1 = concat_batches(&schema, &out_stage1);
+    assert_eq!(got_stage1.num_rows(), 300);
+    let stage1_ids = got_stage1
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(stage1_ids.values(), &(300..600_i32).collect::<Vec<_>>());
+
+    // Stage 3 ColumnIndex pruning:
+    // Filter id >= 200 AND id < 800:
+    // - morsel 0..200 lands purely on Exclude pages -> 0 rows
+    // - morsel 300..600 lands purely on AllMatch pages -> 300 rows (resolved in Stage 3!)
+    // - morsel 150..250 spans Exclude + AllMatch/MayMatch -> 50 rows (200..250)
+    let page_filter =
+        RowFilter::single(ColumnFilter::gt_eq("id", 200_i32)).and(ColumnFilter::lt("id", 800_i32));
+    for (range, expected_ids) in [
+        (0..200_u64, Vec::<i32>::new()),
+        (300..600_u64, (300..600_i32).collect()),
+        (150..250_u64, (200..250_i32).collect()),
+    ] {
+        let out: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+            .unwrap()
+            .with_morsels(vec![RowGroupMorsel::new(0, range)])
+            .with_filter(&page_filter)
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let got = concat_batches(&schema, &out);
+        let ids = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(ids.values(), expected_ids.as_slice());
+    }
+
+    // Stage 4a non-projected filter: project only [payload], filter on non-projected id & tag.
+    let proj_payload = Projection::Columns(vec![2]);
+    let non_proj_filter = RowFilter::single(ColumnFilter::gt_eq("id", 350_i32))
+        .and(ColumnFilter::lt("id", 550_i32))
+        .and(ColumnFilter::eq("tag", "alpha"));
+    let out_non_proj: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_projection(&proj_payload)
+        .unwrap()
+        .with_morsels(vec![RowGroupMorsel::new(0, 300..600)])
+        .with_filter(&non_proj_filter)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let got_non_proj = concat_batches(
+        &Arc::new(Schema::new(vec![schema.field(2).clone()])),
+        &out_non_proj,
+    );
+    let expected_payloads: Vec<String> = (350..550)
+        .filter(|i| i % 4 == 0)
+        .map(|i| format!("payload-{i:06}-{}", "z".repeat(128)))
+        .collect();
+    let payloads_arr = got_non_proj
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let actual_payloads: Vec<String> = (0..payloads_arr.len())
+        .map(|i| payloads_arr.value(i).to_owned())
+        .collect();
+    assert_eq!(actual_payloads, expected_payloads);
+}
+
+#[test]
+fn morsels_combine_with_deferred_filter_batch_predicate_and_dynamic_filter() {
+    let (schema, file_bytes) = build_morsel_rich_fixture(true);
+    let open = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone()).unwrap();
+    let rg_rows = open.metadata().row_group_row_count(0).unwrap();
+    let oi = decode_rg0_offset_index(&file_bytes, open.metadata(), 0).unwrap();
+    let morsels = plan_row_group_morsels(0, rg_rows, Some(&oi), 300);
+
+    // Stage 4b deferred filter + BatchPredicate combined with morsels.
+    let deferred_filter =
+        RowFilter::single(ColumnFilter::gt_eq("id", 250_i32)).and(ColumnFilter::lt("id", 950_i32));
+    let mut deferred_batches = Vec::new();
+    for morsel in &morsels {
+        let mut batches: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+                .unwrap()
+                .with_batch_size(64)
+                .with_morsels(vec![morsel.clone()])
+                .with_filter(&deferred_filter)
+                .unwrap()
+                .with_batch_predicate(Arc::new(EvenIdPredicate))
+                .unwrap()
+                .build()
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        deferred_batches.append(&mut batches);
+    }
+    let got_deferred = concat_batches(&schema, &deferred_batches);
+    let ids_deferred = got_deferred
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let expected_ids: Vec<i32> = (250..950_i32).filter(|v| v % 2 == 0).collect();
+    assert_eq!(ids_deferred.values(), expected_ids.as_slice());
+
+    // DynamicRowFilter tightening across morsels of the same row group.
+    let dyn_filter = Arc::new(DynamicIdThreshold {
+        generation: AtomicU64::new(0),
+        max_exclusive: std::sync::atomic::AtomicI32::new(i32::MAX),
+    });
+    let dyn_cloned = Arc::clone(&dyn_filter);
+    let dyn_ref: Arc<dyn parkay_arrow::DynamicRowFilter> = dyn_cloned;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_batch_size(300)
+        .with_morsels(vec![
+            RowGroupMorsel::new(0, 0..300),
+            RowGroupMorsel::new(0, 300..600),
+            RowGroupMorsel::new(0, 600..900),
+            RowGroupMorsel::new(0, 900..1200),
+        ])
+        .with_dynamic_filter(dyn_ref)
+        .build()
+        .unwrap();
+    let mut collected_ids = Vec::new();
+    for (idx, batch) in reader.enumerate() {
+        let batch = batch.unwrap();
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        collected_ids.extend_from_slice(ids.values());
+        if idx == 0 {
+            dyn_filter.max_exclusive.store(450, Ordering::Release);
+            dyn_filter.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    assert_eq!(collected_ids, (0..450_i32).collect::<Vec<_>>());
+}
+
+#[test]
+fn morsel_validation_errors_and_empty_morsel_skipping() {
+    let (schema, file_bytes) = build_morsel_rich_fixture(true);
+
+    // Out-of-bounds row group index.
+    let rg_err = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_morsels(vec![RowGroupMorsel::new(5, 0..10)])
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(
+            rg_err,
+            ArrowError::InvalidRowGroup {
+                index: 5,
+                row_group_count: 1
+            }
+        ),
+        "expected InvalidRowGroup, got {rg_err}"
+    );
+
+    // Inverted range (start > end).
+    let inv_err = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_morsels(vec![RowGroupMorsel::new(0, Range { start: 50, end: 10 })])
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(inv_err, ArrowError::InvalidRowSelection { .. }),
+        "expected InvalidRowSelection for inverted range, got {inv_err}"
+    );
+
+    // End exceeds rg_rows.
+    let oob_err = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_morsels(vec![RowGroupMorsel::new(0, 100..5000)])
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(oob_err, ArrowError::InvalidRowSelection { .. }),
+        "expected InvalidRowSelection for OOB end, got {oob_err}"
+    );
+
+    // Empty morsel with start == end > rg_rows must STILL be rejected.
+    let empty_oob_err = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+        .unwrap()
+        .with_morsels(vec![RowGroupMorsel::new(0, 5000..5000)])
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(empty_oob_err, ArrowError::InvalidRowSelection { .. }),
+        "expected InvalidRowSelection for OOB empty range, got {empty_oob_err}"
+    );
+
+    // Valid empty morsels are skipped while valid non-empty morsels yield normally.
+    let out: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_morsels(vec![
+            RowGroupMorsel::new(0, 0..0),
+            RowGroupMorsel::new(0, 10..20),
+            RowGroupMorsel::new(0, 1200..1200),
+        ])
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let got = concat_batches(&schema, &out);
+    assert_eq!(got.num_rows(), 10);
+    let ids = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(ids.values(), &(10..20_i32).collect::<Vec<_>>());
+}
+
+#[test]
+fn single_morsel_with_offset_index_fetches_fewer_bytes_than_full_row_group() {
+    let (schema, file_bytes) = build_morsel_rich_fixture(true);
+
+    // Full RG read byte count.
+    let (full_reader, full_bytes, _) = CountingReader::new(file_bytes.clone());
+    let full_builder = ParquetRecordBatchReaderBuilder::try_new(full_reader).unwrap();
+    let after_open_full = full_bytes.load(Ordering::Relaxed);
+    drop(
+        full_builder
+            .build()
+            .unwrap()
+            .collect::<Result<Vec<RecordBatch>, _>>()
+            .unwrap(),
+    );
+    let full_data_bytes = full_bytes.load(Ordering::Relaxed) - after_open_full;
+
+    // Single 100-row morsel (1 of 12 pages) byte count.
+    let (morsel_reader, morsel_bytes, _) = CountingReader::new(file_bytes);
+    let morsel_builder = ParquetRecordBatchReaderBuilder::try_new(morsel_reader).unwrap();
+    let after_open_morsel = morsel_bytes.load(Ordering::Relaxed);
+    let out: Vec<RecordBatch> = morsel_builder
+        .with_morsels(vec![RowGroupMorsel::new(0, 200..300)])
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let morsel_data_bytes = morsel_bytes.load(Ordering::Relaxed) - after_open_morsel;
+
+    let got = concat_batches(&schema, &out);
+    assert_eq!(got.num_rows(), 100);
+    assert!(
+        morsel_data_bytes < full_data_bytes / 2,
+        "expected single morsel ({morsel_data_bytes} bytes) to fetch strictly fewer bytes \
+         than full row group ({full_data_bytes} bytes)"
+    );
 }

@@ -17,7 +17,7 @@ use parkay_arrow::async_reader::BoxFuture;
 use parkay_arrow::{
     ArrowError, ArrowSchemaOptions, AsyncFileReader, BatchPredicate, ColumnFilter,
     DictionaryPolicy, ParquetRecordBatchReaderBuilder, ParquetRecordBatchStreamBuilder, Projection,
-    RowFilter, RowGroupDecoder,
+    RowFilter, RowGroupDecoder, RowGroupMorsel, plan_row_group_morsels,
 };
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
@@ -1098,4 +1098,164 @@ async fn async_two_phase_fetches_only_surviving_payload_pages() {
         .collect();
     let expected = arrow_select::filter::filter_record_batch(&arrow_all, &mask).unwrap();
     assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn async_morsel_partitioning_matches_full_scan_and_prunes_bytes() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let n = 1_200_usize;
+    let ids = Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i).unwrap()));
+    let payloads = StringArray::from_iter_values(
+        (0..n).map(|i| format!("payload-{i:06}-{}", "x".repeat(256))),
+    );
+    let tags = ["alpha", "beta", "gamma", "delta"];
+    let tag_arr = StringArray::from_iter_values((0..n).map(|i| tags[i % tags.len()]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(ids), Arc::new(payloads), Arc::new(tag_arr)],
+    )
+    .unwrap();
+
+    for with_page_index in [true, false] {
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(n))
+            .set_write_batch_size(100)
+            .set_data_page_row_count_limit(100)
+            .set_dictionary_enabled(true)
+            .set_column_dictionary_enabled("id".into(), false)
+            .set_column_dictionary_enabled("payload".into(), false)
+            .set_statistics_enabled(if with_page_index {
+                EnabledStatistics::Page
+            } else {
+                EnabledStatistics::Chunk
+            })
+            .build();
+        let file_bytes = write_batches(std::slice::from_ref(&batch), props);
+        let expected = read_arrow_rs(file_bytes.clone(), 128);
+
+        let morsels = plan_row_group_morsels(0, n as u64, None, 250);
+        let stream = ParquetRecordBatchStreamBuilder::try_new(file_bytes.clone())
+            .await
+            .unwrap()
+            .with_batch_size(97)
+            .with_morsels(morsels.clone())
+            .build()
+            .unwrap();
+        let got = concat_batches(&schema, &collect_stream(stream).await.unwrap());
+        assert_eq!(got, expected);
+
+        if with_page_index {
+            // Single morsel fetches strictly fewer bytes than full row group.
+            let (full_reader, full_bytes, _) = CountingAsyncReader::new(file_bytes.clone(), false);
+            let full_builder = ParquetRecordBatchStreamBuilder::try_new(full_reader)
+                .await
+                .unwrap();
+            full_bytes.store(0, Ordering::Relaxed);
+            drop(collect_stream(full_builder.build().unwrap()).await.unwrap());
+            let full_fetched = full_bytes.load(Ordering::Relaxed);
+
+            let (morsel_reader, morsel_bytes, _) =
+                CountingAsyncReader::new(file_bytes.clone(), false);
+            let morsel_builder = ParquetRecordBatchStreamBuilder::try_new(morsel_reader)
+                .await
+                .unwrap();
+            morsel_bytes.store(0, Ordering::Relaxed);
+            let morsel_out = collect_stream(
+                morsel_builder
+                    .with_morsels(vec![RowGroupMorsel::new(0, 400..500)])
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let morsel_fetched = morsel_bytes.load(Ordering::Relaxed);
+            assert_eq!(concat_batches(&schema, &morsel_out).num_rows(), 100);
+            assert!(
+                morsel_fetched < full_fetched / 2,
+                "expected async morsel ({morsel_fetched} bytes) to fetch strictly fewer bytes \
+                 than full RG ({full_fetched} bytes)"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn async_morsels_with_two_phase_deferred_filter_and_batch_predicate() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let n = 1_000_usize;
+    let ids = Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i).unwrap()));
+    let payloads = StringArray::from_iter_values(
+        (0..n).map(|i| format!("payload-{i:06}-{}", "y".repeat(128))),
+    );
+    let tags = ["alpha", "beta", "gamma", "delta"];
+    let tag_arr = StringArray::from_iter_values((0..n).map(|i| tags[i % tags.len()]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(ids), Arc::new(payloads), Arc::new(tag_arr)],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_write_batch_size(100)
+        .set_data_page_row_count_limit(100)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+
+    // Combine morsels + deferred RowFilter + BatchPredicate in two-phase async mode.
+    let filter =
+        RowFilter::single(ColumnFilter::gt_eq("id", 150_i32)).and(ColumnFilter::lt("id", 850_i32));
+    let stream = ParquetRecordBatchStreamBuilder::try_new(file_bytes.clone())
+        .await
+        .unwrap()
+        .with_batch_size(64)
+        .with_morsels(vec![
+            RowGroupMorsel::new(0, 0..300),
+            RowGroupMorsel::new(0, 300..700),
+            RowGroupMorsel::new(0, 700..1000),
+        ])
+        .with_filter(&filter)
+        .unwrap()
+        .with_batch_predicate(Arc::new(IdRangePredicate {
+            field_indices: [0],
+            min_inclusive: 250,
+            max_exclusive: 750,
+        }))
+        .unwrap()
+        .build()
+        .unwrap();
+    let got = concat_batches(&schema, &collect_stream(stream).await.unwrap());
+    let got_ids = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(got_ids.values(), &(250..750_i32).collect::<Vec<_>>());
+
+    // Async validation errors.
+    let rg_err = ParquetRecordBatchStreamBuilder::try_new(file_bytes.clone())
+        .await
+        .unwrap()
+        .with_morsels(vec![RowGroupMorsel::new(3, 0..10)])
+        .build()
+        .unwrap_err();
+    assert!(matches!(rg_err, ArrowError::InvalidRowGroup { .. }));
+
+    let inv_err = ParquetRecordBatchStreamBuilder::try_new(file_bytes)
+        .await
+        .unwrap()
+        .with_morsels(vec![RowGroupMorsel::new(
+            0,
+            Range {
+                start: 500,
+                end: 400,
+            },
+        )])
+        .build()
+        .unwrap_err();
+    assert!(matches!(inv_err, ArrowError::InvalidRowSelection { .. }));
 }

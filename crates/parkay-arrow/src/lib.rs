@@ -36,6 +36,7 @@ pub use filter::{
 };
 pub use reader::{
     ChunkReader, FileChunkReader, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+    RowGroupMorsel, plan_row_group_morsels,
 };
 pub use schema::{ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
 
@@ -51,6 +52,7 @@ const _: () = {
     movable_and_shareable::<FilterValue>();
     movable_and_shareable::<Projection>();
     movable_and_shareable::<RowFilter>();
+    movable_and_shareable::<RowGroupMorsel>();
     movable_and_shareable::<DeferredSpan>();
     movable_and_shareable::<RowGroupDecoder>();
     movable_and_shareable::<FileChunkReader>();
