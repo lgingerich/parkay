@@ -3281,3 +3281,96 @@ fn filter_encoded_pushdown_toggle_matches_materialized_byte_stream_split_double_
     assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
     assert_eq!(mask_on, mask_off, "BSS uint32 mismatch");
 }
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_delta_length_byte_array() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    let strings: Vec<ByteArray> = (0..1_000_usize)
+        .map(|i| match i % 7 {
+            0 => ByteArray::from(""),
+            1 => ByteArray::from(format!("Alpha-{i:04}-suffix").into_bytes()),
+            2 => ByteArray::from(format!("beta-{i:04}-needle-tail").into_bytes()),
+            3 => ByteArray::from(format!("GAMMA-{i:04}").into_bytes()),
+            _ => ByteArray::from(format!("row-{i:04}-payload").into_bytes()),
+        })
+        .collect();
+    let file = write_file(
+        "optional binary a (UTF8)",
+        &[nullable_rows(&strings, 811)],
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_LENGTH_BYTE_ARRAY)
+            .set_data_page_row_count_limit(200),
+    );
+    let chunk = first_chunk(&file);
+    let in_vals = [
+        Value::ByteArray(b""),
+        Value::ByteArray(b"Alpha-0001-suffix"),
+        Value::ByteArray(b"GAMMA-0003"),
+    ];
+
+    for pred in [
+        Predicate::Eq(Value::ByteArray(b"Alpha-0001-suffix")),
+        Predicate::NotEq(Value::ByteArray(b"")),
+        Predicate::Lt(Value::ByteArray(b"gamma")),
+        Predicate::GtEq(Value::ByteArray(b"row-0500")),
+        Predicate::Between {
+            low: Value::ByteArray(b"Alpha"),
+            high: Value::ByteArray(b"beta-9999"),
+        },
+        Predicate::In(&in_vals),
+        Predicate::StartsWith {
+            prefix: b"alpha-",
+            ignore_ascii_case: true,
+        },
+        Predicate::EndsWith {
+            suffix: b"-suffix",
+            ignore_ascii_case: false,
+        },
+        Predicate::Contains {
+            needle: b"needle",
+            ignore_ascii_case: false,
+        },
+        Predicate::Like {
+            pattern: b"GAMMA-%",
+            ignore_ascii_case: false,
+        },
+        Predicate::EqIgnoreAsciiCase(b"gamma-0003"),
+    ] {
+        for sparse in [false, true] {
+            let mut mask_on = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
+            if sparse {
+                for (i, byte) in mask_on.iter_mut().enumerate() {
+                    *byte = if i % 9 == 0 { 0xA5 } else { 0x00 };
+                }
+            }
+            let mut mask_off = mask_on.clone();
+            let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_000).unwrap();
+            let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_000).unwrap();
+            reader.begin(
+                &chunk,
+                &Limits::new(),
+                ReadOptions::new().with_encoded_pushdown(true),
+            );
+            let prog_on = reader
+                .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_on)
+                .unwrap();
+            reader.begin(
+                &chunk,
+                &Limits::new(),
+                ReadOptions::new().with_encoded_pushdown(false),
+            );
+            let prog_off = reader
+                .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_off)
+                .unwrap();
+            assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+            assert_eq!(
+                mask_on, mask_off,
+                "DELTA_LENGTH_BYTE_ARRAY mismatch sparse={sparse} pred={pred:?}"
+            );
+        }
+    }
+}

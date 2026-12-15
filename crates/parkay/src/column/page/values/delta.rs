@@ -14,6 +14,7 @@ use crate::column::layout::{
     DecimalWidth, DenseByteArrays, NarrowIntWidth, PageValues, SlotValidity, Step, ValuesTarget,
     check_delta_header_value_count, check_values_read, values_size_error,
 };
+use crate::column::predicate::{BytesPredicate, InScratch};
 use crate::column::selection::RowSelectionMut;
 use crate::encoding::delta_binary_packed::{DeltaCompareOp, DeltaDecoder, DeltaValueType};
 use crate::encoding::delta_byte_array::DeltaByteArrayDecoder;
@@ -203,6 +204,23 @@ impl DeltaLengthCursor {
     /// Passes over `value_count` values of `section` without reading their bytes.
     pub(super) fn skip(&mut self, section: &[u8], value_count: u32) -> Result<(), PageReadError> {
         self.decoder.skip(section, value_count)?;
+        Ok(())
+    }
+
+    /// Evaluates `bytes_pred` directly on borrowed `DELTA_LENGTH_BYTE_ARRAY` slices without
+    /// staging into Arrow buffers.
+    pub(super) fn eval_byte_arrays(
+        &mut self,
+        section: &[u8],
+        bytes_pred: BytesPredicate<'_>,
+        in_scratch: &InScratch,
+        selection: &mut RowSelectionMut<'_>,
+    ) -> Result<(), PageReadError> {
+        let count = selection.row_count();
+        self.decoder
+            .eval(section, selection.bits_mut(), count, |slice| {
+                bytes_pred.eval(slice, in_scratch)
+            })?;
         Ok(())
     }
 

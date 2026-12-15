@@ -1102,12 +1102,10 @@ fn bench_skip_and_sparse<'a>(
 
 /// Benchmarks `ColumnReader::filter` (`encoded_pushdown(true)` vs `false`) on ALP and
 /// PLAIN entries across mixed, pruning, and sparse-selection regimes.
-fn bench_column_filter<'a>(
-    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+fn column_filter_spec(
     name: &str,
-    case: impl Fn() -> &'a Case<'a> + Copy,
-) {
-    let (mixed_pred, prune_pred, bench_sparse) = match name {
+) -> Option<(Predicate<'static>, Option<Predicate<'static>>, bool)> {
+    let spec = match name {
         "float_alp" => (
             Predicate::GtEq(Value::Float(0.0)),
             Some(Predicate::GtEq(Value::Float(100.0))),
@@ -1141,7 +1139,10 @@ fn bench_column_filter<'a>(
             true,
         ),
         "float_split_nullable_half" => (Predicate::GtEq(Value::Float(0.0)), None, false),
-        "byte_array_short" | "byte_array_long" => (
+        "byte_array_short"
+        | "byte_array_long"
+        | "byte_array_delta_length_short"
+        | "byte_array_delta_length_long" => (
             Predicate::Contains {
                 needle: b"abc",
                 ignore_ascii_case: false,
@@ -1149,7 +1150,26 @@ fn bench_column_filter<'a>(
             None,
             true,
         ),
-        _ => return,
+        "byte_array_delta_length_nullable_half" => (
+            Predicate::Contains {
+                needle: b"abc",
+                ignore_ascii_case: false,
+            },
+            None,
+            false,
+        ),
+        _ => return None,
+    };
+    Some(spec)
+}
+
+fn bench_column_filter<'a>(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    name: &str,
+    case: impl Fn() -> &'a Case<'a> + Copy,
+) {
+    let Some((mixed_pred, prune_pred, bench_sparse)) = column_filter_spec(name) else {
+        return;
     };
 
     let bench_pair = |g: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,

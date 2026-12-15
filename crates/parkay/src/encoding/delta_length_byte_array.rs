@@ -6,8 +6,11 @@
 //! `column::page::values`.
 
 use super::delta_binary_packed::{DeltaDecoder, DeltaValueType};
-use super::{DeltaValuesError, sum_delta_lengths};
+use super::{
+    DeltaValuesError, LENGTH_BLOCK_COUNT, first_negative_length, sum_delta_lengths, sum_lengths,
+};
 use crate::errors::{DeltaByteArrayError, DeltaError};
+use crate::primitives::{BitsMut, any_bit_set};
 
 /// The decoder of one `DELTA_LENGTH_BYTE_ARRAY` values section: where its reads are in
 /// the lengths stream and in the value bytes after it.
@@ -147,6 +150,91 @@ impl DeltaLengthByteArrayDecoder {
             .ok_or(DeltaByteArrayError::Truncated)?;
         Ok(())
     }
+
+    /// Evaluates `matches(value)` directly over the next `count` borrowed byte slices in
+    /// `section`, combining the result into `selection` in place with bitwise AND and
+    /// advancing the decoder past those values.
+    ///
+    /// Unselected 512-value blocks and unselected individual values advance past their
+    /// lengths without reading value bytes or invoking `matches`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaValuesError`] if the lengths stream is malformed or holds fewer
+    /// values than `count`, a length is negative, or the section ends before the values'
+    /// bytes do.
+    pub(crate) fn eval(
+        &mut self,
+        section: &[u8],
+        selection: BitsMut<'_>,
+        count: u32,
+        mut matches: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(), DeltaValuesError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let lengths_stream = self.lengths_stream(section)?;
+        let values = self.remaining_values(section)?;
+        let BitsMut {
+            bytes: sel_bytes,
+            bit_offset: sel_bit_offset,
+        } = selection;
+        assert!((sel_bit_offset + count as usize).div_ceil(8) <= sel_bytes.len());
+        debug_assert!(u32::try_from(sel_bit_offset).is_ok());
+        let sel_bit_offset_u32 = sel_bit_offset as u32;
+
+        let mut block_buf = [[0_u8; 4]; LENGTH_BLOCK_COUNT];
+        let mut done = 0_u32;
+        let mut val_pos = 0_usize;
+
+        // Bounded: every pass takes `block_count >= 1` off `count - done`.
+        while done < count {
+            let block_count = (count - done).min(LENGTH_BLOCK_COUNT as u32);
+            let block = &mut block_buf[..block_count as usize];
+            self.lengths
+                .decode(lengths_stream, block.as_flattened_mut())?;
+            let (sign_bits, block_size) = sum_lengths(block);
+            if sign_bits < 0 {
+                return Err(first_negative_length(block).into());
+            }
+            let block_size_usize = usize::try_from(block_size)
+                .ok()
+                .ok_or(DeltaByteArrayError::Truncated)?;
+            let block_end = val_pos
+                .checked_add(block_size_usize)
+                .ok_or(DeltaByteArrayError::Truncated)?;
+            if block_end > values.len() {
+                return Err(DeltaByteArrayError::Truncated.into());
+            }
+            if !any_bit_set(sel_bytes, sel_bit_offset_u32 + done, block_count) {
+                val_pos = block_end;
+                done += block_count;
+                continue;
+            }
+            let base_bit = sel_bit_offset + done as usize;
+            for (idx, slot) in block.iter().enumerate() {
+                let len = i32::from_le_bytes(*slot).cast_unsigned() as usize;
+                let end = val_pos + len;
+                let bit = base_bit + idx;
+                let byte_idx = bit >> 3;
+                let mask = 1_u8 << (bit & 7);
+                if sel_bytes[byte_idx] & mask != 0 && !matches(&values[val_pos..end]) {
+                    sel_bytes[byte_idx] &= !mask;
+                }
+                val_pos = end;
+            }
+            done += block_count;
+        }
+
+        let consumed_u32 = u32::try_from(val_pos)
+            .ok()
+            .ok_or(DeltaByteArrayError::Truncated)?;
+        self.values_offset = self
+            .values_offset
+            .checked_add(consumed_u32)
+            .ok_or(DeltaByteArrayError::Truncated)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -183,6 +271,69 @@ mod tests {
         );
         assert_eq!(
             bad.skip_lengths(&[], 1),
+            Err(DeltaValuesError::ByteArray(DeltaByteArrayError::Truncated))
+        );
+    }
+
+    #[test]
+    fn eval_matches_borrowed_slices_respects_selection_and_rejects_malformed() {
+        let items: Vec<Vec<u8>> = (0..600_usize)
+            .map(|i| format!("row-{i:04}-payload").into_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = items.iter().map(Vec::as_slice).collect();
+        let section = encode_delta_length_byte_array(&refs);
+
+        for bit_offset in [0, 3, 7] {
+            let total_bits = bit_offset + items.len() + 5;
+            let mut sel = vec![0xAA_u8; total_bits.div_ceil(8)];
+            // Leave an unselected gap across the first 64 rows to exercise skip + bit preserve.
+            for i in 0..items.len() {
+                let bit = bit_offset + i;
+                if i < 64 || i % 3 == 0 {
+                    sel[bit >> 3] &= !(1_u8 << (bit & 7));
+                } else {
+                    sel[bit >> 3] |= 1_u8 << (bit & 7);
+                }
+            }
+            let mut expected = sel.clone();
+            for (i, item) in items.iter().enumerate() {
+                let bit = bit_offset + i;
+                let mask = 1_u8 << (bit & 7);
+                if expected[bit >> 3] & mask != 0 && !item.starts_with(b"row-02") {
+                    expected[bit >> 3] &= !mask;
+                }
+            }
+
+            let mut decoder = DeltaLengthByteArrayDecoder::new(&section).unwrap();
+            decoder
+                .eval(
+                    &section,
+                    BitsMut {
+                        bytes: &mut sel,
+                        bit_offset,
+                    },
+                    u32::try_from(items.len()).unwrap(),
+                    |slice| slice.starts_with(b"row-02"),
+                )
+                .unwrap();
+            assert_eq!(sel, expected, "mismatch at bit_offset={bit_offset}");
+            assert_eq!(decoder.size_read(), section.len() as u64);
+        }
+
+        // Truncated value bytes return `Truncated`.
+        let truncated = &section[..section.len() - 1];
+        let mut bad = DeltaLengthByteArrayDecoder::new(truncated).unwrap();
+        let mut sel = vec![0xFF_u8; items.len().div_ceil(8)];
+        assert_eq!(
+            bad.eval(
+                truncated,
+                BitsMut {
+                    bytes: &mut sel,
+                    bit_offset: 0,
+                },
+                u32::try_from(items.len()).unwrap(),
+                |_| true,
+            ),
             Err(DeltaValuesError::ByteArray(DeltaByteArrayError::Truncated))
         );
     }

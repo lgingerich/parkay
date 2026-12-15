@@ -11,7 +11,8 @@ use crate::column::layout::ValuesDecode;
 use crate::column::options::ReadOptions;
 use crate::column::output::{ChunkBytes, FilterProgress, Stopped};
 use crate::column::page::{
-    ActivePage, DeltaValues, EncodedFilter, FilterContext, PageEncoding, SplitValues,
+    ActivePage, DeltaLengthValues, DeltaValues, EncodedFilter, FilterContext, PageEncoding,
+    SplitValues,
 };
 use crate::column::predicate::{
     DictionaryMatchSummary, FilterKind, NumericCompareOp, PreparedPredicate, PushdownCapabilities,
@@ -114,8 +115,8 @@ impl ColumnReader {
     /// values; when [`ReadOptions::encoded_pushdown`] is enabled (the default), encodings
     /// whose static capabilities cover `predicate` evaluate directly on encoded data
     /// (dictionary bitsets/single-code checks, `RLE` `BOOLEAN` runs, `ALP` vectors,
-    /// zero-copy `PLAIN` values, `DELTA_BINARY_PACKED` miniblocks, and
-    /// `BYTE_STREAM_SPLIT` byte planes).
+    /// zero-copy `PLAIN` values, `DELTA_BINARY_PACKED` miniblocks, `BYTE_STREAM_SPLIT`
+    /// byte planes, and zero-copy `DELTA_LENGTH_BYTE_ARRAY` slices).
     ///
     /// If `bytes` does not hold the next page header or body, this returns
     /// [`FilterProgress::stopped`] as `Some(Stopped::MissingBytes { .. })`. Resume with
@@ -648,6 +649,11 @@ fn resolve_non_dictionary_filter<'a>(
             }
             _ => None,
         },
+        PageEncoding::DeltaLengthByteArray(DeltaLengthValues::ByteArray {
+            validate_utf8: false,
+        }) => prepared
+            .as_bytes_predicate()
+            .map(EncodedFilter::DeltaLengthByteArray),
         PageEncoding::Dictionary(_)
         | PageEncoding::DeltaLengthByteArray(_)
         | PageEncoding::DeltaByteArray(_) => None,

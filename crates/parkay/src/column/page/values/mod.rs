@@ -305,6 +305,10 @@ impl ValuesState {
             (Self::ByteStreamSplit(split), EncodedFilter::ByteStreamSplit(op)) => {
                 split.eval(page.bytes, page.entry_count, op, selection)
             }
+            (
+                Self::DeltaLengthByteArray(delta),
+                EncodedFilter::DeltaLengthByteArray(bytes_pred),
+            ) => delta.eval_byte_arrays(page.bytes, bytes_pred, context.in_scratch, selection),
             _ => {
                 debug_assert!(
                     false,

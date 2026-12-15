@@ -24,7 +24,9 @@ pub(super) use dictionary::{DictionaryState, PendingDictionary};
 pub(super) use filter::{EncodedFilter, FilterContext};
 pub(super) use header::{PageEncoding, ParsedHeader, parse_page_header};
 pub(super) use prepare::StoredBody;
-pub(super) use values::{DeltaByteArrayState, DeltaValues, SplitValues, ValuesBuffers};
+pub(super) use values::{
+    DeltaByteArrayState, DeltaLengthValues, DeltaValues, SplitValues, ValuesBuffers,
+};
 
 use std::sync::Arc;
 

@@ -51,7 +51,11 @@ impl PageEncoding {
     #[inline]
     pub(in crate::column) const fn pushdown_capabilities(self) -> PushdownCapabilities {
         match self {
-            Self::Dictionary(_) | Self::Plain => PushdownCapabilities::DIRECT_COMPARE
+            Self::Dictionary(_)
+            | Self::Plain
+            | Self::DeltaLengthByteArray(DeltaLengthValues::ByteArray {
+                validate_utf8: false,
+            }) => PushdownCapabilities::DIRECT_COMPARE
                 .union(PushdownCapabilities::DIRECT_IN)
                 .union(PushdownCapabilities::STRING_PATTERN)
                 .union(PushdownCapabilities::IGNORE_ASCII_CASE),
