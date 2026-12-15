@@ -2895,6 +2895,42 @@ fn filter_encoded_pushdown_toggle_matches_materialized_plain_byte_array() {
     }
 }
 
+/// Differential oracle verifying `ReadOptions::with_encoded_pushdown(true)` produces
+/// bit-identical selection masks and match counts to `with_encoded_pushdown(false)`.
+fn assert_pushdown_matches_materialized(
+    reader: &mut ColumnReader,
+    codecs: &mut Codecs,
+    file: &[u8],
+    chunk: &Chunk,
+    pred: &Predicate<'_>,
+    init_mask: &[u8],
+    label: &str,
+) {
+    let row_count = u32::try_from(chunk.value_count()).unwrap();
+    let mut mask_on = init_mask.to_vec();
+    let mut mask_off = init_mask.to_vec();
+    let mut sel_on = RowSelectionMut::new(&mut mask_on, row_count).unwrap();
+    let mut sel_off = RowSelectionMut::new(&mut mask_off, row_count).unwrap();
+    reader.begin(
+        chunk,
+        &Limits::new(),
+        ReadOptions::new().with_encoded_pushdown(true),
+    );
+    let prog_on = reader
+        .filter(ChunkBytes::new(file, 0), codecs, pred, &mut sel_on)
+        .unwrap();
+    reader.begin(
+        chunk,
+        &Limits::new(),
+        ReadOptions::new().with_encoded_pushdown(false),
+    );
+    let prog_off = reader
+        .filter(ChunkBytes::new(file, 0), codecs, pred, &mut sel_off)
+        .unwrap();
+    assert_eq!(prog_on.rows_matched(), prog_off.rows_matched(), "{label}");
+    assert_eq!(mask_on, mask_off, "{label}");
+}
+
 #[test]
 fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_int32() {
     let mut reader = ColumnReader::new();
@@ -2903,10 +2939,7 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_int32
     // Mix of constant runs (bit_width == 0, min_delta == 0), arithmetic progressions
     // (bit_width == 0, min_delta != 0), narrow/wide random deltas, and wrapping jumps.
     let mut int_rows = Vec::with_capacity(1_200);
-    for i in 0..300_i32 {
-        int_rows.push(42);
-        let _ = i;
-    }
+    int_rows.extend(std::iter::repeat_n(42, 300));
     for i in 0..300_i32 {
         int_rows.push(1_000 + i * 7);
     }
@@ -2930,6 +2963,7 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_int32
             .set_encoding(Encoding::DELTA_BINARY_PACKED),
     );
     let int_chunk = first_chunk(&int_file);
+    let dense = vec![0xFF_u8; 1_200_usize.div_ceil(8)];
     let mut sparse = vec![0_u8; 1_200_usize.div_ceil(8)];
     for row in (0..1_200).step_by(5) {
         sparse[row / 8] |= 1_u8 << (row % 8);
@@ -2946,39 +2980,16 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_int32
             high: Value::Int32(1_500),
         },
     ] {
-        for init in [vec![0xFF_u8; 1_200_usize.div_ceil(8)], sparse.clone()] {
-            let mut mask_on = init.clone();
-            let mut mask_off = init;
-            let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_200).unwrap();
-            let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_200).unwrap();
-            reader.begin(
+        for init in [&dense, &sparse] {
+            assert_pushdown_matches_materialized(
+                &mut reader,
+                &mut codecs,
+                &int_file,
                 &int_chunk,
-                &Limits::new(),
-                ReadOptions::new().with_encoded_pushdown(true),
+                &pred,
+                init,
+                &format!("DELTA int32 {pred:?}"),
             );
-            let prog_on = reader
-                .filter(
-                    ChunkBytes::new(&int_file, 0),
-                    &mut codecs,
-                    &pred,
-                    &mut sel_on,
-                )
-                .unwrap();
-            reader.begin(
-                &int_chunk,
-                &Limits::new(),
-                ReadOptions::new().with_encoded_pushdown(false),
-            );
-            let prog_off = reader
-                .filter(
-                    ChunkBytes::new(&int_file, 0),
-                    &mut codecs,
-                    &pred,
-                    &mut sel_off,
-                )
-                .unwrap();
-            assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
-            assert_eq!(mask_on, mask_off, "DELTA int32 mismatch for {pred:?}");
         }
     }
 }
@@ -3002,38 +3013,15 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_uint3
     );
     let uint_chunk = first_chunk(&uint_file);
     let pred = Predicate::GtEq(Value::Int32(0x8000_0000_u32.cast_signed()));
-    let mut mask_on = vec![0xFF_u8; 512_usize.div_ceil(8)];
-    let mut mask_off = mask_on.clone();
-    let mut sel_on = RowSelectionMut::new(&mut mask_on, 512).unwrap();
-    let mut sel_off = RowSelectionMut::new(&mut mask_off, 512).unwrap();
-    reader.begin(
+    assert_pushdown_matches_materialized(
+        &mut reader,
+        &mut codecs,
+        &uint_file,
         &uint_chunk,
-        &Limits::new(),
-        ReadOptions::new().with_encoded_pushdown(true),
+        &pred,
+        &vec![0xFF_u8; 512_usize.div_ceil(8)],
+        "DELTA uint32",
     );
-    let prog_on = reader
-        .filter(
-            ChunkBytes::new(&uint_file, 0),
-            &mut codecs,
-            &pred,
-            &mut sel_on,
-        )
-        .unwrap();
-    reader.begin(
-        &uint_chunk,
-        &Limits::new(),
-        ReadOptions::new().with_encoded_pushdown(false),
-    );
-    let prog_off = reader
-        .filter(
-            ChunkBytes::new(&uint_file, 0),
-            &mut codecs,
-            &pred,
-            &mut sel_off,
-        )
-        .unwrap();
-    assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
-    assert_eq!(mask_on, mask_off, "DELTA uint32 mismatch");
 }
 
 #[test]
@@ -3061,6 +3049,7 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_int64
             .set_encoding(Encoding::DELTA_BINARY_PACKED),
     );
     let chunk = first_chunk(&file);
+    let dense = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
     for pred in [
         Predicate::Eq(Value::Int64(-9_000_000_000_000)),
         Predicate::GtEq(Value::Int64(1_700_000_100_000)),
@@ -3070,28 +3059,15 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_int64
         },
         Predicate::Lt(Value::Int64(0)),
     ] {
-        let mut mask_on = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
-        let mut mask_off = mask_on.clone();
-        let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_000).unwrap();
-        let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_000).unwrap();
-        reader.begin(
+        assert_pushdown_matches_materialized(
+            &mut reader,
+            &mut codecs,
+            &file,
             &chunk,
-            &Limits::new(),
-            ReadOptions::new().with_encoded_pushdown(true),
+            &pred,
+            &dense,
+            &format!("DELTA int64 {pred:?}"),
         );
-        let prog_on = reader
-            .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_on)
-            .unwrap();
-        reader.begin(
-            &chunk,
-            &Limits::new(),
-            ReadOptions::new().with_encoded_pushdown(false),
-        );
-        let prog_off = reader
-            .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_off)
-            .unwrap();
-        assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
-        assert_eq!(mask_on, mask_off, "DELTA int64 mismatch for {pred:?}");
     }
 }
 
@@ -3100,7 +3076,7 @@ fn filter_encoded_pushdown_toggle_matches_materialized_byte_stream_split_float()
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
 
-    // 1. Optional FLOAT with -0.0, +0.0, NaN, ±Inf, finite negatives/positives, and sparse mask.
+    // Optional FLOAT with -0.0, +0.0, NaN, ±Inf, finite negatives/positives, and sparse mask.
     let float_rows: Vec<f32> = (0..1_000_i16)
         .map(|i| match i {
             3 => -0.0,
@@ -3121,6 +3097,10 @@ fn filter_encoded_pushdown_toggle_matches_materialized_byte_stream_split_float()
             .set_data_page_row_count_limit(200),
     );
     let float_chunk = first_chunk(&float_file);
+    let dense = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
+    let sparse: Vec<u8> = (0..1_000_usize.div_ceil(8))
+        .map(|i| if i % 7 == 0 { 0x55 } else { 0x00 })
+        .collect();
     for pred in [
         Predicate::Eq(Value::Float(0.0)),
         Predicate::NotEq(Value::Float(0.0)),
@@ -3134,46 +3114,15 @@ fn filter_encoded_pushdown_toggle_matches_materialized_byte_stream_split_float()
         Predicate::Eq(Value::Float(f32::NAN)),
         Predicate::NotEq(Value::Float(f32::NAN)),
     ] {
-        for sparse in [false, true] {
-            let mut mask_on = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
-            if sparse {
-                for (i, byte) in mask_on.iter_mut().enumerate() {
-                    *byte = if i % 7 == 0 { 0x55 } else { 0x00 };
-                }
-            }
-            let mut mask_off = mask_on.clone();
-            let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_000).unwrap();
-            let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_000).unwrap();
-            reader.begin(
+        for (sparse_flag, init) in [(false, &dense), (true, &sparse)] {
+            assert_pushdown_matches_materialized(
+                &mut reader,
+                &mut codecs,
+                &float_file,
                 &float_chunk,
-                &Limits::new(),
-                ReadOptions::new().with_encoded_pushdown(true),
-            );
-            let prog_on = reader
-                .filter(
-                    ChunkBytes::new(&float_file, 0),
-                    &mut codecs,
-                    &pred,
-                    &mut sel_on,
-                )
-                .unwrap();
-            reader.begin(
-                &float_chunk,
-                &Limits::new(),
-                ReadOptions::new().with_encoded_pushdown(false),
-            );
-            let prog_off = reader
-                .filter(
-                    ChunkBytes::new(&float_file, 0),
-                    &mut codecs,
-                    &pred,
-                    &mut sel_off,
-                )
-                .unwrap();
-            assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
-            assert_eq!(
-                mask_on, mask_off,
-                "BSS float mismatch sparse={sparse} pred={pred:?}"
+                &pred,
+                init,
+                &format!("BSS float sparse={sparse_flag} {pred:?}"),
             );
         }
     }
@@ -3184,7 +3133,6 @@ fn filter_encoded_pushdown_toggle_matches_materialized_byte_stream_split_double_
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
 
-    // Required DOUBLE + Required UINT_32.
     let double_rows: Vec<f64> = (0..600).map(|i| (f64::from(i) - 300.0) * 3.5).collect();
     let double_file = write_file(
         "required double a",
@@ -3194,6 +3142,7 @@ fn filter_encoded_pushdown_toggle_matches_materialized_byte_stream_split_double_
             .set_encoding(Encoding::BYTE_STREAM_SPLIT),
     );
     let double_chunk = first_chunk(&double_file);
+    let dense_600 = vec![0xFF_u8; 600_usize.div_ceil(8)];
     for pred in [
         Predicate::GtEq(Value::Double(0.0)),
         Predicate::Lt(Value::Double(-100.0)),
@@ -3202,38 +3151,15 @@ fn filter_encoded_pushdown_toggle_matches_materialized_byte_stream_split_double_
             high: Value::Double(25.0),
         },
     ] {
-        let mut mask_on = vec![0xFF_u8; 600_usize.div_ceil(8)];
-        let mut mask_off = mask_on.clone();
-        let mut sel_on = RowSelectionMut::new(&mut mask_on, 600).unwrap();
-        let mut sel_off = RowSelectionMut::new(&mut mask_off, 600).unwrap();
-        reader.begin(
+        assert_pushdown_matches_materialized(
+            &mut reader,
+            &mut codecs,
+            &double_file,
             &double_chunk,
-            &Limits::new(),
-            ReadOptions::new().with_encoded_pushdown(true),
+            &pred,
+            &dense_600,
+            &format!("BSS double {pred:?}"),
         );
-        let prog_on = reader
-            .filter(
-                ChunkBytes::new(&double_file, 0),
-                &mut codecs,
-                &pred,
-                &mut sel_on,
-            )
-            .unwrap();
-        reader.begin(
-            &double_chunk,
-            &Limits::new(),
-            ReadOptions::new().with_encoded_pushdown(false),
-        );
-        let prog_off = reader
-            .filter(
-                ChunkBytes::new(&double_file, 0),
-                &mut codecs,
-                &pred,
-                &mut sel_off,
-            )
-            .unwrap();
-        assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
-        assert_eq!(mask_on, mask_off, "BSS double mismatch pred={pred:?}");
     }
 
     let uint_rows: Vec<i32> = (0..512_u32)
@@ -3248,38 +3174,15 @@ fn filter_encoded_pushdown_toggle_matches_materialized_byte_stream_split_double_
     );
     let uint_chunk = first_chunk(&uint_file);
     let pred = Predicate::GtEq(Value::Int32(0x8000_0000_u32.cast_signed()));
-    let mut mask_on = vec![0xFF_u8; 512_usize.div_ceil(8)];
-    let mut mask_off = mask_on.clone();
-    let mut sel_on = RowSelectionMut::new(&mut mask_on, 512).unwrap();
-    let mut sel_off = RowSelectionMut::new(&mut mask_off, 512).unwrap();
-    reader.begin(
+    assert_pushdown_matches_materialized(
+        &mut reader,
+        &mut codecs,
+        &uint_file,
         &uint_chunk,
-        &Limits::new(),
-        ReadOptions::new().with_encoded_pushdown(true),
+        &pred,
+        &vec![0xFF_u8; 512_usize.div_ceil(8)],
+        "BSS uint32",
     );
-    let prog_on = reader
-        .filter(
-            ChunkBytes::new(&uint_file, 0),
-            &mut codecs,
-            &pred,
-            &mut sel_on,
-        )
-        .unwrap();
-    reader.begin(
-        &uint_chunk,
-        &Limits::new(),
-        ReadOptions::new().with_encoded_pushdown(false),
-    );
-    let prog_off = reader
-        .filter(
-            ChunkBytes::new(&uint_file, 0),
-            &mut codecs,
-            &pred,
-            &mut sel_off,
-        )
-        .unwrap();
-    assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
-    assert_eq!(mask_on, mask_off, "BSS uint32 mismatch");
 }
 
 #[test]
@@ -3306,6 +3209,10 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_length_byte_array()
             .set_data_page_row_count_limit(200),
     );
     let chunk = first_chunk(&file);
+    let dense = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
+    let sparse: Vec<u8> = (0..1_000_usize.div_ceil(8))
+        .map(|i| if i % 9 == 0 { 0xA5 } else { 0x00 })
+        .collect();
     let in_vals = [
         Value::ByteArray(b""),
         Value::ByteArray(b"Alpha-0001-suffix"),
@@ -3340,36 +3247,15 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_length_byte_array()
         },
         Predicate::EqIgnoreAsciiCase(b"gamma-0003"),
     ] {
-        for sparse in [false, true] {
-            let mut mask_on = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
-            if sparse {
-                for (i, byte) in mask_on.iter_mut().enumerate() {
-                    *byte = if i % 9 == 0 { 0xA5 } else { 0x00 };
-                }
-            }
-            let mut mask_off = mask_on.clone();
-            let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_000).unwrap();
-            let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_000).unwrap();
-            reader.begin(
+        for (sparse_flag, init) in [(false, &dense), (true, &sparse)] {
+            assert_pushdown_matches_materialized(
+                &mut reader,
+                &mut codecs,
+                &file,
                 &chunk,
-                &Limits::new(),
-                ReadOptions::new().with_encoded_pushdown(true),
-            );
-            let prog_on = reader
-                .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_on)
-                .unwrap();
-            reader.begin(
-                &chunk,
-                &Limits::new(),
-                ReadOptions::new().with_encoded_pushdown(false),
-            );
-            let prog_off = reader
-                .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_off)
-                .unwrap();
-            assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
-            assert_eq!(
-                mask_on, mask_off,
-                "DELTA_LENGTH_BYTE_ARRAY mismatch sparse={sparse} pred={pred:?}"
+                &pred,
+                init,
+                &format!("DELTA_LENGTH_BYTE_ARRAY sparse={sparse_flag} {pred:?}"),
             );
         }
     }
@@ -3380,7 +3266,6 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_byte_array() {
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
 
-    // 1. Optional prefix-sharing BYTE_ARRAY across multiple pages and sparse selections.
     let strings: Vec<ByteArray> = (0..1_000_usize)
         .map(|i| match i % 5 {
             0 => ByteArray::from(format!("https://parkay.dev/api/v1/alpha/{i:04}").into_bytes()),
@@ -3400,6 +3285,10 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_byte_array() {
             .set_data_page_row_count_limit(200),
     );
     let chunk = first_chunk(&file);
+    let dense = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
+    let sparse: Vec<u8> = (0..1_000_usize.div_ceil(8))
+        .map(|i| if i % 11 == 0 { 0x3C } else { 0x00 })
+        .collect();
     for pred in [
         Predicate::Eq(Value::ByteArray(b"https://parkay.dev/api/v1/alpha/0000")),
         Predicate::NotEq(Value::ByteArray(b"")),
@@ -3417,36 +3306,15 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_byte_array() {
             ignore_ascii_case: false,
         },
     ] {
-        for sparse in [false, true] {
-            let mut mask_on = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
-            if sparse {
-                for (i, byte) in mask_on.iter_mut().enumerate() {
-                    *byte = if i % 11 == 0 { 0x3C } else { 0x00 };
-                }
-            }
-            let mut mask_off = mask_on.clone();
-            let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_000).unwrap();
-            let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_000).unwrap();
-            reader.begin(
+        for (sparse_flag, init) in [(false, &dense), (true, &sparse)] {
+            assert_pushdown_matches_materialized(
+                &mut reader,
+                &mut codecs,
+                &file,
                 &chunk,
-                &Limits::new(),
-                ReadOptions::new().with_encoded_pushdown(true),
-            );
-            let prog_on = reader
-                .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_on)
-                .unwrap();
-            reader.begin(
-                &chunk,
-                &Limits::new(),
-                ReadOptions::new().with_encoded_pushdown(false),
-            );
-            let prog_off = reader
-                .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_off)
-                .unwrap();
-            assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
-            assert_eq!(
-                mask_on, mask_off,
-                "DELTA_BYTE_ARRAY mismatch sparse={sparse} pred={pred:?}"
+                &pred,
+                init,
+                &format!("DELTA_BYTE_ARRAY sparse={sparse_flag} {pred:?}"),
             );
         }
     }
@@ -3457,7 +3325,6 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_byte_array_flba16()
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
 
-    // Optional FIXED_LEN_BYTE_ARRAY(16) encoded with DELTA_BYTE_ARRAY.
     let flba_rows: Vec<FixedLenByteArray> = (0..512_u32)
         .map(|i| {
             let mut bytes = [0x10_u8; 16];
@@ -3477,36 +3344,13 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_byte_array_flba16()
     let mut target = [0x10_u8; 16];
     target[12..16].copy_from_slice(&256_u32.to_be_bytes());
     let pred = Predicate::GtEq(Value::FixedLenByteArray(&target));
-    let mut mask_on = vec![0xFF_u8; 512_usize.div_ceil(8)];
-    let mut mask_off = mask_on.clone();
-    let mut sel_on = RowSelectionMut::new(&mut mask_on, 512).unwrap();
-    let mut sel_off = RowSelectionMut::new(&mut mask_off, 512).unwrap();
-    reader.begin(
+    assert_pushdown_matches_materialized(
+        &mut reader,
+        &mut codecs,
+        &flba_file,
         &flba_chunk,
-        &Limits::new(),
-        ReadOptions::new().with_encoded_pushdown(true),
+        &pred,
+        &vec![0xFF_u8; 512_usize.div_ceil(8)],
+        "DELTA_BYTE_ARRAY FLBA16",
     );
-    let prog_on = reader
-        .filter(
-            ChunkBytes::new(&flba_file, 0),
-            &mut codecs,
-            &pred,
-            &mut sel_on,
-        )
-        .unwrap();
-    reader.begin(
-        &flba_chunk,
-        &Limits::new(),
-        ReadOptions::new().with_encoded_pushdown(false),
-    );
-    let prog_off = reader
-        .filter(
-            ChunkBytes::new(&flba_file, 0),
-            &mut codecs,
-            &pred,
-            &mut sel_off,
-        )
-        .unwrap();
-    assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
-    assert_eq!(mask_on, mask_off, "DELTA_BYTE_ARRAY FLBA16 mismatch");
 }
