@@ -1952,9 +1952,24 @@ impl<'a> PreparedPredicate<'a> {
         }
     }
 
+    /// Evaluates a byte-array predicate against a single borrowed byte slice without
+    /// staging or copying.
+    #[inline]
+    pub(in crate::column) fn eval_byte_slice(&self, value: &[u8], in_scratch: &InScratch) -> bool {
+        match self.0 {
+            PreparedKind::Bytes(op) => eval_bytes_op(op, value, &in_scratch.byte_indices),
+            PreparedKind::IsNotNull => true,
+            PreparedKind::AlwaysFalse | PreparedKind::IsNull => false,
+            PreparedKind::Boolean(_) | PreparedKind::Fixed(_) => {
+                debug_assert!(false, "eval_byte_slice called on non-bytes predicate");
+                false
+            }
+        }
+    }
+
     /// Evaluates this value predicate over `row_count` (`<= 256`) staged rows in
     /// `values` (and `offsets` for `BYTE_ARRAY`) into `out_mask`.
-    pub(super) fn eval_staged_block(
+    pub(in crate::column) fn eval_staged_block(
         &self,
         values: &[u8],
         offsets: &[u8],

@@ -13,6 +13,7 @@ use crate::column::chunk::ChunkPlan;
 use crate::column::layout::SlotValidity;
 use crate::column::levels::{LevelsTarget, PageLevels};
 use crate::column::output::{ChunkBytes, Stopped};
+use crate::column::predicate::{InScratch, PreparedPredicate};
 use crate::column::selection::RowSelectionMut;
 use crate::encoding::FloatCompareOp;
 use crate::errors::{PageError, PageReadError, ReadError};
@@ -51,6 +52,11 @@ pub(in crate::column) enum EncodedFilter<'a> {
     AlpFloat(FloatCompareOp<f32>),
     /// `ALP` `DOUBLE` page evaluated against a double-precision comparison operator.
     AlpDouble(FloatCompareOp<f64>),
+    /// Unconverted `PLAIN` page evaluated directly on raw page bytes without staging.
+    Plain {
+        predicate: &'a PreparedPredicate<'a>,
+        in_scratch: &'a InScratch,
+    },
 }
 
 impl ActivePage {
@@ -214,7 +220,14 @@ impl ActivePage {
             PageLevels::AllValid => {
                 ready
                     .values
-                    .eval_predicate(body.values, values_buffers, filter, selection)
+                    .eval_predicate(
+                        body.values,
+                        plan.stored_form,
+                        page_entry_count,
+                        values_buffers,
+                        filter,
+                        selection,
+                    )
                     .map_err(|source| ReadError::page(page_offset, source))?;
             }
             PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
@@ -300,69 +313,110 @@ fn eval_nullable_blocks(
                     block_sel.fill(false);
                     Ok(())
                 }
-                BlockValidity::AllValid => {
-                    values.eval_predicate(value_bytes, values_buffers, filter, block_sel)
-                }
-                BlockValidity::Mixed { valid_count } => {
-                    let mut dense_mask = if selected == block_rows {
-                        [0xFF_u8; 32]
-                    } else {
-                        let mut mask = [0_u8; 32];
-                        let (written, selected_valid) = compact_bits(
-                            block_sel.bits(),
-                            Bits {
-                                bytes: validity_buf,
-                                bit_offset: 0,
-                            },
-                            BitsMut {
-                                bytes: &mut mask,
-                                bit_offset: 0,
-                            },
-                            block_rows,
-                        );
-                        debug_assert_eq!(written, valid_count);
-                        if selected_valid == 0 {
-                            // Every selected row in this block is null.
-                            block_sel.fill(false);
-                            values.skip(
-                                value_bytes,
-                                valid_count,
-                                plan.stored_form,
-                                page_entry_count,
-                                values_buffers.delta_byte_array,
-                            )?;
-                            return Ok(());
-                        }
-                        mask
-                    };
-                    let mut dense_sel = RowSelectionMut::new(&mut dense_mask, valid_count)
-                        .unwrap_or_else(|_| {
-                            unreachable!("valid_count <= 256 fits in 32-byte stack buffer")
-                        });
-                    values.eval_predicate(value_bytes, values_buffers, filter, &mut dense_sel)?;
-                    let mut row_mask = [0_u8; 32];
-                    spread_bits(
-                        Bits {
-                            bytes: &dense_mask,
-                            bit_offset: 0,
-                        },
-                        BitMaskSlice {
-                            bytes: validity_buf,
-                            bit_offset: 0,
-                            ones_count: valid_count,
-                        },
-                        BitsMut {
-                            bytes: &mut row_mask,
-                            bit_offset: 0,
-                        },
-                        block_rows as usize,
-                    );
-                    block_sel.and_range(0, &row_mask, 0, block_rows);
-                    Ok(())
-                }
+                BlockValidity::AllValid => values.eval_predicate(
+                    value_bytes,
+                    plan.stored_form,
+                    page_entry_count,
+                    values_buffers,
+                    filter,
+                    block_sel,
+                ),
+                BlockValidity::Mixed { valid_count } => eval_mixed_nullable_block(
+                    values,
+                    value_bytes,
+                    plan,
+                    page_entry_count,
+                    values_buffers,
+                    filter,
+                    validity_buf,
+                    valid_count,
+                    selected == block_rows,
+                    block_sel,
+                ),
             }
         },
     )
+}
+
+/// Evaluates one mixed nullable block (at most 256 rows) via dense compaction,
+/// encoding-native evaluation, and validity scattering.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "page-level mixed nullable block evaluator forwarding borrowed page sections"
+)]
+fn eval_mixed_nullable_block(
+    values: &mut ValuesState,
+    value_bytes: &[u8],
+    plan: ChunkPlan,
+    page_entry_count: u32,
+    values_buffers: &mut super::values::ValuesBuffers<'_>,
+    filter: EncodedFilter<'_>,
+    validity_buf: &[u8; 32],
+    valid_count: u32,
+    all_selected: bool,
+    block_sel: &mut RowSelectionMut<'_>,
+) -> Result<(), PageReadError> {
+    let block_rows = block_sel.row_count();
+    let mut dense_mask = if all_selected {
+        [0xFF_u8; 32]
+    } else {
+        let mut mask = [0_u8; 32];
+        let (written, selected_valid) = compact_bits(
+            block_sel.bits(),
+            Bits {
+                bytes: validity_buf,
+                bit_offset: 0,
+            },
+            BitsMut {
+                bytes: &mut mask,
+                bit_offset: 0,
+            },
+            block_rows,
+        );
+        debug_assert_eq!(written, valid_count);
+        if selected_valid == 0 {
+            // Every selected row in this block is null.
+            block_sel.fill(false);
+            values.skip(
+                value_bytes,
+                valid_count,
+                plan.stored_form,
+                page_entry_count,
+                values_buffers.delta_byte_array,
+            )?;
+            return Ok(());
+        }
+        mask
+    };
+    let mut dense_sel = RowSelectionMut::new(&mut dense_mask, valid_count)
+        .unwrap_or_else(|_| unreachable!("valid_count <= 256 fits in 32-byte stack buffer"));
+    values.eval_predicate(
+        value_bytes,
+        plan.stored_form,
+        page_entry_count,
+        values_buffers,
+        filter,
+        &mut dense_sel,
+    )?;
+    let mut row_mask = [0_u8; 32];
+    spread_bits(
+        Bits {
+            bytes: &dense_mask,
+            bit_offset: 0,
+        },
+        BitMaskSlice {
+            bytes: validity_buf,
+            bit_offset: 0,
+            ones_count: valid_count,
+        },
+        BitsMut {
+            bytes: &mut row_mask,
+            bit_offset: 0,
+        },
+        block_rows as usize,
+    );
+    block_sel.and_range(0, &row_mask, 0, block_rows);
+    Ok(())
 }
 
 /// Walks `selection.row_count()` rows of a nullable page in 256-row blocks, decoding

@@ -7,6 +7,7 @@ use super::{
     DecodeContext, DictionaryUse, staged_block_rows,
 };
 use crate::column::chunk::ChunkPlan;
+use crate::column::layout::ValuesDecode;
 use crate::column::options::ReadOptions;
 use crate::column::output::{ChunkBytes, FilterProgress, Stopped};
 use crate::column::page::{ActivePage, EncodedFilter, PageEncoding};
@@ -72,6 +73,8 @@ enum EncodedAction {
     AlpFloat(FloatCompareOp<f32>),
     /// `ALP` `DOUBLE` page evaluated against `op`.
     AlpDouble(FloatCompareOp<f64>),
+    /// Unconverted `PLAIN` page evaluated directly on raw page bytes.
+    Plain,
 }
 
 /// Per-page filter action, resolved once when a data page begins.
@@ -324,6 +327,10 @@ impl ActiveChunk {
                     EncodedAction::RleBoolean(target) => EncodedFilter::RleBoolean(target),
                     EncodedAction::AlpFloat(op) => EncodedFilter::AlpFloat(op),
                     EncodedAction::AlpDouble(op) => EncodedFilter::AlpDouble(op),
+                    EncodedAction::Plain => EncodedFilter::Plain {
+                        predicate: prepared,
+                        in_scratch: &ctx.storage.in_scratch,
+                    },
                 };
                 let Some(page) = &mut self.page else {
                     return Ok((0, None));
@@ -389,45 +396,7 @@ impl ActiveChunk {
                 }
                 match page_encoding {
                     PageEncoding::Dictionary(_) => {
-                        let summary = if let Some(summary) = *dictionary {
-                            summary
-                        } else {
-                            if let Some(stop) =
-                                self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)?
-                            {
-                                return Ok(Err(stop));
-                            }
-                            let summary = prepared.eval_dictionary(
-                                &ctx.storage.page.dictionary,
-                                plan.stored_form,
-                                &ctx.storage.in_scratch,
-                                &mut ctx.storage.dict_match_bits,
-                            );
-                            *dictionary = Some(summary);
-                            summary
-                        };
-                        Ok(Ok(match summary {
-                            DictionaryMatchSummary::AllFalse => PageFilterAction::Skip {
-                                clear_selection: true,
-                            },
-                            DictionaryMatchSummary::AllTrue => {
-                                if plan.leaf_nullable() {
-                                    PageFilterAction::LevelsOnly { is_null: false }
-                                } else {
-                                    PageFilterAction::Skip {
-                                        clear_selection: false,
-                                    }
-                                }
-                            }
-                            DictionaryMatchSummary::SingleCode { code } => {
-                                PageFilterAction::EncodedPushdown(
-                                    EncodedAction::DictionarySingleCode { code },
-                                )
-                            }
-                            DictionaryMatchSummary::Bitset => {
-                                PageFilterAction::EncodedPushdown(EncodedAction::DictionaryBitset)
-                            }
-                        }))
+                        self.resolve_dictionary_page_action(ctx, plan, prepared, dictionary)
                     }
                     PageEncoding::RleBoolean => Ok(Ok(match prepared.kind() {
                         FilterKind::Boolean(target) => {
@@ -445,14 +414,72 @@ impl ActiveChunk {
                         .map_or(PageFilterAction::Materialized, |op| {
                             PageFilterAction::EncodedPushdown(EncodedAction::AlpDouble(op))
                         }))),
-                    PageEncoding::Plain
-                    | PageEncoding::ByteStreamSplit(_)
+                    PageEncoding::Plain => Ok(Ok(match plan.values_decode {
+                        ValuesDecode::Fixed(_)
+                        | ValuesDecode::Bits
+                        | ValuesDecode::ByteArray {
+                            validate_utf8: false,
+                            ..
+                        } => PageFilterAction::EncodedPushdown(EncodedAction::Plain),
+                        ValuesDecode::Converted(_)
+                        | ValuesDecode::ByteArray {
+                            validate_utf8: true,
+                            ..
+                        } => PageFilterAction::Materialized,
+                    })),
+                    PageEncoding::ByteStreamSplit(_)
                     | PageEncoding::DeltaBinaryPacked(_)
                     | PageEncoding::DeltaLengthByteArray(_)
                     | PageEncoding::DeltaByteArray(_) => Ok(Ok(PageFilterAction::Materialized)),
                 }
             }
         }
+    }
+
+    /// Lazily loads and evaluates the chunk dictionary once, returning the per-page action
+    /// for a dictionary-encoded data page.
+    fn resolve_dictionary_page_action(
+        &mut self,
+        ctx: &mut DecodeContext<'_>,
+        plan: ChunkPlan,
+        prepared: &PreparedPredicate<'_>,
+        dictionary: &mut Option<DictionaryMatchSummary>,
+    ) -> Result<Result<PageFilterAction, Stopped>, ReadError> {
+        let summary = if let Some(summary) = *dictionary {
+            summary
+        } else {
+            if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)? {
+                return Ok(Err(stop));
+            }
+            let summary = prepared.eval_dictionary(
+                &ctx.storage.page.dictionary,
+                plan.stored_form,
+                &ctx.storage.in_scratch,
+                &mut ctx.storage.dict_match_bits,
+            );
+            *dictionary = Some(summary);
+            summary
+        };
+        Ok(Ok(match summary {
+            DictionaryMatchSummary::AllFalse => PageFilterAction::Skip {
+                clear_selection: true,
+            },
+            DictionaryMatchSummary::AllTrue => {
+                if plan.leaf_nullable() {
+                    PageFilterAction::LevelsOnly { is_null: false }
+                } else {
+                    PageFilterAction::Skip {
+                        clear_selection: false,
+                    }
+                }
+            }
+            DictionaryMatchSummary::SingleCode { code } => {
+                PageFilterAction::EncodedPushdown(EncodedAction::DictionarySingleCode { code })
+            }
+            DictionaryMatchSummary::Bitset => {
+                PageFilterAction::EncodedPushdown(EncodedAction::DictionaryBitset)
+            }
+        }))
     }
 
     /// Evaluates `IsNull` / `IsNotNull` over `selection.row_count()` rows of `self.page`

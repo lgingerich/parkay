@@ -1100,10 +1100,9 @@ fn bench_skip_and_sparse<'a>(
     }
 }
 
-/// Benchmarks `ColumnReader::filter` (`encoded_pushdown(true)` vs `false`) on ALP entries
-/// across mixed-vector delta comparison, `O(1)` vector pruning, exceptions, nullable
-/// blocks, and sparse incoming selections.
-fn bench_alp_filter<'a>(
+/// Benchmarks `ColumnReader::filter` (`encoded_pushdown(true)` vs `false`) on ALP and
+/// PLAIN entries across mixed, pruning, and sparse-selection regimes.
+fn bench_column_filter<'a>(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
     name: &str,
     case: impl Fn() -> &'a Case<'a> + Copy,
@@ -1122,6 +1121,15 @@ fn bench_alp_filter<'a>(
         "double_alp_exceptions" | "double_alp_nullable_half" => {
             (Predicate::GtEq(Value::Double(0.0)), None, false)
         }
+        "int32" => (Predicate::GtEq(Value::Int32(0)), None, true),
+        "byte_array_short" | "byte_array_long" => (
+            Predicate::Contains {
+                needle: b"abc",
+                ignore_ascii_case: false,
+            },
+            None,
+            true,
+        ),
         _ => return,
     };
 
@@ -1252,7 +1260,7 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
         }
     }
     bench_skip_and_sparse(&mut group, fixture.name, case);
-    bench_alp_filter(&mut group, fixture.name, case);
+    bench_column_filter(&mut group, fixture.name, case);
     bench_decompress(&mut group, case, fixture.codec);
     group.bench_function("memcpy", |b| {
         let case = case();

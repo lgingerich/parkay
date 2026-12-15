@@ -231,6 +231,8 @@ impl ValuesState {
     pub(super) fn eval_predicate(
         &mut self,
         values: &[u8],
+        stored_form: StoredForm,
+        page_entry_count: u32,
         buffers: &mut ValuesBuffers<'_>,
         filter: EncodedFilter<'_>,
         selection: &mut RowSelectionMut<'_>,
@@ -271,6 +273,20 @@ impl ValuesState {
             (Self::Alp(alp), EncodedFilter::AlpDouble(op)) => {
                 alp.eval_f64(values, op, buffers.alp_unsorted_scratch, selection)
             }
+            (
+                Self::Plain(plain),
+                EncodedFilter::Plain {
+                    predicate,
+                    in_scratch,
+                },
+            ) => plain.eval_predicate(
+                values,
+                stored_form,
+                page_entry_count,
+                predicate,
+                in_scratch,
+                selection,
+            ),
             _ => {
                 debug_assert!(
                     false,

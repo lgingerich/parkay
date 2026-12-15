@@ -2687,3 +2687,210 @@ fn filter_encoded_pushdown_toggle_matches_materialized_rle_bool() {
         );
     }
 }
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_plain_int32() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // 1. PLAIN INT32 (nullable + sparse incoming selection).
+    let int_rows: Vec<i32> = (0..1_000).map(|i| (i * 17) % 100 - 50).collect();
+    let int_file = write_file(
+        "optional int32 a",
+        &[nullable_rows(&int_rows, 307)],
+        properties(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PLAIN),
+    );
+    let int_chunk = first_chunk(&int_file);
+    let in_vals = [Value::Int32(-20), Value::Int32(0), Value::Int32(33)];
+    let int_preds = [
+        Predicate::Eq(Value::Int32(0)),
+        Predicate::GtEq(Value::Int32(10)),
+        Predicate::Between {
+            low: Value::Int32(-10),
+            high: Value::Int32(15),
+        },
+        Predicate::In(&in_vals),
+    ];
+    let mut sparse_init = vec![0_u8; 1_000_usize.div_ceil(8)];
+    for row in (0..1_000).step_by(7) {
+        sparse_init[row >> 3] |= 1_u8 << (row & 7);
+    }
+    for pred in &int_preds {
+        let mut mask_on = sparse_init.clone();
+        let mut mask_off = sparse_init.clone();
+        let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_000).unwrap();
+        let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_000).unwrap();
+        reader.begin(
+            &int_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(true),
+        );
+        let prog_on = reader
+            .filter(
+                ChunkBytes::new(&int_file, 0),
+                &mut codecs,
+                pred,
+                &mut sel_on,
+            )
+            .unwrap();
+        reader.begin(
+            &int_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(false),
+        );
+        let prog_off = reader
+            .filter(
+                ChunkBytes::new(&int_file, 0),
+                &mut codecs,
+                pred,
+                &mut sel_off,
+            )
+            .unwrap();
+        assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+        assert_eq!(mask_on, mask_off, "PLAIN int32 mismatch for {pred:?}");
+    }
+}
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_plain_boolean() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // PLAIN BOOLEAN (V1, nullable, both true/false, odd bit offset via slice_mut).
+    let bool_rows: Vec<bool> = (0..600).map(|i| (i * 13 + 3) % 5 < 2).collect();
+    let bool_file = write_file(
+        "optional boolean a",
+        &[nullable_rows(&bool_rows, 503)],
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_encoding(Encoding::PLAIN),
+    );
+    let bool_chunk = first_chunk(&bool_file);
+    for target in [false, true] {
+        let pred = Predicate::Eq(Value::Boolean(target));
+        let mut mask_on = vec![0xFF_u8; 608_usize.div_ceil(8)];
+        let mut mask_off = mask_on.clone();
+        let mut full_on = RowSelectionMut::new(&mut mask_on, 608).unwrap();
+        let mut full_off = RowSelectionMut::new(&mut mask_off, 608).unwrap();
+        let mut sel_on = full_on.slice_mut(3, 600).unwrap();
+        let mut sel_off = full_off.slice_mut(3, 600).unwrap();
+        reader.begin(
+            &bool_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(true),
+        );
+        let prog_on = reader
+            .filter(
+                ChunkBytes::new(&bool_file, 0),
+                &mut codecs,
+                &pred,
+                &mut sel_on,
+            )
+            .unwrap();
+        reader.begin(
+            &bool_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(false),
+        );
+        let prog_off = reader
+            .filter(
+                ChunkBytes::new(&bool_file, 0),
+                &mut codecs,
+                &pred,
+                &mut sel_off,
+            )
+            .unwrap();
+        assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+        assert_eq!(
+            mask_on, mask_off,
+            "PLAIN boolean mismatch for target={target}"
+        );
+    }
+}
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_plain_byte_array() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // PLAIN BYTE_ARRAY (nullable, sparse selection, patterns, >64 KiB string).
+    let huge = format!("ALPHA_{}_OMEGA", "x".repeat(70_000));
+    let str_rows: Vec<ByteArray> = (0..400)
+        .map(|i| {
+            if i == 137 {
+                ByteArray::from(huge.as_str())
+            } else {
+                ByteArray::from(format!("row_{i:04}_Tag{}", i % 7).as_str())
+            }
+        })
+        .collect();
+    let str_file = write_file(
+        "optional binary a (STRING)",
+        &[nullable_rows(&str_rows, 809)],
+        properties(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PLAIN),
+    );
+    let str_chunk = first_chunk(&str_file);
+    let str_in = [
+        Value::ByteArray(b"row_0007_Tag0"),
+        Value::ByteArray(b"row_0140_Tag0"),
+    ];
+    let str_preds = [
+        Predicate::StartsWith {
+            prefix: b"ALPHA_",
+            ignore_ascii_case: false,
+        },
+        Predicate::Contains {
+            needle: b"tag3",
+            ignore_ascii_case: true,
+        },
+        Predicate::Like {
+            pattern: b"row_01__\\_Tag%",
+            ignore_ascii_case: false,
+        },
+        Predicate::In(&str_in),
+        Predicate::EqIgnoreAsciiCase(b"ROW_0014_TAG0"),
+    ];
+    let mut str_sparse = vec![0_u8; 400_usize.div_ceil(8)];
+    for row in (0..400).step_by(3) {
+        str_sparse[row >> 3] |= 1_u8 << (row & 7);
+    }
+    str_sparse[137 / 8] |= 1_u8 << (137 % 8);
+    for pred in &str_preds {
+        let mut mask_on = str_sparse.clone();
+        let mut mask_off = str_sparse.clone();
+        let mut sel_on = RowSelectionMut::new(&mut mask_on, 400).unwrap();
+        let mut sel_off = RowSelectionMut::new(&mut mask_off, 400).unwrap();
+        reader.begin(
+            &str_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(true),
+        );
+        let prog_on = reader
+            .filter(
+                ChunkBytes::new(&str_file, 0),
+                &mut codecs,
+                pred,
+                &mut sel_on,
+            )
+            .unwrap();
+        reader.begin(
+            &str_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(false),
+        );
+        let prog_off = reader
+            .filter(
+                ChunkBytes::new(&str_file, 0),
+                &mut codecs,
+                pred,
+                &mut sel_off,
+            )
+            .unwrap();
+        assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+        assert_eq!(mask_on, mask_off, "PLAIN byte_array mismatch for {pred:?}");
+    }
+}
