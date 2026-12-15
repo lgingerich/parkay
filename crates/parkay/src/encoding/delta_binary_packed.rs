@@ -53,6 +53,15 @@ impl DeltaValueType {
     }
 }
 
+/// Typed integer comparison operator for `DELTA_BINARY_PACKED` encoded pushdown.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DeltaCompareOp {
+    Int32(ScalarCompareOp<i32>),
+    UInt32(ScalarCompareOp<u32>),
+    Int64(ScalarCompareOp<i64>),
+    UInt64(ScalarCompareOp<u64>),
+}
+
 /// Stateful, borrow-free decoder of one `DELTA_BINARY_PACKED` stream.
 ///
 /// Holds no per-block arrays: a miniblock's bit width is read from the stream as the
@@ -375,88 +384,49 @@ impl DeltaDecoder {
         }
     }
 
-    /// Evaluates a signed `INT32` comparison directly on `DELTA_BINARY_PACKED` miniblocks
-    /// over `count` values, combining the result into `selection` in place with bitwise
-    /// AND.
+    /// Evaluates `op` directly on `DELTA_BINARY_PACKED` miniblocks over `count` values,
+    /// combining the result into `selection` in place with bitwise AND.
     ///
     /// # Errors
     ///
     /// Returns [`DeltaError`] as [`Self::decode`] does.
-    pub(crate) fn eval_i32(
+    pub(crate) fn eval(
         &mut self,
         input: &[u8],
-        op: ScalarCompareOp<i32>,
+        op: DeltaCompareOp,
         selection: BitsMut<'_>,
         count: u32,
     ) -> Result<(), DeltaError> {
-        debug_assert_eq!(self.value_type, DeltaValueType::Int32);
-        let mut sink = EvalSink::<i32>::new(op, selection);
-        self.drive_typed::<u32, _>(input, count as usize, &mut sink)?;
-        sink.flush();
-        Ok(())
+        match op {
+            DeltaCompareOp::Int32(op) => {
+                debug_assert_eq!(self.value_type, DeltaValueType::Int32);
+                self.eval_typed::<i32>(input, op, selection, count)
+            }
+            DeltaCompareOp::UInt32(op) => {
+                debug_assert_eq!(self.value_type, DeltaValueType::Int32);
+                self.eval_typed::<u32>(input, op, selection, count)
+            }
+            DeltaCompareOp::Int64(op) => {
+                debug_assert_eq!(self.value_type, DeltaValueType::Int64);
+                self.eval_typed::<i64>(input, op, selection, count)
+            }
+            DeltaCompareOp::UInt64(op) => {
+                debug_assert_eq!(self.value_type, DeltaValueType::Int64);
+                self.eval_typed::<u64>(input, op, selection, count)
+            }
+        }
     }
 
-    /// Evaluates an unsigned `UINT_32` comparison directly on `DELTA_BINARY_PACKED`
-    /// miniblocks over `count` values, combining the result into `selection` in place with
-    /// bitwise AND.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DeltaError`] as [`Self::decode`] does.
-    pub(crate) fn eval_u32(
+    #[inline]
+    fn eval_typed<V: DeltaEvalInt>(
         &mut self,
         input: &[u8],
-        op: ScalarCompareOp<u32>,
+        op: ScalarCompareOp<V>,
         selection: BitsMut<'_>,
         count: u32,
     ) -> Result<(), DeltaError> {
-        debug_assert_eq!(self.value_type, DeltaValueType::Int32);
-        let mut sink = EvalSink::<u32>::new(op, selection);
-        self.drive_typed::<u32, _>(input, count as usize, &mut sink)?;
-        sink.flush();
-        Ok(())
-    }
-
-    /// Evaluates a signed `INT64` comparison directly on `DELTA_BINARY_PACKED` miniblocks
-    /// over `count` values, combining the result into `selection` in place with bitwise
-    /// AND.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DeltaError`] as [`Self::decode`] does.
-    pub(crate) fn eval_i64(
-        &mut self,
-        input: &[u8],
-        op: ScalarCompareOp<i64>,
-        selection: BitsMut<'_>,
-        count: u32,
-    ) -> Result<(), DeltaError> {
-        debug_assert_eq!(self.value_type, DeltaValueType::Int64);
-        let mut sink = EvalSink::<i64>::new(op, selection);
-        self.drive_typed::<u64, _>(input, count as usize, &mut sink)?;
-        sink.flush();
-        Ok(())
-    }
-
-    /// Evaluates an unsigned `UINT_64` comparison directly on `DELTA_BINARY_PACKED`
-    /// miniblocks over `count` values, combining the result into `selection` in place with
-    /// bitwise AND.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DeltaError`] as [`Self::decode`] does.
-    pub(crate) fn eval_u64(
-        &mut self,
-        input: &[u8],
-        op: ScalarCompareOp<u64>,
-        selection: BitsMut<'_>,
-        count: u32,
-    ) -> Result<(), DeltaError> {
-        debug_assert_eq!(self.value_type, DeltaValueType::Int64);
-        let mut sink = EvalSink::<u64>::new(op, selection);
-        self.drive_typed::<u64, _>(input, count as usize, &mut sink)?;
-        sink.flush();
-        Ok(())
+        let mut sink = EvalSink::<V>::new(op, selection);
+        self.drive_typed::<V::Wire, _>(input, count as usize, &mut sink)
     }
 
     #[inline]
@@ -483,6 +453,7 @@ impl DeltaDecoder {
             self.walk_miniblock::<T, _>(input, take as usize, sink, &mut deltas)?;
             rest -= take;
         }
+        sink.finish();
         self.value_count_left -= count;
         Ok(())
     }
@@ -612,7 +583,7 @@ impl DeltaDecoder {
 }
 
 /// What a walk over a miniblock does with its deltas: write the values they add up to,
-/// or only sum them.
+/// sum them to skip, or evaluate a predicate directly into a selection bitmap.
 trait DeltaSink<T: DeltaInt> {
     /// Handles the header's first value, which has no delta.
     fn first_value(&mut self, value: T);
@@ -630,6 +601,9 @@ trait DeltaSink<T: DeltaInt> {
     /// Takes the next `count` deltas of a miniblock of bit width 0, each the min delta,
     /// and returns the last value after them.
     fn constant(&mut self, count: usize, min_delta: T, last: T) -> T;
+    /// Flushes any buffered sink state at the end of a successful walk.
+    #[inline]
+    fn finish(&mut self) {}
 }
 
 /// Writes the values the deltas add up to into `dst`, front to back.
@@ -924,17 +898,26 @@ fn eval_ord_octet<V: Copy + Ord>(vals: [V; GROUP_VALUE_COUNT], op: ScalarCompare
 
 /// Typed integer lane for `DELTA_BINARY_PACKED` predicate evaluation (`i32`, `u32`, `i64`,
 /// `u64`), paired with its wire `DeltaInt` bit representation (`u32` or `u64`).
-trait DeltaEvalInt: Copy + Ord {
+trait DeltaEvalInt: Copy + Ord + Into<i128> + TryFrom<i128> {
     type Wire: DeltaInt;
 
     fn from_wire(bits: Self::Wire) -> Self;
+
     /// Returns `Some((min, max))` for the arithmetic progression
     /// `last + 1*min_delta ..= last + count*min_delta` (`count >= 1`) when no wrap occurs.
+    #[inline]
     fn progression_bounds(
         last: Self::Wire,
         min_delta: Self::Wire,
         count: usize,
-    ) -> Option<(Self, Self)>;
+    ) -> Option<(Self, Self)> {
+        let base: i128 = Self::from_wire(last).into();
+        let step = min_delta.to_signed_i128();
+        let count_i = i128::try_from(count).ok()?;
+        let first = Self::try_from(base + step).ok()?;
+        let end = Self::try_from(base + step.checked_mul(count_i)?).ok()?;
+        Some((first.min(end), first.max(end)))
+    }
 }
 
 impl DeltaEvalInt for i32 {
@@ -943,16 +926,6 @@ impl DeltaEvalInt for i32 {
     #[inline]
     fn from_wire(bits: u32) -> Self {
         bits.cast_signed()
-    }
-
-    #[inline]
-    fn progression_bounds(last: u32, min_delta: u32, count: usize) -> Option<(Self, Self)> {
-        let base = i128::from(last.cast_signed());
-        let step = i128::from(min_delta.cast_signed());
-        let count_i = i128::try_from(count).ok()?;
-        let first = Self::try_from(base + step).ok()?;
-        let end = Self::try_from(base + step.checked_mul(count_i)?).ok()?;
-        Some((first.min(end), first.max(end)))
     }
 }
 
@@ -963,16 +936,6 @@ impl DeltaEvalInt for u32 {
     fn from_wire(bits: Self) -> Self {
         bits
     }
-
-    #[inline]
-    fn progression_bounds(last: Self, min_delta: Self, count: usize) -> Option<(Self, Self)> {
-        let base = i128::from(last);
-        let step = i128::from(min_delta.cast_signed());
-        let count_i = i128::try_from(count).ok()?;
-        let first = Self::try_from(base + step).ok()?;
-        let end = Self::try_from(base + step.checked_mul(count_i)?).ok()?;
-        Some((first.min(end), first.max(end)))
-    }
 }
 
 impl DeltaEvalInt for i64 {
@@ -982,16 +945,6 @@ impl DeltaEvalInt for i64 {
     fn from_wire(bits: u64) -> Self {
         bits.cast_signed()
     }
-
-    #[inline]
-    fn progression_bounds(last: u64, min_delta: u64, count: usize) -> Option<(Self, Self)> {
-        let base = i128::from(last.cast_signed());
-        let step = i128::from(min_delta.cast_signed());
-        let count_i = i128::try_from(count).ok()?;
-        let first = Self::try_from(base + step).ok()?;
-        let end = Self::try_from(base + step.checked_mul(count_i)?).ok()?;
-        Some((first.min(end), first.max(end)))
-    }
 }
 
 impl DeltaEvalInt for u64 {
@@ -1000,16 +953,6 @@ impl DeltaEvalInt for u64 {
     #[inline]
     fn from_wire(bits: Self) -> Self {
         bits
-    }
-
-    #[inline]
-    fn progression_bounds(last: Self, min_delta: Self, count: usize) -> Option<(Self, Self)> {
-        let base = i128::from(last);
-        let step = i128::from(min_delta.cast_signed());
-        let count_i = i128::try_from(count).ok()?;
-        let first = Self::try_from(base + step).ok()?;
-        let end = Self::try_from(base + step.checked_mul(count_i)?).ok()?;
-        Some((first.min(end), first.max(end)))
     }
 }
 
@@ -1034,6 +977,7 @@ impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
     #[inline]
     fn new(op: ScalarCompareOp<V>, selection: BitsMut<'a>) -> Self {
         let BitsMut { bytes, bit_offset } = selection;
+        debug_assert!(u32::try_from(bit_offset).is_ok());
         Self {
             op,
             sel_bytes: bytes,
@@ -1055,6 +999,7 @@ impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
     #[inline(always)]
     fn push_bits(&mut self, bits: u8, bit_count: u32) {
         debug_assert!(bit_count > 0 && bit_count <= 8);
+        debug_assert!(bit_count == 8 || (bits >> bit_count) == 0);
         self.pending |= u64::from(bits) << self.pending_bits;
         self.pending_bits += bit_count;
         if self.pending_bits >= 56 {
@@ -1096,11 +1041,8 @@ impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
                 self.sel_bytes[byte_pos + i] &= mask_bytes[i];
             }
             let bits_flushed = (full_bytes * 8) as u32;
-            self.pending = if bits_flushed == 64 {
-                0
-            } else {
-                self.pending >> bits_flushed
-            };
+            debug_assert!(bits_flushed < 64);
+            self.pending >>= bits_flushed;
             self.pending_bits -= bits_flushed;
             self.flushed += bits_flushed;
         }
@@ -1255,6 +1197,11 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
         }
         debug_assert!(V::from_wire(cur) == V::from_wire(end_last));
         end_last
+    }
+
+    #[inline]
+    fn finish(&mut self) {
+        self.flush();
     }
 }
 
@@ -1420,6 +1367,8 @@ trait DeltaInt: Copy + Default {
     fn from_bits(bits: u64) -> Self;
     /// The value, zero-extended.
     fn to_bits(self) -> u64;
+    /// The two's-complement signed value widened to `i128`.
+    fn to_signed_i128(self) -> i128;
     fn wrapping_add(self, other: Self) -> Self;
     /// The value times `count`, wrapping.
     fn wrapping_mul_count(self, count: usize) -> Self;
@@ -1453,6 +1402,10 @@ impl DeltaInt for u32 {
 
     fn to_bits(self) -> u64 {
         u64::from(self)
+    }
+
+    fn to_signed_i128(self) -> i128 {
+        i128::from(self.cast_signed())
     }
 
     fn wrapping_add(self, other: Self) -> Self {
@@ -1503,6 +1456,10 @@ impl DeltaInt for u64 {
 
     fn to_bits(self) -> u64 {
         self
+    }
+
+    fn to_signed_i128(self) -> i128 {
+        i128::from(self.cast_signed())
     }
 
     fn wrapping_add(self, other: Self) -> Self {

@@ -16,6 +16,8 @@ use super::chunk::CompareOrder;
 use super::layout::StoredForm;
 use super::layout::convert::{convert_decimal_at_128, convert_decimal_at_256, int96_nanoseconds};
 use super::layout::dictionary::DictionaryBuffer;
+use super::page::DeltaValues;
+use crate::encoding::delta_binary_packed::DeltaCompareOp;
 use crate::encoding::{
     ScalarCompareOp, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE, WIDTH_SIXTEEN,
     WIDTH_THIRTY_TWO, WIDTH_TWO,
@@ -1801,40 +1803,39 @@ impl<'a> PreparedPredicate<'a> {
         to_scalar_compare_op(op)
     }
 
-    /// Extracts a non-`In` `i32` comparison operator when this predicate targets signed `INT32`.
+    /// Extracts a non-`In` integer comparison operator for a `DELTA_BINARY_PACKED` page
+    /// whose values decode as `values`. Narrowed `INT_8`/`INT_16` pages return `None`.
     #[inline]
-    pub(in crate::column) const fn as_i32_compare_op(&self) -> Option<ScalarCompareOp<i32>> {
-        let PreparedKind::Fixed(FixedCompare::SignedInt32(op)) = self.0 else {
+    pub(in crate::column) const fn as_delta_compare_op(
+        &self,
+        values: DeltaValues,
+    ) -> Option<DeltaCompareOp> {
+        let PreparedKind::Fixed(compare) = self.0 else {
             return None;
         };
-        to_scalar_compare_op(op)
-    }
-
-    /// Extracts a non-`In` `u32` comparison operator when this predicate targets unsigned `UINT_32`.
-    #[inline]
-    pub(in crate::column) const fn as_u32_compare_op(&self) -> Option<ScalarCompareOp<u32>> {
-        let PreparedKind::Fixed(FixedCompare::UnsignedInt32(op)) = self.0 else {
-            return None;
-        };
-        to_scalar_compare_op(op)
-    }
-
-    /// Extracts a non-`In` `i64` comparison operator when this predicate targets signed `INT64`.
-    #[inline]
-    pub(in crate::column) const fn as_i64_compare_op(&self) -> Option<ScalarCompareOp<i64>> {
-        let PreparedKind::Fixed(FixedCompare::SignedInt64(op)) = self.0 else {
-            return None;
-        };
-        to_scalar_compare_op(op)
-    }
-
-    /// Extracts a non-`In` `u64` comparison operator when this predicate targets unsigned `UINT_64`.
-    #[inline]
-    pub(in crate::column) const fn as_u64_compare_op(&self) -> Option<ScalarCompareOp<u64>> {
-        let PreparedKind::Fixed(FixedCompare::UnsignedInt64(op)) = self.0 else {
-            return None;
-        };
-        to_scalar_compare_op(op)
+        match (values, compare) {
+            (DeltaValues::Int32, FixedCompare::SignedInt32(op)) => match to_scalar_compare_op(op) {
+                Some(op) => Some(DeltaCompareOp::Int32(op)),
+                None => None,
+            },
+            (DeltaValues::Int32, FixedCompare::UnsignedInt32(op)) => {
+                match to_scalar_compare_op(op) {
+                    Some(op) => Some(DeltaCompareOp::UInt32(op)),
+                    None => None,
+                }
+            }
+            (DeltaValues::Int64, FixedCompare::SignedInt64(op)) => match to_scalar_compare_op(op) {
+                Some(op) => Some(DeltaCompareOp::Int64(op)),
+                None => None,
+            },
+            (DeltaValues::Int64, FixedCompare::UnsignedInt64(op)) => {
+                match to_scalar_compare_op(op) {
+                    Some(op) => Some(DeltaCompareOp::UInt64(op)),
+                    None => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// High-level dispatch category for page-level fast paths.

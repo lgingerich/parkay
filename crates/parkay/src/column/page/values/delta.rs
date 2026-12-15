@@ -15,10 +15,10 @@ use crate::column::layout::{
     check_delta_header_value_count, check_values_read, values_size_error,
 };
 use crate::column::selection::RowSelectionMut;
-use crate::encoding::delta_binary_packed::{DeltaDecoder, DeltaValueType};
+use crate::encoding::delta_binary_packed::{DeltaCompareOp, DeltaDecoder, DeltaValueType};
 use crate::encoding::delta_byte_array::DeltaByteArrayDecoder;
 use crate::encoding::delta_length_byte_array::DeltaLengthByteArrayDecoder;
-use crate::encoding::{DeltaValuesError, ScalarCompareOp, ValueWidth, WIDTH_SIXTEEN};
+use crate::encoding::{DeltaValuesError, ValueWidth, WIDTH_SIXTEEN};
 use crate::errors::DeltaError;
 use crate::errors::PageReadError;
 use crate::primitives::spread_values_width_in_place;
@@ -89,57 +89,15 @@ impl DeltaCursor {
         Ok(())
     }
 
-    /// Evaluates a signed `INT32` comparison directly on `DELTA_BINARY_PACKED` miniblocks.
-    pub(super) fn eval_i32(
+    /// Evaluates `op` directly on `DELTA_BINARY_PACKED` miniblocks.
+    pub(super) fn eval(
         &mut self,
         stream: &[u8],
-        op: ScalarCompareOp<i32>,
+        op: DeltaCompareOp,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
         let count = selection.row_count();
-        self.decoder
-            .eval_i32(stream, op, selection.bits_mut(), count)?;
-        Ok(())
-    }
-
-    /// Evaluates an unsigned `UINT_32` comparison directly on `DELTA_BINARY_PACKED`
-    /// miniblocks.
-    pub(super) fn eval_u32(
-        &mut self,
-        stream: &[u8],
-        op: ScalarCompareOp<u32>,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(), PageReadError> {
-        let count = selection.row_count();
-        self.decoder
-            .eval_u32(stream, op, selection.bits_mut(), count)?;
-        Ok(())
-    }
-
-    /// Evaluates a signed `INT64` comparison directly on `DELTA_BINARY_PACKED` miniblocks.
-    pub(super) fn eval_i64(
-        &mut self,
-        stream: &[u8],
-        op: ScalarCompareOp<i64>,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(), PageReadError> {
-        let count = selection.row_count();
-        self.decoder
-            .eval_i64(stream, op, selection.bits_mut(), count)?;
-        Ok(())
-    }
-
-    /// Evaluates an unsigned `UINT_64` comparison directly on `DELTA_BINARY_PACKED`
-    /// miniblocks.
-    pub(super) fn eval_u64(
-        &mut self,
-        stream: &[u8],
-        op: ScalarCompareOp<u64>,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(), PageReadError> {
-        let count = selection.row_count();
-        self.decoder
-            .eval_u64(stream, op, selection.bits_mut(), count)?;
+        self.decoder.eval(stream, op, selection.bits_mut(), count)?;
         Ok(())
     }
 

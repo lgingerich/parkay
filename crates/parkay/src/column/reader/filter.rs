@@ -1,7 +1,6 @@
 //! Single-column predicate filtering (`filter` and `filter_indexed`) driven by the
 //! two-level [`ChunkFilter`] → [`PageFilterAction`] state machine.
 
-use super::super::page::DeltaValues;
 use super::indexed::PageAdvance;
 use super::{
     ActiveChunk, BlockBudget, COMPACT_BITMAP_BYTES, COMPACT_VARIABLE_BYTES_MAX, ColumnReader,
@@ -109,8 +108,8 @@ impl ColumnReader {
     /// `IsNull` / `IsNotNull` predicates evaluate from definition levels without decoding
     /// values; when [`ReadOptions::encoded_pushdown`] is enabled (the default), encodings
     /// whose static capabilities cover `predicate` evaluate directly on encoded data
-    /// (dictionary bitsets/single-code checks, `RLE` `BOOLEAN` runs, `ALP` vectors, and
-    /// zero-copy `PLAIN` values).
+    /// (dictionary bitsets/single-code checks, `RLE` `BOOLEAN` runs, `ALP` vectors,
+    /// zero-copy `PLAIN` values, and `DELTA_BINARY_PACKED` miniblocks).
     ///
     /// If `bytes` does not hold the next page header or body, this returns
     /// [`FilterProgress::stopped`] as `Some(Stopped::MissingBytes { .. })`. Resume with
@@ -604,16 +603,10 @@ fn resolve_non_dictionary_filter<'a>(
                 ..
             } => None,
         },
-        PageEncoding::DeltaBinaryPacked(DeltaValues::Int32) => prepared
-            .as_i32_compare_op()
-            .map(EncodedFilter::DeltaI32)
-            .or_else(|| prepared.as_u32_compare_op().map(EncodedFilter::DeltaU32)),
-        PageEncoding::DeltaBinaryPacked(DeltaValues::Int64) => prepared
-            .as_i64_compare_op()
-            .map(EncodedFilter::DeltaI64)
-            .or_else(|| prepared.as_u64_compare_op().map(EncodedFilter::DeltaU64)),
+        PageEncoding::DeltaBinaryPacked(values) => prepared
+            .as_delta_compare_op(values)
+            .map(EncodedFilter::Delta),
         PageEncoding::Dictionary(_)
-        | PageEncoding::DeltaBinaryPacked(DeltaValues::Int32Narrow(_))
         | PageEncoding::ByteStreamSplit(_)
         | PageEncoding::DeltaLengthByteArray(_)
         | PageEncoding::DeltaByteArray(_) => None,
