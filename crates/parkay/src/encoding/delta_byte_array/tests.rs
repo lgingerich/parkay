@@ -199,3 +199,80 @@ fn fixed_width_values_of_another_size_are_errors() {
     let deep = encode_delta_byte_array(&slices);
     check(&deep, 600);
 }
+
+#[test]
+fn eval_rebuilds_in_place_skips_unselected_blocks_and_checks_errors() {
+    let items: Vec<Vec<u8>> = (0..1_100_usize)
+        .map(|i| format!("https://example.com/v1/bucket-{:02}/item-{i:04}", i / 32).into_bytes())
+        .collect();
+    let refs: Vec<&[u8]> = items.iter().map(Vec::as_slice).collect();
+    let section = encode_delta_byte_array(&refs);
+
+    for bit_offset in [0, 3, 7] {
+        let total_bits = bit_offset + items.len() + 5;
+        let mut sel = vec![0xAA_u8; total_bits.div_ceil(8)];
+        // Leave the entire first 512-row block unselected to exercise `rebuild_last_value`,
+        // then alternate selected/unselected rows across the remaining blocks.
+        for i in 0..items.len() {
+            let bit = bit_offset + i;
+            if i < 512 || i % 3 == 0 {
+                sel[bit >> 3] &= !(1_u8 << (bit & 7));
+            } else {
+                sel[bit >> 3] |= 1_u8 << (bit & 7);
+            }
+        }
+        let mut expected = sel.clone();
+        for (i, item) in items.iter().enumerate() {
+            let bit = bit_offset + i;
+            let mask = 1_u8 << (bit & 7);
+            if expected[bit >> 3] & mask != 0
+                && !item.starts_with(b"https://example.com/v1/bucket-2")
+            {
+                expected[bit >> 3] &= !mask;
+            }
+        }
+
+        let mut decoder = DeltaByteArrayDecoder::new(&section).unwrap();
+        let mut previous = Vec::new();
+        decoder
+            .eval(
+                &section,
+                &mut previous,
+                None,
+                BitsMut {
+                    bytes: &mut sel,
+                    bit_offset,
+                },
+                u32::try_from(items.len()).unwrap(),
+                |slice| slice.starts_with(b"https://example.com/v1/bucket-2"),
+            )
+            .unwrap();
+        assert_eq!(sel, expected, "mismatch at bit_offset={bit_offset}");
+        assert_eq!(previous.as_slice(), items.last().unwrap().as_slice());
+        assert_eq!(decoder.size_read(), section.len() as u64);
+    }
+
+    // Fixed-width mismatch is rejected even when unselected.
+    let short = encode_delta_byte_array(&[b"abcd", b"abX"]);
+    let mut bad = DeltaByteArrayDecoder::new(&short).unwrap();
+    let mut sel = [0_u8; 1];
+    assert_eq!(
+        bad.eval(
+            &short,
+            &mut Vec::new(),
+            Some(4),
+            BitsMut {
+                bytes: &mut sel,
+                bit_offset: 0,
+            },
+            2,
+            |_| true,
+        ),
+        Err(DeltaValuesError::ByteArray(
+            DeltaByteArrayError::FixedValueSize {
+                expected: 4,
+                found: 3,
+            }
+        ))
+    );
+}

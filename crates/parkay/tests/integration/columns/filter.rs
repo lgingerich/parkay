@@ -3374,3 +3374,139 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_length_byte_array()
         }
     }
 }
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_delta_byte_array() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // 1. Optional prefix-sharing BYTE_ARRAY across multiple pages and sparse selections.
+    let strings: Vec<ByteArray> = (0..1_000_usize)
+        .map(|i| match i % 5 {
+            0 => ByteArray::from(format!("https://parkay.dev/api/v1/alpha/{i:04}").into_bytes()),
+            1 => ByteArray::from(format!("https://parkay.dev/api/v1/beta/{i:04}").into_bytes()),
+            2 => ByteArray::from(format!("https://parkay.dev/api/v2/GAMMA/{i:04}").into_bytes()),
+            3 => ByteArray::from(""),
+            _ => ByteArray::from(format!("https://parkay.dev/api/v2/delta/{i:04}").into_bytes()),
+        })
+        .collect();
+    let file = write_file(
+        "optional binary a (UTF8)",
+        &[nullable_rows(&strings, 907)],
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_BYTE_ARRAY)
+            .set_data_page_row_count_limit(200),
+    );
+    let chunk = first_chunk(&file);
+    for pred in [
+        Predicate::Eq(Value::ByteArray(b"https://parkay.dev/api/v1/alpha/0000")),
+        Predicate::NotEq(Value::ByteArray(b"")),
+        Predicate::GtEq(Value::ByteArray(b"https://parkay.dev/api/v2/")),
+        Predicate::StartsWith {
+            prefix: b"https://parkay.dev/api/v2/gamma/",
+            ignore_ascii_case: true,
+        },
+        Predicate::Contains {
+            needle: b"/beta/",
+            ignore_ascii_case: false,
+        },
+        Predicate::EndsWith {
+            suffix: b"05",
+            ignore_ascii_case: false,
+        },
+    ] {
+        for sparse in [false, true] {
+            let mut mask_on = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
+            if sparse {
+                for (i, byte) in mask_on.iter_mut().enumerate() {
+                    *byte = if i % 11 == 0 { 0x3C } else { 0x00 };
+                }
+            }
+            let mut mask_off = mask_on.clone();
+            let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_000).unwrap();
+            let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_000).unwrap();
+            reader.begin(
+                &chunk,
+                &Limits::new(),
+                ReadOptions::new().with_encoded_pushdown(true),
+            );
+            let prog_on = reader
+                .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_on)
+                .unwrap();
+            reader.begin(
+                &chunk,
+                &Limits::new(),
+                ReadOptions::new().with_encoded_pushdown(false),
+            );
+            let prog_off = reader
+                .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_off)
+                .unwrap();
+            assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+            assert_eq!(
+                mask_on, mask_off,
+                "DELTA_BYTE_ARRAY mismatch sparse={sparse} pred={pred:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_delta_byte_array_flba16() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // Optional FIXED_LEN_BYTE_ARRAY(16) encoded with DELTA_BYTE_ARRAY.
+    let flba_rows: Vec<FixedLenByteArray> = (0..512_u32)
+        .map(|i| {
+            let mut bytes = [0x10_u8; 16];
+            bytes[12..16].copy_from_slice(&i.to_be_bytes());
+            FixedLenByteArray::from(bytes.to_vec())
+        })
+        .collect();
+    let flba_file = write_file(
+        "optional fixed_len_byte_array(16) a",
+        &[nullable_rows(&flba_rows, 919)],
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_BYTE_ARRAY),
+    );
+    let flba_chunk = first_chunk(&flba_file);
+    let mut target = [0x10_u8; 16];
+    target[12..16].copy_from_slice(&256_u32.to_be_bytes());
+    let pred = Predicate::GtEq(Value::FixedLenByteArray(&target));
+    let mut mask_on = vec![0xFF_u8; 512_usize.div_ceil(8)];
+    let mut mask_off = mask_on.clone();
+    let mut sel_on = RowSelectionMut::new(&mut mask_on, 512).unwrap();
+    let mut sel_off = RowSelectionMut::new(&mut mask_off, 512).unwrap();
+    reader.begin(
+        &flba_chunk,
+        &Limits::new(),
+        ReadOptions::new().with_encoded_pushdown(true),
+    );
+    let prog_on = reader
+        .filter(
+            ChunkBytes::new(&flba_file, 0),
+            &mut codecs,
+            &pred,
+            &mut sel_on,
+        )
+        .unwrap();
+    reader.begin(
+        &flba_chunk,
+        &Limits::new(),
+        ReadOptions::new().with_encoded_pushdown(false),
+    );
+    let prog_off = reader
+        .filter(
+            ChunkBytes::new(&flba_file, 0),
+            &mut codecs,
+            &pred,
+            &mut sel_off,
+        )
+        .unwrap();
+    assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+    assert_eq!(mask_on, mask_off, "DELTA_BYTE_ARRAY FLBA16 mismatch");
+}

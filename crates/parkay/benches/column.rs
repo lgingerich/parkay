@@ -1142,7 +1142,9 @@ fn column_filter_spec(
         "byte_array_short"
         | "byte_array_long"
         | "byte_array_delta_length_short"
-        | "byte_array_delta_length_long" => (
+        | "byte_array_delta_length_long"
+        | "byte_array_delta_prefix_short"
+        | "byte_array_delta_prefix_long" => (
             Predicate::Contains {
                 needle: b"abc",
                 ignore_ascii_case: false,
@@ -1150,13 +1152,18 @@ fn column_filter_spec(
             None,
             true,
         ),
-        "byte_array_delta_length_nullable_half" => (
+        "byte_array_delta_length_nullable_half" | "byte_array_delta_prefix_nullable_half" => (
             Predicate::Contains {
                 needle: b"abc",
                 ignore_ascii_case: false,
             },
             None,
             false,
+        ),
+        "flba16_delta_prefix" => (
+            Predicate::GtEq(Value::FixedLenByteArray(&[0x80_u8; 16])),
+            None,
+            true,
         ),
         _ => return None,
     };

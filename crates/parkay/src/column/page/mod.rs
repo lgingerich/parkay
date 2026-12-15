@@ -25,7 +25,8 @@ pub(super) use filter::{EncodedFilter, FilterContext};
 pub(super) use header::{PageEncoding, ParsedHeader, parse_page_header};
 pub(super) use prepare::StoredBody;
 pub(super) use values::{
-    DeltaByteArrayState, DeltaLengthValues, DeltaValues, SplitValues, ValuesBuffers,
+    DeltaByteArrayState, DeltaByteArrayValues, DeltaLengthValues, DeltaValues, SplitValues,
+    ValuesBuffers,
 };
 
 use std::sync::Arc;

@@ -307,6 +307,15 @@ impl ValuesState {
             (Self::DeltaLengthByteArray(delta), EncodedFilter::Bytes(bytes_pred)) => {
                 delta.eval_byte_arrays(page.bytes, bytes_pred, context.in_scratch, selection)
             }
+            (Self::DeltaByteArray(values), EncodedFilter::Bytes(bytes_pred)) => {
+                buffers.delta_byte_array.eval_byte_arrays(
+                    page.bytes,
+                    *values,
+                    bytes_pred,
+                    context.in_scratch,
+                    selection,
+                )
+            }
             _ => {
                 debug_assert!(
                     false,

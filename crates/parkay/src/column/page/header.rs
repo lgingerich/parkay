@@ -55,7 +55,13 @@ impl PageEncoding {
             | Self::Plain
             | Self::DeltaLengthByteArray(DeltaLengthValues::ByteArray {
                 validate_utf8: false,
-            }) => PushdownCapabilities::DIRECT_COMPARE
+            })
+            | Self::DeltaByteArray(
+                DeltaByteArrayValues::ByteArray {
+                    validate_utf8: false,
+                }
+                | DeltaByteArrayValues::Fixed(_),
+            ) => PushdownCapabilities::DIRECT_COMPARE
                 .union(PushdownCapabilities::DIRECT_IN)
                 .union(PushdownCapabilities::STRING_PATTERN)
                 .union(PushdownCapabilities::IGNORE_ASCII_CASE),

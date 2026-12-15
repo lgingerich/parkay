@@ -356,6 +356,30 @@ impl DeltaByteArrayState {
         Ok(())
     }
 
+    /// Evaluates `bytes_pred` directly on `DELTA_BYTE_ARRAY` values rebuilt in place in
+    /// `self.previous` without staging into Arrow buffers.
+    pub(super) fn eval_byte_arrays(
+        &mut self,
+        section: &[u8],
+        values: DeltaByteArrayValues,
+        bytes_pred: BytesPredicate<'_>,
+        in_scratch: &InScratch,
+        selection: &mut RowSelectionMut<'_>,
+    ) -> Result<(), PageReadError> {
+        let count = selection.row_count();
+        let fixed_width = values.fixed_width();
+        self.decoder.eval(
+            section,
+            &mut self.previous,
+            fixed_width,
+            selection.bits_mut(),
+            count,
+            |slice| bytes_pred.eval(slice, in_scratch),
+        )?;
+        self.value_size_left = None;
+        Ok(())
+    }
+
     /// Checks, at the page's last entry, that its entries read every length and every
     /// suffix byte of `section`, the values section of a page of `page_entry_count`
     /// entries.

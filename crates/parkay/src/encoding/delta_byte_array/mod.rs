@@ -12,6 +12,7 @@
 use super::delta_binary_packed::{DeltaDecoder, DeltaValueType};
 use super::{DeltaValuesError, LENGTH_BLOCK_COUNT, sum_delta_lengths};
 use crate::errors::{DeltaByteArrayError, DeltaError};
+use crate::primitives::{BitsMut, any_bit_set};
 
 mod fixed;
 
@@ -198,6 +199,96 @@ impl DeltaByteArrayDecoder {
             suffix_position = block_end;
             count_left -= block_count;
         }
+        let suffix_consumed = u32::try_from(suffix_position)
+            .ok()
+            .ok_or(DeltaByteArrayError::Truncated)?;
+        self.suffixes_offset = self
+            .suffixes_offset
+            .checked_add(suffix_consumed)
+            .ok_or(DeltaByteArrayError::Truncated)?;
+        Ok(())
+    }
+
+    /// Evaluates `matches(value)` directly over the next `count` prefix-encoded values in
+    /// `section`, rebuilding each value in place in `previous` (without copying shared
+    /// prefixes), combining results into `selection` with bitwise AND, and advancing the
+    /// decoder past those values.
+    ///
+    /// Unselected 512-value blocks check lengths and rebuild only the block's last value
+    /// back to front via [`rebuild_last_value`], without reconstructing intermediate rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaValuesError`] under the same conditions as [`Self::skip`].
+    pub(crate) fn eval(
+        &mut self,
+        section: &[u8],
+        previous: &mut Vec<u8>,
+        fixed_width: Option<u32>,
+        selection: BitsMut<'_>,
+        count: u32,
+        mut matches: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(), DeltaValuesError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let suffixes = self.remaining_suffixes(section)?;
+        let BitsMut {
+            bytes: sel_bytes,
+            bit_offset: sel_bit_offset,
+        } = selection;
+        assert!((sel_bit_offset + count as usize).div_ceil(8) <= sel_bytes.len());
+        debug_assert!(u32::try_from(sel_bit_offset).is_ok());
+        let sel_bit_offset_u32 = sel_bit_offset as u32;
+
+        let mut suffix_position = 0_usize;
+        let mut lengths = LengthBlocks::new();
+        let mut done = 0_u32;
+
+        // Bounded: every pass takes `block_count >= 1` off `count - done`.
+        while done < count {
+            let block_count_u32 = (count - done).min(LENGTH_BLOCK_COUNT as u32);
+            let pairs = self.decode_lengths(section, &mut lengths, block_count_u32 as usize)?;
+            let checked = check_skipped_lengths(pairs, previous.len(), fixed_width)?;
+            let suffix_size_left = (suffixes.len() - suffix_position) as u64;
+            if checked.suffix_size > suffix_size_left {
+                return Err(DeltaByteArrayError::Truncated.into());
+            }
+            let block_suffix_size = usize::try_from(checked.suffix_size)
+                .ok()
+                .ok_or(DeltaByteArrayError::Truncated)?;
+            let block_end = suffix_position
+                .checked_add(block_suffix_size)
+                .ok_or(DeltaByteArrayError::Truncated)?;
+            let block_suffixes = &suffixes[suffix_position..block_end];
+
+            if !any_bit_set(sel_bytes, sel_bit_offset_u32 + done, block_count_u32) {
+                rebuild_last_value(pairs, block_suffixes, previous, checked.last_size);
+                suffix_position = block_end;
+                done += block_count_u32;
+                continue;
+            }
+
+            let base_bit = sel_bit_offset + done as usize;
+            let mut local_pos = 0_usize;
+            for (idx, pair) in pairs.iter().enumerate() {
+                let prefix_size = pair.prefix.cast_unsigned() as usize;
+                let suffix_size = pair.suffix.cast_unsigned() as usize;
+                let suffix_end = local_pos + suffix_size;
+                previous.truncate(prefix_size);
+                previous.extend_from_slice(&block_suffixes[local_pos..suffix_end]);
+                local_pos = suffix_end;
+                let bit = base_bit + idx;
+                let byte_idx = bit >> 3;
+                let mask = 1_u8 << (bit & 7);
+                if sel_bytes[byte_idx] & mask != 0 && !matches(previous.as_slice()) {
+                    sel_bytes[byte_idx] &= !mask;
+                }
+            }
+            suffix_position = block_end;
+            done += block_count_u32;
+        }
+
         let suffix_consumed = u32::try_from(suffix_position)
             .ok()
             .ok_or(DeltaByteArrayError::Truncated)?;
