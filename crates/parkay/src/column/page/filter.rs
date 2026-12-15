@@ -15,9 +15,8 @@ use crate::column::levels::{LevelsTarget, PageLevels};
 use crate::column::output::{ChunkBytes, Stopped};
 use crate::column::predicate::{BytesPredicate, InScratch, PreparedPredicate};
 use crate::column::selection::RowSelectionMut;
-use crate::encoding::byte_stream_split::SplitCompareOp;
 use crate::encoding::delta_binary_packed::DeltaCompareOp;
-use crate::encoding::{ScalarCompareOp, ValueWidth};
+use crate::encoding::{NumericCompareOp, ScalarCompareOp, ValueWidth};
 use crate::errors::{PageError, PageReadError, ReadError};
 use crate::page::{V2LevelsSizes, frame_v2_body};
 use crate::primitives::{BitMaskSlice, Bits, BitsMut, compact_bits, spread_bits};
@@ -66,7 +65,7 @@ pub(in crate::column) enum EncodedFilter<'a> {
     Delta(DeltaCompareOp),
     /// `BYTE_STREAM_SPLIT` `FLOAT`/`DOUBLE`/`INT32`/`UINT_32`/`INT64`/`UINT_64` page
     /// evaluated directly on MSB-first byte planes.
-    ByteStreamSplit(SplitCompareOp),
+    ByteStreamSplit(NumericCompareOp),
 }
 
 /// Shared filter plan and read-only scratch references handed to [`ActivePage::eval_encoded`].

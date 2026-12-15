@@ -7,25 +7,14 @@
 //! UUIDs and decimals) share one const-generic kernel ([`decode_byte_stream_split`]) that
 //! LLVM turns into interleaving stores; any other width (`FIXED_LEN_BYTE_ARRAY`) uses the
 //! run-time-width kernel ([`decode_byte_stream_split_width`]) and valid-run scatter
-//! ([`spread_byte_stream_split_width`]). Scalar comparisons ([`SplitCompareOp`]) evaluate
+//! ([`spread_byte_stream_split_width`]). Scalar comparisons ([`NumericCompareOp`]) evaluate
 //! directly on MSB-first byte planes via [`eval_byte_stream_split`] using `fearless_simd`
 //! `u8x16` without interleaving values.
 
 use fearless_simd::{Level, dispatch, mask8x16, prelude::*, u8x16};
 
-use super::ScalarCompareOp;
+use super::{NumericCompareOp, ScalarCompareOp};
 use crate::primitives::{BitMaskSlice, BitsMut, fill_bits_preserving, for_each_set_run};
-
-/// Typed scalar comparison operator for `BYTE_STREAM_SPLIT` encoded pushdown.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum SplitCompareOp {
-    Int32(ScalarCompareOp<i32>),
-    UInt32(ScalarCompareOp<u32>),
-    Int64(ScalarCompareOp<i64>),
-    UInt64(ScalarCompareOp<u64>),
-    Float(ScalarCompareOp<f32>),
-    Double(ScalarCompareOp<f64>),
-}
 
 /// Values a run-time-width kernel decodes at a time: each of a block's streams is read in
 /// one pass, and the block's output stays in L1 for every pass at the widths a writer
@@ -227,7 +216,7 @@ fn decode_width_values(
 pub(crate) fn eval_byte_stream_split(
     streams: &[u8],
     start: usize,
-    op: SplitCompareOp,
+    op: NumericCompareOp,
     selection: BitsMut<'_>,
     count: u32,
 ) {
@@ -235,7 +224,7 @@ pub(crate) fn eval_byte_stream_split(
         return;
     }
     match op {
-        SplitCompareOp::Int32(op) => eval_split::<4, i32, SignedPlane>(
+        NumericCompareOp::Int32(op) => eval_split::<4, i32, SignedPlane>(
             streams,
             start,
             op,
@@ -243,7 +232,7 @@ pub(crate) fn eval_byte_stream_split(
             selection,
             count,
         ),
-        SplitCompareOp::UInt32(op) => eval_split::<4, u32, UnsignedPlane>(
+        NumericCompareOp::UInt32(op) => eval_split::<4, u32, UnsignedPlane>(
             streams,
             start,
             op,
@@ -251,7 +240,7 @@ pub(crate) fn eval_byte_stream_split(
             selection,
             count,
         ),
-        SplitCompareOp::Int64(op) => eval_split::<8, i64, SignedPlane>(
+        NumericCompareOp::Int64(op) => eval_split::<8, i64, SignedPlane>(
             streams,
             start,
             op,
@@ -261,7 +250,7 @@ pub(crate) fn eval_byte_stream_split(
             selection,
             count,
         ),
-        SplitCompareOp::UInt64(op) => eval_split::<8, u64, UnsignedPlane>(
+        NumericCompareOp::UInt64(op) => eval_split::<8, u64, UnsignedPlane>(
             streams,
             start,
             op,
@@ -269,7 +258,7 @@ pub(crate) fn eval_byte_stream_split(
             selection,
             count,
         ),
-        SplitCompareOp::Float(op) => {
+        NumericCompareOp::Float(op) => {
             eval_split::<4, f32, FloatPlane>(
                 streams,
                 start,
@@ -279,7 +268,7 @@ pub(crate) fn eval_byte_stream_split(
                 count,
             );
         }
-        SplitCompareOp::Double(op) => {
+        NumericCompareOp::Double(op) => {
             eval_split::<8, f64, FloatPlane>(
                 streams,
                 start,
@@ -1174,7 +1163,7 @@ mod tests {
         values: &[T],
         to_bytes: impl Fn(T) -> [u8; W],
         op: ScalarCompareOp<T>,
-        split_op: SplitCompareOp,
+        split_op: NumericCompareOp,
         bit_offset: usize,
         start: usize,
         count: usize,
@@ -1248,7 +1237,7 @@ mod tests {
                     &i32_vals,
                     i32::to_le_bytes,
                     op,
-                    SplitCompareOp::Int32(op),
+                    NumericCompareOp::Int32(op),
                     bit_offset,
                     5,
                     140,
@@ -1270,7 +1259,7 @@ mod tests {
                 &u32_vals,
                 u32::to_le_bytes,
                 op,
-                SplitCompareOp::UInt32(op),
+                NumericCompareOp::UInt32(op),
                 1,
                 0,
                 150,
@@ -1286,7 +1275,7 @@ mod tests {
             &i64_vals,
             i64::to_le_bytes,
             op64,
-            SplitCompareOp::Int64(op64),
+            NumericCompareOp::Int64(op64),
             0,
             3,
             135,
@@ -1297,7 +1286,7 @@ mod tests {
             &u64_vals,
             u64::to_le_bytes,
             unsigned_64_op,
-            SplitCompareOp::UInt64(unsigned_64_op),
+            NumericCompareOp::UInt64(unsigned_64_op),
             5,
             2,
             141,
@@ -1349,7 +1338,7 @@ mod tests {
                     &f32_vals,
                     f32::to_le_bytes,
                     op,
-                    SplitCompareOp::Float(op),
+                    NumericCompareOp::Float(op),
                     bit_offset,
                     0,
                     f32_vals.len(),
@@ -1377,7 +1366,7 @@ mod tests {
                 &f32_vals,
                 f32::to_le_bytes,
                 op,
-                SplitCompareOp::Float(op),
+                NumericCompareOp::Float(op),
                 0,
                 0,
                 f32_vals.len(),
@@ -1398,7 +1387,7 @@ mod tests {
                 &f64_vals,
                 f64::to_le_bytes,
                 op,
-                SplitCompareOp::Double(op),
+                NumericCompareOp::Double(op),
                 2,
                 1,
                 f64_vals.len() - 1,

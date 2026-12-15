@@ -13,10 +13,10 @@ use crate::column::layout::{
 };
 use crate::column::selection::RowSelectionMut;
 use crate::encoding::byte_stream_split::{
-    SplitCompareOp, decode_byte_stream_split, decode_byte_stream_split_width,
-    eval_byte_stream_split, spread_byte_stream_split_width,
+    decode_byte_stream_split, decode_byte_stream_split_width, eval_byte_stream_split,
+    spread_byte_stream_split_width,
 };
-use crate::encoding::{ValueWidth, WIDTH_FOUR};
+use crate::encoding::{NumericCompareOp, ValueWidth, WIDTH_FOUR};
 use crate::errors::PageReadError;
 
 /// What a read writes for a `BYTE_STREAM_SPLIT` page's values, settled from the chunk's
@@ -81,7 +81,7 @@ impl SplitCursor {
         &mut self,
         streams: &[u8],
         page_entry_count: u32,
-        op: SplitCompareOp,
+        op: NumericCompareOp,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
         let count = selection.row_count();

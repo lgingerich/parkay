@@ -14,7 +14,7 @@ Every design decision enforces four invariants:
 
 1. **Capabilities are static per encoding, resolved once per chunk and once per page.** Each encoding declares an exact `const` `PushdownCapabilities` bitmask (`PageEncoding::pushdown_capabilities`). At chunk start (`ChunkPlan`, `ReadOptions`, `PreparedPredicate`) and once per data page (`parse_page_header` → `PageEncoding`), a single pure state transition resolves the typed action for that page. There is no ad-hoc capability probing or complex fallback branching inside hot loops.
 2. **Strict 4-layer DAG preserved.**
-   - **Layer 2 (`src/encoding/`):** Owns all wire-format decoding, skipping, and compressed-domain predicate evaluation over Layer 1 `primitives::BitsMut` selection masks (`ScalarCompareOp`, `DeltaCompareOp`, `SplitCompareOp`, `AlpDecoder::eval_f32`/`eval_f64`, `DeltaDecoder::eval`, `eval_byte_stream_split`, `DeltaLengthByteArrayDecoder::eval`, `DeltaByteArrayDecoder::eval`, `BitRleDecoder::eval_bool`, `IntRleDecoder::eval_single_code`/`eval_bitset`, `eval_plain_bits`, `eval_plain_byte_arrays`). Zero imports from `pruning/` or `column/`.
+   - **Layer 2 (`src/encoding/`):** Owns all wire-format decoding, skipping, and compressed-domain predicate evaluation over Layer 1 `primitives::BitsMut` selection masks (`ScalarCompareOp`, `NumericCompareOp`, `DeltaCompareOp`, `AlpDecoder::eval_f32`/`eval_f64`, `DeltaDecoder::eval`, `eval_byte_stream_split`, `DeltaLengthByteArrayDecoder::eval`, `DeltaByteArrayDecoder::eval`, `BitRleDecoder::eval_bool`, `IntRleDecoder::eval_single_code`/`eval_bitset`, `eval_plain_bits`, `eval_plain_byte_arrays`). Zero imports from `pruning/` or `column/`.
    - **Layer 3 (`src/column/`):** Owns `PreparedPredicate`, `PushdownCapabilities`, `ChunkFilter` → `PageFilterAction` state machines, page-body resolution, definition-level nullness/compaction/scattering (`primitives::compact_bits` / `spread_bits`), and thin per-encoding page cursors (`column/page/values/`).
 3. **One canonical materialized fallback and differential oracle.** Any `(encoding, predicate)` combination not covered by an encoding's static capability mask—and every value predicate when encoded pushdown is disabled—routes cleanly to the canonical 256-row `Materialized` path. Every encoded pushdown path is differentially tested against `Materialized`.
 4. **Zero steady-state allocations, Tiger Style naming, and `#![deny(unsafe_code)]`.** Reusable scratch (dictionary match bitset, index buffer, `InScratch`, `alp_unsorted_scratch`) lives in `ReaderStorage`.
@@ -126,7 +126,7 @@ enum EncodedFilter<'a> {
     PlainBits(bool),
     Bytes(BytesPredicate<'a>),
     Delta(DeltaCompareOp),
-    ByteStreamSplit(SplitCompareOp),
+    ByteStreamSplit(NumericCompareOp),
 }
 
 enum PageFilterAction<'a> {
@@ -176,7 +176,7 @@ Implemented directly in `src/encoding/alp.rs` (`AlpDecoder::eval_f32` / `eval_f6
 5. **Increment 5 — `DELTA_BINARY_PACKED` vertical slice *(done)*:**
    - Generalized `FloatCompareOp<T>` into `ScalarCompareOp<T>`, added `DeltaCompareOp` and `DeltaDecoder::eval` (`EvalSink` with `O(1)` constant/monotonic-progression pruning, tree-reduced 8-lane prefix sums, and byte-aligned 64-bit match-bit buffering), and differential tests across `INT32`, `UINT_32`, and `INT64`.
 6. **Increment 6 — `BYTE_STREAM_SPLIT` vertical slice *(done)*:**
-   - Added `SplitCompareOp` and `eval_byte_stream_split` in Layer 2 (`src/encoding/byte_stream_split.rs`) using MSB-first order-preserving byte-plane comparison in 64-value cache-line blocks with `O(1)` unselected-block skip, early-out before lower byte streams, exact IEEE-754 `-0.0`/`+0.0`/`NaN`/`±Inf` handling, and differential tests across `FLOAT`, `DOUBLE`, `INT32`, `UINT_32`, and `INT64`.
+   - Added `NumericCompareOp` and `eval_byte_stream_split` in Layer 2 (`src/encoding/byte_stream_split.rs`) using MSB-first order-preserving byte-plane comparison in 64-value cache-line blocks with `O(1)` unselected-block skip, early-out before lower byte streams, exact IEEE-754 `-0.0`/`+0.0`/`NaN`/`±Inf` handling, and differential tests across `FLOAT`, `DOUBLE`, `INT32`, `UINT_32`, and `INT64`.
 7. **Increment 7 — Zero-copy `DELTA_LENGTH_BYTE_ARRAY` vertical slice *(done)*:**
    - Added `DeltaLengthByteArrayDecoder::eval` in Layer 2 (`src/encoding/delta_length_byte_array.rs`) evaluating borrowed value slices directly over 512-length blocks with `O(1)` unselected-block skip, plugged into `BytesPredicate` / `EncodedFilter::Bytes`, with full differential tests.
 8. **Increment 8 — In-place `DELTA_BYTE_ARRAY` vertical slice *(done)*:**

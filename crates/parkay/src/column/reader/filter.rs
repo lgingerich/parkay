@@ -15,13 +15,12 @@ use crate::column::page::{
     PageEncoding, SplitValues,
 };
 use crate::column::predicate::{
-    DictionaryMatchSummary, FilterKind, NumericCompareOp, PreparedPredicate, PushdownCapabilities,
+    DictionaryMatchSummary, FilterKind, PreparedPredicate, PushdownCapabilities,
 };
 use crate::column::selection::RowSelectionMut;
 use crate::encoding::alp::AlpValueType;
-use crate::encoding::byte_stream_split::SplitCompareOp;
 use crate::encoding::delta_binary_packed::DeltaCompareOp;
-use crate::encoding::{WIDTH_EIGHT, WIDTH_FOUR};
+use crate::encoding::{NumericCompareOp, WIDTH_EIGHT, WIDTH_FOUR};
 use crate::errors::{ColumnUnsupported as Unsupported, ReadError};
 use crate::page::Codecs;
 use crate::pruning::{OffsetIndex, Predicate};
@@ -628,24 +627,22 @@ fn resolve_non_dictionary_filter<'a>(
             _ => None,
         },
         PageEncoding::ByteStreamSplit(values) => match (values, prepared.as_numeric_compare_op()) {
-            (SplitValues::AsStored(WIDTH_FOUR), Some(NumericCompareOp::Float(op))) => {
-                Some(EncodedFilter::ByteStreamSplit(SplitCompareOp::Float(op)))
-            }
-            (SplitValues::AsStored(WIDTH_FOUR), Some(NumericCompareOp::Int32(op))) => {
-                Some(EncodedFilter::ByteStreamSplit(SplitCompareOp::Int32(op)))
-            }
-            (SplitValues::AsStored(WIDTH_FOUR), Some(NumericCompareOp::UInt32(op))) => {
-                Some(EncodedFilter::ByteStreamSplit(SplitCompareOp::UInt32(op)))
-            }
-            (SplitValues::AsStored(WIDTH_EIGHT), Some(NumericCompareOp::Double(op))) => {
-                Some(EncodedFilter::ByteStreamSplit(SplitCompareOp::Double(op)))
-            }
-            (SplitValues::AsStored(WIDTH_EIGHT), Some(NumericCompareOp::Int64(op))) => {
-                Some(EncodedFilter::ByteStreamSplit(SplitCompareOp::Int64(op)))
-            }
-            (SplitValues::AsStored(WIDTH_EIGHT), Some(NumericCompareOp::UInt64(op))) => {
-                Some(EncodedFilter::ByteStreamSplit(SplitCompareOp::UInt64(op)))
-            }
+            (
+                SplitValues::AsStored(WIDTH_FOUR),
+                Some(
+                    op @ (NumericCompareOp::Float(_)
+                    | NumericCompareOp::Int32(_)
+                    | NumericCompareOp::UInt32(_)),
+                ),
+            )
+            | (
+                SplitValues::AsStored(WIDTH_EIGHT),
+                Some(
+                    op @ (NumericCompareOp::Double(_)
+                    | NumericCompareOp::Int64(_)
+                    | NumericCompareOp::UInt64(_)),
+                ),
+            ) => Some(EncodedFilter::ByteStreamSplit(op)),
             _ => None,
         },
         PageEncoding::DeltaLengthByteArray(DeltaLengthValues::ByteArray {

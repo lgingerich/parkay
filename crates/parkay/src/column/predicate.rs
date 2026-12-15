@@ -17,8 +17,8 @@ use super::layout::StoredForm;
 use super::layout::convert::{convert_decimal_at_128, convert_decimal_at_256, int96_nanoseconds};
 use super::layout::dictionary::DictionaryBuffer;
 use crate::encoding::{
-    ScalarCompareOp, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE, WIDTH_SIXTEEN,
-    WIDTH_THIRTY_TWO, WIDTH_TWO,
+    NumericCompareOp, ScalarCompareOp, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE,
+    WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWO,
 };
 use crate::errors::ReadError;
 use crate::primitives::float16::Float16;
@@ -773,18 +773,6 @@ fn extract_bytes_for_form(
             | Value::Int96(_),
         ) => None,
     }
-}
-
-/// Non-`In` numeric comparison operator extracted from [`PreparedPredicate`] for
-/// encoding-native pushdown (`ALP`, `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`).
-#[derive(Debug, Clone, Copy)]
-pub(in crate::column) enum NumericCompareOp {
-    Int32(ScalarCompareOp<i32>),
-    UInt32(ScalarCompareOp<u32>),
-    Int64(ScalarCompareOp<i64>),
-    UInt64(ScalarCompareOp<u64>),
-    Float(ScalarCompareOp<f32>),
-    Double(ScalarCompareOp<f64>),
 }
 
 /// Evaluates `pred` over an 8-element group of fixed-width `N`-byte values, packing the

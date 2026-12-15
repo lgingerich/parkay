@@ -105,6 +105,18 @@ impl<T: Copy + PartialOrd> ScalarCompareOp<T> {
     }
 }
 
+/// Typed non-`In` numeric comparison operator shared across Layer 2 (`BYTE_STREAM_SPLIT`)
+/// and Layer 3 (`PreparedPredicate::as_numeric_compare_op`, `resolve_non_dictionary_filter`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NumericCompareOp {
+    Int32(ScalarCompareOp<i32>),
+    UInt32(ScalarCompareOp<u32>),
+    Int64(ScalarCompareOp<i64>),
+    UInt64(ScalarCompareOp<u64>),
+    Float(ScalarCompareOp<f32>),
+    Double(ScalarCompareOp<f64>),
+}
+
 /// The PLAIN `BYTE_ARRAY` input ended inside a 4-byte length prefix or before a value
 /// held as many bytes as its length prefix declared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
