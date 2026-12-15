@@ -123,10 +123,9 @@ enum EncodedFilter<'a> {
     AlpDouble(ScalarCompareOp<f64>),
     PlainFixed(ValueWidth),
     PlainBits(bool),
-    PlainByteArray(BytesPredicate<'a>),
+    Bytes(BytesPredicate<'a>),
     Delta(DeltaCompareOp),
     ByteStreamSplit(SplitCompareOp),
-    DeltaLengthByteArray(BytesPredicate<'a>),
 }
 
 enum PageFilterAction<'a> {
@@ -178,6 +177,6 @@ Implemented directly in `src/encoding/alp.rs` (`AlpDecoder::eval_f32` / `eval_f6
 6. **Increment 6 — `BYTE_STREAM_SPLIT` vertical slice *(done)*:**
    - Added `SplitCompareOp` and `eval_byte_stream_split` in Layer 2 (`src/encoding/byte_stream_split.rs`) using MSB-first order-preserving byte-plane comparison in 64-value cache-line blocks with `O(1)` unselected-block skip, early-out before lower byte streams, exact IEEE-754 `-0.0`/`+0.0`/`NaN`/`±Inf` handling, and differential tests across `FLOAT`, `DOUBLE`, `INT32`, `UINT_32`, and `INT64`.
 7. **Increment 7 — Zero-copy `DELTA_LENGTH_BYTE_ARRAY` vertical slice *(done)*:**
-   - Added `DeltaLengthByteArrayDecoder::eval` in Layer 2 (`src/encoding/delta_length_byte_array.rs`) evaluating borrowed value slices directly over 512-length blocks with `O(1)` unselected-block skip, plugged into `BytesPredicate` / `EncodedFilter::DeltaLengthByteArray`, with full differential tests.
+   - Added `DeltaLengthByteArrayDecoder::eval` in Layer 2 (`src/encoding/delta_length_byte_array.rs`) evaluating borrowed value slices directly over 512-length blocks with `O(1)` unselected-block skip, plugged into `BytesPredicate` / `EncodedFilter::Bytes`, with full differential tests.
 8. **Increment 8+ — Additional encodings (one deep slice at a time, gated on benchmark evidence):**
    - `DELTA_BYTE_ARRAY`, and future custom encodings (e.g., `FRSE`).

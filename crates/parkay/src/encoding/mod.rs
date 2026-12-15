@@ -151,7 +151,7 @@ pub(crate) fn sum_lengths(block: &[[u8; 4]]) -> (i32, u64) {
 /// The error for the first negative length of `block`, which [`sum_lengths`] found has
 /// one.
 #[cold]
-pub(super) fn first_negative_length(block: &[[u8; 4]]) -> DeltaByteArrayError {
+fn first_negative_length(block: &[[u8; 4]]) -> DeltaByteArrayError {
     let length = block
         .iter()
         .map(|slot| i32::from_le_bytes(*slot))

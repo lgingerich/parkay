@@ -59,16 +59,14 @@ pub(in crate::column) enum EncodedFilter<'a> {
     PlainFixed(ValueWidth),
     /// `PLAIN` `BOOLEAN` page matching `bit == target`.
     PlainBits(bool),
-    /// `PLAIN` `BYTE_ARRAY` page evaluated directly on borrowed slices.
-    PlainByteArray(BytesPredicate<'a>),
+    /// `PLAIN` or delta byte-array page evaluated directly on borrowed slices.
+    Bytes(BytesPredicate<'a>),
     /// `DELTA_BINARY_PACKED` `INT32`/`UINT_32`/`INT64`/`UINT_64` page evaluated directly on
     /// miniblocks.
     Delta(DeltaCompareOp),
     /// `BYTE_STREAM_SPLIT` `FLOAT`/`DOUBLE`/`INT32`/`UINT_32`/`INT64`/`UINT_64` page
     /// evaluated directly on MSB-first byte planes.
     ByteStreamSplit(SplitCompareOp),
-    /// `DELTA_LENGTH_BYTE_ARRAY` `BYTE_ARRAY` page evaluated directly on borrowed slices.
-    DeltaLengthByteArray(BytesPredicate<'a>),
 }
 
 /// Shared filter plan and read-only scratch references handed to [`ActivePage::eval_encoded`].

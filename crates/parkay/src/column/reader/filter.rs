@@ -603,9 +603,7 @@ fn resolve_non_dictionary_filter<'a>(
             ValuesDecode::ByteArray {
                 validate_utf8: false,
                 ..
-            } => prepared
-                .as_bytes_predicate()
-                .map(EncodedFilter::PlainByteArray),
+            } => prepared.as_bytes_predicate().map(EncodedFilter::Bytes),
             ValuesDecode::Converted(_)
             | ValuesDecode::ByteArray {
                 validate_utf8: true,
@@ -651,9 +649,7 @@ fn resolve_non_dictionary_filter<'a>(
         },
         PageEncoding::DeltaLengthByteArray(DeltaLengthValues::ByteArray {
             validate_utf8: false,
-        }) => prepared
-            .as_bytes_predicate()
-            .map(EncodedFilter::DeltaLengthByteArray),
+        }) => prepared.as_bytes_predicate().map(EncodedFilter::Bytes),
         PageEncoding::Dictionary(_)
         | PageEncoding::DeltaLengthByteArray(_)
         | PageEncoding::DeltaByteArray(_) => None,

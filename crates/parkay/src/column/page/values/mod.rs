@@ -291,24 +291,22 @@ impl ValuesState {
             (Self::Plain(plain), EncodedFilter::PlainBits(target)) => {
                 plain.eval_bits(page.bytes, page.entry_count, target, selection)
             }
-            (Self::Plain(plain), EncodedFilter::PlainByteArray(bytes_pred)) => plain
-                .eval_byte_arrays(
-                    page.bytes,
-                    page.entry_count,
-                    bytes_pred,
-                    context.in_scratch,
-                    selection,
-                ),
+            (Self::Plain(plain), EncodedFilter::Bytes(bytes_pred)) => plain.eval_byte_arrays(
+                page.bytes,
+                page.entry_count,
+                bytes_pred,
+                context.in_scratch,
+                selection,
+            ),
             (Self::DeltaBinaryPacked(delta), EncodedFilter::Delta(op)) => {
                 delta.eval(page.bytes, op, selection)
             }
             (Self::ByteStreamSplit(split), EncodedFilter::ByteStreamSplit(op)) => {
                 split.eval(page.bytes, page.entry_count, op, selection)
             }
-            (
-                Self::DeltaLengthByteArray(delta),
-                EncodedFilter::DeltaLengthByteArray(bytes_pred),
-            ) => delta.eval_byte_arrays(page.bytes, bytes_pred, context.in_scratch, selection),
+            (Self::DeltaLengthByteArray(delta), EncodedFilter::Bytes(bytes_pred)) => {
+                delta.eval_byte_arrays(page.bytes, bytes_pred, context.in_scratch, selection)
+            }
             _ => {
                 debug_assert!(
                     false,
