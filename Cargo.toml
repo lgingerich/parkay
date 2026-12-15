@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/parkay",
     "crates/parkay-arrow",
+    "crates/parkay-datafusion",
     "bench-support",
     "xtask",
 ]
@@ -11,6 +12,7 @@ members = [
 default-members = [
     "crates/parkay",
     "crates/parkay-arrow",
+    "crates/parkay-datafusion",
 ]
 
 [workspace.package]
@@ -27,13 +29,26 @@ arrow-data = "60.2.0"
 arrow-ipc = { version = "60.2.0", default-features = false }
 arrow-schema = "60.2.0"
 arrow-select = "60.2.0"
+async-trait = "0.1.92"
 base64 = "0.23.1"
 bytes = "1.12.2"
 crc32fast = "1.5.6"
 criterion = "0.8.2"
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions", "unicode_expressions", "datetime_expressions", "string_expressions"] }
+datafusion-catalog = "56.0.0"
+datafusion-catalog-listing = "56.0.0"
+datafusion-common = { version = "56.0.0", default-features = false, features = ["object_store"] }
+datafusion-datasource = { version = "56.0.0", default-features = false }
+datafusion-expr = { version = "56.0.0", default-features = false }
+datafusion-physical-expr = { version = "56.0.0", default-features = false }
+datafusion-physical-plan = { version = "56.0.0", default-features = false }
+datafusion-session = { version = "56.0.0", default-features = false }
 futures-core = "0.3.31"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+object_store = { version = "0.14.2", default-features = false }
 parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "crc", "flate2", "flate2-zlib-rs", "brotli"] }
 proptest = "1.12.0"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.47.1", default-features = false, features = ["macros", "rt", "rt-multi-thread"] }
 

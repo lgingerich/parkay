@@ -392,7 +392,7 @@ fn all_null_dict_step_does_not_allocate_staging_buffers() {
         let mut empty_dict = DictionaryBuffer::default();
         empty_dict
             .load_fixed(0, width, u64::MAX, |dst| {
-                assert_eq!(dst, []);
+                assert_eq!(dst, [0_u8; 0]);
                 Ok::<(), ()>(())
             })
             .unwrap()
@@ -875,7 +875,7 @@ fn clear_resets_loaded_state_while_preserving_capacity() {
     assert_eq!(buf.entry_count(), 0);
     assert_eq!(buf.values_capacity(), values_cap);
     assert_eq!(buf.entries_capacity(), entries_cap);
-    assert_eq!(buf.fixed_values(ValueWidth::new(4).unwrap()), &[]);
+    assert_eq!(buf.fixed_values(ValueWidth::new(4).unwrap()), &[0_u8; 0]);
     assert_eq!(buf.byte_array_values(), (&[][..], &[][..]));
 }
 

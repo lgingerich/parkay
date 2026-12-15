@@ -1,0 +1,46 @@
+[package]
+name = "parkay-datafusion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Apache DataFusion integration for the Parkay Parquet reader"
+readme = "../../README.md"
+repository.workspace = true
+license.workspace = true
+keywords = ["parquet", "arrow", "datafusion", "columnar", "analytics"]
+categories = ["encoding", "data-structures", "database"]
+
+[features]
+default = ["snappy", "gzip", "brotli", "lz4", "zstd"]
+snappy = ["parkay-arrow/snappy"]
+gzip = ["parkay-arrow/gzip"]
+brotli = ["parkay-arrow/brotli"]
+lz4 = ["parkay-arrow/lz4"]
+zstd = ["parkay-arrow/zstd"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+datafusion-catalog = { workspace = true }
+datafusion-catalog-listing = { workspace = true }
+datafusion-common = { workspace = true }
+datafusion-datasource = { workspace = true }
+datafusion-expr = { workspace = true }
+datafusion-physical-expr = { workspace = true }
+datafusion-physical-plan = { workspace = true }
+datafusion-session = { workspace = true }
+futures-util = { workspace = true }
+object_store = { workspace = true }
+parkay = { version = "0.1.0", path = "../parkay", default-features = false }
+parkay-arrow = { version = "0.1.0", path = "../parkay-arrow", default-features = false, features = ["async"] }
+
+[dev-dependencies]
+datafusion = { workspace = true }
+parquet = { workspace = true, features = ["arrow"] }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

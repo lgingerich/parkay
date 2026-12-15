@@ -311,7 +311,7 @@ impl<'a> Pass<'a> {
                     .and_then(|s| s.get(..byte_size))
             {
                 let (chunks, remainder) = entries.as_chunks::<3>();
-                debug_assert_eq!(remainder, []);
+                debug_assert_eq!(remainder, [0_u8; 0]);
                 if chunks.iter().all(|chunk| *chunk == TYPE_DEFINED) {
                     self.reader = CompactReader::new(self.footer, body_start + byte_size);
                     #[cfg(debug_assertions)]
