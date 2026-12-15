@@ -43,7 +43,7 @@ pub(crate) fn can_pushdown_filter(expr: &Arc<dyn PhysicalExpr>, file_schema: &Sc
 ///
 /// Returns `None` when the scalar is null or cannot be safely represented without loss of
 /// precision or unit mismatch.
-pub(crate) fn scalar_to_filter_value(
+fn scalar_to_filter_value(
     mut scalar: &ScalarValue,
     phys: PhysicalType,
     logical: Option<LogicalType>,
@@ -590,7 +590,10 @@ impl BatchPredicate for DynamicBatchPredicate {
 
         match active_expr {
             Some(expr) => evaluate_boolean_expr(&expr, batch),
-            None => Ok(BooleanArray::from(vec![true; batch.num_rows()])),
+            None => Ok(BooleanArray::new(
+                datafusion_common::arrow::buffer::BooleanBuffer::new_set(batch.num_rows()),
+                None,
+            )),
         }
     }
 }

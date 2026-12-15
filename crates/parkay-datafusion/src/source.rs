@@ -380,7 +380,7 @@ fn configure_builder_filters(
     if !dynamic_filters.is_empty() {
         let dyn_row_filter = DataFusionDynamicRowFilter::new(
             dynamic_filters.clone(),
-            Arc::new(builder.parquet_schema().clone()),
+            Arc::clone(builder.parquet_schema_arc()),
         );
         builder = builder.with_dynamic_filter(Arc::new(dyn_row_filter));
 

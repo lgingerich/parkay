@@ -16,7 +16,7 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_session::Session;
 use object_store::{ObjectMeta, ObjectStore};
-use parkay_arrow::ParquetRecordBatchStreamBuilder;
+use parkay_arrow::ParquetFile;
 
 use crate::options::ParkayOptions;
 use crate::reader::ObjectStoreReader;
@@ -87,16 +87,15 @@ impl FileFormat for ParkayFormat {
         let mut seen = HashSet::new();
 
         for object in objects {
-            let reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
-            let builder = ParquetRecordBatchStreamBuilder::try_new_with_options(
-                reader,
+            let mut reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
+            let file = ParquetFile::open_async(
+                &mut reader,
                 self.options.limits(),
                 self.options.schema_options(),
             )
             .await
             .map_err(parkay_err_to_df)?;
-            let schema = builder.arrow_schema().as_ref().clone();
-            schemas.push(schema);
+            schemas.push(file.arrow_schema().as_ref().clone());
         }
 
         for schema in &schemas {
@@ -114,15 +113,15 @@ impl FileFormat for ParkayFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> DFResult<Statistics> {
-        let reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
-        let builder = ParquetRecordBatchStreamBuilder::try_new_with_options(
-            reader,
+        let mut reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
+        let file = ParquetFile::open_async(
+            &mut reader,
             self.options.limits(),
             self.options.schema_options(),
         )
         .await
         .map_err(parkay_err_to_df)?;
-        let metadata = builder.metadata();
+        let metadata = file.metadata();
 
         let num_rows =
             usize::try_from(metadata.row_count()).map_or(Precision::Absent, Precision::Exact);
@@ -154,15 +153,11 @@ impl FileFormat for ParkayFormat {
         _state: &dyn Session,
         conf: FileScanConfig,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        let source = conf
-            .file_source()
-            .downcast_ref::<ParkaySource>()
-            .cloned()
-            .unwrap_or_else(|| {
-                ParkaySource::new(conf.file_source().table_schema().clone())
-                    .with_options(self.options.clone())
-            });
-
+        if conf.file_source().downcast_ref::<ParkaySource>().is_some() {
+            return Ok(DataSourceExec::from_data_source(conf));
+        }
+        let source = ParkaySource::new(conf.file_source().table_schema().clone())
+            .with_options(self.options.clone());
         let conf = FileScanConfigBuilder::from(conf)
             .with_source(Arc::new(source))
             .build();
