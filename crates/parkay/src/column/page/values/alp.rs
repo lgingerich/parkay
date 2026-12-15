@@ -5,8 +5,8 @@ use crate::column::layout::blocks::decode_nullable_fixed_blocks;
 use crate::column::layout::{
     PageValues, SlotValidity, Step, ValuesTarget, check_header_value_count, values_size_error,
 };
-use crate::column::predicate::PreparedPredicate;
 use crate::column::selection::RowSelectionMut;
+use crate::encoding::FloatCompareOp;
 use crate::encoding::alp::{AlpDecoder, AlpValueType};
 use crate::errors::{AlpError, PageReadError};
 
@@ -100,35 +100,33 @@ impl AlpCursor {
         Ok(Step::whole(slot_count, value_count, dst.len()))
     }
 
-    /// Evaluates `predicate` over `selection.row_count()` dense (non-null) `ALP` values
-    /// via [`AlpDecoder::eval_f32`] / [`AlpDecoder::eval_f64`].
-    pub(super) fn eval_predicate(
+    /// Evaluates a `FLOAT` comparison operator over `selection.row_count()` dense
+    /// (non-null) `ALP` values via [`AlpDecoder::eval_f32`].
+    pub(super) fn eval_f32(
         &mut self,
         stream: &[u8],
-        predicate: &PreparedPredicate<'_>,
+        op: FloatCompareOp<f32>,
         unsorted_scratch: &mut Vec<u32>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
         let count = selection.row_count();
-        let bits = selection.bits_mut();
-        match self.decoder.value_type() {
-            AlpValueType::Float => {
-                let Some(op) = predicate.as_float_compare_op() else {
-                    debug_assert!(false, "ALP float pushdown requires FloatCompareOp<f32>");
-                    return Ok(());
-                };
-                self.decoder
-                    .eval_f32(stream, op, bits, count, unsorted_scratch)?;
-            }
-            AlpValueType::Double => {
-                let Some(op) = predicate.as_double_compare_op() else {
-                    debug_assert!(false, "ALP double pushdown requires FloatCompareOp<f64>");
-                    return Ok(());
-                };
-                self.decoder
-                    .eval_f64(stream, op, bits, count, unsorted_scratch)?;
-            }
-        }
+        self.decoder
+            .eval_f32(stream, op, selection.bits_mut(), count, unsorted_scratch)?;
+        Ok(())
+    }
+
+    /// Evaluates a `DOUBLE` comparison operator over `selection.row_count()` dense
+    /// (non-null) `ALP` values via [`AlpDecoder::eval_f64`].
+    pub(super) fn eval_f64(
+        &mut self,
+        stream: &[u8],
+        op: FloatCompareOp<f64>,
+        unsorted_scratch: &mut Vec<u32>,
+        selection: &mut RowSelectionMut<'_>,
+    ) -> Result<(), PageReadError> {
+        let count = selection.row_count();
+        self.decoder
+            .eval_f64(stream, op, selection.bits_mut(), count, unsorted_scratch)?;
         Ok(())
     }
 }

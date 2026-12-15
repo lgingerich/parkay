@@ -28,7 +28,6 @@ use crate::column::layout::dictionary::{
 use crate::column::layout::{
     PageEntries, PageValues, SlotValidity, Step, StoredForm, ValuesTarget,
 };
-use crate::column::predicate::FilterKind;
 use crate::column::selection::RowSelectionMut;
 use crate::encoding::rle::IntRleDecoder;
 use crate::errors::PageReadError;
@@ -263,15 +262,14 @@ impl ValuesState {
                 )?;
                 Ok(())
             }
-            (Self::RleBoolean(rle), EncodedFilter::Values(predicate)) => {
-                let FilterKind::Boolean(target) = predicate.kind() else {
-                    debug_assert!(false, "RLE boolean pushdown requires boolean predicate");
-                    return Ok(());
-                };
+            (Self::RleBoolean(rle), EncodedFilter::RleBoolean(target)) => {
                 rle.eval_predicate(values, target, selection)
             }
-            (Self::Alp(alp), EncodedFilter::Values(predicate)) => {
-                alp.eval_predicate(values, predicate, buffers.alp_unsorted_scratch, selection)
+            (Self::Alp(alp), EncodedFilter::AlpFloat(op)) => {
+                alp.eval_f32(values, op, buffers.alp_unsorted_scratch, selection)
+            }
+            (Self::Alp(alp), EncodedFilter::AlpDouble(op)) => {
+                alp.eval_f64(values, op, buffers.alp_unsorted_scratch, selection)
             }
             _ => {
                 debug_assert!(

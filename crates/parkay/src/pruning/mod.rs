@@ -21,7 +21,7 @@ pub use crate::types::BoundaryOrder;
 pub use bloom::{BloomFilter, BloomFilterHeader};
 pub use column_index::ColumnIndex;
 pub use offset_index::{OffsetIndex, PageLocation};
-pub use predicate::{Predicate, PruneResult, Value};
+pub use predicate::{Predicate, PruneResult, Value, bytes_contains, bytes_like_match};
 pub use stats::{ColumnPruner, PageSelection};
 
 /// Checks that a serialized page-index payload fits within [`Limits::page_index_size_max`].

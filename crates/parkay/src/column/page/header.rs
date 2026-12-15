@@ -50,20 +50,11 @@ impl PageEncoding {
     #[inline]
     pub(in crate::column) const fn pushdown_capabilities(self) -> PushdownCapabilities {
         match self {
-            Self::Dictionary(_) => PushdownCapabilities::PAGE_PRUNE
-                .union(PushdownCapabilities::RUN_EVAL)
-                .union(PushdownCapabilities::DIRECT_COMPARE)
+            Self::Dictionary(_) => PushdownCapabilities::DIRECT_COMPARE
                 .union(PushdownCapabilities::DIRECT_IN)
                 .union(PushdownCapabilities::STRING_PATTERN)
-                .union(PushdownCapabilities::IGNORE_ASCII_CASE)
-                .union(PushdownCapabilities::SELECTION_MASK_FILTER),
-            Self::RleBoolean => PushdownCapabilities::RUN_EVAL
-                .union(PushdownCapabilities::DIRECT_COMPARE)
-                .union(PushdownCapabilities::SELECTION_MASK_FILTER),
-            Self::Alp(_) => PushdownCapabilities::BLOCK_PRUNE
-                .union(PushdownCapabilities::DIRECT_COMPARE)
-                .union(PushdownCapabilities::SELECTION_MASK_FILTER)
-                .union(PushdownCapabilities::RANDOM_ACCESS_SKIP),
+                .union(PushdownCapabilities::IGNORE_ASCII_CASE),
+            Self::RleBoolean | Self::Alp(_) => PushdownCapabilities::DIRECT_COMPARE,
             Self::Plain
             | Self::ByteStreamSplit(_)
             | Self::DeltaBinaryPacked(_)

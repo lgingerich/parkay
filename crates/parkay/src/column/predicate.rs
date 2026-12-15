@@ -17,11 +17,12 @@ use super::layout::StoredForm;
 use super::layout::convert::{convert_decimal_at_128, convert_decimal_at_256, int96_nanoseconds};
 use super::layout::dictionary::DictionaryBuffer;
 use crate::encoding::{
-    ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE, WIDTH_SIXTEEN, WIDTH_THIRTY_TWO, WIDTH_TWO,
+    FloatCompareOp, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE, WIDTH_SIXTEEN,
+    WIDTH_THIRTY_TWO, WIDTH_TWO,
 };
 use crate::errors::ReadError;
 use crate::primitives::float16::Float16;
-use crate::pruning::{Predicate, Value};
+use crate::pruning::{Predicate, Value, bytes_contains, bytes_like_match};
 use crate::types::PhysicalType;
 
 /// Element count above which `Predicate::In` sorts, deduplicates, and evaluates via
@@ -79,29 +80,19 @@ pub(super) struct InScratch {
 /// Static pushdown feature set supported by a data-page encoding or required by a
 /// [`PreparedPredicate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::column) struct PushdownCapabilities(u16);
+pub(in crate::column) struct PushdownCapabilities(u8);
 
 impl PushdownCapabilities {
     /// No encoded pushdown capabilities (routes to materialized decode-then-evaluate).
     pub(in crate::column) const NONE: Self = Self(0);
-    /// `O(1)` / `O(log D)` whole-page reject before scanning rows (e.g., dictionary summary).
-    pub(in crate::column) const PAGE_PRUNE: Self = Self(1 << 0);
-    /// `O(1)` intra-page block/vector pruning from compressed metadata (e.g., ALP vector bounds).
-    pub(in crate::column) const BLOCK_PRUNE: Self = Self(1 << 1);
-    /// `O(1)` evaluation of repeated/constant runs (RLE runs, `DELTA_BINARY_PACKED` `bit_width == 0`).
-    pub(in crate::column) const RUN_EVAL: Self = Self(1 << 2);
     /// Direct evaluation of `Eq`/`NotEq`/`Lt`/`LtEq`/`Gt`/`GtEq`/`Between` without materializing.
-    pub(in crate::column) const DIRECT_COMPARE: Self = Self(1 << 3);
+    pub(in crate::column) const DIRECT_COMPARE: Self = Self(1 << 0);
     /// Direct evaluation of `In` without materializing.
-    pub(in crate::column) const DIRECT_IN: Self = Self(1 << 4);
+    pub(in crate::column) const DIRECT_IN: Self = Self(1 << 1);
     /// Native `StartsWith`/`EndsWith`/`Contains`/`Like` evaluation.
-    pub(in crate::column) const STRING_PATTERN: Self = Self(1 << 5);
+    pub(in crate::column) const STRING_PATTERN: Self = Self(1 << 2);
     /// Native ASCII case-insensitive (`ignore_ascii_case`) evaluation.
-    pub(in crate::column) const IGNORE_ASCII_CASE: Self = Self(1 << 6);
-    /// Honors incoming `RowSelection` mask during encoded filtering.
-    pub(in crate::column) const SELECTION_MASK_FILTER: Self = Self(1 << 7);
-    /// `O(1)` random-access seek across unselected blocks/vectors.
-    pub(in crate::column) const RANDOM_ACCESS_SKIP: Self = Self(1 << 8);
+    pub(in crate::column) const IGNORE_ASCII_CASE: Self = Self(1 << 3);
 
     /// Combines two capability sets.
     #[inline]
@@ -167,8 +158,6 @@ impl Decimal256Key {
     }
 }
 
-pub(in crate::column) use crate::encoding::FloatCompareOp;
-
 /// Value comparison operator over already-validated literals of type `T`.
 ///
 /// For [`CompareOp::In`], the decoded (and, when larger than
@@ -183,6 +172,21 @@ enum CompareOp<T> {
     GtEq(T),
     Between { low: T, high: T },
     In,
+}
+
+/// Converts a non-`In` [`CompareOp`] into a Layer 2 [`FloatCompareOp`].
+#[inline]
+const fn to_float_compare_op<T: Copy>(op: CompareOp<T>) -> Option<FloatCompareOp<T>> {
+    match op {
+        CompareOp::Eq(v) => Some(FloatCompareOp::Eq(v)),
+        CompareOp::NotEq(v) => Some(FloatCompareOp::NotEq(v)),
+        CompareOp::Lt(v) => Some(FloatCompareOp::Lt(v)),
+        CompareOp::LtEq(v) => Some(FloatCompareOp::LtEq(v)),
+        CompareOp::Gt(v) => Some(FloatCompareOp::Gt(v)),
+        CompareOp::GtEq(v) => Some(FloatCompareOp::GtEq(v)),
+        CompareOp::Between { low, high } => Some(FloatCompareOp::Between { low, high }),
+        CompareOp::In => None,
+    }
 }
 
 /// Byte-slice comparison operator over already-validated literals.
@@ -900,129 +904,6 @@ fn eval_bytes_op(op: BytesCompare<'_>, value: &[u8], in_indices: &[usize]) -> bo
             values.iter().any(|lit| value.eq_ignore_ascii_case(lit))
         }
     }
-}
-
-/// Returns `true` if `haystack` contains `needle` (optionally ASCII case-insensitive).
-#[inline]
-fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: bool) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    let first = needle[0];
-    let limit = haystack.len() - needle.len();
-    if ignore_ascii_case {
-        let mut i = 0;
-        while i <= limit {
-            if haystack[i].eq_ignore_ascii_case(&first)
-                && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
-            {
-                return true;
-            }
-            i += 1;
-        }
-    } else {
-        let mut i = 0;
-        while i <= limit {
-            if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    false
-}
-
-/// Byte length of the leading UTF-8 scalar value at `bytes[0..]` (or `1` if invalid UTF-8).
-#[inline]
-fn utf8_char_len(bytes: &[u8]) -> usize {
-    let b0 = bytes[0];
-    if b0 < 0x80 {
-        return 1;
-    }
-    let len = match b0 {
-        0xC2..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF4 => 4,
-        _ => return 1,
-    };
-    if bytes.len() >= len && std::str::from_utf8(&bytes[..len]).is_ok() {
-        len
-    } else {
-        1
-    }
-}
-
-/// Zero-allocation SQL `LIKE` / `ILIKE` matcher (`%` matches 0+ UTF-8 characters / bytes,
-/// `_` matches 1 UTF-8 character or 1 invalid byte, `\` escapes the next byte).
-fn bytes_like_match(haystack: &[u8], pattern: &[u8], ignore_ascii_case: bool) -> bool {
-    let mut h = 0_usize;
-    let mut p = 0_usize;
-    let mut star_p: Option<usize> = None;
-    let mut star_h = 0_usize;
-
-    while h < haystack.len() {
-        if p < pattern.len() {
-            match pattern[p] {
-                b'%' => {
-                    while p < pattern.len() && pattern[p] == b'%' {
-                        p += 1;
-                    }
-                    star_p = Some(p);
-                    star_h = h;
-                    continue;
-                }
-                b'_' => {
-                    h += utf8_char_len(&haystack[h..]);
-                    p += 1;
-                    continue;
-                }
-                b'\\' => {
-                    let (lit, step) = if p + 1 < pattern.len() {
-                        (pattern[p + 1], 2)
-                    } else {
-                        (b'\\', 1)
-                    };
-                    let matched = if ignore_ascii_case {
-                        haystack[h].eq_ignore_ascii_case(&lit)
-                    } else {
-                        haystack[h] == lit
-                    };
-                    if matched {
-                        h += 1;
-                        p += step;
-                        continue;
-                    }
-                }
-                lit => {
-                    let matched = if ignore_ascii_case {
-                        haystack[h].eq_ignore_ascii_case(&lit)
-                    } else {
-                        haystack[h] == lit
-                    };
-                    if matched {
-                        h += 1;
-                        p += 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        if let Some(sp) = star_p {
-            star_h += utf8_char_len(&haystack[star_h..]);
-            h = star_h;
-            p = sp;
-        } else {
-            return false;
-        }
-    }
-
-    while p < pattern.len() && pattern[p] == b'%' {
-        p += 1;
-    }
-    p == pattern.len()
 }
 
 /// Evaluates `pred` over `count` items from `iter`, packing LSB-first results into
@@ -1895,16 +1776,7 @@ impl<'a> PreparedPredicate<'a> {
         let PreparedKind::Fixed(FixedCompare::Float(op)) = self.0 else {
             return None;
         };
-        match op {
-            CompareOp::Eq(v) => Some(FloatCompareOp::Eq(v)),
-            CompareOp::NotEq(v) => Some(FloatCompareOp::NotEq(v)),
-            CompareOp::Lt(v) => Some(FloatCompareOp::Lt(v)),
-            CompareOp::LtEq(v) => Some(FloatCompareOp::LtEq(v)),
-            CompareOp::Gt(v) => Some(FloatCompareOp::Gt(v)),
-            CompareOp::GtEq(v) => Some(FloatCompareOp::GtEq(v)),
-            CompareOp::Between { low, high } => Some(FloatCompareOp::Between { low, high }),
-            CompareOp::In => None,
-        }
+        to_float_compare_op(op)
     }
 
     /// Extracts a non-`In` `f64` comparison operator when this predicate targets `DOUBLE`.
@@ -1913,16 +1785,7 @@ impl<'a> PreparedPredicate<'a> {
         let PreparedKind::Fixed(FixedCompare::Double(op)) = self.0 else {
             return None;
         };
-        match op {
-            CompareOp::Eq(v) => Some(FloatCompareOp::Eq(v)),
-            CompareOp::NotEq(v) => Some(FloatCompareOp::NotEq(v)),
-            CompareOp::Lt(v) => Some(FloatCompareOp::Lt(v)),
-            CompareOp::LtEq(v) => Some(FloatCompareOp::LtEq(v)),
-            CompareOp::Gt(v) => Some(FloatCompareOp::Gt(v)),
-            CompareOp::GtEq(v) => Some(FloatCompareOp::GtEq(v)),
-            CompareOp::Between { low, high } => Some(FloatCompareOp::Between { low, high }),
-            CompareOp::In => None,
-        }
+        to_float_compare_op(op)
     }
 
     /// High-level dispatch category for page-level fast paths.

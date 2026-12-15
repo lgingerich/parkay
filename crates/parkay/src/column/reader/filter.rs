@@ -14,6 +14,8 @@ use crate::column::predicate::{
     DictionaryMatchSummary, FilterKind, PreparedPredicate, PushdownCapabilities,
 };
 use crate::column::selection::RowSelectionMut;
+use crate::encoding::FloatCompareOp;
+use crate::encoding::alp::AlpValueType;
 use crate::errors::{ColumnUnsupported as Unsupported, ReadError};
 use crate::page::Codecs;
 use crate::pruning::{OffsetIndex, Predicate};
@@ -50,39 +52,30 @@ enum ValuesFilter {
     /// satisfy `required_capabilities`.
     Pushdown {
         required_capabilities: PushdownCapabilities,
-        dictionary: DictionaryFilterState,
+        /// Lazily evaluated dictionary summary shared across all dictionary pages in the
+        /// chunk (`None` until the first dictionary page is reached).
+        dictionary: Option<DictionaryMatchSummary>,
     },
 }
 
-/// Lazy dictionary evaluation state shared across all dictionary pages in one chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DictionaryFilterState {
-    /// Dictionary has not been loaded or evaluated yet.
-    Unloaded,
-    /// Zero dictionary entries match; skip every dictionary page without reading its body.
-    AllFalse,
-    /// Every dictionary entry matches; dictionary pages reduce to `IsNotNull`.
-    AllTrue,
-    /// Exactly one dictionary entry matches; compare each index directly against `code`.
-    SingleCode { code: u32 },
-    /// Multiple dictionary entries match; look up each index in `dict_match_bits`.
-    Bitset,
-}
-
-/// Resolved encoded-pushdown mode for one page, carrying dictionary match state without
-/// borrowing `ctx.storage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Resolved encoded-pushdown mode for one page, carrying typed predicate payloads
+/// without borrowing `ctx.storage`.
+#[derive(Debug, Clone, Copy)]
 enum EncodedAction {
     /// Dictionary-encoded page matching one dictionary code.
     DictionarySingleCode { code: u32 },
     /// Dictionary-encoded page matching `storage.dict_match_bits`.
     DictionaryBitset,
-    /// Non-dictionary page evaluated directly against the prepared predicate.
-    Values,
+    /// `RLE` `BOOLEAN` page matching `value == target`.
+    RleBoolean(bool),
+    /// `ALP` `FLOAT` page evaluated against `op`.
+    AlpFloat(FloatCompareOp<f32>),
+    /// `ALP` `DOUBLE` page evaluated against `op`.
+    AlpDouble(FloatCompareOp<f64>),
 }
 
 /// Per-page filter action, resolved once when a data page begins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 enum PageFilterAction {
     /// Skip the page without fetching, checksumming, or decompressing its body.
     Skip { clear_selection: bool },
@@ -113,7 +106,7 @@ impl ChunkFilter {
                 if options.encoded_pushdown() {
                     Self::Values(ValuesFilter::Pushdown {
                         required_capabilities: prepared.required_capabilities(),
-                        dictionary: DictionaryFilterState::Unloaded,
+                        dictionary: None,
                     })
                 } else {
                     Self::Values(ValuesFilter::Materialized)
@@ -329,7 +322,9 @@ impl ActiveChunk {
                     EncodedAction::DictionaryBitset => {
                         EncodedFilter::DictionaryBitset(&ctx.storage.dict_match_bits)
                     }
-                    EncodedAction::Values => EncodedFilter::Values(prepared),
+                    EncodedAction::RleBoolean(target) => EncodedFilter::RleBoolean(target),
+                    EncodedAction::AlpFloat(op) => EncodedFilter::AlpFloat(op),
+                    EncodedAction::AlpDouble(op) => EncodedFilter::AlpDouble(op),
                 };
                 let Some(page) = &mut self.page else {
                     return Ok((0, None));
@@ -393,52 +388,70 @@ impl ActiveChunk {
                 if !page_capabilities.contains(*required_capabilities) {
                     return Ok(Ok(PageFilterAction::Materialized));
                 }
-                if matches!(page_encoding, PageEncoding::Dictionary(_)) {
-                    if *dictionary == DictionaryFilterState::Unloaded {
-                        if let Some(stop) =
-                            self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)?
-                        {
-                            return Ok(Err(stop));
-                        }
-                        *dictionary = match prepared.eval_dictionary(
-                            &ctx.storage.page.dictionary,
-                            plan.stored_form,
-                            &ctx.storage.in_scratch,
-                            &mut ctx.storage.dict_match_bits,
-                        ) {
-                            DictionaryMatchSummary::AllFalse => DictionaryFilterState::AllFalse,
-                            DictionaryMatchSummary::AllTrue => DictionaryFilterState::AllTrue,
-                            DictionaryMatchSummary::SingleCode { code } => {
-                                DictionaryFilterState::SingleCode { code }
+                match page_encoding {
+                    PageEncoding::Dictionary(_) => {
+                        let summary = if let Some(summary) = *dictionary {
+                            summary
+                        } else {
+                            if let Some(stop) =
+                                self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)?
+                            {
+                                return Ok(Err(stop));
                             }
-                            DictionaryMatchSummary::Bitset => DictionaryFilterState::Bitset,
+                            let summary = prepared.eval_dictionary(
+                                &ctx.storage.page.dictionary,
+                                plan.stored_form,
+                                &ctx.storage.in_scratch,
+                                &mut ctx.storage.dict_match_bits,
+                            );
+                            *dictionary = Some(summary);
+                            summary
                         };
-                    }
-                    return Ok(Ok(match *dictionary {
-                        DictionaryFilterState::AllFalse => PageFilterAction::Skip {
-                            clear_selection: true,
-                        },
-                        DictionaryFilterState::AllTrue => {
-                            if plan.leaf_nullable() {
-                                PageFilterAction::LevelsOnly { is_null: false }
-                            } else {
-                                PageFilterAction::Skip {
-                                    clear_selection: false,
+                        Ok(Ok(match summary {
+                            DictionaryMatchSummary::AllFalse => PageFilterAction::Skip {
+                                clear_selection: true,
+                            },
+                            DictionaryMatchSummary::AllTrue => {
+                                if plan.leaf_nullable() {
+                                    PageFilterAction::LevelsOnly { is_null: false }
+                                } else {
+                                    PageFilterAction::Skip {
+                                        clear_selection: false,
+                                    }
                                 }
                             }
+                            DictionaryMatchSummary::SingleCode { code } => {
+                                PageFilterAction::EncodedPushdown(
+                                    EncodedAction::DictionarySingleCode { code },
+                                )
+                            }
+                            DictionaryMatchSummary::Bitset => {
+                                PageFilterAction::EncodedPushdown(EncodedAction::DictionaryBitset)
+                            }
+                        }))
+                    }
+                    PageEncoding::RleBoolean => Ok(Ok(match prepared.kind() {
+                        FilterKind::Boolean(target) => {
+                            PageFilterAction::EncodedPushdown(EncodedAction::RleBoolean(target))
                         }
-                        DictionaryFilterState::SingleCode { code } => {
-                            PageFilterAction::EncodedPushdown(EncodedAction::DictionarySingleCode {
-                                code,
-                            })
-                        }
-                        DictionaryFilterState::Bitset => {
-                            PageFilterAction::EncodedPushdown(EncodedAction::DictionaryBitset)
-                        }
-                        DictionaryFilterState::Unloaded => PageFilterAction::Materialized,
-                    }));
+                        _ => PageFilterAction::Materialized,
+                    })),
+                    PageEncoding::Alp(AlpValueType::Float) => Ok(Ok(prepared
+                        .as_float_compare_op()
+                        .map_or(PageFilterAction::Materialized, |op| {
+                            PageFilterAction::EncodedPushdown(EncodedAction::AlpFloat(op))
+                        }))),
+                    PageEncoding::Alp(AlpValueType::Double) => Ok(Ok(prepared
+                        .as_double_compare_op()
+                        .map_or(PageFilterAction::Materialized, |op| {
+                            PageFilterAction::EncodedPushdown(EncodedAction::AlpDouble(op))
+                        }))),
+                    PageEncoding::Plain
+                    | PageEncoding::ByteStreamSplit(_)
+                    | PageEncoding::DeltaBinaryPacked(_)
+                    | PageEncoding::DeltaLengthByteArray(_)
+                    | PageEncoding::DeltaByteArray(_) => Ok(Ok(PageFilterAction::Materialized)),
                 }
-                Ok(Ok(PageFilterAction::EncodedPushdown(EncodedAction::Values)))
             }
         }
     }

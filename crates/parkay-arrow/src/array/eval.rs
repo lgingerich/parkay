@@ -16,6 +16,7 @@ use arrow_array::{
 use arrow_buffer::ArrowNativeType as _;
 use arrow_schema::{DataType, TimeUnit};
 use parkay::metadata::Node;
+use parkay::pruning::{bytes_contains, bytes_like_match};
 use parkay::types::{LogicalType, PhysicalType};
 
 use crate::ArrowError;
@@ -757,111 +758,6 @@ where
         }
     }
     Ok(())
-}
-
-fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: bool) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    let first = needle[0];
-    let limit = haystack.len() - needle.len();
-    if ignore_ascii_case {
-        (0..=limit).any(|i| {
-            haystack[i].eq_ignore_ascii_case(&first)
-                && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
-        })
-    } else {
-        (0..=limit).any(|i| haystack[i] == first && &haystack[i..i + needle.len()] == needle)
-    }
-}
-
-fn utf8_char_len(bytes: &[u8]) -> usize {
-    let b0 = bytes[0];
-    if b0 < 0x80 {
-        return 1;
-    }
-    let len = match b0 {
-        0xC2..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF4 => 4,
-        _ => return 1,
-    };
-    if bytes.len() >= len && std::str::from_utf8(&bytes[..len]).is_ok() {
-        len
-    } else {
-        1
-    }
-}
-
-fn bytes_like_match(haystack: &[u8], pattern: &[u8], ignore_ascii_case: bool) -> bool {
-    let mut h = 0_usize;
-    let mut p = 0_usize;
-    let mut star_p: Option<usize> = None;
-    let mut star_h = 0_usize;
-
-    while h < haystack.len() {
-        if p < pattern.len() {
-            match pattern[p] {
-                b'%' => {
-                    while p < pattern.len() && pattern[p] == b'%' {
-                        p += 1;
-                    }
-                    star_p = Some(p);
-                    star_h = h;
-                    continue;
-                }
-                b'_' => {
-                    h += utf8_char_len(&haystack[h..]);
-                    p += 1;
-                    continue;
-                }
-                b'\\' => {
-                    let (lit, step) = if p + 1 < pattern.len() {
-                        (pattern[p + 1], 2)
-                    } else {
-                        (b'\\', 1)
-                    };
-                    let matched = if ignore_ascii_case {
-                        haystack[h].eq_ignore_ascii_case(&lit)
-                    } else {
-                        haystack[h] == lit
-                    };
-                    if matched {
-                        h += 1;
-                        p += step;
-                        continue;
-                    }
-                }
-                lit => {
-                    let matched = if ignore_ascii_case {
-                        haystack[h].eq_ignore_ascii_case(&lit)
-                    } else {
-                        haystack[h] == lit
-                    };
-                    if matched {
-                        h += 1;
-                        p += 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        if let Some(sp) = star_p {
-            star_h += utf8_char_len(&haystack[star_h..]);
-            h = star_h;
-            p = sp;
-        } else {
-            return false;
-        }
-    }
-
-    while p < pattern.len() && pattern[p] == b'%' {
-        p += 1;
-    }
-    p == pattern.len()
 }
 
 fn parse_byte_array(v: &FilterValue) -> Result<&[u8], ArrowError> {

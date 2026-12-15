@@ -13,8 +13,8 @@ use crate::column::chunk::ChunkPlan;
 use crate::column::layout::SlotValidity;
 use crate::column::levels::{LevelsTarget, PageLevels};
 use crate::column::output::{ChunkBytes, Stopped};
-use crate::column::predicate::PreparedPredicate;
 use crate::column::selection::RowSelectionMut;
+use crate::encoding::FloatCompareOp;
 use crate::errors::{PageError, PageReadError, ReadError};
 use crate::page::{V2LevelsSizes, frame_v2_body};
 use crate::primitives::{BitMaskSlice, Bits, BitsMut, compact_bits, spread_bits};
@@ -45,8 +45,12 @@ pub(in crate::column) enum EncodedFilter<'a> {
     DictionarySingleCode { code: u32 },
     /// Dictionary-encoded page matching a precomputed dictionary bitset.
     DictionaryBitset(&'a [u64]),
-    /// Non-dictionary encoded page evaluated directly against `predicate`.
-    Values(&'a PreparedPredicate<'a>),
+    /// `RLE` `BOOLEAN` page matching `value == target`.
+    RleBoolean(bool),
+    /// `ALP` `FLOAT` page evaluated against a single-precision comparison operator.
+    AlpFloat(FloatCompareOp<f32>),
+    /// `ALP` `DOUBLE` page evaluated against a double-precision comparison operator.
+    AlpDouble(FloatCompareOp<f64>),
 }
 
 impl ActivePage {
