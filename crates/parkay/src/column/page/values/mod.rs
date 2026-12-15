@@ -302,6 +302,9 @@ impl ValuesState {
             (Self::DeltaBinaryPacked(delta), EncodedFilter::Delta(op)) => {
                 delta.eval(page.bytes, op, selection)
             }
+            (Self::ByteStreamSplit(split), EncodedFilter::ByteStreamSplit(op)) => {
+                split.eval(page.bytes, page.entry_count, op, selection)
+            }
             _ => {
                 debug_assert!(
                     false,

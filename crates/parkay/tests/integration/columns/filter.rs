@@ -3094,3 +3094,190 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_int64
         assert_eq!(mask_on, mask_off, "DELTA int64 mismatch for {pred:?}");
     }
 }
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_byte_stream_split_float() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // 1. Optional FLOAT with -0.0, +0.0, NaN, ±Inf, finite negatives/positives, and sparse mask.
+    let float_rows: Vec<f32> = (0..1_000_i16)
+        .map(|i| match i {
+            3 => -0.0,
+            7 => 0.0,
+            129 => f32::NAN,
+            130 => f32::INFINITY,
+            131 => f32::NEG_INFINITY,
+            _ => (f32::from(i) - 500.0) * 1.25,
+        })
+        .collect();
+    let float_file = write_file(
+        "optional float a",
+        &[nullable_rows(&float_rows, 701)],
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::BYTE_STREAM_SPLIT)
+            .set_data_page_row_count_limit(200),
+    );
+    let float_chunk = first_chunk(&float_file);
+    for pred in [
+        Predicate::Eq(Value::Float(0.0)),
+        Predicate::NotEq(Value::Float(0.0)),
+        Predicate::Lt(Value::Float(0.0)),
+        Predicate::GtEq(Value::Float(0.0)),
+        Predicate::Gt(Value::Float(100.0)),
+        Predicate::Between {
+            low: Value::Float(-50.0),
+            high: Value::Float(50.0),
+        },
+        Predicate::Eq(Value::Float(f32::NAN)),
+        Predicate::NotEq(Value::Float(f32::NAN)),
+    ] {
+        for sparse in [false, true] {
+            let mut mask_on = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
+            if sparse {
+                for (i, byte) in mask_on.iter_mut().enumerate() {
+                    *byte = if i % 7 == 0 { 0x55 } else { 0x00 };
+                }
+            }
+            let mut mask_off = mask_on.clone();
+            let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_000).unwrap();
+            let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_000).unwrap();
+            reader.begin(
+                &float_chunk,
+                &Limits::new(),
+                ReadOptions::new().with_encoded_pushdown(true),
+            );
+            let prog_on = reader
+                .filter(
+                    ChunkBytes::new(&float_file, 0),
+                    &mut codecs,
+                    &pred,
+                    &mut sel_on,
+                )
+                .unwrap();
+            reader.begin(
+                &float_chunk,
+                &Limits::new(),
+                ReadOptions::new().with_encoded_pushdown(false),
+            );
+            let prog_off = reader
+                .filter(
+                    ChunkBytes::new(&float_file, 0),
+                    &mut codecs,
+                    &pred,
+                    &mut sel_off,
+                )
+                .unwrap();
+            assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+            assert_eq!(
+                mask_on, mask_off,
+                "BSS float mismatch sparse={sparse} pred={pred:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_byte_stream_split_double_and_uint32() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // Required DOUBLE + Required UINT_32.
+    let double_rows: Vec<f64> = (0..600).map(|i| (f64::from(i) - 300.0) * 3.5).collect();
+    let double_file = write_file(
+        "required double a",
+        &[double_rows],
+        properties(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::BYTE_STREAM_SPLIT),
+    );
+    let double_chunk = first_chunk(&double_file);
+    for pred in [
+        Predicate::GtEq(Value::Double(0.0)),
+        Predicate::Lt(Value::Double(-100.0)),
+        Predicate::Between {
+            low: Value::Double(-25.0),
+            high: Value::Double(25.0),
+        },
+    ] {
+        let mut mask_on = vec![0xFF_u8; 600_usize.div_ceil(8)];
+        let mut mask_off = mask_on.clone();
+        let mut sel_on = RowSelectionMut::new(&mut mask_on, 600).unwrap();
+        let mut sel_off = RowSelectionMut::new(&mut mask_off, 600).unwrap();
+        reader.begin(
+            &double_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(true),
+        );
+        let prog_on = reader
+            .filter(
+                ChunkBytes::new(&double_file, 0),
+                &mut codecs,
+                &pred,
+                &mut sel_on,
+            )
+            .unwrap();
+        reader.begin(
+            &double_chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(false),
+        );
+        let prog_off = reader
+            .filter(
+                ChunkBytes::new(&double_file, 0),
+                &mut codecs,
+                &pred,
+                &mut sel_off,
+            )
+            .unwrap();
+        assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+        assert_eq!(mask_on, mask_off, "BSS double mismatch pred={pred:?}");
+    }
+
+    let uint_rows: Vec<i32> = (0..512_u32)
+        .map(|i| (0x7FFF_FF00_u32.wrapping_add(i * 3)).cast_signed())
+        .collect();
+    let uint_file = write_file(
+        "required int32 a (INTEGER(32, false))",
+        &[uint_rows],
+        properties(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::BYTE_STREAM_SPLIT),
+    );
+    let uint_chunk = first_chunk(&uint_file);
+    let pred = Predicate::GtEq(Value::Int32(0x8000_0000_u32.cast_signed()));
+    let mut mask_on = vec![0xFF_u8; 512_usize.div_ceil(8)];
+    let mut mask_off = mask_on.clone();
+    let mut sel_on = RowSelectionMut::new(&mut mask_on, 512).unwrap();
+    let mut sel_off = RowSelectionMut::new(&mut mask_off, 512).unwrap();
+    reader.begin(
+        &uint_chunk,
+        &Limits::new(),
+        ReadOptions::new().with_encoded_pushdown(true),
+    );
+    let prog_on = reader
+        .filter(
+            ChunkBytes::new(&uint_file, 0),
+            &mut codecs,
+            &pred,
+            &mut sel_on,
+        )
+        .unwrap();
+    reader.begin(
+        &uint_chunk,
+        &Limits::new(),
+        ReadOptions::new().with_encoded_pushdown(false),
+    );
+    let prog_off = reader
+        .filter(
+            ChunkBytes::new(&uint_file, 0),
+            &mut codecs,
+            &pred,
+            &mut sel_off,
+        )
+        .unwrap();
+    assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+    assert_eq!(mask_on, mask_off, "BSS uint32 mismatch");
+}

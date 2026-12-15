@@ -1130,6 +1130,17 @@ fn bench_column_filter<'a>(
             Some(Predicate::Lt(Value::Int64(-1))),
             true,
         ),
+        "float_split" => (
+            Predicate::GtEq(Value::Float(0.0)),
+            Some(Predicate::GtEq(Value::Float(1000.0))),
+            true,
+        ),
+        "double_split" => (
+            Predicate::GtEq(Value::Double(0.0)),
+            Some(Predicate::GtEq(Value::Double(1000.0))),
+            true,
+        ),
+        "float_split_nullable_half" => (Predicate::GtEq(Value::Float(0.0)), None, false),
         "byte_array_short" | "byte_array_long" => (
             Predicate::Contains {
                 needle: b"abc",

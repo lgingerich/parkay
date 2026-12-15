@@ -11,8 +11,10 @@ use crate::column::layout::{
     DecimalWidth, NarrowIntWidth, SlotValidity, Step, ValuesTarget, advance_plain_fixed_values,
     values_size_error,
 };
+use crate::column::selection::RowSelectionMut;
 use crate::encoding::byte_stream_split::{
-    decode_byte_stream_split, decode_byte_stream_split_width, spread_byte_stream_split_width,
+    SplitCompareOp, decode_byte_stream_split, decode_byte_stream_split_width,
+    eval_byte_stream_split, spread_byte_stream_split_width,
 };
 use crate::encoding::{ValueWidth, WIDTH_FOUR};
 use crate::errors::PageReadError;
@@ -71,6 +73,28 @@ impl SplitCursor {
         let stored_width = self.values.stored_width();
         let cursor = &mut self.cursor;
         advance_plain_fixed_values(cursor, streams, value_count, stored_width, page_entry_count)?;
+        Ok(())
+    }
+
+    /// Evaluates `op` directly on `BYTE_STREAM_SPLIT` byte streams without interleaving.
+    pub(super) fn eval(
+        &mut self,
+        streams: &[u8],
+        page_entry_count: u32,
+        op: SplitCompareOp,
+        selection: &mut RowSelectionMut<'_>,
+    ) -> Result<(), PageReadError> {
+        let count = selection.row_count();
+        let start = self.cursor as usize;
+        let stored_width = self.values.stored_width();
+        advance_plain_fixed_values(
+            &mut self.cursor,
+            streams,
+            count,
+            stored_width,
+            page_entry_count,
+        )?;
+        eval_byte_stream_split(streams, start, op, selection.bits_mut(), count);
         Ok(())
     }
 

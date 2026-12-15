@@ -109,7 +109,8 @@ impl ColumnReader {
     /// values; when [`ReadOptions::encoded_pushdown`] is enabled (the default), encodings
     /// whose static capabilities cover `predicate` evaluate directly on encoded data
     /// (dictionary bitsets/single-code checks, `RLE` `BOOLEAN` runs, `ALP` vectors,
-    /// zero-copy `PLAIN` values, and `DELTA_BINARY_PACKED` miniblocks).
+    /// zero-copy `PLAIN` values, `DELTA_BINARY_PACKED` miniblocks, and
+    /// `BYTE_STREAM_SPLIT` byte planes).
     ///
     /// If `bytes` does not hold the next page header or body, this returns
     /// [`FilterProgress::stopped`] as `Some(Stopped::MissingBytes { .. })`. Resume with
@@ -606,8 +607,10 @@ fn resolve_non_dictionary_filter<'a>(
         PageEncoding::DeltaBinaryPacked(values) => prepared
             .as_delta_compare_op(values)
             .map(EncodedFilter::Delta),
+        PageEncoding::ByteStreamSplit(values) => prepared
+            .as_split_compare_op(values)
+            .map(EncodedFilter::ByteStreamSplit),
         PageEncoding::Dictionary(_)
-        | PageEncoding::ByteStreamSplit(_)
         | PageEncoding::DeltaLengthByteArray(_)
         | PageEncoding::DeltaByteArray(_) => None,
     }

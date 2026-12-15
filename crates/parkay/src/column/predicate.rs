@@ -16,7 +16,8 @@ use super::chunk::CompareOrder;
 use super::layout::StoredForm;
 use super::layout::convert::{convert_decimal_at_128, convert_decimal_at_256, int96_nanoseconds};
 use super::layout::dictionary::DictionaryBuffer;
-use super::page::DeltaValues;
+use super::page::{DeltaValues, SplitValues};
+use crate::encoding::byte_stream_split::SplitCompareOp;
 use crate::encoding::delta_binary_packed::DeltaCompareOp;
 use crate::encoding::{
     ScalarCompareOp, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE, WIDTH_SIXTEEN,
@@ -1831,6 +1832,57 @@ impl<'a> PreparedPredicate<'a> {
             (DeltaValues::Int64, FixedCompare::UnsignedInt64(op)) => {
                 match to_scalar_compare_op(op) {
                     Some(op) => Some(DeltaCompareOp::UInt64(op)),
+                    None => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Extracts a non-`In` scalar comparison operator for a `BYTE_STREAM_SPLIT` page whose
+    /// values decode as `values`. Narrowed integers, decimals, and other widths return `None`.
+    #[inline]
+    pub(in crate::column) const fn as_split_compare_op(
+        &self,
+        values: SplitValues,
+    ) -> Option<SplitCompareOp> {
+        let PreparedKind::Fixed(compare) = self.0 else {
+            return None;
+        };
+        match (values, compare) {
+            (SplitValues::AsStored(WIDTH_FOUR), FixedCompare::Float(op)) => {
+                match to_scalar_compare_op(op) {
+                    Some(op) => Some(SplitCompareOp::Float(op)),
+                    None => None,
+                }
+            }
+            (SplitValues::AsStored(WIDTH_FOUR), FixedCompare::SignedInt32(op)) => {
+                match to_scalar_compare_op(op) {
+                    Some(op) => Some(SplitCompareOp::Int32(op)),
+                    None => None,
+                }
+            }
+            (SplitValues::AsStored(WIDTH_FOUR), FixedCompare::UnsignedInt32(op)) => {
+                match to_scalar_compare_op(op) {
+                    Some(op) => Some(SplitCompareOp::UInt32(op)),
+                    None => None,
+                }
+            }
+            (SplitValues::AsStored(WIDTH_EIGHT), FixedCompare::Double(op)) => {
+                match to_scalar_compare_op(op) {
+                    Some(op) => Some(SplitCompareOp::Double(op)),
+                    None => None,
+                }
+            }
+            (SplitValues::AsStored(WIDTH_EIGHT), FixedCompare::SignedInt64(op)) => {
+                match to_scalar_compare_op(op) {
+                    Some(op) => Some(SplitCompareOp::Int64(op)),
+                    None => None,
+                }
+            }
+            (SplitValues::AsStored(WIDTH_EIGHT), FixedCompare::UnsignedInt64(op)) => {
+                match to_scalar_compare_op(op) {
+                    Some(op) => Some(SplitCompareOp::UInt64(op)),
                     None => None,
                 }
             }
