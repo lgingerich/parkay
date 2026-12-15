@@ -652,14 +652,33 @@ fn resolve_int32_mapping(
         _ => match arrow_type {
             DataType::Int8 | DataType::UInt8 => LeafConversion::Int32ToNarrow1,
             DataType::Int16 | DataType::UInt16 => LeafConversion::Int32ToNarrow2,
-            DataType::Int32
-            | DataType::UInt32
-            | DataType::Date32
-            | DataType::Time32(ArrowTimeUnit::Second | ArrowTimeUnit::Millisecond)
-            | DataType::Decimal32(_, _) => LeafConversion::Identity,
+            DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Decimal32(_, _) => {
+                LeafConversion::Identity
+            }
+            DataType::Time32(arrow_unit) => match (node.logical_type(), *arrow_unit) {
+                (
+                    Some(LogicalType::Time {
+                        unit: ParquetTimeUnit::Milliseconds,
+                        ..
+                    }),
+                    ArrowTimeUnit::Second,
+                ) => LeafConversion::ScaleInt32Div(1_000),
+                (_, ArrowTimeUnit::Second | ArrowTimeUnit::Millisecond) => LeafConversion::Identity,
+                _ => {
+                    return Err(incompat_leaf(
+                        node,
+                        PhysicalType::Int32,
+                        arrow_type,
+                        field_name,
+                    ));
+                }
+            },
             DataType::Date64 => LeafConversion::Int32ToDate64,
             DataType::Decimal64(_, _) => LeafConversion::Int32ToDecimal64,
             DataType::Decimal128(_, _) => LeafConversion::Int32ToDecimal128,
+            DataType::Decimal256(p, s) if *p <= 38 && decimal_scale_matches(node, *s) => {
+                LeafConversion::Int32ToDecimal256
+            }
             _ => {
                 return Err(incompat_leaf(
                     node,
@@ -673,6 +692,14 @@ fn resolve_int32_mapping(
     Ok((BinaryLayout::Offsets32, false, conv))
 }
 
+fn decimal_scale_matches(node: Node<'_>, arrow_scale: i8) -> bool {
+    match node.logical_type() {
+        Some(LogicalType::Decimal { scale, .. }) => scale == i32::from(arrow_scale),
+        None => true,
+        Some(_) => false,
+    }
+}
+
 fn resolve_int64_mapping(
     node: Node<'_>,
     arrow_type: &DataType,
@@ -682,34 +709,54 @@ fn resolve_int64_mapping(
         DataType::Int64
         | DataType::UInt64
         | DataType::Date64
-        | DataType::Time64(ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond)
         | DataType::Duration(_)
         | DataType::Decimal64(_, _) => LeafConversion::Identity,
-        DataType::Timestamp(arrow_unit, _) => match (node.logical_type(), *arrow_unit) {
+        DataType::Time64(arrow_unit) => match (node.logical_type(), *arrow_unit) {
             (
-                Some(LogicalType::Timestamp {
+                Some(LogicalType::Time {
                     unit: ParquetTimeUnit::Milliseconds,
                     ..
                 }),
-                ArrowTimeUnit::Second,
-            ) => LeafConversion::ScaleInt64Div(1_000),
-            (
-                Some(LogicalType::Timestamp {
+                ArrowTimeUnit::Microsecond,
+            )
+            | (
+                Some(LogicalType::Time {
                     unit: ParquetTimeUnit::Microseconds,
                     ..
                 }),
-                ArrowTimeUnit::Second,
-            ) => LeafConversion::ScaleInt64Div(1_000_000),
+                ArrowTimeUnit::Nanosecond,
+            ) => LeafConversion::ScaleInt64Mul(1_000),
             (
-                Some(LogicalType::Timestamp {
+                Some(LogicalType::Time {
+                    unit: ParquetTimeUnit::Milliseconds,
+                    ..
+                }),
+                ArrowTimeUnit::Nanosecond,
+            ) => LeafConversion::ScaleInt64Mul(1_000_000),
+            (
+                Some(LogicalType::Time {
                     unit: ParquetTimeUnit::Nanoseconds,
                     ..
                 }),
-                ArrowTimeUnit::Second,
-            ) => LeafConversion::ScaleInt64Div(1_000_000_000),
-            _ => LeafConversion::Identity,
+                ArrowTimeUnit::Microsecond,
+            ) => LeafConversion::ScaleInt64Div(1_000),
+            (_, ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond) => LeafConversion::Identity,
+            _ => {
+                return Err(incompat_leaf(
+                    node,
+                    PhysicalType::Int64,
+                    arrow_type,
+                    field_name,
+                ));
+            }
         },
+        DataType::Timestamp(arrow_unit, _) => {
+            resolve_timestamp_conversion(node.logical_type(), *arrow_unit)
+        }
         DataType::Decimal128(_, _) => LeafConversion::Int64ToDecimal128,
+        DataType::Decimal256(p, s) if *p <= 38 && decimal_scale_matches(node, *s) => {
+            LeafConversion::Int64ToDecimal256
+        }
         _ => {
             return Err(incompat_leaf(
                 node,
@@ -720,6 +767,37 @@ fn resolve_int64_mapping(
         }
     };
     Ok((BinaryLayout::Offsets32, false, conv))
+}
+
+fn resolve_timestamp_conversion(
+    logical_type: Option<LogicalType>,
+    arrow_unit: ArrowTimeUnit,
+) -> LeafConversion {
+    let Some(LogicalType::Timestamp { unit, .. }) = logical_type else {
+        return LeafConversion::Identity;
+    };
+    match (unit, arrow_unit) {
+        (ParquetTimeUnit::Milliseconds, ArrowTimeUnit::Second)
+        | (ParquetTimeUnit::Microseconds, ArrowTimeUnit::Millisecond)
+        | (ParquetTimeUnit::Nanoseconds, ArrowTimeUnit::Microsecond) => {
+            LeafConversion::ScaleInt64Div(1_000)
+        }
+        (ParquetTimeUnit::Microseconds, ArrowTimeUnit::Second)
+        | (ParquetTimeUnit::Nanoseconds, ArrowTimeUnit::Millisecond) => {
+            LeafConversion::ScaleInt64Div(1_000_000)
+        }
+        (ParquetTimeUnit::Nanoseconds, ArrowTimeUnit::Second) => {
+            LeafConversion::ScaleInt64Div(1_000_000_000)
+        }
+        (ParquetTimeUnit::Milliseconds, ArrowTimeUnit::Microsecond)
+        | (ParquetTimeUnit::Microseconds, ArrowTimeUnit::Nanosecond) => {
+            LeafConversion::ScaleInt64Mul(1_000)
+        }
+        (ParquetTimeUnit::Milliseconds, ArrowTimeUnit::Nanosecond) => {
+            LeafConversion::ScaleInt64Mul(1_000_000)
+        }
+        _ => LeafConversion::Identity,
+    }
 }
 
 fn resolve_int96_mapping(
@@ -763,6 +841,15 @@ fn resolve_wide_decimal_mapping(
             false,
             LeafConversion::Decimal128ToDecimal64,
         )),
+        DataType::Decimal256(p, s)
+            if (1..=38).contains(&precision) && *p <= 38 && decimal_scale_matches(node, *s) =>
+        {
+            Ok((
+                BinaryLayout::Offsets32,
+                false,
+                LeafConversion::Decimal128ToDecimal256,
+            ))
+        }
         DataType::Decimal256(p, _) if (39..=76).contains(&precision) && *p <= 76 => {
             Ok((BinaryLayout::Offsets32, false, LeafConversion::Identity))
         }

@@ -244,6 +244,183 @@ fn dictionary_over_256_entries_and_nested_materialize_policy() {
     );
 }
 
+fn unpack_dict_prim<V: arrow_array::ArrowPrimitiveType>(arr: &ArrayRef) -> Vec<Option<V::Native>> {
+    let d = arr
+        .as_any()
+        .downcast_ref::<DictionaryArray<Int16Type>>()
+        .unwrap();
+    let vals = d
+        .values()
+        .as_any()
+        .downcast_ref::<arrow_array::PrimitiveArray<V>>()
+        .unwrap();
+    (0..d.len())
+        .map(|i| (!d.is_null(i)).then(|| vals.value(usize::try_from(d.keys().value(i)).unwrap())))
+        .collect()
+}
+
+fn build_fallback_dict_batch() -> RecordBatch {
+    use arrow_array::types::Float16Type;
+    use arrow_array::{
+        ArrowPrimitiveType, BooleanArray, Decimal128Array, Float16Array, PrimitiveArray,
+        TimestampMicrosecondArray,
+    };
+    type F16 = <Float16Type as ArrowPrimitiveType>::Native;
+
+    let keys = PrimitiveArray::<Int16Type>::from(vec![
+        Some(0),
+        None,
+        Some(1),
+        Some(0),
+        Some(2),
+        None,
+        Some(1),
+    ]);
+    let ts_values = TimestampMicrosecondArray::from(vec![
+        1_700_000_000_000_000,
+        1_700_000_100_000_000,
+        1_700_000_200_000_000,
+    ])
+    .with_timezone("UTC");
+    let ts_dict = DictionaryArray::try_new(keys.clone(), Arc::new(ts_values)).unwrap();
+
+    let dec_values = Decimal128Array::from(vec![-12_345_i128, 0, 999_999])
+        .with_precision_and_scale(18, 4)
+        .unwrap();
+    let dec_dict = DictionaryArray::try_new(keys.clone(), Arc::new(dec_values)).unwrap();
+
+    let f16_values = Float16Array::from(vec![
+        F16::from_f32(-1.5),
+        F16::from_f32(0.0),
+        F16::from_f32(3.25),
+    ]);
+    let f16_dict = DictionaryArray::try_new(keys, Arc::new(f16_values)).unwrap();
+
+    let bool_keys = PrimitiveArray::<Int16Type>::from(vec![
+        Some(0),
+        None,
+        Some(1),
+        Some(0),
+        Some(1),
+        None,
+        Some(0),
+    ]);
+    let bool_dict =
+        DictionaryArray::try_new(bool_keys, Arc::new(BooleanArray::from(vec![false, true])))
+            .unwrap();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts_dict", ts_dict.data_type().clone(), true),
+        Field::new("dec_dict", dec_dict.data_type().clone(), true),
+        Field::new("f16_dict", f16_dict.data_type().clone(), true),
+        Field::new("bool_dict", bool_dict.data_type().clone(), true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(ts_dict),
+            Arc::new(dec_dict),
+            Arc::new(f16_dict),
+            Arc::new(bool_dict),
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn dictionary_fallback_supports_timestamp_decimal128_float16_and_boolean() {
+    use arrow_array::types::{Decimal128Type, Float16Type, TimestampMicrosecondType};
+    use arrow_array::{ArrowPrimitiveType, BooleanArray};
+    use arrow_schema::TimeUnit;
+    type F16 = <Float16Type as ArrowPrimitiveType>::Native;
+
+    let batch = build_fallback_dict_batch();
+    let schema = batch.schema();
+
+    // Disable Parquet dictionary encoding so every column hits `LeafDictionary::Fallback`.
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .build();
+    let actual = read_parkay(write_batch(&batch, Some(props)), 3);
+    assert_eq!(actual.schema(), schema);
+    assert_eq!(actual.num_rows(), 7);
+
+    let out_ts = actual
+        .column(0)
+        .as_any()
+        .downcast_ref::<DictionaryArray<Int16Type>>()
+        .unwrap();
+    assert_eq!(
+        out_ts.values().data_type(),
+        &DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
+    );
+    assert_eq!(
+        unpack_dict_prim::<TimestampMicrosecondType>(actual.column(0)),
+        vec![
+            Some(1_700_000_000_000_000),
+            None,
+            Some(1_700_000_100_000_000),
+            Some(1_700_000_000_000_000),
+            Some(1_700_000_200_000_000),
+            None,
+            Some(1_700_000_100_000_000),
+        ]
+    );
+    assert_eq!(
+        unpack_dict_prim::<Decimal128Type>(actual.column(1)),
+        vec![
+            Some(-12_345),
+            None,
+            Some(0),
+            Some(-12_345),
+            Some(999_999),
+            None,
+            Some(0),
+        ]
+    );
+    assert_eq!(
+        unpack_dict_prim::<Float16Type>(actual.column(2)),
+        vec![
+            Some(F16::from_f32(-1.5)),
+            None,
+            Some(F16::from_f32(0.0)),
+            Some(F16::from_f32(-1.5)),
+            Some(F16::from_f32(3.25)),
+            None,
+            Some(F16::from_f32(0.0)),
+        ]
+    );
+
+    let out_bool = actual
+        .column(3)
+        .as_any()
+        .downcast_ref::<DictionaryArray<Int16Type>>()
+        .unwrap();
+    let bool_vals = out_bool
+        .values()
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .unwrap();
+    let actual_bool: Vec<Option<bool>> = (0..out_bool.len())
+        .map(|i| {
+            (!out_bool.is_null(i))
+                .then(|| bool_vals.value(usize::try_from(out_bool.keys().value(i)).unwrap()))
+        })
+        .collect();
+    assert_eq!(
+        actual_bool,
+        vec![
+            Some(false),
+            None,
+            Some(true),
+            Some(false),
+            Some(true),
+            None,
+            Some(false),
+        ]
+    );
+}
+
 fn arrow_cast_dict_to_strings(arr: &ArrayRef) -> Vec<Option<String>> {
     macro_rules! unpack {
         ($ty:ty) => {{

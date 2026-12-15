@@ -449,6 +449,16 @@ fn force_view_types_rewrites_embedded_arrow_schema() {
             ])),
             true,
         ),
+        Field::new(
+            "lv_utf8",
+            DataType::ListView(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+        Field::new(
+            "llv_bin",
+            DataType::LargeListView(Arc::new(Field::new("item", DataType::Binary, true))),
+            true,
+        ),
     ]));
 
     // Write WITH embedded ARROW:schema metadata.
@@ -497,4 +507,12 @@ fn force_view_types_rewrites_embedded_arrow_schema() {
         panic!("expected List");
     };
     assert_eq!(item.data_type(), &DataType::BinaryView);
+    let DataType::ListView(lv_item) = out.field(6).data_type() else {
+        panic!("expected ListView");
+    };
+    assert_eq!(lv_item.data_type(), &DataType::Utf8View);
+    let DataType::LargeListView(llv_item) = out.field(7).data_type() else {
+        panic!("expected LargeListView");
+    };
+    assert_eq!(llv_item.data_type(), &DataType::BinaryView);
 }

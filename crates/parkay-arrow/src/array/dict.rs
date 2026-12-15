@@ -7,15 +7,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::types::{
-    ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type,
+    Decimal256Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+    DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, IntervalDayTimeType, IntervalMonthDayNanoType, IntervalYearMonthType,
+    Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BinaryViewArray, FixedSizeBinaryArray,
-    LargeBinaryArray, LargeStringArray, PrimitiveArray, StringArray, StringViewArray,
+    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BinaryViewArray, BooleanArray,
+    FixedSizeBinaryArray, LargeBinaryArray, LargeStringArray, PrimitiveArray, StringArray,
+    StringViewArray,
 };
 use arrow_buffer::{Buffer, MutableBuffer, NullBuffer, ScalarBuffer};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, ValuesLayout};
 use parkay::metadata::Schema as ParquetSchema;
 
@@ -425,6 +431,7 @@ fn encode_array_as_dictionary(
             debug_assert_eq!(dict.value_length(), *size);
             (codes, unchecked::into_ref(dict))
         }
+        DataType::Boolean => encode_boolean_fallback(array)?,
         _ => encode_primitive_fallback(array, column)?,
     };
 
@@ -468,89 +475,80 @@ fn deduplicate_bytes<'a>(
     (codes, unique)
 }
 
+fn encode_boolean_fallback(array: &ArrayRef) -> Result<(Vec<u32>, ArrayRef), ArrowError> {
+    let a = downcast::<BooleanArray>(array)?;
+    let mut false_code: Option<u32> = None;
+    let mut true_code: Option<u32> = None;
+    let mut unique: Vec<bool> = Vec::with_capacity(2);
+    let mut codes = Vec::with_capacity(a.len());
+    for i in 0..a.len() {
+        if a.is_null(i) {
+            codes.push(0);
+        } else if a.value(i) {
+            let code = *true_code.get_or_insert_with(|| {
+                let id = unique.len() as u32;
+                unique.push(true);
+                id
+            });
+            codes.push(code);
+        } else {
+            let code = *false_code.get_or_insert_with(|| {
+                let id = unique.len() as u32;
+                unique.push(false);
+                id
+            });
+            codes.push(code);
+        }
+    }
+    let dict = BooleanArray::from(unique);
+    Ok((codes, unchecked::into_ref(dict)))
+}
+
+fn dedup_primitive<T, K>(
+    array: &ArrayRef,
+    to_key: impl Fn(T::Native) -> K,
+) -> Result<(Vec<u32>, PrimitiveArray<T>), ArrowError>
+where
+    T: ArrowPrimitiveType,
+    K: Eq + std::hash::Hash,
+{
+    let a = downcast::<PrimitiveArray<T>>(array)?;
+    let mut map: HashMap<K, u32> = HashMap::new();
+    let mut unique: Vec<T::Native> = Vec::new();
+    let mut codes = Vec::with_capacity(a.len());
+    for i in 0..a.len() {
+        if a.is_null(i) {
+            codes.push(0);
+        } else {
+            let v = a.value(i);
+            let key = to_key(v);
+            let next_id = unique.len() as u32;
+            let code = *map.entry(key).or_insert_with(|| {
+                unique.push(v);
+                next_id
+            });
+            codes.push(code);
+        }
+    }
+    Ok((
+        codes,
+        PrimitiveArray::<T>::new(ScalarBuffer::from(unique), None),
+    ))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat exhaustive DataType dispatch table across Arrow primitive, temporal, interval, and decimal types"
+)]
 fn encode_primitive_fallback(
     array: &ArrayRef,
     column: u32,
 ) -> Result<(Vec<u32>, ArrayRef), ArrowError> {
-    use arrow_array::types::{Float32Type, Float64Type};
-
     macro_rules! prim_dedup {
         ($ty:ty) => {{
-            let a = downcast::<PrimitiveArray<$ty>>(array)?;
-            let mut map: HashMap<u64, u32> = HashMap::new();
-            let mut unique: Vec<<$ty as ArrowPrimitiveType>::Native> = Vec::new();
-            let mut codes = Vec::with_capacity(a.len());
-            for i in 0..a.len() {
-                if a.is_null(i) {
-                    codes.push(0);
-                } else {
-                    let v = a.value(i);
-                    let key = v.to_bits_u64();
-                    let next_id = unique.len() as u32;
-                    let code = *map.entry(key).or_insert_with(|| {
-                        unique.push(v);
-                        next_id
-                    });
-                    codes.push(code);
-                }
-            }
-            let dict = PrimitiveArray::<$ty>::from(unique);
+            let (codes, dict) = dedup_primitive::<$ty, _>(array, |v| v)?;
             Ok((codes, unchecked::into_ref(dict)))
         }};
-    }
-
-    trait ToBitsU64: Copy {
-        fn to_bits_u64(self) -> u64;
-    }
-    impl ToBitsU64 for i8 {
-        fn to_bits_u64(self) -> u64 {
-            u64::from(self.cast_unsigned())
-        }
-    }
-    impl ToBitsU64 for u8 {
-        fn to_bits_u64(self) -> u64 {
-            u64::from(self)
-        }
-    }
-    impl ToBitsU64 for i16 {
-        fn to_bits_u64(self) -> u64 {
-            u64::from(self.cast_unsigned())
-        }
-    }
-    impl ToBitsU64 for u16 {
-        fn to_bits_u64(self) -> u64 {
-            u64::from(self)
-        }
-    }
-    impl ToBitsU64 for i32 {
-        fn to_bits_u64(self) -> u64 {
-            u64::from(self.cast_unsigned())
-        }
-    }
-    impl ToBitsU64 for u32 {
-        fn to_bits_u64(self) -> u64 {
-            u64::from(self)
-        }
-    }
-    impl ToBitsU64 for i64 {
-        fn to_bits_u64(self) -> u64 {
-            self.cast_unsigned()
-        }
-    }
-    impl ToBitsU64 for u64 {
-        fn to_bits_u64(self) -> u64 {
-            self
-        }
-    }
-    impl ToBitsU64 for f32 {
-        fn to_bits_u64(self) -> u64 {
-            u64::from(self.to_bits())
-        }
-    }
-    impl ToBitsU64 for f64 {
-        fn to_bits_u64(self) -> u64 {
-            self.to_bits()
-        }
     }
 
     match array.data_type() {
@@ -562,8 +560,100 @@ fn encode_primitive_fallback(
         DataType::UInt32 => prim_dedup!(UInt32Type),
         DataType::Int64 => prim_dedup!(Int64Type),
         DataType::UInt64 => prim_dedup!(UInt64Type),
-        DataType::Float32 => prim_dedup!(Float32Type),
-        DataType::Float64 => prim_dedup!(Float64Type),
+        DataType::Float16 => {
+            let (codes, dict) = dedup_primitive::<Float16Type, _>(
+                array,
+                <Float16Type as ArrowPrimitiveType>::Native::to_bits,
+            )?;
+            Ok((codes, unchecked::into_ref(dict)))
+        }
+        DataType::Float32 => {
+            let (codes, dict) = dedup_primitive::<Float32Type, _>(array, f32::to_bits)?;
+            Ok((codes, unchecked::into_ref(dict)))
+        }
+        DataType::Float64 => {
+            let (codes, dict) = dedup_primitive::<Float64Type, _>(array, f64::to_bits)?;
+            Ok((codes, unchecked::into_ref(dict)))
+        }
+        DataType::Date32 => prim_dedup!(Date32Type),
+        DataType::Date64 => prim_dedup!(Date64Type),
+        DataType::Time32(TimeUnit::Second) => prim_dedup!(Time32SecondType),
+        DataType::Time32(TimeUnit::Millisecond) => prim_dedup!(Time32MillisecondType),
+        DataType::Time64(TimeUnit::Microsecond) => prim_dedup!(Time64MicrosecondType),
+        DataType::Time64(TimeUnit::Nanosecond) => prim_dedup!(Time64NanosecondType),
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            let (codes, dict) = dedup_primitive::<TimestampSecondType, _>(array, |v| v)?;
+            Ok((
+                codes,
+                unchecked::into_ref(dict.with_timezone_opt(tz.clone())),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            let (codes, dict) = dedup_primitive::<TimestampMillisecondType, _>(array, |v| v)?;
+            Ok((
+                codes,
+                unchecked::into_ref(dict.with_timezone_opt(tz.clone())),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            let (codes, dict) = dedup_primitive::<TimestampMicrosecondType, _>(array, |v| v)?;
+            Ok((
+                codes,
+                unchecked::into_ref(dict.with_timezone_opt(tz.clone())),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            let (codes, dict) = dedup_primitive::<TimestampNanosecondType, _>(array, |v| v)?;
+            Ok((
+                codes,
+                unchecked::into_ref(dict.with_timezone_opt(tz.clone())),
+            ))
+        }
+        DataType::Duration(TimeUnit::Second) => prim_dedup!(DurationSecondType),
+        DataType::Duration(TimeUnit::Millisecond) => prim_dedup!(DurationMillisecondType),
+        DataType::Duration(TimeUnit::Microsecond) => prim_dedup!(DurationMicrosecondType),
+        DataType::Duration(TimeUnit::Nanosecond) => prim_dedup!(DurationNanosecondType),
+        DataType::Interval(IntervalUnit::YearMonth) => prim_dedup!(IntervalYearMonthType),
+        DataType::Interval(IntervalUnit::DayTime) => {
+            let (codes, dict) =
+                dedup_primitive::<IntervalDayTimeType, _>(array, |v| (v.days, v.milliseconds))?;
+            Ok((codes, unchecked::into_ref(dict)))
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) => {
+            let (codes, dict) = dedup_primitive::<IntervalMonthDayNanoType, _>(array, |v| {
+                (v.months, v.days, v.nanoseconds)
+            })?;
+            Ok((codes, unchecked::into_ref(dict)))
+        }
+        DataType::Decimal32(p, s) => {
+            let (codes, dict) = dedup_primitive::<Decimal32Type, _>(array, |v| v)?;
+            Ok((
+                codes,
+                unchecked::into_ref(dict.with_precision_and_scale(*p, *s)?),
+            ))
+        }
+        DataType::Decimal64(p, s) => {
+            let (codes, dict) = dedup_primitive::<Decimal64Type, _>(array, |v| v)?;
+            Ok((
+                codes,
+                unchecked::into_ref(dict.with_precision_and_scale(*p, *s)?),
+            ))
+        }
+        DataType::Decimal128(p, s) => {
+            let (codes, dict) = dedup_primitive::<Decimal128Type, _>(array, |v| v)?;
+            Ok((
+                codes,
+                unchecked::into_ref(dict.with_precision_and_scale(*p, *s)?),
+            ))
+        }
+        DataType::Decimal256(p, s) => {
+            let (codes, dict) =
+                dedup_primitive::<Decimal256Type, _>(array, arrow_buffer::i256::to_le_bytes)?;
+            Ok((
+                codes,
+                unchecked::into_ref(dict.with_precision_and_scale(*p, *s)?),
+            ))
+        }
         other => Err(ArrowError::UnsupportedType {
             field: format!("column {column}"),
             reason: format!("dictionary fallback not supported for value type {other}"),

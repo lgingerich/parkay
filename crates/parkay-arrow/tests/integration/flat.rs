@@ -494,9 +494,13 @@ fn parquet_interval_flba12_decodes_to_month_day_nano() {
             .unwrap(),
     );
     let mut raw0 = [0_u8; 12];
-    raw0[0..4].copy_from_slice(&3_u32.to_le_bytes()); // months
-    raw0[4..8].copy_from_slice(&5_u32.to_le_bytes()); // days
-    raw0[8..12].copy_from_slice(&250_u32.to_le_bytes()); // millis -> 250_000_000 nanos
+    raw0[0..4].copy_from_slice(&3_i32.to_le_bytes()); // months
+    raw0[4..8].copy_from_slice(&5_i32.to_le_bytes()); // days
+    raw0[8..12].copy_from_slice(&250_i32.to_le_bytes()); // millis -> 250_000_000 nanos
+    let mut raw_neg = [0_u8; 12];
+    raw_neg[0..4].copy_from_slice(&(-2_i32).to_le_bytes()); // months
+    raw_neg[4..8].copy_from_slice(&(-3_i32).to_le_bytes()); // days
+    raw_neg[8..12].copy_from_slice(&(-250_i32).to_le_bytes()); // millis -> -250_000_000 nanos
     let mut file = Vec::new();
     let mut writer = SerializedFileWriter::new(
         &mut file,
@@ -511,8 +515,11 @@ fn parquet_interval_flba12_decodes_to_month_day_nano() {
             panic!("expected FLBA writer");
         };
         w.write_batch(
-            &[FixedLenByteArray::from(raw0.to_vec())],
-            Some(&[1, 0]),
+            &[
+                FixedLenByteArray::from(raw0.to_vec()),
+                FixedLenByteArray::from(raw_neg.to_vec()),
+            ],
+            Some(&[1, 0, 1]),
             None,
         )
         .unwrap();
@@ -532,9 +539,13 @@ fn parquet_interval_flba12_decodes_to_month_day_nano() {
         .as_any()
         .downcast_ref::<IntervalMonthDayNanoArray>()
         .unwrap();
-    assert_eq!(col.len(), 2);
+    assert_eq!(col.len(), 3);
     assert_eq!(col.value(0), IntervalMonthDayNano::new(3, 5, 250_000_000));
     assert!(col.is_null(1));
+    assert_eq!(
+        col.value(2),
+        IntervalMonthDayNano::new(-2, -3, -250_000_000)
+    );
 }
 
 fn make_zero_copy_view_batch(rows: usize) -> RecordBatch {
@@ -690,5 +701,392 @@ fn zero_copy_plain_utf8_and_binary_view_multi_page_and_mixed_dict() {
                 );
             }
         }
+    }
+}
+
+fn write_mismatched_temporal_fixture() -> (Bytes, Arc<Schema>) {
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let parquet_schema = Arc::new(
+        parse_message_type(
+            "message root {
+                OPTIONAL INT64 ts_ms_to_us (TIMESTAMP(MILLIS, true));
+                OPTIONAL INT64 ts_ms_to_ns (TIMESTAMP(MILLIS, true));
+                OPTIONAL INT64 ts_us_to_ns (TIMESTAMP(MICROS, true));
+                OPTIONAL INT64 ts_us_to_ms (TIMESTAMP(MICROS, true));
+                OPTIONAL INT64 ts_ns_to_us (TIMESTAMP(NANOS, true));
+                OPTIONAL INT64 ts_ns_to_ms (TIMESTAMP(NANOS, true));
+                OPTIONAL INT64 ts_ns_to_s  (TIMESTAMP(NANOS, true));
+                OPTIONAL INT64 t64_us_to_ns (TIME(MICROS, false));
+                OPTIONAL INT64 t64_ns_to_us (TIME(NANOS, false));
+                OPTIONAL INT32 t32_ms_to_s  (TIME(MILLIS, false));
+            }",
+        )
+        .unwrap(),
+    );
+    let utc = Some(Arc::from("UTC"));
+    let ts_field = |name, unit| Field::new(name, DataType::Timestamp(unit, utc.clone()), true);
+    let arrow_schema = Arc::new(Schema::new(vec![
+        ts_field("ts_ms_to_us", TimeUnit::Microsecond),
+        ts_field("ts_ms_to_ns", TimeUnit::Nanosecond),
+        ts_field("ts_us_to_ns", TimeUnit::Nanosecond),
+        ts_field("ts_us_to_ms", TimeUnit::Millisecond),
+        ts_field("ts_ns_to_us", TimeUnit::Microsecond),
+        ts_field("ts_ns_to_ms", TimeUnit::Millisecond),
+        ts_field("ts_ns_to_s", TimeUnit::Second),
+        Field::new("t64_us_to_ns", DataType::Time64(TimeUnit::Nanosecond), true),
+        Field::new(
+            "t64_ns_to_us",
+            DataType::Time64(TimeUnit::Microsecond),
+            true,
+        ),
+        Field::new("t32_ms_to_s", DataType::Time32(TimeUnit::Second), true),
+    ]));
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![crate::support::encode_arrow_schema_kv(
+                &arrow_schema,
+            )]))
+            .build(),
+    );
+    let def_levels = [1_i16, 0, 1];
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, parquet_schema, props).unwrap();
+    {
+        let mut rg = writer.next_row_group().unwrap();
+        let i64_cols: [[i64; 2]; 9] = [
+            [1_500, -2_500],
+            [1_500, -2_500],
+            [4_200_000, -7_000],
+            [4_200_500, -1],
+            [9_000_500, -1],
+            [9_000_500_000, -1],
+            [9_000_500_000, -1],
+            [12_345, 67_890],
+            [12_345_678, 98_765_432],
+        ];
+        for vals in i64_cols {
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<parquet::data_type::Int64Type>()
+                .write_batch(&vals, Some(&def_levels), None)
+                .unwrap();
+            col.close().unwrap();
+        }
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<parquet::data_type::Int32Type>()
+            .write_batch(&[45_678, 120_000], Some(&def_levels), None)
+            .unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+    (Bytes::from(file), arrow_schema)
+}
+
+#[test]
+fn mismatched_temporal_units_scale_up_and_down_and_filter_safely() {
+    use arrow_array::Time32SecondArray;
+    use parkay_arrow::{ColumnFilter, FilterPredicate, FilterValue, RowFilter};
+
+    let (bytes, arrow_schema) = write_mismatched_temporal_fixture();
+    let actual = read_parkay(bytes.clone(), 2);
+    assert_eq!(actual.schema(), arrow_schema);
+    assert_eq!(actual.num_rows(), 3);
+
+    macro_rules! check_col {
+        ($idx:expr, $arr:ty, $v0:expr, $v2:expr) => {{
+            let c = actual.column($idx).as_any().downcast_ref::<$arr>().unwrap();
+            assert_eq!(c.value(0), $v0);
+            assert!(c.is_null(1));
+            assert_eq!(c.value(2), $v2);
+        }};
+    }
+    check_col!(0, TimestampMicrosecondArray, 1_500_000, -2_500_000);
+    check_col!(1, TimestampNanosecondArray, 1_500_000_000, -2_500_000_000);
+    check_col!(2, TimestampNanosecondArray, 4_200_000_000, -7_000_000);
+    check_col!(3, TimestampMillisecondArray, 4_200, -1);
+    check_col!(4, TimestampMicrosecondArray, 9_000, -1);
+    check_col!(5, TimestampMillisecondArray, 9_000, -1);
+    check_col!(6, TimestampSecondArray, 9, -1);
+    check_col!(7, Time64NanosecondArray, 12_345_000, 67_890_000);
+    check_col!(8, Time64MicrosecondArray, 12_345, 98_765);
+    check_col!(9, Time32SecondArray, 45, 120);
+
+    // Filtering on a scaled timestamp column must safely fall back to Parquet-level Stage 4
+    // (raw Parquet millis = 1_500, NOT Arrow micros = 1_500_000).
+    let filter = RowFilter::new(vec![ColumnFilter::new(
+        "ts_ms_to_us",
+        FilterPredicate::Eq(FilterValue::Int64(1_500)),
+    )]);
+    let filtered: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let out = concat_batches(&filtered);
+    assert_eq!(out.num_rows(), 1);
+    let out_c0 = out
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(out_c0.value(0), 1_500_000);
+}
+
+fn write_narrow_decimal256_fixture(
+    parquet_schema: Arc<parquet::schema::types::Type>,
+    arrow_schema: &Schema,
+) -> Bytes {
+    use parquet::data_type::{ByteArray, FixedLenByteArray};
+    use parquet::file::writer::SerializedFileWriter;
+
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![crate::support::encode_arrow_schema_kv(
+                arrow_schema,
+            )]))
+            .build(),
+    );
+    let defs = [1_i16, 0, 1, 1];
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, parquet_schema, props).unwrap();
+    {
+        let mut rg = writer.next_row_group().unwrap();
+        let mut c0 = rg.next_column().unwrap().unwrap();
+        c0.typed::<parquet::data_type::Int32Type>()
+            .write_batch(&[-12_345, 0, 99_999], Some(&defs), None)
+            .unwrap();
+        c0.close().unwrap();
+
+        let mut c1 = rg.next_column().unwrap().unwrap();
+        c1.typed::<parquet::data_type::Int64Type>()
+            .write_batch(&[-9_876_543_210, 0, 1_234_567_890], Some(&defs), None)
+            .unwrap();
+        c1.close().unwrap();
+
+        let mut c2 = rg.next_column().unwrap().unwrap();
+        c2.typed::<parquet::data_type::FixedLenByteArrayType>()
+            .write_batch(
+                &[
+                    FixedLenByteArray::from((-42_000_i64).to_be_bytes().to_vec()),
+                    FixedLenByteArray::from(0_i64.to_be_bytes().to_vec()),
+                    FixedLenByteArray::from(77_777_i64.to_be_bytes().to_vec()),
+                ],
+                Some(&defs),
+                None,
+            )
+            .unwrap();
+        c2.close().unwrap();
+
+        let mut c3 = rg.next_column().unwrap().unwrap();
+        c3.typed::<parquet::data_type::ByteArrayType>()
+            .write_batch(
+                &[
+                    ByteArray::from((-999_999_999_999_i128).to_be_bytes().to_vec()),
+                    ByteArray::from(vec![0_u8]),
+                    ByteArray::from(123_456_789_012_345_i128.to_be_bytes().to_vec()),
+                ],
+                Some(&defs),
+                None,
+            )
+            .unwrap();
+        c3.close().unwrap();
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+    Bytes::from(file)
+}
+
+#[test]
+fn decimal256_narrow_precision_across_int32_int64_flba_and_byte_array() {
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let parquet_schema = Arc::new(
+        parse_message_type(
+            "message root {
+                OPTIONAL INT32 d_i32 (DECIMAL(9, 2));
+                OPTIONAL INT64 d_i64 (DECIMAL(18, 4));
+                OPTIONAL FIXED_LEN_BYTE_ARRAY (8) d_flba (DECIMAL(18, 3));
+                OPTIONAL BYTE_ARRAY d_ba (DECIMAL(20, 5));
+            }",
+        )
+        .unwrap(),
+    );
+    let arrow_schema = Arc::new(Schema::new(vec![
+        Field::new("d_i32", DataType::Decimal256(9, 2), true),
+        Field::new("d_i64", DataType::Decimal256(18, 4), true),
+        Field::new("d_flba", DataType::Decimal256(18, 3), true),
+        Field::new("d_ba", DataType::Decimal256(20, 5), true),
+    ]));
+    let file = write_narrow_decimal256_fixture(Arc::clone(&parquet_schema), &arrow_schema);
+    let actual = read_parkay(file, 2);
+    assert_eq!(actual.schema(), arrow_schema);
+    assert_eq!(actual.num_rows(), 4);
+
+    let expected_vals: [[i128; 3]; 4] = [
+        [-12_345, 0, 99_999],
+        [-9_876_543_210, 0, 1_234_567_890],
+        [-42_000, 0, 77_777],
+        [-999_999_999_999, 0, 123_456_789_012_345],
+    ];
+    for (col_idx, vals) in expected_vals.iter().enumerate() {
+        let arr = actual
+            .column(col_idx)
+            .as_any()
+            .downcast_ref::<Decimal256Array>()
+            .unwrap();
+        assert_eq!(arr.value(0), i256::from_i128(vals[0]));
+        assert!(arr.is_null(1));
+        assert_eq!(arr.value(2), i256::from_i128(vals[1]));
+        assert_eq!(arr.value(3), i256::from_i128(vals[2]));
+    }
+
+    // Scale mismatch must be rejected with IncompatibleSchema.
+    let bad_schema = Schema::new(vec![
+        Field::new("d_i32", DataType::Decimal256(9, 3), true),
+        Field::new("d_i64", DataType::Decimal256(18, 4), true),
+        Field::new("d_flba", DataType::Decimal256(18, 3), true),
+        Field::new("d_ba", DataType::Decimal256(20, 5), true),
+    ]);
+    let bad_props = Arc::new(
+        WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![crate::support::encode_arrow_schema_kv(
+                &bad_schema,
+            )]))
+            .build(),
+    );
+    let mut bad_file = Vec::new();
+    let bad_writer = SerializedFileWriter::new(&mut bad_file, parquet_schema, bad_props).unwrap();
+    bad_writer.close().unwrap();
+    let err = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bad_file)).unwrap_err();
+    assert!(matches!(
+        err,
+        parkay_arrow::ArrowError::IncompatibleSchema { .. }
+    ));
+}
+
+#[test]
+fn date64_over_int32_date_matches_arrow_rs() {
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let parquet_schema =
+        Arc::new(parse_message_type("message root { OPTIONAL INT32 d (DATE); }").unwrap());
+    let arrow_schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date64, true)]));
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![crate::support::encode_arrow_schema_kv(
+                &arrow_schema,
+            )]))
+            .build(),
+    );
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, parquet_schema, props).unwrap();
+    {
+        let mut rg = writer.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<parquet::data_type::Int32Type>()
+            .write_batch(&[-10, 0, 19_000], Some(&[1, 0, 1, 1]), None)
+            .unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+
+    let bytes = Bytes::from(file);
+    let expected = read_arrow_rs(bytes.clone(), 2);
+    let actual = read_parkay(bytes, 2);
+    assert_eq!(actual.schema(), expected.schema());
+    assert_eq!(actual.column(0).as_ref(), expected.column(0).as_ref());
+    let col = actual
+        .column(0)
+        .as_any()
+        .downcast_ref::<Date64Array>()
+        .unwrap();
+    assert_eq!(col.value(0), -10 * 86_400_000);
+    assert!(col.is_null(1));
+    assert_eq!(col.value(2), 0);
+    assert_eq!(col.value(3), 19_000 * 86_400_000);
+}
+
+#[test]
+fn empty_parquet_file_empty_row_group_and_zero_column_projection() {
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    // 1. Empty Parquet file (0 row groups).
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Utf8, true),
+    ]));
+    let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+    let empty_bytes = write_batch(&empty_batch, None);
+    let empty_reader = ParquetRecordBatchReaderBuilder::try_new(empty_bytes)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(empty_reader.arrow_schema(), &schema);
+    let empty_out: Vec<RecordBatch> = empty_reader.collect::<Result<_, _>>().unwrap();
+    assert_eq!(empty_out.len(), 0);
+
+    // 2. Parquet file with a 0-row row group followed by a 3-row row group.
+    let parquet_schema =
+        Arc::new(parse_message_type("message root { REQUIRED INT32 a; }").unwrap());
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(
+        &mut file,
+        parquet_schema,
+        Arc::new(WriterProperties::builder().build()),
+    )
+    .unwrap();
+    {
+        let mut rg0 = writer.next_row_group().unwrap();
+        let mut col = rg0.next_column().unwrap().unwrap();
+        col.typed::<parquet::data_type::Int32Type>()
+            .write_batch(&[], None, None)
+            .unwrap();
+        col.close().unwrap();
+        rg0.close().unwrap();
+    }
+    {
+        let mut rg1 = writer.next_row_group().unwrap();
+        let mut col = rg1.next_column().unwrap().unwrap();
+        col.typed::<parquet::data_type::Int32Type>()
+            .write_batch(&[10, 20, 30], None, None)
+            .unwrap();
+        col.close().unwrap();
+        rg1.close().unwrap();
+    }
+    writer.close().unwrap();
+
+    let rg_bytes = Bytes::from(file);
+    let expected = read_arrow_rs(rg_bytes.clone(), 2);
+    let actual = read_parkay(rg_bytes, 2);
+    assert_eq!(actual.num_rows(), 3);
+    assert_eq!(actual.column(0).as_ref(), expected.column(0).as_ref());
+
+    // 3. 0-column projection (`Projection::Columns(vec![])`) preserves row count across batches & RGs.
+    let full = make_flat_batch(130);
+    let full_bytes = write_parquet_multi_rg(&full, true, WriterVersion::PARQUET_2_0);
+    let zero_col_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(full_bytes)
+        .unwrap()
+        .with_projection(&Projection::Columns(vec![]))
+        .unwrap()
+        .with_batch_size(25)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_ne!(zero_col_batches.len(), 0);
+    let total_rows: usize = zero_col_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 130);
+    for b in &zero_col_batches {
+        assert_eq!(b.num_columns(), 0);
+        assert_eq!(b.schema().fields().len(), 0);
     }
 }

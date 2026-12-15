@@ -55,6 +55,15 @@ pub fn read_arrow_rs(bytes: Bytes, batch_size: usize) -> RecordBatch {
     concat_batches(&batches)
 }
 
+/// Encodes an Arrow `Schema` as an `"ARROW:schema"` Parquet `KeyValue` metadata entry.
+pub fn encode_arrow_schema_kv(schema: &Schema) -> parquet::file::metadata::KeyValue {
+    let mut ipc_writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), schema).unwrap();
+    ipc_writer.finish().unwrap();
+    let ipc_bytes = ipc_writer.into_inner().unwrap();
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &ipc_bytes);
+    parquet::file::metadata::KeyValue::new("ARROW:schema".to_owned(), Some(encoded))
+}
+
 /// Reads all batches from `bytes` via `parkay-arrow` with `batch_size` and concatenates them.
 pub fn read_parkay(bytes: Bytes, batch_size: usize) -> RecordBatch {
     let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)

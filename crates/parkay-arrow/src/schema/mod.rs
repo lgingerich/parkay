@@ -258,12 +258,22 @@ pub(crate) enum LeafConversion {
     Int32ToDecimal128,
     /// Sign-extend `i64` decimal -> `i128` (`Decimal128`).
     Int64ToDecimal128,
+    /// Sign-extend `i32` decimal -> `i256` (`Decimal256`).
+    Int32ToDecimal256,
+    /// Sign-extend `i64` decimal -> `i256` (`Decimal256`).
+    Int64ToDecimal256,
+    /// Sign-extend `i128` decimal (from `FLBA` / `BYTE_ARRAY`) -> `i256` (`Decimal256`).
+    Decimal128ToDecimal256,
     /// Narrow `i128` decimal (from `FLBA`) -> `i32` (`Decimal32`).
     Decimal128ToDecimal32,
     /// Narrow `i128` decimal (from `FLBA`) -> `i64` (`Decimal64`).
     Decimal128ToDecimal64,
-    /// Divide `i64` timestamp in-place by divisor (`1_000`, `1_000_000`, `1_000_000_000`).
+    /// Divide `i32` time value in-place by divisor (`1_000`).
+    ScaleInt32Div(i32),
+    /// Divide `i64` timestamp/time value in-place by divisor (`1_000`, `1_000_000`, `1_000_000_000`).
     ScaleInt64Div(i64),
+    /// Multiply `i64` timestamp/time value in-place by factor (`1_000`, `1_000_000`).
+    ScaleInt64Mul(i64),
     /// Parquet 12-byte `INTERVAL` -> Arrow `IntervalYearMonth` (`i32` months).
     IntervalFlba12ToYearMonth,
     /// Parquet 12-byte `INTERVAL` -> Arrow `IntervalDayTime` (`(i32 days, i32 millis)`).
@@ -281,7 +291,11 @@ impl LeafConversion {
     pub(crate) const fn allocates_output(self) -> bool {
         !matches!(
             self,
-            Self::Identity | Self::NullOnly | Self::ScaleInt64Div(_)
+            Self::Identity
+                | Self::NullOnly
+                | Self::ScaleInt32Div(_)
+                | Self::ScaleInt64Div(_)
+                | Self::ScaleInt64Mul(_)
         )
     }
 }
@@ -944,6 +958,10 @@ fn force_view_types_in_type(dt: &DataType, depth: u16) -> DataType {
         DataType::Binary | DataType::LargeBinary => DataType::BinaryView,
         DataType::List(item) => DataType::List(force_view_types_in_field(item, depth)),
         DataType::LargeList(item) => DataType::LargeList(force_view_types_in_field(item, depth)),
+        DataType::ListView(item) => DataType::ListView(force_view_types_in_field(item, depth)),
+        DataType::LargeListView(item) => {
+            DataType::LargeListView(force_view_types_in_field(item, depth))
+        }
         DataType::FixedSizeList(item, len) => {
             DataType::FixedSizeList(force_view_types_in_field(item, depth), *len)
         }

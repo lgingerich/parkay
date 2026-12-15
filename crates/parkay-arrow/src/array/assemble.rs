@@ -131,16 +131,27 @@ impl AssemblyState {
         for child in children {
             child_arrays.push(self.assemble_field(child, parent_slots, child_enclosing)?);
         }
+        let mut child_has_masked_nulls = false;
         for (sub_field, child_arr) in sub_fields.iter().zip(&child_arrays) {
             check_len(sub_field, child_arr.len(), parent_slots)?;
             if !sub_field.is_nullable() {
-                check_child_non_null(sub_field, child_arr, nulls.as_ref())?;
+                check_child_non_null(sub_field, child_arr, child_enclosing)?;
+                if child_arr.nulls().is_some_and(|n| n.null_count() > 0)
+                    || child_arr.logical_null_count() > 0
+                {
+                    child_has_masked_nulls = true;
+                }
             }
         }
+        let struct_nulls = if nulls.is_none() && child_has_masked_nulls {
+            enclosing_nulls.cloned()
+        } else {
+            nulls
+        };
         Ok(unchecked::into_ref(unchecked::struct_array(
             sub_fields.clone(),
             child_arrays,
-            nulls,
+            struct_nulls,
             parent_slots,
         )))
     }
@@ -312,7 +323,7 @@ impl AssemblyState {
         };
 
         if !item_field.is_nullable() {
-            let expanded_parent = nulls.as_ref().map(|n| n.expand(size_usize));
+            let expanded_parent = effective_nulls.map(|n| n.expand(size_usize));
             check_child_non_null(item_field, &final_child, expanded_parent.as_ref())?;
         }
 
@@ -519,9 +530,28 @@ fn pad_fixed_size_list_child(
         // Non-nullable items inside a required `FixedSizeList` (masked by an enclosing
         // optional `Struct`) must carry no null bitmap; `try_extend_nulls` already wrote
         // zeroed default values for the padded slots.
-        frozen.into_builder().nulls(None).build()?
+        strip_padded_nulls(frozen, &data)?
     };
     Ok(make_array(frozen))
+}
+
+fn strip_padded_nulls(
+    data: arrow_data::ArrayData,
+    original: &arrow_data::ArrayData,
+) -> Result<arrow_data::ArrayData, arrow_schema::ArrowError> {
+    if original.nulls().is_some() {
+        return Ok(data);
+    }
+    let child_data: Vec<arrow_data::ArrayData> = data
+        .child_data()
+        .iter()
+        .zip(original.child_data())
+        .map(|(child, orig_child)| strip_padded_nulls(child.clone(), orig_child))
+        .collect::<Result<_, _>>()?;
+    data.into_builder()
+        .nulls(None)
+        .child_data(child_data)
+        .build()
 }
 
 fn last_offset<O: OffsetSizeTrait>(buffer: &Buffer, slot_count: usize) -> usize {

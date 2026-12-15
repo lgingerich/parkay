@@ -606,3 +606,204 @@ fn nested_null_field_backed_by_boolean_or_binary_and_non_nullable_null_rejected(
         "expected IncompatibleSchema for non-nullable nested NullArray, got {msg}"
     );
 }
+
+#[test]
+fn two_level_optional_struct_to_required_struct_and_fsl_non_nullable_child() {
+    // 1. Optional Struct -> Required Struct -> non-nullable Dictionary with ALL outer rows null
+    //    (so dictionary page has 0 entries, leaf keeps nulls, and assemble_struct must check
+    //    against `child_enclosing` rather than inner struct's `None` nulls).
+    let mut dict_builder = StringDictionaryBuilder::<Int16Type>::new();
+    for _ in 0..4 {
+        dict_builder.append_value("placeholder");
+    }
+    let dict_arr: ArrayRef = Arc::new(dict_builder.finish());
+    let inner_fields = Fields::from(vec![Field::new("tag", dict_arr.data_type().clone(), false)]);
+    let inner = StructArray::try_new(inner_fields, vec![dict_arr], None).unwrap();
+    let outer_fields = Fields::from(vec![Field::new("inner", inner.data_type().clone(), false)]);
+    let all_null_outer = NullBuffer::from(vec![false, false, false, false]);
+    let outer =
+        StructArray::try_new(outer_fields, vec![Arc::new(inner)], Some(all_null_outer)).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "outer",
+        outer.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(outer)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .build();
+    let bytes = write_batch(&batch, Some(props));
+    let actual = read_parkay(bytes.clone(), 2);
+    let expected = read_arrow_rs(bytes, 2);
+    assert_eq!(actual.schema(), expected.schema());
+    assert_eq!(actual.num_rows(), 4);
+    assert_eq!(actual.column(0).null_count(), 4);
+
+    // 2. Optional Struct -> Required FixedSizeList(non-nullable Struct { x: non-nullable Int32 }, 2)
+    //    with null enclosing struct rows.
+    let item_fields = Fields::from(vec![Field::new("x", DataType::Int32, false)]);
+    let item_x: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 0, 0, 30, 40]));
+    let item_struct: ArrayRef =
+        Arc::new(StructArray::try_new(item_fields, vec![item_x], None).unwrap());
+    let fsl_item_field = Arc::new(Field::new("item", item_struct.data_type().clone(), false));
+    let fsl: ArrayRef = Arc::new(
+        arrow_array::FixedSizeListArray::try_new(Arc::clone(&fsl_item_field), 2, item_struct, None)
+            .unwrap(),
+    );
+    let fsl_outer_fields = Fields::from(vec![Field::new(
+        "pts",
+        DataType::FixedSizeList(fsl_item_field, 2),
+        false,
+    )]);
+    let fsl_outer_nulls = NullBuffer::from(vec![true, false, true]);
+    let fsl_outer =
+        StructArray::try_new(fsl_outer_fields, vec![fsl], Some(fsl_outer_nulls)).unwrap();
+    let fsl_schema = Arc::new(Schema::new(vec![Field::new(
+        "fsl_outer",
+        fsl_outer.data_type().clone(),
+        true,
+    )]));
+    let fsl_batch =
+        RecordBatch::try_new(Arc::clone(&fsl_schema), vec![Arc::new(fsl_outer)]).unwrap();
+    let fsl_bytes = write_batch(&fsl_batch, None);
+    let actual_fsl = read_parkay(fsl_bytes, 2);
+    assert_eq!(actual_fsl.schema(), fsl_batch.schema());
+    assert_eq!(actual_fsl.column(0).as_ref(), fsl_batch.column(0).as_ref());
+}
+
+#[test]
+fn map_with_non_string_keys_all_null_struct_empty_struct_and_zero_fsl() {
+    use arrow_array::builder::{FixedSizeBinaryBuilder, Int64Builder};
+
+    let rows = 12_usize;
+
+    // 1. Map<Int32, Utf8>
+    let mut map_i32 = MapBuilder::new(None, Int32Builder::new(), StringBuilder::new());
+    for i in 0..rows {
+        if i % 4 == 0 {
+            map_i32.append(false).unwrap();
+        } else {
+            for k in 0..(i % 3) {
+                map_i32
+                    .keys()
+                    .append_value(i32::try_from(i * 10 + k).unwrap());
+                if k == 1 {
+                    map_i32.values().append_null();
+                } else {
+                    map_i32.values().append_value(format!("v-{i}-{k}"));
+                }
+            }
+            map_i32.append(true).unwrap();
+        }
+    }
+    let map_i32_arr: ArrayRef = Arc::new(map_i32.finish());
+
+    // 2. Map<FixedSizeBinary(4), Int64>
+    let mut map_fsb = MapBuilder::new(None, FixedSizeBinaryBuilder::new(4), Int64Builder::new());
+    for i in 0..rows {
+        if i % 5 == 0 {
+            map_fsb.append(false).unwrap();
+        } else {
+            for k in 0..=(i % 2) {
+                let key = [(i as u8), (k as u8), 0xAA, 0x55];
+                map_fsb.keys().append_value(key).unwrap();
+                map_fsb
+                    .values()
+                    .append_value(i64::try_from(i * 100 + k).unwrap());
+            }
+            map_fsb.append(true).unwrap();
+        }
+    }
+    let map_fsb_arr: ArrayRef = Arc::new(map_fsb.finish());
+
+    // 3. All-null Struct { a: Int32, b: Utf8 }
+    let all_null_fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Utf8, true),
+    ]);
+    let all_null_struct: ArrayRef = Arc::new(
+        StructArray::try_new(
+            all_null_fields,
+            vec![
+                Arc::new(Int32Array::from(vec![0; rows])),
+                Arc::new(StringArray::from(vec![None::<&str>; rows])),
+            ],
+            Some(NullBuffer::new_null(rows)),
+        )
+        .unwrap(),
+    );
+
+    // 4. FixedSizeList(Int32, 0) with valid and null rows
+    let mut fsl0 = FixedSizeListBuilder::new(Int32Builder::new(), 0);
+    for i in 0..rows {
+        fsl0.append(i % 3 != 0);
+    }
+    let fsl0_arr: ArrayRef = Arc::new(fsl0.finish());
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("map_i32", map_i32_arr.data_type().clone(), true),
+        Field::new("map_fsb", map_fsb_arr.data_type().clone(), true),
+        Field::new("all_null_st", all_null_struct.data_type().clone(), true),
+        Field::new("fsl_zero", fsl0_arr.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![map_i32_arr, map_fsb_arr, all_null_struct, fsl0_arr],
+    )
+    .unwrap();
+    let bytes = write_batch(&batch, None);
+    let expected = read_arrow_rs(bytes.clone(), 5);
+    let actual = read_parkay(bytes, 5);
+    assert_eq!(actual.schema(), expected.schema());
+    for col in 0..actual.num_columns() {
+        assert_eq!(
+            actual.column(col).as_ref(),
+            expected.column(col).as_ref(),
+            "mismatch on column `{}`",
+            actual.schema().field(col).name()
+        );
+    }
+}
+
+#[test]
+fn empty_struct_preserves_row_count() {
+    let rows = 12_usize;
+    // Parquet itself has no empty groups, so writers store only `id` and declare
+    // `empty_st: Struct({})` in embedded `"ARROW:schema"`.
+    let empty_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("empty_st", DataType::Struct(Fields::empty()), true),
+    ]));
+    let empty_pq_schema = Arc::new(
+        parquet::schema::parser::parse_message_type("message root { REQUIRED INT32 id; }").unwrap(),
+    );
+    let empty_props = Arc::new(
+        WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![crate::support::encode_arrow_schema_kv(
+                &empty_schema,
+            )]))
+            .build(),
+    );
+    let mut empty_buf = Vec::new();
+    let mut empty_writer = parquet::file::writer::SerializedFileWriter::new(
+        &mut empty_buf,
+        empty_pq_schema,
+        empty_props,
+    )
+    .unwrap();
+    {
+        let mut rg = empty_writer.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ids: Vec<i32> = (0..i32::try_from(rows).unwrap()).collect();
+        col.typed::<parquet::data_type::Int32Type>()
+            .write_batch(&ids, None, None)
+            .unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+    }
+    empty_writer.close().unwrap();
+    let actual_empty = read_parkay(bytes::Bytes::from(empty_buf), 5);
+    assert_eq!(actual_empty.schema(), empty_schema);
+    assert_eq!(actual_empty.num_rows(), rows);
+    assert_eq!(actual_empty.column(1).len(), rows);
+}
