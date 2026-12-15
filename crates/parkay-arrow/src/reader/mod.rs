@@ -5,6 +5,8 @@ pub(crate) mod common;
 
 use std::cell::Cell;
 use std::collections::HashMap;
+#[cfg(feature = "async")]
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
@@ -18,6 +20,8 @@ use parkay::column::ChunkBytes;
 use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 
 use crate::ArrowError;
+#[cfg(feature = "async")]
+use crate::decoder::DeferredSpan;
 use crate::decoder::{ChunkDataSource, CompiledBatchPredicate, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, CompiledFilter, DynamicRowFilter, RowFilter};
@@ -468,14 +472,47 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
 /// readers that prefetch full row groups asynchronously).
 #[cfg(feature = "async")]
 pub(crate) struct ActiveRowGroup {
-    pub(crate) decoder: RowGroupDecoder,
-    pub(crate) fetched: FetchedRowGroup,
+    decoder: RowGroupDecoder,
+    fetched: FetchedRowGroup,
+    pending_spans: Option<VecDeque<DeferredSpan>>,
 }
 
 #[cfg(feature = "async")]
 impl ActiveRowGroup {
     pub(crate) const fn new(decoder: RowGroupDecoder, fetched: FetchedRowGroup) -> Self {
-        Self { decoder, fetched }
+        Self {
+            decoder,
+            fetched,
+            pending_spans: None,
+        }
+    }
+
+    pub(crate) const fn with_deferred_spans(
+        decoder: RowGroupDecoder,
+        fetched: FetchedRowGroup,
+        spans: VecDeque<DeferredSpan>,
+    ) -> Self {
+        Self {
+            decoder,
+            fetched,
+            pending_spans: Some(spans),
+        }
+    }
+
+    pub(crate) fn next_batch(
+        &mut self,
+        batch_size: usize,
+    ) -> Result<Option<RecordBatch>, ArrowError> {
+        if let Some(spans) = self.pending_spans.as_mut() {
+            let Some(span) = spans.pop_front() else {
+                return Ok(None);
+            };
+            self.decoder
+                .finish_deferred_span(&self.fetched, span)
+                .map(Some)
+        } else {
+            self.decoder.next_batch(&self.fetched, batch_size)
+        }
     }
 }
 
@@ -656,9 +693,9 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 },
             )?;
             if decoder.has_selection_or_deferred() {
-                let to_fetch = common::plan_projected_offset_index_fetches(
+                let to_fetch = common::plan_offset_index_fetches(
                     &self.metadata,
-                    &self.plan,
+                    self.plan.leaf_columns(),
                     rg_idx,
                     &self.limits,
                     &offset_indexes,
@@ -683,8 +720,10 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 }
             }
 
-            let (prefetched, to_fetch) =
-                common::partition_required_ranges(&decoder, &prefetched_chunks)?;
+            let (prefetched, to_fetch) = common::partition_required_ranges(
+                decoder.required_byte_ranges()?,
+                &prefetched_chunks,
+            );
             let mut columns: HashMap<u32, LazyColumn> = prefetched
                 .into_iter()
                 .map(|(col, slices)| (col, LazyColumn::from_prefetched(slices)))

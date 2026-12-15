@@ -29,7 +29,7 @@ pub use async_reader::{
     AsyncFileReader, BoxFuture, CoalesceConfig, ParquetRecordBatchStream,
     ParquetRecordBatchStreamBuilder,
 };
-pub use decoder::{ChunkDataSource, RowGroupDecoder};
+pub use decoder::{ChunkDataSource, DeferredSpan, RowGroupDecoder};
 pub use error::ArrowError;
 pub use filter::{
     BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate, FilterValue, RowFilter,
@@ -51,6 +51,7 @@ const _: () = {
     movable_and_shareable::<FilterValue>();
     movable_and_shareable::<Projection>();
     movable_and_shareable::<RowFilter>();
+    movable_and_shareable::<DeferredSpan>();
     movable_and_shareable::<RowGroupDecoder>();
     movable_and_shareable::<FileChunkReader>();
     movable_and_shareable::<ParquetRecordBatchReaderBuilder<bytes::Bytes>>();

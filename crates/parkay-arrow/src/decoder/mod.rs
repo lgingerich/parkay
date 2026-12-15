@@ -19,6 +19,7 @@ use parkay::metadata::{
 };
 use parkay::pruning::OffsetIndex;
 
+pub use self::deferred::DeferredSpan;
 use self::mask::find_selection_window;
 use crate::ArrowError;
 use crate::array::assemble::assemble_columns;
@@ -378,6 +379,12 @@ impl RowGroupDecoder {
         self
     }
 
+    /// Merges additional decoded [`OffsetIndex`]es keyed by Parquet leaf column index into
+    /// this decoder.
+    pub fn extend_offset_indexes(&mut self, offset_indexes: HashMap<u32, OffsetIndex>) {
+        self.offset_indexes.extend(offset_indexes);
+    }
+
     /// Attaches an LSB-first row-selection bitmask covering all [`Self::row_group_rows`]
     /// rows of this row group.
     ///
@@ -453,11 +460,55 @@ impl RowGroupDecoder {
         Ok(self)
     }
 
+    /// Returns `true` if any Stage 4b deferred filters or [`BatchPredicate`]s are attached
+    /// to this decoder.
+    #[must_use]
+    pub const fn has_deferred_filters(&self) -> bool {
+        !self.deferred_plan.is_empty()
+    }
+
+    /// Returns `true` if a Stage 4a row-selection bitmask is attached to this decoder.
+    #[must_use]
+    pub const fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
     /// Returns `true` if a row-selection bitmask or any deferred / batch-level filter
     /// predicates are attached to this decoder.
     #[must_use]
     pub(crate) const fn has_selection_or_deferred(&self) -> bool {
         self.selection.is_some() || !self.deferred_plan.is_empty()
+    }
+
+    /// Returns the sorted, deduplicated Parquet leaf column indices referenced by attached
+    /// Stage 4b deferred filters and [`BatchPredicate`]s.
+    #[must_use]
+    pub fn filter_columns(&self) -> Vec<u32> {
+        let mut cols: Vec<u32> = self
+            .deferred_plan
+            .filter_leaf_positions
+            .iter()
+            .map(|&leaf_pos| self.leaves[leaf_pos].column_index)
+            .collect();
+        cols.sort_unstable();
+        cols.dedup();
+        cols
+    }
+
+    /// Returns the sorted, deduplicated Parquet leaf column indices in this projection that
+    /// are not referenced by attached Stage 4b deferred filters or [`BatchPredicate`]s.
+    #[must_use]
+    pub fn payload_columns(&self) -> Vec<u32> {
+        let filter_cols = self.filter_columns();
+        let mut cols: Vec<u32> = self
+            .leaves
+            .iter()
+            .map(|leaf| leaf.column_index)
+            .filter(|col| filter_cols.binary_search(col).is_err())
+            .collect();
+        cols.sort_unstable();
+        cols.dedup();
+        cols
     }
 
     /// The resolved Arrow [`SchemaRef`] of batches emitted by this decoder.
@@ -503,75 +554,52 @@ impl RowGroupDecoder {
         };
         let mut ranges = Vec::with_capacity(self.leaves.len());
         for leaf in &self.leaves {
-            let col = leaf.column_index;
-            let chunk_range = leaf.chunk.byte_range();
-            let Some(sel) = full_sel else {
-                ranges.push((col, chunk_range));
+            leaf_required_byte_ranges(
+                leaf,
+                full_sel,
+                self.offset_indexes.get(&leaf.column_index),
+                self.row_group_rows,
+                &mut ranges,
+            )?;
+        }
+        Ok(ranges)
+    }
+
+    /// Exact file byte ranges needed to decode only the projected columns listed in
+    /// `columns`.
+    ///
+    /// Applies the same [`OffsetIndex`] and row-selection page pruning as
+    /// [`Self::required_byte_ranges`] to each matching projected column.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the attached selection bitmask fails validation or an attached
+    /// [`OffsetIndex`] references bytes outside the column chunk.
+    pub fn required_byte_ranges_for_columns(
+        &self,
+        columns: &[u32],
+    ) -> Result<Vec<(u32, Range<u64>)>, ArrowError> {
+        if columns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sorted_cols = columns.to_vec();
+        sorted_cols.sort_unstable();
+        let full_sel = match &self.selection {
+            Some(sel) => Some(RowSelection::new(&sel.bitmask, sel.total_rows)?),
+            None => None,
+        };
+        let mut ranges = Vec::with_capacity(sorted_cols.len());
+        for leaf in &self.leaves {
+            if sorted_cols.binary_search(&leaf.column_index).is_err() {
                 continue;
-            };
-            let Some(oi) = self.offset_indexes.get(&col) else {
-                ranges.push((col, chunk_range));
-                continue;
-            };
-            let locations = oi.locations();
-            if locations.is_empty() {
-                ranges.push((col, chunk_range));
-                continue;
             }
-            // Validate OffsetIndex page bounds against `chunk_range` before emitting any range.
-            let first = &locations[0];
-            if first.offset() < chunk_range.start {
-                return Err(ArrowError::Read(
-                    parkay::errors::ReadError::OffsetIndexOutOfChunk {
-                        page: 0,
-                        offset: first.offset(),
-                        size: first.compressed_size(),
-                    },
-                ));
-            }
-            let last_idx = locations.len() - 1;
-            let last = &locations[last_idx];
-            if last
-                .offset()
-                .checked_add(u64::from(last.compressed_size()))
-                .is_none_or(|end| end > chunk_range.end)
-            {
-                return Err(ArrowError::Read(
-                    parkay::errors::ReadError::OffsetIndexOutOfChunk {
-                        page: last_idx as u32,
-                        offset: last.offset(),
-                        size: last.compressed_size(),
-                    },
-                ));
-            }
-            // Include the dictionary page prefix if one precedes the first data page.
-            let first_data_offset = locations[0].offset();
-            if chunk_range.start < first_data_offset {
-                ranges.push((col, chunk_range.start..first_data_offset));
-            }
-            for (page_idx, loc) in locations.iter().enumerate() {
-                let Some(row_range) = oi.page_row_range(page_idx as u32, self.row_group_rows)
-                else {
-                    continue;
-                };
-                let count = (row_range.end - row_range.start) as u32;
-                let selected = sel
-                    .slice(row_range.start as u32, count)
-                    .is_some_and(|sub| sub.any_selected());
-                if !selected {
-                    continue;
-                }
-                let page_start = loc.offset();
-                let page_end = page_start.saturating_add(u64::from(loc.compressed_size()));
-                if let Some((prev_col, prev_range)) = ranges.last_mut()
-                    && *prev_col == col
-                    && prev_range.end == page_start
-                {
-                    prev_range.end = page_end;
-                } else {
-                    ranges.push((col, page_start..page_end));
-                }
-            }
+            leaf_required_byte_ranges(
+                leaf,
+                full_sel,
+                self.offset_indexes.get(&leaf.column_index),
+                self.row_group_rows,
+                &mut ranges,
+            )?;
         }
         Ok(ranges)
     }
@@ -645,6 +673,97 @@ impl RowGroupDecoder {
             unchecked::record_batch(Arc::clone(self.plan.arrow_schema()), columns, output_rows)?;
         Ok(Some(batch))
     }
+}
+
+pub(super) fn validate_offset_index_bounds(
+    oi: &OffsetIndex,
+    chunk_range: &Range<u64>,
+) -> Result<(), ArrowError> {
+    let locations = oi.locations();
+    debug_assert_ne!(locations.len(), 0);
+    let first = &locations[0];
+    if first.offset() < chunk_range.start {
+        return Err(ArrowError::Read(
+            parkay::errors::ReadError::OffsetIndexOutOfChunk {
+                page: 0,
+                offset: first.offset(),
+                size: first.compressed_size(),
+            },
+        ));
+    }
+    let last_idx = locations.len() - 1;
+    let last = &locations[last_idx];
+    if last
+        .offset()
+        .checked_add(u64::from(last.compressed_size()))
+        .is_none_or(|end| end > chunk_range.end)
+    {
+        return Err(ArrowError::Read(
+            parkay::errors::ReadError::OffsetIndexOutOfChunk {
+                page: last_idx as u32,
+                offset: last.offset(),
+                size: last.compressed_size(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn push_coalesced_range(out: &mut Vec<(u32, Range<u64>)>, col: u32, range: Range<u64>) {
+    if let Some((prev_col, prev_range)) = out.last_mut()
+        && *prev_col == col
+        && prev_range.end == range.start
+    {
+        prev_range.end = range.end;
+    } else {
+        out.push((col, range));
+    }
+}
+
+fn leaf_required_byte_ranges(
+    leaf: &LeafRuntime,
+    full_sel: Option<RowSelection<'_>>,
+    offset_index: Option<&OffsetIndex>,
+    row_group_rows: u64,
+    out: &mut Vec<(u32, Range<u64>)>,
+) -> Result<(), ArrowError> {
+    let col = leaf.column_index;
+    let chunk_range = leaf.chunk.byte_range();
+    let Some(sel) = full_sel else {
+        out.push((col, chunk_range));
+        return Ok(());
+    };
+    let Some(oi) = offset_index else {
+        out.push((col, chunk_range));
+        return Ok(());
+    };
+    let locations = oi.locations();
+    if locations.is_empty() {
+        out.push((col, chunk_range));
+        return Ok(());
+    }
+    validate_offset_index_bounds(oi, &chunk_range)?;
+    // Include the dictionary page prefix if one precedes the first data page.
+    let first_data_offset = locations[0].offset();
+    if chunk_range.start < first_data_offset {
+        out.push((col, chunk_range.start..first_data_offset));
+    }
+    for (page_idx, loc) in locations.iter().enumerate() {
+        let Some(row_range) = oi.page_row_range(page_idx as u32, row_group_rows) else {
+            continue;
+        };
+        let count = (row_range.end - row_range.start) as u32;
+        let selected = sel
+            .slice(row_range.start as u32, count)
+            .is_some_and(|sub| sub.any_selected());
+        if !selected {
+            continue;
+        }
+        let page_start = loc.offset();
+        let page_end = page_start.saturating_add(u64::from(loc.compressed_size()));
+        push_coalesced_range(out, col, page_start..page_end);
+    }
+    Ok(())
 }
 
 pub(super) fn chunk_bytes_or_err<'a>(

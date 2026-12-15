@@ -3,6 +3,44 @@
 use arrow_array::BooleanArray;
 use arrow_buffer::{BooleanBuffer, Buffer, MutableBuffer};
 
+/// Returns the 0-based index of the first set bit in `mask[0..bit_len]`, or `None` if all
+/// `bit_len` bits are zero.
+pub(super) fn first_set_bit(mask: &[u8], bit_len: u32) -> Option<u32> {
+    let full_bytes = (bit_len / 8) as usize;
+    for (byte_idx, &byte) in mask[..full_bytes].iter().enumerate() {
+        if byte != 0 {
+            return Some((byte_idx as u32) * 8 + byte.trailing_zeros());
+        }
+    }
+    let rem = bit_len % 8;
+    if rem != 0 {
+        let byte = mask[full_bytes] & ((1_u8 << rem) - 1);
+        if byte != 0 {
+            return Some((full_bytes as u32) * 8 + byte.trailing_zeros());
+        }
+    }
+    None
+}
+
+/// Returns the 0-based index of the last set bit in `mask[0..bit_len]`, or `None` if all
+/// `bit_len` bits are zero.
+pub(super) fn last_set_bit(mask: &[u8], bit_len: u32) -> Option<u32> {
+    let full_bytes = (bit_len / 8) as usize;
+    let rem = bit_len % 8;
+    if rem != 0 {
+        let byte = mask[full_bytes] & ((1_u8 << rem) - 1);
+        if byte != 0 {
+            return Some((full_bytes as u32) * 8 + byte.ilog2());
+        }
+    }
+    for (byte_idx, &byte) in mask[..full_bytes].iter().enumerate().rev() {
+        if byte != 0 {
+            return Some((byte_idx as u32) * 8 + byte.ilog2());
+        }
+    }
+    None
+}
+
 /// Extracts `window_rows` bits starting at `start_bit` from `src` into a fresh 0-aligned
 /// LSB-first bitmask.
 pub(super) fn extract_window_mask(src: &[u8], start_bit: u32, window_rows: u32) -> Vec<u8> {

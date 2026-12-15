@@ -1,5 +1,6 @@
 //! Batch-synchronous Stage 4b deferred filtering for projected filter columns.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, RecordBatch};
@@ -7,11 +8,11 @@ use parkay::column::{Codecs, RowSelection, Stopped};
 
 use super::mask::{
     append_window_bits, append_zero_bits, apply_eval_to_window_mask, build_relative_filter_mask,
-    extract_window_mask, find_selection_window,
+    extract_window_mask, find_selection_window, first_set_bit, last_set_bit,
 };
 use super::{
     ChunkDataSource, LeafRuntime, RowGroupDecoder, chunk_bytes_or_err, decode_one_leaf,
-    ensure_dictionary_loaded,
+    ensure_dictionary_loaded, push_coalesced_range, validate_offset_index_bounds,
 };
 use crate::ArrowError;
 use crate::array::assemble::assemble_columns;
@@ -76,7 +77,8 @@ struct WindowState {
 }
 
 /// Coalesced span of one or more non-empty deferred windows awaiting payload decode.
-struct DeferredSpan {
+#[derive(Debug)]
+pub struct DeferredSpan {
     start: u64,
     rows: u32,
     selected: usize,
@@ -85,6 +87,17 @@ struct DeferredSpan {
 }
 
 impl DeferredSpan {
+    /// Returns the number of surviving rows selected in this span.
+    #[must_use]
+    pub const fn selected_rows(&self) -> usize {
+        self.selected
+    }
+
+    /// Exclusive row index at the end of this span (`start + rows`).
+    const fn end(&self) -> u64 {
+        self.start + self.rows as u64
+    }
+
     fn from_first(
         start: u64,
         rows: u32,
@@ -124,15 +137,23 @@ impl DeferredSpan {
 }
 
 impl RowGroupDecoder {
-    /// Batch-synchronous decode + filter loop for row groups with projected filter
-    /// columns: decodes each projected filter column once per window, refines the window
-    /// selection mask in place, coalesces sparse windows to avoid tiny batches, lazily
-    /// skips empty windows on payload columns, and decodes payload columns once per span.
-    pub(super) fn next_batch_deferred(
+    /// Evaluates Stage 4b deferred filters and [`BatchPredicate`](crate::BatchPredicate)s
+    /// over the next coalesced span of up to `batch_size` selected rows from `source`.
+    ///
+    /// Only filter columns are read from `source`. Returns `Ok(None)` when every row in the
+    /// row group has been evaluated. Pair with [`Self::required_payload_byte_ranges`] and
+    /// [`Self::finish_deferred_span`] for two-phase lazy payload I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `source` is missing bytes for a filter column, if Parquet decoding
+    /// fails, or if a deferred filter or [`BatchPredicate`](crate::BatchPredicate) fails.
+    pub fn next_deferred_span(
         &mut self,
         source: &impl ChunkDataSource,
-        batch_cap: usize,
-    ) -> Result<Option<RecordBatch>, ArrowError> {
+        batch_size: usize,
+    ) -> Result<Option<DeferredSpan>, ArrowError> {
+        let batch_cap = batch_size.max(1);
         let target_min = batch_cap.div_ceil(2);
         let max_span_rows = batch_cap
             .saturating_mul(MAX_DEFERRED_SPAN_MULTIPLIER)
@@ -183,7 +204,112 @@ impl RowGroupDecoder {
             }
         }
 
-        let Some(span) = span else {
+        Ok(span)
+    }
+
+    /// Computes exact file byte ranges needed to decode payload (non-filter) columns for
+    /// `spans`, ordered as returned by [`Self::next_deferred_span`].
+    ///
+    /// For each payload column with an attached [`OffsetIndex`](parkay::pruning::OffsetIndex),
+    /// emits the dictionary page prefix (if present) plus only data pages containing at least
+    /// one selected row in `spans`, coalescing adjacent surviving pages. Falls back to the
+    /// full column chunk range when no `OffsetIndex` is attached. Returns an empty `Vec` when
+    /// `spans` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an attached [`OffsetIndex`](parkay::pruning::OffsetIndex)
+    /// references bytes outside the column chunk or a span selection bitmask fails validation.
+    pub fn required_payload_byte_ranges(
+        &self,
+        spans: &[DeferredSpan],
+    ) -> Result<Vec<(u32, Range<u64>)>, ArrowError> {
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        debug_assert!(
+            spans.windows(2).all(|w| w[0].end() <= w[1].start),
+            "DeferredSpan slice must be sorted and non-overlapping"
+        );
+
+        let mut is_filter_leaf = vec![false; self.leaves.len()];
+        for &leaf_pos in &self.deferred_plan.filter_leaf_positions {
+            is_filter_leaf[leaf_pos] = true;
+        }
+
+        let mut ranges = Vec::with_capacity(self.leaves.len());
+        for (leaf_pos, leaf) in self.leaves.iter().enumerate() {
+            if is_filter_leaf[leaf_pos] {
+                continue;
+            }
+            let col = leaf.column_index;
+            let chunk_range = leaf.chunk.byte_range();
+            let Some(oi) = self.offset_indexes.get(&col) else {
+                ranges.push((col, chunk_range));
+                continue;
+            };
+            let locations = oi.locations();
+            if locations.is_empty() {
+                ranges.push((col, chunk_range));
+                continue;
+            }
+            validate_offset_index_bounds(oi, &chunk_range)?;
+            // Include the dictionary page prefix if one precedes the first data page.
+            let first_data_offset = locations[0].offset();
+            if chunk_range.start < first_data_offset {
+                ranges.push((col, chunk_range.start..first_data_offset));
+            }
+
+            let mut span_idx = 0_usize;
+            for (page_idx, loc) in locations.iter().enumerate() {
+                let Some(page_rows) = oi.page_row_range(page_idx as u32, self.row_group_rows)
+                else {
+                    continue;
+                };
+                while span_idx < spans.len() && spans[span_idx].end() <= page_rows.start {
+                    span_idx += 1;
+                }
+                let mut page_selected = false;
+                let mut scan = span_idx;
+                while scan < spans.len() && spans[scan].start < page_rows.end {
+                    let s = &spans[scan];
+                    let overlap_start = page_rows.start.max(s.start);
+                    let overlap_end = page_rows.end.min(s.end());
+                    if overlap_start < overlap_end {
+                        let rel_start = (overlap_start - s.start) as u32;
+                        let rel_count = (overlap_end - overlap_start) as u32;
+                        let sel = RowSelection::new(&s.mask, s.rows)?;
+                        if sel
+                            .slice(rel_start, rel_count)
+                            .is_some_and(|sub| sub.any_selected())
+                        {
+                            page_selected = true;
+                            break;
+                        }
+                    }
+                    scan += 1;
+                }
+                if !page_selected {
+                    continue;
+                }
+                let page_start = loc.offset();
+                let page_end = page_start.saturating_add(u64::from(loc.compressed_size()));
+                push_coalesced_range(&mut ranges, col, page_start..page_end);
+            }
+        }
+        Ok(ranges)
+    }
+
+    /// Batch-synchronous decode + filter loop for row groups with projected filter
+    /// columns: decodes each projected filter column once per window, refines the window
+    /// selection mask in place, coalesces sparse windows to avoid tiny batches, lazily
+    /// skips empty windows on payload columns, and decodes payload columns once per span.
+    pub(super) fn next_batch_deferred(
+        &mut self,
+        source: &impl ChunkDataSource,
+        batch_cap: usize,
+    ) -> Result<Option<RecordBatch>, ArrowError> {
+        let Some(span) = self.next_deferred_span(source, batch_cap)? else {
             return Ok(None);
         };
         self.finish_deferred_span(source, span).map(Some)
@@ -368,7 +494,17 @@ impl RowGroupDecoder {
         Ok(&leaf.array)
     }
 
-    fn finish_deferred_span(
+    /// Finishes decoding payload columns for a [`DeferredSpan`] produced by
+    /// [`Self::next_deferred_span`] and assembles the resulting [`RecordBatch`].
+    ///
+    /// Spans must be passed in the exact order returned by [`Self::next_deferred_span`].
+    /// Only payload columns are read from `source`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `source` is missing bytes for a payload column, if Parquet
+    /// decoding fails, or if Arrow batch assembly fails.
+    pub fn finish_deferred_span(
         &mut self,
         source: &impl ChunkDataSource,
         span: DeferredSpan,
@@ -456,13 +592,39 @@ impl RowGroupDecoder {
         selected_count: usize,
         window_mask: &[u8],
     ) -> Result<DecodedLeaf, ArrowError> {
+        // Trim leading and trailing unselected rows so `skip_leaf_gap` and `decode_one_leaf`
+        // only ever pause inside pages that contain at least one selected row, avoiding
+        // touches to pruned pages that were never fetched under sparse `OffsetIndex` I/O.
+        let trimmed_mask: Vec<u8>;
+        let (effective_start, effective_rows, effective_mask) =
+            if selected_count == window_rows as usize || selected_count == 0 {
+                (window_start, window_rows, window_mask)
+            } else if let (Some(first_set), Some(last_set)) = (
+                first_set_bit(window_mask, window_rows),
+                last_set_bit(window_mask, window_rows),
+            ) {
+                let eff_rows = last_set - first_set + 1;
+                if first_set == 0 && eff_rows == window_rows {
+                    (window_start, window_rows, window_mask)
+                } else {
+                    trimmed_mask = extract_window_mask(window_mask, first_set, eff_rows);
+                    (
+                        window_start + u64::from(first_set),
+                        eff_rows,
+                        trimmed_mask.as_slice(),
+                    )
+                }
+            } else {
+                (window_start, window_rows, window_mask)
+            };
+
         let rt = &mut self.leaves[leaf_pos];
         let leaf_plan = &self.plan.leaves()[leaf_pos];
         let offset_index = self
             .offset_indexes
             .get(&rt.column_index)
             .map(|oi| (oi, self.row_group_rows));
-        let gap = window_start.saturating_sub(rt.rows_consumed);
+        let gap = effective_start.saturating_sub(rt.rows_consumed);
         if gap > 0 {
             skip_leaf_gap(
                 rt,
@@ -473,12 +635,12 @@ impl RowGroupDecoder {
                 offset_index,
                 gap,
             )?;
-            rt.rows_consumed = window_start;
+            rt.rows_consumed = effective_start;
         }
-        let batch_selection = if selected_count == window_rows as usize {
+        let batch_selection = if selected_count == effective_rows as usize {
             None
         } else {
-            Some(RowSelection::new(window_mask, window_rows)?)
+            Some(RowSelection::new(effective_mask, effective_rows)?)
         };
         let decoded = decode_one_leaf(
             rt,
@@ -487,11 +649,11 @@ impl RowGroupDecoder {
             &mut self.codecs,
             &self.parquet_schema,
             offset_index,
-            window_rows,
+            effective_rows,
             selected_count,
             batch_selection,
         )?;
-        rt.rows_consumed = window_start + u64::from(window_rows);
+        rt.rows_consumed = effective_start + u64::from(effective_rows);
         Ok(decoded)
     }
 }

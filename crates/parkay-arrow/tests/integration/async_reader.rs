@@ -5,8 +5,8 @@ use std::future::poll_fn;
 use std::io;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow_array::{Array, BooleanArray, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -17,11 +17,11 @@ use parkay_arrow::async_reader::BoxFuture;
 use parkay_arrow::{
     ArrowError, ArrowSchemaOptions, AsyncFileReader, BatchPredicate, ColumnFilter,
     DictionaryPolicy, ParquetRecordBatchReaderBuilder, ParquetRecordBatchStreamBuilder, Projection,
-    RowFilter,
+    RowFilter, RowGroupDecoder,
 };
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
-use crate::support::{concat_batches_or_empty as concat_batches, write_batches};
+use crate::support::{concat_batches_or_empty as concat_batches, read_arrow_rs, write_batches};
 
 async fn next_item<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
     poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
@@ -841,4 +841,261 @@ async fn async_dynamic_row_filter_tightens_and_prunes_row_groups() {
 
     let expected: Vec<i32> = (0..90).collect();
     assert_eq!(ids, expected);
+}
+
+/// `AsyncFileReader` wrapper recording every byte range requested via `get_byte_ranges`.
+struct RecordingAsyncReader {
+    inner: Bytes,
+    recorded_ranges: Arc<Mutex<Vec<Range<u64>>>>,
+    bytes_read: Arc<AtomicU64>,
+}
+
+impl RecordingAsyncReader {
+    fn new(inner: Bytes) -> (Self, Arc<Mutex<Vec<Range<u64>>>>, Arc<AtomicU64>) {
+        let recorded_ranges = Arc::new(Mutex::new(Vec::new()));
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner,
+                recorded_ranges: Arc::clone(&recorded_ranges),
+                bytes_read: Arc::clone(&bytes_read),
+            },
+            recorded_ranges,
+            bytes_read,
+        )
+    }
+}
+
+impl AsyncFileReader for RecordingAsyncReader {
+    fn len(&self) -> u64 {
+        self.inner.len() as u64
+    }
+
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>> {
+        self.bytes_read
+            .fetch_add(range.end - range.start, Ordering::Relaxed);
+        self.inner.get_bytes(range)
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+        let total_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+        self.bytes_read.fetch_add(total_bytes, Ordering::Relaxed);
+        self.recorded_ranges.lock().unwrap().extend(ranges.clone());
+        self.inner.get_byte_ranges(ranges)
+    }
+}
+
+struct IdRangePredicate {
+    field_indices: [usize; 1],
+    min_inclusive: i32,
+    max_exclusive: i32,
+}
+
+impl BatchPredicate for IdRangePredicate {
+    fn projected_field_indices(&self) -> &[usize] {
+        &self.field_indices
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        Ok((0..ids.len())
+            .map(|i| {
+                let v = ids.value(i);
+                Some(v >= self.min_inclusive && v < self.max_exclusive)
+            })
+            .collect())
+    }
+}
+
+fn ranges_overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+#[tokio::test]
+async fn async_two_phase_skips_payload_io_on_empty_batch_predicate() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("extra", DataType::Utf8, false),
+    ]));
+    let rows_per_rg = 200_usize;
+    let mut input_batches = Vec::with_capacity(2);
+    for rg in 0..2_usize {
+        let base = rg * rows_per_rg;
+        let ids = Int32Array::from_iter_values(
+            (0..rows_per_rg).map(|i| i32::try_from(base + i).unwrap()),
+        );
+        let payloads = StringArray::from_iter_values(
+            (0..rows_per_rg).map(|i| format!("rg{rg}-row{:04}-{}", base + i, "p".repeat(512))),
+        );
+        let extras = StringArray::from_iter_values(
+            (0..rows_per_rg).map(|i| format!("extra-{:04}-{}", base + i, "e".repeat(256))),
+        );
+        input_batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(ids), Arc::new(payloads), Arc::new(extras)],
+            )
+            .unwrap(),
+        );
+    }
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&input_batches, props);
+
+    // Inspect RG 1's payload column byte ranges before running the stream.
+    let (reader, recorded_ranges, _) = RecordingAsyncReader::new(file_bytes.clone());
+    let builder = ParquetRecordBatchStreamBuilder::try_new(reader)
+        .await
+        .unwrap();
+    let rg1_decoder = RowGroupDecoder::try_new(
+        Arc::new(builder.plan().clone()),
+        Arc::new(builder.parquet_schema().clone()),
+        builder.metadata(),
+        1,
+        &Limits::new(),
+    )
+    .unwrap();
+    let rg1_payload_ranges: Vec<(u32, Range<u64>)> = rg1_decoder
+        .chunk_ranges()
+        .filter(|(col, _)| *col == 1 || *col == 2)
+        .collect();
+    assert_eq!(rg1_payload_ranges.len(), 2);
+
+    // Predicate keeps RG 0 (`id < 200`) and rejects every row in RG 1 (`id >= 200`).
+    let stream = builder
+        .with_batch_predicate(Arc::new(IdRangePredicate {
+            field_indices: [0],
+            min_inclusive: 0,
+            max_exclusive: 200,
+        }))
+        .unwrap()
+        .with_batch_size(64)
+        .build()
+        .unwrap();
+    recorded_ranges.lock().unwrap().clear();
+
+    let got_batches = collect_stream(stream).await.unwrap();
+    let got = concat_batches(&schema, &got_batches);
+
+    // Verify RG 1's payload columns were never fetched.
+    let fetched = recorded_ranges.lock().unwrap();
+    for (col, payload_range) in &rg1_payload_ranges {
+        assert!(
+            !fetched.iter().any(|r| ranges_overlap(r, payload_range)),
+            "expected RG 1 payload column {col} range {payload_range:?} to never be fetched, \
+             but recorded ranges were {fetched:?}"
+        );
+    }
+
+    // Compare output against `arrow-rs`.
+    let arrow_all = read_arrow_rs(file_bytes, 64);
+    let ids = arrow_all
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let mask: BooleanArray = (0..ids.len()).map(|i| Some(ids.value(i) < 200)).collect();
+    let expected = arrow_select::filter::filter_record_batch(&arrow_all, &mask).unwrap();
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn async_two_phase_fetches_only_surviving_payload_pages() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let n = 2_000_usize;
+    let ids = Int32Array::from_iter_values((0..n).map(|i| i32::try_from(i).unwrap()));
+    let payloads = StringArray::from_iter_values(
+        (0..n).map(|i| format!("payload-{i:06}-{}", "x".repeat(256))),
+    );
+    let tags = ["alpha", "beta", "gamma", "delta"];
+    let tag_arr = StringArray::from_iter_values((0..n).map(|i| tags[i % tags.len()]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(ids), Arc::new(payloads), Arc::new(tag_arr)],
+    )
+    .unwrap();
+
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_write_batch_size(100)
+        .set_data_page_row_count_limit(100)
+        .set_dictionary_enabled(true)
+        .set_column_dictionary_enabled("id".into(), false)
+        .set_column_dictionary_enabled("payload".into(), false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+
+    let (reader, _, bytes_read) = RecordingAsyncReader::new(file_bytes.clone());
+    let builder = ParquetRecordBatchStreamBuilder::try_new(reader)
+        .await
+        .unwrap();
+    let rg0_decoder = RowGroupDecoder::try_new(
+        Arc::new(builder.plan().clone()),
+        Arc::new(builder.parquet_schema().clone()),
+        builder.metadata(),
+        0,
+        &Limits::new(),
+    )
+    .unwrap();
+    let full_payload_chunk_size = rg0_decoder
+        .chunk_ranges()
+        .find(|(col, _)| *col == 1)
+        .map(|(_, r)| r.end - r.start)
+        .unwrap();
+
+    // Select 10 rows located within a single 100-row page (page 10 of 20).
+    let stream = builder
+        .with_batch_predicate(Arc::new(IdRangePredicate {
+            field_indices: [0],
+            min_inclusive: 1010,
+            max_exclusive: 1020,
+        }))
+        .unwrap()
+        .with_batch_size(64)
+        .build()
+        .unwrap();
+    bytes_read.store(0, Ordering::Relaxed);
+
+    let got_batches = collect_stream(stream).await.unwrap();
+    let got = concat_batches(&schema, &got_batches);
+    assert_eq!(got.num_rows(), 10);
+
+    let fetched = bytes_read.load(Ordering::Relaxed);
+    assert!(
+        fetched < full_payload_chunk_size,
+        "expected two-phase page-pruned fetch ({fetched} bytes) to be strictly less than \
+         full payload chunk size ({full_payload_chunk_size} bytes)"
+    );
+
+    // Compare output against `arrow-rs` exactly.
+    let arrow_all = read_arrow_rs(file_bytes, 64);
+    let arrow_ids = arrow_all
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let mask: BooleanArray = (0..arrow_ids.len())
+        .map(|i| {
+            let v = arrow_ids.value(i);
+            Some((1010..1020).contains(&v))
+        })
+        .collect();
+    let expected = arrow_select::filter::filter_record_batch(&arrow_all, &mask).unwrap();
+    assert_eq!(got, expected);
 }

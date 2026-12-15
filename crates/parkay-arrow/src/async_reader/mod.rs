@@ -8,7 +8,7 @@
 
 mod coalesce;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::ops::Range;
 use std::pin::Pin;
@@ -328,12 +328,14 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             self.verify_checksums,
         );
         let plan = Arc::new(self.plan);
+        let batch_size = self.batch_size.max(1);
         let fetcher = Box::new(RgFetcher {
             reader: self.reader,
             metadata: self.metadata,
             parquet_schema: self.parquet_schema,
             plan: Arc::clone(&plan),
             limits: self.limits,
+            batch_size,
             row_groups,
             next_rg_pos: 0,
             filter,
@@ -342,7 +344,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         });
         Ok(ParquetRecordBatchStream {
             plan,
-            batch_size: self.batch_size.max(1),
+            batch_size,
             prefetch_row_groups: self.prefetch_row_groups,
             active: None,
             fetch_state: FetchState::Idle(fetcher),
@@ -358,6 +360,7 @@ struct RgFetcher<R> {
     parquet_schema: Arc<ParquetSchema>,
     plan: Arc<ArrowSchemaPlan>,
     limits: Limits,
+    batch_size: usize,
     row_groups: Vec<u32>,
     next_rg_pos: usize,
     filter: RowGroupFilterController,
@@ -478,7 +481,7 @@ impl<R: AsyncFileReader + 'static> Stream for ParquetRecordBatchStream<R> {
             }
 
             if let Some(ref mut active) = this.active {
-                match active.decoder.next_batch(&active.fetched, this.batch_size) {
+                match active.next_batch(this.batch_size) {
                     Ok(Some(batch)) => return Poll::Ready(Some(Ok(batch))),
                     Ok(None) => {
                         this.active = None;
@@ -592,9 +595,26 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
                 batch_predicates: &fetcher.batch_predicates,
             },
         )?;
-        if decoder.has_selection_or_deferred() {
-            load_projected_offset_indexes_async(
+        if decoder.has_deferred_filters() {
+            if let Some(active) = fetch_two_phase_deferred_row_group(
                 &mut fetcher,
+                rg_idx,
+                decoder,
+                offset_indexes,
+                &prefetched_chunks,
+            )
+            .await?
+            {
+                return Ok((fetcher, Some(active)));
+            }
+            continue 'rg;
+        }
+
+        if decoder.has_selection() {
+            let plan = Arc::clone(&fetcher.plan);
+            load_offset_indexes_async(
+                &mut fetcher,
+                plan.leaf_columns(),
                 rg_idx,
                 decoder.row_group_rows(),
                 &mut offset_indexes,
@@ -605,13 +625,80 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
             }
         }
 
-        let chunk_data =
-            fetch_required_chunks_async(&mut fetcher, &decoder, &prefetched_chunks).await?;
+        let ranges = decoder.required_byte_ranges()?;
+        let chunk_data = fetch_ranges_async(&mut fetcher, ranges, &prefetched_chunks).await?;
         return Ok((
             fetcher,
             Some(Box::new(ActiveRowGroup::new(decoder, chunk_data))),
         ));
     }
+}
+
+async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
+    fetcher: &mut RgFetcher<R>,
+    rg_idx: u32,
+    mut decoder: RowGroupDecoder,
+    mut offset_indexes: HashMap<u32, OffsetIndex>,
+    prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
+) -> Result<Option<Box<ActiveRowGroup>>, ArrowError> {
+    // Phase 1: fetch Stage 4b filter columns only (and their OffsetIndexes if Stage 4a
+    // produced a selection bitmask), evaluate deferred windows, and drop filter buffers.
+    let filter_cols = decoder.filter_columns();
+    if decoder.has_selection() {
+        load_offset_indexes_async(
+            fetcher,
+            &filter_cols,
+            rg_idx,
+            decoder.row_group_rows(),
+            &mut offset_indexes,
+        )
+        .await?;
+    }
+    let mut filter_ois = HashMap::new();
+    for &col in &filter_cols {
+        if let Some(oi) = offset_indexes.remove(&col) {
+            filter_ois.insert(col, oi);
+        }
+    }
+    if !filter_ois.is_empty() {
+        decoder.extend_offset_indexes(filter_ois);
+    }
+
+    let filter_ranges = decoder.required_byte_ranges_for_columns(&filter_cols)?;
+    let filter_fetched = fetch_ranges_async(fetcher, filter_ranges, prefetched_chunks).await?;
+
+    let mut spans = Vec::new();
+    while let Some(span) = decoder.next_deferred_span(&filter_fetched, fetcher.batch_size)? {
+        spans.push(span);
+    }
+    drop(filter_fetched);
+
+    if spans.is_empty() {
+        return Ok(None);
+    }
+
+    // Phase 2: fetch payload OffsetIndexes and only the surviving payload pages in one
+    // coalesced `get_byte_ranges` call.
+    let payload_cols = decoder.payload_columns();
+    load_offset_indexes_async(
+        fetcher,
+        &payload_cols,
+        rg_idx,
+        decoder.row_group_rows(),
+        &mut offset_indexes,
+    )
+    .await?;
+    if !offset_indexes.is_empty() {
+        decoder.extend_offset_indexes(offset_indexes);
+    }
+
+    let payload_ranges = decoder.required_payload_byte_ranges(&spans)?;
+    let payload_fetched = fetch_ranges_async(fetcher, payload_ranges, prefetched_chunks).await?;
+    Ok(Some(Box::new(ActiveRowGroup::with_deferred_spans(
+        decoder,
+        payload_fetched,
+        VecDeque::from(spans),
+    ))))
 }
 
 async fn run_filter_machine<R: AsyncFileReader>(
@@ -647,15 +734,16 @@ async fn run_filter_machine<R: AsyncFileReader>(
     }
 }
 
-async fn load_projected_offset_indexes_async<R: AsyncFileReader>(
+async fn load_offset_indexes_async<R: AsyncFileReader>(
     fetcher: &mut RgFetcher<R>,
+    cols: &[u32],
     row_group_index: u32,
     row_group_rows: u64,
     offset_indexes: &mut HashMap<u32, OffsetIndex>,
 ) -> Result<(), ArrowError> {
-    let to_fetch = common::plan_projected_offset_index_fetches(
+    let to_fetch = common::plan_offset_index_fetches(
         &fetcher.metadata,
-        &fetcher.plan,
+        cols,
         row_group_index,
         &fetcher.limits,
         offset_indexes,
@@ -663,10 +751,10 @@ async fn load_projected_offset_indexes_async<R: AsyncFileReader>(
     if to_fetch.is_empty() {
         return Ok(());
     }
-    let (cols, ranges): (Vec<u32>, Vec<Range<u64>>) = to_fetch.into_iter().unzip();
-    let buffers = fetch_coalesced(&mut fetcher.reader, &ranges, fetcher.coalesce).await?;
+    let (fetch_cols, fetch_ranges): (Vec<u32>, Vec<Range<u64>>) = to_fetch.into_iter().unzip();
+    let buffers = fetch_coalesced(&mut fetcher.reader, &fetch_ranges, fetcher.coalesce).await?;
     common::decode_projected_offset_indexes(
-        &cols,
+        &fetch_cols,
         buffers,
         row_group_rows,
         &fetcher.limits,
@@ -674,16 +762,17 @@ async fn load_projected_offset_indexes_async<R: AsyncFileReader>(
     )
 }
 
-async fn fetch_required_chunks_async<R: AsyncFileReader>(
+async fn fetch_ranges_async<R: AsyncFileReader>(
     fetcher: &mut RgFetcher<R>,
-    decoder: &RowGroupDecoder,
+    ranges: Vec<(u32, Range<u64>)>,
     prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
 ) -> Result<FetchedRowGroup, ArrowError> {
-    let (mut chunks, to_fetch) = common::partition_required_ranges(decoder, prefetched_chunks)?;
+    let (mut chunks, to_fetch) = common::partition_required_ranges(ranges, prefetched_chunks);
 
     if !to_fetch.is_empty() {
-        let ranges: Vec<Range<u64>> = to_fetch.iter().map(|(_, range)| range.clone()).collect();
-        let buffers = fetch_coalesced(&mut fetcher.reader, &ranges, fetcher.coalesce).await?;
+        let fetch_ranges: Vec<Range<u64>> =
+            to_fetch.iter().map(|(_, range)| range.clone()).collect();
+        let buffers = fetch_coalesced(&mut fetcher.reader, &fetch_ranges, fetcher.coalesce).await?;
         for ((col, range), bytes) in to_fetch.into_iter().zip(buffers) {
             chunks.entry(col).or_default().push((range.start, bytes));
         }

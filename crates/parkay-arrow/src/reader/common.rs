@@ -19,17 +19,16 @@ use crate::filter::FilterPredicate;
 use crate::filter::pipeline::check_page_index_limit;
 use crate::schema::ArrowSchemaPlan;
 
-/// Plans `OffsetIndex` byte-range fetches for projected leaf columns in `rg_idx` that are
-/// not already cached in `offset_indexes`, enforcing `limits.page_index_size_max()`.
-pub(crate) fn plan_projected_offset_index_fetches(
+/// Plans `OffsetIndex` byte-range fetches for `cols` in `rg_idx` that are not already
+/// cached in `offset_indexes`, enforcing `limits.page_index_size_max()`.
+pub(crate) fn plan_offset_index_fetches(
     metadata: &Metadata,
-    plan: &ArrowSchemaPlan,
+    cols: &[u32],
     rg_idx: u32,
     limits: &Limits,
     offset_indexes: &HashMap<u32, OffsetIndex>,
 ) -> Result<Vec<(u32, Range<u64>)>, ArrowError> {
-    let missing_cols: Vec<u32> = plan
-        .leaf_columns()
+    let missing_cols: Vec<u32> = cols
         .iter()
         .copied()
         .filter(|col| !offset_indexes.contains_key(col))
@@ -128,16 +127,16 @@ pub(crate) fn prepare_row_group_decoder(
     Ok(decoder)
 }
 
-/// Partitions `decoder.required_byte_ranges()` into already-prefetched column chunks and
-/// remaining `(column_index, byte_range)` pairs to fetch from I/O.
+/// Partitions `ranges` into already-prefetched column chunks and remaining
+/// `(column_index, byte_range)` pairs to fetch from I/O.
 pub(crate) fn partition_required_ranges(
-    decoder: &RowGroupDecoder,
+    ranges: Vec<(u32, Range<u64>)>,
     prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
-) -> Result<(HashMap<u32, Vec<(u64, Bytes)>>, Vec<(u32, Range<u64>)>), ArrowError> {
+) -> (HashMap<u32, Vec<(u64, Bytes)>>, Vec<(u32, Range<u64>)>) {
     let mut chunks: HashMap<u32, Vec<(u64, Bytes)>> = HashMap::new();
     let mut to_fetch: Vec<(u32, Range<u64>)> = Vec::new();
 
-    for (col, range) in decoder.required_byte_ranges()? {
+    for (col, range) in ranges {
         if let Some(existing) = prefetched_chunks.get(&col) {
             chunks
                 .entry(col)
@@ -147,5 +146,5 @@ pub(crate) fn partition_required_ranges(
         }
     }
 
-    Ok((chunks, to_fetch))
+    (chunks, to_fetch)
 }
