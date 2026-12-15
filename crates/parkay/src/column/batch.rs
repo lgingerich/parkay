@@ -486,11 +486,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 binary_layout,
                 ..
             } => (
-                match binary_layout {
-                    BinaryLayout::Offsets32 => ValuesLayout::Variable,
-                    BinaryLayout::Offsets64 => ValuesLayout::LargeVariable,
-                    BinaryLayout::View => ValuesLayout::View,
-                },
+                ValuesLayout::from_binary_layout(*binary_layout),
                 values.len(),
                 Some(offsets.len()),
             ),
@@ -855,15 +851,12 @@ fn reserve_values<'a>(
                 false,
             ))
         }
-        (
-            layout @ (ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View),
-            Some(offsets),
-        ) => {
-            let binary_layout = match layout {
-                ValuesLayout::Variable => BinaryLayout::Offsets32,
-                ValuesLayout::LargeVariable => BinaryLayout::Offsets64,
-                ValuesLayout::View => BinaryLayout::View,
-                _ => unreachable!(),
+        (ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View, offsets) => {
+            let Some(binary_layout) = layout.binary_layout() else {
+                return Err(ReadError::OffsetsMissing);
+            };
+            let Some(offsets) = offsets else {
+                return Err(ReadError::OffsetsMissing);
             };
             let large_offsets = matches!(binary_layout, BinaryLayout::Offsets64);
             let (offsets, (room, base_offset, capped)) = match binary_layout {
@@ -907,9 +900,6 @@ fn reserve_values<'a>(
                 },
                 capped,
             ))
-        }
-        (ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View, None) => {
-            Err(ReadError::OffsetsMissing)
         }
     }
 }
@@ -1134,12 +1124,8 @@ fn leaf_slot_capacity(buffers: &LeafBuffers) -> (u32, OutputBuffer) {
         }
     };
     let mut best = (values_cap, OutputBuffer::Values);
-    if let Some(binary_layout) = match buffers.layout {
-        ValuesLayout::Variable => Some(BinaryLayout::Offsets32),
-        ValuesLayout::LargeVariable => Some(BinaryLayout::Offsets64),
-        ValuesLayout::View => Some(BinaryLayout::View),
-        ValuesLayout::Fixed { .. } | ValuesLayout::Bitmap => None,
-    } && let Some(offsets_size) = buffers.offsets_size
+    if let Some(binary_layout) = buffers.layout.binary_layout()
+        && let Some(offsets_size) = buffers.offsets_size
     {
         let offsets_cap = binary_layout
             .slot_capacity(offsets_size, buffers.total_slots_used)

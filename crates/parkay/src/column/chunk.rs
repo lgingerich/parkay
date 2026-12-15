@@ -164,18 +164,7 @@ impl ChunkPlan {
                     value_size: conversion.output_width().bytes(),
                 },
                 ValuesDecode::Bits => ValuesLayout::Bitmap,
-                ValuesDecode::ByteArray {
-                    layout: BinaryLayout::Offsets32,
-                    ..
-                } => ValuesLayout::Variable,
-                ValuesDecode::ByteArray {
-                    layout: BinaryLayout::Offsets64,
-                    ..
-                } => ValuesLayout::LargeVariable,
-                ValuesDecode::ByteArray {
-                    layout: BinaryLayout::View,
-                    ..
-                } => ValuesLayout::View,
+                ValuesDecode::ByteArray { layout, .. } => ValuesLayout::from_binary_layout(layout),
             },
         }
     }
@@ -289,6 +278,27 @@ pub enum ValuesLayout {
     /// [`BinaryLayout::View`](super::BinaryLayout::View), Arrow's `BinaryView` and
     /// `Utf8View`).
     View,
+}
+
+impl ValuesLayout {
+    /// Returns the `ValuesLayout` corresponding to `layout`.
+    pub(super) const fn from_binary_layout(layout: BinaryLayout) -> Self {
+        match layout {
+            BinaryLayout::Offsets32 => Self::Variable,
+            BinaryLayout::Offsets64 => Self::LargeVariable,
+            BinaryLayout::View => Self::View,
+        }
+    }
+
+    /// Returns the [`BinaryLayout`] for variable-width layouts, or `None` for fixed/bitmap.
+    pub(super) const fn binary_layout(self) -> Option<BinaryLayout> {
+        match self {
+            Self::Variable => Some(BinaryLayout::Offsets32),
+            Self::LargeVariable => Some(BinaryLayout::Offsets64),
+            Self::View => Some(BinaryLayout::View),
+            Self::Fixed { .. } | Self::Bitmap => None,
+        }
+    }
 }
 
 /// One column chunk to read: where its bytes are and what they hold.

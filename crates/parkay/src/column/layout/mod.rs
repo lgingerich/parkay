@@ -256,7 +256,7 @@ pub(super) struct ValuesTarget<'a> {
     /// When `Some(buf_idx)`, PLAIN `BYTE_ARRAY` decoding with [`BinaryLayout::View`] writes
     /// out-of-line views referencing `(buf_idx, page_offset)` directly without copying
     /// string bytes into `values`.
-    pub(crate) borrowed_view_buffer_index: Option<u32>,
+    pub(in crate::column) borrowed_view_buffer_index: Option<u32>,
     pub(super) slot_count: u32,
 }
 

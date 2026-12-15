@@ -48,12 +48,6 @@ pub enum Opened {
 ///
 /// How long a tail to read is the caller's guess: a footer's length is known only from
 /// the last eight bytes of its file. Nothing here fixes that guess.
-// TODO(scanner): the layer that performs I/O must take the length of this first read as
-// a setting, not a constant, with 512 KiB as its default, which is what DataFusion
-// uses. A second round trip for a footer the first read missed costs far more than
-// reading some hundreds of kilobytes that turn out not to be needed. That layer reads
-// every file's tail into one buffer that it reuses: opening copies the footer out, so
-// nothing here holds on to the buffer.
 ///
 /// Opening reads what belongs to the file as a whole and records where each column
 /// chunk's metadata begins. It does not decode the column chunks, so a file can open

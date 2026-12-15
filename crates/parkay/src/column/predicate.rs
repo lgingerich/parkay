@@ -77,36 +77,6 @@ pub(super) struct InScratch {
     byte_indices: Vec<usize>,
 }
 
-/// Static pushdown feature set supported by a data-page encoding or required by a
-/// [`PreparedPredicate`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::column) struct PushdownCapabilities(u8);
-
-impl PushdownCapabilities {
-    /// No encoded pushdown capabilities (routes to materialized decode-then-evaluate).
-    pub(in crate::column) const NONE: Self = Self(0);
-    /// Direct evaluation of `Eq`/`NotEq`/`Lt`/`LtEq`/`Gt`/`GtEq`/`Between` without materializing.
-    pub(in crate::column) const DIRECT_COMPARE: Self = Self(1 << 0);
-    /// Direct evaluation of `In` without materializing.
-    pub(in crate::column) const DIRECT_IN: Self = Self(1 << 1);
-    /// Native `StartsWith`/`EndsWith`/`Contains`/`Like` evaluation.
-    pub(in crate::column) const STRING_PATTERN: Self = Self(1 << 2);
-    /// Native ASCII case-insensitive (`ignore_ascii_case`) evaluation.
-    pub(in crate::column) const IGNORE_ASCII_CASE: Self = Self(1 << 3);
-
-    /// Combines two capability sets.
-    #[inline]
-    pub(in crate::column) const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Returns `true` when `self` satisfies every capability bit in `required`.
-    #[inline]
-    pub(in crate::column) const fn contains(self, required: Self) -> bool {
-        (self.0 & required.0) == required.0
-    }
-}
-
 /// Summary of evaluating a [`PreparedPredicate`] across all entries of a loaded
 /// dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1294,14 +1264,36 @@ fn prepare_value_kind<'a>(
     let err = |v| type_mismatch(order, stored_form, v);
     Ok(match order {
         CompareOrder::Boolean => prepare_boolean_kind(predicate, err)?,
-        CompareOrder::SignedInt8
-        | CompareOrder::UnsignedInt8
-        | CompareOrder::SignedInt16
-        | CompareOrder::UnsignedInt16
-        | CompareOrder::SignedInt32
-        | CompareOrder::UnsignedInt32
-        | CompareOrder::SignedInt64
-        | CompareOrder::UnsignedInt64 => prepare_int_kind(predicate, order, in_scratch, err)?,
+        CompareOrder::SignedInt8 | CompareOrder::SignedInt16 | CompareOrder::SignedInt32 => {
+            let wrap = match order {
+                CompareOrder::SignedInt8 => FixedCompare::SignedInt8,
+                CompareOrder::SignedInt16 => FixedCompare::SignedInt16,
+                _ => FixedCompare::SignedInt32,
+            };
+            wrap_fixed_op(
+                prepare_ord_op(predicate, &mut in_scratch.i32s, extract_i32, err)?,
+                wrap,
+            )
+        }
+        CompareOrder::UnsignedInt8 | CompareOrder::UnsignedInt16 | CompareOrder::UnsignedInt32 => {
+            let wrap = match order {
+                CompareOrder::UnsignedInt8 => FixedCompare::UnsignedInt8,
+                CompareOrder::UnsignedInt16 => FixedCompare::UnsignedInt16,
+                _ => FixedCompare::UnsignedInt32,
+            };
+            wrap_fixed_op(
+                prepare_ord_op(predicate, &mut in_scratch.u32s, extract_u32, err)?,
+                wrap,
+            )
+        }
+        CompareOrder::SignedInt64 => wrap_fixed_op(
+            prepare_ord_op(predicate, &mut in_scratch.i64s, extract_i64, err)?,
+            FixedCompare::SignedInt64,
+        ),
+        CompareOrder::UnsignedInt64 => wrap_fixed_op(
+            prepare_ord_op(predicate, &mut in_scratch.u64s, extract_u64, err)?,
+            FixedCompare::UnsignedInt64,
+        ),
         CompareOrder::Float => wrap_fixed_op(
             prepare_fixed_op(
                 predicate,
@@ -1349,14 +1341,7 @@ fn prepare_value_kind<'a>(
             prepare_ord_op(
                 predicate,
                 &mut in_scratch.i128s,
-                |v| {
-                    let bytes = extract_bytes_for_form(v, stored_form, Some(16))?;
-                    Some(i128::from_le_bytes(convert_decimal_at_128(
-                        bytes,
-                        0,
-                        bytes.len(),
-                    )))
-                },
+                |v| extract_decimal_128(v, stored_form),
                 err,
             )?,
             FixedCompare::Decimal128,
@@ -1365,14 +1350,7 @@ fn prepare_value_kind<'a>(
             prepare_ord_op(
                 predicate,
                 &mut in_scratch.d256s,
-                |v| {
-                    let bytes = extract_bytes_for_form(v, stored_form, Some(32))?;
-                    Some(Decimal256Key::from_le_bytes(convert_decimal_at_256(
-                        bytes,
-                        0,
-                        bytes.len(),
-                    )))
-                },
+                |v| extract_decimal_256(v, stored_form),
                 err,
             )?,
             FixedCompare::Decimal256,
@@ -1380,48 +1358,22 @@ fn prepare_value_kind<'a>(
     })
 }
 
-/// Prepares an 8-, 16-, 32-, or 64-bit signed/unsigned integer predicate.
-fn prepare_int_kind<'a>(
-    predicate: &Predicate<'a>,
-    order: CompareOrder,
-    in_scratch: &mut InScratch,
-    err: impl Fn(Value<'a>) -> ReadError,
-) -> Result<PreparedKind<'a>, ReadError> {
-    Ok(match order {
-        CompareOrder::SignedInt8 => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.i32s, extract_i32, err)?,
-            FixedCompare::SignedInt8,
-        ),
-        CompareOrder::UnsignedInt8 => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.u32s, extract_u32, err)?,
-            FixedCompare::UnsignedInt8,
-        ),
-        CompareOrder::SignedInt16 => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.i32s, extract_i32, err)?,
-            FixedCompare::SignedInt16,
-        ),
-        CompareOrder::UnsignedInt16 => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.u32s, extract_u32, err)?,
-            FixedCompare::UnsignedInt16,
-        ),
-        CompareOrder::SignedInt32 => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.i32s, extract_i32, err)?,
-            FixedCompare::SignedInt32,
-        ),
-        CompareOrder::UnsignedInt32 => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.u32s, extract_u32, err)?,
-            FixedCompare::UnsignedInt32,
-        ),
-        CompareOrder::SignedInt64 => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.i64s, extract_i64, err)?,
-            FixedCompare::SignedInt64,
-        ),
-        CompareOrder::UnsignedInt64 => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.u64s, extract_u64, err)?,
-            FixedCompare::UnsignedInt64,
-        ),
-        _ => unreachable!(),
-    })
+fn extract_decimal_128(value: Value<'_>, stored_form: StoredForm) -> Option<i128> {
+    let bytes = extract_bytes_for_form(value, stored_form, Some(16))?;
+    Some(i128::from_le_bytes(convert_decimal_at_128(
+        bytes,
+        0,
+        bytes.len(),
+    )))
+}
+
+fn extract_decimal_256(value: Value<'_>, stored_form: StoredForm) -> Option<Decimal256Key> {
+    let bytes = extract_bytes_for_form(value, stored_form, Some(32))?;
+    Some(Decimal256Key::from_le_bytes(convert_decimal_at_256(
+        bytes,
+        0,
+        bytes.len(),
+    )))
 }
 
 /// Folds any `BOOLEAN` value predicate into its 2-bit truth table (`AlwaysFalse`,
@@ -1576,51 +1528,6 @@ fn eval_f64_scalar(
     )
 }
 
-#[inline]
-fn eval_narrow_int_to_words(
-    fixed: FixedCompare,
-    values: &[u8],
-    count: u32,
-    in_scratch: &InScratch,
-    out_words: &mut [u64],
-) -> u32 {
-    match fixed {
-        FixedCompare::SignedInt8(op) => eval_ord_chunks::<1, _>(
-            values,
-            count,
-            op,
-            &in_scratch.i32s,
-            |b| i32::from(i8::from_le_bytes(b)),
-            out_words,
-        ),
-        FixedCompare::UnsignedInt8(op) => eval_ord_chunks::<1, _>(
-            values,
-            count,
-            op,
-            &in_scratch.u32s,
-            |b| u32::from(u8::from_le_bytes(b)),
-            out_words,
-        ),
-        FixedCompare::SignedInt16(op) => eval_ord_chunks::<2, _>(
-            values,
-            count,
-            op,
-            &in_scratch.i32s,
-            |b| i32::from(i16::from_le_bytes(b)),
-            out_words,
-        ),
-        FixedCompare::UnsignedInt16(op) => eval_ord_chunks::<2, _>(
-            values,
-            count,
-            op,
-            &in_scratch.u32s,
-            |b| u32::from(u16::from_le_bytes(b)),
-            out_words,
-        ),
-        _ => unreachable!(),
-    }
-}
-
 /// Evaluates any fixed-width numeric / decimal / `INT96` [`FixedCompare`] over `count`
 /// decoded values in `values`, packing LSB-first match bits into `out_words`.
 fn eval_fixed_kind_to_words(
@@ -1630,98 +1537,144 @@ fn eval_fixed_kind_to_words(
     in_scratch: &InScratch,
     out_words: &mut [u64],
 ) -> u32 {
+    use simd_eval::{
+        eval_f32_blocks, eval_f64_blocks, eval_i32_blocks, eval_i64_blocks, eval_u32_blocks,
+        eval_u64_blocks,
+    };
+    let s = in_scratch;
+    let w = out_words;
     match fixed {
-        FixedCompare::SignedInt8(_)
-        | FixedCompare::UnsignedInt8(_)
-        | FixedCompare::SignedInt16(_)
-        | FixedCompare::UnsignedInt16(_) => {
-            eval_narrow_int_to_words(fixed, values, count, in_scratch, out_words)
+        FixedCompare::SignedInt8(op) => eval_ord_chunks::<1, _>(
+            values,
+            count,
+            op,
+            &s.i32s,
+            |b| i32::from(b[0].cast_signed()),
+            w,
+        ),
+        FixedCompare::UnsignedInt8(op) => {
+            eval_ord_chunks::<1, _>(values, count, op, &s.u32s, |b| u32::from(b[0]), w)
         }
-        FixedCompare::SignedInt32(op) => eval_with_simd_fallback::<4, _>(
+        FixedCompare::SignedInt16(op) => eval_ord_chunks::<2, _>(
             values,
             count,
             op,
-            &in_scratch.i32s,
-            out_words,
-            simd_eval::eval_i32_blocks,
-            |v, n, w| eval_ord_chunks::<4, _>(v, n, op, &in_scratch.i32s, i32::from_le_bytes, w),
+            &s.i32s,
+            |b| i32::from(i16::from_le_bytes(b)),
+            w,
         ),
-        FixedCompare::UnsignedInt32(op) => eval_with_simd_fallback::<4, _>(
+        FixedCompare::UnsignedInt16(op) => eval_ord_chunks::<2, _>(
             values,
             count,
             op,
-            &in_scratch.u32s,
-            out_words,
-            simd_eval::eval_u32_blocks,
-            |v, n, w| eval_ord_chunks::<4, _>(v, n, op, &in_scratch.u32s, u32::from_le_bytes, w),
+            &s.u32s,
+            |b| u32::from(u16::from_le_bytes(b)),
+            w,
         ),
-        FixedCompare::SignedInt64(op) | FixedCompare::Int96Nanos(op) => eval_with_simd_fallback::<
-            8,
-            _,
-        >(
+        FixedCompare::SignedInt32(op) => eval_ord_simd::<4, _>(
             values,
             count,
             op,
-            &in_scratch.i64s,
-            out_words,
-            simd_eval::eval_i64_blocks,
-            |v, n, w| eval_ord_chunks::<8, _>(v, n, op, &in_scratch.i64s, i64::from_le_bytes, w),
+            &s.i32s,
+            w,
+            eval_i32_blocks,
+            i32::from_le_bytes,
         ),
-        FixedCompare::UnsignedInt64(op) => eval_with_simd_fallback::<8, _>(
+        FixedCompare::UnsignedInt32(op) => eval_ord_simd::<4, _>(
             values,
             count,
             op,
-            &in_scratch.u64s,
-            out_words,
-            simd_eval::eval_u64_blocks,
-            |v, n, w| eval_ord_chunks::<8, _>(v, n, op, &in_scratch.u64s, u64::from_le_bytes, w),
+            &s.u32s,
+            w,
+            eval_u32_blocks,
+            u32::from_le_bytes,
+        ),
+        FixedCompare::SignedInt64(op) | FixedCompare::Int96Nanos(op) => eval_ord_simd::<8, _>(
+            values,
+            count,
+            op,
+            &s.i64s,
+            w,
+            eval_i64_blocks,
+            i64::from_le_bytes,
+        ),
+        FixedCompare::UnsignedInt64(op) => eval_ord_simd::<8, _>(
+            values,
+            count,
+            op,
+            &s.u64s,
+            w,
+            eval_u64_blocks,
+            u64::from_le_bytes,
         ),
         FixedCompare::Float(op) => eval_with_simd_fallback::<4, _>(
             values,
             count,
             op,
-            &in_scratch.f32s,
-            out_words,
-            simd_eval::eval_f32_blocks,
-            |v, n, w| eval_f32_scalar(v, n, op, &in_scratch.f32s, w),
+            &s.f32s,
+            w,
+            eval_f32_blocks,
+            |v, n, out| eval_f32_scalar(v, n, op, &s.f32s, out),
         ),
         FixedCompare::Double(op) => eval_with_simd_fallback::<8, _>(
             values,
             count,
             op,
-            &in_scratch.f64s,
-            out_words,
-            simd_eval::eval_f64_blocks,
-            |v, n, w| eval_f64_scalar(v, n, op, &in_scratch.f64s, w),
+            &s.f64s,
+            w,
+            eval_f64_blocks,
+            |v, n, out| eval_f64_scalar(v, n, op, &s.f64s, out),
         ),
-        FixedCompare::Float16(op) => eval_fixed_chunks::<2, _>(
-            values,
-            count,
-            op,
-            &in_scratch.f16s,
-            Float16::from_le_bytes,
-            Float16::is_nan,
-            Float16::normalize_zero,
-            |a, b| a.total_cmp(*b),
-            out_words,
-        ),
-        FixedCompare::Decimal128(op) => eval_ord_chunks::<16, _>(
-            values,
-            count,
-            op,
-            &in_scratch.i128s,
-            i128::from_le_bytes,
-            out_words,
-        ),
-        FixedCompare::Decimal256(op) => eval_ord_chunks::<32, _>(
-            values,
-            count,
-            op,
-            &in_scratch.d256s,
-            Decimal256Key::from_le_bytes,
-            out_words,
-        ),
+        FixedCompare::Float16(op) => eval_f16_scalar(values, count, op, &s.f16s, w),
+        FixedCompare::Decimal128(op) => {
+            eval_ord_chunks::<16, _>(values, count, op, &s.i128s, i128::from_le_bytes, w)
+        }
+        FixedCompare::Decimal256(op) => {
+            eval_ord_chunks::<32, _>(values, count, op, &s.d256s, Decimal256Key::from_le_bytes, w)
+        }
     }
+}
+
+/// Evaluates `Float16` scalar comparisons over `count` 2-byte values in `values`.
+fn eval_f16_scalar(
+    values: &[u8],
+    count: u32,
+    op: CompareOp<Float16>,
+    in_values: &[Float16],
+    out_words: &mut [u64],
+) -> u32 {
+    eval_fixed_chunks::<2, _>(
+        values,
+        count,
+        op,
+        in_values,
+        Float16::from_le_bytes,
+        Float16::is_nan,
+        Float16::normalize_zero,
+        |a, b| a.total_cmp(*b),
+        out_words,
+    )
+}
+
+#[inline]
+fn eval_ord_simd<const W: usize, T: Copy + Ord>(
+    values: &[u8],
+    count: u32,
+    op: CompareOp<T>,
+    in_values: &[T],
+    out_words: &mut [u64],
+    simd_eval_fn: fn(&[u8], usize, CompareOp<T>, &[T], &mut [u64]) -> u32,
+    decode: impl Fn([u8; W]) -> T,
+) -> u32 {
+    eval_with_simd_fallback::<W, _>(
+        values,
+        count,
+        op,
+        in_values,
+        out_words,
+        simd_eval_fn,
+        |v, n, w| eval_ord_chunks::<W, _>(v, n, op, in_values, &decode, w),
+    )
 }
 
 /// Decoded fixed-width dictionary entry size for numeric / decimal / `INT96` comparisons.
@@ -1814,77 +1767,6 @@ impl<'a> PreparedPredicate<'a> {
             PreparedKind::IsNotNull => FilterKind::IsNotNull,
             PreparedKind::Boolean(target) => FilterKind::Boolean(target),
             PreparedKind::Bytes(_) | PreparedKind::Fixed(_) => FilterKind::Values,
-        }
-    }
-
-    /// Static [`PushdownCapabilities`] an encoding must advertise to evaluate this
-    /// predicate via encoded pushdown instead of materialized block evaluation.
-    #[inline]
-    pub(super) const fn required_capabilities(&self) -> PushdownCapabilities {
-        match self.0 {
-            PreparedKind::AlwaysFalse | PreparedKind::IsNull | PreparedKind::IsNotNull => {
-                PushdownCapabilities::NONE
-            }
-            PreparedKind::Boolean(_) => PushdownCapabilities::DIRECT_COMPARE,
-            PreparedKind::Fixed(fixed) => {
-                if matches!(
-                    fixed,
-                    FixedCompare::SignedInt8(CompareOp::In)
-                        | FixedCompare::UnsignedInt8(CompareOp::In)
-                        | FixedCompare::SignedInt16(CompareOp::In)
-                        | FixedCompare::UnsignedInt16(CompareOp::In)
-                        | FixedCompare::SignedInt32(CompareOp::In)
-                        | FixedCompare::UnsignedInt32(CompareOp::In)
-                        | FixedCompare::SignedInt64(CompareOp::In)
-                        | FixedCompare::UnsignedInt64(CompareOp::In)
-                        | FixedCompare::Float(CompareOp::In)
-                        | FixedCompare::Double(CompareOp::In)
-                        | FixedCompare::Float16(CompareOp::In)
-                        | FixedCompare::Decimal128(CompareOp::In)
-                        | FixedCompare::Decimal256(CompareOp::In)
-                        | FixedCompare::Int96Nanos(CompareOp::In)
-                ) {
-                    PushdownCapabilities::DIRECT_IN
-                } else {
-                    PushdownCapabilities::DIRECT_COMPARE
-                }
-            }
-            PreparedKind::Bytes(op) => match op {
-                BytesCompare::Eq(_)
-                | BytesCompare::NotEq(_)
-                | BytesCompare::Lt(_)
-                | BytesCompare::LtEq(_)
-                | BytesCompare::Gt(_)
-                | BytesCompare::GtEq(_)
-                | BytesCompare::Between { .. } => PushdownCapabilities::DIRECT_COMPARE,
-                BytesCompare::In(_) => PushdownCapabilities::DIRECT_IN,
-                BytesCompare::StartsWith {
-                    ignore_ascii_case, ..
-                }
-                | BytesCompare::EndsWith {
-                    ignore_ascii_case, ..
-                }
-                | BytesCompare::Contains {
-                    ignore_ascii_case, ..
-                }
-                | BytesCompare::Like {
-                    ignore_ascii_case, ..
-                } => {
-                    if ignore_ascii_case {
-                        PushdownCapabilities::STRING_PATTERN
-                            .union(PushdownCapabilities::IGNORE_ASCII_CASE)
-                    } else {
-                        PushdownCapabilities::STRING_PATTERN
-                    }
-                }
-                BytesCompare::EqIgnoreAsciiCase(_) | BytesCompare::NotEqIgnoreAsciiCase(_) => {
-                    PushdownCapabilities::DIRECT_COMPARE
-                        .union(PushdownCapabilities::IGNORE_ASCII_CASE)
-                }
-                BytesCompare::InIgnoreAsciiCase(_) => {
-                    PushdownCapabilities::DIRECT_IN.union(PushdownCapabilities::IGNORE_ASCII_CASE)
-                }
-            },
         }
     }
 

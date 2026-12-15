@@ -14,9 +14,7 @@ use crate::column::page::{
     ActivePage, DeltaByteArrayValues, DeltaLengthValues, DeltaValues, EncodedFilter, FilterContext,
     PageEncoding, SplitValues,
 };
-use crate::column::predicate::{
-    DictionaryMatchSummary, FilterKind, PreparedPredicate, PushdownCapabilities,
-};
+use crate::column::predicate::{DictionaryMatchSummary, FilterKind, PreparedPredicate};
 use crate::column::selection::RowSelectionMut;
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaCompareOp;
@@ -53,10 +51,9 @@ enum ValuesFilter {
     /// Decode 256-row blocks into Arrow layout, then evaluate [`PreparedPredicate`].
     /// Used when `ReadOptions::encoded_pushdown() == false`.
     Materialized,
-    /// Use encoding-native pushdown on any page whose static [`PushdownCapabilities`]
-    /// satisfy `required_capabilities`.
+    /// Use encoding-native pushdown whenever the page encoding and predicate admit one,
+    /// falling back to materialized block evaluation otherwise.
     Pushdown {
-        required_capabilities: PushdownCapabilities,
         /// Lazily evaluated dictionary summary shared across all dictionary pages in the
         /// chunk (`None` until the first dictionary page is reached).
         dictionary: Option<DictionaryMatchSummary>,
@@ -92,10 +89,7 @@ impl ChunkFilter {
             }
             FilterKind::Boolean(_) | FilterKind::Values => {
                 if options.encoded_pushdown() {
-                    Self::Values(ValuesFilter::Pushdown {
-                        required_capabilities: prepared.required_capabilities(),
-                        dictionary: None,
-                    })
+                    Self::Values(ValuesFilter::Pushdown { dictionary: None })
                 } else {
                     Self::Values(ValuesFilter::Materialized)
                 }
@@ -366,25 +360,16 @@ impl ActiveChunk {
             ChunkFilter::Values(ValuesFilter::Materialized) => {
                 Ok(Ok(PageFilterAction::Materialized))
             }
-            ChunkFilter::Values(ValuesFilter::Pushdown {
-                required_capabilities,
-                dictionary,
-            }) => {
-                let page_capabilities = page_encoding.pushdown_capabilities();
-                if !page_capabilities.contains(*required_capabilities) {
-                    return Ok(Ok(PageFilterAction::Materialized));
+            ChunkFilter::Values(ValuesFilter::Pushdown { dictionary }) => match page_encoding {
+                PageEncoding::Dictionary(_) => {
+                    self.resolve_dictionary_page_action(ctx, plan, prepared, dictionary)
                 }
-                match page_encoding {
-                    PageEncoding::Dictionary(_) => {
-                        self.resolve_dictionary_page_action(ctx, plan, prepared, dictionary)
-                    }
-                    other => Ok(Ok(resolve_non_dictionary_filter(other, plan, prepared)
-                        .map_or(
-                            PageFilterAction::Materialized,
-                            PageFilterAction::EncodedPushdown,
-                        ))),
-                }
-            }
+                other => Ok(Ok(resolve_non_dictionary_filter(other, plan, prepared)
+                    .map_or(
+                        PageFilterAction::Materialized,
+                        PageFilterAction::EncodedPushdown,
+                    ))),
+            },
         }
     }
 

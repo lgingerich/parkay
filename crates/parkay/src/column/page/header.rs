@@ -8,10 +8,8 @@ use super::values::{DeltaByteArrayValues, DeltaLengthValues, DeltaValues, SplitV
 use crate::column::chunk::{ChunkPlan, TypeEncodings};
 use crate::column::layout::dictionary::DictionaryValues;
 use crate::column::layout::{Conversion, PageValues, StoredForm, ValuesDecode};
-use crate::column::predicate::PushdownCapabilities;
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaValueType;
-use crate::encoding::{WIDTH_EIGHT, WIDTH_FOUR};
 use crate::errors::{ColumnUnsupported as Unsupported, PageError, PageReadError};
 use crate::page::header::{PageHeader, PageKind};
 use crate::page::{LevelsEncoding, V2LevelsSizes};
@@ -44,39 +42,6 @@ pub(in crate::column) enum PageEncoding {
     /// `RLE` `BOOLEAN` values: a 4-byte little-endian length, then an RLE/bit-packed
     /// hybrid stream of bit width 1.
     RleBoolean,
-}
-
-impl PageEncoding {
-    /// Static [`PushdownCapabilities`] currently implemented for this data-page encoding.
-    #[inline]
-    pub(in crate::column) const fn pushdown_capabilities(self) -> PushdownCapabilities {
-        match self {
-            Self::Dictionary(_)
-            | Self::Plain
-            | Self::DeltaLengthByteArray(DeltaLengthValues::ByteArray {
-                validate_utf8: false,
-            })
-            | Self::DeltaByteArray(
-                DeltaByteArrayValues::ByteArray {
-                    validate_utf8: false,
-                }
-                | DeltaByteArrayValues::Fixed(_),
-            ) => PushdownCapabilities::DIRECT_COMPARE
-                .union(PushdownCapabilities::DIRECT_IN)
-                .union(PushdownCapabilities::STRING_PATTERN)
-                .union(PushdownCapabilities::IGNORE_ASCII_CASE),
-            Self::RleBoolean
-            | Self::Alp(_)
-            | Self::DeltaBinaryPacked(DeltaValues::Int32 | DeltaValues::Int64)
-            | Self::ByteStreamSplit(SplitValues::AsStored(WIDTH_FOUR | WIDTH_EIGHT)) => {
-                PushdownCapabilities::DIRECT_COMPARE
-            }
-            Self::DeltaBinaryPacked(DeltaValues::Int32Narrow(_))
-            | Self::ByteStreamSplit(_)
-            | Self::DeltaLengthByteArray(_)
-            | Self::DeltaByteArray(_) => PushdownCapabilities::NONE,
-        }
-    }
 }
 
 /// How a page's body is laid out on disk: its version. Whether it has levels, and how
@@ -527,7 +492,7 @@ mod tests {
     use super::*;
     use crate::column::chunk::CompareOrder;
     use crate::column::layout::DecimalWidth;
-    use crate::encoding::{WIDTH_SIXTEEN, WIDTH_TWELVE};
+    use crate::encoding::{WIDTH_EIGHT, WIDTH_FOUR, WIDTH_SIXTEEN, WIDTH_TWELVE};
 
     const INT32: ChunkPlan = ChunkPlan {
         stored_form: StoredForm::Fixed(WIDTH_FOUR),
