@@ -597,7 +597,9 @@ impl AlpDecoder {
                     in_vector,
                     count_usize,
                     tile,
-                    |delta| delta >= low && delta <= high,
+                    low,
+                    high,
+                    false,
                     &mut match_mask,
                 );
             }
@@ -608,7 +610,9 @@ impl AlpDecoder {
                     in_vector,
                     count_usize,
                     tile,
-                    |delta| delta < low || delta > high,
+                    low,
+                    high,
+                    true,
                     &mut match_mask,
                 );
             }
@@ -1076,7 +1080,8 @@ trait AlpFloat<const W: usize>: Copy + PartialOrd {
     fn decode_value(delta: u64, active: ActiveVector) -> Self;
     fn from_le_bytes(bytes: [u8; W]) -> Self;
     fn is_nan(self) -> bool;
-    fn int_as_u64(delta: Self::Int) -> u64;
+    fn approx_delta(target: Self, active: ActiveVector, max_delta: u64) -> Option<u64>;
+    fn eval_delta_range(deltas: &[Self::Int], low: u64, high: u64, invert: bool, out: &mut [u8]);
     fn decode_scalar(delta: Self::Int, for_bits: Self::Int, scale0: Self, scale1: Self) -> [u8; W];
     fn decode_scalar_no_factor(delta: Self::Int, for_bits: Self::Int, scale1: Self) -> [u8; W];
     fn unpack_groups(src: &[u8], dst: &mut [Self::Int], bit_width: u8);
@@ -1144,8 +1149,47 @@ impl AlpFloat<4> for f32 {
     }
 
     #[inline]
-    fn int_as_u64(delta: u32) -> u64 {
-        u64::from(delta)
+    fn approx_delta(target: Self, active: ActiveVector, max_delta: u64) -> Option<u64> {
+        if !target.is_finite() {
+            return None;
+        }
+        let inv_scale = POW10_F32[usize::from(active.exponent - active.factor)];
+        let approx = f64::from(target) * f64::from(inv_scale);
+        let for_signed = (active.frame_of_reference as u32).cast_signed();
+        let diff = (approx.round() - f64::from(for_signed)).clamp(0.0, f64::from(max_delta as u32));
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped into 0..=max_delta (<= u32::MAX)"
+        )]
+        Some(diff as u64)
+    }
+
+    #[inline]
+    fn eval_delta_range(deltas: &[u32], low: u64, high: u64, invert: bool, out: &mut [u8]) {
+        let lo = low as u32;
+        let span = (high - low) as u32;
+        let flip = if invert { 0xFF_u8 } else { 0_u8 };
+        let (octets, tail) = deltas.as_chunks::<8>();
+        for (dst, o) in out.iter_mut().zip(octets) {
+            let b = u8::from(o[0].wrapping_sub(lo) <= span)
+                | (u8::from(o[1].wrapping_sub(lo) <= span) << 1)
+                | (u8::from(o[2].wrapping_sub(lo) <= span) << 2)
+                | (u8::from(o[3].wrapping_sub(lo) <= span) << 3)
+                | (u8::from(o[4].wrapping_sub(lo) <= span) << 4)
+                | (u8::from(o[5].wrapping_sub(lo) <= span) << 5)
+                | (u8::from(o[6].wrapping_sub(lo) <= span) << 6)
+                | (u8::from(o[7].wrapping_sub(lo) <= span) << 7);
+            *dst = b ^ flip;
+        }
+        if !tail.is_empty() {
+            let mut b = 0_u8;
+            for (bit, &d) in tail.iter().enumerate() {
+                let matched = (d.wrapping_sub(lo) <= span) ^ invert;
+                b |= u8::from(matched) << bit;
+            }
+            out[octets.len()] = b;
+        }
     }
 
     #[inline]
@@ -1241,8 +1285,50 @@ impl AlpFloat<8> for f64 {
     }
 
     #[inline]
-    fn int_as_u64(delta: u64) -> u64 {
-        delta
+    fn approx_delta(target: Self, active: ActiveVector, max_delta: u64) -> Option<u64> {
+        if !target.is_finite() {
+            return None;
+        }
+        let inv_scale = POW10_F64[usize::from(active.exponent - active.factor)];
+        let approx = target * inv_scale;
+        if !approx.is_finite() {
+            return None;
+        }
+        let for_signed = active.frame_of_reference.cast_signed();
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "heuristic initial guess verified against exact forward decode"
+        )]
+        let diff = (approx.round() - (for_signed as Self)).clamp(0.0, max_delta as Self) as u64;
+        Some(diff.min(max_delta))
+    }
+
+    #[inline]
+    fn eval_delta_range(deltas: &[u64], low: u64, high: u64, invert: bool, out: &mut [u8]) {
+        let span = high - low;
+        let flip = if invert { 0xFF_u8 } else { 0_u8 };
+        let (octets, tail) = deltas.as_chunks::<8>();
+        for (dst, o) in out.iter_mut().zip(octets) {
+            let b = u8::from(o[0].wrapping_sub(low) <= span)
+                | (u8::from(o[1].wrapping_sub(low) <= span) << 1)
+                | (u8::from(o[2].wrapping_sub(low) <= span) << 2)
+                | (u8::from(o[3].wrapping_sub(low) <= span) << 3)
+                | (u8::from(o[4].wrapping_sub(low) <= span) << 4)
+                | (u8::from(o[5].wrapping_sub(low) <= span) << 5)
+                | (u8::from(o[6].wrapping_sub(low) <= span) << 6)
+                | (u8::from(o[7].wrapping_sub(low) <= span) << 7);
+            *dst = b ^ flip;
+        }
+        if !tail.is_empty() {
+            let mut b = 0_u8;
+            for (bit, &d) in tail.iter().enumerate() {
+                let matched = (d.wrapping_sub(low) <= span) ^ invert;
+                b |= u8::from(matched) << bit;
+            }
+            out[octets.len()] = b;
+        }
     }
 
     #[inline]
@@ -1316,19 +1402,37 @@ fn resolve_delta_rule<T: AlpFloat<W>, const W: usize>(
     if !T::is_monotonic(active.frame_of_reference, max_delta) {
         return None;
     }
-    Some(resolve_monotonic_rule(max_delta, op, |delta| {
-        T::decode_value(delta, active)
-    }))
+    Some(resolve_monotonic_rule::<T, W>(active, max_delta, op))
 }
 
-/// Finds the smallest `delta` in `0..=max_delta` for which `predicate(delta)` holds, or
-/// `None` if no delta in `0..=max_delta` satisfies it.
-fn first_delta(max_delta: u64, predicate: impl Fn(u64) -> bool) -> Option<u64> {
+/// Finds the smallest `delta` in `0..=max_delta` for which `predicate(delta)` holds,
+/// probing an optional `O(1)` analytic `guess` (±1) before falling back to binary search.
+#[inline]
+fn first_delta_near(
+    max_delta: u64,
+    guess: Option<u64>,
+    predicate: impl Fn(u64) -> bool,
+) -> Option<u64> {
     if !predicate(max_delta) {
         return None;
     }
     if predicate(0) {
         return Some(0);
+    }
+    if let Some(g) = guess
+        && g > 0
+        && g <= max_delta
+    {
+        if predicate(g) {
+            if !predicate(g - 1) {
+                return Some(g);
+            }
+            if g >= 2 && !predicate(g - 2) {
+                return Some(g - 1);
+            }
+        } else if g < max_delta && predicate(g + 1) {
+            return Some(g + 1);
+        }
     }
     let mut lo = 0_u64;
     let mut hi = max_delta;
@@ -1343,22 +1447,35 @@ fn first_delta(max_delta: u64, predicate: impl Fn(u64) -> bool) -> Option<u64> {
     Some(hi)
 }
 
-/// Resolves a [`FloatCompareOp`] over a monotonically non-decreasing function
-/// `decode: 0..=max_delta -> T` into an exact integer-space [`VectorDeltaRule`].
-fn resolve_monotonic_rule<T: Copy + PartialOrd>(
+/// Resolves a [`FloatCompareOp`] over a monotonic ALP vector (`0..=max_delta`) into an
+/// exact integer-space [`VectorDeltaRule`].
+fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
+    active: ActiveVector,
     max_delta: u64,
     op: FloatCompareOp<T>,
-    decode: impl Fn(u64) -> T,
 ) -> VectorDeltaRule {
+    let decode = |d: u64| T::decode_value(d, active);
+    let lower_bound = |t: T| {
+        first_delta_near(max_delta, T::approx_delta(t, active, max_delta), |d| {
+            decode(d) >= t
+        })
+    };
+    let upper_bound = |t: T| {
+        first_delta_near(max_delta, T::approx_delta(t, active, max_delta), |d| {
+            decode(d) > t
+        })
+    };
     match op {
         FloatCompareOp::Eq(target) => {
-            let Some(low) = first_delta(max_delta, |d| decode(d) >= target) else {
+            let Some(low) = lower_bound(target) else {
                 return VectorDeltaRule::AllFalse;
             };
             if decode(low) != target {
                 return VectorDeltaRule::AllFalse;
             }
-            let high = match first_delta(max_delta, |d| decode(d) > target) {
+            let high = match first_delta_near(max_delta, Some(low.saturating_add(1)), |d| {
+                decode(d) > target
+            }) {
                 Some(h) => h - 1,
                 None => max_delta,
             };
@@ -1371,7 +1488,7 @@ fn resolve_monotonic_rule<T: Copy + PartialOrd>(
             }
         }
         FloatCompareOp::NotEq(target) => {
-            match resolve_monotonic_rule(max_delta, FloatCompareOp::Eq(target), decode) {
+            match resolve_monotonic_rule::<T, W>(active, max_delta, FloatCompareOp::Eq(target)) {
                 VectorDeltaRule::AllFalse => VectorDeltaRule::AllTrue,
                 VectorDeltaRule::AllTrue => VectorDeltaRule::AllFalse,
                 VectorDeltaRule::InRange { low, high } => {
@@ -1382,7 +1499,7 @@ fn resolve_monotonic_rule<T: Copy + PartialOrd>(
                 }
             }
         }
-        FloatCompareOp::Lt(target) => match first_delta(max_delta, |d| decode(d) >= target) {
+        FloatCompareOp::Lt(target) => match lower_bound(target) {
             Some(0) => VectorDeltaRule::AllFalse,
             Some(high_excl) => VectorDeltaRule::InRange {
                 low: 0,
@@ -1390,7 +1507,7 @@ fn resolve_monotonic_rule<T: Copy + PartialOrd>(
             },
             None => VectorDeltaRule::AllTrue,
         },
-        FloatCompareOp::LtEq(target) => match first_delta(max_delta, |d| decode(d) > target) {
+        FloatCompareOp::LtEq(target) => match upper_bound(target) {
             Some(0) => VectorDeltaRule::AllFalse,
             Some(high_excl) => VectorDeltaRule::InRange {
                 low: 0,
@@ -1398,7 +1515,7 @@ fn resolve_monotonic_rule<T: Copy + PartialOrd>(
             },
             None => VectorDeltaRule::AllTrue,
         },
-        FloatCompareOp::Gt(target) => match first_delta(max_delta, |d| decode(d) > target) {
+        FloatCompareOp::Gt(target) => match upper_bound(target) {
             None => VectorDeltaRule::AllFalse,
             Some(0) => VectorDeltaRule::AllTrue,
             Some(low) => VectorDeltaRule::InRange {
@@ -1406,7 +1523,7 @@ fn resolve_monotonic_rule<T: Copy + PartialOrd>(
                 high: max_delta,
             },
         },
-        FloatCompareOp::GtEq(target) => match first_delta(max_delta, |d| decode(d) >= target) {
+        FloatCompareOp::GtEq(target) => match lower_bound(target) {
             None => VectorDeltaRule::AllFalse,
             Some(0) => VectorDeltaRule::AllTrue,
             Some(low) => VectorDeltaRule::InRange {
@@ -1418,10 +1535,10 @@ fn resolve_monotonic_rule<T: Copy + PartialOrd>(
             low: lo_f,
             high: hi_f,
         } => {
-            let Some(low) = first_delta(max_delta, |d| decode(d) >= lo_f) else {
+            let Some(low) = lower_bound(lo_f) else {
                 return VectorDeltaRule::AllFalse;
             };
-            let high = match first_delta(max_delta, |d| decode(d) > hi_f) {
+            let high = match upper_bound(hi_f) {
                 Some(0) => return VectorDeltaRule::AllFalse,
                 Some(h) => h - 1,
                 None => max_delta,
@@ -1437,15 +1554,22 @@ fn resolve_monotonic_rule<T: Copy + PartialOrd>(
     }
 }
 
-/// Evaluates `pred` over `count` bit-packed deltas starting at `in_vector` in
-/// [`TILE_VALUE_COUNT`]-element tiles, writing results into `match_mask`.
+/// Evaluates `low..=high` (or its complement when `invert == true`) over `count`
+/// bit-packed deltas starting at `in_vector` in [`TILE_VALUE_COUNT`]-element tiles,
+/// writing results into `match_mask`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot-path ALP delta tile evaluator operating on stack buffers"
+)]
 fn eval_delta_tiles<T: AlpFloat<W>, const W: usize>(
     packed: &[u8],
     bit_width: u8,
     in_vector: u16,
     count: usize,
     tile: &mut [T::Int; TILE_VALUE_COUNT],
-    pred: impl Fn(u64) -> bool,
+    low: u64,
+    high: u64,
+    invert: bool,
     match_mask: &mut [u8; 32],
 ) {
     let mut done = 0_usize;
@@ -1457,16 +1581,13 @@ fn eval_delta_tiles<T: AlpFloat<W>, const W: usize>(
             in_vector + done as u16,
             &mut tile[..take],
         );
-        let mut offset = 0_usize;
-        while offset < take {
-            let octet = (take - offset).min(8);
-            let mut byte = 0_u8;
-            for bit in 0..octet {
-                byte |= u8::from(pred(T::int_as_u64(tile[offset + bit]))) << bit;
-            }
-            match_mask[(done + offset) >> 3] = byte;
-            offset += octet;
-        }
+        T::eval_delta_range(
+            &tile[..take],
+            low,
+            high,
+            invert,
+            &mut match_mask[done >> 3..],
+        );
         done += take;
     }
 }
