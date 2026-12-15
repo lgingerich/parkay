@@ -933,38 +933,61 @@ fn prune_unsigned_bytes_pattern<'a>(
             if ignore_ascii_case {
                 return Some(PruneResult::MayMatch);
             }
-            // Extract any unescaped leading literal prefix before the first `%` or `_`.
+            // Extract any unescaped leading literal prefix before the first `%` or `_`,
+            // borrowing directly from `pattern` when no `\` escape appears in the prefix.
             let mut prefix_buf = Vec::new();
-            let mut bytes = pattern.iter().copied();
+            let mut prefix_end = 0_usize;
+            let mut has_escape = false;
             let mut pure_prefix = false;
             let mut saw_any_wildcard = false;
-            while let Some(b) = bytes.next() {
-                match b {
+            let mut idx = 0_usize;
+            while idx < pattern.len() {
+                match pattern[idx] {
                     b'%' => {
                         saw_any_wildcard = true;
                         // Pure `prefix%...%` only if every remaining byte is `%`.
-                        pure_prefix = bytes.all(|rest| rest == b'%');
+                        pure_prefix = pattern[idx + 1..].iter().all(|&rest| rest == b'%');
                         break;
                     }
                     b'_' => {
                         saw_any_wildcard = true;
                         break;
                     }
-                    b'\\' => prefix_buf.push(bytes.next().unwrap_or(b'\\')),
-                    _ => prefix_buf.push(b),
+                    b'\\' => {
+                        if !has_escape {
+                            prefix_buf.extend_from_slice(&pattern[..prefix_end]);
+                            has_escape = true;
+                        }
+                        idx += 1;
+                        prefix_buf.push(pattern.get(idx).copied().unwrap_or(b'\\'));
+                        idx += 1;
+                    }
+                    b => {
+                        if has_escape {
+                            prefix_buf.push(b);
+                        } else {
+                            prefix_end = idx + 1;
+                        }
+                        idx += 1;
+                    }
                 }
             }
-            if saw_any_wildcard && pure_prefix && prefix_buf.is_empty() {
+            let prefix = if has_escape {
+                prefix_buf.as_slice()
+            } else {
+                &pattern[..prefix_end]
+            };
+            if saw_any_wildcard && pure_prefix && prefix.is_empty() {
                 return Some(PruneResult::AllMatch);
             }
-            if prefix_buf.is_empty() {
+            if prefix.is_empty() {
                 return Some(PruneResult::MayMatch);
             }
             // Only a pure `prefix%` pattern can prove `AllMatch`; a literal with
             // additional constraints can still prove `Exclude` via its leading prefix.
             Some(prune_bytes_prefix(
                 unit,
-                &prefix_buf,
+                prefix,
                 saw_any_wildcard && pure_prefix,
                 &check_len,
             ))
@@ -982,6 +1005,33 @@ fn prune_unsigned_bytes_pattern<'a>(
         | Predicate::In(_)
         | Predicate::IsNull
         | Predicate::IsNotNull => None,
+    }
+}
+
+/// Compares `slice` against the smallest byte string strictly greater than every string
+/// starting with `prefix` (`prefix[..idx]` followed by `prefix[idx] + 1`), without
+/// allocating.
+#[inline]
+fn cmp_prefix_upper(slice: &[u8], prefix: &[u8], idx: usize) -> Ordering {
+    let head_len = slice.len().min(idx);
+    match slice[..head_len].cmp(&prefix[..head_len]) {
+        Ordering::Equal => {
+            if slice.len() <= idx {
+                Ordering::Less
+            } else {
+                match slice[idx].cmp(&(prefix[idx] + 1)) {
+                    Ordering::Equal => {
+                        if slice.len() == idx + 1 {
+                            Ordering::Equal
+                        } else {
+                            Ordering::Greater
+                        }
+                    }
+                    ord => ord,
+                }
+            }
+        }
+        ord => ord,
     }
 }
 
@@ -1007,22 +1057,17 @@ fn prune_bytes_prefix<'a>(
     if max.is_some_and(|hi| hi < prefix) {
         return PruneResult::Exclude;
     }
-    // Compute the smallest byte slice strictly greater than every slice starting with
-    // `prefix` (increment the rightmost byte < 0xFF and truncate there).
-    let upper = prefix.iter().rposition(|&b| b < u8::MAX).map(|idx| {
-        let mut buf = prefix[..=idx].to_vec();
-        buf[idx] += 1;
-        buf
-    });
-    if let Some(ref hi_bound) = upper
-        && min.is_some_and(|lo| lo >= hi_bound.as_slice())
+    // Rightmost byte < 0xFF defines the exclusive upper bound `prefix[..idx] ++ [prefix[idx] + 1]`.
+    let upper_idx = prefix.iter().rposition(|&b| b < u8::MAX);
+    if let Some(idx) = upper_idx
+        && min.is_some_and(|lo| cmp_prefix_upper(lo, prefix, idx) != Ordering::Less)
     {
         return PruneResult::Exclude;
     }
     if can_prove_all_match
         && min.is_some_and(|lo| lo >= prefix)
-        && match upper {
-            Some(ref hi_bound) => max.is_some_and(|hi| hi < hi_bound.as_slice()),
+        && match upper_idx {
+            Some(idx) => max.is_some_and(|hi| cmp_prefix_upper(hi, prefix, idx) == Ordering::Less),
             None => true,
         }
     {

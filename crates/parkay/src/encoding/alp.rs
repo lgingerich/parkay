@@ -460,7 +460,6 @@ impl AlpDecoder {
         } = selection;
         let sel_base = sel_bit_offset as u32;
         let mut tile = [T::Int::default(); TILE_VALUE_COUNT];
-        let mut decoded_buf = [[0_u8; W]; EVAL_BLOCK_ROWS as usize];
         let mut done = 0_u32;
 
         // Bounded: every iteration advances `done` by at least 1 (`take >= 1`).
@@ -533,7 +532,6 @@ impl AlpDecoder {
                     op,
                     rule,
                     &mut tile,
-                    &mut decoded_buf,
                     unsorted_scratch,
                 )?;
                 and_bits_in_place(
@@ -556,10 +554,6 @@ impl AlpDecoder {
 
     /// Evaluates `sub_count` (`1..=256`) elements within the currently loaded ALP vector,
     /// returning a 32-byte LSB-first match mask and advancing the cursor by `sub_count`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hot-path ALP sub-block evaluator sharing caller-owned stack scratch"
-    )]
     fn eval_active_subblock<T: AlpFloat<W>, const W: usize>(
         &mut self,
         stream: &[u8],
@@ -567,7 +561,6 @@ impl AlpDecoder {
         op: FloatCompareOp<T>,
         rule: Option<VectorDeltaRule>,
         tile: &mut [T::Int; TILE_VALUE_COUNT],
-        decoded_buf: &mut [[u8; W]; EVAL_BLOCK_ROWS as usize],
         unsorted_scratch: &mut Vec<u32>,
     ) -> Result<[u8; 32], AlpError> {
         let count_usize = usize::from(sub_count);
@@ -575,21 +568,12 @@ impl AlpDecoder {
         let mut match_mask = [0_u8; 32];
 
         let Some(delta_rule) = rule else {
-            // Rare wrapping FOR: decode just this sub-block and evaluate in float space.
-            let dst_bytes = decoded_buf[..count_usize].as_flattened_mut();
-            self.decode_typed::<T, W>(stream, dst_bytes, unsorted_scratch)?;
-            let mut offset = 0_usize;
-            while offset < count_usize {
-                let octet = (count_usize - offset).min(8);
-                let mut byte = 0_u8;
-                for bit in 0..octet {
-                    let value = T::from_le_bytes(decoded_buf[offset + bit]);
-                    byte |= u8::from(op.eval(value)) << bit;
-                }
-                match_mask[offset >> 3] = byte;
-                offset += octet;
-            }
-            return Ok(match_mask);
+            return self.eval_wrapping_for_subblock::<T, W>(
+                stream,
+                count_usize,
+                op,
+                unsorted_scratch,
+            );
         };
 
         let packed_start = self.active.packed_start as usize;
@@ -657,6 +641,34 @@ impl AlpDecoder {
 
         self.elements_read += u32::from(sub_count);
         self.active.vector_left -= sub_count;
+        Ok(match_mask)
+    }
+
+    /// Cold fallback for the rare wrapping-FOR case where signed FOR addition wraps
+    /// across `0..=max_delta`: decodes just this sub-block and evaluates in float space.
+    #[cold]
+    fn eval_wrapping_for_subblock<T: AlpFloat<W>, const W: usize>(
+        &mut self,
+        stream: &[u8],
+        count_usize: usize,
+        op: FloatCompareOp<T>,
+        unsorted_scratch: &mut Vec<u32>,
+    ) -> Result<[u8; 32], AlpError> {
+        let mut decoded_buf = [[0_u8; W]; EVAL_BLOCK_ROWS as usize];
+        let mut match_mask = [0_u8; 32];
+        let dst_bytes = decoded_buf[..count_usize].as_flattened_mut();
+        self.decode_typed::<T, W>(stream, dst_bytes, unsorted_scratch)?;
+        let mut offset = 0_usize;
+        while offset < count_usize {
+            let octet = (count_usize - offset).min(8);
+            let mut byte = 0_u8;
+            for bit in 0..octet {
+                let value = T::from_le_bytes(decoded_buf[offset + bit]);
+                byte |= u8::from(op.eval(value)) << bit;
+            }
+            match_mask[offset >> 3] = byte;
+            offset += octet;
+        }
         Ok(match_mask)
     }
 
@@ -1063,6 +1075,7 @@ trait AlpFloat<const W: usize>: Copy + PartialOrd {
     fn is_monotonic(frame_of_reference: u64, max_delta: u64) -> bool;
     fn decode_value(delta: u64, active: ActiveVector) -> Self;
     fn from_le_bytes(bytes: [u8; W]) -> Self;
+    fn is_nan(self) -> bool;
     fn int_as_u64(delta: Self::Int) -> u64;
     fn decode_scalar(delta: Self::Int, for_bits: Self::Int, scale0: Self, scale1: Self) -> [u8; W];
     fn decode_scalar_no_factor(delta: Self::Int, for_bits: Self::Int, scale1: Self) -> [u8; W];
@@ -1123,6 +1136,11 @@ impl AlpFloat<4> for f32 {
     #[inline]
     fn from_le_bytes(bytes: [u8; 4]) -> Self {
         Self::from_le_bytes(bytes)
+    }
+
+    #[inline]
+    fn is_nan(self) -> bool {
+        Self::is_nan(self)
     }
 
     #[inline]
@@ -1218,6 +1236,11 @@ impl AlpFloat<8> for f64 {
     }
 
     #[inline]
+    fn is_nan(self) -> bool {
+        Self::is_nan(self)
+    }
+
+    #[inline]
     fn int_as_u64(delta: u64) -> u64 {
         delta
     }
@@ -1261,6 +1284,26 @@ fn resolve_delta_rule<T: AlpFloat<W>, const W: usize>(
     active: ActiveVector,
     op: FloatCompareOp<T>,
 ) -> Option<VectorDeltaRule> {
+    // IEEE-754 NaN targets: `!= NaN` is always true for every finite delta; all other
+    // comparisons with a NaN bound are always false.
+    match op {
+        FloatCompareOp::NotEq(target) if target.is_nan() => {
+            return Some(VectorDeltaRule::AllTrue);
+        }
+        FloatCompareOp::Eq(target)
+        | FloatCompareOp::Lt(target)
+        | FloatCompareOp::LtEq(target)
+        | FloatCompareOp::Gt(target)
+        | FloatCompareOp::GtEq(target)
+            if target.is_nan() =>
+        {
+            return Some(VectorDeltaRule::AllFalse);
+        }
+        FloatCompareOp::Between { low, high } if low.is_nan() || high.is_nan() => {
+            return Some(VectorDeltaRule::AllFalse);
+        }
+        _ => {}
+    }
     if active.bit_width == 0 {
         let value = T::decode_value(0, active);
         return Some(if op.eval(value) {
@@ -2593,5 +2636,48 @@ mod tests {
         ) {
             check_alp_round_trip(&page, &ops)?;
         }
+    }
+
+    #[test]
+    fn resolve_delta_rule_handles_nan_targets_soundly() {
+        use super::{ActiveVector, FloatCompareOp, VectorDeltaRule, resolve_delta_rule};
+        let active = ActiveVector {
+            frame_of_reference: 0,
+            vector_left: 16,
+            bit_width: 4,
+            ..ActiveVector::EMPTY
+        };
+        for op in [
+            FloatCompareOp::Eq(f32::NAN),
+            FloatCompareOp::Lt(f32::NAN),
+            FloatCompareOp::LtEq(f32::NAN),
+            FloatCompareOp::Gt(f32::NAN),
+            FloatCompareOp::GtEq(f32::NAN),
+            FloatCompareOp::Between {
+                low: 0.0,
+                high: f32::NAN,
+            },
+            FloatCompareOp::Between {
+                low: f32::NAN,
+                high: 10.0,
+            },
+        ] {
+            assert_eq!(
+                resolve_delta_rule::<f32, 4>(active, op),
+                Some(VectorDeltaRule::AllFalse)
+            );
+        }
+        assert_eq!(
+            resolve_delta_rule::<f32, 4>(active, FloatCompareOp::NotEq(f32::NAN)),
+            Some(VectorDeltaRule::AllTrue)
+        );
+        assert_eq!(
+            resolve_delta_rule::<f64, 8>(active, FloatCompareOp::Lt(f64::NAN)),
+            Some(VectorDeltaRule::AllFalse)
+        );
+        assert_eq!(
+            resolve_delta_rule::<f64, 8>(active, FloatCompareOp::NotEq(f64::NAN)),
+            Some(VectorDeltaRule::AllTrue)
+        );
     }
 }

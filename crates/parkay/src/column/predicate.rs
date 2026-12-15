@@ -584,6 +584,15 @@ fn fold_like_pattern(pattern: &[u8], ignore_ascii_case: bool) -> PreparedKind<'_
     }
     let has_leading = first_pct == 0;
     let has_trailing = trimmed_end < pattern.len();
+    // `%` in `bytes_like_match` advances by UTF-8 character boundaries; folding `%inner`
+    // or `%inner%` into raw-byte `EndsWith`/`Contains` would diverge on binary values if
+    // `inner` starts with a UTF-8 continuation byte (`0x80..=0xBF`).
+    if has_leading && inner.first().is_some_and(|&b| (b & 0xC0) == 0x80) {
+        return PreparedKind::Bytes(BytesCompare::Like {
+            pattern,
+            ignore_ascii_case,
+        });
+    }
     PreparedKind::Bytes(match (has_leading, has_trailing) {
         (false, true) => BytesCompare::StartsWith {
             prefix: inner,
