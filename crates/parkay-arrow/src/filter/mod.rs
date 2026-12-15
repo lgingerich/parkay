@@ -48,6 +48,14 @@ pub trait DynamicRowFilter: Send + Sync {
     ///
     /// Returning the same generation as the previous call lets the reader reuse the
     /// already-compiled filter without recompiling it.
+    ///
+    /// # Concurrency contract
+    ///
+    /// Implementations shared across threads must publish updated filter state *before*
+    /// advancing `generation()` (for example, storing the new threshold with `Release`
+    /// ordering before incrementing the generation counter, and loading `generation()`
+    /// with `Acquire` ordering). Advancing `generation()` first can cause a reader to
+    /// cache the new generation against a stale snapshot.
     fn generation(&self) -> u64;
 
     /// Returns the current [`RowFilter`] snapshot (combined conjunctively with any static

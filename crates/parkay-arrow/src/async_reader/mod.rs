@@ -237,6 +237,12 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     ///
     /// Combined conjunctively (`AND`) with any static [`RowFilter`] attached via
     /// [`Self::with_filter`].
+    ///
+    /// Note: when [`Self::with_prefetch_row_groups`] is enabled (the default), row group
+    /// `i + 1` snapshots this filter as soon as prefetching starts while row group `i` is
+    /// still yielding batches, delaying filter tightening by up to one row group. Pass
+    /// `with_prefetch_row_groups(false)` if immediate per-row-group tightening is
+    /// preferred over I/O-compute overlap.
     #[must_use]
     pub fn with_dynamic_filter(mut self, filter: Arc<dyn DynamicRowFilter>) -> Self {
         self.dynamic_filter = Some(filter);

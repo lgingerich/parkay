@@ -3,11 +3,12 @@
 
 pub(crate) mod common;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
@@ -161,6 +162,29 @@ fn read_exact_at_platform(file: &File, buf: &mut [u8], offset: u64) -> io::Resul
     handle.read_exact(buf)
 }
 
+#[inline]
+fn slice_first(slices: &[(u64, Bytes)]) -> Option<ChunkBytes<'_>> {
+    let (offset, bytes) = slices.first()?;
+    Some(ChunkBytes::new(bytes.as_ref(), *offset))
+}
+
+#[inline]
+fn slice_at(slices: &[(u64, Bytes)], offset: u64) -> Option<ChunkBytes<'_>> {
+    let idx = slices.partition_point(|(start, _)| *start <= offset);
+    let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
+    let end = start.saturating_add(bytes.len() as u64);
+    (offset < end).then(|| ChunkBytes::new(bytes.as_ref(), *start))
+}
+
+#[inline]
+fn slice_owned_at(slices: &[(u64, Bytes)], offset: u64, len: usize) -> Option<Bytes> {
+    let idx = slices.partition_point(|(start, _)| *start <= offset);
+    let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
+    let rel_start = usize::try_from(offset.checked_sub(*start)?).ok()?;
+    let rel_end = rel_start.checked_add(len)?;
+    (rel_end <= bytes.len()).then(|| bytes.slice(rel_start..rel_end))
+}
+
 /// Fetched column chunks (contiguous or sparse page ranges) for a single row group,
 /// backed by [`Bytes`] slices sorted by starting file offset per column.
 #[cfg(feature = "async")]
@@ -185,27 +209,17 @@ impl FetchedRowGroup {
 impl ChunkDataSource for FetchedRowGroup {
     #[inline]
     fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
-        let (offset, bytes) = self.chunks.get(&column)?.first()?;
-        Some(ChunkBytes::new(bytes.as_ref(), *offset))
+        slice_first(self.chunks.get(&column)?)
     }
 
     #[inline]
     fn chunk_bytes_at(&self, column: u32, offset: u64) -> Option<ChunkBytes<'_>> {
-        let slices = self.chunks.get(&column)?;
-        let idx = slices.partition_point(|(start, _)| *start <= offset);
-        let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
-        let end = start.saturating_add(bytes.len() as u64);
-        (offset < end).then(|| ChunkBytes::new(bytes.as_ref(), *start))
+        slice_at(self.chunks.get(&column)?, offset)
     }
 
     #[inline]
     fn chunk_bytes_owned_at(&self, column: u32, offset: u64, len: usize) -> Option<Bytes> {
-        let slices = self.chunks.get(&column)?;
-        let idx = slices.partition_point(|(start, _)| *start <= offset);
-        let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
-        let rel_start = usize::try_from(offset.checked_sub(*start)?).ok()?;
-        let rel_end = rel_start.checked_add(len)?;
-        (rel_end <= bytes.len()).then(|| bytes.slice(rel_start..rel_end))
+        slice_owned_at(self.chunks.get(&column)?, offset, len)
     }
 }
 
@@ -477,6 +491,10 @@ struct LazyColumn {
 
 impl LazyColumn {
     fn from_prefetched(slices: Vec<(u64, Bytes)>) -> Self {
+        debug_assert!(
+            slices.windows(2).all(|w| w[0].0 <= w[1].0),
+            "LazyColumn prefetched slices must be sorted by ascending start offset"
+        );
         let loaded = OnceLock::new();
         drop(loaded.set(slices));
         Self {
@@ -486,6 +504,10 @@ impl LazyColumn {
     }
 
     fn from_ranges(ranges: Vec<Range<u64>>) -> Self {
+        debug_assert!(
+            ranges.windows(2).all(|w| w[0].start <= w[1].start),
+            "LazyColumn ranges must be sorted by ascending start offset"
+        );
         Self {
             ranges,
             loaded: OnceLock::new(),
@@ -495,7 +517,7 @@ impl LazyColumn {
     fn get_or_load<R: ChunkReader>(
         &self,
         reader: &R,
-        error_slot: &Mutex<Option<ArrowError>>,
+        error_slot: &Cell<Option<ArrowError>>,
     ) -> Option<&[(u64, Bytes)]> {
         if let Some(slices) = self.loaded.get() {
             return Some(slices.as_slice());
@@ -505,11 +527,8 @@ impl LazyColumn {
             match reader.get_bytes(range.clone()) {
                 Ok(bytes) => slices.push((range.start, bytes)),
                 Err(err) => {
-                    if let Ok(mut guard) = error_slot.lock()
-                        && guard.is_none()
-                    {
-                        *guard = Some(err);
-                    }
+                    let prev = error_slot.take();
+                    error_slot.set(prev.or(Some(err)));
                     return None;
                 }
             }
@@ -527,37 +546,26 @@ struct SyncActiveRowGroup {
 struct LazyRowGroupSource<'a, R> {
     reader: &'a R,
     columns: &'a HashMap<u32, LazyColumn>,
-    error: Mutex<Option<ArrowError>>,
+    error: Cell<Option<ArrowError>>,
 }
 
 impl<R: ChunkReader> ChunkDataSource for LazyRowGroupSource<'_, R> {
     #[inline]
     fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
         let col = self.columns.get(&column)?;
-        let slices = col.get_or_load(self.reader, &self.error)?;
-        let (offset, bytes) = slices.first()?;
-        Some(ChunkBytes::new(bytes.as_ref(), *offset))
+        slice_first(col.get_or_load(self.reader, &self.error)?)
     }
 
     #[inline]
     fn chunk_bytes_at(&self, column: u32, offset: u64) -> Option<ChunkBytes<'_>> {
         let col = self.columns.get(&column)?;
-        let slices = col.get_or_load(self.reader, &self.error)?;
-        let idx = slices.partition_point(|(start, _)| *start <= offset);
-        let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
-        let end = start.saturating_add(bytes.len() as u64);
-        (offset < end).then(|| ChunkBytes::new(bytes.as_ref(), *start))
+        slice_at(col.get_or_load(self.reader, &self.error)?, offset)
     }
 
     #[inline]
     fn chunk_bytes_owned_at(&self, column: u32, offset: u64, len: usize) -> Option<Bytes> {
         let col = self.columns.get(&column)?;
-        let slices = col.get_or_load(self.reader, &self.error)?;
-        let idx = slices.partition_point(|(start, _)| *start <= offset);
-        let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
-        let rel_start = usize::try_from(offset.checked_sub(*start)?).ok()?;
-        let rel_end = rel_start.checked_add(len)?;
-        (rel_end <= bytes.len()).then(|| bytes.slice(rel_start..rel_end))
+        slice_owned_at(col.get_or_load(self.reader, &self.error)?, offset, len)
     }
 }
 
@@ -699,12 +707,10 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 let source = LazyRowGroupSource {
                     reader: &self.reader,
                     columns: &active.columns,
-                    error: Mutex::new(None),
+                    error: Cell::new(None),
                 };
                 let result = active.decoder.next_batch(&source, self.batch_size);
-                if let Ok(mut guard) = source.error.lock()
-                    && let Some(io_err) = guard.take()
-                {
+                if let Some(io_err) = source.error.take() {
                     return Err(io_err);
                 }
                 if let Some(batch) = result? {

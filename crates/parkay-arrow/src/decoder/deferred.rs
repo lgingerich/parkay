@@ -20,10 +20,13 @@ use crate::array::leaf::{DecodedLeaf, resolve_missing_bytes};
 use crate::schema::LeafPlan;
 use crate::unchecked;
 
-/// Cap raw coalesced span length at 64K rows (8 KiB bitmask) so selective `LIMIT`/`TopK`
-/// queries stream early batches to downstream operators (tightening dynamic filters) while
-/// still coalescing tiny windows.
-const MAX_DEFERRED_SPAN_ROWS: u32 = 65_536;
+/// Maximum raw rows coalesced per deferred batch as a multiple of `batch_cap`, capped at
+/// [`MAX_DEFERRED_SPAN_ROWS_MAX`] (512 KiB bitmask). At the default `batch_size = 8_192`,
+/// this caps spans at 64K rows (8 KiB bitmask) so selective `LIMIT`/`TopK` queries stream
+/// early batches to downstream operators while still coalescing sparse windows across any
+/// caller-configured `batch_size`.
+const MAX_DEFERRED_SPAN_MULTIPLIER: usize = 8;
+const MAX_DEFERRED_SPAN_ROWS_MAX: usize = 1 << 22;
 
 /// Outcome of evaluating all deferred filters across one raw/selected window.
 enum EvaluatedWindow {
@@ -131,6 +134,9 @@ impl RowGroupDecoder {
         batch_cap: usize,
     ) -> Result<Option<RecordBatch>, ArrowError> {
         let target_min = batch_cap.div_ceil(2);
+        let max_span_rows = batch_cap
+            .saturating_mul(MAX_DEFERRED_SPAN_MULTIPLIER)
+            .min(MAX_DEFERRED_SPAN_ROWS_MAX) as u32;
         let mut eval_buf = Vec::new();
         let mut span: Option<DeferredSpan> = None;
 
@@ -146,7 +152,7 @@ impl RowGroupDecoder {
                 EvaluatedWindow::Empty { rows } => {
                     if let Some(active) = span.as_mut() {
                         active.append_empty(rows);
-                        if active.rows >= MAX_DEFERRED_SPAN_ROWS {
+                        if active.rows >= max_span_rows {
                             break;
                         }
                     }
@@ -170,7 +176,7 @@ impl RowGroupDecoder {
                             filter_arrays,
                         ))
                     };
-                    if active.selected >= target_min || active.rows >= MAX_DEFERRED_SPAN_ROWS {
+                    if active.selected >= target_min || active.rows >= max_span_rows {
                         break;
                     }
                 }

@@ -158,12 +158,17 @@ fn compute_deferred_flags(
 /// Manages an optional static [`RowFilter`] and/or [`DynamicRowFilter`] across row groups,
 /// recompiling only when the dynamic filter's generation advances while preserving
 /// [`RowGroupFilterMachine`]'s reusable scratch buffers.
-pub(crate) struct RowGroupFilterController {
-    machine: Option<RowGroupFilterMachine>,
-    static_filter: Option<RowFilter>,
-    dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
-    last_generation: Option<u64>,
-    verify_checksums: bool,
+pub(crate) enum RowGroupFilterController {
+    /// Static-only filter (or no filter at all).
+    Static(Option<RowGroupFilterMachine>),
+    /// Dynamic filter optionally combined conjunctively with a static filter.
+    Dynamic {
+        machine: Option<RowGroupFilterMachine>,
+        static_filter: Option<RowFilter>,
+        dynamic_filter: Arc<dyn DynamicRowFilter>,
+        last_generation: Option<u64>,
+        verify_checksums: bool,
+    },
 }
 
 impl RowGroupFilterController {
@@ -176,9 +181,7 @@ impl RowGroupFilterController {
     ) -> Self {
         let (static_rf, machine) = match static_filter {
             Some((rf, compiled)) => (
-                // Retain the uncompiled static filter only when a dynamic filter can merge
-                // with it later.
-                dynamic_filter.as_ref().map(|_| rf),
+                Some(rf),
                 Some(RowGroupFilterMachine::new(
                     compiled,
                     plan,
@@ -188,12 +191,15 @@ impl RowGroupFilterController {
             ),
             None => (None, None),
         };
-        Self {
-            machine,
-            static_filter: static_rf,
-            dynamic_filter,
-            last_generation: None,
-            verify_checksums,
+        match dynamic_filter {
+            None => Self::Static(machine),
+            Some(dynamic_filter) => Self::Dynamic {
+                machine,
+                static_filter: static_rf,
+                dynamic_filter,
+                last_generation: None,
+                verify_checksums,
+            },
         }
     }
 
@@ -205,36 +211,58 @@ impl RowGroupFilterController {
         parquet_schema: &ParquetSchema,
         plan: &ArrowSchemaPlan,
     ) -> Result<Option<&mut RowGroupFilterMachine>, ArrowError> {
-        let Some(dynamic) = self.dynamic_filter.as_ref() else {
-            return Ok(self.machine.as_mut());
+        let (machine, static_filter, dynamic_filter, last_generation, verify_checksums) = match self
+        {
+            Self::Static(machine) => return Ok(machine.as_mut()),
+            Self::Dynamic {
+                machine,
+                static_filter,
+                dynamic_filter,
+                last_generation,
+                verify_checksums,
+            } => (
+                machine,
+                static_filter,
+                dynamic_filter,
+                last_generation,
+                verify_checksums,
+            ),
         };
-        let generation = dynamic.generation();
-        if self.last_generation == Some(generation) {
-            return Ok(self.machine.as_mut());
+
+        let generation = dynamic_filter.generation();
+        if *last_generation == Some(generation) {
+            return Ok(machine.as_mut());
         }
 
-        let dyn_filter = dynamic.current_filter()?;
-        let combined = combine_filters(self.static_filter.as_ref(), dyn_filter);
+        let dyn_filter = dynamic_filter.current_filter()?;
+        // Avoid recompiling an already-compiled static filter when the initial dynamic
+        // snapshot is empty (e.g. TopK or hash-join before its first threshold update).
+        if last_generation.is_none() && dyn_filter.as_ref().is_none_or(RowFilter::is_empty) {
+            *last_generation = Some(generation);
+            return Ok(machine.as_mut());
+        }
+
+        let combined = combine_filters(static_filter.as_ref(), dyn_filter);
         match combined {
             Some(filter) => {
                 let compiled = CompiledFilter::try_new(&filter, parquet_schema, metadata)?;
-                if let Some(machine) = self.machine.as_mut() {
-                    machine.update_compiled(compiled, plan, parquet_schema);
+                if let Some(existing) = machine.as_mut() {
+                    existing.update_compiled(compiled, plan, parquet_schema);
                 } else {
-                    self.machine = Some(RowGroupFilterMachine::new(
+                    *machine = Some(RowGroupFilterMachine::new(
                         compiled,
                         plan,
                         parquet_schema,
-                        self.verify_checksums,
+                        *verify_checksums,
                     ));
                 }
             }
             None => {
-                self.machine = None;
+                *machine = None;
             }
         }
-        self.last_generation = Some(generation);
-        Ok(self.machine.as_mut())
+        *last_generation = Some(generation);
+        Ok(machine.as_mut())
     }
 }
 
