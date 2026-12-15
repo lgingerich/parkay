@@ -27,8 +27,8 @@ pub use self::coalesce::CoalesceConfig;
 use self::coalesce::coalesce_ranges;
 use crate::ArrowError;
 use crate::decoder::{CompiledBatchPredicate, RowGroupDecoder};
-use crate::filter::pipeline::{FilterStep, RowGroupFilterMachine, RowGroupFilterPlan};
-use crate::filter::{BatchPredicate, CompiledFilter, RowFilter};
+use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
+use crate::filter::{BatchPredicate, CompiledFilter, DynamicRowFilter, RowFilter};
 use crate::reader::{
     ActiveRowGroup, DEFAULT_BATCH_SIZE, FetchedRowGroup, SPECULATIVE_TAIL_BYTES, common,
     slice_range,
@@ -116,7 +116,8 @@ pub struct ParquetRecordBatchStreamBuilder<R> {
     limits: Limits,
     batch_size: usize,
     row_groups: Option<Vec<u32>>,
-    filter: Option<CompiledFilter>,
+    filter: Option<(RowFilter, CompiledFilter)>,
+    dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
     batch_predicates: Vec<CompiledBatchPredicate>,
     verify_checksums: bool,
     coalesce: CoalesceConfig,
@@ -129,6 +130,7 @@ impl<R> std::fmt::Debug for ParquetRecordBatchStreamBuilder<R> {
             .field("batch_size", &self.batch_size)
             .field("row_groups", &self.row_groups)
             .field("has_filter", &self.filter.is_some())
+            .field("has_dynamic_filter", &self.dynamic_filter.is_some())
             .field("batch_predicates_count", &self.batch_predicates.len())
             .field("verify_checksums", &self.verify_checksums)
             .field("coalesce", &self.coalesce)
@@ -169,6 +171,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             batch_size: DEFAULT_BATCH_SIZE,
             row_groups: None,
             filter: None,
+            dynamic_filter: None,
             batch_predicates: Vec::new(),
             verify_checksums: options.verify_checksums(),
             coalesce: CoalesceConfig::default(),
@@ -221,13 +224,23 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         if filter.is_empty() {
             self.filter = None;
         } else {
-            self.filter = Some(CompiledFilter::try_new(
-                filter,
-                &self.parquet_schema,
-                &self.metadata,
-            )?);
+            let compiled = CompiledFilter::try_new(filter, &self.parquet_schema, &self.metadata)?;
+            self.filter = Some((filter.clone(), compiled));
         }
         Ok(self)
+    }
+
+    /// Attaches a [`DynamicRowFilter`] queried before each row group to tighten
+    /// row-group statistics, Bloom-filter, page-index, and late-materialization
+    /// predicates as execution progresses (for example, `DataFusion` `TopK` or hash-join
+    /// dynamic filter pushdown).
+    ///
+    /// Combined conjunctively (`AND`) with any static [`RowFilter`] attached via
+    /// [`Self::with_filter`].
+    #[must_use]
+    pub fn with_dynamic_filter(mut self, filter: Arc<dyn DynamicRowFilter>) -> Self {
+        self.dynamic_filter = Some(filter);
+        self
     }
 
     /// Attaches an arbitrary [`BatchPredicate`] evaluated during late-materialization
@@ -301,14 +314,13 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     {
         let row_groups =
             common::resolve_row_groups(self.row_groups, self.metadata.row_group_count())?;
-        let filter = self.filter.map(|compiled| {
-            RowGroupFilterMachine::new(
-                compiled,
-                &self.plan,
-                &self.parquet_schema,
-                self.verify_checksums,
-            )
-        });
+        let filter = RowGroupFilterController::new(
+            self.filter,
+            self.dynamic_filter,
+            &self.plan,
+            &self.parquet_schema,
+            self.verify_checksums,
+        );
         let plan = Arc::new(self.plan);
         let fetcher = Box::new(RgFetcher {
             reader: self.reader,
@@ -342,7 +354,7 @@ struct RgFetcher<R> {
     limits: Limits,
     row_groups: Vec<u32>,
     next_rg_pos: usize,
-    filter: Option<RowGroupFilterMachine>,
+    filter: RowGroupFilterController,
     batch_predicates: Vec<CompiledBatchPredicate>,
     coalesce: CoalesceConfig,
 }
@@ -600,7 +612,12 @@ async fn run_filter_machine<R: AsyncFileReader>(
     fetcher: &mut RgFetcher<R>,
     rg_idx: u32,
 ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
-    let Some(ref mut filter) = fetcher.filter else {
+    let Some(filter) = fetcher.filter.prepare_for_row_group(
+        &fetcher.metadata,
+        &fetcher.parquet_schema,
+        &fetcher.plan,
+    )?
+    else {
         return Ok(Some(RowGroupFilterPlan::default()));
     };
     let file_len = fetcher.reader.len();

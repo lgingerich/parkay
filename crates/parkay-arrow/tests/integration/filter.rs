@@ -1352,3 +1352,105 @@ fn projection_after_batch_predicate_is_rejected() {
         "expected InvalidProjection, got {err}"
     );
 }
+
+struct AtomicThresholdFilter {
+    generation: AtomicU64,
+    threshold: std::sync::atomic::AtomicI32,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl AtomicThresholdFilter {
+    fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            threshold: std::sync::atomic::AtomicI32::new(i32::MAX),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn tighten(&self, new_threshold: i32) {
+        self.threshold.store(new_threshold, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl parkay_arrow::DynamicRowFilter for AtomicThresholdFilter {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn current_filter(&self) -> Result<Option<RowFilter>, ArrowError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let threshold = self.threshold.load(Ordering::Acquire);
+        if threshold == i32::MAX {
+            Ok(None)
+        } else {
+            Ok(Some(RowFilter::single(ColumnFilter::lt("ts", threshold))))
+        }
+    }
+}
+
+#[test]
+fn dynamic_row_filter_prunes_later_row_groups_and_merges_static_filter() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    // 4 row groups: [0..100), [100..200), [200..300), [300..400).
+    let batches: Vec<RecordBatch> = (0..4)
+        .map(|rg| {
+            let base = rg * 100;
+            let ts: Vec<i32> = (base..base + 100).collect();
+            let payload: Vec<String> = ts.iter().map(|v| format!("row-{v:04}")).collect();
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(ts)),
+                    Arc::new(StringArray::from(payload)),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(100))
+        .build();
+    let bytes = write_batches(&batches, props);
+
+    let dyn_filter = Arc::new(AtomicThresholdFilter::new());
+    let dyn_filter_cloned = Arc::clone(&dyn_filter);
+    let dyn_filter_ref: Arc<dyn parkay_arrow::DynamicRowFilter> = dyn_filter_cloned;
+    let static_filter = RowFilter::single(ColumnFilter::gt_eq("ts", 50_i32));
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_batch_size(100)
+        .with_filter(&static_filter)
+        .unwrap()
+        .with_dynamic_filter(dyn_filter_ref)
+        .build()
+        .unwrap();
+
+    let mut collected_ts = Vec::new();
+    for (batch_idx, batch) in reader.enumerate() {
+        let batch = batch.unwrap();
+        let ts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        for i in 0..ts.len() {
+            collected_ts.push(ts.value(i));
+        }
+        // After reading RG 0 (ts 50..100), tighten dynamic threshold to ts < 150.
+        // RG 1 yields 100..150; RG 2 (200..300) and RG 3 (300..400) are pruned by stats.
+        if batch_idx == 0 {
+            dyn_filter.tighten(150);
+        }
+    }
+
+    let expected: Vec<i32> = (50..150).collect();
+    assert_eq!(collected_ts, expected);
+    // Generation 0 (RG 0) and generation 1 (RG 1); RG 2 and RG 3 reuse generation 1.
+    assert_eq!(dyn_filter.calls.load(Ordering::Relaxed), 2);
+}

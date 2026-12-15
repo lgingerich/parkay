@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
@@ -18,8 +18,8 @@ use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 
 use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, CompiledBatchPredicate, RowGroupDecoder};
-use crate::filter::pipeline::{FilterStep, RowGroupFilterMachine, RowGroupFilterPlan};
-use crate::filter::{BatchPredicate, CompiledFilter, RowFilter};
+use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
+use crate::filter::{BatchPredicate, CompiledFilter, DynamicRowFilter, RowFilter};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
@@ -163,10 +163,12 @@ fn read_exact_at_platform(file: &File, buf: &mut [u8], offset: u64) -> io::Resul
 
 /// Fetched column chunks (contiguous or sparse page ranges) for a single row group,
 /// backed by [`Bytes`] slices sorted by starting file offset per column.
+#[cfg(feature = "async")]
 pub(crate) struct FetchedRowGroup {
     chunks: HashMap<u32, Vec<(u64, Bytes)>>,
 }
 
+#[cfg(feature = "async")]
 impl FetchedRowGroup {
     pub(crate) fn new(chunks: HashMap<u32, Vec<(u64, Bytes)>>) -> Self {
         debug_assert!(
@@ -179,6 +181,7 @@ impl FetchedRowGroup {
     }
 }
 
+#[cfg(feature = "async")]
 impl ChunkDataSource for FetchedRowGroup {
     #[inline]
     fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
@@ -220,7 +223,8 @@ pub struct ParquetRecordBatchReaderBuilder<R> {
     limits: Limits,
     batch_size: usize,
     row_groups: Option<Vec<u32>>,
-    filter: Option<CompiledFilter>,
+    filter: Option<(RowFilter, CompiledFilter)>,
+    dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
     batch_predicates: Vec<CompiledBatchPredicate>,
     verify_checksums: bool,
 }
@@ -231,6 +235,7 @@ impl<R> std::fmt::Debug for ParquetRecordBatchReaderBuilder<R> {
             .field("batch_size", &self.batch_size)
             .field("row_groups", &self.row_groups)
             .field("has_filter", &self.filter.is_some())
+            .field("has_dynamic_filter", &self.dynamic_filter.is_some())
             .field("batch_predicates_count", &self.batch_predicates.len())
             .field("verify_checksums", &self.verify_checksums)
             .finish_non_exhaustive()
@@ -300,6 +305,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             batch_size: DEFAULT_BATCH_SIZE,
             row_groups: None,
             filter: None,
+            dynamic_filter: None,
             batch_predicates: Vec::new(),
             verify_checksums: schema_options.verify_checksums(),
         })
@@ -350,13 +356,23 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
         if filter.is_empty() {
             self.filter = None;
         } else {
-            self.filter = Some(CompiledFilter::try_new(
-                filter,
-                &self.parquet_schema,
-                &self.metadata,
-            )?);
+            let compiled = CompiledFilter::try_new(filter, &self.parquet_schema, &self.metadata)?;
+            self.filter = Some((filter.clone(), compiled));
         }
         Ok(self)
+    }
+
+    /// Attaches a [`DynamicRowFilter`] queried before each row group to tighten
+    /// row-group statistics, Bloom-filter, page-index, and late-materialization
+    /// predicates as execution progresses (for example, `DataFusion` `TopK` or hash-join
+    /// dynamic filter pushdown).
+    ///
+    /// Combined conjunctively (`AND`) with any static [`RowFilter`] attached via
+    /// [`Self::with_filter`].
+    #[must_use]
+    pub fn with_dynamic_filter(mut self, filter: Arc<dyn DynamicRowFilter>) -> Self {
+        self.dynamic_filter = Some(filter);
+        self
     }
 
     /// Attaches an arbitrary [`BatchPredicate`] evaluated during late-materialization
@@ -411,14 +427,13 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     pub fn build(self) -> Result<ParquetRecordBatchReader<R>, ArrowError> {
         let row_groups =
             common::resolve_row_groups(self.row_groups, self.metadata.row_group_count())?;
-        let filter = self.filter.map(|compiled| {
-            RowGroupFilterMachine::new(
-                compiled,
-                &self.plan,
-                &self.parquet_schema,
-                self.verify_checksums,
-            )
-        });
+        let filter = RowGroupFilterController::new(
+            self.filter,
+            self.dynamic_filter,
+            &self.plan,
+            &self.parquet_schema,
+            self.verify_checksums,
+        );
         Ok(ParquetRecordBatchReader {
             reader: self.reader,
             metadata: self.metadata,
@@ -435,15 +450,114 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     }
 }
 
-/// Active row-group decoder paired with its fetched column chunk bytes.
+/// Active row-group decoder paired with its fetched column chunk bytes (used by async
+/// readers that prefetch full row groups asynchronously).
+#[cfg(feature = "async")]
 pub(crate) struct ActiveRowGroup {
     pub(crate) decoder: RowGroupDecoder,
     pub(crate) fetched: FetchedRowGroup,
 }
 
+#[cfg(feature = "async")]
 impl ActiveRowGroup {
     pub(crate) const fn new(decoder: RowGroupDecoder, fetched: FetchedRowGroup) -> Self {
         Self { decoder, fetched }
+    }
+}
+
+/// Lazily fetched column chunk ranges for a synchronous row group.
+///
+/// Columns already fetched during Stage 4a start initialized; remaining columns are read
+/// from [`ChunkReader`] on first access so Stage 4b deferred filters and dynamic `TopK`
+/// predicates skip I/O entirely for unreferenced filter and payload columns.
+struct LazyColumn {
+    ranges: Vec<Range<u64>>,
+    loaded: OnceLock<Vec<(u64, Bytes)>>,
+}
+
+impl LazyColumn {
+    fn from_prefetched(slices: Vec<(u64, Bytes)>) -> Self {
+        let loaded = OnceLock::new();
+        drop(loaded.set(slices));
+        Self {
+            ranges: Vec::new(),
+            loaded,
+        }
+    }
+
+    fn from_ranges(ranges: Vec<Range<u64>>) -> Self {
+        Self {
+            ranges,
+            loaded: OnceLock::new(),
+        }
+    }
+
+    fn get_or_load<R: ChunkReader>(
+        &self,
+        reader: &R,
+        error_slot: &Mutex<Option<ArrowError>>,
+    ) -> Option<&[(u64, Bytes)]> {
+        if let Some(slices) = self.loaded.get() {
+            return Some(slices.as_slice());
+        }
+        let mut slices = Vec::with_capacity(self.ranges.len());
+        for range in &self.ranges {
+            match reader.get_bytes(range.clone()) {
+                Ok(bytes) => slices.push((range.start, bytes)),
+                Err(err) => {
+                    if let Ok(mut guard) = error_slot.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some(err);
+                    }
+                    return None;
+                }
+            }
+        }
+        drop(self.loaded.set(slices));
+        self.loaded.get().map(Vec::as_slice)
+    }
+}
+
+struct SyncActiveRowGroup {
+    decoder: RowGroupDecoder,
+    columns: HashMap<u32, LazyColumn>,
+}
+
+struct LazyRowGroupSource<'a, R> {
+    reader: &'a R,
+    columns: &'a HashMap<u32, LazyColumn>,
+    error: Mutex<Option<ArrowError>>,
+}
+
+impl<R: ChunkReader> ChunkDataSource for LazyRowGroupSource<'_, R> {
+    #[inline]
+    fn chunk_bytes(&self, column: u32) -> Option<ChunkBytes<'_>> {
+        let col = self.columns.get(&column)?;
+        let slices = col.get_or_load(self.reader, &self.error)?;
+        let (offset, bytes) = slices.first()?;
+        Some(ChunkBytes::new(bytes.as_ref(), *offset))
+    }
+
+    #[inline]
+    fn chunk_bytes_at(&self, column: u32, offset: u64) -> Option<ChunkBytes<'_>> {
+        let col = self.columns.get(&column)?;
+        let slices = col.get_or_load(self.reader, &self.error)?;
+        let idx = slices.partition_point(|(start, _)| *start <= offset);
+        let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
+        let end = start.saturating_add(bytes.len() as u64);
+        (offset < end).then(|| ChunkBytes::new(bytes.as_ref(), *start))
+    }
+
+    #[inline]
+    fn chunk_bytes_owned_at(&self, column: u32, offset: u64, len: usize) -> Option<Bytes> {
+        let col = self.columns.get(&column)?;
+        let slices = col.get_or_load(self.reader, &self.error)?;
+        let idx = slices.partition_point(|(start, _)| *start <= offset);
+        let (start, bytes) = slices.get(idx.checked_sub(1)?)?;
+        let rel_start = usize::try_from(offset.checked_sub(*start)?).ok()?;
+        let rel_end = rel_start.checked_add(len)?;
+        (rel_end <= bytes.len()).then(|| bytes.slice(rel_start..rel_end))
     }
 }
 
@@ -457,9 +571,9 @@ pub struct ParquetRecordBatchReader<R> {
     batch_size: usize,
     row_groups: Vec<u32>,
     next_rg_pos: usize,
-    filter: Option<RowGroupFilterMachine>,
+    filter: RowGroupFilterController,
     batch_predicates: Vec<CompiledBatchPredicate>,
-    active: Option<ActiveRowGroup>,
+    active: Option<SyncActiveRowGroup>,
 }
 
 impl<R> std::fmt::Debug for ParquetRecordBatchReader<R> {
@@ -492,7 +606,11 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 prefetched_chunks,
                 mut offset_indexes,
                 deferred_filters,
-            } = if let Some(ref mut filter) = self.filter {
+            } = if let Some(filter) = self.filter.prepare_for_row_group(
+                &self.metadata,
+                &self.parquet_schema,
+                &self.plan,
+            )? {
                 let mut step = filter.start(
                     &self.metadata,
                     &self.parquet_schema,
@@ -557,14 +675,20 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 }
             }
 
-            let (mut chunks, to_fetch) =
+            let (prefetched, to_fetch) =
                 common::partition_required_ranges(&decoder, &prefetched_chunks)?;
+            let mut columns: HashMap<u32, LazyColumn> = prefetched
+                .into_iter()
+                .map(|(col, slices)| (col, LazyColumn::from_prefetched(slices)))
+                .collect();
+            let mut pending: HashMap<u32, Vec<Range<u64>>> = HashMap::new();
             for (col, range) in to_fetch {
-                let start = range.start;
-                let bytes = self.reader.get_bytes(range)?;
-                chunks.entry(col).or_default().push((start, bytes));
+                pending.entry(col).or_default().push(range);
             }
-            self.active = Some(ActiveRowGroup::new(decoder, FetchedRowGroup::new(chunks)));
+            for (col, ranges) in pending {
+                columns.insert(col, LazyColumn::from_ranges(ranges));
+            }
+            self.active = Some(SyncActiveRowGroup { decoder, columns });
             return Ok(true);
         }
     }
@@ -572,10 +696,18 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
     fn next_batch_inner(&mut self) -> Result<Option<RecordBatch>, ArrowError> {
         loop {
             if let Some(ref mut active) = self.active {
-                if let Some(batch) = active
-                    .decoder
-                    .next_batch(&active.fetched, self.batch_size)?
+                let source = LazyRowGroupSource {
+                    reader: &self.reader,
+                    columns: &active.columns,
+                    error: Mutex::new(None),
+                };
+                let result = active.decoder.next_batch(&source, self.batch_size);
+                if let Ok(mut guard) = source.error.lock()
+                    && let Some(io_err) = guard.take()
                 {
+                    return Err(io_err);
+                }
+                if let Some(batch) = result? {
                     return Ok(Some(batch));
                 }
                 self.active = None;

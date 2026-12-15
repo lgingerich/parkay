@@ -38,6 +38,28 @@ pub trait BatchPredicate: Send + Sync {
     fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError>;
 }
 
+/// Dynamic per-row-group [`RowFilter`] supplier evaluated before each row group.
+///
+/// Enables query engines (such as `DataFusion`'s `TopK` and hash-join dynamic filter
+/// pushdown) to tighten row-group statistics, Bloom-filter, page-index, and
+/// late-materialization predicates as execution progresses.
+pub trait DynamicRowFilter: Send + Sync {
+    /// Monotonic snapshot generation counter for the current filter.
+    ///
+    /// Returning the same generation as the previous call lets the reader reuse the
+    /// already-compiled filter without recompiling it.
+    fn generation(&self) -> u64;
+
+    /// Returns the current [`RowFilter`] snapshot (combined conjunctively with any static
+    /// [`RowFilter`] attached via `with_filter`), or `None` when no dynamic predicates
+    /// are currently active.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if producing the current filter snapshot fails.
+    fn current_filter(&self) -> Result<Option<RowFilter>, ArrowError>;
+}
+
 /// Owned typed literal value for a [`FilterPredicate`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterValue {

@@ -20,8 +20,10 @@ use crate::array::leaf::{DecodedLeaf, resolve_missing_bytes};
 use crate::schema::LeafPlan;
 use crate::unchecked;
 
-/// Cap raw coalesced span length at 4M rows (512 KiB bitmask) on ultra-sparse filters.
-const MAX_DEFERRED_SPAN_ROWS: u32 = 1 << 22;
+/// Cap raw coalesced span length at 64K rows (8 KiB bitmask) so selective `LIMIT`/`TopK`
+/// queries stream early batches to downstream operators (tightening dynamic filters) while
+/// still coalescing tiny windows.
+const MAX_DEFERRED_SPAN_ROWS: u32 = 65_536;
 
 /// Outcome of evaluating all deferred filters across one raw/selected window.
 enum EvaluatedWindow {

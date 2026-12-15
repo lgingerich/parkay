@@ -768,3 +768,77 @@ async fn async_batch_predicate_validation_errors() {
         "unexpected error: {len_err}"
     );
 }
+
+struct AsyncDynamicThreshold {
+    generation: AtomicU64,
+    threshold: std::sync::atomic::AtomicI32,
+}
+
+impl AsyncDynamicThreshold {
+    fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            threshold: std::sync::atomic::AtomicI32::new(i32::MAX),
+        }
+    }
+
+    fn tighten(&self, new_threshold: i32) {
+        self.threshold.store(new_threshold, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl parkay_arrow::DynamicRowFilter for AsyncDynamicThreshold {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn current_filter(&self) -> Result<Option<RowFilter>, ArrowError> {
+        let threshold = self.threshold.load(Ordering::Acquire);
+        if threshold == i32::MAX {
+            Ok(None)
+        } else {
+            Ok(Some(RowFilter::single(ColumnFilter::lt("id", threshold))))
+        }
+    }
+}
+
+#[tokio::test]
+async fn async_dynamic_row_filter_tightens_and_prunes_row_groups() {
+    // 4 row groups of 64 rows each: ids [0..64), [64..128), [128..192), [192..256).
+    let file_bytes = build_multi_rg_fixture(4, 64);
+    let dyn_filter = Arc::new(AsyncDynamicThreshold::new());
+    let dyn_filter_cloned = Arc::clone(&dyn_filter);
+    let dyn_filter_ref: Arc<dyn parkay_arrow::DynamicRowFilter> = dyn_filter_cloned;
+
+    let mut stream = ParquetRecordBatchStreamBuilder::try_new(file_bytes)
+        .await
+        .unwrap()
+        .with_batch_size(64)
+        .with_prefetch_row_groups(false)
+        .with_dynamic_filter(dyn_filter_ref)
+        .build()
+        .unwrap();
+
+    let mut ids = Vec::new();
+    let mut batch_idx = 0_usize;
+    while let Some(batch) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
+        let batch = batch.unwrap();
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        for i in 0..col.len() {
+            ids.push(col.value(i));
+        }
+        if batch_idx == 0 {
+            // Tighten so RG 1 yields [64..90) and RG 2..3 are pruned completely.
+            dyn_filter.tighten(90);
+        }
+        batch_idx += 1;
+    }
+
+    let expected: Vec<i32> = (0..90).collect();
+    assert_eq!(ids, expected);
+}

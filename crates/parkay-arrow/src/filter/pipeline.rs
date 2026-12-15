@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use parkay::Limits;
@@ -25,7 +26,7 @@ use parkay::pruning::{
     BloomFilter, BloomFilterHeader, ColumnIndex, OffsetIndex, PageSelection, PruneResult,
 };
 
-use super::{CompiledFilter, FilterPredicate};
+use super::{CompiledFilter, DynamicRowFilter, FilterPredicate, RowFilter};
 use crate::ArrowError;
 use crate::array::eval::supports_arrow_eval;
 use crate::schema::ArrowSchemaPlan;
@@ -133,6 +134,128 @@ pub(crate) struct RowGroupFilterMachine {
     active: Option<(ActiveRg, FilterPhase)>,
 }
 
+fn compute_deferred_flags(
+    compiled: &CompiledFilter,
+    plan: &ArrowSchemaPlan,
+    parquet_schema: &ParquetSchema,
+) -> Vec<bool> {
+    compiled
+        .columns
+        .iter()
+        .map(|col| {
+            plan.leaves()
+                .iter()
+                .find(|leaf| leaf.column_index == col.column_index)
+                .is_some_and(|leaf| {
+                    parquet_schema
+                        .column(col.column_index)
+                        .is_some_and(|node| supports_arrow_eval(leaf, node))
+                })
+        })
+        .collect()
+}
+
+/// Manages an optional static [`RowFilter`] and/or [`DynamicRowFilter`] across row groups,
+/// recompiling only when the dynamic filter's generation advances while preserving
+/// [`RowGroupFilterMachine`]'s reusable scratch buffers.
+pub(crate) struct RowGroupFilterController {
+    machine: Option<RowGroupFilterMachine>,
+    static_filter: Option<RowFilter>,
+    dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
+    last_generation: Option<u64>,
+    verify_checksums: bool,
+}
+
+impl RowGroupFilterController {
+    pub(crate) fn new(
+        static_filter: Option<(RowFilter, CompiledFilter)>,
+        dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
+        plan: &ArrowSchemaPlan,
+        parquet_schema: &ParquetSchema,
+        verify_checksums: bool,
+    ) -> Self {
+        let (static_rf, machine) = match static_filter {
+            Some((rf, compiled)) => (
+                // Retain the uncompiled static filter only when a dynamic filter can merge
+                // with it later.
+                dynamic_filter.as_ref().map(|_| rf),
+                Some(RowGroupFilterMachine::new(
+                    compiled,
+                    plan,
+                    parquet_schema,
+                    verify_checksums,
+                )),
+            ),
+            None => (None, None),
+        };
+        Self {
+            machine,
+            static_filter: static_rf,
+            dynamic_filter,
+            last_generation: None,
+            verify_checksums,
+        }
+    }
+
+    /// Refreshes the active [`RowGroupFilterMachine`] if a [`DynamicRowFilter`] is attached
+    /// and its snapshot generation has advanced, then returns the machine (if any).
+    pub(crate) fn prepare_for_row_group(
+        &mut self,
+        metadata: &Metadata,
+        parquet_schema: &ParquetSchema,
+        plan: &ArrowSchemaPlan,
+    ) -> Result<Option<&mut RowGroupFilterMachine>, ArrowError> {
+        let Some(dynamic) = self.dynamic_filter.as_ref() else {
+            return Ok(self.machine.as_mut());
+        };
+        let generation = dynamic.generation();
+        if self.last_generation == Some(generation) {
+            return Ok(self.machine.as_mut());
+        }
+
+        let dyn_filter = dynamic.current_filter()?;
+        let combined = combine_filters(self.static_filter.as_ref(), dyn_filter);
+        match combined {
+            Some(filter) => {
+                let compiled = CompiledFilter::try_new(&filter, parquet_schema, metadata)?;
+                if let Some(machine) = self.machine.as_mut() {
+                    machine.update_compiled(compiled, plan, parquet_schema);
+                } else {
+                    self.machine = Some(RowGroupFilterMachine::new(
+                        compiled,
+                        plan,
+                        parquet_schema,
+                        self.verify_checksums,
+                    ));
+                }
+            }
+            None => {
+                self.machine = None;
+            }
+        }
+        self.last_generation = Some(generation);
+        Ok(self.machine.as_mut())
+    }
+}
+
+fn combine_filters(
+    static_filter: Option<&RowFilter>,
+    dynamic_filter: Option<RowFilter>,
+) -> Option<RowFilter> {
+    let mut predicates = Vec::new();
+    if let Some(sf) = static_filter {
+        predicates.extend(sf.predicates().iter().cloned());
+    }
+    if let Some(df) = dynamic_filter {
+        predicates.extend(df.predicates().iter().cloned());
+    }
+    if predicates.is_empty() {
+        None
+    } else {
+        Some(RowFilter::new(predicates))
+    }
+}
+
 impl RowGroupFilterMachine {
     pub(crate) fn new(
         compiled: CompiledFilter,
@@ -140,20 +263,7 @@ impl RowGroupFilterMachine {
         parquet_schema: &ParquetSchema,
         verify_checksums: bool,
     ) -> Self {
-        let deferred = compiled
-            .columns
-            .iter()
-            .map(|col| {
-                plan.leaves()
-                    .iter()
-                    .find(|leaf| leaf.column_index == col.column_index)
-                    .is_some_and(|leaf| {
-                        parquet_schema
-                            .column(col.column_index)
-                            .is_some_and(|node| supports_arrow_eval(leaf, node))
-                    })
-            })
-            .collect();
+        let deferred = compute_deferred_flags(&compiled, plan, parquet_schema);
         Self {
             compiled,
             deferred,
@@ -161,6 +271,18 @@ impl RowGroupFilterMachine {
             verify_checksums,
             active: None,
         }
+    }
+
+    /// Replaces the compiled filter in place, preserving reusable scratch buffers.
+    pub(crate) fn update_compiled(
+        &mut self,
+        compiled: CompiledFilter,
+        plan: &ArrowSchemaPlan,
+        parquet_schema: &ParquetSchema,
+    ) {
+        self.deferred = compute_deferred_flags(&compiled, plan, parquet_schema);
+        self.compiled = compiled;
+        self.active = None;
     }
 
     /// Starts Stages 1–4a for `row_group_index`. Returns [`FilterStep::Skip`] or

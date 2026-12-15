@@ -31,7 +31,9 @@ pub use async_reader::{
 };
 pub use decoder::{ChunkDataSource, RowGroupDecoder};
 pub use error::ArrowError;
-pub use filter::{BatchPredicate, ColumnFilter, FilterPredicate, FilterValue, RowFilter};
+pub use filter::{
+    BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate, FilterValue, RowFilter,
+};
 pub use reader::{
     ChunkReader, FileChunkReader, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
 };
