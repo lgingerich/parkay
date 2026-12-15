@@ -72,7 +72,7 @@ impl RleBooleanCursor {
 
     /// Checks, at the page's last entry, that the run holding its last value ends the
     /// stream inside `values`, the values section of a page of `page_entry_count` entries.
-    pub(in crate::column::page) fn check_page_end(
+    pub(super) fn check_page_end(
         self,
         values: &[u8],
         page_entry_count: u32,
@@ -95,7 +95,7 @@ impl RleBooleanCursor {
     /// Decodes one step's slots from `values` into `target`, whose values are the bitmap
     /// through the step's last slot, and moves past the step's values. A slot that is
     /// null is left alone when the whole step is, and gets a `0` bit otherwise.
-    pub(in crate::column::page) fn decode_step(
+    pub(super) fn decode_step(
         &mut self,
         values: &[u8],
         slot_validity: SlotValidity<'_>,

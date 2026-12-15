@@ -190,7 +190,7 @@ const fn to_scalar_compare_op<T: Copy>(op: CompareOp<T>) -> Option<ScalarCompare
 }
 
 /// Typed byte-slice predicate extracted from a [`PreparedPredicate`] for zero-copy
-/// `BYTE_ARRAY` pushdown (`PLAIN`, and future `DELTA_*` byte-array encodings).
+/// `BYTE_ARRAY` pushdown (`PLAIN`, `DELTA_LENGTH_BYTE_ARRAY`, and `DELTA_BYTE_ARRAY`).
 #[derive(Debug, Clone, Copy)]
 pub(in crate::column) struct BytesPredicate<'a>(BytesCompare<'a>);
 

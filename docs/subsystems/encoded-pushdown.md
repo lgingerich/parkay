@@ -153,7 +153,7 @@ enum PageFilterAction<'a> {
 
 ## 6. First Deep Vertical Slice: `ALP` (`FLOAT`, `DOUBLE`) *(built — Increment 3)*
 
-Implemented directly in `src/encoding/alp.rs` (`AlpDecoder::eval_f32` / `eval_f64`) with a thin 125-line page cursor in `src/column/page/values/alp.rs`:
+Implemented directly in `src/encoding/alp.rs` (`AlpDecoder::eval_f32` / `eval_f64`) with a thin page cursor in `src/column/page/values/alp.rs`:
 
 1. **`O(1)` unselected-vector skipping:** Before loading a vector header, checks `any_bit_set` over the vector's span; all-zero vectors jump straight past via the offset table (`AlpDecoder::skip`).
 2. **`O(1)` vector pruning:** For monotonic vectors (`for_signed.checked_add_unsigned(max_delta).is_some()`), binary-searches `0..=max_delta` using ALP's exact two-step IEEE-754 decode formula into a `VectorDeltaRule` (`AllFalse`, `AllTrue`, `InRange`, `OutsideRange`), handling `NaN` targets explicitly. Vectors with `num_exceptions == 0` and `AllFalse`/`AllTrue` resolve in `O(1)` without unpacking any deltas.
@@ -168,7 +168,7 @@ Implemented directly in `src/encoding/alp.rs` (`AlpDecoder::eval_f32` / `eval_f6
    - Added `StartsWith`, `EndsWith`, `Contains`, `Like`, `EqIgnoreAsciiCase`, `NotEqIgnoreAsciiCase`, `InIgnoreAsciiCase` across `parkay`, `parkay-arrow`, and `parkay-datafusion`.
 2. **Increment 2 — Core state machines & public toggle *(done)*:**
    - Added `with_encoded_pushdown(bool)` across `parkay`, `parkay-arrow`, and `parkay-datafusion`.
-   - Implemented `PushdownCapabilities`, `ChunkFilter`, `PageFilterAction`, `EncodedAction`/`EncodedFilter`, `ActivePage::eval_encoded`, and Layer 2 RLE evaluation kernels (`BitRleDecoder::eval_bool`, `IntRleDecoder::eval_single_code`/`eval_bitset`).
+   - Implemented `PushdownCapabilities`, `ChunkFilter`, `PageFilterAction`, `EncodedFilter`, `ActivePage::eval_encoded`, and Layer 2 RLE evaluation kernels (`BitRleDecoder::eval_bool`, `IntRleDecoder::eval_single_code`/`eval_bitset`).
 3. **Increment 3 — Deep `ALP` pushdown vertical slice *(done)*:**
    - Implemented `AlpDecoder::eval_f32`/`eval_f64` with `O(1)` unselected-vector skip, `O(1)` vector pruning, vectorized 8-lane integer-space delta comparison, `O(1)` analytic delta inversion, exception patching, wrapping-FOR fallback, and full differential tests (`encoded_pushdown(true)` vs. `false`).
 4. **Increment 4 — Zero-copy `PLAIN` vertical slice *(done)*:**

@@ -66,7 +66,8 @@ pub struct ReadOptions {
 impl ReadOptions {
     /// The default options: page CRC-32 checksums are verified whenever a page header
     /// carries one, `BYTE_ARRAY` values are read as raw bytes with 32-bit offsets without
-    /// UTF-8 validation, and dictionary-encoded pages are materialized into values.
+    /// UTF-8 validation, dictionary-encoded pages are materialized into values, and
+    /// encoded predicate pushdown is enabled.
     #[must_use]
     pub const fn new() -> Self {
         Self {
