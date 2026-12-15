@@ -77,7 +77,7 @@ const _: () = assert!(WIDTH_SIXTEEN.bytes() == 16);
 const _: () = assert!(WIDTH_THIRTY_TWO.bytes() == 32);
 
 /// Scalar comparison operator for compressed-domain encoding pushdown (`ALP`,
-/// `DELTA_BINARY_PACKED`).
+/// `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ScalarCompareOp<T> {
     Eq(T),

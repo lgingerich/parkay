@@ -16,9 +16,6 @@ use super::chunk::CompareOrder;
 use super::layout::StoredForm;
 use super::layout::convert::{convert_decimal_at_128, convert_decimal_at_256, int96_nanoseconds};
 use super::layout::dictionary::DictionaryBuffer;
-use super::page::{DeltaValues, SplitValues};
-use crate::encoding::byte_stream_split::SplitCompareOp;
-use crate::encoding::delta_binary_packed::DeltaCompareOp;
 use crate::encoding::{
     ScalarCompareOp, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE, WIDTH_SIXTEEN,
     WIDTH_THIRTY_TWO, WIDTH_TWO,
@@ -776,6 +773,18 @@ fn extract_bytes_for_form(
             | Value::Int96(_),
         ) => None,
     }
+}
+
+/// Non-`In` numeric comparison operator extracted from [`PreparedPredicate`] for
+/// encoding-native pushdown (`ALP`, `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::column) enum NumericCompareOp {
+    Int32(ScalarCompareOp<i32>),
+    UInt32(ScalarCompareOp<u32>),
+    Int64(ScalarCompareOp<i64>),
+    UInt64(ScalarCompareOp<u64>),
+    Float(ScalarCompareOp<f32>),
+    Double(ScalarCompareOp<f64>),
 }
 
 /// Evaluates `pred` over an 8-element group of fixed-width `N`-byte values, packing the
@@ -1786,106 +1795,24 @@ impl<'a> PreparedPredicate<'a> {
         Ok(Self(kind))
     }
 
-    /// Extracts a non-`In` `f32` comparison operator when this predicate targets `FLOAT`.
+    /// Extracts a non-`In` numeric comparison operator for encoding-native pushdown
+    /// (`ALP`, `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`).
     #[inline]
-    pub(in crate::column) const fn as_float_compare_op(&self) -> Option<ScalarCompareOp<f32>> {
-        let PreparedKind::Fixed(FixedCompare::Float(op)) = self.0 else {
-            return None;
-        };
-        to_scalar_compare_op(op)
-    }
-
-    /// Extracts a non-`In` `f64` comparison operator when this predicate targets `DOUBLE`.
-    #[inline]
-    pub(in crate::column) const fn as_double_compare_op(&self) -> Option<ScalarCompareOp<f64>> {
-        let PreparedKind::Fixed(FixedCompare::Double(op)) = self.0 else {
-            return None;
-        };
-        to_scalar_compare_op(op)
-    }
-
-    /// Extracts a non-`In` integer comparison operator for a `DELTA_BINARY_PACKED` page
-    /// whose values decode as `values`. Narrowed `INT_8`/`INT_16` pages return `None`.
-    #[inline]
-    pub(in crate::column) const fn as_delta_compare_op(
-        &self,
-        values: DeltaValues,
-    ) -> Option<DeltaCompareOp> {
+    pub(in crate::column) fn as_numeric_compare_op(&self) -> Option<NumericCompareOp> {
         let PreparedKind::Fixed(compare) = self.0 else {
             return None;
         };
-        match (values, compare) {
-            (DeltaValues::Int32, FixedCompare::SignedInt32(op)) => match to_scalar_compare_op(op) {
-                Some(op) => Some(DeltaCompareOp::Int32(op)),
-                None => None,
-            },
-            (DeltaValues::Int32, FixedCompare::UnsignedInt32(op)) => {
-                match to_scalar_compare_op(op) {
-                    Some(op) => Some(DeltaCompareOp::UInt32(op)),
-                    None => None,
-                }
+        match compare {
+            FixedCompare::SignedInt32(op) => to_scalar_compare_op(op).map(NumericCompareOp::Int32),
+            FixedCompare::UnsignedInt32(op) => {
+                to_scalar_compare_op(op).map(NumericCompareOp::UInt32)
             }
-            (DeltaValues::Int64, FixedCompare::SignedInt64(op)) => match to_scalar_compare_op(op) {
-                Some(op) => Some(DeltaCompareOp::Int64(op)),
-                None => None,
-            },
-            (DeltaValues::Int64, FixedCompare::UnsignedInt64(op)) => {
-                match to_scalar_compare_op(op) {
-                    Some(op) => Some(DeltaCompareOp::UInt64(op)),
-                    None => None,
-                }
+            FixedCompare::SignedInt64(op) => to_scalar_compare_op(op).map(NumericCompareOp::Int64),
+            FixedCompare::UnsignedInt64(op) => {
+                to_scalar_compare_op(op).map(NumericCompareOp::UInt64)
             }
-            _ => None,
-        }
-    }
-
-    /// Extracts a non-`In` scalar comparison operator for a `BYTE_STREAM_SPLIT` page whose
-    /// values decode as `values`. Narrowed integers, decimals, and other widths return `None`.
-    #[inline]
-    pub(in crate::column) const fn as_split_compare_op(
-        &self,
-        values: SplitValues,
-    ) -> Option<SplitCompareOp> {
-        let PreparedKind::Fixed(compare) = self.0 else {
-            return None;
-        };
-        match (values, compare) {
-            (SplitValues::AsStored(WIDTH_FOUR), FixedCompare::Float(op)) => {
-                match to_scalar_compare_op(op) {
-                    Some(op) => Some(SplitCompareOp::Float(op)),
-                    None => None,
-                }
-            }
-            (SplitValues::AsStored(WIDTH_FOUR), FixedCompare::SignedInt32(op)) => {
-                match to_scalar_compare_op(op) {
-                    Some(op) => Some(SplitCompareOp::Int32(op)),
-                    None => None,
-                }
-            }
-            (SplitValues::AsStored(WIDTH_FOUR), FixedCompare::UnsignedInt32(op)) => {
-                match to_scalar_compare_op(op) {
-                    Some(op) => Some(SplitCompareOp::UInt32(op)),
-                    None => None,
-                }
-            }
-            (SplitValues::AsStored(WIDTH_EIGHT), FixedCompare::Double(op)) => {
-                match to_scalar_compare_op(op) {
-                    Some(op) => Some(SplitCompareOp::Double(op)),
-                    None => None,
-                }
-            }
-            (SplitValues::AsStored(WIDTH_EIGHT), FixedCompare::SignedInt64(op)) => {
-                match to_scalar_compare_op(op) {
-                    Some(op) => Some(SplitCompareOp::Int64(op)),
-                    None => None,
-                }
-            }
-            (SplitValues::AsStored(WIDTH_EIGHT), FixedCompare::UnsignedInt64(op)) => {
-                match to_scalar_compare_op(op) {
-                    Some(op) => Some(SplitCompareOp::UInt64(op)),
-                    None => None,
-                }
-            }
+            FixedCompare::Float(op) => to_scalar_compare_op(op).map(NumericCompareOp::Float),
+            FixedCompare::Double(op) => to_scalar_compare_op(op).map(NumericCompareOp::Double),
             _ => None,
         }
     }
