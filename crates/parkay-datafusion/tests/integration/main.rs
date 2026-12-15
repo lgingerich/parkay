@@ -9,7 +9,10 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures_util::TryStreamExt;
-use parkay_datafusion::{ParkayOptions, ParkayTable};
+use object_store::local::LocalFileSystem;
+use object_store::path::Path as ObjectPath;
+use parkay_arrow::{ArrowSchemaOptions, DictionaryPolicy};
+use parkay_datafusion::{ObjectStoreReader, ParkayOptions, ParkayTable};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use tempfile::TempDir;
@@ -93,10 +96,7 @@ mod tests {
         write_parquet_file(&file_path, &[input_batch], 2)?;
 
         let ctx = SessionContext::new();
-        let path_str = file_path
-            .to_str()
-            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
-        let table = ParkayTable::try_new(&ctx.state(), path_str).await?;
+        let table = ParkayTable::try_from_path(&ctx.state(), &file_path).await?;
         ctx.register_table("events", Arc::new(table))?;
 
         // Projection + RowFilter pushdown (`id >= 2 AND category = 'a'`) + BatchPredicate (`LIKE`).
@@ -171,12 +171,7 @@ mod tests {
         write_parquet_file(&file_b, &[batch_b], 2)?;
 
         let ctx = SessionContext::new();
-        let dir_path = dir
-            .path()
-            .to_str()
-            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
-        let dir_str = format!("{dir_path}/");
-        let table = ParkayTable::try_new(&ctx.state(), &dir_str).await?;
+        let table = ParkayTable::try_from_path(&ctx.state(), dir.path()).await?;
         ctx.register_table("multi", Arc::new(table))?;
 
         let batches = ctx
@@ -265,10 +260,7 @@ mod tests {
         expected.truncate(5);
 
         let ctx = SessionContext::new();
-        let path_str = file_path
-            .to_str()
-            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
-        let table = ParkayTable::try_new(&ctx.state(), path_str).await?;
+        let table = ParkayTable::try_from_path(&ctx.state(), &file_path).await?;
         ctx.register_table("t", Arc::new(table))?;
 
         let batches = ctx
@@ -319,15 +311,12 @@ mod tests {
         let input_batch = make_sample_batch(&ids, &ts, &cats, &texts)?;
         write_parquet_file(&file_path, &[input_batch], 64)?;
 
-        let path_str = file_path
-            .to_str()
-            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
-
         // 1. `with_preserve_dictionary(true)` produces Dictionary-typed string columns.
         let ctx_dict = SessionContext::new();
         let dict_options = ParkayOptions::new().with_preserve_dictionary(true);
         let dict_table =
-            ParkayTable::try_new_with_options(&ctx_dict.state(), path_str, dict_options).await?;
+            ParkayTable::try_from_path_with_options(&ctx_dict.state(), &file_path, dict_options)
+                .await?;
         ctx_dict.register_table("t_dict", Arc::new(dict_table))?;
 
         let dict_batches = ctx_dict
@@ -349,7 +338,8 @@ mod tests {
         let ctx_view = SessionContext::new();
         let view_options = ParkayOptions::new().with_force_view_types(true);
         let view_table =
-            ParkayTable::try_new_with_options(&ctx_view.state(), path_str, view_options).await?;
+            ParkayTable::try_from_path_with_options(&ctx_view.state(), &file_path, view_options)
+                .await?;
         ctx_view.register_table("t_view", Arc::new(view_table))?;
 
         let view_batches = ctx_view
@@ -399,10 +389,7 @@ mod tests {
         write_parquet_file(&file_path, std::slice::from_ref(&batch), 3)?;
 
         let ctx = SessionContext::new();
-        let path_str = file_path
-            .to_str()
-            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
-        let table = ParkayTable::try_new(&ctx.state(), path_str).await?;
+        let table = ParkayTable::try_from_path(&ctx.state(), &file_path).await?;
         ctx.register_table("parkay_floats", Arc::new(table))?;
         ctx.register_batch("native_floats", batch)?;
 
@@ -504,12 +491,7 @@ mod tests {
         write_parquet_file(&file_b, &[batch_b], 2)?;
 
         let ctx = SessionContext::new();
-        let dir_path = dir
-            .path()
-            .to_str()
-            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
-        let dir_str = format!("{dir_path}/");
-        let table = ParkayTable::try_new(&ctx.state(), &dir_str).await?;
+        let table = ParkayTable::try_from_path(&ctx.state(), dir.path()).await?;
         ctx.register_table("reordered", Arc::new(table))?;
 
         let collect_pairs = |batches: &[RecordBatch]| -> DFResult<Vec<(i64, i64)>> {
@@ -617,21 +599,17 @@ mod tests {
             .build();
         write_parquet_file_with_props(&file_path, &[batch], props)?;
 
-        let path_str = file_path
-            .to_str()
-            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
-
         let multi_config = SessionConfig::new()
             .with_target_partitions(4)
             .with_repartition_file_scans(true)
             .with_repartition_file_min_size(0);
         let ctx_multi = SessionContext::new_with_config(multi_config);
-        let table_multi = ParkayTable::try_new(&ctx_multi.state(), path_str).await?;
+        let table_multi = ParkayTable::try_from_path(&ctx_multi.state(), &file_path).await?;
         ctx_multi.register_table("t", Arc::new(table_multi))?;
 
         let single_config = SessionConfig::new().with_target_partitions(1);
         let ctx_single = SessionContext::new_with_config(single_config);
-        let table_single = ParkayTable::try_new(&ctx_single.state(), path_str).await?;
+        let table_single = ParkayTable::try_from_path(&ctx_single.state(), &file_path).await?;
         ctx_single.register_table("t", Arc::new(table_single))?;
 
         // Verify via execute_stream_partitioned that work is actually split across >= 2 partitions.
@@ -705,21 +683,17 @@ mod tests {
             .build();
         write_parquet_file_with_props(&file_path, &[batch], props)?;
 
-        let path_str = file_path
-            .to_str()
-            .ok_or_else(|| DataFusionError::Internal("non-utf8 path".to_owned()))?;
-
         let multi_config = SessionConfig::new()
             .with_target_partitions(4)
             .with_repartition_file_scans(true)
             .with_repartition_file_min_size(0);
         let ctx_multi = SessionContext::new_with_config(multi_config);
-        let table_multi = ParkayTable::try_new(&ctx_multi.state(), path_str).await?;
+        let table_multi = ParkayTable::try_from_path(&ctx_multi.state(), &file_path).await?;
         ctx_multi.register_table("t", Arc::new(table_multi))?;
 
         let single_config = SessionConfig::new().with_target_partitions(1);
         let ctx_single = SessionContext::new_with_config(single_config);
-        let table_single = ParkayTable::try_new(&ctx_single.state(), path_str).await?;
+        let table_single = ParkayTable::try_from_path(&ctx_single.state(), &file_path).await?;
         ctx_single.register_table("t", Arc::new(table_single))?;
 
         let queries = [
@@ -742,6 +716,76 @@ mod tests {
             .await?;
         let count = collect_i64_col(&count_batches, 0)?;
         assert_eq!(count, vec![i64::try_from(row_count).unwrap_or(0)]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn options_schema_batch_size_and_object_store_reader_accessors() -> DFResult<()> {
+        let schema_opts = ArrowSchemaOptions::new()
+            .with_force_view_types(true)
+            .with_dictionary_policy(DictionaryPolicy::Preserve)
+            .with_verify_checksums(false);
+        let opts = ParkayOptions::new()
+            .with_schema_options(schema_opts)
+            .with_batch_size(4096);
+        assert_eq!(opts.schema_options(), schema_opts);
+        assert!(opts.force_view_types());
+        assert!(opts.preserve_dictionary());
+        assert!(!opts.verify_checksums());
+        assert_eq!(opts.batch_size(), Some(4096));
+
+        let opts_cleared = opts.with_batch_size(None);
+        assert_eq!(opts_cleared.batch_size(), None);
+
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(LocalFileSystem::new());
+        let location = ObjectPath::from("example/part-0.parquet");
+        let reader = ObjectStoreReader::new(Arc::clone(&store), location.clone(), 128);
+        assert!(Arc::ptr_eq(reader.store(), &store));
+        assert_eq!(reader.location(), &location);
+        assert_eq!(reader.size(), 128);
+        assert_eq!(reader.len(), 128);
+        assert!(!reader.is_empty());
+
+        let empty_reader = ObjectStoreReader::new(Arc::clone(&store), location, 0);
+        assert_eq!(empty_reader.len(), 0);
+        assert!(empty_reader.is_empty());
+
+        // End-to-end: `with_schema_options` takes effect and `with_batch_size(0)` fails cleanly.
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("opts.parquet");
+        let batch = make_sample_batch(&[1, 2], &[10, 20], &["a", "b"], &[Some("x"), Some("y")])?;
+        write_parquet_file(&file_path, &[batch], 2)?;
+
+        let ctx = SessionContext::new();
+        let view_opts = ParkayOptions::new()
+            .with_schema_options(ArrowSchemaOptions::new().with_force_view_types(true))
+            .with_batch_size(1);
+        let table =
+            ParkayTable::try_from_path_with_options(&ctx.state(), &file_path, view_opts).await?;
+        ctx.register_table("opts_t", Arc::new(table))?;
+        let out_batches = ctx
+            .sql("SELECT category FROM opts_t")
+            .await?
+            .collect()
+            .await?;
+        assert_ne!(out_batches.len(), 0);
+        assert_eq!(
+            out_batches[0].schema().field(0).data_type(),
+            &DataType::Utf8View
+        );
+
+        let zero_ctx = SessionContext::new();
+        let zero_opts = ParkayOptions::new().with_batch_size(0);
+        let zero_table =
+            ParkayTable::try_from_path_with_options(&zero_ctx.state(), &file_path, zero_opts)
+                .await?;
+        zero_ctx.register_table("zero_t", Arc::new(zero_table))?;
+        let zero_result = zero_ctx.sql("SELECT id FROM zero_t").await?.collect().await;
+        assert!(
+            zero_result.is_err(),
+            "expected batch_size = 0 to fail when opening file"
+        );
 
         Ok(())
     }

@@ -30,12 +30,12 @@
     clippy::print_stdout
 )]
 
-pub(crate) mod filter;
-pub mod format;
-pub mod options;
-pub mod reader;
-pub mod source;
-pub mod table;
+mod filter;
+mod format;
+mod options;
+mod reader;
+mod source;
+mod table;
 
 pub use format::ParkayFormat;
 pub use options::ParkayOptions;

@@ -35,6 +35,12 @@ impl ObjectStoreReader {
         Self::new(store, meta.location.clone(), meta.size)
     }
 
+    /// The backing [`ObjectStore`].
+    #[must_use]
+    pub const fn store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
+    }
+
     /// The object path within the store.
     #[must_use]
     pub const fn location(&self) -> &ObjectPath {
@@ -45,6 +51,18 @@ impl ObjectStoreReader {
     #[must_use]
     pub const fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Total length of the object in bytes.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.size
+    }
+
+    /// Returns `true` if the object has zero bytes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.size == 0
     }
 }
 

@@ -6,15 +6,9 @@ use parkay_arrow::{ArrowSchemaOptions, CoalesceConfig, DictionaryPolicy};
 
 /// Configuration controlling schema resolution, filter pushdown, I/O coalescing,
 /// and safety bounds for `DataFusion` Parquet scans backed by Parkay.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "public options bag with independent boolean flags"
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParkayOptions {
-    preserve_dictionary: bool,
-    force_view_types: bool,
-    verify_checksums: bool,
+    schema_options: ArrowSchemaOptions,
     pushdown_filters: bool,
     prefetch_row_groups: bool,
     coalesce_config: CoalesceConfig,
@@ -24,20 +18,17 @@ pub struct ParkayOptions {
 
 impl ParkayOptions {
     /// Creates default options:
-    /// - `preserve_dictionary`: `false` (`DictionaryPolicy::FollowSchema`)
-    /// - `force_view_types`: `false`
-    /// - `verify_checksums`: `true`
+    /// - `schema_options`: [`ArrowSchemaOptions::new()`] (`DictionaryPolicy::FollowSchema`,
+    ///   `force_view_types = false`, `verify_checksums = true`)
     /// - `pushdown_filters`: `true`
     /// - `prefetch_row_groups`: `true`
-    /// - `coalesce_config`: [`CoalesceConfig::default()`]
+    /// - `coalesce_config`: [`CoalesceConfig::new()`]
     /// - `limits`: [`Limits::new()`]
     /// - `batch_size`: `None` (uses `DataFusion`'s configured batch size)
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            preserve_dictionary: false,
-            force_view_types: false,
-            verify_checksums: true,
+            schema_options: ArrowSchemaOptions::new(),
             pushdown_filters: true,
             prefetch_row_groups: true,
             coalesce_config: CoalesceConfig::new(),
@@ -46,45 +37,76 @@ impl ParkayOptions {
         }
     }
 
+    /// Replaces the full [`ArrowSchemaOptions`] controlling Parquet-to-Arrow schema
+    /// resolution and page checksum verification.
+    #[must_use]
+    pub const fn with_schema_options(mut self, schema_options: ArrowSchemaOptions) -> Self {
+        self.schema_options = schema_options;
+        self
+    }
+
+    /// Returns the configured [`ArrowSchemaOptions`].
+    #[must_use]
+    pub const fn schema_options(&self) -> ArrowSchemaOptions {
+        self.schema_options
+    }
+
     /// When `true`, preserves dictionary encoding as Arrow `DataType::Dictionary` for any
     /// column chunk whose footer proves all data pages are dictionary-encoded.
+    ///
+    /// Shorthand for updating [`ArrowSchemaOptions::with_dictionary_policy`] on
+    /// [`Self::schema_options`].
     #[must_use]
     pub const fn with_preserve_dictionary(mut self, preserve: bool) -> Self {
-        self.preserve_dictionary = preserve;
+        let policy = if preserve {
+            DictionaryPolicy::Preserve
+        } else {
+            DictionaryPolicy::FollowSchema
+        };
+        self.schema_options = self.schema_options.with_dictionary_policy(policy);
         self
     }
 
     /// Whether dictionary-encoded column chunks are preserved as `DataType::Dictionary`.
     #[must_use]
     pub const fn preserve_dictionary(&self) -> bool {
-        self.preserve_dictionary
+        matches!(
+            self.schema_options.dictionary_policy(),
+            DictionaryPolicy::Preserve
+        )
     }
 
     /// When `true`, maps string and binary columns to `Utf8View` / `BinaryView` even when
     /// embedded `"ARROW:schema"` metadata is present.
+    ///
+    /// Shorthand for updating [`ArrowSchemaOptions::with_force_view_types`] on
+    /// [`Self::schema_options`].
     #[must_use]
     pub const fn with_force_view_types(mut self, force: bool) -> Self {
-        self.force_view_types = force;
+        self.schema_options = self.schema_options.with_force_view_types(force);
         self
     }
 
     /// Whether string and binary columns are forced to `Utf8View` / `BinaryView`.
     #[must_use]
     pub const fn force_view_types(&self) -> bool {
-        self.force_view_types
+        self.schema_options.force_view_types()
     }
 
     /// Sets whether Parquet page CRC-32 checksums are verified when present.
+    ///
+    /// Shorthand for updating [`ArrowSchemaOptions::with_verify_checksums`] on
+    /// [`Self::schema_options`].
     #[must_use]
     pub const fn with_verify_checksums(mut self, verify: bool) -> Self {
-        self.verify_checksums = verify;
+        self.schema_options = self.schema_options.with_verify_checksums(verify);
         self
     }
 
     /// Whether Parquet page CRC-32 checksums are verified when present.
     #[must_use]
     pub const fn verify_checksums(&self) -> bool {
-        self.verify_checksums
+        self.schema_options.verify_checksums()
     }
 
     /// Sets whether `DataFusion` filters are pushed down into Parkay's pruning and
@@ -146,10 +168,12 @@ impl ParkayOptions {
 
     /// Overrides the maximum number of rows per emitted Arrow `RecordBatch`.
     ///
-    /// When `None`, the batch size configured by `DataFusion`'s execution context is used.
+    /// Accepts either a positive row count (`4096`) or `Option<usize>` (`None` to inherit
+    /// `DataFusion`'s configured batch size). Passing `Some(0)` or `0` causes file opening
+    /// to fail with an invalid batch-size error.
     #[must_use]
-    pub const fn with_batch_size(mut self, batch_size: Option<usize>) -> Self {
-        self.batch_size = batch_size;
+    pub fn with_batch_size(mut self, batch_size: impl Into<Option<usize>>) -> Self {
+        self.batch_size = batch_size.into();
         self
     }
 
@@ -157,20 +181,6 @@ impl ParkayOptions {
     #[must_use]
     pub const fn batch_size(&self) -> Option<usize> {
         self.batch_size
-    }
-
-    /// Builds the [`ArrowSchemaOptions`] derived from these options.
-    #[must_use]
-    pub const fn schema_options(&self) -> ArrowSchemaOptions {
-        let dictionary_policy = if self.preserve_dictionary {
-            DictionaryPolicy::Preserve
-        } else {
-            DictionaryPolicy::FollowSchema
-        };
-        ArrowSchemaOptions::new()
-            .with_force_view_types(self.force_view_types)
-            .with_verify_checksums(self.verify_checksums)
-            .with_dictionary_policy(dictionary_policy)
     }
 }
 
