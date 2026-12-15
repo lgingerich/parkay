@@ -269,22 +269,37 @@ impl DeltaByteArrayDecoder {
                 continue;
             }
 
+            // Grow `previous` once per 512-row block with 16 bytes of slack so short
+            // suffixes (`<= 16` bytes) copy in one 16-byte register load/store instead of
+            // calling libc `memmove` per row.
+            let needed = checked.value_size_max + 16;
+            if previous.len() < needed {
+                previous.resize(needed, 0);
+            }
+            let buf = previous.as_mut_slice();
             let base_bit = sel_bit_offset + done as usize;
             let mut local_pos = 0_usize;
             for (idx, pair) in pairs.iter().enumerate() {
                 let prefix_size = pair.prefix.cast_unsigned() as usize;
                 let suffix_size = pair.suffix.cast_unsigned() as usize;
+                let value_len = prefix_size + suffix_size;
                 let suffix_end = local_pos + suffix_size;
-                previous.truncate(prefix_size);
-                previous.extend_from_slice(&block_suffixes[local_pos..suffix_end]);
+                if suffix_size <= 16 && local_pos + 16 <= block_suffixes.len() {
+                    buf[prefix_size..prefix_size + 16]
+                        .copy_from_slice(&block_suffixes[local_pos..local_pos + 16]);
+                } else {
+                    buf[prefix_size..value_len]
+                        .copy_from_slice(&block_suffixes[local_pos..suffix_end]);
+                }
                 local_pos = suffix_end;
                 let bit = base_bit + idx;
                 let byte_idx = bit >> 3;
                 let mask = 1_u8 << (bit & 7);
-                if sel_bytes[byte_idx] & mask != 0 && !matches(previous.as_slice()) {
+                if sel_bytes[byte_idx] & mask != 0 && !matches(&buf[..value_len]) {
                     sel_bytes[byte_idx] &= !mask;
                 }
             }
+            previous.truncate(checked.last_size);
             suffix_position = block_end;
             done += block_count_u32;
         }
@@ -437,6 +452,8 @@ pub(crate) fn prefix_too_long(prefix_size: usize, previous_size: usize) -> Delta
 struct SkippedLengths {
     /// Bytes of the block's last value.
     last_size: usize,
+    /// Maximum byte length of any value in the block.
+    value_size_max: usize,
     /// Bytes of the block's suffixes.
     suffix_size: u64,
 }
@@ -459,15 +476,18 @@ fn check_skipped_lengths(
         if let Some(suffix_size) = fixed::fixed_suffix_size(pairs, width) {
             return Ok(SkippedLengths {
                 last_size: width,
+                value_size_max: width,
                 suffix_size,
             });
         }
     }
     let mut size = previous_size;
+    let mut max_size = previous_size;
     let mut suffix_size = 0_u64;
     for pair in pairs.iter() {
         let (prefix_size, value_suffix_size) = check_pair(pair, size)?;
         size = prefix_size + value_suffix_size;
+        max_size = max_size.max(size);
         if let Some(expected) = fixed_width {
             check_fixed_size(size, expected)?;
         }
@@ -475,6 +495,7 @@ fn check_skipped_lengths(
     }
     Ok(SkippedLengths {
         last_size: size,
+        value_size_max: max_size,
         suffix_size,
     })
 }
