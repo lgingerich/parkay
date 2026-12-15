@@ -18,7 +18,7 @@ pub(in crate::column) use delta::{
 pub(super) use plain::PlainCursor;
 pub(in crate::column) use split::SplitValues;
 
-use super::filter::EncodedFilter;
+use super::filter::{EncodedFilter, FilterContext};
 use super::header::PageEncoding;
 use crate::column::chunk::ChunkPlan;
 use crate::column::layout::dictionary::{
@@ -68,6 +68,15 @@ pub(super) enum ValuesState {
     Alp(AlpCursor),
     /// `RLE` `BOOLEAN` values: the stream's decoder.
     RleBoolean(RleBooleanCursor),
+}
+
+/// Page-invariant value-section metadata passed alongside [`ValuesState`] during
+/// encoded predicate evaluation.
+#[derive(Clone, Copy)]
+pub(super) struct ValuesPage<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) stored_form: StoredForm,
+    pub(super) entry_count: u32,
 }
 
 /// The reader's buffers a data page's values are decoded with, beside the page's own
@@ -225,24 +234,22 @@ impl ValuesState {
         }
     }
 
-    /// Evaluates `filter` directly on `values` over `selection.row_count()` dense
+    /// Evaluates `context.filter` directly on `page` over `selection.row_count()` dense
     /// (non-null) values, combining the result into `selection` with bitwise AND.
     #[inline]
     pub(super) fn eval_predicate(
         &mut self,
-        values: &[u8],
-        stored_form: StoredForm,
-        page_entry_count: u32,
+        page: ValuesPage<'_>,
         buffers: &mut ValuesBuffers<'_>,
-        filter: EncodedFilter<'_>,
+        context: FilterContext<'_>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
-        match (self, filter) {
+        match (self, context.filter) {
             (Self::Dictionary { rle, .. }, EncodedFilter::DictionarySingleCode { code }) => {
                 let count = selection.row_count();
                 let buf = IndexBuf::get_or_init(buffers.index_buf);
                 rle.eval_single_code(
-                    dictionary_indices(values),
+                    dictionary_indices(page.bytes),
                     buf,
                     count,
                     buffers.dictionary.entry_count(),
@@ -251,42 +258,47 @@ impl ValuesState {
                 )?;
                 Ok(())
             }
-            (Self::Dictionary { rle, .. }, EncodedFilter::DictionaryBitset(match_bits)) => {
+            (Self::Dictionary { rle, .. }, EncodedFilter::DictionaryBitset) => {
                 let count = selection.row_count();
                 let buf = IndexBuf::get_or_init(buffers.index_buf);
                 rle.eval_bitset(
-                    dictionary_indices(values),
+                    dictionary_indices(page.bytes),
                     buf,
                     count,
                     buffers.dictionary.entry_count(),
-                    match_bits,
+                    context.dict_match_bits,
                     selection.bits_mut(),
                 )?;
                 Ok(())
             }
             (Self::RleBoolean(rle), EncodedFilter::RleBoolean(target)) => {
-                rle.eval_predicate(values, target, selection)
+                rle.eval_predicate(page.bytes, target, selection)
             }
             (Self::Alp(alp), EncodedFilter::AlpFloat(op)) => {
-                alp.eval_f32(values, op, buffers.alp_unsorted_scratch, selection)
+                alp.eval_f32(page.bytes, op, buffers.alp_unsorted_scratch, selection)
             }
             (Self::Alp(alp), EncodedFilter::AlpDouble(op)) => {
-                alp.eval_f64(values, op, buffers.alp_unsorted_scratch, selection)
+                alp.eval_f64(page.bytes, op, buffers.alp_unsorted_scratch, selection)
             }
-            (
-                Self::Plain(plain),
-                EncodedFilter::Plain {
-                    predicate,
-                    in_scratch,
-                },
-            ) => plain.eval_predicate(
-                values,
-                stored_form,
-                page_entry_count,
-                predicate,
-                in_scratch,
+            (Self::Plain(plain), EncodedFilter::PlainFixed(value_width)) => plain.eval_fixed(
+                page.bytes,
+                value_width,
+                page.entry_count,
+                context.predicate,
+                context.in_scratch,
                 selection,
             ),
+            (Self::Plain(plain), EncodedFilter::PlainBits(target)) => {
+                plain.eval_bits(page.bytes, page.entry_count, target, selection)
+            }
+            (Self::Plain(plain), EncodedFilter::PlainByteArray(bytes_pred)) => plain
+                .eval_byte_arrays(
+                    page.bytes,
+                    page.entry_count,
+                    bytes_pred,
+                    context.in_scratch,
+                    selection,
+                ),
             _ => {
                 debug_assert!(
                     false,

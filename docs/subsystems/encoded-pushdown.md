@@ -1,6 +1,6 @@
 # Encoded pushdown subsystem (`src/encoding/`, `src/column/`, `src/pruning/`)
 
-> **Status: Increments 1–3 complete (`Predicate` string patterns, core two-level state machines + global toggle, and deep `ALP` vertical slice) (2026-12-15).** Defines the architecture, static capability model, explicit two-level state machines, public API toggle, and deep-first rollout plan for Parkay's encoded pushdown layer.
+> **Status: Increments 1–4 complete (`Predicate` string patterns, core two-level state machines + global toggle, deep `ALP` vertical slice, and zero-copy `PLAIN` vertical slice) (2026-12-15).** Defines the architecture, static capability model, explicit two-level state machines, public API toggle, and deep-first rollout plan for Parkay's encoded pushdown layer.
 
 For repo-wide layer rules and invariants, see [`ARCHITECTURE.md`](../../ARCHITECTURE.md). For column-read framing, levels, and the canonical materialized filter path, see [`columns.md`](columns.md). For metadata/page-index pruning and statistics trust rules, see [`pruning.md`](pruning.md).
 
@@ -14,7 +14,7 @@ Every design decision enforces four invariants:
 
 1. **Capabilities are static per encoding, resolved once per chunk and once per page.** Each encoding declares an exact `const` `PushdownCapabilities` bitmask (`PageEncoding::pushdown_capabilities`). At chunk start (`ChunkPlan`, `ReadOptions`, `PreparedPredicate`) and once per data page (`parse_page_header` → `PageEncoding`), a single pure state transition resolves the typed action for that page. There is no ad-hoc capability probing or complex fallback branching inside hot loops.
 2. **Strict 4-layer DAG preserved.**
-   - **Layer 2 (`src/encoding/`):** Owns all wire-format decoding, skipping, and compressed-domain predicate evaluation over Layer 1 `primitives::BitsMut` selection masks (`FloatCompareOp`, `AlpDecoder::eval_f32`/`eval_f64`, `BitRleDecoder::eval_bool`, `IntRleDecoder::eval_single_code`/`eval_bitset`). Zero imports from `pruning/` or `column/`.
+   - **Layer 2 (`src/encoding/`):** Owns all wire-format decoding, skipping, and compressed-domain predicate evaluation over Layer 1 `primitives::BitsMut` selection masks (`FloatCompareOp`, `AlpDecoder::eval_f32`/`eval_f64`, `BitRleDecoder::eval_bool`, `IntRleDecoder::eval_single_code`/`eval_bitset`, `eval_plain_bits`, `eval_plain_byte_arrays`). Zero imports from `pruning/` or `column/`.
    - **Layer 3 (`src/column/`):** Owns `PreparedPredicate`, `PushdownCapabilities`, `ChunkFilter` → `PageFilterAction` state machines, page-body resolution, definition-level nullness/compaction/scattering (`primitives::compact_bits` / `spread_bits`), and thin per-encoding page cursors (`column/page/values/`).
 3. **One canonical materialized fallback and differential oracle.** Any `(encoding, predicate)` combination not covered by an encoding's static capability mask—and every value predicate when encoded pushdown is disabled—routes cleanly to the canonical 256-row `Materialized` path. Every encoded pushdown path is differentially tested against `Materialized`.
 4. **Zero steady-state allocations, Tiger Style naming, and `#![deny(unsafe_code)]`.** Reusable scratch (dictionary match bitset, index buffer, `InScratch`, `alp_unsorted_scratch`) lives in `ReaderStorage`.
@@ -33,7 +33,7 @@ Encoded pushdown is controlled by a single, global boolean toggle (not per-encod
 
 **Semantics when `encoded_pushdown == false`:**
 - `ChunkFilter` for any value predicate resolves directly to `ChunkFilter::Values(ValuesFilter::Materialized)`.
-- Value predicates bypass dictionary bitset evaluation, ALP vector pruning/delta comparison, and RLE run evaluation, routing directly to `PageFilterAction::Materialized`.
+- Value predicates bypass dictionary bitset evaluation, ALP vector pruning/delta comparison, RLE run evaluation, and zero-copy PLAIN evaluation, routing directly to `PageFilterAction::Materialized`.
 - `LevelsOnly` predicates (`AlwaysFalse`, `AlwaysTrue`, `IsNull`, `IsNotNull`) and all-zero incoming selection page skips remain active (they operate on definition levels and selection bitmasks, not value encodings).
 - This gives callers a clean escape hatch and provides an exact A/B benchmark and differential-oracle toggle (`encoded_pushdown(true)` vs. `encoded_pushdown(false)` must always produce bit-identical `RowSelection` results and decoded batches).
 
@@ -65,11 +65,12 @@ Every data-page encoding declares its active pushdown capabilities as a `const` 
 | `PageEncoding` | Capabilities | Layer 2 Kernel |
 |---|---|---|
 | `Dictionary(_)` | `DIRECT_COMPARE \| DIRECT_IN \| STRING_PATTERN \| IGNORE_ASCII_CASE` | `IntRleDecoder::eval_single_code` / `eval_bitset` (`src/encoding/rle/int.rs`) |
+| `Plain` | `DIRECT_COMPARE \| DIRECT_IN \| STRING_PATTERN \| IGNORE_ASCII_CASE` | `eval_plain_bits` / `eval_plain_byte_arrays` (`src/encoding/plain.rs`) + zero-copy `eval_staged_block` for fixed-width |
 | `RleBoolean` | `DIRECT_COMPARE` | `BitRleDecoder::eval_bool` (`src/encoding/rle/bit.rs`) |
 | `Alp(Float \| Double)` | `DIRECT_COMPARE` | `AlpDecoder::eval_f32` / `eval_f64` (`src/encoding/alp.rs`) |
-| `Plain`, `ByteStreamSplit(_)`, `DeltaBinaryPacked(_)`, `DeltaLengthByteArray(_)`, `DeltaByteArray(_)` | `NONE` | Routes to `Materialized` |
+| `ByteStreamSplit(_)`, `DeltaBinaryPacked(_)`, `DeltaLengthByteArray(_)`, `DeltaByteArray(_)` | `NONE` | Routes to `Materialized` |
 
-Note: Dictionary-encoded converted columns (`INT96`, `Decimal128`/`256`) still use dictionary pushdown because `DictionaryBuffer` stores already-converted dictionary entries; non-dictionary converted pages fall back via `pushdown_capabilities()`.
+Note: Dictionary-encoded converted columns (`INT96`, `Decimal128`/`256`) still use dictionary pushdown because `DictionaryBuffer` stores already-converted dictionary entries. For `PLAIN`, converted columns (`ValuesDecode::Converted(_)`) and UTF-8-validated `BYTE_ARRAY` columns (`validate_utf8: true`) route to `PageFilterAction::Materialized` in `resolve_page_filter_action`.
 
 ---
 
@@ -111,21 +112,24 @@ enum ValuesFilter {
 ### Level 2: `PageFilterAction` (resolved once per data page from `PageEncoding`)
 
 ```rust
-enum EncodedAction {
+enum EncodedFilter<'a> {
     DictionarySingleCode { code: u32 },
     DictionaryBitset,
     RleBoolean(bool),
     AlpFloat(FloatCompareOp<f32>),
     AlpDouble(FloatCompareOp<f64>),
+    PlainFixed(ValueWidth),
+    PlainBits(bool),
+    PlainByteArray(BytesPredicate<'a>),
 }
 
-enum PageFilterAction {
+enum PageFilterAction<'a> {
     /// Never fetch, checksum, or decompress the page body.
     Skip { clear_selection: bool },
     /// Evaluate definition levels only (uses V2 raw-level fast path when unprepared and consumed whole).
     LevelsOnly { is_null: bool },
     /// Evaluate directly on `ValuesState` via `ActivePage::eval_encoded`.
-    EncodedPushdown(EncodedAction),
+    EncodedPushdown(EncodedFilter<'a>),
     /// Decode 256-row blocks into Arrow layout, then evaluate `PreparedPredicate`.
     Materialized,
 }
@@ -160,7 +164,8 @@ Implemented directly in `src/encoding/alp.rs` (`AlpDecoder::eval_f32` / `eval_f6
    - Added `with_encoded_pushdown(bool)` across `parkay`, `parkay-arrow`, and `parkay-datafusion`.
    - Implemented `PushdownCapabilities`, `ChunkFilter`, `PageFilterAction`, `EncodedAction`/`EncodedFilter`, `ActivePage::eval_encoded`, and Layer 2 RLE evaluation kernels (`BitRleDecoder::eval_bool`, `IntRleDecoder::eval_single_code`/`eval_bitset`).
 3. **Increment 3 — Deep `ALP` pushdown vertical slice *(done)*:**
-   - Implemented `AlpDecoder::eval_f32`/`eval_f64` with `O(1)` unselected-vector skip, `O(1)` vector pruning, integer-space delta comparison, exception patching, wrapping-FOR fallback, and full differential tests (`encoded_pushdown(true)` vs. `false`).
-   - Next: paired `cargo xtask bench --against` measurements on `ALP` workloads.
-4. **Increment 4+ — Additional encodings (one deep slice at a time, gated on benchmark evidence):**
-   - `PLAIN` (`Fixed`, `Boolean`, `ByteArray`), `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, `DELTA_BYTE_ARRAY`, and future custom encodings (e.g., `FRSE`).
+   - Implemented `AlpDecoder::eval_f32`/`eval_f64` with `O(1)` unselected-vector skip, `O(1)` vector pruning, vectorized 8-lane integer-space delta comparison, `O(1)` analytic delta inversion, exception patching, wrapping-FOR fallback, and full differential tests (`encoded_pushdown(true)` vs. `false`).
+4. **Increment 4 — Zero-copy `PLAIN` vertical slice *(done)*:**
+   - Implemented `eval_plain_bits` and `eval_plain_byte_arrays` in Layer 2 (`src/encoding/plain.rs`) plus zero-copy fixed-width `eval_fixed` in `src/column/page/values/plain.rs`, unified `EncodedFilter` + `ValuesPage` + `FilterContext`, and differential tests across `INT32`, `BOOLEAN`, and `BYTE_ARRAY`.
+5. **Increment 5+ — Additional encodings (one deep slice at a time, gated on benchmark evidence):**
+   - `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`, `DELTA_BYTE_ARRAY`, and future custom encodings (e.g., `FRSE`).

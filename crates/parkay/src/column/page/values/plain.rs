@@ -8,15 +8,15 @@ use crate::column::layout::convert::decode_plain_converted_slots;
 use crate::column::layout::{
     DenseByteArrays, PageEntries, SlotValidity, Step, StoredForm, ValuesDecode, ValuesTarget,
     advance_plain_bits, advance_plain_fixed_values, check_values_read, truncated_byte_arrays,
+    values_size_error,
 };
-use crate::column::predicate::{FilterKind, InScratch, PreparedPredicate};
+use crate::column::predicate::{BytesPredicate, InScratch, PreparedPredicate};
 use crate::column::selection::RowSelectionMut;
-use crate::encoding::plain::{next_plain_value, skip_plain_byte_arrays};
+use crate::encoding::plain::{eval_plain_bits, eval_plain_byte_arrays, skip_plain_byte_arrays};
 use crate::encoding::{ByteArrayTruncated, ValueWidth};
 use crate::errors::PageReadError;
 use crate::primitives::{
-    BITS_AT_WINDOW, Bits, BitsMut, and_bits_in_place, bits_at, copy_bits, spread_bits,
-    spread_values, spread_values_width,
+    Bits, BitsMut, copy_bits, spread_bits, spread_values, spread_values_width,
 };
 
 /// Where a PLAIN page's reads are in its values section.
@@ -158,57 +158,18 @@ impl PlainCursor {
         )
     }
 
-    /// Evaluates `predicate` directly on raw PLAIN bytes in `values` over
-    /// `selection.row_count()` dense (non-null) values without copying into staging
-    /// buffers, combining the result into `selection` with bitwise AND.
-    pub(super) fn eval_predicate(
-        &mut self,
-        values: &[u8],
-        stored_form: StoredForm,
-        page_entry_count: u32,
-        predicate: &PreparedPredicate<'_>,
-        in_scratch: &InScratch,
-        selection: &mut RowSelectionMut<'_>,
-    ) -> Result<(), PageReadError> {
-        match stored_form {
-            StoredForm::Fixed(value_width) => self.eval_plain_fixed(
-                values,
-                stored_form,
-                value_width,
-                page_entry_count,
-                predicate,
-                in_scratch,
-                selection,
-            ),
-            StoredForm::Bits => {
-                self.eval_plain_bits(values, page_entry_count, predicate, selection)
-            }
-            StoredForm::ByteArray => self.eval_plain_byte_arrays(
-                values,
-                page_entry_count,
-                predicate,
-                in_scratch,
-                selection,
-            ),
-        }
-    }
-
     /// Evaluates a fixed-width PLAIN slice directly in 256-row blocks without copying into
     /// staging buffers, skipping unselected blocks in `O(1)`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "zero-copy PLAIN fixed-width evaluator forwarding page cursor context"
-    )]
-    fn eval_plain_fixed(
+    pub(super) fn eval_fixed(
         &mut self,
         values: &[u8],
-        stored_form: StoredForm,
         value_width: ValueWidth,
         page_entry_count: u32,
         predicate: &PreparedPredicate<'_>,
         in_scratch: &InScratch,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
+        let stored_form = StoredForm::Fixed(value_width);
         let row_count = selection.row_count();
         let mut done = 0_u32;
         while done < row_count {
@@ -237,113 +198,42 @@ impl PlainCursor {
         Ok(())
     }
 
-    /// Evaluates a PLAIN `BOOLEAN` bit stream directly against `selection` without staging.
-    fn eval_plain_bits(
+    /// Evaluates a PLAIN `BOOLEAN` bit stream directly against `selection` via Layer 2
+    /// [`eval_plain_bits`].
+    pub(super) fn eval_bits(
         &mut self,
         values: &[u8],
         page_entry_count: u32,
-        predicate: &PreparedPredicate<'_>,
+        target: bool,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
-        let FilterKind::Boolean(target) = predicate.kind() else {
-            debug_assert!(false, "PLAIN bit pushdown requires boolean predicate");
-            return Ok(());
-        };
-        let row_count = selection.row_count();
-        let start_bit = advance_plain_bits(&mut self.cursor, values, row_count, page_entry_count)?;
-        if target {
-            and_bits_in_place(
-                selection.bits_mut(),
-                Bits {
-                    bytes: values,
-                    bit_offset: start_bit,
-                },
-                row_count,
-            );
-        } else {
-            let BitsMut {
-                bytes: sel_bytes,
-                bit_offset: sel_bit_offset,
-            } = selection.bits_mut();
-            let mut done = 0_u32;
-            while done < row_count {
-                let take = (row_count - done).min(BITS_AT_WINDOW as u32);
-                let inverted = !bits_at(values, start_bit + done as usize);
-                and_bits_in_place(
-                    BitsMut {
-                        bytes: sel_bytes,
-                        bit_offset: sel_bit_offset + done as usize,
-                    },
-                    Bits {
-                        bytes: &inverted.to_le_bytes(),
-                        bit_offset: 0,
-                    },
-                    take,
-                );
-                done += take;
-            }
-        }
-        Ok(())
+        let count = selection.row_count();
+        eval_plain_bits(
+            &mut self.cursor,
+            values,
+            target,
+            selection.bits_mut(),
+            count,
+        )
+        .map_err(|expected| values_size_error(page_entry_count, expected, values))
     }
 
-    /// Evaluates a PLAIN `BYTE_ARRAY` stream directly on borrowed slices without copying
-    /// bytes or building offsets, skipping predicate evaluation on unselected rows.
-    fn eval_plain_byte_arrays(
+    /// Evaluates a PLAIN `BYTE_ARRAY` stream directly on borrowed slices via Layer 2
+    /// [`eval_plain_byte_arrays`].
+    pub(super) fn eval_byte_arrays(
         &mut self,
         values: &[u8],
         page_entry_count: u32,
-        predicate: &PreparedPredicate<'_>,
+        predicate: BytesPredicate<'_>,
         in_scratch: &InScratch,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
-        let row_count = selection.row_count();
+        let count = selection.row_count();
         let values_size = u32::try_from(values.len()).unwrap_or(u32::MAX);
-        let mut pos = self.cursor as usize;
-        let BitsMut {
-            bytes: sel_bytes,
-            bit_offset: sel_bit_offset,
-        } = selection.bits_mut();
-        let mut done = 0_u32;
-        while done < row_count {
-            let take = (row_count - done).min(BITS_AT_WINDOW as u32);
-            let window_mask = (1_u64 << take) - 1;
-            let sel_word = bits_at(sel_bytes, sel_bit_offset + done as usize) & window_mask;
-            if sel_word == 0 {
-                let skipped =
-                    skip_plain_byte_arrays(&values[pos..], take).map_err(|ByteArrayTruncated| {
-                        truncated_byte_arrays(page_entry_count, values_size)
-                    })?;
-                pos += skipped;
-            } else {
-                let mut out_word = 0_u64;
-                for bit in 0..take {
-                    let (_, data_start, data_end) =
-                        next_plain_value(values, pos).map_err(|ByteArrayTruncated| {
-                            truncated_byte_arrays(page_entry_count, values_size)
-                        })?;
-                    pos = data_end;
-                    if (sel_word >> bit) & 1 != 0
-                        && predicate.eval_byte_slice(&values[data_start..data_end], in_scratch)
-                    {
-                        out_word |= 1_u64 << bit;
-                    }
-                }
-                and_bits_in_place(
-                    BitsMut {
-                        bytes: sel_bytes,
-                        bit_offset: sel_bit_offset + done as usize,
-                    },
-                    Bits {
-                        bytes: &out_word.to_le_bytes(),
-                        bit_offset: 0,
-                    },
-                    take,
-                );
-            }
-            done += take;
-        }
-        self.cursor = u32::try_from(pos).unwrap_or(values_size);
-        Ok(())
+        eval_plain_byte_arrays(&mut self.cursor, values, selection.bits_mut(), count, |s| {
+            predicate.eval(s, in_scratch)
+        })
+        .map_err(|ByteArrayTruncated| truncated_byte_arrays(page_entry_count, values_size))
     }
 }
 

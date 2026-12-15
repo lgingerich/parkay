@@ -189,6 +189,19 @@ const fn to_float_compare_op<T: Copy>(op: CompareOp<T>) -> Option<FloatCompareOp
     }
 }
 
+/// Typed byte-slice predicate extracted from a [`PreparedPredicate`] for zero-copy
+/// `BYTE_ARRAY` pushdown (`PLAIN`, and future `DELTA_*` byte-array encodings).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::column) struct BytesPredicate<'a>(BytesCompare<'a>);
+
+impl BytesPredicate<'_> {
+    /// Evaluates this byte-slice predicate against `value`.
+    #[inline]
+    pub(in crate::column) fn eval(self, value: &[u8], in_scratch: &InScratch) -> bool {
+        eval_bytes_op(self.0, value, &in_scratch.byte_indices)
+    }
+}
+
 /// Byte-slice comparison operator over already-validated literals.
 #[derive(Debug, Clone, Copy)]
 enum BytesCompare<'a> {
@@ -1952,18 +1965,13 @@ impl<'a> PreparedPredicate<'a> {
         }
     }
 
-    /// Evaluates a byte-array predicate against a single borrowed byte slice without
-    /// staging or copying.
+    /// Extracts a typed [`BytesPredicate`] when this predicate targets `BYTE_ARRAY` /
+    /// `FIXED_LEN_BYTE_ARRAY` byte values.
     #[inline]
-    pub(in crate::column) fn eval_byte_slice(&self, value: &[u8], in_scratch: &InScratch) -> bool {
+    pub(in crate::column) const fn as_bytes_predicate(&self) -> Option<BytesPredicate<'a>> {
         match self.0 {
-            PreparedKind::Bytes(op) => eval_bytes_op(op, value, &in_scratch.byte_indices),
-            PreparedKind::IsNotNull => true,
-            PreparedKind::AlwaysFalse | PreparedKind::IsNull => false,
-            PreparedKind::Boolean(_) | PreparedKind::Fixed(_) => {
-                debug_assert!(false, "eval_byte_slice called on non-bytes predicate");
-                false
-            }
+            PreparedKind::Bytes(op) => Some(BytesPredicate(op)),
+            _ => None,
         }
     }
 

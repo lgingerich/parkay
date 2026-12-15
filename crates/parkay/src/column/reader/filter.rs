@@ -10,12 +10,11 @@ use crate::column::chunk::ChunkPlan;
 use crate::column::layout::ValuesDecode;
 use crate::column::options::ReadOptions;
 use crate::column::output::{ChunkBytes, FilterProgress, Stopped};
-use crate::column::page::{ActivePage, EncodedFilter, PageEncoding};
+use crate::column::page::{ActivePage, EncodedFilter, FilterContext, PageEncoding};
 use crate::column::predicate::{
     DictionaryMatchSummary, FilterKind, PreparedPredicate, PushdownCapabilities,
 };
 use crate::column::selection::RowSelectionMut;
-use crate::encoding::FloatCompareOp;
 use crate::encoding::alp::AlpValueType;
 use crate::errors::{ColumnUnsupported as Unsupported, ReadError};
 use crate::page::Codecs;
@@ -59,33 +58,15 @@ enum ValuesFilter {
     },
 }
 
-/// Resolved encoded-pushdown mode for one page, carrying typed predicate payloads
-/// without borrowing `ctx.storage`.
-#[derive(Debug, Clone, Copy)]
-enum EncodedAction {
-    /// Dictionary-encoded page matching one dictionary code.
-    DictionarySingleCode { code: u32 },
-    /// Dictionary-encoded page matching `storage.dict_match_bits`.
-    DictionaryBitset,
-    /// `RLE` `BOOLEAN` page matching `value == target`.
-    RleBoolean(bool),
-    /// `ALP` `FLOAT` page evaluated against `op`.
-    AlpFloat(FloatCompareOp<f32>),
-    /// `ALP` `DOUBLE` page evaluated against `op`.
-    AlpDouble(FloatCompareOp<f64>),
-    /// Unconverted `PLAIN` page evaluated directly on raw page bytes.
-    Plain,
-}
-
 /// Per-page filter action, resolved once when a data page begins.
 #[derive(Debug, Clone, Copy)]
-enum PageFilterAction {
+enum PageFilterAction<'a> {
     /// Skip the page without fetching, checksumming, or decompressing its body.
     Skip { clear_selection: bool },
     /// Evaluate definition levels only (V2 raw-level fast path when unprepared).
     LevelsOnly { is_null: bool },
     /// Evaluate directly on the page's values cursor via encoded pushdown.
-    EncodedPushdown(EncodedAction),
+    EncodedPushdown(EncodedFilter<'a>),
     /// Decode 256-row blocks into Arrow layout, then evaluate [`PreparedPredicate`].
     Materialized,
 }
@@ -127,7 +108,8 @@ impl ColumnReader {
     /// `IsNull` / `IsNotNull` predicates evaluate from definition levels without decoding
     /// values; when [`ReadOptions::encoded_pushdown`] is enabled (the default), encodings
     /// whose static capabilities cover `predicate` evaluate directly on encoded data
-    /// (dictionary bitsets/single-code checks, `RLE` `BOOLEAN` runs, and `ALP` vectors).
+    /// (dictionary bitsets/single-code checks, `RLE` `BOOLEAN` runs, `ALP` vectors, and
+    /// zero-copy `PLAIN` values).
     ///
     /// If `bytes` does not hold the next page header or body, this returns
     /// [`FilterProgress::stopped`] as `Some(Stopped::MissingBytes { .. })`. Resume with
@@ -316,31 +298,22 @@ impl ActiveChunk {
                 let done = if stop.is_none() { page_rows } else { 0 };
                 Ok((done, stop))
             }
-            PageFilterAction::EncodedPushdown(encoded) => {
-                let filter = match encoded {
-                    EncodedAction::DictionarySingleCode { code } => {
-                        EncodedFilter::DictionarySingleCode { code }
-                    }
-                    EncodedAction::DictionaryBitset => {
-                        EncodedFilter::DictionaryBitset(&ctx.storage.dict_match_bits)
-                    }
-                    EncodedAction::RleBoolean(target) => EncodedFilter::RleBoolean(target),
-                    EncodedAction::AlpFloat(op) => EncodedFilter::AlpFloat(op),
-                    EncodedAction::AlpDouble(op) => EncodedFilter::AlpDouble(op),
-                    EncodedAction::Plain => EncodedFilter::Plain {
-                        predicate: prepared,
-                        in_scratch: &ctx.storage.in_scratch,
-                    },
-                };
+            PageFilterAction::EncodedPushdown(filter) => {
                 let Some(page) = &mut self.page else {
                     return Ok((0, None));
+                };
+                let context = FilterContext {
+                    filter,
+                    dict_match_bits: &ctx.storage.dict_match_bits,
+                    predicate: prepared,
+                    in_scratch: &ctx.storage.in_scratch,
                 };
                 let mut buffers = ctx.storage.page.buffers(ctx.codecs);
                 let stop = page.eval_encoded(
                     ctx.bytes,
                     plan,
                     &mut buffers,
-                    filter,
+                    context,
                     selection,
                     &mut ctx.storage.compact_scratch.validity,
                 )?;
@@ -356,15 +329,15 @@ impl ActiveChunk {
 
     /// Resolves the [`PageFilterAction`] for the current page, lazily loading and
     /// evaluating the chunk dictionary once if needed for a dictionary-encoded page.
-    fn resolve_page_filter_action(
+    fn resolve_page_filter_action<'a>(
         &mut self,
         ctx: &mut DecodeContext<'_>,
         plan: ChunkPlan,
-        prepared: &PreparedPredicate<'_>,
+        prepared: &PreparedPredicate<'a>,
         chunk_filter: &mut ChunkFilter,
         page_encoding: PageEncoding,
         has_selected_rows: bool,
-    ) -> Result<Result<PageFilterAction, Stopped>, ReadError> {
+    ) -> Result<Result<PageFilterAction<'a>, Stopped>, ReadError> {
         if !has_selected_rows {
             return Ok(Ok(PageFilterAction::Skip {
                 clear_selection: false,
@@ -400,27 +373,41 @@ impl ActiveChunk {
                     }
                     PageEncoding::RleBoolean => Ok(Ok(match prepared.kind() {
                         FilterKind::Boolean(target) => {
-                            PageFilterAction::EncodedPushdown(EncodedAction::RleBoolean(target))
+                            PageFilterAction::EncodedPushdown(EncodedFilter::RleBoolean(target))
                         }
                         _ => PageFilterAction::Materialized,
                     })),
                     PageEncoding::Alp(AlpValueType::Float) => Ok(Ok(prepared
                         .as_float_compare_op()
                         .map_or(PageFilterAction::Materialized, |op| {
-                            PageFilterAction::EncodedPushdown(EncodedAction::AlpFloat(op))
+                            PageFilterAction::EncodedPushdown(EncodedFilter::AlpFloat(op))
                         }))),
                     PageEncoding::Alp(AlpValueType::Double) => Ok(Ok(prepared
                         .as_double_compare_op()
                         .map_or(PageFilterAction::Materialized, |op| {
-                            PageFilterAction::EncodedPushdown(EncodedAction::AlpDouble(op))
+                            PageFilterAction::EncodedPushdown(EncodedFilter::AlpDouble(op))
                         }))),
                     PageEncoding::Plain => Ok(Ok(match plan.values_decode {
-                        ValuesDecode::Fixed(_)
-                        | ValuesDecode::Bits
-                        | ValuesDecode::ByteArray {
+                        ValuesDecode::Fixed(value_width) => PageFilterAction::EncodedPushdown(
+                            EncodedFilter::PlainFixed(value_width),
+                        ),
+                        ValuesDecode::Bits => match prepared.kind() {
+                            FilterKind::Boolean(target) => {
+                                PageFilterAction::EncodedPushdown(EncodedFilter::PlainBits(target))
+                            }
+                            _ => PageFilterAction::Materialized,
+                        },
+                        ValuesDecode::ByteArray {
                             validate_utf8: false,
                             ..
-                        } => PageFilterAction::EncodedPushdown(EncodedAction::Plain),
+                        } => prepared.as_bytes_predicate().map_or(
+                            PageFilterAction::Materialized,
+                            |bytes_pred| {
+                                PageFilterAction::EncodedPushdown(EncodedFilter::PlainByteArray(
+                                    bytes_pred,
+                                ))
+                            },
+                        ),
                         ValuesDecode::Converted(_)
                         | ValuesDecode::ByteArray {
                             validate_utf8: true,
@@ -438,13 +425,13 @@ impl ActiveChunk {
 
     /// Lazily loads and evaluates the chunk dictionary once, returning the per-page action
     /// for a dictionary-encoded data page.
-    fn resolve_dictionary_page_action(
+    fn resolve_dictionary_page_action<'a>(
         &mut self,
         ctx: &mut DecodeContext<'_>,
         plan: ChunkPlan,
-        prepared: &PreparedPredicate<'_>,
+        prepared: &PreparedPredicate<'a>,
         dictionary: &mut Option<DictionaryMatchSummary>,
-    ) -> Result<Result<PageFilterAction, Stopped>, ReadError> {
+    ) -> Result<Result<PageFilterAction<'a>, Stopped>, ReadError> {
         let summary = if let Some(summary) = *dictionary {
             summary
         } else {
@@ -474,10 +461,10 @@ impl ActiveChunk {
                 }
             }
             DictionaryMatchSummary::SingleCode { code } => {
-                PageFilterAction::EncodedPushdown(EncodedAction::DictionarySingleCode { code })
+                PageFilterAction::EncodedPushdown(EncodedFilter::DictionarySingleCode { code })
             }
             DictionaryMatchSummary::Bitset => {
-                PageFilterAction::EncodedPushdown(EncodedAction::DictionaryBitset)
+                PageFilterAction::EncodedPushdown(EncodedFilter::DictionaryBitset)
             }
         }))
     }

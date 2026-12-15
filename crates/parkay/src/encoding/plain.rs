@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use super::{ByteArrayTruncated, ValueWidth};
+use crate::primitives::{BITS_AT_WINDOW, Bits, BitsMut, and_bits_in_place, bits_at};
 
 /// Parses one PLAIN `BYTE_ARRAY` value header at `pos` in `src`, returning
 /// `(len_u32, data_start, data_end)`.
@@ -85,6 +86,112 @@ pub(crate) fn plain_fixed_range(
     Ok(start..next_cursor as usize * width)
 }
 
+/// Evaluates `bit == target` over `count` PLAIN packed bits in `values` starting at
+/// `*cursor`, combining the result into `selection` with bitwise AND and advancing
+/// `*cursor` by `count`.
+///
+/// # Errors
+///
+/// Returns `Err(expected_bytes)` if `values` is shorter than `(*cursor + count).div_ceil(8)`
+/// or `*cursor + count` overflows `u32`.
+pub(crate) fn eval_plain_bits(
+    cursor: &mut u32,
+    values: &[u8],
+    target: bool,
+    selection: BitsMut<'_>,
+    count: u32,
+) -> Result<(), u64> {
+    let start_bit = plain_bits_start(cursor, values, count)?;
+    if target {
+        and_bits_in_place(
+            selection,
+            Bits {
+                bytes: values,
+                bit_offset: start_bit,
+            },
+            count,
+        );
+    } else {
+        let BitsMut {
+            bytes: sel_bytes,
+            bit_offset: sel_bit_offset,
+        } = selection;
+        let mut done = 0_u32;
+        while done < count {
+            let take = (count - done).min(BITS_AT_WINDOW as u32);
+            let inverted = !bits_at(values, start_bit + done as usize);
+            and_bits_in_place(
+                BitsMut {
+                    bytes: sel_bytes,
+                    bit_offset: sel_bit_offset + done as usize,
+                },
+                Bits {
+                    bytes: &inverted.to_le_bytes(),
+                    bit_offset: 0,
+                },
+                take,
+            );
+            done += take;
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates `matches(value)` over `count` PLAIN length-prefixed `BYTE_ARRAY` values in
+/// `values` starting at byte offset `*cursor`, combining the result into `selection` with
+/// bitwise AND and advancing `*cursor` past the consumed bytes.
+///
+/// Unselected windows skip length prefixes without invoking `matches`.
+///
+/// # Errors
+///
+/// Returns [`ByteArrayTruncated`] if `values` ends inside a length prefix or value body.
+pub(crate) fn eval_plain_byte_arrays(
+    cursor: &mut u32,
+    values: &[u8],
+    selection: BitsMut<'_>,
+    count: u32,
+    mut matches: impl FnMut(&[u8]) -> bool,
+) -> Result<(), ByteArrayTruncated> {
+    let mut pos = *cursor as usize;
+    let BitsMut {
+        bytes: sel_bytes,
+        bit_offset: sel_bit_offset,
+    } = selection;
+    let mut done = 0_u32;
+    while done < count {
+        let take = (count - done).min(BITS_AT_WINDOW as u32);
+        let window_mask = (1_u64 << take) - 1;
+        let sel_word = bits_at(sel_bytes, sel_bit_offset + done as usize) & window_mask;
+        if sel_word == 0 {
+            pos += skip_plain_byte_arrays(&values[pos..], take)?;
+        } else {
+            let mut out_word = 0_u64;
+            for bit in 0..take {
+                let (_, data_start, data_end) = next_plain_value(values, pos)?;
+                pos = data_end;
+                if (sel_word >> bit) & 1 != 0 && matches(&values[data_start..data_end]) {
+                    out_word |= 1_u64 << bit;
+                }
+            }
+            and_bits_in_place(
+                BitsMut {
+                    bytes: sel_bytes,
+                    bit_offset: sel_bit_offset + done as usize,
+                },
+                Bits {
+                    bytes: &out_word.to_le_bytes(),
+                    bit_offset: 0,
+                },
+                take,
+            );
+        }
+        done += take;
+    }
+    *cursor = u32::try_from(pos).unwrap_or(u32::MAX);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +257,82 @@ mod tests {
             Err(expected_bytes)
         );
         assert_eq!(cursor, u32::MAX);
+    }
+
+    #[test]
+    fn eval_plain_bits_handles_unaligned_offsets_and_both_targets() {
+        // 16 bits: 0b1010_0110_1100_0011 (bits 0..16)
+        let values = [0b1100_0011_u8, 0b1010_0110_u8];
+        for target in [true, false] {
+            let mut cursor = 3_u32;
+            let mut sel = [0xFF_u8; 3];
+            eval_plain_bits(
+                &mut cursor,
+                &values,
+                target,
+                BitsMut {
+                    bytes: &mut sel,
+                    bit_offset: 5,
+                },
+                11,
+            )
+            .unwrap();
+            assert_eq!(cursor, 14);
+            // Surrounding bits 0..5 and 16..24 stay 1.
+            for i in 0..5 {
+                assert_eq!((sel[i >> 3] >> (i & 7)) & 1, 1);
+            }
+            for i in 0..11_usize {
+                let src_bit = ((values[(3 + i) >> 3] >> ((3 + i) & 7)) & 1) != 0;
+                let dst_bit = ((sel[(5 + i) >> 3] >> ((5 + i) & 7)) & 1) != 0;
+                assert_eq!(dst_bit, src_bit == target);
+            }
+            for i in 16..24 {
+                assert_eq!((sel[i >> 3] >> (i & 7)) & 1, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn eval_plain_byte_arrays_skips_unselected_and_detects_truncation() {
+        let items: &[&[u8]] = &[b"aa", b"bb", b"ac", b"dd", b"ae"];
+        let encoded = encode_plain(items);
+        let mut cursor = 0_u32;
+        // Select rows 0, 2, 4 (0b10101).
+        let mut sel = [0b0001_0101_u8];
+        let mut visited = 0_u32;
+        eval_plain_byte_arrays(
+            &mut cursor,
+            &encoded,
+            BitsMut {
+                bytes: &mut sel,
+                bit_offset: 0,
+            },
+            5,
+            |s| {
+                visited += 1;
+                s.starts_with(b"a") && s != b"ac"
+            },
+        )
+        .unwrap();
+        assert_eq!(cursor as usize, encoded.len());
+        assert_eq!(visited, 3);
+        assert_eq!(sel[0], 0b0001_0001);
+
+        let mut bad_cursor = 0_u32;
+        let mut bad_sel = [0xFF_u8];
+        assert_eq!(
+            eval_plain_byte_arrays(
+                &mut bad_cursor,
+                &encoded[..encoded.len() - 1],
+                BitsMut {
+                    bytes: &mut bad_sel,
+                    bit_offset: 0,
+                },
+                5,
+                |_| true,
+            ),
+            Err(ByteArrayTruncated)
+        );
     }
 }
