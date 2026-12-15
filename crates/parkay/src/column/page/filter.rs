@@ -1,22 +1,25 @@
-//! Page-level predicate filtering for [`ActivePage`]: definition-level nullness
-//! (`IsNull` / `IsNotNull`) and encoding-native pushdown (`ActivePage::filter_encoded`).
+//! Page-level predicate evaluation for [`ActivePage`]: definition-level nullness
+//! (`ActivePage::eval_nullness`) and unified encoding-native pushdown
+//! (`ActivePage::eval_encoded`).
+//!
+//! All encoding-specific pushdown lives on [`ValuesState::eval_predicate`] inside
+//! `column/page/values/`; this module owns only page-body resolution, definition-level
+//! traversal, incoming-selection block skipping, and dense-to-row validity scattering.
 
 use super::header::PageFormat;
-use super::values::{ValuesBuffers, ValuesState, dictionary_indices};
+use super::values::{ValuesBuffers, ValuesState};
 use super::{ActivePage, PageState, ReaderBuffers};
 use crate::column::chunk::ChunkPlan;
-use crate::column::layout::dictionary::{INDEX_BLOCK_LEN, IndexBuf, decode_indices_into};
-use crate::column::layout::{SlotValidity, ValuesTarget};
+use crate::column::layout::SlotValidity;
 use crate::column::levels::{LevelsTarget, PageLevels};
 use crate::column::output::{ChunkBytes, Stopped};
-use crate::column::predicate::{FilterKind, PreparedPredicate, dict_match_bit};
+use crate::column::predicate::{PreparedPredicate, dict_match_bit};
 use crate::column::selection::RowSelectionMut;
-use crate::encoding::rle::{IntRleDecoder, RleChunk};
 use crate::errors::{PageError, PageReadError, ReadError};
 use crate::page::{V2LevelsSizes, frame_v2_body};
 
-/// Validity classification for one 256-row nullable filter block, decoupled from the
-/// mutable borrow of `validity_buf`.
+/// Validity classification for one 256-row nullable block, decoupled from the mutable
+/// borrow of `validity_buf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockValidity {
     AllValid,
@@ -47,7 +50,7 @@ pub(in crate::column) enum DictionaryMatch<'a> {
 
 impl DictionaryMatch<'_> {
     #[inline]
-    fn matches(self, index: u32) -> bool {
+    pub(super) fn matches(self, index: u32) -> bool {
         match self {
             Self::None => false,
             Self::SingleCode { code } => index == code,
@@ -56,19 +59,11 @@ impl DictionaryMatch<'_> {
     }
 }
 
-/// Predicate context handed to [`ActivePage::filter_encoded`].
+/// Predicate context handed to [`ActivePage::eval_encoded`].
 #[derive(Clone, Copy)]
 pub(in crate::column) struct EncodedFilterContext<'a> {
     pub(in crate::column) predicate: &'a PreparedPredicate<'a>,
     pub(in crate::column) dictionary_match: DictionaryMatch<'a>,
-}
-
-/// Immutable context shared across dictionary filter calls on one page.
-#[derive(Clone, Copy)]
-struct DictionaryFilter<'a> {
-    indices: &'a [u8],
-    dictionary_len: u32,
-    dictionary_match: DictionaryMatch<'a>,
 }
 
 impl ActivePage {
@@ -79,7 +74,7 @@ impl ActivePage {
     /// For an unprepared V2 page consumed through its end (`row_count == entries_left`),
     /// reads only the uncompressed definition levels directly from stored `bytes` without
     /// verifying CRC, decompressing values, or touching `scratch` or `codecs`.
-    pub(in crate::column) fn filter_nullness(
+    pub(in crate::column) fn eval_nullness(
         &mut self,
         bytes: ChunkBytes<'_>,
         plan: ChunkPlan,
@@ -97,7 +92,7 @@ impl ActivePage {
             && matches!(self.state, PageState::Pending)
             && let PageFormat::V2(sizes) = self.pending.format
         {
-            return self.filter_v2_nullness_only(
+            return self.eval_v2_nullness_only(
                 bytes,
                 sizes,
                 plan,
@@ -142,7 +137,7 @@ impl ActivePage {
     /// Evaluates `IsNull` / `IsNotNull` over the remaining rows of an unprepared V2 page
     /// directly from its uncompressed definition levels in stored `bytes`, without
     /// verifying CRC, decompressing values, or touching `scratch` or `codecs`.
-    fn filter_v2_nullness_only(
+    fn eval_v2_nullness_only(
         &mut self,
         bytes: ChunkBytes<'_>,
         sizes: V2LevelsSizes,
@@ -202,8 +197,8 @@ impl ActivePage {
 
     /// Resolves this page's body and evaluates `context` directly on [`ValuesState`] over
     /// `selection.row_count()` (`<= entries_left`) rows, handling `AllNull`, `AllValid`,
-    /// incoming-selection block skipping, and nullable-block dispatch uniformly.
-    pub(in crate::column) fn filter_encoded(
+    /// incoming-selection block skipping, and nullable validity scattering uniformly.
+    pub(in crate::column) fn eval_encoded(
         &mut self,
         bytes: ChunkBytes<'_>,
         plan: ChunkPlan,
@@ -229,16 +224,13 @@ impl ActivePage {
                 return Ok(None);
             }
             PageLevels::AllValid => {
-                if let ValuesState::Alp(alp) = &mut ready.values {
-                    alp.filter_dense(
-                        body.values,
-                        context.predicate,
-                        values_buffers.alp_unsorted_scratch,
-                        selection,
-                    )
-                    .map_err(|source| ReadError::page(page_offset, source))?;
+                if matches!(ready.values, ValuesState::Alp(_)) {
+                    ready
+                        .values
+                        .eval_predicate(body.values, values_buffers, context, selection)
+                        .map_err(|source| ReadError::page(page_offset, source))?;
                 } else {
-                    filter_all_valid_blocks(
+                    eval_all_valid_blocks(
                         &mut ready.values,
                         body.values,
                         plan,
@@ -251,7 +243,7 @@ impl ActivePage {
                 }
             }
             PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
-                filter_nullable_encoded_blocks(
+                eval_nullable_blocks(
                     &mut ready.levels,
                     &mut ready.values,
                     body.definition_levels,
@@ -282,12 +274,49 @@ impl ActivePage {
     }
 }
 
-/// Filters a nullable page in 256-row blocks, skipping all-zero incoming selection blocks.
+/// Evaluates an `AllValid` page slice in 256-row blocks, skipping all-zero incoming
+/// selection blocks without inspecting values.
+fn eval_all_valid_blocks(
+    values: &mut ValuesState,
+    value_bytes: &[u8],
+    plan: ChunkPlan,
+    page_entry_count: u32,
+    buffers: &mut ValuesBuffers<'_>,
+    context: EncodedFilterContext<'_>,
+    selection: &mut RowSelectionMut<'_>,
+) -> Result<(), PageReadError> {
+    let row_count = selection.row_count();
+    let mut done = 0_u32;
+    while done < row_count {
+        let block = (row_count - done).min(256);
+        if !selection.any_selected_in(done, block) {
+            values.skip(
+                value_bytes,
+                block,
+                plan.stored_form,
+                page_entry_count,
+                buffers.delta_byte_array,
+            )?;
+            done += block;
+            continue;
+        }
+        let Some(mut block_sel) = selection.slice_mut(done, block) else {
+            debug_assert!(false, "block within selection bounds");
+            break;
+        };
+        values.eval_predicate(value_bytes, buffers, context, &mut block_sel)?;
+        done += block;
+    }
+    Ok(())
+}
+
+/// Evaluates a nullable page in 256-row blocks, skipping all-zero incoming selection
+/// blocks and scattering dense match masks through `validity_buf`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "page-level nullable encoded filter driver forwarding borrowed page sections"
+    reason = "page-level nullable encoded evaluator forwarding borrowed page sections"
 )]
-fn filter_nullable_encoded_blocks(
+fn eval_nullable_blocks(
     levels: &mut PageLevels,
     values: &mut ValuesState,
     def_levels: &[u8],
@@ -331,178 +360,59 @@ fn filter_nullable_encoded_blocks(
                     Ok(())
                 }
                 BlockValidity::AllValid => {
-                    filter_values_dense(values, value_bytes, values_buffers, context, block_sel)
+                    values.eval_predicate(value_bytes, values_buffers, context, block_sel)
                 }
-                BlockValidity::Mixed { valid_count } => filter_values_mixed_block(
-                    values,
-                    value_bytes,
-                    values_buffers,
-                    context,
-                    validity_buf,
-                    valid_count,
-                    block_sel,
-                ),
+                BlockValidity::Mixed { valid_count } => {
+                    let mut dense_mask = [0xFF_u8; 32];
+                    let mut dense_sel = RowSelectionMut::new(&mut dense_mask, valid_count)
+                        .unwrap_or_else(|_| {
+                            unreachable!("valid_count <= 256 fits in 32-byte stack buffer")
+                        });
+                    values.eval_predicate(value_bytes, values_buffers, context, &mut dense_sel)?;
+                    let row_mask = scatter_dense_mask(validity_buf, &dense_mask, block_rows);
+                    block_sel.and_range(0, &row_mask, 0, block_rows);
+                    Ok(())
+                }
             }
         },
     )
 }
 
-/// Filters an `AllValid` page slice in 256-row blocks, skipping all-zero incoming
-/// selection blocks without evaluating values.
-fn filter_all_valid_blocks(
-    values: &mut ValuesState,
-    value_bytes: &[u8],
-    plan: ChunkPlan,
-    page_entry_count: u32,
-    buffers: &mut ValuesBuffers<'_>,
-    context: EncodedFilterContext<'_>,
-    selection: &mut RowSelectionMut<'_>,
-) -> Result<(), PageReadError> {
-    let row_count = selection.row_count();
-    let mut done = 0_u32;
-    while done < row_count {
-        let block = (row_count - done).min(256);
-        if !selection.any_selected_in(done, block) {
-            values.skip(
-                value_bytes,
-                block,
-                plan.stored_form,
-                page_entry_count,
-                buffers.delta_byte_array,
-            )?;
-            done += block;
-            continue;
-        }
-        let Some(mut block_sel) = selection.slice_mut(done, block) else {
-            debug_assert!(false, "block within selection bounds");
-            break;
-        };
-        filter_values_dense(values, value_bytes, buffers, context, &mut block_sel)?;
-        done += block;
-    }
-    Ok(())
-}
-
-/// Dispatches dense (all-valid) encoded pushdown filtering onto [`ValuesState`].
+/// Scatters `dense_mask` (one bit per non-null value) into row positions indicated by the
+/// set bits of `validity_buf`, clearing null positions to `0`.
 #[inline]
-fn filter_values_dense(
-    values: &mut ValuesState,
-    value_bytes: &[u8],
-    buffers: &mut ValuesBuffers<'_>,
-    context: EncodedFilterContext<'_>,
-    selection: &mut RowSelectionMut<'_>,
-) -> Result<(), PageReadError> {
-    match values {
-        ValuesState::Dictionary { rle, .. } => {
-            let dictionary_filter = DictionaryFilter {
-                indices: dictionary_indices(value_bytes),
-                dictionary_len: buffers.dictionary.entry_count(),
-                dictionary_match: context.dictionary_match,
-            };
-            filter_dictionary_dense(rle, dictionary_filter, buffers.index_buf, selection)
+fn scatter_dense_mask(validity_buf: &[u8; 32], dense_mask: &[u8; 32], block_rows: u32) -> [u8; 32] {
+    let mut row_mask = [0_u8; 32];
+    let mut dense_cursor = 0_usize;
+    let word_count = (block_rows as usize).div_ceil(64);
+    for word_index in 0..word_count {
+        let word_rows = (block_rows as usize - word_index * 64).min(64);
+        let byte_pos = word_index * 8;
+        let mut valid_bits = u64::from_le_bytes([
+            validity_buf[byte_pos],
+            validity_buf[byte_pos + 1],
+            validity_buf[byte_pos + 2],
+            validity_buf[byte_pos + 3],
+            validity_buf[byte_pos + 4],
+            validity_buf[byte_pos + 5],
+            validity_buf[byte_pos + 6],
+            validity_buf[byte_pos + 7],
+        ]);
+        if word_rows < 64 {
+            valid_bits &= (1_u64 << word_rows) - 1;
         }
-        ValuesState::RleBoolean(rle) => {
-            let FilterKind::Boolean(target) = context.predicate.kind() else {
-                debug_assert!(false, "RLE boolean filter requires boolean predicate");
-                return Ok(());
-            };
-            rle.filter_dense(value_bytes, target, selection)
-        }
-        ValuesState::Alp(alp) => alp.filter_dense(
-            value_bytes,
-            context.predicate,
-            buffers.alp_unsorted_scratch,
-            selection,
-        ),
-        ValuesState::Plain(_)
-        | ValuesState::ByteStreamSplit(_)
-        | ValuesState::DeltaBinaryPacked(_)
-        | ValuesState::DeltaLengthByteArray(_)
-        | ValuesState::DeltaByteArray(_) => {
-            debug_assert!(
-                false,
-                "filter_encoded called on encoding without native pushdown support"
-            );
-            Ok(())
-        }
-    }
-}
-
-/// Dispatches nullable mixed-block (`<= 256` rows) encoded pushdown filtering onto
-/// [`ValuesState`].
-#[inline]
-fn filter_values_mixed_block(
-    values: &mut ValuesState,
-    value_bytes: &[u8],
-    buffers: &mut ValuesBuffers<'_>,
-    context: EncodedFilterContext<'_>,
-    validity_buf: &[u8; 32],
-    valid_count: u32,
-    selection: &mut RowSelectionMut<'_>,
-) -> Result<(), PageReadError> {
-    match values {
-        ValuesState::Dictionary { rle, .. } => {
-            let dictionary_filter = DictionaryFilter {
-                indices: dictionary_indices(value_bytes),
-                dictionary_len: buffers.dictionary.entry_count(),
-                dictionary_match: context.dictionary_match,
-            };
-            filter_dictionary_mixed_block(
-                rle,
-                dictionary_filter,
-                buffers.index_buf,
-                validity_buf,
-                valid_count,
-                selection,
-            )
-        }
-        ValuesState::RleBoolean(rle) => {
-            let FilterKind::Boolean(target) = context.predicate.kind() else {
-                debug_assert!(false, "RLE boolean filter requires boolean predicate");
-                return Ok(());
-            };
-            let block = selection.row_count();
-            let mut bool_buf = [0_u8; 32];
-            let values_target = ValuesTarget {
-                values: &mut bool_buf,
-                offsets: &mut [],
-                bit_offset: 0,
-                base_offset: 0,
-                binary_layout: crate::column::BinaryLayout::Offsets32,
-                view_buffer_index: 0,
-                borrowed_view_buffer_index: None,
-                slot_count: block,
-            };
-            let slot_validity = SlotValidity::from_counts(block, valid_count, validity_buf, 0);
-            rle.decode_step(value_bytes, slot_validity, values_target)?;
-            let byte_count = (block as usize).div_ceil(8);
-            for i in 0..byte_count {
-                let matched = if target { bool_buf[i] } else { !bool_buf[i] };
-                bool_buf[i] = validity_buf[i] & matched;
+        let mut matched = 0_u64;
+        while valid_bits != 0 {
+            let bit = valid_bits.trailing_zeros();
+            valid_bits &= valid_bits - 1;
+            if (dense_mask[dense_cursor >> 3] >> (dense_cursor & 7)) & 1 != 0 {
+                matched |= 1_u64 << bit;
             }
-            selection.and_range(0, &bool_buf, 0, block);
-            Ok(())
+            dense_cursor += 1;
         }
-        ValuesState::Alp(alp) => alp.filter_mixed_block(
-            value_bytes,
-            context.predicate,
-            buffers.alp_unsorted_scratch,
-            validity_buf,
-            valid_count,
-            selection,
-        ),
-        ValuesState::Plain(_)
-        | ValuesState::ByteStreamSplit(_)
-        | ValuesState::DeltaBinaryPacked(_)
-        | ValuesState::DeltaLengthByteArray(_)
-        | ValuesState::DeltaByteArray(_) => {
-            debug_assert!(
-                false,
-                "filter_encoded called on encoding without native pushdown support"
-            );
-            Ok(())
-        }
+        row_mask[byte_pos..byte_pos + 8].copy_from_slice(&matched.to_le_bytes());
     }
+    row_mask
 }
 
 /// Walks `selection.row_count()` rows of a nullable page in 256-row blocks, decoding
@@ -575,198 +485,42 @@ fn apply_nullness_levels(
             Ok(NullnessOutcome::Uniform)
         }
         PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
-            let values_passed = filter_levels_nullness(
+            let mut values_passed = 0_u32;
+            for_each_nullable_block(
                 levels,
                 def_levels,
                 page_offset,
-                is_null,
                 selection,
                 validity_buf,
+                |validity, validity_buf, block_sel| {
+                    let block = block_sel.row_count();
+                    match validity {
+                        BlockValidity::AllValid => {
+                            values_passed += block;
+                            if is_null {
+                                block_sel.fill(false);
+                            }
+                        }
+                        BlockValidity::AllNull => {
+                            if !is_null {
+                                block_sel.fill(false);
+                            }
+                        }
+                        BlockValidity::Mixed { valid_count } => {
+                            values_passed += valid_count;
+                            if is_null {
+                                let byte_count = (block as usize).div_ceil(8);
+                                for byte in &mut validity_buf[..byte_count] {
+                                    *byte = !*byte;
+                                }
+                            }
+                            block_sel.and_range(0, validity_buf, 0, block);
+                        }
+                    }
+                    Ok(())
+                },
             )?;
             Ok(NullnessOutcome::Mixed { values_passed })
         }
     }
-}
-
-/// Evaluates `IsNull` (`is_null == true`) or `IsNotNull` (`is_null == false`) over
-/// `selection.row_count()` rows from `levels` and `def_levels` in 256-row blocks,
-/// returning the number of non-null values passed.
-fn filter_levels_nullness(
-    levels: &mut PageLevels,
-    def_levels: &[u8],
-    page_offset: u64,
-    is_null: bool,
-    selection: &mut RowSelectionMut<'_>,
-    validity_buf: &mut [u8; 32],
-) -> Result<u32, ReadError> {
-    let mut values_passed = 0_u32;
-    for_each_nullable_block(
-        levels,
-        def_levels,
-        page_offset,
-        selection,
-        validity_buf,
-        |validity, validity_buf, block_sel| {
-            let block = block_sel.row_count();
-            match validity {
-                BlockValidity::AllValid => {
-                    values_passed += block;
-                    if is_null {
-                        block_sel.fill(false);
-                    }
-                }
-                BlockValidity::AllNull => {
-                    if !is_null {
-                        block_sel.fill(false);
-                    }
-                }
-                BlockValidity::Mixed { valid_count } => {
-                    values_passed += valid_count;
-                    if is_null {
-                        let byte_count = (block as usize).div_ceil(8);
-                        for byte in &mut validity_buf[..byte_count] {
-                            *byte = !*byte;
-                        }
-                    }
-                    block_sel.and_range(0, validity_buf, 0, block);
-                }
-            }
-            Ok(())
-        },
-    )?;
-    Ok(values_passed)
-}
-
-/// Filters one nullable mixed block (`<= 256` rows) of dictionary-encoded values against
-/// `dictionary.dictionary_match`, clearing null rows and combining matching valid rows
-/// into `selection`.
-fn filter_dictionary_mixed_block(
-    rle: &mut IntRleDecoder,
-    dictionary: DictionaryFilter<'_>,
-    index_buf: &mut Option<Box<IndexBuf>>,
-    validity_buf: &[u8; 32],
-    valid_count: u32,
-    selection: &mut RowSelectionMut<'_>,
-) -> Result<(), PageReadError> {
-    let block = selection.row_count();
-    let buf = IndexBuf::get_or_init(index_buf);
-    if let Some(repeated_index) = decode_indices_into(
-        rle,
-        dictionary.indices,
-        dictionary.dictionary_len,
-        &mut buf[..valid_count as usize],
-    )? {
-        if dictionary.dictionary_match.matches(repeated_index) {
-            selection.and_range(0, validity_buf, 0, block);
-        } else {
-            selection.fill(false);
-        }
-        return Ok(());
-    }
-    let mut match_mask = [0_u8; 32];
-    let mut val_cursor = 0_usize;
-    let word_count = (block as usize).div_ceil(64);
-    for word_idx in 0..word_count {
-        let word_rows = (block as usize - word_idx * 64).min(64);
-        let byte_pos = word_idx * 8;
-        let mut valid_bits = u64::from_le_bytes([
-            validity_buf[byte_pos],
-            validity_buf[byte_pos + 1],
-            validity_buf[byte_pos + 2],
-            validity_buf[byte_pos + 3],
-            validity_buf[byte_pos + 4],
-            validity_buf[byte_pos + 5],
-            validity_buf[byte_pos + 6],
-            validity_buf[byte_pos + 7],
-        ]);
-        if word_rows < 64 {
-            valid_bits &= (1_u64 << word_rows) - 1;
-        }
-        let mut matched = 0_u64;
-        while valid_bits != 0 {
-            let bit = valid_bits.trailing_zeros();
-            valid_bits &= valid_bits - 1;
-            if dictionary.dictionary_match.matches(buf[val_cursor]) {
-                matched |= 1_u64 << bit;
-            }
-            val_cursor += 1;
-        }
-        match_mask[byte_pos..byte_pos + 8].copy_from_slice(&matched.to_le_bytes());
-    }
-    debug_assert_eq!(val_cursor, valid_count as usize);
-    selection.and_range(0, &match_mask, 0, block);
-    Ok(())
-}
-
-/// Filters `selection.row_count()` dense (non-null) dictionary-encoded rows against
-/// `dictionary.dictionary_match` directly from `rle`, evaluating `RleChunk::Repeated`
-/// once per run and `RleChunk::Values` via single-code comparison or bitset lookup.
-fn filter_dictionary_dense(
-    rle: &mut IntRleDecoder,
-    dictionary: DictionaryFilter<'_>,
-    index_buf: &mut Option<Box<IndexBuf>>,
-    selection: &mut RowSelectionMut<'_>,
-) -> Result<(), PageReadError> {
-    let count = selection.row_count();
-    let buf = IndexBuf::get_or_init(index_buf);
-    let mut done = 0_u32;
-    while done < count {
-        let remaining = count - done;
-        match rle.decode_next_run(
-            dictionary.indices,
-            buf,
-            remaining,
-            dictionary.dictionary_len,
-        )? {
-            RleChunk::Repeated { value, count: n } => {
-                if !dictionary.dictionary_match.matches(value) {
-                    selection.fill_range(done, n, false);
-                }
-                done += n;
-            }
-            RleChunk::Values { count: n } => {
-                let mut mask = [0_u8; INDEX_BLOCK_LEN / 8];
-                let mut offset = 0_usize;
-                let n_usize = n as usize;
-                match dictionary.dictionary_match {
-                    DictionaryMatch::SingleCode { code } => {
-                        while offset < n_usize {
-                            let take = (n_usize - offset).min(64);
-                            let mut word = 0_u64;
-                            for bit in 0..take {
-                                if buf[offset + bit] == code {
-                                    word |= 1_u64 << bit;
-                                }
-                            }
-                            let byte_pos = offset >> 3;
-                            mask[byte_pos..byte_pos + 8].copy_from_slice(&word.to_le_bytes());
-                            offset += take;
-                        }
-                    }
-                    DictionaryMatch::Bitset(match_bits) => {
-                        while offset < n_usize {
-                            let take = (n_usize - offset).min(64);
-                            let mut word = 0_u64;
-                            for bit in 0..take {
-                                if dict_match_bit(match_bits, buf[offset + bit]) {
-                                    word |= 1_u64 << bit;
-                                }
-                            }
-                            let byte_pos = offset >> 3;
-                            mask[byte_pos..byte_pos + 8].copy_from_slice(&word.to_le_bytes());
-                            offset += take;
-                        }
-                    }
-                    DictionaryMatch::None => {
-                        selection.fill_range(done, n, false);
-                        done += n;
-                        continue;
-                    }
-                }
-                selection.and_range(done, &mask, 0, n);
-                done += n;
-            }
-        }
-    }
-    Ok(())
 }

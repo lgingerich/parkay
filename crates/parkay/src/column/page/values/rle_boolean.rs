@@ -121,10 +121,10 @@ impl RleBooleanCursor {
         ))
     }
 
-    /// Filters `selection.row_count()` dense (non-null) `RLE` `BOOLEAN` values against
-    /// `target` directly from the run stream, evaluating repeated runs once per run and
-    /// combining the result into `selection` with bitwise AND.
-    pub(in crate::column::page) fn filter_dense(
+    /// Evaluates `col == target` over `selection.row_count()` dense (non-null) `RLE`
+    /// `BOOLEAN` values directly from the run stream, evaluating repeated runs once per
+    /// run and combining the result into `selection` with bitwise AND.
+    pub(super) fn eval_predicate(
         &mut self,
         values: &[u8],
         target: bool,

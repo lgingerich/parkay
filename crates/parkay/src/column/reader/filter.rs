@@ -251,7 +251,7 @@ impl ColumnReader {
                 break None;
             };
             let (done, stop) =
-                active.filter_active_page(&mut ctx, &prepared, &mut chunk_filter, &mut page_sel)?;
+                active.eval_active_page(&mut ctx, &prepared, &mut chunk_filter, &mut page_sel)?;
             consumed += done;
             if let Some(stop) = stop {
                 break Some(stop);
@@ -270,7 +270,7 @@ impl ColumnReader {
 impl ActiveChunk {
     /// Resolves the [`PageFilterAction`] for `self.page` once and executes it, returning
     /// `(rows_consumed, stop)`.
-    fn filter_active_page(
+    fn eval_active_page(
         &mut self,
         ctx: &mut DecodeContext<'_>,
         prepared: &PreparedPredicate<'_>,
@@ -305,7 +305,7 @@ impl ActiveChunk {
                 Ok((page_rows, None))
             }
             PageFilterAction::LevelsOnly { is_null } => {
-                let stop = self.filter_page_nullness(ctx, is_null, selection)?;
+                let stop = self.eval_page_nullness(ctx, is_null, selection)?;
                 let done = if stop.is_none() { page_rows } else { 0 };
                 Ok((done, stop))
             }
@@ -333,7 +333,7 @@ impl ActiveChunk {
                     dictionary_match,
                 };
                 let mut buffers = ctx.storage.page.buffers(ctx.codecs);
-                let stop = page.filter_encoded(
+                let stop = page.eval_encoded(
                     ctx.bytes,
                     plan,
                     &mut buffers,
@@ -347,9 +347,7 @@ impl ActiveChunk {
                 let done = if stop.is_none() { page_rows } else { 0 };
                 Ok((done, stop))
             }
-            PageFilterAction::Materialized => {
-                self.filter_page_materialized(ctx, prepared, selection)
-            }
+            PageFilterAction::Materialized => self.eval_page_materialized(ctx, prepared, selection),
         }
     }
 
@@ -439,7 +437,7 @@ impl ActiveChunk {
 
     /// Evaluates `IsNull` / `IsNotNull` over `selection.row_count()` rows of `self.page`
     /// from definition levels alone, dropping `self.page` when exhausted.
-    fn filter_page_nullness(
+    fn eval_page_nullness(
         &mut self,
         ctx: &mut DecodeContext<'_>,
         is_null: bool,
@@ -464,7 +462,7 @@ impl ActiveChunk {
             return Ok(None);
         };
         let mut buffers = ctx.storage.page.buffers(ctx.codecs);
-        let stop = page.filter_nullness(
+        let stop = page.eval_nullness(
             ctx.bytes,
             plan,
             &mut buffers,
@@ -479,7 +477,7 @@ impl ActiveChunk {
     }
 
     /// Canonical 256-row materialized block decode + predicate evaluation.
-    fn filter_page_materialized(
+    fn eval_page_materialized(
         &mut self,
         ctx: &mut DecodeContext<'_>,
         prepared: &PreparedPredicate<'_>,
