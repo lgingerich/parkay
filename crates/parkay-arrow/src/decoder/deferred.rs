@@ -10,8 +10,9 @@ use parkay::column::{Codecs, RowSelection, Stopped};
 #[cfg(feature = "async")]
 use super::collect_selected_page_ranges;
 use super::mask::{
-    append_window_bits, append_zero_bits, apply_eval_to_window_mask, build_relative_filter_mask,
-    extract_window_mask, find_selection_window, first_set_bit, last_set_bit,
+    append_window_bits, append_zero_bits, apply_boolean_array_to_window_mask,
+    apply_eval_to_window_mask, build_relative_filter_mask, extract_window_mask,
+    find_selection_window, first_set_bit, last_set_bit,
 };
 use super::{
     ChunkDataSource, LeafRuntime, RowGroupDecoder, chunk_bytes_or_err, decode_one_leaf,
@@ -315,7 +316,7 @@ impl RowGroupDecoder {
         };
 
         self.eval_typed_deferred_filters(source, &mut state, eval_buf)?;
-        self.eval_batch_predicates(source, &mut state, eval_buf)?;
+        self.eval_batch_predicates(source, &mut state)?;
 
         self.rows_read = state.start + u64::from(state.rows);
         if state.selected == 0 {
@@ -383,7 +384,6 @@ impl RowGroupDecoder {
         &mut self,
         source: &impl ChunkDataSource,
         state: &mut WindowState,
-        eval_buf: &mut Vec<bool>,
     ) -> Result<(), ArrowError> {
         for pred_idx in 0..self.deferred_plan.batch_predicates.len() {
             if state.selected == 0 {
@@ -415,10 +415,12 @@ impl RowGroupDecoder {
             }
 
             let all_selected = state.selected == state.rows as usize;
-            eval_buf.clear();
-            eval_buf.extend((0..state.selected).map(|i| mask_arr.is_valid(i) && mask_arr.value(i)));
-            state.selected =
-                apply_eval_to_window_mask(all_selected, eval_buf, state.rows, &mut state.mask);
+            state.selected = apply_boolean_array_to_window_mask(
+                all_selected,
+                &mask_arr,
+                state.rows,
+                &mut state.mask,
+            );
         }
         Ok(())
     }

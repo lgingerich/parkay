@@ -227,115 +227,69 @@ fn eval_one_flat(
         _ => {}
     }
 
+    macro_rules! prim {
+        ($ty:ty, $parse:expr) => {
+            eval_prim::<$ty, _>(array, pred, out, $parse)
+        };
+    }
+    macro_rules! bytes {
+        ($arr:ty, $get:expr) => {
+            eval_bytes_array::<$arr>(array, pred, out, $get, parse_byte_array)
+        };
+    }
     match array.data_type() {
         DataType::Boolean => eval_bool(array, pred, out),
         DataType::Int8 => eval_prim_as::<Int8Type, i32, _>(array, pred, out, i32::from, parse_i32),
         DataType::Int16 => {
             eval_prim_as::<Int16Type, i32, _>(array, pred, out, i32::from, parse_i32)
         }
-        DataType::Int32 => eval_prim::<Int32Type, _>(array, pred, out, parse_i32),
-        DataType::Date32 => eval_prim::<Date32Type, _>(array, pred, out, parse_i32),
-        DataType::Time32(TimeUnit::Second) => {
-            eval_prim::<Time32SecondType, _>(array, pred, out, parse_i32)
-        }
-        DataType::Time32(TimeUnit::Millisecond) => {
-            eval_prim::<Time32MillisecondType, _>(array, pred, out, parse_i32)
-        }
-        DataType::Decimal32(_, _) => eval_prim::<Decimal32Type, _>(array, pred, out, parse_i32),
+        DataType::Int32 => prim!(Int32Type, parse_i32),
+        DataType::Date32 => prim!(Date32Type, parse_i32),
+        DataType::Time32(TimeUnit::Second) => prim!(Time32SecondType, parse_i32),
+        DataType::Time32(TimeUnit::Millisecond) => prim!(Time32MillisecondType, parse_i32),
+        DataType::Decimal32(_, _) => prim!(Decimal32Type, parse_i32),
         DataType::UInt8 => {
             eval_prim_as::<UInt8Type, u32, _>(array, pred, out, u32::from, parse_u32)
         }
         DataType::UInt16 => {
             eval_prim_as::<UInt16Type, u32, _>(array, pred, out, u32::from, parse_u32)
         }
-        DataType::UInt32 => eval_prim::<UInt32Type, _>(array, pred, out, parse_u32),
-        DataType::Int64 => eval_prim::<Int64Type, _>(array, pred, out, parse_i64),
-        DataType::Date64 => eval_prim::<Date64Type, _>(array, pred, out, parse_i64),
-        DataType::Time64(TimeUnit::Microsecond) => {
-            eval_prim::<Time64MicrosecondType, _>(array, pred, out, parse_i64)
-        }
-        DataType::Time64(TimeUnit::Nanosecond) => {
-            eval_prim::<Time64NanosecondType, _>(array, pred, out, parse_i64)
-        }
-        DataType::Timestamp(TimeUnit::Second, _) => {
-            eval_prim::<TimestampSecondType, _>(array, pred, out, parse_i64)
-        }
-        DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            eval_prim::<TimestampMillisecondType, _>(array, pred, out, parse_i64)
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            eval_prim::<TimestampMicrosecondType, _>(array, pred, out, parse_i64)
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            eval_prim::<TimestampNanosecondType, _>(array, pred, out, parse_i64)
-        }
-        DataType::Duration(TimeUnit::Second) => {
-            eval_prim::<DurationSecondType, _>(array, pred, out, parse_i64)
-        }
-        DataType::Duration(TimeUnit::Millisecond) => {
-            eval_prim::<DurationMillisecondType, _>(array, pred, out, parse_i64)
-        }
-        DataType::Duration(TimeUnit::Microsecond) => {
-            eval_prim::<DurationMicrosecondType, _>(array, pred, out, parse_i64)
-        }
-        DataType::Duration(TimeUnit::Nanosecond) => {
-            eval_prim::<DurationNanosecondType, _>(array, pred, out, parse_i64)
-        }
+        DataType::UInt32 => prim!(UInt32Type, parse_u32),
+        DataType::Int64 => prim!(Int64Type, parse_i64),
+        DataType::Date64 => prim!(Date64Type, parse_i64),
+        DataType::Time64(TimeUnit::Microsecond) => prim!(Time64MicrosecondType, parse_i64),
+        DataType::Time64(TimeUnit::Nanosecond) => prim!(Time64NanosecondType, parse_i64),
+        DataType::Timestamp(TimeUnit::Second, _) => prim!(TimestampSecondType, parse_i64),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => prim!(TimestampMillisecondType, parse_i64),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => prim!(TimestampMicrosecondType, parse_i64),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => prim!(TimestampNanosecondType, parse_i64),
+        DataType::Duration(TimeUnit::Second) => prim!(DurationSecondType, parse_i64),
+        DataType::Duration(TimeUnit::Millisecond) => prim!(DurationMillisecondType, parse_i64),
+        DataType::Duration(TimeUnit::Microsecond) => prim!(DurationMicrosecondType, parse_i64),
+        DataType::Duration(TimeUnit::Nanosecond) => prim!(DurationNanosecondType, parse_i64),
         DataType::Decimal64(_, _) => {
             if matches!(conversion, LeafConversion::Int32ToDecimal64) {
-                eval_prim::<Decimal64Type, _>(array, pred, out, parse_i32_as_i64)
+                prim!(Decimal64Type, parse_i32_as_i64)
             } else {
-                eval_prim::<Decimal64Type, _>(array, pred, out, parse_i64)
+                prim!(Decimal64Type, parse_i64)
             }
         }
-        DataType::UInt64 => eval_prim::<UInt64Type, _>(array, pred, out, parse_u64),
+        DataType::UInt64 => prim!(UInt64Type, parse_u64),
         DataType::Decimal128(_, _) => {
             if matches!(conversion, LeafConversion::Int32ToDecimal128) {
-                eval_prim::<Decimal128Type, _>(array, pred, out, parse_i32_as_i128)
+                prim!(Decimal128Type, parse_i32_as_i128)
             } else {
-                eval_prim::<Decimal128Type, _>(array, pred, out, parse_i64_as_i128)
+                prim!(Decimal128Type, parse_i64_as_i128)
             }
         }
         DataType::Float32 => eval_float::<Float32Type, _>(array, pred, out, parse_f32),
         DataType::Float64 => eval_float::<Float64Type, _>(array, pred, out, parse_f64),
-        DataType::Utf8 => eval_bytes_array::<StringArray>(
-            array,
-            pred,
-            out,
-            |s, i| s.value(i).as_bytes(),
-            parse_byte_array,
-        ),
-        DataType::LargeUtf8 => eval_bytes_array::<LargeStringArray>(
-            array,
-            pred,
-            out,
-            |s, i| s.value(i).as_bytes(),
-            parse_byte_array,
-        ),
-        DataType::Utf8View => eval_bytes_array::<StringViewArray>(
-            array,
-            pred,
-            out,
-            |s, i| s.value(i).as_bytes(),
-            parse_byte_array,
-        ),
-        DataType::Binary => {
-            eval_bytes_array::<BinaryArray>(array, pred, out, BinaryArray::value, parse_byte_array)
-        }
-        DataType::LargeBinary => eval_bytes_array::<LargeBinaryArray>(
-            array,
-            pred,
-            out,
-            LargeBinaryArray::value,
-            parse_byte_array,
-        ),
-        DataType::BinaryView => eval_bytes_array::<BinaryViewArray>(
-            array,
-            pred,
-            out,
-            BinaryViewArray::value,
-            parse_byte_array,
-        ),
+        DataType::Utf8 => bytes!(StringArray, |s, i| s.value(i).as_bytes()),
+        DataType::LargeUtf8 => bytes!(LargeStringArray, |s, i| s.value(i).as_bytes()),
+        DataType::Utf8View => bytes!(StringViewArray, |s, i| s.value(i).as_bytes()),
+        DataType::Binary => bytes!(BinaryArray, BinaryArray::value),
+        DataType::LargeBinary => bytes!(LargeBinaryArray, LargeBinaryArray::value),
+        DataType::BinaryView => bytes!(BinaryViewArray, BinaryViewArray::value),
         DataType::FixedSizeBinary(width) => {
             let expected_len = usize::try_from(*width).unwrap_or(0);
             eval_bytes_array::<FixedSizeBinaryArray>(
@@ -592,19 +546,21 @@ fn apply_mask(
     }
 }
 
-fn eval_ord_loop<'p, V, F>(
-    len: usize,
+fn eval_cmp_loop<'p, V, F, In>(
     has_nulls: bool,
     is_null: impl Fn(usize) -> bool,
     get: impl Fn(usize) -> V,
     pred: &'p FilterPredicate,
     parse: F,
+    eval_in: In,
     out: &mut [bool],
 ) -> Result<(), ArrowError>
 where
-    V: Ord + Copy,
+    V: PartialOrd + Copy,
     F: Fn(&'p FilterValue) -> Result<V, ArrowError>,
+    In: FnOnce(Vec<V>, &mut [bool]),
 {
+    let len = out.len();
     match pred {
         FilterPredicate::Eq(v) => {
             let t = parse(v)?;
@@ -645,20 +601,8 @@ where
             );
         }
         FilterPredicate::In(list) => {
-            let mut set: Vec<V> = list.iter().map(parse).collect::<Result<_, _>>()?;
-            if set.len() <= 8 {
-                apply_mask(len, has_nulls, is_null, |i| set.contains(&get(i)), out);
-            } else {
-                set.sort_unstable();
-                set.dedup();
-                apply_mask(
-                    len,
-                    has_nulls,
-                    is_null,
-                    |i| set.binary_search(&get(i)).is_ok(),
-                    out,
-                );
-            }
+            let targets: Vec<V> = list.iter().map(parse).collect::<Result<_, _>>()?;
+            eval_in(targets, out);
         }
         FilterPredicate::IsNull | FilterPredicate::IsNotNull => {}
         FilterPredicate::StartsWith { .. }
@@ -669,12 +613,51 @@ where
         | FilterPredicate::NotEqIgnoreAsciiCase(_)
         | FilterPredicate::InIgnoreAsciiCase(_) => {
             return Err(ArrowError::InvalidFilter {
-                reason: "string pattern / ASCII case-insensitive predicate requires a byte/string column"
-                    .to_owned(),
+                reason:
+                    "string pattern / ASCII case-insensitive predicate requires a byte/string column"
+                        .to_owned(),
             });
         }
     }
     Ok(())
+}
+
+fn eval_ord_loop<'p, V, F>(
+    len: usize,
+    has_nulls: bool,
+    is_null: impl Fn(usize) -> bool,
+    get: impl Fn(usize) -> V,
+    pred: &'p FilterPredicate,
+    parse: F,
+    out: &mut [bool],
+) -> Result<(), ArrowError>
+where
+    V: Ord + Copy,
+    F: Fn(&'p FilterValue) -> Result<V, ArrowError>,
+{
+    eval_cmp_loop(
+        has_nulls,
+        &is_null,
+        &get,
+        pred,
+        parse,
+        |mut set, out| {
+            if set.len() <= 8 {
+                apply_mask(len, has_nulls, &is_null, |i| set.contains(&get(i)), out);
+            } else {
+                set.sort_unstable();
+                set.dedup();
+                apply_mask(
+                    len,
+                    has_nulls,
+                    &is_null,
+                    |i| set.binary_search(&get(i)).is_ok(),
+                    out,
+                );
+            }
+        },
+        &mut out[..len],
+    )
 }
 
 fn eval_float<T, F>(
@@ -697,44 +680,13 @@ where
     let len = arr.len();
     let has_nulls = arr.null_count() > 0;
     let is_null = |i| arr.is_null(i);
-    match pred {
-        FilterPredicate::Eq(v) => {
-            let t = parse(v)?;
-            apply_mask(len, has_nulls, is_null, |i| vals[i] == t, out);
-        }
-        FilterPredicate::NotEq(v) => {
-            let t = parse(v)?;
-            apply_mask(len, has_nulls, is_null, |i| vals[i] != t, out);
-        }
-        FilterPredicate::Lt(v) => {
-            let t = parse(v)?;
-            apply_mask(len, has_nulls, is_null, |i| vals[i] < t, out);
-        }
-        FilterPredicate::LtEq(v) => {
-            let t = parse(v)?;
-            apply_mask(len, has_nulls, is_null, |i| vals[i] <= t, out);
-        }
-        FilterPredicate::Gt(v) => {
-            let t = parse(v)?;
-            apply_mask(len, has_nulls, is_null, |i| vals[i] > t, out);
-        }
-        FilterPredicate::GtEq(v) => {
-            let t = parse(v)?;
-            apply_mask(len, has_nulls, is_null, |i| vals[i] >= t, out);
-        }
-        FilterPredicate::Between { low, high } => {
-            let lo = parse(low)?;
-            let hi = parse(high)?;
-            apply_mask(
-                len,
-                has_nulls,
-                is_null,
-                |i| vals[i] >= lo && vals[i] <= hi,
-                out,
-            );
-        }
-        FilterPredicate::In(list) => {
-            let targets: Vec<T::Native> = list.iter().map(parse).collect::<Result<_, _>>()?;
+    eval_cmp_loop(
+        has_nulls,
+        is_null,
+        |i| vals[i],
+        pred,
+        parse,
+        |targets, out| {
             apply_mask(
                 len,
                 has_nulls,
@@ -742,22 +694,9 @@ where
                 |i| targets.iter().any(|&t| vals[i] == t),
                 out,
             );
-        }
-        FilterPredicate::IsNull | FilterPredicate::IsNotNull => {}
-        FilterPredicate::StartsWith { .. }
-        | FilterPredicate::EndsWith { .. }
-        | FilterPredicate::Contains { .. }
-        | FilterPredicate::Like { .. }
-        | FilterPredicate::EqIgnoreAsciiCase(_)
-        | FilterPredicate::NotEqIgnoreAsciiCase(_)
-        | FilterPredicate::InIgnoreAsciiCase(_) => {
-            return Err(ArrowError::InvalidFilter {
-                reason: "string pattern / ASCII case-insensitive predicate requires a byte/string column"
-                    .to_owned(),
-            });
-        }
-    }
-    Ok(())
+        },
+        &mut out[..len],
+    )
 }
 
 fn parse_byte_array(v: &FilterValue) -> Result<&[u8], ArrowError> {

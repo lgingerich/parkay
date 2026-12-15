@@ -1,6 +1,6 @@
 //! Pure LSB-first row-selection bitmask kernels used by [`super::RowGroupDecoder`].
 
-use arrow_array::BooleanArray;
+use arrow_array::{Array, BooleanArray};
 use arrow_buffer::{BooleanBuffer, Buffer, MutableBuffer};
 
 /// Returns the 0-based index of the first set bit in `mask[0..bit_len]`, or `None` if all
@@ -114,6 +114,74 @@ pub(super) fn apply_eval_to_window_mask(
         *out_byte = new_byte;
     }
     debug_assert_eq!(k, eval_results.len());
+    surviving
+}
+
+/// Applies a [`BooleanArray`] predicate mask directly to `window_mask` without staging an
+/// intermediate `Vec<bool>`, returning the surviving row count.
+pub(super) fn apply_boolean_array_to_window_mask(
+    all_selected: bool,
+    mask_arr: &BooleanArray,
+    window_rows: u32,
+    window_mask: &mut [u8],
+) -> usize {
+    let rows = window_rows as usize;
+    if all_selected {
+        debug_assert_eq!(mask_arr.len(), rows);
+        let values = mask_arr.values();
+        if mask_arr.null_count() == 0 && values.offset().is_multiple_of(8) {
+            let byte_off = values.offset() / 8;
+            let byte_len = rows.div_ceil(8);
+            let src = &values.inner().as_slice()[byte_off..byte_off + byte_len];
+            window_mask[..byte_len].copy_from_slice(src);
+            let rem = rows % 8;
+            if rem != 0 {
+                window_mask[byte_len - 1] &= (1_u8 << rem) - 1;
+            }
+            return window_mask[..byte_len]
+                .iter()
+                .map(|b| b.count_ones() as usize)
+                .sum();
+        }
+        let mut surviving = 0_usize;
+        for (byte_idx, out_byte) in window_mask.iter_mut().enumerate() {
+            let base = byte_idx * 8;
+            let end = (base + 8).min(rows);
+            let mut byte = 0_u8;
+            for i in base..end {
+                if mask_arr.is_valid(i) && mask_arr.value(i) {
+                    byte |= 1_u8 << (i - base);
+                }
+            }
+            *out_byte = byte;
+            surviving += byte.count_ones() as usize;
+        }
+        return surviving;
+    }
+
+    let mut k = 0_usize;
+    let mut surviving = 0_usize;
+    for (byte_idx, out_byte) in window_mask.iter_mut().enumerate() {
+        let mut bits = *out_byte;
+        let base_row = byte_idx * 8;
+        let mut new_byte = bits;
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            let row = base_row + tz;
+            if row >= rows {
+                break;
+            }
+            if mask_arr.is_valid(k) && mask_arr.value(k) {
+                surviving += 1;
+            } else {
+                new_byte &= !(1_u8 << tz);
+            }
+            k += 1;
+            bits &= bits - 1;
+        }
+        *out_byte = new_byte;
+    }
+    debug_assert_eq!(k, mask_arr.len());
     surviving
 }
 

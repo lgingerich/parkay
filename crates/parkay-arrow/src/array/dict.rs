@@ -417,11 +417,7 @@ fn encode_array_as_dictionary(
         _ => encode_primitive_fallback(array, column)?,
     };
 
-    let mut raw_u32 = MutableBuffer::from_len_zeroed(codes.len() * 4);
-    let (out_chunks, _) = raw_u32.as_slice_mut().as_chunks_mut::<4>();
-    for (out, code) in out_chunks.iter_mut().zip(codes) {
-        *out = code.to_le_bytes();
-    }
+    let raw_u32 = MutableBuffer::from(codes);
     build_dictionary_from_codes(raw_u32, 4, len, nulls, values, key_type, column)
 }
 

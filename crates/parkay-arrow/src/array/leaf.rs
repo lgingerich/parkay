@@ -140,7 +140,7 @@ impl LeafBuffers {
     /// Allocates initial 64-byte-aligned `MutableBuffer`s sized for `sizing`, reusing
     /// `reused_values` when provided for a fixed-width converting leaf so steady-state
     /// batches neither allocate nor zero-fill the temporary decode buffer.
-    pub(crate) fn allocate_with_scratch(
+    fn allocate_with_scratch(
         layout: ValuesLayout,
         nullable: bool,
         sizing: BatchSizing,
@@ -484,7 +484,7 @@ impl LeafBuffers {
 
     /// Grows (or freezes, for `BinaryLayout::View` data buffers) the buffer that hit
     /// [`Stopped::OutputFull`].
-    pub(crate) fn grow(&mut self, buffer: OutputBuffer, needed: u32) -> Result<(), ArrowError> {
+    fn grow(&mut self, buffer: OutputBuffer, needed: u32) -> Result<(), ArrowError> {
         self.grow_with_source::<&[u8]>(buffer, needed, None)
     }
 
@@ -583,7 +583,7 @@ impl LeafBuffers {
         self.finish_with_scratch(data_type, conversion, arrow_nullable, ancestor_plans, None)
     }
 
-    pub(crate) fn finish_with_scratch(
+    fn finish_with_scratch(
         mut self,
         data_type: &DataType,
         conversion: LeafConversion,
@@ -903,148 +903,65 @@ fn wrap_fixed_buffer(
     slot_count: usize,
     nulls: Option<NullBuffer>,
 ) -> Result<ArrayRef, ArrowError> {
+    macro_rules! prim {
+        ($ty:ty) => {
+            Ok(unchecked::into_ref(wrap_primitive::<$ty>(
+                buffer, slot_count, nulls,
+            )))
+        };
+    }
+    macro_rules! ts {
+        ($ty:ty, $tz:expr) => {
+            Ok(unchecked::into_ref(
+                wrap_primitive::<$ty>(buffer, slot_count, nulls).with_timezone_opt($tz.clone()),
+            ))
+        };
+    }
+    macro_rules! dec {
+        ($ty:ty, $p:expr, $s:expr) => {
+            Ok(unchecked::into_ref(
+                wrap_primitive::<$ty>(buffer, slot_count, nulls)
+                    .with_precision_and_scale(*$p, *$s)?,
+            ))
+        };
+    }
     match data_type {
         DataType::Null => Ok(Arc::new(NullArray::new(slot_count))),
-        DataType::Int8 => Ok(unchecked::into_ref(wrap_primitive::<Int8Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::Int16 => Ok(unchecked::into_ref(wrap_primitive::<Int16Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::Int32 => Ok(unchecked::into_ref(wrap_primitive::<Int32Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::Int64 => Ok(unchecked::into_ref(wrap_primitive::<Int64Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::UInt8 => Ok(unchecked::into_ref(wrap_primitive::<UInt8Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::UInt16 => Ok(unchecked::into_ref(wrap_primitive::<UInt16Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::UInt32 => Ok(unchecked::into_ref(wrap_primitive::<UInt32Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::UInt64 => Ok(unchecked::into_ref(wrap_primitive::<UInt64Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::Float16 => Ok(unchecked::into_ref(wrap_primitive::<Float16Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::Float32 => Ok(unchecked::into_ref(wrap_primitive::<Float32Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::Float64 => Ok(unchecked::into_ref(wrap_primitive::<Float64Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::Date32 => Ok(unchecked::into_ref(wrap_primitive::<Date32Type>(
-            buffer, slot_count, nulls,
-        ))),
-        DataType::Date64 => Ok(unchecked::into_ref(wrap_primitive::<Date64Type>(
-            buffer, slot_count, nulls,
-        ))),
+        DataType::Int8 => prim!(Int8Type),
+        DataType::Int16 => prim!(Int16Type),
+        DataType::Int32 => prim!(Int32Type),
+        DataType::Int64 => prim!(Int64Type),
+        DataType::UInt8 => prim!(UInt8Type),
+        DataType::UInt16 => prim!(UInt16Type),
+        DataType::UInt32 => prim!(UInt32Type),
+        DataType::UInt64 => prim!(UInt64Type),
+        DataType::Float16 => prim!(Float16Type),
+        DataType::Float32 => prim!(Float32Type),
+        DataType::Float64 => prim!(Float64Type),
+        DataType::Date32 => prim!(Date32Type),
+        DataType::Date64 => prim!(Date64Type),
+        DataType::Time32(TimeUnit::Second) => prim!(Time32SecondType),
+        DataType::Time32(TimeUnit::Millisecond) => prim!(Time32MillisecondType),
+        DataType::Time64(TimeUnit::Microsecond) => prim!(Time64MicrosecondType),
+        DataType::Time64(TimeUnit::Nanosecond) => prim!(Time64NanosecondType),
+        DataType::Timestamp(TimeUnit::Second, tz) => ts!(TimestampSecondType, tz),
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => ts!(TimestampMillisecondType, tz),
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => ts!(TimestampMicrosecondType, tz),
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => ts!(TimestampNanosecondType, tz),
+        DataType::Duration(TimeUnit::Second) => prim!(DurationSecondType),
+        DataType::Duration(TimeUnit::Millisecond) => prim!(DurationMillisecondType),
+        DataType::Duration(TimeUnit::Microsecond) => prim!(DurationMicrosecondType),
+        DataType::Duration(TimeUnit::Nanosecond) => prim!(DurationNanosecondType),
+        DataType::Interval(IntervalUnit::YearMonth) => prim!(IntervalYearMonthType),
+        DataType::Interval(IntervalUnit::DayTime) => prim!(IntervalDayTimeType),
+        DataType::Interval(IntervalUnit::MonthDayNano) => prim!(IntervalMonthDayNanoType),
+        DataType::Decimal32(p, s) => dec!(Decimal32Type, p, s),
+        DataType::Decimal64(p, s) => dec!(Decimal64Type, p, s),
+        DataType::Decimal128(p, s) => dec!(Decimal128Type, p, s),
+        DataType::Decimal256(p, s) => dec!(Decimal256Type, p, s),
         DataType::FixedSizeBinary(size) => Ok(unchecked::into_ref(FixedSizeBinaryArray::try_new(
             *size, buffer, nulls,
         )?)),
-        other => wrap_temporal_or_decimal(other, buffer, slot_count, nulls),
-    }
-}
-
-fn wrap_temporal_or_decimal(
-    data_type: &DataType,
-    buffer: Buffer,
-    slot_count: usize,
-    nulls: Option<NullBuffer>,
-) -> Result<ArrayRef, ArrowError> {
-    match data_type {
-        DataType::Time32(TimeUnit::Second) => {
-            Ok(unchecked::into_ref(wrap_primitive::<Time32SecondType>(
-                buffer, slot_count, nulls,
-            )))
-        }
-        DataType::Time32(TimeUnit::Millisecond) => {
-            Ok(unchecked::into_ref(
-                wrap_primitive::<Time32MillisecondType>(buffer, slot_count, nulls),
-            ))
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            Ok(unchecked::into_ref(
-                wrap_primitive::<Time64MicrosecondType>(buffer, slot_count, nulls),
-            ))
-        }
-        DataType::Time64(TimeUnit::Nanosecond) => {
-            Ok(unchecked::into_ref(wrap_primitive::<Time64NanosecondType>(
-                buffer, slot_count, nulls,
-            )))
-        }
-        DataType::Timestamp(TimeUnit::Second, tz) => Ok(unchecked::into_ref(
-            wrap_primitive::<TimestampSecondType>(buffer, slot_count, nulls)
-                .with_timezone_opt(tz.clone()),
-        )),
-        DataType::Timestamp(TimeUnit::Millisecond, tz) => Ok(unchecked::into_ref(
-            wrap_primitive::<TimestampMillisecondType>(buffer, slot_count, nulls)
-                .with_timezone_opt(tz.clone()),
-        )),
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => Ok(unchecked::into_ref(
-            wrap_primitive::<TimestampMicrosecondType>(buffer, slot_count, nulls)
-                .with_timezone_opt(tz.clone()),
-        )),
-        DataType::Timestamp(TimeUnit::Nanosecond, tz) => Ok(unchecked::into_ref(
-            wrap_primitive::<TimestampNanosecondType>(buffer, slot_count, nulls)
-                .with_timezone_opt(tz.clone()),
-        )),
-        DataType::Duration(TimeUnit::Second) => {
-            Ok(unchecked::into_ref(wrap_primitive::<DurationSecondType>(
-                buffer, slot_count, nulls,
-            )))
-        }
-        DataType::Duration(TimeUnit::Millisecond) => {
-            Ok(unchecked::into_ref(
-                wrap_primitive::<DurationMillisecondType>(buffer, slot_count, nulls),
-            ))
-        }
-        DataType::Duration(TimeUnit::Microsecond) => {
-            Ok(unchecked::into_ref(
-                wrap_primitive::<DurationMicrosecondType>(buffer, slot_count, nulls),
-            ))
-        }
-        DataType::Duration(TimeUnit::Nanosecond) => {
-            Ok(unchecked::into_ref(
-                wrap_primitive::<DurationNanosecondType>(buffer, slot_count, nulls),
-            ))
-        }
-        DataType::Interval(IntervalUnit::YearMonth) => {
-            Ok(unchecked::into_ref(
-                wrap_primitive::<IntervalYearMonthType>(buffer, slot_count, nulls),
-            ))
-        }
-        DataType::Interval(IntervalUnit::DayTime) => {
-            Ok(unchecked::into_ref(wrap_primitive::<IntervalDayTimeType>(
-                buffer, slot_count, nulls,
-            )))
-        }
-        DataType::Interval(IntervalUnit::MonthDayNano) => {
-            Ok(unchecked::into_ref(wrap_primitive::<
-                IntervalMonthDayNanoType,
-            >(buffer, slot_count, nulls)))
-        }
-        DataType::Decimal32(p, s) => Ok(unchecked::into_ref(
-            wrap_primitive::<Decimal32Type>(buffer, slot_count, nulls)
-                .with_precision_and_scale(*p, *s)?,
-        )),
-        DataType::Decimal64(p, s) => Ok(unchecked::into_ref(
-            wrap_primitive::<Decimal64Type>(buffer, slot_count, nulls)
-                .with_precision_and_scale(*p, *s)?,
-        )),
-        DataType::Decimal128(p, s) => Ok(unchecked::into_ref(
-            wrap_primitive::<Decimal128Type>(buffer, slot_count, nulls)
-                .with_precision_and_scale(*p, *s)?,
-        )),
-        DataType::Decimal256(p, s) => Ok(unchecked::into_ref(
-            wrap_primitive::<Decimal256Type>(buffer, slot_count, nulls)
-                .with_precision_and_scale(*p, *s)?,
-        )),
         _ => Err(ArrowError::UnsupportedType {
             field: String::new(),
             reason: format!("fixed layout cannot construct Arrow {data_type}"),
