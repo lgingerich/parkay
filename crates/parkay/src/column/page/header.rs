@@ -60,12 +60,15 @@ impl PageEncoding {
             Self::RleBoolean => PushdownCapabilities::RUN_EVAL
                 .union(PushdownCapabilities::DIRECT_COMPARE)
                 .union(PushdownCapabilities::SELECTION_MASK_FILTER),
+            Self::Alp(_) => PushdownCapabilities::BLOCK_PRUNE
+                .union(PushdownCapabilities::DIRECT_COMPARE)
+                .union(PushdownCapabilities::SELECTION_MASK_FILTER)
+                .union(PushdownCapabilities::RANDOM_ACCESS_SKIP),
             Self::Plain
             | Self::ByteStreamSplit(_)
             | Self::DeltaBinaryPacked(_)
             | Self::DeltaLengthByteArray(_)
-            | Self::DeltaByteArray(_)
-            | Self::Alp(_) => PushdownCapabilities::NONE,
+            | Self::DeltaByteArray(_) => PushdownCapabilities::NONE,
         }
     }
 }

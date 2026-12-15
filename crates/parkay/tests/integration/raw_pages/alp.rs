@@ -3,8 +3,9 @@
 //! trailing-byte checks, V1 `BIT_PACKED` levels, malformed section errors, and chunks
 //! whose physical type does not allow `ALP`.
 
-use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions};
+use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions, RowSelectionMut};
 use parkay::errors::AlpError;
+use parkay::pruning::{Predicate, Value};
 
 use super::support::{
     CHUNK_OFFSET, CODEC_UNCOMPRESSED, ColumnSpec, LEVELS, TYPE_DOUBLE, TYPE_FLOAT, pack_lsb_u64,
@@ -486,5 +487,284 @@ fn malformed_alp_sections_surface_as_read_error_alp() {
             position: 4,
             vector_len: 4,
         }))
+    );
+}
+
+fn build_multi_vector_alp_f32() -> Vec<u8> {
+    // 6 vectors of 64 elements (384 values total, log_vector_size = 6):
+    // V0: negative range [-10.0 .. -3.7] (exponent=1, factor=0, for=-100, bw=6), no exceptions
+    // V1: high range [100.0 .. 163.0] (exponent=0, factor=0, for=100, bw=6), no exceptions
+    // V2: mid range [0.00 .. 0.63] (exponent=2, factor=0, for=0, bw=6), sorted NaN/-0.0/+Inf exceptions
+    // V3: unsorted & duplicate last-write-wins exceptions on constant vector (bw=0, val=5.0)
+    // V4: factor > 0 (exponent=3, factor=1, for=-10, bw=5) -> [-0.10, -0.09, ..., +0.21]
+    // V5: wrapping FOR (i32::MAX - 5, bw=4) exercising decoded fallback
+    let deltas_64: Vec<u64> = (0..64).collect();
+    AlpPageSpec {
+        value_type: AlpType::Float,
+        log_vector_size: 6,
+        vectors: vec![
+            AlpVectorSpec {
+                exponent: 1,
+                factor: 0,
+                frame_of_reference: u64::from((-100_i32).cast_unsigned()),
+                bit_width: 6,
+                deltas: deltas_64.clone(),
+                exceptions: vec![],
+            },
+            AlpVectorSpec {
+                exponent: 0,
+                factor: 0,
+                frame_of_reference: 100,
+                bit_width: 6,
+                deltas: deltas_64.clone(),
+                exceptions: vec![],
+            },
+            AlpVectorSpec {
+                exponent: 2,
+                factor: 0,
+                frame_of_reference: 0,
+                bit_width: 6,
+                deltas: deltas_64,
+                exceptions: vec![
+                    (3, u64::from(f32::NAN.to_bits())),
+                    (17, u64::from((-0.0_f32).to_bits())),
+                    (40, u64::from(f32::INFINITY.to_bits())),
+                    (63, u64::from(f32::NEG_INFINITY.to_bits())),
+                ],
+            },
+            AlpVectorSpec {
+                exponent: 0,
+                factor: 0,
+                frame_of_reference: 5,
+                bit_width: 0,
+                deltas: vec![0; 64],
+                exceptions: vec![
+                    (30, u64::from(5.0_f32.to_bits())),
+                    (5, u64::from(f32::NAN.to_bits())),
+                    (30, u64::from(99.0_f32.to_bits())), // duplicate position: last-write-wins
+                    (12, u64::from((-5.0_f32).to_bits())),
+                ],
+            },
+            AlpVectorSpec {
+                exponent: 3,
+                factor: 1,
+                frame_of_reference: u64::from((-10_i32).cast_unsigned()),
+                bit_width: 5,
+                deltas: (0..64).map(|i| i % 32).collect(),
+                exceptions: vec![],
+            },
+            AlpVectorSpec {
+                exponent: 0,
+                factor: 0,
+                frame_of_reference: u64::from((i32::MAX - 5).cast_unsigned()),
+                bit_width: 4,
+                deltas: (0..64).map(|i| i % 16).collect(),
+                exceptions: vec![(1, u64::from(0.0_f32.to_bits()))],
+            },
+        ],
+    }
+    .encode()
+}
+
+fn build_multi_vector_alp_f64() -> Vec<u8> {
+    let deltas_64: Vec<u64> = (0..64).collect();
+    AlpPageSpec {
+        value_type: AlpType::Double,
+        log_vector_size: 6,
+        vectors: vec![
+            AlpVectorSpec {
+                exponent: 2,
+                factor: 0,
+                frame_of_reference: (-500_i64).cast_unsigned(),
+                bit_width: 6,
+                deltas: deltas_64.clone(),
+                exceptions: vec![],
+            },
+            AlpVectorSpec {
+                exponent: 0,
+                factor: 0,
+                frame_of_reference: 1000,
+                bit_width: 6,
+                deltas: deltas_64.clone(),
+                exceptions: vec![],
+            },
+            AlpVectorSpec {
+                exponent: 3,
+                factor: 1,
+                frame_of_reference: (-20_i64).cast_unsigned(),
+                bit_width: 6,
+                deltas: deltas_64,
+                exceptions: vec![
+                    (45, (-0.0_f64).to_bits()),
+                    (2, f64::NAN.to_bits()),
+                    (45, 0.25_f64.to_bits()), // duplicate position
+                ],
+            },
+            AlpVectorSpec {
+                exponent: 0,
+                factor: 0,
+                frame_of_reference: (i64::MAX - 3).cast_unsigned(),
+                bit_width: 3,
+                deltas: (0..64).map(|i| i % 8).collect(),
+                exceptions: vec![],
+            },
+        ],
+    }
+    .encode()
+}
+
+fn assert_alp_pushdown_matches_materialized(
+    page_bytes: &[u8],
+    value_type: AlpType,
+    row_count: u32,
+    nullable: bool,
+    initial_mask: &[u8],
+    predicates: &[Predicate<'_>],
+) {
+    let spec = ColumnSpec::new(value_type.physical_type())
+        .nullable(nullable)
+        .codec(CODEC_UNCOMPRESSED);
+    let raw = wrap_raw_chunk(page_bytes, u64::from(row_count), spec);
+    let bytes = raw.bytes();
+    let mut reader = raw.reader(ReadOptions::new().with_encoded_pushdown(true));
+    let mut codecs = Codecs::new();
+    for pred in predicates {
+        let mut mask_on = initial_mask.to_vec();
+        let mut mask_off = initial_mask.to_vec();
+        let mut sel_on = RowSelectionMut::new(&mut mask_on, row_count).unwrap();
+        let mut sel_off = RowSelectionMut::new(&mut mask_off, row_count).unwrap();
+
+        reader.begin(
+            &raw.chunk,
+            &parkay::Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(true),
+        );
+        let prog_on = reader
+            .filter(bytes, &mut codecs, pred, &mut sel_on)
+            .unwrap();
+
+        reader.begin(
+            &raw.chunk,
+            &parkay::Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(false),
+        );
+        let prog_off = reader
+            .filter(bytes, &mut codecs, pred, &mut sel_off)
+            .unwrap();
+
+        assert_eq!(prog_on.rows_consumed(), row_count, "{pred:?}");
+        assert_eq!(prog_off.rows_consumed(), row_count, "{pred:?}");
+        assert_eq!(prog_on.rows_matched(), prog_off.rows_matched(), "{pred:?}");
+        assert_eq!(mask_on, mask_off, "bitmask mismatch for {pred:?}");
+    }
+}
+
+#[test]
+fn alp_encoded_pushdown_matches_materialized_f32_and_f64() {
+    let f32_section = build_multi_vector_alp_f32();
+    let f32_page = alp_v2_page(384, 0, &[], &f32_section);
+    let f32_in = [Value::Float(5.0), Value::Float(105.0), Value::Float(0.0)];
+    let f32_preds = [
+        Predicate::Eq(Value::Float(0.0)),
+        Predicate::Eq(Value::Float(-0.0)),
+        Predicate::Eq(Value::Float(5.0)),
+        Predicate::Eq(Value::Float(99.0)),
+        Predicate::Eq(Value::Float(f32::NAN)),
+        Predicate::NotEq(Value::Float(5.0)),
+        Predicate::NotEq(Value::Float(f32::NAN)),
+        Predicate::Lt(Value::Float(0.0)),
+        Predicate::LtEq(Value::Float(0.25)),
+        Predicate::Gt(Value::Float(0.25)),
+        Predicate::GtEq(Value::Float(100.0)),
+        Predicate::Between {
+            low: Value::Float(-5.0),
+            high: Value::Float(10.0),
+        },
+        Predicate::In(&f32_in),
+    ];
+    let full_384 = vec![0xFF_u8; 384_usize.div_ceil(8)];
+    assert_alp_pushdown_matches_materialized(
+        &f32_page,
+        AlpType::Float,
+        384,
+        false,
+        &full_384,
+        &f32_preds,
+    );
+
+    // Sparse incoming selection with whole unselected vectors (rows 64..128 and 192..256 = 0).
+    let mut sparse_384 = vec![0_u8; 384_usize.div_ceil(8)];
+    for r in (0..64).chain(128..192).chain(256..384).step_by(3) {
+        sparse_384[r / 8] |= 1_u8 << (r % 8);
+    }
+    assert_alp_pushdown_matches_materialized(
+        &f32_page,
+        AlpType::Float,
+        384,
+        false,
+        &sparse_384,
+        &f32_preds,
+    );
+
+    let f64_section = build_multi_vector_alp_f64();
+    let f64_page = alp_v2_page(256, 0, &[], &f64_section);
+    let f64_in = [Value::Double(-4.5), Value::Double(1010.0)];
+    let f64_preds = [
+        Predicate::Eq(Value::Double(0.0)),
+        Predicate::Eq(Value::Double(0.25)),
+        Predicate::NotEq(Value::Double(0.25)),
+        Predicate::Lt(Value::Double(0.0)),
+        Predicate::LtEq(Value::Double(0.25)),
+        Predicate::Gt(Value::Double(0.25)),
+        Predicate::GtEq(Value::Double(1000.0)),
+        Predicate::Between {
+            low: Value::Double(-4.8),
+            high: Value::Double(0.3),
+        },
+        Predicate::In(&f64_in),
+    ];
+    let full_256 = vec![0xFF_u8; 256_usize.div_ceil(8)];
+    assert_alp_pushdown_matches_materialized(
+        &f64_page,
+        AlpType::Double,
+        256,
+        false,
+        &full_256,
+        &f64_preds,
+    );
+}
+
+#[test]
+fn alp_encoded_pushdown_nullable_mixed_blocks_straddling_vectors() {
+    // 512 nullable rows with alternating valid/null pattern (256 valid values -> 4 vectors of 64).
+    // Bit-packed 1-bit definition levels: header = ((512 / 8) << 1) | 1 = 129 -> varint [0x81, 0x01],
+    // followed by 64 bytes of 0b0101_0101 (256 valid rows, 256 nulls).
+    let mut def_levels = vec![0x81_u8, 0x01];
+    def_levels.resize(2 + 64, 0x55);
+    let f64_section = build_multi_vector_alp_f64();
+    let page = alp_v2_page(512, 256, &def_levels, &f64_section);
+    let preds = [
+        Predicate::Eq(Value::Double(0.25)),
+        Predicate::NotEq(Value::Double(0.25)),
+        Predicate::Lt(Value::Double(0.0)),
+        Predicate::GtEq(Value::Double(1000.0)),
+        Predicate::Between {
+            low: Value::Double(-4.8),
+            high: Value::Double(0.3),
+        },
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+    let mut sparse_512 = vec![0_u8; 512_usize.div_ceil(8)];
+    for r in (0..256).chain(384..512) {
+        sparse_512[r / 8] |= 1_u8 << (r % 8);
+    }
+    assert_alp_pushdown_matches_materialized(
+        &page,
+        AlpType::Double,
+        512,
+        true,
+        &sparse_512,
+        &preds,
     );
 }

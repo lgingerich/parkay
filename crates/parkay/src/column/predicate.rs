@@ -86,18 +86,22 @@ impl PushdownCapabilities {
     pub(in crate::column) const NONE: Self = Self(0);
     /// `O(1)` / `O(log D)` whole-page reject before scanning rows (e.g., dictionary summary).
     pub(in crate::column) const PAGE_PRUNE: Self = Self(1 << 0);
+    /// `O(1)` intra-page block/vector pruning from compressed metadata (e.g., ALP vector bounds).
+    pub(in crate::column) const BLOCK_PRUNE: Self = Self(1 << 1);
     /// `O(1)` evaluation of repeated/constant runs (RLE runs, `DELTA_BINARY_PACKED` `bit_width == 0`).
-    pub(in crate::column) const RUN_EVAL: Self = Self(1 << 1);
+    pub(in crate::column) const RUN_EVAL: Self = Self(1 << 2);
     /// Direct evaluation of `Eq`/`NotEq`/`Lt`/`LtEq`/`Gt`/`GtEq`/`Between` without materializing.
-    pub(in crate::column) const DIRECT_COMPARE: Self = Self(1 << 2);
+    pub(in crate::column) const DIRECT_COMPARE: Self = Self(1 << 3);
     /// Direct evaluation of `In` without materializing.
-    pub(in crate::column) const DIRECT_IN: Self = Self(1 << 3);
+    pub(in crate::column) const DIRECT_IN: Self = Self(1 << 4);
     /// Native `StartsWith`/`EndsWith`/`Contains`/`Like` evaluation.
-    pub(in crate::column) const STRING_PATTERN: Self = Self(1 << 4);
+    pub(in crate::column) const STRING_PATTERN: Self = Self(1 << 5);
     /// Native ASCII case-insensitive (`ignore_ascii_case`) evaluation.
-    pub(in crate::column) const IGNORE_ASCII_CASE: Self = Self(1 << 5);
+    pub(in crate::column) const IGNORE_ASCII_CASE: Self = Self(1 << 6);
     /// Honors incoming `RowSelection` mask during encoded filtering.
-    pub(in crate::column) const SELECTION_MASK_FILTER: Self = Self(1 << 6);
+    pub(in crate::column) const SELECTION_MASK_FILTER: Self = Self(1 << 7);
+    /// `O(1)` random-access seek across unselected blocks/vectors.
+    pub(in crate::column) const RANDOM_ACCESS_SKIP: Self = Self(1 << 8);
 
     /// Combines two capability sets.
     #[inline]
@@ -160,6 +164,35 @@ impl Decimal256Key {
             bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
         ]);
         Self(hi, lo)
+    }
+}
+
+/// Non-`In` float comparison operator extracted from a [`PreparedPredicate`] for
+/// compressed-domain encodings such as `ALP`.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::column) enum FloatCompareOp<T> {
+    Eq(T),
+    NotEq(T),
+    Lt(T),
+    LtEq(T),
+    Gt(T),
+    GtEq(T),
+    Between { low: T, high: T },
+}
+
+impl<T: Copy + PartialOrd> FloatCompareOp<T> {
+    /// Evaluates this IEEE-754 comparison operator against `value`.
+    #[inline]
+    pub(in crate::column) fn eval(self, value: T) -> bool {
+        match self {
+            Self::Eq(lit) => value == lit,
+            Self::NotEq(lit) => value != lit,
+            Self::Lt(lit) => value < lit,
+            Self::LtEq(lit) => value <= lit,
+            Self::Gt(lit) => value > lit,
+            Self::GtEq(lit) => value >= lit,
+            Self::Between { low, high } => value >= low && value <= high,
+        }
     }
 }
 
@@ -1872,6 +1905,42 @@ impl<'a> PreparedPredicate<'a> {
             }
         };
         Ok(Self(kind))
+    }
+
+    /// Extracts a non-`In` `f32` comparison operator when this predicate targets `FLOAT`.
+    #[inline]
+    pub(in crate::column) const fn as_float_compare_op(&self) -> Option<FloatCompareOp<f32>> {
+        let PreparedKind::Fixed(FixedCompare::Float(op)) = self.0 else {
+            return None;
+        };
+        match op {
+            CompareOp::Eq(v) => Some(FloatCompareOp::Eq(v)),
+            CompareOp::NotEq(v) => Some(FloatCompareOp::NotEq(v)),
+            CompareOp::Lt(v) => Some(FloatCompareOp::Lt(v)),
+            CompareOp::LtEq(v) => Some(FloatCompareOp::LtEq(v)),
+            CompareOp::Gt(v) => Some(FloatCompareOp::Gt(v)),
+            CompareOp::GtEq(v) => Some(FloatCompareOp::GtEq(v)),
+            CompareOp::Between { low, high } => Some(FloatCompareOp::Between { low, high }),
+            CompareOp::In => None,
+        }
+    }
+
+    /// Extracts a non-`In` `f64` comparison operator when this predicate targets `DOUBLE`.
+    #[inline]
+    pub(in crate::column) const fn as_double_compare_op(&self) -> Option<FloatCompareOp<f64>> {
+        let PreparedKind::Fixed(FixedCompare::Double(op)) = self.0 else {
+            return None;
+        };
+        match op {
+            CompareOp::Eq(v) => Some(FloatCompareOp::Eq(v)),
+            CompareOp::NotEq(v) => Some(FloatCompareOp::NotEq(v)),
+            CompareOp::Lt(v) => Some(FloatCompareOp::Lt(v)),
+            CompareOp::LtEq(v) => Some(FloatCompareOp::LtEq(v)),
+            CompareOp::Gt(v) => Some(FloatCompareOp::Gt(v)),
+            CompareOp::GtEq(v) => Some(FloatCompareOp::GtEq(v)),
+            CompareOp::Between { low, high } => Some(FloatCompareOp::Between { low, high }),
+            CompareOp::In => None,
+        }
     }
 
     /// High-level dispatch category for page-level fast paths.

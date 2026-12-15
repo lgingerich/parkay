@@ -229,67 +229,40 @@ impl ActivePage {
                 return Ok(None);
             }
             PageLevels::AllValid => {
-                filter_all_valid_blocks(
+                if let ValuesState::Alp(alp) = &mut ready.values {
+                    alp.filter_dense(
+                        body.values,
+                        context.predicate,
+                        values_buffers.alp_unsorted_scratch,
+                        selection,
+                    )
+                    .map_err(|source| ReadError::page(page_offset, source))?;
+                } else {
+                    filter_all_valid_blocks(
+                        &mut ready.values,
+                        body.values,
+                        plan,
+                        page_entry_count,
+                        values_buffers,
+                        context,
+                        selection,
+                    )
+                    .map_err(|source| ReadError::page(page_offset, source))?;
+                }
+            }
+            PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
+                filter_nullable_encoded_blocks(
+                    &mut ready.levels,
                     &mut ready.values,
+                    body.definition_levels,
                     body.values,
+                    page_offset,
                     plan,
                     page_entry_count,
                     values_buffers,
                     context,
                     selection,
-                )
-                .map_err(|source| ReadError::page(page_offset, source))?;
-            }
-            PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
-                let values = &mut ready.values;
-                for_each_nullable_block(
-                    &mut ready.levels,
-                    body.definition_levels,
-                    page_offset,
-                    selection,
                     validity_buf,
-                    |validity, validity_buf, block_sel| {
-                        let block_rows = block_sel.row_count();
-                        if !block_sel.any_selected_in(0, block_rows) {
-                            let valid_count = match validity {
-                                BlockValidity::AllNull => 0,
-                                BlockValidity::AllValid => block_rows,
-                                BlockValidity::Mixed { valid_count } => valid_count,
-                            };
-                            if valid_count > 0 {
-                                values.skip(
-                                    body.values,
-                                    valid_count,
-                                    plan.stored_form,
-                                    page_entry_count,
-                                    values_buffers.delta_byte_array,
-                                )?;
-                            }
-                            return Ok(());
-                        }
-                        match validity {
-                            BlockValidity::AllNull => {
-                                block_sel.fill(false);
-                                Ok(())
-                            }
-                            BlockValidity::AllValid => filter_values_dense(
-                                values,
-                                body.values,
-                                values_buffers,
-                                context,
-                                block_sel,
-                            ),
-                            BlockValidity::Mixed { valid_count } => filter_values_mixed_block(
-                                values,
-                                body.values,
-                                values_buffers,
-                                context,
-                                validity_buf,
-                                valid_count,
-                                block_sel,
-                            ),
-                        }
-                    },
                 )?;
             }
         }
@@ -307,6 +280,71 @@ impl ActivePage {
         self.entry_count_left = remaining_after;
         Ok(None)
     }
+}
+
+/// Filters a nullable page in 256-row blocks, skipping all-zero incoming selection blocks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "page-level nullable encoded filter driver forwarding borrowed page sections"
+)]
+fn filter_nullable_encoded_blocks(
+    levels: &mut PageLevels,
+    values: &mut ValuesState,
+    def_levels: &[u8],
+    value_bytes: &[u8],
+    page_offset: u64,
+    plan: ChunkPlan,
+    page_entry_count: u32,
+    values_buffers: &mut ValuesBuffers<'_>,
+    context: EncodedFilterContext<'_>,
+    selection: &mut RowSelectionMut<'_>,
+    validity_buf: &mut [u8; 32],
+) -> Result<(), ReadError> {
+    for_each_nullable_block(
+        levels,
+        def_levels,
+        page_offset,
+        selection,
+        validity_buf,
+        |validity, validity_buf, block_sel| {
+            let block_rows = block_sel.row_count();
+            if !block_sel.any_selected_in(0, block_rows) {
+                let valid_count = match validity {
+                    BlockValidity::AllNull => 0,
+                    BlockValidity::AllValid => block_rows,
+                    BlockValidity::Mixed { valid_count } => valid_count,
+                };
+                if valid_count > 0 {
+                    values.skip(
+                        value_bytes,
+                        valid_count,
+                        plan.stored_form,
+                        page_entry_count,
+                        values_buffers.delta_byte_array,
+                    )?;
+                }
+                return Ok(());
+            }
+            match validity {
+                BlockValidity::AllNull => {
+                    block_sel.fill(false);
+                    Ok(())
+                }
+                BlockValidity::AllValid => {
+                    filter_values_dense(values, value_bytes, values_buffers, context, block_sel)
+                }
+                BlockValidity::Mixed { valid_count } => filter_values_mixed_block(
+                    values,
+                    value_bytes,
+                    values_buffers,
+                    context,
+                    validity_buf,
+                    valid_count,
+                    block_sel,
+                ),
+            }
+        },
+    )
 }
 
 /// Filters an `AllValid` page slice in 256-row blocks, skipping all-zero incoming
@@ -370,12 +408,17 @@ fn filter_values_dense(
             };
             rle.filter_dense(value_bytes, target, selection)
         }
+        ValuesState::Alp(alp) => alp.filter_dense(
+            value_bytes,
+            context.predicate,
+            buffers.alp_unsorted_scratch,
+            selection,
+        ),
         ValuesState::Plain(_)
         | ValuesState::ByteStreamSplit(_)
         | ValuesState::DeltaBinaryPacked(_)
         | ValuesState::DeltaLengthByteArray(_)
-        | ValuesState::DeltaByteArray(_)
-        | ValuesState::Alp(_) => {
+        | ValuesState::DeltaByteArray(_) => {
             debug_assert!(
                 false,
                 "filter_encoded called on encoding without native pushdown support"
@@ -440,12 +483,19 @@ fn filter_values_mixed_block(
             selection.and_range(0, &bool_buf, 0, block);
             Ok(())
         }
+        ValuesState::Alp(alp) => alp.filter_mixed_block(
+            value_bytes,
+            context.predicate,
+            buffers.alp_unsorted_scratch,
+            validity_buf,
+            valid_count,
+            selection,
+        ),
         ValuesState::Plain(_)
         | ValuesState::ByteStreamSplit(_)
         | ValuesState::DeltaBinaryPacked(_)
         | ValuesState::DeltaLengthByteArray(_)
-        | ValuesState::DeltaByteArray(_)
-        | ValuesState::Alp(_) => {
+        | ValuesState::DeltaByteArray(_) => {
             debug_assert!(
                 false,
                 "filter_encoded called on encoding without native pushdown support"

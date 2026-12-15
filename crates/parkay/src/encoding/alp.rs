@@ -139,6 +139,61 @@ pub(crate) struct AlpDecoder {
     has_header: bool,
 }
 
+/// Validated wire metadata and cursor position for the currently active ALP vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlpVectorInfo {
+    /// Vector's frame of reference as unsigned bits (zero-extended for `FLOAT`).
+    pub(crate) frame_of_reference: u64,
+    /// Vector's decimal exponent (`<= 10` for `FLOAT`, `<= 18` for `DOUBLE`).
+    pub(crate) exponent: u8,
+    /// Vector's decimal factor (`<= exponent`).
+    pub(crate) factor: u8,
+    /// Vector's packed delta bit width (`0..=32` for `FLOAT`, `0..=64` for `DOUBLE`).
+    pub(crate) bit_width: u8,
+    /// Number of raw IEEE-754 exceptions in this vector.
+    pub(crate) exception_count: u16,
+    /// Current vector-local index (`0..vector_len`).
+    pub(crate) in_vector: u16,
+    /// Remaining unread elements in this vector (`> 0`).
+    pub(crate) vector_left: u16,
+}
+
+/// Decodes a single `FLOAT` delta using ALP's exact two-step IEEE-754 scaling.
+#[inline]
+#[must_use]
+pub(crate) fn decode_f32_delta(delta: u32, info: AlpVectorInfo) -> f32 {
+    let for_bits = f32::for_bits_from_u64(info.frame_of_reference);
+    let encoded = delta.wrapping_add(for_bits).cast_signed();
+    let scale1 = f32::scale1(info.exponent);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "ALP normative decode converts i32 to f32"
+    )]
+    if info.factor == 0 {
+        (encoded as f32) * scale1
+    } else {
+        ((encoded as f32) * f32::scale0(info.factor)) * scale1
+    }
+}
+
+/// Decodes a single `DOUBLE` delta using ALP's exact two-step IEEE-754 scaling.
+#[inline]
+#[must_use]
+pub(crate) fn decode_f64_delta(delta: u64, info: AlpVectorInfo) -> f64 {
+    let for_bits = f64::for_bits_from_u64(info.frame_of_reference);
+    let encoded = delta.wrapping_add(for_bits).cast_signed();
+    let scale1 = f64::scale1(info.exponent);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "ALP normative decode converts i64 to f64"
+    )]
+    if info.factor == 0 {
+        (encoded as f64) * scale1
+    } else {
+        ((encoded as f64) * f64::scale0(info.factor)) * scale1
+    }
+}
+
 /// Parsed metadata and stream offsets for the currently loaded ALP vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveVector {
@@ -363,6 +418,141 @@ impl AlpDecoder {
                 read: self.elements_read as u64,
             });
         }
+        Ok(())
+    }
+
+    /// Number of unread elements remaining in this ALP values section.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn elements_left(&self) -> u32 {
+        self.num_elements - self.elements_read
+    }
+
+    /// Loads the vector containing the current cursor if not already loaded, and returns
+    /// its validated wire metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlpError`] if no elements remain or the vector header is malformed.
+    pub(crate) fn ensure_active_vector(
+        &mut self,
+        stream: &[u8],
+    ) -> Result<AlpVectorInfo, AlpError> {
+        if self.elements_read >= self.num_elements {
+            return Err(AlpError::ValueCount {
+                value_count: self.num_elements,
+                read: u64::from(self.elements_read) + 1,
+            });
+        }
+        if self.active.vector_left == 0 {
+            self.load_current_vector(stream)?;
+        }
+        Ok(AlpVectorInfo {
+            frame_of_reference: self.active.frame_of_reference,
+            exponent: self.active.exponent,
+            factor: self.active.factor,
+            bit_width: self.active.bit_width,
+            exception_count: self.active.num_exceptions,
+            in_vector: self.current_in_vector(),
+            vector_left: self.active.vector_left,
+        })
+    }
+
+    /// Advances the cursor by `count` (`<= active.vector_left`) elements within the
+    /// currently loaded vector.
+    #[inline]
+    pub(crate) fn advance_active_vector(&mut self, count: u16) {
+        debug_assert!(count <= self.active.vector_left);
+        self.elements_read += u32::from(count);
+        self.active.vector_left -= count;
+    }
+
+    /// Unpacks `dst.len()` raw unsigned `u32` deltas starting at vector-local index
+    /// `in_vector` from the currently loaded `FLOAT` vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlpError::UnexpectedEof`] if `stream` is shorter than the active vector.
+    pub(crate) fn unpack_active_deltas_u32(
+        &self,
+        stream: &[u8],
+        in_vector: u16,
+        dst: &mut [u32],
+    ) -> Result<(), AlpError> {
+        debug_assert_eq!(self.value_type, AlpValueType::Float);
+        let packed_start = self.active.packed_start as usize;
+        let pos_start = self.active.exceptions_pos_start as usize;
+        if pos_start > stream.len() || packed_start > pos_start {
+            return Err(AlpError::UnexpectedEof);
+        }
+        unpack_deltas_range::<f32, 4>(
+            &stream[packed_start..pos_start],
+            self.active.bit_width,
+            in_vector,
+            dst,
+        );
+        Ok(())
+    }
+
+    /// Unpacks `dst.len()` raw unsigned `u64` deltas starting at vector-local index
+    /// `in_vector` from the currently loaded `DOUBLE` vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlpError::UnexpectedEof`] if `stream` is shorter than the active vector.
+    pub(crate) fn unpack_active_deltas_u64(
+        &self,
+        stream: &[u8],
+        in_vector: u16,
+        dst: &mut [u64],
+    ) -> Result<(), AlpError> {
+        debug_assert_eq!(self.value_type, AlpValueType::Double);
+        let packed_start = self.active.packed_start as usize;
+        let pos_start = self.active.exceptions_pos_start as usize;
+        if pos_start > stream.len() || packed_start > pos_start {
+            return Err(AlpError::UnexpectedEof);
+        }
+        unpack_deltas_range::<f64, 8>(
+            &stream[packed_start..pos_start],
+            self.active.bit_width,
+            in_vector,
+            dst,
+        );
+        Ok(())
+    }
+
+    /// Visits every exception in `in_vector..in_vector + count` of the active vector in
+    /// last-write-wins order, invoking `on_exception(relative_offset, raw_le_bytes)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlpError::UnexpectedEof`] if `stream` is shorter than the active vector.
+    pub(crate) fn for_each_active_exception<const W: usize>(
+        &mut self,
+        stream: &[u8],
+        in_vector: u16,
+        count: u16,
+        unsorted_scratch: &mut Vec<u32>,
+        on_exception: impl FnMut(usize, [u8; W]),
+    ) -> Result<(), AlpError> {
+        if self.active.num_exceptions == 0 || count == 0 {
+            return Ok(());
+        }
+        let pos_start = self.active.exceptions_pos_start as usize;
+        let val_start = self.active.exceptions_val_start as usize;
+        let val_end = val_start + usize::from(self.active.num_exceptions) * W;
+        if val_end > stream.len() || pos_start > val_start {
+            return Err(AlpError::UnexpectedEof);
+        }
+        visit_exceptions::<W>(
+            &stream[pos_start..val_start],
+            &stream[val_start..val_end],
+            in_vector,
+            usize::from(count),
+            &mut self.active,
+            unsorted_scratch,
+            on_exception,
+        );
         Ok(())
     }
 
@@ -874,6 +1064,57 @@ impl AlpFloat<8> for f64 {
     }
 }
 
+/// Unpacks `dst.len()` raw unsigned deltas starting at vector-local index `in_vector`
+/// from `packed` into `dst`.
+fn unpack_deltas_range<T: AlpFloat<W>, const W: usize>(
+    packed: &[u8],
+    bit_width: u8,
+    in_vector: u16,
+    dst: &mut [T::Int],
+) {
+    if bit_width == 0 {
+        dst.fill(T::Int::default());
+        return;
+    }
+    let bw = usize::from(bit_width);
+    let mut idx = usize::from(in_vector);
+    let mut written = 0_usize;
+    let count = dst.len();
+
+    // Leading partial 8-value group when starting inside a group.
+    let lane_start = idx & 7;
+    if lane_start != 0 {
+        let byte_start = (idx / 8) * bw;
+        let group = T::unpack_group_padded(packed.get(byte_start..).unwrap_or_default(), bit_width);
+        let take = (GROUP_VALUE_COUNT - lane_start).min(count);
+        dst[..take].copy_from_slice(&group[lane_start..lane_start + take]);
+        idx += take;
+        written += take;
+    }
+
+    // Aligned full 8-value groups.
+    let full_count = (count - written) & !7;
+    if full_count > 0 {
+        let byte_start = (idx / 8) * bw;
+        let byte_len = (full_count / 8) * bw;
+        T::unpack_groups(
+            &packed[byte_start..byte_start + byte_len],
+            &mut dst[written..written + full_count],
+            bit_width,
+        );
+        idx += full_count;
+        written += full_count;
+    }
+
+    // Trailing partial 8-value group (1..=7 values).
+    if written < count {
+        let rem = count - written;
+        let byte_start = (idx / 8) * bw;
+        let group = T::unpack_group_padded(packed.get(byte_start..).unwrap_or_default(), bit_width);
+        dst[written..count].copy_from_slice(&group[..rem]);
+    }
+}
+
 /// Decodes `dst.len()` values of type `T` starting at vector-local index `in_vector` from
 /// `packed` into `dst`.
 fn decode_range<T: AlpFloat<W>, const W: usize>(
@@ -997,10 +1238,6 @@ fn first_oob_exception(pos_chunks: &[[u8; 2]], vector_len: u16) -> AlpError {
 
 /// Overwrites decoded slots in `dst` (covering vector-local indices `lo..lo + dst.len()`),
 /// with the exact raw IEEE-754 bytes of any exceptions landing in that range.
-///
-/// Full-vector decodes scatter directly over zipped slices with no range test; partial
-/// sorted decodes resume from `vector.exception_cursor` (binary-searching only after an
-/// intra-vector skip) and stop once positions reach `lo + dst.len()`.
 fn patch_exceptions<const W: usize>(
     exc_positions: &[u8],
     exc_values: &[u8],
@@ -1009,22 +1246,52 @@ fn patch_exceptions<const W: usize>(
     unsorted_scratch: &mut Vec<u32>,
     dst: &mut [[u8; W]],
 ) {
+    visit_exceptions::<W>(
+        exc_positions,
+        exc_values,
+        lo,
+        dst.len(),
+        vector,
+        unsorted_scratch,
+        |rel_pos, val_bytes| {
+            if let Some(slot) = dst.get_mut(rel_pos) {
+                *slot = val_bytes;
+            }
+        },
+    );
+}
+
+/// Visits every exception landing in vector-local indices `lo..lo + count` in
+/// last-write-wins order, invoking `on_exception(relative_offset, raw_le_bytes)`.
+///
+/// Full-vector visits scan zipped slices directly with no range test; partial sorted
+/// visits resume from `vector.exception_cursor` (binary-searching only after an
+/// intra-vector skip) and stop once positions reach `lo + count`.
+fn visit_exceptions<const W: usize>(
+    exc_positions: &[u8],
+    exc_values: &[u8],
+    lo: u16,
+    count: usize,
+    vector: &mut ActiveVector,
+    unsorted_scratch: &mut Vec<u32>,
+    mut on_exception: impl FnMut(usize, [u8; W]),
+) {
     let lo = usize::from(lo);
     let (pos_chunks, _) = exc_positions.as_chunks::<2>();
     let (val_chunks, _) = exc_values.as_chunks::<W>();
     debug_assert_eq!(pos_chunks.len(), val_chunks.len());
 
-    if lo == 0 && dst.len() == usize::from(vector.vector_left) {
+    if lo == 0 && count == usize::from(vector.vector_left) {
         for (&pos_bytes, &val_bytes) in pos_chunks.iter().zip(val_chunks.iter()) {
             let pos = usize::from(u16::from_le_bytes(pos_bytes));
-            if let Some(slot) = dst.get_mut(pos) {
-                *slot = val_bytes;
+            if pos < count {
+                on_exception(pos, val_bytes);
             }
         }
         return;
     }
 
-    let hi = lo + dst.len();
+    let hi = lo + count;
     if vector.exception_order == ExceptionOrder::Sorted {
         let start = vector.exception_cursor.resolve_start(|| {
             pos_chunks.partition_point(|&bytes| usize::from(u16::from_le_bytes(bytes)) < lo)
@@ -1035,9 +1302,7 @@ fn patch_exceptions<const W: usize>(
             if pos >= hi {
                 break;
             }
-            if let Some(slot) = dst.get_mut(pos.wrapping_sub(lo)) {
-                *slot = val_bytes;
-            }
+            on_exception(pos.wrapping_sub(lo), val_bytes);
             advanced += 1;
         }
         vector.exception_cursor.advance(start, advanced);
@@ -1076,9 +1341,7 @@ fn patch_exceptions<const W: usize>(
             break;
         }
         let exc_idx = (entry & 0xFFFF) as usize;
-        if let Some(slot) = dst.get_mut(pos.wrapping_sub(lo)) {
-            *slot = val_chunks[exc_idx];
-        }
+        on_exception(pos.wrapping_sub(lo), val_chunks[exc_idx]);
         advanced += 1;
     }
     vector.exception_cursor.advance(start, advanced);
