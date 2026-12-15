@@ -68,12 +68,13 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use parkay::Limits;
 use parkay::column::{
     AncestorOutput, AncestorState, Chunk, ChunkBytes, Codecs, ColumnOutput, ColumnReader,
-    OutputBuffer, OutputState, ReadError, ReadOptions, Stopped, ValuesLayout,
+    OutputBuffer, OutputState, ReadError, ReadOptions, RowSelectionMut, Stopped, ValuesLayout,
 };
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, LogicalType, Node, Opened, PhysicalType, Repetition, Request,
     Schema, open,
 };
+use parkay::pruning::{Predicate, Value};
 use parquet::column::page::Page;
 use parquet::column::reader::{ColumnReader as ArrowColumnReader, get_typed_column_reader};
 use parquet::data_type::{
@@ -703,6 +704,40 @@ impl<'a> Case<'a> {
         }
     }
 
+    /// Evaluates `predicate` across every chunk using `options` and returns the total
+    /// matched row count. `initial_mask` holds the incoming selection bits for the largest
+    /// chunk (`None` means all-selected `0xFF`).
+    fn filter(
+        &self,
+        reader: &mut ColumnReader,
+        codecs: &mut Codecs,
+        options: ReadOptions,
+        predicate: &Predicate<'_>,
+        initial_mask: Option<&[u8]>,
+        selection_buf: &mut Vec<u8>,
+    ) -> u64 {
+        let bytes = ChunkBytes::new(self.file, 0);
+        let mut total_matched = 0_u64;
+        for chunk in &self.chunks {
+            let rows = u32::try_from(chunk.value_count()).unwrap();
+            let byte_len = (rows as usize).div_ceil(8);
+            selection_buf.resize(byte_len, 0xFF);
+            match initial_mask {
+                Some(mask) => selection_buf[..byte_len].copy_from_slice(&mask[..byte_len]),
+                None => selection_buf[..byte_len].fill(0xFF),
+            }
+            reader.begin(chunk, &Limits::new(), options);
+            let mut selection = RowSelectionMut::new(&mut selection_buf[..byte_len], rows).unwrap();
+            let progress = reader
+                .filter(bytes, codecs, predicate, &mut selection)
+                .unwrap();
+            assert_eq!(progress.rows_consumed(), rows);
+            assert!(progress.stopped().is_none());
+            total_matched += u64::from(progress.rows_matched());
+        }
+        total_matched
+    }
+
     /// Reads [`SPARSE_READ_ROW_COUNT`] rows of every [`SPARSE_STRIDE_ROW_COUNT`] of every
     /// chunk into `buffers`, skipping the rest, and returns how many rows were read.
     fn read_sparse(
@@ -1065,6 +1100,86 @@ fn bench_skip_and_sparse<'a>(
     }
 }
 
+/// Benchmarks `ColumnReader::filter` (`encoded_pushdown(true)` vs `false`) on ALP entries
+/// across mixed-vector delta comparison, `O(1)` vector pruning, exceptions, nullable
+/// blocks, and sparse incoming selections.
+fn bench_alp_filter<'a>(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    name: &str,
+    case: impl Fn() -> &'a Case<'a> + Copy,
+) {
+    let (mixed_pred, prune_pred, bench_sparse) = match name {
+        "float_alp" => (
+            Predicate::GtEq(Value::Float(0.0)),
+            Some(Predicate::GtEq(Value::Float(100.0))),
+            false,
+        ),
+        "double_alp" => (
+            Predicate::GtEq(Value::Double(0.0)),
+            Some(Predicate::GtEq(Value::Double(100.0))),
+            true,
+        ),
+        "double_alp_exceptions" | "double_alp_nullable_half" => {
+            (Predicate::GtEq(Value::Double(0.0)), None, false)
+        }
+        _ => return,
+    };
+
+    let bench_pair = |g: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+                      label: &str,
+                      predicate: Predicate<'static>,
+                      sparse: bool| {
+        for (variant, enabled) in [("pushdown", true), ("materialized", false)] {
+            g.bench_function(format!("filter_{label}_{variant}"), |b| {
+                let case = case();
+                let max_rows = case
+                    .chunks
+                    .iter()
+                    .map(|c| u32::try_from(c.value_count()).unwrap())
+                    .max()
+                    .unwrap_or(0);
+                let mask_bytes = (max_rows as usize).div_ceil(8);
+                let sparse_mask = sparse.then(|| {
+                    let mut mask = vec![0_u8; mask_bytes];
+                    let mut row = 0_usize;
+                    while row < max_rows as usize {
+                        for i in 0..16 {
+                            let idx = row + i;
+                            if idx < max_rows as usize {
+                                mask[idx >> 3] |= 1_u8 << (idx & 7);
+                            }
+                        }
+                        row += 1600;
+                    }
+                    mask
+                });
+                let options = ReadOptions::new().with_encoded_pushdown(enabled);
+                let mut reader = ColumnReader::new();
+                let mut codecs = Codecs::new();
+                let mut sel_buf = Vec::with_capacity(mask_bytes);
+                b.iter(|| {
+                    black_box(case.filter(
+                        &mut reader,
+                        &mut codecs,
+                        options,
+                        &predicate,
+                        sparse_mask.as_deref(),
+                        &mut sel_buf,
+                    ))
+                });
+            });
+        }
+    };
+
+    bench_pair(group, "mixed", mixed_pred, false);
+    if let Some(prune) = prune_pred {
+        bench_pair(group, "prune", prune, false);
+    }
+    if bench_sparse {
+        bench_pair(group, "sparse", mixed_pred, true);
+    }
+}
+
 fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
     // Written and prepared on the first benchmark that runs, so `--list` and filtered
     // runs build only the entries they touch.
@@ -1137,6 +1252,7 @@ fn bench_entry(c: &mut Criterion, fixture: &ColumnFixture) {
         }
     }
     bench_skip_and_sparse(&mut group, fixture.name, case);
+    bench_alp_filter(&mut group, fixture.name, case);
     bench_decompress(&mut group, case, fixture.codec);
     group.bench_function("memcpy", |b| {
         let case = case();
