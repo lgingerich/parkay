@@ -15,8 +15,9 @@ use futures_core::Stream;
 use parkay::Limits;
 use parkay_arrow::{
     ArrowError, ArrowSchemaOptions, AsyncFileReader, BatchPredicate, BoxFuture, ColumnFilter,
-    DictionaryPolicy, ParquetRecordBatchReaderBuilder, ParquetRecordBatchStreamBuilder, Projection,
-    RowFilter, RowGroupDecoder, RowGroupMorsel, plan_row_group_morsels,
+    DictionaryPolicy, ParquetFile, ParquetRecordBatchReaderBuilder,
+    ParquetRecordBatchStreamBuilder, Projection, RowFilter, RowGroupDecoder, RowGroupMorsel,
+    plan_row_group_morsels,
 };
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
@@ -1325,4 +1326,187 @@ async fn async_ergonomic_builders_and_sources() {
         .unwrap();
     let arc_got = concat_batches(&schema, &collect_stream(arc_stream).await.unwrap());
     assert_eq!(arc_got, vec_got);
+}
+
+struct RangeRecordingAsyncReader {
+    inner: Bytes,
+    ranges: Arc<Mutex<Vec<Range<u64>>>>,
+    batch_calls: Arc<AtomicU64>,
+}
+
+impl RangeRecordingAsyncReader {
+    fn new(inner: Bytes) -> (Self, Arc<Mutex<Vec<Range<u64>>>>, Arc<AtomicU64>) {
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let batch_calls = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner,
+                ranges: Arc::clone(&ranges),
+                batch_calls: Arc::clone(&batch_calls),
+            },
+            ranges,
+            batch_calls,
+        )
+    }
+}
+
+impl AsyncFileReader for RangeRecordingAsyncReader {
+    fn len(&self) -> u64 {
+        self.inner.len() as u64
+    }
+
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>> {
+        self.ranges.lock().unwrap().push(range.clone());
+        self.inner.get_bytes(range)
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+        self.batch_calls.fetch_add(1, Ordering::Relaxed);
+        self.ranges.lock().unwrap().extend(ranges.iter().cloned());
+        self.inner.get_byte_ranges(ranges)
+    }
+}
+
+fn build_multi_page_async_fixture() -> (Arc<Schema>, Bytes) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let n = 1200_usize;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(
+                (0..n).map(|i| i32::try_from(i).unwrap()),
+            )),
+            Arc::new(StringArray::from_iter_values((0..n).map(|i| {
+                format!("payload-row-{i:05}-padding-for-multi-page-splits")
+            }))),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_data_page_row_count_limit(100)
+        .set_write_batch_size(100)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    (schema, write_batches(&[batch], props))
+}
+
+#[tokio::test]
+async fn parquet_file_open_async_and_from_file_avoids_duplicate_footer_reads() {
+    let (schema, file_bytes) = build_multi_page_async_fixture();
+
+    // Open footer once via `ParquetFile::open_async`.
+    let (mut open_reader, open_bytes, _) = CountingAsyncReader::new(file_bytes.clone(), false);
+    let file = ParquetFile::open_async(&mut open_reader, Limits::new(), ArrowSchemaOptions::new())
+        .await
+        .unwrap();
+    assert!(open_bytes.load(Ordering::Relaxed) > 0);
+    assert_eq!(file.row_group_count(), 1);
+    assert_eq!(file.arrow_schema(), &schema);
+
+    // Plan morsels using `from_file` with zero extra footer I/O.
+    let (plan_reader, plan_bytes, plan_range_calls) =
+        CountingAsyncReader::new(file_bytes.clone(), false);
+    let mut plan_builder = ParquetRecordBatchStreamBuilder::from_file(plan_reader, file.clone());
+    assert_eq!(
+        plan_bytes.load(Ordering::Relaxed),
+        0,
+        "from_file must not perform any footer I/O"
+    );
+    let morsels = plan_builder.plan_morsels(300).await.unwrap();
+    assert!(morsels.len() >= 3, "expected >= 3 morsels, got {morsels:?}");
+    assert_eq!(
+        plan_range_calls.load(Ordering::Relaxed),
+        1,
+        "plan_morsels should fetch driving OffsetIndex in a single batched call"
+    );
+
+    // Execute each morsel via `from_file` and verify zero footer I/O before `build()`.
+    let mut all_batches = Vec::new();
+    for morsel in &morsels {
+        let (worker_reader, worker_bytes, _) = CountingAsyncReader::new(file_bytes.clone(), true);
+        let builder = ParquetRecordBatchStreamBuilder::from_file(worker_reader, file.clone())
+            .with_morsels(vec![morsel.clone()]);
+        assert_eq!(worker_bytes.load(Ordering::Relaxed), 0);
+        let stream = builder.build().unwrap();
+        all_batches.extend(collect_stream(stream).await.unwrap());
+    }
+
+    let expected = concat_batches(
+        &schema,
+        &collect_stream(
+            ParquetRecordBatchStreamBuilder::from_file(file_bytes, file)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    let got = concat_batches(&schema, &all_batches);
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn async_with_byte_range_caches_driving_offset_index_and_partitions_cleanly() {
+    let (schema, file_bytes) = build_multi_page_async_fixture();
+    let file_size = file_bytes.len() as u64;
+    let file = ParquetFile::open(&file_bytes, Limits::new(), ArrowSchemaOptions::new()).unwrap();
+
+    let expected = concat_batches(
+        &schema,
+        &collect_stream(
+            ParquetRecordBatchStreamBuilder::from_file(file_bytes.clone(), file.clone())
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    for partitions in [1_u64, 2, 3, 5, 8] {
+        let mut all_batches = Vec::new();
+        for part in 0..partitions {
+            let start = (part * file_size) / partitions;
+            let end = ((part + 1) * file_size) / partitions;
+
+            let (rec_reader, recorded, batch_calls) =
+                RangeRecordingAsyncReader::new(file_bytes.clone());
+            let builder = ParquetRecordBatchStreamBuilder::from_file(rec_reader, file.clone())
+                .with_byte_range(start..end)
+                .await
+                .unwrap();
+
+            // `with_byte_range` issues at most one batched `get_byte_ranges` call.
+            assert!(batch_calls.load(Ordering::Relaxed) <= 1);
+            let oi_ranges_fetched: Vec<Range<u64>> = recorded.lock().unwrap().clone();
+            recorded.lock().unwrap().clear();
+
+            let stream = builder.build().unwrap();
+            let batches = collect_stream(stream).await.unwrap();
+
+            // Verify none of the driving OffsetIndex ranges fetched in `with_byte_range`
+            // were re-fetched during the scan.
+            let scan_ranges = recorded.lock().unwrap().clone();
+            for oi_range in &oi_ranges_fetched {
+                assert!(
+                    !scan_ranges.contains(oi_range),
+                    "driving OffsetIndex range {oi_range:?} was fetched twice \
+                     (partitions={partitions}, part={part})"
+                );
+            }
+            all_batches.extend(batches);
+        }
+
+        let got = concat_batches(&schema, &all_batches);
+        assert_eq!(
+            got, expected,
+            "async byte-range partition union mismatch for {partitions} partitions"
+        );
+    }
 }

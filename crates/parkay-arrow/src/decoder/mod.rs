@@ -29,6 +29,7 @@ use crate::array::dict::{
 };
 use crate::array::leaf::{BatchSizing, BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
 use crate::filter::{BatchPredicate, FilterPredicate};
+use crate::reader::{RowGroupMorsel, common};
 use crate::schema::{ArrowSchemaPlan, FieldPlan, LeafPlan};
 use crate::unchecked;
 
@@ -395,6 +396,27 @@ impl RowGroupDecoder {
         })
     }
 
+    /// Prepares a decoder for `morsel` (`row_group` + contiguous row range) under `plan`.
+    ///
+    /// Equivalent to calling [`Self::try_new`] for `morsel.row_group()` followed by
+    /// [`Self::with_row_range`] for `morsel.rows()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `morsel.row_group()` is out of range, `morsel.rows()` is
+    /// inverted or exceeds the row group's row count, metadata extraction fails, or any
+    /// projected chunk cannot be opened.
+    pub fn try_new_morsel(
+        plan: Arc<ArrowSchemaPlan>,
+        parquet_schema: Arc<ParquetSchema>,
+        metadata: &Metadata,
+        morsel: &RowGroupMorsel,
+        limits: &Limits,
+    ) -> Result<Self, ArrowError> {
+        Self::try_new(plan, parquet_schema, metadata, morsel.row_group(), limits)?
+            .with_row_range(morsel.rows())
+    }
+
     /// Attaches decoded [`OffsetIndex`]es keyed by Parquet leaf column index so
     /// selection-aware decoding skips all-zero pages via
     /// [`ColumnReader::read_selected_indexed`].
@@ -433,6 +455,46 @@ impl RowGroupDecoder {
             total_rows: rows_u32,
         });
         Ok(self)
+    }
+
+    /// Restricts decoding to the contiguous half-open row range `rows` (`start..end`)
+    /// within this row group.
+    ///
+    /// When `rows` covers the entire row group (`0..self.row_group_rows()`), this is a
+    /// zero-cost no-op without allocating a selection bitmask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArrowError::InvalidRowSelection`] if `rows.start > rows.end`,
+    /// `rows.end > self.row_group_rows()`, or the row group exceeds `u32::MAX` rows.
+    pub fn with_row_range(self, rows: Range<u64>) -> Result<Self, ArrowError> {
+        if rows.start > rows.end {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!("row range {}..{} is inverted", rows.start, rows.end),
+            });
+        }
+        if rows.end > self.row_group_rows {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!(
+                    "row range {}..{} exceeds row group row count {}",
+                    rows.start, rows.end, self.row_group_rows
+                ),
+            });
+        }
+        if rows.start == 0 && rows.end == self.row_group_rows {
+            return Ok(self);
+        }
+        let Ok(rows_u32) = u32::try_from(self.row_group_rows) else {
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!(
+                    "row group row count {} exceeds u32::MAX",
+                    self.row_group_rows
+                ),
+            });
+        };
+        let bitmask =
+            common::build_range_bitmask(rows_u32, (rows.start as u32)..(rows.end as u32))?;
+        self.with_row_selection(bitmask)
     }
 
     /// Attaches projected-column predicates to be evaluated batch-synchronously inside

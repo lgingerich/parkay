@@ -77,6 +77,27 @@ pub(crate) fn decode_projected_offset_indexes(
     Ok(())
 }
 
+/// Moves any preloaded [`OffsetIndex`] entries for `rg_idx` from `preloaded` into
+/// `offset_indexes` without overwriting entries already populated by filter evaluation.
+pub(crate) fn seed_preloaded_offset_indexes(
+    preloaded: &mut HashMap<(u32, u32), OffsetIndex>,
+    rg_idx: u32,
+    offset_indexes: &mut HashMap<u32, OffsetIndex>,
+) {
+    if preloaded.is_empty() {
+        return;
+    }
+    let cols: Vec<u32> = preloaded
+        .keys()
+        .filter_map(|&(rg, col)| (rg == rg_idx).then_some(col))
+        .collect();
+    for col in cols {
+        if let Some(oi) = preloaded.remove(&(rg_idx, col)) {
+            offset_indexes.entry(col).or_insert(oi);
+        }
+    }
+}
+
 /// Caller-configured selection of row groups or sub-row-group morsels.
 #[derive(Debug, Clone, Default)]
 pub(crate) enum RowGroupSelection {

@@ -15,7 +15,8 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parkay_arrow::{
     ArrowError, BatchPredicate, ChunkReader, ColumnFilter, FilterPredicate, FilterValue,
-    ParquetRecordBatchReaderBuilder, Projection, RowFilter, RowGroupMorsel, plan_row_group_morsels,
+    ParquetFile, ParquetRecordBatchReaderBuilder, Projection, RowFilter, RowGroupDecoder,
+    RowGroupMorsel, plan_row_group_morsels,
 };
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 
@@ -1924,4 +1925,223 @@ fn single_morsel_with_offset_index_fetches_fewer_bytes_than_full_row_group() {
         "expected single morsel ({morsel_data_bytes} bytes) to fetch strictly fewer bytes \
          than full row group ({full_data_bytes} bytes)"
     );
+}
+
+struct RecordingReader {
+    inner: Bytes,
+    ranges: Arc<std::sync::Mutex<Vec<Range<u64>>>>,
+}
+
+impl RecordingReader {
+    fn new(inner: Bytes) -> (Self, Arc<std::sync::Mutex<Vec<Range<u64>>>>) {
+        let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Self {
+                inner,
+                ranges: Arc::clone(&ranges),
+            },
+            ranges,
+        )
+    }
+}
+
+impl ChunkReader for RecordingReader {
+    fn len(&self) -> u64 {
+        self.inner.len() as u64
+    }
+
+    fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError> {
+        self.ranges.lock().unwrap().push(range.clone());
+        self.inner.get_bytes(range)
+    }
+}
+
+#[test]
+fn parquet_file_open_and_from_file_avoids_duplicate_footer_reads() {
+    let (schema, file_bytes) = build_morsel_rich_fixture(true);
+
+    // Open footer once via `ParquetFile::open`.
+    let (open_reader, open_bytes, open_calls) = CountingReader::new(file_bytes.clone());
+    let file = ParquetFile::open(
+        &open_reader,
+        parkay::Limits::new(),
+        parkay_arrow::ArrowSchemaOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(open_calls.load(Ordering::Relaxed), 1);
+    assert!(open_bytes.load(Ordering::Relaxed) > 0);
+    assert_eq!(file.row_group_count(), 1);
+    assert_eq!(file.arrow_schema(), &schema);
+    assert!(file.verify_checksums());
+
+    // Plan morsels using a builder constructed via `from_file` (zero extra footer reads!).
+    let (plan_reader, _, plan_calls) = CountingReader::new(file_bytes.clone());
+    let plan_builder = ParquetRecordBatchReaderBuilder::from_file(plan_reader, file.clone());
+    assert_eq!(
+        plan_calls.load(Ordering::Relaxed),
+        0,
+        "from_file must not perform any footer I/O"
+    );
+    let morsels = plan_builder.plan_morsels(300).unwrap();
+    assert!(morsels.len() >= 3, "expected >= 3 morsels, got {morsels:?}");
+
+    // Read each morsel in a separate worker builder via `from_file` and verify zero footer I/O
+    // before `build()` + exact union with full file.
+    let mut all_batches = Vec::new();
+    for morsel in &morsels {
+        let (worker_reader, _, worker_calls) = CountingReader::new(file_bytes.clone());
+        let builder = ParquetRecordBatchReaderBuilder::from_file(worker_reader, file.clone())
+            .with_morsels(vec![morsel.clone()]);
+        assert_eq!(worker_calls.load(Ordering::Relaxed), 0);
+        let batches: Vec<RecordBatch> = builder.build().unwrap().collect::<Result<_, _>>().unwrap();
+        all_batches.extend(batches);
+    }
+
+    let expected = concat_batches(
+        &schema,
+        &ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+    );
+    let got = concat_batches(&schema, &all_batches);
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn sync_with_byte_range_caches_driving_offset_index_and_partitions_cleanly() {
+    let (schema, file_bytes) = build_morsel_rich_fixture(true);
+    let file_size = file_bytes.len() as u64;
+    let file = ParquetFile::open(
+        &file_bytes,
+        parkay::Limits::new(),
+        parkay_arrow::ArrowSchemaOptions::new(),
+    )
+    .unwrap();
+
+    let expected = concat_batches(
+        &schema,
+        &ParquetRecordBatchReaderBuilder::from_file(file_bytes.clone(), file.clone())
+            .build()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+    );
+
+    for partitions in [1_u64, 2, 3, 5, 8] {
+        let mut all_batches = Vec::new();
+        for part in 0..partitions {
+            let start = (part * file_size) / partitions;
+            let end = ((part + 1) * file_size) / partitions;
+
+            let (rec_reader, recorded) = RecordingReader::new(file_bytes.clone());
+            let builder = ParquetRecordBatchReaderBuilder::from_file(rec_reader, file.clone())
+                .with_byte_range(start..end)
+                .unwrap();
+
+            let oi_ranges_fetched: Vec<Range<u64>> = recorded.lock().unwrap().clone();
+            recorded.lock().unwrap().clear();
+
+            let batches: Vec<RecordBatch> =
+                builder.build().unwrap().collect::<Result<_, _>>().unwrap();
+
+            // Verify none of the driving OffsetIndex ranges fetched in `with_byte_range`
+            // were re-fetched during the scan.
+            let scan_ranges = recorded.lock().unwrap().clone();
+            for oi_range in &oi_ranges_fetched {
+                assert!(
+                    !scan_ranges.contains(oi_range),
+                    "driving OffsetIndex range {oi_range:?} was fetched twice \
+                     (partitions={partitions}, part={part})"
+                );
+            }
+            all_batches.extend(batches);
+        }
+
+        let got = concat_batches(&schema, &all_batches);
+        assert_eq!(
+            got, expected,
+            "byte-range partition union mismatch for {partitions} partitions"
+        );
+    }
+}
+
+#[test]
+fn row_group_decoder_try_new_morsel_and_with_row_range() {
+    let (schema, file_bytes) = build_morsel_rich_fixture(true);
+    let file = ParquetFile::open(
+        &file_bytes,
+        parkay::Limits::new(),
+        parkay_arrow::ArrowSchemaOptions::new(),
+    )
+    .unwrap();
+    let rg_rows = file.metadata().row_group_row_count(0).unwrap();
+
+    // `with_row_range(0..rg_rows)` is a zero-cost no-op without allocating a selection bitmask.
+    let whole_decoder = RowGroupDecoder::try_new(
+        Arc::new(file.plan().clone()),
+        Arc::clone(file.parquet_schema_arc()),
+        file.metadata(),
+        0,
+        file.limits(),
+    )
+    .unwrap()
+    .with_row_range(0..rg_rows)
+    .unwrap();
+    assert!(!whole_decoder.has_selection());
+
+    // `try_new_morsel` decodes the exact sub-range.
+    let morsel = RowGroupMorsel::new(0, 150..275);
+    let mut decoder = RowGroupDecoder::try_new_morsel(
+        Arc::new(file.plan().clone()),
+        Arc::clone(file.parquet_schema_arc()),
+        file.metadata(),
+        &morsel,
+        file.limits(),
+    )
+    .unwrap();
+    assert!(decoder.has_selection());
+    let mut batches = Vec::new();
+    while let Some(batch) = decoder.next_batch(&file_bytes, 64).unwrap() {
+        batches.push(batch);
+    }
+    let got = concat_batches(&schema, &batches);
+    assert_eq!(got.num_rows(), 125);
+    let ids = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(ids.values(), &(150..275_i32).collect::<Vec<_>>());
+
+    // Empty valid range yields zero batches.
+    let mut empty_decoder = RowGroupDecoder::try_new_morsel(
+        Arc::new(file.plan().clone()),
+        Arc::clone(file.parquet_schema_arc()),
+        file.metadata(),
+        &RowGroupMorsel::new(0, 50..50),
+        file.limits(),
+    )
+    .unwrap();
+    assert!(empty_decoder.next_batch(&file_bytes, 64).unwrap().is_none());
+
+    // Inverted range fails with `InvalidRowSelection`.
+    let inv_err = RowGroupDecoder::try_new_morsel(
+        Arc::new(file.plan().clone()),
+        Arc::clone(file.parquet_schema_arc()),
+        file.metadata(),
+        &RowGroupMorsel::new(0, Range { start: 80, end: 20 }),
+        file.limits(),
+    )
+    .unwrap_err();
+    assert!(matches!(inv_err, ArrowError::InvalidRowSelection { .. }));
+
+    // Out-of-bounds range fails with `InvalidRowSelection`.
+    let oob_err = RowGroupDecoder::try_new_morsel(
+        Arc::new(file.plan().clone()),
+        Arc::clone(file.parquet_schema_arc()),
+        file.metadata(),
+        &RowGroupMorsel::new(0, 0..(rg_rows + 1)),
+        file.limits(),
+    )
+    .unwrap_err();
+    assert!(matches!(oob_err, ArrowError::InvalidRowSelection { .. }));
 }
