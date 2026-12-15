@@ -17,7 +17,7 @@ use super::layout::StoredForm;
 use super::layout::convert::{convert_decimal_at_128, convert_decimal_at_256, int96_nanoseconds};
 use super::layout::dictionary::DictionaryBuffer;
 use crate::encoding::{
-    FloatCompareOp, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE, WIDTH_SIXTEEN,
+    ScalarCompareOp, ValueWidth, WIDTH_EIGHT, WIDTH_FOUR, WIDTH_ONE, WIDTH_SIXTEEN,
     WIDTH_THIRTY_TWO, WIDTH_TWO,
 };
 use crate::errors::ReadError;
@@ -174,17 +174,17 @@ enum CompareOp<T> {
     In,
 }
 
-/// Converts a non-`In` [`CompareOp`] into a Layer 2 [`FloatCompareOp`].
+/// Converts a non-`In` [`CompareOp`] into a Layer 2 [`ScalarCompareOp`].
 #[inline]
-const fn to_float_compare_op<T: Copy>(op: CompareOp<T>) -> Option<FloatCompareOp<T>> {
+const fn to_scalar_compare_op<T: Copy>(op: CompareOp<T>) -> Option<ScalarCompareOp<T>> {
     match op {
-        CompareOp::Eq(v) => Some(FloatCompareOp::Eq(v)),
-        CompareOp::NotEq(v) => Some(FloatCompareOp::NotEq(v)),
-        CompareOp::Lt(v) => Some(FloatCompareOp::Lt(v)),
-        CompareOp::LtEq(v) => Some(FloatCompareOp::LtEq(v)),
-        CompareOp::Gt(v) => Some(FloatCompareOp::Gt(v)),
-        CompareOp::GtEq(v) => Some(FloatCompareOp::GtEq(v)),
-        CompareOp::Between { low, high } => Some(FloatCompareOp::Between { low, high }),
+        CompareOp::Eq(v) => Some(ScalarCompareOp::Eq(v)),
+        CompareOp::NotEq(v) => Some(ScalarCompareOp::NotEq(v)),
+        CompareOp::Lt(v) => Some(ScalarCompareOp::Lt(v)),
+        CompareOp::LtEq(v) => Some(ScalarCompareOp::LtEq(v)),
+        CompareOp::Gt(v) => Some(ScalarCompareOp::Gt(v)),
+        CompareOp::GtEq(v) => Some(ScalarCompareOp::GtEq(v)),
+        CompareOp::Between { low, high } => Some(ScalarCompareOp::Between { low, high }),
         CompareOp::In => None,
     }
 }
@@ -1785,20 +1785,56 @@ impl<'a> PreparedPredicate<'a> {
 
     /// Extracts a non-`In` `f32` comparison operator when this predicate targets `FLOAT`.
     #[inline]
-    pub(in crate::column) const fn as_float_compare_op(&self) -> Option<FloatCompareOp<f32>> {
+    pub(in crate::column) const fn as_float_compare_op(&self) -> Option<ScalarCompareOp<f32>> {
         let PreparedKind::Fixed(FixedCompare::Float(op)) = self.0 else {
             return None;
         };
-        to_float_compare_op(op)
+        to_scalar_compare_op(op)
     }
 
     /// Extracts a non-`In` `f64` comparison operator when this predicate targets `DOUBLE`.
     #[inline]
-    pub(in crate::column) const fn as_double_compare_op(&self) -> Option<FloatCompareOp<f64>> {
+    pub(in crate::column) const fn as_double_compare_op(&self) -> Option<ScalarCompareOp<f64>> {
         let PreparedKind::Fixed(FixedCompare::Double(op)) = self.0 else {
             return None;
         };
-        to_float_compare_op(op)
+        to_scalar_compare_op(op)
+    }
+
+    /// Extracts a non-`In` `i32` comparison operator when this predicate targets signed `INT32`.
+    #[inline]
+    pub(in crate::column) const fn as_i32_compare_op(&self) -> Option<ScalarCompareOp<i32>> {
+        let PreparedKind::Fixed(FixedCompare::SignedInt32(op)) = self.0 else {
+            return None;
+        };
+        to_scalar_compare_op(op)
+    }
+
+    /// Extracts a non-`In` `u32` comparison operator when this predicate targets unsigned `UINT_32`.
+    #[inline]
+    pub(in crate::column) const fn as_u32_compare_op(&self) -> Option<ScalarCompareOp<u32>> {
+        let PreparedKind::Fixed(FixedCompare::UnsignedInt32(op)) = self.0 else {
+            return None;
+        };
+        to_scalar_compare_op(op)
+    }
+
+    /// Extracts a non-`In` `i64` comparison operator when this predicate targets signed `INT64`.
+    #[inline]
+    pub(in crate::column) const fn as_i64_compare_op(&self) -> Option<ScalarCompareOp<i64>> {
+        let PreparedKind::Fixed(FixedCompare::SignedInt64(op)) = self.0 else {
+            return None;
+        };
+        to_scalar_compare_op(op)
+    }
+
+    /// Extracts a non-`In` `u64` comparison operator when this predicate targets unsigned `UINT_64`.
+    #[inline]
+    pub(in crate::column) const fn as_u64_compare_op(&self) -> Option<ScalarCompareOp<u64>> {
+        let PreparedKind::Fixed(FixedCompare::UnsignedInt64(op)) = self.0 else {
+            return None;
+        };
+        to_scalar_compare_op(op)
     }
 
     /// High-level dispatch category for page-level fast paths.

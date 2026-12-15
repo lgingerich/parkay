@@ -15,7 +15,7 @@
 //! jump across whole vectors in O(1) via the offset table and seek within a vector in
 //! O(1) without unpacking.
 
-use crate::encoding::FloatCompareOp;
+use crate::encoding::ScalarCompareOp;
 use crate::errors::AlpError;
 use crate::primitives::{
     Bits, BitsMut, and_bits_in_place, any_bit_set, fill_bits_preserving, unpack_group_padded,
@@ -398,7 +398,7 @@ impl AlpDecoder {
     pub(crate) fn eval_f32(
         &mut self,
         stream: &[u8],
-        op: FloatCompareOp<f32>,
+        op: ScalarCompareOp<f32>,
         selection: BitsMut<'_>,
         count: u32,
         unsorted_scratch: &mut Vec<u32>,
@@ -418,7 +418,7 @@ impl AlpDecoder {
     pub(crate) fn eval_f64(
         &mut self,
         stream: &[u8],
-        op: FloatCompareOp<f64>,
+        op: ScalarCompareOp<f64>,
         selection: BitsMut<'_>,
         count: u32,
         unsorted_scratch: &mut Vec<u32>,
@@ -439,7 +439,7 @@ impl AlpDecoder {
     fn eval_typed<T: AlpFloat<W>, const W: usize>(
         &mut self,
         stream: &[u8],
-        op: FloatCompareOp<T>,
+        op: ScalarCompareOp<T>,
         selection: BitsMut<'_>,
         count: u32,
         unsorted_scratch: &mut Vec<u32>,
@@ -558,7 +558,7 @@ impl AlpDecoder {
         &mut self,
         stream: &[u8],
         sub_count: u16,
-        op: FloatCompareOp<T>,
+        op: ScalarCompareOp<T>,
         rule: Option<VectorDeltaRule>,
         tile: &mut [T::Int; TILE_VALUE_COUNT],
         unsorted_scratch: &mut Vec<u32>,
@@ -655,7 +655,7 @@ impl AlpDecoder {
         &mut self,
         stream: &[u8],
         count_usize: usize,
-        op: FloatCompareOp<T>,
+        op: ScalarCompareOp<T>,
         unsorted_scratch: &mut Vec<u32>,
     ) -> Result<[u8; 32], AlpError> {
         let mut decoded_buf = [[0_u8; W]; EVAL_BLOCK_ROWS as usize];
@@ -1368,24 +1368,24 @@ impl AlpFloat<8> for f64 {
 /// [`VectorDeltaRule`], or `None` when signed FOR addition can wrap across `0..=max_delta`.
 fn resolve_delta_rule<T: AlpFloat<W>, const W: usize>(
     active: ActiveVector,
-    op: FloatCompareOp<T>,
+    op: ScalarCompareOp<T>,
 ) -> Option<VectorDeltaRule> {
     // IEEE-754 NaN targets: `!= NaN` is always true for every finite delta; all other
     // comparisons with a NaN bound are always false.
     match op {
-        FloatCompareOp::NotEq(target) if target.is_nan() => {
+        ScalarCompareOp::NotEq(target) if target.is_nan() => {
             return Some(VectorDeltaRule::AllTrue);
         }
-        FloatCompareOp::Eq(target)
-        | FloatCompareOp::Lt(target)
-        | FloatCompareOp::LtEq(target)
-        | FloatCompareOp::Gt(target)
-        | FloatCompareOp::GtEq(target)
+        ScalarCompareOp::Eq(target)
+        | ScalarCompareOp::Lt(target)
+        | ScalarCompareOp::LtEq(target)
+        | ScalarCompareOp::Gt(target)
+        | ScalarCompareOp::GtEq(target)
             if target.is_nan() =>
         {
             return Some(VectorDeltaRule::AllFalse);
         }
-        FloatCompareOp::Between { low, high } if low.is_nan() || high.is_nan() => {
+        ScalarCompareOp::Between { low, high } if low.is_nan() || high.is_nan() => {
             return Some(VectorDeltaRule::AllFalse);
         }
         _ => {}
@@ -1447,12 +1447,12 @@ fn first_delta_near(
     Some(hi)
 }
 
-/// Resolves a [`FloatCompareOp`] over a monotonic ALP vector (`0..=max_delta`) into an
+/// Resolves a [`ScalarCompareOp`] over a monotonic ALP vector (`0..=max_delta`) into an
 /// exact integer-space [`VectorDeltaRule`].
 fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
     active: ActiveVector,
     max_delta: u64,
-    op: FloatCompareOp<T>,
+    op: ScalarCompareOp<T>,
 ) -> VectorDeltaRule {
     let decode = |d: u64| T::decode_value(d, active);
     let lower_bound = |t: T| {
@@ -1466,7 +1466,7 @@ fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
         })
     };
     match op {
-        FloatCompareOp::Eq(target) => {
+        ScalarCompareOp::Eq(target) => {
             let Some(low) = lower_bound(target) else {
                 return VectorDeltaRule::AllFalse;
             };
@@ -1487,8 +1487,8 @@ fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
                 VectorDeltaRule::InRange { low, high }
             }
         }
-        FloatCompareOp::NotEq(target) => {
-            match resolve_monotonic_rule::<T, W>(active, max_delta, FloatCompareOp::Eq(target)) {
+        ScalarCompareOp::NotEq(target) => {
+            match resolve_monotonic_rule::<T, W>(active, max_delta, ScalarCompareOp::Eq(target)) {
                 VectorDeltaRule::AllFalse => VectorDeltaRule::AllTrue,
                 VectorDeltaRule::AllTrue => VectorDeltaRule::AllFalse,
                 VectorDeltaRule::InRange { low, high } => {
@@ -1499,7 +1499,7 @@ fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
                 }
             }
         }
-        FloatCompareOp::Lt(target) => match lower_bound(target) {
+        ScalarCompareOp::Lt(target) => match lower_bound(target) {
             Some(0) => VectorDeltaRule::AllFalse,
             Some(high_excl) => VectorDeltaRule::InRange {
                 low: 0,
@@ -1507,7 +1507,7 @@ fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
             },
             None => VectorDeltaRule::AllTrue,
         },
-        FloatCompareOp::LtEq(target) => match upper_bound(target) {
+        ScalarCompareOp::LtEq(target) => match upper_bound(target) {
             Some(0) => VectorDeltaRule::AllFalse,
             Some(high_excl) => VectorDeltaRule::InRange {
                 low: 0,
@@ -1515,7 +1515,7 @@ fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
             },
             None => VectorDeltaRule::AllTrue,
         },
-        FloatCompareOp::Gt(target) => match upper_bound(target) {
+        ScalarCompareOp::Gt(target) => match upper_bound(target) {
             None => VectorDeltaRule::AllFalse,
             Some(0) => VectorDeltaRule::AllTrue,
             Some(low) => VectorDeltaRule::InRange {
@@ -1523,7 +1523,7 @@ fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
                 high: max_delta,
             },
         },
-        FloatCompareOp::GtEq(target) => match lower_bound(target) {
+        ScalarCompareOp::GtEq(target) => match lower_bound(target) {
             None => VectorDeltaRule::AllFalse,
             Some(0) => VectorDeltaRule::AllTrue,
             Some(low) => VectorDeltaRule::InRange {
@@ -1531,7 +1531,7 @@ fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
                 high: max_delta,
             },
         },
-        FloatCompareOp::Between {
+        ScalarCompareOp::Between {
             low: lo_f,
             high: hi_f,
         } => {
@@ -2761,7 +2761,7 @@ mod tests {
 
     #[test]
     fn resolve_delta_rule_handles_nan_targets_soundly() {
-        use super::{ActiveVector, FloatCompareOp, VectorDeltaRule, resolve_delta_rule};
+        use super::{ActiveVector, ScalarCompareOp, VectorDeltaRule, resolve_delta_rule};
         let active = ActiveVector {
             frame_of_reference: 0,
             vector_left: 16,
@@ -2769,16 +2769,16 @@ mod tests {
             ..ActiveVector::EMPTY
         };
         for op in [
-            FloatCompareOp::Eq(f32::NAN),
-            FloatCompareOp::Lt(f32::NAN),
-            FloatCompareOp::LtEq(f32::NAN),
-            FloatCompareOp::Gt(f32::NAN),
-            FloatCompareOp::GtEq(f32::NAN),
-            FloatCompareOp::Between {
+            ScalarCompareOp::Eq(f32::NAN),
+            ScalarCompareOp::Lt(f32::NAN),
+            ScalarCompareOp::LtEq(f32::NAN),
+            ScalarCompareOp::Gt(f32::NAN),
+            ScalarCompareOp::GtEq(f32::NAN),
+            ScalarCompareOp::Between {
                 low: 0.0,
                 high: f32::NAN,
             },
-            FloatCompareOp::Between {
+            ScalarCompareOp::Between {
                 low: f32::NAN,
                 high: 10.0,
             },
@@ -2789,15 +2789,15 @@ mod tests {
             );
         }
         assert_eq!(
-            resolve_delta_rule::<f32, 4>(active, FloatCompareOp::NotEq(f32::NAN)),
+            resolve_delta_rule::<f32, 4>(active, ScalarCompareOp::NotEq(f32::NAN)),
             Some(VectorDeltaRule::AllTrue)
         );
         assert_eq!(
-            resolve_delta_rule::<f64, 8>(active, FloatCompareOp::Lt(f64::NAN)),
+            resolve_delta_rule::<f64, 8>(active, ScalarCompareOp::Lt(f64::NAN)),
             Some(VectorDeltaRule::AllFalse)
         );
         assert_eq!(
-            resolve_delta_rule::<f64, 8>(active, FloatCompareOp::NotEq(f64::NAN)),
+            resolve_delta_rule::<f64, 8>(active, ScalarCompareOp::NotEq(f64::NAN)),
             Some(VectorDeltaRule::AllTrue)
         );
     }

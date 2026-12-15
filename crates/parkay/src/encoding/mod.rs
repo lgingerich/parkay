@@ -76,9 +76,10 @@ const _: () = assert!(WIDTH_TWELVE.bytes() == 12);
 const _: () = assert!(WIDTH_SIXTEEN.bytes() == 16);
 const _: () = assert!(WIDTH_THIRTY_TWO.bytes() == 32);
 
-/// Floating-point comparison operator for compressed-domain encoding pushdown (e.g., `ALP`).
+/// Scalar comparison operator for compressed-domain encoding pushdown (`ALP`,
+/// `DELTA_BINARY_PACKED`).
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum FloatCompareOp<T> {
+pub(crate) enum ScalarCompareOp<T> {
     Eq(T),
     NotEq(T),
     Lt(T),
@@ -88,8 +89,8 @@ pub(crate) enum FloatCompareOp<T> {
     Between { low: T, high: T },
 }
 
-impl<T: Copy + PartialOrd> FloatCompareOp<T> {
-    /// Evaluates this IEEE-754 comparison operator against `value`.
+impl<T: Copy + PartialOrd> ScalarCompareOp<T> {
+    /// Evaluates this comparison operator against `value`.
     #[inline]
     pub(crate) fn eval(self, value: T) -> bool {
         match self {

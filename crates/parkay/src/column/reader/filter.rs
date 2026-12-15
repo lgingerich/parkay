@@ -1,6 +1,7 @@
 //! Single-column predicate filtering (`filter` and `filter_indexed`) driven by the
 //! two-level [`ChunkFilter`] → [`PageFilterAction`] state machine.
 
+use super::super::page::DeltaValues;
 use super::indexed::PageAdvance;
 use super::{
     ActiveChunk, BlockBudget, COMPACT_BITMAP_BYTES, COMPACT_VARIABLE_BYTES_MAX, ColumnReader,
@@ -371,53 +372,11 @@ impl ActiveChunk {
                     PageEncoding::Dictionary(_) => {
                         self.resolve_dictionary_page_action(ctx, plan, prepared, dictionary)
                     }
-                    PageEncoding::RleBoolean => Ok(Ok(match prepared.kind() {
-                        FilterKind::Boolean(target) => {
-                            PageFilterAction::EncodedPushdown(EncodedFilter::RleBoolean(target))
-                        }
-                        _ => PageFilterAction::Materialized,
-                    })),
-                    PageEncoding::Alp(AlpValueType::Float) => Ok(Ok(prepared
-                        .as_float_compare_op()
-                        .map_or(PageFilterAction::Materialized, |op| {
-                            PageFilterAction::EncodedPushdown(EncodedFilter::AlpFloat(op))
-                        }))),
-                    PageEncoding::Alp(AlpValueType::Double) => Ok(Ok(prepared
-                        .as_double_compare_op()
-                        .map_or(PageFilterAction::Materialized, |op| {
-                            PageFilterAction::EncodedPushdown(EncodedFilter::AlpDouble(op))
-                        }))),
-                    PageEncoding::Plain => Ok(Ok(match plan.values_decode {
-                        ValuesDecode::Fixed(value_width) => PageFilterAction::EncodedPushdown(
-                            EncodedFilter::PlainFixed(value_width),
-                        ),
-                        ValuesDecode::Bits => match prepared.kind() {
-                            FilterKind::Boolean(target) => {
-                                PageFilterAction::EncodedPushdown(EncodedFilter::PlainBits(target))
-                            }
-                            _ => PageFilterAction::Materialized,
-                        },
-                        ValuesDecode::ByteArray {
-                            validate_utf8: false,
-                            ..
-                        } => prepared.as_bytes_predicate().map_or(
+                    other => Ok(Ok(resolve_non_dictionary_filter(other, plan, prepared)
+                        .map_or(
                             PageFilterAction::Materialized,
-                            |bytes_pred| {
-                                PageFilterAction::EncodedPushdown(EncodedFilter::PlainByteArray(
-                                    bytes_pred,
-                                ))
-                            },
-                        ),
-                        ValuesDecode::Converted(_)
-                        | ValuesDecode::ByteArray {
-                            validate_utf8: true,
-                            ..
-                        } => PageFilterAction::Materialized,
-                    })),
-                    PageEncoding::ByteStreamSplit(_)
-                    | PageEncoding::DeltaBinaryPacked(_)
-                    | PageEncoding::DeltaLengthByteArray(_)
-                    | PageEncoding::DeltaByteArray(_) => Ok(Ok(PageFilterAction::Materialized)),
+                            PageFilterAction::EncodedPushdown,
+                        ))),
                 }
             }
         }
@@ -606,5 +565,57 @@ impl ActiveChunk {
             }
         }
         Ok((done, None))
+    }
+}
+
+/// Resolves a typed [`EncodedFilter`] for a non-dictionary data page, or `None` when the
+/// page should route to [`PageFilterAction::Materialized`].
+fn resolve_non_dictionary_filter<'a>(
+    page_encoding: PageEncoding,
+    plan: ChunkPlan,
+    prepared: &PreparedPredicate<'a>,
+) -> Option<EncodedFilter<'a>> {
+    match page_encoding {
+        PageEncoding::RleBoolean => match prepared.kind() {
+            FilterKind::Boolean(target) => Some(EncodedFilter::RleBoolean(target)),
+            _ => None,
+        },
+        PageEncoding::Alp(AlpValueType::Float) => {
+            prepared.as_float_compare_op().map(EncodedFilter::AlpFloat)
+        }
+        PageEncoding::Alp(AlpValueType::Double) => prepared
+            .as_double_compare_op()
+            .map(EncodedFilter::AlpDouble),
+        PageEncoding::Plain => match plan.values_decode {
+            ValuesDecode::Fixed(value_width) => Some(EncodedFilter::PlainFixed(value_width)),
+            ValuesDecode::Bits => match prepared.kind() {
+                FilterKind::Boolean(target) => Some(EncodedFilter::PlainBits(target)),
+                _ => None,
+            },
+            ValuesDecode::ByteArray {
+                validate_utf8: false,
+                ..
+            } => prepared
+                .as_bytes_predicate()
+                .map(EncodedFilter::PlainByteArray),
+            ValuesDecode::Converted(_)
+            | ValuesDecode::ByteArray {
+                validate_utf8: true,
+                ..
+            } => None,
+        },
+        PageEncoding::DeltaBinaryPacked(DeltaValues::Int32) => prepared
+            .as_i32_compare_op()
+            .map(EncodedFilter::DeltaI32)
+            .or_else(|| prepared.as_u32_compare_op().map(EncodedFilter::DeltaU32)),
+        PageEncoding::DeltaBinaryPacked(DeltaValues::Int64) => prepared
+            .as_i64_compare_op()
+            .map(EncodedFilter::DeltaI64)
+            .or_else(|| prepared.as_u64_compare_op().map(EncodedFilter::DeltaU64)),
+        PageEncoding::Dictionary(_)
+        | PageEncoding::DeltaBinaryPacked(DeltaValues::Int32Narrow(_))
+        | PageEncoding::ByteStreamSplit(_)
+        | PageEncoding::DeltaLengthByteArray(_)
+        | PageEncoding::DeltaByteArray(_) => None,
     }
 }

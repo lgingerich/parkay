@@ -299,6 +299,18 @@ impl ValuesState {
                     context.in_scratch,
                     selection,
                 ),
+            (Self::DeltaBinaryPacked(delta), EncodedFilter::DeltaI32(op)) => {
+                delta.eval_i32(page.bytes, op, selection)
+            }
+            (Self::DeltaBinaryPacked(delta), EncodedFilter::DeltaU32(op)) => {
+                delta.eval_u32(page.bytes, op, selection)
+            }
+            (Self::DeltaBinaryPacked(delta), EncodedFilter::DeltaI64(op)) => {
+                delta.eval_i64(page.bytes, op, selection)
+            }
+            (Self::DeltaBinaryPacked(delta), EncodedFilter::DeltaU64(op)) => {
+                delta.eval_u64(page.bytes, op, selection)
+            }
             _ => {
                 debug_assert!(
                     false,

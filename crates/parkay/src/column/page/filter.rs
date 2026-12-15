@@ -15,7 +15,7 @@ use crate::column::levels::{LevelsTarget, PageLevels};
 use crate::column::output::{ChunkBytes, Stopped};
 use crate::column::predicate::{BytesPredicate, InScratch, PreparedPredicate};
 use crate::column::selection::RowSelectionMut;
-use crate::encoding::{FloatCompareOp, ValueWidth};
+use crate::encoding::{ScalarCompareOp, ValueWidth};
 use crate::errors::{PageError, PageReadError, ReadError};
 use crate::page::{V2LevelsSizes, frame_v2_body};
 use crate::primitives::{BitMaskSlice, Bits, BitsMut, compact_bits, spread_bits};
@@ -50,15 +50,23 @@ pub(in crate::column) enum EncodedFilter<'a> {
     /// `RLE` `BOOLEAN` page matching `value == target`.
     RleBoolean(bool),
     /// `ALP` `FLOAT` page evaluated against a single-precision comparison operator.
-    AlpFloat(FloatCompareOp<f32>),
+    AlpFloat(ScalarCompareOp<f32>),
     /// `ALP` `DOUBLE` page evaluated against a double-precision comparison operator.
-    AlpDouble(FloatCompareOp<f64>),
+    AlpDouble(ScalarCompareOp<f64>),
     /// Unconverted fixed-width `PLAIN` page evaluated directly on raw page bytes.
     PlainFixed(ValueWidth),
     /// `PLAIN` `BOOLEAN` page matching `bit == target`.
     PlainBits(bool),
     /// `PLAIN` `BYTE_ARRAY` page evaluated directly on borrowed slices.
     PlainByteArray(BytesPredicate<'a>),
+    /// `DELTA_BINARY_PACKED` signed `INT32` page evaluated directly on miniblocks.
+    DeltaI32(ScalarCompareOp<i32>),
+    /// `DELTA_BINARY_PACKED` unsigned `UINT_32` page evaluated directly on miniblocks.
+    DeltaU32(ScalarCompareOp<u32>),
+    /// `DELTA_BINARY_PACKED` signed `INT64` page evaluated directly on miniblocks.
+    DeltaI64(ScalarCompareOp<i64>),
+    /// `DELTA_BINARY_PACKED` unsigned `UINT_64` page evaluated directly on miniblocks.
+    DeltaU64(ScalarCompareOp<u64>),
 }
 
 /// Shared filter plan and read-only scratch references handed to [`ActivePage::eval_encoded`].

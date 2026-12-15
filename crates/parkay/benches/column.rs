@@ -1121,7 +1121,15 @@ fn bench_column_filter<'a>(
         "double_alp_exceptions" | "double_alp_nullable_half" => {
             (Predicate::GtEq(Value::Double(0.0)), None, false)
         }
-        "int32" => (Predicate::GtEq(Value::Int32(0)), None, true),
+        "int32" | "int32_delta" => (Predicate::GtEq(Value::Int32(0)), None, true),
+        "int64_delta" | "int64_delta_nullable_half" => {
+            (Predicate::GtEq(Value::Int64(0)), None, false)
+        }
+        "int64_delta_step" => (
+            Predicate::GtEq(Value::Int64(0)),
+            Some(Predicate::Lt(Value::Int64(-1))),
+            true,
+        ),
         "byte_array_short" | "byte_array_long" => (
             Predicate::Contains {
                 needle: b"abc",

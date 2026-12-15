@@ -1,6 +1,6 @@
 # Encoded pushdown subsystem (`src/encoding/`, `src/column/`, `src/pruning/`)
 
-> **Status: Increments 1–4 complete (`Predicate` string patterns, core two-level state machines + global toggle, deep `ALP` vertical slice, and zero-copy `PLAIN` vertical slice) (2026-12-15).** Defines the architecture, static capability model, explicit two-level state machines, public API toggle, and deep-first rollout plan for Parkay's encoded pushdown layer.
+> **Status: Increments 1–5 complete (`Predicate` string patterns, core two-level state machines + global toggle, deep `ALP`, zero-copy `PLAIN`, and `DELTA_BINARY_PACKED` vertical slices) (2026-12-15).** Defines the architecture, static capability model, explicit two-level state machines, public API toggle, and deep-first rollout plan for Parkay's encoded pushdown layer.
 
 For repo-wide layer rules and invariants, see [`ARCHITECTURE.md`](../../ARCHITECTURE.md). For column-read framing, levels, and the canonical materialized filter path, see [`columns.md`](columns.md). For metadata/page-index pruning and statistics trust rules, see [`pruning.md`](pruning.md).
 
@@ -68,7 +68,8 @@ Every data-page encoding declares its active pushdown capabilities as a `const` 
 | `Plain` | `DIRECT_COMPARE \| DIRECT_IN \| STRING_PATTERN \| IGNORE_ASCII_CASE` | `eval_plain_bits` / `eval_plain_byte_arrays` (`src/encoding/plain.rs`) + zero-copy `eval_staged_block` for fixed-width |
 | `RleBoolean` | `DIRECT_COMPARE` | `BitRleDecoder::eval_bool` (`src/encoding/rle/bit.rs`) |
 | `Alp(Float \| Double)` | `DIRECT_COMPARE` | `AlpDecoder::eval_f32` / `eval_f64` (`src/encoding/alp.rs`) |
-| `ByteStreamSplit(_)`, `DeltaBinaryPacked(_)`, `DeltaLengthByteArray(_)`, `DeltaByteArray(_)` | `NONE` | Routes to `Materialized` |
+| `DeltaBinaryPacked(Int32 \| Int64)` | `DIRECT_COMPARE` | `DeltaDecoder::eval_i32` / `eval_u32` / `eval_i64` / `eval_u64` (`src/encoding/delta_binary_packed.rs`) |
+| `DeltaBinaryPacked(Int32Narrow(_))`, `ByteStreamSplit(_)`, `DeltaLengthByteArray(_)`, `DeltaByteArray(_)` | `NONE` | Routes to `Materialized` |
 
 Note: Dictionary-encoded converted columns (`INT96`, `Decimal128`/`256`) still use dictionary pushdown because `DictionaryBuffer` stores already-converted dictionary entries. For `PLAIN`, converted columns (`ValuesDecode::Converted(_)`) and UTF-8-validated `BYTE_ARRAY` columns (`validate_utf8: true`) route to `PageFilterAction::Materialized` in `resolve_page_filter_action`.
 

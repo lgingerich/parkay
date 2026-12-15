@@ -6,7 +6,7 @@ use crate::column::layout::{
     PageValues, SlotValidity, Step, ValuesTarget, check_header_value_count, values_size_error,
 };
 use crate::column::selection::RowSelectionMut;
-use crate::encoding::FloatCompareOp;
+use crate::encoding::ScalarCompareOp;
 use crate::encoding::alp::{AlpDecoder, AlpValueType};
 use crate::errors::{AlpError, PageReadError};
 
@@ -105,7 +105,7 @@ impl AlpCursor {
     pub(super) fn eval_f32(
         &mut self,
         stream: &[u8],
-        op: FloatCompareOp<f32>,
+        op: ScalarCompareOp<f32>,
         unsorted_scratch: &mut Vec<u32>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
@@ -120,7 +120,7 @@ impl AlpCursor {
     pub(super) fn eval_f64(
         &mut self,
         stream: &[u8],
-        op: FloatCompareOp<f64>,
+        op: ScalarCompareOp<f64>,
         unsorted_scratch: &mut Vec<u32>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {

@@ -2894,3 +2894,203 @@ fn filter_encoded_pushdown_toggle_matches_materialized_plain_byte_array() {
         assert_eq!(mask_on, mask_off, "PLAIN byte_array mismatch for {pred:?}");
     }
 }
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_int32() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // Mix of constant runs (bit_width == 0, min_delta == 0), arithmetic progressions
+    // (bit_width == 0, min_delta != 0), narrow/wide random deltas, and wrapping jumps.
+    let mut int_rows = Vec::with_capacity(1_200);
+    for i in 0..300_i32 {
+        int_rows.push(42);
+        let _ = i;
+    }
+    for i in 0..300_i32 {
+        int_rows.push(1_000 + i * 7);
+    }
+    for i in 0..300_i32 {
+        int_rows.push((i * 131) % 500 - 250);
+    }
+    for i in 0..300_i32 {
+        int_rows.push(if i % 2 == 0 {
+            i32::MAX - i
+        } else {
+            i32::MIN + i
+        });
+    }
+
+    let int_file = write_file(
+        "optional int32 a",
+        &[nullable_rows(&int_rows, 401)],
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_BINARY_PACKED),
+    );
+    let int_chunk = first_chunk(&int_file);
+    let mut sparse = vec![0_u8; 1_200_usize.div_ceil(8)];
+    for row in (0..1_200).step_by(5) {
+        sparse[row / 8] |= 1_u8 << (row % 8);
+    }
+    for pred in [
+        Predicate::Eq(Value::Int32(42)),
+        Predicate::NotEq(Value::Int32(42)),
+        Predicate::Lt(Value::Int32(1_500)),
+        Predicate::LtEq(Value::Int32(0)),
+        Predicate::Gt(Value::Int32(2_000)),
+        Predicate::GtEq(Value::Int32(1_000)),
+        Predicate::Between {
+            low: Value::Int32(-50),
+            high: Value::Int32(1_500),
+        },
+    ] {
+        for init in [vec![0xFF_u8; 1_200_usize.div_ceil(8)], sparse.clone()] {
+            let mut mask_on = init.clone();
+            let mut mask_off = init;
+            let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_200).unwrap();
+            let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_200).unwrap();
+            reader.begin(
+                &int_chunk,
+                &Limits::new(),
+                ReadOptions::new().with_encoded_pushdown(true),
+            );
+            let prog_on = reader
+                .filter(
+                    ChunkBytes::new(&int_file, 0),
+                    &mut codecs,
+                    &pred,
+                    &mut sel_on,
+                )
+                .unwrap();
+            reader.begin(
+                &int_chunk,
+                &Limits::new(),
+                ReadOptions::new().with_encoded_pushdown(false),
+            );
+            let prog_off = reader
+                .filter(
+                    ChunkBytes::new(&int_file, 0),
+                    &mut codecs,
+                    &pred,
+                    &mut sel_off,
+                )
+                .unwrap();
+            assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+            assert_eq!(mask_on, mask_off, "DELTA int32 mismatch for {pred:?}");
+        }
+    }
+}
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_uint32() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    // Unsigned UINT_32 (exercises unsigned ordering across 0x7FFF_FFFF / 0x8000_0000).
+    let uint_rows: Vec<i32> = (0..512_u32)
+        .map(|i| (0x7FFF_FF00_u32.wrapping_add(i * 3)).cast_signed())
+        .collect();
+    let uint_file = write_file(
+        "required int32 a (INTEGER(32, false))",
+        &[uint_rows],
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_BINARY_PACKED),
+    );
+    let uint_chunk = first_chunk(&uint_file);
+    let pred = Predicate::GtEq(Value::Int32(0x8000_0000_u32.cast_signed()));
+    let mut mask_on = vec![0xFF_u8; 512_usize.div_ceil(8)];
+    let mut mask_off = mask_on.clone();
+    let mut sel_on = RowSelectionMut::new(&mut mask_on, 512).unwrap();
+    let mut sel_off = RowSelectionMut::new(&mut mask_off, 512).unwrap();
+    reader.begin(
+        &uint_chunk,
+        &Limits::new(),
+        ReadOptions::new().with_encoded_pushdown(true),
+    );
+    let prog_on = reader
+        .filter(
+            ChunkBytes::new(&uint_file, 0),
+            &mut codecs,
+            &pred,
+            &mut sel_on,
+        )
+        .unwrap();
+    reader.begin(
+        &uint_chunk,
+        &Limits::new(),
+        ReadOptions::new().with_encoded_pushdown(false),
+    );
+    let prog_off = reader
+        .filter(
+            ChunkBytes::new(&uint_file, 0),
+            &mut codecs,
+            &pred,
+            &mut sel_off,
+        )
+        .unwrap();
+    assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+    assert_eq!(mask_on, mask_off, "DELTA uint32 mismatch");
+}
+
+#[test]
+fn filter_encoded_pushdown_toggle_matches_materialized_delta_binary_packed_int64_and_uint64() {
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+
+    let rows: Vec<i64> = (0..1_000_i64)
+        .map(|i| {
+            if i < 256 {
+                1_700_000_000_000 + i * 1_000
+            } else if i < 512 {
+                -9_000_000_000_000
+            } else {
+                (i * 997) % 10_000 - 5_000
+            }
+        })
+        .collect();
+    let file = write_file(
+        "optional int64 a",
+        &[nullable_rows(&rows, 613)],
+        properties(Compression::UNCOMPRESSED)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_BINARY_PACKED),
+    );
+    let chunk = first_chunk(&file);
+    for pred in [
+        Predicate::Eq(Value::Int64(-9_000_000_000_000)),
+        Predicate::GtEq(Value::Int64(1_700_000_100_000)),
+        Predicate::Between {
+            low: Value::Int64(-1_000),
+            high: Value::Int64(1_000),
+        },
+        Predicate::Lt(Value::Int64(0)),
+    ] {
+        let mut mask_on = vec![0xFF_u8; 1_000_usize.div_ceil(8)];
+        let mut mask_off = mask_on.clone();
+        let mut sel_on = RowSelectionMut::new(&mut mask_on, 1_000).unwrap();
+        let mut sel_off = RowSelectionMut::new(&mut mask_off, 1_000).unwrap();
+        reader.begin(
+            &chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(true),
+        );
+        let prog_on = reader
+            .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_on)
+            .unwrap();
+        reader.begin(
+            &chunk,
+            &Limits::new(),
+            ReadOptions::new().with_encoded_pushdown(false),
+        );
+        let prog_off = reader
+            .filter(ChunkBytes::new(&file, 0), &mut codecs, &pred, &mut sel_off)
+            .unwrap();
+        assert_eq!(prog_on.rows_matched(), prog_off.rows_matched());
+        assert_eq!(mask_on, mask_off, "DELTA int64 mismatch for {pred:?}");
+    }
+}

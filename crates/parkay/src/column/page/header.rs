@@ -54,9 +54,13 @@ impl PageEncoding {
                 .union(PushdownCapabilities::DIRECT_IN)
                 .union(PushdownCapabilities::STRING_PATTERN)
                 .union(PushdownCapabilities::IGNORE_ASCII_CASE),
-            Self::RleBoolean | Self::Alp(_) => PushdownCapabilities::DIRECT_COMPARE,
-            Self::ByteStreamSplit(_)
-            | Self::DeltaBinaryPacked(_)
+            Self::RleBoolean
+            | Self::Alp(_)
+            | Self::DeltaBinaryPacked(DeltaValues::Int32 | DeltaValues::Int64) => {
+                PushdownCapabilities::DIRECT_COMPARE
+            }
+            Self::DeltaBinaryPacked(DeltaValues::Int32Narrow(_))
+            | Self::ByteStreamSplit(_)
             | Self::DeltaLengthByteArray(_)
             | Self::DeltaByteArray(_) => PushdownCapabilities::NONE,
         }

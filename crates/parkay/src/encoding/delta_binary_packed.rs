@@ -14,9 +14,13 @@
 //! dispatch per run) onto the stack, then summed into the output; a miniblock of bit
 //! width 0 is a constant delta, filled without unpacking and skipped in O(1).
 
+use crate::encoding::ScalarCompareOp;
 use crate::errors::DeltaError;
 use crate::primitives::varint::{Uleb128, VarintError, read_uleb128};
-use crate::primitives::{unpack_group_padded, unpack_groups_u32, unpack_groups_u64};
+use crate::primitives::{
+    Bits, BitsMut, and_bits_in_place, any_bit_set, fill_bits_preserving, unpack_group_padded,
+    unpack_groups_u32, unpack_groups_u64,
+};
 
 /// Values in a bit-packed group: 8, so a group of any bit width ends on a byte.
 const GROUP_VALUE_COUNT: usize = 8;
@@ -369,6 +373,82 @@ impl DeltaDecoder {
                 self.drive_typed::<u64, _>(input, count as usize, &mut SumValues)
             }
         }
+    }
+
+    /// Evaluates a signed `INT32` comparison directly on `DELTA_BINARY_PACKED` miniblocks
+    /// over `count` values, combining the result into `selection` in place with bitwise
+    /// AND.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError`] as [`Self::decode`] does.
+    pub(crate) fn eval_i32(
+        &mut self,
+        input: &[u8],
+        op: ScalarCompareOp<i32>,
+        selection: BitsMut<'_>,
+        count: u32,
+    ) -> Result<(), DeltaError> {
+        debug_assert_eq!(self.value_type, DeltaValueType::Int32);
+        let mut sink = EvalSink::<i32>::new(op, selection);
+        self.drive_typed::<u32, _>(input, count as usize, &mut sink)
+    }
+
+    /// Evaluates an unsigned `UINT_32` comparison directly on `DELTA_BINARY_PACKED`
+    /// miniblocks over `count` values, combining the result into `selection` in place with
+    /// bitwise AND.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError`] as [`Self::decode`] does.
+    pub(crate) fn eval_u32(
+        &mut self,
+        input: &[u8],
+        op: ScalarCompareOp<u32>,
+        selection: BitsMut<'_>,
+        count: u32,
+    ) -> Result<(), DeltaError> {
+        debug_assert_eq!(self.value_type, DeltaValueType::Int32);
+        let mut sink = EvalSink::<u32>::new(op, selection);
+        self.drive_typed::<u32, _>(input, count as usize, &mut sink)
+    }
+
+    /// Evaluates a signed `INT64` comparison directly on `DELTA_BINARY_PACKED` miniblocks
+    /// over `count` values, combining the result into `selection` in place with bitwise
+    /// AND.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError`] as [`Self::decode`] does.
+    pub(crate) fn eval_i64(
+        &mut self,
+        input: &[u8],
+        op: ScalarCompareOp<i64>,
+        selection: BitsMut<'_>,
+        count: u32,
+    ) -> Result<(), DeltaError> {
+        debug_assert_eq!(self.value_type, DeltaValueType::Int64);
+        let mut sink = EvalSink::<i64>::new(op, selection);
+        self.drive_typed::<u64, _>(input, count as usize, &mut sink)
+    }
+
+    /// Evaluates an unsigned `UINT_64` comparison directly on `DELTA_BINARY_PACKED`
+    /// miniblocks over `count` values, combining the result into `selection` in place with
+    /// bitwise AND.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaError`] as [`Self::decode`] does.
+    pub(crate) fn eval_u64(
+        &mut self,
+        input: &[u8],
+        op: ScalarCompareOp<u64>,
+        selection: BitsMut<'_>,
+        count: u32,
+    ) -> Result<(), DeltaError> {
+        debug_assert_eq!(self.value_type, DeltaValueType::Int64);
+        let mut sink = EvalSink::<u64>::new(op, selection);
+        self.drive_typed::<u64, _>(input, count as usize, &mut sink)
     }
 
     #[inline]
@@ -733,6 +813,380 @@ impl<T: DeltaInt> DeltaSink<T> for SumValues {
     #[inline]
     fn constant(&mut self, count: usize, min_delta: T, last: T) -> T {
         last.wrapping_add(min_delta.wrapping_mul_count(count))
+    }
+}
+
+/// Evaluates `[lo, hi]` against `op`, returning `Some(true)` if every value in `[lo, hi]`
+/// matches, `Some(false)` if none match, or `None` if mixed.
+#[inline]
+fn eval_closed_range<V: Copy + Ord>(lo: V, hi: V, op: ScalarCompareOp<V>) -> Option<bool> {
+    match op {
+        ScalarCompareOp::Eq(t) => {
+            if t < lo || t > hi {
+                Some(false)
+            } else if lo == hi {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        ScalarCompareOp::NotEq(t) => {
+            if t < lo || t > hi {
+                Some(true)
+            } else if lo == hi {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ScalarCompareOp::Lt(t) => {
+            if hi < t {
+                Some(true)
+            } else if lo >= t {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ScalarCompareOp::LtEq(t) => {
+            if hi <= t {
+                Some(true)
+            } else if lo > t {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ScalarCompareOp::Gt(t) => {
+            if lo > t {
+                Some(true)
+            } else if hi <= t {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ScalarCompareOp::GtEq(t) => {
+            if lo >= t {
+                Some(true)
+            } else if hi < t {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ScalarCompareOp::Between { low, high } => {
+            if hi < low || lo > high {
+                Some(false)
+            } else if lo >= low && hi <= high {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Evaluates an 8-element integer group against `op` into an LSB-first `u8` bitmask.
+#[inline(always)]
+fn eval_ord_octet<V: Copy + Ord>(vals: [V; GROUP_VALUE_COUNT], op: ScalarCompareOp<V>) -> u8 {
+    macro_rules! pack {
+        ($pred:expr) => {{
+            let f = $pred;
+            u8::from(f(vals[0]))
+                | (u8::from(f(vals[1])) << 1)
+                | (u8::from(f(vals[2])) << 2)
+                | (u8::from(f(vals[3])) << 3)
+                | (u8::from(f(vals[4])) << 4)
+                | (u8::from(f(vals[5])) << 5)
+                | (u8::from(f(vals[6])) << 6)
+                | (u8::from(f(vals[7])) << 7)
+        }};
+    }
+    match op {
+        ScalarCompareOp::Eq(t) => pack!(|v| v == t),
+        ScalarCompareOp::NotEq(t) => pack!(|v| v != t),
+        ScalarCompareOp::Lt(t) => pack!(|v| v < t),
+        ScalarCompareOp::LtEq(t) => pack!(|v| v <= t),
+        ScalarCompareOp::Gt(t) => pack!(|v| v > t),
+        ScalarCompareOp::GtEq(t) => pack!(|v| v >= t),
+        ScalarCompareOp::Between { low, high } => pack!(|v| v >= low && v <= high),
+    }
+}
+
+/// Typed integer lane for `DELTA_BINARY_PACKED` predicate evaluation (`i32`, `u32`, `i64`,
+/// `u64`), paired with its wire `DeltaInt` bit representation (`u32` or `u64`).
+trait DeltaEvalInt: Copy + Ord {
+    type Wire: DeltaInt;
+
+    fn from_wire(bits: Self::Wire) -> Self;
+    /// Returns `Some((min, max))` for the arithmetic progression
+    /// `last + 1*min_delta ..= last + count*min_delta` (`count >= 1`) when no wrap occurs.
+    fn progression_bounds(
+        last: Self::Wire,
+        min_delta: Self::Wire,
+        count: usize,
+    ) -> Option<(Self, Self)>;
+}
+
+impl DeltaEvalInt for i32 {
+    type Wire = u32;
+
+    #[inline]
+    fn from_wire(bits: u32) -> Self {
+        bits.cast_signed()
+    }
+
+    #[inline]
+    fn progression_bounds(last: u32, min_delta: u32, count: usize) -> Option<(Self, Self)> {
+        let base = i128::from(last.cast_signed());
+        let step = i128::from(min_delta.cast_signed());
+        let count_i = i128::try_from(count).ok()?;
+        let first = Self::try_from(base + step).ok()?;
+        let end = Self::try_from(base + step.checked_mul(count_i)?).ok()?;
+        Some((first.min(end), first.max(end)))
+    }
+}
+
+impl DeltaEvalInt for u32 {
+    type Wire = Self;
+
+    #[inline]
+    fn from_wire(bits: Self) -> Self {
+        bits
+    }
+
+    #[inline]
+    fn progression_bounds(last: Self, min_delta: Self, count: usize) -> Option<(Self, Self)> {
+        let base = i128::from(last);
+        let step = i128::from(min_delta.cast_signed());
+        let count_i = i128::try_from(count).ok()?;
+        let first = Self::try_from(base + step).ok()?;
+        let end = Self::try_from(base + step.checked_mul(count_i)?).ok()?;
+        Some((first.min(end), first.max(end)))
+    }
+}
+
+impl DeltaEvalInt for i64 {
+    type Wire = u64;
+
+    #[inline]
+    fn from_wire(bits: u64) -> Self {
+        bits.cast_signed()
+    }
+
+    #[inline]
+    fn progression_bounds(last: u64, min_delta: u64, count: usize) -> Option<(Self, Self)> {
+        let base = i128::from(last.cast_signed());
+        let step = i128::from(min_delta.cast_signed());
+        let count_i = i128::try_from(count).ok()?;
+        let first = Self::try_from(base + step).ok()?;
+        let end = Self::try_from(base + step.checked_mul(count_i)?).ok()?;
+        Some((first.min(end), first.max(end)))
+    }
+}
+
+impl DeltaEvalInt for u64 {
+    type Wire = Self;
+
+    #[inline]
+    fn from_wire(bits: Self) -> Self {
+        bits
+    }
+
+    #[inline]
+    fn progression_bounds(last: Self, min_delta: Self, count: usize) -> Option<(Self, Self)> {
+        let base = i128::from(last);
+        let step = i128::from(min_delta.cast_signed());
+        let count_i = i128::try_from(count).ok()?;
+        let first = Self::try_from(base + step).ok()?;
+        let end = Self::try_from(base + step.checked_mul(count_i)?).ok()?;
+        Some((first.min(end), first.max(end)))
+    }
+}
+
+/// Evaluates `op` directly over `DELTA_BINARY_PACKED` miniblocks into a caller-owned
+/// `BitsMut` selection mask without staging decoded integers.
+struct EvalSink<'a, V: DeltaEvalInt> {
+    op: ScalarCompareOp<V>,
+    sel_bytes: &'a mut [u8],
+    sel_bit_offset: usize,
+    done: u32,
+}
+
+impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
+    #[inline]
+    fn new(op: ScalarCompareOp<V>, selection: BitsMut<'a>) -> Self {
+        let BitsMut { bytes, bit_offset } = selection;
+        Self {
+            op,
+            sel_bytes: bytes,
+            sel_bit_offset: bit_offset,
+            done: 0,
+        }
+    }
+
+    #[inline]
+    fn any_selected(&self, count: u32) -> bool {
+        any_bit_set(
+            self.sel_bytes,
+            self.sel_bit_offset as u32 + self.done,
+            count,
+        )
+    }
+
+    #[inline]
+    fn and_mask(&mut self, mask: &[u8], count: u32) {
+        and_bits_in_place(
+            BitsMut {
+                bytes: self.sel_bytes,
+                bit_offset: self.sel_bit_offset + self.done as usize,
+            },
+            Bits {
+                bytes: mask,
+                bit_offset: 0,
+            },
+            count,
+        );
+        self.done += count;
+    }
+
+    #[inline]
+    fn clear_selection(&mut self, count: u32) {
+        fill_bits_preserving(
+            BitsMut {
+                bytes: self.sel_bytes,
+                bit_offset: self.sel_bit_offset + self.done as usize,
+            },
+            count,
+            false,
+        );
+        self.done += count;
+    }
+}
+
+impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
+    #[inline]
+    fn first_value(&mut self, value: V::Wire) {
+        if self.op.eval(V::from_wire(value)) {
+            self.done += 1;
+        } else {
+            self.clear_selection(1);
+        }
+    }
+
+    #[inline]
+    fn deltas(&mut self, deltas: &[V::Wire], min_delta: V::Wire, last: V::Wire) -> V::Wire {
+        let count_u32 = u32::try_from(deltas.len()).unwrap_or(u32::MAX);
+        if !self.any_selected(count_u32) {
+            self.done += count_u32;
+            return SumValues.deltas(deltas, min_delta, last);
+        }
+        debug_assert!(deltas.len() <= UNPACK_VALUE_COUNT);
+        let mut mask = [0_u8; UNPACK_VALUE_COUNT / 8];
+        let (groups, rest) = deltas.as_chunks::<GROUP_VALUE_COUNT>();
+        let mut last = last;
+        for (byte_out, &group) in mask.iter_mut().zip(groups) {
+            let partials = delta_group_partials(group, min_delta);
+            let vals = partials.map(|p| V::from_wire(last.wrapping_add(p)));
+            *byte_out = eval_ord_octet(vals, self.op);
+            last = last.wrapping_add(partials[7]);
+        }
+        if !rest.is_empty() {
+            let mut tail_byte = 0_u8;
+            for (bit, &delta) in rest.iter().enumerate() {
+                last = last.wrapping_add(min_delta.wrapping_add(delta));
+                tail_byte |= u8::from(self.op.eval(V::from_wire(last))) << bit;
+            }
+            mask[groups.len()] = tail_byte;
+        }
+        self.and_mask(&mask, count_u32);
+        last
+    }
+
+    #[inline]
+    fn full_width_groups(
+        &mut self,
+        groups: &[[<V::Wire as DeltaInt>::Bytes; GROUP_VALUE_COUNT]],
+        min_delta: V::Wire,
+        last: V::Wire,
+    ) -> V::Wire {
+        let total = u32::try_from(groups.len() * GROUP_VALUE_COUNT).unwrap_or(u32::MAX);
+        if !self.any_selected(total) {
+            self.done += total;
+            return SumValues.full_width_groups(groups, min_delta, last);
+        }
+        let mut last = last;
+        for chunk in groups.chunks(UNPACK_VALUE_COUNT / GROUP_VALUE_COUNT) {
+            let chunk_vals = u32::try_from(chunk.len() * GROUP_VALUE_COUNT).unwrap_or(u32::MAX);
+            if !self.any_selected(chunk_vals) {
+                self.done += chunk_vals;
+                last = SumValues.full_width_groups(chunk, min_delta, last);
+                continue;
+            }
+            let mut mask = [0_u8; UNPACK_VALUE_COUNT / 8];
+            for (byte_out, raw_group) in mask.iter_mut().zip(chunk) {
+                let group = raw_group.map(V::Wire::from_le);
+                let partials = delta_group_partials(group, min_delta);
+                let vals = partials.map(|p| V::from_wire(last.wrapping_add(p)));
+                *byte_out = eval_ord_octet(vals, self.op);
+                last = last.wrapping_add(partials[7]);
+            }
+            self.and_mask(&mask, chunk_vals);
+        }
+        last
+    }
+
+    #[inline]
+    fn constant(&mut self, count: usize, min_delta: V::Wire, last: V::Wire) -> V::Wire {
+        let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+        let end_last = last.wrapping_add(min_delta.wrapping_mul_count(count));
+        if count == 0 || !self.any_selected(count_u32) {
+            self.done += count_u32;
+            return end_last;
+        }
+        // O(1) constant run or monotonic arithmetic-progression miniblock pruning.
+        if let Some((lo, hi)) = V::progression_bounds(last, min_delta, count) {
+            match eval_closed_range(lo, hi, self.op) {
+                Some(true) => {
+                    self.done += count_u32;
+                    return end_last;
+                }
+                Some(false) => {
+                    self.clear_selection(count_u32);
+                    return end_last;
+                }
+                None => {}
+            }
+        }
+        let mut cur = last;
+        let mut left = count;
+        while left > 0 {
+            let take = left.min(UNPACK_VALUE_COUNT);
+            let take_u32 = take as u32;
+            if !self.any_selected(take_u32) {
+                self.done += take_u32;
+                cur = cur.wrapping_add(min_delta.wrapping_mul_count(take));
+                left -= take;
+                continue;
+            }
+            let mut mask = [0_u8; UNPACK_VALUE_COUNT / 8];
+            let mut idx = 0_usize;
+            while idx < take {
+                let octet = (take - idx).min(8);
+                let mut byte = 0_u8;
+                for bit in 0..octet {
+                    cur = cur.wrapping_add(min_delta);
+                    byte |= u8::from(self.op.eval(V::from_wire(cur))) << bit;
+                }
+                mask[idx >> 3] = byte;
+                idx += octet;
+            }
+            self.and_mask(&mask, take_u32);
+            left -= take;
+        }
+        debug_assert!(V::from_wire(cur) == V::from_wire(end_last));
+        end_last
     }
 }
 
