@@ -391,7 +391,9 @@ impl DeltaDecoder {
     ) -> Result<(), DeltaError> {
         debug_assert_eq!(self.value_type, DeltaValueType::Int32);
         let mut sink = EvalSink::<i32>::new(op, selection);
-        self.drive_typed::<u32, _>(input, count as usize, &mut sink)
+        self.drive_typed::<u32, _>(input, count as usize, &mut sink)?;
+        sink.flush();
+        Ok(())
     }
 
     /// Evaluates an unsigned `UINT_32` comparison directly on `DELTA_BINARY_PACKED`
@@ -410,7 +412,9 @@ impl DeltaDecoder {
     ) -> Result<(), DeltaError> {
         debug_assert_eq!(self.value_type, DeltaValueType::Int32);
         let mut sink = EvalSink::<u32>::new(op, selection);
-        self.drive_typed::<u32, _>(input, count as usize, &mut sink)
+        self.drive_typed::<u32, _>(input, count as usize, &mut sink)?;
+        sink.flush();
+        Ok(())
     }
 
     /// Evaluates a signed `INT64` comparison directly on `DELTA_BINARY_PACKED` miniblocks
@@ -429,7 +433,9 @@ impl DeltaDecoder {
     ) -> Result<(), DeltaError> {
         debug_assert_eq!(self.value_type, DeltaValueType::Int64);
         let mut sink = EvalSink::<i64>::new(op, selection);
-        self.drive_typed::<u64, _>(input, count as usize, &mut sink)
+        self.drive_typed::<u64, _>(input, count as usize, &mut sink)?;
+        sink.flush();
+        Ok(())
     }
 
     /// Evaluates an unsigned `UINT_64` comparison directly on `DELTA_BINARY_PACKED`
@@ -448,7 +454,9 @@ impl DeltaDecoder {
     ) -> Result<(), DeltaError> {
         debug_assert_eq!(self.value_type, DeltaValueType::Int64);
         let mut sink = EvalSink::<u64>::new(op, selection);
-        self.drive_typed::<u64, _>(input, count as usize, &mut sink)
+        self.drive_typed::<u64, _>(input, count as usize, &mut sink)?;
+        sink.flush();
+        Ok(())
     }
 
     #[inline]
@@ -1007,11 +1015,19 @@ impl DeltaEvalInt for u64 {
 
 /// Evaluates `op` directly over `DELTA_BINARY_PACKED` miniblocks into a caller-owned
 /// `BitsMut` selection mask without staging decoded integers.
+///
+/// Buffers up to 64 match bits in `(pending, pending_bits)` so that after aligning past
+/// `first_value` (1 bit) to a byte boundary once, every subsequent 8-value group ANDs
+/// directly into `sel_bytes` without unaligned bit-shifting.
 struct EvalSink<'a, V: DeltaEvalInt> {
     op: ScalarCompareOp<V>,
     sel_bytes: &'a mut [u8],
     sel_bit_offset: usize,
-    done: u32,
+    /// Bits already flushed into `sel_bytes`.
+    flushed: u32,
+    /// Unflushed LSB-first match bits (`0..=64`) starting at `sel_bit_offset + flushed`.
+    pending: u64,
+    pending_bits: u32,
 }
 
 impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
@@ -1022,74 +1038,136 @@ impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
             op,
             sel_bytes: bytes,
             sel_bit_offset: bit_offset,
-            done: 0,
+            flushed: 0,
+            pending: 0,
+            pending_bits: 0,
         }
     }
 
     #[inline]
     fn any_selected(&self, count: u32) -> bool {
-        any_bit_set(
-            self.sel_bytes,
-            self.sel_bit_offset as u32 + self.done,
-            count,
-        )
+        let start = self.sel_bit_offset as u32 + self.flushed + self.pending_bits;
+        any_bit_set(self.sel_bytes, start, count)
+    }
+
+    /// Pushes `bit_count` (`1..=8`) LSB-first match bits into `pending`, flushing whole
+    /// bytes once byte-aligned.
+    #[inline(always)]
+    fn push_bits(&mut self, bits: u8, bit_count: u32) {
+        debug_assert!(bit_count > 0 && bit_count <= 8);
+        self.pending |= u64::from(bits) << self.pending_bits;
+        self.pending_bits += bit_count;
+        if self.pending_bits >= 56 {
+            self.flush_aligned();
+        }
+    }
+
+    /// Aligns to a byte boundary once, then ANDs all complete bytes in `pending` directly
+    /// into `sel_bytes`.
+    #[inline]
+    fn flush_aligned(&mut self) {
+        if self.pending_bits == 0 {
+            return;
+        }
+        let bit_pos = self.sel_bit_offset + self.flushed as usize;
+        let rem_align = bit_pos & 7;
+        if rem_align != 0 {
+            let align = (8 - rem_align).min(self.pending_bits as usize) as u32;
+            and_bits_in_place(
+                BitsMut {
+                    bytes: self.sel_bytes,
+                    bit_offset: bit_pos,
+                },
+                Bits {
+                    bytes: &self.pending.to_le_bytes(),
+                    bit_offset: 0,
+                },
+                align,
+            );
+            self.pending >>= align;
+            self.pending_bits -= align;
+            self.flushed += align;
+        }
+        let full_bytes = (self.pending_bits >> 3) as usize;
+        if full_bytes > 0 {
+            let byte_pos = (self.sel_bit_offset + self.flushed as usize) >> 3;
+            let mask_bytes = self.pending.to_le_bytes();
+            for i in 0..full_bytes {
+                self.sel_bytes[byte_pos + i] &= mask_bytes[i];
+            }
+            let bits_flushed = (full_bytes * 8) as u32;
+            self.pending = if bits_flushed == 64 {
+                0
+            } else {
+                self.pending >> bits_flushed
+            };
+            self.pending_bits -= bits_flushed;
+            self.flushed += bits_flushed;
+        }
+    }
+
+    /// Flushes every pending bit into `sel_bytes`.
+    #[inline]
+    fn flush(&mut self) {
+        self.flush_aligned();
+        if self.pending_bits > 0 {
+            and_bits_in_place(
+                BitsMut {
+                    bytes: self.sel_bytes,
+                    bit_offset: self.sel_bit_offset + self.flushed as usize,
+                },
+                Bits {
+                    bytes: &self.pending.to_le_bytes(),
+                    bit_offset: 0,
+                },
+                self.pending_bits,
+            );
+            self.flushed += self.pending_bits;
+            self.pending = 0;
+            self.pending_bits = 0;
+        }
     }
 
     #[inline]
-    fn and_mask(&mut self, mask: &[u8], count: u32) {
-        and_bits_in_place(
-            BitsMut {
-                bytes: self.sel_bytes,
-                bit_offset: self.sel_bit_offset + self.done as usize,
-            },
-            Bits {
-                bytes: mask,
-                bit_offset: 0,
-            },
-            count,
-        );
-        self.done += count;
+    fn skip_selection(&mut self, count: u32) {
+        self.flush();
+        self.flushed += count;
     }
 
     #[inline]
     fn clear_selection(&mut self, count: u32) {
+        self.flush();
         fill_bits_preserving(
             BitsMut {
                 bytes: self.sel_bytes,
-                bit_offset: self.sel_bit_offset + self.done as usize,
+                bit_offset: self.sel_bit_offset + self.flushed as usize,
             },
             count,
             false,
         );
-        self.done += count;
+        self.flushed += count;
     }
 }
 
 impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
     #[inline]
     fn first_value(&mut self, value: V::Wire) {
-        if self.op.eval(V::from_wire(value)) {
-            self.done += 1;
-        } else {
-            self.clear_selection(1);
-        }
+        self.push_bits(u8::from(self.op.eval(V::from_wire(value))), 1);
     }
 
     #[inline]
     fn deltas(&mut self, deltas: &[V::Wire], min_delta: V::Wire, last: V::Wire) -> V::Wire {
         let count_u32 = u32::try_from(deltas.len()).unwrap_or(u32::MAX);
         if !self.any_selected(count_u32) {
-            self.done += count_u32;
+            self.skip_selection(count_u32);
             return SumValues.deltas(deltas, min_delta, last);
         }
-        debug_assert!(deltas.len() <= UNPACK_VALUE_COUNT);
-        let mut mask = [0_u8; UNPACK_VALUE_COUNT / 8];
         let (groups, rest) = deltas.as_chunks::<GROUP_VALUE_COUNT>();
         let mut last = last;
-        for (byte_out, &group) in mask.iter_mut().zip(groups) {
+        for &group in groups {
             let partials = delta_group_partials(group, min_delta);
             let vals = partials.map(|p| V::from_wire(last.wrapping_add(p)));
-            *byte_out = eval_ord_octet(vals, self.op);
+            self.push_bits(eval_ord_octet(vals, self.op), 8);
             last = last.wrapping_add(partials[7]);
         }
         if !rest.is_empty() {
@@ -1098,9 +1176,8 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
                 last = last.wrapping_add(min_delta.wrapping_add(delta));
                 tail_byte |= u8::from(self.op.eval(V::from_wire(last))) << bit;
             }
-            mask[groups.len()] = tail_byte;
+            self.push_bits(tail_byte, rest.len() as u32);
         }
-        self.and_mask(&mask, count_u32);
         last
     }
 
@@ -1111,28 +1188,21 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
         min_delta: V::Wire,
         last: V::Wire,
     ) -> V::Wire {
-        let total = u32::try_from(groups.len() * GROUP_VALUE_COUNT).unwrap_or(u32::MAX);
-        if !self.any_selected(total) {
-            self.done += total;
-            return SumValues.full_width_groups(groups, min_delta, last);
-        }
         let mut last = last;
         for chunk in groups.chunks(UNPACK_VALUE_COUNT / GROUP_VALUE_COUNT) {
             let chunk_vals = u32::try_from(chunk.len() * GROUP_VALUE_COUNT).unwrap_or(u32::MAX);
             if !self.any_selected(chunk_vals) {
-                self.done += chunk_vals;
+                self.skip_selection(chunk_vals);
                 last = SumValues.full_width_groups(chunk, min_delta, last);
                 continue;
             }
-            let mut mask = [0_u8; UNPACK_VALUE_COUNT / 8];
-            for (byte_out, raw_group) in mask.iter_mut().zip(chunk) {
+            for raw_group in chunk {
                 let group = raw_group.map(V::Wire::from_le);
                 let partials = delta_group_partials(group, min_delta);
                 let vals = partials.map(|p| V::from_wire(last.wrapping_add(p)));
-                *byte_out = eval_ord_octet(vals, self.op);
+                self.push_bits(eval_ord_octet(vals, self.op), 8);
                 last = last.wrapping_add(partials[7]);
             }
-            self.and_mask(&mask, chunk_vals);
         }
         last
     }
@@ -1142,14 +1212,14 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
         let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
         let end_last = last.wrapping_add(min_delta.wrapping_mul_count(count));
         if count == 0 || !self.any_selected(count_u32) {
-            self.done += count_u32;
+            self.skip_selection(count_u32);
             return end_last;
         }
         // O(1) constant run or monotonic arithmetic-progression miniblock pruning.
         if let Some((lo, hi)) = V::progression_bounds(last, min_delta, count) {
             match eval_closed_range(lo, hi, self.op) {
                 Some(true) => {
-                    self.done += count_u32;
+                    self.skip_selection(count_u32);
                     return end_last;
                 }
                 Some(false) => {
@@ -1165,12 +1235,11 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
             let take = left.min(UNPACK_VALUE_COUNT);
             let take_u32 = take as u32;
             if !self.any_selected(take_u32) {
-                self.done += take_u32;
+                self.skip_selection(take_u32);
                 cur = cur.wrapping_add(min_delta.wrapping_mul_count(take));
                 left -= take;
                 continue;
             }
-            let mut mask = [0_u8; UNPACK_VALUE_COUNT / 8];
             let mut idx = 0_usize;
             while idx < take {
                 let octet = (take - idx).min(8);
@@ -1179,10 +1248,9 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
                     cur = cur.wrapping_add(min_delta);
                     byte |= u8::from(self.op.eval(V::from_wire(cur))) << bit;
                 }
-                mask[idx >> 3] = byte;
+                self.push_bits(byte, octet as u32);
                 idx += octet;
             }
-            self.and_mask(&mask, take_u32);
             left -= take;
         }
         debug_assert!(V::from_wire(cur) == V::from_wire(end_last));
