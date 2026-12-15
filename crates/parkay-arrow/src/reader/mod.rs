@@ -22,12 +22,11 @@ use bytes::Bytes;
 use parkay::Limits;
 use parkay::column::ChunkBytes;
 use parkay::metadata::{Metadata, Schema as ParquetSchema};
-use parkay::pruning::OffsetIndex;
 
 use crate::ArrowError;
-use crate::decoder::{ChunkDataSource, CompiledBatchPredicate, RowGroupDecoder};
-use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
-use crate::filter::{BatchPredicate, CompiledFilter, DynamicRowFilter, RowFilter};
+use crate::decoder::{ChunkDataSource, RowGroupDecoder};
+use crate::filter::pipeline::{FilterStep, RowGroupFilterPlan};
+use crate::filter::{BatchPredicate, DynamicRowFilter, RowFilter};
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
 
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
@@ -194,29 +193,14 @@ fn read_exact_at_platform(file: &File, buf: &mut [u8], offset: u64) -> io::Resul
 /// column projection, row-group selection, and [`RowFilter`] predicate pushdown.
 pub struct ParquetRecordBatchReaderBuilder<R> {
     reader: R,
-    metadata: Arc<Metadata>,
-    parquet_schema: Arc<ParquetSchema>,
-    plan: Arc<ArrowSchemaPlan>,
-    limits: Limits,
-    batch_size: usize,
-    row_selection: common::RowGroupSelection,
-    preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
-    filter: Option<(RowFilter, CompiledFilter)>,
-    dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
-    batch_predicates: Vec<Arc<dyn BatchPredicate>>,
-    read_options: parkay::column::ReadOptions,
+    state: common::ReaderBuilderState,
 }
 
 impl<R> std::fmt::Debug for ParquetRecordBatchReaderBuilder<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ParquetRecordBatchReaderBuilder")
-            .field("batch_size", &self.batch_size)
-            .field("row_selection", &self.row_selection)
-            .field("has_filter", &self.filter.is_some())
-            .field("has_dynamic_filter", &self.dynamic_filter.is_some())
-            .field("batch_predicates_count", &self.batch_predicates.len())
-            .field("read_options", &self.read_options)
-            .finish_non_exhaustive()
+        let mut ds = f.debug_struct("ParquetRecordBatchReaderBuilder");
+        self.state.fmt_debug_fields(&mut ds);
+        ds.finish_non_exhaustive()
     }
 }
 
@@ -276,20 +260,9 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// footer I/O, Thrift parsing, or schema compilation.
     #[must_use]
     pub fn from_file(reader: R, file: ParquetFile) -> Self {
-        let (metadata, parquet_schema, plan, limits, read_options) = file.into_parts();
         Self {
             reader,
-            metadata,
-            parquet_schema,
-            plan,
-            limits,
-            batch_size: DEFAULT_BATCH_SIZE,
-            row_selection: common::RowGroupSelection::All,
-            preloaded_offset_indexes: HashMap::new(),
-            filter: None,
-            dynamic_filter: None,
-            batch_predicates: Vec::new(),
-            read_options,
+            state: common::ReaderBuilderState::from_file(file),
         }
     }
 
@@ -299,7 +272,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// set to `0`.
     #[must_use]
     pub const fn with_batch_size(mut self, batch_size: usize) -> Self {
-        self.batch_size = batch_size;
+        self.state.batch_size = batch_size;
         self
     }
 
@@ -309,7 +282,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     ///
     /// Returns [`ArrowError::InvalidProjection`] if the projection is invalid.
     pub fn with_projection(mut self, projection: &Projection) -> Result<Self, ArrowError> {
-        self.plan = Arc::new(self.plan.project(projection)?);
+        self.state.apply_projection(projection)?;
         Ok(self)
     }
 
@@ -319,8 +292,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// [`Self::with_byte_range`] call.
     #[must_use]
     pub fn with_row_groups(mut self, row_groups: impl IntoIterator<Item = u32>) -> Self {
-        self.row_selection = common::RowGroupSelection::RowGroups(row_groups.into_iter().collect());
-        self.preloaded_offset_indexes.clear();
+        self.state.set_row_groups(row_groups);
         self
     }
 
@@ -331,8 +303,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// [`Self::with_byte_range`] call.
     #[must_use]
     pub fn with_morsels(mut self, morsels: impl IntoIterator<Item = RowGroupMorsel>) -> Self {
-        self.row_selection = common::RowGroupSelection::Morsels(morsels.into_iter().collect());
-        self.preloaded_offset_indexes.clear();
+        self.state.set_morsels(morsels);
         self
     }
 
@@ -348,18 +319,18 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// `OffsetIndex` fails, or decoding an `OffsetIndex` fails.
     pub fn plan_morsels(&self, target_rows: u64) -> Result<Vec<RowGroupMorsel>, ArrowError> {
         let (groups, pending_ranges) = morsel::prepare_morsel_plan(
-            &self.metadata,
-            &self.row_selection,
-            self.plan.leaf_columns(),
+            &self.state.metadata,
+            &self.state.row_selection,
+            self.state.plan.leaf_columns(),
             target_rows,
             self.reader.len(),
-            &self.limits,
+            &self.state.limits,
         )?;
         let mut fetched = Vec::with_capacity(pending_ranges.len());
         for range in pending_ranges {
             fetched.push(self.reader.get_bytes(range)?);
         }
-        morsel::finish_morsel_plan(groups, fetched, target_rows, &self.limits)
+        morsel::finish_morsel_plan(groups, fetched, target_rows, &self.state.limits)
     }
 
     /// Restricts reading to the deterministic, non-overlapping sub-row-group morsels whose
@@ -378,27 +349,32 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// Returns an error if metadata extraction, reading an `OffsetIndex`, or decoding an
     /// `OffsetIndex` fails.
     pub fn with_byte_range(mut self, range: Range<u64>) -> Result<Self, ArrowError> {
-        self.preloaded_offset_indexes.clear();
+        self.state.preloaded_offset_indexes.clear();
         if range.end <= range.start {
-            self.row_selection = common::RowGroupSelection::Morsels(Vec::new());
+            self.state.row_selection = common::RowGroupSelection::Morsels(Vec::new());
             return Ok(self);
         }
         let (planned, pending_ranges) = morsel::classify_row_groups_in_range(
-            &self.metadata,
-            self.plan.leaf_columns(),
+            &self.state.metadata,
+            self.state.plan.leaf_columns(),
             range.start,
             range.end,
             self.reader.len(),
-            &self.limits,
+            &self.state.limits,
         )?;
         let mut fetched = Vec::with_capacity(pending_ranges.len());
         for oi_range in pending_ranges {
             fetched.push(self.reader.get_bytes(oi_range)?);
         }
-        let (morsels, preloaded) =
-            morsel::finish_byte_range_plan(planned, fetched, range.start, range.end, &self.limits)?;
-        self.row_selection = common::RowGroupSelection::Morsels(morsels);
-        self.preloaded_offset_indexes = preloaded;
+        let (morsels, preloaded) = morsel::finish_byte_range_plan(
+            planned,
+            fetched,
+            range.start,
+            range.end,
+            &self.state.limits,
+        )?;
+        self.state.row_selection = common::RowGroupSelection::Morsels(morsels);
+        self.state.preloaded_offset_indexes = preloaded;
         Ok(self)
     }
 
@@ -412,12 +388,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// Returns [`ArrowError::InvalidFilter`] if any filter references an unknown or
     /// repeated column.
     pub fn with_filter(mut self, filter: &RowFilter) -> Result<Self, ArrowError> {
-        if filter.is_empty() {
-            self.filter = None;
-        } else {
-            let compiled = CompiledFilter::try_new(filter, &self.parquet_schema, &self.metadata)?;
-            self.filter = Some((filter.clone(), compiled));
-        }
+        self.state.set_filter(filter)?;
         Ok(self)
     }
 
@@ -430,7 +401,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// [`Self::with_filter`].
     #[must_use]
     pub fn with_dynamic_filter(mut self, filter: Arc<dyn DynamicRowFilter>) -> Self {
-        self.dynamic_filter = Some(filter);
+        self.state.dynamic_filter = Some(filter);
         self
     }
 
@@ -443,32 +414,38 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// order.
     #[must_use]
     pub fn add_batch_predicate(mut self, predicate: Arc<dyn BatchPredicate>) -> Self {
-        self.batch_predicates.push(predicate);
+        self.state.batch_predicates.push(predicate);
         self
     }
 
     /// The resolved Arrow [`SchemaRef`] (reflecting any projection already applied).
     #[must_use]
     pub fn arrow_schema(&self) -> &SchemaRef {
-        self.plan.arrow_schema()
+        self.state.arrow_schema()
     }
 
     /// The opened Parquet [`Metadata`].
     #[must_use]
     pub fn metadata(&self) -> &Metadata {
-        &self.metadata
+        &self.state.metadata
     }
 
     /// The opened Parquet [`ParquetSchema`].
     #[must_use]
     pub fn parquet_schema(&self) -> &ParquetSchema {
-        &self.parquet_schema
+        &self.state.parquet_schema
+    }
+
+    /// Shared [`Arc`] handle to the opened Parquet [`ParquetSchema`].
+    #[must_use]
+    pub const fn parquet_schema_arc(&self) -> &Arc<ParquetSchema> {
+        &self.state.parquet_schema
     }
 
     /// The compiled [`ArrowSchemaPlan`].
     #[must_use]
     pub fn plan(&self) -> &ArrowSchemaPlan {
-        &self.plan
+        &self.state.plan
     }
 
     /// Builds a synchronous [`ParquetRecordBatchReader`].
@@ -481,38 +458,10 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// or out of bounds, or [`ArrowError::InvalidFilter`] if any attached [`BatchPredicate`]
     /// is invalid for the final projection.
     pub fn build(self) -> Result<ParquetRecordBatchReader<R>, ArrowError> {
-        if self.batch_size == 0 {
-            return Err(ArrowError::InvalidBatchSize {
-                batch_size: self.batch_size,
-            });
-        }
-        let batch_predicates = self
-            .batch_predicates
-            .into_iter()
-            .map(|predicate| {
-                CompiledBatchPredicate::try_new(&self.plan, &self.parquet_schema, predicate)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let morsels = common::resolve_morsels(self.row_selection, &self.metadata)?;
-        let filter = RowGroupFilterController::new(
-            self.filter,
-            self.dynamic_filter,
-            &self.plan,
-            &self.parquet_schema,
-            self.read_options,
-        );
+        let scan = self.state.into_scan_state()?;
         Ok(ParquetRecordBatchReader {
             reader: self.reader,
-            metadata: self.metadata,
-            parquet_schema: self.parquet_schema,
-            plan: self.plan,
-            limits: self.limits,
-            batch_size: self.batch_size,
-            morsels,
-            next_morsel_pos: 0,
-            preloaded_offset_indexes: self.preloaded_offset_indexes,
-            filter,
-            batch_predicates,
+            scan,
             active: None,
         })
     }
@@ -611,25 +560,16 @@ impl<R: ChunkReader> ChunkDataSource for LazyRowGroupSource<'_, R> {
 /// Synchronous streaming Parquet reader yielding Apache Arrow [`RecordBatch`]es.
 pub struct ParquetRecordBatchReader<R> {
     reader: R,
-    metadata: Arc<Metadata>,
-    parquet_schema: Arc<ParquetSchema>,
-    plan: Arc<ArrowSchemaPlan>,
-    limits: Limits,
-    batch_size: usize,
-    morsels: Vec<common::ResolvedMorsel>,
-    next_morsel_pos: usize,
-    preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
-    filter: RowGroupFilterController,
-    batch_predicates: Vec<CompiledBatchPredicate>,
+    scan: common::RowGroupScanState,
     active: Option<SyncActiveRowGroup>,
 }
 
 impl<R> std::fmt::Debug for ParquetRecordBatchReader<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ParquetRecordBatchReader")
-            .field("batch_size", &self.batch_size)
-            .field("morsels", &self.morsels)
-            .field("next_morsel_pos", &self.next_morsel_pos)
+            .field("batch_size", &self.scan.batch_size)
+            .field("morsels", &self.scan.morsels)
+            .field("next_morsel_pos", &self.scan.next_morsel_pos)
             .finish_non_exhaustive()
     }
 }
@@ -638,7 +578,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
     /// The Arrow [`SchemaRef`] of every [`RecordBatch`] produced by this reader.
     #[must_use]
     pub fn arrow_schema(&self) -> &SchemaRef {
-        self.plan.arrow_schema()
+        self.scan.plan.arrow_schema()
     }
 
     fn run_filter_machine(
@@ -646,24 +586,19 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
         rg_idx: u32,
         sub_range: Option<Range<u32>>,
     ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
-        let Some(filter) =
-            self.filter
-                .prepare_for_row_group(&self.metadata, &self.parquet_schema, &self.plan)?
-        else {
-            let selection = common::selection_for_sub_range(&self.metadata, rg_idx, sub_range)?;
-            return Ok(Some(RowGroupFilterPlan {
-                selection,
-                ..RowGroupFilterPlan::default()
-            }));
-        };
-        let mut step = filter.start(
-            &self.metadata,
-            &self.parquet_schema,
-            rg_idx,
-            sub_range,
-            self.reader.len(),
-            &self.limits,
-        )?;
+        let (filter, parquet_schema, limits, mut step) =
+            match self
+                .scan
+                .start_filter(rg_idx, sub_range, self.reader.len())?
+            {
+                common::FilterStart::Unfiltered(plan) => return Ok(Some(plan)),
+                common::FilterStart::Active {
+                    filter,
+                    parquet_schema,
+                    limits,
+                    step,
+                } => (filter, parquet_schema, limits, step),
+            };
         loop {
             match step {
                 FilterStep::NeedBytes(ranges) => {
@@ -671,7 +606,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                     for range in ranges {
                         fetched.push(self.reader.get_bytes(range)?);
                     }
-                    step = filter.feed(fetched, &self.parquet_schema, &self.limits)?;
+                    step = filter.feed(fetched, parquet_schema, limits)?;
                 }
                 FilterStep::Skip => return Ok(None),
                 FilterStep::Done(plan) => return Ok(Some(plan)),
@@ -681,11 +616,10 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
 
     fn advance_row_group(&mut self) -> Result<bool, ArrowError> {
         'rg: loop {
-            let Some(morsel) = self.morsels.get(self.next_morsel_pos).cloned() else {
+            let Some(morsel) = self.scan.next_morsel() else {
                 self.active = None;
                 return Ok(false);
             };
-            self.next_morsel_pos += 1;
             let rg_idx = morsel.row_group;
 
             let Some(RowGroupFilterPlan {
@@ -697,30 +631,19 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
             else {
                 continue 'rg;
             };
-            common::seed_preloaded_offset_indexes(
-                &mut self.preloaded_offset_indexes,
-                rg_idx,
-                &mut offset_indexes,
-            );
 
-            let mut decoder = common::prepare_row_group_decoder(
-                Arc::clone(&self.plan),
-                Arc::clone(&self.parquet_schema),
-                &self.metadata,
+            let mut decoder = self.scan.prepare_decoder(
                 rg_idx,
-                &self.limits,
-                common::RowGroupDecodeConfig {
-                    selection,
-                    deferred_filters,
-                    batch_predicates: &self.batch_predicates,
-                },
+                selection,
+                deferred_filters,
+                &mut offset_indexes,
             )?;
             if decoder.has_selection_or_deferred() {
                 let to_fetch = common::plan_offset_index_fetches(
-                    &self.metadata,
-                    self.plan.leaf_columns(),
+                    &self.scan.metadata,
+                    self.scan.plan.leaf_columns(),
                     rg_idx,
-                    &self.limits,
+                    &self.scan.limits,
                     &offset_indexes,
                 )?;
                 if !to_fetch.is_empty() {
@@ -734,7 +657,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                         &cols,
                         fetched,
                         decoder.row_group_rows(),
-                        &self.limits,
+                        &self.scan.limits,
                         &mut offset_indexes,
                     )?;
                 }
@@ -771,7 +694,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                     columns: &active.columns,
                     error: Cell::new(None),
                 };
-                let result = active.decoder.next_batch(&source, self.batch_size);
+                let result = active.decoder.next_batch(&source, self.scan.batch_size);
                 if let Some(io_err) = source.error.take() {
                     return Err(io_err);
                 }
@@ -797,7 +720,7 @@ impl<R: ChunkReader> Iterator for ParquetRecordBatchReader<R> {
             Err(err) => {
                 // Stop iteration on error so callers don't spin on a broken reader.
                 self.active = None;
-                self.next_morsel_pos = self.morsels.len();
+                self.scan.exhaust();
                 Some(Err(err.into()))
             }
         }
@@ -806,6 +729,6 @@ impl<R: ChunkReader> Iterator for ParquetRecordBatchReader<R> {
 
 impl<R: ChunkReader> RecordBatchReader for ParquetRecordBatchReader<R> {
     fn schema(&self) -> SchemaRef {
-        Arc::clone(self.plan.arrow_schema())
+        Arc::clone(self.scan.plan.arrow_schema())
     }
 }

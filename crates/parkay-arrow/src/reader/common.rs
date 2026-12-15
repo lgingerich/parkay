@@ -6,20 +6,228 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use parkay::Limits;
-use parkay::column::{ChunkBytes, RowSelectionMut};
+use parkay::column::{ChunkBytes, ReadOptions, RowSelectionMut};
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, PageIndexLocations, Request, Schema as ParquetSchema,
 };
 use parkay::pruning::OffsetIndex;
 
 use super::morsel::RowGroupMorsel;
+use super::{DEFAULT_BATCH_SIZE, ParquetFile};
 use crate::ArrowError;
 use crate::decoder::{CompiledBatchPredicate, RowGroupDecoder};
-use crate::filter::FilterPredicate;
+use crate::filter::pipeline::{
+    FilterStep, RowGroupFilterController, RowGroupFilterMachine, RowGroupFilterPlan,
+};
+use crate::filter::{BatchPredicate, CompiledFilter, DynamicRowFilter, FilterPredicate, RowFilter};
+use crate::schema::{ArrowSchemaPlan, Projection};
+
 use crate::filter::pipeline::check_page_index_limit;
-use crate::schema::ArrowSchemaPlan;
+
+/// Shared builder configuration for synchronous [`ParquetRecordBatchReaderBuilder`] and
+/// asynchronous `ParquetRecordBatchStreamBuilder`.
+pub(crate) struct ReaderBuilderState {
+    pub(crate) metadata: Arc<Metadata>,
+    pub(crate) parquet_schema: Arc<ParquetSchema>,
+    pub(crate) plan: Arc<ArrowSchemaPlan>,
+    pub(crate) limits: Limits,
+    pub(crate) batch_size: usize,
+    pub(crate) row_selection: RowGroupSelection,
+    pub(crate) preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
+    pub(crate) filter: Option<(RowFilter, CompiledFilter)>,
+    pub(crate) dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
+    pub(crate) batch_predicates: Vec<Arc<dyn BatchPredicate>>,
+    pub(crate) read_options: ReadOptions,
+}
+
+impl ReaderBuilderState {
+    pub(crate) fn from_file(file: ParquetFile) -> Self {
+        let (metadata, parquet_schema, plan, limits, read_options) = file.into_parts();
+        Self {
+            metadata,
+            parquet_schema,
+            plan,
+            limits,
+            batch_size: DEFAULT_BATCH_SIZE,
+            row_selection: RowGroupSelection::All,
+            preloaded_offset_indexes: HashMap::new(),
+            filter: None,
+            dynamic_filter: None,
+            batch_predicates: Vec::new(),
+            read_options,
+        }
+    }
+
+    pub(crate) fn apply_projection(&mut self, projection: &Projection) -> Result<(), ArrowError> {
+        self.plan = Arc::new(self.plan.project(projection)?);
+        Ok(())
+    }
+
+    pub(crate) fn set_row_groups(&mut self, row_groups: impl IntoIterator<Item = u32>) {
+        self.row_selection = RowGroupSelection::RowGroups(row_groups.into_iter().collect());
+        self.preloaded_offset_indexes.clear();
+    }
+
+    pub(crate) fn set_morsels(&mut self, morsels: impl IntoIterator<Item = RowGroupMorsel>) {
+        self.row_selection = RowGroupSelection::Morsels(morsels.into_iter().collect());
+        self.preloaded_offset_indexes.clear();
+    }
+
+    pub(crate) fn set_filter(&mut self, filter: &RowFilter) -> Result<(), ArrowError> {
+        if filter.is_empty() {
+            self.filter = None;
+        } else {
+            let compiled = CompiledFilter::try_new(filter, &self.parquet_schema, &self.metadata)?;
+            self.filter = Some((filter.clone(), compiled));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn arrow_schema(&self) -> &SchemaRef {
+        self.plan.arrow_schema()
+    }
+
+    pub(crate) fn fmt_debug_fields(&self, ds: &mut std::fmt::DebugStruct<'_, '_>) {
+        ds.field("batch_size", &self.batch_size)
+            .field("row_selection", &self.row_selection)
+            .field("has_filter", &self.filter.is_some())
+            .field("has_dynamic_filter", &self.dynamic_filter.is_some())
+            .field("batch_predicates_count", &self.batch_predicates.len())
+            .field("read_options", &self.read_options);
+    }
+
+    pub(crate) fn into_scan_state(self) -> Result<RowGroupScanState, ArrowError> {
+        if self.batch_size == 0 {
+            return Err(ArrowError::InvalidBatchSize {
+                batch_size: self.batch_size,
+            });
+        }
+        let batch_predicates = self
+            .batch_predicates
+            .into_iter()
+            .map(|predicate| {
+                CompiledBatchPredicate::try_new(&self.plan, &self.parquet_schema, predicate)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let morsels = resolve_morsels(self.row_selection, &self.metadata)?;
+        let filter = RowGroupFilterController::new(
+            self.filter,
+            self.dynamic_filter,
+            &self.plan,
+            &self.parquet_schema,
+            self.read_options,
+        );
+        Ok(RowGroupScanState {
+            metadata: self.metadata,
+            parquet_schema: self.parquet_schema,
+            plan: self.plan,
+            limits: self.limits,
+            batch_size: self.batch_size,
+            morsels,
+            next_morsel_pos: 0,
+            preloaded_offset_indexes: self.preloaded_offset_indexes,
+            filter,
+            batch_predicates,
+        })
+    }
+}
+
+/// Result of starting per-row-group filter evaluation on [`RowGroupScanState`].
+pub(crate) enum FilterStart<'a> {
+    /// No active filter; the row group proceeds directly with this plan.
+    Unfiltered(RowGroupFilterPlan),
+    /// Filter machine is running and yielded its initial [`FilterStep`].
+    Active {
+        filter: &'a mut RowGroupFilterMachine,
+        parquet_schema: &'a ParquetSchema,
+        limits: &'a Limits,
+        step: FilterStep,
+    },
+}
+
+/// Shared row-group iteration and filter-planning state for synchronous
+/// [`ParquetRecordBatchReader`] and asynchronous `RgFetcher`.
+pub(crate) struct RowGroupScanState {
+    pub(crate) metadata: Arc<Metadata>,
+    pub(crate) parquet_schema: Arc<ParquetSchema>,
+    pub(crate) plan: Arc<ArrowSchemaPlan>,
+    pub(crate) limits: Limits,
+    pub(crate) batch_size: usize,
+    pub(crate) morsels: Vec<ResolvedMorsel>,
+    pub(crate) next_morsel_pos: usize,
+    pub(crate) preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
+    pub(crate) filter: RowGroupFilterController,
+    pub(crate) batch_predicates: Vec<CompiledBatchPredicate>,
+}
+
+impl RowGroupScanState {
+    pub(crate) fn next_morsel(&mut self) -> Option<ResolvedMorsel> {
+        let morsel = self.morsels.get(self.next_morsel_pos).cloned()?;
+        self.next_morsel_pos += 1;
+        Some(morsel)
+    }
+
+    pub(crate) fn exhaust(&mut self) {
+        self.next_morsel_pos = self.morsels.len();
+    }
+
+    pub(crate) fn start_filter(
+        &mut self,
+        rg_idx: u32,
+        sub_range: Option<Range<u32>>,
+        file_len: u64,
+    ) -> Result<FilterStart<'_>, ArrowError> {
+        let Some(filter) =
+            self.filter
+                .prepare_for_row_group(&self.metadata, &self.parquet_schema, &self.plan)?
+        else {
+            let selection = selection_for_sub_range(&self.metadata, rg_idx, sub_range)?;
+            return Ok(FilterStart::Unfiltered(RowGroupFilterPlan {
+                selection,
+                ..RowGroupFilterPlan::default()
+            }));
+        };
+        let step = filter.start(
+            &self.metadata,
+            &self.parquet_schema,
+            rg_idx,
+            sub_range,
+            file_len,
+            &self.limits,
+        )?;
+        Ok(FilterStart::Active {
+            filter,
+            parquet_schema: &self.parquet_schema,
+            limits: &self.limits,
+            step,
+        })
+    }
+
+    pub(crate) fn prepare_decoder(
+        &mut self,
+        rg_idx: u32,
+        selection: Option<Vec<u8>>,
+        deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
+        offset_indexes: &mut HashMap<u32, OffsetIndex>,
+    ) -> Result<RowGroupDecoder, ArrowError> {
+        seed_preloaded_offset_indexes(&mut self.preloaded_offset_indexes, rg_idx, offset_indexes);
+        prepare_row_group_decoder(
+            Arc::clone(&self.plan),
+            Arc::clone(&self.parquet_schema),
+            &self.metadata,
+            rg_idx,
+            &self.limits,
+            RowGroupDecodeConfig {
+                selection,
+                deferred_filters,
+                batch_predicates: &self.batch_predicates,
+            },
+        )
+    }
+}
 
 /// Plans `OffsetIndex` byte-range fetches for `cols` in `rg_idx` that are not already
 /// cached in `offset_indexes`, enforcing `limits.page_index_size_max()`.

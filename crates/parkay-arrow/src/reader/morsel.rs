@@ -202,13 +202,7 @@ pub(crate) fn classify_row_groups_in_range(
     };
 
     let fallback_col = [0_u32];
-    let candidate_cols: &[u32] = if !projected_leaf_cols.is_empty() {
-        projected_leaf_cols
-    } else if metadata.column_count() > 0 {
-        &fallback_col
-    } else {
-        &[]
-    };
+    let candidate_cols = candidate_columns(projected_leaf_cols, metadata, &fallback_col);
 
     let mut driving_facts = ChunkFacts::new();
     let mut planned = Vec::new();
@@ -389,13 +383,7 @@ pub(crate) fn prepare_morsel_plan(
     };
 
     let fallback_col = [0_u32];
-    let candidate_cols: &[u32] = if !projected_leaf_cols.is_empty() {
-        projected_leaf_cols
-    } else if metadata.column_count() > 0 {
-        &fallback_col
-    } else {
-        &[]
-    };
+    let candidate_cols = candidate_columns(projected_leaf_cols, metadata, &fallback_col);
 
     let mut driving_facts = ChunkFacts::new();
     let mut groups = Vec::with_capacity(row_groups.len());
@@ -465,12 +453,21 @@ pub(crate) fn finish_morsel_plan(
     Ok(morsels)
 }
 
-pub(crate) const fn midpoint_in_range(
-    rg_start: u64,
-    rg_bytes: u64,
-    range_start: u64,
-    range_end: u64,
-) -> bool {
+fn candidate_columns<'a>(
+    projected_leaf_cols: &'a [u32],
+    metadata: &Metadata,
+    fallback: &'a [u32; 1],
+) -> &'a [u32] {
+    if !projected_leaf_cols.is_empty() {
+        projected_leaf_cols
+    } else if metadata.column_count() > 0 {
+        fallback
+    } else {
+        &[]
+    }
+}
+
+const fn midpoint_in_range(rg_start: u64, rg_bytes: u64, range_start: u64, range_end: u64) -> bool {
     let mid = rg_start.saturating_add(rg_bytes / 2);
     mid >= range_start && mid < range_end
 }
@@ -479,7 +476,7 @@ pub(crate) const fn midpoint_in_range(
 /// `candidate_cols` in `rg`: requires a non-empty, in-bounds `OffsetIndex` within
 /// `limits.page_index_size_max()`, selecting the column with the largest
 /// `compressed_size()` (tie-breaking by smallest Parquet leaf column index).
-pub(crate) fn pick_driving_offset_index(
+fn pick_driving_offset_index(
     metadata: &Metadata,
     rg: u32,
     candidate_cols: &[u32],
@@ -544,7 +541,7 @@ pub(crate) fn pick_driving_offset_index(
 ///
 /// Falls back to whole-row-group midpoint assignment when `oi` has fewer than two pages
 /// or does not start at row `0`.
-pub(crate) fn claim_morsel_from_offset_index(
+fn claim_morsel_from_offset_index(
     rg: u32,
     rg_rows: u64,
     rg_start: u64,

@@ -46,32 +46,18 @@ impl ParquetFile {
         options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
         let file_size = reader.len();
-        let mut tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
-        for attempt in 0..2 {
-            let tail = reader.get_bytes(tail_start..file_size)?;
-            match open(&tail, file_size, &limits, None)? {
-                Opened::File {
-                    metadata,
-                    schema: Some(schema),
-                } => {
-                    return Self::from_parts(Arc::new(metadata), Arc::new(schema), limits, options);
-                }
-                Opened::File { schema: None, .. } => {
-                    unreachable!("passing schema = None always yields Some(schema)")
-                }
-                Opened::MissingBytes { start, .. } if attempt == 0 => {
-                    tail_start = start;
-                }
-                Opened::MissingBytes { .. } => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "footer remained incomplete after fetching requested tail",
-                    )
-                    .into());
+        let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
+        let tail = reader.get_bytes(tail_start..file_size)?;
+        match step_open_tail(&tail, file_size, &limits, options)? {
+            TailStep::Opened(file) => Ok(file),
+            TailStep::RetryFrom(start) => {
+                let full_tail = reader.get_bytes(start..file_size)?;
+                match step_open_tail(&full_tail, file_size, &limits, options)? {
+                    TailStep::Opened(file) => Ok(file),
+                    TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
                 }
             }
         }
-        unreachable!("loop either returns Ok/Err on attempt 0 or 1")
     }
 
     /// Opens a Parquet file at `path` with explicit `limits` and `options`.
@@ -102,32 +88,18 @@ impl ParquetFile {
         options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
         let file_size = reader.len();
-        let mut tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
-        for attempt in 0..2 {
-            let tail = reader.get_bytes(tail_start..file_size).await?;
-            match open(&tail, file_size, &limits, None)? {
-                Opened::File {
-                    metadata,
-                    schema: Some(schema),
-                } => {
-                    return Self::from_parts(Arc::new(metadata), Arc::new(schema), limits, options);
-                }
-                Opened::File { schema: None, .. } => {
-                    unreachable!("passing schema = None always yields Some(schema)")
-                }
-                Opened::MissingBytes { start, .. } if attempt == 0 => {
-                    tail_start = start;
-                }
-                Opened::MissingBytes { .. } => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "footer remained incomplete after fetching requested tail",
-                    )
-                    .into());
+        let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
+        let tail = reader.get_bytes(tail_start..file_size).await?;
+        match step_open_tail(&tail, file_size, &limits, options)? {
+            TailStep::Opened(file) => Ok(file),
+            TailStep::RetryFrom(start) => {
+                let full_tail = reader.get_bytes(start..file_size).await?;
+                match step_open_tail(&full_tail, file_size, &limits, options)? {
+                    TailStep::Opened(file) => Ok(file),
+                    TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
                 }
             }
         }
-        unreachable!("loop either returns Ok/Err on attempt 0 or 1")
     }
 
     /// Constructs a [`ParquetFile`] from already-decoded [`Metadata`] and
@@ -232,4 +204,34 @@ impl ParquetFile {
             self.read_options,
         )
     }
+}
+
+enum TailStep {
+    Opened(ParquetFile),
+    RetryFrom(u64),
+}
+
+fn step_open_tail(
+    tail: &[u8],
+    file_size: u64,
+    limits: &Limits,
+    options: ArrowSchemaOptions,
+) -> Result<TailStep, ArrowError> {
+    match open(tail, file_size, limits, None)? {
+        Opened::File {
+            metadata,
+            schema: Some(schema),
+        } => ParquetFile::from_parts(Arc::new(metadata), Arc::new(schema), *limits, options)
+            .map(TailStep::Opened),
+        Opened::File { schema: None, .. } => Err(incomplete_footer_error()),
+        Opened::MissingBytes { start, .. } => Ok(TailStep::RetryFrom(start)),
+    }
+}
+
+fn incomplete_footer_error() -> ArrowError {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "footer remained incomplete after fetching requested tail",
+    )
+    .into()
 }
