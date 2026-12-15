@@ -46,6 +46,8 @@ datafusion-session = { version = "56.0.0", default-features = false }
 futures-core = "0.3.31"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 object_store = { version = "0.14.2", default-features = false }
+parkay = { version = "0.1.0", path = "crates/parkay", default-features = false }
+parkay-arrow = { version = "0.1.0", path = "crates/parkay-arrow", default-features = false }
 parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "crc", "flate2", "flate2-zlib-rs", "brotli"] }
 proptest = "1.12.0"
 tempfile = "3.27.0"

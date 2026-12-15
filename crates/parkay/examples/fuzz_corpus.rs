@@ -946,7 +946,8 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root_buf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root_buf.as_path();
     for target in &targets {
         if !valid_target_name(root, target) {
             eprintln!("fuzz_corpus: unknown fuzz target `{target}`");

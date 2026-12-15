@@ -150,7 +150,7 @@ fn walk(
 
 fn main() -> ExitCode {
     let filters: Vec<String> = std::env::args().skip(1).collect();
-    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
     let fixtures = corpus::all(&testdata);
     let mut matched = 0;
     for fixture in &fixtures {

@@ -35,7 +35,7 @@ arrow-select = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 futures-core = { workspace = true, optional = true }
-parkay = { version = "0.1.0", path = "../parkay", default-features = false }
+parkay = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
@@ -46,6 +46,7 @@ tokio = { workspace = true }
 [[bench]]
 name = "arrow_read"
 harness = false
+required-features = ["zstd"]
 
 [lints]
 workspace = true

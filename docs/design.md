@@ -84,7 +84,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 ## Safety & Correctness Guardrails
 
 - **Untrusted input:** Validate all offsets/lengths before use; check decompressed length against declared page size for every codec; validate dictionary indices once per block (max check); never require padding on borrowed slices.
-- **Limits:** One caller-supplied `Limits` value (1 GiB footer, 128 schema depth, and a decompressed page of at most the 2 GiB a page header can state; the format sets no page limit, so that default rejects nothing well-formed and a caller reading untrusted files lowers it. A page header and a dictionary need no limit of their own).
+- **Limits:** One caller-supplied `Limits` value (`footer_size_max` 1 GiB, `schema_depth_max` 128, `page_header_size_max` 16 MiB, `page_size_max` 2 GiB, `compressed_page_size_max` derived from `page_size_max`, `page_index_size_max` 128 MiB, and `bloom_filter_size_max` 128 MiB; callers reading untrusted files can lower any bound).
 - **Pruning statistics trust:** Silent row drops are worse than errors—only prune when guaranteed sound:
   - Honor `column_orders` (type-defined, IEEE 754 total order for floats, chronological only for `INT96`; ignore missing/undefined orders).
   - Under type-defined float order, ignore NaN bounds, account for ±0 hiding its opposite sign, and assume NaNs exist unless `nan_count` proves otherwise.
@@ -119,7 +119,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | 8b | Small leftovers | LZO, column chunks in another file |
 | 8c | Variant & geospatial | Variant (including shredding) and geospatial logical types |
 | **9** | **Fusion experiment** | Measure fused vs. composed block stages on the Step 2 slice |
-| **10** | **Integrations** | First DataFusion integration on top of the Arrow layer |
+| **10** | **Integrations** | First DataFusion integration on top of the Arrow layer *(done: `crates/parkay-datafusion/`)* |
 | **11** | **Writer** | |
 | 11a | First writer slice | Flat `PLAIN` and dictionary writer, Thrift encoder, footer and tail layout |
 | 11b | Statistics & indexes | Statistics, page index, Bloom filters |
@@ -156,7 +156,7 @@ When starting a step, check the matching tier in [`docs/github-performance-ideas
 | Idea | Condition to revisit |
 |---|---|
 | Object storage, async I/O, direct/completion I/O | Scanner additions after local files work |
-| Zero-copy page/value views | Requires retained page buffers (a second buffering model) |
+| Zero-copy page/value views | Implemented for `PLAIN` `BinaryLayout::View` (`ViewBuffer`); other encodings still materialize |
 | Range-based row selections | Only if bitmask proves costly on very sparse selections |
 | Merging dictionaries across fallback chunks | When a caller asks to keep codes across mixed chunks |
 | Separate single-chunk metadata accessor | Only if real consumers find batched `extract()` ergonomic friction |
@@ -172,8 +172,8 @@ When starting a step, check the matching tier in [`docs/github-performance-ideas
 Settled on 2026-11-25 and no longer open: crate-wide `deny(unsafe_code)` stays; the Arrow adapter waits for Step 6 and the DataFusion integration for Step 10, with a test in Step 2 that hands the core's output to Arrow without a copy; the writer stays at Step 11, with `arrow-rs` writing fixtures until then.
 
 - **Encoded blocks:** Define block extent when runs count stored non-nulls while validity counts rows (and for nested levels). (Decided 2026-11-25: they stay internal in v1.)
-- **Arrow buffer ownership:** Whether the Arrow adapter pools the buffers it hands to arrays or allocates per batch; settled at Step 6 with measurements. The core writes into caller-provided slices either way.
+- **Arrow buffer ownership:** Settled in `crates/parkay-arrow/` (per-batch `MutableBuffer` allocation wrapped zero-copy into Arrow arrays; core writes into caller-provided slices).
 - **Fusion extent:** Settled experimentally in Step 9.
 - **Compatibility profiles:** Which writer profiles exist and which is default.
 - **Full-table extraction (`open_all`):** Open-pass fusion vs. template-offset extraction.
-- **x86-64 crate re-verification:** Re-confirm [`docs/perf/dependencies.md`](perf/dependencies.md) codec choices on x86-64 inside the repo harness when adopting them (and verify `fearless_simd` only if profiles later justify explicit SIMD).
+- **x86-64 crate re-verification:** Re-confirm [`docs/perf/dependencies.md`](perf/dependencies.md) codec and `fearless_simd` choices on x86-64 inside the repo harness.

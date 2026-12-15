@@ -200,10 +200,10 @@ Each of these is already planned in `docs/design.md`; this proposal adds no new 
 | Need | Today | Planned in |
 |---|---|---|
 | Dictionary-encoded columns | Built: materialized values or narrow dictionary codes | Step 2 (done) |
-| Predicates that write a selection | Not built | Step 5b |
-| Reading a column under a selection | `skip` and `read` by row count | Step 5b |
-| Page index and Bloom filter decoding | Not built | Step 5a |
-| Passing over pages that were never fetched | A reader walks every page header in the chunk | Step 5a, with the page index |
+| Predicates that write a selection | Built: `ColumnReader::filter` and `filter_indexed` with encoded pushdown | Step 5b (done) |
+| Reading a column under a selection | Built: `ColumnReader::read_selected` and `read_selected_indexed` | Step 5b (done) |
+| Page index and Bloom filter decoding | Built: `OffsetIndex`, `ColumnIndex`, `BloomFilter` in `pruning/` | Step 5a (done) |
+| Passing over pages that were never fetched | Built: `*_indexed` readers skip excluded pages using `OffsetIndex` | Step 5a (done) |
 | Counters for the planner | `Progress` reports rows and bytes | Add rows in and rows surviving per predicate; the driver adds times |
 
 ## Remote storage (later)

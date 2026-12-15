@@ -579,7 +579,7 @@ fn category(segments: Option<&[String]>, symbol: &str, library: &str) -> String 
         return format!("other ({library})");
     };
     match segments.first().map(String::as_str) {
-        Some("parkay") => {
+        Some(crate_name @ ("parkay" | "parkay_arrow" | "parkay_datafusion")) => {
             // The last segment is the function or type; the modules sit between.
             let inner = &segments[1..segments.len().saturating_sub(1).max(1)];
             let modules: Vec<&str> = inner
@@ -592,9 +592,9 @@ fn category(segments: Option<&[String]>, symbol: &str, library: &str) -> String 
                 .take(2)
                 .collect();
             if modules.is_empty() {
-                "parkay".into()
+                crate_name.to_owned()
             } else {
-                format!("parkay::{}", modules.join("::"))
+                format!("{crate_name}::{}", modules.join("::"))
             }
         }
         Some("alloc") => "alloc (Vec and Box growth)".into(),

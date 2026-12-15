@@ -19,7 +19,7 @@ All decoders enforce `Limits` (`page_index_size_max` and `bloom_filter_size_max`
 
 ## Predicate vocabulary and float semantics
 
-`Predicate` is a closed single-column set: `Eq`, `NotEq`, `Lt`, `LtEq`, `Gt`, `GtEq`, `Between { low, high }`, `In(&[Value])`, `IsNull`, and `IsNotNull`. `Value` carries raw Parquet physical values (`Boolean`, `Int32`, `Int64`, `Float`, `Double`, `ByteArray`, `FixedLenByteArray`, `Int96`).
+`Predicate` is a closed single-column set: `Eq`, `NotEq`, `Lt`, `LtEq`, `Gt`, `GtEq`, `Between { low, high }`, `In(&[Value])`, `IsNull`, `IsNotNull`, plus string-pattern and ASCII case-insensitive predicates (`StartsWith`, `EndsWith`, `Contains`, `Like`, `EqIgnoreAsciiCase`, `NotEqIgnoreAsciiCase`, `InIgnoreAsciiCase`). `Value` carries raw Parquet physical values (`Boolean`, `Int32`, `Int64`, `Float`, `Double`, `ByteArray`, `FixedLenByteArray`, `Int96`).
 
 Every pruning method returns a three-valued `PruneResult`:
 - `Exclude`: guaranteed zero rows match.

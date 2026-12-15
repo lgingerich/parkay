@@ -218,6 +218,8 @@ fn seed_empty(targets: &[String]) -> Result<(), String> {
             "run",
             "--locked",
             "--quiet",
+            "-p",
+            "parkay",
             "--example",
             "fuzz_corpus",
             "--",

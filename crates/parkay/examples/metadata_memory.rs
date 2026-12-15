@@ -38,7 +38,7 @@ fn main() {
             "note: debug build uses the reduced SMOKE corpus; run with `--release` for full sizes"
         );
     }
-    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
     println!(
         "{:<18} {:>12} {:>12} {:>12} {:>12}",
         "fixture", "footer", "parkay", "arrow-rs", "ratio"

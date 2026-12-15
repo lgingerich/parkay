@@ -33,8 +33,8 @@ datafusion-physical-plan = { workspace = true }
 datafusion-session = { workspace = true }
 futures-util = { workspace = true }
 object_store = { workspace = true }
-parkay = { version = "0.1.0", path = "../parkay", default-features = false }
-parkay-arrow = { version = "0.1.0", path = "../parkay-arrow", default-features = false, features = ["async"] }
+parkay = { workspace = true }
+parkay-arrow = { workspace = true, features = ["async"] }
 
 [dev-dependencies]
 datafusion = { workspace = true }
