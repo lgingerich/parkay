@@ -9,7 +9,7 @@ use super::{
 use crate::column::chunk::ChunkPlan;
 use crate::column::options::ReadOptions;
 use crate::column::output::{ChunkBytes, FilterProgress, Stopped};
-use crate::column::page::{ActivePage, DictionaryMatch, EncodedFilterContext, PageEncoding};
+use crate::column::page::{ActivePage, EncodedFilter, PageEncoding};
 use crate::column::predicate::{
     DictionaryMatchSummary, FilterKind, PreparedPredicate, PushdownCapabilities,
 };
@@ -69,6 +69,18 @@ enum DictionaryFilterState {
     Bitset,
 }
 
+/// Resolved encoded-pushdown mode for one page, carrying dictionary match state without
+/// borrowing `ctx.storage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncodedAction {
+    /// Dictionary-encoded page matching one dictionary code.
+    DictionarySingleCode { code: u32 },
+    /// Dictionary-encoded page matching `storage.dict_match_bits`.
+    DictionaryBitset,
+    /// Non-dictionary page evaluated directly against the prepared predicate.
+    Values,
+}
+
 /// Per-page filter action, resolved once when a data page begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageFilterAction {
@@ -78,7 +90,7 @@ enum PageFilterAction {
     LevelsOnly { is_null: bool },
     /// Evaluate directly on [`ValuesState`](crate::column::page::ValuesState) via encoded
     /// pushdown.
-    EncodedPushdown,
+    EncodedPushdown(EncodedAction),
     /// Decode 256-row blocks into Arrow layout, then evaluate [`PreparedPredicate`].
     Materialized,
 }
@@ -309,35 +321,25 @@ impl ActiveChunk {
                 let done = if stop.is_none() { page_rows } else { 0 };
                 Ok((done, stop))
             }
-            PageFilterAction::EncodedPushdown => {
-                let dictionary_match = match *chunk_filter {
-                    ChunkFilter::Values(ValuesFilter::Pushdown {
-                        dictionary: DictionaryFilterState::SingleCode { code },
-                        ..
-                    }) if matches!(page_encoding, PageEncoding::Dictionary(_)) => {
-                        DictionaryMatch::SingleCode { code }
+            PageFilterAction::EncodedPushdown(encoded) => {
+                let filter = match encoded {
+                    EncodedAction::DictionarySingleCode { code } => {
+                        EncodedFilter::DictionarySingleCode { code }
                     }
-                    ChunkFilter::Values(ValuesFilter::Pushdown {
-                        dictionary: DictionaryFilterState::Bitset,
-                        ..
-                    }) if matches!(page_encoding, PageEncoding::Dictionary(_)) => {
-                        DictionaryMatch::Bitset(&ctx.storage.dict_match_bits)
+                    EncodedAction::DictionaryBitset => {
+                        EncodedFilter::DictionaryBitset(&ctx.storage.dict_match_bits)
                     }
-                    _ => DictionaryMatch::None,
+                    EncodedAction::Values => EncodedFilter::Values(prepared),
                 };
                 let Some(page) = &mut self.page else {
                     return Ok((0, None));
-                };
-                let context = EncodedFilterContext {
-                    predicate: prepared,
-                    dictionary_match,
                 };
                 let mut buffers = ctx.storage.page.buffers(ctx.codecs);
                 let stop = page.eval_encoded(
                     ctx.bytes,
                     plan,
                     &mut buffers,
-                    context,
+                    filter,
                     selection,
                     &mut ctx.storage.compact_scratch.validity,
                 )?;
@@ -425,12 +427,18 @@ impl ActiveChunk {
                                 }
                             }
                         }
-                        DictionaryFilterState::SingleCode { .. }
-                        | DictionaryFilterState::Bitset => PageFilterAction::EncodedPushdown,
+                        DictionaryFilterState::SingleCode { code } => {
+                            PageFilterAction::EncodedPushdown(EncodedAction::DictionarySingleCode {
+                                code,
+                            })
+                        }
+                        DictionaryFilterState::Bitset => {
+                            PageFilterAction::EncodedPushdown(EncodedAction::DictionaryBitset)
+                        }
                         DictionaryFilterState::Unloaded => PageFilterAction::Materialized,
                     }));
                 }
-                Ok(Ok(PageFilterAction::EncodedPushdown))
+                Ok(Ok(PageFilterAction::EncodedPushdown(EncodedAction::Values)))
             }
         }
     }

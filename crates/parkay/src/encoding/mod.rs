@@ -76,6 +76,34 @@ const _: () = assert!(WIDTH_TWELVE.bytes() == 12);
 const _: () = assert!(WIDTH_SIXTEEN.bytes() == 16);
 const _: () = assert!(WIDTH_THIRTY_TWO.bytes() == 32);
 
+/// Floating-point comparison operator for compressed-domain encoding pushdown (e.g., `ALP`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FloatCompareOp<T> {
+    Eq(T),
+    NotEq(T),
+    Lt(T),
+    LtEq(T),
+    Gt(T),
+    GtEq(T),
+    Between { low: T, high: T },
+}
+
+impl<T: Copy + PartialOrd> FloatCompareOp<T> {
+    /// Evaluates this IEEE-754 comparison operator against `value`.
+    #[inline]
+    pub(crate) fn eval(self, value: T) -> bool {
+        match self {
+            Self::Eq(lit) => value == lit,
+            Self::NotEq(lit) => value != lit,
+            Self::Lt(lit) => value < lit,
+            Self::LtEq(lit) => value <= lit,
+            Self::Gt(lit) => value > lit,
+            Self::GtEq(lit) => value >= lit,
+            Self::Between { low, high } => value >= low && value <= high,
+        }
+    }
+}
+
 /// The PLAIN `BYTE_ARRAY` input ended inside a 4-byte length prefix or before a value
 /// held as many bytes as its length prefix declared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

@@ -3,7 +3,10 @@
 
 use super::core::{RunHeader, RunKind, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
-use crate::primitives::{unpack_group_padded, unpack_groups_u32};
+use crate::primitives::{
+    Bits, BitsMut, and_bits_in_place, any_bit_set, fill_bits_preserving, unpack_group_padded,
+    unpack_groups_u32,
+};
 
 /// One decoded chunk yielded by [`IntRleDecoder::decode_next_run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +339,127 @@ fn validate_indices(values: &[u32], max_exclusive: u32) -> Result<(), RleError> 
         });
     }
     Ok(())
+}
+
+impl IntRleDecoder {
+    /// Evaluates `index == code` over the next `count` values of `input` (each validated
+    /// `< max_exclusive`), combining the result into `selection` in place with bitwise
+    /// AND.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is truncated, overflows a run header, or contains
+    /// a value `>= max_exclusive`.
+    pub(crate) fn eval_single_code(
+        &mut self,
+        input: &[u8],
+        buf: &mut [u32],
+        count: u32,
+        max_exclusive: u32,
+        code: u32,
+        selection: BitsMut<'_>,
+    ) -> Result<(), RleError> {
+        self.eval_indices(input, buf, count, max_exclusive, selection, |index| {
+            index == code
+        })
+    }
+
+    /// Evaluates membership in `match_bits` (LSB-first bitset) over the next `count`
+    /// values of `input` (each validated `< max_exclusive`), combining the result into
+    /// `selection` in place with bitwise AND.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is truncated, overflows a run header, or contains
+    /// a value `>= max_exclusive`.
+    pub(crate) fn eval_bitset(
+        &mut self,
+        input: &[u8],
+        buf: &mut [u32],
+        count: u32,
+        max_exclusive: u32,
+        match_bits: &[u64],
+        selection: BitsMut<'_>,
+    ) -> Result<(), RleError> {
+        self.eval_indices(input, buf, count, max_exclusive, selection, |index| {
+            let word = (index as usize) >> 6;
+            let bit = index & 63;
+            match_bits
+                .get(word)
+                .is_some_and(|w| (*w & (1_u64 << bit)) != 0)
+        })
+    }
+
+    /// Evaluates `matches(index)` over `count` values of `input`, handling repeated runs
+    /// in `O(1)` and skipping all-zero incoming selection blocks.
+    fn eval_indices(
+        &mut self,
+        input: &[u8],
+        buf: &mut [u32],
+        count: u32,
+        max_exclusive: u32,
+        selection: BitsMut<'_>,
+        matches: impl Fn(u32) -> bool,
+    ) -> Result<(), RleError> {
+        const SKIP_BLOCK_ROWS: u32 = 256;
+        let BitsMut {
+            bytes: sel_bytes,
+            bit_offset: sel_bit_offset,
+        } = selection;
+        let sel_base = sel_bit_offset as u32;
+        let mut done = 0_u32;
+        while done < count {
+            let remaining = count - done;
+            let block = remaining.min(SKIP_BLOCK_ROWS);
+            if !any_bit_set(sel_bytes, sel_base + done, block) {
+                self.skip(input, block)?;
+                done += block;
+                continue;
+            }
+            match self.decode_next_run(input, buf, remaining, max_exclusive)? {
+                RleChunk::Repeated { value, count: n } => {
+                    if !matches(value) {
+                        fill_bits_preserving(
+                            BitsMut {
+                                bytes: sel_bytes,
+                                bit_offset: sel_bit_offset + done as usize,
+                            },
+                            n,
+                            false,
+                        );
+                    }
+                    done += n;
+                }
+                RleChunk::Values { count: n } => {
+                    let n_usize = n as usize;
+                    let mut offset = 0_usize;
+                    while offset < n_usize {
+                        let take = (n_usize - offset).min(64);
+                        let mut word = 0_u64;
+                        for bit in 0..take {
+                            if matches(buf[offset + bit]) {
+                                word |= 1_u64 << bit;
+                            }
+                        }
+                        and_bits_in_place(
+                            BitsMut {
+                                bytes: sel_bytes,
+                                bit_offset: sel_bit_offset + done as usize + offset,
+                            },
+                            Bits {
+                                bytes: &word.to_le_bytes(),
+                                bit_offset: 0,
+                            },
+                            take as u32,
+                        );
+                        offset += take;
+                    }
+                    done += n;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

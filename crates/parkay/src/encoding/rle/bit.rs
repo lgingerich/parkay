@@ -2,7 +2,9 @@
 
 use super::core::{RunHeader, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
-use crate::primitives::{BitCursor, count_ones_bits};
+use crate::primitives::{
+    BitCursor, Bits, BitsMut, and_bits_in_place, any_bit_set, count_ones_bits, fill_bits_preserving,
+};
 
 /// The kind of run a [`BitRleDecoder`] is in, its bit folded in: one byte both picks the
 /// run's path and gives a repeated run's fill.
@@ -354,5 +356,69 @@ impl BitRleDecoder {
     /// repeated value above `1`.
     pub(crate) fn skip_bits(&mut self, input: &[u8], count: u32) -> Result<u32, RleError> {
         self.walk_runs::<true>(input, count, None)
+    }
+
+    /// Evaluates `value == target` over the next `count` bits of `input`, combining the
+    /// result into `selection` in place with bitwise AND.
+    ///
+    /// Repeated runs are evaluated in `O(1)` per run; unselected 64-bit windows of
+    /// bit-packed runs are skipped without matching.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is truncated, overflows a run header, or holds a
+    /// repeated value above `1`.
+    pub(crate) fn eval_bool(
+        &mut self,
+        input: &[u8],
+        target: bool,
+        selection: BitsMut<'_>,
+        count: u32,
+    ) -> Result<(), RleError> {
+        let BitsMut {
+            bytes: sel_bytes,
+            bit_offset: sel_bit_offset,
+        } = selection;
+        let sel_base = sel_bit_offset as u32;
+        let mut done = 0_u32;
+        while done < count {
+            let remaining = count - done;
+            if let Some((run_val, run_rem)) = self.peek_repeated_run(input)? {
+                let take = remaining.min(run_rem);
+                self.consume_repeated(take);
+                if run_val != target {
+                    fill_bits_preserving(
+                        BitsMut {
+                            bytes: sel_bytes,
+                            bit_offset: sel_bit_offset + done as usize,
+                        },
+                        take,
+                        false,
+                    );
+                }
+                done += take;
+            } else {
+                let take = remaining.min(64);
+                if any_bit_set(sel_bytes, sel_base + done, take) {
+                    let bits = self.decode_word(input, take)?;
+                    let mask = if target { bits } else { !bits };
+                    and_bits_in_place(
+                        BitsMut {
+                            bytes: sel_bytes,
+                            bit_offset: sel_bit_offset + done as usize,
+                        },
+                        Bits {
+                            bytes: &mask.to_le_bytes(),
+                            bit_offset: 0,
+                        },
+                        take,
+                    );
+                } else {
+                    self.skip_bits(input, take)?;
+                }
+                done += take;
+            }
+        }
+        Ok(())
     }
 }

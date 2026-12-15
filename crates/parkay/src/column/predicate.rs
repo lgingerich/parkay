@@ -167,34 +167,7 @@ impl Decimal256Key {
     }
 }
 
-/// Non-`In` float comparison operator extracted from a [`PreparedPredicate`] for
-/// compressed-domain encodings such as `ALP`.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::column) enum FloatCompareOp<T> {
-    Eq(T),
-    NotEq(T),
-    Lt(T),
-    LtEq(T),
-    Gt(T),
-    GtEq(T),
-    Between { low: T, high: T },
-}
-
-impl<T: Copy + PartialOrd> FloatCompareOp<T> {
-    /// Evaluates this IEEE-754 comparison operator against `value`.
-    #[inline]
-    pub(in crate::column) fn eval(self, value: T) -> bool {
-        match self {
-            Self::Eq(lit) => value == lit,
-            Self::NotEq(lit) => value != lit,
-            Self::Lt(lit) => value < lit,
-            Self::LtEq(lit) => value <= lit,
-            Self::Gt(lit) => value > lit,
-            Self::GtEq(lit) => value >= lit,
-            Self::Between { low, high } => value >= low && value <= high,
-        }
-    }
-}
+pub(in crate::column) use crate::encoding::FloatCompareOp;
 
 /// Value comparison operator over already-validated literals of type `T`.
 ///
@@ -2182,13 +2155,6 @@ impl<'a> PreparedPredicate<'a> {
             *dst = word.to_le_bytes();
         }
     }
-}
-
-/// Returns whether dictionary entry `index` matched in `dict_match_bits`.
-#[inline]
-pub(super) fn dict_match_bit(dict_match_bits: &[u64], index: u32) -> bool {
-    let idx = index as usize;
-    ((dict_match_bits[idx >> 6] >> (idx & 63)) & 1) != 0
 }
 
 #[cfg(test)]

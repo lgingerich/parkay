@@ -15,8 +15,12 @@
 //! jump across whole vectors in O(1) via the offset table and seek within a vector in
 //! O(1) without unpacking.
 
+use crate::encoding::FloatCompareOp;
 use crate::errors::AlpError;
-use crate::primitives::{unpack_group_padded, unpack_groups_u32, unpack_groups_u64};
+use crate::primitives::{
+    Bits, BitsMut, and_bits_in_place, any_bit_set, fill_bits_preserving, unpack_group_padded,
+    unpack_groups_u32, unpack_groups_u64,
+};
 
 /// Byte length of the ALP page-level header.
 const ALP_HEADER_SIZE: usize = 7;
@@ -139,59 +143,21 @@ pub(crate) struct AlpDecoder {
     has_header: bool,
 }
 
-/// Validated wire metadata and cursor position for the currently active ALP vector.
+/// Maximum rows per sub-block evaluated into a 32-byte (`256`-bit) stack match mask.
+const EVAL_BLOCK_ROWS: u32 = 256;
+
+/// Compressed-domain predicate rule over a monotonic ALP vector's non-exception deltas
+/// (`0..=max_delta`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AlpVectorInfo {
-    /// Vector's frame of reference as unsigned bits (zero-extended for `FLOAT`).
-    pub(crate) frame_of_reference: u64,
-    /// Vector's decimal exponent (`<= 10` for `FLOAT`, `<= 18` for `DOUBLE`).
-    pub(crate) exponent: u8,
-    /// Vector's decimal factor (`<= exponent`).
-    pub(crate) factor: u8,
-    /// Vector's packed delta bit width (`0..=32` for `FLOAT`, `0..=64` for `DOUBLE`).
-    pub(crate) bit_width: u8,
-    /// Number of raw IEEE-754 exceptions in this vector.
-    pub(crate) exception_count: u16,
-    /// Current vector-local index (`0..vector_len`).
-    pub(crate) in_vector: u16,
-    /// Remaining unread elements in this vector (`> 0`).
-    pub(crate) vector_left: u16,
-}
-
-/// Decodes a single `FLOAT` delta using ALP's exact two-step IEEE-754 scaling.
-#[inline]
-#[must_use]
-pub(crate) fn decode_f32_delta(delta: u32, info: AlpVectorInfo) -> f32 {
-    let for_bits = f32::for_bits_from_u64(info.frame_of_reference);
-    let encoded = delta.wrapping_add(for_bits).cast_signed();
-    let scale1 = f32::scale1(info.exponent);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "ALP normative decode converts i32 to f32"
-    )]
-    if info.factor == 0 {
-        (encoded as f32) * scale1
-    } else {
-        ((encoded as f32) * f32::scale0(info.factor)) * scale1
-    }
-}
-
-/// Decodes a single `DOUBLE` delta using ALP's exact two-step IEEE-754 scaling.
-#[inline]
-#[must_use]
-pub(crate) fn decode_f64_delta(delta: u64, info: AlpVectorInfo) -> f64 {
-    let for_bits = f64::for_bits_from_u64(info.frame_of_reference);
-    let encoded = delta.wrapping_add(for_bits).cast_signed();
-    let scale1 = f64::scale1(info.exponent);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "ALP normative decode converts i64 to f64"
-    )]
-    if info.factor == 0 {
-        (encoded as f64) * scale1
-    } else {
-        ((encoded as f64) * f64::scale0(info.factor)) * scale1
-    }
+enum VectorDeltaRule {
+    /// Zero non-exception deltas match.
+    AllFalse,
+    /// Every non-exception delta matches.
+    AllTrue,
+    /// Non-exception delta `d` matches iff `low <= d && d <= high`.
+    InRange { low: u64, high: u64 },
+    /// Non-exception delta `d` matches iff `d < low || d > high`.
+    OutsideRange { low: u64, high: u64 },
 }
 
 /// Parsed metadata and stream offsets for the currently loaded ALP vector.
@@ -421,139 +387,277 @@ impl AlpDecoder {
         Ok(())
     }
 
-    /// Number of unread elements remaining in this ALP values section.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn elements_left(&self) -> u32 {
-        self.num_elements - self.elements_read
-    }
-
-    /// Loads the vector containing the current cursor if not already loaded, and returns
-    /// its validated wire metadata.
+    /// Evaluates a `FLOAT` comparison operator directly on ALP's compressed vectors over
+    /// `count` dense values, combining the result into `selection` in place with bitwise
+    /// AND.
     ///
     /// # Errors
     ///
-    /// Returns [`AlpError`] if no elements remain or the vector header is malformed.
-    pub(crate) fn ensure_active_vector(
+    /// Returns [`AlpError`] if fewer than `count` values remain or a touched vector is
+    /// malformed.
+    pub(crate) fn eval_f32(
         &mut self,
         stream: &[u8],
-    ) -> Result<AlpVectorInfo, AlpError> {
-        if self.elements_read >= self.num_elements {
-            return Err(AlpError::ValueCount {
-                value_count: self.num_elements,
-                read: u64::from(self.elements_read) + 1,
-            });
-        }
-        if self.active.vector_left == 0 {
-            self.load_current_vector(stream)?;
-        }
-        Ok(AlpVectorInfo {
-            frame_of_reference: self.active.frame_of_reference,
-            exponent: self.active.exponent,
-            factor: self.active.factor,
-            bit_width: self.active.bit_width,
-            exception_count: self.active.num_exceptions,
-            in_vector: self.current_in_vector(),
-            vector_left: self.active.vector_left,
-        })
-    }
-
-    /// Advances the cursor by `count` (`<= active.vector_left`) elements within the
-    /// currently loaded vector.
-    #[inline]
-    pub(crate) fn advance_active_vector(&mut self, count: u16) {
-        debug_assert!(count <= self.active.vector_left);
-        self.elements_read += u32::from(count);
-        self.active.vector_left -= count;
-    }
-
-    /// Unpacks `dst.len()` raw unsigned `u32` deltas starting at vector-local index
-    /// `in_vector` from the currently loaded `FLOAT` vector.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AlpError::UnexpectedEof`] if `stream` is shorter than the active vector.
-    pub(crate) fn unpack_active_deltas_u32(
-        &self,
-        stream: &[u8],
-        in_vector: u16,
-        dst: &mut [u32],
+        op: FloatCompareOp<f32>,
+        selection: BitsMut<'_>,
+        count: u32,
+        unsorted_scratch: &mut Vec<u32>,
     ) -> Result<(), AlpError> {
         debug_assert_eq!(self.value_type, AlpValueType::Float);
-        let packed_start = self.active.packed_start as usize;
-        let pos_start = self.active.exceptions_pos_start as usize;
-        if pos_start > stream.len() || packed_start > pos_start {
-            return Err(AlpError::UnexpectedEof);
-        }
-        unpack_deltas_range::<f32, 4>(
-            &stream[packed_start..pos_start],
-            self.active.bit_width,
-            in_vector,
-            dst,
-        );
-        Ok(())
+        self.eval_typed::<f32, 4>(stream, op, selection, count, unsorted_scratch)
     }
 
-    /// Unpacks `dst.len()` raw unsigned `u64` deltas starting at vector-local index
-    /// `in_vector` from the currently loaded `DOUBLE` vector.
+    /// Evaluates a `DOUBLE` comparison operator directly on ALP's compressed vectors over
+    /// `count` dense values, combining the result into `selection` in place with bitwise
+    /// AND.
     ///
     /// # Errors
     ///
-    /// Returns [`AlpError::UnexpectedEof`] if `stream` is shorter than the active vector.
-    pub(crate) fn unpack_active_deltas_u64(
-        &self,
-        stream: &[u8],
-        in_vector: u16,
-        dst: &mut [u64],
-    ) -> Result<(), AlpError> {
-        debug_assert_eq!(self.value_type, AlpValueType::Double);
-        let packed_start = self.active.packed_start as usize;
-        let pos_start = self.active.exceptions_pos_start as usize;
-        if pos_start > stream.len() || packed_start > pos_start {
-            return Err(AlpError::UnexpectedEof);
-        }
-        unpack_deltas_range::<f64, 8>(
-            &stream[packed_start..pos_start],
-            self.active.bit_width,
-            in_vector,
-            dst,
-        );
-        Ok(())
-    }
-
-    /// Visits every exception in `in_vector..in_vector + count` of the active vector in
-    /// last-write-wins order, invoking `on_exception(relative_offset, raw_le_bytes)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AlpError::UnexpectedEof`] if `stream` is shorter than the active vector.
-    pub(crate) fn for_each_active_exception<const W: usize>(
+    /// Returns [`AlpError`] if fewer than `count` values remain or a touched vector is
+    /// malformed.
+    pub(crate) fn eval_f64(
         &mut self,
         stream: &[u8],
-        in_vector: u16,
-        count: u16,
+        op: FloatCompareOp<f64>,
+        selection: BitsMut<'_>,
+        count: u32,
         unsorted_scratch: &mut Vec<u32>,
-        on_exception: impl FnMut(usize, [u8; W]),
     ) -> Result<(), AlpError> {
-        if self.active.num_exceptions == 0 || count == 0 {
+        debug_assert_eq!(self.value_type, AlpValueType::Double);
+        self.eval_typed::<f64, 8>(stream, op, selection, count, unsorted_scratch)
+    }
+
+    /// Type-specialized compressed-domain evaluation loop for `f32` (`W = 4`) or `f64`
+    /// (`W = 8`).
+    ///
+    /// - Skips whole unselected vectors in `O(1)` via the offset table without parsing
+    ///   their headers or unpacking deltas.
+    /// - Prunes whole monotonic vectors in `O(1)` when `num_exceptions == 0` and the
+    ///   resolved [`VectorDeltaRule`] is `AllFalse` or `AllTrue`.
+    /// - Evaluates non-trivial spans in 128-element tiles in unsigned integer delta space,
+    ///   then patches any exceptions in last-write-wins order.
+    fn eval_typed<T: AlpFloat<W>, const W: usize>(
+        &mut self,
+        stream: &[u8],
+        op: FloatCompareOp<T>,
+        selection: BitsMut<'_>,
+        count: u32,
+        unsorted_scratch: &mut Vec<u32>,
+    ) -> Result<(), AlpError> {
+        if count == 0 {
             return Ok(());
         }
+        let remaining = self.num_elements - self.elements_read;
+        if count > remaining {
+            return Err(AlpError::ValueCount {
+                value_count: self.num_elements,
+                read: u64::from(self.elements_read) + u64::from(count),
+            });
+        }
+        let BitsMut {
+            bytes: sel_bytes,
+            bit_offset: sel_bit_offset,
+        } = selection;
+        let sel_base = sel_bit_offset as u32;
+        let mut tile = [T::Int::default(); TILE_VALUE_COUNT];
+        let mut decoded_buf = [[0_u8; W]; EVAL_BLOCK_ROWS as usize];
+        let mut done = 0_u32;
+
+        // Bounded: every iteration advances `done` by at least 1 (`take >= 1`).
+        while done < count {
+            let left = count - done;
+            // If no vector is loaded yet, jump straight past whole unselected vectors via
+            // the offset table without parsing their headers.
+            if self.active.vector_left == 0 {
+                let vector_size = 1_u32 << self.log_vector_size;
+                let in_vector = self.elements_read & (vector_size - 1);
+                let to_vector_end = (vector_size - in_vector).min(left);
+                if !any_bit_set(sel_bytes, sel_base + done, to_vector_end) {
+                    self.skip(stream, to_vector_end)?;
+                    done += to_vector_end;
+                    continue;
+                }
+                self.load_current_vector(stream)?;
+            }
+
+            let take = left.min(u32::from(self.active.vector_left));
+            if !any_bit_set(sel_bytes, sel_base + done, take) {
+                self.skip(stream, take)?;
+                done += take;
+                continue;
+            }
+
+            let active = self.active;
+            let rule = resolve_delta_rule::<T, W>(active, op);
+
+            // Vector-level O(1) pruning when no exceptions exist in this vector.
+            if active.num_exceptions == 0 {
+                match rule {
+                    Some(VectorDeltaRule::AllFalse) => {
+                        fill_bits_preserving(
+                            BitsMut {
+                                bytes: sel_bytes,
+                                bit_offset: sel_bit_offset + done as usize,
+                            },
+                            take,
+                            false,
+                        );
+                        self.skip(stream, take)?;
+                        done += take;
+                        continue;
+                    }
+                    Some(VectorDeltaRule::AllTrue) => {
+                        self.skip(stream, take)?;
+                        done += take;
+                        continue;
+                    }
+                    Some(
+                        VectorDeltaRule::InRange { .. } | VectorDeltaRule::OutsideRange { .. },
+                    )
+                    | None => {}
+                }
+            }
+
+            let mut sub_done = 0_u32;
+            while sub_done < take {
+                let sub_count = (take - sub_done).min(EVAL_BLOCK_ROWS);
+                let sub_sel_offset = done + sub_done;
+                if !any_bit_set(sel_bytes, sel_base + sub_sel_offset, sub_count) {
+                    self.skip(stream, sub_count)?;
+                    sub_done += sub_count;
+                    continue;
+                }
+                let match_mask = self.eval_active_subblock::<T, W>(
+                    stream,
+                    sub_count as u16,
+                    op,
+                    rule,
+                    &mut tile,
+                    &mut decoded_buf,
+                    unsorted_scratch,
+                )?;
+                and_bits_in_place(
+                    BitsMut {
+                        bytes: sel_bytes,
+                        bit_offset: sel_bit_offset + sub_sel_offset as usize,
+                    },
+                    Bits {
+                        bytes: &match_mask,
+                        bit_offset: 0,
+                    },
+                    sub_count,
+                );
+                sub_done += sub_count;
+            }
+            done += take;
+        }
+        Ok(())
+    }
+
+    /// Evaluates `sub_count` (`1..=256`) elements within the currently loaded ALP vector,
+    /// returning a 32-byte LSB-first match mask and advancing the cursor by `sub_count`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path ALP sub-block evaluator sharing caller-owned stack scratch"
+    )]
+    fn eval_active_subblock<T: AlpFloat<W>, const W: usize>(
+        &mut self,
+        stream: &[u8],
+        sub_count: u16,
+        op: FloatCompareOp<T>,
+        rule: Option<VectorDeltaRule>,
+        tile: &mut [T::Int; TILE_VALUE_COUNT],
+        decoded_buf: &mut [[u8; W]; EVAL_BLOCK_ROWS as usize],
+        unsorted_scratch: &mut Vec<u32>,
+    ) -> Result<[u8; 32], AlpError> {
+        let count_usize = usize::from(sub_count);
+        let in_vector = self.current_in_vector();
+        let mut match_mask = [0_u8; 32];
+
+        let Some(delta_rule) = rule else {
+            // Rare wrapping FOR: decode just this sub-block and evaluate in float space.
+            let dst_bytes = decoded_buf[..count_usize].as_flattened_mut();
+            self.decode_typed::<T, W>(stream, dst_bytes, unsorted_scratch)?;
+            let mut offset = 0_usize;
+            while offset < count_usize {
+                let octet = (count_usize - offset).min(8);
+                let mut byte = 0_u8;
+                for bit in 0..octet {
+                    let value = T::from_le_bytes(decoded_buf[offset + bit]);
+                    byte |= u8::from(op.eval(value)) << bit;
+                }
+                match_mask[offset >> 3] = byte;
+                offset += octet;
+            }
+            return Ok(match_mask);
+        };
+
+        let packed_start = self.active.packed_start as usize;
         let pos_start = self.active.exceptions_pos_start as usize;
-        let val_start = self.active.exceptions_val_start as usize;
-        let val_end = val_start + usize::from(self.active.num_exceptions) * W;
-        if val_end > stream.len() || pos_start > val_start {
+        if pos_start > stream.len() || packed_start > pos_start {
             return Err(AlpError::UnexpectedEof);
         }
-        visit_exceptions::<W>(
-            &stream[pos_start..val_start],
-            &stream[val_start..val_end],
-            in_vector,
-            usize::from(count),
-            &mut self.active,
-            unsorted_scratch,
-            on_exception,
-        );
-        Ok(())
+        let packed = &stream[packed_start..pos_start];
+        let bit_width = self.active.bit_width;
+
+        match delta_rule {
+            VectorDeltaRule::AllFalse => {}
+            VectorDeltaRule::AllTrue => {
+                let byte_count = count_usize.div_ceil(8);
+                match_mask[..byte_count].fill(0xFF);
+            }
+            VectorDeltaRule::InRange { low, high } => {
+                eval_delta_tiles::<T, W>(
+                    packed,
+                    bit_width,
+                    in_vector,
+                    count_usize,
+                    tile,
+                    |delta| delta >= low && delta <= high,
+                    &mut match_mask,
+                );
+            }
+            VectorDeltaRule::OutsideRange { low, high } => {
+                eval_delta_tiles::<T, W>(
+                    packed,
+                    bit_width,
+                    in_vector,
+                    count_usize,
+                    tile,
+                    |delta| delta < low || delta > high,
+                    &mut match_mask,
+                );
+            }
+        }
+
+        if self.active.num_exceptions > 0 {
+            let val_start = self.active.exceptions_val_start as usize;
+            let val_end = val_start + usize::from(self.active.num_exceptions) * W;
+            if val_end > stream.len() || pos_start > val_start {
+                return Err(AlpError::UnexpectedEof);
+            }
+            visit_exceptions::<W>(
+                &stream[pos_start..val_start],
+                &stream[val_start..val_end],
+                in_vector,
+                count_usize,
+                &mut self.active,
+                unsorted_scratch,
+                |rel, raw_bytes| {
+                    let matched = op.eval(T::from_le_bytes(raw_bytes));
+                    let bit = 1_u8 << (rel & 7);
+                    if matched {
+                        match_mask[rel >> 3] |= bit;
+                    } else {
+                        match_mask[rel >> 3] &= !bit;
+                    }
+                },
+            );
+        }
+
+        self.elements_read += u32::from(sub_count);
+        self.active.vector_left -= sub_count;
+        Ok(match_mask)
     }
 
     /// Decodes `dst.len() / value_size` values from `stream` into `dst` as little-endian
@@ -949,12 +1053,17 @@ fn read_vector_offset(body: &[u8], vector_index: u32) -> Result<u32, AlpError> {
 }
 
 /// IEEE-754 float type supported by Parquet `ALP`: `f32` (`FLOAT`) or `f64` (`DOUBLE`).
-trait AlpFloat<const W: usize>: Copy {
+trait AlpFloat<const W: usize>: Copy + PartialOrd {
     type Int: Copy + Default;
 
     fn for_bits_from_u64(bits: u64) -> Self::Int;
     fn scale0(factor: u8) -> Self;
     fn scale1(exponent: u8) -> Self;
+    fn max_delta(bit_width: u8) -> u64;
+    fn is_monotonic(frame_of_reference: u64, max_delta: u64) -> bool;
+    fn decode_value(delta: u64, active: ActiveVector) -> Self;
+    fn from_le_bytes(bytes: [u8; W]) -> Self;
+    fn int_as_u64(delta: Self::Int) -> u64;
     fn decode_scalar(delta: Self::Int, for_bits: Self::Int, scale0: Self, scale1: Self) -> [u8; W];
     fn decode_scalar_no_factor(delta: Self::Int, for_bits: Self::Int, scale1: Self) -> [u8; W];
     fn unpack_groups(src: &[u8], dst: &mut [Self::Int], bit_width: u8);
@@ -978,6 +1087,47 @@ impl AlpFloat<4> for f32 {
     #[inline]
     fn scale1(exponent: u8) -> Self {
         NEG_POW10_F32[usize::from(exponent)]
+    }
+
+    #[inline]
+    fn max_delta(bit_width: u8) -> u64 {
+        if bit_width == 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1_u64 << bit_width) - 1
+        }
+    }
+
+    #[inline]
+    fn is_monotonic(frame_of_reference: u64, max_delta: u64) -> bool {
+        let for_signed = (frame_of_reference as u32).cast_signed();
+        for_signed.checked_add_unsigned(max_delta as u32).is_some()
+    }
+
+    #[inline]
+    fn decode_value(delta: u64, active: ActiveVector) -> Self {
+        let for_bits = Self::for_bits_from_u64(active.frame_of_reference);
+        let encoded = (delta as u32).wrapping_add(for_bits).cast_signed();
+        let scale1 = Self::scale1(active.exponent);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "ALP normative decode converts i32 to f32"
+        )]
+        if active.factor == 0 {
+            (encoded as Self) * scale1
+        } else {
+            ((encoded as Self) * Self::scale0(active.factor)) * scale1
+        }
+    }
+
+    #[inline]
+    fn from_le_bytes(bytes: [u8; 4]) -> Self {
+        Self::from_le_bytes(bytes)
+    }
+
+    #[inline]
+    fn int_as_u64(delta: u32) -> u64 {
+        u64::from(delta)
     }
 
     #[inline]
@@ -1032,6 +1182,47 @@ impl AlpFloat<8> for f64 {
     }
 
     #[inline]
+    fn max_delta(bit_width: u8) -> u64 {
+        if bit_width == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << bit_width) - 1
+        }
+    }
+
+    #[inline]
+    fn is_monotonic(frame_of_reference: u64, max_delta: u64) -> bool {
+        let for_signed = frame_of_reference.cast_signed();
+        for_signed.checked_add_unsigned(max_delta).is_some()
+    }
+
+    #[inline]
+    fn decode_value(delta: u64, active: ActiveVector) -> Self {
+        let for_bits = Self::for_bits_from_u64(active.frame_of_reference);
+        let encoded = delta.wrapping_add(for_bits).cast_signed();
+        let scale1 = Self::scale1(active.exponent);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "ALP normative decode converts i64 to f64"
+        )]
+        if active.factor == 0 {
+            (encoded as Self) * scale1
+        } else {
+            ((encoded as Self) * Self::scale0(active.factor)) * scale1
+        }
+    }
+
+    #[inline]
+    fn from_le_bytes(bytes: [u8; 8]) -> Self {
+        Self::from_le_bytes(bytes)
+    }
+
+    #[inline]
+    fn int_as_u64(delta: u64) -> u64 {
+        delta
+    }
+
+    #[inline]
     fn decode_scalar(delta: u64, for_bits: u64, scale0: Self, scale1: Self) -> [u8; 8] {
         let encoded = delta.wrapping_add(for_bits).cast_signed();
         #[expect(
@@ -1061,6 +1252,179 @@ impl AlpFloat<8> for f64 {
     #[inline]
     fn unpack_group_padded(src: &[u8], bit_width: u8) -> [u64; GROUP_VALUE_COUNT] {
         unpack_group_padded(src, bit_width)
+    }
+}
+
+/// Resolves `op` over a vector's non-exception deltas `0..=max_delta` into a
+/// [`VectorDeltaRule`], or `None` when signed FOR addition can wrap across `0..=max_delta`.
+fn resolve_delta_rule<T: AlpFloat<W>, const W: usize>(
+    active: ActiveVector,
+    op: FloatCompareOp<T>,
+) -> Option<VectorDeltaRule> {
+    if active.bit_width == 0 {
+        let value = T::decode_value(0, active);
+        return Some(if op.eval(value) {
+            VectorDeltaRule::AllTrue
+        } else {
+            VectorDeltaRule::AllFalse
+        });
+    }
+    let max_delta = T::max_delta(active.bit_width);
+    if !T::is_monotonic(active.frame_of_reference, max_delta) {
+        return None;
+    }
+    Some(resolve_monotonic_rule(max_delta, op, |delta| {
+        T::decode_value(delta, active)
+    }))
+}
+
+/// Finds the smallest `delta` in `0..=max_delta` for which `predicate(delta)` holds, or
+/// `None` if no delta in `0..=max_delta` satisfies it.
+fn first_delta(max_delta: u64, predicate: impl Fn(u64) -> bool) -> Option<u64> {
+    if !predicate(max_delta) {
+        return None;
+    }
+    if predicate(0) {
+        return Some(0);
+    }
+    let mut lo = 0_u64;
+    let mut hi = max_delta;
+    while hi - lo > 1 {
+        let mid = lo + ((hi - lo) >> 1);
+        if predicate(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(hi)
+}
+
+/// Resolves a [`FloatCompareOp`] over a monotonically non-decreasing function
+/// `decode: 0..=max_delta -> T` into an exact integer-space [`VectorDeltaRule`].
+fn resolve_monotonic_rule<T: Copy + PartialOrd>(
+    max_delta: u64,
+    op: FloatCompareOp<T>,
+    decode: impl Fn(u64) -> T,
+) -> VectorDeltaRule {
+    match op {
+        FloatCompareOp::Eq(target) => {
+            let Some(low) = first_delta(max_delta, |d| decode(d) >= target) else {
+                return VectorDeltaRule::AllFalse;
+            };
+            if decode(low) != target {
+                return VectorDeltaRule::AllFalse;
+            }
+            let high = match first_delta(max_delta, |d| decode(d) > target) {
+                Some(h) => h - 1,
+                None => max_delta,
+            };
+            if low > high {
+                VectorDeltaRule::AllFalse
+            } else if low == 0 && high == max_delta {
+                VectorDeltaRule::AllTrue
+            } else {
+                VectorDeltaRule::InRange { low, high }
+            }
+        }
+        FloatCompareOp::NotEq(target) => {
+            match resolve_monotonic_rule(max_delta, FloatCompareOp::Eq(target), decode) {
+                VectorDeltaRule::AllFalse => VectorDeltaRule::AllTrue,
+                VectorDeltaRule::AllTrue => VectorDeltaRule::AllFalse,
+                VectorDeltaRule::InRange { low, high } => {
+                    VectorDeltaRule::OutsideRange { low, high }
+                }
+                VectorDeltaRule::OutsideRange { low, high } => {
+                    VectorDeltaRule::InRange { low, high }
+                }
+            }
+        }
+        FloatCompareOp::Lt(target) => match first_delta(max_delta, |d| decode(d) >= target) {
+            Some(0) => VectorDeltaRule::AllFalse,
+            Some(high_excl) => VectorDeltaRule::InRange {
+                low: 0,
+                high: high_excl - 1,
+            },
+            None => VectorDeltaRule::AllTrue,
+        },
+        FloatCompareOp::LtEq(target) => match first_delta(max_delta, |d| decode(d) > target) {
+            Some(0) => VectorDeltaRule::AllFalse,
+            Some(high_excl) => VectorDeltaRule::InRange {
+                low: 0,
+                high: high_excl - 1,
+            },
+            None => VectorDeltaRule::AllTrue,
+        },
+        FloatCompareOp::Gt(target) => match first_delta(max_delta, |d| decode(d) > target) {
+            None => VectorDeltaRule::AllFalse,
+            Some(0) => VectorDeltaRule::AllTrue,
+            Some(low) => VectorDeltaRule::InRange {
+                low,
+                high: max_delta,
+            },
+        },
+        FloatCompareOp::GtEq(target) => match first_delta(max_delta, |d| decode(d) >= target) {
+            None => VectorDeltaRule::AllFalse,
+            Some(0) => VectorDeltaRule::AllTrue,
+            Some(low) => VectorDeltaRule::InRange {
+                low,
+                high: max_delta,
+            },
+        },
+        FloatCompareOp::Between {
+            low: lo_f,
+            high: hi_f,
+        } => {
+            let Some(low) = first_delta(max_delta, |d| decode(d) >= lo_f) else {
+                return VectorDeltaRule::AllFalse;
+            };
+            let high = match first_delta(max_delta, |d| decode(d) > hi_f) {
+                Some(0) => return VectorDeltaRule::AllFalse,
+                Some(h) => h - 1,
+                None => max_delta,
+            };
+            if low > high {
+                VectorDeltaRule::AllFalse
+            } else if low == 0 && high == max_delta {
+                VectorDeltaRule::AllTrue
+            } else {
+                VectorDeltaRule::InRange { low, high }
+            }
+        }
+    }
+}
+
+/// Evaluates `pred` over `count` bit-packed deltas starting at `in_vector` in
+/// [`TILE_VALUE_COUNT`]-element tiles, writing results into `match_mask`.
+fn eval_delta_tiles<T: AlpFloat<W>, const W: usize>(
+    packed: &[u8],
+    bit_width: u8,
+    in_vector: u16,
+    count: usize,
+    tile: &mut [T::Int; TILE_VALUE_COUNT],
+    pred: impl Fn(u64) -> bool,
+    match_mask: &mut [u8; 32],
+) {
+    let mut done = 0_usize;
+    while done < count {
+        let take = (count - done).min(TILE_VALUE_COUNT);
+        unpack_deltas_range::<T, W>(
+            packed,
+            bit_width,
+            in_vector + done as u16,
+            &mut tile[..take],
+        );
+        let mut offset = 0_usize;
+        while offset < take {
+            let octet = (take - offset).min(8);
+            let mut byte = 0_u8;
+            for bit in 0..octet {
+                byte |= u8::from(pred(T::int_as_u64(tile[offset + bit]))) << bit;
+            }
+            match_mask[(done + offset) >> 3] = byte;
+            offset += octet;
+        }
+        done += take;
     }
 }
 

@@ -122,34 +122,16 @@ impl RleBooleanCursor {
     }
 
     /// Evaluates `col == target` over `selection.row_count()` dense (non-null) `RLE`
-    /// `BOOLEAN` values directly from the run stream, evaluating repeated runs once per
-    /// run and combining the result into `selection` with bitwise AND.
+    /// `BOOLEAN` values via [`BitRleDecoder::eval_bool`].
     pub(super) fn eval_predicate(
         &mut self,
         values: &[u8],
         target: bool,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
-        let stream = Self::stream(values);
         let count = selection.row_count();
-        let mut done = 0_u32;
-        while done < count {
-            let remaining = count - done;
-            if let Some((run_val, run_rem)) = self.decoder.peek_repeated_run(stream)? {
-                let take = remaining.min(run_rem);
-                self.decoder.consume_repeated(take);
-                if run_val != target {
-                    selection.fill_range(done, take, false);
-                }
-                done += take;
-            } else {
-                let take = remaining.min(64);
-                let bits = self.decoder.decode_word(stream, take)?;
-                let mask = if target { bits } else { !bits };
-                selection.and_range(done, &mask.to_le_bytes(), 0, take);
-                done += take;
-            }
-        }
+        self.decoder
+            .eval_bool(Self::stream(values), target, selection.bits_mut(), count)?;
         Ok(())
     }
 }

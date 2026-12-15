@@ -21,7 +21,7 @@ mod prepare;
 mod values;
 
 pub(super) use dictionary::{DictionaryState, PendingDictionary};
-pub(super) use filter::{DictionaryMatch, EncodedFilterContext};
+pub(super) use filter::EncodedFilter;
 pub(super) use header::{PageEncoding, ParsedHeader, parse_page_header};
 pub(super) use prepare::StoredBody;
 pub(super) use values::{DeltaByteArrayState, ValuesBuffers};

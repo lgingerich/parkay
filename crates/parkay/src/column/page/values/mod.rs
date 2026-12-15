@@ -18,19 +18,19 @@ pub(in crate::column) use delta::{
 pub(super) use plain::PlainCursor;
 pub(in crate::column) use split::SplitValues;
 
-use super::filter::{DictionaryMatch, EncodedFilterContext};
+use super::filter::EncodedFilter;
 use super::header::PageEncoding;
 use crate::column::chunk::ChunkPlan;
 use crate::column::layout::dictionary::{
-    DictStepBuffers, DictionaryBuffer, DictionaryOutput, DictionaryValues, INDEX_BLOCK_LEN,
-    IndexBuf, begin_dictionary_indices, decode_dictionary_step,
+    DictStepBuffers, DictionaryBuffer, DictionaryOutput, DictionaryValues, IndexBuf,
+    begin_dictionary_indices, decode_dictionary_step,
 };
 use crate::column::layout::{
     PageEntries, PageValues, SlotValidity, Step, StoredForm, ValuesTarget,
 };
-use crate::column::predicate::{FilterKind, dict_match_bit};
+use crate::column::predicate::FilterKind;
 use crate::column::selection::RowSelectionMut;
-use crate::encoding::rle::{IntRleDecoder, RleChunk};
+use crate::encoding::rle::IntRleDecoder;
 use crate::errors::PageReadError;
 use alp::AlpCursor;
 use delta::{DeltaCursor, DeltaLengthCursor};
@@ -226,46 +226,57 @@ impl ValuesState {
         }
     }
 
-    /// Evaluates `context` directly on `values` over `selection.row_count()` dense
+    /// Evaluates `filter` directly on `values` over `selection.row_count()` dense
     /// (non-null) values, combining the result into `selection` with bitwise AND.
     #[inline]
     pub(super) fn eval_predicate(
         &mut self,
         values: &[u8],
         buffers: &mut ValuesBuffers<'_>,
-        context: EncodedFilterContext<'_>,
+        filter: EncodedFilter<'_>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
-        match self {
-            Self::Dictionary { rle, .. } => eval_dictionary_predicate(
-                rle,
-                dictionary_indices(values),
-                buffers.dictionary.entry_count(),
-                context.dictionary_match,
-                buffers.index_buf,
-                selection,
-            ),
-            Self::RleBoolean(rle) => {
-                let FilterKind::Boolean(target) = context.predicate.kind() else {
+        match (self, filter) {
+            (Self::Dictionary { rle, .. }, EncodedFilter::DictionarySingleCode { code }) => {
+                let count = selection.row_count();
+                let buf = IndexBuf::get_or_init(buffers.index_buf);
+                rle.eval_single_code(
+                    dictionary_indices(values),
+                    buf,
+                    count,
+                    buffers.dictionary.entry_count(),
+                    code,
+                    selection.bits_mut(),
+                )?;
+                Ok(())
+            }
+            (Self::Dictionary { rle, .. }, EncodedFilter::DictionaryBitset(match_bits)) => {
+                let count = selection.row_count();
+                let buf = IndexBuf::get_or_init(buffers.index_buf);
+                rle.eval_bitset(
+                    dictionary_indices(values),
+                    buf,
+                    count,
+                    buffers.dictionary.entry_count(),
+                    match_bits,
+                    selection.bits_mut(),
+                )?;
+                Ok(())
+            }
+            (Self::RleBoolean(rle), EncodedFilter::Values(predicate)) => {
+                let FilterKind::Boolean(target) = predicate.kind() else {
                     debug_assert!(false, "RLE boolean pushdown requires boolean predicate");
                     return Ok(());
                 };
                 rle.eval_predicate(values, target, selection)
             }
-            Self::Alp(alp) => alp.eval_predicate(
-                values,
-                context.predicate,
-                buffers.alp_unsorted_scratch,
-                selection,
-            ),
-            Self::Plain(_)
-            | Self::ByteStreamSplit(_)
-            | Self::DeltaBinaryPacked(_)
-            | Self::DeltaLengthByteArray(_)
-            | Self::DeltaByteArray(_) => {
+            (Self::Alp(alp), EncodedFilter::Values(predicate)) => {
+                alp.eval_predicate(values, predicate, buffers.alp_unsorted_scratch, selection)
+            }
+            _ => {
                 debug_assert!(
                     false,
-                    "eval_predicate called on encoding without encoded pushdown support"
+                    "eval_predicate called with unsupported (ValuesState, EncodedFilter) pair"
                 );
                 Ok(())
             }
@@ -320,74 +331,4 @@ impl ValuesState {
             Self::RleBoolean(rle) => rle.check_page_end(values, page_entry_count),
         }
     }
-}
-
-/// Evaluates `dictionary_match` over `selection.row_count()` dense (non-null)
-/// dictionary-encoded indices directly from `rle`, evaluating `RleChunk::Repeated` once
-/// per run and `RleChunk::Values` via single-code comparison or bitset lookup.
-fn eval_dictionary_predicate(
-    rle: &mut IntRleDecoder,
-    indices: &[u8],
-    dictionary_len: u32,
-    dictionary_match: DictionaryMatch<'_>,
-    index_buf: &mut Option<Box<IndexBuf>>,
-    selection: &mut RowSelectionMut<'_>,
-) -> Result<(), PageReadError> {
-    let count = selection.row_count();
-    let buf = IndexBuf::get_or_init(index_buf);
-    let mut done = 0_u32;
-    while done < count {
-        let remaining = count - done;
-        match rle.decode_next_run(indices, buf, remaining, dictionary_len)? {
-            RleChunk::Repeated { value, count: n } => {
-                if !dictionary_match.matches(value) {
-                    selection.fill_range(done, n, false);
-                }
-                done += n;
-            }
-            RleChunk::Values { count: n } => {
-                let mut mask = [0_u8; INDEX_BLOCK_LEN / 8];
-                let mut offset = 0_usize;
-                let n_usize = n as usize;
-                match dictionary_match {
-                    DictionaryMatch::SingleCode { code } => {
-                        while offset < n_usize {
-                            let take = (n_usize - offset).min(64);
-                            let mut word = 0_u64;
-                            for bit in 0..take {
-                                if buf[offset + bit] == code {
-                                    word |= 1_u64 << bit;
-                                }
-                            }
-                            let byte_pos = offset >> 3;
-                            mask[byte_pos..byte_pos + 8].copy_from_slice(&word.to_le_bytes());
-                            offset += take;
-                        }
-                    }
-                    DictionaryMatch::Bitset(match_bits) => {
-                        while offset < n_usize {
-                            let take = (n_usize - offset).min(64);
-                            let mut word = 0_u64;
-                            for bit in 0..take {
-                                if dict_match_bit(match_bits, buf[offset + bit]) {
-                                    word |= 1_u64 << bit;
-                                }
-                            }
-                            let byte_pos = offset >> 3;
-                            mask[byte_pos..byte_pos + 8].copy_from_slice(&word.to_le_bytes());
-                            offset += take;
-                        }
-                    }
-                    DictionaryMatch::None => {
-                        selection.fill_range(done, n, false);
-                        done += n;
-                        continue;
-                    }
-                }
-                selection.and_range(done, &mask, 0, n);
-                done += n;
-            }
-        }
-    }
-    Ok(())
 }

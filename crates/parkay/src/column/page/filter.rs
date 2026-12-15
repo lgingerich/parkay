@@ -7,16 +7,17 @@
 //! traversal, incoming-selection block skipping, and dense-to-row validity scattering.
 
 use super::header::PageFormat;
-use super::values::{ValuesBuffers, ValuesState};
+use super::values::ValuesState;
 use super::{ActivePage, PageState, ReaderBuffers};
 use crate::column::chunk::ChunkPlan;
 use crate::column::layout::SlotValidity;
 use crate::column::levels::{LevelsTarget, PageLevels};
 use crate::column::output::{ChunkBytes, Stopped};
-use crate::column::predicate::{PreparedPredicate, dict_match_bit};
+use crate::column::predicate::PreparedPredicate;
 use crate::column::selection::RowSelectionMut;
 use crate::errors::{PageError, PageReadError, ReadError};
 use crate::page::{V2LevelsSizes, frame_v2_body};
+use crate::primitives::{BitMaskSlice, Bits, BitsMut, compact_bits, spread_bits};
 
 /// Validity classification for one 256-row nullable block, decoupled from the mutable
 /// borrow of `validity_buf`.
@@ -37,33 +38,15 @@ enum NullnessOutcome {
     Mixed { values_passed: u32 },
 }
 
-/// Active dictionary match representation for a dictionary-encoded page.
+/// Resolved encoded-pushdown filter handed to [`ActivePage::eval_encoded`].
 #[derive(Clone, Copy)]
-pub(in crate::column) enum DictionaryMatch<'a> {
-    /// Non-dictionary page.
-    None,
-    /// Exactly one dictionary entry matches (`index == code`).
-    SingleCode { code: u32 },
-    /// Multiple dictionary entries match (look up each index in the bitset).
-    Bitset(&'a [u64]),
-}
-
-impl DictionaryMatch<'_> {
-    #[inline]
-    pub(super) fn matches(self, index: u32) -> bool {
-        match self {
-            Self::None => false,
-            Self::SingleCode { code } => index == code,
-            Self::Bitset(match_bits) => dict_match_bit(match_bits, index),
-        }
-    }
-}
-
-/// Predicate context handed to [`ActivePage::eval_encoded`].
-#[derive(Clone, Copy)]
-pub(in crate::column) struct EncodedFilterContext<'a> {
-    pub(in crate::column) predicate: &'a PreparedPredicate<'a>,
-    pub(in crate::column) dictionary_match: DictionaryMatch<'a>,
+pub(in crate::column) enum EncodedFilter<'a> {
+    /// Dictionary-encoded page matching a single dictionary code (`index == code`).
+    DictionarySingleCode { code: u32 },
+    /// Dictionary-encoded page matching a precomputed dictionary bitset.
+    DictionaryBitset(&'a [u64]),
+    /// Non-dictionary encoded page evaluated directly against `predicate`.
+    Values(&'a PreparedPredicate<'a>),
 }
 
 impl ActivePage {
@@ -195,15 +178,16 @@ impl ActivePage {
         Ok(None)
     }
 
-    /// Resolves this page's body and evaluates `context` directly on [`ValuesState`] over
+    /// Resolves this page's body and evaluates `filter` directly on [`ValuesState`] over
     /// `selection.row_count()` (`<= entries_left`) rows, handling `AllNull`, `AllValid`,
-    /// incoming-selection block skipping, and nullable validity scattering uniformly.
+    /// incoming-selection block skipping, and nullable validity compaction/scattering
+    /// uniformly.
     pub(in crate::column) fn eval_encoded(
         &mut self,
         bytes: ChunkBytes<'_>,
         plan: ChunkPlan,
         buffers: &mut ReaderBuffers<'_>,
-        context: EncodedFilterContext<'_>,
+        filter: EncodedFilter<'_>,
         selection: &mut RowSelectionMut<'_>,
         validity_buf: &mut [u8; 32],
     ) -> Result<Option<Stopped>, ReadError> {
@@ -224,23 +208,10 @@ impl ActivePage {
                 return Ok(None);
             }
             PageLevels::AllValid => {
-                if matches!(ready.values, ValuesState::Alp(_)) {
-                    ready
-                        .values
-                        .eval_predicate(body.values, values_buffers, context, selection)
-                        .map_err(|source| ReadError::page(page_offset, source))?;
-                } else {
-                    eval_all_valid_blocks(
-                        &mut ready.values,
-                        body.values,
-                        plan,
-                        page_entry_count,
-                        values_buffers,
-                        context,
-                        selection,
-                    )
+                ready
+                    .values
+                    .eval_predicate(body.values, values_buffers, filter, selection)
                     .map_err(|source| ReadError::page(page_offset, source))?;
-                }
             }
             PageLevels::Flat(_) | PageLevels::Nested { .. } | PageLevels::BitPackedMsb { .. } => {
                 eval_nullable_blocks(
@@ -252,7 +223,7 @@ impl ActivePage {
                     plan,
                     page_entry_count,
                     values_buffers,
-                    context,
+                    filter,
                     selection,
                     validity_buf,
                 )?;
@@ -274,44 +245,9 @@ impl ActivePage {
     }
 }
 
-/// Evaluates an `AllValid` page slice in 256-row blocks, skipping all-zero incoming
-/// selection blocks without inspecting values.
-fn eval_all_valid_blocks(
-    values: &mut ValuesState,
-    value_bytes: &[u8],
-    plan: ChunkPlan,
-    page_entry_count: u32,
-    buffers: &mut ValuesBuffers<'_>,
-    context: EncodedFilterContext<'_>,
-    selection: &mut RowSelectionMut<'_>,
-) -> Result<(), PageReadError> {
-    let row_count = selection.row_count();
-    let mut done = 0_u32;
-    while done < row_count {
-        let block = (row_count - done).min(256);
-        if !selection.any_selected_in(done, block) {
-            values.skip(
-                value_bytes,
-                block,
-                plan.stored_form,
-                page_entry_count,
-                buffers.delta_byte_array,
-            )?;
-            done += block;
-            continue;
-        }
-        let Some(mut block_sel) = selection.slice_mut(done, block) else {
-            debug_assert!(false, "block within selection bounds");
-            break;
-        };
-        values.eval_predicate(value_bytes, buffers, context, &mut block_sel)?;
-        done += block;
-    }
-    Ok(())
-}
-
 /// Evaluates a nullable page in 256-row blocks, skipping all-zero incoming selection
-/// blocks and scattering dense match masks through `validity_buf`.
+/// blocks and compacting/scattering selections through `validity_buf` via Layer 1 bitmap
+/// primitives.
 #[expect(
     clippy::too_many_arguments,
     reason = "page-level nullable encoded evaluator forwarding borrowed page sections"
@@ -324,8 +260,8 @@ fn eval_nullable_blocks(
     page_offset: u64,
     plan: ChunkPlan,
     page_entry_count: u32,
-    values_buffers: &mut ValuesBuffers<'_>,
-    context: EncodedFilterContext<'_>,
+    values_buffers: &mut super::values::ValuesBuffers<'_>,
+    filter: EncodedFilter<'_>,
     selection: &mut RowSelectionMut<'_>,
     validity_buf: &mut [u8; 32],
 ) -> Result<(), ReadError> {
@@ -360,59 +296,63 @@ fn eval_nullable_blocks(
                     Ok(())
                 }
                 BlockValidity::AllValid => {
-                    values.eval_predicate(value_bytes, values_buffers, context, block_sel)
+                    values.eval_predicate(value_bytes, values_buffers, filter, block_sel)
                 }
                 BlockValidity::Mixed { valid_count } => {
-                    let mut dense_mask = [0xFF_u8; 32];
+                    let mut dense_mask = [0_u8; 32];
+                    let (written, selected_valid) = compact_bits(
+                        block_sel.bits(),
+                        Bits {
+                            bytes: validity_buf,
+                            bit_offset: 0,
+                        },
+                        BitsMut {
+                            bytes: &mut dense_mask,
+                            bit_offset: 0,
+                        },
+                        block_rows,
+                    );
+                    debug_assert_eq!(written, valid_count);
+                    if selected_valid == 0 {
+                        // Every selected row in this block is null.
+                        block_sel.fill(false);
+                        values.skip(
+                            value_bytes,
+                            valid_count,
+                            plan.stored_form,
+                            page_entry_count,
+                            values_buffers.delta_byte_array,
+                        )?;
+                        return Ok(());
+                    }
                     let mut dense_sel = RowSelectionMut::new(&mut dense_mask, valid_count)
                         .unwrap_or_else(|_| {
                             unreachable!("valid_count <= 256 fits in 32-byte stack buffer")
                         });
-                    values.eval_predicate(value_bytes, values_buffers, context, &mut dense_sel)?;
-                    let row_mask = scatter_dense_mask(validity_buf, &dense_mask, block_rows);
+                    values.eval_predicate(value_bytes, values_buffers, filter, &mut dense_sel)?;
+                    let mut row_mask = [0_u8; 32];
+                    spread_bits(
+                        Bits {
+                            bytes: &dense_mask,
+                            bit_offset: 0,
+                        },
+                        BitMaskSlice {
+                            bytes: validity_buf,
+                            bit_offset: 0,
+                            ones_count: valid_count,
+                        },
+                        BitsMut {
+                            bytes: &mut row_mask,
+                            bit_offset: 0,
+                        },
+                        block_rows as usize,
+                    );
                     block_sel.and_range(0, &row_mask, 0, block_rows);
                     Ok(())
                 }
             }
         },
     )
-}
-
-/// Scatters `dense_mask` (one bit per non-null value) into row positions indicated by the
-/// set bits of `validity_buf`, clearing null positions to `0`.
-#[inline]
-fn scatter_dense_mask(validity_buf: &[u8; 32], dense_mask: &[u8; 32], block_rows: u32) -> [u8; 32] {
-    let mut row_mask = [0_u8; 32];
-    let mut dense_cursor = 0_usize;
-    let word_count = (block_rows as usize).div_ceil(64);
-    for word_index in 0..word_count {
-        let word_rows = (block_rows as usize - word_index * 64).min(64);
-        let byte_pos = word_index * 8;
-        let mut valid_bits = u64::from_le_bytes([
-            validity_buf[byte_pos],
-            validity_buf[byte_pos + 1],
-            validity_buf[byte_pos + 2],
-            validity_buf[byte_pos + 3],
-            validity_buf[byte_pos + 4],
-            validity_buf[byte_pos + 5],
-            validity_buf[byte_pos + 6],
-            validity_buf[byte_pos + 7],
-        ]);
-        if word_rows < 64 {
-            valid_bits &= (1_u64 << word_rows) - 1;
-        }
-        let mut matched = 0_u64;
-        while valid_bits != 0 {
-            let bit = valid_bits.trailing_zeros();
-            valid_bits &= valid_bits - 1;
-            if (dense_mask[dense_cursor >> 3] >> (dense_cursor & 7)) & 1 != 0 {
-                matched |= 1_u64 << bit;
-            }
-            dense_cursor += 1;
-        }
-        row_mask[byte_pos..byte_pos + 8].copy_from_slice(&matched.to_le_bytes());
-    }
-    row_mask
 }
 
 /// Walks `selection.row_count()` rows of a nullable page in 256-row blocks, decoding
