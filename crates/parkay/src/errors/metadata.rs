@@ -27,6 +27,10 @@ pub enum Structure {
     Statistics,
     /// The `SizeStatistics` of a column chunk.
     SizeStatistics,
+    /// The `GeospatialStatistics` of a column chunk.
+    GeospatialStatistics,
+    /// The `BoundingBox` inside `GeospatialStatistics`.
+    BoundingBox,
     /// One `PageEncodingStats` of a column chunk.
     PageEncodingStats,
     /// One `ColumnOrder`.
@@ -47,6 +51,8 @@ impl fmt::Display for Structure {
             Self::ColumnMetaData => "ColumnMetaData",
             Self::Statistics => "Statistics",
             Self::SizeStatistics => "SizeStatistics",
+            Self::GeospatialStatistics => "GeospatialStatistics",
+            Self::BoundingBox => "BoundingBox",
             Self::PageEncodingStats => "PageEncodingStats",
             Self::ColumnOrder => "ColumnOrder",
             Self::KeyValue => "KeyValue",

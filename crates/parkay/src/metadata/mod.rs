@@ -30,8 +30,8 @@ pub use file::{ColumnOrders, KeyValues, Metadata, SortingColumns};
 pub use open::{Opened, open};
 pub use schema::{Node, Schema};
 pub use types::{
-    BloomFilterLocation, ByteRange, KeyValue, Location, PageIndexLocations, SizeStatistics,
-    SortingColumn, Statistics,
+    BloomFilterLocation, BoundingBox, ByteRange, GeospatialStatistics, KeyValue, Location,
+    PageIndexLocations, SizeStatistics, SortingColumn, Statistics,
 };
 
 pub use crate::errors::{
@@ -39,6 +39,6 @@ pub use crate::errors::{
     Structure, ThriftError, VarintTarget,
 };
 pub use crate::types::{
-    ColumnOrder, CompressionCodec, Encoding, Encodings, LogicalType, PhysicalType, Repetition,
-    TimeUnit,
+    ColumnOrder, CompressionCodec, EdgeInterpolationAlgorithm, Encoding, Encodings, LogicalType,
+    PhysicalType, Repetition, TimeUnit,
 };

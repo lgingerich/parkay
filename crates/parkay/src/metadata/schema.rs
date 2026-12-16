@@ -49,9 +49,12 @@ pub struct Schema {
     pub(super) nodes: Vec<NodeData>,
     /// Indices into `nodes` of the leaf columns, in order.
     pub(super) leaves: Vec<u32>,
+    /// Optional CRS strings for geospatial nodes, sorted by node index. `None` for
+    /// schemas without custom CRS annotations (zero allocation in the common case).
+    pub(super) crs_entries: Option<Box<Vec<(u32, Box<str>)>>>,
     /// Leading footer bytes and version this schema was decoded from, or `None` when that
     /// footer did not begin with its version and schema.
-    pub(super) footer_prefix: Option<FooterPrefix>,
+    pub(super) footer_prefix: Option<Box<FooterPrefix>>,
     /// Deepest nesting level present in `nodes` (0 for root-only, 1 for top-level
     /// columns). Checked against [`Limits::schema_depth_max`](crate::Limits) when this
     /// schema is reused across files.
@@ -60,7 +63,10 @@ pub struct Schema {
 
 impl PartialEq for Schema {
     fn eq(&self, other: &Self) -> bool {
-        self.names == other.names && self.nodes == other.nodes && self.leaves == other.leaves
+        self.names == other.names
+            && self.nodes == other.nodes
+            && self.leaves == other.leaves
+            && self.crs_entries == other.crs_entries
     }
 }
 
@@ -130,11 +136,20 @@ impl Schema {
     #[must_use]
     pub fn memory_size(&self) -> u64 {
         // Summed as `usize`, which cannot overflow for memory that exists, then widened.
-        let prefix_cap = self.footer_prefix.as_ref().map_or(0, |p| p.bytes.len());
+        let prefix_cap = self
+            .footer_prefix
+            .as_ref()
+            .map_or(0, |p| size_of::<FooterPrefix>() + p.bytes.len());
+        let crs_bytes = self.crs_entries.as_ref().map_or(0, |entries| {
+            size_of::<Vec<(u32, Box<str>)>>()
+                + entries.capacity() * size_of::<(u32, Box<str>)>()
+                + entries.iter().map(|(_, crs)| crs.len()).sum::<usize>()
+        });
         (size_of::<Self>()
             + self.names.capacity()
             + self.nodes.capacity() * size_of::<NodeData>()
             + self.leaves.capacity() * size_of::<u32>()
+            + crs_bytes
             + prefix_cap) as u64
     }
 
@@ -143,10 +158,10 @@ impl Schema {
     pub(super) fn set_footer_prefix(&mut self, footer_prefix: &[u8], version: i32) {
         debug_assert!(self.footer_prefix.is_none());
         if !footer_prefix.is_empty() {
-            self.footer_prefix = Some(FooterPrefix {
+            self.footer_prefix = Some(Box::new(FooterPrefix {
                 bytes: footer_prefix.into(),
                 version,
-            });
+            }));
         }
     }
 
@@ -295,6 +310,19 @@ impl<'a> Node<'a> {
     pub fn repetition_level_max(&self) -> u8 {
         self.schema.data(self.index).repetition_level
     }
+
+    /// The custom coordinate reference system (CRS) string for a
+    /// [`LogicalType::Geometry`] or [`LogicalType::Geography`] node, if set in the
+    /// footer. When absent on a geospatial node, the Parquet specification defaults
+    /// the CRS to `"OGC:CRS84"`.
+    #[must_use]
+    pub fn crs(&self) -> Option<&'a str> {
+        let entries = self.schema.crs_entries.as_deref()?;
+        let pos = entries
+            .binary_search_by_key(&self.index, |&(node_index, _)| node_index)
+            .ok()?;
+        Some(&entries[pos].1)
+    }
 }
 
 #[cfg(test)]
@@ -331,9 +359,12 @@ mod tests {
                 },
             ],
             leaves: vec![1],
-            footer_prefix: (!footer_prefix.is_empty()).then_some(FooterPrefix {
-                bytes: footer_prefix.into_boxed_slice(),
-                version,
+            crs_entries: None,
+            footer_prefix: (!footer_prefix.is_empty()).then(|| {
+                Box::new(FooterPrefix {
+                    bytes: footer_prefix.into_boxed_slice(),
+                    version,
+                })
             }),
             depth_max: 1,
         }
@@ -420,6 +451,7 @@ mod tests {
                 },
             ],
             leaves: vec![1, 3, 4],
+            crs_entries: None,
             footer_prefix: None,
             depth_max: 2,
         }

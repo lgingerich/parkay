@@ -162,13 +162,6 @@ impl<'a> CompactReader<'a> {
     /// # Errors
     ///
     /// Returns an error if the input has fewer than 8 bytes left.
-    #[cfg_attr(
-        not(any(test, feature = "internals")),
-        expect(
-            dead_code,
-            reason = "the only doubles in the format are geospatial bounds, which are not decoded yet"
-        )
-    )]
     pub fn read_double(&mut self) -> Result<f64, ThriftError> {
         Ok(f64::from_le_bytes(*self.take_array::<8>()?))
     }

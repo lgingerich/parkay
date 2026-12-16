@@ -68,6 +68,8 @@ fn resolve_type_defined_order(
                 | LogicalType::Map
                 | LogicalType::MapKeyValue
                 | LogicalType::Unknown
+                | LogicalType::Geometry
+                | LogicalType::Geography { .. }
                 | LogicalType::File
                 | LogicalType::Unrecognized
         )

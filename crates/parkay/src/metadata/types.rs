@@ -418,6 +418,103 @@ impl SizeStatistics {
 
 const _: () = assert!(size_of::<SizeStatistics>() == 32);
 
+/// Bounding box for `GEOMETRY` or `GEOGRAPHY` values: min/max coordinates per axis.
+///
+/// `xmin`, `xmax`, `ymin`, and `ymax` are always present; `z` and `m` bounds are optional.
+/// Note that for `GEOGRAPHY` crossing the antimeridian, `xmin` may be greater than `xmax`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundingBox {
+    pub(super) xmin: f64,
+    pub(super) xmax: f64,
+    pub(super) ymin: f64,
+    pub(super) ymax: f64,
+    pub(super) zmin: Option<f64>,
+    pub(super) zmax: Option<f64>,
+    pub(super) mmin: Option<f64>,
+    pub(super) mmax: Option<f64>,
+}
+
+impl BoundingBox {
+    /// Minimum X (longitude) coordinate.
+    #[must_use]
+    pub const fn xmin(&self) -> f64 {
+        self.xmin
+    }
+
+    /// Maximum X (longitude) coordinate.
+    #[must_use]
+    pub const fn xmax(&self) -> f64 {
+        self.xmax
+    }
+
+    /// Minimum Y (latitude) coordinate.
+    #[must_use]
+    pub const fn ymin(&self) -> f64 {
+        self.ymin
+    }
+
+    /// Maximum Y (latitude) coordinate.
+    #[must_use]
+    pub const fn ymax(&self) -> f64 {
+        self.ymax
+    }
+
+    /// Minimum Z coordinate, if recorded.
+    #[must_use]
+    pub const fn zmin(&self) -> Option<f64> {
+        self.zmin
+    }
+
+    /// Maximum Z coordinate, if recorded.
+    #[must_use]
+    pub const fn zmax(&self) -> Option<f64> {
+        self.zmax
+    }
+
+    /// Minimum M (measure) coordinate, if recorded.
+    #[must_use]
+    pub const fn mmin(&self) -> Option<f64> {
+        self.mmin
+    }
+
+    /// Maximum M (measure) coordinate, if recorded.
+    #[must_use]
+    pub const fn mmax(&self) -> Option<f64> {
+        self.mmax
+    }
+}
+
+/// Statistics specific to `GEOMETRY` and `GEOGRAPHY` column chunks.
+///
+/// The WKB geometry type codes are kept as a span inside the
+/// [`ChunkFacts`](super::ChunkFacts) that produced these statistics and are read back
+/// through it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GeospatialStatistics {
+    pub(super) bbox: Option<BoundingBox>,
+    pub(super) geospatial_types: HistogramSpan,
+}
+
+impl GeospatialStatistics {
+    pub(super) const EMPTY: Self = Self {
+        bbox: None,
+        geospatial_types: HistogramSpan { start: 0, count: 0 },
+    };
+
+    /// Bounding box of the geospatial instances in this chunk, if recorded.
+    #[must_use]
+    pub const fn bbox(&self) -> Option<BoundingBox> {
+        self.bbox
+    }
+
+    /// Whether neither a bounding box nor a non-empty geometry-type list was recorded
+    /// for this chunk.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.bbox.is_none() && self.geospatial_types.count == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ByteRange;

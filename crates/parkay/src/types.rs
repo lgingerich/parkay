@@ -76,6 +76,37 @@ pub enum TimeUnit {
     Nanoseconds,
 }
 
+/// Edge interpolation algorithm for [`LogicalType::Geography`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum EdgeInterpolationAlgorithm {
+    /// Edges follow great-circle arcs on a sphere (`SPHERICAL = 0`).
+    #[default]
+    Spherical,
+    /// Vincenty's formulae (`VINCENTY = 1`).
+    Vincenty,
+    /// Thomas's formulae (`THOMAS = 2`).
+    Thomas,
+    /// Andoyer's formulae (`ANDOYER = 3`).
+    Andoyer,
+    /// Karney's geodesic algorithm (`KARNEY = 4`).
+    Karney,
+}
+
+impl EdgeInterpolationAlgorithm {
+    /// The algorithm for an `EdgeInterpolationAlgorithm` value from `parquet.thrift`.
+    pub(crate) const fn from_code(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Spherical,
+            1 => Self::Vincenty,
+            2 => Self::Thomas,
+            3 => Self::Andoyer,
+            4 => Self::Karney,
+            _ => return None,
+        })
+    }
+}
+
 /// What the values of a field mean, beyond how they are stored.
 ///
 /// This is the field's `LogicalType` where the file has one, and otherwise the
@@ -131,6 +162,23 @@ pub enum LogicalType {
     Uuid,
     /// A 16-bit IEEE float.
     Float16,
+    /// Planar geospatial features in Well-Known Binary (WKB) format.
+    ///
+    /// An optional custom CRS string is stored on the schema
+    /// [`Node::crs`](crate::metadata::Node::crs); when absent, the CRS defaults to
+    /// `"OGC:CRS84"`.
+    Geometry,
+    /// Geographic geospatial features in Well-Known Binary (WKB) format with explicit
+    /// edge interpolation.
+    ///
+    /// An optional custom CRS string is stored on the schema
+    /// [`Node::crs`](crate::metadata::Node::crs); when absent, the CRS defaults to
+    /// `"OGC:CRS84"`.
+    Geography {
+        /// Edge interpolation algorithm (defaults to
+        /// [`EdgeInterpolationAlgorithm::Spherical`] when omitted in the footer).
+        algorithm: EdgeInterpolationAlgorithm,
+    },
     /// A reference to a file.
     File,
     /// An interval. Only the older `ConvertedType` has this.
@@ -156,8 +204,8 @@ impl LogicalType {
             13 => Self::Bson,
             14 => Self::Uuid,
             15 => Self::Float16,
-            // 16 (Variant), 17 (Geometry), and 18 (Geography) carry metadata payloads
-            // Parkay does not decode yet; treat them as unrecognized until then.
+            // 16 (Variant) carries metadata payloads Parkay does not decode yet;
+            // 17 (Geometry) and 18 (Geography) are decoded explicitly in `logical_type_decode`.
             19 => Self::File,
             _ => Self::Unrecognized,
         }
@@ -453,5 +501,32 @@ mod tests {
                 LogicalType::Unrecognized
             );
         }
+    }
+
+    #[test]
+    fn edge_interpolation_algorithm_codes() {
+        use super::EdgeInterpolationAlgorithm;
+        assert_eq!(
+            EdgeInterpolationAlgorithm::from_code(0),
+            Some(EdgeInterpolationAlgorithm::Spherical)
+        );
+        assert_eq!(
+            EdgeInterpolationAlgorithm::from_code(1),
+            Some(EdgeInterpolationAlgorithm::Vincenty)
+        );
+        assert_eq!(
+            EdgeInterpolationAlgorithm::from_code(2),
+            Some(EdgeInterpolationAlgorithm::Thomas)
+        );
+        assert_eq!(
+            EdgeInterpolationAlgorithm::from_code(3),
+            Some(EdgeInterpolationAlgorithm::Andoyer)
+        );
+        assert_eq!(
+            EdgeInterpolationAlgorithm::from_code(4),
+            Some(EdgeInterpolationAlgorithm::Karney)
+        );
+        assert_eq!(EdgeInterpolationAlgorithm::from_code(-1), None);
+        assert_eq!(EdgeInterpolationAlgorithm::from_code(5), None);
     }
 }

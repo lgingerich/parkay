@@ -117,7 +117,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | **8** | **Remaining format features** | |
 | 8a | Encryption | Footer and column keys, through the page-framing hook |
 | 8b | Small leftovers | LZO, column chunks in another file |
-| 8c | Variant & geospatial | Variant (including shredding) and geospatial logical types |
+| 8c | Variant & geospatial | Geospatial (`GEOMETRY` / `GEOGRAPHY`, CRS, `GeospatialStatistics` / `BoundingBox`, Arrow WKB reading) *(done)*; Variant (including shredding) |
 | **9** | **Fusion experiment** | Measure fused vs. composed block stages on the Step 2 slice |
 | **10** | **Integrations** | First DataFusion integration on top of the Arrow layer *(done: `crates/parkay-datafusion/`)* |
 | **11** | **Writer** | |

@@ -15,10 +15,11 @@ use proptest::prelude::*;
 
 use super::template::Templates;
 use super::{
-    ChunkFacts, ChunkSlot, ColumnOrder, Columns, CompressionCodec, Encoding, ExtractError,
-    FooterError, Location, LogicalType, Metadata, OpenError, Opened, PhysicalType, Repetition,
-    Request, Schema, SchemaProblem, SizeStatistics, SortingColumn, Statistics, Structure, TimeUnit,
-    Unsupported, open,
+    BoundingBox, ChunkFacts, ChunkSlot, ColumnOrder, Columns, CompressionCodec,
+    EdgeInterpolationAlgorithm, Encoding, ExtractError, FooterError, GeospatialStatistics,
+    Location, LogicalType, Metadata, OpenError, Opened, PhysicalType, Repetition, Request, Schema,
+    SchemaProblem, SizeStatistics, SortingColumn, Statistics, Structure, TimeUnit, Unsupported,
+    open,
 };
 use crate::Limits;
 use crate::thrift::test_support::{Value, encoded};
@@ -703,9 +704,22 @@ fn logical_types_are_decoded() {
             logical(16, vec![(1, Value::I8(1))]),
             LogicalType::Unrecognized,
         ),
+        (logical(17, vec![]), LogicalType::Geometry),
         (
-            logical(17, vec![(1, text("crs"))]),
-            LogicalType::Unrecognized,
+            logical(17, vec![(1, text("OGC:CRS84"))]),
+            LogicalType::Geometry,
+        ),
+        (
+            logical(18, vec![]),
+            LogicalType::Geography {
+                algorithm: EdgeInterpolationAlgorithm::Spherical,
+            },
+        ),
+        (
+            logical(18, vec![(1, text("EPSG:4326")), (2, Value::I32(4))]),
+            LogicalType::Geography {
+                algorithm: EdgeInterpolationAlgorithm::Karney,
+            },
         ),
         (logical(99, vec![]), LogicalType::Unrecognized),
         (
@@ -3876,4 +3890,203 @@ fn row_group_fields_sorting_columns_and_size_statistics_round_trip_with_arrow_rs
             Some(expected_tag_defs[rg])
         );
     }
+}
+
+#[test]
+fn geospatial_logical_types_crs_and_errors() {
+    let logical = |member: i16, fields: Vec<(i16, Value)>| {
+        Value::Struct(vec![(member, Value::Struct(fields))])
+    };
+    let schema = schema_of(vec![
+        root(3),
+        element(
+            "geom_default",
+            vec![
+                (1, Value::I32(6)),
+                (3, Value::I32(1)),
+                (10, logical(17, vec![])),
+            ],
+        ),
+        element(
+            "geom_custom",
+            vec![
+                (1, Value::I32(6)),
+                (3, Value::I32(1)),
+                (10, logical(17, vec![(1, text("srid:3857"))])),
+            ],
+        ),
+        element(
+            "geog_vincenty",
+            vec![
+                (1, Value::I32(6)),
+                (3, Value::I32(1)),
+                (
+                    10,
+                    logical(18, vec![(1, text("OGC:CRS84")), (2, Value::I32(1))]),
+                ),
+            ],
+        ),
+    ])
+    .unwrap();
+
+    let c0 = schema.column(0).unwrap();
+    assert_eq!(c0.logical_type(), Some(LogicalType::Geometry));
+    assert_eq!(c0.crs(), None);
+
+    let c1 = schema.column(1).unwrap();
+    assert_eq!(c1.logical_type(), Some(LogicalType::Geometry));
+    assert_eq!(c1.crs(), Some("srid:3857"));
+
+    let c2 = schema.column(2).unwrap();
+    assert_eq!(
+        c2.logical_type(),
+        Some(LogicalType::Geography {
+            algorithm: EdgeInterpolationAlgorithm::Vincenty,
+        })
+    );
+    assert_eq!(c2.crs(), Some("OGC:CRS84"));
+
+    // Invalid EdgeInterpolationAlgorithm code must return InvalidValue.
+    let bad = schema_of(vec![
+        root(1),
+        element(
+            "bad_geog",
+            vec![
+                (1, Value::I32(6)),
+                (3, Value::I32(1)),
+                (10, logical(18, vec![(2, Value::I32(99))])),
+            ],
+        ),
+    ]);
+    assert!(matches!(
+        bad,
+        Err(FooterError::InvalidValue {
+            structure: Structure::LogicalType,
+            field: 2,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn geospatial_statistics_decode_and_validate() {
+    let double = |v: f64| Value::Double(v.to_bits());
+    let bbox = Value::Struct(vec![
+        (1, double(-122.5)),
+        (2, double(-122.0)),
+        (3, double(37.5)),
+        (4, double(38.0)),
+        (5, double(0.0)),
+        (6, double(100.0)),
+        (7, double(1.5)),
+        (8, double(9.5)),
+    ]);
+    let geo_stats = Value::Struct(vec![
+        (1, bbox),
+        (
+            2,
+            Value::List(ElementType::I32, vec![Value::I32(1), Value::I32(1001)]),
+        ),
+    ]);
+
+    let mut col0_meta = column_metadata(4, 32);
+    col0_meta.push((17, geo_stats));
+    let footer = Value::Struct(vec![
+        (1, Value::I32(2)),
+        (
+            2,
+            structs(vec![root(2), leaf("g", 6, 1), leaf("plain", 6, 1)]),
+        ),
+        (3, Value::I64(4)),
+        (
+            4,
+            structs(vec![row_group(
+                vec![chunk(col0_meta), chunk(column_metadata(36, 32))],
+                4,
+            )]),
+        ),
+    ]);
+    let bytes = tail_of(&encoded(&footer));
+    let Opened::File { metadata, .. } = open(&bytes, FILE_SIZE, &Limits::default(), None).unwrap()
+    else {
+        panic!("expected Opened::File");
+    };
+
+    let mut facts = ChunkFacts::new();
+    let request = Request::new(Columns::All, 0..1)
+        .with_location()
+        .with_geospatial_statistics();
+    metadata.extract(&request, &mut facts).unwrap();
+
+    let g0 = facts
+        .geospatial_statistics(ChunkSlot {
+            row_group: 0,
+            column: 0,
+        })
+        .unwrap();
+    assert!(!g0.is_empty());
+    assert_eq!(
+        g0.bbox(),
+        Some(BoundingBox {
+            xmin: -122.5,
+            xmax: -122.0,
+            ymin: 37.5,
+            ymax: 38.0,
+            zmin: Some(0.0),
+            zmax: Some(100.0),
+            mmin: Some(1.5),
+            mmax: Some(9.5),
+        })
+    );
+    assert_eq!(g0.geospatial_types(&facts), Some(&[1_i32, 1001][..]));
+
+    let g1 = facts
+        .geospatial_statistics(ChunkSlot {
+            row_group: 0,
+            column: 1,
+        })
+        .unwrap();
+    assert!(g1.is_empty());
+    assert_eq!(g1.bbox(), None);
+    assert_eq!(g1.geospatial_types(&facts), None);
+    assert_eq!(*g1, GeospatialStatistics::EMPTY);
+}
+
+#[test]
+fn geospatial_statistics_rejects_missing_bbox_field() {
+    let double = |v: f64| Value::Double(v.to_bits());
+    // Missing required `ymax` (field 4) in BoundingBox must fail with MissingField.
+    let bad_bbox = Value::Struct(vec![(1, double(0.0)), (2, double(1.0)), (3, double(0.0))]);
+    let mut bad_col_meta = column_metadata(4, 32);
+    bad_col_meta.push((17, Value::Struct(vec![(1, bad_bbox)])));
+    let bad_footer = Value::Struct(vec![
+        (1, Value::I32(2)),
+        (2, structs(vec![root(1), leaf("g", 6, 1)])),
+        (3, Value::I64(1)),
+        (4, structs(vec![row_group(vec![chunk(bad_col_meta)], 1)])),
+    ]);
+    let bad_bytes = tail_of(&encoded(&bad_footer));
+    let Opened::File {
+        metadata: bad_meta, ..
+    } = open(&bad_bytes, FILE_SIZE, &Limits::default(), None).unwrap()
+    else {
+        panic!("expected Opened::File");
+    };
+    let mut facts = ChunkFacts::new();
+    let err = bad_meta
+        .extract(
+            &Request::new(Columns::All, 0..1).with_geospatial_statistics(),
+            &mut facts,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ExtractError::ColumnChunk {
+            source: FooterError::MissingField {
+                structure: Structure::BoundingBox,
+                field: 4,
+            },
+            ..
+        }
+    ));
 }

@@ -8,7 +8,7 @@ use crate::metadata::utils::{
     duplicate_field, footer_u32, invalid_value, missing_field, read_enum, read_str, read_u32,
 };
 use crate::thrift::{CompactReader, ElementType, FieldCursor, FieldType, Seen, decode_struct};
-use crate::types::{LogicalType, PhysicalType, Repetition, TimeUnit};
+use crate::types::{EdgeInterpolationAlgorithm, LogicalType, PhysicalType, Repetition, TimeUnit};
 
 /// Decodes the schema field of a footer: a list of `SchemaElement`.
 pub(in crate::metadata) fn schema_decode(
@@ -52,6 +52,7 @@ struct Element<'a> {
     precision: Option<i32>,
     field_id: Option<i32>,
     logical_type: Option<LogicalType>,
+    crs: Option<&'a str>,
 }
 
 impl Element<'_> {
@@ -99,7 +100,11 @@ fn element_decode<'a>(reader: &mut CompactReader<'a>) -> Result<Element<'a>, Foo
             7: FieldType::I32 => element.scale = Some(reader.read_i32()?),
             8: FieldType::I32 => element.precision = Some(reader.read_i32()?),
             9: FieldType::I32 => element.field_id = Some(reader.read_i32()?),
-            10: FieldType::Struct => element.logical_type = Some(logical_type_decode(reader)?),
+            10: FieldType::Struct => {
+                let (logical_type, crs) = logical_type_decode(reader)?;
+                element.logical_type = Some(logical_type);
+                element.crs = crs;
+            },
         }
     );
     seen.require(&[4], |field| missing_field(STRUCTURE, field))?;
@@ -107,7 +112,11 @@ fn element_decode<'a>(reader: &mut CompactReader<'a>) -> Result<Element<'a>, Foo
 }
 
 /// Decodes a `LogicalType`, a union: a struct with exactly one member.
-fn logical_type_decode(reader: &mut CompactReader<'_>) -> Result<LogicalType, FooterError> {
+///
+/// Also returns the optional CRS string for `GEOMETRY` and `GEOGRAPHY` annotations.
+fn logical_type_decode<'a>(
+    reader: &mut CompactReader<'a>,
+) -> Result<(LogicalType, Option<&'a str>), FooterError> {
     // What is wrong with the union as a whole is reported against the field of the
     // schema element that holds it.
     let union_offset = reader.offset();
@@ -115,36 +124,89 @@ fn logical_type_decode(reader: &mut CompactReader<'_>) -> Result<LogicalType, Fo
     let Some(member) = cursor.next(reader)? else {
         return Err(invalid_value(Structure::SchemaElement, 10, union_offset));
     };
-    let logical_type = match (member.id(), member.field_type()) {
-        (5, FieldType::Struct) => decimal_decode(reader)?,
+    let (logical_type, crs) = match (member.id(), member.field_type()) {
+        (5, FieldType::Struct) => (decimal_decode(reader)?, None),
         (7, FieldType::Struct) => {
             let (adjusted_to_utc, unit) = time_decode(reader)?;
-            LogicalType::Time {
-                adjusted_to_utc,
-                unit,
-            }
+            (
+                LogicalType::Time {
+                    adjusted_to_utc,
+                    unit,
+                },
+                None,
+            )
         }
         (8, FieldType::Struct) => {
             let (adjusted_to_utc, unit) = time_decode(reader)?;
-            LogicalType::Timestamp {
-                adjusted_to_utc,
-                unit,
-            }
+            (
+                LogicalType::Timestamp {
+                    adjusted_to_utc,
+                    unit,
+                },
+                None,
+            )
         }
-        (10, FieldType::Struct) => integer_decode(reader)?,
+        (10, FieldType::Struct) => (integer_decode(reader)?, None),
+        (17, FieldType::Struct) => geometry_decode(reader)?,
+        (18, FieldType::Struct) => geography_decode(reader)?,
         (id, FieldType::Struct) => {
             reader.skip(ElementType::Struct)?;
-            LogicalType::from_member_id(id)
+            (LogicalType::from_member_id(id), None)
         }
         (_, field_type) => {
             reader.skip_field(field_type)?;
-            LogicalType::Unrecognized
+            (LogicalType::Unrecognized, None)
         }
     };
     if cursor.next(reader)?.is_some() {
         return Err(invalid_value(Structure::SchemaElement, 10, union_offset));
     }
-    Ok(logical_type)
+    Ok((logical_type, crs))
+}
+
+/// Decodes a `GeometryType`.
+fn geometry_decode<'a>(
+    reader: &mut CompactReader<'a>,
+) -> Result<(LogicalType, Option<&'a str>), FooterError> {
+    const STRUCTURE: Structure = Structure::LogicalType;
+    let mut crs = None;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::Binary => crs = Some(read_str(reader, STRUCTURE, 1)?),
+        }
+    );
+    Ok((LogicalType::Geometry, crs))
+}
+
+/// Decodes a `GeographyType`.
+fn geography_decode<'a>(
+    reader: &mut CompactReader<'a>,
+) -> Result<(LogicalType, Option<&'a str>), FooterError> {
+    const STRUCTURE: Structure = Structure::LogicalType;
+    let mut crs = None;
+    let mut algorithm = EdgeInterpolationAlgorithm::Spherical;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::Binary => crs = Some(read_str(reader, STRUCTURE, 1)?),
+            2: FieldType::I32 => {
+                algorithm = read_enum(
+                    reader,
+                    STRUCTURE,
+                    2,
+                    EdgeInterpolationAlgorithm::from_code,
+                )?;
+            },
+        }
+    );
+    Ok((LogicalType::Geography { algorithm }, crs))
 }
 
 /// Decodes a `DecimalType`.
@@ -250,6 +312,7 @@ struct Builder {
     names: String,
     nodes: Vec<NodeData>,
     leaves: Vec<u32>,
+    crs_entries: Vec<(u32, Box<str>)>,
     open: Vec<OpenGroup>,
     depth_max: u8,
     depth_reached: u8,
@@ -291,6 +354,7 @@ impl Builder {
             // Note: one entry too many for each group, since only leaves go here.
             // Giving that back would cost a call to the allocator for a few bytes.
             leaves: Vec::with_capacity(reserved),
+            crs_entries: Vec::new(),
             // Note: allocates when the root is pushed, and is freed when the schema is
             // built. An array on the stack would have to hold the limit's 255 levels.
             open: Vec::new(),
@@ -328,6 +392,9 @@ impl Builder {
         if node.physical_type.is_some() {
             self.leaves.push(index);
         }
+        if let Some(crs) = element.crs {
+            self.crs_entries.push((index, Box::from(crs)));
+        }
         self.names.push_str(element.name);
         self.nodes.push(NodeData {
             name_end: footer_u32(self.names.len()),
@@ -363,10 +430,12 @@ impl Builder {
         // Note: the room left over in `names` is kept. Giving it back is a call to the
         // allocator, and opening the 70 small files was about 7% slower with it
         // (`docs/perf/open.md`). It is at most `NAME_SIZE_RESERVED` bytes an element.
+        let crs_entries = (!self.crs_entries.is_empty()).then(|| Box::new(self.crs_entries));
         Ok(Schema {
             names: self.names,
             nodes: self.nodes,
             leaves: self.leaves,
+            crs_entries,
             footer_prefix: None,
             depth_max: self.depth_reached,
         })

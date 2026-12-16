@@ -5,8 +5,12 @@
 use bytes::Bytes;
 use parkay::Limits;
 use parkay::metadata::{
-    BloomFilterLocation, ByteRange, ChunkFacts, ChunkSlot, Columns, Metadata, Opened,
-    PageIndexLocations, Request, open,
+    BloomFilterLocation, BoundingBox, ByteRange, ChunkFacts, ChunkSlot, ColumnOrder, Columns,
+    EdgeInterpolationAlgorithm, LogicalType, Metadata, Opened, PageIndexLocations, Request, open,
+};
+use parkay::pruning::{ColumnPruner, Predicate, PruneResult, Value};
+use parquet::basic::{
+    EdgeInterpolationAlgorithm as ArrowEdgeAlgo, LogicalType as ArrowLogicalType,
 };
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
 
@@ -278,6 +282,176 @@ fn request_combinations_and_early_break_interactions() {
                             assert!(facts.page_index_locations(oob).is_none());
                             assert!(facts.bloom_filter_location(oob).is_none());
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const GEOSPATIAL_FIXTURES: &[&str] = &[
+    "geospatial/geospatial.parquet",
+    "geospatial/geospatial-with-nan.parquet",
+    "geospatial/crs-default.parquet",
+    "geospatial/crs-srid.parquet",
+    "geospatial/crs-projjson.parquet",
+    "geospatial/crs-arbitrary-value.parquet",
+    "geospatial/crs-geography.parquet",
+    "geospatial/geography-points.parquet",
+    "geospatial/geography-lines.parquet",
+    "geospatial/geography-polygons.parquet",
+];
+
+fn assert_f64_bits_eq(context: &str, ours: f64, theirs: f64) {
+    assert_eq!(
+        ours.to_bits(),
+        theirs.to_bits(),
+        "{context}: ours={ours:?}, theirs={theirs:?}"
+    );
+}
+
+fn assert_opt_f64_bits_eq(context: &str, ours: Option<f64>, theirs: Option<f64>) {
+    match (ours, theirs) {
+        (None, None) => {}
+        (Some(a), Some(b)) => assert_f64_bits_eq(context, a, b),
+        (a, b) => panic!("{context}: mismatch ours={a:?}, theirs={b:?}"),
+    }
+}
+
+fn assert_bbox_matches(
+    context: &str,
+    ours: Option<BoundingBox>,
+    theirs: Option<&parquet::geospatial::bounding_box::BoundingBox>,
+) {
+    match (ours, theirs) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            assert_f64_bits_eq(&format!("{context} xmin"), a.xmin(), b.get_xmin());
+            assert_f64_bits_eq(&format!("{context} xmax"), a.xmax(), b.get_xmax());
+            assert_f64_bits_eq(&format!("{context} ymin"), a.ymin(), b.get_ymin());
+            assert_f64_bits_eq(&format!("{context} ymax"), a.ymax(), b.get_ymax());
+            assert_opt_f64_bits_eq(&format!("{context} zmin"), a.zmin(), b.get_zmin());
+            assert_opt_f64_bits_eq(&format!("{context} zmax"), a.zmax(), b.get_zmax());
+            assert_opt_f64_bits_eq(&format!("{context} mmin"), a.mmin(), b.get_mmin());
+            assert_opt_f64_bits_eq(&format!("{context} mmax"), a.mmax(), b.get_mmax());
+        }
+        (a, b) => panic!("{context}: bbox mismatch ours={a:?}, theirs={b:?}"),
+    }
+}
+
+fn assert_geospatial_schema_matches(
+    name: &str,
+    schema: &parkay::metadata::Schema,
+    arrow: &ParquetMetaData,
+) {
+    let arrow_cols = arrow.file_metadata().schema_descr().columns();
+    assert_eq!(schema.column_count() as usize, arrow_cols.len(), "{name}");
+    for (col_idx, arrow_col) in arrow_cols.iter().enumerate() {
+        let node = schema.column(u32::try_from(col_idx).unwrap()).unwrap();
+        match arrow_col.logical_type_ref() {
+            Some(ArrowLogicalType::Geometry(geo)) => {
+                assert_eq!(
+                    node.logical_type(),
+                    Some(LogicalType::Geometry),
+                    "{name} col {col_idx}"
+                );
+                assert_eq!(node.crs(), geo.crs.as_deref(), "{name} col {col_idx} crs");
+            }
+            Some(ArrowLogicalType::Geography(geo)) => {
+                let expected_algo = match geo.algorithm {
+                    None | Some(ArrowEdgeAlgo::SPHERICAL) => EdgeInterpolationAlgorithm::Spherical,
+                    Some(ArrowEdgeAlgo::VINCENTY) => EdgeInterpolationAlgorithm::Vincenty,
+                    Some(ArrowEdgeAlgo::THOMAS) => EdgeInterpolationAlgorithm::Thomas,
+                    Some(ArrowEdgeAlgo::ANDOYER) => EdgeInterpolationAlgorithm::Andoyer,
+                    Some(ArrowEdgeAlgo::KARNEY) => EdgeInterpolationAlgorithm::Karney,
+                    Some(other) => panic!("{name}: unexpected edge algorithm {other:?}"),
+                };
+                assert_eq!(
+                    node.logical_type(),
+                    Some(LogicalType::Geography {
+                        algorithm: expected_algo,
+                    }),
+                    "{name} col {col_idx}"
+                );
+                assert_eq!(node.crs(), geo.crs.as_deref(), "{name} col {col_idx} crs");
+            }
+            _ => {
+                assert_eq!(node.crs(), None, "{name} col {col_idx} non-geo crs");
+            }
+        }
+    }
+}
+
+#[test]
+fn geospatial_fixtures_match_arrow_rs_schema_and_statistics() {
+    let mut facts = ChunkFacts::new();
+    for &name in GEOSPATIAL_FIXTURES {
+        let bytes = crate::parquet_testing_file(name);
+        let Opened::File {
+            metadata, schema, ..
+        } = open(&bytes, bytes.len() as u64, &Limits::default(), None)
+            .unwrap_or_else(|error| panic!("{name}: parkay open failed: {error}"))
+        else {
+            panic!("{name}: full file should not need more bytes");
+        };
+        let schema = schema.expect("fresh open returns schema");
+        let arrow = ParquetMetaDataReader::new()
+            .parse_and_finish(&Bytes::from(bytes))
+            .unwrap_or_else(|error| panic!("{name}: arrow-rs open failed: {error}"));
+
+        assert_geospatial_schema_matches(name, &schema, &arrow);
+
+        // Compare GeospatialStatistics across every row group & column.
+        let request = Request::new(Columns::All, 0..metadata.row_group_count())
+            .with_location()
+            .with_statistics()
+            .with_geospatial_statistics();
+        metadata.extract(&request, &mut facts).unwrap();
+
+        for (rg_idx, arrow_rg) in (0_u32..).zip(arrow.row_groups()) {
+            for (col_idx, arrow_chunk) in (0_u32..).zip(arrow_rg.columns()) {
+                let slot = ChunkSlot {
+                    row_group: rg_idx,
+                    column: col_idx,
+                };
+                let context = format!("{name} rg={rg_idx} col={col_idx}");
+                let ours = facts.geospatial_statistics(slot).unwrap();
+                match arrow_chunk.geo_statistics() {
+                    None => {
+                        assert!(ours.is_empty(), "{context}: expected empty geo stats");
+                        assert_eq!(ours.bbox(), None, "{context}");
+                        assert_eq!(ours.geospatial_types(&facts), None, "{context}");
+                    }
+                    Some(theirs) => {
+                        assert_bbox_matches(&context, ours.bbox(), theirs.bounding_box());
+                        assert_eq!(
+                            ours.geospatial_types(&facts),
+                            theirs.geospatial_types().map(Vec::as_slice),
+                            "{context}: geospatial_types"
+                        );
+                    }
+                }
+
+                // Standard byte min/max pruning must stay fail-closed on geospatial columns.
+                let node = schema.column(col_idx).unwrap();
+                if matches!(
+                    node.logical_type(),
+                    Some(LogicalType::Geometry | LogicalType::Geography { .. })
+                ) {
+                    let pruner = ColumnPruner::new(node, Some(ColumnOrder::TypeDefined), None);
+                    let stats = facts.statistics(slot).unwrap();
+                    let predicate =
+                        Predicate::Eq(Value::ByteArray(&[0x01, 0x01, 0x00, 0x00, 0x00]));
+                    let rg_rows = metadata.row_group_row_count(rg_idx).unwrap();
+                    // Only null-only row groups can be excluded by `Eq`; non-null geospatial
+                    // row groups must stay `MayMatch` because WKB has no standard sort order.
+                    let result = pruner.prune_row_group(stats, &metadata, rg_rows, &predicate);
+                    if stats.null_count() != Some(rg_rows) {
+                        assert_eq!(
+                            result,
+                            PruneResult::MayMatch,
+                            "{context}: geospatial column must not prune on standard statistics"
+                        );
                     }
                 }
             }

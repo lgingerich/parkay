@@ -10,9 +10,12 @@ use std::ops::Range;
 
 use super::file::Metadata;
 use super::types::{
-    BloomFilterLocation, HistogramSpan, Location, PageIndexLocations, SizeStatistics, Statistics,
+    BloomFilterLocation, GeospatialStatistics, HistogramSpan, Location, PageIndexLocations,
+    SizeStatistics, Statistics,
 };
-use super::wire::column_chunk::{Chunk, ChunkTargets, SizeStatisticsTarget, column_chunk_decode};
+use super::wire::column_chunk::{
+    Chunk, ChunkTargets, GeospatialStatisticsTarget, SizeStatisticsTarget, column_chunk_decode,
+};
 use crate::errors::ExtractError;
 
 /// Which leaf columns a [`Request`] covers.
@@ -40,6 +43,7 @@ impl<'a> Request<'a> {
     const PAGE_INDEX_LOCATIONS: u8 = 1 << 3;
     const BLOOM_FILTER_LOCATIONS: u8 = 1 << 4;
     const SIZE_STATISTICS: u8 = 1 << 5;
+    const GEOSPATIAL_STATISTICS: u8 = 1 << 6;
 
     /// A request for `columns` in the row groups from `row_group_start` up to, but not
     /// including, `row_group_end`. It asks for no facts until one of the `with_`
@@ -101,6 +105,13 @@ impl<'a> Request<'a> {
     #[must_use]
     pub const fn with_size_statistics(mut self) -> Self {
         self.flags |= Self::SIZE_STATISTICS;
+        self
+    }
+
+    /// Also extracts each chunk's [`GeospatialStatistics`].
+    #[must_use]
+    pub const fn with_geospatial_statistics(mut self) -> Self {
+        self.flags |= Self::GEOSPATIAL_STATISTICS;
         self
     }
 
@@ -185,10 +196,28 @@ impl SizeStatistics {
     }
 }
 
-fn histogram_slice(slab: &[u64], span: HistogramSpan) -> Option<&[u64]> {
+fn histogram_slice<T>(slab: &[T], span: HistogramSpan) -> Option<&[T]> {
     let start = span.start as usize;
     let end = start.checked_add(span.count as usize)?;
     slab.get(start..end)
+}
+
+// The geometry type codes are read through the `ChunkFacts` they came from, so this
+// accessor stays in `extract.rs` alongside `SizeStatistics`.
+impl GeospatialStatistics {
+    /// WKB geometry type codes present in this chunk, where known.
+    ///
+    /// Per `parquet.thrift`, an empty `geospatial_types` list means "not known" and is
+    /// returned as `None`. `facts` must be the [`ChunkFacts`] these statistics were
+    /// extracted into; with any other, the result is `None` or unrelated codes.
+    #[must_use]
+    pub fn geospatial_types<'a>(&self, facts: &'a ChunkFacts) -> Option<&'a [i32]> {
+        if self.geospatial_types.count > 0 {
+            histogram_slice(&facts.geospatial_types, self.geospatial_types)
+        } else {
+            None
+        }
+    }
 }
 
 /// The facts one extraction produced, in storage the caller owns.
@@ -216,6 +245,11 @@ pub struct ChunkFacts {
     /// Concatenated definition-level histograms for decoded chunks; spans live in
     /// `size_statistics`.
     definition_level_histograms: Vec<u64>,
+    /// One per chunk, row group by row group. Empty when not requested.
+    geospatial_statistics: Vec<GeospatialStatistics>,
+    /// Concatenated WKB geometry type codes for decoded chunks; spans live in
+    /// `geospatial_statistics`.
+    geospatial_types: Vec<i32>,
 }
 
 impl ChunkFacts {
@@ -232,6 +266,8 @@ impl ChunkFacts {
             size_statistics: Vec::new(),
             repetition_level_histograms: Vec::new(),
             definition_level_histograms: Vec::new(),
+            geospatial_statistics: Vec::new(),
+            geospatial_types: Vec::new(),
         }
     }
 
@@ -284,6 +320,14 @@ impl ChunkFacts {
     #[must_use]
     pub fn size_statistics(&self, slot: ChunkSlot) -> Option<&SizeStatistics> {
         self.size_statistics.get(self.index(slot)?)
+    }
+
+    /// The geospatial statistics of the chunk at `slot`. `None` if the last extraction
+    /// did not ask for geospatial statistics or did not cover the slot. A chunk the
+    /// footer records no geospatial statistics for has empty geospatial statistics.
+    #[must_use]
+    pub fn geospatial_statistics(&self, slot: ChunkSlot) -> Option<&GeospatialStatistics> {
+        self.geospatial_statistics.get(self.index(slot)?)
     }
 
     fn index(&self, slot: ChunkSlot) -> Option<usize> {
@@ -354,6 +398,15 @@ impl ChunkFacts {
         );
         self.repetition_level_histograms.clear();
         self.definition_level_histograms.clear();
+        self.geospatial_statistics.resize(
+            if request.has(Request::GEOSPATIAL_STATISTICS) {
+                chunk_count
+            } else {
+                0
+            },
+            GeospatialStatistics::EMPTY,
+        );
+        self.geospatial_types.clear();
     }
 
     /// Makes the facts readable, once every chunk has been decoded.
@@ -445,6 +498,12 @@ impl Metadata {
                             definition_level_histograms: &mut facts.definition_level_histograms,
                         }
                     }),
+                    geospatial_statistics: facts.geospatial_statistics.get_mut(index).map(
+                        |statistics| GeospatialStatisticsTarget {
+                            statistics,
+                            geospatial_types: &mut facts.geospatial_types,
+                        },
+                    ),
                     want_data_page_encodings: request.has(Request::DATA_PAGE_ENCODINGS),
                 };
                 self.extract_chunk(row_group, column, positions[column as usize], targets)?;

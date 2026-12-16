@@ -439,19 +439,24 @@ fn byte_array_to_arrow(
         Some(LogicalType::Decimal { precision, scale }) => {
             decimal_type_wide(node.name(), precision, scale)
         }
-        None | Some(LogicalType::Bson | LogicalType::File | LogicalType::Unrecognized) => {
-            Ok(match options.binary_layout() {
-                BinaryLayout::Offsets32 => DataType::Binary,
-                BinaryLayout::Offsets64 => DataType::LargeBinary,
-                BinaryLayout::View => DataType::BinaryView,
-                other => {
-                    return Err(ArrowError::UnsupportedType {
-                        field: node.name().to_owned(),
-                        reason: format!("unsupported binary layout {other:?}"),
-                    });
-                }
-            })
-        }
+        None
+        | Some(
+            LogicalType::Bson
+            | LogicalType::Geometry
+            | LogicalType::Geography { .. }
+            | LogicalType::File
+            | LogicalType::Unrecognized,
+        ) => Ok(match options.binary_layout() {
+            BinaryLayout::Offsets32 => DataType::Binary,
+            BinaryLayout::Offsets64 => DataType::LargeBinary,
+            BinaryLayout::View => DataType::BinaryView,
+            other => {
+                return Err(ArrowError::UnsupportedType {
+                    field: node.name().to_owned(),
+                    reason: format!("unsupported binary layout {other:?}"),
+                });
+            }
+        }),
         Some(other) => Err(ArrowError::UnsupportedType {
             field: node.name().to_owned(),
             reason: format!("unsupported BYTE_ARRAY logical type {other:?}"),

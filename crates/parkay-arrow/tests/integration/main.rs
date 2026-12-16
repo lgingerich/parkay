@@ -15,6 +15,7 @@ mod async_reader;
 mod dictionary;
 mod filter;
 mod flat;
+mod geospatial;
 mod nested;
 mod schema;
 mod support;

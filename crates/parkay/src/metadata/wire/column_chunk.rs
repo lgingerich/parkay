@@ -3,8 +3,8 @@
 
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::metadata::types::{
-    BloomFilterLocation, ByteRange, Bytes, HistogramSpan, Location, PageIndexLocations,
-    SizeStatistics, Statistics,
+    BloomFilterLocation, BoundingBox, ByteRange, Bytes, GeospatialStatistics, HistogramSpan,
+    Location, PageIndexLocations, SizeStatistics, Statistics,
 };
 use crate::metadata::utils::{
     FooterBuffer, duplicate_field, footer_u32, invalid_value, missing_field, read_enum,
@@ -28,6 +28,8 @@ const DATA_PAGE_ENCODINGS_FIELDS: u32 = 1 << 13;
 const BLOOM_FILTER_FIELDS: u32 = (1 << 14) | (1 << 15);
 /// The optional size statistics field.
 const SIZE_STATISTICS_FIELDS: u32 = 1 << 16;
+/// The optional geospatial statistics field.
+const GEOSPATIAL_STATISTICS_FIELDS: u32 = 1 << 17;
 
 /// One column chunk to decode: the footer, where the chunk starts in it, and the size of
 /// the file its offsets must fall within.
@@ -46,6 +48,13 @@ pub(in crate::metadata) struct SizeStatisticsTarget<'a> {
     pub(in crate::metadata) definition_level_histograms: &'a mut Vec<u64>,
 }
 
+/// Caller-owned targets for decoding one `GeospatialStatistics` and its geometry-type list.
+#[derive(Debug)]
+pub(in crate::metadata) struct GeospatialStatisticsTarget<'a> {
+    pub(in crate::metadata) statistics: &'a mut GeospatialStatistics,
+    pub(in crate::metadata) geospatial_types: &'a mut Vec<i32>,
+}
+
 /// Caller-owned targets for one `ColumnChunk` decode.
 #[derive(Debug)]
 pub(in crate::metadata) struct ChunkTargets<'a> {
@@ -54,6 +63,7 @@ pub(in crate::metadata) struct ChunkTargets<'a> {
     pub(in crate::metadata) page_index_locations: Option<&'a mut PageIndexLocations>,
     pub(in crate::metadata) bloom_filter_location: Option<&'a mut Option<BloomFilterLocation>>,
     pub(in crate::metadata) size_statistics: Option<SizeStatisticsTarget<'a>>,
+    pub(in crate::metadata) geospatial_statistics: Option<GeospatialStatisticsTarget<'a>>,
     pub(in crate::metadata) want_data_page_encodings: bool,
 }
 
@@ -63,6 +73,7 @@ impl ChunkTargets<'_> {
             || self.statistics.is_some()
             || self.bloom_filter_location.is_some()
             || self.size_statistics.is_some()
+            || self.geospatial_statistics.is_some()
     }
 }
 
@@ -102,6 +113,9 @@ fn column_chunk_decode_inner(
     }
     if let Some(size_statistics) = targets.size_statistics.as_mut() {
         *size_statistics.statistics = SizeStatistics::EMPTY;
+    }
+    if let Some(geospatial_statistics) = targets.geospatial_statistics.as_mut() {
+        *geospatial_statistics.statistics = GeospatialStatistics::EMPTY;
     }
     let mut offset_index_offset = None;
     let mut offset_index_length = None;
@@ -190,6 +204,9 @@ const fn wanted_metadata_fields(targets: &ChunkTargets<'_>) -> u32 {
     if targets.size_statistics.is_some() {
         mask |= SIZE_STATISTICS_FIELDS;
     }
+    if targets.geospatial_statistics.is_some() {
+        mask |= GEOSPATIAL_STATISTICS_FIELDS;
+    }
     mask
 }
 
@@ -270,6 +287,12 @@ fn column_metadata_decode(
             {
                 seen.mark(16, reader, |off| duplicate_field(STRUCTURE, 16, off))?;
                 size_statistics_decode(reader, size_statistics)?;
+            }
+            (17, FieldType::Struct)
+                if let Some(geospatial_statistics) = targets.geospatial_statistics.as_mut() =>
+            {
+                seen.mark(17, reader, |off| duplicate_field(STRUCTURE, 17, off))?;
+                geospatial_statistics_decode(reader, geospatial_statistics)?;
             }
             (_, field_type) => {
                 reader.skip_field(field_type)?;
@@ -529,6 +552,93 @@ fn histogram_decode(
     // Bounded: `read_list_len` checked that `count` elements fit in the input that is left.
     for _ in 0..count {
         slab.push(read_u64(reader, STRUCTURE, field)?);
+    }
+    Ok(HistogramSpan { start, count })
+}
+
+/// Decodes a `GeospatialStatistics` structure, appending any geometry type codes into
+/// the target slab.
+fn geospatial_statistics_decode(
+    reader: &mut CompactReader<'_>,
+    target: &mut GeospatialStatisticsTarget<'_>,
+) -> Result<(), FooterError> {
+    const STRUCTURE: Structure = Structure::GeospatialStatistics;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::Struct => {
+                target.statistics.bbox = Some(bounding_box_decode(reader)?);
+            },
+            2: FieldType::List => {
+                target.statistics.geospatial_types =
+                    geospatial_types_decode(reader, target.geospatial_types)?;
+            },
+        }
+    );
+    Ok(())
+}
+
+/// Decodes a `BoundingBox` structure.
+fn bounding_box_decode(reader: &mut CompactReader<'_>) -> Result<BoundingBox, FooterError> {
+    const STRUCTURE: Structure = Structure::BoundingBox;
+    let mut xmin = 0.0_f64;
+    let mut xmax = 0.0_f64;
+    let mut ymin = 0.0_f64;
+    let mut ymax = 0.0_f64;
+    let mut zmin = None;
+    let mut zmax = None;
+    let mut mmin = None;
+    let mut mmax = None;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::Double => xmin = reader.read_double()?,
+            2: FieldType::Double => xmax = reader.read_double()?,
+            3: FieldType::Double => ymin = reader.read_double()?,
+            4: FieldType::Double => ymax = reader.read_double()?,
+            5: FieldType::Double => zmin = Some(reader.read_double()?),
+            6: FieldType::Double => zmax = Some(reader.read_double()?),
+            7: FieldType::Double => mmin = Some(reader.read_double()?),
+            8: FieldType::Double => mmax = Some(reader.read_double()?),
+        }
+    );
+    seen.require(&[1, 2, 3, 4], |field| missing_field(STRUCTURE, field))?;
+    Ok(BoundingBox {
+        xmin,
+        xmax,
+        ymin,
+        ymax,
+        zmin,
+        zmax,
+        mmin,
+        mmax,
+    })
+}
+
+/// Decodes a `GeospatialStatistics.geospatial_types` list (`list<i32>`) into `slab`.
+fn geospatial_types_decode(
+    reader: &mut CompactReader<'_>,
+    slab: &mut Vec<i32>,
+) -> Result<HistogramSpan, FooterError> {
+    const STRUCTURE: Structure = Structure::GeospatialStatistics;
+    let list_offset = reader.offset();
+    let count = read_list_len(reader, ElementType::I32, STRUCTURE, 2)?;
+    let Ok(start) = u32::try_from(slab.len()) else {
+        return Err(invalid_value(STRUCTURE, 2, list_offset));
+    };
+    if start.checked_add(count).is_none() {
+        return Err(invalid_value(STRUCTURE, 2, list_offset));
+    }
+    slab.reserve(count as usize);
+    // Bounded: `read_list_len` checked that `count` elements fit in the input that is left.
+    for _ in 0..count {
+        slab.push(reader.read_i32()?);
     }
     Ok(HistogramSpan { start, count })
 }
