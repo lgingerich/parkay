@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+#[cfg(feature = "encryption")]
+use crate::crypto::ColumnDecryptor;
 use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
 use crate::thrift::{
@@ -80,6 +82,31 @@ impl OffsetIndex {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Clears the buffer, decrypts an AES-GCM `OffsetIndex` module from `bytes`, and
+    /// decodes the resulting Thrift `OffsetIndex`.
+    ///
+    /// On error, leaves `self` empty while preserving allocated capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] if `bytes` exceeds [`Limits::page_index_size_max`],
+    /// decryption or authentication fails, or the decrypted payload is invalid Thrift.
+    #[cfg(feature = "encryption")]
+    pub fn decode_encrypted(
+        &mut self,
+        bytes: &[u8],
+        row_group_row_count: u64,
+        limits: &Limits,
+        decryptor: &ColumnDecryptor,
+    ) -> Result<(), IndexError> {
+        self.clear();
+        super::check_page_index_size(bytes, limits)?;
+        let mut aad_buf = Vec::new();
+        let mut plaintext = Vec::new();
+        decryptor.decrypt_offset_index(bytes, &mut aad_buf, &mut plaintext)?;
+        self.decode(&plaintext, row_group_row_count, limits)
     }
 
     /// Number of data pages in this `OffsetIndex`.

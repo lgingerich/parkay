@@ -4,6 +4,8 @@ use std::fmt;
 
 use thiserror::Error;
 
+#[cfg(feature = "encryption")]
+use super::CryptoError;
 use crate::thrift::ThriftError;
 
 /// The page index or Bloom filter structure an error concerns, named as in
@@ -118,6 +120,10 @@ pub enum IndexError {
         /// Number of pages reported by `OffsetIndex`.
         offset_index: u32,
     },
+    /// Decrypting an encrypted page index or Bloom filter failed.
+    #[cfg(feature = "encryption")]
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
 }
 
 // Returned once per index payload. Keep it from growing unnoticed.

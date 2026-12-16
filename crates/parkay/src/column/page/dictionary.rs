@@ -9,7 +9,11 @@ use crate::column::chunk::{ChunkPlan, ValuesLayout};
 use crate::column::layout::dictionary::{DictionaryBuffer, dictionary_size_max};
 use crate::column::layout::{PageEntries, SlotValidity, Step, ValuesDecode, ValuesTarget};
 use crate::column::output::{ChunkBytes, Stopped};
+#[cfg(feature = "encryption")]
+use crate::crypto::{CipherMode, ColumnDecryptor};
 use crate::errors::{PageReadError, ReadError};
+#[cfg(feature = "encryption")]
+use crate::page::verify_checksum;
 use crate::page::{Codec, Codecs, decompress_section, ensure_scratch_arc};
 
 /// Where a prepared dictionary page's body lives.
@@ -46,7 +50,11 @@ impl PendingDictionary {
         codec: Option<Codec>,
         entry_count: u32,
     ) -> Self {
-        let state = if codec.is_none() && body.crc.is_none() {
+        #[cfg(feature = "encryption")]
+        let is_encrypted = body.encrypted;
+        #[cfg(not(feature = "encryption"))]
+        let is_encrypted = false;
+        let state = if codec.is_none() && body.crc.is_none() && !is_encrypted {
             DictionaryBodyState::Stored
         } else {
             DictionaryBodyState::Pending
@@ -80,9 +88,49 @@ impl PendingDictionary {
         bytes: ChunkBytes<'a>,
         codecs: &mut Codecs,
         scratch: &'a mut Arc<Vec<u8>>,
+        #[cfg(feature = "encryption")] decryptor: Option<&ColumnDecryptor>,
+        #[cfg(feature = "encryption")] decrypt_buf: &mut Vec<u8>,
+        #[cfg(feature = "encryption")] aad_buf: &mut Vec<u8>,
     ) -> Result<Result<&'a [u8], Stopped>, ReadError> {
         match self.state {
             DictionaryBodyState::Pending => {
+                #[cfg(feature = "encryption")]
+                if let Some(dec) = decryptor {
+                    let Some(raw) = self.body.fetch(bytes) else {
+                        return Ok(Err(self.body.missing_bytes()));
+                    };
+                    dec.decrypt_page_body(true, 0, raw, aad_buf, decrypt_buf)
+                        .map_err(|err| {
+                            ReadError::page(
+                                self.body.page_offset,
+                                crate::errors::PageError::Crypto(err),
+                            )
+                        })?;
+                    if dec.cipher_mode() == CipherMode::AesGcmCtrV1
+                        && let Some(expected) = self.body.crc
+                    {
+                        verify_checksum(decrypt_buf, expected)
+                            .map_err(|source| ReadError::page(self.body.page_offset, source))?;
+                    }
+                    let target = ensure_scratch_arc(scratch, self.uncompressed_size as usize);
+                    if let Some(codec) = self.codec {
+                        decompress_section(codecs, codec, decrypt_buf, target)
+                            .map_err(|source| ReadError::page(self.body.page_offset, source))?;
+                    } else {
+                        if decrypt_buf.len() != self.uncompressed_size as usize {
+                            return Err(ReadError::page(
+                                self.body.page_offset,
+                                crate::errors::PageError::DecompressedSize {
+                                    expected: self.uncompressed_size,
+                                    found: decrypt_buf.len() as u64,
+                                },
+                            ));
+                        }
+                        target.copy_from_slice(decrypt_buf);
+                    }
+                    self.state = DictionaryBodyState::Scratch;
+                    return Ok(Ok(&scratch[..self.uncompressed_size as usize]));
+                }
                 let Some(body) = self.body.fetch_and_verify(bytes)? else {
                     return Ok(Err(self.body.missing_bytes()));
                 };
@@ -118,8 +166,14 @@ impl PendingDictionary {
         debug_assert!(slot_count > 0);
         debug_assert!(slot_count <= self.entries_left);
         // Fixed-width compressed dictionary taken whole: decompress straight into `target`
-        // without touching `scratch`.
+        // without touching `scratch`. Encrypted dictionaries go through `resolve_values`
+        // so they are decrypted first.
+        #[cfg(feature = "encryption")]
+        let is_encrypted = self.body.encrypted;
+        #[cfg(not(feature = "encryption"))]
+        let is_encrypted = false;
         if matches!(self.state, DictionaryBodyState::Pending)
+            && !is_encrypted
             && slot_count == self.entry_count
             && matches!(plan.values_decode, ValuesDecode::Fixed(_))
             && let Some(codec) = self.codec
@@ -137,8 +191,24 @@ impl PendingDictionary {
             codecs,
             scratch,
             values: values_buffers,
+            #[cfg(feature = "encryption")]
+            decryptor,
+            #[cfg(feature = "encryption")]
+            decrypt_buf,
+            #[cfg(feature = "encryption")]
+            aad_buf,
         } = buffers;
-        let values = match self.resolve_values(bytes, codecs, scratch)? {
+        let values = match self.resolve_values(
+            bytes,
+            codecs,
+            scratch,
+            #[cfg(feature = "encryption")]
+            *decryptor,
+            #[cfg(feature = "encryption")]
+            decrypt_buf,
+            #[cfg(feature = "encryption")]
+            aad_buf,
+        )? {
             Ok(values) => values,
             Err(stop) => return Ok(Err(stop)),
         };
@@ -206,7 +276,7 @@ impl PendingDictionary {
                         .map_err(|source| ReadError::page(page_offset, source))?;
                     return Ok(None);
                 }
-                let values = match self.resolve_values(bytes, buffers.codecs, buffers.scratch)? {
+                let values = match self.resolve_values_from_buffers(bytes, buffers)? {
                     Ok(values) => values,
                     Err(stop) => return Ok(Some(stop)),
                 };
@@ -232,9 +302,9 @@ impl PendingDictionary {
                 // stored in 1 byte), and a compressed page's stored bytes say nothing of
                 // how many entries it holds. The page is prepared first, so the entries
                 // are allocated only for bytes that were really decompressed.
-                ValuesDecode::Converted(_) => self
-                    .resolve_values(bytes, buffers.codecs, buffers.scratch)?
-                    .err(),
+                ValuesDecode::Converted(_) => {
+                    self.resolve_values_from_buffers(bytes, buffers)?.err()
+                }
                 // Entries as wide as they are stored take no more than the page's
                 // decompressed size, which the scratch is sized by too.
                 ValuesDecode::Fixed(_) | ValuesDecode::Bits | ValuesDecode::ByteArray { .. } => {
@@ -279,5 +349,23 @@ impl PendingDictionary {
             Err(Ok(stop)) => Ok(Some(stop)),
             Err(Err(error)) => Err(error),
         }
+    }
+
+    fn resolve_values_from_buffers<'a>(
+        &mut self,
+        bytes: ChunkBytes<'a>,
+        buffers: &'a mut ReaderBuffers<'_>,
+    ) -> Result<Result<&'a [u8], Stopped>, ReadError> {
+        self.resolve_values(
+            bytes,
+            buffers.codecs,
+            buffers.scratch,
+            #[cfg(feature = "encryption")]
+            buffers.decryptor,
+            #[cfg(feature = "encryption")]
+            buffers.decrypt_buf,
+            #[cfg(feature = "encryption")]
+            buffers.aad_buf,
+        )
     }
 }

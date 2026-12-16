@@ -9,7 +9,11 @@ use super::{BodyStorage, ReaderBuffers, ReadyPage};
 use crate::column::chunk::ChunkPlan;
 use crate::column::levels::{PageLevels, RepetitionLevels};
 use crate::column::output::{ChunkBytes, Stopped};
+#[cfg(feature = "encryption")]
+use crate::crypto::{CipherMode, ColumnDecryptor};
 use crate::encoding::rle::bit_width_for_max;
+#[cfg(feature = "encryption")]
+use crate::errors::PageError;
 use crate::errors::{PageReadError, ReadError};
 use crate::page::{
     Codec, LevelsEncoding, PageLayout, V1Levels, V1LevelsFormat, decompress_section,
@@ -28,6 +32,12 @@ pub(in crate::column) struct StoredBody {
     /// The CRC-32 the stored body must match, when the header has one and verification is
     /// on.
     pub(in crate::column) crc: Option<u32>,
+    /// Data-page ordinal used for Parquet Modular Encryption AAD (`0` for dictionary pages).
+    #[cfg(feature = "encryption")]
+    pub(in crate::column) page_ordinal: i16,
+    /// Whether this page's body is encrypted.
+    #[cfg(feature = "encryption")]
+    pub(in crate::column) encrypted: bool,
 }
 
 impl StoredBody {
@@ -147,6 +157,16 @@ impl PendingPage {
         buffers: &mut ReaderBuffers<'_>,
         existing_repetition: Option<RepetitionLevels>,
     ) -> Result<Option<ReadyPage>, ReadError> {
+        #[cfg(feature = "encryption")]
+        if let Some(dec) = buffers.decryptor {
+            let Some(raw) = self.body.fetch(bytes) else {
+                return Ok(None);
+            };
+            let ready = self
+                .prepare_encrypted_body(raw, entry_count, plan, buffers, dec, existing_repetition)
+                .map_err(|source| ReadError::page(self.body.page_offset, source))?;
+            return Ok(Some(ready));
+        }
         let Some(body) = self.body.fetch_and_verify(bytes)? else {
             return Ok(None);
         };
@@ -171,6 +191,16 @@ impl PendingPage {
         buffers: &mut ReaderBuffers<'_>,
         direct: &mut [u8],
     ) -> Result<Prepared, ReadError> {
+        #[cfg(feature = "encryption")]
+        if let Some(dec) = buffers.decryptor {
+            let Some(raw) = self.body.fetch(bytes) else {
+                return Ok(Prepared::Missing(self.body.missing_bytes()));
+            };
+            return self
+                .prepare_encrypted_body(raw, entry_count, plan, buffers, dec, None)
+                .map(Prepared::Ready)
+                .map_err(|source| ReadError::page(self.body.page_offset, source));
+        }
         let Some(body) = self.body.fetch_and_verify(bytes)? else {
             return Ok(Prepared::Missing(self.body.missing_bytes()));
         };
@@ -208,6 +238,85 @@ impl PendingPage {
             Some(self.frame(body, entry_count, plan, existing_repetition)?)
         };
         Ok((compressed_start, framed))
+    }
+
+    /// Decrypts an encrypted data page body into `buffers.decrypt_buf`, verifies any CTR
+    /// CRC-32 checksum, decompresses/copies the full plaintext page into `buffers.scratch`,
+    /// and returns a `ReadyPage` backed by [`BodyStorage::ScratchWhole`].
+    #[cfg(feature = "encryption")]
+    fn prepare_encrypted_body(
+        self,
+        raw: &[u8],
+        entry_count: u32,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+        dec: &ColumnDecryptor,
+        existing_repetition: Option<RepetitionLevels>,
+    ) -> Result<ReadyPage, PageReadError> {
+        dec.decrypt_page_body(
+            false,
+            self.body.page_ordinal,
+            raw,
+            buffers.aad_buf,
+            buffers.decrypt_buf,
+        )
+        .map_err(PageError::Crypto)?;
+        if dec.cipher_mode() == CipherMode::AesGcmCtrV1
+            && let Some(expected) = self.body.crc
+        {
+            verify_checksum(buffers.decrypt_buf, expected)?;
+        }
+        let decrypted = buffers.decrypt_buf.as_slice();
+        let (compressed_start, framed) =
+            self.frame_if_uncompressed_levels(decrypted, entry_count, plan, existing_repetition)?;
+        let scratch = ensure_scratch_arc(buffers.scratch, self.uncompressed_size as usize);
+        if let Some(codec) = self.codec {
+            let start = compressed_start as usize;
+            if start > 0 {
+                scratch[..start].copy_from_slice(&decrypted[..start]);
+            }
+            decompress_section(
+                buffers.codecs,
+                codec,
+                &decrypted[start..],
+                &mut scratch[start..],
+            )?;
+        } else {
+            if decrypted.len() != self.uncompressed_size as usize {
+                return Err(PageError::DecompressedSize {
+                    expected: self.uncompressed_size,
+                    found: decrypted.len() as u64,
+                }
+                .into());
+            }
+            scratch.copy_from_slice(decrypted);
+        }
+        let (layout, levels, repetition_levels) = if let Some(framed) = framed {
+            framed
+        } else {
+            self.frame(
+                &buffers.scratch[..self.uncompressed_size as usize],
+                entry_count,
+                plan,
+                None,
+            )?
+        };
+        let storage = BodyStorage::ScratchWhole;
+        let slices = storage.resolve(layout, &[], buffers.scratch);
+        let values = ValuesState::begin(
+            self.encoding,
+            slices.values,
+            levels.values(),
+            entry_count,
+            buffers.values.delta_byte_array,
+        )?;
+        Ok(ReadyPage {
+            storage,
+            layout,
+            levels,
+            repetition_levels,
+            values,
+        })
     }
 
     /// [`Self::prepare_ready`] after the body is fetched and verified.
@@ -470,6 +579,8 @@ mod tests {
             plan: ChunkPlan,
             direct: Option<&mut [u8]>,
         ) -> Result<Prepared, ReadError> {
+            #[cfg(feature = "encryption")]
+            let (mut decrypt_buf, mut aad_buf) = (Vec::new(), Vec::new());
             let mut buffers = ReaderBuffers {
                 codecs: &mut self.codecs,
                 scratch: &mut self.scratch,
@@ -480,6 +591,12 @@ mod tests {
                     index_buf: &mut self.index_buf,
                     alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
                 },
+                #[cfg(feature = "encryption")]
+                decryptor: None,
+                #[cfg(feature = "encryption")]
+                decrypt_buf: &mut decrypt_buf,
+                #[cfg(feature = "encryption")]
+                aad_buf: &mut aad_buf,
             };
             let bytes = ChunkBytes::new(body, BODY_OFFSET);
             match direct {
@@ -500,6 +617,10 @@ mod tests {
             offset: BODY_OFFSET,
             size,
             crc,
+            #[cfg(feature = "encryption")]
+            page_ordinal: 0,
+            #[cfg(feature = "encryption")]
+            encrypted: false,
         }
     }
 

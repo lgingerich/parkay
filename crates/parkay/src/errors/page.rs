@@ -4,6 +4,8 @@ use std::fmt;
 
 use thiserror::Error;
 
+#[cfg(feature = "encryption")]
+use super::CryptoError;
 use crate::thrift::ThriftError;
 use crate::types::CompressionCodec;
 
@@ -161,6 +163,10 @@ pub enum PageError {
         /// Bytes the decompressed page body holds.
         found: u32,
     },
+    /// Decrypting an encrypted page header or body failed.
+    #[cfg(feature = "encryption")]
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
 }
 
 // Returned once per page. Keep it from growing unnoticed.

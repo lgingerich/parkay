@@ -1,5 +1,7 @@
 //! `ColumnIndex` Thrift wire decoder with flat-slab min/max storage.
 
+#[cfg(feature = "encryption")]
+use crate::crypto::ColumnDecryptor;
 use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
 use crate::thrift::{
@@ -115,6 +117,30 @@ impl ColumnIndex {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Clears the buffer, decrypts an AES-GCM `ColumnIndex` module from `bytes`, and
+    /// decodes the resulting Thrift `ColumnIndex`.
+    ///
+    /// On error, leaves `self` empty while preserving allocated capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] if `bytes` exceeds [`Limits::page_index_size_max`],
+    /// decryption or authentication fails, or the decrypted payload is invalid Thrift.
+    #[cfg(feature = "encryption")]
+    pub fn decode_encrypted(
+        &mut self,
+        bytes: &[u8],
+        limits: &Limits,
+        decryptor: &ColumnDecryptor,
+    ) -> Result<(), IndexError> {
+        self.clear();
+        super::check_page_index_size(bytes, limits)?;
+        let mut aad_buf = Vec::new();
+        let mut plaintext = Vec::new();
+        decryptor.decrypt_column_index(bytes, &mut aad_buf, &mut plaintext)?;
+        self.decode(&plaintext, limits)
     }
 
     /// Number of data pages described by this `ColumnIndex`.

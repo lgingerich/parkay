@@ -28,11 +28,21 @@ impl PageHeader {
     ///   byte lengths exceed either `compressed_size` or `uncompressed_size`.
     /// - [`PageError::InvalidCounts`] if a V2 page declares more nulls or rows than
     ///   values, or declares values with zero rows.
-    pub(crate) fn validate(&self) -> Result<(), PageError> {
+    pub(crate) fn validate_with_crypto_overhead(
+        &self,
+        crypto_overhead: u32,
+    ) -> Result<(), PageError> {
         let PageKind::DataV2(page) = self.kind else {
             return Ok(());
         };
-        if !page.is_compressed && self.compressed_size != self.uncompressed_size {
+        let payload_compressed =
+            self.compressed_size
+                .checked_sub(crypto_overhead)
+                .ok_or(PageError::SizesDiffer {
+                    compressed: self.compressed_size,
+                    uncompressed: self.uncompressed_size,
+                })?;
+        if !page.is_compressed && payload_compressed != self.uncompressed_size {
             return Err(PageError::SizesDiffer {
                 compressed: self.compressed_size,
                 uncompressed: self.uncompressed_size,
@@ -40,7 +50,7 @@ impl PageHeader {
         }
         let levels_size =
             u64::from(page.repetition_levels_size) + u64::from(page.definition_levels_size);
-        let page_min = self.compressed_size.min(self.uncompressed_size);
+        let page_min = payload_compressed.min(self.uncompressed_size);
         if levels_size > u64::from(page_min) {
             return Err(PageError::LevelsTruncated {
                 needed: levels_size,

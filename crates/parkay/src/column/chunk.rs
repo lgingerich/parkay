@@ -309,6 +309,8 @@ impl ValuesLayout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chunk {
     start: u64,
+    #[cfg(feature = "encryption")]
+    data_page_offset: u64,
     size: u64,
     value_count: u64,
     physical_type: PhysicalType,
@@ -350,6 +352,8 @@ impl Chunk {
                 .is_some_and(Encodings::is_all_dictionary);
         Ok(Self {
             start: location.start(),
+            #[cfg(feature = "encryption")]
+            data_page_offset: location.data_page_offset(),
             size: location.compressed_size(),
             value_count: location.value_count(),
             physical_type,
@@ -401,6 +405,13 @@ impl Chunk {
     pub const fn byte_range(&self) -> Range<u64> {
         // Extraction checked that the chunk ends inside the file, so this cannot wrap.
         self.start..self.start + self.size
+    }
+
+    /// File offset where the first data page starts (any page before this is a
+    /// dictionary page).
+    #[cfg(feature = "encryption")]
+    pub(super) const fn data_page_offset(&self) -> u64 {
+        self.data_page_offset
     }
 
     /// The number of values in the chunk, which for a non-repeated column is its number

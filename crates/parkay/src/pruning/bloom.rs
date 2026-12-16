@@ -6,6 +6,8 @@
 
 use xxhash_rust::xxh64::xxh64;
 
+#[cfg(feature = "encryption")]
+use crate::crypto::ColumnDecryptor;
 use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
 use crate::thrift::{CompactReader, FieldCursor, FieldType, Seen, decode_struct};
@@ -120,6 +122,28 @@ impl BloomFilterHeader {
         })
     }
 
+    /// Decrypts a length-prefixed AES-GCM `BloomFilterHeader` at the start of `bytes`,
+    /// returning the decoded header and the number of encrypted bytes consumed from
+    /// `bytes` (so the encrypted bitset begins at `&bytes[consumed..]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] if decryption or authentication fails, or if the decrypted
+    /// header is invalid Thrift or violates [`Limits::bloom_filter_size_max`].
+    #[cfg(feature = "encryption")]
+    pub fn decode_encrypted(
+        bytes: &[u8],
+        limits: &Limits,
+        decryptor: &ColumnDecryptor,
+    ) -> Result<(Self, usize), IndexError> {
+        let mut aad_buf = Vec::new();
+        let mut plaintext = Vec::new();
+        let consumed =
+            decryptor.decrypt_bloom_filter_header(bytes, &mut aad_buf, &mut plaintext)?;
+        let header = Self::decode(&plaintext, limits)?;
+        Ok((header, consumed))
+    }
+
     /// Serialized byte length of the Thrift `BloomFilterHeader`.
     #[must_use]
     pub const fn header_size(&self) -> u32 {
@@ -161,6 +185,25 @@ impl BloomFilterHeader {
         debug_assert_eq!(remainder.len(), 0);
         debug_assert_ne!(blocks.len(), 0);
         Ok(BloomFilter { blocks })
+    }
+
+    /// Decrypts a length-prefixed AES-GCM Bloom filter bitset into `out` and constructs
+    /// a [`BloomFilter`] borrowing from `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] if decryption or authentication fails, or if the decrypted
+    /// bitset is shorter than [`bitset_size`](Self::bitset_size).
+    #[cfg(feature = "encryption")]
+    pub fn into_filter_encrypted<'a>(
+        self,
+        bitset: &[u8],
+        decryptor: &ColumnDecryptor,
+        out: &'a mut Vec<u8>,
+    ) -> Result<BloomFilter<'a>, IndexError> {
+        let mut aad_buf = Vec::new();
+        decryptor.decrypt_bloom_filter_bitset(bitset, &mut aad_buf, out)?;
+        self.into_filter(out.as_slice())
     }
 }
 

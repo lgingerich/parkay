@@ -281,6 +281,10 @@ impl ActiveChunk {
             });
         }
         self.position = span.next_position;
+        #[cfg(feature = "encryption")]
+        {
+            self.next_data_page_ordinal = i16::try_from(span.next_page).unwrap_or(i16::MAX);
+        }
         self.dictionary.mark_data_page_seen();
         if plan.repeated() {
             let remaining = if span.next_page == indexed.index.page_count() {

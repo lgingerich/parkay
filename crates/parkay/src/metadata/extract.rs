@@ -13,9 +13,13 @@ use super::types::{
     BloomFilterLocation, GeospatialStatistics, Location, PageIndexLocations, SizeStatistics,
     SlabSpan, Statistics,
 };
+#[cfg(feature = "encryption")]
+use super::wire::column_chunk::column_chunk_decryptor;
 use super::wire::column_chunk::{
     Chunk, ChunkTargets, GeospatialStatisticsTarget, SizeStatisticsTarget, column_chunk_decode,
 };
+#[cfg(feature = "encryption")]
+use crate::crypto::ColumnDecryptor;
 use crate::errors::ExtractError;
 
 /// Which leaf columns a [`Request`] covers.
@@ -590,6 +594,58 @@ impl Metadata {
             column_ordinal,
         };
         column_chunk_decode(chunk, targets).map_err(|source| ExtractError::ColumnChunk {
+            row_group,
+            column,
+            source,
+        })
+    }
+
+    /// Returns a [`ColumnDecryptor`] for `(row_group, column)` if the file and that column
+    /// chunk are encrypted, or `Ok(None)` if the file or column is plaintext.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtractError::RowGroups`] or [`ExtractError::Column`] if out of bounds,
+    /// or [`ExtractError::ColumnChunk`] if key resolution or `ColumnCryptoMetaData`
+    /// decoding fails.
+    #[cfg(feature = "encryption")]
+    pub fn column_decryptor(
+        &self,
+        row_group: u32,
+        column: u32,
+    ) -> Result<Option<ColumnDecryptor>, ExtractError> {
+        let file_row_groups = self.row_group_count();
+        if row_group >= file_row_groups {
+            return Err(ExtractError::RowGroups {
+                start: row_group,
+                end: row_group.saturating_add(1),
+                count: file_row_groups,
+            });
+        }
+        if column >= self.column_count {
+            return Err(ExtractError::Column {
+                column,
+                count: self.column_count,
+            });
+        }
+        if !self.is_encrypted() {
+            return Ok(None);
+        }
+        let pos_index = row_group as usize * self.column_count as usize + column as usize;
+        let position = self.chunk_positions[pos_index];
+        let row_group_ordinal = self
+            .row_group_ordinal(row_group)
+            .unwrap_or_else(|| i16::try_from(row_group).unwrap_or(i16::MAX));
+        let column_ordinal = i16::try_from(column).unwrap_or(i16::MAX);
+        let chunk = Chunk {
+            footer: &self.footer,
+            position,
+            file_size: self.file_size,
+            encryption: self.encryption.as_deref(),
+            row_group_ordinal,
+            column_ordinal,
+        };
+        column_chunk_decryptor(chunk).map_err(|source| ExtractError::ColumnChunk {
             row_group,
             column,
             source,

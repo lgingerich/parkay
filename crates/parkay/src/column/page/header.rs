@@ -84,6 +84,7 @@ pub(in crate::column) fn parse_page_header(
     header: &PageHeader,
     body: StoredBody,
     plan: ChunkPlan,
+    crypto_overhead: u32,
 ) -> Result<ParsedHeader, PageReadError> {
     let stored_form = plan.stored_form;
     let (entry_count, raw_encoding, codec, format, levels) = match header.kind {
@@ -160,7 +161,7 @@ pub(in crate::column) fn parse_page_header(
         format,
         levels,
     };
-    validate_header_sizes(header, entry_count, &page, stored_form)?;
+    validate_header_sizes(header, entry_count, &page, stored_form, crypto_overhead)?;
     let v2_row_count = match header.kind {
         PageKind::DataV2(v2) => v2.row_count,
         _ => 0,
@@ -360,8 +361,11 @@ fn validate_header_sizes(
     entry_count: u32,
     page: &PendingPage,
     stored_form: StoredForm,
+    crypto_overhead: u32,
 ) -> Result<(), PageReadError> {
-    if page.codec.is_none() && header.compressed_size != header.uncompressed_size {
+    if page.codec.is_none()
+        && header.compressed_size.checked_sub(crypto_overhead) != Some(header.uncompressed_size)
+    {
         return Err(PageError::SizesDiffer {
             compressed: header.compressed_size,
             uncompressed: header.uncompressed_size,

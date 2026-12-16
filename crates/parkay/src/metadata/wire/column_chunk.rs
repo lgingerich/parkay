@@ -2,7 +2,7 @@
 //! for, and nothing else.
 
 #[cfg(feature = "encryption")]
-use crate::crypto::{ModuleType, decrypt_gcm_framed};
+use crate::crypto::{ColumnDecryptor, ModuleType, decrypt_gcm_framed};
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 #[cfg(feature = "encryption")]
 use crate::metadata::crypto::{FileEncryption, column_crypto_metadata_decode};
@@ -770,6 +770,47 @@ fn decrypt_column_metadata(
         relocate_decrypted_bounds(statistics, &decrypted, targets.decrypted_bounds);
     }
     Ok(())
+}
+
+/// Resolves a [`ColumnDecryptor`] for one `ColumnChunk` if it carries `crypto_metadata`
+/// (field 8), returning `Ok(None)` for plaintext columns.
+#[cfg(feature = "encryption")]
+pub(in crate::metadata) fn column_chunk_decryptor(
+    chunk: Chunk<'_>,
+) -> Result<Option<ColumnDecryptor>, FooterError> {
+    let Some(file_enc) = chunk.encryption else {
+        return Ok(None);
+    };
+    column_chunk_decryptor_inner(chunk, file_enc).map_err(|error| chunk.footer.shift_error(error))
+}
+
+#[cfg(feature = "encryption")]
+fn column_chunk_decryptor_inner(
+    chunk: Chunk<'_>,
+    file_enc: &FileEncryption,
+) -> Result<Option<ColumnDecryptor>, FooterError> {
+    const STRUCTURE: Structure = Structure::ColumnChunk;
+    let mut reader = chunk.footer.reader_at(chunk.position);
+    let mut seen = Seen::new();
+    let mut cursor = FieldCursor::default();
+    while let Some(field) = cursor.next(&mut reader)? {
+        match (field.id(), field.field_type()) {
+            (8, FieldType::Struct) => {
+                seen.mark(8, &reader, |off| duplicate_field(STRUCTURE, 8, off))?;
+                let key_info = column_crypto_metadata_decode(&mut reader)?;
+                let key = file_enc.resolve_column_key(&key_info)?;
+                return Ok(Some(ColumnDecryptor::new(
+                    key,
+                    file_enc.cipher_mode(),
+                    file_enc.file_aad().clone(),
+                    chunk.row_group_ordinal,
+                    chunk.column_ordinal,
+                )));
+            }
+            (_, field_type) => reader.skip_field(field_type)?,
+        }
+    }
+    Ok(None)
 }
 
 /// Copies any `min` / `max` byte slices decoded from a temporary decrypted

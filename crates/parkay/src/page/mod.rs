@@ -27,6 +27,8 @@ pub use wire::page_header_decode;
 use self::header::PageHeader;
 #[cfg(not(feature = "internals"))]
 use self::wire::page_header_decode;
+#[cfg(feature = "encryption")]
+use crate::crypto::{ColumnDecryptor, NONCE_SIZE, SIZE_PREFIX_LEN, TAG_SIZE};
 use crate::errors::PageError;
 use crate::limits::Limits;
 use crate::thrift::ThriftError;
@@ -98,6 +100,83 @@ pub fn page_frame(
     };
     debug_assert!(header_size <= header_limit);
     debug_assert!(u64::from(header_size) <= chunk_size_left);
+    validate_frame_bounds(header, header_size, chunk_size_left, limits, 0)?;
+    Ok(Some(Frame {
+        header,
+        header_size,
+    }))
+}
+
+/// Finds and decrypts the encrypted page header starting `input` using `decryptor`.
+///
+/// Returns `Ok(None)` when `input` does not yet hold all bytes of the framed AES-GCM
+/// header and the chunk has more bytes left.
+#[cfg(feature = "encryption")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sans-I/O encrypted page framing borrows reusable caller scratch buffers"
+)]
+pub(crate) fn page_frame_encrypted(
+    input: &[u8],
+    chunk_size_left: u64,
+    limits: &Limits,
+    decryptor: &ColumnDecryptor,
+    is_dictionary: bool,
+    page_ordinal: i16,
+    aad_buf: &mut Vec<u8>,
+    header_buf: &mut Vec<u8>,
+) -> Result<Option<Frame>, PageError> {
+    let header_limit = limits.page_header_size_max();
+    let header_limit_u64 = u64::from(header_limit);
+    if input.len() < SIZE_PREFIX_LEN {
+        if (input.len() as u64) >= chunk_size_left {
+            return Err(PageError::HeaderTruncated);
+        }
+        return Ok(None);
+    }
+    let frame_len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+    let min_frame = u32::try_from(NONCE_SIZE + TAG_SIZE).unwrap_or(u32::MAX);
+    if frame_len < min_frame {
+        return Err(PageError::HeaderTruncated);
+    }
+    let total_size = u64::from(SIZE_PREFIX_LEN as u32) + u64::from(frame_len);
+    if total_size > header_limit_u64 {
+        return Err(PageError::HeaderTooLarge {
+            limit: header_limit,
+        });
+    }
+    if total_size > chunk_size_left {
+        return Err(PageError::HeaderTruncated);
+    }
+    if total_size > input.len() as u64 {
+        return Ok(None);
+    }
+    let consumed =
+        decryptor.decrypt_page_header(is_dictionary, page_ordinal, input, aad_buf, header_buf)?;
+    let header_size = u32::try_from(consumed).map_err(|_err| PageError::HeaderTooLarge {
+        limit: header_limit,
+    })?;
+    let (header, _plain_len) = page_header_decode(header_buf)?;
+    validate_frame_bounds(
+        header,
+        header_size,
+        chunk_size_left,
+        limits,
+        decryptor.body_overhead(),
+    )?;
+    Ok(Some(Frame {
+        header,
+        header_size,
+    }))
+}
+
+fn validate_frame_bounds(
+    header: PageHeader,
+    header_size: u32,
+    chunk_size_left: u64,
+    limits: &Limits,
+    crypto_overhead: u32,
+) -> Result<(), PageError> {
     let body_size_left = chunk_size_left - u64::from(header_size);
     if u64::from(header.compressed_size) > body_size_left {
         return Err(PageError::PastChunkEnd {
@@ -118,11 +197,7 @@ pub fn page_frame(
             limit: compressed_limit,
         });
     }
-    header.validate()?;
-    Ok(Some(Frame {
-        header,
-        header_size,
-    }))
+    header.validate_with_crypto_overhead(crypto_overhead)
 }
 
 #[cfg(test)]

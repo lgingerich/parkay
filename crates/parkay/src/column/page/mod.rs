@@ -39,6 +39,8 @@ use super::output::{AncestorOutput, AncestorState, ChunkBytes, Stopped, ViewBuff
 use super::repeated::{
     LeafLevels, RepeatedLevelsInput, SlotLevel, WalkBudget, WalkProgress, WalkStop, decode_repeated,
 };
+#[cfg(feature = "encryption")]
+use crate::crypto::ColumnDecryptor;
 use crate::errors::{PageReadError, ReadError};
 use crate::page::{Codecs, LevelsEncoding, PageLayout};
 use header::PageFormat;
@@ -51,6 +53,12 @@ pub(in crate::column) struct ReaderBuffers<'a> {
     /// A page decompressed to be read.
     pub(in crate::column) scratch: &'a mut Arc<Vec<u8>>,
     pub(in crate::column) values: ValuesBuffers<'a>,
+    #[cfg(feature = "encryption")]
+    pub(in crate::column) decryptor: Option<&'a ColumnDecryptor>,
+    #[cfg(feature = "encryption")]
+    pub(in crate::column) decrypt_buf: &'a mut Vec<u8>,
+    #[cfg(feature = "encryption")]
+    pub(in crate::column) aad_buf: &'a mut Vec<u8>,
 }
 
 /// The caller's buffers one step writes: the bitmaps its levels write, and its values.
@@ -781,11 +789,16 @@ impl ActivePage {
                 sizes.repetition_levels_size == 0 && sizes.definition_levels_size == 0
             }
         };
+        #[cfg(feature = "encryption")]
+        let is_encrypted = pending.body.encrypted;
+        #[cfg(not(feature = "encryption"))]
+        let is_encrypted = false;
         let is_stored_values = has_no_v2_level_bytes
             && !pending.levels.has_levels()
             && matches!(pending.encoding, PageEncoding::Plain)
             && pending.codec.is_none()
-            && pending.body.crc.is_none();
+            && pending.body.crc.is_none()
+            && !is_encrypted;
         let state = if is_stored_values {
             let layout = PageLayout::values_only(pending.body.size);
             PageState::Ready(ReadyPage::plain(
@@ -1297,6 +1310,8 @@ mod tests {
         let mut delta_byte_array = DeltaByteArrayState::default();
         let (mut dense_staging, mut index_buf, mut alp_unsorted_scratch) =
             (Vec::new(), None, Vec::new());
+        #[cfg(feature = "encryption")]
+        let (mut decrypt_buf, mut aad_buf) = (Vec::new(), Vec::new());
         let mut buffers = ReaderBuffers {
             codecs: &mut codecs,
             scratch: &mut scratch,
@@ -1307,6 +1322,12 @@ mod tests {
                 index_buf: &mut index_buf,
                 alp_unsorted_scratch: &mut alp_unsorted_scratch,
             },
+            #[cfg(feature = "encryption")]
+            decryptor: None,
+            #[cfg(feature = "encryption")]
+            decrypt_buf: &mut decrypt_buf,
+            #[cfg(feature = "encryption")]
+            aad_buf: &mut aad_buf,
         };
         let plan = v2_plain_byte_array_plan();
         let (mut validity, mut ancestor_bitmap) = ([0_u8; 1], [0_u8; 1]);
@@ -1389,6 +1410,10 @@ mod tests {
                 offset: 0,
                 size,
                 crc: None,
+                #[cfg(feature = "encryption")]
+                page_ordinal: 0,
+                #[cfg(feature = "encryption")]
+                encrypted: false,
             },
             uncompressed_size: size,
             codec: None,
@@ -1436,6 +1461,8 @@ mod tests {
         let mut delta_byte_array = DeltaByteArrayState::default();
         let (mut dense_staging, mut index_buf, mut alp_unsorted_scratch) =
             (Vec::new(), None, Vec::new());
+        #[cfg(feature = "encryption")]
+        let (mut decrypt_buf, mut aad_buf) = (Vec::new(), Vec::new());
         let mut buffers = ReaderBuffers {
             codecs: &mut codecs,
             scratch: &mut scratch,
@@ -1446,6 +1473,12 @@ mod tests {
                 index_buf: &mut index_buf,
                 alp_unsorted_scratch: &mut alp_unsorted_scratch,
             },
+            #[cfg(feature = "encryption")]
+            decryptor: None,
+            #[cfg(feature = "encryption")]
+            decrypt_buf: &mut decrypt_buf,
+            #[cfg(feature = "encryption")]
+            aad_buf: &mut aad_buf,
         };
         let mut validity = [0_u8; 2];
         let (mut values, mut offsets) = ([0_u8; 2], [0_u8; 12]);
@@ -1496,6 +1529,10 @@ mod tests {
                 offset: 0,
                 size: 18,
                 crc: None,
+                #[cfg(feature = "encryption")]
+                page_ordinal: 0,
+                #[cfg(feature = "encryption")]
+                encrypted: false,
             },
             uncompressed_size: 18,
             codec: None,
