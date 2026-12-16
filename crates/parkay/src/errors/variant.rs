@@ -50,6 +50,14 @@ pub enum VariantError {
         /// Maximum permitted scale for this decimal width.
         max_scale: u8,
     },
+    /// A decimal unscaled value exceeded the maximum decimal precision of its Variant
+    /// representation (`10^9 - 1` for `Decimal4`, `10^18 - 1` for `Decimal8`, `10^38 - 1`
+    /// for `Decimal16`).
+    #[error("invalid variant decimal value (exceeds max precision {max_precision} digits)")]
+    InvalidDecimalValue {
+        /// Maximum permitted decimal precision (digits) for this decimal width.
+        max_precision: u8,
+    },
     /// A `TimeNtz` value was outside `[0, 86_400_000_000)` microseconds since midnight.
     #[error("invalid variant TIME value (expected 0..86_400_000_000 microseconds)")]
     InvalidTimeValue,

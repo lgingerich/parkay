@@ -13,6 +13,16 @@ pub const DECIMAL4_MAX_SCALE: u8 = 9;
 pub const DECIMAL8_MAX_SCALE: u8 = 18;
 /// Maximum scale for `Decimal16` (38 decimal digits).
 pub const DECIMAL16_MAX_SCALE: u8 = 38;
+/// Maximum absolute unscaled value for `Decimal4` (`10^9 - 1`, 9 decimal digits).
+pub(super) const DECIMAL4_MAX_UNSCALED: u32 = 999_999_999;
+/// Maximum absolute unscaled value for `Decimal8` (`10^18 - 1`, 18 decimal digits).
+pub(super) const DECIMAL8_MAX_UNSCALED: u64 = 999_999_999_999_999_999;
+/// Maximum absolute unscaled value for `Decimal16` (`10^38 - 1`, 38 decimal digits).
+pub(super) const DECIMAL16_MAX_UNSCALED: u128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+
+const _: () = assert!(DECIMAL4_MAX_UNSCALED == 10_u32.pow(DECIMAL4_MAX_SCALE as u32) - 1);
+const _: () = assert!(DECIMAL8_MAX_UNSCALED == 10_u64.pow(DECIMAL8_MAX_SCALE as u32) - 1);
+const _: () = assert!(DECIMAL16_MAX_UNSCALED == 10_u128.pow(DECIMAL16_MAX_SCALE as u32) - 1);
 /// Exclusive upper bound for Variant `TIME` (microseconds in a 24-hour day).
 pub(super) const TIME_NTZ_MAX_MICROS: i64 = 86_400_000_000;
 
@@ -134,11 +144,7 @@ impl<'a> Variant<'a> {
     ///
     /// Returns [`VariantError`] if any nested element is invalid or exceeds `max_depth`.
     pub fn validate_bounded(&self, max_depth: u16) -> Result<(), VariantError> {
-        let (decoded, consumed) = decode_value(self.metadata, self.value_bytes)?;
-        if consumed != self.value_bytes.len() {
-            return Err(VariantError::TrailingBytes);
-        }
-        validate_decoded(decoded, 0, max_depth.min(VARIANT_DEPTH_MAX))
+        validate_and_decode(self.metadata, self.value_bytes, max_depth).map(|_| ())
     }
 
     /// Compares two Variants for semantic equality independent of metadata dictionary
@@ -149,8 +155,11 @@ impl<'a> Variant<'a> {
     /// Returns [`VariantError`] if either Variant contains malformed nested values or
     /// exceeds [`VARIANT_DEPTH_MAX`].
     pub fn semantic_eq(&self, other: &Variant<'_>) -> Result<bool, VariantError> {
-        let (a, _) = decode_value(self.metadata, self.value_bytes)?;
-        let (b, _) = decode_value(other.metadata, other.value_bytes)?;
+        // Validate both trees in O(bytes) before recursing so aliased/overlapping object
+        // offsets cannot trigger exponential traversal and unsorted/duplicate keys are
+        // rejected instead of misclassified as equal/unequal.
+        let a = validate_and_decode(self.metadata, self.value_bytes, VARIANT_DEPTH_MAX)?;
+        let b = validate_and_decode(other.metadata, other.value_bytes, VARIANT_DEPTH_MAX)?;
         semantic_eq_decoded(a, b, 0)
     }
 }
@@ -474,34 +483,22 @@ fn decode_primitive(type_id: u8, bytes: &[u8]) -> Result<(VariantValue<'_>, usiz
             9,
         )),
         PRIM_DECIMAL4 => {
-            let scale = read_decimal_scale(bytes, DECIMAL4_MAX_SCALE)?;
-            Ok((
-                VariantValue::Decimal4 {
-                    value: i32::from_le_bytes(read_array(bytes, 2)?),
-                    scale,
-                },
-                6,
-            ))
+            let scale = read_array::<1>(bytes, 1)?[0];
+            let value = i32::from_le_bytes(read_array(bytes, 2)?);
+            validate_decimal4(value, scale)?;
+            Ok((VariantValue::Decimal4 { value, scale }, 6))
         }
         PRIM_DECIMAL8 => {
-            let scale = read_decimal_scale(bytes, DECIMAL8_MAX_SCALE)?;
-            Ok((
-                VariantValue::Decimal8 {
-                    value: i64::from_le_bytes(read_array(bytes, 2)?),
-                    scale,
-                },
-                10,
-            ))
+            let scale = read_array::<1>(bytes, 1)?[0];
+            let value = i64::from_le_bytes(read_array(bytes, 2)?);
+            validate_decimal8(value, scale)?;
+            Ok((VariantValue::Decimal8 { value, scale }, 10))
         }
         PRIM_DECIMAL16 => {
-            let scale = read_decimal_scale(bytes, DECIMAL16_MAX_SCALE)?;
-            Ok((
-                VariantValue::Decimal16 {
-                    value: i128::from_le_bytes(read_array(bytes, 2)?),
-                    scale,
-                },
-                18,
-            ))
+            let scale = read_array::<1>(bytes, 1)?[0];
+            let value = i128::from_le_bytes(read_array(bytes, 2)?);
+            validate_decimal16(value, scale)?;
+            Ok((VariantValue::Decimal16 { value, scale }, 18))
         }
         PRIM_DATE => Ok((
             VariantValue::Date(i32::from_le_bytes(read_array(bytes, 1)?)),
@@ -550,12 +547,49 @@ fn decode_primitive(type_id: u8, bytes: &[u8]) -> Result<(VariantValue<'_>, usiz
     }
 }
 
-fn read_decimal_scale(bytes: &[u8], max_scale: u8) -> Result<u8, VariantError> {
-    let scale = read_array::<1>(bytes, 1)?[0];
-    if scale > max_scale {
-        return Err(VariantError::InvalidDecimalScale { scale, max_scale });
+pub(super) fn validate_decimal4(value: i32, scale: u8) -> Result<(), VariantError> {
+    if scale > DECIMAL4_MAX_SCALE {
+        return Err(VariantError::InvalidDecimalScale {
+            scale,
+            max_scale: DECIMAL4_MAX_SCALE,
+        });
     }
-    Ok(scale)
+    if value.unsigned_abs() > DECIMAL4_MAX_UNSCALED {
+        return Err(VariantError::InvalidDecimalValue {
+            max_precision: DECIMAL4_MAX_SCALE,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn validate_decimal8(value: i64, scale: u8) -> Result<(), VariantError> {
+    if scale > DECIMAL8_MAX_SCALE {
+        return Err(VariantError::InvalidDecimalScale {
+            scale,
+            max_scale: DECIMAL8_MAX_SCALE,
+        });
+    }
+    if value.unsigned_abs() > DECIMAL8_MAX_UNSCALED {
+        return Err(VariantError::InvalidDecimalValue {
+            max_precision: DECIMAL8_MAX_SCALE,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn validate_decimal16(value: i128, scale: u8) -> Result<(), VariantError> {
+    if scale > DECIMAL16_MAX_SCALE {
+        return Err(VariantError::InvalidDecimalScale {
+            scale,
+            max_scale: DECIMAL16_MAX_SCALE,
+        });
+    }
+    if value.unsigned_abs() > DECIMAL16_MAX_UNSCALED {
+        return Err(VariantError::InvalidDecimalValue {
+            max_precision: DECIMAL16_MAX_SCALE,
+        });
+    }
+    Ok(())
 }
 
 fn decode_object<'a>(
@@ -601,10 +635,17 @@ fn decode_object<'a>(
     if total_values_len > values_len {
         return Err(VariantError::InvalidOffsets);
     }
-    for i in 0..len as usize {
-        let off = read_uint(bytes, offsets_start + i * w, field_offset_size)? as usize;
-        if off >= total_values_len {
+    // An empty object has no field values, so its sole offset entry must be zero.
+    if len == 0 {
+        if total_values_len != 0 {
             return Err(VariantError::InvalidOffsets);
+        }
+    } else {
+        for i in 0..len as usize {
+            let off = read_uint(bytes, offsets_start + i * w, field_offset_size)? as usize;
+            if off >= total_values_len {
+                return Err(VariantError::InvalidOffsets);
+            }
         }
     }
 
@@ -690,6 +731,19 @@ fn validate_offset_table(
         prev = cur;
     }
     Ok(prev)
+}
+
+fn validate_and_decode<'a>(
+    metadata: VariantMetadata<'a>,
+    value_bytes: &'a [u8],
+    max_depth: u16,
+) -> Result<VariantValue<'a>, VariantError> {
+    let (decoded, consumed) = decode_value(metadata, value_bytes)?;
+    if consumed != value_bytes.len() {
+        return Err(VariantError::TrailingBytes);
+    }
+    validate_decoded(decoded, 0, max_depth.min(VARIANT_DEPTH_MAX))?;
+    Ok(decoded)
 }
 
 fn validate_decoded(

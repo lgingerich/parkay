@@ -6,12 +6,12 @@
 
 use super::metadata::VARIANT_VERSION;
 use super::value::{
-    BASIC_ARRAY, BASIC_OBJECT, BASIC_PRIMITIVE, BASIC_SHORT_STRING, DECIMAL4_MAX_SCALE,
-    DECIMAL8_MAX_SCALE, DECIMAL16_MAX_SCALE, PRIM_BINARY, PRIM_BOOLEAN_FALSE, PRIM_BOOLEAN_TRUE,
-    PRIM_DATE, PRIM_DECIMAL4, PRIM_DECIMAL8, PRIM_DECIMAL16, PRIM_DOUBLE, PRIM_FLOAT, PRIM_INT8,
-    PRIM_INT16, PRIM_INT32, PRIM_INT64, PRIM_NULL, PRIM_STRING, PRIM_TIME_NTZ, PRIM_TIMESTAMP,
-    PRIM_TIMESTAMP_NANOS, PRIM_TIMESTAMP_NTZ, PRIM_TIMESTAMP_NTZ_NANOS, PRIM_UUID,
-    TIME_NTZ_MAX_MICROS, VARIANT_DEPTH_MAX, Variant, VariantValue, decode_value,
+    BASIC_ARRAY, BASIC_OBJECT, BASIC_PRIMITIVE, BASIC_SHORT_STRING, PRIM_BINARY,
+    PRIM_BOOLEAN_FALSE, PRIM_BOOLEAN_TRUE, PRIM_DATE, PRIM_DECIMAL4, PRIM_DECIMAL8, PRIM_DECIMAL16,
+    PRIM_DOUBLE, PRIM_FLOAT, PRIM_INT8, PRIM_INT16, PRIM_INT32, PRIM_INT64, PRIM_NULL, PRIM_STRING,
+    PRIM_TIME_NTZ, PRIM_TIMESTAMP, PRIM_TIMESTAMP_NANOS, PRIM_TIMESTAMP_NTZ,
+    PRIM_TIMESTAMP_NTZ_NANOS, PRIM_UUID, TIME_NTZ_MAX_MICROS, VARIANT_DEPTH_MAX, Variant,
+    VariantValue, decode_value, validate_decimal4, validate_decimal8, validate_decimal16,
 };
 use crate::errors::VariantError;
 
@@ -177,7 +177,7 @@ impl VariantBuilder {
     /// # Errors
     ///
     /// Returns [`VariantError`] if `variant` exceeds [`VARIANT_DEPTH_MAX`], contains
-    /// duplicate keys in any object, or has an out-of-range decimal scale or time value.
+    /// duplicate keys in any object, or has an out-of-range decimal scale/value or time value.
     pub fn encode(
         &mut self,
         variant: &OwnedVariant,
@@ -291,27 +291,18 @@ fn encode_value(
         OwnedVariant::Int64(v) => push_prim(PRIM_INT64, &v.to_le_bytes(), out),
         OwnedVariant::Float(v) => push_prim(PRIM_FLOAT, &v.to_le_bytes(), out),
         OwnedVariant::Double(v) => push_prim(PRIM_DOUBLE, &v.to_le_bytes(), out),
-        OwnedVariant::Decimal4 { value, scale } => encode_decimal(
-            PRIM_DECIMAL4,
-            *scale,
-            DECIMAL4_MAX_SCALE,
-            &value.to_le_bytes(),
-            out,
-        )?,
-        OwnedVariant::Decimal8 { value, scale } => encode_decimal(
-            PRIM_DECIMAL8,
-            *scale,
-            DECIMAL8_MAX_SCALE,
-            &value.to_le_bytes(),
-            out,
-        )?,
-        OwnedVariant::Decimal16 { value, scale } => encode_decimal(
-            PRIM_DECIMAL16,
-            *scale,
-            DECIMAL16_MAX_SCALE,
-            &value.to_le_bytes(),
-            out,
-        )?,
+        OwnedVariant::Decimal4 { value, scale } => {
+            validate_decimal4(*value, *scale)?;
+            push_decimal(PRIM_DECIMAL4, *scale, &value.to_le_bytes(), out);
+        }
+        OwnedVariant::Decimal8 { value, scale } => {
+            validate_decimal8(*value, *scale)?;
+            push_decimal(PRIM_DECIMAL8, *scale, &value.to_le_bytes(), out);
+        }
+        OwnedVariant::Decimal16 { value, scale } => {
+            validate_decimal16(*value, *scale)?;
+            push_decimal(PRIM_DECIMAL16, *scale, &value.to_le_bytes(), out);
+        }
         OwnedVariant::Date(v) => push_prim(PRIM_DATE, &v.to_le_bytes(), out),
         OwnedVariant::Timestamp(v) => push_prim(PRIM_TIMESTAMP, &v.to_le_bytes(), out),
         OwnedVariant::TimestampNtz(v) => push_prim(PRIM_TIMESTAMP_NTZ, &v.to_le_bytes(), out),
@@ -349,20 +340,10 @@ fn encode_value(
     Ok(())
 }
 
-fn encode_decimal(
-    prim_id: u8,
-    scale: u8,
-    max_scale: u8,
-    le_bytes: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<(), VariantError> {
-    if scale > max_scale {
-        return Err(VariantError::InvalidDecimalScale { scale, max_scale });
-    }
+fn push_decimal(prim_id: u8, scale: u8, le_bytes: &[u8], out: &mut Vec<u8>) {
     out.push((prim_id << 2) | BASIC_PRIMITIVE);
     out.push(scale);
     out.extend_from_slice(le_bytes);
-    Ok(())
 }
 
 fn encode_object(
