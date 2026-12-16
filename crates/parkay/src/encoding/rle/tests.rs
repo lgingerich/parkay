@@ -195,7 +195,9 @@ fn bit_first_repeated_run_reads_past_empty_runs_and_stops_at_a_zero_header() {
         count: 100,
     }]);
     assert_eq!(
-        BitRleDecoder::new().peek_repeated_run(&repeated),
+        BitRleDecoder::new()
+            .peek_repeated_run(&repeated)
+            .map(|r| r.map(|run| (run.value(), run.remaining()))),
         Ok(Some((true, 100)))
     );
     let (with_empty, _) = serialize_runs(&[
@@ -206,7 +208,9 @@ fn bit_first_repeated_run_reads_past_empty_runs_and_stops_at_a_zero_header() {
         },
     ]);
     assert_eq!(
-        BitRleDecoder::new().peek_repeated_run(&with_empty),
+        BitRleDecoder::new()
+            .peek_repeated_run(&with_empty)
+            .map(|r| r.map(|run| (run.value(), run.remaining()))),
         Ok(Some((false, 20)))
     );
     // A zero header is the end of the values, as other readers take it: the runs after
@@ -222,12 +226,16 @@ fn bit_first_repeated_run_reads_past_empty_runs_and_stops_at_a_zero_header() {
         },
     ]);
     assert_eq!(
-        BitRleDecoder::new().peek_repeated_run(&with_zero),
+        BitRleDecoder::new()
+            .peek_repeated_run(&with_zero)
+            .map(|r| r.map(|run| (run.value(), run.remaining()))),
         Err(RleError::UnexpectedEof)
     );
     let (bit_packed, _) = serialize_runs(&[TestRun::BitPacked { bytes: vec![0xA5] }]);
     assert_eq!(
-        BitRleDecoder::new().peek_repeated_run(&bit_packed),
+        BitRleDecoder::new()
+            .peek_repeated_run(&bit_packed)
+            .map(|r| r.map(|run| (run.value(), run.remaining()))),
         Ok(None)
     );
 }
@@ -278,7 +286,11 @@ fn size_read_ends_at_the_current_run() {
 
 #[test]
 fn malformed_streams_return_errors() {
-    let first_run = |input: &[u8]| BitRleDecoder::new().peek_repeated_run(input);
+    let first_run = |input: &[u8]| {
+        BitRleDecoder::new()
+            .peek_repeated_run(input)
+            .map(|r| r.map(|run| (run.value(), run.remaining())))
+    };
     // Empty input.
     assert_eq!(first_run(&[]), Err(RleError::UnexpectedEof));
     // Truncated varint.
@@ -295,7 +307,9 @@ fn malformed_streams_return_errors() {
     // RLE run missing its value byte, in every front end.
     assert_eq!(first_run(&[4]), Err(RleError::UnexpectedEof));
     assert_eq!(
-        ByteRleDecoder::new(3).peek_repeated_run(&[4]),
+        ByteRleDecoder::new(3)
+            .peek_repeated_run(&[4])
+            .map(|r| r.map(|run| (run.value(), run.remaining()))),
         Err(RleError::UnexpectedEof)
     );
     assert_eq!(

@@ -17,7 +17,8 @@ use self::source::{
 use super::layout::{PageValues, SlotValidity};
 use super::output::AncestorOutput;
 use crate::encoding::rle::{
-    BitPackedMsb, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, bit_width_for_max,
+    BitPackedMsb, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, RepeatedRun,
+    bit_width_for_max,
 };
 use crate::errors::{PageReadError, RleError};
 use crate::page::LevelsEncoding;
@@ -156,18 +157,20 @@ impl RepetitionLevels {
         while entries < entry_budget {
             let entries_left = entry_budget - entries;
             if !self.is_in_bit_packed_run()
-                && let Some((rep, run_remaining)) =
+                && let Some(run) =
                     LevelSource::peek_repeated_run(self, levels, repetition_level_max)?
             {
+                let rep = run.value();
+                let run_remaining = run.remaining();
                 if rep > 0 {
                     let take = run_remaining.min(entries_left);
-                    LevelSource::consume_repeated(self, take);
+                    run.consume(take);
                     entries += take;
                 } else {
                     let room = row_start_budget - row_starts;
                     let take = run_remaining.min(room).min(entries_left);
                     if take > 0 {
-                        LevelSource::consume_repeated(self, take);
+                        run.consume(take);
                         entries += take;
                         row_starts += take;
                     }
@@ -265,23 +268,12 @@ impl LevelSource for RepetitionLevels {
         &mut self,
         input: &[u8],
         level_max: u8,
-    ) -> Result<Option<(u8, u32)>, RleError> {
+    ) -> Result<Option<RepeatedRun<'_, u8>>, RleError> {
         match self {
             Self::None => Err(RleError::UnexpectedEof),
             Self::OneBit(decoder) => LevelSource::peek_repeated_run(decoder, input, level_max),
             Self::MultiBit(decoder) => LevelSource::peek_repeated_run(decoder, input, level_max),
             Self::BitPackedMsb(_) => Ok(None),
-        }
-    }
-
-    #[inline]
-    fn consume_repeated(&mut self, count: u32) {
-        match self {
-            Self::OneBit(decoder) => decoder.consume_repeated(count),
-            Self::MultiBit(decoder) => decoder.consume_repeated(count),
-            Self::None | Self::BitPackedMsb(_) => {
-                debug_assert!(false, "consume_repeated on non-hybrid repetition levels");
-            }
         }
     }
 }
@@ -345,30 +337,18 @@ impl LevelSource for PageLevels {
         &mut self,
         input: &[u8],
         level_max: u8,
-    ) -> Result<Option<(u8, u32)>, RleError> {
+    ) -> Result<Option<RepeatedRun<'_, u8>>, RleError> {
         match self {
-            Self::AllValid => Ok(Some((level_max, u32::MAX))),
+            Self::AllValid => Ok(Some(RepeatedRun::constant(level_max))),
             Self::AllNull { level } => {
                 debug_assert!(*level <= level_max);
-                Ok(Some((*level, u32::MAX)))
+                Ok(Some(RepeatedRun::constant(*level)))
             }
             Self::Flat(decoder) => LevelSource::peek_repeated_run(decoder, input, level_max),
             Self::Nested { decoder, .. } => {
                 LevelSource::peek_repeated_run(decoder, input, level_max)
             }
             Self::BitPackedMsb { .. } => Ok(None),
-        }
-    }
-
-    #[inline]
-    fn consume_repeated(&mut self, count: u32) {
-        match self {
-            Self::AllValid | Self::AllNull { .. } => {}
-            Self::Flat(decoder) => decoder.consume_repeated(count),
-            Self::Nested { decoder, .. } => decoder.consume_repeated(count),
-            Self::BitPackedMsb { .. } => {
-                debug_assert!(false, "consume_repeated on bit-packed definition levels");
-            }
         }
     }
 }
@@ -659,11 +639,17 @@ impl PageLevels {
 /// Classifies the RLE/bit-packed hybrid levels of a flat page by their first run.
 fn classify_flat(levels: &[u8], entry_count: u32) -> Result<PageLevels, RleError> {
     let mut decoder = BitRleDecoder::new();
-    Ok(match decoder.peek_repeated_run(levels)? {
-        Some((true, count)) if count >= entry_count => PageLevels::AllValid,
-        Some((false, count)) if count >= entry_count => PageLevels::AllNull { level: 0 },
-        Some(_) | None => PageLevels::Flat(decoder),
-    })
+    let classified = match decoder.peek_repeated_run(levels)? {
+        Some(run) if run.remaining() >= entry_count => {
+            if run.value() {
+                Some(PageLevels::AllValid)
+            } else {
+                Some(PageLevels::AllNull { level: 0 })
+            }
+        }
+        Some(_) | None => None,
+    };
+    Ok(classified.unwrap_or(PageLevels::Flat(decoder)))
 }
 
 /// Classifies the deprecated 1-bit `BIT_PACKED` levels of a flat page by counting its valid
@@ -693,7 +679,9 @@ fn classify_bit_packed_flat(levels: &[u8], entry_count: u32) -> Result<PageLevel
 /// `max_level` (`>= 2`), by their first run.
 fn classify_nested(levels: &[u8], entry_count: u32, max_level: u8) -> Result<PageLevels, RleError> {
     let mut decoder = ByteRleDecoder::new(bit_width_for_max(max_level));
-    if let Some((level, count)) = decoder.peek_repeated_run(levels)? {
+    if let Some(run) = decoder.peek_repeated_run(levels)? {
+        let level = run.value();
+        let count = run.remaining();
         check_level(level, max_level)?;
         if count >= entry_count {
             if level == max_level {

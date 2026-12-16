@@ -15,6 +15,8 @@
 //! jump across whole vectors in O(1) via the offset table and seek within a vector in
 //! O(1) without unpacking.
 
+use std::num::{NonZeroU8, NonZeroU16};
+
 use crate::encoding::ScalarCompareOp;
 use crate::errors::AlpError;
 use crate::primitives::{
@@ -132,15 +134,14 @@ pub(crate) struct AlpDecoder {
     /// Expected byte offset (relative to `stream[ALP_HEADER_SIZE..]`) of the next vector
     /// to parse.
     expected_vector_offset: u32,
-    /// Parsed metadata and stream offsets for the currently loaded vector.
-    active: ActiveVector,
-    /// `log2(vector_size)` from the header (`3..=15`, or `0` for an empty section).
-    log_vector_size: u8,
+    /// Parsed metadata and stream offsets for the currently loaded vector, or `None` when
+    /// no vector is loaded yet (or the previous vector was completely consumed).
+    active: Option<ActiveVector>,
+    /// `log2(vector_size)` from the header (`3..=15`), or `None` only for a 0-byte
+    /// all-null section with no 7-byte header.
+    log_vector_size: Option<NonZeroU8>,
     /// Physical float type of the section.
     value_type: AlpValueType,
-    /// Whether the section carried the 7-byte ALP header (false only for 0-byte all-null
-    /// sections).
-    has_header: bool,
 }
 
 /// Maximum rows per sub-block evaluated into a 32-byte (`256`-bit) stack match mask.
@@ -171,87 +172,50 @@ struct ActiveVector {
     exceptions_val_start: u32,
     /// Current vector's frame of reference as unsigned bits (zero-extended for `FLOAT`).
     frame_of_reference: u64,
-    /// Elements remaining in the currently loaded vector (`0` means no vector is loaded).
-    vector_left: u16,
+    /// Elements remaining in the currently loaded vector (always non-zero while loaded;
+    /// provides the niche for `Option<ActiveVector>`).
+    vector_left: NonZeroU16,
     /// Exception count of the currently loaded vector.
     num_exceptions: u16,
-    /// Next exception index to inspect in the sorted exception list (wire or cached).
-    exception_cursor: ExceptionCursor,
+    /// Ordering, scratch-cache, and cursor state for this vector's exception positions.
+    exceptions: ExceptionState,
     /// Current vector's decimal exponent.
     exponent: u8,
     /// Current vector's decimal factor (`<= exponent`).
     factor: u8,
     /// Current vector's delta bit width (`0..=32` or `0..=64`).
     bit_width: u8,
-    /// Ordering and scratch-cache state of the currently loaded vector's exception
-    /// positions.
-    exception_order: ExceptionOrder,
 }
 
-impl ActiveVector {
-    const EMPTY: Self = Self {
-        packed_start: 0,
-        exceptions_pos_start: 0,
-        exceptions_val_start: 0,
-        frame_of_reference: 0,
-        vector_left: 0,
-        num_exceptions: 0,
-        exception_cursor: ExceptionCursor::START,
-        exponent: 0,
-        factor: 0,
-        bit_width: 0,
-        exception_order: ExceptionOrder::Sorted,
-    };
-}
-
-/// Next exception index to inspect in a sorted exception list (wire or cached), or
-/// [`Self::NEEDS_SEARCH`] after an intra-vector skip when the next position must be
-/// re-located via binary search.
+/// Ordering, scratch-cache, and cursor state for the active ALP vector's exception
+/// positions. Flattened into one 4-byte enum so [`Option<ActiveVector>`] stays 32 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ExceptionCursor(u16);
-
-impl ExceptionCursor {
-    const START: Self = Self(0);
-    const NEEDS_SEARCH: Self = Self(u16::MAX);
-
-    #[inline]
-    const fn invalidate(&mut self) {
-        *self = Self::NEEDS_SEARCH;
-    }
-
-    #[inline]
-    fn resolve_start(self, search: impl FnOnce() -> usize) -> usize {
-        if self == Self::NEEDS_SEARCH {
-            search()
-        } else {
-            usize::from(self.0)
-        }
-    }
-
-    #[inline]
-    fn advance(&mut self, start: usize, advanced: usize) {
-        // At most the vector's exception count, a `u16` below `u16::MAX` (at most
-        // `2^ALP_LOG_VECTOR_SIZE_MAX`): never collides with `NEEDS_SEARCH`.
-        let Ok(next) = u16::try_from(start + advanced) else {
-            unreachable!("an exception index exceeds the vector's u16 exception count")
-        };
-        debug_assert_ne!(next, Self::NEEDS_SEARCH.0);
-        *self = Self(next);
-    }
-}
-
-/// Ordering and scratch-cache state for the active ALP vector's exception positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExceptionOrder {
-    /// Wire positions are non-decreasing; partial reads stream directly from the wire.
-    Sorted,
+enum ExceptionState {
+    /// Wire positions are non-decreasing; next index to inspect is known.
+    SortedAt(u16),
+    /// Wire positions are non-decreasing; must binary-search after an intra-vector skip.
+    SortedNeedsSearch,
     /// Wire positions are unsorted and have not yet been sorted into `unsorted_scratch`.
     UnsortedPending,
-    /// Wire positions are unsorted and `(pos << 16) | idx` is sorted in `unsorted_scratch`.
-    UnsortedCached,
+    /// Wire positions are unsorted and sorted in `unsorted_scratch`; next index is known.
+    UnsortedCachedAt(u16),
+    /// Wire positions are unsorted and sorted in `unsorted_scratch`; must binary-search.
+    UnsortedCachedNeedsSearch,
 }
 
-const _: () = assert!(size_of::<ExceptionCursor>() == 2);
+impl ExceptionState {
+    #[inline]
+    const fn invalidate_cursor(&mut self) {
+        match self {
+            Self::SortedAt(_) => *self = Self::SortedNeedsSearch,
+            Self::UnsortedCachedAt(_) => *self = Self::UnsortedCachedNeedsSearch,
+            Self::SortedNeedsSearch | Self::UnsortedPending | Self::UnsortedCachedNeedsSearch => {}
+        }
+    }
+}
+
+const _: () = assert!(size_of::<ExceptionState>() == 4);
+const _: () = assert!(size_of::<Option<ActiveVector>>() == 32);
 const _: () = assert!(size_of::<AlpDecoder>() <= 56);
 
 impl AlpDecoder {
@@ -263,10 +227,28 @@ impl AlpDecoder {
             elements_read: 0,
             vector_count: 0,
             expected_vector_offset: 0,
-            active: ActiveVector::EMPTY,
-            log_vector_size: 0,
+            active: None,
+            log_vector_size: None,
             value_type,
-            has_header: false,
+        }
+    }
+
+    #[inline]
+    const fn log_vector_size(&self) -> u8 {
+        match self.log_vector_size {
+            Some(log) => log.get(),
+            None => 0,
+        }
+    }
+
+    #[inline]
+    fn consume_active(&mut self, count: u16) {
+        self.elements_read += u32::from(count);
+        if let Some(active) = &mut self.active {
+            match NonZeroU16::new(active.vector_left.get() - count) {
+                Some(rem) => active.vector_left = rem,
+                None => self.active = None,
+            }
         }
     }
 
@@ -338,10 +320,9 @@ impl AlpDecoder {
             elements_read: 0,
             vector_count,
             expected_vector_offset,
-            active: ActiveVector::EMPTY,
-            log_vector_size,
+            active: None,
+            log_vector_size: NonZeroU8::new(log_vector_size),
             value_type,
-            has_header: true,
         })
     }
 
@@ -364,7 +345,7 @@ impl AlpDecoder {
     /// if a skip jumped straight to the end).
     #[must_use]
     pub(crate) const fn size_read(&self) -> u64 {
-        if self.has_header {
+        if self.log_vector_size.is_some() {
             ALP_HEADER_SIZE as u64 + self.expected_vector_offset as u64
         } else {
             0
@@ -467,8 +448,10 @@ impl AlpDecoder {
             let left = count - done;
             // If no vector is loaded yet, jump straight past whole unselected vectors via
             // the offset table without parsing their headers.
-            if self.active.vector_left == 0 {
-                let vector_size = 1_u32 << self.log_vector_size;
+            let active = if let Some(active) = self.active {
+                active
+            } else {
+                let vector_size = 1_u32 << self.log_vector_size();
                 let in_vector = self.elements_read & (vector_size - 1);
                 let to_vector_end = (vector_size - in_vector).min(left);
                 if !any_bit_set(sel_bytes, sel_base + done, to_vector_end) {
@@ -476,17 +459,17 @@ impl AlpDecoder {
                     done += to_vector_end;
                     continue;
                 }
-                self.load_current_vector(stream)?;
-            }
+                self.load_current_vector(stream)?
+            };
 
-            let take = left.min(u32::from(self.active.vector_left));
+            let vector_left = active.vector_left.get();
+            let take = left.min(u32::from(vector_left));
             if !any_bit_set(sel_bytes, sel_base + done, take) {
                 self.skip(stream, take)?;
                 done += take;
                 continue;
             }
 
-            let active = self.active;
             let rule = resolve_delta_rule::<T, W>(active, op);
 
             // Vector-level O(1) pruning when no exceptions exist in this vector.
@@ -576,13 +559,16 @@ impl AlpDecoder {
             );
         };
 
-        let packed_start = self.active.packed_start as usize;
-        let pos_start = self.active.exceptions_pos_start as usize;
+        let Some(active) = self.active.as_mut() else {
+            return Err(AlpError::UnexpectedEof);
+        };
+        let packed_start = active.packed_start as usize;
+        let pos_start = active.exceptions_pos_start as usize;
         if pos_start > stream.len() || packed_start > pos_start {
             return Err(AlpError::UnexpectedEof);
         }
         let packed = &stream[packed_start..pos_start];
-        let bit_width = self.active.bit_width;
+        let bit_width = active.bit_width;
 
         match delta_rule {
             VectorDeltaRule::AllFalse => {}
@@ -618,9 +604,9 @@ impl AlpDecoder {
             }
         }
 
-        if self.active.num_exceptions > 0 {
-            let val_start = self.active.exceptions_val_start as usize;
-            let val_end = val_start + usize::from(self.active.num_exceptions) * W;
+        if active.num_exceptions > 0 {
+            let val_start = active.exceptions_val_start as usize;
+            let val_end = val_start + usize::from(active.num_exceptions) * W;
             if val_end > stream.len() || pos_start > val_start {
                 return Err(AlpError::UnexpectedEof);
             }
@@ -629,7 +615,7 @@ impl AlpDecoder {
                 &stream[val_start..val_end],
                 in_vector,
                 count_usize,
-                &mut self.active,
+                active,
                 unsorted_scratch,
                 |rel, raw_bytes| {
                     let matched = op.eval(T::from_le_bytes(raw_bytes));
@@ -643,8 +629,7 @@ impl AlpDecoder {
             );
         }
 
-        self.elements_read += u32::from(sub_count);
-        self.active.vector_left -= sub_count;
+        self.consume_active(sub_count);
         Ok(match_mask)
     }
 
@@ -728,14 +713,13 @@ impl AlpDecoder {
         let mut written_values = 0_u32;
         // Bounded: every iteration decodes at least 1 value and advances `written_values`.
         while written_values < count {
-            if self.active.vector_left == 0 {
-                self.load_current_vector(stream)?;
-            }
+            let vector_left = match self.active {
+                Some(active) => active.vector_left.get(),
+                None => self.load_current_vector(stream)?.vector_left.get(),
+            };
             // At most `vector_left`, so a count past `u16::MAX` takes all of it.
             let take = u16::try_from(count - written_values)
-                .map_or(self.active.vector_left, |left| {
-                    left.min(self.active.vector_left)
-                });
+                .map_or(vector_left, |left| left.min(vector_left));
             let in_vector = self.current_in_vector();
             let dst_start = written_values as usize;
             let out = &mut dst_chunks[dst_start..dst_start + usize::from(take)];
@@ -748,8 +732,7 @@ impl AlpDecoder {
                 unsorted_scratch,
             )?;
 
-            self.elements_read += u32::from(take);
-            self.active.vector_left -= take;
+            self.consume_active(take);
             written_values += u32::from(take);
         }
         Ok(())
@@ -775,12 +758,12 @@ impl AlpDecoder {
                 read: u64::from(self.elements_read) + u64::from(count),
             });
         }
-        if let Ok(count_in_vector) = u16::try_from(count)
-            && count_in_vector <= self.active.vector_left
+        if let Some(active) = &mut self.active
+            && let Ok(count_in_vector) = u16::try_from(count)
+            && count_in_vector <= active.vector_left.get()
         {
-            self.elements_read += count;
-            self.active.vector_left -= count_in_vector;
-            self.active.exception_cursor.invalidate();
+            active.exceptions.invalidate_cursor();
+            self.consume_active(count_in_vector);
             return Ok(());
         }
 
@@ -793,14 +776,15 @@ impl AlpDecoder {
                 return Err(AlpError::StreamTooLarge);
             };
             self.elements_read = target;
-            self.active.vector_left = 0;
+            self.active = None;
             self.expected_vector_offset = body_len;
             return Ok(());
         }
 
+        let log_vs = self.log_vector_size();
         let next_unparsed_vector =
-            (self.elements_read >> self.log_vector_size) + u32::from(self.active.vector_left > 0);
-        let landing_vector = target >> self.log_vector_size;
+            (self.elements_read >> log_vs) + u32::from(self.active.is_some());
+        let landing_vector = target >> log_vs;
         let landing_offset = read_vector_offset(body, landing_vector)?;
         let offsets_size = self.vector_count * 4;
         if landing_offset < offsets_size || landing_offset as usize > body.len() {
@@ -816,7 +800,7 @@ impl AlpDecoder {
             });
         }
         self.elements_read = target;
-        self.active.vector_left = 0;
+        self.active = None;
         self.expected_vector_offset = landing_offset;
         Ok(())
     }
@@ -826,20 +810,21 @@ impl AlpDecoder {
     fn current_in_vector(&self) -> u16 {
         // The low `log_vector_size` bits, at most `ALP_LOG_VECTOR_SIZE_MAX` (15): all in
         // the low half, so masking that half first loses nothing.
-        let mask = (1_u16 << self.log_vector_size) - 1;
+        let mask = (1_u16 << self.log_vector_size()) - 1;
         ((self.elements_read & 0xFFFF) as u16) & mask
     }
 
     /// Parses and validates the vector containing `self.elements_read`, caching its
     /// offsets and metadata in `self`.
-    fn load_current_vector(&mut self, stream: &[u8]) -> Result<(), AlpError> {
+    fn load_current_vector(&mut self, stream: &[u8]) -> Result<ActiveVector, AlpError> {
         let Some(body) = stream.get(ALP_HEADER_SIZE..) else {
             return Err(AlpError::UnexpectedEof);
         };
         let Ok(body_len) = u32::try_from(body.len()) else {
             return Err(AlpError::StreamTooLarge);
         };
-        let vector_index = self.elements_read >> self.log_vector_size;
+        let log_vs = self.log_vector_size();
+        let vector_index = self.elements_read >> log_vs;
         debug_assert!(vector_index < self.vector_count);
 
         let start = read_vector_offset(body, vector_index)?;
@@ -862,8 +847,8 @@ impl AlpDecoder {
         }
 
         // At most `2^ALP_LOG_VECTOR_SIZE_MAX`, which fits a `u16`.
-        let vector_size = 1_u16 << self.log_vector_size;
-        let vector_start_elem = vector_index << self.log_vector_size;
+        let vector_size = 1_u16 << log_vs;
+        let vector_start_elem = vector_index << log_vs;
         // The elements left past a `u16` fill the whole vector.
         let vector_len = u16::try_from(self.num_elements - vector_start_elem)
             .map_or(vector_size, |left| left.min(vector_size));
@@ -879,31 +864,33 @@ impl AlpDecoder {
 
         let in_vector = self.current_in_vector();
         debug_assert!(in_vector < vector_len);
-        let vector_left = vector_len - in_vector;
+        let Some(vector_left) = NonZeroU16::new(vector_len - in_vector) else {
+            return Err(AlpError::UnexpectedEof);
+        };
 
         self.expected_vector_offset = end;
-        self.active = ActiveVector {
+        let active = ActiveVector {
             packed_start,
             exceptions_pos_start,
             exceptions_val_start,
             frame_of_reference: parsed.frame_of_reference,
             vector_left,
             num_exceptions: parsed.num_exceptions,
-            exception_cursor: if in_vector == 0 {
-                ExceptionCursor::START
+            exceptions: if parsed.exceptions_sorted {
+                if in_vector == 0 {
+                    ExceptionState::SortedAt(0)
+                } else {
+                    ExceptionState::SortedNeedsSearch
+                }
             } else {
-                ExceptionCursor::NEEDS_SEARCH
+                ExceptionState::UnsortedPending
             },
             exponent: parsed.exponent,
             factor: parsed.factor,
             bit_width: parsed.bit_width,
-            exception_order: if parsed.exceptions_sorted {
-                ExceptionOrder::Sorted
-            } else {
-                ExceptionOrder::UnsortedPending
-            },
         };
-        Ok(())
+        self.active = Some(active);
+        Ok(active)
     }
 
     /// Decodes `count` values starting at vector-local index `in_vector` from the active
@@ -918,10 +905,13 @@ impl AlpDecoder {
         tile: &mut [T::Int; TILE_VALUE_COUNT],
         unsorted_scratch: &mut Vec<u32>,
     ) -> Result<(), AlpError> {
-        let packed_start = self.active.packed_start as usize;
-        let pos_start = self.active.exceptions_pos_start as usize;
-        let val_start = self.active.exceptions_val_start as usize;
-        let val_end = val_start + usize::from(self.active.num_exceptions) * W;
+        let Some(active) = self.active.as_mut() else {
+            return Err(AlpError::UnexpectedEof);
+        };
+        let packed_start = active.packed_start as usize;
+        let pos_start = active.exceptions_pos_start as usize;
+        let val_start = active.exceptions_val_start as usize;
+        let val_end = val_start + usize::from(active.num_exceptions) * W;
         // Guard against a caller passing a shorter slice than `new` / `load_current_vector`
         // validated.
         if val_end > stream.len() || packed_start > pos_start || pos_start > val_start {
@@ -932,13 +922,13 @@ impl AlpDecoder {
         let exc_values = &stream[val_start..val_end];
 
         debug_assert_eq!(dst.len(), usize::from(count));
-        decode_range::<T, W>(packed, &self.active, in_vector, dst, tile);
-        if self.active.num_exceptions > 0 {
+        decode_range::<T, W>(packed, active, in_vector, dst, tile);
+        if active.num_exceptions > 0 {
             patch_exceptions::<W>(
                 exc_positions,
                 exc_values,
                 in_vector,
-                &mut self.active,
+                active,
                 unsorted_scratch,
                 dst,
             );
@@ -1760,7 +1750,7 @@ fn visit_exceptions<const W: usize>(
     let (val_chunks, _) = exc_values.as_chunks::<W>();
     debug_assert_eq!(pos_chunks.len(), val_chunks.len());
 
-    if lo == 0 && count == usize::from(vector.vector_left) {
+    if lo == 0 && count == usize::from(vector.vector_left.get()) {
         for (&pos_bytes, &val_bytes) in pos_chunks.iter().zip(val_chunks.iter()) {
             let pos = usize::from(u16::from_le_bytes(pos_bytes));
             if pos < count {
@@ -1771,48 +1761,56 @@ fn visit_exceptions<const W: usize>(
     }
 
     let hi = lo + count;
-    if vector.exception_order == ExceptionOrder::Sorted {
-        let start = vector.exception_cursor.resolve_start(|| {
-            pos_chunks.partition_point(|&bytes| usize::from(u16::from_le_bytes(bytes)) < lo)
-        });
-        let mut advanced = 0_usize;
-        for (&pos_bytes, &val_bytes) in pos_chunks[start..].iter().zip(&val_chunks[start..]) {
-            let pos = usize::from(u16::from_le_bytes(pos_bytes));
-            if pos >= hi {
-                break;
+    match vector.exceptions {
+        ExceptionState::SortedAt(_) | ExceptionState::SortedNeedsSearch => {
+            let start = match vector.exceptions {
+                ExceptionState::SortedAt(idx) => usize::from(idx),
+                _ => {
+                    pos_chunks.partition_point(|&bytes| usize::from(u16::from_le_bytes(bytes)) < lo)
+                }
+            };
+            let mut advanced = 0_usize;
+            for (&pos_bytes, &val_bytes) in pos_chunks[start..].iter().zip(&val_chunks[start..]) {
+                let pos = usize::from(u16::from_le_bytes(pos_bytes));
+                if pos >= hi {
+                    break;
+                }
+                on_exception(pos.wrapping_sub(lo), val_bytes);
+                advanced += 1;
             }
-            on_exception(pos.wrapping_sub(lo), val_bytes);
-            advanced += 1;
+            vector.exceptions =
+                ExceptionState::SortedAt(u16::try_from(start + advanced).unwrap_or(u16::MAX));
+            return;
         }
-        vector.exception_cursor.advance(start, advanced);
-        return;
+        ExceptionState::UnsortedCachedAt(_) | ExceptionState::UnsortedCachedNeedsSearch
+            if unsorted_scratch.len() == pos_chunks.len() => {}
+        ExceptionState::UnsortedPending
+        | ExceptionState::UnsortedCachedAt(_)
+        | ExceptionState::UnsortedCachedNeedsSearch => {
+            // Rare unsorted path: sort `(position << 16) | wire_index` once per vector in
+            // the caller's reusable scratch so partial-vector reads stay O(E log E + V).
+            // Breaking ties by `wire_index` preserves last-write-wins for duplicates.
+            unsorted_scratch.clear();
+            unsorted_scratch.reserve(pos_chunks.len());
+            for (idx, &pos_bytes) in pos_chunks.iter().enumerate() {
+                let pos = u32::from(u16::from_le_bytes(pos_bytes));
+                unsorted_scratch.push((pos << 16) | (idx as u32));
+            }
+            unsorted_scratch.sort_unstable();
+            vector.exceptions = if lo == 0 {
+                ExceptionState::UnsortedCachedAt(0)
+            } else {
+                ExceptionState::UnsortedCachedNeedsSearch
+            };
+        }
     }
 
-    // Rare unsorted path: sort `(position << 16) | wire_index` once per vector in the
-    // caller's reusable scratch so partial-vector reads stay O(E log E + V) instead of
-    // O(V * E / B). Breaking ties by `wire_index` preserves last-write-wins for duplicates.
-    if vector.exception_order == ExceptionOrder::UnsortedPending
-        || unsorted_scratch.len() != pos_chunks.len()
-    {
-        unsorted_scratch.clear();
-        unsorted_scratch.reserve(pos_chunks.len());
-        for (idx, &pos_bytes) in pos_chunks.iter().enumerate() {
-            let pos = u32::from(u16::from_le_bytes(pos_bytes));
-            unsorted_scratch.push((pos << 16) | (idx as u32));
-        }
-        unsorted_scratch.sort_unstable();
-        vector.exception_order = ExceptionOrder::UnsortedCached;
-        vector.exception_cursor = if lo == 0 {
-            ExceptionCursor::START
-        } else {
-            ExceptionCursor::NEEDS_SEARCH
-        };
-    }
-
-    let start = vector.exception_cursor.resolve_start(|| {
+    let start = if let ExceptionState::UnsortedCachedAt(idx) = vector.exceptions {
+        usize::from(idx)
+    } else {
         let lo_key = (lo as u32) << 16;
         unsorted_scratch.partition_point(|&entry| entry < lo_key)
-    });
+    };
     let mut advanced = 0_usize;
     for &entry in &unsorted_scratch[start..] {
         let pos = (entry >> 16) as usize;
@@ -1823,7 +1821,8 @@ fn visit_exceptions<const W: usize>(
         on_exception(pos.wrapping_sub(lo), val_chunks[exc_idx]);
         advanced += 1;
     }
-    vector.exception_cursor.advance(start, advanced);
+    vector.exceptions =
+        ExceptionState::UnsortedCachedAt(u16::try_from(start + advanced).unwrap_or(u16::MAX));
 }
 
 #[cfg(test)]
@@ -2712,12 +2711,22 @@ mod tests {
 
     #[test]
     fn resolve_delta_rule_handles_nan_targets_soundly() {
-        use super::{ActiveVector, ScalarCompareOp, VectorDeltaRule, resolve_delta_rule};
+        use std::num::NonZeroU16;
+
+        use super::{
+            ActiveVector, ExceptionState, ScalarCompareOp, VectorDeltaRule, resolve_delta_rule,
+        };
         let active = ActiveVector {
+            packed_start: 0,
+            exceptions_pos_start: 0,
+            exceptions_val_start: 0,
             frame_of_reference: 0,
-            vector_left: 16,
+            vector_left: NonZeroU16::new(16).unwrap(),
+            num_exceptions: 0,
+            exceptions: ExceptionState::SortedAt(0),
+            exponent: 0,
+            factor: 0,
             bit_width: 4,
-            ..ActiveVector::EMPTY
         };
         for op in [
             ScalarCompareOp::Eq(f32::NAN),

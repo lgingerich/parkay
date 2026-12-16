@@ -162,12 +162,24 @@ pub(crate) enum LevelsEncoding {
     BitPacked,
 }
 
-/// How one level section of a V1 page is stored: its encoding, and the bits an entry
-/// takes.
+/// How one level section of a V1 page is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct V1LevelsFormat {
-    pub(crate) encoding: LevelsEncoding,
-    pub(crate) bit_width: u8,
+pub(crate) enum V1LevelsFormat {
+    /// A 4-byte little-endian length, then an RLE/bit-packed hybrid stream.
+    Rle,
+    /// Deprecated `BIT_PACKED`: `bit_width` bits per entry, MSB first, in whole bytes.
+    BitPacked { bit_width: u8 },
+}
+
+impl V1LevelsFormat {
+    /// Builds a V1 level format from its encoding and `bit_width` (ignored for `Rle`).
+    #[inline]
+    pub(crate) const fn new(encoding: LevelsEncoding, bit_width: u8) -> Self {
+        match encoding {
+            LevelsEncoding::Rle => Self::Rle,
+            LevelsEncoding::BitPacked => Self::BitPacked { bit_width },
+        }
+    }
 }
 
 /// The level sections a V1 page stores ahead of its values, each `None` when the page
@@ -226,8 +238,8 @@ fn frame_v1_levels(
     // The caller checked that `body` fits a `u32`.
     let body_size = body.len() as u32;
     debug_assert!(start <= body_size);
-    let (stream_start, stream_size) = match format.encoding {
-        LevelsEncoding::Rle => {
+    let (stream_start, stream_size) = match format {
+        V1LevelsFormat::Rle => {
             let Some(stream_size) = body[start as usize..].first_chunk::<4>() else {
                 return Err(PageError::LevelsTruncated {
                     needed: u64::from(start) + 4,
@@ -237,8 +249,8 @@ fn frame_v1_levels(
             // At most `body_size`, just checked.
             (start + 4, u64::from(u32::from_le_bytes(*stream_size)))
         }
-        LevelsEncoding::BitPacked => {
-            let stream_bits = u64::from(entry_count) * u64::from(format.bit_width);
+        V1LevelsFormat::BitPacked { bit_width } => {
+            let stream_bits = u64::from(entry_count) * u64::from(bit_width);
             (start, stream_bits.div_ceil(8))
         }
     };

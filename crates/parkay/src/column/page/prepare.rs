@@ -280,14 +280,16 @@ impl PendingPage {
         let layout = match (self.format, self.definition_levels) {
             (PageFormat::V1, Some(encoding)) => {
                 let levels = V1Levels {
-                    repetition_levels: self.repetition_levels.map(|rep_encoding| V1LevelsFormat {
-                        encoding: rep_encoding,
-                        bit_width: bit_width_for_max(plan.repetition_level_max),
+                    repetition_levels: self.repetition_levels.map(|rep_encoding| {
+                        V1LevelsFormat::new(
+                            rep_encoding,
+                            bit_width_for_max(plan.repetition_level_max),
+                        )
                     }),
-                    definition_levels: Some(V1LevelsFormat {
+                    definition_levels: Some(V1LevelsFormat::new(
                         encoding,
-                        bit_width: bit_width_for_max(plan.definition_level_max),
-                    }),
+                        bit_width_for_max(plan.definition_level_max),
+                    )),
                 };
                 frame_v1_body(buf, entry_count, levels)?
             }

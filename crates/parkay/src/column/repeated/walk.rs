@@ -616,23 +616,27 @@ fn try_walk_repeated_run<Repetition: LevelSource, Definition: LevelSource>(
     {
         return Ok(false);
     }
-    let Some((repetition, repetition_remaining)) = streams
+    let Some(rep_run) = streams
         .repetition
         .decoder
         .peek_repeated_run(streams.repetition.input, leaf.slot.depth)?
     else {
         return Ok(false);
     };
+    let repetition = rep_run.value();
+    let repetition_remaining = rep_run.remaining();
     if repetition_remaining < BLOCK_ENTRY_COUNT_MAX {
         return Ok(false);
     }
-    let Some((definition, definition_remaining)) = streams
+    let Some(def_run) = streams
         .definition
         .decoder
         .peek_repeated_run(streams.definition.input, leaf.definition_level_max)?
     else {
         return Ok(false);
     };
+    let definition = def_run.value();
+    let definition_remaining = def_run.remaining();
     if definition_remaining < BLOCK_ENTRY_COUNT_MAX {
         return Ok(false);
     }
@@ -652,8 +656,8 @@ fn try_walk_repeated_run<Repetition: LevelSource, Definition: LevelSource>(
         ..available
     };
     cursors.append_repeated(leaf_validity, leaf, buffers, run);
-    streams.repetition.decoder.consume_repeated(run_entries);
-    streams.definition.decoder.consume_repeated(run_entries);
+    rep_run.consume(run_entries);
+    def_run.consume(run_entries);
     progress.entry_count += run_entries;
     if repetition == 0 {
         progress.row_start_count += run_entries;

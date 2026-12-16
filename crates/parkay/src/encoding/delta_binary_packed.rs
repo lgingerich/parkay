@@ -227,16 +227,24 @@ impl DeltaDecoder {
     /// following a length stream. Unused trailing miniblocks in the last block are not
     /// validated and add no bytes, per the Parquet specification.
     ///
+    /// Creates a decoder at the first value of `input` and scans its block headers to
+    /// return `(decoder, end_offset)` — the byte offset past the last active miniblock,
+    /// without unpacking any delta.
+    ///
     /// # Errors
     ///
-    /// Returns [`DeltaError`] if any block header is truncated, a 32-bit block's
-    /// minimum delta overflows `i32`, an active miniblock's bit width exceeds the value
-    /// width, or the active miniblocks extend past `input`.
-    pub(super) fn end_offset(&self, input: &[u8]) -> Result<u32, DeltaError> {
-        match self.value_type {
-            DeltaValueType::Int32 => self.end_offset_typed::<u32>(input),
-            DeltaValueType::Int64 => self.end_offset_typed::<u64>(input),
-        }
+    /// Returns [`DeltaError`] if the header or any block header is malformed, truncated,
+    /// or has an out-of-range bit width or min delta.
+    pub(super) fn new_with_end_offset(
+        input: &[u8],
+        value_type: DeltaValueType,
+    ) -> Result<(Self, u32), DeltaError> {
+        let decoder = Self::new(input, value_type)?;
+        let end = match decoder.value_type {
+            DeltaValueType::Int32 => decoder.end_offset_typed::<u32>(input)?,
+            DeltaValueType::Int64 => decoder.end_offset_typed::<u64>(input)?,
+        };
+        Ok((decoder, end))
     }
 
     fn end_offset_typed<T: DeltaInt>(&self, input: &[u8]) -> Result<u32, DeltaError> {
@@ -2100,9 +2108,8 @@ mod tests {
                 let mut encoded = DeltaStream::of_values(&values, value_type).encode();
                 let end = u32::try_from(encoded.len()).unwrap();
                 encoded.extend_from_slice(b"bytes after the stream");
-                let decoder = DeltaDecoder::new(&encoded, value_type).unwrap();
                 assert_eq!(
-                    decoder.end_offset(&encoded),
+                    DeltaDecoder::new_with_end_offset(&encoded, value_type).map(|(_, off)| off),
                     Ok(end),
                     "{value_type:?}, {count} values"
                 );
@@ -2119,9 +2126,8 @@ mod tests {
         encoded[bit_widths_start + 1] = 99;
         encoded[bit_widths_start + 2] = 255;
         encoded[bit_widths_start + 3] = 33;
-        let decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int32).unwrap();
         assert_eq!(
-            decoder.end_offset(&encoded),
+            DeltaDecoder::new_with_end_offset(&encoded, DeltaValueType::Int32).map(|(_, off)| off),
             Ok(u32::try_from(encoded.len()).unwrap())
         );
     }
@@ -2129,21 +2135,22 @@ mod tests {
     #[test]
     fn end_offset_rejects_what_decoding_rejects() {
         let encoded = DeltaStream::of_values(&[1, 2, 3, 4], DeltaValueType::Int32).encode();
-        let decoder = DeltaDecoder::new(&encoded, DeltaValueType::Int32).unwrap();
         // The block's data cut short, and its bit widths cut off.
         assert_eq!(
-            decoder.end_offset(&encoded[..encoded.len() - 1]),
+            DeltaDecoder::new_with_end_offset(&encoded[..encoded.len() - 1], DeltaValueType::Int32)
+                .map(|(_, off)| off),
             Err(DeltaError::UnexpectedEof)
         );
         assert_eq!(
-            decoder.end_offset(&encoded[..7]),
+            DeltaDecoder::new_with_end_offset(&encoded[..7], DeltaValueType::Int32)
+                .map(|(_, off)| off),
             Err(DeltaError::UnexpectedEof)
         );
         // The first miniblock, which holds values, wider than 32 bits.
         let mut wide = encoded.clone();
         wide[6] = 33;
         assert_eq!(
-            decoder.end_offset(&wide),
+            DeltaDecoder::new_with_end_offset(&wide, DeltaValueType::Int32).map(|(_, off)| off),
             Err(DeltaError::InvalidBitWidth {
                 bit_width: 33,
                 bit_width_max: 32,
@@ -2154,7 +2161,8 @@ mod tests {
         write_zigzag(&mut out_of_range, i64::from(i32::MAX) + 1);
         out_of_range.extend_from_slice(&encoded[6..]);
         assert_eq!(
-            decoder.end_offset(&out_of_range),
+            DeltaDecoder::new_with_end_offset(&out_of_range, DeltaValueType::Int32)
+                .map(|(_, off)| off),
             Err(DeltaError::ValueOverflow)
         );
     }

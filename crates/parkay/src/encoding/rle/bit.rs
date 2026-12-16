@@ -70,23 +70,15 @@ impl BitRleDecoder {
     pub(crate) fn peek_repeated_run(
         &mut self,
         input: &[u8],
-    ) -> Result<Option<(bool, u32)>, RleError> {
+    ) -> Result<Option<super::RepeatedRun<'_, bool>>, RleError> {
         if self.run_remaining == 0 {
             self.next_non_empty_run(input)?;
         }
         Ok(match self.run_kind {
-            BitRunKind::Zeros => Some((false, self.run_remaining)),
-            BitRunKind::Ones => Some((true, self.run_remaining)),
+            BitRunKind::Zeros => Some(super::RepeatedRun::new(false, &mut self.run_remaining)),
+            BitRunKind::Ones => Some(super::RepeatedRun::new(true, &mut self.run_remaining)),
             BitRunKind::BitPacked => None,
         })
-    }
-
-    /// Consumes `count` (`<= run_remaining`) bits from the current repeated run.
-    #[inline]
-    pub(crate) fn consume_repeated(&mut self, count: u32) {
-        debug_assert!(!matches!(self.run_kind, BitRunKind::BitPacked));
-        debug_assert!(count <= self.run_remaining);
-        self.run_remaining -= count;
     }
 
     /// The bytes of `input` up to the end of the run the decoder is in: past every run
@@ -383,9 +375,10 @@ impl BitRleDecoder {
         let mut done = 0_u32;
         while done < count {
             let remaining = count - done;
-            if let Some((run_val, run_rem)) = self.peek_repeated_run(input)? {
-                let take = remaining.min(run_rem);
-                self.consume_repeated(take);
+            if let Some(run) = self.peek_repeated_run(input)? {
+                let run_val = run.value();
+                let take = remaining.min(run.remaining());
+                run.consume(take);
                 if run_val != target {
                     fill_bits_preserving(
                         BitsMut {

@@ -5,7 +5,8 @@
 //! graph strictly acyclic: `levels::source` <- `levels` <- `repeated`.
 
 use crate::encoding::rle::{
-    BitPackedMsb, BitPackedRun, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, compact_plane,
+    BitPackedMsb, BitPackedRun, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, RepeatedRun,
+    compact_plane,
 };
 use crate::errors::RleError;
 use crate::primitives::bytes_ge_mask_64;
@@ -564,22 +565,17 @@ pub(in super::super) trait LevelSource: Copy {
         0
     }
 
-    /// If the current (or next non-empty) run is a repeated run, returns
-    /// `Some((value, remaining))` (with `value` validated `<= level_max`) without
-    /// consuming any entries. Returns `None` for bit-packed runs or non-RLE streams.
+    /// If the current (or next non-empty) run is a repeated run, returns a scoped
+    /// [`RepeatedRun`] handle (with `value` validated `<= level_max`) without consuming any
+    /// entries. Returns `None` for bit-packed runs or non-RLE streams.
     #[inline]
     fn peek_repeated_run(
         &mut self,
         _input: &[u8],
         _level_max: u8,
-    ) -> Result<Option<(u8, u32)>, RleError> {
+    ) -> Result<Option<RepeatedRun<'_, u8>>, RleError> {
         Ok(None)
     }
-
-    /// Consumes `count` entries from the repeated run returned by
-    /// [`Self::peek_repeated_run`].
-    #[inline]
-    fn consume_repeated(&mut self, _count: u32) {}
 }
 
 /// Fills `block` with the next `count` (`<= 64`) levels from a [`ByteRunStream`],
@@ -672,18 +668,13 @@ impl LevelSource for ByteRleDecoder {
         &mut self,
         input: &[u8],
         level_max: u8,
-    ) -> Result<Option<(u8, u32)>, RleError> {
-        if let Some((value, remaining)) = Self::peek_repeated_run(self, input)? {
-            check_level(value, level_max)?;
-            Ok(Some((value, remaining)))
+    ) -> Result<Option<RepeatedRun<'_, u8>>, RleError> {
+        if let Some(run) = Self::peek_repeated_run(self, input)? {
+            check_level(run.value(), level_max)?;
+            Ok(Some(run))
         } else {
             Ok(None)
         }
-    }
-
-    #[inline]
-    fn consume_repeated(&mut self, count: u32) {
-        Self::consume_repeated(self, count);
     }
 }
 
@@ -737,16 +728,11 @@ impl LevelSource for BitRleDecoder {
         &mut self,
         input: &[u8],
         level_max: u8,
-    ) -> Result<Option<(u8, u32)>, RleError> {
+    ) -> Result<Option<RepeatedRun<'_, u8>>, RleError> {
         debug_assert!(level_max >= 1);
         Ok(self
             .peek_repeated_run(input)?
-            .map(|(bit, remaining)| (u8::from(bit), remaining)))
-    }
-
-    #[inline]
-    fn consume_repeated(&mut self, count: u32) {
-        Self::consume_repeated(self, count);
+            .map(|run| run.map_value(u8::from)))
     }
 }
 

@@ -4,6 +4,65 @@
 use crate::errors::RleError;
 use crate::primitives::varint::{VarintError, read_uleb128};
 
+/// Proof that a hybrid RLE decoder (or constant level source) is positioned on a
+/// repeated run of `value`, allowing the caller to consume up to `remaining()` symbols
+/// without risking an out-of-state consumption on a bit-packed run.
+#[derive(Debug)]
+pub(crate) struct RepeatedRun<'a, T: Copy> {
+    value: T,
+    remaining: Option<&'a mut u32>,
+}
+
+impl<'a, T: Copy> RepeatedRun<'a, T> {
+    #[inline(always)]
+    pub(super) const fn new(value: T, remaining: &'a mut u32) -> Self {
+        Self {
+            value,
+            remaining: Some(remaining),
+        }
+    }
+
+    /// A virtual constant run with unbounded remaining length (`u32::MAX`) and a no-op
+    /// `consume` (used by `PageLevels::AllValid` / `AllNull`).
+    #[inline(always)]
+    pub(crate) const fn constant(value: T) -> Self {
+        Self {
+            value,
+            remaining: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn value(&self) -> T {
+        self.value
+    }
+
+    #[inline(always)]
+    pub(crate) const fn remaining(&self) -> u32 {
+        match &self.remaining {
+            Some(rem) => **rem,
+            None => u32::MAX,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn map_value<U: Copy>(self, f: impl FnOnce(T) -> U) -> RepeatedRun<'a, U> {
+        RepeatedRun {
+            value: f(self.value),
+            remaining: self.remaining,
+        }
+    }
+
+    /// Consumes `count` (`<= self.remaining()`) symbols from this repeated run.
+    #[inline(always)]
+    pub(crate) fn consume(self, count: u32) {
+        if let Some(rem) = self.remaining {
+            debug_assert!(count <= *rem);
+            *rem -= count;
+        }
+    }
+}
+
 /// A repeated run's value as the hybrid stream stores it: `bit_width.div_ceil(8)`
 /// little-endian bytes.
 pub(super) trait RunValue: Copy + Default {

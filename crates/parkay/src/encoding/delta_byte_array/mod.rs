@@ -64,10 +64,11 @@ impl DeltaByteArrayDecoder {
     /// Returns [`DeltaValuesError`] if a length stream is malformed or ends before its
     /// blocks do, or the two hold different counts of values.
     pub(crate) fn new(section: &[u8]) -> Result<Self, DeltaValuesError> {
-        let prefix_lengths = DeltaDecoder::new(section, DeltaValueType::Int32)?;
-        let suffix_lengths_start = prefix_lengths.end_offset(section)?;
+        let (prefix_lengths, suffix_lengths_start) =
+            DeltaDecoder::new_with_end_offset(section, DeltaValueType::Int32)?;
         let suffix_section = &section[suffix_lengths_start as usize..];
-        let suffix_lengths = DeltaDecoder::new(suffix_section, DeltaValueType::Int32)?;
+        let (suffix_lengths, suffix_lengths_size) =
+            DeltaDecoder::new_with_end_offset(suffix_section, DeltaValueType::Int32)?;
         if suffix_lengths.value_count() != prefix_lengths.value_count() {
             return Err(DeltaByteArrayError::LengthCounts {
                 prefix_count: prefix_lengths.value_count(),
@@ -76,7 +77,7 @@ impl DeltaByteArrayDecoder {
             .into());
         }
         let suffixes_start = suffix_lengths_start
-            .checked_add(suffix_lengths.end_offset(suffix_section)?)
+            .checked_add(suffix_lengths_size)
             .ok_or(DeltaError::HeaderOverflow)?;
         Ok(Self {
             prefix_lengths,

@@ -41,8 +41,8 @@ impl DeltaLengthByteArrayDecoder {
     /// Returns [`DeltaError`] if the lengths stream is malformed or ends before its
     /// blocks do.
     pub(crate) fn new(section: &[u8]) -> Result<Self, DeltaError> {
-        let lengths = DeltaDecoder::new(section, DeltaValueType::Int32)?;
-        let values_start = lengths.end_offset(section)?;
+        let (lengths, values_start) =
+            DeltaDecoder::new_with_end_offset(section, DeltaValueType::Int32)?;
         Ok(Self {
             lengths,
             values_start,

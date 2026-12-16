@@ -171,22 +171,17 @@ impl ByteRleDecoder {
     pub(crate) fn peek_repeated_run(
         &mut self,
         input: &[u8],
-    ) -> Result<Option<(u8, u32)>, RleError> {
+    ) -> Result<Option<super::RepeatedRun<'_, u8>>, RleError> {
         if self.run_remaining == 0 {
             self.load_next_run(input)?;
         }
         Ok(match self.kind {
-            RunKind::Repeated => Some((self.run_value, self.run_remaining)),
+            RunKind::Repeated => Some(super::RepeatedRun::new(
+                self.run_value,
+                &mut self.run_remaining,
+            )),
             RunKind::BitPacked => None,
         })
-    }
-
-    /// Consumes `count` (`<= run_remaining`) symbols from the current repeated run.
-    #[inline]
-    pub(crate) fn consume_repeated(&mut self, count: u32) {
-        debug_assert_eq!(self.kind, RunKind::Repeated);
-        debug_assert!(count <= self.run_remaining);
-        self.run_remaining -= count;
     }
 
     /// Emits `full_groups` whole 2-bit groups (`lane == 0`) as bit-planes, 64 symbols at
