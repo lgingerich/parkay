@@ -324,7 +324,9 @@ fn compile_field_struct<'a>(
                         "duplicate `typed_value` field in shredded struct",
                     ));
                 }
-                typed = Some(compile_typed(field_struct.column(idx), depth + 1)?);
+                // Depth was already incremented when entering the parent container (`Object` or
+                // `List`), so pass `depth` through without double-counting this level.
+                typed = Some(compile_typed(field_struct.column(idx), depth)?);
             }
             other => {
                 return Err(shredding_err(format!(

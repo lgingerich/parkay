@@ -516,3 +516,298 @@ fn force_view_types_rewrites_embedded_arrow_schema() {
     };
     assert_eq!(llv_item.data_type(), &DataType::BinaryView);
 }
+
+fn write_parquet_with_embedded_schema(
+    parquet_schema: Arc<parquet::schema::types::Type>,
+    arrow_schema: &Schema,
+) -> Vec<u8> {
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![crate::support::encode_arrow_schema_kv(
+                arrow_schema,
+            )]))
+            .build(),
+    );
+    let mut buf = Vec::new();
+    let writer = SerializedFileWriter::new(&mut buf, parquet_schema, props).unwrap();
+    writer.close().unwrap();
+    buf
+}
+
+#[test]
+fn repeated_parquet_node_rejected_for_non_list_arrow_types() {
+    use parquet::basic::{LogicalType, Repetition, Type as PhysicalType};
+    use parquet::schema::types::Type;
+
+    let assert_incompatible = |pq_schema: Arc<Type>, arrow_schema: &Schema| {
+        let buf = write_parquet_with_embedded_schema(pq_schema, arrow_schema);
+        let (meta, schema) = open_parkay(&buf);
+        assert!(matches!(
+            ArrowSchemaPlan::try_new(&meta, &schema, ArrowSchemaOptions::new()),
+            Err(ArrowError::IncompatibleSchema { .. })
+        ));
+    };
+
+    // 1. REPEATED INT32 mapped to Arrow Int32 (leaf).
+    let pq_leaf = Arc::new(parse_message_type("message root { REPEATED INT32 a; }").unwrap());
+    let arrow_leaf = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+    assert_incompatible(Arc::clone(&pq_leaf), &arrow_leaf);
+
+    // Same REPEATED INT32 mapped to Arrow List<Int32> remains valid.
+    let arrow_list = Schema::new(vec![Field::new(
+        "a",
+        DataType::List(Arc::new(Field::new("a", DataType::Int32, false))),
+        false,
+    )]);
+    let ok_buf = write_parquet_with_embedded_schema(pq_leaf, &arrow_list);
+    let (ok_meta, ok_schema) = open_parkay(&ok_buf);
+    ArrowSchemaPlan::try_new(&ok_meta, &ok_schema, ArrowSchemaOptions::new()).unwrap();
+
+    // 2. REPEATED group mapped to Arrow Struct.
+    let pq_struct = Arc::new(
+        parse_message_type("message root { REPEATED group s { OPTIONAL INT32 x; } }").unwrap(),
+    );
+    let arrow_struct = Schema::new(vec![Field::new(
+        "s",
+        DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, true)])),
+        true,
+    )]);
+    assert_incompatible(pq_struct, &arrow_struct);
+
+    // 3. REPEATED MAP group mapped to Arrow Map (outer MAP group must not be REPEATED).
+    let pq_map = Arc::new(
+        parse_message_type(
+            "message root {
+                REPEATED group m (MAP) {
+                    REPEATED group key_value {
+                        REQUIRED BYTE_ARRAY k (UTF8);
+                        OPTIONAL INT32 v;
+                    }
+                }
+            }",
+        )
+        .unwrap(),
+    );
+    let map_entries = Field::new(
+        "key_value",
+        DataType::Struct(Fields::from(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("v", DataType::Int32, true),
+        ])),
+        false,
+    );
+    let arrow_map = Schema::new(vec![Field::new(
+        "m",
+        DataType::Map(Arc::new(map_entries), false),
+        true,
+    )]);
+    assert_incompatible(pq_map, &arrow_map);
+
+    // 4. REPEATED UNKNOWN leaf mapped to Arrow Null.
+    let null_leaf = Arc::new(
+        Type::primitive_type_builder("n", PhysicalType::INT32)
+            .with_repetition(Repetition::REPEATED)
+            .with_logical_type(Some(LogicalType::Unknown))
+            .build()
+            .unwrap(),
+    );
+    let pq_null = Arc::new(
+        Type::group_type_builder("root")
+            .with_fields(vec![null_leaf])
+            .build()
+            .unwrap(),
+    );
+    let arrow_null = Schema::new(vec![Field::new("n", DataType::Null, true)]);
+    assert_incompatible(pq_null, &arrow_null);
+}
+
+#[test]
+fn decimal_scale_mismatch_and_precision_narrowing_are_rejected() {
+    let cases: &[(&str, DataType)] = &[
+        // Scale mismatches across INT32, INT64, FLBA(16), FLBA(32).
+        (
+            "message root { OPTIONAL INT32 d (DECIMAL(9, 2)); }",
+            DataType::Decimal32(9, 3),
+        ),
+        (
+            "message root { OPTIONAL INT32 d (DECIMAL(9, 2)); }",
+            DataType::Decimal64(9, 3),
+        ),
+        (
+            "message root { OPTIONAL INT32 d (DECIMAL(9, 2)); }",
+            DataType::Decimal128(10, 4),
+        ),
+        (
+            "message root { OPTIONAL INT64 d (DECIMAL(18, 4)); }",
+            DataType::Decimal64(18, 2),
+        ),
+        (
+            "message root { OPTIONAL INT64 d (DECIMAL(18, 4)); }",
+            DataType::Decimal128(18, 2),
+        ),
+        (
+            "message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (16) d (DECIMAL(10, 2)); }",
+            DataType::Decimal128(10, 4),
+        ),
+        (
+            "message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (32) d (DECIMAL(50, 10)); }",
+            DataType::Decimal256(50, 8),
+        ),
+        // Precision narrowing that would silently truncate upper bits.
+        (
+            "message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (16) d (DECIMAL(20, 2)); }",
+            DataType::Decimal32(9, 2),
+        ),
+        (
+            "message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (16) d (DECIMAL(20, 2)); }",
+            DataType::Decimal64(18, 2),
+        ),
+        (
+            "message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (16) d (DECIMAL(20, 2)); }",
+            DataType::Decimal128(15, 2),
+        ),
+        (
+            "message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (32) d (DECIMAL(50, 2)); }",
+            DataType::Decimal256(45, 2),
+        ),
+    ];
+
+    for (ddl, arrow_dt) in cases {
+        let pq_schema = Arc::new(parse_message_type(ddl).unwrap());
+        let arrow_schema = Schema::new(vec![Field::new("d", arrow_dt.clone(), true)]);
+        let buf = write_parquet_with_embedded_schema(pq_schema, &arrow_schema);
+        let (meta, schema) = open_parkay(&buf);
+        let res = ArrowSchemaPlan::try_new(&meta, &schema, ArrowSchemaOptions::new());
+        assert!(
+            matches!(res, Err(ArrowError::IncompatibleSchema { .. })),
+            "expected IncompatibleSchema for `{ddl}` -> `{arrow_dt:?}`, got {res:?}"
+        );
+    }
+
+    // Valid lossless mappings (matching scale and Parquet precision <= Arrow precision) succeed.
+    let valid_cases: &[(&str, DataType)] = &[
+        (
+            "message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (16) d (DECIMAL(8, 2)); }",
+            DataType::Decimal32(9, 2),
+        ),
+        (
+            "message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (16) d (DECIMAL(15, 2)); }",
+            DataType::Decimal64(18, 2),
+        ),
+        (
+            "message root { OPTIONAL INT32 d (DECIMAL(7, 2)); }",
+            DataType::Decimal128(10, 2),
+        ),
+    ];
+    for (ddl, arrow_dt) in valid_cases {
+        let pq_schema = Arc::new(parse_message_type(ddl).unwrap());
+        let arrow_schema = Schema::new(vec![Field::new("d", arrow_dt.clone(), true)]);
+        let buf = write_parquet_with_embedded_schema(pq_schema, &arrow_schema);
+        let (meta, schema) = open_parkay(&buf);
+        let plan = ArrowSchemaPlan::try_new(&meta, &schema, ArrowSchemaOptions::new()).unwrap();
+        assert_eq!(plan.arrow_schema().field(0).data_type(), arrow_dt);
+    }
+}
+
+#[test]
+fn legacy_one_level_and_bare_repeated_unknown_lists_compile_and_read() {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use bytes::Bytes;
+    use parkay_arrow::ParquetRecordBatchReaderBuilder;
+    use parquet::basic::{LogicalType, Repetition, Type as PhysicalType};
+    use parquet::data_type::Int32Type;
+    use parquet::schema::types::Type;
+
+    let bare_col = Arc::new(
+        Type::primitive_type_builder("bare_nulls", PhysicalType::INT32)
+            .with_repetition(Repetition::REPEATED)
+            .with_logical_type(Some(LogicalType::Unknown))
+            .build()
+            .unwrap(),
+    );
+    let one_level_elem = Arc::new(
+        Type::primitive_type_builder("elem", PhysicalType::INT32)
+            .with_repetition(Repetition::REPEATED)
+            .with_logical_type(Some(LogicalType::Unknown))
+            .build()
+            .unwrap(),
+    );
+    let one_level_list = Arc::new(
+        Type::group_type_builder("one_level_nulls")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(Some(LogicalType::List))
+            .with_fields(vec![one_level_elem])
+            .build()
+            .unwrap(),
+    );
+    let root = Arc::new(
+        Type::group_type_builder("root")
+            .with_fields(vec![bare_col, one_level_list])
+            .build()
+            .unwrap(),
+    );
+
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(
+        &mut buf,
+        root,
+        Arc::new(WriterProperties::builder().build()),
+    )
+    .unwrap();
+    {
+        let mut rg = writer.next_row_group().unwrap();
+        // Row 0: [null, null], Row 1: []
+        let mut c0 = rg.next_column().unwrap().unwrap();
+        c0.typed::<Int32Type>()
+            .write_batch(&[0, 0], Some(&[1, 1, 0]), Some(&[0, 1, 0]))
+            .unwrap();
+        c0.close().unwrap();
+
+        // Row 0: [null], Row 1: null (outer list null)
+        let mut c1 = rg.next_column().unwrap().unwrap();
+        c1.typed::<Int32Type>()
+            .write_batch(&[0], Some(&[2, 0]), Some(&[0, 0]))
+            .unwrap();
+        c1.close().unwrap();
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+
+    let (metadata, parquet_schema) = open_parkay(&buf);
+
+    for plan in [
+        ArrowSchemaPlan::from_parquet_schema(&parquet_schema, ArrowSchemaOptions::new()).unwrap(),
+        ArrowSchemaPlan::try_new(&metadata, &parquet_schema, ArrowSchemaOptions::new()).unwrap(),
+    ] {
+        let arrow = plan.arrow_schema();
+        assert!(matches!(
+            arrow.field_with_name("bare_nulls").unwrap().data_type(),
+            DataType::List(item) if item.data_type() == &DataType::Null && item.is_nullable()
+        ));
+        assert!(matches!(
+            arrow.field_with_name("one_level_nulls").unwrap().data_type(),
+            DataType::List(item) if item.data_type() == &DataType::Null && item.is_nullable()
+        ));
+    }
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buf))
+        .unwrap()
+        .build()
+        .unwrap();
+    let batches: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 2);
+
+    let bare = batch.column(0).as_list::<i32>();
+    assert_eq!(bare.value_length(0), 2);
+    assert_eq!(bare.value_length(1), 0);
+    assert_eq!(bare.values().data_type(), &DataType::Null);
+
+    let one_level = batch.column(1).as_list::<i32>();
+    assert!(!one_level.is_null(0));
+    assert_eq!(one_level.value_length(0), 1);
+    assert!(one_level.is_null(1));
+    assert_eq!(one_level.values().data_type(), &DataType::Null);
+}

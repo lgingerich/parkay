@@ -38,6 +38,32 @@ const VARIABLE_DATA_INIT_BYTES: usize = 64 * 1024;
 /// avoiding excessive buffer fan-out while still freezing full buffers zero-copy.
 const VIEW_DATA_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
+/// Hard upper bound on any single non-large Arrow leaf buffer allocation (`i32::MAX`
+/// bytes, ~2 GiB), preventing crafted schemas with huge `FIXED_LEN_BYTE_ARRAY` widths or
+/// row counts from overflowing or OOM-aborting.
+const MAX_LEAF_BUFFER_BYTES: usize = i32::MAX as usize;
+
+/// Upper bound on upfront fixed-width allocation before reading page 0 (16 MiB).
+/// Larger fixed-width batches grow progressively in [`LeafBuffers::read_window`] so
+/// corrupt or limit-exceeding chunks fail on page 0 without committing huge memory first.
+///
+/// Also caps a single fixed-width element (`FIXED_LEN_BYTE_ARRAY`) size so a 1-row
+/// crafted file cannot allocate gigabytes before page 0 is parsed. Ceiling: 16 MiB per
+/// fixed-width element; upgrade path: once `ColumnReader` exposes its `Limits`, bound
+/// against `reader.limits().page_size_max()` instead.
+const FIXED_INIT_BYTES_MAX: usize = 16 * 1024 * 1024;
+
+/// Upper bound on upfront fixed-width allocation before reading a dictionary page header
+/// (64 KiB). Wider fixed-width types start at 0 bytes so `ColumnReader::read_dictionary`
+/// validates the dictionary header and `Limits::page_size_max` before any allocation.
+const DICT_INIT_FIXED_BYTES_MAX: usize = 64 * 1024;
+
+/// Maximum single-step hint honoured from `Stopped::OutputFull { needed }` when growing
+/// variable-width value buffers (64 MiB). Larger hints fall back to geometric doubling so
+/// a conservative page-wide hint (for example, a long dictionary RLE run) does not
+/// over-allocate gigabytes for a modest batch.
+const VARIABLE_GROW_STEP_MAX: usize = 64 * 1024 * 1024;
+
 /// One decoded ancestor buffer produced alongside a driver leaf.
 #[derive(Debug)]
 pub(crate) struct DecodedAncestor {
@@ -207,38 +233,58 @@ impl LeafBuffers {
         reused_values: Option<MutableBuffer>,
     ) -> Result<Self, ArrowError> {
         let initial_slots = sizing.slots.max(1);
-        let var_cap = sizing.var_bytes.max(4096);
+        let var_cap = sizing.var_bytes.clamp(4096, MAX_LEAF_BUFFER_BYTES);
         let values = match layout {
             ValuesLayout::Fixed { value_size } => {
-                let needed = initial_slots * value_size as usize;
+                let stride = value_size as usize;
+                if stride > FIXED_INIT_BYTES_MAX {
+                    return Err(ArrowError::Read(ReadError::OffsetsBeyondLimit));
+                }
+                let total_needed = checked_byte_len(initial_slots, stride)?;
+                let init_bytes = if total_needed > FIXED_INIT_BYTES_MAX {
+                    let step_slots = (FIXED_INIT_BYTES_MAX / stride.max(1)).max(1);
+                    checked_byte_len(step_slots, stride)?
+                } else {
+                    total_needed
+                };
                 let buf = match reused_values {
                     Some(mut scratch) => {
-                        if scratch.len() < needed {
-                            scratch.resize(needed, 0);
+                        if scratch.len() < init_bytes {
+                            scratch.resize(init_bytes, 0);
                         }
                         scratch
                     }
-                    None => MutableBuffer::from_len_zeroed(needed),
+                    None => MutableBuffer::from_len_zeroed(init_bytes),
                 };
                 ValuesBuffers::Fixed {
                     values: buf,
                     value_size,
                 }
             }
-            ValuesLayout::Bitmap => ValuesBuffers::Bitmap {
-                values: MutableBuffer::from_len_zeroed(initial_slots.div_ceil(8)),
-            },
-            ValuesLayout::Variable => ValuesBuffers::Variable {
-                values: MutableBuffer::from_len_zeroed(var_cap),
-                offsets: MutableBuffer::from_len_zeroed((initial_slots + 1) * 4),
-                large: false,
-            },
-            ValuesLayout::LargeVariable => ValuesBuffers::Variable {
-                values: MutableBuffer::from_len_zeroed(var_cap),
-                offsets: MutableBuffer::from_len_zeroed((initial_slots + 1) * 8),
-                large: true,
-            },
+            ValuesLayout::Bitmap => {
+                let bytes = checked_byte_len(initial_slots.div_ceil(8), 1)?;
+                ValuesBuffers::Bitmap {
+                    values: MutableBuffer::from_len_zeroed(bytes),
+                }
+            }
+            ValuesLayout::Variable => {
+                let offsets_bytes = checked_offsets_byte_len(initial_slots, 4)?;
+                ValuesBuffers::Variable {
+                    values: MutableBuffer::from_len_zeroed(var_cap),
+                    offsets: MutableBuffer::from_len_zeroed(offsets_bytes),
+                    large: false,
+                }
+            }
+            ValuesLayout::LargeVariable => {
+                let offsets_bytes = checked_offsets_byte_len(initial_slots, 8)?;
+                ValuesBuffers::Variable {
+                    values: MutableBuffer::from_len_zeroed(var_cap),
+                    offsets: MutableBuffer::from_len_zeroed(offsets_bytes),
+                    large: true,
+                }
+            }
             ValuesLayout::View => {
+                let views_bytes = checked_byte_len(initial_slots, 16)?;
                 let view_values = if sizing.var_bytes == 0 {
                     MutableBuffer::new(0)
                 } else {
@@ -246,7 +292,7 @@ impl LeafBuffers {
                 };
                 ValuesBuffers::View {
                     values: view_values,
-                    views: MutableBuffer::from_len_zeroed(initial_slots * 16),
+                    views: MutableBuffer::from_len_zeroed(views_bytes),
                     buffers: vec![Buffer::from(&[][..])],
                     buffer_index: 0,
                     borrowed_page_buffers: Vec::new(),
@@ -260,21 +306,26 @@ impl LeafBuffers {
                 });
             }
         };
-        let validity = nullable.then(|| MutableBuffer::from_len_zeroed(initial_slots.div_ceil(8)));
+        let validity = if nullable {
+            let bytes = checked_byte_len(initial_slots.div_ceil(8), 1)?;
+            Some(MutableBuffer::from_len_zeroed(bytes))
+        } else {
+            None
+        };
         let ancestors = ancestors
             .iter()
             .map(|anc| {
                 let cap = match anc.kind {
-                    AncestorPlanKind::Validity => initial_slots.div_ceil(8),
-                    AncestorPlanKind::Offsets32 => (initial_slots + 1) * 4,
-                    AncestorPlanKind::Offsets64 => (initial_slots + 1) * 8,
+                    AncestorPlanKind::Validity => checked_byte_len(initial_slots.div_ceil(8), 1)?,
+                    AncestorPlanKind::Offsets32 => checked_offsets_byte_len(initial_slots, 4)?,
+                    AncestorPlanKind::Offsets64 => checked_offsets_byte_len(initial_slots, 8)?,
                 };
-                AncestorSlot {
+                Ok(AncestorSlot {
                     buffer: MutableBuffer::from_len_zeroed(cap),
                     state: AncestorState::default(),
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, ArrowError>>()?;
         Ok(Self {
             values,
             validity,
@@ -293,6 +344,31 @@ impl LeafBuffers {
         Self::allocate_with_scratch(layout, nullable, sizing, ancestors, None)
     }
 
+    /// Allocates bounded initial buffers for [`Self::read_dictionary`].
+    ///
+    /// For wide fixed-width types (`value_size > DICT_INIT_FIXED_BYTES_MAX`), starts with
+    /// an empty values buffer so [`ColumnReader::read_dictionary`] parses and validates
+    /// the dictionary page header against `Limits::page_size_max` before any large
+    /// allocation occurs.
+    pub(crate) fn allocate_dictionary(layout: ValuesLayout) -> Result<Self, ArrowError> {
+        let ValuesLayout::Fixed { value_size } = layout else {
+            return Self::allocate(layout, false, BatchSizing::for_rows(256), &[]);
+        };
+        let stride = value_size as usize;
+        let values = if stride == 0 || stride > DICT_INIT_FIXED_BYTES_MAX {
+            MutableBuffer::new(0)
+        } else {
+            let entries = (DICT_INIT_FIXED_BYTES_MAX / stride).clamp(1, 256);
+            MutableBuffer::from_len_zeroed(entries * stride)
+        };
+        Ok(Self {
+            values: ValuesBuffers::Fixed { values, value_size },
+            validity: None,
+            state: OutputState::default(),
+            ancestors: Vec::new(),
+        })
+    }
+
     /// Drives `reader.read_dictionary` until all dictionary entries are decoded, resizing
     /// buffers on `OutputTooSmall` / `OffsetsTooSmall` / [`Stopped::OutputFull`].
     pub(crate) fn read_dictionary<'a, S: ChunkDataSource>(
@@ -309,8 +385,7 @@ impl LeafBuffers {
             let progress = match reader.read_dictionary(bytes, codecs, &mut output) {
                 Ok(progress) => progress,
                 Err(ReadError::OutputTooSmall { needed, .. }) => {
-                    let target = usize::try_from(needed)
-                        .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+                    let target = checked_buffer_len_u64(needed)?;
                     match &mut self.values {
                         ValuesBuffers::Fixed { values, .. }
                         | ValuesBuffers::Bitmap { values }
@@ -320,8 +395,7 @@ impl LeafBuffers {
                     continue;
                 }
                 Err(ReadError::OffsetsTooSmall { needed, .. }) => {
-                    let target = usize::try_from(needed)
-                        .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+                    let target = checked_buffer_len_u64(needed)?;
                     match &mut self.values {
                         ValuesBuffers::Variable { offsets, .. } => offsets.resize(target, 0),
                         ValuesBuffers::View { views, .. } => views.resize(target, 0),
@@ -357,31 +431,25 @@ impl LeafBuffers {
     ) -> Result<(), ArrowError> {
         let LeafInput {
             reader,
+            chunk,
             mut bytes,
             source,
             offset_index,
-            ..
         } = input;
+        let is_flat = chunk.repetition_level_max() == 0;
         let mut selection_offset = 0_u32;
         let mut last_missing = None;
         loop {
-            let mut ancestor_outputs: Vec<AncestorOutput<'_>> = plan
-                .ancestors
-                .iter()
-                .zip(self.ancestors.iter_mut())
-                .map(|(anc_plan, slot)| {
-                    let Some(node) = parquet_schema.node(anc_plan.node_index) else {
-                        panic!("ancestor node index {} out of bounds", anc_plan.node_index);
-                    };
-                    let slice = slot.buffer.as_slice_mut();
-                    let out = match anc_plan.kind {
-                        AncestorPlanKind::Validity => AncestorOutput::validity(node, slice),
-                        AncestorPlanKind::Offsets32 => AncestorOutput::offsets(node, slice)?,
-                        AncestorPlanKind::Offsets64 => AncestorOutput::large_offsets(node, slice)?,
-                    };
-                    Ok(out.with_state(slot.state))
-                })
-                .collect::<Result<Vec<_>, ArrowError>>()?;
+            let Some((flat_read_step, partial_fixed_read)) = (if window.selection.is_none() {
+                self.next_flat_read_step(is_flat, window.batch_rows)?
+            } else {
+                Some((0, false))
+            }) else {
+                continue;
+            };
+
+            let mut ancestor_outputs =
+                build_ancestor_outputs(&plan.ancestors, &mut self.ancestors, parquet_schema)?;
 
             let mut output = self
                 .values
@@ -414,14 +482,11 @@ impl LeafBuffers {
                     selection_offset += progress.rows_consumed();
                     progress.stopped().unwrap_or(Stopped::Done)
                 }
+            } else if flat_read_step == 0 {
+                Stopped::Done
             } else {
-                let remaining = window.batch_rows.saturating_sub(self.state.row_count());
-                if remaining == 0 {
-                    Stopped::Done
-                } else {
-                    let progress = reader.read(bytes, codecs, &mut output, remaining)?;
-                    progress.stopped()
-                }
+                let progress = reader.read(bytes, codecs, &mut output, flat_read_step)?;
+                progress.stopped()
             };
 
             self.state = output.state();
@@ -436,6 +501,11 @@ impl LeafBuffers {
             }
 
             match stopped {
+                Stopped::Done
+                    if partial_fixed_read && self.state.row_count() < window.batch_rows =>
+                {
+                    self.grow_fixed_for_batch(window.batch_rows)?;
+                }
                 Stopped::Done | Stopped::ChunkEnd => break,
                 Stopped::OutputFull { buffer, needed } => {
                     self.grow_with_source(buffer, needed, Some((source, plan.column_index)))?;
@@ -523,6 +593,56 @@ impl LeafBuffers {
         (values, slot_count, row_count, nulls, ancestors)
     }
 
+    /// Computes the next flat `ColumnReader::read` row step, capping non-repeated
+    /// fixed-width batches whose initial buffer was capped at [`FIXED_INIT_BYTES_MAX`]
+    /// so corrupt chunks fail on page 0 without committing huge memory upfront.
+    ///
+    /// Returns `Ok(None)` when the buffer was grown to make room and the caller should
+    /// retry the loop, or `Ok(Some((step_rows, partial_fixed_read)))`.
+    fn next_flat_read_step(
+        &mut self,
+        is_flat: bool,
+        batch_rows: u32,
+    ) -> Result<Option<(u32, bool)>, ArrowError> {
+        let remaining = batch_rows.saturating_sub(self.state.row_count());
+        if remaining > 0
+            && is_flat
+            && let ValuesBuffers::Fixed { values, value_size } = &self.values
+        {
+            let stride = (*value_size as usize).max(1);
+            let room = (values.len() / stride).saturating_sub(self.state.slot_count() as usize);
+            let room_u32 = u32::try_from(room).unwrap_or(u32::MAX);
+            if room_u32 == 0 {
+                self.grow_fixed_for_batch(batch_rows)?;
+                return Ok(None);
+            }
+            if room_u32 < remaining {
+                return Ok(Some((room_u32, true)));
+            }
+        }
+        Ok(Some((remaining, false)))
+    }
+
+    /// Progressively doubles a fixed-width values buffer up to `batch_rows * value_size`
+    /// (bounded by [`MAX_LEAF_BUFFER_BYTES`]).
+    fn grow_fixed_for_batch(&mut self, batch_rows: u32) -> Result<(), ArrowError> {
+        let ValuesBuffers::Fixed { values, value_size } = &mut self.values else {
+            return Ok(());
+        };
+        let stride = (*value_size as usize).max(1);
+        let batch_max = checked_byte_len(batch_rows as usize, stride)?;
+        let next_slots = (self.state.slot_count() as usize)
+            .checked_add(1)
+            .ok_or(ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+        let min_next = checked_byte_len(next_slots, stride)?;
+        let target = values.len().saturating_mul(2).max(min_next).min(batch_max);
+        if target <= values.len() {
+            return Err(ArrowError::Read(ReadError::OffsetsBeyondLimit));
+        }
+        values.resize(target, 0);
+        Ok(())
+    }
+
     /// Grows (or freezes, for `BinaryLayout::View` data buffers) the buffer that hit
     /// [`Stopped::OutputFull`].
     fn grow(&mut self, buffer: OutputBuffer, needed: u32) -> Result<(), ArrowError> {
@@ -583,44 +703,55 @@ impl LeafBuffers {
                     large: false,
                     ..
                 } => {
-                    let total = self.state.values_size().saturating_add(u64::from(needed));
-                    if total > i32::MAX as u64 {
-                        return Err(ArrowError::Read(ReadError::OffsetsBeyondLimit));
-                    }
-                    let grown = grown_capacity(values.len(), extra).min(i32::MAX as usize);
-                    values.resize(grown, 0);
+                    grow_variable_32(values, self.state.values_size(), extra, i32::MAX as usize)?;
                 }
                 ValuesBuffers::Variable {
                     values,
                     large: true,
                     ..
+                } => {
+                    let grown = if extra > VARIABLE_GROW_STEP_MAX {
+                        values
+                            .len()
+                            .saturating_mul(2)
+                            .max(VARIABLE_DATA_INIT_BYTES)
+                            .min(isize::MAX as usize)
+                    } else {
+                        checked_grown_capacity(values.len(), extra, isize::MAX as usize)?
+                    };
+                    if grown <= values.len() {
+                        return Err(ArrowError::Read(ReadError::OffsetsBeyondLimit));
+                    }
+                    values.resize(grown, 0);
                 }
-                | ValuesBuffers::Fixed { values, .. }
-                | ValuesBuffers::Bitmap { values } => {
-                    let grown = grown_capacity(values.len(), extra);
+                ValuesBuffers::Fixed { values, .. } | ValuesBuffers::Bitmap { values } => {
+                    let grown = checked_grown_capacity(values.len(), extra, MAX_LEAF_BUFFER_BYTES)?;
                     values.resize(grown, 0);
                 }
             },
             OutputBuffer::Offsets => match &mut self.values {
                 ValuesBuffers::Variable { offsets, .. } => {
-                    let grown = grown_capacity(offsets.len(), extra);
+                    let grown =
+                        checked_grown_capacity(offsets.len(), extra, MAX_LEAF_BUFFER_BYTES)?;
                     offsets.resize(grown, 0);
                 }
                 ValuesBuffers::View { views, .. } => {
-                    let grown = grown_capacity(views.len(), extra);
+                    let grown = checked_grown_capacity(views.len(), extra, MAX_LEAF_BUFFER_BYTES)?;
                     views.resize(grown, 0);
                 }
                 ValuesBuffers::Fixed { .. } | ValuesBuffers::Bitmap { .. } => {}
             },
             OutputBuffer::Validity => {
                 if let Some(ref mut validity) = self.validity {
-                    let grown = grown_capacity(validity.len(), extra);
+                    let grown =
+                        checked_grown_capacity(validity.len(), extra, MAX_LEAF_BUFFER_BYTES)?;
                     validity.resize(grown, 0);
                 }
             }
             OutputBuffer::Ancestor { index } => {
                 if let Some(slot) = self.ancestors.get_mut(index as usize) {
-                    let grown = grown_capacity(slot.buffer.len(), extra);
+                    let grown =
+                        checked_grown_capacity(slot.buffer.len(), extra, MAX_LEAF_BUFFER_BYTES)?;
                     slot.buffer.resize(grown, 0);
                 }
             }
@@ -772,6 +903,29 @@ fn flush_view_page_buffers<S: ChunkDataSource>(
     Ok(())
 }
 
+fn build_ancestor_outputs<'a>(
+    plans: &[AncestorPlan],
+    slots: &'a mut [AncestorSlot],
+    parquet_schema: &ParquetSchema,
+) -> Result<Vec<AncestorOutput<'a>>, ArrowError> {
+    plans
+        .iter()
+        .zip(slots.iter_mut())
+        .map(|(anc_plan, slot)| {
+            let Some(node) = parquet_schema.node(anc_plan.node_index) else {
+                panic!("ancestor node index {} out of bounds", anc_plan.node_index);
+            };
+            let slice = slot.buffer.as_slice_mut();
+            let out = match anc_plan.kind {
+                AncestorPlanKind::Validity => AncestorOutput::validity(node, slice),
+                AncestorPlanKind::Offsets32 => AncestorOutput::offsets(node, slice)?,
+                AncestorPlanKind::Offsets64 => AncestorOutput::large_offsets(node, slice)?,
+            };
+            Ok(out.with_state(slot.state))
+        })
+        .collect()
+}
+
 fn finalize_ancestors(
     ancestor_plans: &[AncestorPlan],
     ancestors: Vec<AncestorSlot>,
@@ -800,9 +954,75 @@ fn finalize_ancestors(
         .collect()
 }
 
+fn checked_byte_len(slots: usize, stride: usize) -> Result<usize, ArrowError> {
+    let bytes = slots
+        .checked_mul(stride)
+        .ok_or(ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+    if bytes > MAX_LEAF_BUFFER_BYTES {
+        return Err(ArrowError::Read(ReadError::OffsetsBeyondLimit));
+    }
+    Ok(bytes)
+}
+
+fn checked_offsets_byte_len(slots: usize, offset_width: usize) -> Result<usize, ArrowError> {
+    let count = slots
+        .checked_add(1)
+        .ok_or(ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+    checked_byte_len(count, offset_width)
+}
+
+fn checked_buffer_len_u64(needed: u64) -> Result<usize, ArrowError> {
+    let target =
+        usize::try_from(needed).map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+    if target > MAX_LEAF_BUFFER_BYTES {
+        return Err(ArrowError::Read(ReadError::OffsetsBeyondLimit));
+    }
+    Ok(target)
+}
+
 fn grown_capacity(current: usize, extra: usize) -> usize {
     let needed = current.saturating_add(extra.max(1));
     needed.max(current.saturating_mul(2))
+}
+
+fn checked_grown_capacity(current: usize, extra: usize, limit: usize) -> Result<usize, ArrowError> {
+    let min_needed = current
+        .checked_add(extra.max(1))
+        .ok_or(ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+    if min_needed > limit {
+        return Err(ArrowError::Read(ReadError::OffsetsBeyondLimit));
+    }
+    Ok(min_needed.max(current.saturating_mul(2)).min(limit))
+}
+
+/// Grows a 32-bit variable-width values buffer toward `limit` (`i32::MAX`), failing with
+/// [`ReadError::OffsetsBeyondLimit`] only once the buffer or written byte count has
+/// already reached `limit` and the reader still reports `OutputFull`.
+///
+/// `Stopped::OutputFull { needed }` is a conservative upper bound over all unread entries
+/// remaining in the current page (not just the current batch), so `values_size + needed >
+/// limit` must not fail while `values` still has room to grow toward `limit`.
+fn grow_variable_32(
+    values: &mut MutableBuffer,
+    values_size: u64,
+    extra: usize,
+    limit: usize,
+) -> Result<(), ArrowError> {
+    if values.len() >= limit || values_size >= limit as u64 {
+        return Err(ArrowError::Read(ReadError::OffsetsBeyondLimit));
+    }
+    let grown = if extra > VARIABLE_GROW_STEP_MAX {
+        values
+            .len()
+            .saturating_mul(2)
+            .max(VARIABLE_DATA_INIT_BYTES)
+            .min(limit)
+    } else {
+        grown_capacity(values.len(), extra).min(limit)
+    };
+    debug_assert!(grown > values.len());
+    values.resize(grown, 0);
+    Ok(())
 }
 
 /// Decodes up to `batch_rows` rows from `reader` into a zero-copy Arrow [`DecodedLeaf`].
@@ -816,6 +1036,31 @@ pub(crate) fn decode_leaf_batch<S: ChunkDataSource>(
     plan: &LeafPlan,
     window: BatchWindow<'_>,
     convert_scratch: &mut Option<MutableBuffer>,
+) -> Result<DecodedLeaf, ArrowError> {
+    decode_leaf_batch_with_nulls(
+        input,
+        codecs,
+        parquet_schema,
+        plan,
+        window,
+        convert_scratch,
+        plan.nullable,
+    )
+}
+
+/// Decodes one leaf batch while explicitly controlling whether the leaf's validity bitmap
+/// is preserved on the returned array (`keep_nulls`).
+///
+/// Used by dictionary fallback decoding to keep masked ancestor nulls during value
+/// deduplication so null struct rows do not synthesize phantom `""`/`0` dictionary entries.
+pub(crate) fn decode_leaf_batch_with_nulls<S: ChunkDataSource>(
+    input: LeafInput<'_, S>,
+    codecs: &mut Codecs,
+    parquet_schema: &ParquetSchema,
+    plan: &LeafPlan,
+    window: BatchWindow<'_>,
+    convert_scratch: &mut Option<MutableBuffer>,
+    keep_nulls: bool,
 ) -> Result<DecodedLeaf, ArrowError> {
     let BatchWindow {
         batch_rows,
@@ -889,7 +1134,7 @@ pub(crate) fn decode_leaf_batch<S: ChunkDataSource>(
     bufs.finish_with_scratch(
         plan.value_type(),
         plan.conversion,
-        plan.nullable,
+        keep_nulls,
         &plan.ancestors,
         Some(convert_scratch),
     )
@@ -1050,5 +1295,149 @@ fn wrap_fixed_buffer(
             field: String::new(),
             reason: format!("fixed layout cannot construct Arrow {data_type}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocate_rejects_unbounded_fixed_width_buffers() {
+        // Bug #5b: FLBA(1 GiB) with 8192 rows (8 TiB) or 1 row (1 GiB) must fail
+        // immediately without OOMing.
+        let err_many = LeafBuffers::allocate(
+            ValuesLayout::Fixed {
+                value_size: 1_073_741_824,
+            },
+            false,
+            BatchSizing::for_rows(8192),
+            &[],
+        );
+        assert!(matches!(
+            err_many,
+            Err(ArrowError::Read(ReadError::OffsetsBeyondLimit))
+        ));
+
+        let err_one = LeafBuffers::allocate(
+            ValuesLayout::Fixed {
+                value_size: 1_073_741_824,
+            },
+            false,
+            BatchSizing::for_rows(1),
+            &[],
+        );
+        assert!(matches!(
+            err_one,
+            Err(ArrowError::Read(ReadError::OffsetsBeyondLimit))
+        ));
+
+        // 1 MiB * 4096 = 4 GiB > i32::MAX must also return Err instead of allocating 4 GiB.
+        let err_overflow = LeafBuffers::allocate(
+            ValuesLayout::Fixed {
+                value_size: 1_048_576,
+            },
+            false,
+            BatchSizing::for_rows(4096),
+            &[],
+        );
+        assert!(matches!(
+            err_overflow,
+            Err(ArrowError::Read(ReadError::OffsetsBeyondLimit))
+        ));
+    }
+
+    #[test]
+    fn allocate_caps_initial_fixed_width_buffer_for_progressive_growth() {
+        // 1 MiB * 100 = 100 MiB <= i32::MAX is valid, but initial allocation is capped at
+        // FIXED_INIT_BYTES_MAX (16 MiB) so corrupt chunks fail on page 0 without committing
+        // 100 MiB upfront.
+        let bufs = LeafBuffers::allocate(
+            ValuesLayout::Fixed {
+                value_size: 1_048_576,
+            },
+            false,
+            BatchSizing::for_rows(100),
+            &[],
+        )
+        .unwrap();
+        let ValuesBuffers::Fixed { values, .. } = bufs.values else {
+            panic!("expected fixed values buffer");
+        };
+        assert_eq!(values.len(), FIXED_INIT_BYTES_MAX);
+    }
+
+    #[test]
+    fn allocate_dictionary_starts_empty_for_wide_fixed_width() {
+        // Bug #5b: wide FLBA dictionary must allocate 0 bytes before read_dictionary parses
+        // and validates the dictionary header against Limits::page_size_max.
+        let bufs = LeafBuffers::allocate_dictionary(ValuesLayout::Fixed {
+            value_size: 1_073_741_824,
+        })
+        .unwrap();
+        let ValuesBuffers::Fixed { values, .. } = bufs.values else {
+            panic!("expected fixed values buffer");
+        };
+        assert_eq!(values.len(), 0);
+
+        // Normal narrow fixed-width dictionaries keep their 256-entry fast path.
+        let narrow =
+            LeafBuffers::allocate_dictionary(ValuesLayout::Fixed { value_size: 8 }).unwrap();
+        let ValuesBuffers::Fixed {
+            values: narrow_values,
+            ..
+        } = narrow.values
+        else {
+            panic!("expected fixed values buffer");
+        };
+        assert_eq!(narrow_values.len(), 256 * 8);
+    }
+
+    #[test]
+    fn grow_variable_32_does_not_fail_prematurely_on_conservative_needed_hint() {
+        // Bug #27: a page-wide `needed = i32::MAX` hint while `values.len() = 1_000` and
+        // `values_size = 500` must grow the buffer instead of failing with
+        // `OffsetsBeyondLimit`.
+        let mut bufs = LeafBuffers {
+            values: ValuesBuffers::Variable {
+                values: MutableBuffer::from_len_zeroed(1_000),
+                offsets: MutableBuffer::from_len_zeroed(16),
+                large: false,
+            },
+            validity: None,
+            state: OutputState::default().with_values_size(500),
+            ancestors: Vec::new(),
+        };
+        bufs.grow_with_source::<&[u8]>(OutputBuffer::Values, i32::MAX.cast_unsigned(), None)
+            .unwrap();
+        let ValuesBuffers::Variable { values, .. } = &bufs.values else {
+            panic!("expected variable values buffer");
+        };
+        assert!(values.len() > 1_000);
+        i32::try_from(values.len()).unwrap();
+    }
+
+    #[test]
+    fn grow_variable_32_errors_only_at_ceiling() {
+        // Simulate a small 32-bit offset ceiling (2_000 bytes) to verify both growing right
+        // up to the ceiling and returning `OffsetsBeyondLimit` once the ceiling is hit.
+        let mut buf = MutableBuffer::from_len_zeroed(1_000);
+        grow_variable_32(&mut buf, 500, 10_000, 2_000).unwrap();
+        assert_eq!(buf.len(), 2_000);
+
+        // Now `buf.len() == limit`: another OutputFull must fail with OffsetsBeyondLimit.
+        let err = grow_variable_32(&mut buf, 500, 10, 2_000);
+        assert!(matches!(
+            err,
+            Err(ArrowError::Read(ReadError::OffsetsBeyondLimit))
+        ));
+
+        // If `values_size` itself has reached the ceiling, must also fail.
+        let mut small = MutableBuffer::from_len_zeroed(1_000);
+        let err_written = grow_variable_32(&mut small, 2_000, 10, 2_000);
+        assert!(matches!(
+            err_written,
+            Err(ArrowError::Read(ReadError::OffsetsBeyondLimit))
+        ));
     }
 }

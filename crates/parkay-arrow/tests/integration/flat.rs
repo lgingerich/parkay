@@ -1238,3 +1238,132 @@ fn ergonomic_projections_sources_and_filter_conversions() {
     assert!(ps.column_by_path(&["i32"]).is_some());
     assert!(ps.column_by_path(&["does_not_exist"]).is_none());
 }
+
+#[test]
+fn flba_1gib_8192_rows_returns_err_instead_of_oom() {
+    use parquet::column::writer::ColumnWriter;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    // Bug #5b: a tiny (~300-byte) all-null Parquet file declaring FIXED_LEN_BYTE_ARRAY(1 GiB)
+    // with 8192 rows (or 1 row) previously computed 8 TiB (or 1 GiB) upfront in
+    // `LeafBuffers::allocate_with_scratch` and OOM-aborted before reading page 0.
+    for row_count in [8192_usize, 1_usize] {
+        let schema = Arc::new(
+            parse_message_type("message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (1073741824) big; }")
+                .unwrap(),
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .build(),
+        );
+        let mut file = Vec::new();
+        let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
+        let mut rg = writer.next_row_group().unwrap();
+        {
+            let mut col = rg.next_column().unwrap().unwrap();
+            let ColumnWriter::FixedLenByteArrayColumnWriter(w) = col.untyped() else {
+                panic!("expected FLBA writer");
+            };
+            let def_levels = vec![0_i16; row_count];
+            w.write_batch(&[], Some(&def_levels), None).unwrap();
+            col.close().unwrap();
+        }
+        rg.close().unwrap();
+        writer.close().unwrap();
+        assert!(file.len() < 1024, "fixture should be tiny (~300 bytes)");
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(file),
+            Limits::new().with_page_size_max(1024 * 1024),
+            ArrowSchemaOptions::new(),
+        )
+        .unwrap()
+        .with_batch_size(row_count)
+        .build()
+        .unwrap();
+        let res: Result<Vec<RecordBatch>, _> = reader.collect();
+        assert!(
+            res.is_err(),
+            "expected Err for FLBA(1 GiB) with {row_count} rows, got Ok"
+        );
+    }
+}
+
+#[test]
+fn flba_progressive_chunking_decodes_wide_batch_accurately() {
+    use parquet::column::writer::ColumnWriter;
+    use parquet::data_type::FixedLenByteArray;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    // 150 rows * 128 KiB = 19.2 MiB > 16 MiB FIXED_INIT_BYTES_MAX, exercising progressive
+    // fixed-width buffer growth inside `LeafBuffers::read_window`.
+    let width = 128 * 1024_usize;
+    let rows = 150_usize;
+    let schema = Arc::new(
+        parse_message_type(&format!(
+            "message root {{ OPTIONAL FIXED_LEN_BYTE_ARRAY ({width}) blob; }}"
+        ))
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .build(),
+    );
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::FixedLenByteArrayColumnWriter(w) = col.untyped() else {
+            panic!("expected FLBA writer");
+        };
+        let mut def_levels = Vec::with_capacity(rows);
+        let mut values = Vec::new();
+        for i in 0..rows {
+            if i % 10 == 0 {
+                def_levels.push(0_i16);
+            } else {
+                def_levels.push(1_i16);
+                let mut payload = vec![(i & 0xFF) as u8; width];
+                payload[0] = i as u8;
+                payload[width - 1] = (i as u8).wrapping_mul(7);
+                values.push(FixedLenByteArray::from(payload));
+            }
+        }
+        w.write_batch(&values, Some(&def_levels), None).unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file))
+        .unwrap()
+        .with_batch_size(rows)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    let col = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<FixedSizeBinaryArray>()
+        .unwrap();
+    assert_eq!(col.len(), rows);
+    for i in 0..rows {
+        if i % 10 == 0 {
+            assert!(col.is_null(i));
+        } else {
+            let v = col.value(i);
+            assert_eq!(v.len(), width);
+            assert_eq!(v[0], i as u8);
+            assert_eq!(v[width / 2], (i & 0xFF) as u8);
+            assert_eq!(v[width - 1], (i as u8).wrapping_mul(7));
+        }
+    }
+}

@@ -450,3 +450,178 @@ fn arrow_cast_dict_to_strings(arr: &ArrayRef) -> Vec<Option<String>> {
         other => panic!("expected dictionary, got {other}"),
     }
 }
+
+#[test]
+fn flba_1gib_dictionary_does_not_oom_before_header_validation() {
+    use arrow_array::FixedSizeBinaryArray;
+    use parquet::column::writer::ColumnWriter;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    // Bug #5b in `load_dictionary`: a tiny all-null Parquet file declaring
+    // FIXED_LEN_BYTE_ARRAY(1 GiB) with dictionary encoding previously allocated
+    // 256 * 1 GiB = 256 GiB upfront before reading the dictionary page header.
+    let schema = Arc::new(
+        parse_message_type("message root { OPTIONAL FIXED_LEN_BYTE_ARRAY (1073741824) big; }")
+            .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .build(),
+    );
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut file, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::FixedLenByteArrayColumnWriter(w) = col.untyped() else {
+            panic!("expected FLBA writer");
+        };
+        let def_levels = vec![0_i16; 16];
+        w.write_batch(&[], Some(&def_levels), None).unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+    assert!(file.len() < 1024, "fixture should be tiny (~300 bytes)");
+
+    // With DictionaryPolicy::Preserve, `load_dictionary` starts with a 0-byte buffer,
+    // validates the 0-entry dictionary page without allocating 256 GiB, and returns a valid
+    // all-null Dictionary<Int32, FixedSizeBinary(1 GiB)> with 0 dictionary values.
+    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        Bytes::from(file),
+        Limits::new().with_page_size_max(1024 * 1024),
+        ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+    assert_eq!(batches.len(), 1);
+    let dict = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<DictionaryArray<Int32Type>>()
+        .unwrap();
+    assert_eq!(dict.len(), 16);
+    assert_eq!(dict.null_count(), 16);
+    let vals = dict
+        .values()
+        .as_any()
+        .downcast_ref::<FixedSizeBinaryArray>()
+        .unwrap();
+    assert_eq!(vals.len(), 0);
+    assert_eq!(vals.value_length(), 1_073_741_824);
+}
+
+#[test]
+fn fallback_dictionary_in_optional_struct_does_not_synthesize_phantom_entry() {
+    use arrow_array::{Int8Array, StructArray};
+    use arrow_buffer::NullBuffer;
+    use arrow_schema::Fields;
+
+    // Bug #26: `s: Optional Struct { d: Required Dictionary<Int8, Utf8> }` written as
+    // PLAIN with 128 distinct non-empty strings ("v0".."v127") + 1 row where `s = NULL`.
+    // Previously `decode_fallback_dictionary_batch` discarded `d`'s masked null bitmap
+    // before deduplication, synthesizing a phantom "" entry (#129) and overflowing Int8.
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let child_field = Arc::new(Field::new("d", dict_type, false));
+    let mut keys = Vec::with_capacity(129);
+    let mut values = Vec::with_capacity(128);
+    for i in 0_i8..=127_i8 {
+        keys.push(i);
+        values.push(format!("v{i}"));
+    }
+    // Masked key for the row where parent struct `s` is NULL.
+    keys.push(0_i8);
+    let dict_arr = DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(keys),
+        Arc::new(StringArray::from(values)),
+    )
+    .unwrap();
+
+    let mut struct_validity = vec![true; 129];
+    struct_validity[128] = false;
+    let struct_arr = StructArray::try_new(
+        Fields::from(vec![Arc::clone(&child_field)]),
+        vec![Arc::new(dict_arr)],
+        Some(NullBuffer::from(struct_validity)),
+    )
+    .unwrap();
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        struct_arr.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(struct_arr)]).unwrap();
+
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .build();
+    let bytes = write_batch(&batch, Some(props));
+
+    let out = read_parkay(bytes, 256);
+    assert_eq!(out.num_rows(), 129);
+    let out_struct = out
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(out_struct.null_count(), 1);
+    assert!(out_struct.is_null(128));
+
+    let out_dict = out_struct
+        .column(0)
+        .as_any()
+        .downcast_ref::<DictionaryArray<Int8Type>>()
+        .unwrap();
+    assert_eq!(out_dict.null_count(), 0);
+    assert_eq!(out_dict.values().len(), 128);
+    let out_vals = out_dict
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    for i in 0..128 {
+        assert!(!out_struct.is_null(i));
+        let k = usize::try_from(out_dict.keys().value(i)).unwrap();
+        assert_eq!(out_vals.value(k), format!("v{i}"));
+    }
+
+    // Also verify all-null batch: `s = NULL` for every row -> empty dictionary keeps key
+    // nulls so key `0` is never an out-of-bounds non-null index.
+    let all_null_dict = DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(vec![None, None, None]),
+        Arc::new(StringArray::from(Vec::<&str>::new())),
+    )
+    .unwrap();
+    let all_null_struct = StructArray::try_new(
+        Fields::from(vec![Arc::clone(&child_field)]),
+        vec![Arc::new(all_null_dict)],
+        Some(NullBuffer::from(vec![false, false, false])),
+    )
+    .unwrap();
+    let all_null_batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(all_null_struct)]).unwrap();
+    let props2 = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .build();
+    let out_all_null = read_parkay(write_batch(&all_null_batch, Some(props2)), 16);
+    assert_eq!(out_all_null.num_rows(), 3);
+    let out_struct2 = out_all_null
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(out_struct2.null_count(), 3);
+    let out_dict2 = out_struct2
+        .column(0)
+        .as_any()
+        .downcast_ref::<DictionaryArray<Int8Type>>()
+        .unwrap();
+    assert_eq!(out_dict2.values().len(), 0);
+    assert_eq!(out_dict2.null_count(), 3);
+}

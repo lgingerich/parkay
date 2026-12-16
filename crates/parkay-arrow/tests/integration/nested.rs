@@ -807,3 +807,385 @@ fn empty_struct_preserves_row_count() {
     assert_eq!(actual_empty.num_rows(), rows);
     assert_eq!(actual_empty.column(1).len(), rows);
 }
+
+fn read_and_validate_batches(bytes: bytes::Bytes, batch_size: usize) -> Vec<RecordBatch> {
+    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .with_batch_size(batch_size)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for batch in &batches {
+        for col in batch.columns() {
+            col.to_data().validate_full().unwrap();
+        }
+    }
+    batches
+}
+
+fn build_optional_struct_fsl_dict_batch(
+    values: &[&str],
+    struct_validity: Vec<bool>,
+) -> (RecordBatch, Arc<Field>) {
+    use arrow_array::FixedSizeListArray;
+    use arrow_array::types::Int32Type;
+
+    let mut dict_builder = StringDictionaryBuilder::<Int32Type>::new();
+    for val in values {
+        dict_builder.append_value(val);
+    }
+    let dict_arr: ArrayRef = Arc::new(dict_builder.finish());
+    let item_field = Arc::new(Field::new("item", dict_arr.data_type().clone(), false));
+    let fsl_arr: ArrayRef =
+        Arc::new(FixedSizeListArray::try_new(Arc::clone(&item_field), 2, dict_arr, None).unwrap());
+    let struct_fields = Fields::from(vec![Field::new(
+        "fsl",
+        DataType::FixedSizeList(Arc::clone(&item_field), 2),
+        false,
+    )]);
+    let st = StructArray::try_new(
+        struct_fields,
+        vec![fsl_arr],
+        Some(NullBuffer::from(struct_validity)),
+    )
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        st.data_type().clone(),
+        true,
+    )]));
+    (
+        RecordBatch::try_new(schema, vec![Arc::new(st)]).unwrap(),
+        item_field,
+    )
+}
+
+#[test]
+fn required_fsl_empty_dictionary_inside_optional_struct_preserves_nulls() {
+    use arrow_array::types::Int32Type;
+    use arrow_array::{DictionaryArray, FixedSizeListArray};
+
+    // 1a. Dictionary-encoded all-null row group (4 rows, all `s` null).
+    let (batch, item_field) =
+        build_optional_struct_fsl_dict_batch(&["placeholder"; 8], vec![false; 4]);
+    let dict_props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .build();
+    let batches = read_and_validate_batches(write_batch(&batch, Some(dict_props)), 2);
+    for b in &batches {
+        let out_st = b.column(0).as_any().downcast_ref::<StructArray>().unwrap();
+        let out_fsl = out_st
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert_eq!(out_fsl.null_count(), out_st.len());
+        FixedSizeListArray::try_new(
+            Arc::clone(&item_field),
+            2,
+            Arc::clone(out_fsl.values()),
+            out_fsl.nulls().cloned(),
+        )
+        .unwrap();
+    }
+    let actual = concat_batches(&batches);
+    assert_eq!(actual.schema(), batch.schema());
+    assert_eq!(actual.num_rows(), 4);
+    assert_eq!(actual.column(0).null_count(), 4);
+
+    // 1b. PLAIN fallback with mixed valid + null rows and `batch_size = 1` (0-entry per-batch dict).
+    let (plain_batch, _) = build_optional_struct_fsl_dict_batch(
+        &["alpha", "beta", "u0", "u1", "gamma", "alpha", "u2", "u3"],
+        vec![true, false, true, false],
+    );
+    let plain_props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .build();
+    let plain_batches = read_and_validate_batches(write_batch(&plain_batch, Some(plain_props)), 1);
+    assert_eq!(plain_batches.len(), 4);
+    let plain_actual = concat_batches(&plain_batches);
+    let out_st = plain_actual
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert!(out_st.is_valid(0) && out_st.is_null(1) && out_st.is_valid(2) && out_st.is_null(3));
+    let out_fsl = out_st
+        .column(0)
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .unwrap();
+    let dict = out_fsl
+        .values()
+        .as_any()
+        .downcast_ref::<DictionaryArray<Int32Type>>()
+        .unwrap();
+    let dict_vals = dict
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(dict_vals.value(dict.key(0).unwrap()), "alpha");
+    assert_eq!(dict_vals.value(dict.key(1).unwrap()), "beta");
+    assert_eq!(dict_vals.value(dict.key(4).unwrap()), "gamma");
+    assert_eq!(dict_vals.value(dict.key(5).unwrap()), "alpha");
+}
+
+#[test]
+fn required_fsl_nested_struct_empty_dictionary_inside_optional_struct_preserves_nulls() {
+    use arrow_array::FixedSizeListArray;
+    use arrow_array::types::Int32Type;
+
+    // s: Optional Struct { fsl: Required FixedSizeList(2)<item: Required Struct { d: Required Dictionary<Int32, Utf8> }> }
+    // Both dictionary-encoded all-null row group and PLAIN fallback with batch_size = 1.
+    for (dict_enabled, validity, batch_size) in [
+        (true, vec![false, false, false, false], 2_usize),
+        (false, vec![true, false, true, false], 1_usize),
+    ] {
+        let mut dict_builder = StringDictionaryBuilder::<Int32Type>::new();
+        for val in ["k0", "k1", "p0", "p1", "k2", "k0", "p2", "p3"] {
+            dict_builder.append_value(val);
+        }
+        let dict_arr: ArrayRef = Arc::new(dict_builder.finish());
+        let item_struct_fields =
+            Fields::from(vec![Field::new("d", dict_arr.data_type().clone(), false)]);
+        let item_struct: ArrayRef = Arc::new(
+            StructArray::try_new(item_struct_fields.clone(), vec![dict_arr], None).unwrap(),
+        );
+        let item_field = Arc::new(Field::new("item", item_struct.data_type().clone(), false));
+        let fsl_arr: ArrayRef = Arc::new(
+            FixedSizeListArray::try_new(Arc::clone(&item_field), 2, item_struct, None).unwrap(),
+        );
+        let outer_fields = Fields::from(vec![Field::new(
+            "fsl",
+            DataType::FixedSizeList(Arc::clone(&item_field), 2),
+            false,
+        )]);
+        let outer = StructArray::try_new(
+            outer_fields,
+            vec![fsl_arr],
+            Some(NullBuffer::from(validity.clone())),
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            outer.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(outer)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(dict_enabled)
+            .build();
+        let batches = read_and_validate_batches(write_batch(&batch, Some(props)), batch_size);
+        for b in &batches {
+            let out_st = b.column(0).as_any().downcast_ref::<StructArray>().unwrap();
+            let out_fsl = out_st
+                .column(0)
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .unwrap();
+            let out_item = out_fsl
+                .values()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            StructArray::try_new(
+                item_struct_fields.clone(),
+                out_item.columns().to_vec(),
+                out_item.nulls().cloned(),
+            )
+            .unwrap();
+            FixedSizeListArray::try_new(
+                Arc::clone(&item_field),
+                2,
+                Arc::clone(out_fsl.values()),
+                out_fsl.nulls().cloned(),
+            )
+            .unwrap();
+        }
+        let actual = concat_batches(&batches);
+        assert_eq!(actual.schema(), batch.schema());
+        assert_eq!(actual.num_rows(), validity.len());
+        let expected_nulls = validity.iter().filter(|&&v| !v).count();
+        assert_eq!(actual.column(0).null_count(), expected_nulls);
+    }
+}
+
+#[test]
+fn required_fsl_of_non_nullable_null_inside_optional_struct_propagates_enclosing_nulls() {
+    use arrow_array::{FixedSizeListArray, NullArray};
+
+    // Write a 3-row file where `s` is all-null Optional Struct containing a Required
+    // FixedSizeList(2) of `Null` items, with `ARROW:schema` declaring `item` non-nullable.
+    let ok_item_field = Arc::new(Field::new("item", DataType::Null, true));
+    let ok_fsl: ArrayRef = Arc::new(
+        FixedSizeListArray::try_new(
+            Arc::clone(&ok_item_field),
+            2,
+            Arc::new(NullArray::new(6)),
+            None,
+        )
+        .unwrap(),
+    );
+    let ok_struct_fields = Fields::from(vec![Field::new(
+        "fsl",
+        DataType::FixedSizeList(ok_item_field, 2),
+        false,
+    )]);
+    let ok_st = StructArray::try_new(
+        ok_struct_fields,
+        vec![ok_fsl],
+        Some(NullBuffer::new_null(3)),
+    )
+    .unwrap();
+    let ok_schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        ok_st.data_type().clone(),
+        true,
+    )]));
+    let ok_batch = RecordBatch::try_new(ok_schema, vec![Arc::new(ok_st)]).unwrap();
+
+    let non_null_item_field = Arc::new(Field::new("item", DataType::Null, false));
+    let target_schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        DataType::Struct(Fields::from(vec![Field::new(
+            "fsl",
+            DataType::FixedSizeList(Arc::clone(&non_null_item_field), 2),
+            false,
+        )])),
+        true,
+    )]));
+    let props = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![crate::support::encode_arrow_schema_kv(
+            &target_schema,
+        )]))
+        .build();
+    let mut buf = Vec::new();
+    let options = parquet::arrow::arrow_writer::ArrowWriterOptions::new()
+        .with_properties(props)
+        .with_skip_arrow_metadata(true);
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new_with_options(&mut buf, ok_batch.schema(), options)
+            .unwrap();
+    writer.write(&ok_batch).unwrap();
+    writer.close().unwrap();
+
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(buf)).unwrap();
+    assert_eq!(builder.arrow_schema(), &target_schema);
+    let batches: Vec<RecordBatch> = builder
+        .with_batch_size(2)
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(batches.len(), 2);
+    for batch in &batches {
+        batch.column(0).to_data().validate_full().unwrap();
+        let st = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let fsl = st
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        // `fsl` must propagate `s`'s enclosing nulls so the non-nullable `Null` item is masked.
+        assert_eq!(fsl.null_count(), st.len());
+        FixedSizeListArray::try_new(
+            Arc::clone(&non_null_item_field),
+            2,
+            Arc::clone(fsl.values()),
+            fsl.nulls().cloned(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn fixed_size_list_pad_rejects_oversized_null_row_allocation() {
+    // 1 NULL row of `OPTIONAL FixedSizeList(Int32, i32::MAX)` and
+    // `OPTIONAL FixedSizeList(Decimal256(76, 0), i32::MAX)` must return
+    // `Err(ArrowError::IncompatibleSchema { .. })` immediately without attempting a
+    // multi-GiB allocation in `MutableArrayData::new`.
+    let cases = [
+        (
+            "message root { optional group fsl (LIST) { repeated group list { optional int32 item; } } }",
+            DataType::Int32,
+            true,
+        ),
+        (
+            "message root { optional group fsl (LIST) { repeated group list { optional fixed_len_byte_array(32) item (DECIMAL(76, 0)); } } }",
+            DataType::Decimal256(76, 0),
+            false,
+        ),
+    ];
+
+    for (pq_schema_str, item_type, is_int32) in cases {
+        let arrow_schema = Arc::new(Schema::new(vec![Field::new(
+            "fsl",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", item_type.clone(), true)),
+                i32::MAX,
+            ),
+            true,
+        )]));
+        let pq_schema =
+            Arc::new(parquet::schema::parser::parse_message_type(pq_schema_str).unwrap());
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_key_value_metadata(Some(vec![crate::support::encode_arrow_schema_kv(
+                    &arrow_schema,
+                )]))
+                .build(),
+        );
+        let mut buf = Vec::new();
+        let mut writer =
+            parquet::file::writer::SerializedFileWriter::new(&mut buf, pq_schema, props).unwrap();
+        {
+            let mut rg = writer.next_row_group().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            if is_int32 {
+                col.typed::<parquet::data_type::Int32Type>()
+                    .write_batch(&[], Some(&[0]), Some(&[0]))
+                    .unwrap();
+            } else {
+                col.typed::<parquet::data_type::FixedLenByteArrayType>()
+                    .write_batch(&[], Some(&[0]), Some(&[0]))
+                    .unwrap();
+            }
+            col.close().unwrap();
+            rg.close().unwrap();
+        }
+        writer.close().unwrap();
+
+        let bytes = bytes::Bytes::from(buf);
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap();
+        let mut decoder = parkay_arrow::RowGroupDecoder::try_new(
+            Arc::new(builder.plan().clone()),
+            Arc::new(builder.parquet_schema().clone()),
+            builder.metadata(),
+            0,
+            &parkay::Limits::new(),
+        )
+        .unwrap();
+        let raw_slice: &[u8] = bytes.as_ref();
+        let err = decoder.next_batch(&raw_slice, 16).unwrap_err();
+        assert!(
+            matches!(err, parkay_arrow::ArrowError::IncompatibleSchema { .. }),
+            "expected IncompatibleSchema for oversized FixedSizeList({item_type:?}, i32::MAX) padding, got {err:?}"
+        );
+
+        let reader_err = builder
+            .build()
+            .unwrap()
+            .collect::<Result<Vec<RecordBatch>, _>>()
+            .unwrap_err();
+        assert!(
+            reader_err.to_string().contains("exceeds limit"),
+            "expected padded allocation limit error from reader, got {reader_err}"
+        );
+    }
+}

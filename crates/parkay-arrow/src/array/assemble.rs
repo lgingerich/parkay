@@ -7,12 +7,21 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, NullArray, OffsetSizeTrait, make_array};
 use arrow_buffer::{ArrowNativeType, Buffer, NullBuffer, ScalarBuffer};
 use arrow_data::transform::MutableArrayData;
-use arrow_schema::{DataType, FieldRef};
+use arrow_schema::{DataType, FieldRef, IntervalUnit, UnionMode};
 
 use super::leaf::{DecodedAncestor, DecodedLeaf};
 use crate::ArrowError;
 use crate::schema::{AncestorPlanKind, FieldPlan, ListKind, ValidityBinding};
 use crate::unchecked;
+
+/// Upper bound on estimated bytes allocated when padding null `FixedSizeList` rows.
+///
+/// Prevents a single null row of `FixedSizeList(T, i32::MAX)` (0 bytes on disk) from
+/// triggering multi-GiB eager allocation in `MutableArrayData::new`.
+const MAX_FIXED_SIZE_LIST_PAD_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum type-nesting depth walked by fixed-size-list padding helpers.
+const PAD_TYPE_DEPTH_MAX: u16 = 256;
 
 /// Mutable leaf and ancestor arrays consumed once during bottom-up batch assembly.
 struct AssemblyState {
@@ -350,16 +359,31 @@ impl AssemblyState {
             child
         };
 
+        let mut child_has_masked_nulls = false;
         if !item_field.is_nullable() {
-            let expanded_parent = effective_nulls.map(|n| n.expand(size_usize));
-            check_child_non_null(item_field, &final_child, expanded_parent.as_ref())?;
+            child_has_masked_nulls = final_child.nulls().is_some_and(|n| n.null_count() > 0)
+                || final_child.logical_null_count() > 0;
+            if child_has_masked_nulls {
+                let expanded_parent = effective_nulls.map(|n| n.expand(size_usize));
+                check_child_non_null(item_field, &final_child, expanded_parent.as_ref())?;
+            }
         }
+
+        // A required `FixedSizeList` inside an optional `Struct` may hold a non-nullable
+        // child whose null slots are masked by `enclosing_nulls` (for example an empty-value
+        // `Dictionary` or a `Null` item). Propagate `enclosing_nulls` onto the list so the
+        // `FixedSizeListArray` itself satisfies Arrow's non-nullable child invariant.
+        let fsl_nulls = if nulls.is_none() && child_has_masked_nulls {
+            enclosing_nulls.cloned()
+        } else {
+            nulls
+        };
 
         Ok(unchecked::into_ref(unchecked::fixed_size_list_array(
             Arc::clone(item_field),
             size,
             final_child,
-            nulls,
+            fsl_nulls,
             parent_slots,
         )))
     }
@@ -523,6 +547,26 @@ fn pad_fixed_size_list_child(
             reason: format!("FixedSizeList padded length {total_slots} exceeds i32::MAX"),
         });
     }
+    let elem_bytes = estimated_element_bytes(child.data_type());
+    let Some(padded_bytes) = total_slots.checked_mul(elem_bytes) else {
+        return Err(ArrowError::IncompatibleSchema {
+            field: field.name().clone(),
+            arrow_type: field.data_type().clone(),
+            reason: format!(
+                "FixedSizeList padded size overflow: {total_slots} slots * {elem_bytes} bytes/slot"
+            ),
+        });
+    };
+    if padded_bytes > MAX_FIXED_SIZE_LIST_PAD_BYTES {
+        return Err(ArrowError::IncompatibleSchema {
+            field: field.name().clone(),
+            arrow_type: field.data_type().clone(),
+            reason: format!(
+                "FixedSizeList padded allocation {padded_bytes} bytes exceeds limit \
+                 {MAX_FIXED_SIZE_LIST_PAD_BYTES} bytes"
+            ),
+        });
+    }
     let data = child.to_data();
     let mut mutable = MutableArrayData::new(vec![&data], true, total_slots);
     let mut i = 0;
@@ -560,23 +604,169 @@ fn pad_fixed_size_list_child(
     Ok(make_array(frozen))
 }
 
+fn estimated_element_bytes(data_type: &DataType) -> usize {
+    estimated_element_bytes_bounded(data_type, 0)
+}
+
+fn estimated_element_bytes_bounded(data_type: &DataType, depth: u16) -> usize {
+    if depth >= PAD_TYPE_DEPTH_MAX {
+        return usize::MAX;
+    }
+    let next_depth = depth + 1;
+    match data_type {
+        DataType::Null | DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => 2,
+        DataType::Int32
+        | DataType::UInt32
+        | DataType::Float32
+        | DataType::Date32
+        | DataType::Time32(_)
+        | DataType::Interval(IntervalUnit::YearMonth)
+        | DataType::Decimal32(_, _)
+        | DataType::Utf8
+        | DataType::Binary
+        | DataType::List(_)
+        | DataType::Map(_, _) => 4,
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date64
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_)
+        | DataType::Interval(IntervalUnit::DayTime)
+        | DataType::Decimal64(_, _)
+        | DataType::LargeUtf8
+        | DataType::LargeBinary
+        | DataType::LargeList(_)
+        | DataType::ListView(_) => 8,
+        DataType::Decimal128(_, _)
+        | DataType::Interval(IntervalUnit::MonthDayNano)
+        | DataType::Utf8View
+        | DataType::BinaryView
+        | DataType::LargeListView(_) => 16,
+        DataType::Decimal256(_, _) => 32,
+        DataType::FixedSizeBinary(width) => usize::try_from(*width).unwrap_or(0).max(1),
+        DataType::Dictionary(key_type, _) => estimated_element_bytes_bounded(key_type, next_depth),
+        DataType::FixedSizeList(item_field, size) => {
+            let count = usize::try_from(*size).unwrap_or(0);
+            if count == 0 {
+                1
+            } else {
+                estimated_element_bytes_bounded(item_field.data_type(), next_depth)
+                    .saturating_mul(count)
+                    .max(1)
+            }
+        }
+        DataType::Struct(fields) => {
+            let mut total: usize = 0;
+            for child in fields {
+                total = total.saturating_add(estimated_element_bytes_bounded(
+                    child.data_type(),
+                    next_depth,
+                ));
+            }
+            total.max(1)
+        }
+        DataType::Union(fields, mode) => {
+            let mut total: usize = match mode {
+                UnionMode::Sparse => 1,
+                UnionMode::Dense => 5,
+            };
+            for (_, child) in fields.iter() {
+                total = total.saturating_add(estimated_element_bytes_bounded(
+                    child.data_type(),
+                    next_depth,
+                ));
+            }
+            total.max(1)
+        }
+        DataType::RunEndEncoded(run_ends, values) => {
+            estimated_element_bytes_bounded(run_ends.data_type(), next_depth)
+                .saturating_add(estimated_element_bytes_bounded(
+                    values.data_type(),
+                    next_depth,
+                ))
+                .max(1)
+        }
+    }
+}
+
 fn strip_padded_nulls(
     data: arrow_data::ArrayData,
     original: &arrow_data::ArrayData,
 ) -> Result<arrow_data::ArrayData, arrow_schema::ArrowError> {
-    if original.nulls().is_some() {
+    strip_padded_nulls_bounded(data, original, 0)
+}
+
+fn strip_padded_nulls_bounded(
+    data: arrow_data::ArrayData,
+    original: &arrow_data::ArrayData,
+    depth: u16,
+) -> Result<arrow_data::ArrayData, arrow_schema::ArrowError> {
+    if original.nulls().is_some() || depth >= PAD_TYPE_DEPTH_MAX {
         return Ok(data);
     }
-    let child_data: Vec<arrow_data::ArrayData> = data
-        .child_data()
-        .iter()
-        .zip(original.child_data())
-        .map(|(child, orig_child)| strip_padded_nulls(child.clone(), orig_child))
-        .collect::<Result<_, _>>()?;
-    data.into_builder()
-        .nulls(None)
-        .child_data(child_data)
-        .build()
+    let next_depth = depth + 1;
+    match data.data_type() {
+        DataType::Null => Ok(data),
+        DataType::Dictionary(_, _) => {
+            // Never strip nulls from a dictionary whose values array is empty: padded
+            // keys are `0`, which would become out-of-bounds non-null indices (`0 >= 0`).
+            // Leave the dictionary values child untouched because padding only extends keys.
+            if data
+                .child_data()
+                .first()
+                .is_some_and(arrow_data::ArrayData::is_empty)
+            {
+                return Ok(data);
+            }
+            data.into_builder().nulls(None).build()
+        }
+        DataType::Struct(fields) => {
+            let child_data: Vec<arrow_data::ArrayData> = data
+                .child_data()
+                .iter()
+                .zip(original.child_data())
+                .map(|(child, orig_child)| {
+                    strip_padded_nulls_bounded(child.clone(), orig_child, next_depth)
+                })
+                .collect::<Result<_, _>>()?;
+            let must_keep_nulls = fields
+                .iter()
+                .zip(&child_data)
+                .any(|(f, c)| !f.is_nullable() && array_data_has_logical_nulls(c));
+            let builder = data.into_builder().child_data(child_data);
+            if must_keep_nulls {
+                builder.build()
+            } else {
+                builder.nulls(None).build()
+            }
+        }
+        DataType::FixedSizeList(item_field, _) => {
+            let child_data: Vec<arrow_data::ArrayData> = data
+                .child_data()
+                .iter()
+                .zip(original.child_data())
+                .map(|(child, orig_child)| {
+                    strip_padded_nulls_bounded(child.clone(), orig_child, next_depth)
+                })
+                .collect::<Result<_, _>>()?;
+            let must_keep_nulls = !item_field.is_nullable()
+                && child_data.first().is_some_and(array_data_has_logical_nulls);
+            let builder = data.into_builder().child_data(child_data);
+            if must_keep_nulls {
+                builder.build()
+            } else {
+                builder.nulls(None).build()
+            }
+        }
+        _ => data.into_builder().nulls(None).build(),
+    }
+}
+
+fn array_data_has_logical_nulls(data: &arrow_data::ArrayData) -> bool {
+    data.null_count() > 0 || (matches!(data.data_type(), DataType::Null) && !data.is_empty())
 }
 
 fn last_offset<O: OffsetSizeTrait>(buffer: &Buffer, slot_count: usize) -> usize {

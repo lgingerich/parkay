@@ -181,8 +181,10 @@ pub(crate) fn parquet_node_to_arrow_field(
         let leaf_type = parquet_leaf_to_arrow_type(node, options)?;
         if node.repetition() == Some(Repetition::Repeated) {
             // Bare repeated primitive (1-level legacy list): list itself is non-null,
-            // elements are non-null.
-            let item = Field::new(node.name(), leaf_type, false);
+            // elements are non-null except for Parquet `UNKNOWN` (`DataType::Null`),
+            // whose values are always null.
+            let item_nullable = matches!(leaf_type, DataType::Null);
+            let item = Field::new(node.name(), leaf_type, item_nullable);
             Field::new(node.name(), DataType::List(Arc::new(item)), false)
         } else {
             Field::new(node.name(), leaf_type, nullable)
@@ -230,7 +232,8 @@ fn parquet_group_to_arrow_field(
             ListLayout::OneLevel { repeated_node } => {
                 let rep_node = tree.node(repeated_node);
                 let leaf_type = parquet_leaf_to_arrow_type(rep_node, options)?;
-                let mut f = Field::new(rep_node.name(), leaf_type, false);
+                let item_nullable = matches!(leaf_type, DataType::Null);
+                let mut f = Field::new(rep_node.name(), leaf_type, item_nullable);
                 attach_field_id(&mut f, rep_node.field_id());
                 f
             }

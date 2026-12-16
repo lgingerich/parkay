@@ -25,9 +25,7 @@ use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, ValuesLayout};
 use parkay::metadata::Schema as ParquetSchema;
 
-use super::leaf::{
-    BatchSizing, BatchWindow, DecodedLeaf, LeafBuffers, LeafInput, decode_leaf_batch,
-};
+use super::leaf::{BatchWindow, DecodedLeaf, LeafBuffers, LeafInput, decode_leaf_batch_with_nulls};
 use crate::ArrowError;
 use crate::decoder::ChunkDataSource;
 use crate::schema::LeafPlan;
@@ -118,7 +116,7 @@ pub(crate) fn load_dictionary<'a, S: ChunkDataSource>(
     plan: &LeafPlan,
 ) -> Result<LoadedDictionary, ArrowError> {
     let layout = chunk.values_layout_for(plan.read_options);
-    let mut bufs = LeafBuffers::allocate(layout, false, BatchSizing::for_rows(256), &[])?;
+    let mut bufs = LeafBuffers::allocate_dictionary(layout)?;
     bufs.read_dictionary(reader, bytes, source, codecs, plan.column_index)?;
 
     let code_width = DictCodeWidth::from_byte_size(
@@ -191,9 +189,21 @@ pub(crate) fn decode_fallback_dictionary_batch<S: ChunkDataSource>(
     window: BatchWindow<'_>,
     convert_scratch: &mut Option<MutableBuffer>,
 ) -> Result<DecodedLeaf, ArrowError> {
-    let mut decoded =
-        decode_leaf_batch(input, codecs, parquet_schema, plan, window, convert_scratch)?;
-    decoded.array = encode_array_as_dictionary(&decoded.array, key_type, plan.column_index)?;
+    // Preserve masked ancestor nulls (for example, a REQUIRED dictionary leaf inside an
+    // OPTIONAL Struct) during deduplication so null struct rows do not synthesize phantom
+    // `""`/`0` dictionary entries and overflow narrow key types.
+    let preserve_nulls = input.chunk.is_leaf_nullable();
+    let mut decoded = decode_leaf_batch_with_nulls(
+        input,
+        codecs,
+        parquet_schema,
+        plan,
+        window,
+        convert_scratch,
+        preserve_nulls,
+    )?;
+    decoded.array =
+        encode_array_as_dictionary(&decoded.array, key_type, plan.nullable, plan.column_index)?;
     Ok(decoded)
 }
 
@@ -431,10 +441,10 @@ fn cast_codes_u64(raw: &MutableBuffer, code_width: DictCodeWidth, count: usize) 
 fn encode_array_as_dictionary(
     array: &ArrayRef,
     key_type: DictKeyType,
+    arrow_nullable: bool,
     column: u32,
 ) -> Result<ArrayRef, ArrowError> {
     let len = array.len();
-    let nulls = array.nulls().cloned();
     let (codes, values) = match array.data_type() {
         DataType::Utf8 => {
             let a = downcast::<StringArray>(array)?;
@@ -480,6 +490,12 @@ fn encode_array_as_dictionary(
         DataType::Boolean => encode_boolean_fallback(array)?,
         _ => encode_primitive_fallback(array, column)?,
     };
+
+    // Match `decode_dictionary_batch`: drop `nulls` for non-nullable Arrow leaves when the
+    // dictionary is non-empty (so masked zero keys are in-bounds), but keep `nulls` when
+    // the dictionary is empty (an all-null batch) so key `0` is never treated as valid.
+    let keep_nulls = arrow_nullable || values.is_empty();
+    let nulls = keep_nulls.then(|| array.nulls().cloned()).flatten();
 
     let raw_u32 = MutableBuffer::from(codes);
     build_dictionary_from_codes(

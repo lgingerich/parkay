@@ -278,3 +278,133 @@ fn all_bad_data_variant_fixtures_are_rejected() {
     }
     assert_eq!(tested, 14, "expected all 14 bad_data/variants fixtures");
 }
+
+/// Builds a 1-row shredded Variant `StructArray` nested `depth` shredded object levels
+/// deep (`{ "a": { "a": ... { "a": 42_i32 } ... } }`).
+fn build_nested_shredded_object_variant(depth: usize) -> arrow_array::StructArray {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, BinaryArray, Int32Array, StructArray};
+    use arrow_schema::{DataType, Field, Fields};
+    use parkay::variant::EMPTY_VARIANT_METADATA;
+
+    let mut typed_arr: ArrayRef = Arc::new(Int32Array::from(vec![42_i32]));
+    let mut typed_dt = DataType::Int32;
+
+    for _ in 0..depth {
+        let field_struct_fields = Fields::from(vec![Field::new("typed_value", typed_dt, true)]);
+        let field_struct =
+            StructArray::try_new(field_struct_fields.clone(), vec![typed_arr], None).unwrap();
+        let obj_fields = Fields::from(vec![Field::new(
+            "a",
+            DataType::Struct(field_struct_fields),
+            true,
+        )]);
+        let obj_struct =
+            StructArray::try_new(obj_fields.clone(), vec![Arc::new(field_struct)], None).unwrap();
+        typed_dt = DataType::Struct(obj_fields);
+        typed_arr = Arc::new(obj_struct);
+    }
+
+    let meta_arr: ArrayRef = Arc::new(BinaryArray::from_vec(vec![EMPTY_VARIANT_METADATA]));
+    let top_fields = Fields::from(vec![
+        Field::new("metadata", DataType::Binary, false),
+        Field::new("typed_value", typed_dt, true),
+    ]);
+    StructArray::try_new(top_fields, vec![meta_arr, typed_arr], None).unwrap()
+}
+
+/// Builds a 1-row shredded Variant `StructArray` nested `depth` shredded list levels
+/// deep (`[[...[7_i32]...]]`).
+fn build_nested_shredded_list_variant(depth: usize) -> arrow_array::StructArray {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, BinaryArray, Int32Array, ListArray, StructArray};
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::{DataType, Field, Fields};
+    use parkay::variant::EMPTY_VARIANT_METADATA;
+
+    let mut typed_arr: ArrayRef = Arc::new(Int32Array::from(vec![7_i32]));
+    let mut typed_dt = DataType::Int32;
+
+    for _ in 0..depth {
+        let elem_fields = Fields::from(vec![Field::new("typed_value", typed_dt, true)]);
+        let elem_struct = StructArray::try_new(elem_fields.clone(), vec![typed_arr], None).unwrap();
+        let item_field = Arc::new(Field::new("element", DataType::Struct(elem_fields), false));
+        let offsets = OffsetBuffer::new(vec![0_i32, 1].into());
+        let list = ListArray::try_new(
+            Arc::clone(&item_field),
+            offsets,
+            Arc::new(elem_struct),
+            None,
+        )
+        .unwrap();
+        typed_dt = DataType::List(item_field);
+        typed_arr = Arc::new(list);
+    }
+
+    let meta_arr: ArrayRef = Arc::new(BinaryArray::from_vec(vec![EMPTY_VARIANT_METADATA]));
+    let top_fields = Fields::from(vec![
+        Field::new("metadata", DataType::Binary, false),
+        Field::new("typed_value", typed_dt, true),
+    ]);
+    StructArray::try_new(top_fields, vec![meta_arr, typed_arr], None).unwrap()
+}
+
+#[test]
+fn shredded_variant_depth_matches_variant_depth_max() {
+    use parkay::variant::{VARIANT_DEPTH_MAX, VariantError, VariantValue};
+    use parkay_arrow::ArrowError;
+
+    // Depth 80 (previously rejected at 65 due to double-counting) and exact max (128) succeed.
+    for depth in [80_usize, usize::from(VARIANT_DEPTH_MAX)] {
+        let shredded_obj = build_nested_shredded_object_variant(depth);
+        let unshredded = unshred_variant_array(&shredded_obj).unwrap();
+        let obj_meta = unshredded.column(0).as_binary::<i32>().value(0);
+        let obj_val = unshredded.column(1).as_binary::<i32>().value(0);
+        let mut obj_cursor = Variant::try_new(obj_meta, obj_val).unwrap();
+        for _ in 0..depth {
+            let VariantValue::Object(obj) = obj_cursor.decode().unwrap() else {
+                panic!("expected nested object");
+            };
+            obj_cursor = obj.get("a").unwrap().expect("field `a`");
+        }
+        assert!(matches!(
+            obj_cursor.decode().unwrap(),
+            VariantValue::Int32(42)
+        ));
+
+        let shredded_list = build_nested_shredded_list_variant(depth);
+        let unshredded_list = unshred_variant_array(&shredded_list).unwrap();
+        let list_meta = unshredded_list.column(0).as_binary::<i32>().value(0);
+        let list_val = unshredded_list.column(1).as_binary::<i32>().value(0);
+        let mut list_cursor = Variant::try_new(list_meta, list_val).unwrap();
+        for _ in 0..depth {
+            let VariantValue::Array(arr) = list_cursor.decode().unwrap() else {
+                panic!("expected nested array");
+            };
+            list_cursor = arr.get(0).unwrap();
+        }
+        assert!(matches!(
+            list_cursor.decode().unwrap(),
+            VariantValue::Int32(7)
+        ));
+    }
+
+    // Depth 129 (VARIANT_DEPTH_MAX + 1) must still fail with DepthExceeded.
+    let too_deep_obj = build_nested_shredded_object_variant(usize::from(VARIANT_DEPTH_MAX) + 1);
+    assert!(matches!(
+        unshred_variant_array(&too_deep_obj),
+        Err(ArrowError::Variant(VariantError::DepthExceeded {
+            limit: VARIANT_DEPTH_MAX
+        }))
+    ));
+
+    let too_deep_list = build_nested_shredded_list_variant(usize::from(VARIANT_DEPTH_MAX) + 1);
+    assert!(matches!(
+        unshred_variant_array(&too_deep_list),
+        Err(ArrowError::Variant(VariantError::DepthExceeded {
+            limit: VARIANT_DEPTH_MAX
+        }))
+    ));
+}

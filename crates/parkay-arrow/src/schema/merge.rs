@@ -179,6 +179,23 @@ impl<'a> PlanCompiler<'a> {
                 reason: "schema nesting depth exceeds maximum".to_owned(),
             });
         }
+        let is_list_type = matches!(
+            arrow_field.data_type(),
+            DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::ListView(_)
+                | DataType::LargeListView(_)
+                | DataType::FixedSizeList(_, _)
+        );
+        // Only Arrow List types may bind directly to a `REPEATED` Parquet node (bare 1-level /
+        // 2-level lists); binding any non-list Arrow type to a repeated column would misalign rows.
+        if !is_list_type && self.tree.node(node_idx).repetition() == Some(Repetition::Repeated) {
+            return Err(ArrowError::IncompatibleSchema {
+                field: arrow_field.name().clone(),
+                arrow_type: arrow_field.data_type().clone(),
+                reason: "REPEATED Parquet node requires a List Arrow type".to_owned(),
+            });
+        }
         match arrow_field.data_type() {
             DataType::Struct(child_fields) => {
                 self.compile_struct(node_idx, arrow_field, child_fields, depth)
@@ -337,7 +354,11 @@ impl<'a> PlanCompiler<'a> {
         // Bare REPEATED leaf or bare REPEATED group (legacy 1-level / 2-level without LIST wrapper).
         if node.repetition() == Some(Repetition::Repeated) {
             let item_plan = if self.tree.is_leaf(node_idx) {
-                self.compile_leaf(node_idx, &effective_item)?
+                if matches!(effective_item.data_type(), DataType::Null) {
+                    self.compile_null(node_idx, &effective_item)
+                } else {
+                    self.compile_leaf(node_idx, &effective_item)?
+                }
             } else if let DataType::Struct(sub_fields) = effective_item.data_type() {
                 let (matched, children) = self.match_struct_children(
                     effective_item.name(),
@@ -408,7 +429,11 @@ impl<'a> PlanCompiler<'a> {
                 Ok((repeated_node, item_plan))
             }
             ListLayout::OneLevel { repeated_node } => {
-                let item_plan = self.compile_leaf(repeated_node, &effective_item)?;
+                let item_plan = if matches!(effective_item.data_type(), DataType::Null) {
+                    self.compile_null(repeated_node, &effective_item)
+                } else {
+                    self.compile_leaf(repeated_node, &effective_item)?
+                };
                 Ok((repeated_node, item_plan))
             }
         }
@@ -658,7 +683,8 @@ fn resolve_int32_mapping(
         _ => match arrow_type {
             DataType::Int8 | DataType::UInt8 => LeafConversion::Int32ToNarrow1,
             DataType::Int16 | DataType::UInt16 => LeafConversion::Int32ToNarrow2,
-            DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Decimal32(_, _) => {
+            DataType::Int32 | DataType::UInt32 | DataType::Date32 => LeafConversion::Identity,
+            DataType::Decimal32(p, s) if decimal_compatible(node, *p, *s, 9) => {
                 LeafConversion::Identity
             }
             DataType::Time32(arrow_unit) => match (node.logical_type(), *arrow_unit) {
@@ -680,9 +706,13 @@ fn resolve_int32_mapping(
                 }
             },
             DataType::Date64 => LeafConversion::Int32ToDate64,
-            DataType::Decimal64(_, _) => LeafConversion::Int32ToDecimal64,
-            DataType::Decimal128(_, _) => LeafConversion::Int32ToDecimal128,
-            DataType::Decimal256(p, s) if *p <= 76 && decimal_scale_matches(node, *s) => {
+            DataType::Decimal64(p, s) if decimal_compatible(node, *p, *s, 18) => {
+                LeafConversion::Int32ToDecimal64
+            }
+            DataType::Decimal128(p, s) if decimal_compatible(node, *p, *s, 38) => {
+                LeafConversion::Int32ToDecimal128
+            }
+            DataType::Decimal256(p, s) if decimal_compatible(node, *p, *s, 76) => {
                 LeafConversion::Int32ToDecimal256
             }
             _ => {
@@ -698,9 +728,23 @@ fn resolve_int32_mapping(
     Ok((BinaryLayout::Offsets32, false, conv))
 }
 
-fn decimal_scale_matches(node: Node<'_>, arrow_scale: i8) -> bool {
+/// Validates that a Parquet decimal node can losslessly map to an Arrow decimal with
+/// `(arrow_precision, arrow_scale)` and width ceiling `max_precision`.
+fn decimal_compatible(
+    node: Node<'_>,
+    arrow_precision: u8,
+    arrow_scale: i8,
+    max_precision: u8,
+) -> bool {
+    if arrow_precision == 0 || arrow_precision > max_precision {
+        return false;
+    }
     match node.logical_type() {
-        Some(LogicalType::Decimal { scale, .. }) => scale == i32::from(arrow_scale),
+        Some(LogicalType::Decimal { precision, scale }) => {
+            scale == i32::from(arrow_scale)
+                && (1..=i32::from(max_precision)).contains(&precision)
+                && precision <= i32::from(arrow_precision)
+        }
         None => true,
         Some(_) => false,
     }
@@ -712,11 +756,12 @@ fn resolve_int64_mapping(
     field_name: &str,
 ) -> Result<(BinaryLayout, bool, LeafConversion), ArrowError> {
     let conv = match arrow_type {
-        DataType::Int64
-        | DataType::UInt64
-        | DataType::Date64
-        | DataType::Duration(_)
-        | DataType::Decimal64(_, _) => LeafConversion::Identity,
+        DataType::Int64 | DataType::UInt64 | DataType::Date64 | DataType::Duration(_) => {
+            LeafConversion::Identity
+        }
+        DataType::Decimal64(p, s) if decimal_compatible(node, *p, *s, 18) => {
+            LeafConversion::Identity
+        }
         DataType::Time64(arrow_unit) => match (node.logical_type(), *arrow_unit) {
             (
                 Some(LogicalType::Time {
@@ -759,8 +804,10 @@ fn resolve_int64_mapping(
         DataType::Timestamp(arrow_unit, _) => {
             resolve_timestamp_conversion(node.logical_type(), *arrow_unit)
         }
-        DataType::Decimal128(_, _) => LeafConversion::Int64ToDecimal128,
-        DataType::Decimal256(p, s) if *p <= 76 && decimal_scale_matches(node, *s) => {
+        DataType::Decimal128(p, s) if decimal_compatible(node, *p, *s, 38) => {
+            LeafConversion::Int64ToDecimal128
+        }
+        DataType::Decimal256(p, s) if decimal_compatible(node, *p, *s, 76) => {
             LeafConversion::Int64ToDecimal256
         }
         _ => {
@@ -834,21 +881,31 @@ fn resolve_wide_decimal_mapping(
     field_name: &str,
 ) -> Result<(BinaryLayout, bool, LeafConversion), ArrowError> {
     match arrow_type {
-        DataType::Decimal128(p, _) if (1..=38).contains(&precision) && *p <= 38 => {
+        DataType::Decimal128(p, s)
+            if (1..=38).contains(&precision) && decimal_compatible(node, *p, *s, 38) =>
+        {
             Ok((BinaryLayout::Offsets32, false, LeafConversion::Identity))
         }
-        DataType::Decimal32(p, _) if (1..=38).contains(&precision) && *p <= 9 => Ok((
-            BinaryLayout::Offsets32,
-            false,
-            LeafConversion::Decimal128ToDecimal32,
-        )),
-        DataType::Decimal64(p, _) if (1..=38).contains(&precision) && *p <= 18 => Ok((
-            BinaryLayout::Offsets32,
-            false,
-            LeafConversion::Decimal128ToDecimal64,
-        )),
+        DataType::Decimal32(p, s)
+            if (1..=9).contains(&precision) && decimal_compatible(node, *p, *s, 9) =>
+        {
+            Ok((
+                BinaryLayout::Offsets32,
+                false,
+                LeafConversion::Decimal128ToDecimal32,
+            ))
+        }
+        DataType::Decimal64(p, s)
+            if (1..=18).contains(&precision) && decimal_compatible(node, *p, *s, 18) =>
+        {
+            Ok((
+                BinaryLayout::Offsets32,
+                false,
+                LeafConversion::Decimal128ToDecimal64,
+            ))
+        }
         DataType::Decimal256(p, s)
-            if (1..=38).contains(&precision) && *p <= 76 && decimal_scale_matches(node, *s) =>
+            if (1..=38).contains(&precision) && decimal_compatible(node, *p, *s, 76) =>
         {
             Ok((
                 BinaryLayout::Offsets32,
@@ -856,7 +913,9 @@ fn resolve_wide_decimal_mapping(
                 LeafConversion::Decimal128ToDecimal256,
             ))
         }
-        DataType::Decimal256(p, _) if (39..=76).contains(&precision) && *p <= 76 => {
+        DataType::Decimal256(p, s)
+            if (39..=76).contains(&precision) && decimal_compatible(node, *p, *s, 76) =>
+        {
             Ok((BinaryLayout::Offsets32, false, LeafConversion::Identity))
         }
         _ => Err(incompat_leaf(node, physical, arrow_type, field_name)),
