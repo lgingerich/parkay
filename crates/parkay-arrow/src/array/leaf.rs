@@ -119,21 +119,80 @@ pub(crate) fn resolve_missing_bytes<'a, S: ChunkDataSource>(
         .ok_or(ArrowError::MissingBytes { column, start, end })
 }
 
+/// Layout-specific mutable value buffers inside [`LeafBuffers`].
+enum ValuesBuffers {
+    Fixed {
+        values: MutableBuffer,
+        value_size: u32,
+    },
+    Bitmap {
+        values: MutableBuffer,
+    },
+    Variable {
+        values: MutableBuffer,
+        offsets: MutableBuffer,
+        large: bool,
+    },
+    View {
+        values: MutableBuffer,
+        views: MutableBuffer,
+        buffers: Vec<Buffer>,
+        buffer_index: u32,
+        borrowed_page_buffers: Vec<ViewBuffer>,
+        /// Cumulative copied bytes frozen into `buffers` (excluding zero-copy borrowed
+        /// page buffers) so adaptive batch sizing does not over-allocate on zero-copy reads.
+        copied_var_bytes: usize,
+    },
+}
+
+impl ValuesBuffers {
+    fn column_output(
+        &mut self,
+        state: OutputState,
+        attach_view_page_sink: bool,
+    ) -> Result<ColumnOutput<'_, 'static>, ArrowError> {
+        let output = match self {
+            Self::Fixed { values, .. } | Self::Bitmap { values } => {
+                ColumnOutput::new(values.as_slice_mut())
+            }
+            Self::Variable {
+                values, offsets, ..
+            } => ColumnOutput::new(values.as_slice_mut()).with_offsets(offsets.as_slice_mut()),
+            Self::View {
+                values,
+                views,
+                buffers,
+                buffer_index,
+                borrowed_page_buffers,
+                ..
+            } => {
+                let mut out = ColumnOutput::new(values.as_slice_mut())
+                    .with_views(views.as_slice_mut())
+                    .with_view_buffer_index(*buffer_index);
+                if attach_view_page_sink {
+                    let base_index = u32::try_from(buffers.len())
+                        .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
+                    out = out.with_view_page_buffers(borrowed_page_buffers, base_index);
+                }
+                out
+            }
+        };
+        Ok(output.with_state(state))
+    }
+}
+
+/// Paired mutable buffer and running state for one ancestor validity/offsets column.
+struct AncestorSlot {
+    buffer: MutableBuffer,
+    state: AncestorState,
+}
+
 /// Mutable Arrow buffers accumulated across `OutputFull` resumes for a single leaf batch.
 pub(crate) struct LeafBuffers {
-    layout: ValuesLayout,
-    values: MutableBuffer,
-    offsets: Option<MutableBuffer>,
+    values: ValuesBuffers,
     validity: Option<MutableBuffer>,
-    view_buffers: Vec<Buffer>,
-    view_buffer_index: u32,
-    borrowed_page_buffers: Vec<ViewBuffer>,
-    /// Cumulative copied bytes frozen into `view_buffers` (excluding zero-copy borrowed
-    /// page buffers) so adaptive batch sizing does not over-allocate on zero-copy reads.
-    copied_var_bytes: usize,
     state: OutputState,
-    ancestor_bufs: Vec<MutableBuffer>,
-    ancestor_states: Vec<AncestorState>,
+    ancestors: Vec<AncestorSlot>,
 }
 
 impl LeafBuffers {
@@ -146,10 +205,10 @@ impl LeafBuffers {
         sizing: BatchSizing,
         ancestors: &[AncestorPlan],
         reused_values: Option<MutableBuffer>,
-    ) -> Self {
+    ) -> Result<Self, ArrowError> {
         let initial_slots = sizing.slots.max(1);
         let var_cap = sizing.var_bytes.max(4096);
-        let (values, offsets) = match layout {
+        let values = match layout {
             ValuesLayout::Fixed { value_size } => {
                 let needed = initial_slots * value_size as usize;
                 let buf = match reused_values {
@@ -161,35 +220,48 @@ impl LeafBuffers {
                     }
                     None => MutableBuffer::from_len_zeroed(needed),
                 };
-                (buf, None)
+                ValuesBuffers::Fixed {
+                    values: buf,
+                    value_size,
+                }
             }
-            ValuesLayout::Bitmap => (
-                MutableBuffer::from_len_zeroed(initial_slots.div_ceil(8)),
-                None,
-            ),
-            ValuesLayout::Variable => (
-                MutableBuffer::from_len_zeroed(var_cap),
-                Some(MutableBuffer::from_len_zeroed((initial_slots + 1) * 4)),
-            ),
-            ValuesLayout::LargeVariable => (
-                MutableBuffer::from_len_zeroed(var_cap),
-                Some(MutableBuffer::from_len_zeroed((initial_slots + 1) * 8)),
-            ),
+            ValuesLayout::Bitmap => ValuesBuffers::Bitmap {
+                values: MutableBuffer::from_len_zeroed(initial_slots.div_ceil(8)),
+            },
+            ValuesLayout::Variable => ValuesBuffers::Variable {
+                values: MutableBuffer::from_len_zeroed(var_cap),
+                offsets: MutableBuffer::from_len_zeroed((initial_slots + 1) * 4),
+                large: false,
+            },
+            ValuesLayout::LargeVariable => ValuesBuffers::Variable {
+                values: MutableBuffer::from_len_zeroed(var_cap),
+                offsets: MutableBuffer::from_len_zeroed((initial_slots + 1) * 8),
+                large: true,
+            },
             ValuesLayout::View => {
                 let view_values = if sizing.var_bytes == 0 {
                     MutableBuffer::new(0)
                 } else {
                     MutableBuffer::from_len_zeroed(var_cap.min(VIEW_DATA_BUFFER_BYTES))
                 };
-                (
-                    view_values,
-                    Some(MutableBuffer::from_len_zeroed(initial_slots * 16)),
-                )
+                ValuesBuffers::View {
+                    values: view_values,
+                    views: MutableBuffer::from_len_zeroed(initial_slots * 16),
+                    buffers: vec![Buffer::from(&[][..])],
+                    buffer_index: 0,
+                    borrowed_page_buffers: Vec::new(),
+                    copied_var_bytes: 0,
+                }
             }
-            _ => (MutableBuffer::from_len_zeroed(0), None),
+            other => {
+                return Err(ArrowError::UnsupportedType {
+                    field: String::new(),
+                    reason: format!("unsupported parkay values layout {other:?}"),
+                });
+            }
         };
         let validity = nullable.then(|| MutableBuffer::from_len_zeroed(initial_slots.div_ceil(8)));
-        let ancestor_bufs = ancestors
+        let ancestors = ancestors
             .iter()
             .map(|anc| {
                 let cap = match anc.kind {
@@ -197,28 +269,18 @@ impl LeafBuffers {
                     AncestorPlanKind::Offsets32 => (initial_slots + 1) * 4,
                     AncestorPlanKind::Offsets64 => (initial_slots + 1) * 8,
                 };
-                MutableBuffer::from_len_zeroed(cap)
+                AncestorSlot {
+                    buffer: MutableBuffer::from_len_zeroed(cap),
+                    state: AncestorState::default(),
+                }
             })
             .collect();
-        let ancestor_states = vec![AncestorState::default(); ancestors.len()];
-        let view_buffers = if matches!(layout, ValuesLayout::View) {
-            vec![Buffer::from(&[][..])]
-        } else {
-            Vec::new()
-        };
-        Self {
-            layout,
+        Ok(Self {
             values,
-            offsets,
             validity,
-            view_buffers,
-            view_buffer_index: 0,
-            borrowed_page_buffers: Vec::new(),
-            copied_var_bytes: 0,
             state: OutputState::default(),
-            ancestor_bufs,
-            ancestor_states,
-        }
+            ancestors,
+        })
     }
 
     /// Allocates initial 64-byte-aligned `MutableBuffer`s sized for `sizing`.
@@ -227,7 +289,7 @@ impl LeafBuffers {
         nullable: bool,
         sizing: BatchSizing,
         ancestors: &[AncestorPlan],
-    ) -> Self {
+    ) -> Result<Self, ArrowError> {
         Self::allocate_with_scratch(layout, nullable, sizing, ancestors, None)
     }
 
@@ -243,28 +305,27 @@ impl LeafBuffers {
     ) -> Result<(), ArrowError> {
         let mut last_missing = None;
         loop {
-            let mut output = ColumnOutput::new(self.values.as_slice_mut())
-                .with_view_buffer_index(self.view_buffer_index)
-                .with_state(self.state);
-            if let Some(ref mut offsets) = self.offsets {
-                output = match self.layout {
-                    ValuesLayout::View => output.with_views(offsets.as_slice_mut()),
-                    _ => output.with_offsets(offsets.as_slice_mut()),
-                };
-            }
+            let mut output = self.values.column_output(self.state, false)?;
             let progress = match reader.read_dictionary(bytes, codecs, &mut output) {
                 Ok(progress) => progress,
                 Err(ReadError::OutputTooSmall { needed, .. }) => {
                     let target = usize::try_from(needed)
                         .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
-                    self.values.resize(target, 0);
+                    match &mut self.values {
+                        ValuesBuffers::Fixed { values, .. }
+                        | ValuesBuffers::Bitmap { values }
+                        | ValuesBuffers::Variable { values, .. }
+                        | ValuesBuffers::View { values, .. } => values.resize(target, 0),
+                    }
                     continue;
                 }
                 Err(ReadError::OffsetsTooSmall { needed, .. }) => {
                     let target = usize::try_from(needed)
                         .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
-                    if let Some(ref mut offsets) = self.offsets {
-                        offsets.resize(target, 0);
+                    match &mut self.values {
+                        ValuesBuffers::Variable { offsets, .. } => offsets.resize(target, 0),
+                        ValuesBuffers::View { views, .. } => views.resize(target, 0),
+                        ValuesBuffers::Fixed { .. } | ValuesBuffers::Bitmap { .. } => {}
                     }
                     continue;
                 }
@@ -307,37 +368,25 @@ impl LeafBuffers {
             let mut ancestor_outputs: Vec<AncestorOutput<'_>> = plan
                 .ancestors
                 .iter()
-                .zip(self.ancestor_bufs.iter_mut())
-                .zip(self.ancestor_states.iter())
-                .map(|((anc_plan, buf), &anc_state)| {
+                .zip(self.ancestors.iter_mut())
+                .map(|(anc_plan, slot)| {
                     let Some(node) = parquet_schema.node(anc_plan.node_index) else {
                         panic!("ancestor node index {} out of bounds", anc_plan.node_index);
                     };
-                    let slice = buf.as_slice_mut();
+                    let slice = slot.buffer.as_slice_mut();
                     let out = match anc_plan.kind {
                         AncestorPlanKind::Validity => AncestorOutput::validity(node, slice),
                         AncestorPlanKind::Offsets32 => AncestorOutput::offsets(node, slice),
                         AncestorPlanKind::Offsets64 => AncestorOutput::large_offsets(node, slice),
                     };
-                    out.with_state(anc_state)
+                    out.with_state(slot.state)
                 })
                 .collect();
 
-            let mut output = ColumnOutput::new(self.values.as_slice_mut())
-                .with_ancestors(&mut ancestor_outputs)
-                .with_view_buffer_index(self.view_buffer_index)
-                .with_state(self.state);
-            if matches!(self.layout, ValuesLayout::View) {
-                let base_index = u32::try_from(self.view_buffers.len())
-                    .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
-                output = output.with_view_page_buffers(&mut self.borrowed_page_buffers, base_index);
-            }
-            if let Some(ref mut offsets) = self.offsets {
-                output = match self.layout {
-                    ValuesLayout::View => output.with_views(offsets.as_slice_mut()),
-                    _ => output.with_offsets(offsets.as_slice_mut()),
-                };
-            }
+            let mut output = self
+                .values
+                .column_output(self.state, true)?
+                .with_ancestors(&mut ancestor_outputs);
             if let Some(ref mut validity) = self.validity {
                 output = output.with_validity(validity.as_slice_mut());
             }
@@ -376,8 +425,14 @@ impl LeafBuffers {
             };
 
             self.state = output.state();
-            for (saved, out) in self.ancestor_states.iter_mut().zip(ancestor_outputs) {
-                *saved = out.state();
+            if !ancestor_outputs.is_empty() {
+                let next_states: Vec<AncestorState> = ancestor_outputs
+                    .into_iter()
+                    .map(|out| out.state())
+                    .collect();
+                for (slot, state) in self.ancestors.iter_mut().zip(next_states) {
+                    slot.state = state;
+                }
             }
 
             match stopped {
@@ -408,31 +463,15 @@ impl LeafBuffers {
         source: &S,
         column_index: u32,
     ) -> Result<(), ArrowError> {
-        for vb in self.borrowed_page_buffers.drain(..) {
-            let buf = match vb {
-                ViewBuffer::Owned(owned) => Buffer::from(bytes::Bytes::from_owner(owned)),
-                ViewBuffer::Stored { len: 0, .. } => Buffer::from(&[][..]),
-                ViewBuffer::Stored { offset, len } => {
-                    let size = len as usize;
-                    if let Some(owned) = source.chunk_bytes_owned_at(column_index, offset, size) {
-                        Buffer::from(owned)
-                    } else if let Some(slice) = source
-                        .chunk_bytes_at(column_index, offset)
-                        .and_then(|chunk| chunk.slice(offset, size))
-                    {
-                        Buffer::from_slice_ref(slice)
-                    } else {
-                        return Err(ArrowError::MissingBytes {
-                            column: column_index,
-                            start: offset,
-                            end: offset.saturating_add(u64::from(len)),
-                        });
-                    }
-                }
-            };
-            self.view_buffers.push(buf);
-        }
-        Ok(())
+        let ValuesBuffers::View {
+            buffers,
+            borrowed_page_buffers,
+            ..
+        } = &mut self.values
+        else {
+            return Ok(());
+        };
+        flush_view_page_buffers(borrowed_page_buffers, buffers, source, column_index)
     }
 
     /// Consumes `self` (for a fixed-width layout such as dictionary codes) and returns
@@ -471,15 +510,17 @@ impl LeafBuffers {
         let slot_count = self.state.slot_count() as usize;
         let row_count = self.state.row_count() as usize;
         let null_count = self.state.null_count() as usize;
-        let value_size = match self.layout {
-            ValuesLayout::Fixed { value_size } => value_size as usize,
-            _ => 1,
-        };
-        self.values.truncate(slot_count * value_size);
         let nulls = self.take_nulls(arrow_nullable, slot_count, null_count);
-        let ancestors =
-            finalize_ancestors(ancestor_plans, self.ancestor_bufs, self.ancestor_states);
-        (self.values, slot_count, row_count, nulls, ancestors)
+        let ValuesBuffers::Fixed {
+            mut values,
+            value_size,
+        } = self.values
+        else {
+            unreachable!("into_raw_fixed called on non-fixed LeafBuffers");
+        };
+        values.truncate(slot_count * value_size as usize);
+        let ancestors = finalize_ancestors(ancestor_plans, self.ancestors);
+        (values, slot_count, row_count, nulls, ancestors)
     }
 
     /// Grows (or freezes, for `BinaryLayout::View` data buffers) the buffer that hit
@@ -496,62 +537,81 @@ impl LeafBuffers {
     ) -> Result<(), ArrowError> {
         let extra = needed as usize;
         match buffer {
-            OutputBuffer::Values => {
-                if matches!(self.layout, ValuesLayout::View) {
+            OutputBuffer::Values => match &mut self.values {
+                ValuesBuffers::View {
+                    values,
+                    buffers,
+                    buffer_index,
+                    borrowed_page_buffers,
+                    copied_var_bytes,
+                    ..
+                } => {
                     let used = usize::try_from(self.state.values_size()).unwrap_or(0);
                     if used > 0 {
                         // Zero-copy multi-buffer streaming: freeze the filled buffer into
                         // its reserved slot, flush any borrowed page buffers so their
                         // indices stay stable, and reserve a fresh slot for the new buffer.
                         // Grow progressively up to 2 MiB so modest batches don't zero-fill 2 MiB.
-                        let next_cap = self
-                            .values
+                        let next_cap = values
                             .len()
                             .saturating_mul(2)
                             .min(VIEW_DATA_BUFFER_BYTES)
                             .max(extra);
-                        let mut frozen = std::mem::replace(
-                            &mut self.values,
-                            MutableBuffer::from_len_zeroed(next_cap),
-                        );
+                        let mut frozen =
+                            std::mem::replace(values, MutableBuffer::from_len_zeroed(next_cap));
                         frozen.truncate(used);
-                        self.copied_var_bytes = self.copied_var_bytes.saturating_add(used);
-                        self.view_buffers[self.view_buffer_index as usize] = Buffer::from(frozen);
+                        *copied_var_bytes = copied_var_bytes.saturating_add(used);
+                        buffers[*buffer_index as usize] = Buffer::from(frozen);
                         if let Some((src, col_idx)) = source {
-                            self.flush_borrowed_page_buffers(src, col_idx)?;
+                            flush_view_page_buffers(borrowed_page_buffers, buffers, src, col_idx)?;
                         } else {
-                            debug_assert!(self.borrowed_page_buffers.is_empty());
+                            debug_assert!(borrowed_page_buffers.is_empty());
                         }
-                        self.view_buffer_index = u32::try_from(self.view_buffers.len())
+                        *buffer_index = u32::try_from(buffers.len())
                             .map_err(|_err| ArrowError::Read(ReadError::OffsetsBeyondLimit))?;
-                        self.view_buffers.push(Buffer::from(&[][..]));
+                        buffers.push(Buffer::from(&[][..]));
                         self.state = self.state.with_values_size(0);
-                        return Ok(());
+                    } else {
+                        let grown = grown_capacity(values.len(), extra)
+                            .max(4096)
+                            .min(VIEW_DATA_BUFFER_BYTES.max(extra));
+                        values.resize(grown, 0);
                     }
-                    let grown = grown_capacity(self.values.len(), extra)
-                        .max(4096)
-                        .min(VIEW_DATA_BUFFER_BYTES.max(extra));
-                    self.values.resize(grown, 0);
-                    return Ok(());
                 }
-                if matches!(self.layout, ValuesLayout::Variable) {
+                ValuesBuffers::Variable {
+                    values,
+                    large: false,
+                    ..
+                } => {
                     let total = self.state.values_size().saturating_add(u64::from(needed));
                     if total > i32::MAX as u64 {
                         return Err(ArrowError::Read(ReadError::OffsetsBeyondLimit));
                     }
-                    let grown = grown_capacity(self.values.len(), extra).min(i32::MAX as usize);
-                    self.values.resize(grown, 0);
-                    return Ok(());
+                    let grown = grown_capacity(values.len(), extra).min(i32::MAX as usize);
+                    values.resize(grown, 0);
                 }
-                let grown = grown_capacity(self.values.len(), extra);
-                self.values.resize(grown, 0);
-            }
-            OutputBuffer::Offsets => {
-                if let Some(ref mut offsets) = self.offsets {
+                ValuesBuffers::Variable {
+                    values,
+                    large: true,
+                    ..
+                }
+                | ValuesBuffers::Fixed { values, .. }
+                | ValuesBuffers::Bitmap { values } => {
+                    let grown = grown_capacity(values.len(), extra);
+                    values.resize(grown, 0);
+                }
+            },
+            OutputBuffer::Offsets => match &mut self.values {
+                ValuesBuffers::Variable { offsets, .. } => {
                     let grown = grown_capacity(offsets.len(), extra);
                     offsets.resize(grown, 0);
                 }
-            }
+                ValuesBuffers::View { views, .. } => {
+                    let grown = grown_capacity(views.len(), extra);
+                    views.resize(grown, 0);
+                }
+                ValuesBuffers::Fixed { .. } | ValuesBuffers::Bitmap { .. } => {}
+            },
             OutputBuffer::Validity => {
                 if let Some(ref mut validity) = self.validity {
                     let grown = grown_capacity(validity.len(), extra);
@@ -559,9 +619,9 @@ impl LeafBuffers {
                 }
             }
             OutputBuffer::Ancestor { index } => {
-                if let Some(buf) = self.ancestor_bufs.get_mut(index as usize) {
-                    let grown = grown_capacity(buf.len(), extra);
-                    buf.resize(grown, 0);
+                if let Some(slot) = self.ancestors.get_mut(index as usize) {
+                    let grown = grown_capacity(slot.buffer.len(), extra);
+                    slot.buffer.resize(grown, 0);
                 }
             }
         }
@@ -595,87 +655,80 @@ impl LeafBuffers {
         let row_count = self.state.row_count() as usize;
         let null_count = self.state.null_count() as usize;
         let values_written = usize::try_from(self.state.values_size()).unwrap_or(0);
-        let total_var_bytes = self.copied_var_bytes.saturating_add(values_written);
+        let copied_var_bytes = match &self.values {
+            ValuesBuffers::View {
+                copied_var_bytes, ..
+            } => *copied_var_bytes,
+            _ => 0,
+        };
+        let total_var_bytes = copied_var_bytes.saturating_add(values_written);
 
         let nulls = self.take_nulls(arrow_nullable, slot_count, null_count);
 
         let array = if *data_type == DataType::Null {
             Arc::new(NullArray::new(slot_count))
         } else {
-            match self.layout {
-                ValuesLayout::View => {
+            match self.values {
+                ValuesBuffers::View {
+                    mut values,
+                    mut views,
+                    mut buffers,
+                    buffer_index,
+                    borrowed_page_buffers,
+                    ..
+                } => {
                     if values_written > 0 {
-                        self.values.truncate(values_written);
-                        self.view_buffers[self.view_buffer_index as usize] =
-                            Buffer::from(self.values);
+                        values.truncate(values_written);
+                        buffers[buffer_index as usize] = Buffer::from(values);
                     }
-                    debug_assert!(self.borrowed_page_buffers.is_empty());
-                    if values_written == 0 && self.view_buffers.len() == 1 {
-                        self.view_buffers.clear();
+                    debug_assert!(borrowed_page_buffers.is_empty());
+                    if values_written == 0 && buffers.len() == 1 {
+                        buffers.clear();
                     }
-                    let mut views_buf = self
-                        .offsets
-                        .unwrap_or_else(|| MutableBuffer::from_len_zeroed(0));
-                    views_buf.truncate(slot_count * 16);
-                    wrap_view_buffers(
-                        data_type,
-                        Buffer::from(views_buf),
-                        self.view_buffers,
-                        slot_count,
-                        nulls,
-                    )?
+                    views.truncate(slot_count * 16);
+                    wrap_view_buffers(data_type, Buffer::from(views), buffers, slot_count, nulls)?
                 }
-                ValuesLayout::Variable | ValuesLayout::LargeVariable => {
-                    self.values.truncate(values_written);
-                    let mut offs_buf = self
-                        .offsets
-                        .unwrap_or_else(|| MutableBuffer::from_len_zeroed(0));
-                    let off_width = if matches!(self.layout, ValuesLayout::LargeVariable) {
-                        8
-                    } else {
-                        4
-                    };
-                    offs_buf.truncate((slot_count + 1) * off_width);
+                ValuesBuffers::Variable {
+                    mut values,
+                    mut offsets,
+                    large,
+                } => {
+                    values.truncate(values_written);
+                    let off_width = if large { 8 } else { 4 };
+                    offsets.truncate((slot_count + 1) * off_width);
                     wrap_variable_buffers(
                         data_type,
-                        Buffer::from(self.values),
-                        Buffer::from(offs_buf),
+                        Buffer::from(values),
+                        Buffer::from(offsets),
                         slot_count,
                         nulls,
                     )?
                 }
-                ValuesLayout::Fixed { value_size } => {
+                ValuesBuffers::Fixed {
+                    mut values,
+                    value_size,
+                } => {
                     let converted = if conversion.allocates_output()
                         && let Some(slot) = return_scratch
                     {
-                        let buf = apply_borrowed_conversion(
-                            self.values.as_slice(),
-                            slot_count,
-                            conversion,
-                        );
-                        *slot = Some(self.values);
+                        let buf =
+                            apply_borrowed_conversion(values.as_slice(), slot_count, conversion);
+                        *slot = Some(values);
                         buf
                     } else {
-                        self.values.truncate(slot_count * value_size as usize);
-                        apply_conversion(self.values, slot_count, conversion)
+                        values.truncate(slot_count * value_size as usize);
+                        apply_conversion(values, slot_count, conversion)
                     };
                     wrap_fixed_buffer(data_type, converted, slot_count, nulls)?
                 }
-                ValuesLayout::Bitmap => {
-                    self.values.truncate(slot_count.div_ceil(8));
-                    wrap_bitmap_buffer(data_type, Buffer::from(self.values), slot_count, nulls)?
-                }
-                other => {
-                    return Err(ArrowError::UnsupportedType {
-                        field: String::new(),
-                        reason: format!("unsupported parkay values layout {other:?}"),
-                    });
+                ValuesBuffers::Bitmap { mut values } => {
+                    values.truncate(slot_count.div_ceil(8));
+                    wrap_bitmap_buffer(data_type, Buffer::from(values), slot_count, nulls)?
                 }
             }
         };
 
-        let ancestors =
-            finalize_ancestors(ancestor_plans, self.ancestor_bufs, self.ancestor_states);
+        let ancestors = finalize_ancestors(ancestor_plans, self.ancestors);
 
         Ok(DecodedLeaf {
             array,
@@ -686,29 +739,60 @@ impl LeafBuffers {
     }
 }
 
+fn flush_view_page_buffers<S: ChunkDataSource>(
+    borrowed_page_buffers: &mut Vec<ViewBuffer>,
+    buffers: &mut Vec<Buffer>,
+    source: &S,
+    column_index: u32,
+) -> Result<(), ArrowError> {
+    for vb in borrowed_page_buffers.drain(..) {
+        let buf = match vb {
+            ViewBuffer::Owned(owned) => Buffer::from(bytes::Bytes::from_owner(owned)),
+            ViewBuffer::Stored { len: 0, .. } => Buffer::from(&[][..]),
+            ViewBuffer::Stored { offset, len } => {
+                let size = len as usize;
+                if let Some(owned) = source.chunk_bytes_owned_at(column_index, offset, size) {
+                    Buffer::from(owned)
+                } else if let Some(slice) = source
+                    .chunk_bytes_at(column_index, offset)
+                    .and_then(|chunk| chunk.slice(offset, size))
+                {
+                    Buffer::from_slice_ref(slice)
+                } else {
+                    return Err(ArrowError::MissingBytes {
+                        column: column_index,
+                        start: offset,
+                        end: offset.saturating_add(u64::from(len)),
+                    });
+                }
+            }
+        };
+        buffers.push(buf);
+    }
+    Ok(())
+}
+
 fn finalize_ancestors(
     ancestor_plans: &[AncestorPlan],
-    ancestor_bufs: Vec<MutableBuffer>,
-    ancestor_states: Vec<AncestorState>,
+    ancestors: Vec<AncestorSlot>,
 ) -> Vec<(usize, DecodedAncestor)> {
     ancestor_plans
         .iter()
-        .zip(ancestor_bufs)
-        .zip(ancestor_states)
-        .map(|((plan, mut buf), state)| {
-            let slots = state.slot_count() as usize;
+        .zip(ancestors)
+        .map(|(plan, mut slot)| {
+            let slots = slot.state.slot_count() as usize;
             let byte_len = match plan.kind {
                 AncestorPlanKind::Validity => slots.div_ceil(8),
                 AncestorPlanKind::Offsets32 => (slots + 1) * 4,
                 AncestorPlanKind::Offsets64 => (slots + 1) * 8,
             };
-            buf.truncate(byte_len);
+            slot.buffer.truncate(byte_len);
             (
                 plan.ancestor_id,
                 DecodedAncestor {
-                    buffer: Buffer::from(buf),
+                    buffer: Buffer::from(slot.buffer),
                     slot_count: slots,
-                    null_count: state.null_count() as usize,
+                    null_count: slot.state.null_count() as usize,
                     kind: plan.kind,
                 },
             )
@@ -799,7 +883,7 @@ pub(crate) fn decode_leaf_batch<S: ChunkDataSource>(
         window.initial_sizing(),
         &plan.ancestors,
         reused,
-    );
+    )?;
     bufs.read_window(input, codecs, parquet_schema, plan, window)?;
 
     bufs.finish_with_scratch(

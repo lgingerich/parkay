@@ -10,9 +10,10 @@ use parkay::column::{Codecs, RowSelection, Stopped};
 #[cfg(feature = "async")]
 use super::collect_selected_page_ranges;
 use super::mask::{
-    append_window_bits, append_zero_bits, apply_boolean_array_to_window_mask,
-    apply_eval_to_window_mask, build_relative_filter_mask, extract_window_mask,
-    find_selection_window, first_set_bit, last_set_bit,
+    all_ones_mask, append_window_bits, append_zero_bits, apply_boolean_array_to_subset_mask,
+    apply_eval_to_subset_mask, build_mask_from_boolean_array, build_mask_from_eval,
+    build_relative_filter_mask, extract_window_mask, find_selection_window, first_set_bit,
+    last_set_bit,
 };
 use super::{
     ChunkDataSource, LeafRuntime, RowGroupDecoder, chunk_bytes_or_err, decode_one_leaf,
@@ -70,13 +71,99 @@ struct WindowLeaf {
     mask: DecodedMask,
 }
 
+/// Explicit selection state for the active deferred filter window.
+enum WindowSelection {
+    /// Every row in `0..rows` is currently selected (no bitmask allocated).
+    All,
+    /// A strict non-empty subset (`0 < selected < rows`) is selected in `mask`.
+    Subset { selected: usize, mask: Vec<u8> },
+    /// Zero rows survive.
+    Empty,
+}
+
+impl WindowSelection {
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    const fn selected_count(&self, window_rows: u32) -> usize {
+        match self {
+            Self::All => window_rows as usize,
+            Self::Subset { selected, .. } => *selected,
+            Self::Empty => 0,
+        }
+    }
+
+    fn to_decoded_mask(&self) -> DecodedMask {
+        match self {
+            Self::All | Self::Empty => DecodedMask::All,
+            Self::Subset { mask, .. } => DecodedMask::Subset(mask.clone()),
+        }
+    }
+
+    fn apply_eval(&mut self, eval_results: &[bool], window_rows: u32) {
+        let rows = window_rows as usize;
+        match self {
+            Self::All => {
+                let (surviving, mask) = build_mask_from_eval(eval_results, window_rows);
+                *self = if surviving == 0 {
+                    Self::Empty
+                } else if surviving == rows {
+                    Self::All
+                } else {
+                    Self::Subset {
+                        selected: surviving,
+                        mask,
+                    }
+                };
+            }
+            Self::Subset { selected, mask } => {
+                let surviving = apply_eval_to_subset_mask(eval_results, window_rows, mask);
+                if surviving == 0 {
+                    *self = Self::Empty;
+                } else {
+                    *selected = surviving;
+                }
+            }
+            Self::Empty => {}
+        }
+    }
+
+    fn apply_boolean_array(&mut self, mask_arr: &arrow_array::BooleanArray, window_rows: u32) {
+        let rows = window_rows as usize;
+        match self {
+            Self::All => {
+                let (surviving, mask) = build_mask_from_boolean_array(mask_arr, window_rows);
+                *self = if surviving == 0 {
+                    Self::Empty
+                } else if surviving == rows {
+                    Self::All
+                } else {
+                    Self::Subset {
+                        selected: surviving,
+                        mask,
+                    }
+                };
+            }
+            Self::Subset { selected, mask } => {
+                let surviving = apply_boolean_array_to_subset_mask(mask_arr, window_rows, mask);
+                if surviving == 0 {
+                    *self = Self::Empty;
+                } else {
+                    *selected = surviving;
+                }
+            }
+            Self::Empty => {}
+        }
+    }
+}
+
 /// Mutable per-window decode and filter state shared across built-in deferred filters and
 /// arbitrary [`BatchPredicate`](crate::BatchPredicate)s.
 struct WindowState {
     start: u64,
     rows: u32,
-    selected: usize,
-    mask: Vec<u8>,
+    selection: WindowSelection,
     slots: Vec<Option<WindowLeaf>>,
 }
 
@@ -299,17 +386,14 @@ impl RowGroupDecoder {
         eval_buf: &mut Vec<bool>,
     ) -> Result<Option<EvaluatedWindow>, ArrowError> {
         let window_start = self.rows_read;
-        let Some((window_rows, current_selected, window_mask)) =
-            self.init_deferred_window(window_cap)
-        else {
+        let Some((window_rows, selection)) = self.init_deferred_window(window_cap) else {
             return Ok(None);
         };
 
         let mut state = WindowState {
             start: window_start,
             rows: window_rows,
-            selected: current_selected,
-            mask: window_mask,
+            selection,
             slots: (0..self.deferred_plan.filter_leaf_positions.len())
                 .map(|_| None)
                 .collect(),
@@ -319,9 +403,13 @@ impl RowGroupDecoder {
         self.eval_batch_predicates(source, &mut state)?;
 
         self.rows_read = state.start + u64::from(state.rows);
-        if state.selected == 0 {
-            return Ok(Some(EvaluatedWindow::Empty { rows: state.rows }));
-        }
+        let (selected, mask) = match state.selection {
+            WindowSelection::Empty => {
+                return Ok(Some(EvaluatedWindow::Empty { rows: state.rows }));
+            }
+            WindowSelection::All => (state.rows as usize, all_ones_mask(state.rows)),
+            WindowSelection::Subset { selected, mask } => (selected, mask),
+        };
 
         let mut filter_arrays = Vec::with_capacity(state.slots.len());
         for slot in state.slots {
@@ -330,13 +418,8 @@ impl RowGroupDecoder {
                     reason: "internal error: filter leaf missing for non-empty window".to_string(),
                 });
             };
-            let compacted = if leaf.array.len() > state.selected {
-                compact_window_array(
-                    leaf.array.as_ref(),
-                    leaf.mask.as_slice(),
-                    &state.mask,
-                    state.rows,
-                )?
+            let compacted = if leaf.array.len() > selected {
+                compact_window_array(leaf.array.as_ref(), leaf.mask.as_slice(), &mask, state.rows)?
             } else {
                 leaf.array
             };
@@ -346,8 +429,8 @@ impl RowGroupDecoder {
         Ok(Some(EvaluatedWindow::Matched {
             start: state.start,
             rows: state.rows,
-            selected: state.selected,
-            mask: state.mask,
+            selected,
+            mask,
             filter_arrays,
         }))
     }
@@ -359,7 +442,7 @@ impl RowGroupDecoder {
         eval_buf: &mut Vec<bool>,
     ) -> Result<(), ArrowError> {
         for filter_idx in 0..self.deferred_plan.deferred_filters.len() {
-            if state.selected == 0 {
+            if state.selection.is_empty() {
                 break;
             }
             let leaf_pos = self.deferred_plan.deferred_filters[filter_idx].leaf_pos;
@@ -373,9 +456,7 @@ impl RowGroupDecoder {
                 &self.deferred_plan.deferred_filters[filter_idx].predicates,
                 eval_buf,
             )?;
-            let all_selected = state.selected == state.rows as usize;
-            state.selected =
-                apply_eval_to_window_mask(all_selected, eval_buf, state.rows, &mut state.mask);
+            state.selection.apply_eval(eval_buf, state.rows);
         }
         Ok(())
     }
@@ -386,41 +467,37 @@ impl RowGroupDecoder {
         state: &mut WindowState,
     ) -> Result<(), ArrowError> {
         for pred_idx in 0..self.deferred_plan.batch_predicates.len() {
-            if state.selected == 0 {
+            if state.selection.is_empty() {
                 break;
             }
             let leaf_count = self.deferred_plan.batch_predicates[pred_idx]
+                .compiled
                 .leaf_positions
                 .len();
             let mut cols = Vec::with_capacity(leaf_count);
             for col_idx in 0..leaf_count {
-                let leaf_pos =
-                    self.deferred_plan.batch_predicates[pred_idx].leaf_positions[col_idx];
+                let leaf_pos = self.deferred_plan.batch_predicates[pred_idx]
+                    .compiled
+                    .leaf_positions[col_idx];
                 let slot_idx = self.deferred_plan.batch_predicates[pred_idx].slot_indices[col_idx];
                 let array = self.ensure_window_leaf(source, state, leaf_pos, slot_idx)?;
                 cols.push(Arc::clone(array));
             }
 
-            let bp = &self.deferred_plan.batch_predicates[pred_idx];
-            let mini_batch = unchecked::record_batch(Arc::clone(&bp.schema), cols, state.selected)?;
+            let selected = state.selection.selected_count(state.rows);
+            let bp = &self.deferred_plan.batch_predicates[pred_idx].compiled;
+            let mini_batch = unchecked::record_batch(Arc::clone(&bp.schema), cols, selected)?;
             let mask_arr = bp.predicate.evaluate(&mini_batch)?;
-            if mask_arr.len() != state.selected {
+            if mask_arr.len() != selected {
                 return Err(ArrowError::InvalidFilter {
                     reason: format!(
-                        "batch predicate returned BooleanArray of length {}, expected {}",
+                        "batch predicate returned BooleanArray of length {}, expected {selected}",
                         mask_arr.len(),
-                        state.selected
                     ),
                 });
             }
 
-            let all_selected = state.selected == state.rows as usize;
-            state.selected = apply_boolean_array_to_window_mask(
-                all_selected,
-                &mask_arr,
-                state.rows,
-                &mut state.mask,
-            );
+            state.selection.apply_boolean_array(&mask_arr, state.rows);
         }
         Ok(())
     }
@@ -432,40 +509,36 @@ impl RowGroupDecoder {
         leaf_pos: usize,
         slot_idx: usize,
     ) -> Result<&'a ArrayRef, ArrowError> {
+        let selected = state.selection.selected_count(state.rows);
         let leaf = match &mut state.slots[slot_idx] {
             Some(leaf) => {
-                if leaf.array.len() > state.selected {
+                if leaf.array.len() > selected
+                    && let WindowSelection::Subset { mask, .. } = &state.selection
+                {
                     leaf.array = compact_window_array(
                         leaf.array.as_ref(),
                         leaf.mask.as_slice(),
-                        &state.mask,
+                        mask,
                         state.rows,
                     )?;
-                    leaf.mask = if state.selected == state.rows as usize {
-                        DecodedMask::All
-                    } else {
-                        DecodedMask::Subset(state.mask.clone())
-                    };
+                    leaf.mask = state.selection.to_decoded_mask();
                 }
                 leaf
             }
             slot @ None => {
-                let mask = if state.selected == state.rows as usize {
-                    DecodedMask::All
-                } else {
-                    DecodedMask::Subset(state.mask.clone())
+                let decoded_mask = state.selection.to_decoded_mask();
+                let subset = match &state.selection {
+                    WindowSelection::Subset {
+                        selected: sub_selected,
+                        mask: sub_mask,
+                    } => Some((*sub_selected, sub_mask.as_slice())),
+                    WindowSelection::All | WindowSelection::Empty => None,
                 };
-                let decoded = self.decode_leaf_at_window(
-                    leaf_pos,
-                    source,
-                    state.start,
-                    state.rows,
-                    state.selected,
-                    &state.mask,
-                )?;
+                let decoded =
+                    self.decode_leaf_at_window(leaf_pos, source, state.start, state.rows, subset)?;
                 slot.insert(WindowLeaf {
                     array: decoded.array,
-                    mask,
+                    mask: decoded_mask,
                 })
             }
         };
@@ -508,16 +581,12 @@ impl RowGroupDecoder {
 
         let mut decoded_leaves = Vec::with_capacity(self.leaves.len());
         for (leaf_pos, slot) in pre_decoded.into_iter().enumerate() {
-            let decoded = match slot {
-                Some(already) => already,
-                None => self.decode_leaf_at_window(
-                    leaf_pos,
-                    source,
-                    span.start,
-                    span.rows,
-                    span.selected,
-                    &span.mask,
-                )?,
+            let decoded = if let Some(already) = slot {
+                already
+            } else {
+                let subset = (span.selected < span.rows as usize)
+                    .then_some((span.selected, span.mask.as_slice()));
+                self.decode_leaf_at_window(leaf_pos, source, span.start, span.rows, subset)?
             };
             decoded_leaves.push(decoded);
         }
@@ -535,7 +604,7 @@ impl RowGroupDecoder {
         )?)
     }
 
-    fn init_deferred_window(&self, batch_cap: usize) -> Option<(u32, usize, Vec<u8>)> {
+    fn init_deferred_window(&self, batch_cap: usize) -> Option<(u32, WindowSelection)> {
         if let Some(ref sel) = self.selection {
             let start_u32 = self.rows_read as u32;
             let max_selected = batch_cap.min(u32::MAX as usize) as u32;
@@ -544,20 +613,22 @@ impl RowGroupDecoder {
             if selected_count == 0 {
                 return None;
             }
-            let mask = extract_window_mask(&sel.bitmask, start_u32, window_rows);
-            Some((window_rows, selected_count as usize, mask))
+            let selection = if selected_count == window_rows {
+                WindowSelection::All
+            } else {
+                let mask = extract_window_mask(&sel.bitmask, start_u32, window_rows);
+                WindowSelection::Subset {
+                    selected: selected_count as usize,
+                    mask,
+                }
+            };
+            Some((window_rows, selection))
         } else {
             let step = self
                 .remaining_rows()
                 .min(batch_cap as u64)
                 .min(u64::from(u32::MAX)) as u32;
-            let byte_len = (step as usize).div_ceil(8);
-            let mut mask = vec![0xFF_u8; byte_len];
-            let rem = (step as usize) % 8;
-            if rem != 0 {
-                mask[byte_len - 1] = (1_u8 << rem) - 1;
-            }
-            Some((step, step as usize, mask))
+            Some((step, WindowSelection::All))
         }
     }
 
@@ -567,33 +638,37 @@ impl RowGroupDecoder {
         source: &impl ChunkDataSource,
         window_start: u64,
         window_rows: u32,
-        selected_count: usize,
-        window_mask: &[u8],
+        subset: Option<(usize, &[u8])>,
     ) -> Result<DecodedLeaf, ArrowError> {
         // Trim leading and trailing unselected rows so `skip_leaf_gap` and `decode_one_leaf`
         // only ever pause inside pages that contain at least one selected row, avoiding
         // touches to pruned pages that were never fetched under sparse `OffsetIndex` I/O.
         let trimmed_mask: Vec<u8>;
-        let (effective_start, effective_rows, effective_mask) =
-            if selected_count == window_rows as usize || selected_count == 0 {
-                (window_start, window_rows, window_mask)
-            } else if let (Some(first_set), Some(last_set)) = (
-                first_set_bit(window_mask, window_rows),
-                last_set_bit(window_mask, window_rows),
-            ) {
-                let eff_rows = last_set - first_set + 1;
-                if first_set == 0 && eff_rows == window_rows {
-                    (window_start, window_rows, window_mask)
+        let (effective_start, effective_rows, selected_count, effective_mask) =
+            if let Some((selected, window_mask)) = subset {
+                if selected == window_rows as usize || selected == 0 {
+                    (window_start, window_rows, selected, None)
+                } else if let (Some(first_set), Some(last_set)) = (
+                    first_set_bit(window_mask, window_rows),
+                    last_set_bit(window_mask, window_rows),
+                ) {
+                    let eff_rows = last_set - first_set + 1;
+                    if first_set == 0 && eff_rows == window_rows {
+                        (window_start, window_rows, selected, Some(window_mask))
+                    } else {
+                        trimmed_mask = extract_window_mask(window_mask, first_set, eff_rows);
+                        (
+                            window_start + u64::from(first_set),
+                            eff_rows,
+                            selected,
+                            Some(trimmed_mask.as_slice()),
+                        )
+                    }
                 } else {
-                    trimmed_mask = extract_window_mask(window_mask, first_set, eff_rows);
-                    (
-                        window_start + u64::from(first_set),
-                        eff_rows,
-                        trimmed_mask.as_slice(),
-                    )
+                    (window_start, window_rows, selected, Some(window_mask))
                 }
             } else {
-                (window_start, window_rows, window_mask)
+                (window_start, window_rows, window_rows as usize, None)
             };
 
         let rt = &mut self.leaves[leaf_pos];
@@ -615,10 +690,11 @@ impl RowGroupDecoder {
             )?;
             rt.rows_consumed = effective_start;
         }
-        let batch_selection = if selected_count == effective_rows as usize {
-            None
-        } else {
-            Some(RowSelection::new(effective_mask, effective_rows)?)
+        let batch_selection = match effective_mask {
+            Some(mask) if selected_count < effective_rows as usize => {
+                Some(RowSelection::new(mask, effective_rows)?)
+            }
+            _ => None,
         };
         let decoded = decode_one_leaf(
             rt,

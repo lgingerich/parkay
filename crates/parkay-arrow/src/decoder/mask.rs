@@ -67,30 +67,44 @@ pub(super) fn extract_window_mask(src: &[u8], start_bit: u32, window_rows: u32) 
     out
 }
 
+/// Builds an LSB-first bitmask of `window_rows` set bits (`1`).
+pub(super) fn all_ones_mask(window_rows: u32) -> Vec<u8> {
+    let rows = window_rows as usize;
+    let byte_len = rows.div_ceil(8);
+    let mut mask = vec![0xFF_u8; byte_len];
+    let rem = rows % 8;
+    if rem != 0 {
+        mask[byte_len - 1] = (1_u8 << rem) - 1;
+    }
+    mask
+}
+
+/// Packs `eval_results` (covering all `window_rows` rows) into a fresh LSB-first bitmask,
+/// returning `(surviving, mask)`.
+pub(super) fn build_mask_from_eval(eval_results: &[bool], window_rows: u32) -> (usize, Vec<u8>) {
+    let rows = window_rows as usize;
+    debug_assert_eq!(eval_results.len(), rows);
+    let mut window_mask = vec![0_u8; rows.div_ceil(8)];
+    let mut surviving = 0_usize;
+    for (out_byte, chunk) in window_mask.iter_mut().zip(eval_results.chunks(8)) {
+        let mut byte = 0_u8;
+        for (bit, &keep) in chunk.iter().enumerate() {
+            byte |= u8::from(keep) << bit;
+        }
+        *out_byte = byte;
+        surviving += byte.count_ones() as usize;
+    }
+    (surviving, window_mask)
+}
+
 /// Clears bits in `window_mask` wherever `eval_results[k]` is `false` for the `k`-th
-/// currently selected row (`all_selected` means all `window_rows` bits are set), returning
-/// the new surviving row count.
-pub(super) fn apply_eval_to_window_mask(
-    all_selected: bool,
+/// currently selected row, returning the new surviving row count.
+pub(super) fn apply_eval_to_subset_mask(
     eval_results: &[bool],
     window_rows: u32,
     window_mask: &mut [u8],
 ) -> usize {
     let rows = window_rows as usize;
-    if all_selected {
-        debug_assert_eq!(eval_results.len(), rows);
-        let mut surviving = 0_usize;
-        for (out_byte, chunk) in window_mask.iter_mut().zip(eval_results.chunks(8)) {
-            let mut byte = 0_u8;
-            for (bit, &keep) in chunk.iter().enumerate() {
-                byte |= u8::from(keep) << bit;
-            }
-            *out_byte = byte;
-            surviving += byte.count_ones() as usize;
-        }
-        return surviving;
-    }
-
     let mut k = 0_usize;
     let mut surviving = 0_usize;
     for (byte_idx, out_byte) in window_mask.iter_mut().enumerate() {
@@ -117,48 +131,52 @@ pub(super) fn apply_eval_to_window_mask(
     surviving
 }
 
-/// Applies a [`BooleanArray`] predicate mask directly to `window_mask` without staging an
-/// intermediate `Vec<bool>`, returning the surviving row count.
-pub(super) fn apply_boolean_array_to_window_mask(
-    all_selected: bool,
+/// Packs a [`BooleanArray`] (covering all `window_rows` rows) into a fresh LSB-first
+/// bitmask, returning `(surviving, mask)`.
+pub(super) fn build_mask_from_boolean_array(
+    mask_arr: &BooleanArray,
+    window_rows: u32,
+) -> (usize, Vec<u8>) {
+    let rows = window_rows as usize;
+    debug_assert_eq!(mask_arr.len(), rows);
+    let byte_len = rows.div_ceil(8);
+    let mut window_mask = vec![0_u8; byte_len];
+    let values = mask_arr.values();
+    if mask_arr.null_count() == 0 && values.offset().is_multiple_of(8) {
+        let byte_off = values.offset() / 8;
+        let src = &values.inner().as_slice()[byte_off..byte_off + byte_len];
+        window_mask.copy_from_slice(src);
+        let rem = rows % 8;
+        if rem != 0 {
+            window_mask[byte_len - 1] &= (1_u8 << rem) - 1;
+        }
+        let surviving = window_mask.iter().map(|b| b.count_ones() as usize).sum();
+        return (surviving, window_mask);
+    }
+    let mut surviving = 0_usize;
+    for (byte_idx, out_byte) in window_mask.iter_mut().enumerate() {
+        let base = byte_idx * 8;
+        let end = (base + 8).min(rows);
+        let mut byte = 0_u8;
+        for i in base..end {
+            if mask_arr.is_valid(i) && mask_arr.value(i) {
+                byte |= 1_u8 << (i - base);
+            }
+        }
+        *out_byte = byte;
+        surviving += byte.count_ones() as usize;
+    }
+    (surviving, window_mask)
+}
+
+/// Applies a [`BooleanArray`] predicate mask directly to a subset `window_mask` without
+/// staging an intermediate `Vec<bool>`, returning the surviving row count.
+pub(super) fn apply_boolean_array_to_subset_mask(
     mask_arr: &BooleanArray,
     window_rows: u32,
     window_mask: &mut [u8],
 ) -> usize {
     let rows = window_rows as usize;
-    if all_selected {
-        debug_assert_eq!(mask_arr.len(), rows);
-        let values = mask_arr.values();
-        if mask_arr.null_count() == 0 && values.offset().is_multiple_of(8) {
-            let byte_off = values.offset() / 8;
-            let byte_len = rows.div_ceil(8);
-            let src = &values.inner().as_slice()[byte_off..byte_off + byte_len];
-            window_mask[..byte_len].copy_from_slice(src);
-            let rem = rows % 8;
-            if rem != 0 {
-                window_mask[byte_len - 1] &= (1_u8 << rem) - 1;
-            }
-            return window_mask[..byte_len]
-                .iter()
-                .map(|b| b.count_ones() as usize)
-                .sum();
-        }
-        let mut surviving = 0_usize;
-        for (byte_idx, out_byte) in window_mask.iter_mut().enumerate() {
-            let base = byte_idx * 8;
-            let end = (base + 8).min(rows);
-            let mut byte = 0_u8;
-            for i in base..end {
-                if mask_arr.is_valid(i) && mask_arr.value(i) {
-                    byte |= 1_u8 << (i - base);
-                }
-            }
-            *out_byte = byte;
-            surviving += byte.count_ones() as usize;
-        }
-        return surviving;
-    }
-
     let mut k = 0_usize;
     let mut surviving = 0_usize;
     for (byte_idx, out_byte) in window_mask.iter_mut().enumerate() {

@@ -25,7 +25,8 @@ use self::mask::{find_selection_window, last_set_bit};
 use crate::ArrowError;
 use crate::array::assemble::assemble_columns;
 use crate::array::dict::{
-    LoadedDictionary, decode_dictionary_batch, decode_fallback_dictionary_batch, load_dictionary,
+    DictKeyType, LoadedDictionary, decode_dictionary_batch, decode_fallback_dictionary_batch,
+    load_dictionary,
 };
 use crate::array::leaf::{BatchSizing, BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
 use crate::filter::{BatchPredicate, FilterPredicate};
@@ -109,12 +110,12 @@ pub(super) enum LeafDictionary {
     /// All pages in this chunk are dictionary-encoded: load once via `read_dictionary`,
     /// then read narrow integer codes on each batch.
     Preserved {
-        key_type: DataType,
+        key_type: DictKeyType,
         loaded: Option<LoadedDictionary>,
     },
     /// Schema requires `Dictionary(key_type, V)` on a chunk whose Parquet pages fell back
     /// from dictionary encoding: decode materialized values and dictionary-encode per batch.
-    Fallback,
+    Fallback { key_type: DictKeyType },
 }
 
 /// Per-leaf runtime state inside a [`RowGroupDecoder`].
@@ -146,9 +147,16 @@ pub(super) struct DeferredLeafFilter {
 #[derive(Clone)]
 pub(crate) struct CompiledBatchPredicate {
     pub(super) leaf_positions: Vec<usize>,
-    pub(super) slot_indices: Vec<usize>,
     pub(super) schema: SchemaRef,
     pub(super) predicate: Arc<dyn BatchPredicate>,
+}
+
+/// A [`CompiledBatchPredicate`] bound to dense filter-leaf slot indices within one
+/// [`DeferredFilterPlan`].
+#[derive(Debug)]
+pub(super) struct BoundBatchPredicate {
+    pub(super) compiled: CompiledBatchPredicate,
+    pub(super) slot_indices: Vec<usize>,
 }
 
 impl CompiledBatchPredicate {
@@ -204,7 +212,6 @@ impl CompiledBatchPredicate {
         }
         Ok(Self {
             leaf_positions,
-            slot_indices: Vec::new(),
             schema: Arc::new(Schema::new(schema_fields)),
             predicate,
         })
@@ -215,7 +222,6 @@ impl std::fmt::Debug for CompiledBatchPredicate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompiledBatchPredicate")
             .field("leaf_positions", &self.leaf_positions)
-            .field("slot_indices", &self.slot_indices)
             .field("schema", &self.schema)
             .finish_non_exhaustive()
     }
@@ -226,7 +232,7 @@ impl std::fmt::Debug for CompiledBatchPredicate {
 #[derive(Debug, Default)]
 pub(super) struct DeferredFilterPlan {
     pub(super) deferred_filters: Vec<DeferredLeafFilter>,
-    pub(super) batch_predicates: Vec<CompiledBatchPredicate>,
+    pub(super) batch_predicates: Vec<BoundBatchPredicate>,
     pub(super) filter_leaf_positions: Vec<usize>,
 }
 
@@ -262,13 +268,16 @@ impl DeferredFilterPlan {
         });
     }
 
-    pub(super) fn add_batch_predicate(&mut self, mut predicate: CompiledBatchPredicate) {
-        predicate.slot_indices = predicate
+    pub(super) fn add_batch_predicate(&mut self, compiled: CompiledBatchPredicate) {
+        let slot_indices = compiled
             .leaf_positions
             .iter()
             .map(|&leaf_pos| self.intern_leaf(leaf_pos))
             .collect();
-        self.batch_predicates.push(predicate);
+        self.batch_predicates.push(BoundBatchPredicate {
+            compiled,
+            slot_indices,
+        });
     }
 }
 
@@ -356,16 +365,21 @@ impl RowGroupDecoder {
             let chunk = Chunk::new(col_node, location)?;
             let (read_options, dictionary) = match &leaf_plan.data_type {
                 DataType::Dictionary(key_type, _) => {
+                    let key_type =
+                        DictKeyType::try_from_data_type(key_type, leaf_plan.column_index)?;
                     if chunk.is_dictionary_encoded() {
                         (
                             leaf_plan.read_options.with_dictionary_codes(true),
                             LeafDictionary::Preserved {
-                                key_type: (**key_type).clone(),
+                                key_type,
                                 loaded: None,
                             },
                         )
                     } else {
-                        (leaf_plan.read_options, LeafDictionary::Fallback)
+                        (
+                            leaf_plan.read_options,
+                            LeafDictionary::Fallback { key_type },
+                        )
                     }
                 }
                 _ => (leaf_plan.read_options, LeafDictionary::Materialized),
@@ -985,15 +999,16 @@ pub(super) fn decode_one_leaf(
                 codecs,
                 parquet_schema,
                 leaf_plan,
-                (dict, key_type),
+                (dict, *key_type),
                 window,
             )?
         }
-        LeafDictionary::Fallback => decode_fallback_dictionary_batch(
+        LeafDictionary::Fallback { key_type } => decode_fallback_dictionary_batch(
             input,
             codecs,
             parquet_schema,
             leaf_plan,
+            *key_type,
             window,
             &mut rt.convert_scratch,
         )?,
