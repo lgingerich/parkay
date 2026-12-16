@@ -1,11 +1,13 @@
 //! `DataFusion` [`FileSource`] and [`FileOpener`] implementations backed by
 //! [`ParquetRecordBatchStream`](parkay_arrow::ParquetRecordBatchStream).
 
+use std::collections::HashMap;
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchOptions};
-use arrow_schema::SchemaRef;
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
+use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
+use datafusion_common::arrow::compute::{cast, filter_record_batch};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result as DFResult};
@@ -14,6 +16,7 @@ use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion_datasource::{PartitionedFile, TableSchema};
+use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{PhysicalExpr, conjunction};
@@ -23,17 +26,20 @@ use datafusion_physical_plan::{DisplayFormatType, apply_expression_roots};
 use futures_util::{FutureExt, StreamExt};
 use object_store::ObjectStore;
 use parkay_arrow::{
-    ArrowError, BatchPredicate, ParquetRecordBatchStreamBuilder, Projection, RowFilter,
+    ArrowError, BatchPredicate, DictionaryPolicy, ParquetRecordBatchStreamBuilder, Projection,
+    RowFilter,
 };
 
 use crate::filter::{
-    DataFusionBatchPredicate, DataFusionDynamicRowFilter, DynamicBatchPredicate,
-    can_pushdown_filter, split_static_and_dynamic_filters, translate_phys_expr_to_column_filters,
+    DataFusionBatchPredicate, DataFusionDynamicRowFilter, DynamicBatchPredicate, LeafResolver,
+    PostFilter, can_pushdown_filter, split_static_and_dynamic_filters,
+    translate_phys_expr_to_column_filters,
 };
 use crate::options::ParkayOptions;
 use crate::reader::ObjectStoreReader;
 
 const DEFAULT_BATCH_SIZE: usize = 8192;
+const SCHEMA_DEPTH_MAX: u16 = 256;
 
 /// `DataFusion` [`FileSource`] for scanning Parquet files with Parkay.
 ///
@@ -176,6 +182,12 @@ impl FileSource for ParkaySource {
         filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> DFResult<FilterPushdownPropagation<Arc<dyn FileSource>>> {
+        if !self.options.pushdown_filters() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                vec![PushedDown::No; filters.len()],
+            ));
+        }
+
         let file_schema = self.table_schema.file_schema();
         let mut pushdown_flags = Vec::with_capacity(filters.len());
         let mut accepted = Vec::new();
@@ -202,15 +214,6 @@ impl FileSource for ParkaySource {
         };
         updated.predicate = Some(combined);
         let updated: Arc<dyn FileSource> = Arc::new(updated);
-
-        if !self.options.pushdown_filters() {
-            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(vec![
-                PushedDown::No;
-                pushdown_flags
-                    .len()
-            ])
-            .with_updated_node(updated));
-        }
 
         Ok(
             FilterPushdownPropagation::with_parent_pushdown_result(pushdown_flags)
@@ -254,12 +257,19 @@ impl FileOpener for ParkayOpener {
         Ok(async move {
             let reader =
                 ObjectStoreReader::from_meta(Arc::clone(&store), &partitioned_file.object_meta);
+            let mut schema_options = options.schema_options();
+            // When `infer_schema` unified mixed dictionary/plain files into plain value
+            // types, materializing directly during Parquet decode avoids per-batch casts.
+            if options.preserve_dictionary() && !schema_contains_dictionary(&file_schema) {
+                schema_options =
+                    schema_options.with_dictionary_policy(DictionaryPolicy::Materialize);
+            }
             #[cfg(feature = "encryption")]
             let builder = if let Some(decryption) = options.decryption_properties() {
                 ParquetRecordBatchStreamBuilder::try_new_encrypted(
                     reader,
                     options.limits(),
-                    options.schema_options(),
+                    schema_options,
                     decryption,
                 )
                 .await
@@ -267,7 +277,7 @@ impl FileOpener for ParkayOpener {
                 ParquetRecordBatchStreamBuilder::try_new_with_options(
                     reader,
                     options.limits(),
-                    options.schema_options(),
+                    schema_options,
                 )
                 .await
             };
@@ -275,7 +285,7 @@ impl FileOpener for ParkayOpener {
             let builder = ParquetRecordBatchStreamBuilder::try_new_with_options(
                 reader,
                 options.limits(),
-                options.schema_options(),
+                schema_options,
             )
             .await;
             let builder = builder
@@ -283,7 +293,7 @@ impl FileOpener for ParkayOpener {
                 .with_batch_size(batch_size)
                 .with_coalesce_config(options.coalesce_config());
 
-            let (mut builder, read_file_indices) = configure_builder_filters(
+            let (mut builder, batch_transform) = configure_builder_filters(
                 builder,
                 &output_file_indices,
                 predicate.as_ref(),
@@ -300,35 +310,209 @@ impl FileOpener for ParkayOpener {
                     .map_err(parkay_err_to_df)?;
             }
 
-            let output_col_count = output_file_indices.len();
-            let trimmed_schema = if read_file_indices.len() > output_col_count {
-                let fields: Vec<_> = builder
-                    .arrow_schema()
-                    .fields()
-                    .iter()
-                    .take(output_col_count)
-                    .cloned()
-                    .collect();
-                Some(Arc::new(arrow_schema::Schema::new_with_metadata(
-                    fields,
-                    builder.arrow_schema().metadata().clone(),
-                )))
-            } else {
-                None
-            };
-
             let stream = builder.build().map_err(parkay_err_to_df)?;
             let mapped = stream.map(move |item| {
                 let batch = item.map_err(DataFusionError::from)?;
-                match &trimmed_schema {
-                    Some(schema) => trim_batch(&batch, schema, output_col_count),
-                    None => Ok(batch),
-                }
+                batch_transform.apply(batch)
             });
 
             Ok(mapped.boxed())
         }
         .boxed())
+    }
+}
+
+enum ColumnSource {
+    /// Reuse column `src_idx` from the Parquet stream batch without copying.
+    Direct { src_idx: usize },
+    /// Cast column `src_idx` from the Parquet stream batch to `target_type`.
+    Cast {
+        src_idx: usize,
+        target_type: DataType,
+    },
+    /// Column is absent from this Parquet file; synthesize an all-NULL array.
+    Null { target_type: DataType },
+}
+
+struct BatchAdapter {
+    eval_schema: SchemaRef,
+    sources: Vec<ColumnSource>,
+    post_filters: Vec<PostFilter>,
+    trimmed_output_schema: Option<SchemaRef>,
+    output_col_count: usize,
+}
+
+impl BatchAdapter {
+    fn apply(&self, batch: &RecordBatch) -> DFResult<RecordBatch> {
+        let row_count = batch.num_rows();
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.sources.len());
+        for source in &self.sources {
+            match source {
+                ColumnSource::Direct { src_idx } => {
+                    columns.push(Arc::clone(batch.column(*src_idx)));
+                }
+                ColumnSource::Cast {
+                    src_idx,
+                    target_type,
+                } => {
+                    let casted = cast(batch.column(*src_idx), target_type)?;
+                    columns.push(casted);
+                }
+                ColumnSource::Null { target_type } => {
+                    columns.push(new_null_array(target_type, row_count));
+                }
+            }
+        }
+
+        let mut adapted = build_record_batch(&self.eval_schema, columns, row_count)?;
+        for filter in &self.post_filters {
+            if adapted.num_rows() == 0 {
+                break;
+            }
+            let Some(mask) = filter.evaluate(&adapted)? else {
+                continue;
+            };
+            if adapted.num_columns() == 0 {
+                adapted = build_record_batch(&self.eval_schema, Vec::new(), mask.true_count())?;
+            } else {
+                adapted = filter_record_batch(&adapted, &mask)?;
+            }
+        }
+
+        match &self.trimmed_output_schema {
+            Some(schema) => trim_batch(&adapted, schema, self.output_col_count),
+            None => Ok(adapted),
+        }
+    }
+}
+
+enum BatchTransform {
+    PassThrough,
+    Trim {
+        schema: SchemaRef,
+        output_col_count: usize,
+    },
+    Adapt(Box<BatchAdapter>),
+}
+
+impl BatchTransform {
+    fn apply(&self, batch: RecordBatch) -> DFResult<RecordBatch> {
+        match self {
+            Self::PassThrough => Ok(batch),
+            Self::Trim {
+                schema,
+                output_col_count,
+            } => trim_batch(&batch, schema, *output_col_count),
+            Self::Adapt(adapter) => adapter.apply(&batch),
+        }
+    }
+}
+
+struct ClassifiedFilters {
+    static_row_filters: Vec<parkay_arrow::ColumnFilter>,
+    static_batch_exprs: Vec<Arc<dyn PhysicalExpr>>,
+    dynamic_filters: Vec<Arc<DynamicFilterPhysicalExpr>>,
+    raw_static_post_filters: Vec<Arc<dyn PhysicalExpr>>,
+    raw_dynamic_post_filters: Vec<Arc<DynamicFilterPhysicalExpr>>,
+}
+
+fn classify_predicates(
+    predicate: &Arc<dyn PhysicalExpr>,
+    leaf_resolver: &LeafResolver,
+    file_schema: &Schema,
+    file_arrow_schema: &Schema,
+    needed_table_indices: &mut Vec<usize>,
+) -> DFResult<ClassifiedFilters> {
+    let mut classified = ClassifiedFilters {
+        static_row_filters: Vec::new(),
+        static_batch_exprs: Vec::new(),
+        dynamic_filters: Vec::new(),
+        raw_static_post_filters: Vec::new(),
+        raw_dynamic_post_filters: Vec::new(),
+    };
+
+    let (static_exprs, dyn_exprs) = split_static_and_dynamic_filters(predicate);
+
+    for expr in static_exprs {
+        if !expr_columns_in_schema(&expr, file_schema) {
+            return Err(DataFusionError::Plan(format!(
+                "predicate references column index out of range for file schema: {expr}"
+            )));
+        }
+        let is_exact = translate_phys_expr_to_column_filters(
+            &expr,
+            leaf_resolver,
+            &mut classified.static_row_filters,
+        );
+        if !is_exact {
+            append_missing_columns(&expr, needed_table_indices);
+            if expr_columns_present_and_typed(&expr, file_schema, file_arrow_schema) {
+                classified.static_batch_exprs.push(expr);
+            } else {
+                classified.raw_static_post_filters.push(expr);
+            }
+        }
+    }
+
+    for dyn_expr in dyn_exprs {
+        let cloned = Arc::clone(&dyn_expr);
+        let dyn_as_phys: Arc<dyn PhysicalExpr> = cloned;
+        if !expr_columns_in_schema(&dyn_as_phys, file_schema) {
+            return Err(DataFusionError::Plan(format!(
+                "dynamic predicate references column index out of range for file schema: {dyn_as_phys}"
+            )));
+        }
+        append_missing_columns(&dyn_as_phys, needed_table_indices);
+        if expr_columns_present_and_typed(&dyn_as_phys, file_schema, file_arrow_schema) {
+            classified.dynamic_filters.push(dyn_expr);
+        } else {
+            classified.raw_dynamic_post_filters.push(dyn_expr);
+        }
+    }
+
+    Ok(classified)
+}
+
+struct FileColumnProjection {
+    present_table_indices: Vec<usize>,
+    per_file_indices: Vec<usize>,
+    table_to_stream_pos: HashMap<usize, usize>,
+    needs_schema_adapt: bool,
+}
+
+fn map_present_file_columns(
+    needed_table_indices: &[usize],
+    file_schema: &Schema,
+    file_arrow_schema: &Schema,
+) -> FileColumnProjection {
+    let mut present_table_indices = Vec::with_capacity(needed_table_indices.len());
+    let mut per_file_indices = Vec::with_capacity(needed_table_indices.len());
+    let mut table_to_stream_pos = HashMap::with_capacity(needed_table_indices.len());
+    let mut needs_schema_adapt = false;
+
+    for &table_idx in needed_table_indices {
+        let table_field = file_schema.field(table_idx);
+        if let Ok(file_col_idx) = file_arrow_schema.index_of(table_field.name()) {
+            let file_field = file_arrow_schema.field(file_col_idx);
+            if file_field.data_type() != table_field.data_type()
+                || file_field.is_nullable() != table_field.is_nullable()
+            {
+                needs_schema_adapt = true;
+            }
+            let stream_pos = present_table_indices.len();
+            present_table_indices.push(table_idx);
+            per_file_indices.push(file_col_idx);
+            table_to_stream_pos.insert(table_idx, stream_pos);
+        } else {
+            needs_schema_adapt = true;
+        }
+    }
+
+    FileColumnProjection {
+        present_table_indices,
+        per_file_indices,
+        table_to_stream_pos,
+        needs_schema_adapt,
     }
 }
 
@@ -340,93 +524,271 @@ fn configure_builder_filters(
     options: &ParkayOptions,
 ) -> DFResult<(
     ParquetRecordBatchStreamBuilder<ObjectStoreReader>,
-    Vec<usize>,
+    BatchTransform,
 )> {
-    let mut read_file_indices = output_file_indices.to_vec();
-    let mut static_row_filters = Vec::new();
-    let mut static_batch_exprs = Vec::new();
-    let mut dynamic_filters = Vec::new();
-
-    if let Some(pred) = predicate {
-        let (static_exprs, dyn_exprs) = split_static_and_dynamic_filters(pred);
-        dynamic_filters = dyn_exprs;
-
-        for expr in static_exprs {
-            let is_exact = translate_phys_expr_to_column_filters(
-                &expr,
-                builder.parquet_schema(),
-                &mut static_row_filters,
-            );
-            if !is_exact && options.pushdown_filters() {
-                append_missing_columns(&expr, &mut read_file_indices);
-                static_batch_exprs.push(expr);
-            }
-        }
-
-        for dyn_expr in &dynamic_filters {
-            let cloned = Arc::clone(dyn_expr);
-            let dyn_as_phys: Arc<dyn PhysicalExpr> = cloned;
-            append_missing_columns(&dyn_as_phys, &mut read_file_indices);
+    let field_count = file_schema.fields().len();
+    for &idx in output_file_indices {
+        if idx >= field_count {
+            return Err(DataFusionError::Plan(format!(
+                "projected column index {idx} out of range for file schema with {field_count} fields"
+            )));
         }
     }
+
+    let file_arrow_schema = Arc::clone(builder.arrow_schema());
+    let leaf_resolver =
+        LeafResolver::from_plan(Arc::clone(builder.parquet_schema_arc()), builder.plan());
+    let mut needed_table_indices = output_file_indices.to_vec();
+
+    let mut classified = if options.pushdown_filters()
+        && let Some(pred) = predicate
+    {
+        classify_predicates(
+            pred,
+            &leaf_resolver,
+            file_schema,
+            &file_arrow_schema,
+            &mut needed_table_indices,
+        )?
+    } else {
+        ClassifiedFilters {
+            static_row_filters: Vec::new(),
+            static_batch_exprs: Vec::new(),
+            dynamic_filters: Vec::new(),
+            raw_static_post_filters: Vec::new(),
+            raw_dynamic_post_filters: Vec::new(),
+        }
+    };
 
     // Disable row-group prefetch when dynamic filters are active so per-row-group
     // threshold tightening takes effect immediately.
-    let prefetch = options.prefetch_row_groups() && dynamic_filters.is_empty();
+    let has_dynamic_filters =
+        !classified.dynamic_filters.is_empty() || !classified.raw_dynamic_post_filters.is_empty();
+    let prefetch = options.prefetch_row_groups() && !has_dynamic_filters;
     builder = builder.with_prefetch_row_groups(prefetch);
 
-    let file_arrow_schema = builder.arrow_schema();
-    let mut per_file_indices = Vec::with_capacity(read_file_indices.len());
-    for &idx in &read_file_indices {
-        let col_name = file_schema.field(idx).name();
-        let file_col_idx = file_arrow_schema.index_of(col_name).map_err(|err| {
-            DataFusionError::Plan(format!(
-                "column `{col_name}` not found in Parquet file schema: {err}"
-            ))
-        })?;
-        per_file_indices.push(file_col_idx);
-    }
-
+    let proj = map_present_file_columns(&needed_table_indices, file_schema, &file_arrow_schema);
     builder = builder
-        .with_projection(&Projection::Columns(per_file_indices))
+        .with_projection(&Projection::Columns(proj.per_file_indices))
         .map_err(parkay_err_to_df)?;
 
-    if !static_row_filters.is_empty() {
-        let row_filter = RowFilter::new(static_row_filters);
+    if !classified.static_row_filters.is_empty() {
+        let row_filter = RowFilter::new(classified.static_row_filters);
         builder = builder.with_filter(&row_filter).map_err(parkay_err_to_df)?;
     }
 
-    if !dynamic_filters.is_empty() {
-        let dyn_row_filter = DataFusionDynamicRowFilter::new(
-            dynamic_filters.clone(),
-            Arc::clone(builder.parquet_schema_arc()),
-        );
+    if !classified.dynamic_filters.is_empty() {
+        let dyn_row_filter =
+            DataFusionDynamicRowFilter::new(classified.dynamic_filters.clone(), leaf_resolver);
         builder = builder.with_dynamic_filter(Arc::new(dyn_row_filter));
 
         // Prepend dynamic batch predicates before static ones so tightening thresholds
         // reject rows before evaluating heavier predicates such as `LIKE`.
-        for dyn_expr in dynamic_filters {
-            if let Some(pred) =
-                DynamicBatchPredicate::try_new(dyn_expr, &read_file_indices, file_schema)
-            {
+        for dyn_expr in classified.dynamic_filters {
+            if let Some(pred) = DynamicBatchPredicate::try_new(
+                Arc::clone(&dyn_expr),
+                &proj.present_table_indices,
+                file_schema,
+            ) {
                 builder = builder.add_batch_predicate(pred);
+            } else {
+                classified.raw_dynamic_post_filters.push(dyn_expr);
             }
         }
     }
 
-    for expr in &static_batch_exprs {
-        let pred: Arc<dyn BatchPredicate> =
-            DataFusionBatchPredicate::try_new(expr, &read_file_indices, file_schema).ok_or_else(
-                || {
-                    DataFusionError::Internal(format!(
-                        "failed to compile pushed-down batch predicate: {expr}"
-                    ))
-                },
-            )?;
-        builder = builder.add_batch_predicate(pred);
+    for expr in classified.static_batch_exprs {
+        if let Some(pred) =
+            DataFusionBatchPredicate::try_new(&expr, &proj.present_table_indices, file_schema)
+        {
+            let pred: Arc<dyn BatchPredicate> = pred;
+            builder = builder.add_batch_predicate(pred);
+        } else {
+            classified.raw_static_post_filters.push(expr);
+        }
     }
 
-    Ok((builder, read_file_indices))
+    let batch_transform = build_batch_transform(
+        builder.arrow_schema(),
+        file_schema,
+        &file_arrow_schema,
+        output_file_indices,
+        &needed_table_indices,
+        &proj.table_to_stream_pos,
+        proj.needs_schema_adapt,
+        classified.raw_static_post_filters,
+        classified.raw_dynamic_post_filters,
+    )?;
+
+    Ok((builder, batch_transform))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper assembling per-file BatchTransform from schema reconciliation state"
+)]
+fn build_batch_transform(
+    projected_stream_schema: &SchemaRef,
+    file_schema: &SchemaRef,
+    file_arrow_schema: &Schema,
+    output_file_indices: &[usize],
+    needed_table_indices: &[usize],
+    table_to_stream_pos: &HashMap<usize, usize>,
+    needs_schema_adapt: bool,
+    raw_static_post_filters: Vec<Arc<dyn PhysicalExpr>>,
+    raw_dynamic_post_filters: Vec<Arc<DynamicFilterPhysicalExpr>>,
+) -> DFResult<BatchTransform> {
+    let output_col_count = output_file_indices.len();
+    let has_post_filters =
+        !raw_static_post_filters.is_empty() || !raw_dynamic_post_filters.is_empty();
+
+    if !needs_schema_adapt && !has_post_filters {
+        if projected_stream_schema.fields().len() == output_col_count {
+            return Ok(BatchTransform::PassThrough);
+        }
+        let fields: Vec<FieldRef> = projected_stream_schema
+            .fields()
+            .iter()
+            .take(output_col_count)
+            .cloned()
+            .collect();
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            projected_stream_schema.metadata().clone(),
+        ));
+        return Ok(BatchTransform::Trim {
+            schema,
+            output_col_count,
+        });
+    }
+
+    let eval_indices = if has_post_filters {
+        needed_table_indices
+    } else {
+        output_file_indices
+    };
+
+    let mut eval_fields: Vec<FieldRef> = Vec::with_capacity(eval_indices.len());
+    let mut sources: Vec<ColumnSource> = Vec::with_capacity(eval_indices.len());
+    let mut table_to_eval: HashMap<usize, usize> = HashMap::with_capacity(eval_indices.len());
+
+    for (eval_pos, &table_idx) in eval_indices.iter().enumerate() {
+        let table_field = Arc::clone(&file_schema.fields()[table_idx]);
+        table_to_eval.insert(table_idx, eval_pos);
+
+        if let Some(&src_idx) = table_to_stream_pos.get(&table_idx) {
+            let file_col_idx = file_arrow_schema.index_of(table_field.name())?;
+            if file_arrow_schema.field(file_col_idx).data_type() == table_field.data_type() {
+                sources.push(ColumnSource::Direct { src_idx });
+            } else {
+                sources.push(ColumnSource::Cast {
+                    src_idx,
+                    target_type: table_field.data_type().clone(),
+                });
+            }
+        } else {
+            sources.push(ColumnSource::Null {
+                target_type: table_field.data_type().clone(),
+            });
+        }
+        eval_fields.push(table_field);
+    }
+
+    let eval_schema = Arc::new(Schema::new_with_metadata(
+        eval_fields,
+        file_schema.metadata().clone(),
+    ));
+
+    let mut post_filters =
+        Vec::with_capacity(raw_dynamic_post_filters.len() + raw_static_post_filters.len());
+    for dyn_expr in raw_dynamic_post_filters {
+        post_filters.push(PostFilter::new_dynamic(dyn_expr, table_to_eval.clone()));
+    }
+    for expr in raw_static_post_filters {
+        post_filters.push(PostFilter::try_new_static(expr, &table_to_eval)?);
+    }
+
+    let trimmed_output_schema = if eval_indices.len() > output_col_count {
+        let fields: Vec<FieldRef> = eval_schema
+            .fields()
+            .iter()
+            .take(output_col_count)
+            .cloned()
+            .collect();
+        Some(Arc::new(Schema::new_with_metadata(
+            fields,
+            eval_schema.metadata().clone(),
+        )))
+    } else {
+        None
+    };
+
+    Ok(BatchTransform::Adapt(Box::new(BatchAdapter {
+        eval_schema,
+        sources,
+        post_filters,
+        trimmed_output_schema,
+        output_col_count,
+    })))
+}
+
+fn expr_columns_in_schema(expr: &Arc<dyn PhysicalExpr>, file_schema: &Schema) -> bool {
+    let field_count = file_schema.fields().len();
+    collect_columns(expr)
+        .into_iter()
+        .all(|col| col.index() < field_count)
+}
+
+fn expr_columns_present_and_typed(
+    expr: &Arc<dyn PhysicalExpr>,
+    file_schema: &Schema,
+    file_arrow_schema: &Schema,
+) -> bool {
+    let cols = collect_columns(expr);
+    if cols.is_empty() {
+        return false;
+    }
+    cols.into_iter().all(|col| {
+        let Some(table_field) = file_schema.fields().get(col.index()) else {
+            return false;
+        };
+        let Ok(file_col_idx) = file_arrow_schema.index_of(table_field.name()) else {
+            return false;
+        };
+        file_arrow_schema.field(file_col_idx).data_type() == table_field.data_type()
+    })
+}
+
+fn schema_contains_dictionary(schema: &Schema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|field| type_contains_dictionary(field.data_type(), 0))
+}
+
+fn type_contains_dictionary(dt: &DataType, depth: u16) -> bool {
+    if depth >= SCHEMA_DEPTH_MAX {
+        return false;
+    }
+    match dt {
+        DataType::Dictionary(_, _) => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => {
+            type_contains_dictionary(field.data_type(), depth + 1)
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| type_contains_dictionary(field.data_type(), depth + 1)),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| type_contains_dictionary(field.data_type(), depth + 1)),
+        _ => false,
+    }
 }
 
 fn append_missing_columns(expr: &Arc<dyn PhysicalExpr>, read_file_indices: &mut Vec<usize>) {
@@ -440,15 +802,27 @@ fn append_missing_columns(expr: &Arc<dyn PhysicalExpr>, read_file_indices: &mut 
     read_file_indices.extend(extra);
 }
 
+fn build_record_batch(
+    schema: &SchemaRef,
+    columns: Vec<ArrayRef>,
+    row_count: usize,
+) -> DFResult<RecordBatch> {
+    if columns.is_empty() {
+        let options = RecordBatchOptions::new().with_row_count(Some(row_count));
+        RecordBatch::try_new_with_options(Arc::clone(schema), columns, &options)
+            .map_err(DataFusionError::from)
+    } else {
+        RecordBatch::try_new(Arc::clone(schema), columns).map_err(DataFusionError::from)
+    }
+}
+
 fn trim_batch(
     batch: &RecordBatch,
     schema: &SchemaRef,
     output_col_count: usize,
 ) -> DFResult<RecordBatch> {
     if output_col_count == 0 {
-        let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-        RecordBatch::try_new_with_options(Arc::clone(schema), Vec::new(), &options)
-            .map_err(DataFusionError::from)
+        build_record_batch(schema, Vec::new(), batch.num_rows())
     } else {
         let columns = batch.columns()[..output_col_count].to_vec();
         RecordBatch::try_new(Arc::clone(schema), columns).map_err(DataFusionError::from)

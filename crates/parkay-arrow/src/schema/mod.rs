@@ -561,6 +561,27 @@ impl ArrowSchemaPlan {
         &self.leaf_columns
     }
 
+    /// Returns the Parquet leaf column index for a top-level scalar Arrow field named
+    /// `arrow_field_name`, resolved through this plan's compiled field mapping (including
+    /// `PARQUET:field_id` matching from embedded `"ARROW:schema"` metadata).
+    ///
+    /// Returns `None` if no top-level field matches `arrow_field_name`, or if the field is
+    /// nested or `DataType::Null`.
+    #[must_use]
+    pub fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
+        self.fields.iter().find_map(|plan| match plan {
+            FieldPlan::Leaf { field, leaf_id } if field.name() == arrow_field_name => {
+                Some(self.leaves[*leaf_id].column_index)
+            }
+            FieldPlan::Leaf { .. }
+            | FieldPlan::Null { .. }
+            | FieldPlan::Struct { .. }
+            | FieldPlan::List { .. }
+            | FieldPlan::FixedSizeList { .. }
+            | FieldPlan::Map { .. } => None,
+        })
+    }
+
     /// Returns a projected copy of this plan reading only the columns selected by
     /// `projection`.
     ///

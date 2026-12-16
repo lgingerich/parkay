@@ -417,6 +417,13 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         &self.state.plan
     }
 
+    /// Returns the Parquet leaf column index for a top-level scalar Arrow field named
+    /// `arrow_field_name`, resolved through [`Self::plan`].
+    #[must_use]
+    pub fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
+        self.state.plan.flat_leaf_column(arrow_field_name)
+    }
+
     /// Builds an asynchronous [`ParquetRecordBatchStream`].
     ///
     /// # Errors

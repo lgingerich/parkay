@@ -290,6 +290,13 @@ impl ParquetFile {
         &self.plan
     }
 
+    /// Returns the Parquet leaf column index for a top-level scalar Arrow field named
+    /// `arrow_field_name`, resolved through [`Self::plan`].
+    #[must_use]
+    pub fn flat_leaf_column(&self, arrow_field_name: &str) -> Option<u32> {
+        self.plan.flat_leaf_column(arrow_field_name)
+    }
+
     /// Number of row groups in this file.
     #[must_use]
     pub fn row_group_count(&self) -> u32 {

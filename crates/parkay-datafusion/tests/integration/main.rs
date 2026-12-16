@@ -1,10 +1,13 @@
 //! End-to-end SQL integration tests for `parkay-datafusion`.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, Float32Array, Float64Array, Int64Array, NullArray, RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -12,7 +15,7 @@ use futures_util::TryStreamExt;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectPath;
 use parkay_arrow::{ArrowSchemaOptions, DictionaryPolicy};
-use parkay_datafusion::{ObjectStoreReader, ParkayOptions, ParkayTable};
+use parkay_datafusion::{ObjectStoreReader, ParkayOptions, ParkaySource, ParkayTable};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use tempfile::TempDir;
@@ -941,6 +944,808 @@ mod tests {
             .unwrap()
             .value(0);
         assert_eq!(pruned_count, 0);
+
+        Ok(())
+    }
+
+    fn collect_f64_bits(batches: &[RecordBatch]) -> DFResult<Vec<(i64, Option<u64>)>> {
+        let mut out = Vec::new();
+        for b in batches {
+            let ids = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?;
+            let fs = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Float64Array".to_owned()))?;
+            for i in 0..b.num_rows() {
+                let bits = (!fs.is_null(i)).then(|| fs.value(i).to_bits());
+                out.push((ids.value(i), bits));
+            }
+        }
+        Ok(out)
+    }
+
+    fn collect_f32_bits(batches: &[RecordBatch]) -> DFResult<Vec<(i64, Option<u32>)>> {
+        let mut out = Vec::new();
+        for b in batches {
+            let ids = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?;
+            let fs = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Float32Array".to_owned()))?;
+            for i in 0..b.num_rows() {
+                let bits = (!fs.is_null(i)).then(|| fs.value(i).to_bits());
+                out.push((ids.value(i), bits));
+            }
+        }
+        Ok(out)
+    }
+
+    fn make_total_order_float_batch() -> DFResult<RecordBatch> {
+        // Place `-NaN` in a later row group so TopK `ORDER BY ... ASC LIMIT 3` tightens its
+        // dynamic filter on earlier row groups before scanning the `-NaN` row group.
+        let neg_nan_64 = f64::from_bits(f64::NAN.to_bits() | (1_u64 << 63));
+        let pos_nan_64 = f64::from_bits(f64::NAN.to_bits() & !(1_u64 << 63));
+        let neg_nan_32 = f32::from_bits(f32::NAN.to_bits() | (1_u32 << 31));
+        let pos_nan_32 = f32::from_bits(f32::NAN.to_bits() & !(1_u32 << 31));
+        assert!(neg_nan_64.is_nan() && neg_nan_64.is_sign_negative());
+        assert!(pos_nan_64.is_nan() && pos_nan_64.is_sign_positive());
+        assert!(neg_nan_32.is_nan() && neg_nan_32.is_sign_negative());
+        assert!(pos_nan_32.is_nan() && pos_nan_32.is_sign_positive());
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f", DataType::Float64, true),
+            Field::new("f32", DataType::Float32, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8, 9])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1.0_f64),
+                    Some(0.0_f64),
+                    Some(-0.0_f64),
+                    Some(-1.0_f64),
+                    None,
+                    Some(pos_nan_64),
+                    Some(2.0_f64),
+                    Some(neg_nan_64),
+                    Some(f64::NEG_INFINITY),
+                ])),
+                Arc::new(Float32Array::from(vec![
+                    Some(1.0_f32),
+                    Some(0.0_f32),
+                    Some(-0.0_f32),
+                    Some(-1.0_f32),
+                    None,
+                    Some(pos_nan_32),
+                    Some(2.0_f32),
+                    Some(neg_nan_32),
+                    Some(f32::NEG_INFINITY),
+                ])),
+            ],
+        )
+        .map_err(DataFusionError::from)
+    }
+
+    #[tokio::test]
+    async fn float_total_order_comparisons_and_topk_match_native_parquet() -> DFResult<()> {
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("floats_total_order.parquet");
+        let batch = make_total_order_float_batch()?;
+        write_parquet_file(&file_path, std::slice::from_ref(&batch), 2)?;
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), &file_path).await?;
+        ctx.register_table("parkay_f", Arc::new(table))?;
+        ctx.register_batch("native_f", batch)?;
+
+        let f64_queries = [
+            "SELECT id, f FROM {t} WHERE f < 1.0 ORDER BY id",
+            "SELECT id, f FROM {t} WHERE f <= 1.0 ORDER BY id",
+            "SELECT id, f FROM {t} WHERE f > -1.0 ORDER BY id",
+            "SELECT id, f FROM {t} WHERE f >= -1.0 ORDER BY id",
+            "SELECT id, f FROM {t} WHERE f = 0.0 ORDER BY id",
+            "SELECT id, f FROM {t} WHERE f != 0.0 ORDER BY id",
+            "SELECT id, f FROM {t} WHERE f < 0.0 ORDER BY id",
+            "SELECT id, f FROM {t} WHERE f <= -0.0 ORDER BY id",
+            "SELECT id, f FROM {t} WHERE f IN (0.0, 1.0) ORDER BY id",
+            "SELECT id, f FROM {t} WHERE f IS NULL ORDER BY id",
+            "SELECT id, f FROM {t} WHERE f IS NOT NULL ORDER BY id",
+            "SELECT id, f FROM {t} ORDER BY f ASC LIMIT 3",
+            "SELECT id, f FROM {t} ORDER BY f DESC LIMIT 3",
+        ];
+
+        for tmpl in f64_queries {
+            let parkay_rows = collect_f64_bits(
+                &ctx.sql(&tmpl.replace("{t}", "parkay_f"))
+                    .await?
+                    .collect()
+                    .await?,
+            )?;
+            let native_rows = collect_f64_bits(
+                &ctx.sql(&tmpl.replace("{t}", "native_f"))
+                    .await?
+                    .collect()
+                    .await?,
+            )?;
+            assert_eq!(parkay_rows, native_rows, "f64 mismatch for query: {tmpl}");
+            if tmpl.contains("ORDER BY f ASC LIMIT 3") {
+                assert_eq!(
+                    parkay_rows[0].0, 8,
+                    "expected -NaN row (id=8) first in ORDER BY f ASC LIMIT 3, got {parkay_rows:?}"
+                );
+            }
+        }
+
+        let f32_queries = [
+            "SELECT id, f32 FROM {t} WHERE f32 < CAST(1.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 <= CAST(1.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 > CAST(-1.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 >= CAST(-1.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 = CAST(0.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 != CAST(0.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 < CAST(0.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 <= CAST(-0.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 IN (CAST(0.0 AS FLOAT), CAST(1.0 AS FLOAT)) ORDER BY id",
+            "SELECT id, f32 FROM {t} ORDER BY f32 ASC LIMIT 3",
+        ];
+
+        for tmpl in f32_queries {
+            let parkay_rows = collect_f32_bits(
+                &ctx.sql(&tmpl.replace("{t}", "parkay_f"))
+                    .await?
+                    .collect()
+                    .await?,
+            )?;
+            let native_rows = collect_f32_bits(
+                &ctx.sql(&tmpl.replace("{t}", "native_f"))
+                    .await?
+                    .collect()
+                    .await?,
+            )?;
+            assert_eq!(parkay_rows, native_rows, "f32 mismatch for query: {tmpl}");
+            if tmpl.contains("ORDER BY f32 ASC LIMIT 3") {
+                assert_eq!(
+                    parkay_rows[0].0, 8,
+                    "expected -NaN f32 row (id=8) first in ORDER BY f32 ASC LIMIT 3, got {parkay_rows:?}"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    fn write_field_id_swapped_parquet(path: &Path) -> DFResult<()> {
+        use parquet::column::writer::ColumnWriter;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true).with_metadata(HashMap::from([(
+                "PARQUET:field_id".to_owned(),
+                "1".to_owned(),
+            )])),
+            Field::new("b", DataType::Int64, true).with_metadata(HashMap::from([(
+                "PARQUET:field_id".to_owned(),
+                "2".to_owned(),
+            )])),
+        ]));
+        let mut dummy_buf = Vec::new();
+        {
+            let w = ArrowWriter::try_new(&mut dummy_buf, Arc::clone(&arrow_schema), None)
+                .map_err(|err| DataFusionError::External(Box::new(err)))?;
+            w.close()
+                .map_err(|err| DataFusionError::External(Box::new(err)))?;
+        }
+        let dummy_reader = SerializedFileReader::new(bytes::Bytes::from(dummy_buf))
+            .map_err(|err| DataFusionError::External(Box::new(err)))?;
+        let arrow_schema_kv = dummy_reader
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .and_then(|kvs| kvs.iter().find(|kv| kv.key == "ARROW:schema").cloned())
+            .ok_or_else(|| DataFusionError::Internal("missing ARROW:schema metadata".to_owned()))?;
+
+        // Leaf 0 is `old_a = 1` (Arrow `"a"`), leaf 1 is `a = 2` (Arrow `"b"`).
+        let parquet_schema = Arc::new(
+            parse_message_type(
+                "message schema {
+                    OPTIONAL INT64 old_a = 1;
+                    OPTIONAL INT64 a = 2;
+                }",
+            )
+            .map_err(|err| DataFusionError::External(Box::new(err)))?,
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_key_value_metadata(Some(vec![arrow_schema_kv]))
+                .build(),
+        );
+        let file = File::create(path)?;
+        let mut writer = SerializedFileWriter::new(file, parquet_schema, props)
+            .map_err(|err| DataFusionError::External(Box::new(err)))?;
+
+        // RG 0: old_a (Arrow `a`) = [42, 100], a (Arrow `b`) = [999, 42]
+        // RG 1: old_a (Arrow `a`) = [7, NULL], a (Arrow `b`) = [1, 50]
+        let row_groups: &[(&[Option<i64>], &[Option<i64>])] = &[
+            (&[Some(42), Some(100)], &[Some(999), Some(42)]),
+            (&[Some(7), None], &[Some(1), Some(50)]),
+        ];
+        for &(col0, col1) in row_groups {
+            let mut rg = writer
+                .next_row_group()
+                .map_err(|err| DataFusionError::External(Box::new(err)))?;
+            for col_vals in [col0, col1] {
+                let mut col_writer = rg
+                    .next_column()
+                    .map_err(|err| DataFusionError::External(Box::new(err)))?
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("expected next column writer".to_owned())
+                    })?;
+                let def_levels: Vec<i16> =
+                    col_vals.iter().map(|v| i16::from(v.is_some())).collect();
+                let values: Vec<i64> = col_vals.iter().filter_map(|&v| v).collect();
+                if let ColumnWriter::Int64ColumnWriter(typed) = col_writer.untyped() {
+                    typed
+                        .write_batch(&values, Some(&def_levels), None)
+                        .map_err(|err| DataFusionError::External(Box::new(err)))?;
+                } else {
+                    return Err(DataFusionError::Internal(
+                        "expected Int64ColumnWriter".to_owned(),
+                    ));
+                }
+                col_writer
+                    .close()
+                    .map_err(|err| DataFusionError::External(Box::new(err)))?;
+            }
+            rg.close()
+                .map_err(|err| DataFusionError::External(Box::new(err)))?;
+        }
+        writer
+            .close()
+            .map_err(|err| DataFusionError::External(Box::new(err)))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn filter_resolves_columns_by_parquet_field_id_not_raw_name() -> DFResult<()> {
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("field_id_swap.parquet");
+        write_field_id_swapped_parquet(&file_path)?;
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), &file_path).await?;
+        ctx.register_table("t", Arc::new(table))?;
+
+        let collect_opt_pairs =
+            |batches: &[RecordBatch]| -> DFResult<Vec<(Option<i64>, Option<i64>)>> {
+                let mut rows = Vec::new();
+                for b in batches {
+                    let a = b
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .ok_or_else(|| {
+                            DataFusionError::Internal("expected Int64Array".to_owned())
+                        })?;
+                    let b_col = b
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .ok_or_else(|| {
+                            DataFusionError::Internal("expected Int64Array".to_owned())
+                        })?;
+                    for i in 0..b.num_rows() {
+                        rows.push((
+                            (!a.is_null(i)).then(|| a.value(i)),
+                            (!b_col.is_null(i)).then(|| b_col.value(i)),
+                        ));
+                    }
+                }
+                Ok(rows)
+            };
+
+        // `WHERE a = 42` must filter on leaf 0 (`old_a`, field_id=1), NOT leaf 1 (`a`, field_id=2).
+        let eq_rows = collect_opt_pairs(
+            &ctx.sql("SELECT a, b FROM t WHERE a = 42")
+                .await?
+                .collect()
+                .await?,
+        )?;
+        assert_eq!(eq_rows, vec![(Some(42), Some(999))]);
+
+        // `WHERE a IS NULL` must find the NULL in leaf 0 (`old_a`), NOT leaf 1 (no nulls).
+        let null_rows = collect_opt_pairs(
+            &ctx.sql("SELECT a, b FROM t WHERE a IS NULL")
+                .await?
+                .collect()
+                .await?,
+        )?;
+        assert_eq!(null_rows, vec![(None, Some(50))]);
+
+        // `ORDER BY a ASC LIMIT 1` exercises TopK `DataFusionDynamicRowFilter` across row groups.
+        let topk_rows = collect_opt_pairs(
+            &ctx.sql("SELECT a, b FROM t ORDER BY a ASC LIMIT 1")
+                .await?
+                .collect()
+                .await?,
+        )?;
+        assert_eq!(topk_rows, vec![(Some(7), Some(1))]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn null_typed_column_filter_falls_back_to_datafusion() -> DFResult<()> {
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("null_col.parquet");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("n", DataType::Null, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(NullArray::new(4)),
+            ],
+        )?;
+        write_parquet_file(&file_path, std::slice::from_ref(&batch), 2)?;
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), &file_path).await?;
+        ctx.register_table("parkay_null", Arc::new(table))?;
+        ctx.register_batch("native_null", batch)?;
+
+        let queries = [
+            "SELECT id FROM {t} WHERE n IS NULL OR id = 1 ORDER BY id",
+            "SELECT id FROM {t} WHERE NOT (n IS NULL) ORDER BY id",
+            "SELECT id FROM {t} WHERE id = 2 AND n IS NULL ORDER BY id",
+        ];
+
+        for tmpl in queries {
+            let parkay_ids = collect_i64_col(
+                &ctx.sql(&tmpl.replace("{t}", "parkay_null"))
+                    .await?
+                    .collect()
+                    .await?,
+                0,
+            )?;
+            let native_ids = collect_i64_col(
+                &ctx.sql(&tmpl.replace("{t}", "native_null"))
+                    .await?
+                    .collect()
+                    .await?,
+                0,
+            )?;
+            assert_eq!(parkay_ids, native_ids, "mismatch for query: {tmpl}");
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_column_conjuncts_in_pushdown_and_with_predicate() -> DFResult<()> {
+        use datafusion::common::ScalarValue;
+        use datafusion::common::config::ConfigOptions;
+        use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource};
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::physical_expr::{PhysicalExpr, conjunction};
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_plan::filter_pushdown::PushedDown;
+
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("zero_col_conjunct.parquet");
+        let batch = make_sample_batch(
+            &[1, 2, 3],
+            &[10, 20, 30],
+            &["a", "b", "c"],
+            &[None, None, None],
+        )?;
+        let file_schema = batch.schema();
+        write_parquet_file(&file_path, &[batch], 2)?;
+
+        let table_schema = TableSchema::from(Arc::clone(&file_schema));
+        let source = ParkaySource::new(table_schema.clone());
+
+        let id_gt_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("id", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+        ));
+        let lit_false: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(false))));
+        let lit_true: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true))));
+        let unsplit_false = conjunction([Arc::clone(&id_gt_1), lit_false]);
+
+        // Unsplit conjunction containing a 0-column conjunct must NOT be marked PushedDown::Yes.
+        let propagation = source
+            .try_pushdown_filters(vec![Arc::clone(&unsplit_false)], &ConfigOptions::default())?;
+        assert!(
+            matches!(propagation.filters.as_slice(), [PushedDown::No]),
+            "expected [PushedDown::No], got {:?}",
+            propagation.filters
+        );
+
+        // Directly attaching an unsplit conjunction with `lit(false)` via `with_predicate` must
+        // execute cleanly and return 0 rows instead of an internal compilation error.
+        let ctx = SessionContext::new();
+        let file_size = std::fs::metadata(&file_path)?.len();
+        let file_str = file_path
+            .to_str()
+            .ok_or_else(|| DataFusionError::Internal("non-UTF-8 temp path".to_owned()))?;
+        let partitioned = PartitionedFile::new(file_str, file_size);
+
+        let config_false = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParkaySource::new(table_schema.clone()).with_predicate(unsplit_false)),
+        )
+        .with_file(partitioned.clone())
+        .with_file_compression_type(FileCompressionType::UNCOMPRESSED)
+        .build();
+        let exec_false = DataSourceExec::from_data_source(config_false);
+        let batches_false = collect(exec_false, ctx.task_ctx()).await?;
+        let total_rows_false: usize = batches_false.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows_false, 0);
+
+        // And `id > 1 AND true` must return `[2, 3]`.
+        let unsplit_true = conjunction([id_gt_1, lit_true]);
+        let config_true = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParkaySource::new(table_schema).with_predicate(unsplit_true)),
+        )
+        .with_file(partitioned)
+        .with_file_compression_type(FileCompressionType::UNCOMPRESSED)
+        .build();
+        let exec_true = DataSourceExec::from_data_source(config_true);
+        let batches_true = collect(exec_true, ctx.task_ctx()).await?;
+        assert_eq!(collect_i64_col(&batches_true, 0)?, vec![2, 3]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pushdown_filters_false_keeps_filter_exec_and_bypasses_parkay_filters() -> DFResult<()>
+    {
+        use datafusion::common::ScalarValue;
+        use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource};
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::physical_plan::collect;
+
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("no_pushdown.parquet");
+        let batch = make_sample_batch(
+            &[1, 2, 3, 4],
+            &[40, 30, 20, 10],
+            &["a", "b", "a", "b"],
+            &[
+                Some("alpha"),
+                Some("needle one"),
+                Some("needle two"),
+                Some("omega"),
+            ],
+        )?;
+        let file_schema = batch.schema();
+        write_parquet_file(&file_path, &[batch], 2)?;
+
+        let ctx = SessionContext::new();
+        let options = ParkayOptions::new().with_pushdown_filters(false);
+        let table =
+            ParkayTable::try_from_path_with_options(&ctx.state(), &file_path, options.clone())
+                .await?;
+        ctx.register_table("t", Arc::new(table))?;
+
+        // Verify EXPLAIN retains FilterExec and does not attach `predicate=` to DataSourceExec.
+        let explain_batches = ctx
+            .sql("EXPLAIN SELECT id FROM t WHERE id > 1 AND text LIKE '%needle%'")
+            .await?
+            .collect()
+            .await?;
+        let mut plan_text = String::new();
+        for b in &explain_batches {
+            let plan_col = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| DataFusionError::Internal("expected StringArray".to_owned()))?;
+            for i in 0..b.num_rows() {
+                plan_text.push_str(plan_col.value(i));
+                plan_text.push('\n');
+            }
+        }
+        assert!(
+            plan_text.contains("FilterExec"),
+            "expected FilterExec in plan when pushdown_filters=false, got:\n{plan_text}"
+        );
+        assert!(
+            !plan_text.contains("predicate="),
+            "expected no pushed-down predicate on DataSourceExec when pushdown_filters=false, got:\n{plan_text}"
+        );
+
+        let ids = collect_i64_col(
+            &ctx.sql("SELECT id FROM t WHERE id > 1 AND text LIKE '%needle%' ORDER BY id")
+                .await?
+                .collect()
+                .await?,
+            0,
+        )?;
+        assert_eq!(ids, vec![2, 3]);
+
+        // Even if a predicate is attached directly on ParkaySource with pushdown_filters(false),
+        // ParkayOpener must not apply row-level filtering internally.
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("id", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(999)))),
+        ));
+        let source = ParkaySource::new(TableSchema::from(file_schema))
+            .with_options(options)
+            .with_predicate(pred);
+        assert!(source.exact_filter().is_none());
+
+        let file_size = std::fs::metadata(&file_path)?.len();
+        let file_str = file_path
+            .to_str()
+            .ok_or_else(|| DataFusionError::Internal("non-UTF-8 temp path".to_owned()))?;
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .with_file(PartitionedFile::new(file_str, file_size))
+                .with_file_compression_type(FileCompressionType::UNCOMPRESSED)
+                .build();
+        let exec = DataSourceExec::from_data_source(config);
+        let direct_batches = collect(exec, ctx.task_ctx()).await?;
+        assert_eq!(collect_i64_col(&direct_batches, 0)?, vec![1, 2, 3, 4]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_file_schema_evolution_missing_columns() -> DFResult<()> {
+        let dir = TempDir::new()?;
+        let file_0 = dir.path().join("part-0.parquet");
+        let file_1 = dir.path().join("part-1.parquet");
+
+        let schema_0 = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let batch_0 = RecordBatch::try_new(schema_0, vec![Arc::new(Int64Array::from(vec![1, 3]))])?;
+
+        let schema_1 = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch_1 = RecordBatch::try_new(
+            schema_1,
+            vec![
+                Arc::new(Int64Array::from(vec![2, 4])),
+                Arc::new(Int64Array::from(vec![20, 40])),
+            ],
+        )?;
+
+        write_parquet_file(&file_0, &[batch_0], 2)?;
+        write_parquet_file(&file_1, &[batch_1], 2)?;
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), dir.path()).await?;
+        ctx.register_table("evolved", Arc::new(table))?;
+
+        let all_batches = ctx
+            .sql("SELECT a, b FROM evolved ORDER BY a")
+            .await?
+            .collect()
+            .await?;
+        let mut all_rows = Vec::new();
+        for batch in &all_batches {
+            let a = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?;
+            let b = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?;
+            for i in 0..batch.num_rows() {
+                all_rows.push((a.value(i), (!b.is_null(i)).then(|| b.value(i))));
+            }
+        }
+        assert_eq!(
+            all_rows,
+            vec![(1, None), (2, Some(20)), (3, None), (4, Some(40))]
+        );
+
+        let null_b_ids = collect_i64_col(
+            &ctx.sql("SELECT a FROM evolved WHERE b IS NULL ORDER BY a")
+                .await?
+                .collect()
+                .await?,
+            0,
+        )?;
+        assert_eq!(null_b_ids, vec![1, 3]);
+
+        let eq_b_ids = collect_i64_col(
+            &ctx.sql("SELECT a FROM evolved WHERE b = 20 ORDER BY a")
+                .await?
+                .collect()
+                .await?,
+            0,
+        )?;
+        assert_eq!(eq_b_ids, vec![2]);
+
+        // Selecting ONLY the missing column from part-0 exercises 0-column Parquet projection
+        // plus synthesized NULL output.
+        let only_b_batches = ctx
+            .sql("SELECT b FROM evolved WHERE b IS NULL")
+            .await?
+            .collect()
+            .await?;
+        let null_b_count: usize = only_b_batches
+            .iter()
+            .map(|batch| {
+                assert_eq!(batch.column(0).null_count(), batch.num_rows());
+                batch.num_rows()
+            })
+            .sum();
+        assert_eq!(null_b_count, 2);
+
+        // TopK dynamic filter over the evolved column `b`.
+        let topk_b = collect_i64_col(
+            &ctx.sql("SELECT a FROM evolved ORDER BY b ASC NULLS LAST LIMIT 1")
+                .await?
+                .collect()
+                .await?,
+            0,
+        )?;
+        assert_eq!(topk_b, vec![2]);
+
+        Ok(())
+    }
+
+    fn make_dict_mixed_batches() -> DFResult<(RecordBatch, RecordBatch)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("c1", DataType::Utf8, false),
+            Field::new("c2", DataType::Utf8, false),
+        ]));
+        let batch_0 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec!["red", "red", "blue", "blue"])),
+                Arc::new(StringArray::from(vec!["val_a", "val_a", "val_b", "val_b"])),
+            ],
+        )?;
+        let batch_1 = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![5, 6])),
+                Arc::new(StringArray::from(vec!["green", "red"])),
+                Arc::new(StringArray::from(vec!["val_c", "other"])),
+            ],
+        )?;
+        Ok((batch_0, batch_1))
+    }
+
+    #[tokio::test]
+    async fn multi_file_preserve_dictionary_mixed_dict_and_plain() -> DFResult<()> {
+        use parquet::schema::types::ColumnPath;
+
+        // Case 1: part-0 all dictionary-encoded, part-1 all PLAIN-encoded.
+        let dir_all = TempDir::new()?;
+        let (batch_0, batch_1) = make_dict_mixed_batches()?;
+
+        let dict_props = WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .build();
+        let plain_props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .build();
+        write_parquet_file_with_props(
+            &dir_all.path().join("part-0.parquet"),
+            std::slice::from_ref(&batch_0),
+            dict_props,
+        )?;
+        write_parquet_file_with_props(
+            &dir_all.path().join("part-1.parquet"),
+            std::slice::from_ref(&batch_1),
+            plain_props,
+        )?;
+
+        let ctx_all = SessionContext::new();
+        let opts = ParkayOptions::new().with_preserve_dictionary(true);
+        let table_all =
+            ParkayTable::try_from_path_with_options(&ctx_all.state(), dir_all.path(), opts.clone())
+                .await?;
+        ctx_all.register_table("mixed_all", Arc::new(table_all))?;
+
+        let all_batches = ctx_all
+            .sql("SELECT id, c1, c2 FROM mixed_all ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(collect_i64_col(&all_batches, 0)?, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            all_batches[0].schema().field(1).data_type(),
+            &DataType::Utf8
+        );
+        assert_eq!(
+            all_batches[0].schema().field(2).data_type(),
+            &DataType::Utf8
+        );
+
+        // Case 2: c1 is dictionary-encoded in BOTH files, while c2 is dictionary in part-0
+        // and PLAIN in part-1. c1 stays Dictionary and c2 unifies to Utf8 with per-column cast.
+        let dir_mixed = TempDir::new()?;
+        let part0_mixed_props = WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .set_column_dictionary_enabled(ColumnPath::from("id"), false)
+            .build();
+        let partial_plain_props = WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .set_column_dictionary_enabled(ColumnPath::from("id"), false)
+            .set_column_dictionary_enabled(ColumnPath::from("c2"), false)
+            .build();
+        write_parquet_file_with_props(
+            &dir_mixed.path().join("part-0.parquet"),
+            &[batch_0],
+            part0_mixed_props,
+        )?;
+        write_parquet_file_with_props(
+            &dir_mixed.path().join("part-1.parquet"),
+            &[batch_1],
+            partial_plain_props,
+        )?;
+
+        let ctx_mixed = SessionContext::new();
+        let table_mixed =
+            ParkayTable::try_from_path_with_options(&ctx_mixed.state(), dir_mixed.path(), opts)
+                .await?;
+        ctx_mixed.register_table("mixed_col", Arc::new(table_mixed))?;
+
+        let filtered_batches = ctx_mixed
+            .sql("SELECT id, c1, c2 FROM mixed_col WHERE c2 ILIKE 'VAL_%' ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(collect_i64_col(&filtered_batches, 0)?, vec![1, 2, 3, 4, 5]);
+        assert!(
+            matches!(
+                filtered_batches[0].schema().field(1).data_type(),
+                DataType::Dictionary(_, _)
+            ),
+            "expected c1 to remain Dictionary, got {:?}",
+            filtered_batches[0].schema().field(1).data_type()
+        );
+        assert_eq!(
+            filtered_batches[0].schema().field(2).data_type(),
+            &DataType::Utf8
+        );
 
         Ok(())
     }

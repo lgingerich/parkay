@@ -1,9 +1,9 @@
 //! `DataFusion` [`FileFormat`] implementation backed by Parkay.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Result as DFResult, Statistics};
@@ -98,6 +98,8 @@ impl FileFormat for ParkayFormat {
             ensure_unique_field_names(schema, &mut seen)?;
         }
 
+        reconcile_schemas_for_merge(&mut schemas);
+
         let merged = Schema::try_merge(schemas)?;
         Ok(Arc::new(merged))
     }
@@ -176,4 +178,91 @@ async fn open_parquet_file(
         .await;
     }
     ParquetFile::open_async(reader, options.limits(), options.schema_options()).await
+}
+
+/// Reconciles per-file Arrow schemas before [`Schema::try_merge`]:
+///
+/// 1. Any column absent from at least one file is marked nullable so scans of files missing
+///    that column can synthesize `NULL` arrays without violating schema nullability.
+/// 2. Any column whose files disagree only on `DataType::Dictionary` wrapping around the
+///    same underlying value type (for example, `Dictionary(Int32, Utf8)` in one file and
+///    plain `Utf8` in another under `with_preserve_dictionary(true)`) is unified to the
+///    unwrapped value type so `Schema::try_merge` succeeds.
+struct FieldSummary {
+    count: usize,
+    first_type: DataType,
+    exact_match: bool,
+    unwrapped_value_type: DataType,
+    unwrapped_match: bool,
+}
+
+fn reconcile_schemas_for_merge(schemas: &mut [Schema]) {
+    if schemas.len() <= 1 {
+        return;
+    }
+
+    let mut summaries: HashMap<String, FieldSummary> = HashMap::new();
+    for schema in schemas.iter() {
+        for field in schema.fields() {
+            let dt = field.data_type();
+            let unwrapped = unwrap_dictionary_type(dt);
+            summaries
+                .entry(field.name().clone())
+                .and_modify(|summary| {
+                    summary.count += 1;
+                    if summary.first_type != *dt {
+                        summary.exact_match = false;
+                    }
+                    if summary.unwrapped_value_type != *unwrapped {
+                        summary.unwrapped_match = false;
+                    }
+                })
+                .or_insert_with(|| FieldSummary {
+                    count: 1,
+                    first_type: dt.clone(),
+                    exact_match: true,
+                    unwrapped_value_type: unwrapped.clone(),
+                    unwrapped_match: true,
+                });
+        }
+    }
+
+    let file_count = schemas.len();
+    for schema in schemas.iter_mut() {
+        let mut changed = false;
+        let new_fields: Vec<FieldRef> = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let Some(summary) = summaries.get(field.name()) else {
+                    return Arc::clone(field);
+                };
+                let needs_nullable = summary.count < file_count && !field.is_nullable();
+                let needs_unwrap = !summary.exact_match && summary.unwrapped_match;
+                if !needs_nullable && !needs_unwrap {
+                    return Arc::clone(field);
+                }
+                changed = true;
+                let mut updated = field.as_ref().clone();
+                if needs_nullable {
+                    updated = updated.with_nullable(true);
+                }
+                if needs_unwrap {
+                    updated = updated.with_data_type(summary.unwrapped_value_type.clone());
+                }
+                Arc::new(updated)
+            })
+            .collect();
+
+        if changed {
+            *schema = Schema::new_with_metadata(new_fields, schema.metadata().clone());
+        }
+    }
+}
+
+fn unwrap_dictionary_type(mut dt: &DataType) -> &DataType {
+    while let DataType::Dictionary(_, value) = dt {
+        dt = value.as_ref();
+    }
+    dt
 }

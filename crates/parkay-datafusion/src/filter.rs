@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{BooleanArray, RecordBatch};
-use arrow_schema::Schema;
-use datafusion_common::ScalarValue;
+use arrow_schema::{DataType, Schema};
 use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{
@@ -18,36 +18,66 @@ use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use parkay::metadata::Schema as ParquetSchema;
 use parkay::types::{LogicalType, PhysicalType, TimeUnit};
 use parkay_arrow::{
-    ArrowError, BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate, FilterValue,
-    RowFilter,
+    ArrowError, ArrowSchemaPlan, BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate,
+    FilterValue, RowFilter,
 };
+
+fn is_pushdown_column_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value) => is_pushdown_column_type(value),
+        other => !other.is_nested() && !matches!(other, DataType::Null),
+    }
+}
 
 /// Returns `true` if `expr` can be pushed down into Parkay's scan filter pipeline.
 ///
-/// Only filters referencing at least one non-nested file column (no partition or virtual
-/// columns) are accepted.
+/// Every top-level `AND` conjunct must reference at least one non-nested, non-`Null` file
+/// column (no 0-column constants/volatile expressions, partition columns, or virtual
+/// columns).
 pub(crate) fn can_pushdown_filter(expr: &Arc<dyn PhysicalExpr>, file_schema: &Schema) -> bool {
-    let cols = collect_columns(expr);
-    if cols.is_empty() {
+    let conjuncts = split_conjunction(expr);
+    if conjuncts.is_empty() {
         return false;
     }
     let file_field_count = file_schema.fields().len();
-    cols.iter().all(|col| {
-        let idx = col.index();
-        idx < file_field_count && !file_schema.field(idx).data_type().is_nested()
+    conjuncts.into_iter().all(|conjunct| {
+        let cols = collect_columns(conjunct);
+        if cols.is_empty() {
+            return false;
+        }
+        cols.iter().all(|col| {
+            let idx = col.index();
+            idx < file_field_count && is_pushdown_column_type(file_schema.field(idx).data_type())
+        })
     })
+}
+
+/// Returns `true` when a Parquet leaf uses IEEE 754 floating-point semantics.
+///
+/// `DataFusion` evaluates floating-point comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`)
+/// under IEEE 754 `totalOrder` (`-NaN < -∞ < ... < -0.0 < +0.0 < ... < +∞ < +NaN`),
+/// whereas Parkay's [`FilterPredicate`] uses IEEE 754 `PartialOrd`/`PartialEq`
+/// (`-0.0 == +0.0`, `NaN < x == false`, `NaN > x == false`).
+const fn is_floating_point_leaf(phys: PhysicalType, logical: Option<LogicalType>) -> bool {
+    matches!(phys, PhysicalType::Float | PhysicalType::Double)
+        || matches!(logical, Some(LogicalType::Float16))
 }
 
 /// Converts a `DataFusion` [`ScalarValue`] to a Parkay [`FilterValue`] matching the target
 /// Parquet leaf column's physical and logical types.
 ///
-/// Returns `None` when the scalar is null or cannot be safely represented without loss of
+/// Returns `None` when the scalar is null, targets a floating-point column (which requires
+/// `DataFusion` total-order evaluation), or cannot be safely represented without loss of
 /// precision or unit mismatch.
 fn scalar_to_filter_value(
     mut scalar: &ScalarValue,
     phys: PhysicalType,
     logical: Option<LogicalType>,
 ) -> Option<FilterValue> {
+    if is_floating_point_leaf(phys, logical) {
+        return None;
+    }
+
     while let ScalarValue::Dictionary(_, inner) = scalar {
         scalar = inner.as_ref();
     }
@@ -59,18 +89,7 @@ fn scalar_to_filter_value(
         },
         PhysicalType::Int32 => scalar_to_int32(scalar, logical),
         PhysicalType::Int64 => scalar_to_int64(scalar, logical),
-        PhysicalType::Float => match scalar {
-            ScalarValue::Float32(Some(value)) if !value.is_nan() => {
-                Some(FilterValue::Float(*value))
-            }
-            _ => None,
-        },
-        PhysicalType::Double => match scalar {
-            ScalarValue::Float64(Some(value)) if !value.is_nan() => {
-                Some(FilterValue::Double(*value))
-            }
-            _ => None,
-        },
+        PhysicalType::Float | PhysicalType::Double | PhysicalType::Int96 => None,
         PhysicalType::ByteArray => match scalar {
             ScalarValue::Utf8(Some(text))
             | ScalarValue::LargeUtf8(Some(text))
@@ -86,7 +105,6 @@ fn scalar_to_filter_value(
             }
             _ => None,
         },
-        PhysicalType::Int96 => None,
     }
 }
 
@@ -192,21 +210,39 @@ fn scalar_to_int64(scalar: &ScalarValue, logical: Option<LogicalType>) -> Option
     }
 }
 
-/// Finds a non-repeated top-level Parquet leaf column by name.
-fn find_leaf(
-    parquet_schema: &ParquetSchema,
-    col_name: &str,
-) -> Option<(u32, PhysicalType, Option<LogicalType>)> {
-    for idx in 0..parquet_schema.column_count() {
-        let node = parquet_schema.column(idx)?;
-        let is_top_level = node
-            .parent()
-            .is_some_and(|parent| parent.parent().is_none());
-        if is_top_level && node.name() == col_name && node.repetition_level_max() == 0 {
-            return Some((idx, node.physical_type()?, node.logical_type()));
+/// Resolves top-level Arrow field names to Parquet leaf column indices and types using
+/// [`ArrowSchemaPlan::flat_leaf_column`] (honoring `PARQUET:field_id` mappings from
+/// embedded `"ARROW:schema"` metadata rather than matching raw Parquet leaf names).
+#[derive(Debug, Clone)]
+pub(crate) struct LeafResolver {
+    parquet_schema: Arc<ParquetSchema>,
+    arrow_name_to_leaf: HashMap<String, u32>,
+}
+
+impl LeafResolver {
+    pub(crate) fn from_plan(parquet_schema: Arc<ParquetSchema>, plan: &ArrowSchemaPlan) -> Self {
+        let mut arrow_name_to_leaf = HashMap::new();
+        for field in plan.arrow_schema().fields() {
+            if let Some(leaf_idx) = plan.flat_leaf_column(field.name()) {
+                arrow_name_to_leaf
+                    .entry(field.name().clone())
+                    .or_insert(leaf_idx);
+            }
+        }
+        Self {
+            parquet_schema,
+            arrow_name_to_leaf,
         }
     }
-    None
+
+    fn resolve(&self, col_name: &str) -> Option<(u32, PhysicalType, Option<LogicalType>)> {
+        let &leaf_idx = self.arrow_name_to_leaf.get(col_name)?;
+        let node = self.parquet_schema.column(leaf_idx)?;
+        if node.repetition_level_max() != 0 {
+            return None;
+        }
+        Some((leaf_idx, node.physical_type()?, node.logical_type()))
+    }
 }
 
 const fn flip_op(op: Operator) -> Option<Operator> {
@@ -228,7 +264,7 @@ const fn flip_op(op: Operator) -> Option<Operator> {
 /// no fallback [`BatchPredicate`] is needed to preserve exact semantics).
 pub(crate) fn translate_phys_expr_to_column_filters(
     root: &Arc<dyn PhysicalExpr>,
-    parquet_schema: &ParquetSchema,
+    leaf_resolver: &LeafResolver,
     out: &mut Vec<ColumnFilter>,
 ) -> bool {
     let mut stack: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::clone(root)];
@@ -250,14 +286,14 @@ pub(crate) fn translate_phys_expr_to_column_filters(
                 stack.push(Arc::clone(bin.left()));
                 continue;
             }
-            if !translate_binary_comparison(bin, parquet_schema, out) {
+            if !translate_binary_comparison(bin, leaf_resolver, out) {
                 all_exact = false;
             }
             continue;
         }
 
         if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
-            if !translate_in_list(in_list, parquet_schema, out) {
+            if !translate_in_list(in_list, leaf_resolver, out) {
                 all_exact = false;
             }
             continue;
@@ -265,7 +301,7 @@ pub(crate) fn translate_phys_expr_to_column_filters(
 
         if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
             if let Some(col) = is_null.arg().downcast_ref::<Column>()
-                && let Some((leaf_idx, _, _)) = find_leaf(parquet_schema, col.name())
+                && let Some((leaf_idx, _, _)) = leaf_resolver.resolve(col.name())
             {
                 out.push(ColumnFilter::by_leaf(leaf_idx, FilterPredicate::IsNull));
             } else {
@@ -276,7 +312,7 @@ pub(crate) fn translate_phys_expr_to_column_filters(
 
         if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
             if let Some(col) = is_not_null.arg().downcast_ref::<Column>()
-                && let Some((leaf_idx, _, _)) = find_leaf(parquet_schema, col.name())
+                && let Some((leaf_idx, _, _)) = leaf_resolver.resolve(col.name())
             {
                 out.push(ColumnFilter::by_leaf(leaf_idx, FilterPredicate::IsNotNull));
             } else {
@@ -286,7 +322,7 @@ pub(crate) fn translate_phys_expr_to_column_filters(
         }
 
         if let Some(like) = expr.downcast_ref::<LikeExpr>() {
-            if !translate_like(like, parquet_schema, out) {
+            if !translate_like(like, leaf_resolver, out) {
                 all_exact = false;
             }
             continue;
@@ -300,7 +336,7 @@ pub(crate) fn translate_phys_expr_to_column_filters(
 
 fn translate_binary_comparison(
     bin: &BinaryExpr,
-    parquet_schema: &ParquetSchema,
+    leaf_resolver: &LeafResolver,
     out: &mut Vec<ColumnFilter>,
 ) -> bool {
     let pair = if let (Some(col), Some(lit)) = (
@@ -320,15 +356,15 @@ fn translate_binary_comparison(
     let Some((col_name, op, scalar)) = pair else {
         return false;
     };
-    let Some((leaf_idx, phys, logical)) = find_leaf(parquet_schema, col_name) else {
+    let Some((leaf_idx, phys, logical)) = leaf_resolver.resolve(col_name) else {
         return false;
     };
-    // Arrow/DataFusion uses total-order float comparison where `NaN > x` is `true`, whereas
-    // Parquet `ColumnFilter` uses IEEE 754 semantics (`NaN > x` is `false`). Fall back to
-    // `DataFusionBatchPredicate` for float `Gt`/`GtEq` predicates to preserve exact semantics.
-    if matches!(phys, PhysicalType::Float | PhysicalType::Double)
-        && matches!(op, Operator::Gt | Operator::GtEq)
-    {
+    // DataFusion evaluates all float comparisons under IEEE 754 `totalOrder`
+    // (`-NaN < -∞ < ... < -0.0 < +0.0 < ... < +∞ < +NaN`), whereas Parkay's
+    // `FilterPredicate` uses IEEE 754 `PartialOrd`/`PartialEq` (`-0.0 == +0.0`,
+    // `NaN < x == false`, `NaN > x == false`). Always fall back to `DataFusionBatchPredicate`
+    // (or `DynamicBatchPredicate`) for float value comparisons to preserve exact semantics.
+    if is_floating_point_leaf(phys, logical) {
         return false;
     }
     let Some(val) = scalar_to_filter_value(scalar, phys, logical) else {
@@ -349,7 +385,7 @@ fn translate_binary_comparison(
 
 fn translate_in_list(
     in_list: &InListExpr,
-    parquet_schema: &ParquetSchema,
+    leaf_resolver: &LeafResolver,
     out: &mut Vec<ColumnFilter>,
 ) -> bool {
     if in_list.negated() || in_list.list().is_empty() {
@@ -358,9 +394,14 @@ fn translate_in_list(
     let Some(col) = in_list.expr().downcast_ref::<Column>() else {
         return false;
     };
-    let Some((leaf_idx, phys, logical)) = find_leaf(parquet_schema, col.name()) else {
+    let Some((leaf_idx, phys, logical)) = leaf_resolver.resolve(col.name()) else {
         return false;
     };
+    // DataFusion evaluates float `IN` lists under total order (`-0.0 != +0.0`, `NaN == NaN`);
+    // fall back to `DataFusionBatchPredicate` to preserve exact semantics.
+    if is_floating_point_leaf(phys, logical) {
+        return false;
+    }
     let mut values = Vec::with_capacity(in_list.list().len());
     for item in in_list.list() {
         let Some(lit) = item.downcast_ref::<Literal>() else {
@@ -377,7 +418,7 @@ fn translate_in_list(
 
 fn translate_like(
     like: &LikeExpr,
-    parquet_schema: &ParquetSchema,
+    leaf_resolver: &LeafResolver,
     out: &mut Vec<ColumnFilter>,
 ) -> bool {
     // Only translate non-negated, case-sensitive `LIKE`: DataFusion `ILIKE` uses Unicode
@@ -391,7 +432,7 @@ fn translate_like(
     let Some(lit) = like.pattern().downcast_ref::<Literal>() else {
         return false;
     };
-    let Some((leaf_idx, phys, logical)) = find_leaf(parquet_schema, col.name()) else {
+    let Some((leaf_idx, phys, logical)) = leaf_resolver.resolve(col.name()) else {
         return false;
     };
     if phys != PhysicalType::ByteArray {
@@ -454,17 +495,17 @@ impl BatchPredicate for DataFusionBatchPredicate {
 #[derive(Debug)]
 pub(crate) struct DataFusionDynamicRowFilter {
     filters: Vec<Arc<DynamicFilterPhysicalExpr>>,
-    parquet_schema: Arc<ParquetSchema>,
+    leaf_resolver: LeafResolver,
 }
 
 impl DataFusionDynamicRowFilter {
     pub(crate) const fn new(
         filters: Vec<Arc<DynamicFilterPhysicalExpr>>,
-        parquet_schema: Arc<ParquetSchema>,
+        leaf_resolver: LeafResolver,
     ) -> Self {
         Self {
             filters,
-            parquet_schema,
+            leaf_resolver,
         }
     }
 }
@@ -482,7 +523,7 @@ impl DynamicRowFilter for DataFusionDynamicRowFilter {
             let current = filter.current().map_err(|err| ArrowError::InvalidFilter {
                 reason: format!("dynamic filter current() error: {err}"),
             })?;
-            translate_phys_expr_to_column_filters(&current, &self.parquet_schema, &mut cols);
+            translate_phys_expr_to_column_filters(&current, &self.leaf_resolver, &mut cols);
         }
         if cols.is_empty() {
             Ok(None)
@@ -502,6 +543,50 @@ enum DynamicExprCache {
         generation: u64,
         expr: Arc<dyn PhysicalExpr>,
     },
+}
+
+/// Resolves and caches the current remapped expression of `dyn_expr` keyed by
+/// `snapshot_generation()`, returning `Ok(None)` when the snapshot is `lit(true)`.
+fn resolve_dynamic_expr(
+    dyn_expr: &Arc<DynamicFilterPhysicalExpr>,
+    file_to_local: &HashMap<usize, usize>,
+    cached: &Mutex<DynamicExprCache>,
+) -> Result<Option<Arc<dyn PhysicalExpr>>, ArrowError> {
+    let generation = dyn_expr.snapshot_generation();
+    let mut guard = cached.lock().map_err(|err| ArrowError::InvalidFilter {
+        reason: format!("dynamic batch predicate cache lock poisoned: {err}"),
+    })?;
+    match &*guard {
+        DynamicExprCache::AlwaysTrue {
+            generation: cached_gen,
+        } if *cached_gen == generation => Ok(None),
+        DynamicExprCache::Expr {
+            generation: cached_gen,
+            expr,
+        } if *cached_gen == generation => Ok(Some(Arc::clone(expr))),
+        _ => {
+            let current = dyn_expr
+                .current()
+                .map_err(|err| ArrowError::InvalidFilter {
+                    reason: format!("dynamic batch predicate current() error: {err}"),
+                })?;
+            let remapped = if let Some(lit) = current.downcast_ref::<Literal>()
+                && matches!(lit.value(), ScalarValue::Boolean(Some(true)))
+            {
+                None
+            } else {
+                Some(remap_expr_columns(current, file_to_local)?)
+            };
+            *guard = match &remapped {
+                Some(expr) => DynamicExprCache::Expr {
+                    generation,
+                    expr: Arc::clone(expr),
+                },
+                None => DynamicExprCache::AlwaysTrue { generation },
+            };
+            Ok(remapped)
+        }
+    }
 }
 
 /// Bridges a `DataFusion` [`DynamicFilterPhysicalExpr`] to Parkay's [`BatchPredicate`]
@@ -532,18 +617,6 @@ impl DynamicBatchPredicate {
             cached: Mutex::new(DynamicExprCache::Uninitialized),
         }))
     }
-
-    fn remap_current(
-        &self,
-        expr: Arc<dyn PhysicalExpr>,
-    ) -> Result<Option<Arc<dyn PhysicalExpr>>, ArrowError> {
-        if let Some(lit) = expr.downcast_ref::<Literal>()
-            && matches!(lit.value(), ScalarValue::Boolean(Some(true)))
-        {
-            return Ok(None);
-        }
-        remap_expr_columns(expr, &self.file_to_local).map(Some)
-    }
 }
 
 impl BatchPredicate for DynamicBatchPredicate {
@@ -552,48 +625,75 @@ impl BatchPredicate for DynamicBatchPredicate {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray, ArrowError> {
-        let generation = self.dyn_expr.snapshot_generation();
-        let active_expr = {
-            let mut guard = self
-                .cached
-                .lock()
-                .map_err(|err| ArrowError::InvalidFilter {
-                    reason: format!("dynamic batch predicate cache lock poisoned: {err}"),
-                })?;
-            match &*guard {
-                DynamicExprCache::AlwaysTrue {
-                    generation: cached_gen,
-                } if *cached_gen == generation => None,
-                DynamicExprCache::Expr {
-                    generation: cached_gen,
-                    expr,
-                } if *cached_gen == generation => Some(Arc::clone(expr)),
-                _ => {
-                    let current =
-                        self.dyn_expr
-                            .current()
-                            .map_err(|err| ArrowError::InvalidFilter {
-                                reason: format!("dynamic batch predicate current() error: {err}"),
-                            })?;
-                    let remapped = self.remap_current(current)?;
-                    *guard = match &remapped {
-                        Some(expr) => DynamicExprCache::Expr {
-                            generation,
-                            expr: Arc::clone(expr),
-                        },
-                        None => DynamicExprCache::AlwaysTrue { generation },
-                    };
-                    remapped
-                }
-            }
-        };
-
-        match active_expr {
+        match resolve_dynamic_expr(&self.dyn_expr, &self.file_to_local, &self.cached)? {
             Some(expr) => evaluate_boolean_expr(&expr, batch),
             None => Ok(BooleanArray::new(
                 datafusion_common::arrow::buffer::BooleanBuffer::new_set(batch.num_rows()),
                 None,
             )),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PostFilterKind {
+    Static(Arc<dyn PhysicalExpr>),
+    Dynamic {
+        dyn_expr: Arc<DynamicFilterPhysicalExpr>,
+        table_to_eval: HashMap<usize, usize>,
+        cached: Mutex<DynamicExprCache>,
+    },
+}
+
+/// Post-decode filter evaluated on schema-adapted `RecordBatch`es for predicates that
+/// cannot run inside Parkay's native filter pipeline (0-column conjuncts, `DataType::Null`
+/// or nested predicates passed via `with_predicate`, or predicates touching evolved columns
+/// missing from or differently typed in a particular file).
+#[derive(Debug)]
+pub(crate) struct PostFilter(PostFilterKind);
+
+impl PostFilter {
+    pub(crate) fn try_new_static(
+        expr: Arc<dyn PhysicalExpr>,
+        table_to_eval: &HashMap<usize, usize>,
+    ) -> DFResult<Self> {
+        let remapped = remap_expr_columns(expr, table_to_eval)
+            .map_err(|err| DataFusionError::External(Box::new(err)))?;
+        Ok(Self(PostFilterKind::Static(remapped)))
+    }
+
+    pub(crate) fn new_dynamic(
+        dyn_expr: Arc<DynamicFilterPhysicalExpr>,
+        table_to_eval: HashMap<usize, usize>,
+    ) -> Self {
+        Self(PostFilterKind::Dynamic {
+            dyn_expr,
+            table_to_eval,
+            cached: Mutex::new(DynamicExprCache::Uninitialized),
+        })
+    }
+
+    /// Evaluates this filter against `batch`, returning `Ok(None)` when a dynamic filter is
+    /// currently `lit(true)` (no rows need to be filtered).
+    pub(crate) fn evaluate(&self, batch: &RecordBatch) -> DFResult<Option<BooleanArray>> {
+        match &self.0 {
+            PostFilterKind::Static(expr) => evaluate_boolean_expr(expr, batch)
+                .map(Some)
+                .map_err(|err| DataFusionError::External(Box::new(err))),
+            PostFilterKind::Dynamic {
+                dyn_expr,
+                table_to_eval,
+                cached,
+            } => {
+                let active = resolve_dynamic_expr(dyn_expr, table_to_eval, cached)
+                    .map_err(|err| DataFusionError::External(Box::new(err)))?;
+                match active {
+                    Some(expr) => evaluate_boolean_expr(&expr, batch)
+                        .map(Some)
+                        .map_err(|err| DataFusionError::External(Box::new(err))),
+                    None => Ok(None),
+                }
+            }
         }
     }
 }
@@ -644,7 +744,7 @@ fn resolve_predicate_columns(
     for col in cols {
         let file_idx = col.index();
         let field = file_schema.fields().get(file_idx)?;
-        if field.data_type().is_nested() {
+        if !is_pushdown_column_type(field.data_type()) {
             return None;
         }
         let proj_pos = read_file_indices.iter().position(|&idx| idx == file_idx)?;
@@ -670,9 +770,14 @@ fn remap_expr_columns(
 ) -> Result<Arc<dyn PhysicalExpr>, ArrowError> {
     let transformed = expr
         .transform_down(|node| {
-            if let Some(col) = node.downcast_ref::<Column>()
-                && let Some(&local_idx) = file_to_local.get(&col.index())
-            {
+            if let Some(col) = node.downcast_ref::<Column>() {
+                let Some(&local_idx) = file_to_local.get(&col.index()) else {
+                    return Err(DataFusionError::Plan(format!(
+                        "column `{}` (index {}) missing from remapped batch schema",
+                        col.name(),
+                        col.index()
+                    )));
+                };
                 return Ok(Transformed::yes(Arc::new(Column::new(
                     col.name(),
                     local_idx,
