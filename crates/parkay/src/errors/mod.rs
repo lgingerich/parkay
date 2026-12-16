@@ -24,6 +24,7 @@ mod encoding;
 mod metadata;
 mod page;
 mod pruning;
+mod variant;
 
 pub use crate::thrift::{ThriftError, VarintTarget};
 pub use column::{ChunkError, ColumnUnsupported, PageReadError, ReadError};
@@ -35,3 +36,4 @@ pub use metadata::{
 };
 pub use page::{PageError, PageStructure};
 pub use pruning::{IndexError, IndexStructure};
+pub use variant::VariantError;

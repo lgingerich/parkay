@@ -85,6 +85,12 @@ const RULES: &[Rule] = &[
         allow: &[&["errors::{CryptoError}"]],
         gated: &["aes", "aes_gcm", "ctr"],
     },
+    Rule {
+        unit: "variant",
+        isolate_children: false,
+        allow: &[&["errors::{VariantError}"]],
+        gated: &[],
+    },
     // Layer 2: Parquet page framing and pure wire encodings.
     Rule {
         unit: "page",

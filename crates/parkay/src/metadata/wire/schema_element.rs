@@ -147,6 +147,7 @@ fn logical_type_decode<'a>(
             )
         }
         (10, FieldType::Struct) => (integer_decode(reader)?, None),
+        (16, FieldType::Struct) => (variant_decode(reader)?, None),
         (17, FieldType::Struct) => geometry_decode(reader)?,
         (18, FieldType::Struct) => geography_decode(reader)?,
         (id, FieldType::Struct) => {
@@ -162,6 +163,24 @@ fn logical_type_decode<'a>(
         return Err(invalid_value(Structure::SchemaElement, 10, union_offset));
     }
     Ok((logical_type, crs))
+}
+
+/// Decodes a `VariantType`.
+fn variant_decode(reader: &mut CompactReader<'_>) -> Result<LogicalType, FooterError> {
+    const STRUCTURE: Structure = Structure::LogicalType;
+    let mut specification_version = None;
+    let mut seen = Seen::new();
+    decode_struct!(
+        reader,
+        seen,
+        |field, off| duplicate_field(STRUCTURE, field, off),
+        {
+            1: FieldType::I8 => specification_version = Some(reader.read_i8()?),
+        }
+    );
+    Ok(LogicalType::Variant {
+        specification_version,
+    })
 }
 
 /// Decodes a `GeometryType`.

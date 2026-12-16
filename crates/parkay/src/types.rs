@@ -179,6 +179,12 @@ pub enum LogicalType {
         /// [`EdgeInterpolationAlgorithm::Spherical`] when omitted in the footer).
         algorithm: EdgeInterpolationAlgorithm,
     },
+    /// Parquet `VARIANT` semi-structured binary type (Parquet 2.11+).
+    Variant {
+        /// Optional specification version from `VariantType.specification_version` (`Some(1)`
+        /// for v1).
+        specification_version: Option<i8>,
+    },
     /// A reference to a file.
     File,
     /// An interval. Only the older `ConvertedType` has this.
@@ -204,8 +210,8 @@ impl LogicalType {
             13 => Self::Bson,
             14 => Self::Uuid,
             15 => Self::Float16,
-            // 16 (Variant) carries metadata payloads Parkay does not decode yet;
-            // 17 (Geometry) and 18 (Geography) are decoded explicitly in `logical_type_decode`.
+            // 16 (Variant), 17 (Geometry), and 18 (Geography) are decoded explicitly in
+            // `logical_type_decode`.
             19 => Self::File,
             _ => Self::Unrecognized,
         }

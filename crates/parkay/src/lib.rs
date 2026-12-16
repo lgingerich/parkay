@@ -26,6 +26,7 @@ pub mod metadata;
 mod primitives;
 pub mod pruning;
 pub mod types;
+pub mod variant;
 
 pub use limits::{
     BLOOM_FILTER_SIZE_MAX_DEFAULT, FOOTER_SIZE_MAX_DEFAULT, Limits, PAGE_HEADER_SIZE_MAX_DEFAULT,
@@ -93,6 +94,11 @@ const _: () = {
     movable_and_shareable::<types::BoundaryOrder>();
     movable_and_shareable::<errors::ThriftError>();
     movable_and_shareable::<errors::FooterError>();
+    movable_and_shareable::<variant::VariantError>();
+    movable_and_shareable::<variant::VariantMetadata<'static>>();
+    movable_and_shareable::<variant::Variant<'static>>();
+    movable_and_shareable::<variant::OwnedVariant>();
+    movable_and_shareable::<variant::VariantBuilder>();
     movable_and_shareable::<errors::OpenError>();
     movable_and_shareable::<errors::ExtractError>();
     movable_and_shareable::<errors::PageError>();
