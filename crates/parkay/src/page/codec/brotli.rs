@@ -4,21 +4,60 @@ use super::decompressed_size_error;
 use crate::errors::PageError;
 use crate::types::CompressionCodec;
 
+/// Minimum per-buffer byte capacity retained in [`BrotliBuffers::bytes`] after at least
+/// one valid page succeeds. Covers small valid pages without pinning multi-MiB ring
+/// buffers from tiny pages with oversized window headers.
+const BROTLI_MIN_RETAIN_BYTES: usize = 64 * 1024;
+
+/// Slack added to the per-buffer retention cap so power-of-two Brotli ring buffers plus
+/// `brotli-decompressor`'s write-ahead padding (~540 bytes) are retained without
+/// thrashing on steady-state pages.
+const BROTLI_RINGBUFFER_SLACK: usize = 4 * 1024;
+
+/// Minimum byte cap retained for Huffman and word scratch tables after a valid page
+/// succeeds.
+const BROTLI_MIN_TABLE_RETAIN_BYTES: usize = 1024 * 1024;
+
 /// The buffers the Brotli decoder asked for on earlier pages, kept so that it allocates
-/// nothing once it has seen the largest page. Empty until a Brotli page is read.
+/// nothing once it has seen the largest valid page. Empty until a valid Brotli page is
+/// read.
 ///
-/// Note: the buffers are never released, so `Codecs` keeps what the largest page needed:
-/// at most the stream's window (16 MiB) and a few hundred KiB of tables.
+/// Retained `bytes` buffers are capped proportionally to the largest valid page
+/// decompressed so far, and failed calls never raise that cap, so a corrupt tiny page
+/// declaring a 16 MiB window cannot permanently pin 16 MiB in `Codecs`.
 #[derive(Default)]
 pub(super) struct BrotliBuffers {
     bytes: Vec<Vec<u8>>,
     words: Vec<Vec<u32>>,
     codes: Vec<Vec<brotli_decompressor::HuffmanCode>>,
+    /// Maximum per-buffer capacity (in bytes) that `bytes` may retain, derived from the
+    /// largest valid page decompressed so far (`0` until a valid page succeeds).
+    bytes_retain_cap: usize,
 }
 
 impl BrotliBuffers {
     pub(super) fn is_initialized(&self) -> bool {
         !self.bytes.is_empty() || !self.words.is_empty() || !self.codes.is_empty()
+    }
+
+    /// Drops buffers whose capacity exceeds what valid pages seen so far justify.
+    fn prune_oversized(&mut self) {
+        if self.bytes_retain_cap == 0 {
+            self.bytes.clear();
+            self.words.clear();
+            self.codes.clear();
+        } else {
+            let cap = self.bytes_retain_cap;
+            let table_cap = cap.max(BROTLI_MIN_TABLE_RETAIN_BYTES);
+            self.bytes.retain(|buf| buf.capacity() <= cap);
+            self.words
+                .retain(|buf| buf.capacity().saturating_mul(size_of::<u32>()) <= table_cap);
+            self.codes.retain(|buf| {
+                buf.capacity()
+                    .saturating_mul(size_of::<brotli_decompressor::HuffmanCode>())
+                    <= table_cap
+            });
+        }
     }
 }
 
@@ -130,7 +169,7 @@ pub(super) fn decompress_brotli(
         &mut total,
         &mut state,
     );
-    match result {
+    let outcome = match result {
         // Bytes after the end of the stream are refused, as they are for Zstd.
         BrotliResult::ResultSuccess if input_left != 0 => Err(failed),
         BrotliResult::ResultSuccess if output_offset == output.len() => Ok(()),
@@ -142,7 +181,20 @@ pub(super) fn decompress_brotli(
         BrotliResult::NeedsMoreOutput
         | BrotliResult::NeedsMoreInput
         | BrotliResult::ResultFailure => Err(failed),
+    };
+    // Return every lent buffer from `state` to `buffers` before pruning oversized
+    // allocations.
+    drop(state);
+    if outcome.is_ok() {
+        let page_cap = output
+            .len()
+            .max(BROTLI_MIN_RETAIN_BYTES)
+            .saturating_mul(4)
+            .saturating_add(BROTLI_RINGBUFFER_SLACK);
+        buffers.bytes_retain_cap = buffers.bytes_retain_cap.max(page_cap);
     }
+    buffers.prune_oversized();
+    outcome
 }
 
 #[cfg(test)]
@@ -278,5 +330,89 @@ mod tests {
             .decompress(Codec::Brotli, &BROTLI_RUN, &mut run_out)
             .unwrap();
         assert_eq!(run_out, [5_u8; 64]);
+    }
+
+    #[test]
+    fn brotli_does_not_retain_oversized_ring_buffer_from_corrupt_wbits24_stream() {
+        use brotli_decompressor::{BrotliDecompressStream, BrotliState};
+
+        // Corrupt 8-byte Brotli stream declaring WBITS=24 (16 MiB window), ISLAST=0,
+        // MNIBBLES=2 (24-bit MLEN-1 = 0xFF_FFFF -> 16 MiB), ISUNCOMPRESSED=1, followed
+        // by 4 truncated payload bytes.
+        let corrupt_wbits24: [u8; 8] = [0xCF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00];
+
+        // First verify that `brotli-decompressor` actually allocates a multi-MiB ring
+        // buffer for this tiny corrupt input when unpruned.
+        let mut unpruned = BrotliBuffers::default();
+        {
+            let mut state = BrotliState::new(
+                BrotliAllocator(&mut unpruned.bytes),
+                BrotliAllocator(&mut unpruned.words),
+                BrotliAllocator(&mut unpruned.codes),
+            );
+            let mut in_left = corrupt_wbits24.len();
+            let mut in_off = 0_usize;
+            let mut out = [0_u8; 64];
+            let mut out_left = out.len();
+            let mut out_off = 0_usize;
+            let mut total = 0_usize;
+            let _ = BrotliDecompressStream(
+                &mut in_left,
+                &mut in_off,
+                &corrupt_wbits24,
+                &mut out_left,
+                &mut out_off,
+                &mut out,
+                &mut total,
+                &mut state,
+            );
+        }
+        let unpruned_max = unpruned.bytes.iter().map(Vec::capacity).max().unwrap_or(0);
+        assert!(
+            unpruned_max >= 1024 * 1024,
+            "test vector must trigger multi-MiB ring buffer allocation, got {unpruned_max}"
+        );
+
+        // On fresh `BrotliBuffers`, a corrupt tiny WBITS=24 stream fails and retains
+        // zero buffers.
+        let mut fresh = BrotliBuffers::default();
+        let mut out = [0_u8; 64];
+        assert_eq!(
+            decompress_brotli(&mut fresh, &corrupt_wbits24, &mut out),
+            Err(PageError::Decompression {
+                codec: CompressionCodec::Brotli,
+            })
+        );
+        assert!(!fresh.is_initialized());
+        assert_eq!(fresh.bytes.iter().map(Vec::capacity).sum::<usize>(), 0);
+
+        // After a valid small page succeeds, steady-state buffers are retained, and a
+        // subsequent corrupt WBITS=24 stream still cannot pin a multi-MiB buffer.
+        decompress_brotli(&mut fresh, &BROTLI_RUN, &mut out).unwrap();
+        assert_eq!(out, [5_u8; 64]);
+        assert!(fresh.is_initialized());
+
+        assert_eq!(
+            decompress_brotli(&mut fresh, &corrupt_wbits24, &mut out),
+            Err(PageError::Decompression {
+                codec: CompressionCodec::Brotli,
+            })
+        );
+        let retained_bytes_total: usize = fresh.bytes.iter().map(Vec::capacity).sum();
+        assert!(
+            retained_bytes_total < 1024 * 1024,
+            "corrupt WBITS=24 stream pinned {retained_bytes_total} bytes in BrotliBuffers"
+        );
+        assert!(
+            fresh
+                .bytes
+                .iter()
+                .all(|buf| buf.capacity() <= fresh.bytes_retain_cap)
+        );
+
+        // Valid pages continue to decompress cleanly afterward.
+        out.fill(0);
+        decompress_brotli(&mut fresh, &BROTLI_RUN, &mut out).unwrap();
+        assert_eq!(out, [5_u8; 64]);
     }
 }

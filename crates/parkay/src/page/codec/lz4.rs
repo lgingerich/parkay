@@ -44,7 +44,6 @@ pub(super) fn decompress_lz4_hadoop(input: &[u8], output: &mut [u8]) -> Result<(
         CompressionCodec::Lz4,
         lz4_empty_block_ok,
         decompress_lz4_block,
-        false,
     )
 }
 
@@ -161,5 +160,63 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn lz4_hadoop_accepts_four_byte_empty_chunks_and_parquet_rs_empty_chunks() {
+        let mut codecs = Codecs::new();
+
+        // Standard Hadoop `BlockDecompressorStream` 4-byte empty chunk `[0, 0, 0, 0]`.
+        codecs
+            .decompress(Codec::Lz4, &[0, 0, 0, 0], &mut [])
+            .unwrap();
+        // Repeated 4-byte empty chunks.
+        codecs
+            .decompress(Codec::Lz4, &[0, 0, 0, 0, 0, 0, 0, 0], &mut [])
+            .unwrap();
+        // `parquet-rs` empty LZ4 Hadoop chunk `[0u32 BE][1u32 BE][0u8]`.
+        codecs
+            .decompress(Codec::Lz4, &[0, 0, 0, 0, 0, 0, 0, 1, 0], &mut [])
+            .unwrap();
+
+        // 4-byte empty chunk followed by a normal non-empty Hadoop chunk.
+        let payload = [0x5A_u8; 64];
+        let mut empty_then_chunk = vec![0, 0, 0, 0];
+        empty_then_chunk.extend_from_slice(&lz4_hadoop_frame(&[&[&payload]]));
+        let mut out = [0_u8; 64];
+        codecs
+            .decompress(Codec::Lz4, &empty_then_chunk, &mut out)
+            .unwrap();
+        assert_eq!(out, payload);
+
+        // 4-byte empty chunk followed by a 1-byte chunk: the bytes immediately after
+        // `[0, 0, 0, 0]` start with `[0, 0, 0, 1, 0, ...]` (`chunk_uncompressed = 1`,
+        // high byte of `block_len`), so it must not be misparsed as a `parquet-rs`
+        // empty sub-block.
+        let mut empty_then_one = vec![0, 0, 0, 0];
+        empty_then_one.extend_from_slice(&lz4_hadoop_frame(&[&[b"A"]]));
+        let mut one_out = [0_u8; 1];
+        codecs
+            .decompress(Codec::Lz4, &empty_then_one, &mut one_out)
+            .unwrap();
+        assert_eq!(&one_out, b"A");
+
+        // Size mismatch on a valid 4-byte empty chunk reports `DecompressedSize`.
+        let mut nonempty = [0_u8; 4];
+        assert_eq!(
+            codecs.decompress(Codec::Lz4, &[0, 0, 0, 0], &mut nonempty),
+            Err(PageError::DecompressedSize {
+                expected: 4,
+                found: 0,
+            })
+        );
+
+        // Trailing garbage after a 4-byte empty chunk is still rejected.
+        assert_eq!(
+            codecs.decompress(Codec::Lz4, &[0, 0, 0, 0, 0xFF], &mut []),
+            Err(PageError::Decompression {
+                codec: CompressionCodec::Lz4,
+            })
+        );
     }
 }

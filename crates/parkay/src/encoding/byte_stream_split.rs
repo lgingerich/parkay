@@ -177,6 +177,21 @@ fn check_width_streams(streams: &[u8], width: usize, start: usize, value_count: 
     stream_size
 }
 
+/// Number of `width`-byte values decoded per block such that `values_per_block * width`
+/// fits within `max_bytes`, preventing `usize` overflow on 32-bit targets for widths
+/// `>= 1 << 26` (64 MiB) or on 64-bit targets for widths `>= 1 << 58`.
+#[inline]
+const fn width_block_value_count(width: usize, max_bytes: usize) -> usize {
+    debug_assert!(width > 0);
+    debug_assert!(width <= max_bytes);
+    let fit = max_bytes / width;
+    if fit < WIDTH_BLOCK_VALUE_COUNT {
+        fit
+    } else {
+        WIDTH_BLOCK_VALUE_COUNT
+    }
+}
+
 /// Decodes the `dst.len() / width` values from value `start` of `streams`, each stream
 /// `stream_size` bytes, into `dst`, a block of values at a time and one stream at a time
 /// within a block: a contiguous read and a strided write per stream.
@@ -187,10 +202,27 @@ fn decode_width_values(
     start: usize,
     dst: &mut [u8],
 ) {
-    let block_size = WIDTH_BLOCK_VALUE_COUNT * width;
-    // Bounded: every pass decodes at least one value.
+    let values_per_block = width_block_value_count(width, usize::MAX);
+    decode_width_values_blocked(streams, stream_size, width, start, values_per_block, dst);
+}
+
+/// Core blocked decode loop parameterized by `values_per_block` so the block byte size
+/// and value stride stay in lockstep when `values_per_block < WIDTH_BLOCK_VALUE_COUNT`.
+#[inline]
+fn decode_width_values_blocked(
+    streams: &[u8],
+    stream_size: usize,
+    width: usize,
+    start: usize,
+    values_per_block: usize,
+    dst: &mut [u8],
+) {
+    debug_assert!(width > 0);
+    debug_assert!(values_per_block > 0);
+    let block_size = values_per_block * width;
+    // Bounded: every pass decodes at least one value (`values_per_block >= 1`, `width >= 1`).
     for (block_index, block) in dst.chunks_mut(block_size).enumerate() {
-        let block_start = start + block_index * WIDTH_BLOCK_VALUE_COUNT;
+        let block_start = start + block_index * values_per_block;
         let count = block.len() / width;
         for byte in 0..width {
             let stream = &streams[byte * stream_size + block_start..][..count];
@@ -1090,6 +1122,67 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn width_block_value_count_prevents_large_width_overflow() {
+        // Simulate a 32-bit `usize::MAX`: `64 * (1 << 26) == 2^32`, which would overflow
+        // `u32` (wrapping to `0` and panicking in `chunks_mut(0)`).
+        let max_32 = u32::MAX as usize;
+        assert_eq!(width_block_value_count(1, max_32), WIDTH_BLOCK_VALUE_COUNT);
+        assert_eq!(
+            width_block_value_count((1 << 26) - 1, max_32),
+            WIDTH_BLOCK_VALUE_COUNT
+        );
+        for width in [
+            1_usize << 26,
+            (1_usize << 26) + 1,
+            1_usize << 27,
+            1_usize << 31,
+            max_32,
+        ] {
+            let values_per_block = width_block_value_count(width, max_32);
+            assert!(values_per_block >= 1);
+            assert!(values_per_block < WIDTH_BLOCK_VALUE_COUNT);
+            let block_size = values_per_block
+                .checked_mul(width)
+                .expect("block size must fit in usize");
+            assert!(block_size <= max_32);
+        }
+        assert_eq!(width_block_value_count(1_usize << 26, max_32), 63);
+        assert_eq!(width_block_value_count(max_32, max_32), 1);
+
+        // Native `usize::MAX` boundary: `1 << (usize::BITS - 6)` wraps `64 * width` to 0.
+        let wrap_boundary = 1_usize << (usize::BITS - 6);
+        assert_eq!(width_block_value_count(wrap_boundary, usize::MAX), 63);
+        assert_eq!(width_block_value_count(usize::MAX, usize::MAX), 1);
+
+        // End-to-end zero-value decode with overflow-inducing widths must not panic.
+        let mut empty_dst = [];
+        decode_byte_stream_split_width(&[], wrap_boundary, 0, &mut empty_dst);
+        decode_byte_stream_split_width(&[], usize::MAX, 0, &mut empty_dst);
+
+        // Multi-block decode with `values_per_block < WIDTH_BLOCK_VALUE_COUNT` must
+        // advance `block_start` by `values_per_block`, not `WIDTH_BLOCK_VALUE_COUNT`.
+        let width = 5;
+        let value_count = 15;
+        let start = 2;
+        let count = 10;
+        let written = values(value_count, width, 53);
+        let streams = split(&written, width);
+        let expected = reference(&streams, width, start, count);
+        for values_per_block in [1, 2, 3, 7] {
+            let mut dst = vec![0xCC_u8; count * width];
+            decode_width_values_blocked(
+                &streams,
+                value_count,
+                width,
+                start,
+                values_per_block,
+                &mut dst,
+            );
+            assert_eq!(dst, expected, "values_per_block={values_per_block}");
         }
     }
 

@@ -44,8 +44,7 @@ fn try_decompress_hadoop(
     }
     let mut src = input;
     let mut written = 0_usize;
-    // Bounded: every pass consumes at least a 4-byte chunk length and at least one
-    // 4-byte sub-block length from `src`.
+    // Bounded: every pass consumes at least a 4-byte chunk length from `src`.
     while !src.is_empty() {
         let Some((uncompressed_bytes, after_chunk_size)) = src.split_first_chunk::<4>() else {
             return Err(HadoopError::Malformed);
@@ -65,11 +64,18 @@ fn try_decompress_hadoop(
             return Err(HadoopError::Malformed);
         }
         if chunk_uncompressed == 0 {
-            let Some(block) = take_hadoop_block(&mut src) else {
-                return Err(HadoopError::Malformed);
-            };
-            if !empty_block_ok(block) {
-                return Err(HadoopError::Malformed);
+            // Standard Hadoop `BlockDecompressorStream` emits zero sub-blocks for a
+            // 0-byte chunk (`[0, 0, 0, 0]`). However, `parquet-rs` (LZ4) and LZO empty
+            // frames emit one trailing empty sub-block at EOF (`[0u32 BE][1u32 BE][0u8]`
+            // or `[0u32 BE][3u32 BE][0x11, 0x00, 0x00]`). Only consume that sub-block
+            // when it spans the rest of `src` so `[0, 0, 0, 0]` followed by a real
+            // 1-byte chunk (`[0, 0, 0, 1][0, 0, 0, 2][..]`) is never misparsed.
+            let mut probe = src;
+            if let Some(block) = take_hadoop_block(&mut probe)
+                && probe.is_empty()
+                && empty_block_ok(block)
+            {
+                src = probe;
             }
             continue;
         }
@@ -106,17 +112,12 @@ fn try_decompress_hadoop(
 
 /// Decompresses a Hadoop-framed block stream into `output`, falling back to raw-block
 /// decompression when the input is not Hadoop-framed.
-///
-/// When `report_raw_size_mismatch` is `true`, a raw-block fallback that decodes cleanly
-/// to a size other than `output.len()` returns [`PageError::DecompressedSize`] instead
-/// of [`PageError::Decompression`].
 pub(super) fn decompress_hadoop_with_raw_fallback(
     input: &[u8],
     output: &mut [u8],
     codec: CompressionCodec,
     empty_block_ok: fn(&[u8]) -> bool,
     decompress_block: fn(&[u8], &mut [u8]) -> Option<usize>,
-    report_raw_size_mismatch: bool,
 ) -> Result<(), PageError> {
     match try_decompress_hadoop(input, output, empty_block_ok, decompress_block) {
         Ok(()) => Ok(()),
@@ -136,9 +137,7 @@ pub(super) fn decompress_hadoop_with_raw_fallback(
                 if written == output.len() {
                     return Ok(());
                 }
-                if report_raw_size_mismatch {
-                    return Err(decompressed_size_error(output.len(), written as u64));
-                }
+                return Err(decompressed_size_error(output.len(), written as u64));
             }
             Err(PageError::Decompression { codec })
         }

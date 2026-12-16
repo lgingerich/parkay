@@ -746,7 +746,7 @@ impl AlpDecoder {
     /// # Errors
     ///
     /// Returns [`AlpError`] if fewer than `count` values remain, or if the landing
-    /// vector's offset in the offset table is out of bounds.
+    /// vector's offset in the offset table is invalid or out of bounds.
     pub(crate) fn skip(&mut self, stream: &[u8], count: u32) -> Result<(), AlpError> {
         if count == 0 {
             return Ok(());
@@ -793,11 +793,26 @@ impl AlpDecoder {
                 offset: landing_offset,
             });
         }
-        if landing_vector == next_unparsed_vector && landing_offset != self.expected_vector_offset {
-            return Err(AlpError::InvalidVectorOffset {
-                vector_index: landing_vector,
-                offset: landing_offset,
-            });
+        debug_assert!(landing_vector >= next_unparsed_vector);
+        if landing_vector == next_unparsed_vector {
+            if landing_offset != self.expected_vector_offset {
+                return Err(AlpError::InvalidVectorOffset {
+                    vector_index: landing_vector,
+                    offset: landing_offset,
+                });
+            }
+        } else {
+            // Each skipped vector holds at least a vector header (`9` or `13` bytes), so
+            // the landing offset must advance monotonically past every skipped vector.
+            let skipped_vectors = landing_vector - next_unparsed_vector;
+            let min_landing_offset = u64::from(self.expected_vector_offset)
+                + u64::from(skipped_vectors) * u64::from(self.value_type.vector_header_size());
+            if u64::from(landing_offset) < min_landing_offset {
+                return Err(AlpError::InvalidVectorOffset {
+                    vector_index: landing_vector,
+                    offset: landing_offset,
+                });
+            }
         }
         self.elements_read = target;
         self.active = None;
@@ -2215,6 +2230,113 @@ mod tests {
                 decode_first(&short_vec, value_type),
                 Err(AlpError::UnexpectedEof)
             );
+        }
+    }
+
+    #[test]
+    fn skip_rejects_non_monotonic_vector_offsets_across_multi_vector_skip() {
+        for value_type in [AlpValueType::Float, AlpValueType::Double] {
+            let value_size = value_type.value_size();
+            let header_size = value_type.vector_header_size();
+            let spec = sample_valid_spec();
+            let three_vec = AlpPageSpec {
+                value_type,
+                log_vector_size: 3, // 8 elements per vector, 24 total
+                vectors: vec![spec.clone(), spec.clone(), spec],
+            }
+            .encode();
+            let offsets_size = 12_u32;
+            let vec1_offset = u32::from_le_bytes(
+                three_vec[ALP_HEADER_SIZE + 4..ALP_HEADER_SIZE + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert!(vec1_offset >= offsets_size + header_size);
+
+            // Corrupt offset[2] to:
+            // - `12` (aliases vector 0, jumping backwards past `expected_vector_offset`)
+            // - `vec1_offset` (aliases vector 1, 0-byte skipped vector)
+            // - `vec1_offset + header_size - 1` (too small for one skipped vector header)
+            for bad_offset in [offsets_size, vec1_offset, vec1_offset + header_size - 1] {
+                let mut corrupt = three_vec.clone();
+                corrupt[ALP_HEADER_SIZE + 8..ALP_HEADER_SIZE + 12]
+                    .copy_from_slice(&bad_offset.to_le_bytes());
+
+                // Read all of vector 0 (`active == None`, `expected_vector_offset == vec1_offset`),
+                // then skip across vector 1 to vector 2.
+                let mut dec = AlpDecoder::new(&corrupt, value_type).unwrap();
+                let mut scratch = Vec::new();
+                let mut buf = vec![0_u8; 8 * value_size];
+                dec.decode(&corrupt, &mut buf, &mut scratch).unwrap();
+                assert_eq!(
+                    dec.skip(&corrupt, 8),
+                    Err(AlpError::InvalidVectorOffset {
+                        vector_index: 2,
+                        offset: bad_offset,
+                    })
+                );
+
+                // Partially read vector 0 (`active == Some`, `expected_vector_offset == vec1_offset`),
+                // then skip across the rest of vector 0 and all of vector 1 into vector 2.
+                let mut dec_partial = AlpDecoder::new(&corrupt, value_type).unwrap();
+                let mut partial_buf = vec![0_u8; 3 * value_size];
+                dec_partial
+                    .decode(&corrupt, &mut partial_buf, &mut scratch)
+                    .unwrap();
+                assert_eq!(
+                    dec_partial.skip(&corrupt, 13),
+                    Err(AlpError::InvalidVectorOffset {
+                        vector_index: 2,
+                        offset: bad_offset,
+                    })
+                );
+            }
+
+            // Skipping directly from element 0 (`active == None`, `next_unparsed_vector == 0`)
+            // over vectors 0 and 1 to a backwards-aliasing offset[2] == 12 must also fail.
+            let mut alias_from_start = three_vec;
+            alias_from_start[ALP_HEADER_SIZE + 8..ALP_HEADER_SIZE + 12]
+                .copy_from_slice(&offsets_size.to_le_bytes());
+            let mut dec_start = AlpDecoder::new(&alias_from_start, value_type).unwrap();
+            assert_eq!(
+                dec_start.skip(&alias_from_start, 16),
+                Err(AlpError::InvalidVectorOffset {
+                    vector_index: 2,
+                    offset: offsets_size,
+                })
+            );
+
+            // Boundary: a valid 3-vector page where every vector is minimal (`header_size`
+            // bytes, `bit_width == 0`, no exceptions) must succeed across multi-vector skips.
+            let minimal_vec = AlpVectorSpec {
+                exponent: 0,
+                factor: 0,
+                frame_of_reference: 42,
+                bit_width: 0,
+                deltas: vec![0; 8],
+                exceptions: Vec::new(),
+            };
+            let minimal_page = AlpPageSpec {
+                value_type,
+                log_vector_size: 3,
+                vectors: vec![minimal_vec.clone(), minimal_vec.clone(), minimal_vec],
+            };
+            let minimal_stream = minimal_page.encode();
+            let expected = minimal_page.expected_bytes();
+            let mut dec_min = AlpDecoder::new(&minimal_stream, value_type).unwrap();
+            let mut scratch = Vec::new();
+            let mut vec0 = vec![0_u8; 8 * value_size];
+            let mut vec2 = vec![0_u8; 8 * value_size];
+            dec_min
+                .decode(&minimal_stream, &mut vec0, &mut scratch)
+                .unwrap();
+            dec_min.skip(&minimal_stream, 8).unwrap();
+            dec_min
+                .decode(&minimal_stream, &mut vec2, &mut scratch)
+                .unwrap();
+            assert_eq!(vec0, expected[..8 * value_size]);
+            assert_eq!(vec2, expected[16 * value_size..]);
+            assert_eq!(dec_min.check_values_read(), Ok(()));
         }
     }
 

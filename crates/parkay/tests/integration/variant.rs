@@ -254,3 +254,253 @@ fn variant_error_paths_and_short_vs_long_string_equality() {
     ));
     assert!(v_short.semantic_eq(&v_long).unwrap());
 }
+
+#[test]
+fn semantic_eq_rejects_aliased_exponential_objects_and_malformed_keys() {
+    let two_key_meta = [0x11_u8, 0x02, 0x00, 0x01, 0x02, b'a', b'b'];
+
+    // Build a deeply nested aliased object where at every level both "a" and "b" point to
+    // offset 0 (the same child). Without O(bytes) pre-validation this would perform 2^N
+    // recursive comparisons.
+    let build_aliased = |levels: usize| -> Vec<u8> {
+        let mut child = vec![0x00_u8]; // Null
+        for _ in 0..levels {
+            let total_len = child.len();
+            let offset_size: u8 = if u8::try_from(total_len).is_ok() {
+                1
+            } else {
+                2
+            };
+            let header = 0x02_u8 | ((offset_size - 1) << 2);
+            let mut next = Vec::with_capacity(4 + 3 * usize::from(offset_size) + total_len);
+            next.push(header);
+            next.push(2); // 2 fields: "a", "b"
+            next.push(0); // field_id 0 ("a")
+            next.push(1); // field_id 1 ("b")
+            for off in [0_usize, 0_usize, total_len] {
+                let le = (off as u32).to_le_bytes();
+                next.extend_from_slice(&le[..usize::from(offset_size)]);
+            }
+            next.extend_from_slice(&child);
+            child = next;
+        }
+        child
+    };
+
+    for levels in [64_usize, 128] {
+        let aliased_bytes = build_aliased(levels);
+        let aliased = Variant::try_new(&two_key_meta, &aliased_bytes).unwrap();
+        assert_eq!(
+            aliased.semantic_eq(&aliased),
+            Err(VariantError::InvalidOffsets)
+        );
+    }
+
+    // Valid {"a": null, "b": null} for cross-comparison.
+    let valid_obj = [
+        0x02_u8, 0x02, 0x00, 0x01, // field_ids: "a", "b"
+        0x00, 0x01, 0x02, // offsets: 0, 1, 2
+        0x00, 0x00, // Null, Null
+    ];
+    let valid = Variant::try_new(&two_key_meta, &valid_obj).unwrap();
+
+    // Unsorted object keys {"b": null, "a": null} must return Err rather than Ok(true/false).
+    let unsorted_obj = [
+        0x02_u8, 0x02, 0x01, 0x00, // field_ids: "b", "a"
+        0x00, 0x01, 0x02, // offsets: 0, 1, 2
+        0x00, 0x00, // Null, Null
+    ];
+    let unsorted = Variant::try_new(&two_key_meta, &unsorted_obj).unwrap();
+    assert_eq!(
+        unsorted.semantic_eq(&unsorted),
+        Err(VariantError::UnsortedKeys)
+    );
+    assert_eq!(
+        unsorted.semantic_eq(&valid),
+        Err(VariantError::UnsortedKeys)
+    );
+    assert_eq!(
+        valid.semantic_eq(&unsorted),
+        Err(VariantError::UnsortedKeys)
+    );
+
+    // Duplicate object keys {"a": null, "a": null} must return Err rather than Ok(true/false).
+    let duplicate_obj = [
+        0x02_u8, 0x02, 0x00, 0x00, // field_ids: "a", "a"
+        0x00, 0x01, 0x02, // offsets: 0, 1, 2
+        0x00, 0x00, // Null, Null
+    ];
+    let duplicate = Variant::try_new(&two_key_meta, &duplicate_obj).unwrap();
+    assert_eq!(
+        duplicate.semantic_eq(&duplicate),
+        Err(VariantError::DuplicateFieldName)
+    );
+    assert_eq!(
+        duplicate.semantic_eq(&valid),
+        Err(VariantError::DuplicateFieldName)
+    );
+    assert_eq!(
+        valid.semantic_eq(&duplicate),
+        Err(VariantError::DuplicateFieldName)
+    );
+}
+
+#[test]
+fn decimal_unscaled_precision_boundaries_roundtrip() {
+    const DEC4_MAX: i32 = 999_999_999;
+    const DEC8_MAX: i64 = 999_999_999_999_999_999;
+    const DEC16_MAX: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+
+    let mut builder = VariantBuilder::new();
+    let mut meta = Vec::new();
+    let mut val = Vec::new();
+
+    for value in [0_i32, DEC4_MAX, -DEC4_MAX] {
+        for scale in [0_u8, 9] {
+            let owned = OwnedVariant::Decimal4 { value, scale };
+            builder.encode(&owned, &mut meta, &mut val).unwrap();
+            let decoded = Variant::try_new(&meta, &val).unwrap();
+            decoded.validate().unwrap();
+            assert!(matches!(
+                decoded.decode().unwrap(),
+                VariantValue::Decimal4 {
+                    value: v,
+                    scale: s
+                } if v == value && s == scale
+            ));
+        }
+    }
+    for value in [0_i64, DEC8_MAX, -DEC8_MAX] {
+        for scale in [0_u8, 18] {
+            let owned = OwnedVariant::Decimal8 { value, scale };
+            builder.encode(&owned, &mut meta, &mut val).unwrap();
+            let decoded = Variant::try_new(&meta, &val).unwrap();
+            decoded.validate().unwrap();
+            assert!(matches!(
+                decoded.decode().unwrap(),
+                VariantValue::Decimal8 {
+                    value: v,
+                    scale: s
+                } if v == value && s == scale
+            ));
+        }
+    }
+    for value in [0_i128, DEC16_MAX, -DEC16_MAX] {
+        for scale in [0_u8, 38] {
+            let owned = OwnedVariant::Decimal16 { value, scale };
+            builder.encode(&owned, &mut meta, &mut val).unwrap();
+            let decoded = Variant::try_new(&meta, &val).unwrap();
+            decoded.validate().unwrap();
+            assert!(matches!(
+                decoded.decode().unwrap(),
+                VariantValue::Decimal16 {
+                    value: v,
+                    scale: s
+                } if v == value && s == scale
+            ));
+        }
+    }
+}
+
+#[test]
+fn decimal_unscaled_precision_overflow_rejected_on_decode_and_encode() {
+    const DEC4_OVERFLOW: i32 = 1_000_000_000;
+    const DEC8_OVERFLOW: i64 = 1_000_000_000_000_000_000;
+    const DEC16_OVERFLOW: i128 = 100_000_000_000_000_000_000_000_000_000_000_000_000;
+
+    let mut builder = VariantBuilder::new();
+    let mut meta = Vec::new();
+    let mut val = Vec::new();
+
+    for bad in [DEC4_OVERFLOW, -DEC4_OVERFLOW, i32::MAX, i32::MIN] {
+        let mut raw = vec![8_u8 << 2, 0];
+        raw.extend_from_slice(&bad.to_le_bytes());
+        assert_eq!(
+            Variant::try_new(EMPTY_VARIANT_METADATA, &raw).unwrap_err(),
+            VariantError::InvalidDecimalValue { max_precision: 9 }
+        );
+        assert_eq!(
+            builder.encode(
+                &OwnedVariant::Decimal4 {
+                    value: bad,
+                    scale: 0
+                },
+                &mut meta,
+                &mut val
+            ),
+            Err(VariantError::InvalidDecimalValue { max_precision: 9 })
+        );
+    }
+
+    for bad in [DEC8_OVERFLOW, -DEC8_OVERFLOW, i64::MAX, i64::MIN] {
+        let mut raw = vec![9_u8 << 2, 0];
+        raw.extend_from_slice(&bad.to_le_bytes());
+        assert_eq!(
+            Variant::try_new(EMPTY_VARIANT_METADATA, &raw).unwrap_err(),
+            VariantError::InvalidDecimalValue { max_precision: 18 }
+        );
+        assert_eq!(
+            builder.encode(
+                &OwnedVariant::Decimal8 {
+                    value: bad,
+                    scale: 0
+                },
+                &mut meta,
+                &mut val
+            ),
+            Err(VariantError::InvalidDecimalValue { max_precision: 18 })
+        );
+    }
+
+    for bad in [DEC16_OVERFLOW, -DEC16_OVERFLOW, i128::MAX, i128::MIN] {
+        let mut raw = vec![10_u8 << 2, 0];
+        raw.extend_from_slice(&bad.to_le_bytes());
+        assert_eq!(
+            Variant::try_new(EMPTY_VARIANT_METADATA, &raw).unwrap_err(),
+            VariantError::InvalidDecimalValue { max_precision: 38 }
+        );
+        assert_eq!(
+            builder.encode(
+                &OwnedVariant::Decimal16 {
+                    value: bad,
+                    scale: 0
+                },
+                &mut meta,
+                &mut val
+            ),
+            Err(VariantError::InvalidDecimalValue { max_precision: 38 })
+        );
+    }
+}
+
+#[test]
+fn empty_variant_object_rejects_nonzero_total_values_len() {
+    // Empty object with non-zero final offset (4) and trailing garbage payload.
+    let bad_empty_obj = [0x02_u8, 0x00, 0x04, 0xDE, 0xAD, 0xBE, 0xEF];
+    assert_eq!(
+        Variant::try_new(EMPTY_VARIANT_METADATA, &bad_empty_obj).unwrap_err(),
+        VariantError::InvalidOffsets
+    );
+
+    // Large-header empty object with non-zero final offset is also rejected.
+    let bad_large_empty_obj = [0x42_u8, 0x00, 0x00, 0x00, 0x00, 0x01, 0xAA];
+    assert_eq!(
+        Variant::try_new(EMPTY_VARIANT_METADATA, &bad_large_empty_obj).unwrap_err(),
+        VariantError::InvalidOffsets
+    );
+
+    // Nested bad empty object inside a 1-element array is rejected by validate().
+    let mut nested_arr = vec![0x03_u8, 0x01, 0x00, bad_empty_obj.len() as u8];
+    nested_arr.extend_from_slice(&bad_empty_obj);
+    let arr_var = Variant::try_new(EMPTY_VARIANT_METADATA, &nested_arr).unwrap();
+    assert_eq!(arr_var.validate(), Err(VariantError::InvalidOffsets));
+
+    // Valid empty object with 0 offset succeeds.
+    let valid_empty_obj = [0x02_u8, 0x00, 0x00];
+    let valid = Variant::try_new(EMPTY_VARIANT_METADATA, &valid_empty_obj).unwrap();
+    valid.validate().unwrap();
+    assert!(matches!(
+        valid.decode().unwrap(),
+        VariantValue::Object(obj) if obj.is_empty()
+    ));
+}
