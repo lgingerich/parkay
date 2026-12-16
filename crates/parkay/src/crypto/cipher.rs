@@ -97,7 +97,9 @@ impl TryFrom<&[u8]> for AesKey {
                 key.copy_from_slice(bytes);
                 Ok(Self::Aes256(key))
             }
-            len => Err(CryptoError::InvalidKeyLength { len }),
+            len => Err(CryptoError::InvalidKeyLength {
+                len: u32::try_from(len).unwrap_or(u32::MAX),
+            }),
         }
     }
 }
@@ -122,8 +124,8 @@ pub fn decrypt_gcm_raw(
     if nonce_ciphertext_tag.len() < min_len {
         out.clear();
         return Err(CryptoError::TruncatedPayload {
-            needed: min_len,
-            available: nonce_ciphertext_tag.len(),
+            needed: u32::try_from(min_len).unwrap_or(u32::MAX),
+            available: u32::try_from(nonce_ciphertext_tag.len()).unwrap_or(u32::MAX),
         });
     }
     let nonce = Nonce::from_slice(&nonce_ciphertext_tag[..NONCE_SIZE]);
@@ -251,29 +253,30 @@ pub fn verify_plaintext_footer_signature(
 /// Splits a 4-byte LE length-prefixed payload from `input`, validating that the declared
 /// length is at least `min_body_len` and fits within `input`.
 fn split_framed_payload(input: &[u8], min_body_len: usize) -> Result<(&[u8], usize), CryptoError> {
+    let available = u32::try_from(input.len()).unwrap_or(u32::MAX);
     if input.len() < SIZE_PREFIX_LEN {
         return Err(CryptoError::TruncatedPayload {
-            needed: SIZE_PREFIX_LEN,
-            available: input.len(),
+            needed: u32::try_from(SIZE_PREFIX_LEN).unwrap_or(u32::MAX),
+            available,
         });
     }
     let frame_len = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
     if frame_len < min_body_len {
         return Err(CryptoError::TruncatedPayload {
-            needed: min_body_len,
-            available: frame_len,
+            needed: u32::try_from(min_body_len).unwrap_or(u32::MAX),
+            available: u32::try_from(frame_len).unwrap_or(u32::MAX),
         });
     }
     let Some(total) = SIZE_PREFIX_LEN.checked_add(frame_len) else {
         return Err(CryptoError::TruncatedPayload {
-            needed: usize::MAX,
-            available: input.len(),
+            needed: u32::MAX,
+            available,
         });
     };
     if total > input.len() {
         return Err(CryptoError::TruncatedPayload {
-            needed: total,
-            available: input.len(),
+            needed: u32::try_from(total).unwrap_or(u32::MAX),
+            available,
         });
     }
     Ok((&input[SIZE_PREFIX_LEN..total], total))

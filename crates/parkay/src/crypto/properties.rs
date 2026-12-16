@@ -152,9 +152,7 @@ impl FileDecryptionProperties {
         if let (Some(retriever), Some(meta)) = (&self.key_retriever, key_metadata) {
             return retriever.retrieve_key(meta);
         }
-        Err(CryptoError::MissingColumnKey {
-            column: column_path.to_owned(),
-        })
+        Err(CryptoError::MissingColumnKey)
     }
 }
 
@@ -170,9 +168,7 @@ mod tests {
             match key_metadata {
                 b"kf" => AesKey::try_from(&b"0123456789012345"[..]),
                 b"kc1" => AesKey::try_from(&b"1234567890123450"[..]),
-                _ => Err(CryptoError::KeyRetrieval {
-                    message: "unknown key id".to_owned(),
-                }),
+                _ => Err(CryptoError::KeyRetrievalFailed),
             }
         }
     }
@@ -192,10 +188,10 @@ mod tests {
             col_key
         );
         assert_eq!(explicit.aad_prefix(), Some(b"tester".as_slice()));
-        assert!(matches!(
+        assert_eq!(
             explicit.resolve_column_key("other", None),
-            Err(CryptoError::MissingColumnKey { .. })
-        ));
+            Err(CryptoError::MissingColumnKey)
+        );
 
         let dynamic = FileDecryptionProperties::new().with_key_retriever(Arc::new(StaticRetriever));
         assert_eq!(dynamic.resolve_footer_key(Some(b"kf")).unwrap(), footer_key);

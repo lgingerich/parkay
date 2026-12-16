@@ -4,6 +4,8 @@ use std::fmt;
 
 use thiserror::Error;
 
+#[cfg(feature = "encryption")]
+use super::CryptoError;
 use crate::thrift::ThriftError;
 
 /// The footer structure an error concerns, named as in `parquet.thrift`.
@@ -37,6 +39,15 @@ pub enum Structure {
     ColumnOrder,
     /// One `KeyValue` pair.
     KeyValue,
+    /// The `FileCryptoMetaData` of an encrypted-footer (`PARE`) file.
+    #[cfg(feature = "encryption")]
+    FileCryptoMetaData,
+    /// An `EncryptionAlgorithm` union (`AES_GCM_V1` or `AES_GCM_CTR_V1`).
+    #[cfg(feature = "encryption")]
+    EncryptionAlgorithm,
+    /// A `ColumnCryptoMetaData` union on an encrypted `ColumnChunk`.
+    #[cfg(feature = "encryption")]
+    ColumnCryptoMetaData,
 }
 
 impl fmt::Display for Structure {
@@ -56,6 +67,12 @@ impl fmt::Display for Structure {
             Self::PageEncodingStats => "PageEncodingStats",
             Self::ColumnOrder => "ColumnOrder",
             Self::KeyValue => "KeyValue",
+            #[cfg(feature = "encryption")]
+            Self::FileCryptoMetaData => "FileCryptoMetaData",
+            #[cfg(feature = "encryption")]
+            Self::EncryptionAlgorithm => "EncryptionAlgorithm",
+            #[cfg(feature = "encryption")]
+            Self::ColumnCryptoMetaData => "ColumnCryptoMetaData",
         })
     }
 }
@@ -200,6 +217,10 @@ pub enum FooterError {
         /// Leaf columns in the schema.
         expected: u32,
     },
+    /// Decrypting or verifying an encrypted footer or column chunk failed.
+    #[cfg(feature = "encryption")]
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
 }
 
 impl FooterError {
@@ -248,6 +269,8 @@ impl FooterError {
             | Self::Schema { .. }
             | Self::ColumnCount { .. }
             | Self::ColumnOrderCount { .. } => self,
+            #[cfg(feature = "encryption")]
+            Self::Crypto(_) => self,
         }
     }
 }
@@ -310,6 +333,10 @@ pub enum OpenError {
         #[source]
         source: FooterError,
     },
+    /// Decrypting or verifying an encrypted footer failed.
+    #[cfg(feature = "encryption")]
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
 }
 
 /// Why column-chunk facts could not be extracted.

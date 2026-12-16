@@ -1,6 +1,10 @@
 //! [`Metadata`]: what is kept of one file after it is opened, and the accessors that
 //! read it.
 
+use std::num::NonZeroU32;
+
+#[cfg(feature = "encryption")]
+use super::crypto::FileEncryption;
 use super::types::{KeyValue, SortingColumn};
 use super::utils::{FooterBuffer, footer_u32};
 use super::wire::file_metadata::key_value_decode;
@@ -34,12 +38,25 @@ pub struct Metadata {
     /// row group, `column_count` entries for each.
     pub(super) chunk_positions: Box<[u32]>,
     pub(super) row_groups: Box<[RowGroup]>,
-    /// Where the writer's name starts in `footer`.
-    pub(super) created_by: Option<u32>,
-    /// Where the list of column orders starts in `footer`.
-    pub(super) column_orders: Option<u32>,
-    /// Where the list of key-value pairs starts in `footer`.
-    pub(super) key_values: Option<u32>,
+    /// Where the writer's name starts in `footer`, stored as `offset + 1`.
+    pub(super) created_by: Option<NonZeroU32>,
+    /// Where the list of column orders starts in `footer`, stored as `offset + 1`.
+    pub(super) column_orders: Option<NonZeroU32>,
+    /// Where the list of key-value pairs starts in `footer`, stored as `offset + 1`.
+    pub(super) key_values: Option<NonZeroU32>,
+    /// File-level encryption context when opened via `open_encrypted` on an encrypted
+    /// file (`PARE` or signed `PAR1`).
+    #[cfg(feature = "encryption")]
+    pub(super) encryption: Option<Box<FileEncryption>>,
+}
+
+fn encode_offset(offset: Option<u32>, footer: &FooterBuffer) -> Option<NonZeroU32> {
+    let rel = footer.relative_offset(offset?);
+    NonZeroU32::new(rel.checked_add(1)?)
+}
+
+fn decode_offset(encoded: Option<NonZeroU32>) -> Option<u32> {
+    encoded.map(|v| v.get() - 1)
 }
 
 impl Metadata {
@@ -55,11 +72,10 @@ impl Metadata {
                 row_group.rebase_sorting_columns(&footer);
             }
         }
-        let rebase = |position: Option<u32>| position.map(|pos| footer.relative_offset(pos));
         Self {
-            created_by: rebase(decoded.created_by),
-            column_orders: rebase(decoded.column_orders),
-            key_values: rebase(decoded.key_value_metadata),
+            created_by: encode_offset(decoded.created_by, &footer),
+            column_orders: encode_offset(decoded.column_orders, &footer),
+            key_values: encode_offset(decoded.key_value_metadata, &footer),
             footer,
             file_size,
             footer_offset,
@@ -68,7 +84,31 @@ impl Metadata {
             column_count: decoded.column_count,
             chunk_positions: chunk_positions.into_boxed_slice(),
             row_groups: row_groups.into_boxed_slice(),
+            #[cfg(feature = "encryption")]
+            encryption: None,
         }
+    }
+
+    #[cfg(feature = "encryption")]
+    pub(super) fn with_encryption(mut self, encryption: Option<FileEncryption>) -> Self {
+        self.encryption = encryption.map(Box::new);
+        self
+    }
+
+    /// Whether this file uses Parquet Modular Encryption (encrypted footer or encrypted
+    /// columns).
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        self.encryption.is_some()
+    }
+
+    /// The Parquet Modular Encryption cipher mode (`AesGcmV1` or `AesGcmCtrV1`), if this
+    /// file is encrypted.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn cipher_mode(&self) -> Option<crate::crypto::CipherMode> {
+        self.encryption.as_deref().map(FileEncryption::cipher_mode)
     }
 
     /// The format version the file states.
@@ -164,7 +204,7 @@ impl Metadata {
     /// Returns an error if the name is not valid UTF-8. Opening a file does not check
     /// it.
     pub fn created_by(&self) -> Result<Option<&str>, FooterError> {
-        let Some(position) = self.created_by else {
+        let Some(position) = decode_offset(self.created_by) else {
             return Ok(None);
         };
         created_by_decode(&self.footer, position).map(Some)
@@ -179,7 +219,7 @@ impl Metadata {
     /// Returns an error if the file does not state one order for each leaf column.
     /// Opening a file does not check that.
     pub fn column_orders(&self) -> Result<Option<ColumnOrders<'_>>, FooterError> {
-        let Some(position) = self.column_orders else {
+        let Some(position) = decode_offset(self.column_orders) else {
             return Ok(None);
         };
         let list = StructList::open(&self.footer, position, Structure::FileMetaData, 7)?;
@@ -195,7 +235,7 @@ impl Metadata {
     /// The file's key-value pairs, decoded as they are read.
     #[must_use]
     pub fn key_value_metadata(&self) -> KeyValues<'_> {
-        KeyValues::new(&self.footer, self.key_values)
+        KeyValues::new(&self.footer, decode_offset(self.key_values))
     }
 
     /// The size of the file, as given when it was opened.

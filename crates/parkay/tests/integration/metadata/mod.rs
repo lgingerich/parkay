@@ -2,6 +2,9 @@
 //! covering page index locations (`ColumnIndex` / `OffsetIndex`) and Bloom filter
 //! locations (`bloom_filter_offset` / `bloom_filter_length`).
 
+#[cfg(feature = "encryption")]
+mod encryption;
+
 use bytes::Bytes;
 use parkay::Limits;
 use parkay::metadata::{

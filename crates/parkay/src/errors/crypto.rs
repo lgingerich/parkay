@@ -3,22 +3,22 @@
 use thiserror::Error;
 
 /// Errors returned while decrypting or verifying Parquet Modular Encryption modules.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum CryptoError {
     /// An AES key did not have a valid Parquet key length (16, 24, or 32 bytes).
     #[error("invalid AES key length {len} (expected 16, 24, or 32 bytes)")]
     InvalidKeyLength {
-        /// The rejected key length in bytes.
-        len: usize,
+        /// The rejected key length in bytes (saturated at `u32::MAX`).
+        len: u32,
     },
     /// Encrypted module framing is truncated or its declared length exceeds the input.
     #[error("truncated encrypted payload: expected at least {needed} bytes, found {available}")]
     TruncatedPayload {
-        /// Minimum bytes required.
-        needed: usize,
-        /// Bytes actually available.
-        available: usize,
+        /// Minimum bytes required (saturated at `u32::MAX`).
+        needed: u32,
+        /// Bytes actually available (saturated at `u32::MAX`).
+        available: u32,
     },
     /// AES-GCM authentication tag verification failed (wrong key, wrong AAD, or tampered bytes).
     #[error("AES-GCM authentication failed (wrong key, AAD, or corrupted ciphertext)")]
@@ -28,11 +28,8 @@ pub enum CryptoError {
     #[error("missing footer decryption key")]
     MissingFooterKey,
     /// Column decryption required a key for the column, and none was provided or resolved.
-    #[error("missing column decryption key for `{column}`")]
-    MissingColumnKey {
-        /// Dotted column path in the Parquet schema.
-        column: String,
-    },
+    #[error("missing column decryption key")]
+    MissingColumnKey,
     /// The file requires a caller-supplied AAD prefix (`supply_aad_prefix = true`), and
     /// none was provided.
     #[error("file requires a caller-supplied AAD prefix")]
@@ -41,9 +38,8 @@ pub enum CryptoError {
     #[error("AAD prefix mismatch")]
     AadPrefixMismatch,
     /// A caller-supplied key retriever failed to resolve a key from `key_metadata`.
-    #[error("key retrieval failed: {message}")]
-    KeyRetrieval {
-        /// Human-readable error message from the key retriever.
-        message: String,
-    },
+    #[error("key retrieval failed")]
+    KeyRetrievalFailed,
 }
+
+const _: () = assert!(size_of::<CryptoError>() <= 12);

@@ -142,6 +142,10 @@ impl Statistics {
     /// `None` or unrelated bytes.
     #[must_use]
     pub fn min<'a>(&self, metadata: &'a Metadata) -> Option<&'a [u8]> {
+        #[cfg(feature = "encryption")]
+        if self.has(Self::BOUNDS_IN_FACTS) {
+            return None;
+        }
         if self.has(Self::HAS_MIN) {
             metadata.footer_bytes(self.min.offset, self.min.size)
         } else {
@@ -154,10 +158,48 @@ impl Statistics {
     /// `None` or unrelated bytes.
     #[must_use]
     pub fn max<'a>(&self, metadata: &'a Metadata) -> Option<&'a [u8]> {
+        #[cfg(feature = "encryption")]
+        if self.has(Self::BOUNDS_IN_FACTS) {
+            return None;
+        }
         if self.has(Self::HAS_MAX) {
             metadata.footer_bytes(self.max.offset, self.max.size)
         } else {
             None
+        }
+    }
+
+    /// Like [`Self::min`], also resolving bounds decrypted from an encrypted
+    /// `ColumnMetaData` stored in `facts`.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn min_in<'a>(&self, metadata: &'a Metadata, facts: &'a ChunkFacts) -> Option<&'a [u8]> {
+        if !self.has(Self::HAS_MIN) {
+            return None;
+        }
+        if self.has(Self::BOUNDS_IN_FACTS) {
+            let start = self.min.offset as usize;
+            let end = start.checked_add(self.min.size as usize)?;
+            facts.decrypted_bounds.get(start..end)
+        } else {
+            metadata.footer_bytes(self.min.offset, self.min.size)
+        }
+    }
+
+    /// Like [`Self::max`], also resolving bounds decrypted from an encrypted
+    /// `ColumnMetaData` stored in `facts`.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn max_in<'a>(&self, metadata: &'a Metadata, facts: &'a ChunkFacts) -> Option<&'a [u8]> {
+        if !self.has(Self::HAS_MAX) {
+            return None;
+        }
+        if self.has(Self::BOUNDS_IN_FACTS) {
+            let start = self.max.offset as usize;
+            let end = start.checked_add(self.max.size as usize)?;
+            facts.decrypted_bounds.get(start..end)
+        } else {
+            metadata.footer_bytes(self.max.offset, self.max.size)
         }
     }
 }
@@ -250,6 +292,9 @@ pub struct ChunkFacts {
     /// Concatenated WKB geometry type codes for decoded chunks; spans live in
     /// `geospatial_statistics`.
     geospatial_types: Vec<i32>,
+    /// Concatenated `min`/`max` bytes relocated from decrypted `ColumnMetaData` structs.
+    #[cfg(feature = "encryption")]
+    decrypted_bounds: Vec<u8>,
 }
 
 impl ChunkFacts {
@@ -268,6 +313,8 @@ impl ChunkFacts {
             definition_level_histograms: Vec::new(),
             geospatial_statistics: Vec::new(),
             geospatial_types: Vec::new(),
+            #[cfg(feature = "encryption")]
+            decrypted_bounds: Vec::new(),
         }
     }
 
@@ -407,6 +454,8 @@ impl ChunkFacts {
             GeospatialStatistics::EMPTY,
         );
         self.geospatial_types.clear();
+        #[cfg(feature = "encryption")]
+        self.decrypted_bounds.clear();
     }
 
     /// Makes the facts readable, once every chunk has been decoded.
@@ -504,6 +553,8 @@ impl Metadata {
                             geospatial_types: &mut facts.geospatial_types,
                         },
                     ),
+                    #[cfg(feature = "encryption")]
+                    decrypted_bounds: &mut facts.decrypted_bounds,
                     want_data_page_encodings: request.has(Request::DATA_PAGE_ENCODINGS),
                 };
                 self.extract_chunk(row_group, column, positions[column as usize], targets)?;
@@ -521,10 +572,22 @@ impl Metadata {
         position: u32,
         targets: ChunkTargets<'_>,
     ) -> Result<(), ExtractError> {
+        #[cfg(feature = "encryption")]
+        let row_group_ordinal = self
+            .row_group_ordinal(row_group)
+            .unwrap_or_else(|| i16::try_from(row_group).unwrap_or(i16::MAX));
+        #[cfg(feature = "encryption")]
+        let column_ordinal = i16::try_from(column).unwrap_or(i16::MAX);
         let chunk = Chunk {
             footer: &self.footer,
             position,
             file_size: self.file_size,
+            #[cfg(feature = "encryption")]
+            encryption: self.encryption.as_deref(),
+            #[cfg(feature = "encryption")]
+            row_group_ordinal,
+            #[cfg(feature = "encryption")]
+            column_ordinal,
         };
         column_chunk_decode(chunk, targets).map_err(|source| ExtractError::ColumnChunk {
             row_group,

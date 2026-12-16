@@ -164,6 +164,8 @@ impl Statistics {
     pub(super) const HAS_NULL_COUNT: u16 = 1 << 7;
     pub(super) const HAS_DISTINCT_COUNT: u16 = 1 << 8;
     pub(super) const HAS_NAN_COUNT: u16 = 1 << 9;
+    #[cfg(feature = "encryption")]
+    pub(super) const BOUNDS_IN_FACTS: u16 = 1 << 10;
 
     pub(super) const fn has(&self, flag: u16) -> bool {
         self.flags & flag != 0

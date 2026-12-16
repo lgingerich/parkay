@@ -14,6 +14,8 @@
 //!
 //! Top-level files hold no Thrift; see `docs/subsystems/metadata.md`.
 
+#[cfg(feature = "encryption")]
+mod crypto;
 mod extract;
 mod file;
 mod open;
@@ -27,6 +29,8 @@ mod wire;
 
 pub use extract::{ChunkFacts, ChunkSlot, Columns, Request};
 pub use file::{ColumnOrders, KeyValues, Metadata, SortingColumns};
+#[cfg(feature = "encryption")]
+pub use open::open_encrypted;
 pub use open::{Opened, open};
 pub use schema::{Node, Schema};
 pub use types::{

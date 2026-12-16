@@ -8,6 +8,8 @@
 use super::schema_element::schema_decode;
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::limits::Limits;
+#[cfg(feature = "encryption")]
+use crate::metadata::crypto::{EncryptionAlgorithmInfo, encryption_algorithm_decode};
 use crate::metadata::schema::Schema;
 use crate::metadata::template::{Templates, chunks_parse};
 use crate::metadata::types::{KeyValue, SortingColumn};
@@ -111,6 +113,16 @@ pub(in crate::metadata) struct Footer {
     /// Length of the leading version + schema prefix that precedes all retained fields,
     /// or zero if fields did not arrive in canonical `(1, 2, ...)` order.
     pub(in crate::metadata) prefix_len: u32,
+    /// Decoded `FileMetaData.encryption_algorithm` (field 8), when opened via
+    /// `open_encrypted` on a plaintext-footer encrypted file.
+    #[cfg(feature = "encryption")]
+    pub(in crate::metadata) encryption_algorithm: Option<EncryptionAlgorithmInfo>,
+    /// Decoded `FileMetaData.footer_signing_key_metadata` (field 9), when present.
+    #[cfg(feature = "encryption")]
+    pub(in crate::metadata) signing_key_metadata: Option<Box<[u8]>>,
+    /// Exact byte position in `footer` immediately after the `FileMetaData` stop marker.
+    #[cfg(feature = "encryption")]
+    pub(in crate::metadata) end_position: usize,
 }
 
 /// Passes over `footer`, the Thrift bytes of a `FileMetaData`.
@@ -123,16 +135,36 @@ pub(in crate::metadata) fn decode(
     limits: Limits,
     schema_shared: Option<&Schema>,
 ) -> Result<Footer, FooterError> {
+    decode_inner(footer, limits, schema_shared, false)
+}
+
+/// Passes over `footer` while allowing Parquet Modular Encryption fields (8 and 9).
+#[cfg(feature = "encryption")]
+pub(in crate::metadata) fn decode_allowing_encryption(
+    footer: &[u8],
+    limits: Limits,
+    schema_shared: Option<&Schema>,
+) -> Result<Footer, FooterError> {
+    decode_inner(footer, limits, schema_shared, true)
+}
+
+fn decode_inner(
+    footer: &[u8],
+    limits: Limits,
+    schema_shared: Option<&Schema>,
+    allow_encryption: bool,
+) -> Result<Footer, FooterError> {
     // The footer's length is a `u32` in the file, so every position in it fits one.
     debug_assert!(u32::try_from(footer.len()).is_ok());
-    let mut pass = Pass::new(footer, limits);
+    let mut pass = Pass::new(footer, limits, allow_encryption);
     let mut cursor = pass.resume_after_shared_schema(schema_shared);
     while let Some(field) = cursor.next(&mut pass.reader)? {
         pass.field(field)?;
         pass.field_count += 1;
     }
     // Bytes after the stop marker, inside the declared footer length, are ignored, as
-    // every other reader ignores them.
+    // every other reader ignores them (for signed plaintext footers, `open_encrypted`
+    // reads the trailing 28-byte signature starting at `end_position`).
     pass.finish(schema_shared)
 }
 
@@ -160,12 +192,25 @@ struct Pass<'a> {
     column_orders: Option<u32>,
     key_value_metadata: Option<u32>,
     prefix_len: u32,
+    #[cfg(feature = "encryption")]
+    allow_encryption: bool,
+    #[cfg(feature = "encryption")]
+    encryption_algorithm: Option<EncryptionAlgorithmInfo>,
+    #[cfg(feature = "encryption")]
+    footer_signing_key_metadata: Option<Box<[u8]>>,
 }
 
 impl<'a> Pass<'a> {
     const STRUCTURE: Structure = Structure::FileMetaData;
 
-    const fn new(footer: &'a [u8], limits: Limits) -> Self {
+    #[cfg_attr(
+        not(feature = "encryption"),
+        expect(
+            unused_variables,
+            reason = "only used when encryption feature is enabled"
+        )
+    )]
+    const fn new(footer: &'a [u8], limits: Limits, allow_encryption: bool) -> Self {
         Self {
             footer,
             reader: CompactReader::new(footer, 0),
@@ -183,6 +228,12 @@ impl<'a> Pass<'a> {
             column_orders: None,
             key_value_metadata: None,
             prefix_len: 0,
+            #[cfg(feature = "encryption")]
+            allow_encryption,
+            #[cfg(feature = "encryption")]
+            encryption_algorithm: None,
+            #[cfg(feature = "encryption")]
+            footer_signing_key_metadata: None,
         }
     }
 
@@ -266,6 +317,18 @@ impl<'a> Pass<'a> {
             }
             // The encryption algorithm, and the key metadata that signs a plaintext
             // footer. Either means the file has encrypted columns.
+            #[cfg(feature = "encryption")]
+            (8, FieldType::Struct) if self.allow_encryption => {
+                self.seen
+                    .mark(8, &self.reader, |off| duplicate_field(STRUCTURE, 8, off))?;
+                self.encryption_algorithm = Some(encryption_algorithm_decode(&mut self.reader)?);
+            }
+            #[cfg(feature = "encryption")]
+            (9, FieldType::Binary) if self.allow_encryption => {
+                self.seen
+                    .mark(9, &self.reader, |off| duplicate_field(STRUCTURE, 9, off))?;
+                self.footer_signing_key_metadata = Some(Box::from(self.reader.read_binary()?));
+            }
             (8 | 9, _) => {
                 return Err(FooterError::Unsupported {
                     feature: Unsupported::Encryption,
@@ -451,6 +514,8 @@ impl<'a> Pass<'a> {
             self.chunk_positions.len(),
             self.row_groups.len() * column_count as usize
         );
+        #[cfg(feature = "encryption")]
+        let end_position = self.reader.position();
         Ok(Footer {
             version: self.version,
             row_count: self.row_count,
@@ -462,6 +527,12 @@ impl<'a> Pass<'a> {
             column_orders: self.column_orders,
             key_value_metadata: self.key_value_metadata,
             prefix_len: self.prefix_len,
+            #[cfg(feature = "encryption")]
+            encryption_algorithm: self.encryption_algorithm,
+            #[cfg(feature = "encryption")]
+            signing_key_metadata: self.footer_signing_key_metadata,
+            #[cfg(feature = "encryption")]
+            end_position,
         })
     }
 }

@@ -1,7 +1,11 @@
 //! Decoding one `ColumnChunk` and its `ColumnMetaData`: the fields an extraction asks
 //! for, and nothing else.
 
+#[cfg(feature = "encryption")]
+use crate::crypto::{ModuleType, decrypt_gcm_framed};
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
+#[cfg(feature = "encryption")]
+use crate::metadata::crypto::{FileEncryption, column_crypto_metadata_decode};
 use crate::metadata::types::{
     BloomFilterLocation, BoundingBox, ByteRange, Bytes, GeospatialStatistics, Location,
     PageIndexLocations, SizeStatistics, SlabSpan, Statistics,
@@ -38,6 +42,12 @@ pub(in crate::metadata) struct Chunk<'a> {
     pub(in crate::metadata) footer: &'a FooterBuffer,
     pub(in crate::metadata) position: u32,
     pub(in crate::metadata) file_size: u64,
+    #[cfg(feature = "encryption")]
+    pub(in crate::metadata) encryption: Option<&'a FileEncryption>,
+    #[cfg(feature = "encryption")]
+    pub(in crate::metadata) row_group_ordinal: i16,
+    #[cfg(feature = "encryption")]
+    pub(in crate::metadata) column_ordinal: i16,
 }
 
 /// Caller-owned targets for decoding one `SizeStatistics` and its level histograms.
@@ -64,6 +74,8 @@ pub(in crate::metadata) struct ChunkTargets<'a> {
     pub(in crate::metadata) bloom_filter_location: Option<&'a mut Option<BloomFilterLocation>>,
     pub(in crate::metadata) size_statistics: Option<SizeStatisticsTarget<'a>>,
     pub(in crate::metadata) geospatial_statistics: Option<GeospatialStatisticsTarget<'a>>,
+    #[cfg(feature = "encryption")]
+    pub(in crate::metadata) decrypted_bounds: &'a mut Vec<u8>,
     pub(in crate::metadata) want_data_page_encodings: bool,
 }
 
@@ -74,6 +86,27 @@ impl ChunkTargets<'_> {
             || self.bloom_filter_location.is_some()
             || self.size_statistics.is_some()
             || self.geospatial_statistics.is_some()
+    }
+
+    fn reset(&mut self) {
+        if let Some(location) = self.location.as_deref_mut() {
+            *location = Location::EMPTY;
+        }
+        if let Some(statistics) = self.statistics.as_deref_mut() {
+            *statistics = Statistics::EMPTY;
+        }
+        if let Some(page_index_locations) = self.page_index_locations.as_deref_mut() {
+            *page_index_locations = PageIndexLocations::EMPTY;
+        }
+        if let Some(bloom_filter_location) = self.bloom_filter_location.as_deref_mut() {
+            *bloom_filter_location = None;
+        }
+        if let Some(size_statistics) = self.size_statistics.as_mut() {
+            *size_statistics.statistics = SizeStatistics::EMPTY;
+        }
+        if let Some(geospatial_statistics) = self.geospatial_statistics.as_mut() {
+            *geospatial_statistics.statistics = GeospatialStatistics::EMPTY;
+        }
     }
 }
 
@@ -99,24 +132,7 @@ fn column_chunk_decode_inner(
 ) -> Result<(), FooterError> {
     const STRUCTURE: Structure = Structure::ColumnChunk;
     debug_assert!(targets.location.is_some() || !targets.want_data_page_encodings);
-    if let Some(location) = targets.location.as_deref_mut() {
-        *location = Location::EMPTY;
-    }
-    if let Some(statistics) = targets.statistics.as_deref_mut() {
-        *statistics = Statistics::EMPTY;
-    }
-    if let Some(page_index_locations) = targets.page_index_locations.as_deref_mut() {
-        *page_index_locations = PageIndexLocations::EMPTY;
-    }
-    if let Some(bloom_filter_location) = targets.bloom_filter_location.as_deref_mut() {
-        *bloom_filter_location = None;
-    }
-    if let Some(size_statistics) = targets.size_statistics.as_mut() {
-        *size_statistics.statistics = SizeStatistics::EMPTY;
-    }
-    if let Some(geospatial_statistics) = targets.geospatial_statistics.as_mut() {
-        *geospatial_statistics.statistics = GeospatialStatistics::EMPTY;
-    }
+    targets.reset();
     let mut offset_index_offset = None;
     let mut offset_index_length = None;
     let mut column_index_offset = None;
@@ -124,6 +140,10 @@ fn column_chunk_decode_inner(
     let mut reader = chunk.footer.reader_at(chunk.position);
     let mut seen = Seen::new();
     let mut cursor = FieldCursor::default();
+    #[cfg(feature = "encryption")]
+    let mut crypto_info = None;
+    #[cfg(feature = "encryption")]
+    let mut encrypted_col_meta: Option<&[u8]> = None;
     while let Some(field) = cursor.next(&mut reader)? {
         match (field.id(), field.field_type()) {
             (1, FieldType::Binary) => {
@@ -156,12 +176,35 @@ fn column_chunk_decode_inner(
                 column_index_length = Some(read_positive_u32(&mut reader, STRUCTURE, 7)?);
             }
             // The crypto metadata of an encrypted column, or its encrypted metadata.
+            #[cfg(feature = "encryption")]
+            (8, FieldType::Struct) if chunk.encryption.is_some() => {
+                seen.mark(8, &reader, |off| duplicate_field(STRUCTURE, 8, off))?;
+                crypto_info = Some(column_crypto_metadata_decode(&mut reader)?);
+            }
+            #[cfg(feature = "encryption")]
+            (9, FieldType::Binary) if chunk.encryption.is_some() => {
+                seen.mark(9, &reader, |off| duplicate_field(STRUCTURE, 9, off))?;
+                encrypted_col_meta = Some(reader.read_binary()?);
+            }
             (8 | 9, _) => {
                 return Err(unsupported(Unsupported::Encryption, reader.offset()));
             }
             (_, field_type) => reader.skip_field(field_type)?,
         }
     }
+    #[cfg(feature = "encryption")]
+    if !seen.contains(3) {
+        if let (Some(file_enc), Some(key_info), Some(enc_bytes)) =
+            (chunk.encryption, crypto_info, encrypted_col_meta)
+        {
+            if targets.needs_column_metadata() {
+                decrypt_column_metadata(chunk, file_enc, &key_info, enc_bytes, &mut targets)?;
+            }
+        } else {
+            seen.require(&[3], |field| missing_field(STRUCTURE, field))?;
+        }
+    }
+    #[cfg(not(feature = "encryption"))]
     seen.require(&[3], |field| missing_field(STRUCTURE, field))?;
     if let Some(location) = targets.location {
         location_check(location, chunk)?;
@@ -699,6 +742,57 @@ fn statistics_decode(
     }
     statistics.flags = flags;
     Ok(())
+}
+
+/// Decrypts `ColumnChunk.encrypted_column_metadata` (field 9) and decodes the inner
+/// `ColumnMetaData` into `targets`, relocating any `min`/`max` bounds into `decrypted_bounds`.
+#[cfg(feature = "encryption")]
+fn decrypt_column_metadata(
+    chunk: Chunk<'_>,
+    file_enc: &FileEncryption,
+    key_info: &crate::metadata::crypto::ColumnCryptoKeyInfo,
+    enc_bytes: &[u8],
+    targets: &mut ChunkTargets<'_>,
+) -> Result<(), FooterError> {
+    let key = file_enc.resolve_column_key(key_info)?;
+    let mut aad = Vec::new();
+    file_enc.file_aad().write_column_module_aad(
+        ModuleType::ColumnMetaData,
+        chunk.row_group_ordinal,
+        chunk.column_ordinal,
+        &mut aad,
+    );
+    let mut decrypted = Vec::new();
+    decrypt_gcm_framed(&key, &aad, enc_bytes, &mut decrypted)?;
+    let mut dec_reader = CompactReader::new(&decrypted, 0);
+    column_metadata_decode(&mut dec_reader, targets)?;
+    if let Some(statistics) = targets.statistics.as_deref_mut() {
+        relocate_decrypted_bounds(statistics, &decrypted, targets.decrypted_bounds);
+    }
+    Ok(())
+}
+
+/// Copies any `min` / `max` byte slices decoded from a temporary decrypted
+/// `ColumnMetaData` buffer into `slab` and marks `statistics` with `BOUNDS_IN_FACTS`.
+#[cfg(feature = "encryption")]
+fn relocate_decrypted_bounds(statistics: &mut Statistics, decrypted: &[u8], slab: &mut Vec<u8>) {
+    if statistics.has(Statistics::HAS_MIN) {
+        let start = statistics.min.offset as usize;
+        let end = start + statistics.min.size as usize;
+        let slab_start = footer_u32(slab.len());
+        slab.extend_from_slice(&decrypted[start..end]);
+        statistics.min.offset = slab_start;
+    }
+    if statistics.has(Statistics::HAS_MAX) {
+        let start = statistics.max.offset as usize;
+        let end = start + statistics.max.size as usize;
+        let slab_start = footer_u32(slab.len());
+        slab.extend_from_slice(&decrypted[start..end]);
+        statistics.max.offset = slab_start;
+    }
+    if statistics.has(Statistics::HAS_MIN) || statistics.has(Statistics::HAS_MAX) {
+        statistics.flags |= Statistics::BOUNDS_IN_FACTS;
+    }
 }
 
 /// Reads a binary field and returns where its bytes are in the footer.
