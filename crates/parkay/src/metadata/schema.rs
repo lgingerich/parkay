@@ -27,14 +27,6 @@ pub(super) struct NodeData {
     pub(super) repetition_level: u8,
 }
 
-/// Leading footer bytes (up to the end of the schema) and format version recorded for
-/// fast schema-prefix recognition across files.
-#[derive(Debug, Clone)]
-pub(super) struct FooterPrefix {
-    bytes: Box<[u8]>,
-    version: i32,
-}
-
 /// The schema of a file.
 ///
 /// A schema is its own value, separate from a file's
@@ -52,9 +44,11 @@ pub struct Schema {
     /// Optional CRS strings for geospatial nodes, sorted by node index. `None` for
     /// schemas without custom CRS annotations (zero allocation in the common case).
     pub(super) crs_entries: Option<Box<Vec<(u32, Box<str>)>>>,
-    /// Leading footer bytes and version this schema was decoded from, or `None` when that
-    /// footer did not begin with its version and schema.
-    pub(super) footer_prefix: Option<Box<FooterPrefix>>,
+    /// Leading footer bytes (up to the end of the schema) this schema was decoded from.
+    /// Empty when that footer did not begin with its version and schema.
+    pub(super) footer_prefix_bytes: Box<[u8]>,
+    /// Format version stated in `footer_prefix_bytes` (only meaningful when non-empty).
+    pub(super) footer_prefix_version: i32,
     /// Deepest nesting level present in `nodes` (0 for root-only, 1 for top-level
     /// columns). Checked against [`Limits::schema_depth_max`](crate::Limits) when this
     /// schema is reused across files.
@@ -136,10 +130,7 @@ impl Schema {
     #[must_use]
     pub fn memory_size(&self) -> u64 {
         // Summed as `usize`, which cannot overflow for memory that exists, then widened.
-        let prefix_cap = self
-            .footer_prefix
-            .as_ref()
-            .map_or(0, |p| size_of::<FooterPrefix>() + p.bytes.len());
+        let prefix_cap = self.footer_prefix_bytes.len();
         let crs_bytes = self.crs_entries.as_ref().map_or(0, |entries| {
             size_of::<Vec<(u32, Box<str>)>>()
                 + entries.capacity() * size_of::<(u32, Box<str>)>()
@@ -156,21 +147,21 @@ impl Schema {
     /// Records the leading bytes of the footer this schema came from, so a later footer
     /// that begins with the same bytes is known to hold the same schema.
     pub(super) fn set_footer_prefix(&mut self, footer_prefix: &[u8], version: i32) {
-        debug_assert!(self.footer_prefix.is_none());
+        debug_assert!(self.footer_prefix_bytes.is_empty());
         if !footer_prefix.is_empty() {
-            self.footer_prefix = Some(Box::new(FooterPrefix {
-                bytes: footer_prefix.into(),
-                version,
-            }));
+            self.footer_prefix_bytes = footer_prefix.into();
+            self.footer_prefix_version = version;
         }
     }
 
     /// The leading footer bytes this schema is recognized by, and the format version
     /// they state. `None` when this schema cannot be recognized by its bytes.
     pub(super) fn footer_prefix(&self) -> Option<(&[u8], i32)> {
-        self.footer_prefix
-            .as_ref()
-            .map(|prefix| (&*prefix.bytes, prefix.version))
+        if self.footer_prefix_bytes.is_empty() {
+            None
+        } else {
+            Some((&self.footer_prefix_bytes, self.footer_prefix_version))
+        }
     }
 
     /// Deepest nesting level in this schema.
@@ -360,12 +351,8 @@ mod tests {
             ],
             leaves: vec![1],
             crs_entries: None,
-            footer_prefix: (!footer_prefix.is_empty()).then(|| {
-                Box::new(FooterPrefix {
-                    bytes: footer_prefix.into_boxed_slice(),
-                    version,
-                })
-            }),
+            footer_prefix_bytes: footer_prefix.into_boxed_slice(),
+            footer_prefix_version: version,
             depth_max: 1,
         }
     }
@@ -452,7 +439,8 @@ mod tests {
             ],
             leaves: vec![1, 3, 4],
             crs_entries: None,
-            footer_prefix: None,
+            footer_prefix_bytes: Box::new([]),
+            footer_prefix_version: 0,
             depth_max: 2,
         }
     }

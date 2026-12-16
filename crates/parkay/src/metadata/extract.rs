@@ -10,8 +10,8 @@ use std::ops::Range;
 
 use super::file::Metadata;
 use super::types::{
-    BloomFilterLocation, GeospatialStatistics, HistogramSpan, Location, PageIndexLocations,
-    SizeStatistics, Statistics,
+    BloomFilterLocation, GeospatialStatistics, Location, PageIndexLocations, SizeStatistics,
+    SlabSpan, Statistics,
 };
 use super::wire::column_chunk::{
     Chunk, ChunkTargets, GeospatialStatisticsTarget, SizeStatisticsTarget, column_chunk_decode,
@@ -171,7 +171,7 @@ impl SizeStatistics {
     #[must_use]
     pub fn repetition_level_histogram<'a>(&self, facts: &'a ChunkFacts) -> Option<&'a [u64]> {
         if self.has(Self::HAS_REPETITION_LEVEL_HISTOGRAM) {
-            histogram_slice(
+            slab_slice(
                 &facts.repetition_level_histograms,
                 self.repetition_level_histogram,
             )
@@ -186,7 +186,7 @@ impl SizeStatistics {
     #[must_use]
     pub fn definition_level_histogram<'a>(&self, facts: &'a ChunkFacts) -> Option<&'a [u64]> {
         if self.has(Self::HAS_DEFINITION_LEVEL_HISTOGRAM) {
-            histogram_slice(
+            slab_slice(
                 &facts.definition_level_histograms,
                 self.definition_level_histogram,
             )
@@ -196,7 +196,7 @@ impl SizeStatistics {
     }
 }
 
-fn histogram_slice<T>(slab: &[T], span: HistogramSpan) -> Option<&[T]> {
+fn slab_slice<T>(slab: &[T], span: SlabSpan) -> Option<&[T]> {
     let start = span.start as usize;
     let end = start.checked_add(span.count as usize)?;
     slab.get(start..end)
@@ -213,7 +213,7 @@ impl GeospatialStatistics {
     #[must_use]
     pub fn geospatial_types<'a>(&self, facts: &'a ChunkFacts) -> Option<&'a [i32]> {
         if self.geospatial_types.count > 0 {
-            histogram_slice(&facts.geospatial_types, self.geospatial_types)
+            slab_slice(&facts.geospatial_types, self.geospatial_types)
         } else {
             None
         }

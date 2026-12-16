@@ -364,10 +364,10 @@ impl SortingColumn {
     }
 }
 
-/// A run of histogram entries in a [`ChunkFacts`](super::ChunkFacts) slab, by starting
-/// index and count.
+/// A run of entries in a [`ChunkFacts`](super::ChunkFacts) slab, by starting index and
+/// count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct HistogramSpan {
+pub(super) struct SlabSpan {
     pub(super) start: u32,
     pub(super) count: u32,
 }
@@ -379,8 +379,8 @@ pub(super) struct HistogramSpan {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SizeStatistics {
     pub(super) unencoded_byte_array_data_bytes: u64,
-    pub(super) repetition_level_histogram: HistogramSpan,
-    pub(super) definition_level_histogram: HistogramSpan,
+    pub(super) repetition_level_histogram: SlabSpan,
+    pub(super) definition_level_histogram: SlabSpan,
     pub(super) flags: u8,
 }
 
@@ -390,8 +390,8 @@ pub struct SizeStatistics {
 impl SizeStatistics {
     pub(super) const EMPTY: Self = Self {
         unencoded_byte_array_data_bytes: 0,
-        repetition_level_histogram: HistogramSpan { start: 0, count: 0 },
-        definition_level_histogram: HistogramSpan { start: 0, count: 0 },
+        repetition_level_histogram: SlabSpan { start: 0, count: 0 },
+        definition_level_histogram: SlabSpan { start: 0, count: 0 },
         flags: 0,
     };
 
@@ -428,10 +428,8 @@ pub struct BoundingBox {
     pub(super) xmax: f64,
     pub(super) ymin: f64,
     pub(super) ymax: f64,
-    pub(super) zmin: Option<f64>,
-    pub(super) zmax: Option<f64>,
-    pub(super) mmin: Option<f64>,
-    pub(super) mmax: Option<f64>,
+    pub(super) z: Option<(f64, f64)>,
+    pub(super) m: Option<(f64, f64)>,
 }
 
 impl BoundingBox {
@@ -446,26 +444,22 @@ impl BoundingBox {
             xmax,
             ymin,
             ymax,
-            zmin: None,
-            zmax: None,
-            mmin: None,
-            mmax: None,
+            z: None,
+            m: None,
         }
     }
 
     /// Attaches Z-axis bounds to this bounding box.
     #[must_use]
     pub const fn with_z(mut self, zmin: f64, zmax: f64) -> Self {
-        self.zmin = Some(zmin);
-        self.zmax = Some(zmax);
+        self.z = Some((zmin, zmax));
         self
     }
 
     /// Attaches M-axis (measure) bounds to this bounding box.
     #[must_use]
     pub const fn with_m(mut self, mmin: f64, mmax: f64) -> Self {
-        self.mmin = Some(mmin);
-        self.mmax = Some(mmax);
+        self.m = Some((mmin, mmax));
         self
     }
 
@@ -496,25 +490,37 @@ impl BoundingBox {
     /// Minimum Z coordinate, if recorded.
     #[must_use]
     pub const fn zmin(&self) -> Option<f64> {
-        self.zmin
+        match self.z {
+            Some((zmin, _)) => Some(zmin),
+            None => None,
+        }
     }
 
     /// Maximum Z coordinate, if recorded.
     #[must_use]
     pub const fn zmax(&self) -> Option<f64> {
-        self.zmax
+        match self.z {
+            Some((_, zmax)) => Some(zmax),
+            None => None,
+        }
     }
 
     /// Minimum M (measure) coordinate, if recorded.
     #[must_use]
     pub const fn mmin(&self) -> Option<f64> {
-        self.mmin
+        match self.m {
+            Some((mmin, _)) => Some(mmin),
+            None => None,
+        }
     }
 
     /// Maximum M (measure) coordinate, if recorded.
     #[must_use]
     pub const fn mmax(&self) -> Option<f64> {
-        self.mmax
+        match self.m {
+            Some((_, mmax)) => Some(mmax),
+            None => None,
+        }
     }
 }
 
@@ -526,13 +532,13 @@ impl BoundingBox {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GeospatialStatistics {
     pub(super) bbox: Option<BoundingBox>,
-    pub(super) geospatial_types: HistogramSpan,
+    pub(super) geospatial_types: SlabSpan,
 }
 
 impl GeospatialStatistics {
     pub(super) const EMPTY: Self = Self {
         bbox: None,
-        geospatial_types: HistogramSpan { start: 0, count: 0 },
+        geospatial_types: SlabSpan { start: 0, count: 0 },
     };
 
     /// Bounding box of the geospatial instances in this chunk, if recorded.

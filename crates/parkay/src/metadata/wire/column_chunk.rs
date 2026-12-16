@@ -3,8 +3,8 @@
 
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 use crate::metadata::types::{
-    BloomFilterLocation, BoundingBox, ByteRange, Bytes, GeospatialStatistics, HistogramSpan,
-    Location, PageIndexLocations, SizeStatistics, Statistics,
+    BloomFilterLocation, BoundingBox, ByteRange, Bytes, GeospatialStatistics, Location,
+    PageIndexLocations, SizeStatistics, SlabSpan, Statistics,
 };
 use crate::metadata::utils::{
     FooterBuffer, duplicate_field, footer_u32, invalid_value, missing_field, read_enum,
@@ -519,13 +519,25 @@ fn size_statistics_decode(
                 target.statistics.flags |= SizeStatistics::HAS_UNENCODED_BYTE_ARRAY_DATA_BYTES;
             },
             2: FieldType::List => {
-                target.statistics.repetition_level_histogram =
-                    histogram_decode(reader, 2, target.repetition_level_histograms)?;
+                target.statistics.repetition_level_histogram = decode_slab_list(
+                    reader,
+                    ElementType::I64,
+                    STRUCTURE,
+                    2,
+                    target.repetition_level_histograms,
+                    |r| read_u64(r, STRUCTURE, 2),
+                )?;
                 target.statistics.flags |= SizeStatistics::HAS_REPETITION_LEVEL_HISTOGRAM;
             },
             3: FieldType::List => {
-                target.statistics.definition_level_histogram =
-                    histogram_decode(reader, 3, target.definition_level_histograms)?;
+                target.statistics.definition_level_histogram = decode_slab_list(
+                    reader,
+                    ElementType::I64,
+                    STRUCTURE,
+                    3,
+                    target.definition_level_histograms,
+                    |r| read_u64(r, STRUCTURE, 3),
+                )?;
                 target.statistics.flags |= SizeStatistics::HAS_DEFINITION_LEVEL_HISTOGRAM;
             },
         }
@@ -533,27 +545,29 @@ fn size_statistics_decode(
     Ok(())
 }
 
-/// Decodes one `SizeStatistics` level-histogram list (`list<i64>`) into `slab`.
-fn histogram_decode(
+/// Decodes a Thrift list of elements into `slab`, returning the recorded [`SlabSpan`].
+fn decode_slab_list<T>(
     reader: &mut CompactReader<'_>,
+    element_type: ElementType,
+    structure: Structure,
     field: u8,
-    slab: &mut Vec<u64>,
-) -> Result<HistogramSpan, FooterError> {
-    const STRUCTURE: Structure = Structure::SizeStatistics;
+    slab: &mut Vec<T>,
+    mut read_item: impl FnMut(&mut CompactReader<'_>) -> Result<T, FooterError>,
+) -> Result<SlabSpan, FooterError> {
     let list_offset = reader.offset();
-    let count = read_list_len(reader, ElementType::I64, STRUCTURE, field)?;
+    let count = read_list_len(reader, element_type, structure, field)?;
     let Ok(start) = u32::try_from(slab.len()) else {
-        return Err(invalid_value(STRUCTURE, field, list_offset));
+        return Err(invalid_value(structure, field, list_offset));
     };
     if start.checked_add(count).is_none() {
-        return Err(invalid_value(STRUCTURE, field, list_offset));
+        return Err(invalid_value(structure, field, list_offset));
     }
     slab.reserve(count as usize);
     // Bounded: `read_list_len` checked that `count` elements fit in the input that is left.
     for _ in 0..count {
-        slab.push(read_u64(reader, STRUCTURE, field)?);
+        slab.push(read_item(reader)?);
     }
-    Ok(HistogramSpan { start, count })
+    Ok(SlabSpan { start, count })
 }
 
 /// Decodes a `GeospatialStatistics` structure, appending any geometry type codes into
@@ -573,8 +587,14 @@ fn geospatial_statistics_decode(
                 target.statistics.bbox = Some(bounding_box_decode(reader)?);
             },
             2: FieldType::List => {
-                target.statistics.geospatial_types =
-                    geospatial_types_decode(reader, target.geospatial_types)?;
+                target.statistics.geospatial_types = decode_slab_list(
+                    reader,
+                    ElementType::I32,
+                    STRUCTURE,
+                    2,
+                    target.geospatial_types,
+                    |r| Ok(r.read_i32()?),
+                )?;
             },
         }
     );
@@ -614,33 +634,9 @@ fn bounding_box_decode(reader: &mut CompactReader<'_>) -> Result<BoundingBox, Fo
         xmax,
         ymin,
         ymax,
-        zmin,
-        zmax,
-        mmin,
-        mmax,
+        z: zmin.zip(zmax),
+        m: mmin.zip(mmax),
     })
-}
-
-/// Decodes a `GeospatialStatistics.geospatial_types` list (`list<i32>`) into `slab`.
-fn geospatial_types_decode(
-    reader: &mut CompactReader<'_>,
-    slab: &mut Vec<i32>,
-) -> Result<HistogramSpan, FooterError> {
-    const STRUCTURE: Structure = Structure::GeospatialStatistics;
-    let list_offset = reader.offset();
-    let count = read_list_len(reader, ElementType::I32, STRUCTURE, 2)?;
-    let Ok(start) = u32::try_from(slab.len()) else {
-        return Err(invalid_value(STRUCTURE, 2, list_offset));
-    };
-    if start.checked_add(count).is_none() {
-        return Err(invalid_value(STRUCTURE, 2, list_offset));
-    }
-    slab.reserve(count as usize);
-    // Bounded: `read_list_len` checked that `count` elements fit in the input that is left.
-    for _ in 0..count {
-        slab.push(reader.read_i32()?);
-    }
-    Ok(HistogramSpan { start, count })
 }
 
 /// Decodes a column chunk's `Statistics`.

@@ -436,7 +436,8 @@ impl Builder {
             nodes: self.nodes,
             leaves: self.leaves,
             crs_entries,
-            footer_prefix: None,
+            footer_prefix_bytes: Box::new([]),
+            footer_prefix_version: 0,
             depth_max: self.depth_reached,
         })
     }

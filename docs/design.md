@@ -29,7 +29,7 @@ Parkay is a ground-up, full-featured Rust Parquet reader and writer built to app
 - **One canonical path first.** Start with one decode path, one selection format (bitmask), one buffering model, and clean scalar Rust kernels. Add fusion, explicit SIMD, or alternative representations only when profiles prove they close a real gap to the hardware floor.
 - **Pragmatic dependencies.** Zero-dependency is not a goal. Hot-path crates (codecs, UTF-8, hashing, CRC) are selected by benchmarking on real Parquet data ([`docs/perf/dependencies.md`](perf/dependencies.md)); codecs sit behind one internal interface; engine integrations are feature-gated so core stays lightweight.
 
-**Format scope:** Pinned to `apache-parquet-format-2.14.0` (`format/parquet.thrift`). The reader tolerates real-world legacy files; the writer emits modern subsets gated by compatibility profiles. **Out of scope for v1:** Variant/shredded Variant and geospatial types (rejected with explicit errors).
+**Format scope:** Pinned to `apache-parquet-format-2.14.0` (`format/parquet.thrift`). The reader tolerates real-world legacy files; the writer emits modern subsets gated by compatibility profiles. **Out of scope for v1:** Variant/shredded Variant (rejected/unrecognized) and external column chunks (`ColumnChunk.file_path`, rejected with `FooterUnsupported::ExternalFile`).
 
 **Non-goals:** New file formats/encodings · a query engine (planner, joins, general expressions) · owning host threads/async/memory policy in core · internal API backwards compatibility.
 
@@ -115,8 +115,8 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | 7a | Output levels | Public output-level API (encoded blocks internal, dictionary-preserved, materialized) |
 | 7b | Local scanner | Local positioned-read scanner, staged as in [`scanner.md`](subsystems/scanner.md) |
 | **8** | **Remaining format features** | |
-| 8a | Encryption | Footer and column keys, through the page-framing hook |
-| 8b | Small leftovers | LZO, column chunks in another file |
+| 8a | Encryption | Footer and column keys, through the page-framing hook (behind an `encryption` feature) |
+| 8b | Small leftovers | LZO (external column chunks `ColumnChunk.file_path` are intentionally out of scope — see Decided Against) |
 | 8c | Variant & geospatial | Geospatial (`GEOMETRY` / `GEOGRAPHY`, CRS, `GeospatialStatistics` / `BoundingBox`, Arrow WKB reading) *(done)*; Variant (including shredding) |
 | **9** | **Fusion experiment** | Measure fused vs. composed block stages on the Step 2 slice |
 | **10** | **Integrations** | First DataFusion integration on top of the Arrow layer *(done: `crates/parkay-datafusion/`)* |
@@ -150,6 +150,7 @@ When starting a step, check the matching tier in [`docs/github-performance-ideas
 | Inline assembly | Prefer autovectorized Rust (or safe/portable SIMD crates if ever justified) |
 | GPU / device-memory targets · vectorized dict building | Out of scope (GPU) / cache-miss bound at high cardinality where dicts should be abandoned |
 | Planning around unratified format proposals | Target pinned spec and catch up later |
+| External column chunks (`ColumnChunk.file_path`) | Legacy Hive/Spark `_metadata` feature; modern Parquet files are self-contained and `arrow-rs`'s standard Arrow readers do not chase external paths either (rejected with `FooterUnsupported::ExternalFile`) |
 
 ### Deferred
 

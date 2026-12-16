@@ -4027,16 +4027,11 @@ fn geospatial_statistics_decode_and_validate() {
     assert!(!g0.is_empty());
     assert_eq!(
         g0.bbox(),
-        Some(BoundingBox {
-            xmin: -122.5,
-            xmax: -122.0,
-            ymin: 37.5,
-            ymax: 38.0,
-            zmin: Some(0.0),
-            zmax: Some(100.0),
-            mmin: Some(1.5),
-            mmax: Some(9.5),
-        })
+        Some(
+            BoundingBox::new(-122.5, -122.0, 37.5, 38.0)
+                .with_z(0.0, 100.0)
+                .with_m(1.5, 9.5)
+        )
     );
     assert_eq!(g0.geospatial_types(&facts), Some(&[1_i32, 1001][..]));
 
