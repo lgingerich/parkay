@@ -21,3 +21,4 @@ mod geospatial;
 mod nested;
 mod schema;
 mod support;
+mod variant;

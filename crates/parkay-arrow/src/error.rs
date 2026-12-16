@@ -32,6 +32,10 @@ pub enum ArrowError {
     #[error(transparent)]
     Index(#[from] parkay::errors::IndexError),
 
+    /// Failed while decoding, validating, or unshredding a Parquet Variant.
+    #[error(transparent)]
+    Variant(#[from] parkay::variant::VariantError),
+
     /// An Arrow schema or array error returned by `arrow-*`.
     #[error(transparent)]
     Arrow(#[from] arrow_schema::ArrowError),

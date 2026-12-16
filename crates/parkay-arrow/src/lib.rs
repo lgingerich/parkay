@@ -23,6 +23,7 @@ mod filter;
 mod reader;
 mod schema;
 pub(crate) mod unchecked;
+mod variant;
 
 #[cfg(feature = "async")]
 pub use async_reader::{
@@ -41,6 +42,7 @@ pub use reader::{
     ParquetRecordBatchReaderBuilder, RowGroupMorsel, plan_row_group_morsels,
 };
 pub use schema::{ArrowSchemaOptions, ArrowSchemaPlan, DictionaryPolicy, Projection};
+pub use variant::unshred_variant_array;
 
 // Keep public types Send + Sync so callers can move readers/errors freely across threads.
 const _: () = {

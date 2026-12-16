@@ -115,7 +115,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | **8** | **Remaining format features** | |
 | 8a | Encryption *(done)* | Parquet Modular Encryption (`AES_GCM_V1` + `AES_GCM_CTR_V1`, 128/192/256-bit keys, `PARE` encrypted & `PAR1` signed footers, per-column keys & `KeyRetriever`, AAD prefixes, encrypted pages/page indexes/Bloom filters) behind the optional `encryption` feature across `parkay`, `parkay-arrow`, and `parkay-datafusion` |
 | 8b | Small leftovers | LZO (external column chunks `ColumnChunk.file_path` are intentionally out of scope — see Decided Against) |
-| 8c | Variant & geospatial | Geospatial (`GEOMETRY` / `GEOGRAPHY`, CRS, `GeospatialStatistics` / `BoundingBox`, Arrow WKB reading) *(done)*; Variant (including shredding) |
+| 8c | Variant & geospatial *(done)* | Geospatial (`GEOMETRY` / `GEOGRAPHY`, CRS, `GeospatialStatistics` / `BoundingBox`, Arrow WKB reading) and Parquet `VARIANT` v1 + shredding (`LogicalType::Variant`, Layer 1 `variant/` decoder/validator/encoder, `parkay-arrow::unshred_variant_array` verified against the full official `shredded_variant` & `bad_data/variants` suites) |
 | **9** | **Fusion experiment** | Measure fused vs. composed block stages on the Step 2 slice |
 | **10** | **Integrations** | First DataFusion integration on top of the Arrow layer *(done: `crates/parkay-datafusion/`)* |
 | **11** | **Writer** | |

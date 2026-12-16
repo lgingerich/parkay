@@ -534,7 +534,7 @@ fn decode_object<'a>(
     }
     for i in 0..len as usize {
         let off = read_uint(bytes, offsets_start + i * w, field_offset_size)? as usize;
-        if off > total_values_len {
+        if off >= total_values_len {
             return Err(VariantError::InvalidOffsets);
         }
     }
@@ -612,7 +612,7 @@ fn validate_offset_table(
     }
     for i in 1..offset_count {
         let cur = read_uint(bytes, offsets_start + i * w, width)? as usize;
-        if cur < prev || cur > values_len {
+        if cur <= prev || cur > values_len {
             return Err(VariantError::InvalidOffsets);
         }
         prev = cur;
@@ -632,6 +632,16 @@ fn validate_depth(
     }
     match decode_value(metadata, value_bytes)? {
         VariantValue::Object(obj) => {
+            let mut seen_offsets = Vec::with_capacity(obj.len() as usize);
+            let w = obj.field_offset_size as usize;
+            for i in 0..obj.len() as usize {
+                let off = read_uint(obj.bytes, obj.offsets_start + i * w, obj.field_offset_size)?;
+                seen_offsets.push(off);
+            }
+            seen_offsets.sort_unstable();
+            if seen_offsets.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(VariantError::InvalidOffsets);
+            }
             for entry in obj.iter() {
                 let (_name, val) = entry?;
                 validate_depth(metadata, val.value_bytes, depth + 1)?;
