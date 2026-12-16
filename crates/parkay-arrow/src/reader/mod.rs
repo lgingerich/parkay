@@ -110,10 +110,13 @@ impl ChunkReader for Arc<[u8]> {
     }
 }
 
-/// Wrapper around [`File`] with cached file length for lock-free positioned reads.
+/// Wrapper around [`File`] with cached file length for thread-safe positioned reads.
 #[derive(Debug)]
 pub struct FileChunkReader {
+    #[cfg(any(unix, windows))]
     file: File,
+    #[cfg(not(any(unix, windows)))]
+    file: std::sync::Mutex<File>,
     len: u64,
 }
 
@@ -125,6 +128,8 @@ impl FileChunkReader {
     /// Returns [`ArrowError::Io`] if `file.metadata()` fails.
     pub fn try_new(file: File) -> Result<Self, ArrowError> {
         let len = file.metadata()?.len();
+        #[cfg(not(any(unix, windows)))]
+        let file = std::sync::Mutex::new(file);
         Ok(Self { file, len })
     }
 
@@ -177,12 +182,44 @@ fn read_exact_at_platform(file: &File, buf: &mut [u8], offset: u64) -> io::Resul
     file.read_exact_at(buf, offset)
 }
 
-#[cfg(not(unix))]
-fn read_exact_at_platform(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+#[cfg(windows)]
+fn read_exact_at_platform(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset = offset.checked_add(n as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "file read offset overflow")
+                })?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at_platform(
+    file: &std::sync::Mutex<File>,
+    buf: &mut [u8],
+    offset: u64,
+) -> io::Result<()> {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut handle = file.try_clone()?;
-    handle.seek(SeekFrom::Start(offset))?;
-    handle.read_exact(buf)
+    // Serialize seek + read on platforms without positioned-read syscalls so
+    // concurrent `get_bytes(&self, ...)` calls cannot race on the shared file cursor.
+    let mut guard = file
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.seek(SeekFrom::Start(offset))?;
+    guard.read_exact(buf)
 }
 
 /// Builder configuring a synchronous [`ParquetRecordBatchReader`].

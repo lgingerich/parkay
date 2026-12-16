@@ -2278,3 +2278,367 @@ fn row_filter_encoded_pushdown_disabled_matches_enabled() {
     }
     assert_eq!(ids_off, vec![0, 1]);
 }
+
+#[test]
+fn optional_struct_required_non_driver_leaf_filter_respects_parent_nulls() {
+    use arrow_array::StructArray;
+    use arrow_buffer::NullBuffer;
+    use arrow_schema::Fields;
+
+    let struct_fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+        Field::new("c", DataType::Utf8, false),
+    ]);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        DataType::Struct(struct_fields.clone()),
+        true,
+    )]));
+
+    // Row 0: s = NULL (child placeholders are 0 / ""), Row 1: s = { a: 1, b: 42, c: "hello" }.
+    let s_array = StructArray::try_new(
+        struct_fields,
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1])),
+            Arc::new(Int32Array::from(vec![0, 42])),
+            Arc::new(StringArray::from(vec!["", "hello"])),
+        ],
+        Some(NullBuffer::from(vec![false, true])),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(s_array)]).unwrap();
+
+    for (stats, dict_enabled) in [
+        (EnabledStatistics::None, false),
+        (EnabledStatistics::None, true),
+        (EnabledStatistics::Page, false),
+        (EnabledStatistics::Page, true),
+    ] {
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(stats)
+            .set_dictionary_enabled(dict_enabled)
+            .build();
+        let file_bytes = write_batches(std::slice::from_ref(&batch), props);
+
+        let run = |filter: RowFilter| -> RecordBatch {
+            let batches: Vec<RecordBatch> =
+                ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+                    .unwrap()
+                    .with_projection(&Projection::All)
+                    .unwrap()
+                    .with_filter(&filter)
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+            concat_batches(&schema, &batches)
+        };
+
+        // `s.b IS NULL` matches Row 0 (parent `s` is NULL); `IS NOT NULL` matches Row 1 only.
+        let is_null_b = run(RowFilter::single(ColumnFilter::is_null("s.b")));
+        assert_eq!(
+            is_null_b.num_rows(),
+            1,
+            "stats={stats:?} dict={dict_enabled}"
+        );
+        assert!(is_null_b.column(0).is_null(0));
+
+        let is_not_null_b = run(RowFilter::single(ColumnFilter::is_not_null("s.b")));
+        assert_eq!(
+            is_not_null_b.num_rows(),
+            1,
+            "stats={stats:?} dict={dict_enabled}"
+        );
+        assert!(is_not_null_b.column(0).is_valid(0));
+        let struct_col = is_not_null_b
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let b_col = struct_col
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(b_col.value(0), 42);
+
+        // Predicates matching Row 0's stripped placeholder (`0`) or `!= 42` must return 0 rows.
+        for pred in [
+            ColumnFilter::eq("s.b", 0_i32),
+            ColumnFilter::lt("s.b", 10_i32),
+            ColumnFilter::not_eq("s.b", 42_i32),
+            ColumnFilter::eq("s.c", ""),
+        ] {
+            assert_eq!(
+                run(RowFilter::single(pred)).num_rows(),
+                0,
+                "null struct row matched for stats={stats:?} dict={dict_enabled}"
+            );
+        }
+
+        // Same checks on non-driver `REQUIRED Utf8` (including dictionary-encoded) leaf `s.c`.
+        let is_null_c = run(RowFilter::single(ColumnFilter::is_null("s.c")));
+        assert_eq!(is_null_c.num_rows(), 1);
+        assert!(is_null_c.column(0).is_null(0));
+
+        let is_not_null_c = run(RowFilter::single(ColumnFilter::is_not_null("s.c")));
+        assert_eq!(is_not_null_c.num_rows(), 1);
+        assert!(is_not_null_c.column(0).is_valid(0));
+
+        assert_eq!(
+            run(RowFilter::single(ColumnFilter::eq("s.c", "hello"))).num_rows(),
+            1
+        );
+    }
+}
+
+fn build_large_sparse_offset_index_file() -> (Arc<Schema>, Bytes) {
+    const TOTAL_ROWS: usize = 1_100_000;
+    const TARGET_ROW: usize = 1_095_000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]));
+    let mut a_vals = vec![0_i32; TOTAL_ROWS];
+    a_vals[TARGET_ROW] = 1;
+    let b_vals: Vec<i32> = (0..i32::try_from(TOTAL_ROWS).unwrap()).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(a_vals)),
+            Arc::new(Int32Array::from(b_vals)),
+        ],
+    )
+    .unwrap();
+
+    // Small data pages (10,000 rows each -> 110 pages) so `MAX_SKIP_STEP` (1,048,576)
+    // lands strictly inside an unfetched page [1_040_000..1_050_000).
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(TOTAL_ROWS))
+        .set_data_page_row_count_limit(10_000)
+        .set_write_batch_size(10_000)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_dictionary_enabled(false)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+    (schema, file_bytes)
+}
+
+#[test]
+fn skip_leaf_gap_exceeding_max_skip_step_with_sparse_offset_index_sync() {
+    let (schema, file_bytes) = build_large_sparse_offset_index_file();
+    let filter = RowFilter::single(ColumnFilter::eq("a", 1_i32));
+
+    let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_projection(&Projection::All)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let combined = concat_batches(&schema, &batches);
+    assert_eq!(combined.num_rows(), 1);
+    let a = combined
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let b = combined
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(a.value(0), 1);
+    assert_eq!(b.value(0), 1_095_000);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn skip_leaf_gap_exceeding_max_skip_step_with_sparse_offset_index_async() {
+    use std::future::poll_fn;
+    use std::pin::Pin;
+
+    use futures_core::Stream as _;
+    use parkay_arrow::ParquetRecordBatchStreamBuilder;
+
+    let (schema, file_bytes) = build_large_sparse_offset_index_file();
+    let filter = RowFilter::single(ColumnFilter::eq("a", 1_i32));
+
+    let mut stream = ParquetRecordBatchStreamBuilder::try_new(file_bytes)
+        .await
+        .unwrap()
+        .with_projection(&Projection::All)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut batches = Vec::new();
+    while let Some(item) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
+        batches.push(item.unwrap());
+    }
+    let combined = concat_batches(&schema, &batches);
+    assert_eq!(combined.num_rows(), 1);
+    let a = combined
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let b = combined
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(a.value(0), 1);
+    assert_eq!(b.value(0), 1_095_000);
+}
+
+/// Encodes a minimal valid `PAR1` Parquet file (~90 bytes) declaring one `INT32` column
+/// `"a"` and one row group whose `num_rows` is `declared_rg_rows`, with no statistics.
+fn craft_minimal_parquet_with_rg_rows(declared_rg_rows: i64) -> Bytes {
+    fn write_varint(buf: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            buf.push((v as u8 & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        buf.push(v as u8);
+    }
+    fn write_i32(buf: &mut Vec<u8>, last: &mut i16, id: i16, v: i32) {
+        write_hdr(buf, last, id, 0x05);
+        write_varint(buf, u64::from(((v << 1) ^ (v >> 31)).cast_unsigned()));
+    }
+    fn write_i64(buf: &mut Vec<u8>, last: &mut i16, id: i16, v: i64) {
+        write_hdr(buf, last, id, 0x06);
+        write_varint(buf, ((v << 1) ^ (v >> 63)).cast_unsigned());
+    }
+    fn write_hdr(buf: &mut Vec<u8>, last_id: &mut i16, id: i16, ty: u8) {
+        let delta = u8::try_from(id - *last_id).unwrap();
+        assert!((1..=15).contains(&delta));
+        buf.push((delta << 4) | ty);
+        *last_id = id;
+    }
+    fn write_bin(buf: &mut Vec<u8>, bytes: &[u8]) {
+        write_varint(buf, bytes.len() as u64);
+        buf.extend_from_slice(bytes);
+    }
+
+    let mut footer = Vec::new();
+    let mut fm_last = 0_i16;
+    write_i32(&mut footer, &mut fm_last, 1, 2); // version = 2
+    write_hdr(&mut footer, &mut fm_last, 2, 0x09); // schema: list<SchemaElement>
+    footer.push((2 << 4) | 0x0C);
+    {
+        let mut last = 0;
+        write_hdr(&mut footer, &mut last, 4, 0x08);
+        write_bin(&mut footer, b"schema");
+        write_i32(&mut footer, &mut last, 5, 1);
+        footer.push(0);
+    }
+    {
+        let mut last = 0;
+        write_i32(&mut footer, &mut last, 1, 1); // INT32
+        write_i32(&mut footer, &mut last, 3, 0); // REQUIRED
+        write_hdr(&mut footer, &mut last, 4, 0x08);
+        write_bin(&mut footer, b"a");
+        footer.push(0);
+    }
+    write_i64(&mut footer, &mut fm_last, 3, declared_rg_rows);
+    write_hdr(&mut footer, &mut fm_last, 4, 0x09); // row_groups: list<RowGroup>
+    footer.push((1 << 4) | 0x0C);
+    {
+        let mut rg_last = 0;
+        write_hdr(&mut footer, &mut rg_last, 1, 0x09); // columns: list<ColumnChunk>
+        footer.push((1 << 4) | 0x0C);
+        {
+            let mut chunk_last = 0;
+            write_i64(&mut footer, &mut chunk_last, 2, 0); // file_offset
+            write_hdr(&mut footer, &mut chunk_last, 3, 0x0C); // meta_data
+            {
+                let mut meta_last = 0;
+                write_i32(&mut footer, &mut meta_last, 1, 1); // type = INT32
+                write_hdr(&mut footer, &mut meta_last, 2, 0x09); // encodings = [PLAIN]
+                footer.push((1 << 4) | 0x05);
+                write_varint(&mut footer, 0);
+                write_hdr(&mut footer, &mut meta_last, 3, 0x09); // path_in_schema = ["a"]
+                footer.push((1 << 4) | 0x08);
+                write_bin(&mut footer, b"a");
+                write_i32(&mut footer, &mut meta_last, 4, 0); // codec = UNCOMPRESSED
+                write_i64(&mut footer, &mut meta_last, 5, declared_rg_rows); // num_values
+                write_i64(&mut footer, &mut meta_last, 6, 4); // total_uncompressed_size
+                write_i64(&mut footer, &mut meta_last, 7, 4); // total_compressed_size
+                write_i64(&mut footer, &mut meta_last, 9, 4); // data_page_offset
+                footer.push(0);
+            }
+            footer.push(0);
+        }
+        write_i64(&mut footer, &mut rg_last, 2, 4); // total_byte_size
+        write_i64(&mut footer, &mut rg_last, 3, declared_rg_rows); // num_rows
+        footer.push(0);
+    }
+    footer.push(0);
+
+    let mut file = Vec::with_capacity(16 + footer.len());
+    file.extend_from_slice(b"PAR1");
+    file.extend_from_slice(&[0_u8; 4]);
+    file.extend_from_slice(&footer);
+    file.extend_from_slice(&u32::try_from(footer.len()).unwrap().to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+    Bytes::from(file)
+}
+
+#[test]
+fn filter_rejects_huge_declared_row_group_without_bitmask_amplification() {
+    let file_bytes = craft_minimal_parquet_with_rg_rows(i64::from(u32::MAX));
+    assert!(
+        file_bytes.len() < 200,
+        "crafted file should be tiny, got {} bytes",
+        file_bytes.len()
+    );
+
+    let filter = RowFilter::single(ColumnFilter::eq("a", 1_i32));
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new(file_bytes)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .build()
+        .unwrap();
+    let is_invalid_row_selection = |err: &arrow_schema::ArrowError| -> bool {
+        match err {
+            arrow_schema::ArrowError::ExternalError(inner) => matches!(
+                inner.downcast_ref::<ArrowError>(),
+                Some(ArrowError::InvalidRowSelection { .. })
+            ),
+            _ => false,
+        }
+    };
+
+    let err = reader.next().unwrap().unwrap_err();
+    assert!(
+        is_invalid_row_selection(&err),
+        "expected InvalidRowSelection rejecting oversized filter bitmask, got {err:?}"
+    );
+
+    // Tighter `Limits::page_size_max` also bounds filter bitmask allocation.
+    let smaller_crafted = craft_minimal_parquet_with_rg_rows(2_000_000);
+    let tight_limits = parkay::Limits::new().with_page_size_max(64 * 1024);
+    let mut tight_reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        smaller_crafted,
+        tight_limits,
+        parkay_arrow::ArrowSchemaOptions::new(),
+    )
+    .unwrap()
+    .with_filter(&filter)
+    .unwrap()
+    .build()
+    .unwrap();
+    let tight_err = tight_reader.next().unwrap().unwrap_err();
+    assert!(
+        is_invalid_row_selection(&tight_err),
+        "expected InvalidRowSelection under tight page_size_max, got {tight_err:?}"
+    );
+}

@@ -20,6 +20,9 @@ use crate::ArrowError;
 use crate::async_reader::AsyncFileReader;
 use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan};
 
+/// Minimum valid Parquet file size: 4-byte footer length plus 4-byte magic.
+const TRAILER_SIZE: u64 = 8;
+
 /// Shared, cheaply cloneable handle to an opened Parquet file's footer, schema, and Arrow
 /// read plan.
 ///
@@ -152,6 +155,11 @@ impl ParquetFile {
         #[cfg(feature = "encryption")] decryption: Option<&FileDecryptionProperties>,
     ) -> Result<Self, ArrowError> {
         let file_size = reader.len();
+        if file_size < TRAILER_SIZE {
+            return Err(ArrowError::Open(parkay::errors::OpenError::FileTooSmall {
+                file_size,
+            }));
+        }
         let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
         let tail = reader.get_bytes(tail_start..file_size)?;
         match step_open_tail(
@@ -188,6 +196,11 @@ impl ParquetFile {
         #[cfg(feature = "encryption")] decryption: Option<&FileDecryptionProperties>,
     ) -> Result<Self, ArrowError> {
         let file_size = reader.len();
+        if file_size < TRAILER_SIZE {
+            return Err(ArrowError::Open(parkay::errors::OpenError::FileTooSmall {
+                file_size,
+            }));
+        }
         let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
         let tail = reader.get_bytes(tail_start..file_size).await?;
         match step_open_tail(
@@ -358,4 +371,79 @@ fn incomplete_footer_error() -> ArrowError {
         "footer remained incomplete after fetching requested tail",
     )
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+
+    use bytes::Bytes;
+    use parkay::Limits;
+    use parkay::errors::OpenError;
+
+    use super::ParquetFile;
+    use crate::reader::ChunkReader;
+    use crate::{ArrowError, ArrowSchemaOptions};
+
+    /// Reader that panics if `get_bytes` is ever invoked, asserting short files fail
+    /// before issuing a `0..0` (or `< 8`-byte) read.
+    struct PanicOnReadReader {
+        len: u64,
+    }
+
+    impl ChunkReader for PanicOnReadReader {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError> {
+            panic!("unexpected get_bytes({range:?}) on {}-byte file", self.len);
+        }
+    }
+
+    #[cfg(feature = "async")]
+    impl crate::async_reader::AsyncFileReader for PanicOnReadReader {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn get_bytes(
+            &mut self,
+            range: Range<u64>,
+        ) -> crate::async_reader::BoxFuture<'_, Result<Bytes, ArrowError>> {
+            panic!(
+                "unexpected async get_bytes({range:?}) on {}-byte file",
+                self.len
+            );
+        }
+    }
+
+    #[test]
+    fn open_sync_rejects_short_files_without_issuing_read() {
+        for len in [0_u64, 1, 7] {
+            let reader = PanicOnReadReader { len };
+            let err =
+                ParquetFile::open(&reader, Limits::new(), ArrowSchemaOptions::new()).unwrap_err();
+            assert!(
+                matches!(err, ArrowError::Open(OpenError::FileTooSmall { file_size }) if file_size == len),
+                "expected FileTooSmall({len}), got {err:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn open_async_rejects_short_files_without_issuing_read() {
+        for len in [0_u64, 1, 7] {
+            let mut reader = PanicOnReadReader { len };
+            let err =
+                ParquetFile::open_async(&mut reader, Limits::new(), ArrowSchemaOptions::new())
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(err, ArrowError::Open(OpenError::FileTooSmall { file_size }) if file_size == len),
+                "expected FileTooSmall({len}), got {err:?}"
+            );
+        }
+    }
 }

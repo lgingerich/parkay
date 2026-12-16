@@ -8,7 +8,9 @@
 
 mod coalesce;
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -680,9 +682,58 @@ async fn fetch_coalesced<R: AsyncFileReader>(
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
-    let coalesced = coalesce_ranges(ranges, config);
-    let fetched = reader.get_byte_ranges(coalesced.fetch_ranges()).await?;
-    coalesced.scatter(&fetched)
+    if ranges.iter().all(|range| range.start < range.end) {
+        let coalesced = coalesce_ranges(ranges, config);
+        let fetch_ranges = coalesced.fetch_ranges();
+        debug_assert!(
+            fetch_ranges.iter().all(|range| range.start < range.end),
+            "coalesced fetch ranges must be non-empty"
+        );
+        let fetched = reader.get_byte_ranges(fetch_ranges).await?;
+        return coalesced.scatter(&fetched);
+    }
+
+    // Defensively filter out zero-length (`start == end`) ranges before coalescing or
+    // calling `AsyncFileReader::get_byte_ranges`, returning empty `Bytes` for them so
+    // HTTP/object-store backends never receive invalid empty range requests and zero-length
+    // ranges cannot pull unrelated neighbors into a coalesced read.
+    let mut non_empty_indices = Vec::with_capacity(ranges.len());
+    let mut non_empty_ranges = Vec::with_capacity(ranges.len());
+    for (idx, range) in ranges.iter().enumerate() {
+        match range.start.cmp(&range.end) {
+            Ordering::Less => {
+                non_empty_indices.push(idx);
+                non_empty_ranges.push(range.clone());
+            }
+            Ordering::Equal => {
+                // Zero-length range: left as `Bytes::new()` in `out` with no I/O.
+            }
+            Ordering::Greater => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("byte range {}..{} is inverted", range.start, range.end),
+                )
+                .into());
+            }
+        }
+    }
+
+    let mut out = vec![Bytes::new(); ranges.len()];
+    if non_empty_ranges.is_empty() {
+        return Ok(out);
+    }
+    let coalesced = coalesce_ranges(&non_empty_ranges, config);
+    let fetch_ranges = coalesced.fetch_ranges();
+    debug_assert!(
+        fetch_ranges.iter().all(|range| range.start < range.end),
+        "coalesced fetch ranges must be non-empty"
+    );
+    let fetched = reader.get_byte_ranges(fetch_ranges).await?;
+    let scattered = coalesced.scatter(&fetched)?;
+    for (orig_idx, bytes) in non_empty_indices.into_iter().zip(scattered) {
+        out[orig_idx] = bytes;
+    }
+    Ok(out)
 }
 
 async fn fetch_next_row_group<R: AsyncFileReader>(
@@ -693,6 +744,14 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
             return Ok((fetcher, None));
         };
         let rg_idx = morsel.row_group;
+        if fetcher.scan.metadata.row_group_row_count(rg_idx) == Some(0) {
+            // Empty row groups have zero rows to emit and may carry zero-length column
+            // chunks; skip them before running filters or issuing any I/O.
+            continue 'rg;
+        }
+        if morsel.sub_range.as_ref().is_some_and(Range::is_empty) {
+            continue 'rg;
+        }
 
         let Some(RowGroupFilterPlan {
             selection,
@@ -895,4 +954,110 @@ async fn fetch_ranges_async<R: AsyncFileReader>(
     }
 
     Ok(FetchedRowGroup::new(chunks))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use super::*;
+
+    struct StrictMockReader {
+        data: Bytes,
+        calls: Vec<Vec<Range<u64>>>,
+    }
+
+    impl StrictMockReader {
+        fn new(len: usize) -> Self {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            Self {
+                data: Bytes::from(data),
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl AsyncFileReader for StrictMockReader {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>> {
+            assert!(
+                range.start < range.end,
+                "get_bytes called with empty or inverted range: {range:?}"
+            );
+            ready_get_bytes(&self.data, range)
+        }
+
+        fn get_byte_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+            assert!(
+                !ranges.is_empty(),
+                "get_byte_ranges called with empty range list"
+            );
+            for range in &ranges {
+                assert!(
+                    range.start < range.end,
+                    "get_byte_ranges called with empty or inverted range: {range:?}"
+                );
+            }
+            self.calls.push(ranges.clone());
+            ready_get_byte_ranges(&self.data, ranges)
+        }
+    }
+
+    fn poll_now<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("in-memory future unexpectedly returned Poll::Pending"),
+        }
+    }
+
+    #[test]
+    fn fetch_coalesced_skips_zero_length_ranges_without_io() -> Result<(), ArrowError> {
+        let mut reader = StrictMockReader::new(256);
+
+        let all_empty = poll_now(fetch_coalesced(
+            &mut reader,
+            &[0..0, 64..64],
+            CoalesceConfig::default(),
+        ))?;
+        assert_eq!(all_empty, vec![Bytes::new(), Bytes::new()]);
+        assert!(
+            reader.calls.is_empty(),
+            "zero-length ranges must not invoke get_byte_ranges"
+        );
+
+        // Mixed zero-length and non-empty ranges: `0..0` must not be coalesced with `100..120`.
+        let mixed = poll_now(fetch_coalesced(
+            &mut reader,
+            &[0..0, 100..120, 120..120, 140..150],
+            CoalesceConfig::new().with_max_gap_bytes(16),
+        ))?;
+        assert_eq!(mixed.len(), 4);
+        assert!(mixed[0].is_empty());
+        assert_eq!(mixed[1].as_ref(), &reader.data[100..120]);
+        assert!(mixed[2].is_empty());
+        assert_eq!(mixed[3].as_ref(), &reader.data[140..150]);
+        assert_eq!(reader.calls, vec![vec![100..120, 140..150]]);
+
+        // Inverted range returns an error without invoking `get_byte_ranges`.
+        let prev_calls = reader.calls.len();
+        let inverted = poll_now(fetch_coalesced(
+            &mut reader,
+            &[Range { start: 20, end: 10 }],
+            CoalesceConfig::default(),
+        ));
+        assert!(
+            matches!(inverted, Err(ArrowError::Io(_))),
+            "expected IO error for inverted range, got {inverted:?}"
+        );
+        assert_eq!(reader.calls.len(), prev_calls);
+        Ok(())
+    }
 }

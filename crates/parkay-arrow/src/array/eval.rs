@@ -27,7 +27,14 @@ use crate::schema::{LeafConversion, LeafPlan};
 /// Arrow [`Array`] (avoiding double decompression in Stage 4), rather than running
 /// `ColumnReader::filter` over the whole row group beforehand.
 pub(crate) fn supports_arrow_eval(leaf: &LeafPlan, node: Node<'_>) -> bool {
-    if !leaf.ancestors.is_empty() || node.repetition_level_max() > 0 {
+    // Non-nullable leaves inside optional ancestor structs have their Parquet validity
+    // bitmap stripped when decoded into Arrow child arrays (`LeafBuffers::take_nulls`),
+    // leaving placeholder values on null-struct rows. Route them through Stage 4a
+    // (`ColumnReader::filter`), which evaluates against Parquet definition levels.
+    if !leaf.ancestors.is_empty()
+        || node.repetition_level_max() > 0
+        || (!leaf.nullable && node.definition_level_max() > 0)
+    {
         return false;
     }
     let Some(phys) = node.physical_type() else {

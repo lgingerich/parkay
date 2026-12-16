@@ -726,6 +726,57 @@ fn compact_window_array(
     Ok(arrow_select::filter::filter(array, &rel)?)
 }
 
+/// Computes the next skip step when jumping across `gap` unselected rows with an
+/// `OffsetIndex` attached.
+///
+/// Keeps steps bounded by `max_step` (so `zero_mask` stays small) while ensuring the
+/// intermediate stop never lands strictly inside an unfetched data page. If a single
+/// completely-skipped page exceeds `max_step`, advances across that whole page in one
+/// step so `ColumnReader::advance_to_page_or_skip` jumps over it without opening its
+/// header.
+fn next_indexed_skip_step(
+    locations: &[parkay::pruning::PageLocation],
+    rg_rows: u64,
+    current_row: u64,
+    gap: u64,
+    max_step: u64,
+) -> u32 {
+    if gap <= max_step {
+        return gap as u32;
+    }
+    let target_end = current_row.saturating_add(gap);
+    let desired_end = current_row.saturating_add(max_step);
+    let idx = locations.partition_point(|loc| loc.first_row_index() <= desired_end);
+    if idx == 0 {
+        return max_step as u32;
+    }
+    let page_idx = idx - 1;
+    let page_start = locations[page_idx].first_row_index();
+    let page_end = locations
+        .get(page_idx + 1)
+        .map_or(rg_rows, parkay::pruning::PageLocation::first_row_index);
+
+    if page_start < desired_end && desired_end < page_end {
+        if page_start > current_row {
+            // Stop cleanly on `page_idx`'s boundary so `advance_to_page_or_skip` never
+            // tries to open an unfetched page mid-way.
+            return (page_start - current_row) as u32;
+        }
+        if page_start == current_row
+            && page_end <= target_end
+            && let Ok(full_page) = u32::try_from(page_end - current_row)
+        {
+            // A single entirely-skipped page is larger than `max_step`: jump the whole
+            // page in one call so its bytes never need to be fetched.
+            return full_page;
+        }
+        // Either `current_row` is already mid-page (so the page is already open) or
+        // `target_end < page_end` (so this page contains the selected target row and was
+        // fetched); stepping by `max_step` inside it is safe.
+    }
+    max_step as u32
+}
+
 fn skip_leaf_gap(
     rt: &mut LeafRuntime,
     leaf_plan: &LeafPlan,
@@ -735,16 +786,22 @@ fn skip_leaf_gap(
     offset_index: Option<(&parkay::pruning::OffsetIndex, u64)>,
     mut gap: u64,
 ) -> Result<(), ArrowError> {
-    if offset_index.is_some() {
+    if let Some((oi, rg_rows)) = offset_index {
         // When an `OffsetIndex` is attached, skip via `read_selected_indexed` with an
         // all-zero mask so pruned pages that were never fetched are jumped over without
-        // reading their headers.
+        // reading their headers. Align intermediate steps to page boundaries so a large
+        // gap never pauses inside an unfetched page.
         const MAX_SKIP_STEP: u64 = 1 << 20;
-        let zero_len = (gap.min(MAX_SKIP_STEP) as usize).div_ceil(8);
-        let zero_mask = vec![0_u8; zero_len];
+        let locations = oi.locations();
+        let mut current_row = rt.rows_consumed;
+        let mut zero_mask: Vec<u8> = Vec::new();
         while gap > 0 {
-            let step = gap.min(MAX_SKIP_STEP) as u32;
-            let sel = RowSelection::new(&zero_mask, step)?;
+            let step = next_indexed_skip_step(locations, rg_rows, current_row, gap, MAX_SKIP_STEP);
+            let needed_len = (step as usize).div_ceil(8);
+            if zero_mask.len() < needed_len {
+                zero_mask.resize(needed_len, 0);
+            }
+            let sel = RowSelection::new(&zero_mask[..needed_len], step)?;
             drop(decode_one_leaf(
                 rt,
                 leaf_plan,
@@ -756,7 +813,9 @@ fn skip_leaf_gap(
                 0,
                 Some(sel),
             )?);
-            gap -= u64::from(step);
+            let step_u64 = u64::from(step);
+            current_row += step_u64;
+            gap -= step_u64;
         }
         return Ok(());
     }
@@ -776,4 +835,115 @@ fn skip_leaf_gap(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use parkay::Limits;
+    use parkay::pruning::OffsetIndex;
+
+    use super::next_indexed_skip_step;
+
+    fn build_offset_index(first_rows: &[u64], rg_rows: u64) -> OffsetIndex {
+        fn write_varint(buf: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                buf.push((v as u8 & 0x7F) | 0x80);
+                v >>= 7;
+            }
+            buf.push(v as u8);
+        }
+        fn write_zigzag_i32(buf: &mut Vec<u8>, v: i32) {
+            let z = ((v << 1) ^ (v >> 31)).cast_unsigned();
+            write_varint(buf, u64::from(z));
+        }
+        fn write_zigzag_i64(buf: &mut Vec<u8>, v: i64) {
+            let z = ((v << 1) ^ (v >> 63)).cast_unsigned();
+            write_varint(buf, z);
+        }
+
+        // OffsetIndex { 1: list<PageLocation> }
+        // PageLocation { 1: i64 offset, 2: i32 compressed_page_size, 3: i64 first_row_index }
+        let mut buf = Vec::new();
+        buf.push((1 << 4) | 0x09); // field 1, LIST
+        let count = first_rows.len();
+        if count < 15 {
+            buf.push(((count as u8) << 4) | 0x0C);
+        } else {
+            buf.push(0xF0 | 0x0C);
+            write_varint(&mut buf, count as u64);
+        }
+        for (i, &first_row) in first_rows.iter().enumerate() {
+            let offset = 4_i64 + i64::try_from(i).unwrap() * 100;
+            buf.push((1 << 4) | 0x06); // field 1: offset (i64)
+            write_zigzag_i64(&mut buf, offset);
+            buf.push((1 << 4) | 0x05); // field 2: compressed_page_size (i32)
+            write_zigzag_i32(&mut buf, 100);
+            buf.push((1 << 4) | 0x06); // field 3: first_row_index (i64)
+            write_zigzag_i64(&mut buf, i64::try_from(first_row).unwrap());
+            buf.push(0); // end PageLocation
+        }
+        buf.push(0); // end OffsetIndex
+
+        let mut oi = OffsetIndex::new();
+        oi.decode(&buf, rg_rows, &Limits::new()).unwrap();
+        oi
+    }
+
+    #[test]
+    fn next_indexed_skip_step_aligns_down_to_page_boundary() {
+        let starts: Vec<u64> = (0..110).map(|i| i * 10_000).collect();
+        let oi = build_offset_index(&starts, 1_100_000);
+        let max_step = 1 << 20;
+
+        // `0 + 1_048_576` falls mid-page inside [1_040_000, 1_050_000); must align down.
+        let step1 = next_indexed_skip_step(oi.locations(), 1_100_000, 0, 1_095_000, max_step);
+        assert_eq!(step1, 1_040_000);
+
+        // Remaining gap fits within `max_step`.
+        let step2 = next_indexed_skip_step(oi.locations(), 1_100_000, 1_040_000, 55_000, max_step);
+        assert_eq!(step2, 55_000);
+    }
+
+    #[test]
+    fn next_indexed_skip_step_jumps_single_pruned_page_larger_than_max_step() {
+        let oi = build_offset_index(&[0, 1_500_000], 1_510_000);
+        let max_step = 1 << 20;
+
+        // Entire page 0 [0, 1_500_000) is inside the gap: jump it in one step.
+        let step1 = next_indexed_skip_step(oi.locations(), 1_510_000, 0, 1_505_000, max_step);
+        assert_eq!(step1, 1_500_000);
+        let step2 = next_indexed_skip_step(oi.locations(), 1_510_000, 1_500_000, 5_000, max_step);
+        assert_eq!(step2, 5_000);
+    }
+
+    #[test]
+    fn next_indexed_skip_step_handles_mid_page_start_and_huge_target_page() {
+        // Mid-page in p0 [0, 100), followed by huge pruned p1 [100, 1_500_100).
+        let oi = build_offset_index(&[0, 100, 1_500_100], 1_510_000);
+        let max_step = 1 << 20;
+        let step1 = next_indexed_skip_step(oi.locations(), 1_510_000, 50, 1_505_050, max_step);
+        assert_eq!(step1, 50);
+        let step2 = next_indexed_skip_step(oi.locations(), 1_510_000, 100, 1_505_000, max_step);
+        assert_eq!(step2, 1_500_000);
+
+        // Target lands inside a huge fetched page [0, 1_500_000): step by `max_step`.
+        let oi_huge = build_offset_index(&[0, 1_500_000], 1_510_000);
+        let step_in_target =
+            next_indexed_skip_step(oi_huge.locations(), 1_510_000, 0, 1_400_000, max_step);
+        assert_eq!(step_in_target, max_step as u32);
+    }
+
+    #[test]
+    fn next_indexed_skip_step_keeps_exact_page_boundary() {
+        let max_step = 1_u64 << 20;
+        let oi = build_offset_index(&[0, max_step], max_step + 10_000);
+        let step = next_indexed_skip_step(
+            oi.locations(),
+            max_step + 10_000,
+            0,
+            max_step + 5_000,
+            max_step,
+        );
+        assert_eq!(step, max_step as u32);
+    }
 }

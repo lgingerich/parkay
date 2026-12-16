@@ -17,6 +17,16 @@ use parkay::pruning::{OffsetIndex, PageLocation};
 use super::common::RowGroupSelection;
 use crate::ArrowError;
 
+/// Maximum uniform morsels emitted for a single row group (~1.5 MiB ceiling).
+///
+/// Bounds memory and loop iterations when planning uniform splits without an
+/// `OffsetIndex` on large or untrusted row counts.
+const MAX_UNIFORM_MORSELS_PER_ROW_GROUP: u64 = 65_536;
+
+/// Maximum cumulative uniform morsels planned across all row groups in a single
+/// `plan_morsels` call (~24 MiB ceiling).
+const MAX_UNIFORM_MORSELS_TOTAL: u64 = 1_048_576;
+
 /// Contiguous half-open row range (`start..end`) within a single Parquet row group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowGroupMorsel {
@@ -100,59 +110,80 @@ pub fn plan_row_group_morsels(
             .first()
             .is_some_and(|first| first.first_row_index() == 0)
     {
-        return plan_page_aligned_morsels(row_group, row_group_rows, oi, target_rows);
+        return plan_page_aligned_morsels_in_range(
+            row_group,
+            row_group_rows,
+            0..row_group_rows,
+            oi,
+            target_rows,
+        );
     }
 
-    plan_uniform_morsels(row_group, row_group_rows, target_rows)
+    plan_uniform_morsels_in_range(row_group, 0..row_group_rows, target_rows)
 }
 
-fn plan_page_aligned_morsels(
+fn plan_page_aligned_morsels_in_range(
     row_group: u32,
     row_group_rows: u64,
+    rows: Range<u64>,
     oi: &OffsetIndex,
     target_rows: u64,
 ) -> Vec<RowGroupMorsel> {
     let locations = oi.locations();
     let mut morsels = Vec::new();
-    let mut morsel_start = 0_u64;
+    let mut morsel_start = rows.start;
 
     for (page_idx, loc) in locations.iter().enumerate() {
-        if loc.first_row_index() >= row_group_rows {
+        if loc.first_row_index() >= rows.end {
             break;
         }
-        let page_end = locations.get(page_idx + 1).map_or(row_group_rows, |next| {
-            next.first_row_index().min(row_group_rows)
-        });
+        let page_end = locations
+            .get(page_idx + 1)
+            .map_or(row_group_rows, |next| {
+                next.first_row_index().min(row_group_rows)
+            })
+            .min(rows.end);
         if page_end <= morsel_start {
             continue;
         }
-        if page_end - morsel_start >= target_rows || page_end == row_group_rows {
+        if page_end - morsel_start >= target_rows || page_end == rows.end {
             morsels.push(RowGroupMorsel::new(row_group, morsel_start..page_end));
             morsel_start = page_end;
-            if morsel_start == row_group_rows {
+            if morsel_start == rows.end {
                 break;
             }
         }
     }
 
-    if morsel_start < row_group_rows {
-        morsels.push(RowGroupMorsel::new(row_group, morsel_start..row_group_rows));
+    if morsel_start < rows.end {
+        morsels.push(RowGroupMorsel::new(row_group, morsel_start..rows.end));
     }
 
     morsels
 }
 
-fn plan_uniform_morsels(
+fn plan_uniform_morsels_in_range(
     row_group: u32,
-    row_group_rows: u64,
+    rows: Range<u64>,
     target_rows: u64,
 ) -> Vec<RowGroupMorsel> {
     debug_assert!(target_rows > 0);
-    let cap = usize::try_from(row_group_rows.div_ceil(target_rows)).unwrap_or(0);
+    let span_rows = rows.end.saturating_sub(rows.start);
+    if span_rows == 0 {
+        return Vec::new();
+    }
+    // Widen the chunk step if the requested target would exceed the per-row-group
+    // ceiling so direct calls cannot panic with capacity overflow or OOM.
+    let step = if span_rows.div_ceil(target_rows) > MAX_UNIFORM_MORSELS_PER_ROW_GROUP {
+        span_rows.div_ceil(MAX_UNIFORM_MORSELS_PER_ROW_GROUP)
+    } else {
+        target_rows
+    };
+    let cap = usize::try_from(span_rows.div_ceil(step)).unwrap_or(0);
     let mut morsels = Vec::with_capacity(cap);
-    let mut start = 0_u64;
-    while start < row_group_rows {
-        let end = start.saturating_add(target_rows).min(row_group_rows);
+    let mut start = rows.start;
+    while start < rows.end {
+        let end = start.saturating_add(step).min(rows.end);
         morsels.push(RowGroupMorsel::new(row_group, start..end));
         start = end;
     }
@@ -190,10 +221,16 @@ pub(crate) fn classify_row_groups_in_range(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let needs_col0_locations = (0..rg_count).any(|rg| metadata.row_group_file_offset(rg).is_none());
-    let col0_facts = if needs_col0_locations && metadata.column_count() > 0 {
-        let col0 = [0_u32];
-        let request = Request::new(Columns::Indices(&col0), 0..rg_count).with_location();
+    let needs_fallback_locations =
+        (0..rg_count).any(|rg| metadata.row_group_file_offset(rg).is_none());
+    let fallback_start_col = if needs_fallback_locations {
+        pick_fallback_start_column(metadata, projected_leaf_cols)?
+    } else {
+        None
+    };
+    let fallback_start_facts = if let Some(col) = fallback_start_col {
+        let cols = [col];
+        let request = Request::new(Columns::Indices(&cols), 0..rg_count).with_location();
         let mut facts = ChunkFacts::new();
         metadata.extract(&request, &mut facts)?;
         Some(facts)
@@ -201,8 +238,18 @@ pub(crate) fn classify_row_groups_in_range(
         None
     };
 
-    let fallback_col = [0_u32];
-    let candidate_cols = candidate_columns(projected_leaf_cols, metadata, &fallback_col);
+    let fallback_storage = if projected_leaf_cols.is_empty() {
+        first_accessible_column(metadata, 0)?.map(|col| [col])
+    } else {
+        None
+    };
+    let candidate_cols: &[u32] = if !projected_leaf_cols.is_empty() {
+        projected_leaf_cols
+    } else if let Some(ref cols) = fallback_storage {
+        cols.as_slice()
+    } else {
+        &[]
+    };
 
     let mut driving_facts = ChunkFacts::new();
     let mut planned = Vec::new();
@@ -217,7 +264,7 @@ pub(crate) fn classify_row_groups_in_range(
         let rg_start = metadata
             .row_group_file_offset(rg)
             .or_else(|| {
-                col0_facts
+                fallback_start_facts
                     .as_ref()
                     .and_then(|facts| {
                         facts.location(ChunkSlot {
@@ -338,9 +385,18 @@ pub(crate) fn finish_byte_range_plan(
 
 /// Intermediate planning entry for `plan_morsels` on sync and async builders.
 pub(crate) enum PlannedMorselGroup {
+    Ready(Vec<RowGroupMorsel>),
     Whole(RowGroupMorsel),
-    Uniform { rg: u32, rg_rows: u64 },
-    PendingOffsetIndex { rg: u32, col: u32, rg_rows: u64 },
+    Uniform {
+        rg: u32,
+        rows: Range<u64>,
+    },
+    PendingOffsetIndex {
+        rg: u32,
+        col: u32,
+        rg_rows: u64,
+        rows: Range<u64>,
+    },
 }
 
 /// Validates the active row-group selection and collects any driving `OffsetIndex` byte
@@ -353,56 +409,56 @@ pub(crate) fn prepare_morsel_plan(
     file_size: u64,
     limits: &Limits,
 ) -> Result<(Vec<PlannedMorselGroup>, Vec<Range<u64>>), ArrowError> {
-    let rg_count = metadata.row_group_count();
-    let row_groups: Vec<u32> = match selection {
-        RowGroupSelection::All => (0..rg_count).collect(),
-        RowGroupSelection::RowGroups(rgs) => {
-            for &rg in rgs {
-                if rg >= rg_count {
-                    return Err(ArrowError::InvalidRowGroup {
-                        index: rg,
-                        row_group_count: rg_count,
-                    });
-                }
-            }
-            rgs.clone()
-        }
-        RowGroupSelection::Morsels { morsels, .. } => {
-            let mut rgs = Vec::with_capacity(morsels.len());
-            for morsel in morsels {
-                let rg = morsel.row_group();
-                if rg >= rg_count {
-                    return Err(ArrowError::InvalidRowGroup {
-                        index: rg,
-                        row_group_count: rg_count,
-                    });
-                }
-                if !rgs.contains(&rg) {
-                    rgs.push(rg);
-                }
-            }
-            rgs
-        }
+    let (entries, preloaded) = collect_selection_entries(metadata, selection)?;
+    if entries.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let sample_rg = entries[0].0;
+    let fallback_storage = if projected_leaf_cols.is_empty() {
+        first_accessible_column(metadata, sample_rg)?.map(|col| [col])
+    } else {
+        None
+    };
+    let candidate_cols: &[u32] = if !projected_leaf_cols.is_empty() {
+        projected_leaf_cols
+    } else if let Some(ref cols) = fallback_storage {
+        cols.as_slice()
+    } else {
+        &[]
     };
 
-    let fallback_col = [0_u32];
-    let candidate_cols = candidate_columns(projected_leaf_cols, metadata, &fallback_col);
-
     let mut driving_facts = ChunkFacts::new();
-    let mut groups = Vec::with_capacity(row_groups.len());
+    let mut groups = Vec::with_capacity(entries.len());
     let mut pending_ranges = Vec::new();
+    let mut uniform_morsels_total = 0_u64;
 
-    for rg in row_groups {
+    for (rg, rows) in entries {
         let rg_rows = metadata.row_group_row_count(rg).unwrap_or(0);
         if rg_rows == 0 {
             continue;
         }
-        if target_rows == 0 || target_rows >= rg_rows {
-            groups.push(PlannedMorselGroup::Whole(RowGroupMorsel::whole(
-                rg, rg_rows,
-            )));
+        // Row groups exceeding `u32::MAX` rows cannot be represented as sub-row-group
+        // bitmasks in `resolve_morsels`. Keep whole row groups intact so `plan_morsels`
+        // round-trips into `with_morsels().build()` and never overflows uniform splitting.
+        if rg_rows > u64::from(u32::MAX) {
+            if rows.start == 0 && rows.end == rg_rows {
+                groups.push(PlannedMorselGroup::Whole(RowGroupMorsel::whole(
+                    rg, rg_rows,
+                )));
+                continue;
+            }
+            return Err(ArrowError::InvalidRowSelection {
+                reason: format!("row group {rg} row count {rg_rows} exceeds u32::MAX"),
+            });
+        }
+
+        let span_rows = rows.end - rows.start;
+        if target_rows == 0 || target_rows >= span_rows {
+            groups.push(PlannedMorselGroup::Whole(RowGroupMorsel::new(rg, rows)));
             continue;
         }
+
         if let Some((col, oi_range)) = pick_driving_offset_index(
             metadata,
             rg,
@@ -411,14 +467,107 @@ pub(crate) fn prepare_morsel_plan(
             limits,
             &mut driving_facts,
         )? {
-            pending_ranges.push(oi_range);
-            groups.push(PlannedMorselGroup::PendingOffsetIndex { rg, col, rg_rows });
+            if let Some(oi) = preloaded.and_then(|map| map.get(&(rg, col))) {
+                let planned = plan_morsels_with_offset_index(
+                    rg,
+                    rg_rows,
+                    rows,
+                    oi,
+                    target_rows,
+                    &mut uniform_morsels_total,
+                )?;
+                groups.push(PlannedMorselGroup::Ready(planned));
+            } else {
+                pending_ranges.push(oi_range);
+                groups.push(PlannedMorselGroup::PendingOffsetIndex {
+                    rg,
+                    col,
+                    rg_rows,
+                    rows,
+                });
+            }
         } else {
-            groups.push(PlannedMorselGroup::Uniform { rg, rg_rows });
+            check_uniform_morsel_budget(rg, span_rows, target_rows, &mut uniform_morsels_total)?;
+            groups.push(PlannedMorselGroup::Uniform { rg, rows });
         }
     }
 
     Ok((groups, pending_ranges))
+}
+
+type SelectionEntries<'a> = (
+    Vec<(u32, Range<u64>)>,
+    Option<&'a HashMap<(u32, u32), OffsetIndex>>,
+);
+
+fn collect_selection_entries<'a>(
+    metadata: &Metadata,
+    selection: &'a RowGroupSelection,
+) -> Result<SelectionEntries<'a>, ArrowError> {
+    let rg_count = metadata.row_group_count();
+    match selection {
+        RowGroupSelection::All => Ok((
+            (0..rg_count)
+                .filter_map(|rg| {
+                    let rg_rows = metadata.row_group_row_count(rg).unwrap_or(0);
+                    (rg_rows > 0).then_some((rg, 0..rg_rows))
+                })
+                .collect(),
+            None,
+        )),
+        RowGroupSelection::RowGroups(rgs) => {
+            let mut out = Vec::with_capacity(rgs.len());
+            for &rg in rgs {
+                let Some(rg_rows) = metadata.row_group_row_count(rg) else {
+                    return Err(ArrowError::InvalidRowGroup {
+                        index: rg,
+                        row_group_count: rg_count,
+                    });
+                };
+                if rg_rows > 0 {
+                    out.push((rg, 0..rg_rows));
+                }
+            }
+            Ok((out, None))
+        }
+        RowGroupSelection::Morsels {
+            morsels,
+            preloaded_offset_indexes,
+        } => {
+            let mut out = Vec::with_capacity(morsels.len());
+            for morsel in morsels {
+                let rg = morsel.row_group();
+                let Some(rg_rows) = metadata.row_group_row_count(rg) else {
+                    return Err(ArrowError::InvalidRowGroup {
+                        index: rg,
+                        row_group_count: rg_count,
+                    });
+                };
+                let rows = morsel.rows();
+                if rows.start > rows.end {
+                    return Err(ArrowError::InvalidRowSelection {
+                        reason: format!(
+                            "morsel row range {}..{} is inverted for row group {rg}",
+                            rows.start, rows.end
+                        ),
+                    });
+                }
+                if rows.end > rg_rows {
+                    return Err(ArrowError::InvalidRowSelection {
+                        reason: format!(
+                            "morsel row range {}..{} exceeds row group {rg} row count {rg_rows}",
+                            rows.start, rows.end
+                        ),
+                    });
+                }
+                if rows.start == rows.end {
+                    continue;
+                }
+                out.push((rg, rows));
+            }
+            Ok((out, Some(preloaded_offset_indexes)))
+        }
+    }
 }
 
 /// Finishes morsel planning after fetching the driving `OffsetIndex` byte ranges returned
@@ -433,14 +582,28 @@ pub(crate) fn finish_morsel_plan(
     let mut fetched_iter = fetched.into_iter();
     let mut oi = OffsetIndex::new();
     let mut morsels = Vec::new();
+    let mut uniform_morsels_total = 0_u64;
 
     for group in groups {
         match group {
+            PlannedMorselGroup::Ready(ready) => morsels.extend(ready),
             PlannedMorselGroup::Whole(morsel) => morsels.push(morsel),
-            PlannedMorselGroup::Uniform { rg, rg_rows } => {
-                morsels.extend(plan_row_group_morsels(rg, rg_rows, None, target_rows));
+            PlannedMorselGroup::Uniform { rg, rows } => {
+                let span_rows = rows.end.saturating_sub(rows.start);
+                check_uniform_morsel_budget(
+                    rg,
+                    span_rows,
+                    target_rows,
+                    &mut uniform_morsels_total,
+                )?;
+                morsels.extend(plan_uniform_morsels_in_range(rg, rows, target_rows));
             }
-            PlannedMorselGroup::PendingOffsetIndex { rg, col, rg_rows } => {
+            PlannedMorselGroup::PendingOffsetIndex {
+                rg,
+                col,
+                rg_rows,
+                rows,
+            } => {
                 let Some(bytes) = fetched_iter.next() else {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -451,7 +614,15 @@ pub(crate) fn finish_morsel_plan(
                 super::common::decode_offset_index(
                     &mut oi, &bytes, rg_rows, limits, metadata, rg, col,
                 )?;
-                morsels.extend(plan_row_group_morsels(rg, rg_rows, Some(&oi), target_rows));
+                let planned = plan_morsels_with_offset_index(
+                    rg,
+                    rg_rows,
+                    rows,
+                    &oi,
+                    target_rows,
+                    &mut uniform_morsels_total,
+                )?;
+                morsels.extend(planned);
             }
         }
     }
@@ -459,18 +630,133 @@ pub(crate) fn finish_morsel_plan(
     Ok(morsels)
 }
 
-fn candidate_columns<'a>(
-    projected_leaf_cols: &'a [u32],
-    metadata: &Metadata,
-    fallback: &'a [u32; 1],
-) -> &'a [u32] {
-    if !projected_leaf_cols.is_empty() {
-        projected_leaf_cols
-    } else if metadata.column_count() > 0 {
-        fallback
-    } else {
-        &[]
+fn plan_morsels_with_offset_index(
+    rg: u32,
+    rg_rows: u64,
+    rows: Range<u64>,
+    oi: &OffsetIndex,
+    target_rows: u64,
+    uniform_morsels_total: &mut u64,
+) -> Result<Vec<RowGroupMorsel>, ArrowError> {
+    if oi
+        .locations()
+        .first()
+        .is_some_and(|first| first.first_row_index() == 0)
+    {
+        return Ok(plan_page_aligned_morsels_in_range(
+            rg,
+            rg_rows,
+            rows,
+            oi,
+            target_rows,
+        ));
     }
+    let span_rows = rows.end.saturating_sub(rows.start);
+    check_uniform_morsel_budget(rg, span_rows, target_rows, uniform_morsels_total)?;
+    Ok(plan_uniform_morsels_in_range(rg, rows, target_rows))
+}
+
+fn check_uniform_morsel_budget(
+    rg: u32,
+    span_rows: u64,
+    target_rows: u64,
+    uniform_morsels_total: &mut u64,
+) -> Result<(), ArrowError> {
+    debug_assert!(target_rows > 0);
+    let count = span_rows.div_ceil(target_rows);
+    if count > MAX_UNIFORM_MORSELS_PER_ROW_GROUP {
+        return Err(ArrowError::InvalidRowSelection {
+            reason: format!(
+                "uniform morsel plan for row group {rg} ({span_rows} rows, target \
+                 {target_rows}) requires {count} morsels, exceeding per-row-group limit \
+                 of {MAX_UNIFORM_MORSELS_PER_ROW_GROUP}"
+            ),
+        });
+    }
+    let next_total = uniform_morsels_total.saturating_add(count);
+    if next_total > MAX_UNIFORM_MORSELS_TOTAL {
+        return Err(ArrowError::InvalidRowSelection {
+            reason: format!(
+                "uniform morsel plan requires {next_total} total morsels, exceeding \
+                 limit of {MAX_UNIFORM_MORSELS_TOTAL}"
+            ),
+        });
+    }
+    *uniform_morsels_total = next_total;
+    Ok(())
+}
+
+#[cfg(feature = "encryption")]
+const fn is_inaccessible_column_key(err: &parkay::errors::ExtractError) -> bool {
+    matches!(
+        err,
+        parkay::errors::ExtractError::ColumnChunk {
+            source: parkay::errors::FooterError::Crypto(
+                parkay::errors::CryptoError::MissingColumnKey
+                    | parkay::errors::CryptoError::KeyRetrievalFailed
+            ),
+            ..
+        }
+    )
+}
+
+/// Picks a deterministic column whose start offset approximates `RowGroup.file_offset`
+/// when the footer omits it.
+///
+/// For encrypted files, avoids unprojected columns so per-column encryption on column 0
+/// never fails a query that only projects other columns.
+#[cfg_attr(
+    not(feature = "encryption"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "encryption feature checks column decryptors and propagates ExtractError"
+    )
+)]
+fn pick_fallback_start_column(
+    metadata: &Metadata,
+    projected_leaf_cols: &[u32],
+) -> Result<Option<u32>, ArrowError> {
+    if metadata.column_count() == 0 || metadata.row_group_count() == 0 {
+        return Ok(None);
+    }
+    #[cfg(feature = "encryption")]
+    if metadata.is_encrypted() {
+        if let Some(min_projected) = projected_leaf_cols.iter().copied().min() {
+            return Ok(Some(min_projected));
+        }
+        return first_accessible_column(metadata, 0);
+    }
+    let _ = projected_leaf_cols;
+    Ok(Some(0))
+}
+
+/// Returns the first leaf column in `metadata` whose metadata can be accessed in
+/// `sample_rg`, skipping encrypted columns whose per-column keys were not granted.
+#[cfg_attr(
+    not(feature = "encryption"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "encryption feature checks column decryptors and propagates ExtractError"
+    )
+)]
+fn first_accessible_column(metadata: &Metadata, sample_rg: u32) -> Result<Option<u32>, ArrowError> {
+    let col_count = metadata.column_count();
+    if col_count == 0 {
+        return Ok(None);
+    }
+    #[cfg(feature = "encryption")]
+    if metadata.is_encrypted() {
+        for col in 0..col_count {
+            match metadata.column_decryptor(sample_rg, col) {
+                Ok(_) => return Ok(Some(col)),
+                Err(err) if is_inaccessible_column_key(&err) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        return Ok(None);
+    }
+    let _ = sample_rg;
+    Ok(Some(0))
 }
 
 const fn midpoint_in_range(rg_start: u64, rg_bytes: u64, range_start: u64, range_end: u64) -> bool {
@@ -829,5 +1115,342 @@ mod tests {
                 "expected exactly 1 hit for {partitions} partitions"
             );
         }
+    }
+
+    fn write_zigzag_i32(out: &mut Vec<u8>, value: i32) {
+        let encoded = ((value << 1) ^ (value >> 31)).cast_unsigned();
+        write_varint(out, u64::from(encoded));
+    }
+
+    fn write_string(out: &mut Vec<u8>, s: &str) {
+        write_varint(out, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    /// Builds a minimal valid Parquet file declaring a single row group with `num_rows`.
+    fn make_forged_row_count_parquet(num_rows: i64) -> bytes::Bytes {
+        let mut footer = Vec::new();
+        // FileMetaData field 1: version (i32) = 1
+        footer.push(0x15);
+        write_zigzag_i32(&mut footer, 1);
+        // Field 2: schema (list<struct>, len 2)
+        footer.push(0x19);
+        footer.push(0x2C);
+        // SchemaElement 0 (root): field 4 name = "schema", field 5 num_children = 1
+        footer.push(0x48);
+        write_string(&mut footer, "schema");
+        footer.push(0x15);
+        write_zigzag_i32(&mut footer, 1);
+        footer.push(0x00);
+        // SchemaElement 1 (leaf): field 1 type = INT32(1), field 3 repetition = REQUIRED(0), field 4 name = "a"
+        footer.push(0x15);
+        write_zigzag_i32(&mut footer, 1);
+        footer.push(0x25);
+        write_zigzag_i32(&mut footer, 0);
+        footer.push(0x18);
+        write_string(&mut footer, "a");
+        footer.push(0x00);
+        // Field 3: num_rows (i64)
+        footer.push(0x16);
+        write_zigzag_i64(&mut footer, num_rows);
+        // Field 4: row_groups (list<struct>, len 1)
+        footer.push(0x19);
+        footer.push(0x1C);
+        // RowGroup field 1: columns (list<struct>, len 1)
+        footer.push(0x19);
+        footer.push(0x1C);
+        // ColumnChunk field 2: file_offset (i64) = 4
+        footer.push(0x26);
+        write_zigzag_i64(&mut footer, 4);
+        // ColumnChunk field 3: meta_data (struct)
+        footer.push(0x1C);
+        // ColumnMetaData field 1: type = INT32(1)
+        footer.push(0x15);
+        write_zigzag_i32(&mut footer, 1);
+        // Field 2: encodings (list<i32>, len 1) = [PLAIN(0)]
+        footer.push(0x19);
+        footer.push(0x15);
+        write_zigzag_i32(&mut footer, 0);
+        // Field 3: path_in_schema (list<string>, len 1) = ["a"]
+        footer.push(0x19);
+        footer.push(0x18);
+        write_string(&mut footer, "a");
+        // Field 4: codec = UNCOMPRESSED(0)
+        footer.push(0x15);
+        write_zigzag_i32(&mut footer, 0);
+        // Field 5: num_values (i64)
+        footer.push(0x16);
+        write_zigzag_i64(&mut footer, num_rows);
+        // Field 6: total_uncompressed_size (i64) = 0
+        footer.push(0x16);
+        write_zigzag_i64(&mut footer, 0);
+        // Field 7: total_compressed_size (i64) = 0
+        footer.push(0x16);
+        write_zigzag_i64(&mut footer, 0);
+        // Field 9 (delta 2): data_page_offset (i64) = 4
+        footer.push(0x26);
+        write_zigzag_i64(&mut footer, 4);
+        // Stop ColumnMetaData
+        footer.push(0x00);
+        // Stop ColumnChunk
+        footer.push(0x00);
+        // RowGroup field 2: total_byte_size (i64) = 0
+        footer.push(0x16);
+        write_zigzag_i64(&mut footer, 0);
+        // RowGroup field 3: num_rows (i64)
+        footer.push(0x16);
+        write_zigzag_i64(&mut footer, num_rows);
+        // Stop RowGroup
+        footer.push(0x00);
+        // Stop FileMetaData
+        footer.push(0x00);
+
+        let mut file = Vec::with_capacity(4 + footer.len() + 8);
+        file.extend_from_slice(b"PAR1");
+        file.extend_from_slice(&footer);
+        file.extend_from_slice(&u32::try_from(footer.len()).unwrap().to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        bytes::Bytes::from(file)
+    }
+
+    fn make_multi_page_parquet(row_count: usize, page_rows: usize) -> bytes::Bytes {
+        use std::sync::Arc;
+
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let values: Vec<i32> = (0..i32::try_from(row_count).unwrap()).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(values))],
+        )
+        .unwrap();
+
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(page_rows)
+            .set_write_batch_size(page_rows)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        bytes::Bytes::from(buf)
+    }
+
+    #[test]
+    fn plan_morsels_handles_row_counts_exceeding_u32_max_without_panic() {
+        use crate::ParquetRecordBatchReaderBuilder;
+
+        for forged_rows in [i64::MAX, i64::from(u32::MAX) + 100] {
+            let bytes = make_forged_row_count_parquet(forged_rows);
+            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+            let morsels = builder.plan_morsels(65_536).unwrap();
+            let expected_rows = forged_rows.cast_unsigned();
+            assert_eq!(morsels, vec![RowGroupMorsel::whole(0, expected_rows)]);
+
+            // Must round-trip cleanly into `with_morsels().build()`.
+            let _reader = builder.with_morsels(morsels).build().unwrap();
+        }
+    }
+
+    #[test]
+    fn plan_row_group_morsels_caps_uniform_morsels_on_huge_row_count() {
+        let huge = i64::MAX.cast_unsigned();
+        let morsels = plan_row_group_morsels(0, huge, None, 65_536);
+        assert_ne!(morsels.len(), 0);
+        assert!(u64::try_from(morsels.len()).unwrap() <= super::MAX_UNIFORM_MORSELS_PER_ROW_GROUP);
+        assert_eq!(morsels.first().unwrap().rows().start, 0);
+        assert_eq!(morsels.last().unwrap().rows().end, huge);
+        for pair in morsels.windows(2) {
+            assert_eq!(pair[0].rows().end, pair[1].rows().start);
+        }
+    }
+
+    #[test]
+    fn plan_morsels_rejects_excessive_uniform_morsel_count() {
+        use crate::{ArrowError, ParquetRecordBatchReaderBuilder};
+
+        let bytes = make_forged_row_count_parquet(i64::from(u32::MAX));
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        let err = builder.plan_morsels(1).unwrap_err();
+        assert!(
+            matches!(err, ArrowError::InvalidRowSelection { .. }),
+            "expected InvalidRowSelection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn plan_morsels_preserves_sub_row_group_morsels_and_validates_bounds() {
+        use crate::{ArrowError, ParquetRecordBatchReaderBuilder};
+
+        let bytes = make_multi_page_parquet(1_000, 100);
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap();
+
+        // Sub-row-group morsel must be split strictly within its bounds, not expanded to 0..1000.
+        let planned = builder
+            .with_morsels([RowGroupMorsel::new(0, 200..700)])
+            .plan_morsels(150)
+            .unwrap();
+        assert_ne!(planned.len(), 0);
+        assert_eq!(planned.first().unwrap().rows().start, 200);
+        assert_eq!(planned.last().unwrap().rows().end, 700);
+        for pair in planned.windows(2) {
+            assert_eq!(pair[0].rows().end, pair[1].rows().start);
+        }
+
+        // Empty morsels are skipped.
+        let empty = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+            .unwrap()
+            .with_morsels([RowGroupMorsel::new(0, 100..100)])
+            .plan_morsels(50)
+            .unwrap();
+        assert_eq!(empty, Vec::new());
+
+        // Inverted range is rejected.
+        let inverted = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+            .unwrap()
+            .with_morsels([RowGroupMorsel::new(
+                0,
+                std::ops::Range {
+                    start: 300,
+                    end: 100,
+                },
+            )])
+            .plan_morsels(50)
+            .unwrap_err();
+        assert!(matches!(inverted, ArrowError::InvalidRowSelection { .. }));
+
+        // Out-of-bounds range is rejected.
+        let oob = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+            .unwrap()
+            .with_morsels([RowGroupMorsel::new(0, 500..1_001)])
+            .plan_morsels(50)
+            .unwrap_err();
+        assert!(matches!(oob, ArrowError::InvalidRowSelection { .. }));
+
+        // Composing `with_byte_range` partitions + `plan_morsels` partitions 0..1000 with
+        // zero duplicates and zero gaps.
+        let file_size = bytes.len() as u64;
+        let half = file_size / 2;
+        let left = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+            .unwrap()
+            .with_byte_range(0..half)
+            .unwrap()
+            .plan_morsels(150)
+            .unwrap();
+        let right = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .with_byte_range(half..file_size)
+            .unwrap()
+            .plan_morsels(150)
+            .unwrap();
+        let mut cursor = 0_u64;
+        for m in left.into_iter().chain(right) {
+            assert_eq!(m.row_group(), 0);
+            assert_eq!(m.rows().start, cursor);
+            assert!(m.rows().start < m.rows().end);
+            cursor = m.rows().end;
+        }
+        assert_eq!(cursor, 1_000);
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn byte_range_and_plan_morsels_skip_inaccessible_encrypted_column_zero() {
+        use std::path::PathBuf;
+
+        use parkay::crypto::{AesKey, FileDecryptionProperties};
+
+        use crate::{ArrowSchemaOptions, ParquetRecordBatchReaderBuilder, Projection};
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/parquet-testing/data/aes256/encrypt_columns_and_footer.parquet.encrypted");
+        let bytes = bytes::Bytes::from(std::fs::read(&path).unwrap());
+
+        // Grant footer key and column 1 (`int32_field`) key, deliberately omitting column 0
+        // (`boolean_field`) so accessing column 0 would fail with `MissingColumnKey`.
+        let props = FileDecryptionProperties::new()
+            .with_footer_key(AesKey::try_from(&b"01234567890123456789012345678901"[..]).unwrap())
+            .with_column_key(
+                "int32_field",
+                AesKey::try_from(&b"12345678901234567890123456789015"[..]).unwrap(),
+            );
+
+        let file_size = bytes.len() as u64;
+        let half = file_size / 2;
+        let col1_projection = Projection::names(["int32_field"]);
+        let empty_projection = Projection::columns([]);
+
+        // Projected query on column 1: `with_byte_range` + `plan_morsels` must not touch column 0.
+        let mut total_rows = 0_u64;
+        for range in [0..half, half..file_size] {
+            let builder = ParquetRecordBatchReaderBuilder::try_new_encrypted(
+                bytes.clone(),
+                Limits::default(),
+                ArrowSchemaOptions::new(),
+                &props,
+            )
+            .unwrap()
+            .with_projection(&col1_projection)
+            .unwrap()
+            .with_byte_range(range)
+            .unwrap();
+            let morsels = builder.plan_morsels(10).unwrap();
+            let part_rows: u64 = morsels.iter().map(RowGroupMorsel::row_count).sum();
+            total_rows += part_rows;
+            let batches: Vec<_> = builder
+                .with_morsels(morsels)
+                .build()
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let read_rows: usize = batches.iter().map(arrow_array::RecordBatch::num_rows).sum();
+            assert_eq!(u64::try_from(read_rows).unwrap(), part_rows);
+        }
+        assert_eq!(total_rows, 50);
+
+        // Empty projection (`COUNT(*)`): `with_byte_range` + `plan_morsels` must skip
+        // inaccessible column 0 and fall back cleanly to an accessible column.
+        let mut count_rows = 0_u64;
+        for range in [0..half, half..file_size] {
+            let builder = ParquetRecordBatchReaderBuilder::try_new_encrypted(
+                bytes.clone(),
+                Limits::default(),
+                ArrowSchemaOptions::new(),
+                &props,
+            )
+            .unwrap()
+            .with_projection(&empty_projection)
+            .unwrap()
+            .with_byte_range(range)
+            .unwrap();
+            let morsels = builder.plan_morsels(10).unwrap();
+            for m in &morsels {
+                count_rows += m.row_count();
+            }
+        }
+        assert_eq!(count_rows, 50);
+
+        // Footer-only key (NO column keys granted at all): empty projection still succeeds.
+        let footer_only = FileDecryptionProperties::new()
+            .with_footer_key(AesKey::try_from(&b"01234567890123456789012345678901"[..]).unwrap());
+        let builder = ParquetRecordBatchReaderBuilder::try_new_encrypted(
+            bytes,
+            Limits::default(),
+            ArrowSchemaOptions::new(),
+            &footer_only,
+        )
+        .unwrap()
+        .with_projection(&empty_projection)
+        .unwrap()
+        .with_byte_range(0..file_size)
+        .unwrap();
+        let morsels = builder.plan_morsels(10).unwrap();
+        let footer_only_rows: u64 = morsels.iter().map(RowGroupMorsel::row_count).sum();
+        assert_eq!(footer_only_rows, 50);
     }
 }

@@ -181,7 +181,8 @@ impl RowGroupScanState {
             self.filter
                 .prepare_for_row_group(&self.metadata, &self.parquet_schema, &self.plan)?
         else {
-            let selection = selection_for_sub_range(&self.metadata, rg_idx, sub_range)?;
+            let selection =
+                selection_for_sub_range(&self.metadata, rg_idx, sub_range, &self.limits)?;
             return Ok(FilterStart::Unfiltered(RowGroupFilterPlan {
                 selection,
                 ..RowGroupFilterPlan::default()
@@ -433,11 +434,19 @@ pub(crate) fn resolve_morsels(
     }
 }
 
-/// Builds an LSB-first row-selection bitmask for a row group of `rg_rows_u32` rows with
-/// only bits in `range` (`start..end`) set to `1`.
-pub(crate) fn build_range_bitmask(
+/// Upper bound on a row-selection bitmask allocation (64 MiB = 536,870,912 rows/RG).
+///
+/// Prevents forged row-group row counts (for example, `num_rows = u32::MAX`) in tiny
+/// untrusted files from triggering a 512 MiB bitmask allocation.
+const MAX_RANGE_BITMASK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Lower floor for the bitmask size cap when callers configure very small `page_size_max`.
+const MIN_RANGE_BITMASK_BYTES: usize = 16 * 1024;
+
+fn build_range_bitmask_capped(
     rg_rows_u32: u32,
     range: Range<u32>,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, ArrowError> {
     if range.start > range.end || range.end > rg_rows_u32 {
         return Err(ArrowError::InvalidRowSelection {
@@ -448,6 +457,14 @@ pub(crate) fn build_range_bitmask(
         });
     }
     let byte_len = (rg_rows_u32 as usize).div_ceil(8);
+    if byte_len > max_bytes {
+        return Err(ArrowError::InvalidRowSelection {
+            reason: format!(
+                "row selection bitmask of {byte_len} bytes for {rg_rows_u32} rows exceeds \
+                 limit of {max_bytes} bytes"
+            ),
+        });
+    }
     let mut bitmask = vec![0_u8; byte_len];
     {
         let mut sel = RowSelectionMut::new(&mut bitmask, rg_rows_u32)?;
@@ -458,11 +475,22 @@ pub(crate) fn build_range_bitmask(
     Ok(bitmask)
 }
 
-/// Builds an optional row-selection bitmask for an unfiltered morsel `sub_range`.
+/// Builds an LSB-first row-selection bitmask for a row group of `rg_rows_u32` rows with
+/// only bits in `range` (`start..end`) set to `1`.
+pub(crate) fn build_range_bitmask(
+    rg_rows_u32: u32,
+    range: Range<u32>,
+) -> Result<Vec<u8>, ArrowError> {
+    build_range_bitmask_capped(rg_rows_u32, range, MAX_RANGE_BITMASK_BYTES)
+}
+
+/// Builds an optional row-selection bitmask for an unfiltered morsel `sub_range`,
+/// enforcing both `limits.page_size_max()` and the 64 MiB hard ceiling before allocating.
 pub(crate) fn selection_for_sub_range(
     metadata: &Metadata,
     rg_idx: u32,
     sub_range: Option<Range<u32>>,
+    limits: &Limits,
 ) -> Result<Option<Vec<u8>>, ArrowError> {
     let Some(range) = sub_range else {
         return Ok(None);
@@ -473,7 +501,10 @@ pub(crate) fn selection_for_sub_range(
             reason: format!("row group {rg_idx} row count {rg_rows} exceeds u32::MAX"),
         });
     };
-    build_range_bitmask(rg_rows_u32, range).map(Some)
+    let max_bytes = usize::try_from(limits.page_size_max())
+        .unwrap_or(usize::MAX)
+        .clamp(MIN_RANGE_BITMASK_BYTES, MAX_RANGE_BITMASK_BYTES);
+    build_range_bitmask_capped(rg_rows_u32, range, max_bytes).map(Some)
 }
 
 /// Filter and selection configuration attached to a [`RowGroupDecoder`].
@@ -549,4 +580,54 @@ pub(crate) fn slice_owned_at(slices: &[(u64, Bytes)], offset: u64, len: usize) -
     let rel_start = usize::try_from(offset.checked_sub(*start)?).ok()?;
     let rel_end = rel_start.checked_add(len)?;
     (rel_end <= bytes.len()).then(|| bytes.slice(rel_start..rel_end))
+}
+
+#[cfg(test)]
+mod tests {
+    use parkay::Limits;
+
+    use super::{
+        MAX_RANGE_BITMASK_BYTES, MIN_RANGE_BITMASK_BYTES, build_range_bitmask,
+        build_range_bitmask_capped,
+    };
+    use crate::ArrowError;
+
+    #[test]
+    fn build_range_bitmask_rejects_forged_u32_max_without_allocating() {
+        let err = build_range_bitmask(u32::MAX, 0..1).unwrap_err();
+        assert!(
+            matches!(err, ArrowError::InvalidRowSelection { .. }),
+            "expected InvalidRowSelection, got {err:?}"
+        );
+
+        // Just above the 64 MiB cap (536,870,913 rows -> 64 MiB + 1 byte) must also fail.
+        let over_cap_rows = u32::try_from(MAX_RANGE_BITMASK_BYTES * 8).unwrap() + 1;
+        let over_cap_err = build_range_bitmask(over_cap_rows, 0..1).unwrap_err();
+        assert!(matches!(
+            over_cap_err,
+            ArrowError::InvalidRowSelection { .. }
+        ));
+    }
+
+    #[test]
+    fn build_range_bitmask_respects_tight_limit_cap() {
+        let tight = Limits::new().with_page_size_max(16 * 1024);
+        let cap = usize::try_from(tight.page_size_max())
+            .unwrap()
+            .clamp(MIN_RANGE_BITMASK_BYTES, MAX_RANGE_BITMASK_BYTES);
+        assert_eq!(cap, 16 * 1024);
+
+        // 200,000 rows requires 25,000 bytes > 16,384 bytes -> rejected.
+        let err = build_range_bitmask_capped(200_000, 0..100, cap).unwrap_err();
+        assert!(matches!(err, ArrowError::InvalidRowSelection { .. }));
+
+        // 100 rows sets only bits 10..20.
+        let mask = build_range_bitmask_capped(100, 10..20, cap).unwrap();
+        assert_eq!(mask.len(), 13);
+        for row in 0_usize..100 {
+            let bit = (mask[row / 8] >> (row % 8)) & 1;
+            let expected = u8::from((10..20).contains(&row));
+            assert_eq!(bit, expected, "mismatch at row {row}");
+        }
+    }
 }

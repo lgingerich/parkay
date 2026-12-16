@@ -38,6 +38,14 @@ use crate::schema::ArrowSchemaPlan;
 /// `bloom_filter_length` in column metadata.
 const BLOOM_HEADER_PROBE_BYTES: u64 = 64;
 
+/// Hard upper bound on a single row-group filter selection bitmask (64 MiB covers
+/// 536,870,912 rows per row group).
+const FILTER_BITMASK_SIZE_MAX: usize = 64 * 1024 * 1024;
+
+/// Minimum allowed filter bitmask budget (16 KiB covers 131,072 rows) so callers who set
+/// a small `Limits::page_size_max` can still filter ordinary row groups.
+const FILTER_BITMASK_SIZE_MIN: usize = 16 * 1024;
+
 /// Reusable scratch buffers for pruning and filtering row groups without per-RG allocations.
 struct FilterScratch {
     facts: ChunkFacts,
@@ -424,7 +432,10 @@ impl RowGroupFilterMachine {
         };
         if states.iter().all(|s| !s.needs_eval()) {
             let selection = match row_range {
-                Some(range) => Some(build_range_bitmask(rg_rows_u32, range)?),
+                Some(range) => {
+                    let _ = check_filter_bitmask_limit(row_group_index, rg_rows_u32, limits)?;
+                    Some(build_range_bitmask(rg_rows_u32, range)?)
+                }
                 None => None,
             };
             return Ok(FilterStep::Done(RowGroupFilterPlan {
@@ -433,10 +444,10 @@ impl RowGroupFilterMachine {
             }));
         }
 
+        let byte_len = check_filter_bitmask_limit(row_group_index, rg_rows_u32, limits)?;
         let selection_bytes = if let Some(range) = row_range {
             build_range_bitmask(rg_rows_u32, range)?
         } else {
-            let byte_len = (rg_rows_u32 as usize).div_ceil(8);
             let mut bytes = vec![0_u8; byte_len];
             {
                 let mut sel = RowSelectionMut::new(&mut bytes, rg_rows_u32)?;
@@ -1155,4 +1166,22 @@ pub(crate) fn check_page_index_limit(size: u32, limits: &Limits) -> Result<(), A
         .into());
     }
     Ok(())
+}
+
+fn check_filter_bitmask_limit(
+    row_group_index: u32,
+    rg_rows_u32: u32,
+    limits: &Limits,
+) -> Result<usize, ArrowError> {
+    let byte_len = (rg_rows_u32 as usize).div_ceil(8);
+    let limit =
+        (limits.page_size_max() as usize).clamp(FILTER_BITMASK_SIZE_MIN, FILTER_BITMASK_SIZE_MAX);
+    if byte_len > limit {
+        return Err(ArrowError::InvalidRowSelection {
+            reason: format!(
+                "row group {row_group_index} filter bitmask ({byte_len} bytes for {rg_rows_u32} rows) exceeds limit of {limit} bytes"
+            ),
+        });
+    }
+    Ok(byte_len)
 }

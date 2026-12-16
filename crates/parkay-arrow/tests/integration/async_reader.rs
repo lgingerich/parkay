@@ -1510,3 +1510,141 @@ async fn async_with_byte_range_caches_driving_offset_index_and_partitions_cleanl
         );
     }
 }
+
+/// `AsyncFileReader` wrapper enforcing strict HTTP/object-store range invariants:
+/// every `get_bytes` and `get_byte_ranges` range must satisfy `start < end`, and
+/// `get_byte_ranges` must never be invoked with an empty slice.
+struct StrictNonEmptyRangeAsyncReader {
+    inner: Bytes,
+    range_calls: Arc<AtomicU64>,
+}
+
+impl StrictNonEmptyRangeAsyncReader {
+    fn new(inner: Bytes) -> (Self, Arc<AtomicU64>) {
+        let range_calls = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner,
+                range_calls: Arc::clone(&range_calls),
+            },
+            range_calls,
+        )
+    }
+}
+
+impl AsyncFileReader for StrictNonEmptyRangeAsyncReader {
+    fn len(&self) -> u64 {
+        self.inner.len() as u64
+    }
+
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>> {
+        assert!(
+            range.start < range.end,
+            "get_bytes called with empty or inverted range: {range:?}"
+        );
+        self.inner.get_bytes(range)
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+        assert!(
+            !ranges.is_empty(),
+            "get_byte_ranges called with empty range list"
+        );
+        for range in &ranges {
+            assert!(
+                range.start < range.end,
+                "get_byte_ranges called with empty or inverted range: {range:?}"
+            );
+        }
+        self.range_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_byte_ranges(ranges)
+    }
+}
+
+/// Builds a Parquet file with one `INT32` column (`a`) and one row group per slice in
+/// `row_groups`; an empty slice produces a genuine `num_rows == 0` row group whose column
+/// chunk has `compressed_size == 0`.
+fn build_int32_row_groups_fixture(row_groups: &[&[i32]]) -> Bytes {
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let parquet_schema =
+        Arc::new(parse_message_type("message root { REQUIRED INT32 a; }").unwrap());
+    let mut file = Vec::new();
+    let mut writer = SerializedFileWriter::new(
+        &mut file,
+        parquet_schema,
+        Arc::new(WriterProperties::builder().build()),
+    )
+    .unwrap();
+    for values in row_groups {
+        let mut rg = writer.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<parquet::data_type::Int32Type>()
+            .write_batch(values, None, None)
+            .unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+    Bytes::from(file)
+}
+
+#[tokio::test]
+async fn async_stream_skips_empty_row_groups_without_empty_byte_ranges() {
+    // 1. File containing ONLY a single empty row group (`num_rows == 0`).
+    let only_empty_bytes = build_int32_row_groups_fixture(&[&[]]);
+    for prefetch in [true, false] {
+        let (reader, range_calls) = StrictNonEmptyRangeAsyncReader::new(only_empty_bytes.clone());
+        let builder = ParquetRecordBatchStreamBuilder::try_new(reader)
+            .await
+            .unwrap();
+        assert_eq!(builder.metadata().row_group_count(), 1);
+        assert_eq!(builder.metadata().row_group_row_count(0), Some(0));
+
+        let stream = builder.with_prefetch_row_groups(prefetch).build().unwrap();
+        let batches = collect_stream(stream).await.unwrap();
+        assert!(
+            batches.is_empty(),
+            "expected zero batches for only-empty-RG file (prefetch={prefetch})"
+        );
+        assert_eq!(
+            range_calls.load(Ordering::Relaxed),
+            0,
+            "expected zero get_byte_ranges calls for only-empty-RG file (prefetch={prefetch})"
+        );
+    }
+
+    // 2. File containing `[empty RG, non-empty RG, empty RG]`.
+    let mixed_bytes = build_int32_row_groups_fixture(&[&[], &[10, 20, 30, 40], &[]]);
+    for prefetch in [true, false] {
+        let (reader, range_calls) = StrictNonEmptyRangeAsyncReader::new(mixed_bytes.clone());
+        let builder = ParquetRecordBatchStreamBuilder::try_new(reader)
+            .await
+            .unwrap();
+        assert_eq!(builder.metadata().row_group_count(), 3);
+        assert_eq!(builder.metadata().row_group_row_count(0), Some(0));
+        assert_eq!(builder.metadata().row_group_row_count(1), Some(4));
+        assert_eq!(builder.metadata().row_group_row_count(2), Some(0));
+
+        let schema = Arc::clone(builder.arrow_schema());
+        let stream = builder
+            .with_batch_size(2)
+            .with_prefetch_row_groups(prefetch)
+            .build()
+            .unwrap();
+        let batches = collect_stream(stream).await.unwrap();
+        let got = concat_batches(&schema, &batches);
+        assert_eq!(got.num_rows(), 4);
+        let got_values = got.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(got_values.values(), &[10, 20, 30, 40]);
+        assert_eq!(
+            range_calls.load(Ordering::Relaxed),
+            1,
+            "expected exactly 1 get_byte_ranges call for the single non-empty RG (prefetch={prefetch})"
+        );
+    }
+}
