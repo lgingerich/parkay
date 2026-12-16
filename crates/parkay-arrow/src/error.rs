@@ -36,6 +36,13 @@ pub enum ArrowError {
     #[error(transparent)]
     Variant(#[from] parkay::variant::VariantError),
 
+    /// A shredded Parquet Variant Arrow array violated a shredding schema or row invariant.
+    #[error("invalid shredded variant: {reason}")]
+    InvalidVariantShredding {
+        /// Description of the shredding invariant that failed.
+        reason: String,
+    },
+
     /// An Arrow schema or array error returned by `arrow-*`.
     #[error(transparent)]
     Arrow(#[from] arrow_schema::ArrowError),

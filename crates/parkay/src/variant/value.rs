@@ -13,6 +13,8 @@ pub const DECIMAL4_MAX_SCALE: u8 = 9;
 pub const DECIMAL8_MAX_SCALE: u8 = 18;
 /// Maximum scale for `Decimal16` (38 decimal digits).
 pub const DECIMAL16_MAX_SCALE: u8 = 38;
+/// Exclusive upper bound for Variant `TIME` (microseconds in a 24-hour day).
+pub(super) const TIME_NTZ_MAX_MICROS: i64 = 86_400_000_000;
 
 /// Basic type tag in bits `0..=1` of a Variant value header byte.
 pub(super) const BASIC_PRIMITIVE: u8 = 0;
@@ -62,21 +64,25 @@ impl<'a> Variant<'a> {
         Self::from_metadata(metadata, value)
     }
 
-    /// Parses a Variant from a validated [`VariantMetadata`] and a `value` byte slice.
+    /// Parses a Variant from a validated [`VariantMetadata`] and a `value` byte slice,
+    /// rejecting trailing bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`VariantError`] if the top-level value header is invalid or truncated.
+    /// Returns [`VariantError`] if the top-level value header is invalid, truncated, or
+    /// followed by trailing bytes.
     pub fn from_metadata(
         metadata: VariantMetadata<'a>,
         value: &'a [u8],
     ) -> Result<Self, VariantError> {
-        let variant = Self {
+        let (_decoded, consumed) = decode_value(metadata, value)?;
+        if consumed != value.len() {
+            return Err(VariantError::TrailingBytes);
+        }
+        Ok(Self {
             metadata,
             value_bytes: value,
-        };
-        let _ = variant.decode()?;
-        Ok(variant)
+        })
     }
 
     /// Parses a Variant from a concatenated `metadata || value` buffer (such as official
@@ -108,7 +114,7 @@ impl<'a> Variant<'a> {
     ///
     /// Returns [`VariantError`] if the value bytes are malformed or truncated.
     pub fn decode(&self) -> Result<VariantValue<'a>, VariantError> {
-        decode_value(self.metadata, self.value_bytes)
+        decode_value(self.metadata, self.value_bytes).map(|(v, _)| v)
     }
 
     /// Recursively validates this Variant and all nested objects/arrays up to
@@ -119,7 +125,20 @@ impl<'a> Variant<'a> {
     /// Returns [`VariantError`] if any nested element is invalid or exceeds
     /// [`VARIANT_DEPTH_MAX`].
     pub fn validate(&self) -> Result<(), VariantError> {
-        validate_depth(self.metadata, self.value_bytes, 0)
+        self.validate_bounded(VARIANT_DEPTH_MAX)
+    }
+
+    /// Recursively validates this Variant and all nested objects/arrays up to `max_depth`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VariantError`] if any nested element is invalid or exceeds `max_depth`.
+    pub fn validate_bounded(&self, max_depth: u16) -> Result<(), VariantError> {
+        let (decoded, consumed) = decode_value(self.metadata, self.value_bytes)?;
+        if consumed != self.value_bytes.len() {
+            return Err(VariantError::TrailingBytes);
+        }
+        validate_decoded(decoded, 0, max_depth.min(VARIANT_DEPTH_MAX))
     }
 
     /// Compares two Variants for semantic equality independent of metadata dictionary
@@ -130,13 +149,9 @@ impl<'a> Variant<'a> {
     /// Returns [`VariantError`] if either Variant contains malformed nested values or
     /// exceeds [`VARIANT_DEPTH_MAX`].
     pub fn semantic_eq(&self, other: &Variant<'_>) -> Result<bool, VariantError> {
-        semantic_eq_depth(
-            self.metadata,
-            self.value_bytes,
-            other.metadata,
-            other.value_bytes,
-            0,
-        )
+        let (a, _) = decode_value(self.metadata, self.value_bytes)?;
+        let (b, _) = decode_value(other.metadata, other.value_bytes)?;
+        semantic_eq_decoded(a, b, 0)
     }
 }
 
@@ -238,6 +253,20 @@ impl<'a> VariantObject<'a> {
     /// Returns [`VariantError`] if `index >= self.len()`, the field ID is out of bounds,
     /// or the field's value slice is malformed.
     pub fn entry(&self, index: u32) -> Result<(&'a str, Variant<'a>), VariantError> {
+        let (name, _decoded, slice, _start) = self.entry_parts(index)?;
+        Ok((
+            name,
+            Variant {
+                metadata: self.metadata,
+                value_bytes: slice,
+            },
+        ))
+    }
+
+    pub(super) fn entry_parts(
+        &self,
+        index: u32,
+    ) -> Result<(&'a str, VariantValue<'a>, &'a [u8], usize), VariantError> {
         if index >= self.len {
             return Err(VariantError::InvalidOffsets);
         }
@@ -252,14 +281,12 @@ impl<'a> VariantObject<'a> {
             self.offsets_start + idx * off_w,
             self.field_offset_size,
         )? as usize;
-        // Object values may be stored in any order; each value is self-delimiting within
-        // `values_start..values_end`.
-        let val_slice = self
+        let tail = self
             .bytes
             .get(self.values_start + start..self.values_end)
             .ok_or(VariantError::InvalidOffsets)?;
-        let variant = Variant::from_metadata(self.metadata, val_slice)?;
-        Ok((name, variant))
+        let (decoded, consumed) = decode_value(self.metadata, tail)?;
+        Ok((name, decoded, &tail[..consumed], start))
     }
 
     /// Looks up a field by `name`, returning `Ok(None)` if absent.
@@ -325,6 +352,17 @@ impl<'a> VariantArray<'a> {
     ///
     /// Returns [`VariantError`] if `index >= self.len()` or the element is malformed.
     pub fn get(&self, index: u32) -> Result<Variant<'a>, VariantError> {
+        let (_decoded, slice) = self.get_parts(index)?;
+        Ok(Variant {
+            metadata: self.metadata,
+            value_bytes: slice,
+        })
+    }
+
+    pub(super) fn get_parts(
+        &self,
+        index: u32,
+    ) -> Result<(VariantValue<'a>, &'a [u8]), VariantError> {
         if index >= self.len {
             return Err(VariantError::InvalidOffsets);
         }
@@ -344,7 +382,11 @@ impl<'a> VariantArray<'a> {
             .bytes
             .get(self.values_start + start..self.values_start + end)
             .ok_or(VariantError::InvalidOffsets)?;
-        Variant::from_metadata(self.metadata, val_slice)
+        let (decoded, consumed) = decode_value(self.metadata, val_slice)?;
+        if consumed != val_slice.len() {
+            return Err(VariantError::TrailingBytes);
+        }
+        Ok((decoded, val_slice))
     }
 
     /// Iterates over all elements in index order.
@@ -372,10 +414,10 @@ fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], Va
     Ok(buf)
 }
 
-fn decode_value<'a>(
+pub(super) fn decode_value<'a>(
     metadata: VariantMetadata<'a>,
     bytes: &'a [u8],
-) -> Result<VariantValue<'a>, VariantError> {
+) -> Result<(VariantValue<'a>, usize), VariantError> {
     let Some(&header) = bytes.first() else {
         return Err(VariantError::Truncated {
             needed: 1,
@@ -391,102 +433,129 @@ fn decode_value<'a>(
             let len = header_value as usize;
             let raw = read_exact_bytes(bytes, 1, len)?;
             let s = std::str::from_utf8(raw).map_err(|_err| VariantError::InvalidUtf8)?;
-            Ok(VariantValue::String(s))
+            Ok((VariantValue::String(s), 1 + len))
         }
-        BASIC_OBJECT => decode_object(metadata, header_value, bytes).map(VariantValue::Object),
-        BASIC_ARRAY => decode_array(metadata, header_value, bytes).map(VariantValue::Array),
+        BASIC_OBJECT => {
+            let obj = decode_object(metadata, header_value, bytes)?;
+            let consumed = obj.values_end;
+            Ok((VariantValue::Object(obj), consumed))
+        }
+        BASIC_ARRAY => {
+            let (arr, consumed) = decode_array(metadata, header_value, bytes)?;
+            Ok((VariantValue::Array(arr), consumed))
+        }
         _ => unreachable!("2-bit basic_type is always 0..=3"),
     }
 }
 
-fn decode_primitive(type_id: u8, bytes: &[u8]) -> Result<VariantValue<'_>, VariantError> {
+fn decode_primitive(type_id: u8, bytes: &[u8]) -> Result<(VariantValue<'_>, usize), VariantError> {
     match type_id {
-        PRIM_NULL => Ok(VariantValue::Null),
-        PRIM_BOOLEAN_TRUE => Ok(VariantValue::Boolean(true)),
-        PRIM_BOOLEAN_FALSE => Ok(VariantValue::Boolean(false)),
-        PRIM_INT8 => Ok(VariantValue::Int8(
-            read_array::<1>(bytes, 1)?[0].cast_signed(),
+        PRIM_NULL => Ok((VariantValue::Null, 1)),
+        PRIM_BOOLEAN_TRUE => Ok((VariantValue::Boolean(true), 1)),
+        PRIM_BOOLEAN_FALSE => Ok((VariantValue::Boolean(false), 1)),
+        PRIM_INT8 => Ok((
+            VariantValue::Int8(read_array::<1>(bytes, 1)?[0].cast_signed()),
+            2,
         )),
-        PRIM_INT16 => Ok(VariantValue::Int16(i16::from_le_bytes(read_array(
-            bytes, 1,
-        )?))),
-        PRIM_INT32 => Ok(VariantValue::Int32(i32::from_le_bytes(read_array(
-            bytes, 1,
-        )?))),
-        PRIM_INT64 => Ok(VariantValue::Int64(i64::from_le_bytes(read_array(
-            bytes, 1,
-        )?))),
-        PRIM_DOUBLE => Ok(VariantValue::Double(f64::from_le_bytes(read_array(
-            bytes, 1,
-        )?))),
+        PRIM_INT16 => Ok((
+            VariantValue::Int16(i16::from_le_bytes(read_array(bytes, 1)?)),
+            3,
+        )),
+        PRIM_INT32 => Ok((
+            VariantValue::Int32(i32::from_le_bytes(read_array(bytes, 1)?)),
+            5,
+        )),
+        PRIM_INT64 => Ok((
+            VariantValue::Int64(i64::from_le_bytes(read_array(bytes, 1)?)),
+            9,
+        )),
+        PRIM_DOUBLE => Ok((
+            VariantValue::Double(f64::from_le_bytes(read_array(bytes, 1)?)),
+            9,
+        )),
         PRIM_DECIMAL4 => {
-            let scale = read_array::<1>(bytes, 1)?[0];
-            if scale > DECIMAL4_MAX_SCALE {
-                return Err(VariantError::InvalidDecimalScale {
+            let scale = read_decimal_scale(bytes, DECIMAL4_MAX_SCALE)?;
+            Ok((
+                VariantValue::Decimal4 {
+                    value: i32::from_le_bytes(read_array(bytes, 2)?),
                     scale,
-                    max_scale: DECIMAL4_MAX_SCALE,
-                });
-            }
-            let value = i32::from_le_bytes(read_array(bytes, 2)?);
-            Ok(VariantValue::Decimal4 { value, scale })
+                },
+                6,
+            ))
         }
         PRIM_DECIMAL8 => {
-            let scale = read_array::<1>(bytes, 1)?[0];
-            if scale > DECIMAL8_MAX_SCALE {
-                return Err(VariantError::InvalidDecimalScale {
+            let scale = read_decimal_scale(bytes, DECIMAL8_MAX_SCALE)?;
+            Ok((
+                VariantValue::Decimal8 {
+                    value: i64::from_le_bytes(read_array(bytes, 2)?),
                     scale,
-                    max_scale: DECIMAL8_MAX_SCALE,
-                });
-            }
-            let value = i64::from_le_bytes(read_array(bytes, 2)?);
-            Ok(VariantValue::Decimal8 { value, scale })
+                },
+                10,
+            ))
         }
         PRIM_DECIMAL16 => {
-            let scale = read_array::<1>(bytes, 1)?[0];
-            if scale > DECIMAL16_MAX_SCALE {
-                return Err(VariantError::InvalidDecimalScale {
+            let scale = read_decimal_scale(bytes, DECIMAL16_MAX_SCALE)?;
+            Ok((
+                VariantValue::Decimal16 {
+                    value: i128::from_le_bytes(read_array(bytes, 2)?),
                     scale,
-                    max_scale: DECIMAL16_MAX_SCALE,
-                });
-            }
-            let value = i128::from_le_bytes(read_array(bytes, 2)?);
-            Ok(VariantValue::Decimal16 { value, scale })
+                },
+                18,
+            ))
         }
-        PRIM_DATE => Ok(VariantValue::Date(i32::from_le_bytes(read_array(
-            bytes, 1,
-        )?))),
-        PRIM_TIMESTAMP => Ok(VariantValue::Timestamp(i64::from_le_bytes(read_array(
-            bytes, 1,
-        )?))),
-        PRIM_TIMESTAMP_NTZ => Ok(VariantValue::TimestampNtz(i64::from_le_bytes(read_array(
-            bytes, 1,
-        )?))),
-        PRIM_FLOAT => Ok(VariantValue::Float(f32::from_le_bytes(read_array(
-            bytes, 1,
-        )?))),
+        PRIM_DATE => Ok((
+            VariantValue::Date(i32::from_le_bytes(read_array(bytes, 1)?)),
+            5,
+        )),
+        PRIM_TIMESTAMP => Ok((
+            VariantValue::Timestamp(i64::from_le_bytes(read_array(bytes, 1)?)),
+            9,
+        )),
+        PRIM_TIMESTAMP_NTZ => Ok((
+            VariantValue::TimestampNtz(i64::from_le_bytes(read_array(bytes, 1)?)),
+            9,
+        )),
+        PRIM_FLOAT => Ok((
+            VariantValue::Float(f32::from_le_bytes(read_array(bytes, 1)?)),
+            5,
+        )),
         PRIM_BINARY => {
             let len = u32::from_le_bytes(read_array(bytes, 1)?) as usize;
             let raw = read_exact_bytes(bytes, 5, len)?;
-            Ok(VariantValue::Binary(raw))
+            Ok((VariantValue::Binary(raw), 5 + len))
         }
         PRIM_STRING => {
             let len = u32::from_le_bytes(read_array(bytes, 1)?) as usize;
             let raw = read_exact_bytes(bytes, 5, len)?;
             let s = std::str::from_utf8(raw).map_err(|_err| VariantError::InvalidUtf8)?;
-            Ok(VariantValue::String(s))
+            Ok((VariantValue::String(s), 5 + len))
         }
-        PRIM_TIME_NTZ => Ok(VariantValue::TimeNtz(i64::from_le_bytes(read_array(
-            bytes, 1,
-        )?))),
-        PRIM_TIMESTAMP_NANOS => Ok(VariantValue::TimestampNanos(i64::from_le_bytes(
-            read_array(bytes, 1)?,
-        ))),
-        PRIM_TIMESTAMP_NTZ_NANOS => Ok(VariantValue::TimestampNtzNanos(i64::from_le_bytes(
-            read_array(bytes, 1)?,
-        ))),
-        PRIM_UUID => Ok(VariantValue::Uuid(read_array(bytes, 1)?)),
+        PRIM_TIME_NTZ => {
+            let micros = i64::from_le_bytes(read_array(bytes, 1)?);
+            if !(0..TIME_NTZ_MAX_MICROS).contains(&micros) {
+                return Err(VariantError::InvalidTimeValue);
+            }
+            Ok((VariantValue::TimeNtz(micros), 9))
+        }
+        PRIM_TIMESTAMP_NANOS => Ok((
+            VariantValue::TimestampNanos(i64::from_le_bytes(read_array(bytes, 1)?)),
+            9,
+        )),
+        PRIM_TIMESTAMP_NTZ_NANOS => Ok((
+            VariantValue::TimestampNtzNanos(i64::from_le_bytes(read_array(bytes, 1)?)),
+            9,
+        )),
+        PRIM_UUID => Ok((VariantValue::Uuid(read_array(bytes, 1)?), 17)),
         _ => Err(VariantError::UnknownPrimitiveType { type_id }),
     }
+}
+
+fn read_decimal_scale(bytes: &[u8], max_scale: u8) -> Result<u8, VariantError> {
+    let scale = read_array::<1>(bytes, 1)?[0];
+    if scale > max_scale {
+        return Err(VariantError::InvalidDecimalScale { scale, max_scale });
+    }
+    Ok(scale)
 }
 
 fn decode_object<'a>(
@@ -556,7 +625,7 @@ fn decode_array<'a>(
     metadata: VariantMetadata<'a>,
     header_value: u8,
     bytes: &'a [u8],
-) -> Result<VariantArray<'a>, VariantError> {
+) -> Result<(VariantArray<'a>, usize), VariantError> {
     let field_offset_size = (header_value & 0x03) + 1;
     let is_large = ((header_value >> 2) & 0x01) != 0;
     let len_width = if is_large { 4_u8 } else { 1_u8 };
@@ -579,7 +648,7 @@ fn decode_array<'a>(
             available: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
         });
     }
-    validate_offset_table(
+    let total_values_len = validate_offset_table(
         bytes,
         offsets_start,
         offset_count,
@@ -587,14 +656,17 @@ fn decode_array<'a>(
         values_start,
     )?;
 
-    Ok(VariantArray {
-        metadata,
-        bytes,
-        field_offset_size,
-        len,
-        offsets_start,
-        values_start,
-    })
+    Ok((
+        VariantArray {
+            metadata,
+            bytes,
+            field_offset_size,
+            len,
+            offsets_start,
+            values_start,
+        },
+        values_start + total_values_len,
+    ))
 }
 
 fn validate_offset_table(
@@ -603,11 +675,11 @@ fn validate_offset_table(
     offset_count: usize,
     width: u8,
     values_start: usize,
-) -> Result<(), VariantError> {
+) -> Result<usize, VariantError> {
     let values_len = bytes.len() - values_start;
     let w = width as usize;
     let mut prev = read_uint(bytes, offsets_start, width)? as usize;
-    if prev > values_len {
+    if prev != 0 {
         return Err(VariantError::InvalidOffsets);
     }
     for i in 1..offset_count {
@@ -617,41 +689,56 @@ fn validate_offset_table(
         }
         prev = cur;
     }
-    Ok(())
+    Ok(prev)
 }
 
-fn validate_depth(
-    metadata: VariantMetadata<'_>,
-    value_bytes: &[u8],
+fn validate_decoded(
+    decoded: VariantValue<'_>,
     depth: u16,
+    max_depth: u16,
 ) -> Result<(), VariantError> {
-    if depth > VARIANT_DEPTH_MAX {
+    if depth > max_depth {
         return Err(VariantError::DepthExceeded {
             limit: VARIANT_DEPTH_MAX,
         });
     }
-    match decode_value(metadata, value_bytes)? {
+    match decoded {
         VariantValue::Object(obj) => {
-            let mut seen_offsets = Vec::with_capacity(obj.len() as usize);
-            let w = obj.field_offset_size as usize;
-            for i in 0..obj.len() as usize {
-                let off = read_uint(obj.bytes, obj.offsets_start + i * w, obj.field_offset_size)?;
-                seen_offsets.push(off);
+            // Check strictly sorted unique field names and disjoint non-overlapping value
+            // byte intervals (preventing exponential overlap/aliasing DoS).
+            let mut entries: Vec<(usize, usize, VariantValue<'_>)> =
+                Vec::with_capacity(obj.len() as usize);
+            let mut prev_name: Option<&str> = None;
+            let total_values_len = obj.values_end - obj.values_start;
+            for i in 0..obj.len() {
+                let (name, child_val, child_slice, start) = obj.entry_parts(i)?;
+                if let Some(prev) = prev_name {
+                    match prev.cmp(name) {
+                        std::cmp::Ordering::Less => {}
+                        std::cmp::Ordering::Equal => return Err(VariantError::DuplicateFieldName),
+                        std::cmp::Ordering::Greater => return Err(VariantError::UnsortedKeys),
+                    }
+                }
+                prev_name = Some(name);
+                let end = start + child_slice.len();
+                if end > total_values_len {
+                    return Err(VariantError::InvalidOffsets);
+                }
+                entries.push((start, end, child_val));
             }
-            seen_offsets.sort_unstable();
-            if seen_offsets.windows(2).any(|pair| pair[0] == pair[1]) {
+            entries.sort_unstable_by_key(|&(start, _, _)| start);
+            if entries.windows(2).any(|pair| pair[0].1 > pair[1].0) {
                 return Err(VariantError::InvalidOffsets);
             }
-            for entry in obj.iter() {
-                let (_name, val) = entry?;
-                validate_depth(metadata, val.value_bytes, depth + 1)?;
+            for (_, _, child_val) in entries {
+                validate_decoded(child_val, depth + 1, max_depth)?;
             }
             Ok(())
         }
         VariantValue::Array(arr) => {
-            for elem in arr.iter() {
-                let val = elem?;
-                validate_depth(metadata, val.value_bytes, depth + 1)?;
+            for i in 0..arr.len() {
+                let (child_val, _slice) = arr.get_parts(i)?;
+                validate_decoded(child_val, depth + 1, max_depth)?;
             }
             Ok(())
         }
@@ -659,11 +746,9 @@ fn validate_depth(
     }
 }
 
-fn semantic_eq_depth(
-    meta_a: VariantMetadata<'_>,
-    val_a: &[u8],
-    meta_b: VariantMetadata<'_>,
-    val_b: &[u8],
+fn semantic_eq_decoded(
+    a: VariantValue<'_>,
+    b: VariantValue<'_>,
     depth: u16,
 ) -> Result<bool, VariantError> {
     if depth > VARIANT_DEPTH_MAX {
@@ -671,8 +756,6 @@ fn semantic_eq_depth(
             limit: VARIANT_DEPTH_MAX,
         });
     }
-    let a = decode_value(meta_a, val_a)?;
-    let b = decode_value(meta_b, val_b)?;
     let equal = match (a, b) {
         (VariantValue::Null, VariantValue::Null) => true,
         (VariantValue::Boolean(x), VariantValue::Boolean(y)) => x == y,
@@ -726,9 +809,9 @@ fn semantic_eq_depth(
                 return Ok(false);
             }
             for i in 0..arr_a.len() {
-                let ea = arr_a.get(i)?;
-                let eb = arr_b.get(i)?;
-                if !semantic_eq_depth(meta_a, ea.value_bytes, meta_b, eb.value_bytes, depth + 1)? {
+                let (ea, _) = arr_a.get_parts(i)?;
+                let (eb, _) = arr_b.get_parts(i)?;
+                if !semantic_eq_decoded(ea, eb, depth + 1)? {
                     return Ok(false);
                 }
             }
@@ -739,11 +822,9 @@ fn semantic_eq_depth(
                 return Ok(false);
             }
             for i in 0..obj_a.len() {
-                let (name_a, va) = obj_a.entry(i)?;
-                let Some(vb) = obj_b.get(name_a)? else {
-                    return Ok(false);
-                };
-                if !semantic_eq_depth(meta_a, va.value_bytes, meta_b, vb.value_bytes, depth + 1)? {
+                let (name_a, va, _, _) = obj_a.entry_parts(i)?;
+                let (name_b, vb, _, _) = obj_b.entry_parts(i)?;
+                if name_a != name_b || !semantic_eq_decoded(va, vb, depth + 1)? {
                     return Ok(false);
                 }
             }

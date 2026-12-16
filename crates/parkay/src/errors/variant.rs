@@ -15,7 +15,7 @@ pub enum VariantError {
         available: u32,
     },
     /// Variant metadata declared an unsupported specification version (only version `1` is
-    /// supported).
+    /// supported) or set a reserved header bit.
     #[error("unsupported variant specification version {version}")]
     UnsupportedVersion {
         /// The unsupported version number from the metadata header.
@@ -30,7 +30,8 @@ pub enum VariantError {
     /// A Variant string or metadata dictionary key was not valid UTF-8.
     #[error("invalid UTF-8 in variant string")]
     InvalidUtf8,
-    /// A Variant metadata or container offset table was out of bounds or non-monotonic.
+    /// A Variant metadata or container offset table was out of bounds, overlapping, or
+    /// non-monotonic.
     #[error("invalid variant offset table")]
     InvalidOffsets,
     /// An object field ID was out of bounds of the Variant metadata dictionary.
@@ -49,16 +50,24 @@ pub enum VariantError {
         /// Maximum permitted scale for this decimal width.
         max_scale: u8,
     },
+    /// A `TimeNtz` value was outside `[0, 86_400_000_000)` microseconds since midnight.
+    #[error("invalid variant TIME value (expected 0..86_400_000_000 microseconds)")]
+    InvalidTimeValue,
     /// Nested Variant objects/arrays exceeded [`crate::variant::VARIANT_DEPTH_MAX`].
     #[error("variant nesting depth exceeded limit {limit}")]
     DepthExceeded {
         /// Maximum permitted nesting depth.
         limit: u16,
     },
-    /// A shredded Variant violated a shredding invariant (e.g., conflicting `value` and
-    /// `typed_value`, duplicate object key, or unsupported shredded type).
-    #[error("invalid shredded variant structure")]
-    InvalidShredding,
+    /// A Variant object or sorted metadata dictionary contained a duplicate field name.
+    #[error("duplicate field name in variant object or dictionary")]
+    DuplicateFieldName,
+    /// A Variant object or `sorted_strings` metadata dictionary had out-of-order keys.
+    #[error("unsorted keys in variant object or sorted dictionary")]
+    UnsortedKeys,
+    /// Unexpected trailing bytes remained after decoding a Variant metadata or value buffer.
+    #[error("unexpected trailing bytes in variant payload")]
+    TrailingBytes,
 }
 
 const _: () = assert!(size_of::<VariantError>() <= 12);

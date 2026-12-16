@@ -22,14 +22,19 @@ pub struct VariantMetadata<'a> {
 }
 
 impl<'a> VariantMetadata<'a> {
-    /// Parses and validates a Variant metadata dictionary from `bytes`.
+    /// Parses and validates a Variant metadata dictionary from `bytes`, rejecting trailing
+    /// bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`VariantError`] if `bytes` is truncated, declares an unsupported version,
-    /// has invalid or non-monotonic offsets, or contains invalid UTF-8 keys.
+    /// Returns [`VariantError`] if `bytes` is truncated, has trailing bytes, declares an
+    /// unsupported version, has invalid or non-monotonic offsets, violates `sorted_strings`,
+    /// or contains invalid UTF-8 keys.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, VariantError> {
-        let (metadata, _consumed) = Self::parse_prefix(bytes)?;
+        let (metadata, consumed) = Self::parse_prefix(bytes)?;
+        if consumed != bytes.len() {
+            return Err(VariantError::TrailingBytes);
+        }
         Ok(metadata)
     }
 
@@ -54,6 +59,9 @@ impl<'a> VariantMetadata<'a> {
         if version != VARIANT_VERSION {
             return Err(VariantError::UnsupportedVersion { version });
         }
+        if ((header >> 5) & 0x01) != 0 {
+            return Err(VariantError::UnsupportedVersion { version: header });
+        }
         let sorted_strings = ((header >> 4) & 0x01) != 0;
         let offset_size = ((header >> 6) & 0x03) + 1;
         let width = offset_size as usize;
@@ -76,21 +84,28 @@ impl<'a> VariantMetadata<'a> {
             });
         }
 
-        // Validate monotonic offsets and UTF-8 for every dictionary entry.
+        // Validate monotonic offsets, UTF-8, and (when declared) strictly sorted keys.
         let mut prev_off = read_uint(bytes, offsets_start, offset_size)? as usize;
         if prev_off != 0 {
             return Err(VariantError::InvalidOffsets);
         }
         let string_table_len = bytes.len() - strings_start;
+        let mut prev_key: Option<&str> = None;
         for i in 1..offset_count {
             let off = read_uint(bytes, offsets_start + i * width, offset_size)? as usize;
             if off < prev_off || off > string_table_len {
                 return Err(VariantError::InvalidOffsets);
             }
             let entry = &bytes[strings_start + prev_off..strings_start + off];
-            if std::str::from_utf8(entry).is_err() {
-                return Err(VariantError::InvalidUtf8);
+            let key = std::str::from_utf8(entry).map_err(|_err| VariantError::InvalidUtf8)?;
+            if sorted_strings && let Some(prev) = prev_key {
+                match prev.cmp(key) {
+                    std::cmp::Ordering::Less => {}
+                    std::cmp::Ordering::Equal => return Err(VariantError::DuplicateFieldName),
+                    std::cmp::Ordering::Greater => return Err(VariantError::UnsortedKeys),
+                }
             }
+            prev_key = Some(key);
             prev_off = off;
         }
         let strings_end = strings_start + prev_off;

@@ -42,8 +42,8 @@ fn decode_validate_and_roundtrip_all_official_variant_binary_fixtures() {
             .unwrap_or_else(|err| panic!("{stem}: validate failed: {err}"));
 
         // Round-trip through OwnedVariant + VariantBuilder and verify semantic equality.
-        let owned = OwnedVariant::from_variant(variant)
-            .unwrap_or_else(|err| panic!("{stem}: OwnedVariant::from_variant failed: {err}"));
+        let owned = OwnedVariant::try_from(variant)
+            .unwrap_or_else(|err| panic!("{stem}: OwnedVariant::try_from failed: {err}"));
         builder
             .encode(&owned, &mut meta_out, &mut val_out)
             .unwrap_or_else(|err| panic!("{stem}: VariantBuilder::encode failed: {err}"));
@@ -86,7 +86,7 @@ fn decode_and_roundtrip_all_valid_shredded_variant_bin_fixtures() {
             .validate()
             .unwrap_or_else(|err| panic!("{name}: validate failed: {err}"));
 
-        let owned = OwnedVariant::from_variant(variant).unwrap();
+        let owned = OwnedVariant::try_from(variant).unwrap();
         builder.encode(&owned, &mut meta_out, &mut val_out).unwrap();
         let rebuilt = Variant::try_new(&meta_out, &val_out).unwrap();
         assert!(
@@ -172,8 +172,72 @@ fn variant_error_paths_and_short_vs_long_string_equality() {
     ]);
     assert_eq!(
         builder.encode(&dup, &mut meta, &mut val),
-        Err(VariantError::InvalidShredding)
+        Err(VariantError::DuplicateFieldName)
     );
+
+    // Trailing bytes rejected on VariantMetadata::parse and Variant::try_new.
+    assert_eq!(
+        VariantMetadata::parse(&[0x01, 0x00, 0x00, 0xFF]),
+        Err(VariantError::TrailingBytes)
+    );
+    assert_eq!(
+        Variant::try_new(EMPTY_VARIANT_METADATA, &[0x00, 0xFF]).unwrap_err(),
+        VariantError::TrailingBytes
+    );
+
+    // Unsorted dictionary with `sorted_strings = 1` rejected.
+    let unsorted_meta = [0x11_u8, 0x02, 0x00, 0x01, 0x02, b'b', b'a'];
+    assert_eq!(
+        VariantMetadata::parse(&unsorted_meta),
+        Err(VariantError::UnsortedKeys)
+    );
+
+    // Out-of-range TimeNtz rejected on decode and encode.
+    let mut bad_time = vec![17_u8 << 2];
+    bad_time.extend_from_slice(&86_400_000_000_i64.to_le_bytes());
+    assert_eq!(
+        Variant::try_new(EMPTY_VARIANT_METADATA, &bad_time).unwrap_err(),
+        VariantError::InvalidTimeValue
+    );
+    assert_eq!(
+        builder.encode(&OwnedVariant::TimeNtz(-1), &mut meta, &mut val),
+        Err(VariantError::InvalidTimeValue)
+    );
+
+    // Non-zero array offsets[0] rejected.
+    let bad_arr = [0x03_u8, 0x00, 0x01, 0x00];
+    assert_eq!(
+        Variant::try_new(EMPTY_VARIANT_METADATA, &bad_arr).unwrap_err(),
+        VariantError::InvalidOffsets
+    );
+
+    // Overlapping object value intervals (field 0 = Int32 at 0..5, field 1 = Null at 2..3) rejected.
+    let two_key_meta = [0x11_u8, 0x02, 0x00, 0x01, 0x02, b'a', b'b'];
+    let overlap_obj = [
+        0x02_u8, // Object, 1-byte id/offset, small
+        0x02,    // 2 fields
+        0x00,
+        0x01, // field_ids: "a", "b"
+        0x00,
+        0x02,
+        0x05, // offsets: 0, 2 (inside 0..5!), end=5
+        5 << 2,
+        0x00,
+        0x00,
+        0x00,
+        0x00, // Int32(0) at 0..5 (byte at offset 2 is 0x00 = Null!)
+    ];
+    let overlap_var = Variant::try_new(&two_key_meta, &overlap_obj).unwrap();
+    assert_eq!(overlap_var.validate(), Err(VariantError::InvalidOffsets));
+
+    // Unsorted object keys ("b" before "a") rejected by validate().
+    let unsorted_obj = [
+        0x02_u8, 0x02, 0x01, 0x00, // field_ids: "b", "a"
+        0x00, 0x01, 0x02, // offsets: 0, 1, 2
+        0x00, 0x00, // Null, Null
+    ];
+    let unsorted_var = Variant::try_new(&two_key_meta, &unsorted_obj).unwrap();
+    assert_eq!(unsorted_var.validate(), Err(VariantError::UnsortedKeys));
 
     // ShortString vs long String encoding compare semantically equal.
     let short_str = [((3_u8) << 2) | 1, b'a', b'b', b'c'];

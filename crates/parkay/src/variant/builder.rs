@@ -4,8 +4,6 @@
 //! value)` byte pairs with a lexicographically sorted, deduplicated metadata dictionary
 //! (`sorted_strings = 1`) and compact `1`/`2`/`3`/`4`-byte offsets and field IDs.
 
-use std::collections::BTreeSet;
-
 use super::metadata::VARIANT_VERSION;
 use super::value::{
     BASIC_ARRAY, BASIC_OBJECT, BASIC_PRIMITIVE, BASIC_SHORT_STRING, DECIMAL4_MAX_SCALE,
@@ -13,7 +11,7 @@ use super::value::{
     PRIM_DATE, PRIM_DECIMAL4, PRIM_DECIMAL8, PRIM_DECIMAL16, PRIM_DOUBLE, PRIM_FLOAT, PRIM_INT8,
     PRIM_INT16, PRIM_INT32, PRIM_INT64, PRIM_NULL, PRIM_STRING, PRIM_TIME_NTZ, PRIM_TIMESTAMP,
     PRIM_TIMESTAMP_NANOS, PRIM_TIMESTAMP_NTZ, PRIM_TIMESTAMP_NTZ_NANOS, PRIM_UUID,
-    VARIANT_DEPTH_MAX, Variant, VariantValue,
+    TIME_NTZ_MAX_MICROS, VARIANT_DEPTH_MAX, Variant, VariantValue, decode_value,
 };
 use crate::errors::VariantError;
 
@@ -83,24 +81,33 @@ pub enum OwnedVariant {
 }
 
 impl OwnedVariant {
-    /// Converts a borrowed [`Variant`] into an [`OwnedVariant`] tree (bounded by
-    /// [`VARIANT_DEPTH_MAX`]).
+    /// Validates and converts a borrowed [`Variant`] into an [`OwnedVariant`] tree with
+    /// an explicit `max_depth` ceiling (capped at [`VARIANT_DEPTH_MAX`]).
     ///
     /// # Errors
     ///
-    /// Returns [`VariantError`] if any nested element is malformed or exceeds
-    /// [`VARIANT_DEPTH_MAX`].
-    pub fn from_variant(variant: Variant<'_>) -> Result<Self, VariantError> {
-        Self::from_variant_depth(variant, 0)
+    /// Returns [`VariantError`] if any nested element is invalid or exceeds `max_depth`.
+    pub fn from_variant_bounded(
+        variant: Variant<'_>,
+        max_depth: u16,
+    ) -> Result<Self, VariantError> {
+        let cap = max_depth.min(VARIANT_DEPTH_MAX);
+        variant.validate_bounded(cap)?;
+        let (decoded, _) = decode_value(variant.metadata(), variant.value_bytes())?;
+        Self::from_decoded(decoded, 0, cap)
     }
 
-    fn from_variant_depth(variant: Variant<'_>, depth: u16) -> Result<Self, VariantError> {
-        if depth > VARIANT_DEPTH_MAX {
+    fn from_decoded(
+        decoded: VariantValue<'_>,
+        depth: u16,
+        max_depth: u16,
+    ) -> Result<Self, VariantError> {
+        if depth > max_depth {
             return Err(VariantError::DepthExceeded {
                 limit: VARIANT_DEPTH_MAX,
             });
         }
-        let owned = match variant.decode()? {
+        let owned = match decoded {
             VariantValue::Null => Self::Null,
             VariantValue::Boolean(v) => Self::Boolean(v),
             VariantValue::Int8(v) => Self::Int8(v),
@@ -123,17 +130,20 @@ impl OwnedVariant {
             VariantValue::String(v) => Self::String(v.to_owned()),
             VariantValue::Object(obj) => {
                 let mut entries = Vec::with_capacity(obj.len() as usize);
-                for entry in obj.iter() {
-                    let (name, val) = entry?;
-                    entries.push((name.to_owned(), Self::from_variant_depth(val, depth + 1)?));
+                for i in 0..obj.len() {
+                    let (name, child_val, _, _) = obj.entry_parts(i)?;
+                    entries.push((
+                        name.to_owned(),
+                        Self::from_decoded(child_val, depth + 1, max_depth)?,
+                    ));
                 }
                 Self::Object(entries)
             }
             VariantValue::Array(arr) => {
                 let mut elems = Vec::with_capacity(arr.len() as usize);
-                for elem in arr.iter() {
-                    let val = elem?;
-                    elems.push(Self::from_variant_depth(val, depth + 1)?);
+                for i in 0..arr.len() {
+                    let (child_val, _) = arr.get_parts(i)?;
+                    elems.push(Self::from_decoded(child_val, depth + 1, max_depth)?);
                 }
                 Self::Array(elems)
             }
@@ -142,18 +152,24 @@ impl OwnedVariant {
     }
 }
 
-/// Reusable encoder that serializes an [`OwnedVariant`] into canonical v1 Variant
-/// `(metadata, value)` buffers.
-#[derive(Debug, Default)]
-pub struct VariantBuilder {
-    keys: Vec<String>,
+impl TryFrom<Variant<'_>> for OwnedVariant {
+    type Error = VariantError;
+
+    fn try_from(variant: Variant<'_>) -> Result<Self, Self::Error> {
+        Self::from_variant_bounded(variant, VARIANT_DEPTH_MAX)
+    }
 }
 
+/// Stateless encoder that serializes an [`OwnedVariant`] into canonical v1 Variant
+/// `(metadata, value)` buffers without cloning dictionary keys.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VariantBuilder;
+
 impl VariantBuilder {
-    /// Creates an empty reusable [`VariantBuilder`].
+    /// Creates a [`VariantBuilder`].
     #[must_use]
     pub const fn new() -> Self {
-        Self { keys: Vec::new() }
+        Self
     }
 
     /// Encodes `variant` into `metadata_out` and `value_out` (clearing both buffers first).
@@ -161,7 +177,7 @@ impl VariantBuilder {
     /// # Errors
     ///
     /// Returns [`VariantError`] if `variant` exceeds [`VARIANT_DEPTH_MAX`], contains
-    /// duplicate keys in any object, or has an out-of-range decimal scale.
+    /// duplicate keys in any object, or has an out-of-range decimal scale or time value.
     pub fn encode(
         &mut self,
         variant: &OwnedVariant,
@@ -170,21 +186,21 @@ impl VariantBuilder {
     ) -> Result<(), VariantError> {
         metadata_out.clear();
         value_out.clear();
-        self.keys.clear();
 
-        let mut key_set = BTreeSet::new();
-        collect_keys(variant, &mut key_set, 0)?;
-        self.keys.extend(key_set);
+        let mut keys: Vec<&str> = Vec::new();
+        collect_keys(variant, &mut keys, 0)?;
+        keys.sort_unstable();
+        keys.dedup();
 
-        encode_metadata(&self.keys, metadata_out)?;
-        encode_value(variant, &self.keys, value_out, 0)?;
+        encode_metadata(&keys, metadata_out)?;
+        encode_value(variant, &keys, value_out, 0)?;
         Ok(())
     }
 }
 
-fn collect_keys(
-    variant: &OwnedVariant,
-    keys: &mut BTreeSet<String>,
+fn collect_keys<'a>(
+    variant: &'a OwnedVariant,
+    keys: &mut Vec<&'a str>,
     depth: u16,
 ) -> Result<(), VariantError> {
     if depth > VARIANT_DEPTH_MAX {
@@ -195,7 +211,7 @@ fn collect_keys(
     match variant {
         OwnedVariant::Object(entries) => {
             for (k, v) in entries {
-                keys.insert(k.clone());
+                keys.push(k.as_str());
                 collect_keys(v, keys, depth + 1)?;
             }
         }
@@ -228,8 +244,8 @@ fn push_uint(out: &mut Vec<u8>, value: usize, width: u8) {
     out.extend_from_slice(&bytes[..width as usize]);
 }
 
-fn encode_metadata(keys: &[String], out: &mut Vec<u8>) -> Result<(), VariantError> {
-    let total_str_bytes: usize = keys.iter().map(String::len).sum();
+fn encode_metadata(keys: &[&str], out: &mut Vec<u8>) -> Result<(), VariantError> {
+    let total_str_bytes: usize = keys.iter().map(|k| k.len()).sum();
     let max_val = total_str_bytes.max(keys.len());
     let offset_size = uint_width(max_val)?;
     let sorted_bit = if keys.is_empty() { 0_u8 } else { 1_u8 << 4 };
@@ -256,7 +272,7 @@ fn push_prim(prim_id: u8, payload: &[u8], out: &mut Vec<u8>) {
 
 fn encode_value(
     variant: &OwnedVariant,
-    keys: &[String],
+    keys: &[&str],
     out: &mut Vec<u8>,
     depth: u16,
 ) -> Result<(), VariantError> {
@@ -303,7 +319,12 @@ fn encode_value(
         OwnedVariant::TimestampNtzNanos(v) => {
             push_prim(PRIM_TIMESTAMP_NTZ_NANOS, &v.to_le_bytes(), out);
         }
-        OwnedVariant::TimeNtz(v) => push_prim(PRIM_TIME_NTZ, &v.to_le_bytes(), out),
+        OwnedVariant::TimeNtz(v) => {
+            if !(0..TIME_NTZ_MAX_MICROS).contains(v) {
+                return Err(VariantError::InvalidTimeValue);
+            }
+            push_prim(PRIM_TIME_NTZ, &v.to_le_bytes(), out);
+        }
         OwnedVariant::Uuid(v) => push_prim(PRIM_UUID, v, out),
         OwnedVariant::Binary(v) => {
             let len = u32::try_from(v.len()).map_err(|_err| VariantError::InvalidOffsets)?;
@@ -346,7 +367,7 @@ fn encode_decimal(
 
 fn encode_object(
     entries: &[(String, OwnedVariant)],
-    keys: &[String],
+    keys: &[&str],
     out: &mut Vec<u8>,
     depth: u16,
 ) -> Result<(), VariantError> {
@@ -354,14 +375,14 @@ fn encode_object(
     let mut sorted: Vec<(usize, &OwnedVariant)> = Vec::with_capacity(entries.len());
     for (k, v) in entries {
         let field_id = keys
-            .binary_search(k)
-            .map_err(|_err| VariantError::InvalidShredding)?;
+            .binary_search(&k.as_str())
+            .map_err(|_err| VariantError::DuplicateFieldName)?;
         sorted.push((field_id, v));
     }
     sorted.sort_unstable_by_key(|&(id, _)| id);
     for pair in sorted.windows(2) {
         if pair[0].0 == pair[1].0 {
-            return Err(VariantError::InvalidShredding);
+            return Err(VariantError::DuplicateFieldName);
         }
     }
 
@@ -401,7 +422,7 @@ fn encode_object(
 
 fn encode_array(
     elems: &[OwnedVariant],
-    keys: &[String],
+    keys: &[&str],
     out: &mut Vec<u8>,
     depth: u16,
 ) -> Result<(), VariantError> {
