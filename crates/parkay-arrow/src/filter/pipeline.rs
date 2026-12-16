@@ -66,11 +66,70 @@ pub(crate) struct RowGroupFilterPlan {
     pub(crate) deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
 }
 
+/// Linear handle representing an in-flight sans-I/O filter step waiting for byte ranges.
+///
+/// Borrowing [`RowGroupFilterMachine`] mutably enforces at compile time that callers feed
+/// the requested ranges before starting another row group or calling `feed` out of order.
+pub(crate) struct PendingFilter<'a> {
+    machine: &'a mut RowGroupFilterMachine,
+    rg: ActiveRg,
+    phase: FilterPhase,
+    ranges: Vec<Range<u64>>,
+}
+
+impl<'a> PendingFilter<'a> {
+    /// Byte ranges to fetch from the Parquet file before calling [`Self::feed`].
+    #[must_use]
+    pub(crate) fn ranges(&self) -> &[Range<u64>] {
+        &self.ranges
+    }
+
+    /// Feeds the bytes fetched for [`Self::ranges`] and advances the filter pipeline to the
+    /// next I/O request, [`FilterStep::Skip`], or [`FilterStep::Done`].
+    pub(crate) fn feed(
+        self,
+        fetched: Vec<Bytes>,
+        parquet_schema: &ParquetSchema,
+        limits: &Limits,
+    ) -> Result<FilterStep<'a>, ArrowError> {
+        let Self {
+            machine,
+            mut rg,
+            phase,
+            ranges: _,
+        } = self;
+        match phase {
+            FilterPhase::Bloom(pending) => {
+                machine.finish_bloom_stage(rg, pending, fetched, parquet_schema, limits)
+            }
+            FilterPhase::PageIndexes(cols) => {
+                machine.finish_page_index_stage(rg, cols, fetched, parquet_schema, limits)
+            }
+            FilterPhase::RowLevel {
+                pred_idx,
+                col_idx,
+                chunk_start,
+            } => {
+                let got = fetched.len();
+                let Ok([bytes]) = <[Bytes; 1]>::try_from(fetched) else {
+                    return Err(ArrowError::InvalidFilter {
+                        reason: format!(
+                            "row-level filter feed count mismatch for column {col_idx}: expected 1, got {got}"
+                        ),
+                    });
+                };
+                rg.prefetched_chunks.insert(col_idx, (chunk_start, bytes));
+                machine.advance_row_level(rg, pred_idx, parquet_schema, limits)
+            }
+        }
+    }
+}
+
 /// Outcome of one sans-I/O step of [`RowGroupFilterMachine`].
-pub(crate) enum FilterStep {
-    /// Fetch these file byte ranges (in any parallel/coalesced order) and pass the
-    /// matching `Vec<Bytes>` (same length & order) to [`RowGroupFilterMachine::feed`].
-    NeedBytes(Vec<Range<u64>>),
+pub(crate) enum FilterStep<'a> {
+    /// Fetch [`PendingFilter::ranges`] (in any parallel/coalesced order) and pass the
+    /// matching `Vec<Bytes>` (same length & order) to [`PendingFilter::feed`].
+    NeedBytes(PendingFilter<'a>),
     /// Zero rows in this row group can match; skip fetching projected columns entirely.
     Skip,
     /// One or more rows survived Stages 1–4a; decode according to the returned plan.
@@ -96,10 +155,15 @@ impl PredicateState {
 }
 
 enum BloomFetch {
-    /// Known-size Bloom filter fetched in one range.
+    /// Known-size Bloom filter (header + bitset) fetched in one range.
     Full { col_pos: usize },
     /// Pre-Parquet-2.10 Bloom filter whose header is being probed first.
     Probe { col_pos: usize, offset: u64 },
+    /// Pre-Parquet-2.10 Bloom filter bitset fetched after decoding its header.
+    Bitset {
+        col_pos: usize,
+        header: BloomFilterHeader,
+    },
 }
 
 enum FilterPhase {
@@ -132,7 +196,6 @@ pub(crate) struct RowGroupFilterMachine {
     deferred: Vec<bool>,
     scratch: FilterScratch,
     read_options: ReadOptions,
-    active: Option<(ActiveRg, FilterPhase)>,
 }
 
 fn compute_deferred_flags(
@@ -297,7 +360,6 @@ impl RowGroupFilterMachine {
             deferred,
             scratch: FilterScratch::new(),
             read_options,
-            active: None,
         }
     }
 
@@ -310,7 +372,6 @@ impl RowGroupFilterMachine {
     ) {
         self.deferred = compute_deferred_flags(&compiled, plan, parquet_schema);
         self.compiled = compiled;
-        self.active = None;
     }
 
     /// Starts Stages 1–4a for `row_group_index` (optionally restricted to `row_range`).
@@ -325,8 +386,7 @@ impl RowGroupFilterMachine {
         row_range: Option<Range<u32>>,
         file_len: u64,
         limits: &Limits,
-    ) -> Result<FilterStep, ArrowError> {
-        self.active = None;
+    ) -> Result<FilterStep<'_>, ArrowError> {
         let Some(rg_rows) = metadata.row_group_row_count(row_group_index) else {
             return Err(ArrowError::InvalidRowGroup {
                 index: row_group_index,
@@ -392,52 +452,12 @@ impl RowGroupFilterMachine {
         self.begin_bloom_stage(rg, parquet_schema, limits)
     }
 
-    /// Feeds the bytes fetched for the previous [`FilterStep::NeedBytes`] and advances
-    /// the filter pipeline to the next I/O request, [`FilterStep::Skip`], or
-    /// [`FilterStep::Done`].
-    pub(crate) fn feed(
-        &mut self,
-        fetched: Vec<Bytes>,
-        parquet_schema: &ParquetSchema,
-        limits: &Limits,
-    ) -> Result<FilterStep, ArrowError> {
-        let Some((mut rg, phase)) = self.active.take() else {
-            return Err(ArrowError::InvalidFilter {
-                reason: "RowGroupFilterMachine::feed called with no pending I/O".to_owned(),
-            });
-        };
-        match phase {
-            FilterPhase::Bloom(pending) => {
-                self.finish_bloom_stage(rg, pending, fetched, parquet_schema, limits)
-            }
-            FilterPhase::PageIndexes(cols) => {
-                self.finish_page_index_stage(rg, cols, fetched, parquet_schema, limits)
-            }
-            FilterPhase::RowLevel {
-                pred_idx,
-                col_idx,
-                chunk_start,
-            } => {
-                let got = fetched.len();
-                let Ok([bytes]) = <[Bytes; 1]>::try_from(fetched) else {
-                    return Err(ArrowError::InvalidFilter {
-                        reason: format!(
-                            "row-level filter feed count mismatch for column {col_idx}: expected 1, got {got}"
-                        ),
-                    });
-                };
-                rg.prefetched_chunks.insert(col_idx, (chunk_start, bytes));
-                self.advance_row_level(rg, pred_idx, parquet_schema, limits)
-            }
-        }
-    }
-
     fn begin_bloom_stage(
         &mut self,
         rg: ActiveRg,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
-    ) -> Result<FilterStep, ArrowError> {
+    ) -> Result<FilterStep<'_>, ArrowError> {
         let mut seen_cols: Vec<usize> = Vec::new();
         let mut pending: Vec<BloomFetch> = Vec::new();
         let mut ranges: Vec<Range<u64>> = Vec::new();
@@ -504,8 +524,12 @@ impl RowGroupFilterMachine {
         if ranges.is_empty() {
             return self.begin_page_index_stage(rg, parquet_schema, limits);
         }
-        self.active = Some((rg, FilterPhase::Bloom(pending)));
-        Ok(FilterStep::NeedBytes(ranges))
+        Ok(FilterStep::NeedBytes(PendingFilter {
+            machine: self,
+            rg,
+            phase: FilterPhase::Bloom(pending),
+            ranges,
+        }))
     }
 
     fn finish_bloom_stage(
@@ -515,7 +539,7 @@ impl RowGroupFilterMachine {
         fetched: Vec<Bytes>,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
-    ) -> Result<FilterStep, ArrowError> {
+    ) -> Result<FilterStep<'_>, ArrowError> {
         if pending.len() != fetched.len() {
             return Err(ArrowError::InvalidFilter {
                 reason: format!(
@@ -527,17 +551,22 @@ impl RowGroupFilterMachine {
         }
         let mut follow_up: Vec<BloomFetch> = Vec::new();
         let mut follow_up_ranges: Vec<Range<u64>> = Vec::new();
-        let mut ready: Vec<(usize, Bytes)> = Vec::new();
+        let mut ready: Vec<(usize, Option<BloomFilterHeader>, Bytes)> = Vec::new();
 
         for (fetch, bytes) in pending.into_iter().zip(fetched) {
             match fetch {
-                BloomFetch::Full { col_pos } => ready.push((col_pos, bytes)),
+                BloomFetch::Full { col_pos } => ready.push((col_pos, None, bytes)),
+                BloomFetch::Bitset { col_pos, header } => {
+                    ready.push((col_pos, Some(header), bytes));
+                }
                 BloomFetch::Probe { col_pos, offset } => {
                     let header = BloomFilterHeader::decode(&bytes, limits)?;
                     let total = header.total_size();
                     if total <= bytes.len() as u64 {
-                        ready.push((col_pos, bytes));
+                        let bitset = bytes.slice(header.header_size() as usize..);
+                        ready.push((col_pos, Some(header), bitset));
                     } else {
+                        let bitset_start = offset + u64::from(header.header_size());
                         let end = offset
                             .checked_add(total)
                             .filter(|&end| end <= rg.file_len)
@@ -550,23 +579,31 @@ impl RowGroupFilterMachine {
                                     ),
                                 )
                             })?;
-                        follow_up_ranges.push(offset..end);
-                        follow_up.push(BloomFetch::Full { col_pos });
+                        follow_up_ranges.push(bitset_start..end);
+                        follow_up.push(BloomFetch::Bitset { col_pos, header });
                     }
                 }
             }
         }
 
         // Probe every ready Bloom filter immediately so we can short-circuit before follow-ups.
-        for (col_pos, bytes) in ready {
-            if !probe_bloom_for_column(&self.compiled, &rg.states, col_pos, &bytes, limits)? {
+        for (col_pos, header, bytes) in ready {
+            let bloom = match header {
+                Some(header) => header.into_filter(&bytes)?,
+                None => BloomFilter::decode(&bytes, limits)?,
+            };
+            if !probe_bloom_for_column(&self.compiled, &rg.states, col_pos, &bloom) {
                 return Ok(FilterStep::Skip);
             }
         }
 
         if !follow_up.is_empty() {
-            self.active = Some((rg, FilterPhase::Bloom(follow_up)));
-            return Ok(FilterStep::NeedBytes(follow_up_ranges));
+            return Ok(FilterStep::NeedBytes(PendingFilter {
+                machine: self,
+                rg,
+                phase: FilterPhase::Bloom(follow_up),
+                ranges: follow_up_ranges,
+            }));
         }
 
         self.begin_page_index_stage(rg, parquet_schema, limits)
@@ -577,7 +614,7 @@ impl RowGroupFilterMachine {
         rg: ActiveRg,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
-    ) -> Result<FilterStep, ArrowError> {
+    ) -> Result<FilterStep<'_>, ArrowError> {
         let mut cols: Vec<usize> = Vec::new();
         let mut ranges: Vec<Range<u64>> = Vec::new();
 
@@ -610,8 +647,12 @@ impl RowGroupFilterMachine {
         if ranges.is_empty() {
             return self.advance_row_level(rg, 0, parquet_schema, limits);
         }
-        self.active = Some((rg, FilterPhase::PageIndexes(cols)));
-        Ok(FilterStep::NeedBytes(ranges))
+        Ok(FilterStep::NeedBytes(PendingFilter {
+            machine: self,
+            rg,
+            phase: FilterPhase::PageIndexes(cols),
+            ranges,
+        }))
     }
 
     fn finish_page_index_stage(
@@ -621,7 +662,7 @@ impl RowGroupFilterMachine {
         fetched: Vec<Bytes>,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
-    ) -> Result<FilterStep, ArrowError> {
+    ) -> Result<FilterStep<'_>, ArrowError> {
         if fetched.len() != cols.len() * 2 {
             return Err(ArrowError::InvalidFilter {
                 reason: format!(
@@ -701,7 +742,7 @@ impl RowGroupFilterMachine {
         mut pred_idx: usize,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
-    ) -> Result<FilterStep, ArrowError> {
+    ) -> Result<FilterStep<'_>, ArrowError> {
         while pred_idx < self.compiled.predicates.len() {
             let compiled = &self.compiled.predicates[pred_idx];
             if !rg.states[pred_idx].needs_eval() || self.deferred[compiled.column_pos] {
@@ -732,15 +773,17 @@ impl RowGroupFilterMachine {
                 .map(|(off, buf)| (*off, buf.clone()))
             else {
                 let range = chunk.byte_range();
-                self.active = Some((
+                let chunk_start = range.start;
+                return Ok(FilterStep::NeedBytes(PendingFilter {
+                    machine: self,
                     rg,
-                    FilterPhase::RowLevel {
+                    phase: FilterPhase::RowLevel {
                         pred_idx,
                         col_idx,
-                        chunk_start: range.start,
+                        chunk_start,
                     },
-                ));
-                return Ok(FilterStep::NeedBytes(vec![range]));
+                    ranges: vec![range],
+                }));
             };
             let chunk_bytes = ChunkBytes::new(chunk_bytes_buf.as_ref(), chunk_offset);
 
@@ -886,10 +929,8 @@ fn probe_bloom_for_column(
     filter: &CompiledFilter,
     states: &[PredicateState],
     col_pos: usize,
-    bytes: &[u8],
-    limits: &Limits,
-) -> Result<bool, ArrowError> {
-    let bloom = BloomFilter::decode(bytes, limits)?;
+    bloom: &BloomFilter<'_>,
+) -> bool {
     let pruner = &filter.columns[col_pos].pruner;
     for (compiled, state) in filter.predicates.iter().zip(states) {
         if compiled.column_pos != col_pos
@@ -900,12 +941,12 @@ fn probe_bloom_for_column(
         }
         let outcome = compiled
             .predicate
-            .with_borrowed(|pred| pruner.prune_bloom(&bloom, pred));
+            .with_borrowed(|pred| pruner.prune_bloom(bloom, pred));
         if outcome == PruneResult::Exclude {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
 fn apply_page_exclusions(

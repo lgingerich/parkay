@@ -19,9 +19,7 @@ use super::morsel::RowGroupMorsel;
 use super::{DEFAULT_BATCH_SIZE, ParquetFile};
 use crate::ArrowError;
 use crate::decoder::{CompiledBatchPredicate, RowGroupDecoder};
-use crate::filter::pipeline::{
-    FilterStep, RowGroupFilterController, RowGroupFilterMachine, RowGroupFilterPlan,
-};
+use crate::filter::pipeline::{FilterStep, RowGroupFilterController, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, CompiledFilter, DynamicRowFilter, FilterPredicate, RowFilter};
 use crate::schema::{ArrowSchemaPlan, Projection};
 
@@ -36,7 +34,6 @@ pub(crate) struct ReaderBuilderState {
     pub(crate) limits: Limits,
     pub(crate) batch_size: usize,
     pub(crate) row_selection: RowGroupSelection,
-    pub(crate) preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
     pub(crate) filter: Option<(RowFilter, CompiledFilter)>,
     pub(crate) dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
     pub(crate) batch_predicates: Vec<Arc<dyn BatchPredicate>>,
@@ -53,7 +50,6 @@ impl ReaderBuilderState {
             limits,
             batch_size: DEFAULT_BATCH_SIZE,
             row_selection: RowGroupSelection::All,
-            preloaded_offset_indexes: HashMap::new(),
             filter: None,
             dynamic_filter: None,
             batch_predicates: Vec::new(),
@@ -68,12 +64,13 @@ impl ReaderBuilderState {
 
     pub(crate) fn set_row_groups(&mut self, row_groups: impl IntoIterator<Item = u32>) {
         self.row_selection = RowGroupSelection::RowGroups(row_groups.into_iter().collect());
-        self.preloaded_offset_indexes.clear();
     }
 
     pub(crate) fn set_morsels(&mut self, morsels: impl IntoIterator<Item = RowGroupMorsel>) {
-        self.row_selection = RowGroupSelection::Morsels(morsels.into_iter().collect());
-        self.preloaded_offset_indexes.clear();
+        self.row_selection = RowGroupSelection::Morsels {
+            morsels: morsels.into_iter().collect(),
+            preloaded_offset_indexes: HashMap::new(),
+        };
     }
 
     pub(crate) fn set_filter(&mut self, filter: &RowFilter) -> Result<(), ArrowError> {
@@ -112,7 +109,8 @@ impl ReaderBuilderState {
                 CompiledBatchPredicate::try_new(&self.plan, &self.parquet_schema, predicate)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let morsels = resolve_morsels(self.row_selection, &self.metadata)?;
+        let (morsels, preloaded_offset_indexes) =
+            resolve_morsels(self.row_selection, &self.metadata)?;
         let filter = RowGroupFilterController::new(
             self.filter,
             self.dynamic_filter,
@@ -128,7 +126,7 @@ impl ReaderBuilderState {
             batch_size: self.batch_size,
             morsels,
             next_morsel_pos: 0,
-            preloaded_offset_indexes: self.preloaded_offset_indexes,
+            preloaded_offset_indexes,
             filter,
             batch_predicates,
         })
@@ -141,10 +139,9 @@ pub(crate) enum FilterStart<'a> {
     Unfiltered(RowGroupFilterPlan),
     /// Filter machine is running and yielded its initial [`FilterStep`].
     Active {
-        filter: &'a mut RowGroupFilterMachine,
         parquet_schema: &'a ParquetSchema,
         limits: &'a Limits,
-        step: FilterStep,
+        step: FilterStep<'a>,
     },
 }
 
@@ -199,7 +196,6 @@ impl RowGroupScanState {
             &self.limits,
         )?;
         Ok(FilterStart::Active {
-            filter,
             parquet_schema: &self.parquet_schema,
             limits: &self.limits,
             step,
@@ -307,12 +303,15 @@ pub(crate) fn seed_preloaded_offset_indexes(
 }
 
 /// Caller-configured selection of row groups or sub-row-group morsels.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) enum RowGroupSelection {
     #[default]
     All,
     RowGroups(Vec<u32>),
-    Morsels(Vec<RowGroupMorsel>),
+    Morsels {
+        morsels: Vec<RowGroupMorsel>,
+        preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
+    },
 }
 
 /// Validated row-group work unit with an optional sub-row-group row range.
@@ -326,15 +325,18 @@ pub(crate) struct ResolvedMorsel {
 pub(crate) fn resolve_morsels(
     selection: RowGroupSelection,
     metadata: &Metadata,
-) -> Result<Vec<ResolvedMorsel>, ArrowError> {
+) -> Result<(Vec<ResolvedMorsel>, HashMap<(u32, u32), OffsetIndex>), ArrowError> {
     let rg_count = metadata.row_group_count();
     match selection {
-        RowGroupSelection::All => Ok((0..rg_count)
-            .map(|row_group| ResolvedMorsel {
-                row_group,
-                sub_range: None,
-            })
-            .collect()),
+        RowGroupSelection::All => Ok((
+            (0..rg_count)
+                .map(|row_group| ResolvedMorsel {
+                    row_group,
+                    sub_range: None,
+                })
+                .collect(),
+            HashMap::new(),
+        )),
         RowGroupSelection::RowGroups(rgs) => {
             let mut out = Vec::with_capacity(rgs.len());
             for idx in rgs {
@@ -349,9 +351,12 @@ pub(crate) fn resolve_morsels(
                     sub_range: None,
                 });
             }
-            Ok(out)
+            Ok((out, HashMap::new()))
         }
-        RowGroupSelection::Morsels(morsels) => {
+        RowGroupSelection::Morsels {
+            morsels,
+            preloaded_offset_indexes,
+        } => {
             let mut out = Vec::with_capacity(morsels.len());
             for morsel in morsels {
                 let row_group = morsel.row_group();
@@ -400,7 +405,7 @@ pub(crate) fn resolve_morsels(
                     });
                 }
             }
-            Ok(out)
+            Ok((out, preloaded_offset_indexes))
         }
     }
 }

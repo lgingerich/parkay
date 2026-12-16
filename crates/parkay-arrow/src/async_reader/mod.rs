@@ -268,9 +268,11 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     /// Returns an error if metadata extraction, reading an `OffsetIndex`, or decoding an
     /// `OffsetIndex` fails.
     pub async fn with_byte_range(mut self, range: Range<u64>) -> Result<Self, ArrowError> {
-        self.state.preloaded_offset_indexes.clear();
         if range.end <= range.start {
-            self.state.row_selection = common::RowGroupSelection::Morsels(Vec::new());
+            self.state.row_selection = common::RowGroupSelection::Morsels {
+                morsels: Vec::new(),
+                preloaded_offset_indexes: HashMap::new(),
+            };
             return Ok(self);
         }
         let (planned, pending_ranges) = morsel::classify_row_groups_in_range(
@@ -282,15 +284,17 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             &self.state.limits,
         )?;
         let fetched = fetch_coalesced(&mut self.reader, &pending_ranges, self.coalesce).await?;
-        let (morsels, preloaded) = morsel::finish_byte_range_plan(
+        let (morsels, preloaded_offset_indexes) = morsel::finish_byte_range_plan(
             planned,
             fetched,
             range.start,
             range.end,
             &self.state.limits,
         )?;
-        self.state.row_selection = common::RowGroupSelection::Morsels(morsels);
-        self.state.preloaded_offset_indexes = preloaded;
+        self.state.row_selection = common::RowGroupSelection::Morsels {
+            morsels,
+            preloaded_offset_indexes,
+        };
         Ok(self)
     }
 
@@ -796,22 +800,22 @@ async fn run_filter_machine<R: AsyncFileReader>(
     sub_range: Option<Range<u32>>,
 ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
     let file_len = fetcher.reader.len();
-    let (filter, parquet_schema, limits, mut step) =
+    let (parquet_schema, limits, mut step) =
         match fetcher.scan.start_filter(rg_idx, sub_range, file_len)? {
             common::FilterStart::Unfiltered(plan) => return Ok(Some(plan)),
             common::FilterStart::Active {
-                filter,
                 parquet_schema,
                 limits,
                 step,
-            } => (filter, parquet_schema, limits, step),
+            } => (parquet_schema, limits, step),
         };
     loop {
         match step {
-            FilterStep::NeedBytes(ranges) => {
+            FilterStep::NeedBytes(pending) => {
                 let buffers =
-                    fetch_coalesced(&mut fetcher.reader, &ranges, fetcher.coalesce).await?;
-                step = filter.feed(buffers, parquet_schema, limits)?;
+                    fetch_coalesced(&mut fetcher.reader, pending.ranges(), fetcher.coalesce)
+                        .await?;
+                step = pending.feed(buffers, parquet_schema, limits)?;
             }
             FilterStep::Skip => return Ok(None),
             FilterStep::Done(plan) => return Ok(Some(plan)),

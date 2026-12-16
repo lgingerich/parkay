@@ -349,9 +349,11 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     /// Returns an error if metadata extraction, reading an `OffsetIndex`, or decoding an
     /// `OffsetIndex` fails.
     pub fn with_byte_range(mut self, range: Range<u64>) -> Result<Self, ArrowError> {
-        self.state.preloaded_offset_indexes.clear();
         if range.end <= range.start {
-            self.state.row_selection = common::RowGroupSelection::Morsels(Vec::new());
+            self.state.row_selection = common::RowGroupSelection::Morsels {
+                morsels: Vec::new(),
+                preloaded_offset_indexes: HashMap::new(),
+            };
             return Ok(self);
         }
         let (planned, pending_ranges) = morsel::classify_row_groups_in_range(
@@ -366,15 +368,17 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
         for oi_range in pending_ranges {
             fetched.push(self.reader.get_bytes(oi_range)?);
         }
-        let (morsels, preloaded) = morsel::finish_byte_range_plan(
+        let (morsels, preloaded_offset_indexes) = morsel::finish_byte_range_plan(
             planned,
             fetched,
             range.start,
             range.end,
             &self.state.limits,
         )?;
-        self.state.row_selection = common::RowGroupSelection::Morsels(morsels);
-        self.state.preloaded_offset_indexes = preloaded;
+        self.state.row_selection = common::RowGroupSelection::Morsels {
+            morsels,
+            preloaded_offset_indexes,
+        };
         Ok(self)
     }
 
@@ -586,27 +590,26 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
         rg_idx: u32,
         sub_range: Option<Range<u32>>,
     ) -> Result<Option<RowGroupFilterPlan>, ArrowError> {
-        let (filter, parquet_schema, limits, mut step) =
+        let (parquet_schema, limits, mut step) =
             match self
                 .scan
                 .start_filter(rg_idx, sub_range, self.reader.len())?
             {
                 common::FilterStart::Unfiltered(plan) => return Ok(Some(plan)),
                 common::FilterStart::Active {
-                    filter,
                     parquet_schema,
                     limits,
                     step,
-                } => (filter, parquet_schema, limits, step),
+                } => (parquet_schema, limits, step),
             };
         loop {
             match step {
-                FilterStep::NeedBytes(ranges) => {
-                    let mut fetched = Vec::with_capacity(ranges.len());
-                    for range in ranges {
-                        fetched.push(self.reader.get_bytes(range)?);
+                FilterStep::NeedBytes(pending) => {
+                    let mut fetched = Vec::with_capacity(pending.ranges().len());
+                    for range in pending.ranges() {
+                        fetched.push(self.reader.get_bytes(range.clone())?);
                     }
-                    step = filter.feed(fetched, parquet_schema, limits)?;
+                    step = pending.feed(fetched, parquet_schema, limits)?;
                 }
                 FilterStep::Skip => return Ok(None),
                 FilterStep::Done(plan) => return Ok(Some(plan)),

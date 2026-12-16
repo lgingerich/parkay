@@ -364,7 +364,7 @@ pub(crate) fn prepare_morsel_plan(
             }
             rgs.clone()
         }
-        RowGroupSelection::Morsels(morsels) => {
+        RowGroupSelection::Morsels { morsels, .. } => {
             let mut rgs = Vec::with_capacity(morsels.len());
             for morsel in morsels {
                 let rg = morsel.row_group();
