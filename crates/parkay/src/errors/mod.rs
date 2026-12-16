@@ -18,6 +18,8 @@
 //!   [`IndexStructure`]).
 
 mod column;
+#[cfg(feature = "encryption")]
+mod crypto;
 mod encoding;
 mod metadata;
 mod page;
@@ -25,6 +27,8 @@ mod pruning;
 
 pub use crate::thrift::{ThriftError, VarintTarget};
 pub use column::{ChunkError, ColumnUnsupported, PageReadError, ReadError};
+#[cfg(feature = "encryption")]
+pub use crypto::CryptoError;
 pub use encoding::{AlpError, DeltaByteArrayError, DeltaError, RleError};
 pub use metadata::{
     ExtractError, FooterError, FooterUnsupported, OpenError, SchemaProblem, Structure,

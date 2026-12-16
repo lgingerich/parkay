@@ -17,6 +17,8 @@
 )]
 
 pub mod column;
+#[cfg(feature = "encryption")]
+pub mod crypto;
 mod encoding;
 pub mod errors;
 mod limits;
@@ -104,4 +106,13 @@ const _: () = {
     movable_and_shareable::<errors::PageReadError>();
     movable_and_shareable::<errors::ReadError>();
     movable_and_shareable::<errors::ColumnUnsupported>();
+    #[cfg(feature = "encryption")]
+    {
+        movable_and_shareable::<crypto::AesKey>();
+        movable_and_shareable::<crypto::CipherMode>();
+        movable_and_shareable::<crypto::ModuleType>();
+        movable_and_shareable::<crypto::FileAad>();
+        movable_and_shareable::<crypto::FileDecryptionProperties>();
+        movable_and_shareable::<errors::CryptoError>();
+    }
 };

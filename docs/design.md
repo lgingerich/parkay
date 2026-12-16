@@ -111,9 +111,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | 5a | Index decoding & pruning *(done: [`pruning.md`](subsystems/pruning.md))* | Page index and Bloom filter decoding; row-group and page pruning under the statistics trust rules |
 | 5b | Selection-aware decode *(done: [`columns.md`](subsystems/columns.md))* | Bitmask selection, per-page skip vs. decode-then-compact, predicates on codes/runs, record selection across pages |
 | **6** | **Arrow layer** *(done: `crates/parkay-arrow/`, [`arrow.md`](perf/arrow.md))* | Zero-copy Arrow adapter (`ParquetRecordBatchReaderBuilder`, `async_reader` behind the `async` feature, sans-I/O `RowGroupDecoder`, `ARROW:schema` IPC + Parquet fallback, `Utf8`/`LargeUtf8`/`Utf8View`, preserved dictionaries, nested/repeated containers, and 4-stage pruning + late-materialization `RowFilter` with `BatchPredicate`) |
-| **7** | **Output levels & local scanner** | |
-| 7a | Output levels | Public output-level API (encoded blocks internal, dictionary-preserved, materialized) |
-| 7b | Local scanner | Local positioned-read scanner, staged as in [`scanner.md`](subsystems/scanner.md) |
+| **7** | **Output levels** | Public output-level API (encoded blocks internal, dictionary-preserved, materialized) |
 | **8** | **Remaining format features** | |
 | 8a | Encryption | Footer and column keys, through the page-framing hook (behind an `encryption` feature) |
 | 8b | Small leftovers | LZO (external column chunks `ColumnChunk.file_path` are intentionally out of scope — see Decided Against) |
@@ -151,6 +149,7 @@ When starting a step, check the matching tier in [`docs/github-performance-ideas
 | GPU / device-memory targets · vectorized dict building | Out of scope (GPU) / cache-miss bound at high cardinality where dicts should be abandoned |
 | Planning around unratified format proposals | Target pinned spec and catch up later |
 | External column chunks (`ColumnChunk.file_path`) | Legacy Hive/Spark `_metadata` feature; modern Parquet files are self-contained and `arrow-rs`'s standard Arrow readers do not chase external paths either (rejected with `FooterUnsupported::ExternalFile`) |
+| Built-in multi-threaded local scanner | Parkay primarily plugs into query engines (e.g., DataFusion) that already own thread pools, morsel splitting, and parallel I/O; `arrow-rs` does not ship a multi-threaded local scanner either |
 
 ### Deferred
 

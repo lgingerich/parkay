@@ -28,8 +28,8 @@ struct Rule {
 }
 
 /// External crates confined to particular layers: Arrow-specific validation belongs in
-/// Layer 3, never in the format-agnostic layers below it.
-const GATED_CRATES: &[&str] = &["simdutf8"];
+/// Layer 3, and cryptographic backends belong in Layer 1 `crypto/`.
+const GATED_CRATES: &[&str] = &["simdutf8", "aes", "aes_gcm", "ctr"];
 
 /// Allowed imports for every Layer 2 encoding: wire-level vocabulary, primitives, encoding
 /// errors, and the small helpers in `encoding/mod.rs`.
@@ -79,6 +79,12 @@ const RULES: &[Rule] = &[
         allow: &[&["primitives::varint::**"]],
         gated: &[],
     },
+    Rule {
+        unit: "crypto",
+        isolate_children: false,
+        allow: &[&["errors::{CryptoError}"]],
+        gated: &["aes", "aes_gcm", "ctr"],
+    },
     // Layer 2: Parquet page framing and pure wire encodings.
     Rule {
         unit: "page",
@@ -88,6 +94,7 @@ const RULES: &[Rule] = &[
             "limits::**",
             "errors::{PageError, PageStructure}",
             "thrift::**",
+            "crypto::**",
         ]],
         gated: &[],
     },
@@ -119,6 +126,7 @@ const RULES: &[Rule] = &[
             "errors::**",
             "primitives::**",
             "thrift::**",
+            "crypto::**",
         ]],
         gated: &["simdutf8"],
     },
@@ -132,6 +140,7 @@ const RULES: &[Rule] = &[
             "limits::**",
             "errors::**",
             "primitives::**",
+            "crypto::**",
             "page::**",
             "encoding::**",
             "metadata::*",
@@ -148,6 +157,7 @@ const RULES: &[Rule] = &[
             "errors::**",
             "primitives::**",
             "thrift::**",
+            "crypto::**",
             "metadata::*",
         ]],
         gated: &[],

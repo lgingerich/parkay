@@ -23,6 +23,8 @@ repository = "https://github.com/lgingerich/parkay"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+aes = "0.8.4"
+aes-gcm = "0.10.3"
 arrow-array = "60.2.0"
 arrow-buffer = "60.2.0"
 arrow-data = "60.2.0"
@@ -34,6 +36,7 @@ base64 = "0.23.1"
 bytes = "1.12.2"
 crc32fast = "1.5.6"
 criterion = "0.8.2"
+ctr = "0.9.2"
 datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions", "unicode_expressions", "datetime_expressions", "string_expressions"] }
 datafusion-catalog = "56.0.0"
 datafusion-catalog-listing = "56.0.0"
