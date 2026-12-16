@@ -656,6 +656,7 @@ mod tests {
     use crate::metadata::{ChunkFacts, ChunkSlot, Columns, Opened, Request, open};
     use crate::thrift::ElementType;
     use crate::thrift::test_support::{Value, encoded};
+    #[cfg(not(feature = "lzo"))]
     use crate::types::CompressionCodec;
 
     fn minimal_file_with_codec(codec_code: i32) -> Vec<u8> {
@@ -972,34 +973,34 @@ mod tests {
 
     #[test]
     fn unsupported_codecs_and_group_nodes_are_rejected() {
-        // LZO is the one codec of the format that is not read.
-        let cases = [(3, CompressionCodec::Lzo)];
-        for (code, codec) in cases {
-            let file = minimal_file_with_codec(code);
-            let Opened::File { metadata, schema } =
-                open(&file, file.len() as u64, &Limits::new(), None).unwrap()
-            else {
-                panic!("the whole file was given");
-            };
-            let schema = schema.unwrap();
-            let mut facts = ChunkFacts::new();
-            let request = Request::new(Columns::All, 0..1).with_location();
-            metadata.extract(&request, &mut facts).unwrap();
-            let location = facts
-                .location(ChunkSlot {
-                    row_group: 0,
-                    column: 0,
-                })
-                .unwrap();
-            assert_eq!(
-                Chunk::new(schema.column(0).unwrap(), location),
-                Err(ChunkError::Unsupported(Unsupported::Codec(codec))),
-                "{codec:?}"
-            );
-            assert_eq!(
-                Chunk::new(schema.node(0).unwrap(), location),
-                Err(ChunkError::NotAColumn)
-            );
-        }
+        let file = minimal_file_with_codec(3);
+        let Opened::File { metadata, schema } =
+            open(&file, file.len() as u64, &Limits::new(), None).unwrap()
+        else {
+            panic!("the whole file was given");
+        };
+        let schema = schema.unwrap();
+        let mut facts = ChunkFacts::new();
+        let request = Request::new(Columns::All, 0..1).with_location();
+        metadata.extract(&request, &mut facts).unwrap();
+        let location = facts
+            .location(ChunkSlot {
+                row_group: 0,
+                column: 0,
+            })
+            .unwrap();
+        #[cfg(feature = "lzo")]
+        Chunk::new(schema.column(0).unwrap(), location).unwrap();
+        #[cfg(not(feature = "lzo"))]
+        assert_eq!(
+            Chunk::new(schema.column(0).unwrap(), location),
+            Err(ChunkError::Unsupported(Unsupported::Codec(
+                CompressionCodec::Lzo
+            ))),
+        );
+        assert_eq!(
+            Chunk::new(schema.node(0).unwrap(), location),
+            Err(ChunkError::NotAColumn)
+        );
     }
 }

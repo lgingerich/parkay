@@ -5,8 +5,12 @@
 mod brotli;
 #[cfg(feature = "gzip")]
 mod gzip;
+#[cfg(any(feature = "lz4", feature = "lzo"))]
+mod hadoop;
 #[cfg(feature = "lz4")]
 mod lz4;
+#[cfg(feature = "lzo")]
+mod lzo;
 
 use std::fmt;
 
@@ -16,6 +20,8 @@ use brotli::{BrotliBuffers, decompress_brotli};
 use gzip::decompress_gzip;
 #[cfg(feature = "lz4")]
 use lz4::{decompress_lz4_hadoop, decompress_lz4_raw};
+#[cfg(feature = "lzo")]
+use lzo::decompress_lzo;
 
 use crate::errors::PageError;
 use crate::types::CompressionCodec;
@@ -41,12 +47,29 @@ pub(crate) enum Codec {
     /// LZ4 raw block format.
     #[cfg(feature = "lz4")]
     Lz4Raw,
+    /// LZO (`LZO1X`) in Hadoop framing (with raw-block fallback).
+    #[cfg(feature = "lzo")]
+    Lzo,
 }
 
 impl Codec {
     /// The codec for a chunk's [`CompressionCodec`]: `Ok(None)` for pages stored as they
     /// are, or `Err` with a codec that is not supported or whose Cargo feature is
     /// disabled.
+    #[cfg_attr(
+        all(
+            feature = "snappy",
+            feature = "gzip",
+            feature = "brotli",
+            feature = "lz4",
+            feature = "zstd",
+            feature = "lzo"
+        ),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "returns Err when a codec feature is disabled"
+        )
+    )]
     pub(crate) const fn of(codec: CompressionCodec) -> Result<Option<Self>, CompressionCodec> {
         match codec {
             CompressionCodec::Uncompressed => Ok(None),
@@ -62,6 +85,8 @@ impl Codec {
             CompressionCodec::Zstd => Ok(Some(Self::Zstd)),
             #[cfg(feature = "lz4")]
             CompressionCodec::Lz4Raw => Ok(Some(Self::Lz4Raw)),
+            #[cfg(feature = "lzo")]
+            CompressionCodec::Lzo => Ok(Some(Self::Lzo)),
             #[cfg(not(feature = "snappy"))]
             CompressionCodec::Snappy => Err(codec),
             #[cfg(not(feature = "gzip"))]
@@ -72,6 +97,7 @@ impl Codec {
             CompressionCodec::Brotli => Err(codec),
             #[cfg(not(feature = "zstd"))]
             CompressionCodec::Zstd => Err(codec),
+            #[cfg(not(feature = "lzo"))]
             CompressionCodec::Lzo => Err(codec),
         }
     }
@@ -125,7 +151,7 @@ impl Codecs {
     /// any other size than `output`'s. `output` may then hold anything.
     #[cfg_attr(
         all(
-            feature = "lz4",
+            any(feature = "lz4", feature = "lzo"),
             not(any(
                 feature = "snappy",
                 feature = "gzip",
@@ -151,7 +177,8 @@ impl Codecs {
             feature = "gzip",
             feature = "brotli",
             feature = "lz4",
-            feature = "zstd"
+            feature = "zstd",
+            feature = "lzo"
         )))]
         let _ = (self, input, output);
         match codec {
@@ -161,6 +188,8 @@ impl Codecs {
             Codec::Lz4Raw => decompress_lz4_raw(input, output, CompressionCodec::Lz4Raw),
             #[cfg(feature = "lz4")]
             Codec::Lz4 => decompress_lz4_hadoop(input, output),
+            #[cfg(feature = "lzo")]
+            Codec::Lzo => decompress_lzo(input, output),
             #[cfg(feature = "brotli")]
             Codec::Brotli => decompress_brotli(&mut self.brotli, input, output),
             #[cfg(feature = "gzip")]
@@ -183,7 +212,8 @@ impl Codecs {
     feature = "gzip",
     feature = "brotli",
     feature = "lz4",
-    feature = "zstd"
+    feature = "zstd",
+    feature = "lzo"
 ))]
 #[cold]
 pub(super) fn decompressed_size_error(expected_len: usize, found: u64) -> PageError {
@@ -267,6 +297,7 @@ mod tests {
         feature = "snappy",
         feature = "gzip",
         feature = "lz4",
+        feature = "lzo",
         feature = "zstd"
     ))]
     use crate::page::codec::gzip::gzip_compress;
@@ -274,14 +305,24 @@ mod tests {
         feature = "snappy",
         feature = "gzip",
         feature = "lz4",
+        feature = "lzo",
         feature = "zstd"
     ))]
     use crate::page::codec::lz4::{lz4_hadoop_frame, lz4_raw_compress};
+    #[cfg(all(
+        feature = "snappy",
+        feature = "gzip",
+        feature = "lz4",
+        feature = "lzo",
+        feature = "zstd"
+    ))]
+    use crate::page::codec::lzo::{lzo_hadoop_frame, lzo_raw_compress};
 
     #[cfg(all(
         feature = "snappy",
         feature = "gzip",
         feature = "lz4",
+        feature = "lzo",
         feature = "zstd"
     ))]
     fn test_payloads() -> [Vec<u8>; 3] {
@@ -296,17 +337,20 @@ mod tests {
         feature = "snappy",
         feature = "gzip",
         feature = "lz4",
+        feature = "lzo",
         feature = "zstd"
     ))]
     #[test]
     fn every_codec_round_trips_empty_compressible_and_incompressible_blocks() {
-        let compressors: [(Codec, fn(&[u8]) -> Vec<u8>); 5] = [
+        let compressors: [(Codec, fn(&[u8]) -> Vec<u8>); 7] = [
             (Codec::Gzip, gzip_compress),
             (Codec::Snappy, |plain| {
                 snap::raw::Encoder::new().compress_vec(plain).unwrap()
             }),
             (Codec::Lz4Raw, lz4_raw_compress),
             (Codec::Lz4, |plain| lz4_hadoop_frame(&[&[plain]])),
+            (Codec::Lzo, |plain| lzo_hadoop_frame(&[&[plain]])),
+            (Codec::Lzo, lzo_raw_compress),
             (Codec::Zstd, |plain| zstd::bulk::compress(plain, 3).unwrap()),
         ];
         let mut codecs = Codecs::new();

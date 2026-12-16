@@ -5,7 +5,7 @@ use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions, Stopped};
 use parkay::errors::{PageError, RleError};
 
 use super::support::{
-    CHUNK_OFFSET, CODEC_SNAPPY, CODEC_ZSTD, ColumnSpec, V2HeaderSpec, dict_page_header,
+    CHUNK_OFFSET, CODEC_LZO, CODEC_SNAPPY, CODEC_ZSTD, ColumnSpec, V2HeaderSpec, dict_page_header,
     v2_encoded_page_header, v2_nullable_page_header, v2_page_header, wrap_raw_chunk,
 };
 
@@ -285,6 +285,59 @@ fn dictionary_framing_errors_are_reported_cleanly() {
         Err(ReadError::Page {
             offset: plain_offset,
             source: parkay::column::PageReadError::DictionaryFallback,
+        })
+    );
+}
+
+#[test]
+fn lzo_compressed_parquet_pages_round_trip_hadoop_framed_and_raw() {
+    let values: Vec<i32> = (0..128).map(|i| (i / 4) * 1000 + (i % 4)).collect();
+    let plain: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let raw_lzo = lzokay::compress::compress(&plain).unwrap();
+
+    // Hadoop-framed LZO: [u32 BE uncompressed_len][u32 BE compressed_len][lzo1x bytes]
+    let mut hadoop_lzo = Vec::with_capacity(8 + raw_lzo.len());
+    hadoop_lzo.extend_from_slice(&u32::try_from(plain.len()).unwrap().to_be_bytes());
+    hadoop_lzo.extend_from_slice(&u32::try_from(raw_lzo.len()).unwrap().to_be_bytes());
+    hadoop_lzo.extend_from_slice(&raw_lzo);
+
+    let uncomp_len = i32::try_from(plain.len()).unwrap();
+    for compressed in [&hadoop_lzo, &raw_lzo] {
+        let comp_len = i32::try_from(compressed.len()).unwrap();
+        let mut chunk = v2_page_header(128, uncomp_len, comp_len, true, None);
+        chunk.extend_from_slice(compressed);
+
+        let raw = wrap_raw_chunk(&chunk, 128, ColumnSpec::int32().codec(CODEC_LZO));
+        let mut reader = raw.reader(ReadOptions::new());
+        let mut codecs = Codecs::new();
+        let mut batch = vec![0_u8; plain.len()];
+        let mut output = ColumnOutput::new(&mut batch);
+        let progress = reader
+            .read(raw.bytes(), &mut codecs, &mut output, 128)
+            .unwrap();
+        assert_eq!(
+            (progress.row_count(), progress.stopped()),
+            (128, Stopped::Done)
+        );
+        assert_eq!(batch, plain);
+    }
+
+    // Corrupt LZO payload surfaces PageError::Decompression { codec: CompressionCodec::Lzo }.
+    let corrupt = [0xDE_u8, 0xAD, 0xBE, 0xEF];
+    let mut bad_chunk = v2_page_header(128, uncomp_len, 4, true, None);
+    bad_chunk.extend_from_slice(&corrupt);
+    let bad_raw = wrap_raw_chunk(&bad_chunk, 128, ColumnSpec::int32().codec(CODEC_LZO));
+    let mut bad_reader = bad_raw.reader(ReadOptions::new());
+    let mut codecs = Codecs::new();
+    let mut batch = vec![0_u8; plain.len()];
+    let mut output = ColumnOutput::new(&mut batch);
+    assert_eq!(
+        bad_reader.read(bad_raw.bytes(), &mut codecs, &mut output, 128),
+        Err(ReadError::Page {
+            offset: CHUNK_OFFSET,
+            source: parkay::column::PageReadError::Framing(PageError::Decompression {
+                codec: parkay::metadata::CompressionCodec::Lzo,
+            }),
         })
     );
 }

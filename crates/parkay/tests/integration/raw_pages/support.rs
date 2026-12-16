@@ -27,6 +27,7 @@ pub(super) const TYPE_FIXED_LEN_BYTE_ARRAY: i32 = 7;
 /// Parquet `CompressionCodec` codes in `parquet.thrift`.
 pub(super) const CODEC_UNCOMPRESSED: i32 = 0;
 pub(super) const CODEC_SNAPPY: i32 = 1;
+pub(super) const CODEC_LZO: i32 = 3;
 pub(super) const CODEC_ZSTD: i32 = 6;
 
 // ---------------------------------------------------------------------------

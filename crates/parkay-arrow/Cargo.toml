@@ -14,16 +14,17 @@ exclude = [
 ]
 
 [package.metadata.docs.rs]
-features = ["snappy", "gzip", "brotli", "lz4", "zstd", "async", "encryption"]
+features = ["snappy", "gzip", "brotli", "lz4", "zstd", "lzo", "async", "encryption"]
 
 [features]
-default = ["snappy", "gzip", "brotli", "lz4", "zstd"]
+default = ["snappy", "gzip", "brotli", "lz4", "zstd", "lzo"]
 async = ["dep:futures-core"]
 snappy = ["parkay/snappy"]
 gzip = ["parkay/gzip"]
 brotli = ["parkay/brotli"]
 lz4 = ["parkay/lz4"]
 zstd = ["parkay/zstd"]
+lzo = ["parkay/lzo"]
 encryption = ["parkay/encryption"]
 
 [dependencies]
