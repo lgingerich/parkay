@@ -34,8 +34,8 @@ use super::repeated::WalkStop;
 #[cfg(feature = "encryption")]
 use crate::crypto::{ColumnDecryptor, PageAad};
 #[cfg(feature = "encryption")]
-use crate::errors::{CryptoError, PageError};
-use crate::errors::{PageReadError, ReadError};
+use crate::errors::CryptoError;
+use crate::errors::{PageError, PageReadError, ReadError};
 use crate::limits::Limits;
 #[cfg(feature = "encryption")]
 use crate::page::page_frame_encrypted;
@@ -137,9 +137,20 @@ struct BlockBudget {
 /// Maximum rows staged per block for `layout`, keeping fixed-width blocks within
 /// [`COMPACT_VARIABLE_BYTES_MAX`] bytes.
 const fn staged_block_rows(layout: ValuesLayout) -> u32 {
+    staged_block_rows_capped(layout, COMPACT_VARIABLE_BYTES_MAX as u32)
+}
+
+/// Maximum rows staged per block for `layout`, keeping fixed-width blocks within
+/// `byte_limit.min(COMPACT_VARIABLE_BYTES_MAX as u32)` bytes (clamped to at least 1 row).
+const fn staged_block_rows_capped(layout: ValuesLayout, byte_limit: u32) -> u32 {
     match layout {
         ValuesLayout::Fixed { value_size } => {
-            let cap = COMPACT_VARIABLE_BYTES_MAX as u32 / value_size;
+            let max_bytes = if byte_limit < COMPACT_VARIABLE_BYTES_MAX as u32 {
+                byte_limit
+            } else {
+                COMPACT_VARIABLE_BYTES_MAX as u32
+            };
+            let cap = max_bytes / value_size;
             if cap == 0 {
                 1
             } else if cap < COMPACT_BLOCK_ROWS {
@@ -389,6 +400,39 @@ struct ReaderStorage {
     in_scratch: InScratch,
 }
 
+/// Computes `(values_len, offsets_len, leading_zero_bytes)` for one `DecodeThenCompact`
+/// staging block, guarding fixed-width byte length against `usize` overflow.
+#[inline]
+fn compact_staging_sizes(
+    plan: ChunkPlan,
+    budget: BlockBudget,
+    page_offset: u64,
+) -> Result<(usize, usize, usize), ReadError> {
+    let block_rows = budget.rows;
+    let binary_layout = plan.binary_layout();
+    match plan.values_layout() {
+        ValuesLayout::Fixed { value_size } => {
+            let bytes_u64 = u64::from(block_rows) * u64::from(value_size);
+            let Ok(len) = usize::try_from(bytes_u64) else {
+                return Err(ReadError::page(
+                    page_offset,
+                    PageError::PageTooLarge {
+                        size: bytes_u64,
+                        limit: u32::MAX,
+                    },
+                ));
+            };
+            Ok((len, 0, 0))
+        }
+        ValuesLayout::Bitmap => Ok(((block_rows as usize).div_ceil(8), 0, 0)),
+        ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View => Ok((
+            budget.variable_values_room,
+            (block_rows as usize + binary_layout.leading_slots()) * binary_layout.slot_size(),
+            binary_layout.leading_slots() * binary_layout.slot_size(),
+        )),
+    }
+}
+
 impl ReaderStorage {
     /// Decodes up to `budget.rows` entries of `page` into `self.compact_scratch`.
     ///
@@ -408,15 +452,8 @@ impl ReaderStorage {
         let mut buffers = self.page.buffers(codecs);
         let compact = &mut self.compact_scratch;
         let binary_layout = plan.binary_layout();
-        let (values_len, offsets_len, leading_zero_bytes) = match plan.values_layout() {
-            ValuesLayout::Fixed { value_size } => (block_rows as usize * value_size as usize, 0, 0),
-            ValuesLayout::Bitmap => ((block_rows as usize).div_ceil(8), 0, 0),
-            ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View => (
-                budget.variable_values_room,
-                (block_rows as usize + binary_layout.leading_slots()) * binary_layout.slot_size(),
-                binary_layout.leading_slots() * binary_layout.slot_size(),
-            ),
-        };
+        let (values_len, offsets_len, leading_zero_bytes) =
+            compact_staging_sizes(plan, budget, page.page_offset())?;
         if compact.values.len() < values_len {
             compact.values.resize(values_len, 0);
         }
@@ -687,7 +724,12 @@ impl ColumnReader {
         // A dictionary has no levels, so `BatchTarget::reserve` turns away every ancestor.
         let mut batch = BatchTarget::reserve(output, dictionary_plan, entry_count)?;
         let mut stopped = Stopped::Done;
-        if entry_count > 0 {
+        if entry_count == 0 {
+            let mut buffers = self.storage.page.buffers(codecs);
+            if let Some(stop) = dict.verify_empty(bytes, &mut buffers)? {
+                stopped = stop;
+            }
+        } else {
             let mut buffers = self.storage.page.buffers(codecs);
             let step_stop = match dict.read(
                 bytes,
@@ -708,18 +750,19 @@ impl ColumnReader {
                 stopped = stop;
             }
         }
-        // The dictionary stays pending until its last entry is read out. Until then no
-        // data page is prepared into `scratch`, so a compressed dictionary's decompressed
-        // bytes stay in `scratch` between calls.
-        active.dictionary = ChunkDictionary::Codes(if dict.entries_left() == 0 {
-            let total_entries = dict.entry_count();
-            CodesDict::Ready(CodesDecode {
-                dictionary_value_count: total_entries,
-                code_width: CodeWidth::for_dict_len(total_entries),
-            })
-        } else {
-            CodesDict::Pending(dict)
-        });
+        // The dictionary stays pending until its body is verified and its last entry is
+        // read out. Until then no data page is prepared into `scratch`, so a compressed
+        // dictionary's decompressed bytes stay in `scratch` between calls.
+        active.dictionary =
+            ChunkDictionary::Codes(if dict.entries_left() == 0 && stopped == Stopped::Done {
+                let total_entries = dict.entry_count();
+                CodesDict::Ready(CodesDecode {
+                    dictionary_value_count: total_entries,
+                    code_width: CodeWidth::for_dict_len(total_entries),
+                })
+            } else {
+                CodesDict::Pending(dict)
+            });
         Ok(batch.commit(stopped))
     }
 
@@ -2104,5 +2147,744 @@ mod tests {
             reader.active.as_ref().unwrap().dictionary,
             ChunkDictionary::Materialized(MaterializedDict::Pending(_))
         ));
+    }
+
+    #[cfg(feature = "encryption")]
+    mod encryption_regression_helpers {
+        use aes::Aes128;
+        use aes_gcm::aead::{AeadInPlace, KeyInit};
+        use aes_gcm::{Aes128Gcm, Nonce};
+        use ctr::cipher::{KeyIvInit, StreamCipher};
+
+        use super::*;
+        use crate::crypto::{
+            AesKey, CipherMode, FileAad, ModuleType, NONCE_SIZE, SIZE_PREFIX_LEN, TAG_SIZE,
+        };
+
+        type Aes128Ctr32Be = ctr::Ctr32BE<Aes128>;
+
+        pub(super) const TEST_KEY: [u8; 16] = *b"0123456789abcdef";
+
+        pub(super) fn test_file_aad() -> FileAad {
+            FileAad::new(Some(b"test_aad_prefix"), b"file_unique")
+        }
+
+        pub(super) fn test_decryptor(mode: CipherMode) -> ColumnDecryptor {
+            ColumnDecryptor::new(
+                AesKey::try_from(&TEST_KEY[..]).unwrap(),
+                mode,
+                test_file_aad(),
+                0,
+                0,
+            )
+        }
+
+        pub(super) fn encrypt_gcm_framed(
+            aad: &[u8],
+            nonce: &[u8; 12],
+            plaintext: &[u8],
+        ) -> Vec<u8> {
+            let mut buf = plaintext.to_vec();
+            let tag = Aes128Gcm::new((&TEST_KEY).into())
+                .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, &mut buf)
+                .unwrap();
+            let frame_len = u32::try_from(NONCE_SIZE + buf.len() + TAG_SIZE).unwrap();
+            let mut out = Vec::with_capacity(SIZE_PREFIX_LEN + frame_len as usize);
+            out.extend_from_slice(&frame_len.to_le_bytes());
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(&buf);
+            out.extend_from_slice(tag.as_slice());
+            out
+        }
+
+        pub(super) fn encrypt_ctr_framed(nonce: &[u8; 12], plaintext: &[u8]) -> Vec<u8> {
+            let mut iv = [0_u8; 16];
+            iv[..NONCE_SIZE].copy_from_slice(nonce);
+            iv[15] = 1;
+            let mut buf = plaintext.to_vec();
+            Aes128Ctr32Be::new((&TEST_KEY).into(), &iv.into()).apply_keystream(&mut buf);
+            let frame_len = u32::try_from(NONCE_SIZE + buf.len()).unwrap();
+            let mut out = Vec::with_capacity(SIZE_PREFIX_LEN + frame_len as usize);
+            out.extend_from_slice(&frame_len.to_le_bytes());
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(&buf);
+            out
+        }
+
+        pub(super) fn encrypt_header(
+            module_type: ModuleType,
+            data_ordinal: Option<i16>,
+            nonce: &[u8; 12],
+            header_bytes: &[u8],
+        ) -> Vec<u8> {
+            let file_aad = test_file_aad();
+            let mut aad = Vec::new();
+            match data_ordinal {
+                Some(ordinal) => file_aad.write_data_page_aad(module_type, 0, 0, ordinal, &mut aad),
+                None => file_aad.write_column_module_aad(module_type, 0, 0, &mut aad),
+            }
+            encrypt_gcm_framed(&aad, nonce, header_bytes)
+        }
+
+        pub(super) fn encrypt_body(
+            mode: CipherMode,
+            module_type: ModuleType,
+            data_ordinal: Option<i16>,
+            nonce: &[u8; 12],
+            body_bytes: &[u8],
+        ) -> Vec<u8> {
+            match mode {
+                CipherMode::AesGcmV1 => {
+                    let file_aad = test_file_aad();
+                    let mut aad = Vec::new();
+                    match data_ordinal {
+                        Some(ordinal) => {
+                            file_aad.write_data_page_aad(module_type, 0, 0, ordinal, &mut aad);
+                        }
+                        None => file_aad.write_column_module_aad(module_type, 0, 0, &mut aad),
+                    }
+                    encrypt_gcm_framed(&aad, nonce, body_bytes)
+                }
+                CipherMode::AesGcmCtrV1 => encrypt_ctr_framed(nonce, body_bytes),
+            }
+        }
+
+        pub(super) fn attach_encryption(
+            reader: &mut ColumnReader,
+            mode: CipherMode,
+            data_page_offset: u64,
+        ) {
+            reader.storage.page.decryptor = Some(test_decryptor(mode));
+            reader.active.as_mut().unwrap().encryption = Some(ChunkEncryption {
+                data_page_offset,
+                next_data_page_ordinal: 0,
+            });
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_v2_nullness_filter_decrypts_and_matches_plaintext() {
+        use crate::column::selection::RowSelectionMut;
+        use crate::crypto::{CipherMode, ModuleType};
+        use crate::pruning::Predicate;
+        use encryption_regression_helpers::{attach_encryption, encrypt_body, encrypt_header};
+
+        // 8 nullable INT32 rows: valid at indices {0, 2, 5, 7}, null at {1, 3, 4, 6}.
+        // Bit-packed RLE run (bit_width = 1): header = (1 << 1) | 1 = 3, payload = 0b1010_0101.
+        let def_levels = [3_u8, 0b1010_0101];
+        let expected_not_null = [0b1010_0101_u8];
+        let expected_is_null = [!0b1010_0101_u8];
+
+        let mut plain_v2_body = def_levels.to_vec();
+        for value in [10_i32, 20, 30, 40] {
+            plain_v2_body.extend_from_slice(&value.to_le_bytes());
+        }
+
+        for mode in [CipherMode::AesGcmV1, CipherMode::AesGcmCtrV1] {
+            let enc_body = encrypt_body(
+                mode,
+                ModuleType::DataPage,
+                Some(0),
+                &[1_u8; 12],
+                &plain_v2_body,
+            );
+            let raw_hdr = v2_encoded_page_header(&V2HeaderSpec {
+                value_count: 8,
+                null_count: 4,
+                def_levels_size: i32::try_from(def_levels.len()).unwrap(),
+                encoding: 0, // PLAIN
+                uncompressed_size: i32::try_from(plain_v2_body.len()).unwrap(),
+                compressed_size: i32::try_from(enc_body.len()).unwrap(),
+                is_compressed: false,
+                crc: None,
+            });
+            let mut chunk =
+                encrypt_header(ModuleType::DataPageHeader, Some(0), &[2_u8; 12], &raw_hdr);
+            chunk.extend_from_slice(&enc_body);
+
+            for (predicate, expected_mask, expected_matched) in [
+                (Predicate::IsNotNull, expected_not_null, 4),
+                (Predicate::IsNull, expected_is_null, 4),
+            ] {
+                let mut reader = reader_for_raw_chunk(chunk.len(), 8, None);
+                reader.plan_mut().definition_level_max = 1;
+                attach_encryption(&mut reader, mode, 0);
+
+                let mut mask = [0xFF_u8; 1];
+                let mut sel = RowSelectionMut::new(&mut mask, 8).unwrap();
+                let progress = reader
+                    .filter(
+                        ChunkBytes::new(&chunk, 0),
+                        &mut Codecs::new(),
+                        &predicate,
+                        &mut sel,
+                    )
+                    .unwrap();
+                assert_eq!(progress.rows_consumed, 8);
+                assert_eq!(progress.rows_matched, expected_matched);
+                assert_eq!(progress.stopped, None);
+                assert_eq!(
+                    mask, expected_mask,
+                    "mode={mode:?}, predicate={predicate:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_v2_all_true_dictionary_filter_decrypts_nullness() {
+        use crate::column::selection::RowSelectionMut;
+        use crate::crypto::{CipherMode, ModuleType};
+        use crate::pruning::{Predicate, Value as PruningValue};
+        use encryption_regression_helpers::{attach_encryption, encrypt_body, encrypt_header};
+
+        let def_levels = [3_u8, 0b1010_0101];
+        let expected_not_null = [0b1010_0101_u8];
+        let dict_body: Vec<u8> = [10_i32, 20].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut dict_v2_body = def_levels.to_vec();
+        // Index bit_width = 1, bit-packed run of 8 slots with low 4 bits = 0b1010.
+        dict_v2_body.extend_from_slice(&[1_u8, 3_u8, 0b0000_1010]);
+
+        for mode in [CipherMode::AesGcmV1, CipherMode::AesGcmCtrV1] {
+            let enc_dict_body = encrypt_body(
+                mode,
+                ModuleType::DictionaryPage,
+                None,
+                &[3_u8; 12],
+                &dict_body,
+            );
+            let raw_dict_hdr = dict_page_header(
+                2,
+                i32::try_from(dict_body.len()).unwrap(),
+                i32::try_from(enc_dict_body.len()).unwrap(),
+                0,
+                None,
+            );
+            let mut dict_chunk = encrypt_header(
+                ModuleType::DictionaryPageHeader,
+                None,
+                &[4_u8; 12],
+                &raw_dict_hdr,
+            );
+            dict_chunk.extend_from_slice(&enc_dict_body);
+            let data_page_offset = dict_chunk.len() as u64;
+
+            let enc_data_body = encrypt_body(
+                mode,
+                ModuleType::DataPage,
+                Some(0),
+                &[5_u8; 12],
+                &dict_v2_body,
+            );
+            let raw_data_hdr = v2_encoded_page_header(&V2HeaderSpec {
+                value_count: 8,
+                null_count: 4,
+                def_levels_size: i32::try_from(def_levels.len()).unwrap(),
+                encoding: 8, // RLE_DICTIONARY
+                uncompressed_size: i32::try_from(dict_v2_body.len()).unwrap(),
+                compressed_size: i32::try_from(enc_data_body.len()).unwrap(),
+                is_compressed: false,
+                crc: None,
+            });
+            dict_chunk.extend_from_slice(&encrypt_header(
+                ModuleType::DataPageHeader,
+                Some(0),
+                &[6_u8; 12],
+                &raw_data_hdr,
+            ));
+            dict_chunk.extend_from_slice(&enc_data_body);
+
+            let mut reader = reader_for_raw_chunk(dict_chunk.len(), 8, None);
+            reader.plan_mut().definition_level_max = 1;
+            attach_encryption(&mut reader, mode, data_page_offset);
+
+            let mut mask = [0xFF_u8; 1];
+            let mut sel = RowSelectionMut::new(&mut mask, 8).unwrap();
+            let progress = reader
+                .filter(
+                    ChunkBytes::new(&dict_chunk, 0),
+                    &mut Codecs::new(),
+                    &Predicate::Gt(PruningValue::Int32(0)),
+                    &mut sel,
+                )
+                .unwrap();
+            assert_eq!(progress.rows_consumed, 8);
+            assert_eq!(progress.rows_matched, 4);
+            assert_eq!(progress.stopped, None);
+            assert_eq!(mask, expected_not_null, "mode={mode:?} AllTrue dict V2");
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_v2_nullness_filter_rejects_tampered_gcm_tag_and_ciphertext() {
+        use crate::column::selection::RowSelectionMut;
+        use crate::crypto::{CipherMode, ModuleType};
+        use crate::pruning::Predicate;
+        use encryption_regression_helpers::{attach_encryption, encrypt_body, encrypt_header};
+
+        let def_levels = [3_u8, 0b1010_0101];
+        let mut plain_v2_body = def_levels.to_vec();
+        for value in [10_i32, 20, 30, 40] {
+            plain_v2_body.extend_from_slice(&value.to_le_bytes());
+        }
+        let enc_body = encrypt_body(
+            CipherMode::AesGcmV1,
+            ModuleType::DataPage,
+            Some(0),
+            &[7_u8; 12],
+            &plain_v2_body,
+        );
+        let raw_hdr = v2_encoded_page_header(&V2HeaderSpec {
+            value_count: 8,
+            null_count: 4,
+            def_levels_size: i32::try_from(def_levels.len()).unwrap(),
+            encoding: 0, // PLAIN
+            uncompressed_size: i32::try_from(plain_v2_body.len()).unwrap(),
+            compressed_size: i32::try_from(enc_body.len()).unwrap(),
+            is_compressed: false,
+            crc: None,
+        });
+        let enc_hdr = encrypt_header(ModuleType::DataPageHeader, Some(0), &[8_u8; 12], &raw_hdr);
+        let body_start = enc_hdr.len();
+
+        // Tamper the GCM tag (last byte) and the ciphertext (first payload byte after 4+12).
+        for tamper_index in [body_start + enc_body.len() - 1, body_start + 16] {
+            let mut chunk = enc_hdr.clone();
+            chunk.extend_from_slice(&enc_body);
+            chunk[tamper_index] ^= 0xFF;
+
+            let mut reader = reader_for_raw_chunk(chunk.len(), 8, None);
+            reader.plan_mut().definition_level_max = 1;
+            attach_encryption(&mut reader, CipherMode::AesGcmV1, 0);
+
+            let mut mask = [0xFF_u8; 1];
+            let mut sel = RowSelectionMut::new(&mut mask, 8).unwrap();
+            let err = reader
+                .filter(
+                    ChunkBytes::new(&chunk, 0),
+                    &mut Codecs::new(),
+                    &Predicate::IsNotNull,
+                    &mut sel,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ReadError::Page {
+                        offset: 0,
+                        source: PageReadError::Framing(PageError::Crypto(_)),
+                    }
+                ),
+                "expected Crypto error for tampered byte at {tamper_index}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn materialized_filter_enforces_page_size_max_on_oversized_fixed_width_type() {
+        use crate::column::chunk::CompareOrder;
+        use crate::column::selection::RowSelectionMut;
+        use crate::pruning::Predicate;
+
+        // 2-byte all-null V2 BYTE_STREAM_SPLIT page of OPTIONAL FIXED_LEN_BYTE_ARRAY(i32::MAX):
+        // definition level repeated run of 1 zero (`header = 2, value = 0`), 0 value bytes.
+        let def_levels = [2_u8, 0];
+        let mut chunk = v2_encoded_page_header(&V2HeaderSpec {
+            value_count: 1,
+            null_count: 1,
+            def_levels_size: 2,
+            encoding: 9, // BYTE_STREAM_SPLIT
+            uncompressed_size: 2,
+            compressed_size: 2,
+            is_compressed: false,
+            crc: None,
+        });
+        chunk.extend_from_slice(&def_levels);
+
+        let width = i32::MAX.cast_unsigned();
+        let mut reader = reader_for_raw_chunk(chunk.len(), 1, None);
+        reader.set_values_decode(ValuesDecode::Fixed(ValueWidth::new(width).unwrap()));
+        reader.plan_mut().compare_order = CompareOrder::Bytes;
+        reader.plan_mut().definition_level_max = 1;
+        reader.active.as_mut().unwrap().limits = Limits::new().with_page_size_max(4096);
+
+        let mut mask = [0b0000_0001_u8];
+        let mut sel = RowSelectionMut::new(&mut mask, 1).unwrap();
+        let err = reader
+            .filter(
+                ChunkBytes::new(&chunk, 0),
+                &mut Codecs::new(),
+                &Predicate::StartsWith {
+                    prefix: b"a",
+                    ignore_ascii_case: false,
+                },
+                &mut sel,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ReadError::Page {
+                    offset: 0,
+                    source: PageReadError::Framing(PageError::PageTooLarge {
+                        size,
+                        limit: 4096,
+                    }),
+                } if size == u64::from(width)
+            ),
+            "expected PageTooLarge, got {err:?}"
+        );
+        assert_eq!(reader.storage.compact_scratch.values.capacity(), 0);
+    }
+
+    #[test]
+    fn materialized_filter_caps_fixed_width_staging_block_to_page_size_max() {
+        use crate::column::chunk::CompareOrder;
+        use crate::column::selection::RowSelectionMut;
+        use crate::pruning::{Predicate, Value as PruningValue};
+
+        // 8 INT64 rows (64 bytes) with page_size_max = 64 under materialized filtering.
+        let values: [i64; 8] = [1, 10, 2, 20, 3, 30, 4, 40];
+        let body: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut chunk = v2_page_header(8, 64, 64, false, None);
+        chunk.extend_from_slice(&body);
+
+        let mut reader = reader_for_raw_chunk(chunk.len(), 8, None);
+        reader.set_values_decode(ValuesDecode::Fixed(ValueWidth::new(8).unwrap()));
+        reader.plan_mut().compare_order = CompareOrder::SignedInt64;
+        reader.active.as_mut().unwrap().limits = Limits::new().with_page_size_max(64);
+        reader.active.as_mut().unwrap().options = ReadOptions::new().with_encoded_pushdown(false);
+
+        let mut mask = [0xFF_u8; 1];
+        let mut sel = RowSelectionMut::new(&mut mask, 8).unwrap();
+        let progress = reader
+            .filter(
+                ChunkBytes::new(&chunk, 0),
+                &mut Codecs::new(),
+                &Predicate::Gt(PruningValue::Int64(5)),
+                &mut sel,
+            )
+            .unwrap();
+        assert_eq!(progress.rows_consumed, 8);
+        assert_eq!(progress.rows_matched, 4);
+        assert_eq!(mask, [0b1010_1010]);
+        assert!(reader.storage.compact_scratch.values.len() <= 64);
+    }
+
+    fn empty_dict_reader(
+        chunk_len: usize,
+        codec: Option<Codec>,
+        is_byte_array: bool,
+        codes_mode: bool,
+        verify_checksums: bool,
+    ) -> ColumnReader {
+        let mut reader = reader_for_raw_chunk(chunk_len, 1, codec);
+        reader.plan_mut().definition_level_max = 1;
+        let mut options = ReadOptions::new().with_verify_checksums(verify_checksums);
+        if codes_mode {
+            options = options.with_dictionary_codes(true);
+            reader.active.as_mut().unwrap().dictionary =
+                ChunkDictionary::Codes(CodesDict::AwaitingHeader);
+        }
+        reader.active.as_mut().unwrap().options = options;
+        if is_byte_array {
+            reader.set_values_decode(ValuesDecode::ByteArray {
+                validate_utf8: false,
+                layout: crate::column::BinaryLayout::Offsets32,
+            });
+        }
+        reader
+    }
+
+    #[test]
+    fn empty_dictionary_verifies_crc_in_materialized_and_codes_modes() {
+        // Empty dictionary page (entry_count = 0, uncompressed = 0, compressed = 0) with a
+        // bad CRC-32 (CRC-32 of empty slice is 0, not 0xDEAD_BEEF), followed by an all-null
+        // dictionary-encoded data page.
+        let mut chunk = dict_page_header(0, 0, 0, 0, Some(0xDEAD_BEEF));
+        chunk.extend_from_slice(&v2_encoded_page_header(&V2HeaderSpec {
+            value_count: 1,
+            null_count: 1,
+            def_levels_size: 2,
+            encoding: 8, // RLE_DICTIONARY
+            uncompressed_size: 2,
+            compressed_size: 2,
+            is_compressed: false,
+            crc: None,
+        }));
+        chunk.extend_from_slice(&[2_u8, 0]);
+
+        for is_byte_array in [false, true] {
+            let mut mat_reader = empty_dict_reader(chunk.len(), None, is_byte_array, false, true);
+            let mut values = [0_u8; 16];
+            let mut offsets = [0_u8; 8];
+            let mut validity = [0_u8; 1];
+            let mut output = ColumnOutput::new(&mut values).with_validity(&mut validity);
+            if is_byte_array {
+                output = output.with_offsets(&mut offsets);
+            }
+            let mat_err = mat_reader
+                .read(
+                    ChunkBytes::new(&chunk, 0),
+                    &mut Codecs::new(),
+                    &mut output,
+                    1,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    mat_err,
+                    ReadError::Page {
+                        offset: 0,
+                        source: PageReadError::Framing(PageError::Checksum { .. }),
+                    }
+                ),
+                "materialized (byte_array={is_byte_array}): expected Checksum error, got {mat_err:?}"
+            );
+
+            let mut codes_reader = empty_dict_reader(chunk.len(), None, is_byte_array, true, true);
+            let mut dict_values = [0_u8; 16];
+            let mut dict_offsets = [0_u8; 8];
+            let mut dict_output = ColumnOutput::new(&mut dict_values);
+            if is_byte_array {
+                dict_output = dict_output.with_offsets(&mut dict_offsets);
+            }
+            let codes_err = codes_reader
+                .read_dictionary(
+                    ChunkBytes::new(&chunk, 0),
+                    &mut Codecs::new(),
+                    &mut dict_output,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    codes_err,
+                    ReadError::Page {
+                        offset: 0,
+                        source: PageReadError::Framing(PageError::Checksum { .. }),
+                    }
+                ),
+                "codes (byte_array={is_byte_array}): expected Checksum error, got {codes_err:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "snappy")]
+    #[test]
+    fn empty_compressed_dictionary_reports_missing_bytes_and_resumes_cleanly() {
+        // Snappy-compressed empty dictionary body (`[0x00]` = 0 uncompressed bytes).
+        let compressed_empty = snap::raw::Encoder::new().compress_vec(&[]).unwrap();
+        assert_ne!(compressed_empty, [0_u8; 0]);
+        let dict_hdr = dict_page_header(
+            0,
+            0,
+            i32::try_from(compressed_empty.len()).unwrap(),
+            0,
+            None,
+        );
+        let dict_hdr_len = dict_hdr.len();
+        let mut chunk = dict_hdr;
+        chunk.extend_from_slice(&compressed_empty);
+        let data_page_offset = chunk.len();
+        chunk.extend_from_slice(&v2_encoded_page_header(&V2HeaderSpec {
+            value_count: 1,
+            null_count: 1,
+            def_levels_size: 2,
+            encoding: 8, // RLE_DICTIONARY
+            uncompressed_size: 2,
+            compressed_size: 2,
+            is_compressed: false,
+            crc: None,
+        }));
+        chunk.extend_from_slice(&[2_u8, 0]);
+        let expected_stop = Stopped::MissingBytes {
+            start: dict_hdr_len as u64,
+            end: (dict_hdr_len + compressed_empty.len()) as u64,
+        };
+
+        for is_byte_array in [false, true] {
+            let mut mat_reader = empty_dict_reader(
+                chunk.len(),
+                Some(Codec::Snappy),
+                is_byte_array,
+                false,
+                false,
+            );
+            let mut values = [0_u8; 16];
+            let mut offsets = [0_u8; 8];
+            let mut validity = [0_u8; 1];
+            let mut output = ColumnOutput::new(&mut values).with_validity(&mut validity);
+            if is_byte_array {
+                output = output.with_offsets(&mut offsets);
+            }
+            let step1 = mat_reader
+                .read(
+                    ChunkBytes::new(&chunk[..dict_hdr_len], 0),
+                    &mut Codecs::new(),
+                    &mut output,
+                    1,
+                )
+                .unwrap();
+            assert!(matches!(step1.stopped(), Stopped::MissingBytes { .. }));
+            let step2 = mat_reader
+                .read(
+                    ChunkBytes::new(&chunk[data_page_offset..], data_page_offset as u64),
+                    &mut Codecs::new(),
+                    &mut output,
+                    1,
+                )
+                .unwrap();
+            assert_eq!(step2.stopped(), expected_stop);
+            let step3 = mat_reader
+                .read(
+                    ChunkBytes::new(&chunk, 0),
+                    &mut Codecs::new(),
+                    &mut output,
+                    1,
+                )
+                .unwrap();
+            assert_eq!(
+                (step3.stopped(), step3.row_count(), step3.null_count()),
+                (Stopped::Done, 1, 1)
+            );
+
+            let mut codes_reader =
+                empty_dict_reader(chunk.len(), Some(Codec::Snappy), is_byte_array, true, false);
+            let mut dict_values = [0_u8; 16];
+            let mut dict_offsets = [0_u8; 8];
+            let mut dict_output = ColumnOutput::new(&mut dict_values);
+            if is_byte_array {
+                dict_output = dict_output.with_offsets(&mut dict_offsets);
+            }
+            let stop = codes_reader
+                .read_dictionary(
+                    ChunkBytes::new(&chunk[..dict_hdr_len], 0),
+                    &mut Codecs::new(),
+                    &mut dict_output,
+                )
+                .unwrap();
+            assert_eq!(stop.stopped(), expected_stop);
+            assert_eq!(codes_reader.dictionary_code_size(), None);
+            let done = codes_reader
+                .read_dictionary(
+                    ChunkBytes::new(&chunk, 0),
+                    &mut Codecs::new(),
+                    &mut dict_output,
+                )
+                .unwrap();
+            assert_eq!(done.stopped(), Stopped::Done);
+            assert_eq!(codes_reader.dictionary_code_size(), Some(1));
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn empty_encrypted_dictionary_rejects_tampered_gcm_tag() {
+        use crate::crypto::{CipherMode, ModuleType};
+        use encryption_regression_helpers::{attach_encryption, encrypt_body, encrypt_header};
+
+        let mut enc_dict_body = encrypt_body(
+            CipherMode::AesGcmV1,
+            ModuleType::DictionaryPage,
+            None,
+            &[9_u8; 12],
+            &[],
+        );
+        *enc_dict_body.last_mut().unwrap() ^= 0xFF;
+
+        let raw_dict_hdr =
+            dict_page_header(0, 0, i32::try_from(enc_dict_body.len()).unwrap(), 0, None);
+        let mut chunk = encrypt_header(
+            ModuleType::DictionaryPageHeader,
+            None,
+            &[10_u8; 12],
+            &raw_dict_hdr,
+        );
+        chunk.extend_from_slice(&enc_dict_body);
+        let data_page_offset = chunk.len() as u64;
+
+        let enc_data_body = encrypt_body(
+            CipherMode::AesGcmV1,
+            ModuleType::DataPage,
+            Some(0),
+            &[11_u8; 12],
+            &[2_u8, 0],
+        );
+        let raw_data_hdr = v2_encoded_page_header(&V2HeaderSpec {
+            value_count: 1,
+            null_count: 1,
+            def_levels_size: 2,
+            encoding: 8, // RLE_DICTIONARY
+            uncompressed_size: 2,
+            compressed_size: i32::try_from(enc_data_body.len()).unwrap(),
+            is_compressed: false,
+            crc: None,
+        });
+        chunk.extend_from_slice(&encrypt_header(
+            ModuleType::DataPageHeader,
+            Some(0),
+            &[12_u8; 12],
+            &raw_data_hdr,
+        ));
+        chunk.extend_from_slice(&enc_data_body);
+
+        for is_byte_array in [false, true] {
+            let mut mat_reader = empty_dict_reader(chunk.len(), None, is_byte_array, false, false);
+            attach_encryption(&mut mat_reader, CipherMode::AesGcmV1, data_page_offset);
+            let mut values = [0_u8; 16];
+            let mut offsets = [0_u8; 8];
+            let mut validity = [0_u8; 1];
+            let mut output = ColumnOutput::new(&mut values).with_validity(&mut validity);
+            if is_byte_array {
+                output = output.with_offsets(&mut offsets);
+            }
+            let mat_err = mat_reader
+                .read(
+                    ChunkBytes::new(&chunk, 0),
+                    &mut Codecs::new(),
+                    &mut output,
+                    1,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    mat_err,
+                    ReadError::Page {
+                        offset: 0,
+                        source: PageReadError::Framing(PageError::Crypto(_)),
+                    }
+                ),
+                "materialized (byte_array={is_byte_array}): expected Crypto error, got {mat_err:?}"
+            );
+
+            let mut codes_reader = empty_dict_reader(chunk.len(), None, is_byte_array, true, false);
+            attach_encryption(&mut codes_reader, CipherMode::AesGcmV1, data_page_offset);
+            let mut dict_values = [0_u8; 16];
+            let mut dict_offsets = [0_u8; 8];
+            let mut dict_output = ColumnOutput::new(&mut dict_values);
+            if is_byte_array {
+                dict_output = dict_output.with_offsets(&mut dict_offsets);
+            }
+            let codes_err = codes_reader
+                .read_dictionary(
+                    ChunkBytes::new(&chunk, 0),
+                    &mut Codecs::new(),
+                    &mut dict_output,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    codes_err,
+                    ReadError::Page {
+                        offset: 0,
+                        source: PageReadError::Framing(PageError::Crypto(_)),
+                    }
+                ),
+                "codes (byte_array={is_byte_array}): expected Crypto error, got {codes_err:?}"
+            );
+        }
     }
 }

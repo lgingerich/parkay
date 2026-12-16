@@ -227,6 +227,20 @@ impl PendingDictionary {
         Ok(Ok(step))
     }
 
+    /// Fetches, authenticates, verifies checksums, and (if compressed) decompresses an
+    /// empty dictionary page (`entry_count == 0`).
+    ///
+    /// Returns `Ok(Some(stop))` when `bytes` does not hold the page's stored body.
+    pub(in crate::column) fn verify_empty(
+        &mut self,
+        bytes: ChunkBytes<'_>,
+        buffers: &mut ReaderBuffers<'_>,
+    ) -> Result<Option<Stopped>, ReadError> {
+        debug_assert_eq!(self.entry_count, 0);
+        debug_assert_eq!(self.uncompressed_size, 0);
+        Ok(self.resolve_values_from_buffers(bytes, buffers)?.err())
+    }
+
     /// Reads this dictionary page into `dictionary`, as the required PLAIN page it is.
     ///
     /// Fixed-width and converted dictionaries decode through [`Self::read`] in one step;
@@ -260,12 +274,6 @@ impl PendingDictionary {
                         (false, crate::column::BinaryLayout::Offsets32)
                     }
                 };
-                if entry_count == 0 {
-                    dictionary
-                        .load_byte_arrays(&[], 0, validate_utf8, layout, dict_size_max)
-                        .map_err(|source| ReadError::page(page_offset, source))?;
-                    return Ok(None);
-                }
                 let values = match self.resolve_values_from_buffers(bytes, buffers)? {
                     Ok(values) => values,
                     Err(stop) => return Ok(Some(stop)),
@@ -285,8 +293,13 @@ impl PendingDictionary {
             }
         };
         // The entry count comes from the header, so the header alone must not size an
-        // allocation larger than the page it describes.
-        if entry_count > 0 {
+        // allocation larger than the page it describes. Even an empty dictionary still
+        // fetches, authenticates, verifies checksums, and decompresses its stored body.
+        if entry_count == 0 {
+            if let Some(stop) = self.verify_empty(bytes, buffers)? {
+                return Ok(Some(stop));
+            }
+        } else {
             let stop = match plan.values_decode {
                 // A converted entry can be 32 times as wide as its stored bytes (a decimal
                 // stored in 1 byte), and a compressed page's stored bytes say nothing of

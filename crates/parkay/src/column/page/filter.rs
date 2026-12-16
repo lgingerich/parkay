@@ -105,13 +105,19 @@ impl EncodedEval<'_, '_> {
 }
 
 impl ActivePage {
+    /// Byte offset in the file of this page's header, for error reporting.
+    pub(in crate::column) const fn page_offset(&self) -> u64 {
+        self.pending.body.page_offset
+    }
+
     /// Evaluates `IsNull` (`is_null == true`) or `IsNotNull` (`is_null == false`) over
     /// `selection.row_count()` (`<= entries_left`) rows of this page using only its
     /// definition levels, without decoding values.
     ///
-    /// For an unprepared V2 page consumed through its end (`row_count == entries_left`),
-    /// reads only the uncompressed definition levels directly from stored `bytes` without
-    /// verifying CRC, decompressing values, or touching `scratch` or `codecs`.
+    /// For an unprepared, unencrypted V2 page consumed through its end
+    /// (`row_count == entries_left`), reads only the uncompressed definition levels
+    /// directly from stored `bytes` without verifying CRC, decompressing values, or
+    /// touching `scratch` or `codecs`.
     pub(in crate::column) fn eval_nullness(
         &mut self,
         bytes: ChunkBytes<'_>,
@@ -128,6 +134,7 @@ impl ActivePage {
         let remaining_after = self.entry_count_left - row_count;
         if remaining_after == 0
             && matches!(self.state, PageState::Pending)
+            && !self.is_encrypted()
             && let PageFormat::V2(sizes) = self.pending.format
         {
             return self.eval_v2_nullness_only(
@@ -172,9 +179,10 @@ impl ActivePage {
         Ok(None)
     }
 
-    /// Evaluates `IsNull` / `IsNotNull` over the remaining rows of an unprepared V2 page
-    /// directly from its uncompressed definition levels in stored `bytes`, without
-    /// verifying CRC, decompressing values, or touching `scratch` or `codecs`.
+    /// Evaluates `IsNull` / `IsNotNull` over the remaining rows of an unprepared,
+    /// unencrypted V2 page directly from its uncompressed definition levels in stored
+    /// `bytes`, without verifying CRC, decompressing values, or touching `scratch` or
+    /// `codecs`.
     fn eval_v2_nullness_only(
         &mut self,
         bytes: ChunkBytes<'_>,

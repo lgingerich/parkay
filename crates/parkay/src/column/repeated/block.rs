@@ -241,6 +241,11 @@ pub(super) fn append_offsets<const W: usize>(
     counts: AncestorState,
     masks: OffsetMasks,
 ) -> AncestorState {
+    debug_assert!(
+        counts.slot_count > 0
+            || (masks.children & masks.parents.isolate_lowest_one().wrapping_sub(1)) == 0,
+        "orphan child before any parent slot"
+    );
     let parent_count = masks.parents.count_ones();
     let child_count = masks.children.count_ones();
     if parent_count == 0 {

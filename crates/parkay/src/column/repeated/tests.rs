@@ -11,7 +11,7 @@ use crate::encoding::rle::tests::{GeneralTestRun, pack_msb_u8, serialize_general
 use crate::encoding::rle::{
     BitPackedMsb, BitRleDecoder, ByteRleDecoder, ByteRun, ByteRunSink, bit_width_for_max,
 };
-use crate::errors::RleError;
+use crate::errors::{PageReadError, RleError};
 
 /// Test wrapper over [`walk_levels_with`] without a separate leaf-validity bitmap.
 fn walk_levels<Repetition: LevelSource, Definition: LevelSource>(
@@ -19,7 +19,7 @@ fn walk_levels<Repetition: LevelSource, Definition: LevelSource>(
     leaf: LeafLevels,
     budget: WalkBudget,
     buffers: &mut [AncestorOutput<'_>],
-) -> Result<WalkProgress, RleError> {
+) -> Result<WalkProgress, PageReadError> {
     walk_levels_with(streams, leaf, budget, None, buffers)
 }
 
@@ -645,7 +645,12 @@ fn levels_above_their_maximum_are_errors() {
         row_start_count: u32::MAX,
         leaf_slot_count: u32::MAX,
     };
-    let out_of_range = |value| Err(RleError::ValueOutOfRange { value, max: 3 });
+    let out_of_range = |value| {
+        Err(PageReadError::Rle(RleError::ValueOutOfRange {
+            value,
+            max: 3,
+        }))
+    };
     // A definition level of 4 in a 3-bit stream, as a repeated run and bit-packed.
     for packed_only in [false, true] {
         let definition_input = encode_hybrid(&[4; 8], 3, packed_only);
@@ -689,7 +694,10 @@ fn levels_above_their_maximum_are_errors() {
         };
         assert_eq!(
             walk_levels(&mut streams, schema.leaf(), group_budget, &mut []),
-            Err(RleError::ValueOutOfRange { value, max: 1 })
+            Err(PageReadError::Rle(RleError::ValueOutOfRange {
+                value,
+                max: 1
+            }))
         );
     }
     // Deprecated `BIT_PACKED` definition levels above the maximum.
@@ -769,7 +777,6 @@ fn arb_case() -> impl Strategy<Value = WalkCase> {
         (
             Just(schema),
             segments,
-            any::<bool>(),
             buffer_seed_list,
             calls,
             prop::sample::select(STREAM_FORMS.to_vec()),
@@ -780,14 +787,13 @@ fn arb_case() -> impl Strategy<Value = WalkCase> {
                 |(
                     schema,
                     segments,
-                    consistent,
                     buffer_seeds,
                     calls,
                     repetition_form,
                     definition_form,
                     packed_only,
                 )| {
-                    let levels = generate_levels(&schema, &segments, consistent);
+                    let levels = generate_levels(&schema, &segments, true);
                     let repetition_level_max = schema.repetition_level_max();
                     // The leaf's validity always, then random validity at any depth
                     // and threshold, and offsets at any depth, some near the limit.
@@ -1062,20 +1068,31 @@ fn append_validity_all_valid_all_null_and_mixed_sparse_slots() {
     }
 }
 
-/// Deterministic synthetic `(rep, def)` levels for a single optional list of optional
-/// elements: mixes row starts, continuations, empty/null lists, and null elements.
+/// Deterministic synthetic Dremel-consistent `(rep, def)` levels for a single optional
+/// list of optional elements: mixes null lists, empty lists, multi-element continuations,
+/// and null elements.
 fn synthetic_list_levels(count: usize, list_period: usize) -> Vec<(u8, u8)> {
-    (0_usize..count)
-        .map(|i| {
-            let rep = u8::from(i % list_period != 0);
-            let def = if rep == 0 {
-                u8::try_from(i % 4).unwrap()
-            } else {
-                2 + u8::try_from(i % 2).unwrap()
-            };
-            (rep, def)
-        })
-        .collect()
+    let mut levels = Vec::with_capacity(count);
+    let mut row = 0_usize;
+    while levels.len() < count {
+        match row % 4 {
+            0 => levels.push((0, 0)),
+            1 => levels.push((0, 1)),
+            _ => {
+                let first_def = 2 + u8::try_from(row % 2).unwrap();
+                levels.push((0, first_def));
+                for elem in 1..list_period {
+                    if levels.len() == count {
+                        break;
+                    }
+                    let def = 2 + u8::try_from((row + elem) % 2).unwrap();
+                    levels.push((1, def));
+                }
+            }
+        }
+        row += 1;
+    }
+    levels
 }
 
 fn assert_validity_bitmap_matches(
@@ -1132,10 +1149,10 @@ fn persistent_validity_cursors_flush_across_blocks_stops_and_overflow_ancestors(
     let mut leaf_offset = 3_u32;
     let mut ancestor_counts_vec = vec![AncestorState::default(); 10];
     let mut offsets_counts = AncestorState::default();
-    // Call 1 stops mid-block at RowBudget (25 rows = 75 entries); Call 2 finishes.
+    // Call 1 stops mid-block at RowBudget (38 rows = 74 entries); Call 2 finishes.
     for (budget_rows, remaining, expected_entries, expected_stop) in [
-        (25_u32, 170_u32, 75_u32, WalkStop::RowBudget),
-        (u32::MAX, 95_u32, 95_u32, WalkStop::EntriesExhausted),
+        (38_u32, 170_u32, 74_u32, WalkStop::RowBudget),
+        (u32::MAX, 96_u32, 96_u32, WalkStop::EntriesExhausted),
     ] {
         let mut buffers: Vec<AncestorOutput<'_>> = ancestor_bitmaps
             .iter_mut()
@@ -1248,7 +1265,7 @@ fn persistent_validity_cursors_flush_before_returning_error() {
         }),
         &mut err_buffers,
     );
-    assert_eq!(err, Err(RleError::UnexpectedEof));
+    assert_eq!(err, Err(PageReadError::Rle(RleError::UnexpectedEof)));
     let err_anc_counts = ancestor_counts(&err_buffers[0]);
     // First 64-entry block's bits were accumulated and must be flushed before returning.
     assert_validity_bitmap_matches(
@@ -1494,6 +1511,7 @@ fn assert_bulk_matches_packed(
                 2,
                 &mut anc_offsets,
                 AncestorState {
+                    slot_count: u32::from(initial_child > 0),
                     child_count: initial_child,
                     ..AncestorState::default()
                 },
@@ -1647,7 +1665,10 @@ fn bulk_repeated_runs_reject_invalid_levels() {
     };
     assert_eq!(
         walk_levels(&mut def_err_streams, schema.leaf(), budget, &mut []),
-        Err(RleError::ValueOutOfRange { value: 4, max: 3 })
+        Err(PageReadError::Rle(RleError::ValueOutOfRange {
+            value: 4,
+            max: 3
+        }))
     );
 
     // Invalid repeated repetition level (`2 > 1`) in a long (>= 64) repeated run.
@@ -1665,7 +1686,10 @@ fn bulk_repeated_runs_reject_invalid_levels() {
     };
     assert_eq!(
         walk_levels(&mut rep_err_streams, schema.leaf(), budget, &mut []),
-        Err(RleError::ValueOutOfRange { value: 2, max: 1 })
+        Err(PageReadError::Rle(RleError::ValueOutOfRange {
+            value: 2,
+            max: 1
+        }))
     );
 }
 
@@ -1745,5 +1769,437 @@ fn bulk_repeated_runs_handle_page_levels_constants_and_overflow_ancestors() {
             threshold,
             Some(counts),
         );
+    }
+}
+
+/// Runs `walk_levels` on `levels` under `schema` with either all repeated-ancestor
+/// `Offsets` buffers attached (`with_offsets = true`) or no ancestor buffers.
+fn walk_for_consistency(
+    schema: &Schema,
+    levels: &[(u8, u8)],
+    packed_only: bool,
+    with_offsets: bool,
+    budget: WalkBudget,
+) -> Result<(WalkProgress, Vec<Vec<u32>>), PageReadError> {
+    let rep_max = schema.repetition_level_max();
+    let rep_width = bit_width_for_max(rep_max);
+    let def_width = bit_width_for_max(schema.definition_level_max);
+    let rep_levels: Vec<u8> = levels.iter().map(|entry| entry.0).collect();
+    let def_levels: Vec<u8> = levels.iter().map(|entry| entry.1).collect();
+    let rep_input = encode_hybrid(&rep_levels, rep_width, packed_only);
+    let def_input = encode_hybrid(&def_levels, def_width, packed_only);
+
+    let depth_count = usize::from(rep_max);
+    let mut offset_bytes = if with_offsets {
+        vec![vec![0_u8; (levels.len() + 2) * 4]; depth_count]
+    } else {
+        Vec::new()
+    };
+    let mut buffers: Vec<AncestorOutput<'_>> = offset_bytes
+        .iter_mut()
+        .enumerate()
+        .map(|(parent_depth, bytes)| {
+            let parent_depth = u8::try_from(parent_depth).unwrap();
+            test_offsets(
+                schema.slot(parent_depth),
+                schema.slot(parent_depth + 1).definition_level,
+                bytes,
+                AncestorState::default(),
+            )
+        })
+        .collect();
+
+    let progress = match (rep_width, def_width) {
+        (1, 1) => {
+            let mut streams = LevelStreams {
+                repetition: LevelStream {
+                    decoder: BitRleDecoder::new(),
+                    input: &rep_input[..],
+                },
+                definition: LevelStream {
+                    decoder: BitRleDecoder::new(),
+                    input: &def_input[..],
+                },
+            };
+            walk_levels(&mut streams, schema.leaf(), budget, &mut buffers)?
+        }
+        (1, _) => {
+            let mut streams = LevelStreams {
+                repetition: LevelStream {
+                    decoder: BitRleDecoder::new(),
+                    input: &rep_input[..],
+                },
+                definition: LevelStream {
+                    decoder: ByteRleDecoder::new(def_width),
+                    input: &def_input[..],
+                },
+            };
+            walk_levels(&mut streams, schema.leaf(), budget, &mut buffers)?
+        }
+        (_, 1) => {
+            let mut streams = LevelStreams {
+                repetition: LevelStream {
+                    decoder: ByteRleDecoder::new(rep_width),
+                    input: &rep_input[..],
+                },
+                definition: LevelStream {
+                    decoder: BitRleDecoder::new(),
+                    input: &def_input[..],
+                },
+            };
+            walk_levels(&mut streams, schema.leaf(), budget, &mut buffers)?
+        }
+        (_, _) => {
+            let mut streams = LevelStreams {
+                repetition: LevelStream {
+                    decoder: ByteRleDecoder::new(rep_width),
+                    input: &rep_input[..],
+                },
+                definition: LevelStream {
+                    decoder: ByteRleDecoder::new(def_width),
+                    input: &def_input[..],
+                },
+            };
+            walk_levels(&mut streams, schema.leaf(), budget, &mut buffers)?
+        }
+    };
+
+    let slot_counts: Vec<usize> = buffers
+        .iter()
+        .map(|buf| ancestor_counts(buf).slot_count as usize)
+        .collect();
+    drop(buffers);
+    let decoded_offsets = offset_bytes
+        .iter()
+        .zip(slot_counts)
+        .map(|(bytes, slots)| read_offsets(&bytes[..(slots + 1) * 4]))
+        .collect();
+    Ok((progress, decoded_offsets))
+}
+
+#[test]
+fn dremel_invalid_list_of_list_levels_return_levels_invalid() {
+    // `List<List<Int32>>`: D_1 = 2, D_2 = 4, D_max = 5.
+    let schema = Schema::new(&[true, true], true);
+
+    // Short invalid sequences violating Rule A or Rule B at depth 2 (checked both with
+    // and without ancestor offset buffers, and in both bit-packed and RLE forms).
+    let invalid_depth2_cases: Vec<Vec<(u8, u8)>> = vec![
+        // Bug #4: NULL outer list followed by orphan inner-list continuation.
+        vec![(0, 0), (2, 5)],
+        vec![(0, 0), (2, 5), (0, 5)],
+        // Outer list with NULL inner list `[null]` followed by `rep = 2`.
+        vec![(0, 2), (2, 5)],
+        // Outer list with empty inner list `[[]]` followed by `rep = 2`.
+        vec![(0, 3), (2, 5)],
+        // Rule A at depth 2: `rep = 2` requires `def >= 4`.
+        vec![(0, 5), (2, 2)],
+        vec![(0, 5), (2, 3)],
+        // Block-boundary violation: entry 63 is `(0, 0)` (bit 63 of block 0), entry 64
+        // is `(2, 5)` (bit 0 of block 1).
+        {
+            let mut v = vec![(0, 5), (2, 5)];
+            v.resize(64, (0, 0));
+            v.push((2, 5));
+            v
+        },
+        // >=64-entry RLE repeated-run path after a single `(0, 0)` entry.
+        {
+            let mut v = vec![(0, 0)];
+            v.resize(81, (2, 5));
+            v
+        },
+        // >=64-entry RLE repeated-run `(0, 0)` directly into >=64-entry RLE `(2, 5)`.
+        {
+            let mut v = vec![(0, 0); 80];
+            v.resize(160, (2, 5));
+            v
+        },
+    ];
+
+    for levels in &invalid_depth2_cases {
+        let budget = WalkBudget {
+            entry_count: u32::try_from(levels.len()).unwrap(),
+            row_start_count: u32::MAX,
+            leaf_slot_count: u32::MAX,
+        };
+        for packed_only in [false, true] {
+            for with_offsets in [false, true] {
+                assert_eq!(
+                    walk_for_consistency(&schema, levels, packed_only, with_offsets, budget),
+                    Err(PageReadError::LevelsInvalid),
+                    "levels={levels:?} packed_only={packed_only} with_offsets={with_offsets}"
+                );
+            }
+        }
+    }
+
+    // Rule A/B violations at outer depth 1 (`D_1 = 2`) when ancestor offsets are attached.
+    let invalid_depth1_cases: Vec<Vec<(u8, u8)>> = vec![
+        vec![(0, 0), (1, 5)],
+        vec![(0, 1), (1, 5)],
+        vec![(0, 5), (1, 0)],
+        vec![(0, 5), (1, 1)],
+        // Direct repeated-run orphan child with `slot_count == 0`.
+        vec![(2, 5); 80],
+    ];
+    for levels in &invalid_depth1_cases {
+        let budget = WalkBudget {
+            entry_count: u32::try_from(levels.len()).unwrap(),
+            row_start_count: u32::MAX,
+            leaf_slot_count: u32::MAX,
+        };
+        for packed_only in [false, true] {
+            assert_eq!(
+                walk_for_consistency(&schema, levels, packed_only, true, budget),
+                Err(PageReadError::LevelsInvalid),
+                "levels={levels:?} packed_only={packed_only}"
+            );
+        }
+    }
+
+    // Even when `leaf_slot_count == 0` would cut right before `(2, 5)`, `(0, 0) -> (2, 5)`
+    // is rejected before returning `WalkStop::LeafSlotsFull`.
+    let zero_leaf_budget = WalkBudget {
+        entry_count: 2,
+        row_start_count: u32::MAX,
+        leaf_slot_count: 0,
+    };
+    assert_eq!(
+        walk_for_consistency(&schema, &[(0, 0), (2, 5)], false, true, zero_leaf_budget),
+        Err(PageReadError::LevelsInvalid)
+    );
+}
+
+#[test]
+fn dremel_invalid_single_list_levels_return_levels_invalid() {
+    // `List<Int32>`: D_1 = 2, D_max = 3.
+    let schema = Schema::new(&[true], true);
+    let invalid_cases: Vec<Vec<(u8, u8)>> = vec![
+        vec![(0, 0), (1, 3)],
+        vec![(0, 1), (1, 3)],
+        vec![(0, 0), (1, 2)],
+        vec![(0, 1), (1, 2)],
+        vec![(0, 3), (1, 0)],
+        vec![(0, 3), (1, 1)],
+        // Repeated-run `(0, 0)` into repeated-run `(1, 3)`.
+        {
+            let mut v = vec![(0, 0); 80];
+            v.resize(160, (1, 3));
+            v
+        },
+        // Rule A failure in repeated-run path: `(0, 3)` followed by 80x `(1, 1)`.
+        {
+            let mut v = vec![(0, 3); 80];
+            v.resize(160, (1, 1));
+            v
+        },
+    ];
+
+    for levels in &invalid_cases {
+        let budget = WalkBudget {
+            entry_count: u32::try_from(levels.len()).unwrap(),
+            row_start_count: u32::MAX,
+            leaf_slot_count: u32::MAX,
+        };
+        for packed_only in [false, true] {
+            for with_offsets in [false, true] {
+                assert_eq!(
+                    walk_for_consistency(&schema, levels, packed_only, with_offsets, budget),
+                    Err(PageReadError::LevelsInvalid),
+                    "levels={levels:?} packed_only={packed_only} with_offsets={with_offsets}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dremel_valid_complex_nested_lists_and_mid_row_resumes() {
+    // `List<List<Int32>>`: D_1 = 2, D_2 = 4, D_max = 5.
+    // Rows:
+    //   0: [[1, 2], [3]]      -> (0,5), (2,5), (1,5)
+    //   1: [null, [1]]        -> (0,2), (1,5)
+    //   2: [[], [1]]          -> (0,3), (1,5)
+    //   3: [[null], []]       -> (0,4), (1,3)
+    //   4: []                 -> (0,1)
+    //   5: null               -> (0,0)
+    //   6: [[]]               -> (0,3)
+    //   7: [null]             -> (0,2)
+    //   8: [[1, null, 2], []] -> (0,5), (2,4), (2,5), (1,3)
+    let schema = Schema::new(&[true, true], true);
+    let levels = vec![
+        (0, 5),
+        (2, 5),
+        (1, 5),
+        (0, 2),
+        (1, 5),
+        (0, 3),
+        (1, 5),
+        (0, 4),
+        (1, 3),
+        (0, 1),
+        (0, 0),
+        (0, 3),
+        (0, 2),
+        (0, 5),
+        (2, 4),
+        (2, 5),
+        (1, 3),
+    ];
+
+    let buffers = vec![
+        (
+            schema.leaf().slot,
+            TestBufferKind::Validity {
+                threshold: schema.definition_level_max,
+            },
+            0,
+        ),
+        (schema.slot(0), TestBufferKind::Validity { threshold: 1 }, 0),
+        (schema.slot(1), TestBufferKind::Validity { threshold: 3 }, 0),
+        (
+            schema.slot(0),
+            TestBufferKind::Offsets {
+                child: schema.slot(1),
+            },
+            0,
+        ),
+        (
+            schema.slot(1),
+            TestBufferKind::Offsets {
+                child: schema.slot(2),
+            },
+            0,
+        ),
+    ];
+
+    // Single-call full walk, plus multi-batch and mid-row OutputFull / LeafSlotsFull /
+    // BufferFull resume budgets (resuming on both `rep = 1` and `rep = 2`).
+    for calls in [
+        vec![CallBudget {
+            row_start_count: u32::MAX,
+            leaf_slot_count: u32::MAX,
+            extra_slots: u64::MAX,
+        }],
+        vec![CallBudget {
+            row_start_count: 1,
+            leaf_slot_count: u32::MAX,
+            extra_slots: u64::MAX,
+        }],
+        vec![CallBudget {
+            row_start_count: u32::MAX,
+            leaf_slot_count: 1,
+            extra_slots: u64::MAX,
+        }],
+        vec![CallBudget {
+            row_start_count: 2,
+            leaf_slot_count: 2,
+            extra_slots: 0x0410_4104_1041_0410,
+        }],
+    ] {
+        for packed_only in [false, true] {
+            run_case(&WalkCase {
+                schema: schema.clone(),
+                levels: levels.clone(),
+                repetition_form: StreamForm::Hybrid,
+                definition_form: StreamForm::Hybrid,
+                packed_only,
+                buffers: buffers.clone(),
+                calls: calls.clone(),
+            });
+        }
+    }
+
+    // Verify exact expected outer and inner offsets directly.
+    let budget = WalkBudget {
+        entry_count: u32::try_from(levels.len()).unwrap(),
+        row_start_count: u32::MAX,
+        leaf_slot_count: u32::MAX,
+    };
+    let (progress, offsets) = walk_for_consistency(&schema, &levels, false, true, budget).unwrap();
+    assert_eq!(progress.row_start_count, 9);
+    assert_eq!(progress.leaf_slot_count, 9);
+    assert_eq!(offsets[0], vec![0, 2, 4, 6, 8, 8, 8, 9, 10, 12]);
+    assert_eq!(offsets[1], vec![0, 2, 3, 3, 4, 4, 5, 6, 6, 6, 6, 9, 9]);
+}
+
+#[test]
+fn dremel_deep_nested_schema_exceeds_inline_constraints() {
+    // 10 nested optional lists (`R = 10 > INLINE_DEPTH_CONSTRAINTS = 8`) exercises the
+    // heap spill path of `LevelValidator`.
+    let schema = Schema::new(&[true; 10], true);
+    let d_max = schema.definition_level_max; // 21
+    let d_10 = schema.slot(10).definition_level; // 20
+
+    let valid = vec![(0, d_max), (10, d_10), (5, d_max), (1, d_max)];
+    let valid_budget = WalkBudget {
+        entry_count: u32::try_from(valid.len()).unwrap(),
+        row_start_count: u32::MAX,
+        leaf_slot_count: u32::MAX,
+    };
+    let (progress, offsets) =
+        walk_for_consistency(&schema, &valid, false, true, valid_budget).unwrap();
+    assert_eq!(progress.entry_count, 4);
+    assert!(offsets.iter().all(|offs| offs[0] == 0));
+
+    // Continuing at depth 10 after `def = d_10 - 1` (empty innermost list) must fail.
+    let invalid = vec![(0, d_10 - 1), (10, d_max)];
+    let invalid_budget = WalkBudget {
+        entry_count: 2,
+        row_start_count: u32::MAX,
+        leaf_slot_count: u32::MAX,
+    };
+    assert_eq!(
+        walk_for_consistency(&schema, &invalid, false, true, invalid_budget),
+        Err(PageReadError::LevelsInvalid)
+    );
+}
+
+/// Independent per-entry Dremel consistency oracle for a full walk starting from empty
+/// offset buffers (`slot_count == 0` at every depth `1..=R`).
+fn is_dremel_consistent(schema: &Schema, levels: &[(u8, u8)]) -> bool {
+    let rep_max = schema.repetition_level_max();
+    let mut prev_def: Option<u8> = None;
+    for &(rep, def) in levels {
+        if rep > 0 {
+            let Some(prev) = prev_def else {
+                return false;
+            };
+            for depth in 1..=rep.min(rep_max) {
+                let min_def = schema.slot(depth).definition_level;
+                if def < min_def || prev < min_def {
+                    return false;
+                }
+            }
+        }
+        prev_def = Some(def);
+    }
+    true
+}
+
+proptest! {
+    #[test]
+    fn arbitrary_level_pairs_match_dremel_consistency(
+        schema in arb_schema(),
+        segments in prop::collection::vec((any::<u8>(), any::<u8>(), 1_u32..48), 1..16),
+        packed_only in any::<bool>(),
+    ) {
+        let levels = generate_levels(&schema, &segments, false);
+        let budget = WalkBudget {
+            entry_count: u32::try_from(levels.len()).unwrap(),
+            row_start_count: u32::MAX,
+            leaf_slot_count: u32::MAX,
+        };
+        let result = walk_for_consistency(&schema, &levels, packed_only, true, budget);
+        if is_dremel_consistent(&schema, &levels) {
+            let (progress, offsets) = result.expect("consistent levels must succeed");
+            assert_eq!(progress.entry_count, budget.entry_count);
+            for offs in &offsets {
+                assert_eq!(offs[0], 0, "leading offset must always be 0");
+            }
+        } else {
+            assert_eq!(result, Err(PageReadError::LevelsInvalid));
+        }
     }
 }

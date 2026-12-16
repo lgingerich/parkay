@@ -273,6 +273,7 @@ impl AncestorOutput<'_> {
                     }
                     self.state.slot_count += run.count;
                 } else if produces_child {
+                    debug_assert!(self.state.slot_count > 0);
                     debug_assert!(self.state.child_count + run.count <= OFFSET_MAX);
                     self.state.child_count += run.count;
                 }
@@ -462,6 +463,193 @@ impl ValidityCursors {
     }
 }
 
+/// Maximum distinct repeated-depth constraints tracked inline on the stack.
+const INLINE_DEPTH_CONSTRAINTS: usize = 8;
+
+/// Dremel `(repetition, definition)` consistency state for one repeated depth `r >= 1`.
+///
+/// For any repeated ancestor at depth `r` with child definition level `D_r`:
+/// - Every entry with `rep >= r` must have `def >= D_r` (the enclosing element at depth
+///   `r` must be defined).
+/// - Every entry with `rep >= r` must follow an entry with `def >= D_r` (the list at
+///   depth `r - 1` must already be open and non-empty).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DepthConstraint {
+    /// Repeated depth `r` (`1 <= r <= repetition_level_max`).
+    depth: u8,
+    /// Minimum definition level `D_r` required when `rep >= depth`.
+    min_definition_level: u8,
+    /// Whether the immediately preceding entry had `def >= min_definition_level` (or,
+    /// before entry 0 of a walk, whether an enclosing list could already be open from an
+    /// earlier step in the same batch).
+    prev_ok: bool,
+}
+
+impl DepthConstraint {
+    const EMPTY: Self = Self {
+        depth: 0,
+        min_definition_level: 0,
+        prev_ok: false,
+    };
+}
+
+/// Stack-backed collection of [`DepthConstraint`]s, spilling to the heap only for schemas
+/// with more than [`INLINE_DEPTH_CONSTRAINTS`] repeated levels.
+enum LevelValidator {
+    Inline {
+        items: [DepthConstraint; INLINE_DEPTH_CONSTRAINTS],
+        len: usize,
+    },
+    Heap(Vec<DepthConstraint>),
+}
+
+impl LevelValidator {
+    /// Builds consistency constraints from `leaf` and every repeated or nested ancestor
+    /// in `buffers`.
+    #[inline]
+    fn new(leaf: LeafLevels, buffers: &[AncestorOutput<'_>]) -> Self {
+        let mut validator = Self::Inline {
+            items: [DepthConstraint::EMPTY; INLINE_DEPTH_CONSTRAINTS],
+            len: 0,
+        };
+        if leaf.slot.depth > 0 {
+            validator.push(leaf.slot.depth, leaf.slot.definition_level, true);
+        }
+        for buffer in buffers {
+            match buffer.kind {
+                AncestorKind::Offsets {
+                    parent_depth,
+                    parent_definition_level,
+                    child_definition_level,
+                    ..
+                } => {
+                    if let Some(child_depth) = parent_depth.checked_add(1) {
+                        // A child continuation at `child_depth` before any parent or child
+                        // has ever been opened in this offsets buffer is impossible in a
+                        // valid Dremel stream (and would leave `offsets[0] > 0`).
+                        let has_open_child =
+                            buffer.state.slot_count > 0 && buffer.state.child_count > 0;
+                        validator.push(child_depth, child_definition_level, has_open_child);
+                    }
+                    if parent_depth > 0 {
+                        // A parent slot of this inner offsets buffer is a child slot of
+                        // `parent_depth`; if none has opened yet, `parent_depth` cannot
+                        // already be open.
+                        validator.push(
+                            parent_depth,
+                            parent_definition_level,
+                            buffer.state.slot_count > 0,
+                        );
+                    }
+                }
+                AncestorKind::Validity {
+                    depth,
+                    slot_definition_level,
+                    ..
+                } => {
+                    if depth > 0 {
+                        validator.push(depth, slot_definition_level, buffer.state.slot_count > 0);
+                    }
+                }
+            }
+        }
+        validator
+    }
+
+    #[inline]
+    fn push(&mut self, depth: u8, min_definition_level: u8, prev_ok: bool) {
+        for existing in self.as_mut_slice() {
+            if existing.depth == depth && existing.min_definition_level == min_definition_level {
+                existing.prev_ok &= prev_ok;
+                return;
+            }
+        }
+        let constraint = DepthConstraint {
+            depth,
+            min_definition_level,
+            prev_ok,
+        };
+        match self {
+            Self::Inline { items, len } => {
+                if *len < INLINE_DEPTH_CONSTRAINTS {
+                    items[*len] = constraint;
+                    *len += 1;
+                } else {
+                    let mut heap = Vec::with_capacity(INLINE_DEPTH_CONSTRAINTS * 2);
+                    heap.extend_from_slice(&items[..*len]);
+                    heap.push(constraint);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(items) => items.push(constraint),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[DepthConstraint] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(items) => items.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [DepthConstraint] {
+        match self {
+            Self::Inline { items, len } => &mut items[..*len],
+            Self::Heap(items) => items.as_mut_slice(),
+        }
+    }
+
+    /// Validates Dremel `(repetition, definition)` consistency across all `count`
+    /// (`1..=64`) entries in `blocks` and advances the cross-block `prev_ok` state to
+    /// entry `count - 1`.
+    #[inline]
+    fn check_block(&mut self, blocks: &mut LevelBlocks, count: u32) -> Result<(), PageReadError> {
+        debug_assert!((1..=BLOCK_ENTRY_COUNT_MAX).contains(&count));
+        let last_shift = count - 1;
+        for constraint in self.as_mut_slice() {
+            let rep_ge = blocks.repetition.ge_mask(constraint.depth);
+            let def_ok = blocks.def_ge(constraint.min_definition_level);
+            let prev_def_ok = (def_ok << 1) | u64::from(constraint.prev_ok);
+            if (rep_ge & !(def_ok & prev_def_ok)) != 0 {
+                return Err(PageReadError::LevelsInvalid);
+            }
+            constraint.prev_ok = ((def_ok >> last_shift) & 1) != 0;
+        }
+        Ok(())
+    }
+
+    /// Validates Dremel `(repetition, definition)` consistency for a constant repeated
+    /// run of `(repetition, definition)`.
+    ///
+    /// Does not advance `prev_ok`; call [`Self::record_repeated_run`] after consuming at
+    /// least one entry of the run.
+    #[inline]
+    fn check_repeated_run(&self, run: RepeatedRun) -> Result<(), PageReadError> {
+        if run.repetition == 0 {
+            return Ok(());
+        }
+        for constraint in self.as_slice() {
+            if run.repetition >= constraint.depth
+                && (run.definition < constraint.min_definition_level || !constraint.prev_ok)
+            {
+                return Err(PageReadError::LevelsInvalid);
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates `prev_ok` after consuming one or more entries of a repeated run with
+    /// definition level `definition`.
+    #[inline]
+    fn record_repeated_run(&mut self, definition: u8) {
+        for constraint in self.as_mut_slice() {
+            constraint.prev_ok = definition >= constraint.min_definition_level;
+        }
+    }
+}
+
 /// Walks both level streams in blocks of up to 64 entries (or bulk repeated runs),
 /// writing optional `leaf_validity` (already bounded by `budget.leaf_slot_count`) and
 /// every buffer in `buffers` until the budget's entries are taken or a limit stops it.
@@ -471,7 +659,7 @@ pub(super) fn walk_levels_with<Repetition: LevelSource, Definition: LevelSource>
     budget: WalkBudget,
     mut leaf_validity: Option<LeafValidity<'_>>,
     buffers: &mut [AncestorOutput<'_>],
-) -> Result<WalkProgress, RleError> {
+) -> Result<WalkProgress, PageReadError> {
     debug_assert!(leaf.slot.definition_level <= leaf.definition_level_max);
     debug_assert!(
         buffers
@@ -589,12 +777,9 @@ fn try_walk_repeated_run<Repetition: LevelSource, Definition: LevelSource>(
     streams: &mut LevelStreams<'_, Repetition, Definition>,
     leaf: LeafLevels,
     budget: WalkBudget,
-    progress: &mut WalkProgress,
-    leaf_validity: &mut Option<LeafValidity<'_>>,
-    buffers: &mut [AncestorOutput<'_>],
-    cursors: &mut ValidityCursors,
-) -> Result<bool, RleError> {
-    let remaining = budget.entry_count - progress.entry_count;
+    state: &mut WalkState<'_, '_, '_>,
+) -> Result<bool, PageReadError> {
+    let remaining = budget.entry_count - state.progress.entry_count;
     if remaining < BLOCK_ENTRY_COUNT_MAX
         || streams.repetition.decoder.is_in_bit_packed_run()
         || streams.definition.decoder.is_in_bit_packed_run()
@@ -632,7 +817,8 @@ fn try_walk_repeated_run<Repetition: LevelSource, Definition: LevelSource>(
             .min(repetition_remaining)
             .min(definition_remaining),
     };
-    let run_entries = repeated_run_entries(available, leaf, budget, *progress, buffers);
+    state.validator.check_repeated_run(available)?;
+    let run_entries = repeated_run_entries(available, leaf, budget, state.progress, state.buffers);
     if run_entries == 0 {
         return Ok(false);
     }
@@ -640,18 +826,21 @@ fn try_walk_repeated_run<Repetition: LevelSource, Definition: LevelSource>(
         count: run_entries,
         ..available
     };
-    cursors.append_repeated(leaf_validity, leaf, buffers, run);
+    state
+        .cursors
+        .append_repeated(state.leaf_validity, leaf, state.buffers, run);
     rep_run.consume(run_entries);
     def_run.consume(run_entries);
-    progress.entry_count += run_entries;
+    state.validator.record_repeated_run(definition);
+    state.progress.entry_count += run_entries;
     if repetition == 0 {
-        progress.row_start_count += run_entries;
+        state.progress.row_start_count += run_entries;
     }
     if leaf.slot.opens(repetition, definition) {
-        progress.leaf_slot_count += run_entries;
+        state.progress.leaf_slot_count += run_entries;
     }
     if definition == leaf.definition_level_max {
-        progress.value_count += run_entries;
+        state.progress.value_count += run_entries;
     }
     Ok(true)
 }
@@ -659,6 +848,7 @@ fn try_walk_repeated_run<Repetition: LevelSource, Definition: LevelSource>(
 /// Mutable walk state threaded between the uncut fast path and the checked tail path.
 struct WalkState<'a, 'leaf, 'buf> {
     blocks: LevelBlocks,
+    validator: LevelValidator,
     progress: WalkProgress,
     leaf_validity: &'a mut Option<LeafValidity<'leaf>>,
     buffers: &'a mut [AncestorOutput<'buf>],
@@ -694,20 +884,12 @@ fn walk_uncut_blocks<Repetition: LevelSource, Definition: LevelSource>(
     budget: WalkBudget,
     state: &mut WalkState<'_, '_, '_>,
     mut safe_blocks: u32,
-) -> Result<(), RleError> {
+) -> Result<(), PageReadError> {
     let repetition_level_max = leaf.slot.depth;
     // Bounded: each iteration advances `state.progress.entry_count` by >= 1 up to
     // `budget.entry_count`, and decrements or recomputes `safe_blocks`.
     while safe_blocks > 0 {
-        if try_walk_repeated_run(
-            streams,
-            leaf,
-            budget,
-            &mut state.progress,
-            state.leaf_validity,
-            state.buffers,
-            state.cursors,
-        )? {
+        if try_walk_repeated_run(streams, leaf, budget, state)? {
             safe_blocks =
                 min_uncut_room(budget, state.progress, state.buffers) / BLOCK_ENTRY_COUNT_MAX;
             continue;
@@ -728,6 +910,9 @@ fn walk_uncut_blocks<Repetition: LevelSource, Definition: LevelSource>(
             leaf.definition_level_max,
             &mut state.blocks,
         )?;
+        state
+            .validator
+            .check_block(&mut state.blocks, block_count)?;
 
         let row_starts = state.blocks.starts(0);
         // `leaf.slot.depth == repetition_level_max`, so every entry starts a leaf slot
@@ -762,20 +947,12 @@ fn walk_checked_block<Repetition: LevelSource, Definition: LevelSource>(
     leaf: LeafLevels,
     budget: WalkBudget,
     state: &mut WalkState<'_, '_, '_>,
-) -> Result<Option<WalkStop>, RleError> {
+) -> Result<Option<WalkStop>, PageReadError> {
     let repetition_level_max = leaf.slot.depth;
     let remaining = budget.entry_count - state.progress.entry_count;
     let repetition_before = streams.repetition.decoder;
     let definition_before = streams.definition.decoder;
-    if try_walk_repeated_run(
-        streams,
-        leaf,
-        budget,
-        &mut state.progress,
-        state.leaf_validity,
-        state.buffers,
-        state.cursors,
-    )? {
+    if try_walk_repeated_run(streams, leaf, budget, state)? {
         return Ok(None);
     }
     let align_hint = streams.bit_packed_align_hint();
@@ -790,6 +967,9 @@ fn walk_checked_block<Repetition: LevelSource, Definition: LevelSource>(
         leaf.definition_level_max,
         &mut state.blocks,
     )?;
+    state
+        .validator
+        .check_block(&mut state.blocks, block_count)?;
 
     let row_starts = state.blocks.starts(0);
     // `leaf.slot.depth == repetition_level_max`, so every entry starts a leaf slot
@@ -868,9 +1048,11 @@ fn walk_levels_loop<Repetition: LevelSource, Definition: LevelSource>(
     leaf_validity: &mut Option<LeafValidity<'_>>,
     buffers: &mut [AncestorOutput<'_>],
     cursors: &mut ValidityCursors,
-) -> Result<WalkProgress, RleError> {
+) -> Result<WalkProgress, PageReadError> {
+    let validator = LevelValidator::new(leaf, buffers);
     let mut state = WalkState {
         blocks: LevelBlocks::default(),
+        validator,
         progress: WalkProgress {
             entry_count: 0,
             row_start_count: 0,

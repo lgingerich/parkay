@@ -26,6 +26,12 @@ pub(super) const SHORT_DICT_SLOT_SIZE: usize = 32;
 /// slot storage at 2 MiB, where a dictionary would already be cache-miss bound).
 const SHORT_DICT_MAX_ENTRIES: usize = 65_536;
 
+/// Bytes per power-of-two capacity slot for `BinaryLayout::View` templates.
+const VIEW_TEMPLATE_BYTES: usize = size_of::<[u8; 16]>();
+
+/// Bytes per power-of-two capacity slot for short-string slots and lengths.
+const SHORT_SLOT_BYTES: usize = size_of::<[u8; SHORT_DICT_SLOT_SIZE]>() + size_of::<u8>();
+
 /// Populates power-of-two 16-byte Arrow `ByteView` templates from decoded dictionary
 /// `entries` and concatenated `values_buf`.
 fn populate_view_templates(
@@ -193,13 +199,40 @@ pub(in crate::column) const fn dictionary_size_max(page_size_max: u32) -> u64 {
     (page_size_max as u64).saturating_mul(4).saturating_add(64)
 }
 
+/// Validated base dimensions for a non-empty `BYTE_ARRAY` dictionary.
+struct ByteArrayDictionarySizes {
+    /// Power-of-two entry table capacity (`>= entry_count`).
+    capacity: usize,
+    /// Upper bound on concatenated string bytes (`src.len() - 4 * entry_count`).
+    max_values_bytes: usize,
+    /// Base allocation bytes (`capacity * 8 + max_values_bytes + DICT_VALUE_PAD`).
+    base_bytes: u64,
+    /// Effective byte budget (`max_bytes.min(isize::MAX as u64)`).
+    limit: u64,
+}
+
+const _: () = assert!(usize::BITS <= 64);
+
+/// Whether an optional per-slot acceleration side-table of `bytes_per_slot` bytes per
+/// power-of-two entry fits within `sizes.limit` on top of `sizes.base_bytes`.
+const fn side_table_fits(sizes: &ByteArrayDictionarySizes, bytes_per_slot: usize) -> bool {
+    let Some(side_bytes) = (sizes.capacity as u64).checked_mul(bytes_per_slot as u64) else {
+        return false;
+    };
+    let Some(total) = sizes.base_bytes.checked_add(side_bytes) else {
+        return false;
+    };
+    total <= sizes.limit
+}
+
 /// Validates `entry_count` and `src.len()` for a non-empty `BYTE_ARRAY` dictionary,
-/// returning `(capacity, max_values_bytes)` bounded by `max_bytes` and `isize::MAX`.
+/// returning its power-of-two `capacity`, `max_values_bytes`, `base_bytes`, and effective
+/// `limit` bounded by `max_bytes` and `isize::MAX`.
 fn byte_array_dictionary_sizes(
     entry_count: u32,
     src_len: usize,
     max_bytes: u64,
-) -> Result<(usize, usize), PageReadError> {
+) -> Result<ByteArrayDictionarySizes, PageReadError> {
     let count = entry_count as usize;
     let values_size = u32::try_from(src_len).unwrap_or(u32::MAX);
     let Some(min_src_bytes) = count.checked_mul(4) else {
@@ -226,7 +259,12 @@ fn byte_array_dictionary_sizes(
         .zip(values_bytes)
         .and_then(|(e, v)| e.checked_add(v));
     match total_bytes {
-        Some(total) if total <= limit => Ok((capacity, max_values_bytes)),
+        Some(base_bytes) if base_bytes <= limit => Ok(ByteArrayDictionarySizes {
+            capacity,
+            max_values_bytes,
+            base_bytes,
+            limit,
+        }),
         Some(total) => Err(PageReadError::DictionaryTooLarge { size: total, limit }),
         None => Err(PageReadError::DictionaryTooLarge {
             size: u64::MAX,
@@ -384,7 +422,8 @@ impl DictionaryBuffer {
     /// Decodes `entry_count` PLAIN `BYTE_ARRAY` dictionary entries directly from `src`
     /// into `self.values` and `self.entries`, validating UTF-8 when `validate_utf8` is
     /// true, verifying no trailing bytes remain, and populating `view_templates` (for
-    /// [`BinaryLayout::View`]) or `short_slots` (when every entry fits).
+    /// [`BinaryLayout::View`]) or `short_slots` (when every entry fits) whenever the
+    /// acceleration side-table fits within `max_bytes`.
     pub(in crate::column) fn load_byte_arrays(
         &mut self,
         src: &[u8],
@@ -401,8 +440,9 @@ impl DictionaryBuffer {
 
         let count = entry_count as usize;
         let values_size = u32::try_from(src.len()).unwrap_or(u32::MAX);
-        let (capacity, max_values_bytes) =
-            byte_array_dictionary_sizes(entry_count, src.len(), max_bytes)?;
+        let sizes = byte_array_dictionary_sizes(entry_count, src.len(), max_bytes)?;
+        let capacity = sizes.capacity;
+        let max_values_bytes = sizes.max_values_bytes;
         // Each entry has a 4-byte length prefix, so the concatenated string bytes cannot
         // exceed `src.len() - 4 * count`. Sizing once with `+ DICT_VALUE_PAD` avoids both
         // the `4 * entry_count` over-allocation and a second resize for slack padding.
@@ -440,16 +480,26 @@ impl DictionaryBuffer {
         self.entries[count..capacity].fill([0, 0]);
 
         let accel = if matches!(layout, BinaryLayout::View) {
-            populate_view_templates(
-                &mut self.view_templates,
-                values_buf,
-                &self.entries[..count],
-                capacity,
-            );
-            ByteArrayDictAccel::ViewTemplates {
-                has_out_of_line: len_max > 12,
+            if side_table_fits(&sizes, VIEW_TEMPLATE_BYTES) {
+                populate_view_templates(
+                    &mut self.view_templates,
+                    values_buf,
+                    &self.entries[..count],
+                    capacity,
+                );
+                ByteArrayDictAccel::ViewTemplates {
+                    has_out_of_line: len_max > 12,
+                }
+            } else {
+                // Skip optional view templates when they would push total dictionary
+                // storage past `max_bytes`; `BinaryLayout::View` falls back to gathering
+                // from `entries` and `values`.
+                ByteArrayDictAccel::Standard
             }
-        } else if (len_max as usize) <= SHORT_DICT_SLOT_SIZE && count <= SHORT_DICT_MAX_ENTRIES {
+        } else if (len_max as usize) <= SHORT_DICT_SLOT_SIZE
+            && count <= SHORT_DICT_MAX_ENTRIES
+            && side_table_fits(&sizes, SHORT_SLOT_BYTES)
+        {
             populate_short_slots(
                 &mut self.short_slots,
                 &mut self.short_lens,
@@ -692,7 +742,37 @@ impl DictionaryBuffer {
     }
 
     #[cfg(test)]
+    pub(super) const fn has_view_templates(&self) -> bool {
+        matches!(
+            self.loaded,
+            LoadedDictionary::ByteArray {
+                accel: ByteArrayDictAccel::ViewTemplates { .. },
+                ..
+            }
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn view_templates_capacity(&self) -> usize {
+        self.view_templates.capacity()
+    }
+
+    #[cfg(test)]
     pub(super) fn short_lens_buf(&self) -> &[u8] {
         &self.short_lens
+    }
+
+    #[cfg(test)]
+    pub(super) fn short_lens_capacity(&self) -> usize {
+        self.short_lens.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        (self.values.capacity()
+            + self.entries.capacity() * size_of::<[u32; 2]>()
+            + self.view_templates.capacity() * size_of::<[u8; 16]>()
+            + self.short_slots.capacity() * size_of::<[u8; SHORT_DICT_SLOT_SIZE]>()
+            + self.short_lens.capacity() * size_of::<u8>()) as u64
     }
 }

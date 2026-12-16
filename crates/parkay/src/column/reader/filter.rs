@@ -4,9 +4,9 @@
 use super::indexed::PageAdvance;
 use super::{
     ActiveChunk, BlockBudget, COMPACT_BITMAP_BYTES, COMPACT_VARIABLE_BYTES_MAX, ColumnReader,
-    DecodeContext, DictionaryUse, staged_block_rows,
+    DecodeContext, DictionaryUse, staged_block_rows_capped,
 };
-use crate::column::chunk::ChunkPlan;
+use crate::column::chunk::{ChunkPlan, ValuesLayout};
 use crate::column::layout::ValuesDecode;
 use crate::column::options::ReadOptions;
 use crate::column::output::{ChunkBytes, FilterProgress, Stopped};
@@ -19,7 +19,7 @@ use crate::column::selection::RowSelectionMut;
 use crate::encoding::alp::AlpValueType;
 use crate::encoding::delta_binary_packed::DeltaCompareOp;
 use crate::encoding::{NumericCompareOp, WIDTH_EIGHT, WIDTH_FOUR};
-use crate::errors::{ColumnUnsupported as Unsupported, ReadError};
+use crate::errors::{ColumnUnsupported as Unsupported, PageError, ReadError};
 use crate::page::Codecs;
 use crate::pruning::{OffsetIndex, Predicate};
 
@@ -476,7 +476,8 @@ impl ActiveChunk {
         {
             return Ok((0, Some(stop)));
         }
-        let max_block_rows = staged_block_rows(plan.values_layout());
+        let page_size_max = self.limits.page_size_max();
+        let max_block_rows = staged_block_rows_capped(plan.values_layout(), page_size_max);
         let page_rows = selection.row_count();
         let mut done = 0_u32;
         while done < page_rows {
@@ -490,9 +491,10 @@ impl ActiveChunk {
                 return Ok((done, None));
             };
             let page = &mut current.page;
+            check_staged_fixed_limit(plan, block_rows, page_size_max, page.page_offset())?;
             let budget = BlockBudget {
                 rows: block_rows,
-                variable_values_room: COMPACT_VARIABLE_BYTES_MAX,
+                variable_values_room: COMPACT_VARIABLE_BYTES_MAX.min(page_size_max as usize),
             };
             let mut step = match ctx.storage.stage_compact_block(
                 page,
@@ -561,6 +563,30 @@ impl ActiveChunk {
         }
         Ok((done, None))
     }
+}
+
+/// Rejects a fixed-width materialized filter staging block whose byte size exceeds
+/// `page_size_max` before any scratch buffer is resized.
+#[inline]
+fn check_staged_fixed_limit(
+    plan: ChunkPlan,
+    block_rows: u32,
+    page_size_max: u32,
+    page_offset: u64,
+) -> Result<(), ReadError> {
+    if let ValuesLayout::Fixed { value_size } = plan.values_layout() {
+        let staged_bytes = u64::from(block_rows) * u64::from(value_size);
+        if staged_bytes > u64::from(page_size_max) {
+            return Err(ReadError::page(
+                page_offset,
+                PageError::PageTooLarge {
+                    size: staged_bytes,
+                    limit: page_size_max,
+                },
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves a typed [`EncodedFilter`] for a non-dictionary data page, or `None` when the

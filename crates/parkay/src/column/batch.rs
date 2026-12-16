@@ -203,7 +203,11 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             };
             check_validity_len(validity, min_slots)?;
         }
-        validate_ancestors(ancestors, plan, rows.end)?;
+        // Non-repeated steps write ancestor validity bits at `slot_count + slots_written`,
+        // so cross-column `OutputState` reuse with `slot_count > row_count` must validate
+        // ancestors against `slots.end` rather than `rows.end`.
+        let ancestor_end = if repeated { rows.end } else { slots.end };
+        validate_ancestors(ancestors, plan, ancestor_end)?;
         let batch_mode = if repeated {
             BatchMode::Repeated { rows_written: 0 }
         } else {
@@ -568,9 +572,9 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                     let found = ancestor.buffer.len() as u64;
                     let slots = match self.mode {
                         BatchMode::Repeated { .. } => u64::from(ancestor.state.slot_count),
-                        BatchMode::Flat { .. } => {
-                            u64::from(ancestor.state.slot_count) + u64::from(self.slots_written)
-                        }
+                        BatchMode::Flat { .. } => total_slots.max(
+                            u64::from(ancestor.state.slot_count) + u64::from(self.slots_written),
+                        ),
                     };
                     match ancestor.kind {
                         AncestorKind::Validity { .. } => {
@@ -1032,12 +1036,13 @@ const fn is_ancestor_in_chunk(ancestor: &AncestorOutput<'_>, plan: ChunkPlan) ->
     }
 }
 
-/// Validates that every ancestor matches `plan` and has enough buffer room for `rows_end`,
+/// Validates that every ancestor matches `plan` and has enough buffer room for
+/// `ancestor_end` (`rows.end` for repeated columns, `slots.end` for non-repeated columns),
 /// initializing the leading `0` offset on empty offset buffers.
 fn validate_ancestors(
     ancestors: &mut [AncestorOutput<'_>],
     plan: ChunkPlan,
-    rows_end: u64,
+    ancestor_end: u64,
 ) -> Result<(), ReadError> {
     for (index, ancestor) in ancestors.iter_mut().enumerate() {
         let index = index as u64;
@@ -1061,14 +1066,14 @@ fn validate_ancestors(
         let needed = match ancestor.kind {
             AncestorKind::Validity { .. } => {
                 let min_slots = if ancestor.is_row_indexed() {
-                    rows_end.max(u64::from(ancestor.state.slot_count))
+                    ancestor_end.max(u64::from(ancestor.state.slot_count))
                 } else {
                     u64::from(ancestor.state.slot_count)
                 };
                 bitmap_size(min_slots)
             }
             AncestorKind::Offsets { large, .. } if ancestor.is_row_indexed() => {
-                (rows_end + 1) * if large { 8 } else { 4 }
+                (ancestor_end + 1) * if large { 8 } else { 4 }
             }
             AncestorKind::Offsets { .. } => 0,
         };
@@ -1207,7 +1212,8 @@ fn non_repeated_slot_room(
         best.0 = max_extra as u32;
     }
     for (index, ancestor) in ancestors.iter().enumerate() {
-        let anc_existing = existing_rows.max(ancestor.state.slot_count as usize);
+        // Non-repeated steps write ancestor validity bits at `output_slot_count + slots_written`.
+        let anc_existing = existing_slots.max(ancestor.state.slot_count as usize);
         let anc_cap = ancestor
             .buffer
             .len()
@@ -1401,5 +1407,151 @@ mod tests {
                 found: 12
             })
         ));
+    }
+
+    #[test]
+    fn non_repeated_reserve_checks_ancestor_slot_count_on_cross_column_state_reuse() {
+        use crate::column::chunk::{CompareOrder, TypeEncodings};
+        use crate::column::layout::{StoredForm, ValuesDecode};
+
+        let nested_bool_plan = ChunkPlan {
+            stored_form: StoredForm::Bits,
+            values_decode: ValuesDecode::Bits,
+            codes: None,
+            type_encodings: TypeEncodings::None,
+            compare_order: CompareOrder::Boolean,
+            definition_level_max: 2,
+            repetition_level_max: 0,
+            leaf_slot_definition_level: 1,
+            codec: None,
+        };
+
+        // 1-byte ancestor validity buffer holds 8 bits: enough for `row_count = 1..2`, but
+        // `slot_count = 16` writes at bit 16 and needs 3 bytes (17 bits).
+        let mut values = [0_u8; 4];
+        let mut validity = [0_u8; 4];
+        let mut ancestor_buf = [0_u8; 1];
+        let mut ancestors = [AncestorOutput::validity_at(1, &mut ancestor_buf)];
+        let mut out = ColumnOutput::new(&mut values)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut ancestors);
+        out.row_count = 1;
+        out.slot_count = 16;
+        assert!(matches!(
+            BatchTarget::reserve(&mut out, nested_bool_plan, 1),
+            Err(ReadError::AncestorTooSmall {
+                index: 0,
+                needed: 3,
+                found: 1,
+            })
+        ));
+
+        // 2-byte ancestor buffer (16 bits) is still too small for slot 16 (`slots.end = 17`).
+        let mut ancestor_buf_2 = [0_u8; 2];
+        let mut ancestors_2 = [AncestorOutput::validity_at(1, &mut ancestor_buf_2)];
+        let mut out_2 = ColumnOutput::new(&mut values)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut ancestors_2);
+        out_2.row_count = 1;
+        out_2.slot_count = 16;
+        assert!(matches!(
+            BatchTarget::reserve(&mut out_2, nested_bool_plan, 1),
+            Err(ReadError::AncestorTooSmall {
+                index: 0,
+                needed: 3,
+                found: 2,
+            })
+        ));
+
+        // 3-byte ancestor buffer (24 bits) succeeds and `step` targets bit_offset = 16 safely.
+        let mut ancestor_buf_3 = [0_u8; 3];
+        let mut ancestors_3 = [AncestorOutput::validity_at(1, &mut ancestor_buf_3)];
+        let mut out_3 = ColumnOutput::new(&mut values)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut ancestors_3);
+        out_3.row_count = 1;
+        out_3.slot_count = 16;
+        let mut batch = BatchTarget::reserve(&mut out_3, nested_bool_plan, 1).unwrap();
+        let mut step = batch.step(1, false);
+        assert_eq!(step.values.bit_offset, 16);
+        PageLevels::fill_all_valid(&mut step.levels, step.values.bit_offset, 1);
+        assert_eq!(ancestor_buf_3[2], 1);
+    }
+
+    #[test]
+    fn non_repeated_reserve_selected_checks_ancestor_slot_count_on_cross_column_state_reuse() {
+        use crate::column::chunk::{CompareOrder, TypeEncodings};
+        use crate::column::layout::{StoredForm, ValuesDecode};
+
+        let nested_bool_plan = ChunkPlan {
+            stored_form: StoredForm::Bits,
+            values_decode: ValuesDecode::Bits,
+            codes: None,
+            type_encodings: TypeEncodings::None,
+            compare_order: CompareOrder::Boolean,
+            definition_level_max: 2,
+            repetition_level_max: 0,
+            leaf_slot_definition_level: 1,
+            codec: None,
+        };
+
+        // 1-byte ancestor buffer cannot even hold the 16 existing slots -> `AncestorTooSmall`.
+        let mut values = [0_u8; 8];
+        let mut validity = [0_u8; 8];
+        let mut small_buf = [0_u8; 1];
+        let mut ancestors_small = [AncestorOutput::validity_at(1, &mut small_buf)];
+        let mut out_small = ColumnOutput::new(&mut values)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut ancestors_small);
+        out_small.row_count = 1;
+        out_small.slot_count = 16;
+        assert!(matches!(
+            BatchTarget::reserve_selected(&mut out_small, nested_bool_plan, 4),
+            Err(ReadError::AncestorTooSmall {
+                index: 0,
+                needed: 2,
+                found: 1,
+            })
+        ));
+
+        // 2-byte ancestor buffer holds exactly 16 bits -> 0 room left at slot 16, reports
+        // `OutputFull` for ancestor 0 with `needed` sized from bit 16 (`bitmap_size(26) - 2 = 2`).
+        let mut exact_buf = [0_u8; 2];
+        let mut ancestors_exact = [AncestorOutput::validity_at(1, &mut exact_buf)];
+        let mut out_exact = ColumnOutput::new(&mut values)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut ancestors_exact);
+        out_exact.row_count = 1;
+        out_exact.slot_count = 16;
+        let batch_full =
+            BatchTarget::reserve_selected(&mut out_exact, nested_bool_plan, 10).unwrap();
+        assert_eq!(batch_full.slots_left(), 0);
+        assert_eq!(
+            batch_full.limiting_buffer(),
+            OutputBuffer::Ancestor { index: 0 }
+        );
+        assert_eq!(
+            batch_full.output_full_for(batch_full.limiting_buffer(), 10),
+            Stopped::OutputFull {
+                buffer: OutputBuffer::Ancestor { index: 0 },
+                needed: 2,
+            }
+        );
+
+        // 3-byte ancestor buffer (24 bits) leaves room for 8 rows starting at slot 16.
+        let mut room_buf = [0_u8; 3];
+        let mut ancestors_room = [AncestorOutput::validity_at(1, &mut room_buf)];
+        let mut out_room = ColumnOutput::new(&mut values)
+            .with_validity(&mut validity)
+            .with_ancestors(&mut ancestors_room);
+        out_room.row_count = 1;
+        out_room.slot_count = 16;
+        let batch_room =
+            BatchTarget::reserve_selected(&mut out_room, nested_bool_plan, 10).unwrap();
+        assert_eq!(batch_room.slots_left(), 8);
+        assert_eq!(
+            batch_room.limiting_buffer(),
+            OutputBuffer::Ancestor { index: 0 }
+        );
     }
 }

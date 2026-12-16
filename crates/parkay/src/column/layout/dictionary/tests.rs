@@ -908,3 +908,191 @@ fn byte_array_values_panics_in_debug_on_fixed_dictionary() {
     .unwrap();
     let _ = buf.byte_array_values();
 }
+
+#[test]
+fn byte_array_dict_accel_side_tables_respect_dictionary_size_max() {
+    // Worst-case `2^k + 1` empty-string dictionaries fill up to `page_size_max` on the
+    // wire, rounding `capacity` up to nearly `page_size_max / 2`: both `short_slots`
+    // (`capacity * 33`) and `view_templates` (`capacity * 16`) would breach
+    // `dictionary_size_max(page_size_max)` if allocated unconditionally.
+    for (page_size_max, entry_count) in [(1024_u32, 129_u32), (256 * 1024_u32, 32_769_u32)] {
+        let limit = dictionary_size_max(page_size_max);
+        let src = vec![0_u8; entry_count as usize * 4];
+        assert!(src.len() <= page_size_max as usize);
+
+        for layout in [BinaryLayout::Offsets32, BinaryLayout::Offsets64] {
+            let mut buf = DictionaryBuffer::default();
+            buf.load_byte_arrays(&src, entry_count, true, layout, limit)
+                .unwrap();
+            assert_eq!(buf.entry_count(), entry_count);
+            assert!(!buf.has_short_slots());
+            assert_eq!(buf.short_slots_capacity(), 0);
+            assert_eq!(buf.short_lens_capacity(), 0);
+            assert_eq!(buf.view_templates_capacity(), 0);
+            assert!(
+                buf.allocated_bytes() <= limit,
+                "allocated {} bytes > limit {limit} for {layout:?} (entries={entry_count})",
+                buf.allocated_bytes()
+            );
+
+            let (res, dst_values) = gather_bytes_test(&buf, &[0, entry_count - 1, 1], 16);
+            assert_eq!(res.count, 3);
+            assert_eq!(res.dst_written, 0);
+            assert_eq!(res.next_value_size, None);
+            assert_eq!(&dst_values[..0], b"");
+        }
+
+        let mut view_buf = DictionaryBuffer::default();
+        view_buf
+            .load_byte_arrays(&src, entry_count, true, BinaryLayout::View, limit)
+            .unwrap();
+        assert_eq!(view_buf.entry_count(), entry_count);
+        assert!(!view_buf.has_view_templates());
+        assert!(view_buf.byte_array_view_backing().is_none());
+        assert_eq!(view_buf.view_templates_capacity(), 0);
+        assert_eq!(view_buf.short_slots_capacity(), 0);
+        assert_eq!(view_buf.short_lens_capacity(), 0);
+        assert!(
+            view_buf.allocated_bytes() <= limit,
+            "allocated {} bytes > limit {limit} for View (entries={entry_count})",
+            view_buf.allocated_bytes()
+        );
+    }
+}
+
+#[test]
+fn byte_array_dict_short_slots_budget_fallback_gathers_exact_values() {
+    // 17 entries (power-of-two capacity = 32), mix of empty, inline (`<= 12` B), and
+    // out-of-line (`> 12` B) strings all `<= 32` B.
+    let mut strings: Vec<&[u8]> = vec![b"", b"short", b"longer_than_twelve_bytes!"];
+    strings.resize(17, b"x");
+    let src = encode_plain_dict(&strings);
+    let capacity = 32_u64;
+    let max_values_bytes = (src.len() - strings.len() * 4) as u64;
+    let base_bytes = capacity * 8 + max_values_bytes + DICT_VALUE_PAD as u64;
+
+    // Budget too tight for `short_slots` (`32 * 33 = 1056` extra bytes): skips
+    // `short_slots`, stays within `tight_limit`, and gathers exact strings.
+    let tight_limit = base_bytes + capacity * 8;
+    let mut offsets_fallback = DictionaryBuffer::default();
+    offsets_fallback
+        .load_byte_arrays(&src, 17, true, BinaryLayout::Offsets32, tight_limit)
+        .unwrap();
+    assert!(!offsets_fallback.has_short_slots());
+    assert_eq!(offsets_fallback.short_slots_capacity(), 0);
+    assert_eq!(offsets_fallback.short_lens_capacity(), 0);
+    assert!(offsets_fallback.allocated_bytes() <= tight_limit);
+    let (res, gathered) = gather_bytes_test(&offsets_fallback, &[2, 0, 1, 16], 64);
+    assert_eq!(res.count, 4);
+    assert_eq!(
+        &gathered[..res.dst_written as usize],
+        b"longer_than_twelve_bytes!shortx"
+    );
+
+    // Budget that fits `short_slots` enables it and produces identical output.
+    let short_limit = base_bytes + capacity * (SHORT_DICT_SLOT_SIZE as u64 + 1);
+    let mut offsets_fast = DictionaryBuffer::default();
+    offsets_fast
+        .load_byte_arrays(&src, 17, true, BinaryLayout::Offsets32, short_limit)
+        .unwrap();
+    assert!(offsets_fast.has_short_slots());
+    assert!(offsets_fast.allocated_bytes() <= short_limit);
+    let (fast_res, fast_gathered) = gather_bytes_test(&offsets_fast, &[2, 0, 1, 16], 64);
+    assert_eq!(fast_res, res);
+    assert_eq!(
+        &fast_gathered[..fast_res.dst_written as usize],
+        &gathered[..res.dst_written as usize]
+    );
+}
+
+#[test]
+fn byte_array_dict_view_templates_budget_fallback_decodes_exact_views() {
+    let mut strings: Vec<&[u8]> = vec![b"", b"short", b"longer_than_twelve_bytes!"];
+    strings.resize(17, b"x");
+    let src = encode_plain_dict(&strings);
+    let capacity = 32_u64;
+    let max_values_bytes = (src.len() - strings.len() * 4) as u64;
+    let base_bytes = capacity * 8 + max_values_bytes + DICT_VALUE_PAD as u64;
+
+    // Budget too tight for `view_templates` (`32 * 16 = 512` extra bytes): skips
+    // `view_templates` and decodes exact 16-byte Arrow `ByteView`s via fallback.
+    let tight_limit = base_bytes + capacity * 8;
+    let mut view_fallback = DictionaryBuffer::default();
+    view_fallback
+        .load_byte_arrays(&src, 17, true, BinaryLayout::View, tight_limit)
+        .unwrap();
+    assert!(!view_fallback.has_view_templates());
+    assert!(view_fallback.byte_array_view_backing().is_none());
+    assert_eq!(view_fallback.view_templates_capacity(), 0);
+    assert!(view_fallback.allocated_bytes() <= tight_limit);
+
+    // 5-bit RLE stream: repeated runs of 1 value each for [2, 0, 1, 2].
+    let rle_data = [
+        1_u8 << 1,
+        2, // index 2 ("longer_than_twelve_bytes!")
+        1_u8 << 1,
+        0, // index 0 ("")
+        1_u8 << 1,
+        1, // index 1 ("short")
+        1_u8 << 1,
+        2, // index 2 ("longer_than_twelve_bytes!")
+    ];
+    let mut rle = IntRleDecoder::new(5).unwrap();
+    let mut dst_values = vec![0_u8; 128];
+    let mut dst_views = vec![0_u8; 4 * 16];
+    let mut index_buf = None;
+    let mut dense_staging = Vec::new();
+    let mut step_buffers = DictStepBuffers {
+        dictionary: &view_fallback,
+        index_buf: &mut index_buf,
+        dense_staging: &mut dense_staging,
+    };
+    let step = decode_dictionary_step(
+        &mut rle,
+        &rle_data,
+        DictionaryOutput::Values(DictionaryValues::ByteArray),
+        SlotValidity::AllValid,
+        ValuesTarget {
+            values: &mut dst_values,
+            offsets: &mut dst_views,
+            bit_offset: 0,
+            base_offset: 0,
+            binary_layout: BinaryLayout::View,
+            view_buffer_index: 7,
+            borrowed_view_buffer_index: None,
+            slot_count: 4,
+        },
+        &mut step_buffers,
+    )
+    .unwrap();
+    assert_eq!(step.slots, 4);
+    assert_eq!(step.values, 4);
+
+    let decode_view = |slot: usize, data_buf: &[u8]| -> Vec<u8> {
+        let v = &dst_views[slot * 16..(slot + 1) * 16];
+        let len = u32::from_le_bytes(v[0..4].try_into().unwrap()) as usize;
+        if len <= 12 {
+            v[4..4 + len].to_vec()
+        } else {
+            let buf_idx = u32::from_le_bytes(v[8..12].try_into().unwrap());
+            let off = u32::from_le_bytes(v[12..16].try_into().unwrap()) as usize;
+            assert_eq!(buf_idx, 7);
+            assert_eq!(&v[4..8], &data_buf[off..off + 4]);
+            data_buf[off..off + len].to_vec()
+        }
+    };
+    assert_eq!(decode_view(0, &dst_values), b"longer_than_twelve_bytes!");
+    assert_eq!(decode_view(1, &dst_values), b"");
+    assert_eq!(decode_view(2, &dst_values), b"short");
+    assert_eq!(decode_view(3, &dst_values), b"longer_than_twelve_bytes!");
+
+    // Budget that fits `view_templates` enables them and stays within budget.
+    let view_limit = base_bytes + capacity * 16;
+    let mut view_fast = DictionaryBuffer::default();
+    view_fast
+        .load_byte_arrays(&src, 17, true, BinaryLayout::View, view_limit)
+        .unwrap();
+    assert!(view_fast.has_view_templates());
+    assert!(view_fast.byte_array_view_backing().is_some());
+    assert!(view_fast.allocated_bytes() <= view_limit);
+}
