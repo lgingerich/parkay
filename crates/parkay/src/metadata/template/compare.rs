@@ -50,10 +50,7 @@ pub(super) fn matched_end(
     mask: &[u8],
     start: usize,
 ) -> Option<usize> {
-    let size = template.size as usize;
-    if size == 0 {
-        return None;
-    }
+    let size = template.size?.get() as usize;
     let template_bytes = footer.get(template.position as usize..)?.get(..size)?;
     let template_mask = mask.get(template.mask_start as usize..)?.get(..size)?;
     // How much of the template is behind, and where the candidate has got to.
@@ -137,7 +134,7 @@ pub(super) fn stepped_end(
     marks: &Marks,
     start: usize,
 ) -> Option<Stepped> {
-    let size = template.size as usize;
+    let size = template.size?.get() as usize;
     let template_start = template.position as usize;
     let mask_start = template.mask_start as usize;
     let context = StepContext {
@@ -442,7 +439,7 @@ mod tests {
     fn stepped_end_returns_none_when_template_span_exceeds_slice() {
         let template = Template {
             position: u32::MAX,
-            size: u32::MAX,
+            size: std::num::NonZeroU32::new(u32::MAX),
             mask_start: u32::MAX,
             ..Template::NONE
         };

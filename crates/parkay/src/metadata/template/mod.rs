@@ -12,6 +12,8 @@
 
 mod compare;
 
+use std::num::{NonZeroU16, NonZeroU32};
+
 use self::compare::{Stepped, VARIABLE_COUNT_MAX, Variable, matched_end, stepped_end};
 use super::utils::footer_u32;
 use crate::errors::FooterError;
@@ -22,8 +24,8 @@ use crate::thrift::{CompactReader, ElementType, Marks};
 struct Template {
     /// Where the template chunk starts in the footer.
     position: u32,
-    /// The template chunk's length. Zero when the column has no template.
-    size: u32,
+    /// The template chunk's length, or `None` when the column has no template.
+    size: Option<NonZeroU32>,
     /// Where the template's marks start in the mask.
     mask_start: u32,
     /// Where the template's binaries start in the list of binaries.
@@ -35,8 +37,8 @@ struct Template {
     /// Chunks of the column that were compared with a template and did not match.
     misses: u32,
     /// One-based index into [`Templates::alternates`] for a column's previous template,
-    /// or zero if it has none. Always zero for entries stored inside `alternates`.
-    alternate: u16,
+    /// or `None` if it has none. Always `None` for entries stored inside `alternates`.
+    alternate: Option<NonZeroU16>,
     /// How many of `variables` are in use.
     variable_count: u8,
     /// The stretches of the template whose lengths vary, in order.
@@ -48,13 +50,13 @@ const _: () = assert!(size_of::<Template>() == 64);
 impl Template {
     const NONE: Self = Self {
         position: 0,
-        size: 0,
+        size: None,
         mask_start: 0,
         binaries_start: 0,
         binaries_count: 0,
         hits: 0,
         misses: 0,
-        alternate: 0,
+        alternate: None,
         variable_count: 0,
         variables: [Variable { start: 0, end: 0 }; VARIABLE_COUNT_MAX],
     };
@@ -276,7 +278,7 @@ impl Templates {
             let has_template = self
                 .columns
                 .get(column)
-                .is_some_and(|template| template.size > 0);
+                .is_some_and(|template| template.size.is_some());
             if has_template {
                 // A run of chunks that match their templates (or their parked
                 // alternates), which is most chunks of most files.
@@ -325,7 +327,7 @@ impl Templates {
             self.columns.push(Template::NONE);
         }
         let template = self.columns[index];
-        if template.size > 0 {
+        if template.size.is_some() {
             if let Some(end) = self.try_step(index, footer, start) {
                 return Ok(end);
             }
@@ -341,8 +343,8 @@ impl Templates {
             // groups remain. When `may_build` refused only because the mask/binaries
             // budget is full, keep the healthy template alive for subsequent row groups.
             if self.columns[index].misses_too_often() || self.row_groups_left == 0 {
-                self.columns[index].size = 0;
-                self.columns[index].alternate = 0;
+                self.columns[index].size = None;
+                self.columns[index].alternate = None;
                 self.live_count = self.live_count.saturating_sub(1);
             }
             return skip_end(footer, start);
@@ -362,7 +364,7 @@ impl Templates {
         let stepped = if let Some(stepped) = stepped_end(&primary, footer, &self.marks, start) {
             stepped
         } else {
-            let alt_slot = usize::from(primary.alternate.checked_sub(1)?);
+            let alt_slot = usize::from(primary.alternate?.get() - 1);
             let alternate = self.alternates[alt_slot];
             let stepped = stepped_end(&alternate, footer, &self.marks, start)?;
             swap_alternate(&mut self.columns[index], &mut self.alternates[alt_slot]);
@@ -382,18 +384,19 @@ impl Templates {
     /// template memory bound.
     fn park_alternate(&mut self, index: usize) {
         let parked = Template {
-            alternate: 0,
+            alternate: None,
             ..self.columns[index]
         };
-        if let Some(alt_slot) = self.columns[index].alternate.checked_sub(1) {
-            self.alternates[usize::from(alt_slot)] = parked;
+        if let Some(alt_slot) = self.columns[index].alternate {
+            self.alternates[usize::from(alt_slot.get() - 1)] = parked;
             return;
         }
         if self.columns.len() + self.alternates.len() < self.column_count_max
             && let Ok(slot) = u16::try_from(self.alternates.len() + 1)
+            && let Some(slot) = NonZeroU16::new(slot)
         {
             self.alternates.push(parked);
-            self.columns[index].alternate = slot;
+            self.columns[index].alternate = Some(slot);
         }
     }
 
@@ -460,11 +463,11 @@ impl Templates {
         let size = end - start;
         debug_assert_eq!(self.marks.mask().len(), mask_start + size);
         let template = &mut self.columns[index];
-        if template.size == 0 {
+        if template.size.is_none() {
             self.live_count += 1;
         }
         template.position = footer_u32(start);
-        template.size = footer_u32(size);
+        template.size = NonZeroU32::new(footer_u32(size));
         // The mask and the list of binaries are kept below the footer's length.
         template.mask_start = footer_u32(mask_start);
         template.binaries_start = footer_u32(binaries_start);
@@ -488,7 +491,7 @@ impl Templates {
 
     /// Whether `column` has a template for its next chunk to be compared with.
     pub(super) fn has_template(&self, column: u32) -> bool {
-        self.columns[column as usize].size > 0
+        self.columns[column as usize].size.is_some()
     }
 
     /// How many lengths the template of `column` remembers as varying.
@@ -504,7 +507,7 @@ impl Templates {
     /// Where the template chunk of `column` starts, if the column has a template.
     pub(super) fn template_start(&self, column: u32) -> Option<usize> {
         let template = self.columns[column as usize];
-        (template.size > 0).then_some(template.position as usize)
+        template.size.map(|_| template.position as usize)
     }
 }
 
@@ -513,7 +516,7 @@ impl Templates {
 /// on the parked copy.
 #[inline]
 fn swap_alternate(primary: &mut Template, alternate: &mut Template) {
-    debug_assert_eq!(alternate.alternate, 0);
+    debug_assert_eq!(alternate.alternate, None);
     let old_primary = *primary;
     let old_alternate = *alternate;
     *primary = Template {
@@ -523,7 +526,7 @@ fn swap_alternate(primary: &mut Template, alternate: &mut Template) {
         ..old_alternate
     };
     *alternate = Template {
-        alternate: 0,
+        alternate: None,
         ..old_primary
     };
 }
@@ -566,10 +569,11 @@ impl Run<'_> {
             let end = if let Some(end) = matched_end(template, self.footer, self.mask, position) {
                 end
             } else {
-                let Some(alt_slot) = template.alternate.checked_sub(1) else {
+                let Some(alt_slot) = template.alternate else {
                     break;
                 };
-                let Some(alternate) = self.alternates.get_mut(usize::from(alt_slot)) else {
+                let Some(alternate) = self.alternates.get_mut(usize::from(alt_slot.get() - 1))
+                else {
                     break;
                 };
                 let Some(end) = matched_end(alternate, self.footer, self.mask, position) else {
@@ -693,13 +697,13 @@ mod tests {
         assert_eq!(templates.miss_count(0), 1);
         assert_eq!(templates.alternates.len(), 1);
         assert_eq!(templates.alternates[0].position, bounds[0] as u32);
-        assert_eq!(templates.alternates[0].alternate, 0);
+        assert_eq!(templates.alternates[0].alternate, None);
 
         // RG 2 matches alternate A in Run::pass and promotes A back to primary.
         locate(&mut templates, 2);
         assert_eq!(templates.template_start(0), Some(bounds[0]));
         assert_eq!(templates.alternates[0].position, bounds[1] as u32);
-        assert_eq!(templates.alternates[0].alternate, 0);
+        assert_eq!(templates.alternates[0].alternate, None);
         assert_eq!(templates.hit_count(0), 1);
         assert_eq!(templates.miss_count(0), 1);
 

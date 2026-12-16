@@ -917,7 +917,7 @@ mod tests {
                 threshold: 3,
             }
         );
-        let list = AncestorOutput::offsets(node(3), &mut buffer);
+        let list = AncestorOutput::offsets(node(3), &mut buffer).unwrap();
         assert_eq!(
             list.kind,
             AncestorKind::Offsets {
@@ -927,7 +927,7 @@ mod tests {
                 large: false,
             }
         );
-        let values = AncestorOutput::offsets(node(5), &mut buffer);
+        let values = AncestorOutput::offsets(node(5), &mut buffer).unwrap();
         assert_eq!(
             values.kind,
             AncestorKind::Offsets {
@@ -938,14 +938,13 @@ mod tests {
             }
         );
         // A field that is not repeated has no depth offsets are indexed by.
-        let not_repeated = AncestorOutput::offsets(node(4), &mut buffer);
         assert_eq!(
-            not_repeated.kind,
-            AncestorKind::InvalidOffsets { threshold: 3 }
-        );
-        assert_eq!(
-            (not_repeated.slot_count(), not_repeated.null_count()),
-            (0, 0)
+            AncestorOutput::offsets(node(4), &mut buffer).unwrap_err(),
+            crate::errors::ReadError::InvalidAncestor {
+                index: 0,
+                depth: 0,
+                threshold: 3,
+            }
         );
     }
 

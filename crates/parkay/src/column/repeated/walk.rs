@@ -148,13 +148,6 @@ impl AncestorOutput<'_> {
                 depth: parent_depth,
                 definition_level: parent_definition_level,
             },
-            AncestorKind::InvalidOffsets { .. } => {
-                debug_assert!(false, "InvalidOffsets rejected by BatchTarget::reserve");
-                SlotLevel {
-                    depth: 0,
-                    definition_level: 0,
-                }
-            }
         }
     }
 
@@ -165,7 +158,6 @@ impl AncestorOutput<'_> {
             AncestorKind::Validity { .. } => self.buffer.len().saturating_mul(8),
             AncestorKind::Offsets { large: false, .. } => (self.buffer.len() / 4).saturating_sub(1),
             AncestorKind::Offsets { large: true, .. } => (self.buffer.len() / 8).saturating_sub(1),
-            AncestorKind::InvalidOffsets { .. } => 0,
         };
         u32::try_from(capacity)
             .unwrap_or(u32::MAX)
@@ -285,9 +277,6 @@ impl AncestorOutput<'_> {
                     self.state.child_count += run.count;
                 }
             }
-            AncestorKind::InvalidOffsets { .. } => {
-                debug_assert!(false, "InvalidOffsets rejected by BatchTarget::reserve");
-            }
         }
     }
 
@@ -330,10 +319,6 @@ impl AncestorOutput<'_> {
                 } else {
                     append_offsets::<4>(self.buffer, self.state, masks)
                 }
-            }
-            AncestorKind::InvalidOffsets { .. } => {
-                debug_assert!(false, "InvalidOffsets rejected by BatchTarget::reserve");
-                self.state
             }
         };
     }

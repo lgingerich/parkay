@@ -27,6 +27,14 @@ pub(super) struct NodeData {
     pub(super) repetition_level: u8,
 }
 
+/// Leading footer bytes (up to the end of the schema) and format version recorded for
+/// fast schema-prefix recognition across files.
+#[derive(Debug, Clone)]
+pub(super) struct FooterPrefix {
+    bytes: Box<[u8]>,
+    version: i32,
+}
+
 /// The schema of a file.
 ///
 /// A schema is its own value, separate from a file's
@@ -41,12 +49,9 @@ pub struct Schema {
     pub(super) nodes: Vec<NodeData>,
     /// Indices into `nodes` of the leaf columns, in order.
     pub(super) leaves: Vec<u32>,
-    /// The leading bytes of the footer this schema was decoded from, up to the end of
-    /// the schema. Empty when that footer did not begin with its version and schema, in
-    /// which case this schema is never recognized by its bytes.
-    pub(super) footer_prefix: Vec<u8>,
-    /// The format version stated in those leading bytes.
-    pub(super) version: i32,
+    /// Leading footer bytes and version this schema was decoded from, or `None` when that
+    /// footer did not begin with its version and schema.
+    pub(super) footer_prefix: Option<FooterPrefix>,
     /// Deepest nesting level present in `nodes` (0 for root-only, 1 for top-level
     /// columns). Checked against [`Limits::schema_depth_max`](crate::Limits) when this
     /// schema is reused across files.
@@ -125,29 +130,32 @@ impl Schema {
     #[must_use]
     pub fn memory_size(&self) -> u64 {
         // Summed as `usize`, which cannot overflow for memory that exists, then widened.
+        let prefix_cap = self.footer_prefix.as_ref().map_or(0, |p| p.bytes.len());
         (size_of::<Self>()
             + self.names.capacity()
             + self.nodes.capacity() * size_of::<NodeData>()
             + self.leaves.capacity() * size_of::<u32>()
-            + self.footer_prefix.capacity()) as u64
+            + prefix_cap) as u64
     }
 
     /// Records the leading bytes of the footer this schema came from, so a later footer
     /// that begins with the same bytes is known to hold the same schema.
     pub(super) fn set_footer_prefix(&mut self, footer_prefix: &[u8], version: i32) {
-        debug_assert_eq!(self.footer_prefix.len(), 0);
-        self.footer_prefix = footer_prefix.to_vec();
-        self.version = version;
+        debug_assert!(self.footer_prefix.is_none());
+        if !footer_prefix.is_empty() {
+            self.footer_prefix = Some(FooterPrefix {
+                bytes: footer_prefix.into(),
+                version,
+            });
+        }
     }
 
     /// The leading footer bytes this schema is recognized by, and the format version
     /// they state. `None` when this schema cannot be recognized by its bytes.
     pub(super) fn footer_prefix(&self) -> Option<(&[u8], i32)> {
-        if self.footer_prefix.is_empty() {
-            None
-        } else {
-            Some((&self.footer_prefix, self.version))
-        }
+        self.footer_prefix
+            .as_ref()
+            .map(|prefix| (&*prefix.bytes, prefix.version))
     }
 
     /// Deepest nesting level in this schema.
@@ -323,8 +331,10 @@ mod tests {
                 },
             ],
             leaves: vec![1],
-            footer_prefix,
-            version,
+            footer_prefix: (!footer_prefix.is_empty()).then_some(FooterPrefix {
+                bytes: footer_prefix.into_boxed_slice(),
+                version,
+            }),
             depth_max: 1,
         }
     }
@@ -410,8 +420,7 @@ mod tests {
                 },
             ],
             leaves: vec![1, 3, 4],
-            footer_prefix: Vec::new(),
-            version: 0,
+            footer_prefix: None,
             depth_max: 2,
         }
     }

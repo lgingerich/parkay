@@ -490,7 +490,7 @@ fn byte_view_repeated_list_all_inline_with_empty_data_buffer() {
     let list_node = opened.schema.column(0).unwrap().parent().unwrap();
 
     let mut list_offsets = vec![0_u8; (4 + 1) * 4];
-    let mut ancestors = [AncestorOutput::offsets(list_node, &mut list_offsets)];
+    let mut ancestors = [AncestorOutput::offsets(list_node, &mut list_offsets).unwrap()];
     let mut empty_data = [];
     // Exact capacity (6 leaf slots <= 256) with empty data buffer.
     let mut views = vec![0_u8; 6 * 16];

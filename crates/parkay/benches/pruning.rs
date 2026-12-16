@@ -925,7 +925,7 @@ fn run_read_selected_list(
     let limits = Limits::default();
     reader.begin(&opened.chunk, &limits, ReadOptions::new());
     let list_node = opened.schema.column(0).unwrap().parent().unwrap();
-    let mut ancestors = [AncestorOutput::offsets(list_node, list_offsets)];
+    let mut ancestors = [AncestorOutput::offsets(list_node, list_offsets).unwrap()];
     let selection = RowSelection::new(mask, opened.row_count).unwrap();
     let mut output = ColumnOutput::new(values).with_ancestors(&mut ancestors);
     let progress = reader

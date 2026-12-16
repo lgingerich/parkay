@@ -555,7 +555,7 @@ impl<'a> Case<'a> {
                             .zip(anc_states.iter())
                             .map(|(((node, is_offsets), buf), &ast)| {
                                 if *is_offsets {
-                                    AncestorOutput::offsets(*node, buf).with_state(ast)
+                                    AncestorOutput::offsets(*node, buf).unwrap().with_state(ast)
                                 } else {
                                     AncestorOutput::validity(*node, buf).with_state(ast)
                                 }

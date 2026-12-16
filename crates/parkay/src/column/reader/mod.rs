@@ -432,7 +432,11 @@ impl ReaderStorage {
         if ancestors.len() <= 8 {
             let mut staging: [AncestorOutput<'_>; 8] = std::array::from_fn(|_| AncestorOutput {
                 buffer: &mut [][..],
-                kind: AncestorKind::InvalidOffsets { threshold: 0 },
+                kind: AncestorKind::Validity {
+                    depth: 0,
+                    slot_definition_level: 0,
+                    threshold: 0,
+                },
                 state: AncestorState::default(),
             });
             for ((dst, src), buf) in staging.iter_mut().zip(ancestors).zip(anc_chunks.iter_mut()) {

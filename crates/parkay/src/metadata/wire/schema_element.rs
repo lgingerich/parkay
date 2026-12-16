@@ -367,8 +367,7 @@ impl Builder {
             names: self.names,
             nodes: self.nodes,
             leaves: self.leaves,
-            footer_prefix: Vec::new(),
-            version: 0,
+            footer_prefix: None,
             depth_max: self.depth_reached,
         })
     }

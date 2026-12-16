@@ -294,7 +294,7 @@ fn read_repeated_batch(
                 .zip(anc_states.iter())
                 .map(|(((node, spec), buf), &ast)| {
                     if spec.is_offsets {
-                        AncestorOutput::offsets(*node, buf).with_state(ast)
+                        AncestorOutput::offsets(*node, buf).unwrap().with_state(ast)
                     } else {
                         AncestorOutput::validity(*node, buf).with_state(ast)
                     }
@@ -856,7 +856,7 @@ fn map_column_zero_copy_arrow_map_array_handoff() {
     {
         let mut ancestors = [
             AncestorOutput::validity(map_group, &mut map_validity),
-            AncestorOutput::offsets(kv_repeated, &mut map_offsets),
+            AncestorOutput::offsets(kv_repeated, &mut map_offsets).unwrap(),
         ];
         let mut key_out = ColumnOutput::new(&mut key_bytes)
             .with_offsets(&mut key_offsets)
@@ -955,7 +955,7 @@ fn output_full_mid_row_on_values_and_offsets_and_validity() {
 
     let mut ancestors = [
         AncestorOutput::validity(list_group, &mut list_validity),
-        AncestorOutput::offsets(list_repeated, &mut list_offsets),
+        AncestorOutput::offsets(list_repeated, &mut list_offsets).unwrap(),
     ];
     let mut output = ColumnOutput::new(&mut values_buf)
         .with_offsets(&mut offsets_buf)
@@ -981,7 +981,7 @@ fn output_full_mid_row_on_values_and_offsets_and_validity() {
     let mut bad_reader = ColumnReader::new();
     bad_reader.begin(&chunk, &Limits::new(), ReadOptions::new());
     let mut tiny_offsets = [0_u8; 4]; // needs (2 + 1) * 4 = 12 bytes
-    let mut bad_anc = [AncestorOutput::offsets(list_repeated, &mut tiny_offsets)];
+    let mut bad_anc = [AncestorOutput::offsets(list_repeated, &mut tiny_offsets).unwrap()];
     let mut bad_out = ColumnOutput::new(&mut values_buf)
         .with_offsets(&mut offsets_buf)
         .with_validity(&mut leaf_validity)
@@ -1066,7 +1066,7 @@ fn list_of_dictionary_codes() {
     {
         let mut ancestors = [
             AncestorOutput::validity(list_group, &mut list_validity),
-            AncestorOutput::offsets(list_repeated, &mut list_offsets),
+            AncestorOutput::offsets(list_repeated, &mut list_offsets).unwrap(),
         ];
         let mut output = ColumnOutput::new(&mut codes_buf)
             .with_validity(&mut leaf_validity)
@@ -1267,7 +1267,7 @@ fn repeated_byte_array_empty_strings_tiny_values_buffer_has_no_spurious_output_f
             .zip(anc_bufs.iter_mut())
             .map(|((node, s), buf)| {
                 if s.is_offsets {
-                    AncestorOutput::offsets(*node, buf)
+                    AncestorOutput::offsets(*node, buf).unwrap()
                 } else {
                     AncestorOutput::validity(*node, buf)
                 }
@@ -1338,7 +1338,7 @@ fn repeated_byte_array_non_empty_strings_tiny_values_buffer_matches_oracle() {
                 .zip(anc_states.iter())
                 .map(|(((node, s), buf), &st)| {
                     let a = if s.is_offsets {
-                        AncestorOutput::offsets(*node, buf)
+                        AncestorOutput::offsets(*node, buf).unwrap()
                     } else {
                         AncestorOutput::validity(*node, buf)
                     };

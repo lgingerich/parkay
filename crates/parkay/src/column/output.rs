@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use super::chunk::repeated_definition_level;
+use crate::errors::ReadError;
 use crate::metadata::Node;
 use crate::types::Repetition;
 
@@ -210,13 +211,6 @@ pub(super) enum AncestorKind {
         /// offsets (Arrow `LargeList`).
         large: bool,
     },
-    /// Constructed by [`AncestorOutput::offsets`] for a node that is not repeated;
-    /// rejected by `BatchTarget::reserve` with `ReadError::InvalidAncestor`.
-    InvalidOffsets {
-        /// The non-repeated node's `definition_level_max()`, reported in
-        /// `ReadError::InvalidAncestor`.
-        threshold: u8,
-    },
 }
 
 /// Saved counts of an [`AncestorOutput`], used to resume a batch after dropping the
@@ -298,38 +292,49 @@ impl<'a> AncestorOutput<'a> {
 
     /// The 32-bit offsets (Arrow `List`) of the repeated field `node`, which may be the
     /// leaf itself, written into `offsets`.
-    #[must_use]
-    pub fn offsets(node: Node<'_>, offsets: &'a mut [u8]) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReadError::InvalidAncestor`] if `node` is not a repeated field.
+    pub fn offsets(node: Node<'_>, offsets: &'a mut [u8]) -> Result<Self, ReadError> {
         Self::offsets_with_width(node, offsets, false)
     }
 
     /// The 64-bit offsets (Arrow `LargeList`) of the repeated field `node`, which may be
     /// the leaf itself, written into `offsets`.
-    #[must_use]
-    pub fn large_offsets(node: Node<'_>, offsets: &'a mut [u8]) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReadError::InvalidAncestor`] if `node` is not a repeated field.
+    pub fn large_offsets(node: Node<'_>, offsets: &'a mut [u8]) -> Result<Self, ReadError> {
         Self::offsets_with_width(node, offsets, true)
     }
 
-    fn offsets_with_width(node: Node<'_>, offsets: &'a mut [u8], large: bool) -> Self {
-        let kind = if node.repetition() == Some(Repetition::Repeated)
+    fn offsets_with_width(
+        node: Node<'_>,
+        offsets: &'a mut [u8],
+        large: bool,
+    ) -> Result<Self, ReadError> {
+        if node.repetition() == Some(Repetition::Repeated)
             && let Some(parent_depth) = node.repetition_level_max().checked_sub(1)
         {
-            AncestorKind::Offsets {
-                parent_depth,
-                // The slots of the depth above: those of the repeated field above this one.
-                parent_definition_level: node.parent().map_or(0, repeated_definition_level),
-                child_definition_level: node.definition_level_max(),
-                large,
-            }
+            Ok(Self {
+                buffer: offsets,
+                kind: AncestorKind::Offsets {
+                    parent_depth,
+                    // The slots of the depth above: those of the repeated field above this one.
+                    parent_definition_level: node.parent().map_or(0, repeated_definition_level),
+                    child_definition_level: node.definition_level_max(),
+                    large,
+                },
+                state: AncestorState::default(),
+            })
         } else {
-            AncestorKind::InvalidOffsets {
+            Err(ReadError::InvalidAncestor {
+                index: 0,
+                depth: 0,
                 threshold: node.definition_level_max(),
-            }
-        };
-        Self {
-            buffer: offsets,
-            kind,
-            state: AncestorState::default(),
+            })
         }
     }
 
@@ -357,7 +362,6 @@ impl<'a> AncestorOutput<'a> {
         match self.kind {
             AncestorKind::Validity { depth, .. } => depth == 0,
             AncestorKind::Offsets { parent_depth, .. } => parent_depth == 0,
-            AncestorKind::InvalidOffsets { .. } => false,
         }
     }
 
@@ -367,7 +371,7 @@ impl<'a> AncestorOutput<'a> {
     pub(super) const fn validity_threshold(&self) -> u8 {
         match self.kind {
             AncestorKind::Validity { threshold, .. } => threshold,
-            AncestorKind::Offsets { .. } | AncestorKind::InvalidOffsets { .. } => {
+            AncestorKind::Offsets { .. } => {
                 debug_assert!(false, "validity_threshold called on non-validity ancestor");
                 0
             }

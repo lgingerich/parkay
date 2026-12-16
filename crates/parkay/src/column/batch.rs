@@ -582,9 +582,6 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                                 .saturating_sub(found)
                                 .max(width)
                         }
-                        AncestorKind::InvalidOffsets { .. } => {
-                            ((slots + entries + 1) * 4).saturating_sub(found).max(4)
-                        }
                     }
                 } else {
                     entries
@@ -1032,7 +1029,6 @@ const fn is_ancestor_in_chunk(ancestor: &AncestorOutput<'_>, plan: ChunkPlan) ->
                 && child_depth <= plan.repetition_level_max
                 && parent_definition_level <= child_definition_level
         }
-        AncestorKind::InvalidOffsets { .. } => false,
     }
 }
 
@@ -1055,7 +1051,6 @@ fn validate_ancestors(
                     child_definition_level,
                     ..
                 } => (parent_depth.saturating_add(1), child_definition_level),
-                AncestorKind::InvalidOffsets { threshold } => (0, threshold),
             };
             return Err(ReadError::InvalidAncestor {
                 index,
@@ -1075,7 +1070,7 @@ fn validate_ancestors(
             AncestorKind::Offsets { large, .. } if ancestor.is_row_indexed() => {
                 (rows_end + 1) * if large { 8 } else { 4 }
             }
-            AncestorKind::Offsets { .. } | AncestorKind::InvalidOffsets { .. } => 0,
+            AncestorKind::Offsets { .. } => 0,
         };
         let found = ancestor.buffer.len() as u64;
         if needed > found {

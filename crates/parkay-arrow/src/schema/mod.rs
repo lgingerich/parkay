@@ -359,6 +359,37 @@ impl LeafPlan {
     }
 }
 
+/// Validity ancestor binding state on a container [`FieldPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValidityBinding {
+    /// Required container (no validity bitmap needed).
+    Required,
+    /// Optional container awaiting [`wire_ancestors`] assignment.
+    Pending,
+    /// Optional container wired to `ancestor_id`.
+    Bound(usize),
+}
+
+impl ValidityBinding {
+    pub(crate) const fn is_optional(self) -> bool {
+        !matches!(self, Self::Required)
+    }
+
+    pub(crate) const fn bound_id(self) -> Option<usize> {
+        match self {
+            Self::Required => None,
+            Self::Pending => {
+                debug_assert!(
+                    false,
+                    "ValidityBinding::Pending must be wired before assembly"
+                );
+                None
+            }
+            Self::Bound(id) => Some(id),
+        }
+    }
+}
+
 /// Recursive assembly plan mirroring one Arrow [`Field`] in the output schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FieldPlan {
@@ -373,14 +404,14 @@ pub(crate) enum FieldPlan {
     Struct {
         field: FieldRef,
         children: Vec<Self>,
-        validity_ancestor: Option<usize>,
+        validity_ancestor: ValidityBinding,
         parquet_node: Option<u32>,
     },
     List {
         field: FieldRef,
         item: Box<Self>,
         offsets_ancestor: usize,
-        validity_ancestor: Option<usize>,
+        validity_ancestor: ValidityBinding,
         kind: ListKind,
         repeated_node: u32,
         outer_node: u32,
@@ -390,7 +421,7 @@ pub(crate) enum FieldPlan {
         item: Box<Self>,
         size: i32,
         offsets_ancestor: usize,
-        validity_ancestor: Option<usize>,
+        validity_ancestor: ValidityBinding,
         repeated_node: u32,
         outer_node: u32,
     },
@@ -400,7 +431,7 @@ pub(crate) enum FieldPlan {
         key: Box<Self>,
         value: Box<Self>,
         offsets_ancestor: usize,
-        validity_ancestor: Option<usize>,
+        validity_ancestor: ValidityBinding,
         ordered: bool,
         entries_node: u32,
         outer_node: u32,
@@ -844,7 +875,7 @@ fn wire_repeated_ancestors(
     outer_node: u32,
     offsets_kind: AncestorPlanKind,
     offsets_ancestor: &mut usize,
-    validity_ancestor: &mut Option<usize>,
+    validity_ancestor: &mut ValidityBinding,
 ) -> Result<(), ArrowError> {
     let Some(id) = attach_ancestor(subtrees, leaves, next_id, repeated_node, offsets_kind) else {
         return Err(ArrowError::UnsupportedType {
@@ -853,14 +884,15 @@ fn wire_repeated_ancestors(
         });
     };
     *offsets_ancestor = id;
-    if validity_ancestor.is_some() {
+    if validity_ancestor.is_optional() {
         *validity_ancestor = attach_ancestor(
             subtrees,
             leaves,
             next_id,
             outer_node,
             AncestorPlanKind::Validity,
-        );
+        )
+        .map_or(ValidityBinding::Required, ValidityBinding::Bound);
     }
     Ok(())
 }
@@ -881,17 +913,19 @@ fn wire_plan_ancestors(
             for child in children.iter_mut() {
                 wire_plan_ancestors(child, leaves, next_id)?;
             }
-            if validity_ancestor.is_some()
-                && let Some(node_index) = *parquet_node
-            {
-                let refs: Vec<&FieldPlan> = children.iter().collect();
-                *validity_ancestor = attach_ancestor(
-                    &refs,
-                    leaves,
-                    next_id,
-                    node_index,
-                    AncestorPlanKind::Validity,
-                );
+            if validity_ancestor.is_optional() {
+                *validity_ancestor = parquet_node
+                    .and_then(|node_index| {
+                        let refs: Vec<&FieldPlan> = children.iter().collect();
+                        attach_ancestor(
+                            &refs,
+                            leaves,
+                            next_id,
+                            node_index,
+                            AncestorPlanKind::Validity,
+                        )
+                    })
+                    .map_or(ValidityBinding::Required, ValidityBinding::Bound);
             }
             Ok(())
         }

@@ -18,7 +18,7 @@ use super::parquet::{
 };
 use super::{
     ArrowSchemaOptions, DictionaryPolicy, FieldPlan, LeafConversion, LeafPlan, ListKind,
-    SCHEMA_DEPTH_MAX, with_data_type,
+    SCHEMA_DEPTH_MAX, ValidityBinding, with_data_type,
 };
 use crate::ArrowError;
 
@@ -81,10 +81,14 @@ impl<'a> PlanCompiler<'a> {
         Ok((resolved_schema, plans, self.leaves))
     }
 
-    /// Placeholder marker for optional containers; [`super::wire_ancestors`] assigns the
+    /// Initial validity binding for containers; [`super::wire_ancestors`] assigns the
     /// final `ancestor_id` and driver leaf in `ArrowSchemaPlan::finalize`.
-    fn optional_validity_marker(&self, node_idx: u32) -> Option<usize> {
-        (self.tree.node(node_idx).repetition() == Some(Repetition::Optional)).then_some(0)
+    fn optional_validity_marker(&self, node_idx: u32) -> ValidityBinding {
+        if self.tree.node(node_idx).repetition() == Some(Repetition::Optional) {
+            ValidityBinding::Pending
+        } else {
+            ValidityBinding::Required
+        }
     }
 
     /// Matches a group's Parquet children against an Arrow `Fields` list: by
@@ -136,7 +140,7 @@ impl<'a> PlanCompiler<'a> {
                 out_plans.push(FieldPlan::Struct {
                     field: Arc::clone(&field),
                     children: Vec::new(),
-                    validity_ancestor: None,
+                    validity_ancestor: ValidityBinding::Required,
                     parquet_node: None,
                 });
                 out_fields.push(field);
@@ -344,7 +348,7 @@ impl<'a> PlanCompiler<'a> {
                 FieldPlan::Struct {
                     field: with_data_type(&effective_item, DataType::Struct(matched)),
                     children,
-                    validity_ancestor: None,
+                    validity_ancestor: ValidityBinding::Required,
                     parquet_node: Some(node_idx),
                 }
             } else {
@@ -398,7 +402,7 @@ impl<'a> PlanCompiler<'a> {
                 let item_plan = FieldPlan::Struct {
                     field: with_data_type(&effective_item, DataType::Struct(matched)),
                     children,
-                    validity_ancestor: None,
+                    validity_ancestor: ValidityBinding::Required,
                     parquet_node: Some(repeated_node),
                 };
                 Ok((repeated_node, item_plan))

@@ -166,7 +166,7 @@ fn single_row_spanning_three_v1_pages_including_all_continuation_middle_page() {
     let mut values = vec![0_u8; 6 * 4];
     let mut offsets = vec![0_u8; 3 * 4];
     {
-        let mut ancestors = [AncestorOutput::offsets(rep_node, &mut offsets)];
+        let mut ancestors = [AncestorOutput::offsets(rep_node, &mut offsets).unwrap()];
         let mut out = ColumnOutput::new(&mut values).with_ancestors(&mut ancestors);
         let p = reader.read(raw.bytes(), &mut codecs, &mut out, 2).unwrap();
         assert_eq!(p.row_count(), 2);
@@ -207,7 +207,7 @@ fn v1_page_followed_by_v2_page_closes_open_row_and_v2_whole_skip_is_header_only(
     let mut values = vec![0_u8; 4 * 4];
     let mut offsets = vec![0_u8; 2 * 4];
     {
-        let mut ancestors = [AncestorOutput::offsets(rep_node, &mut offsets)];
+        let mut ancestors = [AncestorOutput::offsets(rep_node, &mut offsets).unwrap()];
         let mut out = ColumnOutput::new(&mut values).with_ancestors(&mut ancestors);
         let p = reader.read(raw.bytes(), &mut codecs, &mut out, 1).unwrap();
         assert_eq!(p.row_count(), 1);
@@ -348,7 +348,7 @@ fn deprecated_bit_packed_repetition_levels_in_v1_page() {
     let mut values = vec![0_u8; 5 * 4];
     let mut offsets = vec![0_u8; 3 * 4];
     {
-        let mut ancestors = [AncestorOutput::offsets(rep_node, &mut offsets)];
+        let mut ancestors = [AncestorOutput::offsets(rep_node, &mut offsets).unwrap()];
         let mut out = ColumnOutput::new(&mut values).with_ancestors(&mut ancestors);
         let p = reader.read(raw.bytes(), &mut codecs, &mut out, 2).unwrap();
         assert_eq!(p.row_count(), 2);
@@ -583,7 +583,7 @@ fn v2_compressed_partial_skip_then_read_loads_dictionary_verifies_crc_and_decode
     let mut values = vec![0_u8; 4 * 4];
     let mut offsets = vec![0_u8; 3 * 4];
     let leaf_count = {
-        let mut ancestors = [AncestorOutput::offsets(rep_node, &mut offsets)];
+        let mut ancestors = [AncestorOutput::offsets(rep_node, &mut offsets).unwrap()];
         let mut out = ColumnOutput::new(&mut values).with_ancestors(&mut ancestors);
         let p2 = reader.read(raw.bytes(), &mut codecs, &mut out, 2).unwrap();
         assert_eq!(p2.row_count(), 2);

@@ -1652,7 +1652,7 @@ fn read_repeated_unfiltered(file: &[u8], col_idx: u32, options: ReadOptions) -> 
                 .zip(anc_states.iter())
                 .map(|(((node, meta), buf), &st)| {
                     if meta.is_offsets {
-                        AncestorOutput::offsets(*node, buf).with_state(st)
+                        AncestorOutput::offsets(*node, buf).unwrap().with_state(st)
                     } else {
                         AncestorOutput::validity(*node, buf).with_state(st)
                     }
@@ -1980,7 +1980,7 @@ fn read_repeated_selected_driver(
                     .zip(anc_states.iter())
                     .map(|(((node, meta), buf), &st)| {
                         if meta.is_offsets {
-                            AncestorOutput::offsets(*node, buf).with_state(st)
+                            AncestorOutput::offsets(*node, buf).unwrap().with_state(st)
                         } else {
                             AncestorOutput::validity(*node, buf).with_state(st)
                         }
@@ -2642,7 +2642,7 @@ fn selection_repeated_mid_row_output_full_list_i32_and_utf8() {
                 .zip(anc_states.iter())
                 .map(|(((node, meta), buf), &st)| {
                     if meta.is_offsets {
-                        AncestorOutput::offsets(*node, buf).with_state(st)
+                        AncestorOutput::offsets(*node, buf).unwrap().with_state(st)
                     } else {
                         AncestorOutput::validity(*node, buf).with_state(st)
                     }
@@ -2687,7 +2687,7 @@ fn selection_repeated_mid_row_output_full_list_i32_and_utf8() {
                 .zip(anc_states.iter())
                 .map(|(((node, meta), buf), &st)| {
                     if meta.is_offsets {
-                        AncestorOutput::offsets(*node, buf).with_state(st)
+                        AncestorOutput::offsets(*node, buf).unwrap().with_state(st)
                     } else {
                         AncestorOutput::validity(*node, buf).with_state(st)
                     }
@@ -2794,7 +2794,7 @@ fn selection_repeated_mid_row_output_full_list_i32_and_utf8() {
                     .zip(anc_states.iter())
                     .map(|(((node, meta), buf), &st)| {
                         if meta.is_offsets {
-                            AncestorOutput::offsets(*node, buf).with_state(st)
+                            AncestorOutput::offsets(*node, buf).unwrap().with_state(st)
                         } else {
                             AncestorOutput::validity(*node, buf).with_state(st)
                         }
@@ -2902,7 +2902,7 @@ fn selection_repeated_final_row_output_full_resume() {
                 .zip(anc_states.iter())
                 .map(|(((node, meta), buf), &st)| {
                     if meta.is_offsets {
-                        AncestorOutput::offsets(*node, buf).with_state(st)
+                        AncestorOutput::offsets(*node, buf).unwrap().with_state(st)
                     } else {
                         AncestorOutput::validity(*node, buf).with_state(st)
                     }
@@ -2940,7 +2940,7 @@ fn selection_repeated_final_row_output_full_resume() {
                 .zip(anc_states.iter())
                 .map(|(((node, meta), buf), &st)| {
                     if meta.is_offsets {
-                        AncestorOutput::offsets(*node, buf).with_state(st)
+                        AncestorOutput::offsets(*node, buf).unwrap().with_state(st)
                     } else {
                         AncestorOutput::validity(*node, buf).with_state(st)
                     }
@@ -3037,7 +3037,7 @@ fn selection_repeated_mid_row_missing_bytes_on_1_0_1() {
                 .zip(anc_states.iter())
                 .map(|(((node, meta), buf), &st)| {
                     if meta.is_offsets {
-                        AncestorOutput::offsets(*node, buf).with_state(st)
+                        AncestorOutput::offsets(*node, buf).unwrap().with_state(st)
                     } else {
                         AncestorOutput::validity(*node, buf).with_state(st)
                     }
@@ -3685,7 +3685,7 @@ fn selection_indexed_arrow_rs_flat_dict_struct_and_repeated_with_sparse_buffer_p
                     .zip(anc_bufs.iter_mut())
                     .map(|((node, meta), buf)| {
                         if meta.is_offsets {
-                            AncestorOutput::offsets(*node, buf.as_mut_slice())
+                            AncestorOutput::offsets(*node, buf.as_mut_slice()).unwrap()
                         } else {
                             AncestorOutput::validity(*node, buf.as_mut_slice())
                         }

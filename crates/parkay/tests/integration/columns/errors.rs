@@ -160,13 +160,16 @@ fn ancestors_outside_the_chunks_levels_read_nothing() {
     let mut validity = vec![0_u8; 3];
     // A threshold of 0 or above the chunk's, a depth the chunk does not have, and offsets
     // in a chunk with no repetition.
-    let mut anc = vec![0_u8; 12];
+    let _ = AncestorOutput::offsets(flat_leaf, &mut []).unwrap_err();
     let cases = [
         (AncestorOutput::validity(root, &mut []), 0, 0),
         (AncestorOutput::validity(nested_leaf, &mut []), 0, 2),
         (AncestorOutput::validity(repeated_leaf, &mut []), 1, 1),
-        (AncestorOutput::offsets(repeated_leaf, &mut []), 1, 1),
-        (AncestorOutput::offsets(flat_leaf, &mut anc), 0, 1),
+        (
+            AncestorOutput::offsets(repeated_leaf, &mut []).unwrap(),
+            1,
+            1,
+        ),
     ];
     for (ancestor, depth, threshold) in cases {
         let mut ancestors = [ancestor];

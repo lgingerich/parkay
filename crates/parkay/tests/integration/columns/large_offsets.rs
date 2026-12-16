@@ -277,7 +277,7 @@ fn large_list_ancestor_offsets_and_large_utf8_leaf() {
     let mut list_validity = vec![0_u8; 1];
     let mut ancestors = [
         AncestorOutput::validity(items_node, &mut list_validity),
-        AncestorOutput::large_offsets(list_node, &mut list_offsets),
+        AncestorOutput::large_offsets(list_node, &mut list_offsets).unwrap(),
     ];
 
     let mut leaf_values = vec![0_u8; 64];
@@ -488,8 +488,8 @@ fn large_list_ancestor_output_full_needed_bytes() {
     let mut outer_offsets = vec![0_u8; (1 + 1) * 4];
     let mut inner_offsets = vec![0_u8; 8]; // Only fits leading 0 offset; 0 inner-list slots.
     let mut ancestors = [
-        AncestorOutput::offsets(outer_list_node, &mut outer_offsets),
-        AncestorOutput::large_offsets(inner_list_node, &mut inner_offsets),
+        AncestorOutput::offsets(outer_list_node, &mut outer_offsets).unwrap(),
+        AncestorOutput::large_offsets(inner_list_node, &mut inner_offsets).unwrap(),
     ];
     let mut leaf_values = vec![0_u8; 64];
     let mut leaf_offsets = vec![0_u8; (2 + 1) * 8];
@@ -517,8 +517,12 @@ fn large_list_ancestor_output_full_needed_bytes() {
     let grown = inner_offsets.len() + usize::try_from(needed).unwrap();
     inner_offsets.resize(grown, 0);
     let mut resumed_ancestors = [
-        AncestorOutput::offsets(outer_list_node, &mut outer_offsets).with_state(outer_state),
-        AncestorOutput::large_offsets(inner_list_node, &mut inner_offsets).with_state(inner_state),
+        AncestorOutput::offsets(outer_list_node, &mut outer_offsets)
+            .unwrap()
+            .with_state(outer_state),
+        AncestorOutput::large_offsets(inner_list_node, &mut inner_offsets)
+            .unwrap()
+            .with_state(inner_state),
     ];
     let mut resumed = ColumnOutput::new(&mut leaf_values)
         .with_offsets(&mut leaf_offsets)

@@ -11,7 +11,7 @@ use arrow_schema::{DataType, FieldRef};
 
 use super::leaf::{DecodedAncestor, DecodedLeaf};
 use crate::ArrowError;
-use crate::schema::{AncestorPlanKind, FieldPlan, ListKind};
+use crate::schema::{AncestorPlanKind, FieldPlan, ListKind, ValidityBinding};
 use crate::unchecked;
 
 /// Mutable leaf and ancestor arrays consumed once during bottom-up batch assembly.
@@ -99,10 +99,41 @@ impl AssemblyState {
                 *kind,
                 parent_slots,
             ),
-            FieldPlan::FixedSizeList { .. } => {
-                self.assemble_fixed_size_list(plan, parent_slots, enclosing_nulls)
-            }
-            FieldPlan::Map { .. } => self.assemble_map(plan, parent_slots),
+            FieldPlan::FixedSizeList {
+                field,
+                item,
+                size,
+                offsets_ancestor,
+                validity_ancestor,
+                ..
+            } => self.assemble_fixed_size_list(
+                field,
+                item,
+                *size,
+                *offsets_ancestor,
+                *validity_ancestor,
+                parent_slots,
+                enclosing_nulls,
+            ),
+            FieldPlan::Map {
+                field,
+                entries_field,
+                key,
+                value,
+                offsets_ancestor,
+                validity_ancestor,
+                ordered,
+                ..
+            } => self.assemble_map(
+                field,
+                entries_field,
+                key,
+                value,
+                *offsets_ancestor,
+                *validity_ancestor,
+                *ordered,
+                parent_slots,
+            ),
         }
     }
 
@@ -110,7 +141,7 @@ impl AssemblyState {
         &mut self,
         field: &FieldRef,
         children: &[FieldPlan],
-        validity_ancestor: Option<usize>,
+        validity_ancestor: ValidityBinding,
         parent_slots: usize,
         enclosing_nulls: Option<&NullBuffer>,
     ) -> Result<ArrayRef, ArrowError> {
@@ -120,7 +151,7 @@ impl AssemblyState {
                 reason: format!("expected Struct data type, found {}", field.data_type()),
             });
         };
-        let nulls = match validity_ancestor {
+        let nulls = match validity_ancestor.bound_id() {
             Some(id) => self.take_validity(id, parent_slots, field)?,
             None => None,
         };
@@ -161,7 +192,7 @@ impl AssemblyState {
         field: &FieldRef,
         item: &FieldPlan,
         offsets_ancestor: usize,
-        validity_ancestor: Option<usize>,
+        validity_ancestor: ValidityBinding,
         kind: ListKind,
         parent_slots: usize,
     ) -> Result<ArrayRef, ArrowError> {
@@ -206,13 +237,13 @@ impl AssemblyState {
         field: &FieldRef,
         item: &FieldPlan,
         offsets_ancestor: usize,
-        validity_ancestor: Option<usize>,
+        validity_ancestor: ValidityBinding,
         is_view: bool,
         parent_slots: usize,
     ) -> Result<ArrayRef, ArrowError> {
         let offs_anc = self.take_ancestor(offsets_ancestor);
         check_len(field, offs_anc.slot_count, parent_slots)?;
-        let nulls = match validity_ancestor {
+        let nulls = match validity_ancestor.bound_id() {
             Some(id) => self.take_validity(id, parent_slots, field)?,
             None => None,
         };
@@ -249,23 +280,20 @@ impl AssemblyState {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal assembly helper receiving destructured FieldPlan::FixedSizeList fields"
+    )]
     fn assemble_fixed_size_list(
         &mut self,
-        plan: &FieldPlan,
+        field: &FieldRef,
+        item: &FieldPlan,
+        size: i32,
+        offsets_ancestor: usize,
+        validity_ancestor: ValidityBinding,
         parent_slots: usize,
         enclosing_nulls: Option<&NullBuffer>,
     ) -> Result<ArrayRef, ArrowError> {
-        let FieldPlan::FixedSizeList {
-            field,
-            item,
-            size,
-            offsets_ancestor,
-            validity_ancestor,
-            ..
-        } = plan
-        else {
-            unreachable!("assemble_fixed_size_list called on non-FixedSizeList plan")
-        };
         let DataType::FixedSizeList(item_field, _) = field.data_type() else {
             return Err(ArrowError::UnsupportedType {
                 field: field.name().clone(),
@@ -275,9 +303,9 @@ impl AssemblyState {
                 ),
             });
         };
-        let offs_anc = self.take_ancestor(*offsets_ancestor);
+        let offs_anc = self.take_ancestor(offsets_ancestor);
         check_len(field, offs_anc.slot_count, parent_slots)?;
-        let nulls = match *validity_ancestor {
+        let nulls = match validity_ancestor.bound_id() {
             Some(id) => self.take_validity(id, parent_slots, field)?,
             None => None,
         };
@@ -289,7 +317,7 @@ impl AssemblyState {
         // list itself, yet Parquet writes 0 elements for rows where the enclosing struct is
         // null; use `effective_nulls` to distinguish masked rows from malformed list lengths.
         let effective_nulls = nulls.as_ref().or(enclosing_nulls);
-        let size_usize = usize::try_from(*size).unwrap_or(0);
+        let size_usize = usize::try_from(size).unwrap_or(0);
         let mut needs_padding = false;
         for i in 0..parent_slots {
             let len_i = (offs_scalar[i + 1] - offs_scalar[i]).as_usize();
@@ -329,31 +357,28 @@ impl AssemblyState {
 
         Ok(unchecked::into_ref(unchecked::fixed_size_list_array(
             Arc::clone(item_field),
-            *size,
+            size,
             final_child,
             nulls,
             parent_slots,
         )))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal assembly helper receiving destructured FieldPlan::Map fields"
+    )]
     fn assemble_map(
         &mut self,
-        plan: &FieldPlan,
+        field: &FieldRef,
+        entries_field: &FieldRef,
+        key_plan: &FieldPlan,
+        val_plan: &FieldPlan,
+        offsets_ancestor: usize,
+        validity_ancestor: ValidityBinding,
+        ordered: bool,
         parent_slots: usize,
     ) -> Result<ArrayRef, ArrowError> {
-        let FieldPlan::Map {
-            field,
-            entries_field,
-            key: key_plan,
-            value: val_plan,
-            offsets_ancestor,
-            validity_ancestor,
-            ordered,
-            ..
-        } = plan
-        else {
-            unreachable!("assemble_map called on non-Map plan")
-        };
         let DataType::Struct(entry_fields) = entries_field.data_type() else {
             return Err(ArrowError::UnsupportedType {
                 field: field.name().clone(),
@@ -363,9 +388,9 @@ impl AssemblyState {
                 ),
             });
         };
-        let offs_anc = self.take_ancestor(*offsets_ancestor);
+        let offs_anc = self.take_ancestor(offsets_ancestor);
         check_len(field, offs_anc.slot_count, parent_slots)?;
-        let nulls = match *validity_ancestor {
+        let nulls = match validity_ancestor.bound_id() {
             Some(id) => self.take_validity(id, parent_slots, field)?,
             None => None,
         };
@@ -391,7 +416,7 @@ impl AssemblyState {
             offsets,
             entries,
             nulls,
-            *ordered,
+            ordered,
         )))
     }
 }

@@ -677,7 +677,11 @@ impl RowGroupDecoder {
             .offset_indexes
             .get(&rt.column_index)
             .map(|oi| (oi, self.row_group_rows));
-        let gap = effective_start.saturating_sub(rt.rows_consumed);
+        debug_assert!(
+            effective_start >= rt.rows_consumed,
+            "DeferredSpan must be passed in order"
+        );
+        let gap = effective_start - rt.rows_consumed;
         if gap > 0 {
             skip_leaf_gap(
                 rt,

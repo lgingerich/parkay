@@ -376,12 +376,12 @@ impl LeafBuffers {
                     let slice = slot.buffer.as_slice_mut();
                     let out = match anc_plan.kind {
                         AncestorPlanKind::Validity => AncestorOutput::validity(node, slice),
-                        AncestorPlanKind::Offsets32 => AncestorOutput::offsets(node, slice),
-                        AncestorPlanKind::Offsets64 => AncestorOutput::large_offsets(node, slice),
+                        AncestorPlanKind::Offsets32 => AncestorOutput::offsets(node, slice)?,
+                        AncestorPlanKind::Offsets64 => AncestorOutput::large_offsets(node, slice)?,
                     };
-                    out.with_state(slot.state)
+                    Ok(out.with_state(slot.state))
                 })
-                .collect();
+                .collect::<Result<Vec<_>, ArrowError>>()?;
 
             let mut output = self
                 .values

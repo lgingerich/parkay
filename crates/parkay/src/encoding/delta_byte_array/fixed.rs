@@ -19,8 +19,6 @@ struct FixedRebuild<'a> {
     suffix_position: usize,
     /// Where in the output the last value written starts.
     previous_start: usize,
-    /// Bytes of the last value written, or of the value before the call's first.
-    previous_size: usize,
 }
 
 impl DeltaByteArrayDecoder {
@@ -57,7 +55,6 @@ impl DeltaByteArrayDecoder {
             written: 0,
             suffix_position: 0,
             previous_start: 0,
-            previous_size: previous.len(),
         };
         let mut lengths = LengthBlocks::new();
         let mut row_index = 0_usize;
@@ -103,14 +100,13 @@ fn rebuild_first_fixed(
     rebuild: &mut FixedRebuild<'_>,
 ) -> Result<(), DeltaByteArrayError> {
     let width_usize = width.bytes_usize();
-    let (prefix_size, suffix_size) = check_pair(pair, rebuild.previous_size)?;
+    let (prefix_size, suffix_size) = check_pair(pair, previous.len())?;
     check_fixed_size(prefix_size + suffix_size, width.bytes())?;
     if suffix_size > rebuild.suffixes.len() {
         return Err(DeltaByteArrayError::Truncated);
     }
     dst[..prefix_size].copy_from_slice(&previous[..prefix_size]);
     dst[prefix_size..width_usize].copy_from_slice(&rebuild.suffixes[..suffix_size]);
-    rebuild.previous_size = width_usize;
     rebuild.written = width_usize;
     rebuild.suffix_position = suffix_size;
     Ok(())
