@@ -11,7 +11,7 @@ use super::trust::{
     ValueOrder, is_buggy_deprecated_writer, resolve_deprecated_order, resolve_modern_order,
 };
 use crate::errors::IndexError;
-use crate::metadata::{Metadata, Node, Statistics};
+use crate::metadata::{BoundingBox, GeospatialStatistics, Metadata, Node, Statistics};
 use crate::primitives::float16::Float16;
 use crate::types::{BoundaryOrder, ColumnOrder, LogicalType, PhysicalType};
 
@@ -145,6 +145,7 @@ impl ColumnPruner {
     const FLAG_NON_NULLABLE: u8 = 1 << 1;
     const FLAG_FLOAT16: u8 = 1 << 2;
     const FLAG_BYTE_ARRAY_DECIMAL: u8 = 1 << 3;
+    const FLAG_GEOSPATIAL: u8 = 1 << 4;
 
     /// Builds a pruner for `node` using the file's `column_order` for that leaf column
     /// and the file's `created_by` writer string.
@@ -174,6 +175,14 @@ impl ColumnPruner {
             && matches!(logical_type, Some(LogicalType::Decimal { .. }))
         {
             flags |= Self::FLAG_BYTE_ARRAY_DECIMAL;
+        }
+        if physical_type == Some(PhysicalType::ByteArray)
+            && matches!(
+                logical_type,
+                Some(LogicalType::Geometry | LogicalType::Geography { .. })
+            )
+        {
+            flags |= Self::FLAG_GEOSPATIAL;
         }
 
         let modern_order = physical_type
@@ -209,6 +218,10 @@ impl ColumnPruner {
         self.flags & Self::FLAG_BYTE_ARRAY_DECIMAL != 0
     }
 
+    const fn is_geospatial(&self) -> bool {
+        self.flags & Self::FLAG_GEOSPATIAL != 0
+    }
+
     /// Evaluates `predicate` against a row group's column chunk [`Statistics`].
     ///
     /// Returns [`PruneResult::Exclude`] only when zero rows can match and
@@ -239,6 +252,69 @@ impl ColumnPruner {
             order,
         };
         self.prune_unit(&unit, predicate, false)
+    }
+
+    /// Evaluates a bounding-box intersection query against a geospatial column chunk's
+    /// [`GeospatialStatistics`].
+    ///
+    /// Returns [`PruneResult::Exclude`] only when zero geometries in the row group can
+    /// intersect `query` (including antimeridian wraparound intervals where
+    /// `xmin > xmax`); otherwise returns [`PruneResult::MayMatch`]. Because bounding
+    /// boxes over-approximate geometries, this method never returns
+    /// [`PruneResult::AllMatch`]. Any `NaN` bound, inverted non-X axis, missing
+    /// bounding box, or non-geospatial column fails closed to [`PruneResult::MayMatch`].
+    #[must_use]
+    pub fn prune_row_group_bbox(
+        &self,
+        geo_stats: &GeospatialStatistics,
+        stats: Option<&Statistics>,
+        row_group_row_count: u64,
+        query: &BoundingBox,
+    ) -> PruneResult {
+        if !self.is_geospatial() {
+            return PruneResult::MayMatch;
+        }
+        if row_group_row_count == 0 {
+            return PruneResult::Exclude;
+        }
+        if !self.is_repeated()
+            && stats.and_then(Statistics::null_count) == Some(row_group_row_count)
+        {
+            return PruneResult::Exclude;
+        }
+        let Some(bbox) = geo_stats.bbox() else {
+            return PruneResult::MayMatch;
+        };
+        if bbox.xmin().is_nan()
+            || bbox.xmax().is_nan()
+            || bbox.ymin().is_nan()
+            || bbox.ymax().is_nan()
+            || query.xmin().is_nan()
+            || query.xmax().is_nan()
+            || query.ymin().is_nan()
+            || query.ymax().is_nan()
+        {
+            return PruneResult::MayMatch;
+        }
+        if bbox_disjoint_1d(bbox.ymin(), bbox.ymax(), query.ymin(), query.ymax()) {
+            return PruneResult::Exclude;
+        }
+        if bbox_disjoint_x(bbox.xmin(), bbox.xmax(), query.xmin(), query.xmax()) {
+            return PruneResult::Exclude;
+        }
+        if let (Some(s_zmin), Some(s_zmax), Some(q_zmin), Some(q_zmax)) =
+            (bbox.zmin(), bbox.zmax(), query.zmin(), query.zmax())
+            && bbox_disjoint_1d(s_zmin, s_zmax, q_zmin, q_zmax)
+        {
+            return PruneResult::Exclude;
+        }
+        if let (Some(s_mmin), Some(s_mmax), Some(q_mmin), Some(q_mmax)) =
+            (bbox.mmin(), bbox.mmax(), query.mmin(), query.mmax())
+            && bbox_disjoint_1d(s_mmin, s_mmax, q_mmin, q_mmax)
+        {
+            return PruneResult::Exclude;
+        }
+        PruneResult::MayMatch
     }
 
     /// Evaluates `predicate` against a column chunk's [`BloomFilter`].
@@ -1828,6 +1904,37 @@ fn plan_between<T: Copy>(
     }
 }
 
+/// Returns `true` when two standard (non-wrapping) closed intervals `[a_min, a_max]`
+/// and `[b_min, b_max]` are provably disjoint. Fails closed (`false`) if any bound is
+/// `NaN` or either interval is inverted (`min > max`).
+fn bbox_disjoint_1d(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> bool {
+    if a_min.is_nan()
+        || a_max.is_nan()
+        || b_min.is_nan()
+        || b_max.is_nan()
+        || a_min > a_max
+        || b_min > b_max
+    {
+        return false;
+    }
+    a_max < b_min || a_min > b_max
+}
+
+/// Returns `true` when two X-axis intervals are provably disjoint, supporting
+/// antimeridian wraparound intervals where `min > max` (meaning `[-180, max] ∪ [min, 180]`).
+/// Fails closed (`false`) if any bound is `NaN`.
+fn bbox_disjoint_x(s_min: f64, s_max: f64, q_min: f64, q_max: f64) -> bool {
+    if s_min.is_nan() || s_max.is_nan() || q_min.is_nan() || q_max.is_nan() {
+        return false;
+    }
+    match (s_min > s_max, q_min > q_max) {
+        (false, false) => s_max < q_min || s_min > q_max,
+        (true, false) | (false, true) => q_min > s_max && q_max < s_min,
+        // Both intervals cross the antimeridian (±180°), so they always overlap there.
+        (true, true) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2807,5 +2914,36 @@ mod tests {
             ),
             PruneResult::AllMatch
         );
+    }
+
+    #[test]
+    fn bbox_disjoint_handles_standard_wraparound_and_nan() {
+        // Standard 1D intervals: disjoint, touching, overlapping, NaN, inverted.
+        assert!(bbox_disjoint_1d(0.0, 10.0, 11.0, 20.0));
+        assert!(bbox_disjoint_1d(11.0, 20.0, 0.0, 10.0));
+        assert!(!bbox_disjoint_1d(0.0, 10.0, 10.0, 20.0));
+        assert!(!bbox_disjoint_1d(0.0, 10.0, 5.0, 15.0));
+        assert!(!bbox_disjoint_1d(f64::NAN, 10.0, 20.0, 30.0));
+        assert!(!bbox_disjoint_1d(0.0, 10.0, 20.0, f64::NAN));
+        assert!(!bbox_disjoint_1d(10.0, 0.0, 20.0, 30.0));
+
+        // X-axis antimeridian wraparound: stats crosses ±180° ([170, 180] ∪ [-180, -170]).
+        assert!(bbox_disjoint_x(170.0, -170.0, -160.0, 160.0));
+        assert!(!bbox_disjoint_x(170.0, -170.0, 160.0, 175.0));
+        assert!(!bbox_disjoint_x(170.0, -170.0, -175.0, -160.0));
+        assert!(!bbox_disjoint_x(170.0, -170.0, -170.0, 0.0));
+        assert!(!bbox_disjoint_x(170.0, -170.0, 0.0, 170.0));
+
+        // Symmetric: query crosses ±180°, stats is normal.
+        assert!(bbox_disjoint_x(-10.0, 10.0, 170.0, -170.0));
+        assert!(!bbox_disjoint_x(165.0, 175.0, 170.0, -170.0));
+        assert!(!bbox_disjoint_x(-175.0, -165.0, 170.0, -170.0));
+
+        // Both cross ±180°: always overlap at the antimeridian.
+        assert!(!bbox_disjoint_x(170.0, -170.0, 175.0, -175.0));
+
+        // NaN always fails closed.
+        assert!(!bbox_disjoint_x(f64::NAN, -170.0, 0.0, 10.0));
+        assert!(!bbox_disjoint_x(170.0, -170.0, 0.0, f64::NAN));
     }
 }

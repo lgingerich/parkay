@@ -13,6 +13,7 @@ use parquet::basic::{
     EdgeInterpolationAlgorithm as ArrowEdgeAlgo, LogicalType as ArrowLogicalType,
 };
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::reader::{FileReader, SerializedFileReader};
 
 fn open_both(name: &str) -> (Metadata, ParquetMetaData) {
     let bytes = crate::parquet_testing_file(name);
@@ -457,4 +458,249 @@ fn geospatial_fixtures_match_arrow_rs_schema_and_statistics() {
             }
         }
     }
+}
+
+/// Parses a 2D WKB Point (`byte_order`, `type_code == 1`, `x: f64`, `y: f64`).
+fn parse_wkb_point_2d(wkb: &[u8]) -> (f64, f64) {
+    assert!(wkb.len() >= 21, "WKB point too short: {}", wkb.len());
+    let little = wkb[0] == 1;
+    let read_f64 = |slice: &[u8]| {
+        let bytes: [u8; 8] = slice.try_into().unwrap();
+        if little {
+            f64::from_le_bytes(bytes)
+        } else {
+            f64::from_be_bytes(bytes)
+        }
+    };
+    (read_f64(&wkb[5..13]), read_f64(&wkb[13..21]))
+}
+
+fn x_in_query(x: f64, query: &BoundingBox) -> bool {
+    if query.xmin() <= query.xmax() {
+        x >= query.xmin() && x <= query.xmax()
+    } else {
+        x >= query.xmin() || x <= query.xmax()
+    }
+}
+
+#[test]
+fn geospatial_bbox_pruning_sound_on_geography_points_and_nan() {
+    // 1. `geography-points.parquet` has 50 Hilbert-sorted row groups (10 points each),
+    //    including antimeridian wraparound (`xmin > xmax`) and both poles.
+    let bytes = crate::parquet_testing_file("geospatial/geography-points.parquet");
+    let Opened::File {
+        metadata, schema, ..
+    } = open(&bytes, bytes.len() as u64, &Limits::default(), None).unwrap()
+    else {
+        panic!("expected Opened::File");
+    };
+    let schema = schema.unwrap();
+    let geo_col = (0..schema.column_count())
+        .find(|&c| {
+            matches!(
+                schema.column(c).unwrap().logical_type(),
+                Some(LogicalType::Geography { .. })
+            )
+        })
+        .expect("geography column");
+    let pruner = ColumnPruner::new(
+        schema.column(geo_col).unwrap(),
+        Some(ColumnOrder::TypeDefined),
+        None,
+    );
+
+    let mut facts = ChunkFacts::new();
+    let request = Request::new(Columns::All, 0..metadata.row_group_count())
+        .with_statistics()
+        .with_geospatial_statistics();
+    metadata.extract(&request, &mut facts).unwrap();
+
+    // Confirm the fixture actually exercises antimeridian wraparound (`xmin > xmax`).
+    let has_wraparound = (0..metadata.row_group_count()).any(|rg| {
+        facts
+            .geospatial_statistics(ChunkSlot {
+                row_group: rg,
+                column: geo_col,
+            })
+            .unwrap()
+            .bbox()
+            .is_some_and(|b| b.xmin() > b.xmax())
+    });
+    assert!(
+        has_wraparound,
+        "expected wraparound bbox in geography-points"
+    );
+
+    // Read actual WKB points via arrow-rs as a ground-truth oracle for every row group.
+    let arrow_reader = SerializedFileReader::new(Bytes::from(bytes)).unwrap();
+    let queries = [
+        BoundingBox::new(-10.0, 10.0, -10.0, 10.0),
+        BoundingBox::new(170.0, -170.0, -30.0, 30.0), // antimeridian query
+        BoundingBox::new(-180.0, 180.0, 80.0, 90.0),  // north pole
+        BoundingBox::new(-180.0, 180.0, -90.0, -80.0), // south pole
+        BoundingBox::new(0.0, 1.0, 0.0, 1.0),         // very selective
+    ];
+    for query in queries {
+        let mut excluded = 0_u32;
+        for rg_idx in 0..metadata.row_group_count() {
+            let slot = ChunkSlot {
+                row_group: rg_idx,
+                column: geo_col,
+            };
+            let geo_stats = facts.geospatial_statistics(slot).unwrap();
+            let stats = facts.statistics(slot).unwrap();
+            let rg_rows = metadata.row_group_row_count(rg_idx).unwrap();
+            let result = pruner.prune_row_group_bbox(geo_stats, Some(stats), rg_rows, &query);
+            assert_ne!(result, PruneResult::AllMatch);
+
+            let rg_reader = arrow_reader.get_row_group(rg_idx as usize).unwrap();
+            let mut any_point_inside = false;
+            for row in rg_reader.get_row_iter(None).unwrap() {
+                let row = row.unwrap();
+                if let parquet::record::Field::Bytes(wkb) =
+                    &row.get_column_iter().nth(geo_col as usize).unwrap().1
+                {
+                    let (x, y) = parse_wkb_point_2d(wkb.data());
+                    if x_in_query(x, &query) && y >= query.ymin() && y <= query.ymax() {
+                        any_point_inside = true;
+                        break;
+                    }
+                }
+            }
+            if any_point_inside {
+                assert_eq!(
+                    result,
+                    PruneResult::MayMatch,
+                    "rg={rg_idx} contains a matching point for {query:?}"
+                );
+            }
+            if result == PruneResult::Exclude {
+                excluded += 1;
+            }
+        }
+        assert!(
+            excluded > 0,
+            "expected bbox pruning to exclude row groups for {query:?}"
+        );
+    }
+}
+
+fn open_geospatial_fixture(name: &str) -> (Metadata, parkay::metadata::Schema, u32, ChunkFacts) {
+    let bytes = crate::parquet_testing_file(name);
+    let Opened::File {
+        metadata, schema, ..
+    } = open(&bytes, bytes.len() as u64, &Limits::default(), None).unwrap()
+    else {
+        panic!("{name}: expected Opened::File");
+    };
+    let schema = schema.unwrap();
+    let geo_col = (0..schema.column_count())
+        .find(|&c| {
+            matches!(
+                schema.column(c).unwrap().logical_type(),
+                Some(LogicalType::Geometry | LogicalType::Geography { .. })
+            )
+        })
+        .unwrap_or_else(|| panic!("{name}: missing geospatial column"));
+    let mut facts = ChunkFacts::new();
+    let request = Request::new(Columns::All, 0..metadata.row_group_count())
+        .with_statistics()
+        .with_geospatial_statistics();
+    metadata.extract(&request, &mut facts).unwrap();
+    (metadata, schema, geo_col, facts)
+}
+
+#[test]
+fn geospatial_bbox_pruning_handles_nan_and_z_m_bounds() {
+    let (nan_meta, nan_schema, nan_col, nan_facts) =
+        open_geospatial_fixture("geospatial/geospatial-with-nan.parquet");
+    let nan_pruner = ColumnPruner::new(nan_schema.column(nan_col).unwrap(), None, None);
+    let nan_slot = ChunkSlot {
+        row_group: 0,
+        column: nan_col,
+    };
+    assert_eq!(
+        nan_pruner.prune_row_group_bbox(
+            nan_facts.geospatial_statistics(nan_slot).unwrap(),
+            nan_facts.statistics(nan_slot),
+            nan_meta.row_group_row_count(0).unwrap(),
+            &BoundingBox::new(f64::NAN, 10.0, 0.0, 10.0),
+        ),
+        PruneResult::MayMatch
+    );
+
+    // Check Z/M pruning and all-null exclusion on `geospatial.parquet`.
+    let (geo_meta, geo_schema, geo_col, geo_facts) =
+        open_geospatial_fixture("geospatial/geospatial.parquet");
+    let geo_pruner = ColumnPruner::new(geo_schema.column(geo_col).unwrap(), None, None);
+    // Row group 0 ("all") has X in [10, 40], Y in [10, 40], Z in [30, 80], M in [200, 1600].
+    let rg0_slot = ChunkSlot {
+        row_group: 0,
+        column: geo_col,
+    };
+    let rg0_geo = geo_facts.geospatial_statistics(rg0_slot).unwrap();
+    let rg0_stats = geo_facts.statistics(rg0_slot);
+    let rg0_rows = geo_meta.row_group_row_count(0).unwrap();
+    assert_eq!(
+        geo_pruner.prune_row_group_bbox(
+            rg0_geo,
+            rg0_stats,
+            rg0_rows,
+            &BoundingBox::new(15.0, 25.0, 15.0, 25.0).with_z(100.0, 200.0),
+        ),
+        PruneResult::Exclude
+    );
+    assert_eq!(
+        geo_pruner.prune_row_group_bbox(
+            rg0_geo,
+            rg0_stats,
+            rg0_rows,
+            &BoundingBox::new(15.0, 25.0, 15.0, 25.0).with_m(0.0, 100.0),
+        ),
+        PruneResult::Exclude
+    );
+    assert_eq!(
+        geo_pruner.prune_row_group_bbox(
+            rg0_geo,
+            rg0_stats,
+            rg0_rows,
+            &BoundingBox::new(15.0, 25.0, 15.0, 25.0)
+                .with_z(40.0, 50.0)
+                .with_m(250.0, 350.0),
+        ),
+        PruneResult::MayMatch
+    );
+    // Row group 2 ("null-geometries") has no bbox; it excludes if `Statistics.null_count`
+    // proves all rows are null, and fails closed to `MayMatch` otherwise.
+    let rg2_slot = ChunkSlot {
+        row_group: 2,
+        column: geo_col,
+    };
+    let rg2_rows = geo_meta.row_group_row_count(2).unwrap();
+    let rg2_stats = geo_facts.statistics(rg2_slot);
+    let expected_rg2 =
+        if rg2_stats.and_then(parkay::metadata::Statistics::null_count) == Some(rg2_rows) {
+            PruneResult::Exclude
+        } else {
+            PruneResult::MayMatch
+        };
+    assert_eq!(
+        geo_pruner.prune_row_group_bbox(
+            geo_facts.geospatial_statistics(rg2_slot).unwrap(),
+            rg2_stats,
+            rg2_rows,
+            &BoundingBox::new(-180.0, 180.0, -90.0, 90.0),
+        ),
+        expected_rg2
+    );
+    // An empty row group (0 rows) always excludes.
+    assert_eq!(
+        geo_pruner.prune_row_group_bbox(
+            rg0_geo,
+            rg0_stats,
+            0,
+            &BoundingBox::new(-180.0, 180.0, -90.0, 90.0),
+        ),
+        PruneResult::Exclude
+    );
 }

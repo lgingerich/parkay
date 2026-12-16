@@ -435,6 +435,40 @@ pub struct BoundingBox {
 }
 
 impl BoundingBox {
+    /// Creates a 2D bounding box with no Z or M bounds.
+    ///
+    /// For `GEOGRAPHY` columns crossing the antimeridian, `xmin` may be greater than
+    /// `xmax`, representing `[-180, xmax] ∪ [xmin, 180]`.
+    #[must_use]
+    pub const fn new(xmin: f64, xmax: f64, ymin: f64, ymax: f64) -> Self {
+        Self {
+            xmin,
+            xmax,
+            ymin,
+            ymax,
+            zmin: None,
+            zmax: None,
+            mmin: None,
+            mmax: None,
+        }
+    }
+
+    /// Attaches Z-axis bounds to this bounding box.
+    #[must_use]
+    pub const fn with_z(mut self, zmin: f64, zmax: f64) -> Self {
+        self.zmin = Some(zmin);
+        self.zmax = Some(zmax);
+        self
+    }
+
+    /// Attaches M-axis (measure) bounds to this bounding box.
+    #[must_use]
+    pub const fn with_m(mut self, mmin: f64, mmax: f64) -> Self {
+        self.mmin = Some(mmin);
+        self.mmax = Some(mmax);
+        self
+    }
+
     /// Minimum X (longitude) coordinate.
     #[must_use]
     pub const fn xmin(&self) -> f64 {
