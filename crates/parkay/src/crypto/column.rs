@@ -7,6 +7,23 @@ use super::cipher::{
 };
 use crate::errors::CryptoError;
 
+/// AES-GCM per-module framing overhead in bytes (`4`-byte length prefix + `12`-byte nonce
+/// + `16`-byte authentication tag).
+pub const GCM_FRAME_OVERHEAD: usize = SIZE_PREFIX_LEN + NONCE_SIZE + TAG_SIZE;
+
+/// Identifies whether an encrypted page module is a dictionary page or a data page with
+/// its 0-based data-page ordinal inside the column chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageAad {
+    /// Dictionary page (no page ordinal in AAD).
+    Dictionary,
+    /// Data page at zero-based `ordinal` (`0..=i16::MAX`).
+    Data {
+        /// Zero-based data-page ordinal within the column chunk.
+        ordinal: i16,
+    },
+}
+
 /// Decryption context for one encrypted column chunk in a Parquet file.
 ///
 /// Obtained from [`Metadata::column_decryptor`](crate::metadata::Metadata::column_decryptor)
@@ -65,101 +82,108 @@ impl ColumnDecryptor {
     /// Returns [`CryptoError`] if the frame is truncated or authentication fails.
     pub fn decrypt_page_header(
         &self,
-        is_dictionary: bool,
-        page_ordinal: i16,
+        page: PageAad,
         input: &[u8],
         aad_buf: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<usize, CryptoError> {
-        if is_dictionary {
-            self.file_aad.write_column_module_aad(
-                ModuleType::DictionaryPageHeader,
-                self.row_group_ordinal,
-                self.column_ordinal,
-                aad_buf,
-            );
-        } else {
-            self.file_aad.write_data_page_aad(
-                ModuleType::DataPageHeader,
-                self.row_group_ordinal,
-                self.column_ordinal,
-                page_ordinal,
-                aad_buf,
-            );
+        match page {
+            PageAad::Dictionary => {
+                self.file_aad.write_column_module_aad(
+                    ModuleType::DictionaryPageHeader,
+                    self.row_group_ordinal,
+                    self.column_ordinal,
+                    aad_buf,
+                );
+            }
+            PageAad::Data { ordinal } => {
+                self.file_aad.write_data_page_aad(
+                    ModuleType::DataPageHeader,
+                    self.row_group_ordinal,
+                    self.column_ordinal,
+                    ordinal,
+                    aad_buf,
+                );
+            }
         }
         decrypt_gcm_framed(&self.key, aad_buf, input, out)
     }
 
     /// Decrypts a length-prefixed page payload (GCM under `AesGcmV1`, CTR under
-    /// `AesGcmCtrV1`) into `out`.
+    /// `AesGcmCtrV1`) into `out`, verifying that the frame spans all of `input`.
     ///
     /// # Errors
     ///
-    /// Returns [`CryptoError`] if the frame is truncated or authentication fails.
+    /// Returns [`CryptoError`] if the frame is truncated, does not match `input.len()`,
+    /// or authentication fails.
     pub fn decrypt_page_body(
         &self,
-        is_dictionary: bool,
-        page_ordinal: i16,
+        page: PageAad,
         input: &[u8],
         aad_buf: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<(), CryptoError> {
-        match self.cipher_mode {
+        let consumed = match self.cipher_mode {
             CipherMode::AesGcmV1 => {
-                if is_dictionary {
-                    self.file_aad.write_column_module_aad(
-                        ModuleType::DictionaryPage,
-                        self.row_group_ordinal,
-                        self.column_ordinal,
-                        aad_buf,
-                    );
-                } else {
-                    self.file_aad.write_data_page_aad(
-                        ModuleType::DataPage,
-                        self.row_group_ordinal,
-                        self.column_ordinal,
-                        page_ordinal,
-                        aad_buf,
-                    );
+                match page {
+                    PageAad::Dictionary => {
+                        self.file_aad.write_column_module_aad(
+                            ModuleType::DictionaryPage,
+                            self.row_group_ordinal,
+                            self.column_ordinal,
+                            aad_buf,
+                        );
+                    }
+                    PageAad::Data { ordinal } => {
+                        self.file_aad.write_data_page_aad(
+                            ModuleType::DataPage,
+                            self.row_group_ordinal,
+                            self.column_ordinal,
+                            ordinal,
+                            aad_buf,
+                        );
+                    }
                 }
-                let _consumed = decrypt_gcm_framed(&self.key, aad_buf, input, out)?;
-                Ok(())
+                decrypt_gcm_framed(&self.key, aad_buf, input, out)?
             }
-            CipherMode::AesGcmCtrV1 => {
-                let _consumed = decrypt_ctr_framed(&self.key, input, out)?;
-                Ok(())
-            }
+            CipherMode::AesGcmCtrV1 => decrypt_ctr_framed(&self.key, input, out)?,
+        };
+        if consumed != input.len() {
+            return Err(CryptoError::FrameLengthMismatch);
         }
+        Ok(())
     }
 
-    /// Decrypts a length-prefixed AES-GCM `ColumnIndex` payload into `out`.
+    /// Decrypts a length-prefixed AES-GCM `ColumnIndex` payload into `out`, verifying
+    /// that the frame spans all of `input`.
     ///
     /// # Errors
     ///
-    /// Returns [`CryptoError`] if the frame is truncated or authentication fails.
+    /// Returns [`CryptoError`] if the frame is truncated, does not match `input.len()`,
+    /// or authentication fails.
     pub fn decrypt_column_index(
         &self,
         input: &[u8],
         aad_buf: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<(), CryptoError> {
-        self.decrypt_column_module(ModuleType::ColumnIndex, input, aad_buf, out)?;
-        Ok(())
+        self.decrypt_exact_column_module(ModuleType::ColumnIndex, input, aad_buf, out)
     }
 
-    /// Decrypts a length-prefixed AES-GCM `OffsetIndex` payload into `out`.
+    /// Decrypts a length-prefixed AES-GCM `OffsetIndex` payload into `out`, verifying
+    /// that the frame spans all of `input`.
     ///
     /// # Errors
     ///
-    /// Returns [`CryptoError`] if the frame is truncated or authentication fails.
+    /// Returns [`CryptoError`] if the frame is truncated, does not match `input.len()`,
+    /// or authentication fails.
     pub fn decrypt_offset_index(
         &self,
         input: &[u8],
         aad_buf: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<(), CryptoError> {
-        self.decrypt_column_module(ModuleType::OffsetIndex, input, aad_buf, out)?;
-        Ok(())
+        self.decrypt_exact_column_module(ModuleType::OffsetIndex, input, aad_buf, out)
     }
 
     /// Decrypts a length-prefixed AES-GCM `BloomFilterHeader` at the start of `input` into
@@ -177,18 +201,33 @@ impl ColumnDecryptor {
         self.decrypt_column_module(ModuleType::BloomFilterHeader, input, aad_buf, out)
     }
 
-    /// Decrypts a length-prefixed AES-GCM Bloom filter bitset payload into `out`.
+    /// Decrypts a length-prefixed AES-GCM Bloom filter bitset payload into `out`,
+    /// verifying that the frame spans all of `input`.
     ///
     /// # Errors
     ///
-    /// Returns [`CryptoError`] if the frame is truncated or authentication fails.
+    /// Returns [`CryptoError`] if the frame is truncated, does not match `input.len()`,
+    /// or authentication fails.
     pub fn decrypt_bloom_filter_bitset(
         &self,
         input: &[u8],
         aad_buf: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<(), CryptoError> {
-        self.decrypt_column_module(ModuleType::BloomFilterBitset, input, aad_buf, out)?;
+        self.decrypt_exact_column_module(ModuleType::BloomFilterBitset, input, aad_buf, out)
+    }
+
+    fn decrypt_exact_column_module(
+        &self,
+        module_type: ModuleType,
+        input: &[u8],
+        aad_buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        let consumed = self.decrypt_column_module(module_type, input, aad_buf, out)?;
+        if consumed != input.len() {
+            return Err(CryptoError::FrameLengthMismatch);
+        }
         Ok(())
     }
 

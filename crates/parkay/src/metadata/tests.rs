@@ -1175,7 +1175,7 @@ fn locations_are_extracted_for_every_chunk() {
 }
 
 /// Opens a file with one chunk that has the given `Statistics` fields, and extracts them.
-fn statistics_of(statistics_fields: Vec<(i16, Value)>) -> (Metadata, Statistics) {
+fn statistics_of(statistics_fields: Vec<(i16, Value)>) -> (Metadata, ChunkFacts, Statistics) {
     let mut fields = column_metadata(4, 100);
     fields.push((12, Value::Struct(statistics_fields)));
     let metadata = one_chunk(fields);
@@ -1184,20 +1184,20 @@ fn statistics_of(statistics_fields: Vec<(i16, Value)>) -> (Metadata, Statistics)
         .extract(&everything(&metadata), &mut facts)
         .unwrap();
     let statistics = *facts.statistics(slot(0, 0)).unwrap();
-    (metadata, statistics)
+    (metadata, facts, statistics)
 }
 
 #[test]
 fn statistics_are_extracted_with_their_bounds_in_the_footer() {
-    let (metadata, statistics) = statistics_of(statistics_fields());
+    let (metadata, facts, statistics) = statistics_of(statistics_fields());
     let counts = (
         statistics.null_count(),
         statistics.distinct_count(),
         statistics.nan_count(),
     );
     assert_eq!(counts, (Some(4), Some(3), Some(0)));
-    assert_eq!(statistics.min(&metadata), Some(&[2, 0, 0, 0][..]));
-    assert_eq!(statistics.max(&metadata), Some(&[7, 0, 0, 0][..]));
+    assert_eq!(statistics.min(&metadata, &facts), Some(&[2, 0, 0, 0][..]));
+    assert_eq!(statistics.max(&metadata, &facts), Some(&[7, 0, 0, 0][..]));
     assert_eq!(statistics.min_is_exact(), Some(false));
     assert_eq!(statistics.max_is_exact(), Some(true));
     assert!(!statistics.bounds_are_deprecated());
@@ -1209,10 +1209,10 @@ fn the_older_bounds_are_used_only_when_there_are_no_newer_ones() {
         .into_iter()
         .filter(|(id, _)| matches!(id, 1 | 2))
         .collect();
-    let (metadata, statistics) = statistics_of(old_only);
+    let (metadata, facts, statistics) = statistics_of(old_only);
     assert!(statistics.bounds_are_deprecated());
-    assert_eq!(statistics.min(&metadata), Some(&[1, 1][..]));
-    assert_eq!(statistics.max(&metadata), Some(&[9, 9][..]));
+    assert_eq!(statistics.min(&metadata, &facts), Some(&[1, 1][..]));
+    assert_eq!(statistics.max(&metadata, &facts), Some(&[9, 9][..]));
     assert_eq!(statistics.null_count(), None);
     assert_eq!(statistics.min_is_exact(), None);
 
@@ -1220,10 +1220,13 @@ fn the_older_bounds_are_used_only_when_there_are_no_newer_ones() {
         .into_iter()
         .filter(|(id, _)| matches!(id, 1 | 2 | 5))
         .collect();
-    let (newer_metadata, newer) = statistics_of(one_newer);
+    let (newer_metadata, newer_facts, newer) = statistics_of(one_newer);
     assert!(!newer.bounds_are_deprecated());
-    assert_eq!(newer.min(&newer_metadata), None);
-    assert_eq!(newer.max(&newer_metadata), Some(&[7, 0, 0, 0][..]));
+    assert_eq!(newer.min(&newer_metadata, &newer_facts), None);
+    assert_eq!(
+        newer.max(&newer_metadata, &newer_facts),
+        Some(&[7, 0, 0, 0][..])
+    );
 }
 
 #[test]
@@ -1235,8 +1238,8 @@ fn a_chunk_without_statistics_has_empty_statistics() {
         .unwrap();
     let statistics = facts.statistics(slot(0, 0)).unwrap();
     assert_eq!(statistics.null_count(), None);
-    assert_eq!(statistics.min(&metadata), None);
-    assert_eq!(statistics.max(&metadata), None);
+    assert_eq!(statistics.min(&metadata, &facts), None);
+    assert_eq!(statistics.max(&metadata, &facts), None);
 }
 
 #[test]
@@ -2158,7 +2161,14 @@ fn assert_chunks_match(name: &str, metadata: &Metadata, schema: &Schema, arrow: 
             let physical_type = schema.column(column).unwrap().physical_type().unwrap();
             let statistics = facts.statistics(slot(row_group, column)).unwrap();
             if let Some(theirs) = theirs.statistics() {
-                assert_statistics_match(&context, metadata, physical_type, statistics, theirs);
+                assert_statistics_match(
+                    &context,
+                    metadata,
+                    &facts,
+                    physical_type,
+                    statistics,
+                    theirs,
+                );
             }
             let page_indexes = facts.page_index_locations(slot(row_group, column)).unwrap();
             assert_eq!(
@@ -2358,6 +2368,7 @@ fn assert_location_matches(context: &str, ours: &Location, theirs: &ColumnChunkM
 fn assert_statistics_match(
     context: &str,
     metadata: &Metadata,
+    facts: &ChunkFacts,
     physical_type: PhysicalType,
     ours: &Statistics,
     theirs: &ArrowStatistics,
@@ -2368,11 +2379,19 @@ fn assert_statistics_match(
         "{context}: null and distinct counts"
     );
     assert!(
-        same_bound(physical_type, ours.min(metadata), theirs.min_bytes_opt()),
+        same_bound(
+            physical_type,
+            ours.min(metadata, facts),
+            theirs.min_bytes_opt()
+        ),
         "{context}: minimum"
     );
     assert!(
-        same_bound(physical_type, ours.max(metadata), theirs.max_bytes_opt()),
+        same_bound(
+            physical_type,
+            ours.max(metadata, facts),
+            theirs.max_bytes_opt()
+        ),
         "{context}: maximum"
     );
     let has_bound = theirs.min_bytes_opt().is_some() || theirs.max_bytes_opt().is_some();
@@ -3074,8 +3093,8 @@ proptest! {
                 prop_assert_eq!(location.dictionary_page_offset().is_some(), expected.dictionary_gap.is_some());
                 let statistics = facts.statistics(slot(row_group, column)).unwrap();
                 prop_assert_eq!(statistics.null_count(), expected.null_count.map(u64::from));
-                prop_assert_eq!(statistics.min(&metadata), expected.min.as_deref());
-                prop_assert_eq!(statistics.max(&metadata), expected.max.as_deref());
+                prop_assert_eq!(statistics.min(&metadata, &facts), expected.min.as_deref());
+                prop_assert_eq!(statistics.max(&metadata, &facts), expected.max.as_deref());
             }
         }
         // One column alone gives the same facts as that column among all of them.

@@ -789,16 +789,12 @@ impl ActivePage {
                 sizes.repetition_levels_size == 0 && sizes.definition_levels_size == 0
             }
         };
-        #[cfg(feature = "encryption")]
-        let is_encrypted = pending.body.encrypted;
-        #[cfg(not(feature = "encryption"))]
-        let is_encrypted = false;
         let is_stored_values = has_no_v2_level_bytes
             && !pending.levels.has_levels()
             && matches!(pending.encoding, PageEncoding::Plain)
             && pending.codec.is_none()
             && pending.body.crc.is_none()
-            && !is_encrypted;
+            && !pending.body.is_encrypted();
         let state = if is_stored_values {
             let layout = PageLayout::values_only(pending.body.size);
             PageState::Ready(ReadyPage::plain(
@@ -832,6 +828,11 @@ impl ActivePage {
     /// Whether this is a version 2 data page.
     pub(super) const fn is_v2(&self) -> bool {
         self.pending.is_v2()
+    }
+
+    /// Whether this page's body is encrypted.
+    pub(in crate::column) const fn is_encrypted(&self) -> bool {
+        self.pending.body.is_encrypted()
     }
 
     /// The resolved data-page values encoding.
@@ -1168,15 +1169,16 @@ impl ActivePage {
     ) -> Result<Result<RepeatedSkip, Stopped>, ReadError> {
         debug_assert!(plan.repeated());
         debug_assert!(self.entry_count_left > 0);
-        let skip = if let (
-            PageState::Pending | PageState::V2RepetitionOnly(_),
-            PageFormat::V2(sizes),
-            Some(rep_encoding),
-        ) = (
-            self.state,
-            self.pending.format,
-            self.pending.levels.repetition(),
-        ) {
+        let skip = if !self.is_encrypted()
+            && let (
+                PageState::Pending | PageState::V2RepetitionOnly(_),
+                PageFormat::V2(sizes),
+                Some(rep_encoding),
+            ) = (
+                self.state,
+                self.pending.format,
+                self.pending.levels.repetition(),
+            ) {
             let existing = match self.state {
                 PageState::V2RepetitionOnly(rep_levels) => Some(rep_levels),
                 PageState::Pending | PageState::Ready(_) => None,
@@ -1411,9 +1413,7 @@ mod tests {
                 size,
                 crc: None,
                 #[cfg(feature = "encryption")]
-                page_ordinal: 0,
-                #[cfg(feature = "encryption")]
-                encrypted: false,
+                encryption: None,
             },
             uncompressed_size: size,
             codec: None,
@@ -1530,9 +1530,7 @@ mod tests {
                 size: 18,
                 crc: None,
                 #[cfg(feature = "encryption")]
-                page_ordinal: 0,
-                #[cfg(feature = "encryption")]
-                encrypted: false,
+                encryption: None,
             },
             uncompressed_size: 18,
             codec: None,

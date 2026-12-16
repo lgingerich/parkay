@@ -236,6 +236,7 @@ impl ColumnPruner {
         &self,
         stats: &Statistics,
         metadata: &Metadata,
+        facts: &crate::metadata::ChunkFacts,
         row_group_row_count: u64,
         predicate: &Predicate<'_>,
     ) -> PruneResult {
@@ -249,8 +250,8 @@ impl ColumnPruner {
             is_all_null: false,
             null_count: stats.null_count(),
             nan_count: stats.nan_count(),
-            min_bytes: stats.min(metadata),
-            max_bytes: stats.max(metadata),
+            min_bytes: stats.min(metadata, facts),
+            max_bytes: stats.max(metadata, facts),
             min_is_exact: stats.min_is_exact(),
             max_is_exact: stats.max_is_exact(),
             order,

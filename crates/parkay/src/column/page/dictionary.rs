@@ -4,16 +4,16 @@ use std::sync::Arc;
 
 use super::ReaderBuffers;
 use super::prepare::StoredBody;
+#[cfg(feature = "encryption")]
+use super::prepare::decrypt_and_verify_body;
 use super::values::PlainCursor;
 use crate::column::chunk::{ChunkPlan, ValuesLayout};
 use crate::column::layout::dictionary::{DictionaryBuffer, dictionary_size_max};
 use crate::column::layout::{PageEntries, SlotValidity, Step, ValuesDecode, ValuesTarget};
 use crate::column::output::{ChunkBytes, Stopped};
 #[cfg(feature = "encryption")]
-use crate::crypto::{CipherMode, ColumnDecryptor};
+use crate::crypto::{ColumnDecryptor, PageAad};
 use crate::errors::{PageReadError, ReadError};
-#[cfg(feature = "encryption")]
-use crate::page::verify_checksum;
 use crate::page::{Codec, Codecs, decompress_section, ensure_scratch_arc};
 
 /// Where a prepared dictionary page's body lives.
@@ -50,11 +50,7 @@ impl PendingDictionary {
         codec: Option<Codec>,
         entry_count: u32,
     ) -> Self {
-        #[cfg(feature = "encryption")]
-        let is_encrypted = body.encrypted;
-        #[cfg(not(feature = "encryption"))]
-        let is_encrypted = false;
-        let state = if codec.is_none() && body.crc.is_none() && !is_encrypted {
+        let state = if codec.is_none() && body.crc.is_none() && !body.is_encrypted() {
             DictionaryBodyState::Stored
         } else {
             DictionaryBodyState::Pending
@@ -95,23 +91,21 @@ impl PendingDictionary {
         match self.state {
             DictionaryBodyState::Pending => {
                 #[cfg(feature = "encryption")]
-                if let Some(dec) = decryptor {
+                if let Some(dec) = decryptor
+                    && self.body.is_encrypted()
+                {
                     let Some(raw) = self.body.fetch(bytes) else {
                         return Ok(Err(self.body.missing_bytes()));
                     };
-                    dec.decrypt_page_body(true, 0, raw, aad_buf, decrypt_buf)
-                        .map_err(|err| {
-                            ReadError::page(
-                                self.body.page_offset,
-                                crate::errors::PageError::Crypto(err),
-                            )
-                        })?;
-                    if dec.cipher_mode() == CipherMode::AesGcmCtrV1
-                        && let Some(expected) = self.body.crc
-                    {
-                        verify_checksum(decrypt_buf, expected)
-                            .map_err(|source| ReadError::page(self.body.page_offset, source))?;
-                    }
+                    decrypt_and_verify_body(
+                        dec,
+                        PageAad::Dictionary,
+                        raw,
+                        self.body.crc,
+                        aad_buf,
+                        decrypt_buf,
+                    )
+                    .map_err(|source| ReadError::page(self.body.page_offset, source))?;
                     let target = ensure_scratch_arc(scratch, self.uncompressed_size as usize);
                     if let Some(codec) = self.codec {
                         decompress_section(codecs, codec, decrypt_buf, target)
@@ -168,12 +162,8 @@ impl PendingDictionary {
         // Fixed-width compressed dictionary taken whole: decompress straight into `target`
         // without touching `scratch`. Encrypted dictionaries go through `resolve_values`
         // so they are decrypted first.
-        #[cfg(feature = "encryption")]
-        let is_encrypted = self.body.encrypted;
-        #[cfg(not(feature = "encryption"))]
-        let is_encrypted = false;
         if matches!(self.state, DictionaryBodyState::Pending)
-            && !is_encrypted
+            && !self.body.is_encrypted()
             && slot_count == self.entry_count
             && matches!(plan.values_decode, ValuesDecode::Fixed(_))
             && let Some(codec) = self.codec

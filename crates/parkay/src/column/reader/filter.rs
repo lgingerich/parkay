@@ -219,6 +219,7 @@ impl ColumnReader {
                 match active.advance_to_page_or_skip(
                     ctx.bytes,
                     plan,
+                    &mut ctx.storage.page,
                     indexed.as_mut(),
                     selection_left,
                     |n| !selection.any_selected_in(consumed, n),

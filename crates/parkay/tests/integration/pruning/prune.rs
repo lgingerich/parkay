@@ -460,7 +460,7 @@ fn verify_file_column(
             );
 
             if let Some(st) = stats {
-                let res = pruner.prune_row_group(st, &metadata, rg_rows, pred);
+                let res = pruner.prune_row_group(st, &metadata, &facts, rg_rows, pred);
                 check_soundness(&format!("{ctx} [rg-stats]"), res, matching, rows.len());
                 match res {
                     PruneResult::Exclude => counts.rg_exclude += 1,
@@ -750,6 +750,7 @@ fn int96_timestamp_order_differential_oracle_and_type_defined_untrusted() {
         pruner_untrusted.prune_row_group(
             stats,
             &metadata,
+            &facts,
             rg_rows,
             &Predicate::Eq(Value::Int96(before_all))
         ),
@@ -1128,20 +1129,32 @@ fn repeated_column_never_compares_null_count_against_row_count() {
     );
     // Soundness: MUST NOT return AllMatch for IsNull or Exclude for IsNotNull / Eq(10)!
     assert_eq!(
-        pruner.prune_row_group(stats, &metadata, rg_rows, &Predicate::IsNull),
+        pruner.prune_row_group(stats, &metadata, &facts, rg_rows, &Predicate::IsNull),
         PruneResult::MayMatch
     );
     assert_eq!(
-        pruner.prune_row_group(stats, &metadata, rg_rows, &Predicate::IsNotNull),
+        pruner.prune_row_group(stats, &metadata, &facts, rg_rows, &Predicate::IsNotNull),
         PruneResult::MayMatch
     );
     assert_eq!(
-        pruner.prune_row_group(stats, &metadata, rg_rows, &Predicate::Eq(Value::Int32(10))),
+        pruner.prune_row_group(
+            stats,
+            &metadata,
+            &facts,
+            rg_rows,
+            &Predicate::Eq(Value::Int32(10))
+        ),
         PruneResult::MayMatch
     );
     // Out-of-range value pruning still works soundly on repeated columns.
     assert_eq!(
-        pruner.prune_row_group(stats, &metadata, rg_rows, &Predicate::Eq(Value::Int32(99))),
+        pruner.prune_row_group(
+            stats,
+            &metadata,
+            &facts,
+            rg_rows,
+            &Predicate::Eq(Value::Int32(99))
+        ),
         PruneResult::Exclude
     );
 }
@@ -1409,6 +1422,7 @@ fn fixed_len_byte_array_wrong_width_literals_return_may_match() {
                 pruner.prune_row_group(
                     stats,
                     &metadata,
+                    &facts,
                     2,
                     &Predicate::Eq(Value::FixedLenByteArray(bad_literal)),
                 ),
@@ -1420,6 +1434,7 @@ fn fixed_len_byte_array_wrong_width_literals_return_may_match() {
                 pruner.prune_row_group(
                     stats,
                     &metadata,
+                    &facts,
                     2,
                     &Predicate::NotEq(Value::FixedLenByteArray(bad_literal)),
                 ),

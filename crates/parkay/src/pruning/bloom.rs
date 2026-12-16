@@ -7,7 +7,7 @@
 use xxhash_rust::xxh64::xxh64;
 
 #[cfg(feature = "encryption")]
-use crate::crypto::ColumnDecryptor;
+use crate::crypto::{ColumnDecryptor, GCM_FRAME_OVERHEAD, SIZE_PREFIX_LEN};
 use crate::errors::{IndexError, IndexStructure};
 use crate::limits::Limits;
 use crate::thrift::{CompactReader, FieldCursor, FieldType, Seen, decode_struct};
@@ -136,6 +136,14 @@ impl BloomFilterHeader {
         limits: &Limits,
         decryptor: &ColumnDecryptor,
     ) -> Result<(Self, usize), IndexError> {
+        let limit = limits.bloom_filter_size_max();
+        if let Some(prefix) = bytes.get(..SIZE_PREFIX_LEN) {
+            let frame_len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+            let total = u64::from(SIZE_PREFIX_LEN as u32) + u64::from(frame_len);
+            if total > u64::from(limit) + GCM_FRAME_OVERHEAD as u64 {
+                return Err(IndexError::TooLarge { size: total, limit });
+            }
+        }
         let mut aad_buf = Vec::new();
         let mut plaintext = Vec::new();
         let consumed =
@@ -161,6 +169,14 @@ impl BloomFilterHeader {
     #[must_use]
     pub const fn total_size(&self) -> u64 {
         self.header_size as u64 + self.bitset_size as u64
+    }
+
+    /// Total on-disk byte length of an encrypted Bloom filter (the encrypted header frame
+    /// of `encrypted_header_size` bytes followed by the encrypted AES-GCM bitset frame).
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub const fn encrypted_total_size(&self, encrypted_header_size: usize) -> u64 {
+        encrypted_header_size as u64 + self.bitset_size as u64 + GCM_FRAME_OVERHEAD as u64
     }
 
     /// Constructs a zero-copy [`BloomFilter`] from the SBBF `bitset` bytes immediately
@@ -201,8 +217,15 @@ impl BloomFilterHeader {
         decryptor: &ColumnDecryptor,
         out: &'a mut Vec<u8>,
     ) -> Result<BloomFilter<'a>, IndexError> {
+        let expected_encrypted = self.bitset_size as usize + GCM_FRAME_OVERHEAD;
+        if bitset.len() < expected_encrypted {
+            return Err(IndexError::Truncated {
+                expected: u32::try_from(expected_encrypted).unwrap_or(u32::MAX),
+                found: u32::try_from(bitset.len()).unwrap_or(u32::MAX),
+            });
+        }
         let mut aad_buf = Vec::new();
-        decryptor.decrypt_bloom_filter_bitset(bitset, &mut aad_buf, out)?;
+        decryptor.decrypt_bloom_filter_bitset(&bitset[..expected_encrypted], &mut aad_buf, out)?;
         self.into_filter(out.as_slice())
     }
 }

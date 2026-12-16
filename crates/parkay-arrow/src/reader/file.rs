@@ -49,19 +49,13 @@ impl ParquetFile {
         limits: Limits,
         options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
-        let file_size = reader.len();
-        let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
-        let tail = reader.get_bytes(tail_start..file_size)?;
-        match step_open_tail(&tail, file_size, &limits, options)? {
-            TailStep::Opened(file) => Ok(file),
-            TailStep::RetryFrom(start) => {
-                let full_tail = reader.get_bytes(start..file_size)?;
-                match step_open_tail(&full_tail, file_size, &limits, options)? {
-                    TailStep::Opened(file) => Ok(file),
-                    TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
-                }
-            }
-        }
+        Self::open_sync_inner(
+            reader,
+            limits,
+            options,
+            #[cfg(feature = "encryption")]
+            None,
+        )
     }
 
     /// Opens a Parquet file at `path` with explicit `limits` and `options`.
@@ -92,20 +86,7 @@ impl ParquetFile {
         options: ArrowSchemaOptions,
         decryption: &FileDecryptionProperties,
     ) -> Result<Self, ArrowError> {
-        let file_size = reader.len();
-        let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
-        let tail = reader.get_bytes(tail_start..file_size)?;
-        match step_open_tail_encrypted(&tail, file_size, &limits, options, decryption)? {
-            TailStep::Opened(file) => Ok(file),
-            TailStep::RetryFrom(start) => {
-                let full_tail = reader.get_bytes(start..file_size)?;
-                match step_open_tail_encrypted(&full_tail, file_size, &limits, options, decryption)?
-                {
-                    TailStep::Opened(file) => Ok(file),
-                    TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
-                }
-            }
-        }
+        Self::open_sync_inner(reader, limits, options, Some(decryption))
     }
 
     /// Opens an encrypted Parquet file at `path` with explicit `limits`, `options`, and
@@ -139,20 +120,7 @@ impl ParquetFile {
         options: ArrowSchemaOptions,
         decryption: &FileDecryptionProperties,
     ) -> Result<Self, ArrowError> {
-        let file_size = reader.len();
-        let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
-        let tail = reader.get_bytes(tail_start..file_size).await?;
-        match step_open_tail_encrypted(&tail, file_size, &limits, options, decryption)? {
-            TailStep::Opened(file) => Ok(file),
-            TailStep::RetryFrom(start) => {
-                let full_tail = reader.get_bytes(start..file_size).await?;
-                match step_open_tail_encrypted(&full_tail, file_size, &limits, options, decryption)?
-                {
-                    TailStep::Opened(file) => Ok(file),
-                    TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
-                }
-            }
-        }
+        Self::open_async_inner(reader, limits, options, Some(decryption)).await
     }
 
     /// Opens a Parquet file from an asynchronous [`AsyncFileReader`] using a speculative
@@ -167,14 +135,80 @@ impl ParquetFile {
         limits: Limits,
         options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
+        Self::open_async_inner(
+            reader,
+            limits,
+            options,
+            #[cfg(feature = "encryption")]
+            None,
+        )
+        .await
+    }
+
+    fn open_sync_inner(
+        reader: &impl ChunkReader,
+        limits: Limits,
+        options: ArrowSchemaOptions,
+        #[cfg(feature = "encryption")] decryption: Option<&FileDecryptionProperties>,
+    ) -> Result<Self, ArrowError> {
+        let file_size = reader.len();
+        let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
+        let tail = reader.get_bytes(tail_start..file_size)?;
+        match step_open_tail(
+            &tail,
+            file_size,
+            &limits,
+            options,
+            #[cfg(feature = "encryption")]
+            decryption,
+        )? {
+            TailStep::Opened(file) => Ok(file),
+            TailStep::RetryFrom(start) => {
+                let full_tail = reader.get_bytes(start..file_size)?;
+                match step_open_tail(
+                    &full_tail,
+                    file_size,
+                    &limits,
+                    options,
+                    #[cfg(feature = "encryption")]
+                    decryption,
+                )? {
+                    TailStep::Opened(file) => Ok(file),
+                    TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "async")]
+    async fn open_async_inner(
+        reader: &mut impl AsyncFileReader,
+        limits: Limits,
+        options: ArrowSchemaOptions,
+        #[cfg(feature = "encryption")] decryption: Option<&FileDecryptionProperties>,
+    ) -> Result<Self, ArrowError> {
         let file_size = reader.len();
         let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
         let tail = reader.get_bytes(tail_start..file_size).await?;
-        match step_open_tail(&tail, file_size, &limits, options)? {
+        match step_open_tail(
+            &tail,
+            file_size,
+            &limits,
+            options,
+            #[cfg(feature = "encryption")]
+            decryption,
+        )? {
             TailStep::Opened(file) => Ok(file),
             TailStep::RetryFrom(start) => {
                 let full_tail = reader.get_bytes(start..file_size).await?;
-                match step_open_tail(&full_tail, file_size, &limits, options)? {
+                match step_open_tail(
+                    &full_tail,
+                    file_size,
+                    &limits,
+                    options,
+                    #[cfg(feature = "encryption")]
+                    decryption,
+                )? {
                     TailStep::Opened(file) => Ok(file),
                     TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
                 }
@@ -296,30 +330,17 @@ fn step_open_tail(
     file_size: u64,
     limits: &Limits,
     options: ArrowSchemaOptions,
+    #[cfg(feature = "encryption")] decryption: Option<&FileDecryptionProperties>,
 ) -> Result<TailStep, ArrowError> {
-    finish_open_tail(open(tail, file_size, limits, None)?, limits, options)
-}
+    #[cfg(feature = "encryption")]
+    let opened = if let Some(decryption) = decryption {
+        open_encrypted(tail, file_size, limits, None, decryption)?
+    } else {
+        open(tail, file_size, limits, None)?
+    };
+    #[cfg(not(feature = "encryption"))]
+    let opened = open(tail, file_size, limits, None)?;
 
-#[cfg(feature = "encryption")]
-fn step_open_tail_encrypted(
-    tail: &[u8],
-    file_size: u64,
-    limits: &Limits,
-    options: ArrowSchemaOptions,
-    decryption: &FileDecryptionProperties,
-) -> Result<TailStep, ArrowError> {
-    finish_open_tail(
-        open_encrypted(tail, file_size, limits, None, decryption)?,
-        limits,
-        options,
-    )
-}
-
-fn finish_open_tail(
-    opened: Opened,
-    limits: &Limits,
-    options: ArrowSchemaOptions,
-) -> Result<TailStep, ArrowError> {
     match opened {
         Opened::File {
             metadata,

@@ -121,8 +121,8 @@ fn assert_opens_and_extracts(name: &str, props: &FileDecryptionProperties) {
             assert!(loc.compressed_size() > 0, "{name} rg={rg} col={col}");
             assert!(loc.value_count() > 0, "{name} rg={rg} col={col}");
             let stats = facts.statistics(slot).unwrap();
-            if stats.min_in(&metadata, &facts).is_some() {
-                assert!(stats.max_in(&metadata, &facts).is_some());
+            if stats.min(&metadata, &facts).is_some() {
+                assert!(stats.max(&metadata, &facts).is_some());
             }
         }
     }

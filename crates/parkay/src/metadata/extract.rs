@@ -139,72 +139,44 @@ pub struct ChunkSlot {
 }
 
 // The rest of `Statistics` is in `types.rs`, below the decoders. These two read the
-// footer through `Metadata`, so they stay above it.
+// footer or `ChunkFacts`'s decrypted-bounds slab, so they stay above it.
 impl Statistics {
-    /// The minimum, or a lower bound, where the chunk has one. `metadata` must be the
-    /// metadata these statistics were extracted from; with any other, the result is
-    /// `None` or unrelated bytes.
+    /// The minimum, or a lower bound, where the chunk has one. `metadata` and `facts`
+    /// must be the metadata and [`ChunkFacts`] these statistics were extracted from; with
+    /// any other, the result is `None` or unrelated bytes.
     #[must_use]
-    pub fn min<'a>(&self, metadata: &'a Metadata) -> Option<&'a [u8]> {
-        #[cfg(feature = "encryption")]
-        if self.has(Self::BOUNDS_IN_FACTS) {
-            return None;
-        }
-        if self.has(Self::HAS_MIN) {
-            metadata.footer_bytes(self.min.offset, self.min.size)
-        } else {
-            None
-        }
-    }
-
-    /// The maximum, or an upper bound, where the chunk has one. `metadata` must be the
-    /// metadata these statistics were extracted from; with any other, the result is
-    /// `None` or unrelated bytes.
-    #[must_use]
-    pub fn max<'a>(&self, metadata: &'a Metadata) -> Option<&'a [u8]> {
-        #[cfg(feature = "encryption")]
-        if self.has(Self::BOUNDS_IN_FACTS) {
-            return None;
-        }
-        if self.has(Self::HAS_MAX) {
-            metadata.footer_bytes(self.max.offset, self.max.size)
-        } else {
-            None
-        }
-    }
-
-    /// Like [`Self::min`], also resolving bounds decrypted from an encrypted
-    /// `ColumnMetaData` stored in `facts`.
-    #[cfg(feature = "encryption")]
-    #[must_use]
-    pub fn min_in<'a>(&self, metadata: &'a Metadata, facts: &'a ChunkFacts) -> Option<&'a [u8]> {
+    pub fn min<'a>(&self, metadata: &'a Metadata, facts: &'a ChunkFacts) -> Option<&'a [u8]> {
         if !self.has(Self::HAS_MIN) {
             return None;
         }
+        #[cfg(feature = "encryption")]
         if self.has(Self::BOUNDS_IN_FACTS) {
             let start = self.min.offset as usize;
             let end = start.checked_add(self.min.size as usize)?;
-            facts.decrypted_bounds.get(start..end)
-        } else {
-            metadata.footer_bytes(self.min.offset, self.min.size)
+            return facts.decrypted_bounds.get(start..end);
         }
+        #[cfg(not(feature = "encryption"))]
+        let _ = facts;
+        metadata.footer_bytes(self.min.offset, self.min.size)
     }
 
-    /// Like [`Self::max`], also resolving bounds decrypted from an encrypted
-    /// `ColumnMetaData` stored in `facts`.
-    #[cfg(feature = "encryption")]
+    /// The maximum, or an upper bound, where the chunk has one. `metadata` and `facts`
+    /// must be the metadata and [`ChunkFacts`] these statistics were extracted from; with
+    /// any other, the result is `None` or unrelated bytes.
     #[must_use]
-    pub fn max_in<'a>(&self, metadata: &'a Metadata, facts: &'a ChunkFacts) -> Option<&'a [u8]> {
+    pub fn max<'a>(&self, metadata: &'a Metadata, facts: &'a ChunkFacts) -> Option<&'a [u8]> {
         if !self.has(Self::HAS_MAX) {
             return None;
         }
+        #[cfg(feature = "encryption")]
         if self.has(Self::BOUNDS_IN_FACTS) {
             let start = self.max.offset as usize;
             let end = start.checked_add(self.max.size as usize)?;
-            facts.decrypted_bounds.get(start..end)
-        } else {
-            metadata.footer_bytes(self.max.offset, self.max.size)
+            return facts.decrypted_bounds.get(start..end);
         }
+        #[cfg(not(feature = "encryption"))]
+        let _ = facts;
+        metadata.footer_bytes(self.max.offset, self.max.size)
     }
 }
 
@@ -577,11 +549,11 @@ impl Metadata {
         targets: ChunkTargets<'_>,
     ) -> Result<(), ExtractError> {
         #[cfg(feature = "encryption")]
-        let row_group_ordinal = self
-            .row_group_ordinal(row_group)
-            .unwrap_or_else(|| i16::try_from(row_group).unwrap_or(i16::MAX));
-        #[cfg(feature = "encryption")]
-        let column_ordinal = i16::try_from(column).unwrap_or(i16::MAX);
+        let (row_group_ordinal, column_ordinal) = if self.is_encrypted() {
+            self.chunk_aad_ordinals(row_group, column)?
+        } else {
+            (0, 0)
+        };
         let chunk = Chunk {
             footer: &self.footer,
             position,
@@ -598,6 +570,23 @@ impl Metadata {
             column,
             source,
         })
+    }
+
+    #[cfg(feature = "encryption")]
+    fn chunk_aad_ordinals(&self, row_group: u32, column: u32) -> Result<(i16, i16), ExtractError> {
+        let ordinal_err = || ExtractError::ColumnChunk {
+            row_group,
+            column,
+            source: crate::errors::FooterError::Crypto(
+                crate::errors::CryptoError::OrdinalOutOfRange,
+            ),
+        };
+        let row_group_ordinal = match self.row_group_ordinal(row_group) {
+            Some(ordinal) => ordinal,
+            None => i16::try_from(row_group).map_err(|_err| ordinal_err())?,
+        };
+        let column_ordinal = i16::try_from(column).map_err(|_err| ordinal_err())?;
+        Ok((row_group_ordinal, column_ordinal))
     }
 
     /// Returns a [`ColumnDecryptor`] for `(row_group, column)` if the file and that column
@@ -633,10 +622,7 @@ impl Metadata {
         }
         let pos_index = row_group as usize * self.column_count as usize + column as usize;
         let position = self.chunk_positions[pos_index];
-        let row_group_ordinal = self
-            .row_group_ordinal(row_group)
-            .unwrap_or_else(|| i16::try_from(row_group).unwrap_or(i16::MAX));
-        let column_ordinal = i16::try_from(column).unwrap_or(i16::MAX);
+        let (row_group_ordinal, column_ordinal) = self.chunk_aad_ordinals(row_group, column)?;
         let chunk = Chunk {
             footer: &self.footer,
             position,

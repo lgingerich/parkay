@@ -449,7 +449,8 @@ fn geospatial_fixtures_match_arrow_rs_schema_and_statistics() {
                     let rg_rows = metadata.row_group_row_count(rg_idx).unwrap();
                     // Only null-only row groups can be excluded by `Eq`; non-null geospatial
                     // row groups must stay `MayMatch` because WKB has no standard sort order.
-                    let result = pruner.prune_row_group(stats, &metadata, rg_rows, &predicate);
+                    let result =
+                        pruner.prune_row_group(stats, &metadata, &facts, rg_rows, &predicate);
                     if stats.null_count() != Some(rg_rows) {
                         assert_eq!(
                             result,

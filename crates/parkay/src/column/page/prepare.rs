@@ -10,7 +10,7 @@ use crate::column::chunk::ChunkPlan;
 use crate::column::levels::{PageLevels, RepetitionLevels};
 use crate::column::output::{ChunkBytes, Stopped};
 #[cfg(feature = "encryption")]
-use crate::crypto::{CipherMode, ColumnDecryptor};
+use crate::crypto::{CipherMode, ColumnDecryptor, PageAad};
 use crate::encoding::rle::bit_width_for_max;
 #[cfg(feature = "encryption")]
 use crate::errors::PageError;
@@ -19,6 +19,27 @@ use crate::page::{
     Codec, LevelsEncoding, PageLayout, V1Levels, V1LevelsFormat, decompress_section,
     ensure_scratch_arc, frame_v1_body, frame_v2_body, verify_checksum,
 };
+
+/// Verifies any CTR-mode CRC-32 checksum over the serialized on-disk bytes `raw` (per
+/// `format/parquet.thrift`, `PageHeader.crc` covers compressed + encrypted bytes) and
+/// decrypts the page body into `decrypt_buf`.
+#[cfg(feature = "encryption")]
+pub(super) fn decrypt_and_verify_body(
+    dec: &ColumnDecryptor,
+    page: PageAad,
+    raw: &[u8],
+    crc: Option<u32>,
+    aad_buf: &mut Vec<u8>,
+    decrypt_buf: &mut Vec<u8>,
+) -> Result<(), PageError> {
+    if dec.cipher_mode() == CipherMode::AesGcmCtrV1
+        && let Some(expected) = crc
+    {
+        verify_checksum(raw, expected)?;
+    }
+    dec.decrypt_page_body(page, raw, aad_buf, decrypt_buf)
+        .map_err(PageError::Crypto)
+}
 
 /// Where a page's stored body is in the file, and the checksum it must match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,15 +53,31 @@ pub(in crate::column) struct StoredBody {
     /// The CRC-32 the stored body must match, when the header has one and verification is
     /// on.
     pub(in crate::column) crc: Option<u32>,
-    /// Data-page ordinal used for Parquet Modular Encryption AAD (`0` for dictionary pages).
+    /// Parquet Modular Encryption AAD identity for this page, when encrypted.
     #[cfg(feature = "encryption")]
-    pub(in crate::column) page_ordinal: i16,
-    /// Whether this page's body is encrypted.
-    #[cfg(feature = "encryption")]
-    pub(in crate::column) encrypted: bool,
+    pub(in crate::column) encryption: Option<PageAad>,
 }
 
 impl StoredBody {
+    /// Whether this page's body is encrypted.
+    #[cfg_attr(
+        not(feature = "encryption"),
+        expect(
+            clippy::unused_self,
+            reason = "inspects self.encryption when the encryption feature is enabled"
+        )
+    )]
+    pub(in crate::column) const fn is_encrypted(&self) -> bool {
+        #[cfg(feature = "encryption")]
+        {
+            self.encryption.is_some()
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            false
+        }
+    }
+
     /// The [`Stopped::MissingBytes`] range that holds the body.
     pub(super) const fn missing_bytes(self) -> Stopped {
         Stopped::MissingBytes {
@@ -158,12 +195,20 @@ impl PendingPage {
         existing_repetition: Option<RepetitionLevels>,
     ) -> Result<Option<ReadyPage>, ReadError> {
         #[cfg(feature = "encryption")]
-        if let Some(dec) = buffers.decryptor {
+        if let (Some(dec), Some(page_aad)) = (buffers.decryptor, self.body.encryption) {
             let Some(raw) = self.body.fetch(bytes) else {
                 return Ok(None);
             };
             let ready = self
-                .prepare_encrypted_body(raw, entry_count, plan, buffers, dec, existing_repetition)
+                .prepare_encrypted_body(
+                    raw,
+                    page_aad,
+                    entry_count,
+                    plan,
+                    buffers,
+                    dec,
+                    existing_repetition,
+                )
                 .map_err(|source| ReadError::page(self.body.page_offset, source))?;
             return Ok(Some(ready));
         }
@@ -192,12 +237,12 @@ impl PendingPage {
         direct: &mut [u8],
     ) -> Result<Prepared, ReadError> {
         #[cfg(feature = "encryption")]
-        if let Some(dec) = buffers.decryptor {
+        if let (Some(dec), Some(page_aad)) = (buffers.decryptor, self.body.encryption) {
             let Some(raw) = self.body.fetch(bytes) else {
                 return Ok(Prepared::Missing(self.body.missing_bytes()));
             };
             return self
-                .prepare_encrypted_body(raw, entry_count, plan, buffers, dec, None)
+                .prepare_encrypted_body(raw, page_aad, entry_count, plan, buffers, dec, None)
                 .map(Prepared::Ready)
                 .map_err(|source| ReadError::page(self.body.page_offset, source));
         }
@@ -241,34 +286,47 @@ impl PendingPage {
     }
 
     /// Decrypts an encrypted data page body into `buffers.decrypt_buf`, verifies any CTR
-    /// CRC-32 checksum, decompresses/copies the full plaintext page into `buffers.scratch`,
-    /// and returns a `ReadyPage` backed by [`BodyStorage::ScratchWhole`].
+    /// CRC-32 checksum on the serialized on-disk bytes, and delegates framing/decompression
+    /// to [`Self::finish_ready`] (always materializing into `buffers.scratch`).
     #[cfg(feature = "encryption")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper sharing finish_ready with prepare_ready_body"
+    )]
     fn prepare_encrypted_body(
         self,
         raw: &[u8],
+        page_aad: PageAad,
         entry_count: u32,
         plan: ChunkPlan,
         buffers: &mut ReaderBuffers<'_>,
         dec: &ColumnDecryptor,
         existing_repetition: Option<RepetitionLevels>,
     ) -> Result<ReadyPage, PageReadError> {
-        dec.decrypt_page_body(
-            false,
-            self.body.page_ordinal,
+        decrypt_and_verify_body(
+            dec,
+            page_aad,
             raw,
+            self.body.crc,
             buffers.aad_buf,
             buffers.decrypt_buf,
-        )
-        .map_err(PageError::Crypto)?;
-        if dec.cipher_mode() == CipherMode::AesGcmCtrV1
-            && let Some(expected) = self.body.crc
-        {
-            verify_checksum(buffers.decrypt_buf, expected)?;
-        }
+        )?;
         let decrypted = buffers.decrypt_buf.as_slice();
         let (compressed_start, framed) =
             self.frame_if_uncompressed_levels(decrypted, entry_count, plan, existing_repetition)?;
+        self.finish_ready_from_decrypted(compressed_start, framed, entry_count, plan, buffers)
+    }
+
+    #[cfg(feature = "encryption")]
+    fn finish_ready_from_decrypted(
+        self,
+        compressed_start: u32,
+        framed: Option<(PageLayout, PageLevels, RepetitionLevels)>,
+        entry_count: u32,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+    ) -> Result<ReadyPage, PageReadError> {
+        let decrypted = buffers.decrypt_buf.as_slice();
         let scratch = ensure_scratch_arc(buffers.scratch, self.uncompressed_size as usize);
         if let Some(codec) = self.codec {
             let start = compressed_start as usize;
@@ -291,32 +349,14 @@ impl PendingPage {
             }
             scratch.copy_from_slice(decrypted);
         }
-        let (layout, levels, repetition_levels) = if let Some(framed) = framed {
-            framed
-        } else {
-            self.frame(
-                &buffers.scratch[..self.uncompressed_size as usize],
-                entry_count,
-                plan,
-                None,
-            )?
-        };
-        let storage = BodyStorage::ScratchWhole;
-        let slices = storage.resolve(layout, &[], buffers.scratch);
-        let values = ValuesState::begin(
-            self.encoding,
-            slices.values,
-            levels.values(),
+        self.finalize_ready(
+            BodyStorage::ScratchWhole,
+            &[],
+            framed,
             entry_count,
-            buffers.values.delta_byte_array,
-        )?;
-        Ok(ReadyPage {
-            storage,
-            layout,
-            levels,
-            repetition_levels,
-            values,
-        })
+            plan,
+            buffers,
+        )
     }
 
     /// [`Self::prepare_ready`] after the body is fetched and verified.
@@ -387,6 +427,18 @@ impl PendingPage {
         } else {
             BodyStorage::Stored
         };
+        self.finalize_ready(storage, body, framed, entry_count, plan, buffers)
+    }
+
+    fn finalize_ready(
+        self,
+        storage: BodyStorage,
+        body: &[u8],
+        framed: Option<(PageLayout, PageLevels, RepetitionLevels)>,
+        entry_count: u32,
+        plan: ChunkPlan,
+        buffers: &mut ReaderBuffers<'_>,
+    ) -> Result<ReadyPage, PageReadError> {
         let (layout, levels, repetition_levels) = if let Some(framed) = framed {
             framed
         } else {
@@ -618,9 +670,7 @@ mod tests {
             size,
             crc,
             #[cfg(feature = "encryption")]
-            page_ordinal: 0,
-            #[cfg(feature = "encryption")]
-            encrypted: false,
+            encryption: None,
         }
     }
 

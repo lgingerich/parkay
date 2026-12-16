@@ -28,7 +28,7 @@ use self::header::PageHeader;
 #[cfg(not(feature = "internals"))]
 use self::wire::page_header_decode;
 #[cfg(feature = "encryption")]
-use crate::crypto::{ColumnDecryptor, NONCE_SIZE, SIZE_PREFIX_LEN, TAG_SIZE};
+use crate::crypto::{ColumnDecryptor, NONCE_SIZE, PageAad, SIZE_PREFIX_LEN, TAG_SIZE};
 use crate::errors::PageError;
 use crate::limits::Limits;
 use crate::thrift::ThriftError;
@@ -112,17 +112,12 @@ pub fn page_frame(
 /// Returns `Ok(None)` when `input` does not yet hold all bytes of the framed AES-GCM
 /// header and the chunk has more bytes left.
 #[cfg(feature = "encryption")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "sans-I/O encrypted page framing borrows reusable caller scratch buffers"
-)]
 pub(crate) fn page_frame_encrypted(
     input: &[u8],
     chunk_size_left: u64,
     limits: &Limits,
     decryptor: &ColumnDecryptor,
-    is_dictionary: bool,
-    page_ordinal: i16,
+    page: PageAad,
     aad_buf: &mut Vec<u8>,
     header_buf: &mut Vec<u8>,
 ) -> Result<Option<Frame>, PageError> {
@@ -151,8 +146,7 @@ pub(crate) fn page_frame_encrypted(
     if total_size > input.len() as u64 {
         return Ok(None);
     }
-    let consumed =
-        decryptor.decrypt_page_header(is_dictionary, page_ordinal, input, aad_buf, header_buf)?;
+    let consumed = decryptor.decrypt_page_header(page, input, aad_buf, header_buf)?;
     let header_size = u32::try_from(consumed).map_err(|_err| PageError::HeaderTooLarge {
         limit: header_limit,
     })?;

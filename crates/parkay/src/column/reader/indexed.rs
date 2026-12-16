@@ -206,12 +206,13 @@ impl ActiveChunk {
         &mut self,
         bytes: ChunkBytes<'_>,
         plan: ChunkPlan,
+        page_scratch: &mut super::PageScratch,
         offset_index: Option<&mut IndexedPages<'_>>,
         rows_left: u32,
         is_range_all_zero: impl Fn(u32) -> bool,
     ) -> Result<PageAdvance, ReadError> {
         let Some(indexed) = offset_index else {
-            return match self.next_page(bytes, plan)? {
+            return match self.next_page(bytes, plan, page_scratch)? {
                 Some(stop) => Ok(PageAdvance::Stop(stop)),
                 None => Ok(PageAdvance::Loaded),
             };
@@ -250,13 +251,13 @@ impl ActiveChunk {
                     return Ok(PageAdvance::Skipped(page_rows));
                 }
                 if let Some(stop) =
-                    self.open_indexed_page(bytes, plan, page_idx, page_rows, indexed)?
+                    self.open_indexed_page(bytes, plan, page_scratch, page_idx, page_rows, indexed)?
                 {
                     return Ok(PageAdvance::Stop(stop));
                 }
                 return Ok(PageAdvance::Loaded);
             }
-            if let Some(stop) = self.page_begin(bytes, plan)? {
+            if let Some(stop) = self.page_begin(bytes, plan, page_scratch)? {
                 return Ok(PageAdvance::Stop(stop));
             }
         }
@@ -282,8 +283,8 @@ impl ActiveChunk {
         }
         self.position = span.next_position;
         #[cfg(feature = "encryption")]
-        {
-            self.next_data_page_ordinal = i16::try_from(span.next_page).unwrap_or(i16::MAX);
+        if let Some(enc) = &mut self.encryption {
+            enc.next_data_page_ordinal = span.next_page;
         }
         self.dictionary.mark_data_page_seen();
         if plan.repeated() {
@@ -306,11 +307,12 @@ impl ActiveChunk {
         &mut self,
         bytes: ChunkBytes<'_>,
         plan: ChunkPlan,
+        page_scratch: &mut super::PageScratch,
         page_idx: u32,
         page_rows: u32,
         indexed: &mut IndexedPages<'_>,
     ) -> Result<Option<Stopped>, ReadError> {
-        if let Some(stop) = self.page_begin(bytes, plan)? {
+        if let Some(stop) = self.page_begin(bytes, plan, page_scratch)? {
             return Ok(Some(stop));
         }
         let expected_rows = u64::from(page_rows);

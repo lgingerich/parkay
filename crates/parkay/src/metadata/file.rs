@@ -255,10 +255,18 @@ impl Metadata {
     #[must_use]
     pub fn memory_size(&self) -> u64 {
         // Summed as `usize`, which cannot overflow for memory that exists, then widened.
+        #[cfg(feature = "encryption")]
+        let encryption_size = self
+            .encryption
+            .as_ref()
+            .map_or(0, |_| size_of::<FileEncryption>());
+        #[cfg(not(feature = "encryption"))]
+        let encryption_size = 0;
         (size_of::<Self>()
             + self.footer.len()
             + self.chunk_positions.len() * size_of::<u32>()
-            + self.row_groups.len() * size_of::<RowGroup>()) as u64
+            + self.row_groups.len() * size_of::<RowGroup>()
+            + encryption_size) as u64
     }
 
     /// The bytes of the footer at `offset`, `size` long. `None` if they are not within

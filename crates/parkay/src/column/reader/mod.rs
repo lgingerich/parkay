@@ -32,7 +32,9 @@ use super::page::{
 use super::predicate::InScratch;
 use super::repeated::WalkStop;
 #[cfg(feature = "encryption")]
-use crate::crypto::ColumnDecryptor;
+use crate::crypto::{ColumnDecryptor, PageAad};
+#[cfg(feature = "encryption")]
+use crate::errors::{CryptoError, PageError};
 use crate::errors::{PageReadError, ReadError};
 use crate::limits::Limits;
 #[cfg(feature = "encryption")]
@@ -229,6 +231,16 @@ impl ChunkDictionary {
     }
 }
 
+/// Per-chunk Parquet Modular Encryption cursor state.
+#[cfg(feature = "encryption")]
+#[derive(Debug, Clone, Copy)]
+struct ChunkEncryption {
+    /// File offset where the first data page starts (pages before this are dictionary pages).
+    data_page_offset: u64,
+    /// Zero-based ordinal of the next data page to be framed (`0, 1, 2, ...`).
+    next_data_page_ordinal: u32,
+}
+
 /// Per-chunk reading state, constructed fresh by [`ColumnReader::begin`].
 #[derive(Debug)]
 struct ActiveChunk {
@@ -255,22 +267,9 @@ struct ActiveChunk {
     /// Current non-empty data page being read or skipped, if any, paired with any
     /// `OffsetIndex` V1 repeated-page row-count check.
     page: Option<CurrentPage>,
-    /// File offset where the first data page starts (any page before this is a dictionary
-    /// page), used for Parquet Modular Encryption header AAD selection.
+    /// Per-chunk encryption offset & ordinal cursor when reading an encrypted column chunk.
     #[cfg(feature = "encryption")]
-    data_page_offset: u64,
-    /// Ordinal of the next data page to be framed in this column chunk (`0, 1, 2, ...`).
-    #[cfg(feature = "encryption")]
-    next_data_page_ordinal: i16,
-    /// Shared per-column decryptor when reading an encrypted column chunk.
-    #[cfg(feature = "encryption")]
-    decryptor: Option<Arc<ColumnDecryptor>>,
-    /// Reusable scratch buffer for decrypted page headers in `page_begin`.
-    #[cfg(feature = "encryption")]
-    header_buf: Vec<u8>,
-    /// Reusable scratch buffer for page-header AAD construction in `page_begin`.
-    #[cfg(feature = "encryption")]
-    header_aad_buf: Vec<u8>,
+    encryption: Option<ChunkEncryption>,
 }
 
 /// Per-call decode context lent to [`ActiveChunk`] methods alongside `&mut self`.
@@ -345,7 +344,7 @@ struct PageScratch {
     /// an unsorted ALP vector is read in partial batches).
     alp_unsorted_scratch: Vec<u32>,
     #[cfg(feature = "encryption")]
-    decryptor: Option<Arc<ColumnDecryptor>>,
+    decryptor: Option<ColumnDecryptor>,
     #[cfg(feature = "encryption")]
     decrypt_buf: Vec<u8>,
     #[cfg(feature = "encryption")]
@@ -367,7 +366,7 @@ impl PageScratch {
                 alp_unsorted_scratch: &mut self.alp_unsorted_scratch,
             },
             #[cfg(feature = "encryption")]
-            decryptor: self.decryptor.as_deref(),
+            decryptor: self.decryptor.as_ref(),
             #[cfg(feature = "encryption")]
             decrypt_buf: &mut self.decrypt_buf,
             #[cfg(feature = "encryption")]
@@ -536,7 +535,7 @@ impl ColumnReader {
         options: ReadOptions,
         decryptor: Option<ColumnDecryptor>,
     ) {
-        self.begin_inner(chunk, limits, options, decryptor.map(Arc::new));
+        self.begin_inner(chunk, limits, options, decryptor);
     }
 
     fn begin_inner(
@@ -544,7 +543,7 @@ impl ColumnReader {
         chunk: &Chunk,
         limits: &Limits,
         options: ReadOptions,
-        #[cfg(feature = "encryption")] decryptor: Option<Arc<ColumnDecryptor>>,
+        #[cfg(feature = "encryption")] decryptor: Option<ColumnDecryptor>,
     ) {
         let range = chunk.byte_range();
         let value_count = chunk.value_count();
@@ -556,8 +555,13 @@ impl ColumnReader {
             })
         };
         #[cfg(feature = "encryption")]
+        let encryption = decryptor.as_ref().map(|_| ChunkEncryption {
+            data_page_offset: chunk.data_page_offset(),
+            next_data_page_ordinal: 0,
+        });
+        #[cfg(feature = "encryption")]
         {
-            self.storage.page.decryptor.clone_from(&decryptor);
+            self.storage.page.decryptor = decryptor;
         }
         self.active = Some(ActiveChunk {
             position: range.start,
@@ -572,15 +576,7 @@ impl ColumnReader {
             dictionary,
             page: None,
             #[cfg(feature = "encryption")]
-            data_page_offset: chunk.data_page_offset(),
-            #[cfg(feature = "encryption")]
-            next_data_page_ordinal: 0,
-            #[cfg(feature = "encryption")]
-            decryptor,
-            #[cfg(feature = "encryption")]
-            header_buf: Vec::new(),
-            #[cfg(feature = "encryption")]
-            header_aad_buf: Vec::new(),
+            encryption,
         });
     }
 
@@ -670,7 +666,7 @@ impl ColumnReader {
                             PageReadError::DictionaryMissing,
                         ));
                     }
-                    if let Some(stop) = active.page_begin(bytes, plan)? {
+                    if let Some(stop) = active.page_begin(bytes, plan, &mut self.storage.page)? {
                         return Ok(Progress::stopped_at(stop));
                     }
                 }
@@ -837,7 +833,7 @@ impl ColumnReader {
                 break Stopped::Done;
             }
             let Some(current) = &mut active.page else {
-                if let Some(stop) = active.next_page(bytes, plan)? {
+                if let Some(stop) = active.next_page(bytes, plan, &mut self.storage.page)? {
                     break stop;
                 }
                 continue;
@@ -895,14 +891,21 @@ impl ActiveChunk {
     /// when a V2 page, indexed page, or chunk end is reached.
     fn start_repeated_read_page(
         &mut self,
-        bytes: ChunkBytes<'_>,
+        ctx: &mut DecodeContext<'_>,
         plan: ChunkPlan,
         batch: &mut BatchTarget<'_, '_>,
         offset_index: Option<&mut IndexedPages<'_>>,
         rows_owed: u32,
     ) -> Result<Option<Stopped>, ReadError> {
         let has_index = offset_index.is_some();
-        match self.advance_to_page_or_skip(bytes, plan, offset_index, rows_owed, |_| false)? {
+        match self.advance_to_page_or_skip(
+            ctx.bytes,
+            plan,
+            &mut ctx.storage.page,
+            offset_index,
+            rows_owed,
+            |_| false,
+        )? {
             PageAdvance::Loaded => {
                 if self.row_state == RowState::OpenRead
                     && (self.page.as_ref().is_some_and(|c| c.page.is_v2()) || has_index)
@@ -954,7 +957,7 @@ impl ActiveChunk {
             }
             if self.page.is_none() {
                 if let Some(stop) = self.start_repeated_read_page(
-                    ctx.bytes,
+                    ctx,
                     plan,
                     batch,
                     offset_index.as_deref_mut(),
@@ -1055,7 +1058,7 @@ impl ActiveChunk {
                 return Ok(Stopped::Done);
             }
             if self.page.is_none() {
-                if let Some(stop) = self.next_page(ctx.bytes, plan)? {
+                if let Some(stop) = self.next_page(ctx.bytes, plan, &mut ctx.storage.page)? {
                     return Ok(stop);
                 }
                 continue;
@@ -1098,7 +1101,7 @@ impl ActiveChunk {
         debug_assert_eq!(self.row_state, RowState::OpenSkip);
         loop {
             if self.page.is_none() {
-                if let Some(stop) = self.next_page(ctx.bytes, plan)? {
+                if let Some(stop) = self.next_page(ctx.bytes, plan, &mut ctx.storage.page)? {
                     if stop == Stopped::ChunkEnd {
                         self.row_state = RowState::Closed;
                     }
@@ -1164,6 +1167,7 @@ impl ActiveChunk {
                 match self.advance_to_page_or_skip(
                     ctx.bytes,
                     plan,
+                    &mut ctx.storage.page,
                     offset_index.as_deref_mut(),
                     rows_left,
                     |_| true,
@@ -1240,7 +1244,7 @@ impl ActiveChunk {
         let Some(current) = &self.page else {
             return Ok(None);
         };
-        if usage == DictionaryUse::Skip && current.page.is_v2() {
+        if usage == DictionaryUse::Skip && current.page.is_v2() && !current.page.is_encrypted() {
             return Ok(None);
         }
         match self.dictionary {
@@ -1303,13 +1307,14 @@ impl ActiveChunk {
         &mut self,
         bytes: ChunkBytes<'_>,
         plan: ChunkPlan,
+        page_scratch: &mut PageScratch,
     ) -> Result<Option<Stopped>, ReadError> {
         // Bounded: every pass consumes a page header or leaves.
         while self.page.is_none() {
             if self.remaining_entries.is_empty() {
                 return Ok(Some(Stopped::ChunkEnd));
             }
-            if let Some(stop) = self.page_begin(bytes, plan)? {
+            if let Some(stop) = self.page_begin(bytes, plan, page_scratch)? {
                 return Ok(Some(stop));
             }
         }
@@ -1325,6 +1330,7 @@ impl ActiveChunk {
         &mut self,
         bytes: ChunkBytes<'_>,
         plan: ChunkPlan,
+        page_scratch: &mut PageScratch,
     ) -> Result<Option<Stopped>, ReadError> {
         debug_assert!(self.page.is_none());
         debug_assert!(self.position <= self.chunk_end);
@@ -1340,7 +1346,8 @@ impl ActiveChunk {
             };
         }
         let input = bytes.from(self.position);
-        let Some((header, body, crypto_overhead)) = self.read_page_frame(input, chunk_size_left)?
+        let Some((header, body, crypto_overhead)) =
+            self.read_page_frame(input, chunk_size_left, page_scratch)?
         else {
             let fetch_size = HEADER_FETCH_SIZE_MIN.max((input.len() as u64).saturating_mul(2));
             return Ok(Some(Stopped::MissingBytes {
@@ -1401,8 +1408,8 @@ impl ActiveChunk {
                 }
                 self.dictionary.mark_data_page_seen();
                 #[cfg(feature = "encryption")]
-                {
-                    self.next_data_page_ordinal = self.next_data_page_ordinal.saturating_add(1);
+                if let Some(enc) = &mut self.encryption {
+                    enc.next_data_page_ordinal = enc.next_data_page_ordinal.saturating_add(1);
                 }
                 self.remaining_entries.consume(u64::from(entry_count));
                 if entry_count > 0 {
@@ -1420,31 +1427,37 @@ impl ActiveChunk {
 
     #[cfg(feature = "encryption")]
     fn read_page_frame(
-        &mut self,
+        &self,
         input: &[u8],
         chunk_size_left: u64,
+        page_scratch: &mut PageScratch,
     ) -> Result<Option<(crate::page::header::PageHeader, StoredBody, u32)>, ReadError> {
         let offset = self.position;
-        let (frame_opt, crypto_overhead, page_ordinal, encrypted) =
-            if let Some(ref dec) = self.decryptor {
-                let is_dict = offset < self.data_page_offset;
-                let ordinal = self.next_data_page_ordinal;
+        let (frame_opt, crypto_overhead, encryption) =
+            if let (Some(enc), Some(dec)) = (self.encryption, page_scratch.decryptor.as_ref()) {
+                let page_aad = if offset < enc.data_page_offset {
+                    PageAad::Dictionary
+                } else {
+                    let ordinal = i16::try_from(enc.next_data_page_ordinal).map_err(|_err| {
+                        ReadError::page(offset, PageError::Crypto(CryptoError::OrdinalOutOfRange))
+                    })?;
+                    PageAad::Data { ordinal }
+                };
                 let frame = page_frame_encrypted(
                     input,
                     chunk_size_left,
                     &self.limits,
                     dec,
-                    is_dict,
-                    ordinal,
-                    &mut self.header_aad_buf,
-                    &mut self.header_buf,
+                    page_aad,
+                    &mut page_scratch.aad_buf,
+                    &mut page_scratch.decrypt_buf,
                 )
                 .map_err(|source| ReadError::page(offset, source))?;
-                (frame, dec.body_overhead(), ordinal, true)
+                (frame, dec.body_overhead(), Some(page_aad))
             } else {
                 let frame = page_frame(input, chunk_size_left, &self.limits)
                     .map_err(|source| ReadError::page(offset, source))?;
-                (frame, 0, 0, false)
+                (frame, 0, None)
             };
         Ok(frame_opt.map(|frame| {
             let header = frame.header;
@@ -1457,8 +1470,7 @@ impl ActiveChunk {
                     .verify_checksums()
                     .then_some(header.crc)
                     .flatten(),
-                page_ordinal,
-                encrypted,
+                encryption,
             };
             (header, body, crypto_overhead)
         }))
@@ -1469,6 +1481,7 @@ impl ActiveChunk {
         &self,
         input: &[u8],
         chunk_size_left: u64,
+        _page_scratch: &mut PageScratch,
     ) -> Result<Option<(crate::page::header::PageHeader, StoredBody, u32)>, ReadError> {
         let offset = self.position;
         let frame_opt = page_frame(input, chunk_size_left, &self.limits)
@@ -1695,15 +1708,7 @@ mod tests {
                 }),
                 page: None,
                 #[cfg(feature = "encryption")]
-                decryptor: None,
-                #[cfg(feature = "encryption")]
-                data_page_offset: 0,
-                #[cfg(feature = "encryption")]
-                next_data_page_ordinal: 0,
-                #[cfg(feature = "encryption")]
-                header_buf: Vec::new(),
-                #[cfg(feature = "encryption")]
-                header_aad_buf: Vec::new(),
+                encryption: None,
             }),
             storage: ReaderStorage::default(),
         }

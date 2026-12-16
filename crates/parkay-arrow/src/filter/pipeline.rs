@@ -19,7 +19,7 @@ use parkay::column::{
     Chunk, ChunkBytes, Codecs, ColumnReader, ReadOptions, RowSelectionMut, Stopped,
 };
 #[cfg(feature = "encryption")]
-use parkay::crypto::ColumnDecryptor;
+use parkay::crypto::{ColumnDecryptor, GCM_FRAME_OVERHEAD};
 use parkay::errors::IndexError;
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, Request, Schema as ParquetSchema,
@@ -527,9 +527,15 @@ impl RowGroupFilterMachine {
                 ranges.push(offset..end);
                 pending.push(BloomFetch::Full { col_pos });
             } else {
-                let probe_end = offset
-                    .saturating_add(BLOOM_HEADER_PROBE_BYTES)
-                    .min(rg.file_len);
+                #[cfg(feature = "encryption")]
+                let probe_size = if rg.decryptors[col_pos].is_some() {
+                    BLOOM_HEADER_PROBE_BYTES + GCM_FRAME_OVERHEAD as u64
+                } else {
+                    BLOOM_HEADER_PROBE_BYTES
+                };
+                #[cfg(not(feature = "encryption"))]
+                let probe_size = BLOOM_HEADER_PROBE_BYTES;
+                let probe_end = offset.saturating_add(probe_size).min(rg.file_len);
                 ranges.push(offset..probe_end);
                 pending.push(BloomFetch::Probe { col_pos, offset });
             }
@@ -579,8 +585,7 @@ impl RowGroupFilterMachine {
                         if let Some(dec) = rg.decryptors[col_pos].as_ref() {
                             let (header, consumed) =
                                 BloomFilterHeader::decode_encrypted(&bytes, limits, dec)?;
-                            // Encrypted Bloom bitset has 4-byte len + 12-byte nonce + 16-byte GCM tag.
-                            let total = consumed as u64 + u64::from(header.bitset_size()) + 32;
+                            let total = header.encrypted_total_size(consumed);
                             (header, consumed as u64, total)
                         } else {
                             let header = BloomFilterHeader::decode(&bytes, limits)?;
@@ -970,7 +975,7 @@ fn stage_row_group_stats(
         let outcome = if let Some(stats) = facts.statistics(slot) {
             compiled
                 .predicate
-                .with_borrowed(|pred| pruner.prune_row_group(stats, metadata, rg_rows, pred))
+                .with_borrowed(|pred| pruner.prune_row_group(stats, metadata, facts, rg_rows, pred))
         } else {
             PruneResult::MayMatch
         };

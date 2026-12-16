@@ -40,6 +40,12 @@ pub enum CryptoError {
     /// A caller-supplied key retriever failed to resolve a key from `key_metadata`.
     #[error("key retrieval failed")]
     KeyRetrievalFailed,
+    /// An encrypted module's declared frame length did not match the exact module byte slice.
+    #[error("encrypted frame length does not match module size")]
+    FrameLengthMismatch,
+    /// A row-group, column, or page ordinal exceeded the Parquet AAD `i16::MAX` limit.
+    #[error("encryption AAD ordinal exceeds i16::MAX")]
+    OrdinalOutOfRange,
 }
 
 const _: () = assert!(size_of::<CryptoError>() <= 12);

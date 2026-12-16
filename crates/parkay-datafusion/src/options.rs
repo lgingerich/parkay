@@ -12,7 +12,6 @@ use parkay_arrow::{ArrowSchemaOptions, CoalesceConfig, DictionaryPolicy};
 /// Configuration controlling schema resolution, filter pushdown, I/O coalescing,
 /// and safety bounds for `DataFusion` Parquet scans backed by Parkay.
 #[derive(Debug, Clone)]
-#[cfg_attr(not(feature = "encryption"), derive(PartialEq, Eq))]
 pub struct ParkayOptions {
     schema_options: ArrowSchemaOptions,
     pushdown_filters: bool,

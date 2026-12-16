@@ -74,42 +74,14 @@ pub fn open(
     limits: &Limits,
     schema_shared: Option<&Schema>,
 ) -> Result<Opened, OpenError> {
-    let tail_size = tail.len() as u64;
-    if tail_size > file_size {
-        return Err(OpenError::TailLongerThanFile {
-            tail_size,
-            file_size,
-        });
-    }
-    if file_size < TRAILER_SIZE {
-        return Err(OpenError::FileTooSmall { file_size });
-    }
-    let Some((before_trailer, trailer)) = tail.split_last_chunk::<8>() else {
-        return Ok(Opened::MissingBytes {
-            start: file_size - TRAILER_SIZE,
-            end: file_size - tail_size,
-        });
-    };
-    let footer_size = trailer_check(*trailer, file_size, *limits)?;
-    let footer_and_trailer_size = u64::from(footer_size) + TRAILER_SIZE;
-    let footer_offset = file_size - footer_and_trailer_size;
-    let Some(footer_start) = before_trailer.len().checked_sub(footer_size as usize) else {
-        return Ok(Opened::MissingBytes {
-            start: footer_offset,
-            end: file_size - tail_size,
-        });
-    };
-    let footer = &before_trailer[footer_start..];
-    match file_metadata::decode(footer, *limits, schema_shared) {
-        Ok(mut decoded) => Ok(Opened::File {
-            schema: decoded.schema.take(),
-            metadata: Metadata::new(footer, decoded, file_size, footer_offset),
-        }),
-        Err(source) => Err(OpenError::Footer {
-            footer_offset,
-            source,
-        }),
-    }
+    open_inner(
+        tail,
+        file_size,
+        limits,
+        schema_shared,
+        #[cfg(feature = "encryption")]
+        None,
+    )
 }
 
 /// Opens a Parquet file that may use Parquet Modular Encryption (encrypted footer `PARE`
@@ -131,6 +103,16 @@ pub fn open_encrypted(
     schema_shared: Option<&Schema>,
     decryption: &FileDecryptionProperties,
 ) -> Result<Opened, OpenError> {
+    open_inner(tail, file_size, limits, schema_shared, Some(decryption))
+}
+
+fn open_inner(
+    tail: &[u8],
+    file_size: u64,
+    limits: &Limits,
+    schema_shared: Option<&Schema>,
+    #[cfg(feature = "encryption")] decryption: Option<&FileDecryptionProperties>,
+) -> Result<Opened, OpenError> {
     let tail_size = tail.len() as u64;
     if tail_size > file_size {
         return Err(OpenError::TailLongerThanFile {
@@ -147,8 +129,12 @@ pub fn open_encrypted(
             end: file_size - tail_size,
         });
     };
+    #[cfg(feature = "encryption")]
     let (footer_size, is_encrypted_footer) =
-        trailer_check_with_mode(*trailer, file_size, *limits, true)?;
+        trailer_check_with_mode(*trailer, file_size, *limits, decryption.is_some())?;
+    #[cfg(not(feature = "encryption"))]
+    let footer_size = trailer_check(*trailer, file_size, *limits)?;
+
     let footer_and_trailer_size = u64::from(footer_size) + TRAILER_SIZE;
     let footer_offset = file_size - footer_and_trailer_size;
     let Some(footer_start) = before_trailer.len().checked_sub(footer_size as usize) else {
@@ -158,24 +144,37 @@ pub fn open_encrypted(
         });
     };
     let footer = &before_trailer[footer_start..];
-    if is_encrypted_footer {
-        open_pare_footer(
-            footer,
-            file_size,
+    #[cfg(feature = "encryption")]
+    if let Some(decryption) = decryption {
+        return if is_encrypted_footer {
+            open_pare_footer(
+                footer,
+                file_size,
+                footer_offset,
+                *limits,
+                schema_shared,
+                decryption,
+            )
+        } else {
+            open_par1_encrypted(
+                footer,
+                file_size,
+                footer_offset,
+                *limits,
+                schema_shared,
+                decryption,
+            )
+        };
+    }
+    match file_metadata::decode(footer, *limits, schema_shared) {
+        Ok(mut decoded) => Ok(Opened::File {
+            schema: decoded.schema.take(),
+            metadata: Metadata::new(footer, decoded, file_size, footer_offset),
+        }),
+        Err(source) => Err(OpenError::Footer {
             footer_offset,
-            *limits,
-            schema_shared,
-            decryption,
-        )
-    } else {
-        open_par1_encrypted(
-            footer,
-            file_size,
-            footer_offset,
-            *limits,
-            schema_shared,
-            decryption,
-        )
+            source,
+        }),
     }
 }
 
@@ -271,6 +270,7 @@ fn open_par1_encrypted(
 }
 
 /// Checks the last eight bytes of a file and returns the footer's size.
+#[cfg(not(feature = "encryption"))]
 fn trailer_check(trailer: [u8; 8], file_size: u64, limits: Limits) -> Result<u32, OpenError> {
     trailer_check_with_mode(trailer, file_size, limits, false).map(|(size, _)| size)
 }

@@ -24,7 +24,6 @@ use crate::source::{ParkaySource, parkay_err_to_df};
 
 /// `DataFusion` [`FileFormat`] for reading Parquet files via Parkay.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(not(feature = "encryption"), derive(PartialEq, Eq))]
 pub struct ParkayFormat {
     options: ParkayOptions,
 }
