@@ -3,6 +3,8 @@
 
 #[cfg(feature = "encryption")]
 use crate::crypto::{ColumnDecryptor, ModuleType, decrypt_gcm_framed};
+#[cfg(feature = "encryption")]
+use crate::errors::CryptoError;
 use crate::errors::{FooterError, FooterUnsupported as Unsupported, Structure};
 #[cfg(feature = "encryption")]
 use crate::metadata::crypto::{FileEncryption, column_crypto_metadata_decode};
@@ -45,9 +47,27 @@ pub(in crate::metadata) struct Chunk<'a> {
     #[cfg(feature = "encryption")]
     pub(in crate::metadata) encryption: Option<&'a FileEncryption>,
     #[cfg(feature = "encryption")]
-    pub(in crate::metadata) row_group_ordinal: i16,
+    pub(in crate::metadata) row_group_ordinal: Option<i16>,
     #[cfg(feature = "encryption")]
-    pub(in crate::metadata) column_ordinal: i16,
+    pub(in crate::metadata) row_group_index: u32,
+    #[cfg(feature = "encryption")]
+    pub(in crate::metadata) column_index: u32,
+}
+
+#[cfg(feature = "encryption")]
+impl Chunk<'_> {
+    /// Resolves `(row_group_ordinal, column_ordinal)` for an encrypted column chunk's AAD,
+    /// enforcing Parquet's `i16` ordinal limit only when a column chunk is encrypted.
+    fn aad_ordinals(&self) -> Result<(i16, i16), FooterError> {
+        let row_group_ordinal = match self.row_group_ordinal {
+            Some(ordinal) => ordinal,
+            None => i16::try_from(self.row_group_index)
+                .map_err(|_err| FooterError::Crypto(CryptoError::OrdinalOutOfRange))?,
+        };
+        let column_ordinal = i16::try_from(self.column_index)
+            .map_err(|_err| FooterError::Crypto(CryptoError::OrdinalOutOfRange))?;
+        Ok((row_group_ordinal, column_ordinal))
+    }
 }
 
 /// Caller-owned targets for decoding one `SizeStatistics` and its level histograms.
@@ -113,12 +133,12 @@ impl ChunkTargets<'_> {
 /// Decodes the requested fields of one `ColumnChunk`, writing directly into `targets`
 /// when present.
 ///
-/// Unneeded inner fields of `ColumnMetaData` are skipped without decoding or allocating.
-/// When `page_index_locations` is `None`, [`column_metadata_decode`] stops early once all
-/// wanted inner fields have been decoded (skipping trailing inner fields and outer
-/// `ColumnChunk` fields; see [`column_metadata_decode`] for the encryption-marker
-/// invariant). `want_data_page_encodings` writes into `location`, so it is set only when
-/// `location` is `Some`.
+/// Unneeded inner fields of `ColumnMetaData` are skipped without decoding or allocating:
+/// once every wanted inner field has been decoded, [`column_metadata_decode`] skips the
+/// rest of `ColumnMetaData` structurally up to its `STOP` marker so the outer
+/// `ColumnChunk` loop still sees fields in any Thrift order (`file_path`, page indexes,
+/// encryption markers, duplicate fields). `want_data_page_encodings` writes into
+/// `location`, so it is set only when `location` is `Some`.
 pub(in crate::metadata) fn column_chunk_decode(
     chunk: Chunk<'_>,
     targets: ChunkTargets<'_>,
@@ -152,9 +172,7 @@ fn column_chunk_decode_inner(
             (3, FieldType::Struct) => {
                 seen.mark(3, &reader, |off| duplicate_field(STRUCTURE, 3, off))?;
                 if targets.needs_column_metadata() {
-                    if column_metadata_decode(&mut reader, &mut targets)? {
-                        break;
-                    }
+                    column_metadata_decode(&mut reader, &mut targets)?;
                 } else {
                     reader.skip_field(FieldType::Struct)?;
                 }
@@ -193,17 +211,13 @@ fn column_chunk_decode_inner(
         }
     }
     #[cfg(feature = "encryption")]
-    if !seen.contains(3) {
-        if let (Some(file_enc), Some(key_info), Some(enc_bytes)) =
-            (chunk.encryption, crypto_info, encrypted_col_meta)
-        {
-            if targets.needs_column_metadata() {
-                decrypt_column_metadata(chunk, file_enc, &key_info, enc_bytes, &mut targets)?;
-            }
-        } else {
-            seen.require(&[3], |field| missing_field(STRUCTURE, field))?;
-        }
-    }
+    finish_encrypted_column_metadata(
+        chunk,
+        seen.contains(3),
+        crypto_info.as_ref(),
+        encrypted_col_meta,
+        &mut targets,
+    )?;
     #[cfg(not(feature = "encryption"))]
     seen.require(&[3], |field| missing_field(STRUCTURE, field))?;
     if let Some(location) = targets.location {
@@ -221,15 +235,7 @@ fn column_chunk_decode_inner(
     Ok(())
 }
 
-/// Decodes the requested fields of one `ColumnMetaData`.
-///
-/// Returns `Ok(true)` when every wanted field was found before the end of the structure
-/// and no outer `ColumnChunk` fields are requested, leaving `reader` partway through
-/// `ColumnMetaData` so [`column_chunk_decode`] can stop without skipping trailing
-/// `statistics` / `encoding_stats` / `size_statistics` or outer `ColumnChunk` fields.
-/// (In Parquet modular encryption, plaintext-footer files with encrypted columns set
-/// `FileMetaData.encryption_algorithm` (field 8), which `open` rejects up front; chunks
-/// with encrypted metadata alone omit field 3 so outer fields 8/9 are still checked.)
+/// Returns the field-id bitmask of `ColumnMetaData` fields that `targets` requests.
 const fn wanted_metadata_fields(targets: &ChunkTargets<'_>) -> u32 {
     let mut mask = 0_u32;
     if targets.location.is_some() {
@@ -253,12 +259,18 @@ const fn wanted_metadata_fields(targets: &ChunkTargets<'_>) -> u32 {
     mask
 }
 
+/// Decodes the requested fields of one `ColumnMetaData`, always leaving `reader`
+/// positioned immediately after the struct's `STOP` marker.
+///
+/// Once every wanted field has been decoded, any trailing inner fields are skipped
+/// structurally via `reader.skip(ElementType::Struct)` so unrequested `statistics`,
+/// `encoding_stats`, or `size_statistics` are not value-decoded, while the outer
+/// `ColumnChunk` decoder remains properly framed to read all remaining outer fields.
 fn column_metadata_decode(
     reader: &mut CompactReader<'_>,
     targets: &mut ChunkTargets<'_>,
-) -> Result<bool, FooterError> {
+) -> Result<(), FooterError> {
     const STRUCTURE: Structure = Structure::ColumnMetaData;
-    let can_break_early = targets.page_index_locations.is_none();
     let mut wanted_fields = wanted_metadata_fields(targets);
     let mut bloom_filter_offset = None;
     let mut bloom_filter_length = None;
@@ -342,8 +354,11 @@ fn column_metadata_decode(
                 continue;
             }
         }
-        if can_break_early && wanted_fields != 0 && seen.contains_all(wanted_fields) {
+        if wanted_fields != 0 && seen.contains_all(wanted_fields) {
             broke_early = true;
+            // Consume remaining inner fields and the STOP marker so the outer `ColumnChunk`
+            // loop stays framed regardless of Thrift field order.
+            reader.skip(ElementType::Struct)?;
             break;
         }
     }
@@ -353,7 +368,7 @@ fn column_metadata_decode(
     if let Some(bloom_filter_location) = targets.bloom_filter_location.as_deref_mut() {
         *bloom_filter_location = bloom_filter_resolve(bloom_filter_offset, bloom_filter_length)?;
     }
-    Ok(broke_early)
+    Ok(())
 }
 
 #[cold]
@@ -744,30 +759,81 @@ fn statistics_decode(
     Ok(())
 }
 
+/// Validates AAD ordinals for encrypted column chunks and decrypts
+/// `encrypted_column_metadata` (field 9) when inline `meta_data` (field 3) is absent.
+#[cfg(feature = "encryption")]
+fn finish_encrypted_column_metadata(
+    chunk: Chunk<'_>,
+    has_inline_metadata: bool,
+    crypto_info: Option<&crate::metadata::crypto::ColumnCryptoKeyInfo>,
+    encrypted_col_meta: Option<&[u8]>,
+    targets: &mut ChunkTargets<'_>,
+) -> Result<(), FooterError> {
+    let aad_ordinals = if crypto_info.is_some() || encrypted_col_meta.is_some() {
+        Some(chunk.aad_ordinals()?)
+    } else {
+        None
+    };
+    if has_inline_metadata {
+        return Ok(());
+    }
+    if let (Some(file_enc), Some(key_info), Some(enc_bytes), Some((rg_ord, col_ord))) = (
+        chunk.encryption,
+        crypto_info,
+        encrypted_col_meta,
+        aad_ordinals,
+    ) {
+        if targets.needs_column_metadata() {
+            decrypt_column_metadata(
+                chunk.position,
+                file_enc,
+                key_info,
+                enc_bytes,
+                rg_ord,
+                col_ord,
+                targets,
+            )?;
+        }
+        Ok(())
+    } else {
+        Err(missing_field(Structure::ColumnChunk, 3))
+    }
+}
+
 /// Decrypts `ColumnChunk.encrypted_column_metadata` (field 9) and decodes the inner
 /// `ColumnMetaData` into `targets`, relocating any `min`/`max` bounds into `decrypted_bounds`.
 #[cfg(feature = "encryption")]
 fn decrypt_column_metadata(
-    chunk: Chunk<'_>,
+    chunk_position: u32,
     file_enc: &FileEncryption,
     key_info: &crate::metadata::crypto::ColumnCryptoKeyInfo,
     enc_bytes: &[u8],
+    row_group_ordinal: i16,
+    column_ordinal: i16,
     targets: &mut ChunkTargets<'_>,
 ) -> Result<(), FooterError> {
     let key = file_enc.resolve_column_key(key_info)?;
     let mut aad = Vec::new();
     file_enc.file_aad().write_column_module_aad(
         ModuleType::ColumnMetaData,
-        chunk.row_group_ordinal,
-        chunk.column_ordinal,
+        row_group_ordinal,
+        column_ordinal,
         &mut aad,
     );
     let mut decrypted = Vec::new();
-    decrypt_gcm_framed(&key, &aad, enc_bytes, &mut decrypted)?;
+    let consumed = decrypt_gcm_framed(&key, &aad, enc_bytes, &mut decrypted)?;
+    if consumed != enc_bytes.len() {
+        return Err(FooterError::Crypto(CryptoError::FrameLengthMismatch));
+    }
     let mut dec_reader = CompactReader::new(&decrypted, 0);
     column_metadata_decode(&mut dec_reader, targets)?;
     if let Some(statistics) = targets.statistics.as_deref_mut() {
-        relocate_decrypted_bounds(statistics, &decrypted, targets.decrypted_bounds);
+        relocate_decrypted_bounds(
+            statistics,
+            &decrypted,
+            targets.decrypted_bounds,
+            chunk_position,
+        )?;
     }
     Ok(())
 }
@@ -798,13 +864,14 @@ fn column_chunk_decryptor_inner(
             (8, FieldType::Struct) => {
                 seen.mark(8, &reader, |off| duplicate_field(STRUCTURE, 8, off))?;
                 let key_info = column_crypto_metadata_decode(&mut reader)?;
+                let (row_group_ordinal, column_ordinal) = chunk.aad_ordinals()?;
                 let key = file_enc.resolve_column_key(&key_info)?;
                 return Ok(Some(ColumnDecryptor::new(
                     key,
                     file_enc.cipher_mode(),
                     file_enc.file_aad().clone(),
-                    chunk.row_group_ordinal,
-                    chunk.column_ordinal,
+                    row_group_ordinal,
+                    column_ordinal,
                 )));
             }
             (_, field_type) => reader.skip_field(field_type)?,
@@ -813,27 +880,73 @@ fn column_chunk_decryptor_inner(
     Ok(None)
 }
 
+/// Verifies that appending `append_size` bytes to a slab of length `slab_len` keeps both
+/// the starting offset and ending offset within `u32` (matching `Bytes { offset, size }`).
+#[cfg(feature = "encryption")]
+fn check_slab_append(
+    slab_len: usize,
+    append_size: u32,
+    field: u8,
+    offset: u32,
+) -> Result<(u32, u32), FooterError> {
+    let Ok(start) = u32::try_from(slab_len) else {
+        return Err(invalid_value(Structure::Statistics, field, offset));
+    };
+    let Some(end) = start.checked_add(append_size) else {
+        return Err(invalid_value(Structure::Statistics, field, offset));
+    };
+    Ok((start, end))
+}
+
 /// Copies any `min` / `max` byte slices decoded from a temporary decrypted
 /// `ColumnMetaData` buffer into `slab` and marks `statistics` with `BOUNDS_IN_FACTS`.
 #[cfg(feature = "encryption")]
-fn relocate_decrypted_bounds(statistics: &mut Statistics, decrypted: &[u8], slab: &mut Vec<u8>) {
-    if statistics.has(Statistics::HAS_MIN) {
+fn relocate_decrypted_bounds(
+    statistics: &mut Statistics,
+    decrypted: &[u8],
+    slab: &mut Vec<u8>,
+    chunk_position: u32,
+) -> Result<(), FooterError> {
+    let has_min = statistics.has(Statistics::HAS_MIN);
+    let has_max = statistics.has(Statistics::HAS_MAX);
+    if !has_min && !has_max {
+        return Ok(());
+    }
+    let (min_field, max_field) = if statistics.has(Statistics::BOUNDS_DEPRECATED) {
+        (2, 1)
+    } else {
+        (6, 5)
+    };
+    let mut next_len = slab.len();
+    let min_slab_start = if has_min {
+        let (start, end) =
+            check_slab_append(next_len, statistics.min.size, min_field, chunk_position)?;
+        next_len = end as usize;
+        Some(start)
+    } else {
+        None
+    };
+    let max_slab_start = if has_max {
+        let (start, _end) =
+            check_slab_append(next_len, statistics.max.size, max_field, chunk_position)?;
+        Some(start)
+    } else {
+        None
+    };
+    if let Some(slab_start) = min_slab_start {
         let start = statistics.min.offset as usize;
         let end = start + statistics.min.size as usize;
-        let slab_start = footer_u32(slab.len());
         slab.extend_from_slice(&decrypted[start..end]);
         statistics.min.offset = slab_start;
     }
-    if statistics.has(Statistics::HAS_MAX) {
+    if let Some(slab_start) = max_slab_start {
         let start = statistics.max.offset as usize;
         let end = start + statistics.max.size as usize;
-        let slab_start = footer_u32(slab.len());
         slab.extend_from_slice(&decrypted[start..end]);
         statistics.max.offset = slab_start;
     }
-    if statistics.has(Statistics::HAS_MIN) || statistics.has(Statistics::HAS_MAX) {
-        statistics.flags |= Statistics::BOUNDS_IN_FACTS;
-    }
+    statistics.flags |= Statistics::BOUNDS_IN_FACTS;
+    Ok(())
 }
 
 /// Reads a binary field and returns where its bytes are in the footer.
@@ -845,4 +958,78 @@ fn bytes_locate(reader: &mut CompactReader<'_>) -> Result<Bytes, FooterError> {
         offset: footer_u32(end - size),
         size: footer_u32(size),
     })
+}
+
+#[cfg(test)]
+#[cfg(feature = "encryption")]
+mod tests {
+    use super::{check_slab_append, relocate_decrypted_bounds};
+    use crate::errors::{FooterError, Structure};
+    use crate::metadata::types::{Bytes, Statistics};
+
+    #[test]
+    fn check_slab_append_rejects_u32_overflow() {
+        let max_u32 = u32::MAX as usize;
+        assert_eq!(check_slab_append(0, 16, 6, 42), Ok((0, 16)));
+        assert_eq!(
+            check_slab_append(max_u32 - 3, 3, 6, 42),
+            Ok((u32::MAX - 3, u32::MAX))
+        );
+        assert_eq!(
+            check_slab_append(max_u32, 0, 6, 42),
+            Ok((u32::MAX, u32::MAX))
+        );
+        assert_eq!(
+            check_slab_append(max_u32 - 3, 4, 6, 42),
+            Err(FooterError::InvalidValue {
+                structure: Structure::Statistics,
+                field: 6,
+                offset: 42,
+            })
+        );
+        assert_eq!(
+            check_slab_append(max_u32, 1, 5, 99),
+            Err(FooterError::InvalidValue {
+                structure: Structure::Statistics,
+                field: 5,
+                offset: 99,
+            })
+        );
+        if let Some(past_max) = max_u32.checked_add(1) {
+            assert_eq!(
+                check_slab_append(past_max, 0, 6, 7),
+                Err(FooterError::InvalidValue {
+                    structure: Structure::Statistics,
+                    field: 6,
+                    offset: 7,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn relocate_decrypted_bounds_copies_min_and_max_into_slab() {
+        let decrypted = b"xxmin_valyyymax_valzz";
+        let mut stats = Statistics {
+            min: Bytes { offset: 2, size: 7 },
+            max: Bytes {
+                offset: 12,
+                size: 7,
+            },
+            flags: Statistics::HAS_MIN | Statistics::HAS_MAX,
+            ..Statistics::EMPTY
+        };
+        let mut slab = b"prefix".to_vec();
+        relocate_decrypted_bounds(&mut stats, decrypted, &mut slab, 10).unwrap();
+        assert!(stats.has(Statistics::BOUNDS_IN_FACTS));
+        assert_eq!(stats.min, Bytes { offset: 6, size: 7 });
+        assert_eq!(
+            stats.max,
+            Bytes {
+                offset: 13,
+                size: 7,
+            }
+        );
+        assert_eq!(&slab, b"prefixmin_valmax_val");
+    }
 }

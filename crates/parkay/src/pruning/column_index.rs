@@ -50,7 +50,9 @@ impl ValueSlab {
                 offset,
             }
         })?;
-        self.offsets.reserve(count as usize + 1);
+        self.offsets.reserve(
+            super::bounded_list_reserve(count, reader.remaining_size(), 1).saturating_add(1),
+        );
         self.offsets.push(0);
         for _ in 0..count {
             let value = reader.read_binary()?;
@@ -352,7 +354,11 @@ fn decode_bool_list(
             offset,
         }
     })?;
-    out.reserve(count as usize);
+    out.reserve(super::bounded_list_reserve(
+        count,
+        reader.remaining_size(),
+        1,
+    ));
     let mut any_true = false;
     for _ in 0..count {
         let is_null = reader.read_bool_element()?;
@@ -623,5 +629,61 @@ mod tests {
         assert_eq!(index.decode(&third, &Limits::default()), Ok(()));
         assert_eq!(index.repetition_level_histogram(0), Some([42].as_slice()));
         assert_eq!(index.definition_level_histogram(0), Some([7, 8].as_slice()));
+    }
+
+    #[test]
+    fn bogus_large_list_headers_cap_upfront_reservation() {
+        // Craft payloads inside `page_index_size_max` where a list header claims 100,000
+        // elements followed by 100,000 invalid/truncated bytes so upfront `reserve` would
+        // amplify without the cap.
+        let claimed = 100_000_usize;
+
+        // Helper writing a Thrift compact list header with `len >= 15`.
+        let write_large_list_header = |buf: &mut Vec<u8>, field_delta: u8, elem_type: u8| {
+            buf.push((field_delta << 4) | 0x09); // List field
+            buf.push(0xF0 | elem_type);
+            let mut n = claimed as u64;
+            loop {
+                let mut byte = (n & 0x7F) as u8;
+                n >>= 7;
+                if n != 0 {
+                    byte |= 0x80;
+                }
+                buf.push(byte);
+                if n == 0 {
+                    break;
+                }
+            }
+        };
+
+        // 1. `min_values` (field 2, Binary): first binary element claims length 200_000
+        //    (varint `0x80 0x9A 0x0C`) which exceeds remaining bytes and fails immediately.
+        let mut bad_bins = Vec::with_capacity(claimed + 32);
+        write_large_list_header(&mut bad_bins, 2, 0x08); // Binary
+        bad_bins.extend_from_slice(&[0x80, 0x9A, 0x0C]);
+        bad_bins.resize(bad_bins.len() + claimed, 0x00);
+
+        let mut index = ColumnIndex::new();
+        assert!(index.decode(&bad_bins, &Limits::default()).is_err());
+        assert!(
+            index.min_values.offsets.capacity() <= super::super::INITIAL_LIST_RESERVE_MAX + 1,
+            "offsets capacity {} exceeded cap",
+            index.min_values.offsets.capacity()
+        );
+
+        // 2. `null_counts` (field 5, I64): first entry is negative (`-1` zigzag = `0x01`),
+        //    failing immediately on element 0.
+        let mut bad_i64s = Vec::with_capacity(claimed + 32);
+        write_large_list_header(&mut bad_i64s, 5, 0x06); // I64
+        bad_i64s.push(0x01); // zigzag(-1)
+        bad_i64s.resize(bad_i64s.len() + claimed, 0x00);
+
+        let mut i64_index = ColumnIndex::new();
+        assert!(i64_index.decode(&bad_i64s, &Limits::default()).is_err());
+        assert!(
+            i64_index.null_counts.capacity() <= super::super::INITIAL_LIST_RESERVE_MAX,
+            "null_counts capacity {} exceeded cap",
+            i64_index.null_counts.capacity()
+        );
     }
 }

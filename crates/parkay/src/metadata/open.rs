@@ -199,7 +199,10 @@ fn open_pare_footer(
     file_encryption.file_aad().write_footer_aad(&mut footer_aad);
     let encrypted_fmd = &footer[reader.position()..];
     let mut decrypted_fmd = Vec::new();
-    decrypt_gcm_framed(&footer_key, &footer_aad, encrypted_fmd, &mut decrypted_fmd)?;
+    let consumed = decrypt_gcm_framed(&footer_key, &footer_aad, encrypted_fmd, &mut decrypted_fmd)?;
+    if consumed != encrypted_fmd.len() {
+        return Err(OpenError::Crypto(CryptoError::FrameLengthMismatch));
+    }
     match file_metadata::decode_allowing_encryption(&decrypted_fmd, limits, schema_shared) {
         Ok(mut decoded) => Ok(Opened::File {
             schema: decoded.schema.take(),

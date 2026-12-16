@@ -11,6 +11,10 @@ use crate::thrift::{
     read_non_negative_i64,
 };
 
+/// Minimum Thrift compact-protocol byte length of a valid `PageLocation` struct:
+/// three required fields (tag + 1-byte varint each = 6 bytes) plus the stop byte.
+const PAGE_LOCATION_ENCODED_SIZE_MIN: usize = 7;
+
 /// File location and starting row of one data page inside a column chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageLocation {
@@ -60,8 +64,9 @@ impl OffsetIndex {
 
     /// Clears the buffer and decodes a serialized Thrift `OffsetIndex` from `bytes`.
     ///
-    /// Validates page-location offsets, sizes, non-overlapping monotonicity, strictly
-    /// increasing row indices below `row_group_row_count`, and optional
+    /// Validates page-location offsets, sizes, non-overlapping monotonicity, non-empty
+    /// coverage starting at row 0 for non-empty row groups, strictly increasing row
+    /// indices below `row_group_row_count`, and optional
     /// `unencoded_byte_array_data_bytes` length and non-negativity. On error, leaves
     /// `self` empty while preserving allocated capacity.
     ///
@@ -159,6 +164,7 @@ impl OffsetIndex {
 
         let mut reader = CompactReader::new(bytes, 0);
         let mut seen = Seen::new();
+        let mut page_locations_offset = 0_u32;
         decode_struct!(
             &mut reader,
             seen,
@@ -169,6 +175,7 @@ impl OffsetIndex {
             },
             {
                 1: FieldType::List => {
+                    page_locations_offset = reader.offset();
                     decode_page_locations(&mut reader, row_group_row_count, &mut self.locations)?;
                 },
                 2: FieldType::List => {
@@ -187,6 +194,14 @@ impl OffsetIndex {
             structure: IndexStructure::OffsetIndex,
             field,
         })?;
+
+        if row_group_row_count > 0 && self.locations.is_empty() {
+            return Err(IndexError::InvalidValue {
+                structure: IndexStructure::OffsetIndex,
+                field: 1,
+                offset: page_locations_offset,
+            });
+        }
 
         if self.has_unencoded_byte_array_data_bytes
             && self.unencoded_byte_array_data_bytes.len() != self.locations.len()
@@ -216,7 +231,11 @@ fn decode_page_locations(
         }
     })?;
 
-    out.reserve(count as usize);
+    out.reserve(super::bounded_list_reserve(
+        count,
+        reader.remaining_size(),
+        PAGE_LOCATION_ENCODED_SIZE_MIN,
+    ));
     let mut prev_end: Option<u64> = None;
     let mut prev_first_row: Option<u64> = None;
 
@@ -246,9 +265,11 @@ fn decode_page_locations(
             return Err(invalid(3));
         }
 
-        if let Some(previous_row) = prev_first_row
-            && location.first_row_index <= previous_row
-        {
+        if let Some(previous_row) = prev_first_row {
+            if location.first_row_index <= previous_row {
+                return Err(invalid(3));
+            }
+        } else if location.first_row_index != 0 {
             return Err(invalid(3));
         }
 
@@ -314,4 +335,109 @@ fn decode_page_location(reader: &mut CompactReader<'_>) -> Result<PageLocation, 
         compressed_size,
         first_row_index,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thrift::test_support::{Value as ThriftValue, encode};
+
+    fn encode_offset_index(pages: &[(i64, i32, i64)]) -> Vec<u8> {
+        let locations = pages
+            .iter()
+            .map(|&(offset, compressed_size, first_row_index)| {
+                ThriftValue::Struct(vec![
+                    (1, ThriftValue::I64(offset)),
+                    (2, ThriftValue::I32(compressed_size)),
+                    (3, ThriftValue::I64(first_row_index)),
+                ])
+            })
+            .collect();
+        let mut out = Vec::new();
+        encode(
+            &ThriftValue::Struct(vec![(1, ThriftValue::List(ElementType::Struct, locations))]),
+            &mut out,
+        );
+        out
+    }
+
+    #[test]
+    fn empty_page_locations_rejected_on_non_empty_row_group() {
+        let empty = encode_offset_index(&[]);
+        let mut index = OffsetIndex::new();
+
+        // Empty row group with empty page_locations remains valid.
+        assert_eq!(index.decode(&empty, 0, &Limits::default()), Ok(()));
+        assert_eq!(index.page_count(), 0);
+
+        // Non-empty row group with empty page_locations must be rejected.
+        assert!(matches!(
+            index.decode(&empty, 1, &Limits::default()),
+            Err(IndexError::InvalidValue {
+                structure: IndexStructure::OffsetIndex,
+                field: 1,
+                ..
+            })
+        ));
+        assert_eq!(index.page_count(), 0);
+    }
+
+    #[test]
+    fn nonzero_first_page_row_index_rejected() {
+        let single_gap = encode_offset_index(&[(100, 50, 1)]);
+        let multi_gap = encode_offset_index(&[(100, 50, 5), (150, 50, 10)]);
+        let mut index = OffsetIndex::new();
+
+        for bytes in [&single_gap, &multi_gap] {
+            assert!(matches!(
+                index.decode(bytes, 20, &Limits::default()),
+                Err(IndexError::InvalidValue {
+                    structure: IndexStructure::PageLocation,
+                    field: 3,
+                    ..
+                })
+            ));
+            assert_eq!(index.page_count(), 0);
+        }
+    }
+
+    #[test]
+    fn bogus_ten_million_page_location_header_does_not_amplify_allocation() {
+        // Craft a 10 MiB payload (well within the default 128 MiB `page_index_size_max`)
+        // whose `page_locations` list header claims 10,000,000 structs followed by `0x00`
+        // stop bytes. Without a reservation cap, `out.reserve(10_000_000)` would allocate
+        // 240 MiB before entry 0 even fails with `MissingField`.
+        let claimed = 10_000_000_usize;
+        let mut payload = Vec::with_capacity(claimed + 16);
+        // Field 1: List<Struct> with large size >= 15 (`0xFC` + varint).
+        payload.push(0x19);
+        payload.push(0xFC);
+        let mut n = claimed as u64;
+        loop {
+            let mut byte = (n & 0x7F) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            payload.push(byte);
+            if n == 0 {
+                break;
+            }
+        }
+        payload.resize(payload.len() + claimed, 0x00);
+
+        let mut index = OffsetIndex::new();
+        assert_eq!(
+            index.decode(&payload, 100, &Limits::default()),
+            Err(IndexError::MissingField {
+                structure: IndexStructure::PageLocation,
+                field: 1,
+            })
+        );
+        assert!(
+            index.locations.capacity() <= super::super::INITIAL_LIST_RESERVE_MAX,
+            "locations capacity {} exceeded cap",
+            index.locations.capacity()
+        );
+    }
 }

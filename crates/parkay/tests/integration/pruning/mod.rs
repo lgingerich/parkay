@@ -693,12 +693,13 @@ fn offset_index_value_and_invariant_errors() {
         1,
     );
 
-    // Non-increasing first_row_index (equal and decreasing).
-    for second_row in [5_i64, 3] {
+    // Non-increasing first_row_index (equal and decreasing) after a valid row-0 start.
+    for third_row in [5_i64, 3] {
         let non_inc = compact::offset_index(
             &[
-                compact::page_location(100, 50, 5),
-                compact::page_location(150, 50, second_row),
+                compact::page_location(100, 50, 0),
+                compact::page_location(150, 50, 5),
+                compact::page_location(200, 50, third_row),
             ],
             None,
         );
@@ -708,6 +709,28 @@ fn offset_index_value_and_invariant_errors() {
             3,
         );
     }
+
+    // Non-zero first_row_index on the first page (rows 0..first_row_index uncovered).
+    let nonzero_start = compact::offset_index(
+        &[
+            compact::page_location(100, 50, 5),
+            compact::page_location(150, 50, 10),
+        ],
+        None,
+    );
+    assert_invalid_value(
+        idx.decode(&nonzero_start, 20, &limits),
+        IndexStructure::PageLocation,
+        3,
+    );
+
+    // Empty page_locations on a non-empty row group must be rejected.
+    let empty_pages = compact::offset_index(&[], None);
+    assert_invalid_value(
+        idx.decode(&empty_pages, 10, &limits),
+        IndexStructure::OffsetIndex,
+        1,
+    );
 
     // first_row_index >= row_group_row_count.
     let oob_row = compact::offset_index(&[compact::page_location(100, 50, 10)], None);

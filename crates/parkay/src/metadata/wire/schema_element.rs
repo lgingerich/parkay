@@ -303,6 +303,10 @@ fn integer_decode(reader: &mut CompactReader<'_>) -> Result<LogicalType, FooterE
                 let Ok(value) = u8::try_from(reader.read_i8()?) else {
                     return Err(invalid_value(STRUCTURE, 1, value_offset));
                 };
+                // Per `parquet.thrift`, `IntType.bitWidth` must be 8, 16, 32, or 64.
+                if !matches!(value, 8 | 16 | 32 | 64) {
+                    return Err(invalid_value(STRUCTURE, 1, value_offset));
+                }
                 bit_width = value;
             },
             2: FieldType::Bool(value) => signed = value,

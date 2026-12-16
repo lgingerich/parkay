@@ -1445,3 +1445,216 @@ fn fixed_len_byte_array_wrong_width_literals_return_may_match() {
         }
     }
 }
+
+/// Builds a minimal valid Parquet file whose single column chunk carries the caller's
+/// encoded `Statistics` struct, optional `LogicalType` union body, optional `ColumnOrder`,
+/// and optional `created_by`.
+fn build_single_col_parquet(
+    physical_type_code: i32,
+    logical_type_body: Option<&[u8]>,
+    column_order_type_defined: bool,
+    created_by: Option<&str>,
+    statistics_body: &[u8],
+) -> Vec<u8> {
+    let mut root = compact::Writer::new();
+    root.field_binary(4, b"root");
+    root.field_i32(5, 1); // num_children = 1
+    let root_bytes = root.finish();
+
+    let mut leaf = compact::Writer::new();
+    leaf.field_i32(1, physical_type_code);
+    leaf.field_i32(3, 0); // REQUIRED
+    leaf.field_binary(4, b"col");
+    if let Some(lt) = logical_type_body {
+        leaf.field_struct(10, lt);
+    }
+    let leaf_bytes = leaf.finish();
+
+    let mut col_meta = compact::Writer::new();
+    col_meta.field_i32(1, physical_type_code);
+    col_meta.field_list(2, compact::ELEM_I32, 1, |buf| {
+        compact::write_zigzag_i64(buf, 0); // PLAIN
+    });
+    col_meta.field_list(3, compact::ELEM_BINARY, 1, |buf| {
+        compact::write_binary(buf, b"col");
+    });
+    col_meta.field_i32(4, 0); // UNCOMPRESSED
+    col_meta.field_i64(5, 4); // num_values
+    col_meta.field_i64(6, 32); // total_uncompressed_size
+    col_meta.field_i64(7, 32); // total_compressed_size
+    col_meta.field_i64(9, 4); // data_page_offset
+    col_meta.field_struct(12, statistics_body);
+    let col_meta_bytes = col_meta.finish();
+
+    let mut chunk = compact::Writer::new();
+    chunk.field_i64(2, 4); // file_offset
+    chunk.field_struct(3, &col_meta_bytes);
+    let chunk_bytes = chunk.finish();
+
+    let mut rg = compact::Writer::new();
+    rg.field_list(1, compact::ELEM_STRUCT, 1, |buf| {
+        buf.extend_from_slice(&chunk_bytes);
+    });
+    rg.field_i64(2, 32); // total_byte_size
+    rg.field_i64(3, 4); // num_rows
+    let rg_bytes = rg.finish();
+
+    let mut footer = compact::Writer::new();
+    footer.field_i32(1, 2); // version
+    footer.field_list(2, compact::ELEM_STRUCT, 2, |buf| {
+        buf.extend_from_slice(&root_bytes);
+        buf.extend_from_slice(&leaf_bytes);
+    });
+    footer.field_i64(3, 4); // num_rows
+    footer.field_list(4, compact::ELEM_STRUCT, 1, |buf| {
+        buf.extend_from_slice(&rg_bytes);
+    });
+    if let Some(writer) = created_by {
+        footer.field_binary(6, writer.as_bytes());
+    }
+    if column_order_type_defined {
+        let mut type_order = compact::Writer::new();
+        type_order.field_struct(1, &[0x00]); // TypeDefinedOrder {}
+        let order_bytes = type_order.finish();
+        footer.field_list(7, compact::ELEM_STRUCT, 1, |buf| {
+            buf.extend_from_slice(&order_bytes);
+        });
+    }
+    let footer_bytes = footer.finish();
+
+    let mut file = Vec::with_capacity(4 + 32 + footer_bytes.len() + 8);
+    file.extend_from_slice(b"PAR1");
+    file.resize(4 + 32, 0);
+    file.extend_from_slice(&footer_bytes);
+    file.extend_from_slice(&(footer_bytes.len() as u32).to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+    file
+}
+
+#[test]
+fn deprecated_float_and_double_stats_never_exclude() {
+    let limits = Limits::default();
+
+    // Deprecated Statistics.max (field 1) and Statistics.min (field 2), with no modern
+    // min_value/max_value. Pre-PARQUET-1246 writers (parquet-mr 1.8.x–1.9.x, unknown
+    // writers with created_by = None) could write corrupted NaN / signed-zero bounds.
+    let mut f32_stats = compact::Writer::new();
+    f32_stats.field_binary(1, &10.0_f32.to_le_bytes()); // deprecated max
+    f32_stats.field_binary(2, &1.0_f32.to_le_bytes()); // deprecated min
+    f32_stats.field_i64(3, 0); // null_count
+    let f32_stats_bytes = f32_stats.finish();
+
+    let mut f64_stats = compact::Writer::new();
+    f64_stats.field_binary(1, &10.0_f64.to_le_bytes()); // deprecated max
+    f64_stats.field_binary(2, &1.0_f64.to_le_bytes()); // deprecated min
+    f64_stats.field_i64(3, 0); // null_count
+    let f64_stats_bytes = f64_stats.finish();
+
+    for created_by in [
+        Some("parquet-mr version 1.8.2 (build abc)"),
+        Some("parquet-mr version 1.9.0 (build def)"),
+        None,
+    ] {
+        for (phys_code, stats_bytes, pred, label) in [
+            (
+                4_i32,
+                &f32_stats_bytes[..],
+                Predicate::Eq(Value::Float(100.0)),
+                "FLOAT",
+            ),
+            (
+                5_i32,
+                &f64_stats_bytes[..],
+                Predicate::Gt(Value::Double(100.0)),
+                "DOUBLE",
+            ),
+        ] {
+            let file = build_single_col_parquet(phys_code, None, false, created_by, stats_bytes);
+            let (schema, metadata) = open_file(&file, &limits);
+            let mut facts = ChunkFacts::new();
+            metadata
+                .extract(
+                    &Request::new(Columns::All, 0..1).with_statistics(),
+                    &mut facts,
+                )
+                .unwrap();
+            let stats = facts
+                .statistics(ChunkSlot {
+                    row_group: 0,
+                    column: 0,
+                })
+                .unwrap();
+            assert!(stats.bounds_are_deprecated());
+            let pruner = ColumnPruner::new(
+                schema.column(0).unwrap(),
+                None,
+                metadata.created_by().unwrap(),
+            );
+            assert_eq!(
+                pruner.prune_row_group(stats, &metadata, &facts, 4, &pred),
+                PruneResult::MayMatch,
+                "{label} created_by={created_by:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn logical_type_variant_on_primitive_leaf_fails_closed() {
+    let limits = Limits::default();
+
+    // LogicalType union member 16 = VARIANT (empty VariantType struct).
+    let mut variant_lt = compact::Writer::new();
+    variant_lt.field_struct(16, &[0x00]);
+    let variant_lt_bytes = variant_lt.finish();
+
+    // Modern min_value (field 6) and max_value (field 5) for an INT32 leaf [1, 10].
+    let mut i32_stats = compact::Writer::new();
+    i32_stats.field_i64(3, 0); // null_count
+    i32_stats.field_binary(5, &10_i32.to_le_bytes()); // max_value
+    i32_stats.field_binary(6, &1_i32.to_le_bytes()); // min_value
+    let i32_stats_bytes = i32_stats.finish();
+
+    let file = build_single_col_parquet(
+        1, // INT32
+        Some(&variant_lt_bytes),
+        true,
+        Some("parquet-rs version 55.1.0"),
+        &i32_stats_bytes,
+    );
+    let (schema, metadata) = open_file(&file, &limits);
+    let node = schema.column(0).unwrap();
+    assert!(matches!(
+        node.logical_type(),
+        Some(LogicalType::Variant { .. })
+    ));
+
+    let mut facts = ChunkFacts::new();
+    metadata
+        .extract(
+            &Request::new(Columns::All, 0..1).with_statistics(),
+            &mut facts,
+        )
+        .unwrap();
+    let stats = facts
+        .statistics(ChunkSlot {
+            row_group: 0,
+            column: 0,
+        })
+        .unwrap();
+    let pruner = ColumnPruner::new(
+        node,
+        Some(ColumnOrder::TypeDefined),
+        metadata.created_by().unwrap(),
+    );
+    assert_eq!(
+        pruner.prune_row_group(
+            stats,
+            &metadata,
+            &facts,
+            4,
+            &Predicate::Eq(Value::Int32(999)),
+        ),
+        PruneResult::MayMatch
+    );
+}

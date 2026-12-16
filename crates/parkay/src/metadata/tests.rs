@@ -4106,3 +4106,416 @@ fn geospatial_statistics_rejects_missing_bbox_field() {
         }
     ));
 }
+
+#[test]
+fn column_chunk_non_ascending_fields_are_checked_after_meta_data() {
+    let location_only = Request::new(Columns::All, 0..1).with_location();
+
+    // `file_path` (field 1) appearing after `meta_data` (field 3) must still be rejected
+    // as `Unsupported::ExternalFile` even when only `location` is requested.
+    let trailing_file_path = one_chunk_struct(Value::Struct(vec![
+        (2, Value::I64(0)),
+        (3, Value::Struct(column_metadata(4, 100))),
+        (1, text("other.parquet")),
+    ]));
+    assert!(matches!(
+        chunk_error(&trailing_file_path, &location_only),
+        FooterError::Unsupported {
+            feature: Unsupported::ExternalFile,
+            ..
+        }
+    ));
+
+    // Unencrypted `PAR1` `ColumnChunk` with `crypto_metadata` (field 8) after `meta_data`
+    // (field 3) must still be rejected as `Unsupported::Encryption` under `.with_location()`.
+    let trailing_crypto = one_chunk_struct(Value::Struct(vec![
+        (2, Value::I64(0)),
+        (3, Value::Struct(column_metadata(4, 100))),
+        (8, Value::Struct(vec![])),
+    ]));
+    assert!(matches!(
+        chunk_error(&trailing_crypto, &location_only),
+        FooterError::Unsupported {
+            feature: Unsupported::Encryption,
+            ..
+        }
+    ));
+
+    // Duplicate `meta_data` (field 3) after an early-breaking `ColumnMetaData` is rejected.
+    let duplicate_meta = one_chunk_struct(Value::Struct(vec![
+        (2, Value::I64(0)),
+        (3, Value::Struct(column_metadata(4, 100))),
+        (3, Value::Struct(column_metadata(4, 100))),
+    ]));
+    assert!(matches!(
+        chunk_error(&duplicate_meta, &location_only),
+        FooterError::DuplicateField {
+            structure: Structure::ColumnChunk,
+            field: 3,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn int_logical_type_validates_bit_width_against_parquet_spec() {
+    let logical_int = |bit_width: i8, signed: bool| {
+        Value::Struct(vec![(
+            10,
+            Value::Struct(vec![(1, Value::I8(bit_width)), (2, Value::Bool(signed))]),
+        )])
+    };
+
+    for bit_width in [8_i8, 16, 32, 64] {
+        for signed in [false, true] {
+            let physical_type = if bit_width == 64 { 2 } else { 1 };
+            let col = element(
+                "c",
+                vec![
+                    (1, Value::I32(physical_type)),
+                    (3, Value::I32(0)),
+                    (10, logical_int(bit_width, signed)),
+                ],
+            );
+            let schema = schema_of(vec![root(1), col]).unwrap();
+            assert_eq!(
+                schema.column(0).unwrap().logical_type(),
+                Some(LogicalType::Integer {
+                    bit_width: u8::try_from(bit_width).unwrap(),
+                    signed,
+                })
+            );
+        }
+    }
+
+    for invalid_width in [-8_i8, -1, 0, 1, 7, 15, 24, 31, 48, 63, 65, 127] {
+        let col = element(
+            "c",
+            vec![
+                (1, Value::I32(1)),
+                (3, Value::I32(0)),
+                (10, logical_int(invalid_width, true)),
+            ],
+        );
+        let err = schema_of(vec![root(1), col]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FooterError::InvalidValue {
+                    structure: Structure::LogicalType,
+                    field: 1,
+                    ..
+                }
+            ),
+            "expected InvalidValue for IntType.bitWidth={invalid_width}, got {err:?}"
+        );
+    }
+}
+
+#[cfg(feature = "encryption")]
+mod encryption_unit_tests {
+    use aes_gcm::aead::{AeadInPlace, KeyInit};
+    use aes_gcm::{Aes128Gcm, Nonce};
+
+    use super::*;
+    use crate::crypto::{AesKey, FileAad, FileDecryptionProperties, ModuleType};
+    use crate::errors::CryptoError;
+    use crate::metadata::open_encrypted;
+
+    fn encrypt_gcm_framed_test(key: &[u8; 16], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let cipher = Aes128Gcm::new_from_slice(key).unwrap();
+        let nonce_bytes = [0x42_u8; 12];
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let mut buf = plaintext.to_vec();
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, aad, &mut buf)
+            .unwrap();
+        let frame_len = u32::try_from(nonce_bytes.len() + buf.len() + tag.len()).unwrap();
+        let mut out = Vec::with_capacity(4 + frame_len as usize);
+        out.extend_from_slice(&frame_len.to_le_bytes());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&buf);
+        out.extend_from_slice(&tag);
+        out
+    }
+
+    fn aes_gcm_algo_value(aad_file_unique: &[u8]) -> Value {
+        // EncryptionAlgorithm union: field 1 = AES_GCM_V1 { 2: aad_file_unique }
+        Value::Struct(vec![(
+            1,
+            Value::Struct(vec![(2, Value::Binary(aad_file_unique.to_vec()))]),
+        )])
+    }
+
+    fn pare_tail(algo: Value, encrypted_fmd: &[u8]) -> Vec<u8> {
+        let fcm = encoded(&Value::Struct(vec![(1, algo)]));
+        let mut footer = Vec::with_capacity(fcm.len() + encrypted_fmd.len());
+        footer.extend_from_slice(&fcm);
+        footer.extend_from_slice(encrypted_fmd);
+        let mut tail = footer.clone();
+        tail.extend_from_slice(&u32::try_from(footer.len()).unwrap().to_le_bytes());
+        tail.extend_from_slice(b"PARE");
+        tail
+    }
+
+    fn encrypted_column_chunk(column_name: &str, encrypted_meta: Vec<u8>) -> Value {
+        let crypto_meta = Value::Struct(vec![(
+            2,
+            Value::Struct(vec![(
+                1,
+                Value::List(ElementType::Binary, vec![text(column_name)]),
+            )]),
+        )]);
+        Value::Struct(vec![
+            (2, Value::I64(0)),
+            (8, crypto_meta),
+            (9, Value::Binary(encrypted_meta)),
+        ])
+    }
+
+    #[test]
+    fn pare_footer_and_encrypted_column_metadata_reject_trailing_gcm_bytes() {
+        let footer_key = *b"0123456789012345";
+        let col_key = *b"1234567890123450";
+        let aad_unique = b"unique12";
+        let file_aad = FileAad::new(None, aad_unique);
+
+        let col_meta_bytes = encoded(&Value::Struct(column_metadata(4, 100)));
+        let mut col_aad = Vec::new();
+        file_aad.write_column_module_aad(ModuleType::ColumnMetaData, 0, 0, &mut col_aad);
+        let enc_col_meta = encrypt_gcm_framed_test(&col_key, &col_aad, &col_meta_bytes);
+
+        let build_fmd = |col_meta_payload: Vec<u8>| {
+            encoded(&Value::Struct(vec![
+                (1, Value::I32(2)),
+                (2, structs(vec![root(1), leaf("a", 1, 0)])),
+                (3, Value::I64(10)),
+                (
+                    4,
+                    structs(vec![row_group(
+                        vec![encrypted_column_chunk("a", col_meta_payload)],
+                        10,
+                    )]),
+                ),
+            ]))
+        };
+
+        let mut footer_aad = Vec::new();
+        file_aad.write_footer_aad(&mut footer_aad);
+        let props = FileDecryptionProperties::new()
+            .with_footer_key(AesKey::try_from(&footer_key[..]).unwrap())
+            .with_column_key("a", AesKey::try_from(&col_key[..]).unwrap());
+
+        // 1. Valid PARE footer opens and extracts cleanly.
+        let valid_fmd = build_fmd(enc_col_meta.clone());
+        let enc_fmd = encrypt_gcm_framed_test(&footer_key, &footer_aad, &valid_fmd);
+        let valid_tail = pare_tail(aes_gcm_algo_value(aad_unique), &enc_fmd);
+        let Opened::File { metadata, .. } =
+            open_encrypted(&valid_tail, FILE_SIZE, &Limits::default(), None, &props).unwrap()
+        else {
+            panic!("expected Opened::File");
+        };
+        let mut facts = ChunkFacts::new();
+        metadata
+            .extract(
+                &Request::new(Columns::All, 0..1).with_location(),
+                &mut facts,
+            )
+            .unwrap();
+
+        // 2. Appending 1 trailing byte inside the PARE footer payload must fail.
+        let mut trailing_fmd = enc_fmd;
+        trailing_fmd.push(0xAA);
+        let bad_pare_tail = pare_tail(aes_gcm_algo_value(aad_unique), &trailing_fmd);
+        let pare_err = open_encrypted(&bad_pare_tail, FILE_SIZE, &Limits::default(), None, &props)
+            .unwrap_err();
+        assert_eq!(
+            pare_err,
+            OpenError::Crypto(CryptoError::FrameLengthMismatch)
+        );
+
+        // 3. Appending 1 trailing byte inside `encrypted_column_metadata` (field 9) must fail.
+        let mut trailing_col_meta = enc_col_meta;
+        trailing_col_meta.push(0xBB);
+        let fmd_with_trailing_col = build_fmd(trailing_col_meta);
+        let enc_fmd2 = encrypt_gcm_framed_test(&footer_key, &footer_aad, &fmd_with_trailing_col);
+        let tail_col_err = pare_tail(aes_gcm_algo_value(aad_unique), &enc_fmd2);
+        let Opened::File {
+            metadata: meta_col_err,
+            ..
+        } = open_encrypted(&tail_col_err, FILE_SIZE, &Limits::default(), None, &props).unwrap()
+        else {
+            panic!("expected Opened::File");
+        };
+        let col_err = meta_col_err
+            .extract(
+                &Request::new(Columns::All, 0..1).with_location(),
+                &mut facts,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            col_err,
+            ExtractError::ColumnChunk {
+                row_group: 0,
+                column: 0,
+                source: FooterError::Crypto(CryptoError::FrameLengthMismatch),
+            }
+        ));
+    }
+
+    #[test]
+    fn encrypted_file_allows_plaintext_columns_past_i16_max_column() {
+        let footer_key = *b"0123456789012345";
+        let aad_unique = b"widefile";
+        let props = FileDecryptionProperties::new()
+            .with_footer_key(AesKey::try_from(&footer_key[..]).unwrap())
+            .with_plaintext_footer_integrity_check(false);
+
+        // 32,770 columns in one row group:
+        // - col 0: encrypted with footer key (inline metadata + crypto_metadata)
+        // - col 32,768: plaintext column (index > i16::MAX)
+        // - col 32,769: encrypted column (index > i16::MAX)
+        let col_count = 32_770_usize;
+        let mut schema_elems = Vec::with_capacity(col_count + 1);
+        schema_elems.push(root(i32::try_from(col_count).unwrap()));
+        let mut chunks = Vec::with_capacity(col_count);
+        let footer_key_crypto = Value::Struct(vec![(1, Value::Struct(vec![]))]);
+        for i in 0..col_count {
+            schema_elems.push(leaf("c", 1, 0));
+            if i == 0 || i == 32_769 {
+                chunks.push(Value::Struct(vec![
+                    (2, Value::I64(0)),
+                    (3, Value::Struct(column_metadata(4, 100))),
+                    (8, footer_key_crypto.clone()),
+                ]));
+            } else {
+                chunks.push(chunk(column_metadata(4, 100)));
+            }
+        }
+        let fmd_wide_cols = footer_bytes(vec![
+            (1, Value::I32(2)),
+            (2, structs(schema_elems)),
+            (3, Value::I64(10)),
+            (4, structs(vec![row_group(chunks, 10)])),
+            (8, aes_gcm_algo_value(aad_unique)),
+        ]);
+        let wide_col_tail = tail_of(&fmd_wide_cols);
+        let Opened::File {
+            metadata: wide_meta,
+            ..
+        } = open_encrypted(&wide_col_tail, FILE_SIZE, &Limits::default(), None, &props).unwrap()
+        else {
+            panic!("expected Opened::File");
+        };
+        assert!(wide_meta.is_encrypted());
+
+        let mut facts = ChunkFacts::new();
+        // Plaintext column at index 32,768 succeeds and has no decryptor.
+        wide_meta
+            .extract(
+                &Request::new(Columns::Indices(&[0, 32_768]), 0..1).with_location(),
+                &mut facts,
+            )
+            .unwrap();
+        assert!(wide_meta.column_decryptor(0, 0).unwrap().is_some());
+        assert!(wide_meta.column_decryptor(0, 32_768).unwrap().is_none());
+
+        // Encrypted column at index 32,769 still fails with OrdinalOutOfRange.
+        let extract_err = wide_meta
+            .extract(
+                &Request::new(Columns::Indices(&[32_769]), 0..1).with_location(),
+                &mut facts,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            extract_err,
+            ExtractError::ColumnChunk {
+                row_group: 0,
+                column: 32_769,
+                source: FooterError::Crypto(CryptoError::OrdinalOutOfRange),
+            }
+        ));
+        let dec_err = wide_meta.column_decryptor(0, 32_769).unwrap_err();
+        assert!(matches!(
+            dec_err,
+            ExtractError::ColumnChunk {
+                row_group: 0,
+                column: 32_769,
+                source: FooterError::Crypto(CryptoError::OrdinalOutOfRange),
+            }
+        ));
+    }
+
+    #[test]
+    fn encrypted_file_allows_plaintext_columns_past_i16_max_row_group() {
+        let footer_key = *b"0123456789012345";
+        let aad_unique = b"manyrg00";
+        let props = FileDecryptionProperties::new()
+            .with_footer_key(AesKey::try_from(&footer_key[..]).unwrap())
+            .with_plaintext_footer_integrity_check(false);
+
+        // 32,769 row groups without explicit `ordinal`, 2 columns (col 0 plaintext,
+        // col 1 encrypted). Row group 32,768 has index > i16::MAX.
+        let rg_count = 32_769_usize;
+        let footer_key_crypto = Value::Struct(vec![(1, Value::Struct(vec![]))]);
+        let plain_chunk = chunk(column_metadata(4, 100));
+        let enc_chunk = Value::Struct(vec![
+            (2, Value::I64(0)),
+            (3, Value::Struct(column_metadata(104, 100))),
+            (8, footer_key_crypto),
+        ]);
+        let mut rgs = Vec::with_capacity(rg_count);
+        for _ in 0..rg_count {
+            rgs.push(row_group(vec![plain_chunk.clone(), enc_chunk.clone()], 1));
+        }
+        let fmd_many_rgs = footer_bytes(vec![
+            (1, Value::I32(2)),
+            (2, structs(vec![root(2), leaf("p", 1, 0), leaf("e", 1, 0)])),
+            (3, Value::I64(i64::try_from(rg_count).unwrap())),
+            (4, structs(rgs)),
+            (8, aes_gcm_algo_value(aad_unique)),
+        ]);
+        let many_rg_tail = tail_of(&fmd_many_rgs);
+        let Opened::File {
+            metadata: rg_meta, ..
+        } = open_encrypted(&many_rg_tail, FILE_SIZE, &Limits::default(), None, &props).unwrap()
+        else {
+            panic!("expected Opened::File");
+        };
+
+        let mut facts = ChunkFacts::new();
+        // Plaintext column in row group 32,768 succeeds and returns Ok(None) decryptor.
+        rg_meta
+            .extract(
+                &Request::new(Columns::Indices(&[0]), 32_768..32_769).with_location(),
+                &mut facts,
+            )
+            .unwrap();
+        assert!(rg_meta.column_decryptor(32_768, 0).unwrap().is_none());
+
+        // Encrypted column in row group 32,768 fails with OrdinalOutOfRange.
+        let extract_err = rg_meta
+            .extract(
+                &Request::new(Columns::Indices(&[1]), 32_768..32_769).with_location(),
+                &mut facts,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            extract_err,
+            ExtractError::ColumnChunk {
+                row_group: 32_768,
+                column: 1,
+                source: FooterError::Crypto(CryptoError::OrdinalOutOfRange),
+            }
+        ));
+        let dec_err = rg_meta.column_decryptor(32_768, 1).unwrap_err();
+        assert!(matches!(
+            dec_err,
+            ExtractError::ColumnChunk {
+                row_group: 32_768,
+                column: 1,
+                source: FooterError::Crypto(CryptoError::OrdinalOutOfRange),
+            }
+        ));
+    }
+}

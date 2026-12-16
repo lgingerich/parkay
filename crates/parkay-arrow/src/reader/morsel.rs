@@ -728,21 +728,6 @@ mod tests {
     }
 
     #[test]
-    fn nonzero_first_row_index_falls_back_to_uniform() {
-        let oi = make_offset_index(&[50, 150, 250], 350);
-        let morsels = plan_row_group_morsels(2, 350, Some(&oi), 100);
-        assert_eq!(
-            morsels,
-            vec![
-                RowGroupMorsel::new(2, 0..100),
-                RowGroupMorsel::new(2, 100..200),
-                RowGroupMorsel::new(2, 200..300),
-                RowGroupMorsel::new(2, 300..350),
-            ]
-        );
-    }
-
-    #[test]
     fn none_offset_index_falls_back_to_uniform() {
         let morsels = plan_row_group_morsels(0, 250, None, 100);
         assert_eq!(
@@ -781,8 +766,6 @@ mod tests {
             (50, 8, 120, 1_000, &[0, 100, 200, 300, 400, 500, 800, 950]),
             // Single-page OffsetIndex -> midpoint fallback.
             (100, 4_000, 5_000, 500, &[0]),
-            // OffsetIndex not starting at row 0 -> midpoint fallback.
-            (100, 4_000, 5_000, 500, &[10, 250]),
         ];
 
         for &(rg_start, rg_bytes, file_size, rg_rows, first_rows) in cases {

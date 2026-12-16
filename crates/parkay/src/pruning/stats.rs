@@ -1546,7 +1546,22 @@ fn prune_float<F: FloatBound>(
         }
         return match predicate {
             Predicate::NotEq(_) => PruneResult::AllMatch,
-            _ => PruneResult::Exclude,
+            Predicate::Eq(_)
+            | Predicate::Lt(_)
+            | Predicate::LtEq(_)
+            | Predicate::Gt(_)
+            | Predicate::GtEq(_)
+            | Predicate::Between { .. }
+            | Predicate::In(_) => PruneResult::Exclude,
+            Predicate::IsNull
+            | Predicate::IsNotNull
+            | Predicate::StartsWith { .. }
+            | Predicate::EndsWith { .. }
+            | Predicate::Contains { .. }
+            | Predicate::Like { .. }
+            | Predicate::EqIgnoreAsciiCase(_)
+            | Predicate::NotEqIgnoreAsciiCase(_)
+            | Predicate::InIgnoreAsciiCase(_) => PruneResult::MayMatch,
         };
     }
 
@@ -3035,5 +3050,87 @@ mod tests {
             &BoundingBox::new(170.0, -170.0, 0.0, 10.0),
             true,
         ));
+    }
+
+    #[test]
+    fn float16_all_nan_pattern_predicates_return_may_match() {
+        let f16_nan = 0x7E00_u16.to_le_bytes();
+        let pattern_preds = [
+            Predicate::StartsWith {
+                prefix: b"",
+                ignore_ascii_case: false,
+            },
+            Predicate::StartsWith {
+                prefix: b"a",
+                ignore_ascii_case: true,
+            },
+            Predicate::EndsWith {
+                suffix: b"",
+                ignore_ascii_case: false,
+            },
+            Predicate::Contains {
+                needle: b"a",
+                ignore_ascii_case: false,
+            },
+            Predicate::Like {
+                pattern: b"%",
+                ignore_ascii_case: false,
+            },
+            Predicate::EqIgnoreAsciiCase(b"ab"),
+            Predicate::NotEqIgnoreAsciiCase(b"ab"),
+            Predicate::InIgnoreAsciiCase(&[b"ab"]),
+        ];
+
+        // 1. Row-group / unit pruning via both `nan_count == non_null_count` (TypeDefined)
+        //    and same-sign NaN bounds (`Ieee754Total`).
+        for ieee_total in [false, true] {
+            let order = ValueOrder::Float16 { ieee_total };
+            let pruner = test_pruner(
+                PhysicalType::FixedLenByteArray,
+                Some(2),
+                ColumnPruner::FLAG_NON_NULLABLE | ColumnPruner::FLAG_FLOAT16,
+                order,
+            );
+            let unit = UnitStats {
+                row_count: 4,
+                is_all_null: false,
+                null_count: Some(0),
+                nan_count: if ieee_total { None } else { Some(4) },
+                min_bytes: Some(&f16_nan),
+                max_bytes: Some(&f16_nan),
+                min_is_exact: Some(true),
+                max_is_exact: Some(true),
+                order: Some(order),
+            };
+            for pred in &pattern_preds {
+                assert_eq!(
+                    pruner.prune_unit(&unit, pred, false),
+                    PruneResult::MayMatch,
+                    "unit ieee_total={ieee_total}, pred={pred:?}"
+                );
+            }
+
+            // 2. Page pruning via `ColumnPruner::prune_pages` on an all-NaN FLOAT16 page.
+            let (ci, oi, total_rows) = build_page_indexes(
+                &[f16_nan.to_vec()],
+                &[f16_nan.to_vec()],
+                true,
+                Some(&[0]),
+                if ieee_total { None } else { Some(&[4]) },
+                4,
+            );
+            let mut selection = PageSelection::new();
+            for pred in &pattern_preds {
+                assert_eq!(
+                    pruner.prune_pages(&ci, &oi, total_rows, pred, &mut selection),
+                    Ok(())
+                );
+                assert_eq!(
+                    selection.results(),
+                    &[PruneResult::MayMatch],
+                    "page ieee_total={ieee_total}, pred={pred:?}"
+                );
+            }
+        }
     }
 }

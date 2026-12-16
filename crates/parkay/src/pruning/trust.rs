@@ -70,6 +70,7 @@ fn resolve_type_defined_order(
                 | LogicalType::Unknown
                 | LogicalType::Geometry
                 | LogicalType::Geography { .. }
+                | LogicalType::Variant { .. }
                 | LogicalType::File
                 | LogicalType::Unrecognized
         )
@@ -126,8 +127,9 @@ fn resolve_type_defined_order(
 ///
 /// Deprecated bounds were computed with signed comparison only; trust them solely when
 /// signed order matches the column's physical and logical type. Never trust deprecated
-/// bounds for unsigned integers, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL`,
-/// `FLOAT16`, or `INT96`.
+/// bounds for unsigned integers, `FLOAT`, `DOUBLE` (PARQUET-1246 NaN / signed-zero
+/// corruption in pre-1.10 `parquet-mr`, pre-1.4 `parquet-cpp`, and unknown writers),
+/// `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL`, `FLOAT16`, or `INT96`.
 pub(super) fn resolve_deprecated_order(
     physical_type: PhysicalType,
     logical_type: Option<LogicalType>,
@@ -157,12 +159,6 @@ pub(super) fn resolve_deprecated_order(
             ) =>
         {
             Some(ValueOrder::SignedInt64)
-        }
-        PhysicalType::Float if logical_type.is_none() => {
-            Some(ValueOrder::Float { ieee_total: false })
-        }
-        PhysicalType::Double if logical_type.is_none() => {
-            Some(ValueOrder::Double { ieee_total: false })
         }
         _ => None,
     }
@@ -311,16 +307,10 @@ mod tests {
             resolve_deprecated_order(PhysicalType::Int64, None),
             Some(ValueOrder::SignedInt64)
         );
-        assert_eq!(
-            resolve_deprecated_order(PhysicalType::Float, None),
-            Some(ValueOrder::Float { ieee_total: false })
-        );
-        assert_eq!(
-            resolve_deprecated_order(PhysicalType::Double, None),
-            Some(ValueOrder::Double { ieee_total: false })
-        );
 
-        // Untrusted under deprecated min/max.
+        // Untrusted under deprecated min/max (including FLOAT/DOUBLE per PARQUET-1246).
+        assert_eq!(resolve_deprecated_order(PhysicalType::Float, None), None);
+        assert_eq!(resolve_deprecated_order(PhysicalType::Double, None), None);
         assert_eq!(
             resolve_deprecated_order(
                 PhysicalType::Int32,
@@ -378,5 +368,31 @@ mod tests {
             None
         );
         assert_eq!(resolve_deprecated_order(PhysicalType::Int96, None), None);
+    }
+
+    #[test]
+    fn variant_logical_type_has_undefined_order() {
+        for spec_version in [None, Some(1)] {
+            let variant = Some(LogicalType::Variant {
+                specification_version: spec_version,
+            });
+            for phys in [
+                PhysicalType::Boolean,
+                PhysicalType::Int32,
+                PhysicalType::Int64,
+                PhysicalType::Int96,
+                PhysicalType::Float,
+                PhysicalType::Double,
+                PhysicalType::ByteArray,
+                PhysicalType::FixedLenByteArray,
+            ] {
+                assert_eq!(
+                    resolve_modern_order(phys, variant, Some(4), Some(ColumnOrder::TypeDefined)),
+                    None,
+                    "Variant on {phys:?} must not resolve to a trusted order"
+                );
+                assert_eq!(resolve_deprecated_order(phys, variant), None);
+            }
+        }
     }
 }

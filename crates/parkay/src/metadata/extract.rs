@@ -548,12 +548,6 @@ impl Metadata {
         position: u32,
         targets: ChunkTargets<'_>,
     ) -> Result<(), ExtractError> {
-        #[cfg(feature = "encryption")]
-        let (row_group_ordinal, column_ordinal) = if self.is_encrypted() {
-            self.chunk_aad_ordinals(row_group, column)?
-        } else {
-            (0, 0)
-        };
         let chunk = Chunk {
             footer: &self.footer,
             position,
@@ -561,32 +555,17 @@ impl Metadata {
             #[cfg(feature = "encryption")]
             encryption: self.encryption.as_deref(),
             #[cfg(feature = "encryption")]
-            row_group_ordinal,
+            row_group_ordinal: self.row_group_ordinal(row_group),
             #[cfg(feature = "encryption")]
-            column_ordinal,
+            row_group_index: row_group,
+            #[cfg(feature = "encryption")]
+            column_index: column,
         };
         column_chunk_decode(chunk, targets).map_err(|source| ExtractError::ColumnChunk {
             row_group,
             column,
             source,
         })
-    }
-
-    #[cfg(feature = "encryption")]
-    fn chunk_aad_ordinals(&self, row_group: u32, column: u32) -> Result<(i16, i16), ExtractError> {
-        let ordinal_err = || ExtractError::ColumnChunk {
-            row_group,
-            column,
-            source: crate::errors::FooterError::Crypto(
-                crate::errors::CryptoError::OrdinalOutOfRange,
-            ),
-        };
-        let row_group_ordinal = match self.row_group_ordinal(row_group) {
-            Some(ordinal) => ordinal,
-            None => i16::try_from(row_group).map_err(|_err| ordinal_err())?,
-        };
-        let column_ordinal = i16::try_from(column).map_err(|_err| ordinal_err())?;
-        Ok((row_group_ordinal, column_ordinal))
     }
 
     /// Returns a [`ColumnDecryptor`] for `(row_group, column)` if the file and that column
@@ -622,14 +601,14 @@ impl Metadata {
         }
         let pos_index = row_group as usize * self.column_count as usize + column as usize;
         let position = self.chunk_positions[pos_index];
-        let (row_group_ordinal, column_ordinal) = self.chunk_aad_ordinals(row_group, column)?;
         let chunk = Chunk {
             footer: &self.footer,
             position,
             file_size: self.file_size,
             encryption: self.encryption.as_deref(),
-            row_group_ordinal,
-            column_ordinal,
+            row_group_ordinal: self.row_group_ordinal(row_group),
+            row_group_index: row_group,
+            column_index: column,
         };
         column_chunk_decryptor(chunk).map_err(|source| ExtractError::ColumnChunk {
             row_group,
