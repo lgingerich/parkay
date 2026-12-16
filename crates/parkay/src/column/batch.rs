@@ -11,8 +11,7 @@ use super::layout::{Step, ValuesTarget};
 use super::levels::{LevelsTarget, PageLevels};
 use super::options::BinaryLayout;
 use super::output::{
-    AncestorKind, AncestorOutput, ColumnOutput, OutputBuffer, Progress, Stopped, ViewBuffer,
-    ViewPageSink,
+    AncestorKind, AncestorOutput, ColumnOutput, OutputBuffer, Progress, Stopped, ViewPageSink,
 };
 use super::page::StepTarget;
 use super::reader::{COMPACT_BITMAP_BYTES, CompactScratch};
@@ -68,7 +67,22 @@ enum BatchValues<'a> {
         offsets: &'a mut [u8],
         binary_layout: BinaryLayout,
         view_buffer_index: u32,
+        /// Whether variable-width `values` was capped by `i32::MAX` rather than buffer size.
+        capped_by_i32_max: bool,
     },
+}
+
+/// Flat vs. repeated progress tracking for [`BatchTarget`].
+enum BatchMode {
+    /// Non-repeated column: one slot equals one row, reserved up front.
+    Flat {
+        reserved: u32,
+        /// When a non-repeated selection read reserved fewer rows than `selected_count`, the
+        /// tightest caller buffer to report in [`Stopped::OutputFull`].
+        limiting_buffer: Option<OutputBuffer>,
+    },
+    /// Repeated column: top-level rows are counted as repetition levels close them.
+    Repeated { rows_written: u32 },
 }
 
 /// Validated caller buffers and running progress for one `read` or `read_dictionary` call.
@@ -79,23 +93,15 @@ pub(super) struct BatchTarget<'a, 'b> {
     validity: Option<&'a mut [u8]>,
     ancestors: &'a mut [AncestorOutput<'b>],
     leaf_nullable: bool,
-    repeated: bool,
-    /// Whether variable-width `values` was capped by `i32::MAX` rather than buffer size.
-    variable_capped_by_i32_max: bool,
-    /// When a non-repeated selection read reserved fewer rows than `selected_count`, the
-    /// tightest caller buffer to report in [`Stopped::OutputFull`].
-    limiting_buffer: Option<OutputBuffer>,
+    mode: BatchMode,
     /// Optional sink for zero-copy `PLAIN` `ByteView` page buffers.
-    view_page_buffers: Option<&'a mut Vec<ViewBuffer>>,
-    view_page_buffer_base: u32,
+    view_page_sink: Option<ViewPageSink<'a>>,
     /// The output's counts, which `commit` adds the call's to. Until then `*slot_count`
     /// is the bit of the call's first leaf slot in leaf bitmaps.
     row_count: &'a mut u32,
     slot_count: &'a mut u32,
     null_count: &'a mut u32,
     values_size: &'a mut u64,
-    row_count_reserved: u32,
-    rows_written: u32,
     slots_written: u32,
     null_count_written: u32,
 }
@@ -153,24 +159,10 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         if leaf_nullable && validity.is_none() {
             return Err(ReadError::ValidityMissing);
         }
-        let requested = match mode {
-            ReserveMode::Exact(n) | ReserveMode::UpTo(n) => n,
-        };
-        // The one place the `u32` row/slot count is enforced: past it, the buffers' sizes
-        // below are reported as they are rather than capped.
-        let requested_rows_end = u64::from(*output_row_count) + u64::from(requested);
-        if requested_rows_end > u64::from(u32::MAX) {
-            return Err(ReadError::RowsBeyondLimit {
-                rows: requested_rows_end,
-            });
-        }
+        let requested = mode.requested();
+        check_u32_limit(*output_row_count, requested)?;
         if !repeated {
-            let requested_slots_end = u64::from(*output_slot_count) + u64::from(requested);
-            if requested_slots_end > u64::from(u32::MAX) {
-                return Err(ReadError::RowsBeyondLimit {
-                    rows: requested_slots_end,
-                });
-            }
+            check_u32_limit(*output_slot_count, requested)?;
         }
         let (row_count, limiting_buffer) = match mode {
             ReserveMode::Exact(n) => (n, None),
@@ -193,7 +185,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             u64::from(*output_row_count)..u64::from(*output_row_count) + u64::from(row_count);
         let slots =
             u64::from(*output_slot_count)..u64::from(*output_slot_count) + u64::from(row_count);
-        let (values, variable_capped_by_i32_max) = reserve_values(
+        let values = reserve_values(
             values,
             offsets.as_deref_mut(),
             plan.values_layout(),
@@ -212,22 +204,31 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             check_validity_len(validity, min_slots)?;
         }
         validate_ancestors(ancestors, plan, rows.end)?;
+        let batch_mode = if repeated {
+            BatchMode::Repeated { rows_written: 0 }
+        } else {
+            BatchMode::Flat {
+                reserved: row_count,
+                limiting_buffer,
+            }
+        };
+        let view_page_sink = view_page_buffers
+            .as_deref_mut()
+            .map(|buffers| ViewPageSink {
+                buffers,
+                base_index: *view_page_buffer_base,
+            });
         Ok(Self {
             values,
             validity: validity.as_deref_mut(),
             ancestors: &mut **ancestors,
             leaf_nullable,
-            repeated,
-            variable_capped_by_i32_max,
-            limiting_buffer,
-            view_page_buffers: view_page_buffers.as_deref_mut(),
-            view_page_buffer_base: *view_page_buffer_base,
+            mode: batch_mode,
+            view_page_sink,
             row_count: output_row_count,
             slot_count: output_slot_count,
             null_count,
             values_size,
-            row_count_reserved: row_count,
-            rows_written: 0,
             slots_written: 0,
             null_count_written: 0,
         })
@@ -237,9 +238,12 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     /// not hold every selected row, defaulting to [`OutputBuffer::Values`].
     #[inline]
     pub(super) const fn limiting_buffer(&self) -> OutputBuffer {
-        match self.limiting_buffer {
-            Some(buffer) => buffer,
-            None => OutputBuffer::Values,
+        match self.mode {
+            BatchMode::Flat {
+                limiting_buffer: Some(buffer),
+                ..
+            } => buffer,
+            _ => OutputBuffer::Values,
         }
     }
 
@@ -247,8 +251,13 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     /// equal rows).
     #[inline]
     pub(super) const fn slots_left(&self) -> u32 {
-        debug_assert!(!self.repeated);
-        self.row_count_reserved - self.slots_written
+        match self.mode {
+            BatchMode::Flat { reserved, .. } => reserved - self.slots_written,
+            BatchMode::Repeated { .. } => {
+                debug_assert!(false, "slots_left called on repeated BatchTarget");
+                0
+            }
+        }
     }
 
     /// Slots written so far in this call.
@@ -260,7 +269,10 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     /// Top-level rows completed so far in this call.
     #[inline]
     pub(super) const fn rows_written(&self) -> u32 {
-        self.rows_written
+        match self.mode {
+            BatchMode::Repeated { rows_written } => rows_written,
+            BatchMode::Flat { .. } => self.slots_written,
+        }
     }
 
     /// Remaining byte room in the `values` buffer for a variable-width (`BYTE_ARRAY`)
@@ -289,7 +301,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     /// The caller guarantees that every selected row in `selection` fits in `self`'s
     /// reserved slots and variable-width values room.
     pub(super) fn compact_block(&mut self, compact: &CompactScratch, selection: RowSelection<'_>) {
-        debug_assert!(!self.repeated);
+        debug_assert!(matches!(self.mode, BatchMode::Flat { .. }));
         let staged_rows = selection.row_count();
         let mask = selection.bytes();
         let mask_offset = selection.bit_offset();
@@ -331,6 +343,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 offsets,
                 binary_layout,
                 view_buffer_index,
+                ..
             } => compact_variable_block(
                 compact,
                 mask,
@@ -383,15 +396,24 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
     /// Records `count` completed top-level rows in a repeated read.
     #[inline]
     pub(super) const fn add_rows(&mut self, count: u32) {
-        debug_assert!(self.repeated);
-        self.rows_written += count;
+        if let BatchMode::Repeated { rows_written } = &mut self.mode {
+            *rows_written += count;
+        } else {
+            debug_assert!(false, "add_rows called on flat BatchTarget");
+        }
     }
 
     /// Whether a variable-width `OutputFull` happened because 32-bit offsets hit
     /// `i32::MAX` rather than because the caller's slice ran out of space.
     #[inline]
     pub(super) const fn is_variable_at_offset_limit(&self) -> bool {
-        self.variable_capped_by_i32_max
+        matches!(
+            self.values,
+            BatchValues::Variable {
+                capped_by_i32_max: true,
+                ..
+            }
+        )
     }
 
     /// Per-step slot cap for variable-width columns proportional to the remaining
@@ -407,7 +429,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 binary_layout,
                 ..
             } => {
-                if matches!(binary_layout, BinaryLayout::View) && self.view_page_buffers.is_some() {
+                if matches!(binary_layout, BinaryLayout::View) && self.view_page_sink.is_some() {
                     return u32::MAX;
                 }
                 let room = values.len() - *size_written;
@@ -544,10 +566,11 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
             OutputBuffer::Ancestor { index } => {
                 if let Some(ancestor) = self.ancestors.get(index as usize) {
                     let found = ancestor.buffer.len() as u64;
-                    let slots = if self.repeated {
-                        u64::from(ancestor.state.slot_count)
-                    } else {
-                        u64::from(ancestor.state.slot_count) + u64::from(self.slots_written)
+                    let slots = match self.mode {
+                        BatchMode::Repeated { .. } => u64::from(ancestor.state.slot_count),
+                        BatchMode::Flat { .. } => {
+                            u64::from(ancestor.state.slot_count) + u64::from(self.slots_written)
+                        }
                     };
                     match ancestor.kind {
                         AncestorKind::Validity { .. } => {
@@ -584,7 +607,9 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
         slot_count: u32,
         allow_borrowed_view: bool,
     ) -> StepTarget<'_, 'b> {
-        debug_assert!(self.repeated || slot_count <= self.slots_left());
+        debug_assert!(
+            matches!(self.mode, BatchMode::Repeated { .. }) || slot_count <= self.slots_left()
+        );
         let slots_written = self.slots_written as usize;
         let (values, offsets, base_offset, binary_layout, view_buffer_index) =
             match &mut self.values {
@@ -609,6 +634,7 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                     offsets,
                     binary_layout,
                     view_buffer_index,
+                    ..
                 } => {
                     let slot_size = binary_layout.slot_size();
                     let start =
@@ -637,12 +663,10 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 }
             };
         let view_page_sink = if allow_borrowed_view {
-            self.view_page_buffers
-                .as_deref_mut()
-                .map(|buffers| ViewPageSink {
-                    buffers,
-                    base_index: self.view_page_buffer_base,
-                })
+            self.view_page_sink.as_mut().map(|sink| ViewPageSink {
+                buffers: sink.buffers,
+                base_index: sink.base_index,
+            })
         } else {
             None
         };
@@ -719,14 +743,15 @@ impl<'a, 'b> BatchTarget<'a, 'b> {
                 self.slots_written,
             );
         }
-        let rows_completed = if self.repeated {
-            self.rows_written
-        } else {
-            // Every slot of a column without repetition is a row, at every depth.
-            for ancestor in self.ancestors {
-                ancestor.state.slot_count += self.slots_written;
+        let rows_completed = match self.mode {
+            BatchMode::Repeated { rows_written } => rows_written,
+            BatchMode::Flat { .. } => {
+                // Every slot of a column without repetition is a row, at every depth.
+                for ancestor in self.ancestors {
+                    ancestor.state.slot_count += self.slots_written;
+                }
+                self.slots_written
             }
-            self.slots_written
         };
         *self.row_count += rows_completed;
         *self.slot_count += self.slots_written;
@@ -802,8 +827,7 @@ fn compact_variable_block(
 }
 
 /// Validates and slices the caller's values (and leaf offsets, for variable-width columns)
-/// for one call, returning the prepared [`BatchValues`] and whether variable-width room was
-/// capped by `i32::MAX`.
+/// for one call, returning the prepared [`BatchValues`].
 #[expect(
     clippy::too_many_arguments,
     reason = "internal buffer reservation splitting ColumnOutput fields"
@@ -817,39 +841,30 @@ fn reserve_values<'a>(
     output_slot_count: u32,
     values_size: u64,
     view_buffer_index: u32,
-) -> Result<(BatchValues<'a>, bool), ReadError> {
+) -> Result<BatchValues<'a>, ReadError> {
     match (layout, offsets) {
         (ValuesLayout::Fixed { value_size }, _) if repeated => {
             let start = (output_slot_count as usize)
                 .saturating_mul(value_size as usize)
                 .min(values.len());
-            Ok((
-                BatchValues::Fixed {
-                    values: &mut values[start..],
-                    value_size,
-                },
-                false,
-            ))
+            Ok(BatchValues::Fixed {
+                values: &mut values[start..],
+                value_size,
+            })
         }
         (ValuesLayout::Fixed { value_size }, _) => {
             let reserved = reserve_values_stride(values.len(), rows, value_size)?;
-            Ok((
-                BatchValues::Fixed {
-                    values: &mut values[reserved],
-                    value_size,
-                },
-                false,
-            ))
+            Ok(BatchValues::Fixed {
+                values: &mut values[reserved],
+                value_size,
+            })
         }
-        (ValuesLayout::Bitmap, _) if repeated => Ok((BatchValues::Bitmap { values }, false)),
+        (ValuesLayout::Bitmap, _) if repeated => Ok(BatchValues::Bitmap { values }),
         (ValuesLayout::Bitmap, _) => {
             let size = reserve_values_bits(values.len(), rows.end)?;
-            Ok((
-                BatchValues::Bitmap {
-                    values: &mut values[..size],
-                },
-                false,
-            ))
+            Ok(BatchValues::Bitmap {
+                values: &mut values[..size],
+            })
         }
         (ValuesLayout::Variable | ValuesLayout::LargeVariable | ValuesLayout::View, offsets) => {
             let Some(binary_layout) = layout.binary_layout() else {
@@ -859,7 +874,7 @@ fn reserve_values<'a>(
                 return Err(ReadError::OffsetsMissing);
             };
             let large_offsets = matches!(binary_layout, BinaryLayout::Offsets64);
-            let (offsets, (room, base_offset, capped)) = match binary_layout {
+            let (offsets, (room, base_offset, capped_by_i32_max)) = match binary_layout {
                 BinaryLayout::View => {
                     let views = if repeated {
                         offsets
@@ -889,17 +904,15 @@ fn reserve_values<'a>(
                     (offs, value_room)
                 }
             };
-            Ok((
-                BatchValues::Variable {
-                    values: &mut values[room],
-                    base_offset,
-                    size_written: 0,
-                    offsets,
-                    binary_layout,
-                    view_buffer_index,
-                },
-                capped,
-            ))
+            Ok(BatchValues::Variable {
+                values: &mut values[room],
+                base_offset,
+                size_written: 0,
+                offsets,
+                binary_layout,
+                view_buffer_index,
+                capped_by_i32_max,
+            })
         }
     }
 }
@@ -1146,6 +1159,15 @@ fn leaf_slot_capacity(buffers: &LeafBuffers) -> (u32, OutputBuffer) {
     best
 }
 
+/// Checks that `existing + added` fits within `u32::MAX`.
+fn check_u32_limit(existing: u32, added: u32) -> Result<(), ReadError> {
+    let rows = u64::from(existing) + u64::from(added);
+    if rows > u64::from(u32::MAX) {
+        return Err(ReadError::RowsBeyondLimit { rows });
+    }
+    Ok(())
+}
+
 /// Reservation strategy for [`BatchTarget::reserve_mode`].
 #[derive(Debug, Clone, Copy)]
 enum ReserveMode {
@@ -1154,6 +1176,14 @@ enum ReserveMode {
     /// Reserve up to `n` rows that fit in the caller's buffers and record the tightest
     /// buffer when fewer than `n` fit.
     UpTo(u32),
+}
+
+impl ReserveMode {
+    const fn requested(self) -> u32 {
+        match self {
+            Self::Exact(n) | Self::UpTo(n) => n,
+        }
+    }
 }
 
 /// How many additional non-repeated rows fit across `values`, `offsets`, `validity`, and
@@ -1244,17 +1274,12 @@ mod tests {
             validity: None,
             ancestors: &mut [],
             leaf_nullable: false,
-            repeated: true,
-            variable_capped_by_i32_max: false,
-            limiting_buffer: None,
-            view_page_buffers: None,
-            view_page_buffer_base: 0,
+            mode: BatchMode::Repeated { rows_written: 0 },
+            view_page_sink: None,
             row_count: &mut row_count,
             slot_count: &mut slot_count,
             null_count: &mut null_count,
             values_size: &mut values_size,
-            row_count_reserved: 1,
-            rows_written: 0,
             slots_written: 0,
             null_count_written: 0,
         };
@@ -1273,21 +1298,17 @@ mod tests {
                 offsets: &mut var_offsets,
                 binary_layout: BinaryLayout::Offsets32,
                 view_buffer_index: 0,
+                capped_by_i32_max: false,
             },
             validity: None,
             ancestors: &mut [],
             leaf_nullable: false,
-            repeated: true,
-            variable_capped_by_i32_max: false,
-            limiting_buffer: None,
-            view_page_buffers: None,
-            view_page_buffer_base: 0,
+            mode: BatchMode::Repeated { rows_written: 0 },
+            view_page_sink: None,
             row_count: &mut row_count,
             slot_count: &mut slot_count,
             null_count: &mut null_count,
             values_size: &mut values_size,
-            row_count_reserved: 1,
-            rows_written: 0,
             slots_written: 0,
             null_count_written: 0,
         };
@@ -1308,17 +1329,12 @@ mod tests {
             validity: None,
             ancestors: &mut [],
             leaf_nullable: false,
-            repeated: true,
-            variable_capped_by_i32_max: false,
-            limiting_buffer: None,
-            view_page_buffers: None,
-            view_page_buffer_base: 0,
+            mode: BatchMode::Repeated { rows_written: 0 },
+            view_page_sink: None,
             row_count: &mut row_count,
             slot_count: &mut slot_count,
             null_count: &mut null_count,
             values_size: &mut values_size,
-            row_count_reserved: 1,
-            rows_written: 0,
             slots_written: 2,
             null_count_written: 0,
         };

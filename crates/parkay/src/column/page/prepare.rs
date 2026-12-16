@@ -61,6 +61,49 @@ impl StoredBody {
     }
 }
 
+/// Which level sections a data page carries and how they are encoded.
+///
+/// A repeated field always adds a definition level in Parquet, so repetition levels cannot
+/// exist without definition levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageLevelsEncoding {
+    /// Required flat column (or dictionary page): no level sections.
+    None,
+    /// Nullable non-repeated column: definition levels only.
+    Definition(LevelsEncoding),
+    /// Repeated column: both definition and repetition levels.
+    Repeated {
+        definition: LevelsEncoding,
+        repetition: LevelsEncoding,
+    },
+}
+
+impl PageLevelsEncoding {
+    #[inline]
+    pub(super) const fn definition(self) -> Option<LevelsEncoding> {
+        match self {
+            Self::None => None,
+            Self::Definition(def)
+            | Self::Repeated {
+                definition: def, ..
+            } => Some(def),
+        }
+    }
+
+    #[inline]
+    pub(super) const fn repetition(self) -> Option<LevelsEncoding> {
+        match self {
+            Self::None | Self::Definition(_) => None,
+            Self::Repeated { repetition, .. } => Some(repetition),
+        }
+    }
+
+    #[inline]
+    pub(super) const fn has_levels(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// What a data page's header says about its body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::column) struct PendingPage {
@@ -74,13 +117,8 @@ pub(in crate::column) struct PendingPage {
     pub(in crate::column) encoding: PageEncoding,
     /// On-disk body layout.
     pub(super) format: PageFormat,
-    /// How the page's definition levels are stored, or `None` for a page that has none:
-    /// a dictionary page, or a required column's.
-    pub(super) definition_levels: Option<LevelsEncoding>,
-    /// How the page's repetition levels are stored, or `None` for a page that has none: a
-    /// dictionary page, or a column without repetition's. A page that has them has
-    /// definition levels too, since a repeated field adds a definition level.
-    pub(super) repetition_levels: Option<LevelsEncoding>,
+    /// Which level sections the page stores and how they are encoded.
+    pub(super) levels: PageLevelsEncoding,
 }
 
 /// Outcome of [`PendingPage::prepare_or_direct`].
@@ -163,7 +201,7 @@ impl PendingPage {
         };
         let are_levels_compressed = self.codec.is_some()
             && matches!(self.format, PageFormat::V1)
-            && self.definition_levels.is_some();
+            && self.levels.has_levels();
         let framed = if are_levels_compressed {
             None
         } else {
@@ -277,27 +315,42 @@ impl PendingPage {
         plan: ChunkPlan,
         existing_repetition: Option<RepetitionLevels>,
     ) -> Result<(PageLayout, PageLevels, RepetitionLevels), PageReadError> {
-        let layout = match (self.format, self.definition_levels) {
-            (PageFormat::V1, Some(encoding)) => {
+        let layout = match (self.format, self.levels) {
+            (PageFormat::V1, PageLevelsEncoding::None) => {
+                PageLayout::values_only(self.uncompressed_size)
+            }
+            (PageFormat::V1, PageLevelsEncoding::Definition(def_encoding)) => {
                 let levels = V1Levels {
-                    repetition_levels: self.repetition_levels.map(|rep_encoding| {
-                        V1LevelsFormat::new(
-                            rep_encoding,
-                            bit_width_for_max(plan.repetition_level_max),
-                        )
-                    }),
+                    repetition_levels: None,
                     definition_levels: Some(V1LevelsFormat::new(
-                        encoding,
+                        def_encoding,
                         bit_width_for_max(plan.definition_level_max),
                     )),
                 };
                 frame_v1_body(buf, entry_count, levels)?
             }
-            // A page with repetition levels has definition levels too.
-            (PageFormat::V1, None) => PageLayout::values_only(self.uncompressed_size),
+            (
+                PageFormat::V1,
+                PageLevelsEncoding::Repeated {
+                    definition,
+                    repetition,
+                },
+            ) => {
+                let levels = V1Levels {
+                    repetition_levels: Some(V1LevelsFormat::new(
+                        repetition,
+                        bit_width_for_max(plan.repetition_level_max),
+                    )),
+                    definition_levels: Some(V1LevelsFormat::new(
+                        definition,
+                        bit_width_for_max(plan.definition_level_max),
+                    )),
+                };
+                frame_v1_body(buf, entry_count, levels)?
+            }
             (PageFormat::V2(sizes), _) => frame_v2_body(sizes, self.uncompressed_size)?,
         };
-        let Some(encoding) = self.definition_levels else {
+        let Some(encoding) = self.levels.definition() else {
             return Ok((layout, PageLevels::AllValid, RepetitionLevels::None));
         };
         let levels = PageLevels::classify(
@@ -309,7 +362,7 @@ impl PendingPage {
         let repetition_levels = if let Some(repetition) = existing_repetition {
             repetition
         } else {
-            match self.repetition_levels {
+            match self.levels.repetition() {
                 Some(rep_encoding) => {
                     let rep_bytes = layout.repetition_levels(buf);
                     let repetition = RepetitionLevels::new(
@@ -462,8 +515,10 @@ mod tests {
             codec: None,
             encoding,
             format,
-            definition_levels,
-            repetition_levels: None,
+            levels: match definition_levels {
+                Some(enc) => PageLevelsEncoding::Definition(enc),
+                None => PageLevelsEncoding::None,
+            },
         }
     }
 
@@ -554,8 +609,7 @@ mod tests {
                 repetition_levels_size: 0,
                 definition_levels_size: u32::try_from(def_levels.len()).unwrap(),
             }),
-            definition_levels: Some(LevelsEncoding::Rle),
-            repetition_levels: None,
+            levels: PageLevelsEncoding::Definition(LevelsEncoding::Rle),
         };
 
         let mut buffers = Buffers::new();
@@ -582,8 +636,7 @@ mod tests {
                 repetition_levels_size: 0,
                 definition_levels_size: def_len,
             }),
-            definition_levels: Some(LevelsEncoding::Rle),
-            repetition_levels: None,
+            levels: PageLevelsEncoding::Definition(LevelsEncoding::Rle),
         };
 
         let mut buffers = Buffers::new();
@@ -618,8 +671,10 @@ mod tests {
                 repetition_levels_size: u32::try_from(rep_levels.len()).unwrap(),
                 definition_levels_size: u32::try_from(def_levels.len()).unwrap(),
             }),
-            definition_levels: Some(LevelsEncoding::Rle),
-            repetition_levels: Some(LevelsEncoding::Rle),
+            levels: PageLevelsEncoding::Repeated {
+                definition: LevelsEncoding::Rle,
+                repetition: LevelsEncoding::Rle,
+            },
         };
         let plan = ChunkPlan {
             stored_form: StoredForm::Fixed(WIDTH_FOUR),

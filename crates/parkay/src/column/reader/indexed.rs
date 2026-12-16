@@ -281,7 +281,7 @@ impl ActiveChunk {
             });
         }
         self.position = span.next_position;
-        self.seen_data_page = true;
+        self.dictionary.mark_data_page_seen();
         if plan.repeated() {
             let remaining = if span.next_page == indexed.index.page_count() {
                 0
@@ -310,7 +310,7 @@ impl ActiveChunk {
             return Ok(Some(stop));
         }
         let expected_rows = u64::from(page_rows);
-        let Some(page) = self.page.as_ref() else {
+        let Some(current) = self.page.as_mut() else {
             return Err(ReadError::OffsetIndexMismatch {
                 page: page_idx,
                 expected_rows,
@@ -318,7 +318,7 @@ impl ActiveChunk {
             });
         };
         if !plan.repeated() {
-            let found_rows = u64::from(page.entry_count());
+            let found_rows = u64::from(current.page.entry_count());
             if found_rows != expected_rows {
                 self.clear_page();
                 return Err(ReadError::OffsetIndexMismatch {
@@ -327,7 +327,7 @@ impl ActiveChunk {
                     found_rows,
                 });
             }
-        } else if let Some(v2_rows) = page.v2_whole_row_count() {
+        } else if let Some(v2_rows) = current.page.v2_whole_row_count() {
             let found_rows = u64::from(v2_rows);
             if found_rows != expected_rows {
                 self.clear_page();
@@ -340,8 +340,8 @@ impl ActiveChunk {
         } else {
             // V1 repeated page headers carry `num_values` (entries), not `num_rows`.
             // Every row has at least one entry; exact row count is verified across any
-            // mid-page pauses until the page finishes via `self.v1_row_check`.
-            let entry_count = u64::from(page.entry_count());
+            // mid-page pauses until the page finishes via `current.v1_row_check`.
+            let entry_count = u64::from(current.page.entry_count());
             if entry_count < expected_rows {
                 self.clear_page();
                 return Err(ReadError::OffsetIndexMismatch {
@@ -350,7 +350,7 @@ impl ActiveChunk {
                     found_rows: entry_count,
                 });
             }
-            self.v1_row_check = Some(V1RowCountCheck {
+            current.v1_row_check = Some(V1RowCountCheck {
                 page: page_idx,
                 expected_rows,
                 seen_rows: 0,
@@ -367,14 +367,17 @@ impl ActiveChunk {
         row_starts: u32,
         page_finished: bool,
     ) -> Result<(), ReadError> {
-        let Some(check) = &mut self.v1_row_check else {
+        let Some(current) = &mut self.page else {
+            return Ok(());
+        };
+        let Some(check) = &mut current.v1_row_check else {
             return Ok(());
         };
         let seen = check.seen_rows.saturating_add(u64::from(row_starts));
         let page = check.page;
         let expected_rows = check.expected_rows;
         if seen > expected_rows {
-            self.v1_row_check = None;
+            current.v1_row_check = None;
             return Err(ReadError::OffsetIndexMismatch {
                 page,
                 expected_rows,
@@ -382,7 +385,7 @@ impl ActiveChunk {
             });
         }
         if page_finished {
-            self.v1_row_check = None;
+            current.v1_row_check = None;
             if seen != expected_rows {
                 return Err(ReadError::OffsetIndexMismatch {
                     page,

@@ -7,8 +7,7 @@
 //!   decompressed, framed through `crate::page`, and its levels classified.
 //! - `values/`: the values cursor each encoding keeps across a page's steps, and the one
 //!   `match` a step on how the page encodes its values.
-//! - `dictionary.rs`: the chunk's dictionary page ([`PendingDictionary`],
-//!   [`DictionaryState`]) and loading it.
+//! - `dictionary.rs`: the chunk's dictionary page ([`PendingDictionary`]) and loading it.
 //! - `filter.rs`: page-level predicate filtering on [`ActivePage`] (definition-level
 //!   nullness and unified encoded pushdown via `ValuesState::eval_predicate`).
 //! - `mod.rs`: the page being read ([`ActivePage`]) and a ready page's steps,
@@ -20,7 +19,7 @@ mod header;
 mod prepare;
 mod values;
 
-pub(super) use dictionary::{DictionaryState, PendingDictionary};
+pub(super) use dictionary::PendingDictionary;
 pub(super) use filter::{EncodedFilter, FilterContext};
 pub(super) use header::{PageEncoding, ParsedHeader, parse_page_header};
 pub(super) use prepare::StoredBody;
@@ -783,7 +782,7 @@ impl ActivePage {
             }
         };
         let is_stored_values = has_no_v2_level_bytes
-            && pending.definition_levels.is_none()
+            && !pending.levels.has_levels()
             && matches!(pending.encoding, PageEncoding::Plain)
             && pending.codec.is_none()
             && pending.body.crc.is_none();
@@ -1163,7 +1162,7 @@ impl ActivePage {
         ) = (
             self.state,
             self.pending.format,
-            self.pending.repetition_levels,
+            self.pending.levels.repetition(),
         ) {
             let existing = match self.state {
                 PageState::V2RepetitionOnly(rep_levels) => Some(rep_levels),
@@ -1398,8 +1397,7 @@ mod tests {
                 repetition_levels_size: 0,
                 definition_levels_size: def_levels_size,
             }),
-            definition_levels: Some(LevelsEncoding::Rle),
-            repetition_levels: None,
+            levels: prepare::PageLevelsEncoding::Definition(LevelsEncoding::Rle),
         }
     }
 
@@ -1506,8 +1504,7 @@ mod tests {
                 repetition_levels_size: 2,
                 definition_levels_size: 0,
             }),
-            definition_levels: None,
-            repetition_levels: None,
+            levels: prepare::PageLevelsEncoding::None,
         };
         let with_v2_levels = ActivePage::new(4, 4, base);
         assert!(matches!(with_v2_levels.state, PageState::Pending));

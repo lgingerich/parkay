@@ -11,7 +11,7 @@ use crate::column::layout::ValuesDecode;
 use crate::column::options::ReadOptions;
 use crate::column::output::{ChunkBytes, FilterProgress, Stopped};
 use crate::column::page::{
-    ActivePage, DeltaByteArrayValues, DeltaLengthValues, DeltaValues, EncodedFilter, FilterContext,
+    DeltaByteArrayValues, DeltaLengthValues, DeltaValues, EncodedFilter, FilterContext,
     PageEncoding, SplitValues,
 };
 use crate::column::predicate::{DictionaryMatchSummary, FilterKind, PreparedPredicate};
@@ -189,7 +189,7 @@ impl ColumnReader {
         if plan.repeated() {
             return Err(ReadError::Unsupported(Unsupported::RepeatedFilter));
         }
-        if active.dictionary_codes {
+        if active.dictionary.is_codes() {
             return Err(ReadError::Unsupported(Unsupported::DictionaryCodesFilter));
         }
         let prepared = PreparedPredicate::new(
@@ -234,7 +234,7 @@ impl ColumnReader {
             let page_rows = active
                 .page
                 .as_ref()
-                .map_or(0, ActivePage::entries_left)
+                .map_or(0, |c| c.page.entries_left())
                 .min(selection_left);
             let Some(mut page_sel) = selection.slice_mut(consumed, page_rows) else {
                 debug_assert!(false, "page_rows within selection bounds");
@@ -270,7 +270,7 @@ impl ActiveChunk {
         let plan = self.chunk.for_filter();
         let page_rows = selection.row_count();
         let has_selected_rows = selection.any_selected_in(0, page_rows);
-        let Some(page_encoding) = self.page.as_ref().map(ActivePage::encoding) else {
+        let Some(page_encoding) = self.page.as_ref().map(|c| c.page.encoding()) else {
             return Ok((0, None));
         };
 
@@ -300,9 +300,10 @@ impl ActiveChunk {
                 Ok((done, stop))
             }
             PageFilterAction::EncodedPushdown(filter) => {
-                let Some(page) = &mut self.page else {
+                let Some(current) = &mut self.page else {
                     return Ok((0, None));
                 };
+                let page = &mut current.page;
                 let context = FilterContext {
                     filter,
                     dict_match_bits: &ctx.storage.dict_match_bits,
@@ -436,15 +437,16 @@ impl ActiveChunk {
         let partial_page = self
             .page
             .as_ref()
-            .is_some_and(|p| selection.row_count() < p.entries_left());
+            .is_some_and(|c| selection.row_count() < c.page.entries_left());
         if partial_page
             && let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)?
         {
             return Ok(Some(stop));
         }
-        let Some(page) = &mut self.page else {
+        let Some(current) = &mut self.page else {
             return Ok(None);
         };
+        let page = &mut current.page;
         let mut buffers = ctx.storage.page.buffers(ctx.codecs);
         let stop = page.eval_nullness(
             ctx.bytes,
@@ -468,7 +470,7 @@ impl ActiveChunk {
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(u32, Option<Stopped>), ReadError> {
         let plan = self.chunk.for_filter();
-        if self.page.as_ref().is_some_and(ActivePage::uses_dictionary)
+        if self.page.as_ref().is_some_and(|c| c.page.uses_dictionary())
             && let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)?
         {
             return Ok((0, Some(stop)));
@@ -483,9 +485,10 @@ impl ActiveChunk {
                 done += block_rows;
                 continue;
             }
-            let Some(page) = &mut self.page else {
+            let Some(current) = &mut self.page else {
                 return Ok((done, None));
             };
+            let page = &mut current.page;
             let budget = BlockBudget {
                 rows: block_rows,
                 variable_values_room: COMPACT_VARIABLE_BYTES_MAX,

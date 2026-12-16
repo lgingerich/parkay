@@ -3,7 +3,7 @@
 //! a header and a page's levels allow before any value is read.
 
 use super::PendingDictionary;
-use super::prepare::{PendingPage, StoredBody};
+use super::prepare::{PageLevelsEncoding, PendingPage, StoredBody};
 use super::values::{DeltaByteArrayValues, DeltaLengthValues, DeltaValues, SplitValues};
 use crate::column::chunk::{ChunkPlan, TypeEncodings};
 use crate::column::layout::dictionary::DictionaryValues;
@@ -57,21 +57,6 @@ pub(super) enum PageFormat {
     V2(V2LevelsSizes),
 }
 
-/// How a page's level sections are stored, as [`PendingPage`] records them.
-#[derive(Debug, Clone, Copy)]
-struct PageLevelsEncodings {
-    definition_levels: Option<LevelsEncoding>,
-    repetition_levels: Option<LevelsEncoding>,
-}
-
-impl PageLevelsEncodings {
-    /// A page with no levels: a dictionary page, or a required column's.
-    const NONE: Self = Self {
-        definition_levels: None,
-        repetition_levels: None,
-    };
-}
-
 /// A page header, checked against the chunk it is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::column) enum ParsedHeader {
@@ -112,7 +97,7 @@ pub(in crate::column) fn parse_page_header(
                 Encoding::Plain,
                 plan.codec,
                 PageFormat::V1,
-                PageLevelsEncodings::NONE,
+                PageLevelsEncoding::None,
             ),
             other => return Err(PageReadError::Unsupported(Unsupported::Encoding(other))),
         },
@@ -131,25 +116,22 @@ pub(in crate::column) fn parse_page_header(
             // A required column's page has no level bytes, whatever encoding its header
             // gives them (old parquet-mr files say `BIT_PACKED`), and a column without
             // repetition's page no repetition-level bytes.
-            let definition_levels = if plan.nullable() {
-                Some(levels_encoding(page.definition_level_encoding)?)
+            let levels = if plan.repeated() {
+                PageLevelsEncoding::Repeated {
+                    definition: levels_encoding(page.definition_level_encoding)?,
+                    repetition: levels_encoding(page.repetition_level_encoding)?,
+                }
+            } else if plan.nullable() {
+                PageLevelsEncoding::Definition(levels_encoding(page.definition_level_encoding)?)
             } else {
-                None
-            };
-            let repetition_levels = if plan.repeated() {
-                Some(levels_encoding(page.repetition_level_encoding)?)
-            } else {
-                None
+                PageLevelsEncoding::None
             };
             (
                 page.value_count,
                 page.encoding,
                 plan.codec,
                 PageFormat::V1,
-                PageLevelsEncodings {
-                    definition_levels,
-                    repetition_levels,
-                },
+                levels,
             )
         }
         PageKind::DataV2(page) => {
@@ -169,9 +151,6 @@ pub(in crate::column) fn parse_page_header(
             )
         }
     };
-    // A repeated field adds a definition level, so a page with repetition levels has
-    // definition levels too.
-    debug_assert!(levels.repetition_levels.is_none() || levels.definition_levels.is_some());
     let encoding = page_encoding(raw_encoding, plan)?;
     let page = PendingPage {
         body,
@@ -179,8 +158,7 @@ pub(in crate::column) fn parse_page_header(
         codec,
         encoding,
         format,
-        definition_levels: levels.definition_levels,
-        repetition_levels: levels.repetition_levels,
+        levels,
     };
     validate_header_sizes(header, entry_count, &page, stored_form)?;
     let v2_row_count = match header.kind {
@@ -208,7 +186,7 @@ fn parse_v2_levels(
     page: crate::page::header::DataPageV2,
     levels_sizes: V2LevelsSizes,
     plan: ChunkPlan,
-) -> Result<PageLevelsEncodings, PageReadError> {
+) -> Result<PageLevelsEncoding, PageReadError> {
     if plan.nullable() {
         // A non-repeated column has no repetition levels, but one writer stores 2
         // bytes of them anyway (an empty run of bit width 0, in parquet-testing's
@@ -220,9 +198,13 @@ fn parse_v2_levels(
         if !plan.repeated() && page.row_count != page.value_count {
             return Err(PageReadError::LevelsInvalid);
         }
-        Ok(PageLevelsEncodings {
-            definition_levels: Some(LevelsEncoding::Rle),
-            repetition_levels: plan.repeated().then_some(LevelsEncoding::Rle),
+        Ok(if plan.repeated() {
+            PageLevelsEncoding::Repeated {
+                definition: LevelsEncoding::Rle,
+                repetition: LevelsEncoding::Rle,
+            }
+        } else {
+            PageLevelsEncoding::Definition(LevelsEncoding::Rle)
         })
     } else {
         // Note: a required column's page must store no level bytes at all. The
@@ -233,7 +215,7 @@ fn parse_v2_levels(
         if has_levels || page.null_count != 0 || page.row_count != page.value_count {
             return Err(PageReadError::LevelsInvalid);
         }
-        Ok(PageLevelsEncodings::NONE)
+        Ok(PageLevelsEncoding::None)
     }
 }
 
@@ -386,7 +368,7 @@ fn validate_header_sizes(
         }
         .into());
     }
-    if page.definition_levels.is_none() {
+    if !page.levels.has_levels() {
         check_values_size(
             PageValues::All,
             entry_count,

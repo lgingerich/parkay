@@ -26,8 +26,8 @@ use super::output::{
     Stopped,
 };
 use super::page::{
-    ActivePage, DeltaByteArrayState, DictionaryState, PageEncoding, ParsedHeader,
-    PendingDictionary, ReaderBuffers, StepTarget, StoredBody, ValuesBuffers, parse_page_header,
+    ActivePage, DeltaByteArrayState, PageEncoding, ParsedHeader, PendingDictionary, ReaderBuffers,
+    StepTarget, StoredBody, ValuesBuffers, parse_page_header,
 };
 use super::predicate::InScratch;
 use super::repeated::WalkStop;
@@ -149,6 +149,82 @@ const fn staged_block_rows(layout: ValuesLayout) -> u32 {
     }
 }
 
+/// Active data page together with any `OffsetIndex` V1 repeated-page row-count check
+/// tied to its lifetime.
+#[derive(Debug)]
+struct CurrentPage {
+    page: ActivePage,
+    v1_row_check: Option<V1RowCountCheck>,
+}
+
+impl CurrentPage {
+    const fn new(page: ActivePage) -> Self {
+        Self {
+            page,
+            v1_row_check: None,
+        }
+    }
+}
+
+/// Lifecycle of a materialized chunk's optional dictionary page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaterializedDict {
+    /// No dictionary page has been seen yet. `seen_data_page` rejects any dictionary page
+    /// appearing after a data page.
+    None { seen_data_page: bool },
+    /// A dictionary page header was read; its body is lazily loaded on the first
+    /// dictionary-encoded data page.
+    Pending(PendingDictionary),
+    /// The dictionary has been loaded into `ReaderStorage::page.dictionary`.
+    Loaded { entry_count: u32 },
+}
+
+/// Lifecycle of a dictionary-codes chunk's required dictionary page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodesDict {
+    /// The dictionary page header has not been read yet.
+    AwaitingHeader,
+    /// The dictionary page header was read; `read_dictionary` is streaming its entries
+    /// into the caller's output buffers.
+    Pending(PendingDictionary),
+    /// `read_dictionary` has completed; `read` emits compact codes using `CodesDecode`.
+    Ready(CodesDecode),
+}
+
+/// Chunk-level dictionary mode and lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkDictionary {
+    /// Standard materialized decode (dictionary entries gathered into output values).
+    Materialized(MaterializedDict),
+    /// Dictionary-codes decode (`read_dictionary` followed by narrow code reads).
+    Codes(CodesDict),
+}
+
+const _: () = assert!(size_of::<ChunkDictionary>() <= 64);
+
+impl ChunkDictionary {
+    const fn is_codes(self) -> bool {
+        matches!(self, Self::Codes(_))
+    }
+
+    const fn entry_count(self) -> Option<u32> {
+        match self {
+            Self::Materialized(MaterializedDict::None { .. })
+            | Self::Codes(CodesDict::AwaitingHeader) => None,
+            Self::Materialized(MaterializedDict::Pending(dict))
+            | Self::Codes(CodesDict::Pending(dict)) => Some(dict.entry_count()),
+            Self::Materialized(MaterializedDict::Loaded { entry_count }) => Some(entry_count),
+            Self::Codes(CodesDict::Ready(codes)) => Some(codes.dictionary_value_count),
+        }
+    }
+
+    const fn mark_data_page_seen(&mut self) {
+        if let Self::Materialized(MaterializedDict::None { seen_data_page }) = self {
+            *seen_data_page = true;
+        }
+    }
+}
+
 /// Per-chunk reading state, constructed fresh by [`ColumnReader::begin`].
 #[derive(Debug)]
 struct ActiveChunk {
@@ -164,23 +240,17 @@ struct ActiveChunk {
     remaining_entries: RemainingEntries,
     /// Decode plan recorded for the current chunk.
     chunk: ChunkPlan,
-    /// Whether dictionary-codes mode is active for the current chunk.
-    dictionary_codes: bool,
-    /// Whether at least one data page header has been consumed in this chunk.
-    seen_data_page: bool,
     /// Whether a top-level row is open across pages or calls (repeated columns only).
     row_state: RowState,
     /// Caller options for checksum verification and UTF-8 validation.
     options: ReadOptions,
     /// The limit a page's decompressed size is checked against.
     limits: Limits,
-    /// Lifecycle state of the chunk's dictionary page, if any.
-    dict_state: DictionaryState,
-    /// Current non-empty data page being read or skipped, if any.
-    page: Option<ActivePage>,
-    /// Active V1 repeated page row-count check opened via `OffsetIndex`, persisted
-    /// alongside `self.page` across mid-page pauses.
-    v1_row_check: Option<V1RowCountCheck>,
+    /// Dictionary mode and lifecycle state for the current chunk.
+    dictionary: ChunkDictionary,
+    /// Current non-empty data page being read or skipped, if any, paired with any
+    /// `OffsetIndex` V1 repeated-page row-count check.
+    page: Option<CurrentPage>,
 }
 
 /// Per-call decode context lent to [`ActiveChunk`] methods alongside `&mut self`.
@@ -413,6 +483,13 @@ impl ColumnReader {
     pub fn begin(&mut self, chunk: &Chunk, limits: &Limits, options: ReadOptions) {
         let range = chunk.byte_range();
         let value_count = chunk.value_count();
+        let dictionary = if options.dictionary_codes() && chunk.is_dictionary_encoded() {
+            ChunkDictionary::Codes(CodesDict::AwaitingHeader)
+        } else {
+            ChunkDictionary::Materialized(MaterializedDict::None {
+                seen_data_page: false,
+            })
+        };
         self.active = Some(ActiveChunk {
             position: range.start,
             chunk_start: range.start,
@@ -420,14 +497,11 @@ impl ColumnReader {
             chunk_value_count: value_count,
             remaining_entries: RemainingEntries::Exact(value_count),
             chunk: chunk.plan(options.validate_utf8(), options.binary_layout()),
-            dictionary_codes: options.dictionary_codes() && chunk.is_dictionary_encoded(),
-            seen_data_page: false,
             row_state: RowState::Closed,
             options,
             limits: *limits,
-            dict_state: DictionaryState::None,
+            dictionary,
             page: None,
-            v1_row_check: None,
         });
     }
 
@@ -437,7 +511,7 @@ impl ColumnReader {
     #[must_use]
     pub const fn is_dictionary_codes(&self) -> bool {
         match &self.active {
-            Some(active) => active.dictionary_codes,
+            Some(active) => active.dictionary.is_codes(),
             None => false,
         }
     }
@@ -450,10 +524,8 @@ impl ColumnReader {
         let Some(active) = &self.active else {
             return None;
         };
-        match active.dict_state {
-            DictionaryState::Ready { entry_count } if active.dictionary_codes => {
-                Some(CodeWidth::for_dict_len(entry_count).bytes())
-            }
+        match active.dictionary {
+            ChunkDictionary::Codes(CodesDict::Ready(codes)) => Some(codes.code_width.bytes()),
             _ => None,
         }
     }
@@ -463,7 +535,7 @@ impl ColumnReader {
     #[must_use]
     pub const fn dictionary_value_count(&self) -> Option<u32> {
         match &self.active {
-            Some(active) => active.dict_state.entry_count(),
+            Some(active) => active.dictionary.entry_count(),
             None => None,
         }
     }
@@ -504,15 +576,15 @@ impl ColumnReader {
         let Some(active) = &mut self.active else {
             return Err(ReadError::DictionaryCodesNotActive);
         };
-        if !active.dictionary_codes {
+        if !active.dictionary.is_codes() {
             return Err(ReadError::DictionaryCodesNotActive);
         }
         let plan = active.chunk;
         // Bounded: every pass consumes a page header or leaves. A data page ahead of the
         // dictionary is an error in a chunk read as codes, so only index pages are passed.
         let mut dict = loop {
-            match active.dict_state {
-                DictionaryState::None => {
+            match active.dictionary {
+                ChunkDictionary::Codes(CodesDict::AwaitingHeader) => {
                     if active.position == active.chunk_end {
                         return Err(ReadError::page(
                             active.position,
@@ -523,13 +595,16 @@ impl ColumnReader {
                         return Ok(Progress::stopped_at(stop));
                     }
                 }
-                DictionaryState::Pending(dict) => break dict,
-                DictionaryState::Ready { .. } => {
+                ChunkDictionary::Codes(CodesDict::Pending(dict)) => break dict,
+                ChunkDictionary::Codes(CodesDict::Ready(_)) => {
                     return Ok(Progress::stopped_at(Stopped::ChunkEnd));
+                }
+                ChunkDictionary::Materialized(_) => {
+                    return Err(ReadError::DictionaryCodesNotActive);
                 }
             }
         };
-        debug_assert!(!active.page.as_ref().is_some_and(ActivePage::uses_scratch));
+        debug_assert!(!active.page.as_ref().is_some_and(|c| c.page.uses_scratch()));
         // A dictionary page is a required PLAIN page of the column's values, so it is
         // read out as one, converted as any PLAIN page is.
         let dictionary_plan = plan.dictionary_page();
@@ -561,13 +636,15 @@ impl ColumnReader {
         // The dictionary stays pending until its last entry is read out. Until then no
         // data page is prepared into `scratch`, so a compressed dictionary's decompressed
         // bytes stay in `scratch` between calls.
-        active.dict_state = if dict.entries_left() == 0 {
-            DictionaryState::Ready {
-                entry_count: dict.entry_count(),
-            }
+        active.dictionary = ChunkDictionary::Codes(if dict.entries_left() == 0 {
+            let total_entries = dict.entry_count();
+            CodesDict::Ready(CodesDecode {
+                dictionary_value_count: total_entries,
+                code_width: CodeWidth::for_dict_len(total_entries),
+            })
         } else {
-            DictionaryState::Pending(dict)
-        };
+            CodesDict::Pending(dict)
+        });
         Ok(batch.commit(stopped))
     }
 
@@ -680,17 +757,17 @@ impl ColumnReader {
             if rows == row_count {
                 break Stopped::Done;
             }
-            let Some(page) = &mut active.page else {
+            let Some(current) = &mut active.page else {
                 if let Some(stop) = active.next_page(bytes, plan)? {
                     break stop;
                 }
                 continue;
             };
-            let count = (row_count - rows).min(page.entries_left());
-            if count == page.entries_left() {
+            let count = (row_count - rows).min(current.page.entries_left());
+            if count == current.page.entries_left() {
                 active.clear_page();
             } else {
-                page.skip(count);
+                current.page.skip(count);
             }
             rows += count;
         };
@@ -705,37 +782,32 @@ impl ColumnReader {
 impl ActiveChunk {
     /// Drops the active page and any V1 row-count check attached to it.
     #[inline]
-    const fn clear_page(&mut self) {
+    fn clear_page(&mut self) {
         self.page = None;
-        self.v1_row_check = None;
     }
 
     /// Returns the chunk's decode plan, attaching dictionary-code width when
     /// dictionary-codes mode is active and verifying that the dictionary has been read.
     #[inline]
     fn read_plan(&self) -> Result<ChunkPlan, ReadError> {
-        let mut plan = self.chunk;
-        if self.dictionary_codes {
-            let DictionaryState::Ready { entry_count } = self.dict_state else {
-                return Err(ReadError::DictionaryNotRead);
-            };
-            plan = plan.with_codes(CodesDecode {
-                dictionary_value_count: entry_count,
-                code_width: CodeWidth::for_dict_len(entry_count),
-            });
+        match self.dictionary {
+            ChunkDictionary::Materialized(_) => Ok(self.chunk),
+            ChunkDictionary::Codes(CodesDict::Ready(codes)) => Ok(self.chunk.with_codes(codes)),
+            ChunkDictionary::Codes(CodesDict::AwaitingHeader | CodesDict::Pending(_)) => {
+                Err(ReadError::DictionaryNotRead)
+            }
         }
-        Ok(plan)
     }
 
     /// Skips `count` entries on `self.page` without touching its body, dropping the page
     /// when all of its remaining entries are skipped.
     #[inline]
     fn skip_active_page_rows(&mut self, count: u32) {
-        if let Some(page) = &mut self.page {
-            if count == page.entries_left() {
+        if let Some(current) = &mut self.page {
+            if count == current.page.entries_left() {
                 self.clear_page();
             } else {
-                page.skip(count);
+                current.page.skip(count);
             }
         }
     }
@@ -754,7 +826,7 @@ impl ActiveChunk {
         match self.advance_to_page_or_skip(bytes, plan, offset_index, rows_owed, |_| false)? {
             PageAdvance::Loaded => {
                 if self.row_state == RowState::OpenRead
-                    && (self.page.as_ref().is_some_and(ActivePage::is_v2) || has_index)
+                    && (self.page.as_ref().is_some_and(|c| c.page.is_v2()) || has_index)
                 {
                     self.row_state = RowState::Closed;
                     batch.add_rows(1);
@@ -816,9 +888,10 @@ impl ActiveChunk {
             if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)? {
                 return Ok(stop);
             }
-            let Some(page) = &mut self.page else {
+            let Some(current) = &mut self.page else {
                 continue;
             };
+            let page = &mut current.page;
             let was_open = self.row_state == RowState::OpenRead;
             let row_start_budget = rows_owed - u32::from(was_open);
             if let Some(stop) = batch.check_slot_offsets_room(page.entries_left()) {
@@ -913,9 +986,10 @@ impl ActiveChunk {
             }
             // The page is used in place: copying it out of `self.page` and back each
             // batch cost about 1% of `int32` reads.
-            let Some(page) = &mut self.page else {
+            let Some(current) = &mut self.page else {
                 continue;
             };
+            let page = &mut current.page;
             // Every entry of a column without repetition fills one slot.
             let slot_count = slots_left
                 .min(page.entries_left())
@@ -951,7 +1025,7 @@ impl ActiveChunk {
                     }
                     return Ok(Some(stop));
                 }
-                if self.page.as_ref().is_some_and(ActivePage::is_v2) {
+                if self.page.as_ref().is_some_and(|c| c.page.is_v2()) {
                     self.row_state = RowState::Closed;
                     return Ok(None);
                 }
@@ -960,9 +1034,10 @@ impl ActiveChunk {
             if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Skip)? {
                 return Ok(Some(stop));
             }
-            let Some(page) = &mut self.page else {
+            let Some(current) = &mut self.page else {
                 continue;
             };
+            let page = &mut current.page;
             let was_v2 = page.is_v2();
             let mut buffers = ctx.storage.page.buffers(ctx.codecs);
             let skip = match page.skip_repeated(ctx.bytes, plan, &mut buffers, 0, false)? {
@@ -1022,7 +1097,7 @@ impl ActiveChunk {
                     PageAdvance::Stop(stop) => break stop,
                 }
             }
-            if let Some(v2_rows) = self.page.as_ref().and_then(ActivePage::v2_whole_row_count)
+            if let Some(v2_rows) = self.page.as_ref().and_then(|c| c.page.v2_whole_row_count())
                 && v2_rows <= rows_left
             {
                 self.clear_page();
@@ -1032,9 +1107,10 @@ impl ActiveChunk {
             if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Skip)? {
                 break stop;
             }
-            let Some(page) = &mut self.page else {
+            let Some(current) = &mut self.page else {
                 continue;
             };
+            let page = &mut current.page;
             let was_v2 = page.is_v2();
             let must_start_row = self.row_state == RowState::Closed && page.is_at_start();
             let mut buffers = ctx.storage.page.buffers(ctx.codecs);
@@ -1082,22 +1158,27 @@ impl ActiveChunk {
         plan: ChunkPlan,
         usage: DictionaryUse,
     ) -> Result<Option<Stopped>, ReadError> {
-        let DictionaryState::Pending(dict) = self.dict_state else {
+        let Some(current) = &self.page else {
             return Ok(None);
         };
-        let Some(page) = &self.page else {
-            return Ok(None);
-        };
-        if usage == DictionaryUse::Skip && page.is_v2() {
+        if usage == DictionaryUse::Skip && current.page.is_v2() {
             return Ok(None);
         }
-        if self.dictionary_codes {
-            return Err(ReadError::DictionaryNotRead);
+        match self.dictionary {
+            ChunkDictionary::Codes(CodesDict::AwaitingHeader | CodesDict::Pending(_)) => {
+                Err(ReadError::DictionaryNotRead)
+            }
+            ChunkDictionary::Materialized(MaterializedDict::Pending(dict)) => {
+                if !current.page.uses_dictionary() {
+                    return Ok(None);
+                }
+                self.load_dictionary(ctx, dict, plan)
+            }
+            ChunkDictionary::Materialized(
+                MaterializedDict::None { .. } | MaterializedDict::Loaded { .. },
+            )
+            | ChunkDictionary::Codes(CodesDict::Ready(_)) => Ok(None),
         }
-        if !page.uses_dictionary() {
-            return Ok(None);
-        }
-        self.load_dictionary(ctx, dict, plan)
     }
 
     /// Loads the chunk's dictionary page for materialized reads.
@@ -1110,7 +1191,7 @@ impl ActiveChunk {
         dict: PendingDictionary,
         plan: ChunkPlan,
     ) -> Result<Option<Stopped>, ReadError> {
-        debug_assert!(!self.page.as_ref().is_some_and(ActivePage::uses_scratch));
+        debug_assert!(!self.page.as_ref().is_some_and(|c| c.page.uses_scratch()));
         // The dictionary is read as a PLAIN page is, so converted entries are stored in
         // their output form and gathered as they are. It is taken out of the reader while
         // it loads, and its page, which looks nothing up, is handed the empty one left.
@@ -1126,9 +1207,9 @@ impl ActiveChunk {
         ctx.storage.page.dictionary = dictionary;
         let stop = loaded?;
         if stop.is_none() {
-            self.dict_state = DictionaryState::Ready {
+            self.dictionary = ChunkDictionary::Materialized(MaterializedDict::Loaded {
                 entry_count: dict.entry_count(),
-            };
+            });
         }
         Ok(stop)
     }
@@ -1207,24 +1288,39 @@ impl ActiveChunk {
             .map_err(|source| ReadError::page(offset, source))?
         {
             ParsedHeader::Index => {}
-            ParsedHeader::Dictionary(dict) => {
-                if !matches!(self.dict_state, DictionaryState::None) || self.seen_data_page {
+            ParsedHeader::Dictionary(dict) => match self.dictionary {
+                ChunkDictionary::Materialized(MaterializedDict::None {
+                    seen_data_page: false,
+                }) => {
+                    self.dictionary =
+                        ChunkDictionary::Materialized(MaterializedDict::Pending(dict));
+                }
+                ChunkDictionary::Codes(CodesDict::AwaitingHeader) => {
+                    self.dictionary = ChunkDictionary::Codes(CodesDict::Pending(dict));
+                }
+                _ => {
                     return Err(ReadError::page(offset, PageReadError::UnexpectedDictionary));
                 }
-                self.dict_state = DictionaryState::Pending(dict);
-            }
+            },
             ParsedHeader::Data {
                 entry_count,
                 v2_row_count,
                 page,
             } => {
                 let is_dictionary_encoded = matches!(page.encoding, PageEncoding::Dictionary(_));
-                let needs_dictionary = self.dictionary_codes || is_dictionary_encoded;
-                if needs_dictionary && matches!(self.dict_state, DictionaryState::None) {
-                    return Err(ReadError::page(offset, PageReadError::DictionaryMissing));
-                }
-                if self.dictionary_codes && !is_dictionary_encoded {
-                    return Err(ReadError::page(offset, PageReadError::DictionaryFallback));
+                match self.dictionary {
+                    ChunkDictionary::Codes(CodesDict::AwaitingHeader) => {
+                        return Err(ReadError::page(offset, PageReadError::DictionaryMissing));
+                    }
+                    ChunkDictionary::Codes(_) if !is_dictionary_encoded => {
+                        return Err(ReadError::page(offset, PageReadError::DictionaryFallback));
+                    }
+                    ChunkDictionary::Materialized(MaterializedDict::None { .. })
+                        if is_dictionary_encoded =>
+                    {
+                        return Err(ReadError::page(offset, PageReadError::DictionaryMissing));
+                    }
+                    _ => {}
                 }
                 let entries_left = self.remaining_entries.count();
                 if u64::from(entry_count) > entries_left {
@@ -1236,10 +1332,14 @@ impl ActiveChunk {
                         },
                     ));
                 }
-                self.seen_data_page = true;
+                self.dictionary.mark_data_page_seen();
                 self.remaining_entries.consume(u64::from(entry_count));
                 if entry_count > 0 {
-                    self.page = Some(ActivePage::new(entry_count, v2_row_count, page));
+                    self.page = Some(CurrentPage::new(ActivePage::new(
+                        entry_count,
+                        v2_row_count,
+                        page,
+                    )));
                 }
             }
         }
@@ -1445,14 +1545,13 @@ mod tests {
                     leaf_slot_definition_level: 0,
                     codec,
                 },
-                dictionary_codes: false,
-                seen_data_page: false,
                 row_state: RowState::Closed,
                 options: ReadOptions::new(),
                 limits: Limits::new(),
-                dict_state: DictionaryState::None,
+                dictionary: ChunkDictionary::Materialized(MaterializedDict::None {
+                    seen_data_page: false,
+                }),
                 page: None,
-                v1_row_check: None,
             }),
             storage: ReaderStorage::default(),
         }
@@ -1845,8 +1944,8 @@ mod tests {
         assert_eq!(reader.storage.page.dictionary.values_capacity(), 0);
         assert_eq!(reader.storage.page.scratch.as_slice(), [0_u8; 0]);
         assert!(matches!(
-            reader.active.as_ref().unwrap().dict_state,
-            DictionaryState::Pending(_)
+            reader.active.as_ref().unwrap().dictionary,
+            ChunkDictionary::Materialized(MaterializedDict::Pending(_))
         ));
     }
 }

@@ -1,4 +1,4 @@
-//! Dictionary page state and loading ([`PendingDictionary`], [`DictionaryState`]).
+//! Dictionary page state and loading ([`PendingDictionary`]).
 
 use std::sync::Arc;
 
@@ -278,35 +278,6 @@ impl PendingDictionary {
             Ok(()) => Ok(None),
             Err(Ok(stop)) => Ok(Some(stop)),
             Err(Err(error)) => Err(error),
-        }
-    }
-}
-
-/// Lifecycle state of the chunk's dictionary page on
-/// [`ColumnReader`](crate::column::ColumnReader).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(in crate::column) enum DictionaryState {
-    /// No dictionary page has been seen in this chunk yet.
-    #[default]
-    None,
-    /// The dictionary page's header was read: a read or V1 repeated skip loads the page
-    /// before preparing a data page, and `read_dictionary` reads its entries out across
-    /// calls.
-    Pending(PendingDictionary),
-    /// The dictionary is loaded into `ColumnReader::storage.dictionary`, or in
-    /// dictionary-codes mode was read out by `read_dictionary`.
-    Ready { entry_count: u32 },
-}
-
-const _: () = assert!(size_of::<DictionaryState>() <= 64);
-
-impl DictionaryState {
-    /// Number of entries in the chunk's dictionary once its header has been read.
-    pub(in crate::column) const fn entry_count(self) -> Option<u32> {
-        match self {
-            Self::None => None,
-            Self::Pending(dict) => Some(dict.entry_count()),
-            Self::Ready { entry_count } => Some(entry_count),
         }
     }
 }

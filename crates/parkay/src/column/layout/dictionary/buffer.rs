@@ -99,6 +99,21 @@ const fn capacity_for_entry_count(entry_count: u32) -> usize {
 /// Keeping these fields in one enum makes resetting on load or error a single assignment
 /// and lets shape-specific accessors assert the active dictionary kind rather than
 /// silently reading stale high-water backing vectors from a previous chunk.
+/// Acceleration side-table built for a loaded `BYTE_ARRAY` dictionary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ByteArrayDictAccel {
+    /// Standard `[start, len]` entries only.
+    Standard,
+    /// Fixed-stride `short_slots` / `short_lens` for short-string dictionary gathers.
+    ShortSlots,
+    /// Precomputed 16-byte Arrow `ByteView` templates for zero-copy `BinaryLayout::View`
+    /// gathers.
+    ViewTemplates {
+        /// Whether any entry exceeds 12 bytes (requiring an out-of-line buffer reference).
+        has_out_of_line: bool,
+    },
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LoadedDictionary {
     /// No dictionary is loaded (or a 0-entry dictionary was loaded).
@@ -109,9 +124,8 @@ pub(super) enum LoadedDictionary {
         /// Number of active entries.
         entry_count: u32,
     },
-    /// A non-empty `BYTE_ARRAY` dictionary is loaded in `values` and `entries` (and in
-    /// `short_slots` / `short_lens` when `has_short_slots` is true, or `view_templates`
-    /// when `has_view_templates` is true).
+    /// A non-empty `BYTE_ARRAY` dictionary is loaded in `values` and `entries` (plus any
+    /// acceleration side-table named by `accel`).
     ByteArray {
         /// Number of active entries.
         entry_count: u32,
@@ -119,16 +133,8 @@ pub(super) enum LoadedDictionary {
         values_len: usize,
         /// Exact concatenated string bytes in `values` (excluding `DICT_VALUE_PAD`).
         values_data_len: u32,
-        /// Whether `short_slots` and `short_lens` hold the current dictionary's entries
-        /// (true iff all entries are `<= SHORT_DICT_SLOT_SIZE` bytes, `entry_count <=
-        /// SHORT_DICT_MAX_ENTRIES`, and `view_templates` was not built).
-        has_short_slots: bool,
-        /// Whether `view_templates` holds precomputed 16-byte Arrow `ByteView` templates
-        /// for zero-copy `BinaryLayout::View` dictionary gathers.
-        has_view_templates: bool,
-        /// Whether any entry in the dictionary exceeds 12 bytes (requiring an out-of-line
-        /// view buffer reference).
-        has_out_of_line: bool,
+        /// Acceleration side-table built for this dictionary.
+        accel: ByteArrayDictAccel,
     },
 }
 
@@ -433,21 +439,17 @@ impl DictionaryBuffer {
         let values_data_len = u32::try_from(dst_pos).unwrap_or(u32::MAX);
         self.entries[count..capacity].fill([0, 0]);
 
-        let has_view_templates = matches!(layout, BinaryLayout::View);
-        let has_out_of_line = len_max > 12;
-        if has_view_templates {
+        let accel = if matches!(layout, BinaryLayout::View) {
             populate_view_templates(
                 &mut self.view_templates,
                 values_buf,
                 &self.entries[..count],
                 capacity,
             );
-        }
-
-        let has_short_slots = !has_view_templates
-            && (len_max as usize) <= SHORT_DICT_SLOT_SIZE
-            && count <= SHORT_DICT_MAX_ENTRIES;
-        if has_short_slots {
+            ByteArrayDictAccel::ViewTemplates {
+                has_out_of_line: len_max > 12,
+            }
+        } else if (len_max as usize) <= SHORT_DICT_SLOT_SIZE && count <= SHORT_DICT_MAX_ENTRIES {
             populate_short_slots(
                 &mut self.short_slots,
                 &mut self.short_lens,
@@ -455,15 +457,16 @@ impl DictionaryBuffer {
                 &self.entries[..count],
                 capacity,
             );
-        }
+            ByteArrayDictAccel::ShortSlots
+        } else {
+            ByteArrayDictAccel::Standard
+        };
 
         self.loaded = LoadedDictionary::ByteArray {
             entry_count,
             values_len,
             values_data_len,
-            has_short_slots,
-            has_view_templates,
-            has_out_of_line,
+            accel,
         };
         Ok(())
     }
@@ -474,13 +477,17 @@ impl DictionaryBuffer {
     pub(in crate::column) const fn byte_array_view_backing(&self) -> Option<DictViewBacking<'_>> {
         match self.loaded {
             LoadedDictionary::ByteArray {
-                has_view_templates: true,
-                has_out_of_line: false,
+                accel:
+                    ByteArrayDictAccel::ViewTemplates {
+                        has_out_of_line: false,
+                    },
                 ..
             } => Some(DictViewBacking::InlineOnly),
             LoadedDictionary::ByteArray {
-                has_view_templates: true,
-                has_out_of_line: true,
+                accel:
+                    ByteArrayDictAccel::ViewTemplates {
+                        has_out_of_line: true,
+                    },
                 values_data_len,
                 ..
             } => Some(DictViewBacking::Buffer(&self.values, values_data_len)),
@@ -493,7 +500,7 @@ impl DictionaryBuffer {
     pub(super) fn gather_byte_views(&self, indices: &[u32], buf_idx: u32, dst_views: &mut [u8]) {
         let LoadedDictionary::ByteArray {
             entry_count,
-            has_view_templates: true,
+            accel: ByteArrayDictAccel::ViewTemplates { .. },
             ..
         } = self.loaded
         else {
@@ -517,7 +524,7 @@ impl DictionaryBuffer {
     pub(super) fn fill_repeated_byte_view(&self, index: u32, buf_idx: u32, dst_views: &mut [u8]) {
         let LoadedDictionary::ByteArray {
             entry_count,
-            has_view_templates: true,
+            accel: ByteArrayDictAccel::ViewTemplates { .. },
             ..
         } = self.loaded
         else {
@@ -541,7 +548,7 @@ impl DictionaryBuffer {
         let LoadedDictionary::ByteArray {
             entry_count,
             values_len,
-            has_short_slots,
+            accel,
             ..
         } = self.loaded
         else {
@@ -556,7 +563,7 @@ impl DictionaryBuffer {
             };
         };
         let capacity = capacity_for_entry_count(entry_count);
-        if has_short_slots {
+        if matches!(accel, ByteArrayDictAccel::ShortSlots) {
             gather_byte_arrays_short_slots(
                 &self.short_slots[..capacity],
                 &self.short_lens[..capacity],
@@ -653,7 +660,7 @@ impl DictionaryBuffer {
         matches!(
             self.loaded,
             LoadedDictionary::ByteArray {
-                has_short_slots: true,
+                accel: ByteArrayDictAccel::ShortSlots,
                 ..
             }
         )

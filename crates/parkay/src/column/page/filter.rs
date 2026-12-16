@@ -205,7 +205,7 @@ impl ActivePage {
             }));
         };
         let def_bytes = layout.definition_levels(level_bytes);
-        let mut levels = match self.pending.definition_levels {
+        let mut levels = match self.pending.levels.definition() {
             Some(encoding) => PageLevels::classify(
                 def_bytes,
                 encoding,

@@ -8,7 +8,6 @@ use super::{
 use crate::column::batch::BatchTarget;
 use crate::column::chunk::{ChunkPlan, ValuesLayout};
 use crate::column::output::{ChunkBytes, ColumnOutput, OutputBuffer, SelectionProgress, Stopped};
-use crate::column::page::ActivePage;
 use crate::column::selection::{PageStrategy, RowSelection, choose_page_strategy};
 use crate::errors::ReadError;
 use crate::page::Codecs;
@@ -210,7 +209,7 @@ impl ActiveChunk {
                     PageAdvance::Stop(stop) => return Ok((consumed, stop)),
                 }
             }
-            let page_entries_left = self.page.as_ref().map_or(0, ActivePage::entries_left);
+            let page_entries_left = self.page.as_ref().map_or(0, |c| c.page.entries_left());
             let page_rows = page_entries_left.min(selection_left);
             let Some(page_sel) = selection.slice(consumed, page_rows) else {
                 debug_assert!(false, "page_rows within selection bounds");
@@ -266,9 +265,10 @@ impl ActiveChunk {
             if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)? {
                 return Ok((done, Some(stop)));
             }
-            let Some(page) = &mut self.page else {
+            let Some(current) = &mut self.page else {
                 return Ok((done, None));
             };
+            let page = &mut current.page;
             let slot_count = remaining
                 .min(batch.slots_left())
                 .min(batch.variable_step_slot_cap());
@@ -326,9 +326,10 @@ impl ActiveChunk {
         if let Some(stop) = self.ensure_dictionary_ready(ctx, plan, DictionaryUse::Read)? {
             return Ok((done, Some(stop)));
         }
-        let Some(page) = &mut self.page else {
+        let Some(current) = &mut self.page else {
             return Ok((done, None));
         };
+        let page = &mut current.page;
         let mut buffers = ctx.storage.page.buffers(ctx.codecs);
         let mut run = match page.prepare_run(ctx.bytes, plan, &mut buffers)? {
             Ok(run) => run,
@@ -415,9 +416,10 @@ impl ActiveChunk {
             if block_selected > batch.slots_left() || variable_full {
                 break;
             }
-            let Some(page) = &mut self.page else {
+            let Some(current) = &mut self.page else {
                 return Ok((done, None));
             };
+            let page = &mut current.page;
             let budget = BlockBudget {
                 rows: block_rows,
                 variable_values_room: batch.variable_values_room().min(COMPACT_VARIABLE_BYTES_MAX),
