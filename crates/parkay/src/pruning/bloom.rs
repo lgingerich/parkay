@@ -29,9 +29,10 @@ const SALT: [u32; 8] = [
 ///
 /// For Parquet files written before 2.10 that omit `bloom_filter_length` in column
 /// metadata, callers can read a small prefix starting at `bloom_filter_offset`, call
-/// [`BloomFilterHeader::decode`] to learn [`total_size`](Self::total_size), fetch the
-/// exact remaining bytes, and construct a [`BloomFilter`] via
-/// [`BloomFilter::decode`].
+/// [`BloomFilterHeader::decode`] to learn [`header_size`](Self::header_size) and
+/// [`bitset_size`](Self::bitset_size), fetch the remaining bitset bytes, and construct a
+/// [`BloomFilter`] directly via [`into_filter`](Self::into_filter) without re-decoding
+/// the Thrift header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BloomFilterHeader {
     header_size: u32,
@@ -137,6 +138,30 @@ impl BloomFilterHeader {
     pub const fn total_size(&self) -> u64 {
         self.header_size as u64 + self.bitset_size as u64
     }
+
+    /// Constructs a zero-copy [`BloomFilter`] from the SBBF `bitset` bytes immediately
+    /// following this decoded header.
+    ///
+    /// Trailing bytes beyond [`bitset_size`](Self::bitset_size) are ignored; truncated
+    /// bitsets are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Truncated`] if `bitset` is shorter than
+    /// [`bitset_size`](Self::bitset_size).
+    pub fn into_filter(self, bitset: &[u8]) -> Result<BloomFilter<'_>, IndexError> {
+        let bitset_len = self.bitset_size as usize;
+        let Some(bitset) = bitset.get(..bitset_len) else {
+            return Err(IndexError::Truncated {
+                expected: self.bitset_size,
+                found: u32::try_from(bitset.len()).unwrap_or(u32::MAX),
+            });
+        };
+        let (blocks, remainder) = bitset.as_chunks::<BLOCK_SIZE>();
+        debug_assert_eq!(remainder.len(), 0);
+        debug_assert_ne!(blocks.len(), 0);
+        Ok(BloomFilter { blocks })
+    }
 }
 
 /// Zero-copy Split-Block Bloom Filter (SBBF) prober borrowing a validated bitset slice.
@@ -160,18 +185,17 @@ impl<'a> BloomFilter<'a> {
     pub fn decode(bytes: &'a [u8], limits: &Limits) -> Result<Self, IndexError> {
         let header = BloomFilterHeader::decode(bytes, limits)?;
         let start = header.header_size as usize;
-        let bitset_len = header.bitset_size as usize;
-        let Some(bitset) = bytes.get(start..).and_then(|rest| rest.get(..bitset_len)) else {
-            debug_assert!(u32::try_from(header.total_size()).is_ok());
-            return Err(IndexError::Truncated {
-                expected: header.total_size() as u32,
-                found: bytes.len() as u32,
-            });
-        };
-        let (blocks, remainder) = bitset.as_chunks::<BLOCK_SIZE>();
-        debug_assert_eq!(remainder.len(), 0);
-        debug_assert_ne!(blocks.len(), 0);
-        Ok(Self { blocks })
+        let bitset = bytes.get(start..).unwrap_or(&[]);
+        header.into_filter(bitset).map_err(|err| match err {
+            IndexError::Truncated { .. } => {
+                debug_assert!(u32::try_from(header.total_size()).is_ok());
+                IndexError::Truncated {
+                    expected: header.total_size() as u32,
+                    found: bytes.len() as u32,
+                }
+            }
+            other => other,
+        })
     }
 
     /// Byte length of the SBBF bitset.

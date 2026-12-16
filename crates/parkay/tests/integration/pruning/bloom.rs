@@ -396,6 +396,17 @@ fn bloom_filter_valid_padding_and_size_errors() {
             found: header_only_len,
         }
     );
+    let header = BloomFilterHeader::decode(&header_only, &limits).unwrap();
+    assert_eq!(
+        header.into_filter(&[0_u8; 31]).unwrap_err(),
+        IndexError::Truncated {
+            expected: 32,
+            found: 31,
+        }
+    );
+    let from_header = header.into_filter(&[0_u8; 40]).unwrap();
+    assert_eq!(from_header.bitset_size(), 32);
+    assert_eq!(from_header.block_count(), 1);
     let mut short_by_one = header_only;
     short_by_one.extend_from_slice(&[0_u8; 31]);
     assert_eq!(
