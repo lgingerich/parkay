@@ -702,7 +702,9 @@ fn logical_types_are_decoded() {
         (logical(14, vec![]), LogicalType::Uuid),
         (
             logical(16, vec![(1, Value::I8(1))]),
-            LogicalType::Unrecognized,
+            LogicalType::Variant {
+                specification_version: Some(1),
+            },
         ),
         (logical(17, vec![]), LogicalType::Geometry),
         (

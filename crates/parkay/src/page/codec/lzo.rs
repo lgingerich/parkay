@@ -25,7 +25,6 @@ pub(super) fn decompress_lzo(input: &[u8], output: &mut [u8]) -> Result<(), Page
         CompressionCodec::Lzo,
         lzo_empty_block_ok,
         decompress_lzo_block,
-        true,
     )
 }
 

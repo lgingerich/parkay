@@ -161,8 +161,8 @@ Column reads span `src/primitives/` (Layer 1 bit/byte primitives), `src/page/` (
   - Gzip goes through `libdeflater` (C libdeflate), one reused decompressor. A page is nearly always one gzip member, read in one call. Several members back to back are one valid gzip file and are read too: `libdeflater` does not report how many bytes a member took, so the next member is found by searching for the trailer (CRC-32 and size) of the one just decompressed. The optional header checksum is not verified; the data checksum is.
   - Brotli goes through the pure-Rust `brotli-decompressor`. The decoder asks an allocator for its ring buffer and tables on every stream, so `Codecs` hands it the buffers of earlier pages and takes them back, and steady-state reads allocate nothing. `Codecs` keeps what the largest page needed (at most the 16 MiB window plus tables).
   - Neither format states its decompressed size up front, so a Gzip or Brotli page larger than its header declares is reported as malformed, not as a size mismatch.
-  - Read: uncompressed, Snappy, Gzip, Brotli, Zstd, LZ4 raw, and LZ4 in the Hadoop framing (with raw-block fallback for legacy writers). LZO is unsupported.
-- **Encryption** has one reserved place between framing and decompression. Nothing is built.
+  - Read: uncompressed, Snappy, Gzip, Brotli, Zstd, LZ4 raw, LZ4 in the Hadoop framing (with raw-block fallback for legacy writers), and LZO (`LZO1X` via pure-Rust `lzokay`, in Hadoop framing with raw-block fallback).
+- **Encryption** (`encryption` feature) sits between framing and decompression, verifying/decrypting page headers and bodies with `AES_GCM_V1` / `AES_GCM_CTR_V1`.
 
 ## Decoding
 
@@ -445,7 +445,7 @@ Each decodes 64 MiB of leaf values, as the corpus does.
 ## Decided (2026-11-25, updated 2026-12-07)
 
 - Output buffers are byte slices.
-- Dependencies: `crc32fast`, `zstd`, `snap`, `lzzzz`, `libdeflater`, `brotli-decompressor`, and `simdutf8`; as dev-dependencies, `arrow-array` with `arrow-buffer` (for the test that wraps the core's output as Arrow arrays).
+- Dependencies: `crc32fast`, `zstd`, `snap`, `lzzzz`, `libdeflater`, `brotli-decompressor`, `lzokay`, and `simdutf8`; as dev-dependencies, `arrow-array` with `arrow-buffer` (for the test that wraps the core's output as Arrow arrays).
 - Crate-wide `deny(unsafe_code)` stays, and encoded blocks stay internal.
 - The older `PLAIN_DICTIONARY` encoding is in scope.
 - No threading in this phase.

@@ -27,6 +27,7 @@ pub(super) const TYPE_FIXED_LEN_BYTE_ARRAY: i32 = 7;
 /// Parquet `CompressionCodec` codes in `parquet.thrift`.
 pub(super) const CODEC_UNCOMPRESSED: i32 = 0;
 pub(super) const CODEC_SNAPPY: i32 = 1;
+#[cfg(feature = "lzo")]
 pub(super) const CODEC_LZO: i32 = 3;
 pub(super) const CODEC_ZSTD: i32 = 6;
 
@@ -485,6 +486,28 @@ pub(super) fn v2_values_page(
     chunk.extend_from_slice(levels);
     chunk.extend_from_slice(values);
     chunk
+}
+
+#[cfg(feature = "lzo")]
+pub(super) fn v1_plain_page_header(
+    value_count: i32,
+    uncompressed_size: i32,
+    compressed_size: i32,
+) -> Vec<u8> {
+    const PLAIN: i32 = 0;
+    const RLE: i32 = 3;
+    let data_page = vec![
+        (1, Value::I32(value_count)),
+        (2, Value::I32(PLAIN)),
+        (3, Value::I32(RLE)),
+        (4, Value::I32(RLE)),
+    ];
+    encoded(&Value::Struct(vec![
+        (1, Value::I32(0)), // DATA_PAGE
+        (2, Value::I32(uncompressed_size)),
+        (3, Value::I32(compressed_size)),
+        (5, Value::Struct(data_page)),
+    ]))
 }
 
 pub(super) fn v1_bit_packed_page(

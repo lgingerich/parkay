@@ -1316,7 +1316,7 @@ fn fuzz_repeated_chunk(
                     .zip(anc_states.iter())
                     .map(|((&(node, is_offsets), buf), &ast)| {
                         let out = if is_offsets {
-                            AncestorOutput::offsets(node, buf)
+                            AncestorOutput::offsets(node, buf).unwrap()
                         } else {
                             AncestorOutput::validity(node, buf)
                         };

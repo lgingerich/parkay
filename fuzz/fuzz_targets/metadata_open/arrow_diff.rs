@@ -276,6 +276,7 @@ fn assert_stat_bound_eq(
 fn assert_statistics_eq(
     ours: &Statistics,
     metadata: &Metadata,
+    facts: &ChunkFacts,
     theirs: Option<&ArrowStatistics>,
     physical_type: PhysicalType,
     row_group: u32,
@@ -285,8 +286,8 @@ fn assert_statistics_eq(
         assert_eq!(ours.null_count(), None);
         assert_eq!(ours.distinct_count(), None);
         assert_eq!(ours.nan_count(), None);
-        assert_eq!(ours.min(metadata), None);
-        assert_eq!(ours.max(metadata), None);
+        assert_eq!(ours.min(metadata, facts), None);
+        assert_eq!(ours.max(metadata, facts), None);
         assert!(!ours.bounds_are_deprecated());
         assert_eq!(ours.min_is_exact(), None);
         assert_eq!(ours.max_is_exact(), None);
@@ -313,8 +314,8 @@ fn assert_statistics_eq(
             "row group {row_group}, column {column} nan_count"
         );
     }
-    let ours_min = ours.min(metadata);
-    let ours_max = ours.max(metadata);
+    let ours_min = ours.min(metadata, facts);
+    let ours_max = ours.max(metadata, facts);
     assert_stat_bound_eq(
         ours_min,
         theirs.min_bytes_opt(),
@@ -602,6 +603,7 @@ fn check_chunks(metadata: &Metadata, schema: &Schema, arrow: &ParquetMetaData) {
                 assert_statistics_eq(
                     ours,
                     metadata,
+                    &statistics,
                     theirs.statistics(),
                     physical_type,
                     row_group,

@@ -5,9 +5,11 @@ use parkay::column::{Codecs, ColumnOutput, ReadError, ReadOptions, Stopped};
 use parkay::errors::{PageError, RleError};
 
 use super::support::{
-    CHUNK_OFFSET, CODEC_LZO, CODEC_SNAPPY, CODEC_ZSTD, ColumnSpec, V2HeaderSpec, dict_page_header,
+    CHUNK_OFFSET, CODEC_SNAPPY, CODEC_ZSTD, ColumnSpec, V2HeaderSpec, dict_page_header,
     v2_encoded_page_header, v2_nullable_page_header, v2_page_header, wrap_raw_chunk,
 };
+#[cfg(feature = "lzo")]
+use super::support::{CODEC_LZO, v1_plain_page_header};
 
 #[test]
 fn v2_uncompressed_page_with_mismatched_sizes_in_snappy_chunk_is_rejected() {
@@ -289,37 +291,53 @@ fn dictionary_framing_errors_are_reported_cleanly() {
     );
 }
 
+#[cfg(feature = "lzo")]
 #[test]
 fn lzo_compressed_parquet_pages_round_trip_hadoop_framed_and_raw() {
     let values: Vec<i32> = (0..128).map(|i| (i / 4) * 1000 + (i % 4)).collect();
     let plain: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let raw_lzo = lzokay::compress::compress(&plain).unwrap();
 
-    // Hadoop-framed LZO: [u32 BE uncompressed_len][u32 BE compressed_len][lzo1x bytes]
-    let mut hadoop_lzo = Vec::with_capacity(8 + raw_lzo.len());
-    hadoop_lzo.extend_from_slice(&u32::try_from(plain.len()).unwrap().to_be_bytes());
-    hadoop_lzo.extend_from_slice(&u32::try_from(raw_lzo.len()).unwrap().to_be_bytes());
-    hadoop_lzo.extend_from_slice(&raw_lzo);
+    // Multi-chunk, multi-subblock Hadoop-framed LZO:
+    // chunk 1 = subblock[0..192] + subblock[192..384], chunk 2 = subblock[384..512].
+    let sub1 = lzokay::compress::compress(&plain[..192]).unwrap();
+    let sub2 = lzokay::compress::compress(&plain[192..384]).unwrap();
+    let sub3 = lzokay::compress::compress(&plain[384..]).unwrap();
+    let mut hadoop_lzo = Vec::new();
+    hadoop_lzo.extend_from_slice(&384_u32.to_be_bytes());
+    hadoop_lzo.extend_from_slice(&u32::try_from(sub1.len()).unwrap().to_be_bytes());
+    hadoop_lzo.extend_from_slice(&sub1);
+    hadoop_lzo.extend_from_slice(&u32::try_from(sub2.len()).unwrap().to_be_bytes());
+    hadoop_lzo.extend_from_slice(&sub2);
+    hadoop_lzo.extend_from_slice(&128_u32.to_be_bytes());
+    hadoop_lzo.extend_from_slice(&u32::try_from(sub3.len()).unwrap().to_be_bytes());
+    hadoop_lzo.extend_from_slice(&sub3);
 
     let uncomp_len = i32::try_from(plain.len()).unwrap();
     for compressed in [&hadoop_lzo, &raw_lzo] {
         let comp_len = i32::try_from(compressed.len()).unwrap();
-        let mut chunk = v2_page_header(128, uncomp_len, comp_len, true, None);
-        chunk.extend_from_slice(compressed);
+        // V2 data page
+        let mut v2_chunk = v2_page_header(128, uncomp_len, comp_len, true, None);
+        v2_chunk.extend_from_slice(compressed);
+        // V1 data page
+        let mut v1_chunk = v1_plain_page_header(128, uncomp_len, comp_len);
+        v1_chunk.extend_from_slice(compressed);
 
-        let raw = wrap_raw_chunk(&chunk, 128, ColumnSpec::int32().codec(CODEC_LZO));
-        let mut reader = raw.reader(ReadOptions::new());
-        let mut codecs = Codecs::new();
-        let mut batch = vec![0_u8; plain.len()];
-        let mut output = ColumnOutput::new(&mut batch);
-        let progress = reader
-            .read(raw.bytes(), &mut codecs, &mut output, 128)
-            .unwrap();
-        assert_eq!(
-            (progress.row_count(), progress.stopped()),
-            (128, Stopped::Done)
-        );
-        assert_eq!(batch, plain);
+        for chunk in [&v2_chunk, &v1_chunk] {
+            let raw = wrap_raw_chunk(chunk, 128, ColumnSpec::int32().codec(CODEC_LZO));
+            let mut reader = raw.reader(ReadOptions::new());
+            let mut codecs = Codecs::new();
+            let mut batch = vec![0_u8; plain.len()];
+            let mut output = ColumnOutput::new(&mut batch);
+            let progress = reader
+                .read(raw.bytes(), &mut codecs, &mut output, 128)
+                .unwrap();
+            assert_eq!(
+                (progress.row_count(), progress.stopped()),
+                (128, Stopped::Done)
+            );
+            assert_eq!(batch, plain);
+        }
     }
 
     // Corrupt LZO payload surfaces PageError::Decompression { codec: CompressionCodec::Lzo }.

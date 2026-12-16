@@ -824,7 +824,7 @@ fn read_unfiltered(file: &[u8], schema: &Schema, chunk: &Chunk, row_count: u32) 
             .zip(bufs.anc_bufs.iter_mut())
             .map(|(&(node, meta), buf)| {
                 if meta.is_offsets {
-                    AncestorOutput::offsets(node, buf)
+                    AncestorOutput::offsets(node, buf).unwrap()
                 } else {
                     AncestorOutput::validity(node, buf)
                 }
@@ -902,7 +902,7 @@ fn read_selected_driver(
             .zip(bufs.anc_bufs.iter_mut())
             .map(|(&(node, meta), buf)| {
                 if meta.is_offsets {
-                    AncestorOutput::offsets(node, buf)
+                    AncestorOutput::offsets(node, buf).unwrap()
                 } else {
                     AncestorOutput::validity(node, buf)
                 }
