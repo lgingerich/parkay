@@ -34,6 +34,8 @@ pub use error::ArrowError;
 pub use filter::{
     BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate, FilterValue, RowFilter,
 };
+#[cfg(feature = "encryption")]
+pub use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
 pub use reader::{
     ChunkReader, FileChunkReader, ParquetFile, ParquetRecordBatchReader,
     ParquetRecordBatchReaderBuilder, RowGroupMorsel, plan_row_group_morsels,

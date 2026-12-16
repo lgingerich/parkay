@@ -264,18 +264,41 @@ pub(crate) fn plan_offset_index_fetches(
     Ok(to_fetch)
 }
 
+/// Decodes one `OffsetIndex` (decrypting if the column chunk is encrypted).
+pub(crate) fn decode_offset_index(
+    oi: &mut OffsetIndex,
+    bytes: &[u8],
+    rg_rows: u64,
+    limits: &Limits,
+    metadata: &Metadata,
+    rg_idx: u32,
+    col_idx: u32,
+) -> Result<(), ArrowError> {
+    #[cfg(feature = "encryption")]
+    if let Some(decryptor) = metadata.column_decryptor(rg_idx, col_idx)? {
+        oi.decode_encrypted(bytes, rg_rows, limits, &decryptor)?;
+        return Ok(());
+    }
+    #[cfg(not(feature = "encryption"))]
+    let _ = (metadata, rg_idx, col_idx);
+    oi.decode(bytes, rg_rows, limits)?;
+    Ok(())
+}
+
 /// Decodes fetched `OffsetIndex` buffers for `cols` and inserts them into `offset_indexes`.
 pub(crate) fn decode_projected_offset_indexes(
     cols: &[u32],
     fetched: Vec<Bytes>,
+    rg_idx: u32,
     rg_rows: u64,
     limits: &Limits,
+    metadata: &Metadata,
     offset_indexes: &mut HashMap<u32, OffsetIndex>,
 ) -> Result<(), ArrowError> {
     debug_assert_eq!(cols.len(), fetched.len());
     for (&col_idx, bytes) in cols.iter().zip(fetched) {
         let mut oi = OffsetIndex::new();
-        oi.decode(&bytes, rg_rows, limits)?;
+        decode_offset_index(&mut oi, &bytes, rg_rows, limits, metadata, rg_idx, col_idx)?;
         offset_indexes.insert(col_idx, oi);
     }
     Ok(())

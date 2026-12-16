@@ -171,6 +171,24 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         Ok(Self::from_file(reader, file))
     }
 
+    /// Opens an encrypted Parquet file from `reader` with explicit `limits`, `options`,
+    /// and `decryption` properties.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or decrypting the footer fails or the schema is invalid.
+    #[cfg(feature = "encryption")]
+    pub async fn try_new_encrypted(
+        mut reader: R,
+        limits: Limits,
+        options: ArrowSchemaOptions,
+        decryption: &parkay::crypto::FileDecryptionProperties,
+    ) -> Result<Self, ArrowError> {
+        let file =
+            ParquetFile::open_async_encrypted(&mut reader, limits, options, decryption).await?;
+        Ok(Self::from_file(reader, file))
+    }
+
     /// Creates a stream builder from an already-opened [`ParquetFile`] without performing
     /// any footer I/O, Thrift parsing, or schema compilation.
     #[must_use]
@@ -248,7 +266,13 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             &self.state.limits,
         )?;
         let fetched = fetch_coalesced(&mut self.reader, &pending_ranges, self.coalesce).await?;
-        morsel::finish_morsel_plan(groups, fetched, target_rows, &self.state.limits)
+        morsel::finish_morsel_plan(
+            groups,
+            fetched,
+            target_rows,
+            &self.state.limits,
+            &self.state.metadata,
+        )
     }
 
     /// Restricts reading to the deterministic, non-overlapping sub-row-group morsels whose
@@ -290,6 +314,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             range.start,
             range.end,
             &self.state.limits,
+            &self.state.metadata,
         )?;
         self.state.row_selection = common::RowGroupSelection::Morsels {
             morsels,
@@ -845,8 +870,10 @@ async fn load_offset_indexes_async<R: AsyncFileReader>(
     common::decode_projected_offset_indexes(
         &fetch_cols,
         buffers,
+        row_group_index,
         row_group_rows,
         &fetcher.scan.limits,
+        &fetcher.scan.metadata,
         offset_indexes,
     )
 }

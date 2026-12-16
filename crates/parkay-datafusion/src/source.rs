@@ -254,15 +254,34 @@ impl FileOpener for ParkayOpener {
         Ok(async move {
             let reader =
                 ObjectStoreReader::from_meta(Arc::clone(&store), &partitioned_file.object_meta);
+            #[cfg(feature = "encryption")]
+            let builder = if let Some(decryption) = options.decryption_properties() {
+                ParquetRecordBatchStreamBuilder::try_new_encrypted(
+                    reader,
+                    options.limits(),
+                    options.schema_options(),
+                    decryption,
+                )
+                .await
+            } else {
+                ParquetRecordBatchStreamBuilder::try_new_with_options(
+                    reader,
+                    options.limits(),
+                    options.schema_options(),
+                )
+                .await
+            };
+            #[cfg(not(feature = "encryption"))]
             let builder = ParquetRecordBatchStreamBuilder::try_new_with_options(
                 reader,
                 options.limits(),
                 options.schema_options(),
             )
-            .await
-            .map_err(parkay_err_to_df)?
-            .with_batch_size(batch_size)
-            .with_coalesce_config(options.coalesce_config());
+            .await;
+            let builder = builder
+                .map_err(parkay_err_to_df)?
+                .with_batch_size(batch_size)
+                .with_coalesce_config(options.coalesce_config());
 
             let (mut builder, read_file_indices) = configure_builder_filters(
                 builder,

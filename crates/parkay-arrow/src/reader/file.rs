@@ -8,6 +8,10 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 use parkay::Limits;
 use parkay::column::ReadOptions;
+#[cfg(feature = "encryption")]
+use parkay::crypto::FileDecryptionProperties;
+#[cfg(feature = "encryption")]
+use parkay::metadata::open_encrypted;
 use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 
 use super::{ChunkReader, FileChunkReader, SPECULATIVE_TAIL_BYTES};
@@ -73,6 +77,82 @@ impl ParquetFile {
     ) -> Result<Self, ArrowError> {
         let reader = FileChunkReader::open(path)?;
         Self::open(&reader, limits, options)
+    }
+
+    /// Opens an encrypted Parquet file from a synchronous [`ChunkReader`] using
+    /// `decryption` properties, decoding its footer and compiling the Arrow schema plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or decrypting the footer fails or the schema is invalid.
+    #[cfg(feature = "encryption")]
+    pub fn open_encrypted(
+        reader: &impl ChunkReader,
+        limits: Limits,
+        options: ArrowSchemaOptions,
+        decryption: &FileDecryptionProperties,
+    ) -> Result<Self, ArrowError> {
+        let file_size = reader.len();
+        let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
+        let tail = reader.get_bytes(tail_start..file_size)?;
+        match step_open_tail_encrypted(&tail, file_size, &limits, options, decryption)? {
+            TailStep::Opened(file) => Ok(file),
+            TailStep::RetryFrom(start) => {
+                let full_tail = reader.get_bytes(start..file_size)?;
+                match step_open_tail_encrypted(&full_tail, file_size, &limits, options, decryption)?
+                {
+                    TailStep::Opened(file) => Ok(file),
+                    TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
+                }
+            }
+        }
+    }
+
+    /// Opens an encrypted Parquet file at `path` with explicit `limits`, `options`, and
+    /// `decryption` properties.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening the file, reading or decrypting the footer, or
+    /// resolving the schema fails.
+    #[cfg(feature = "encryption")]
+    pub fn open_path_encrypted(
+        path: impl AsRef<Path>,
+        limits: Limits,
+        options: ArrowSchemaOptions,
+        decryption: &FileDecryptionProperties,
+    ) -> Result<Self, ArrowError> {
+        let reader = FileChunkReader::open(path)?;
+        Self::open_encrypted(&reader, limits, options, decryption)
+    }
+
+    /// Opens an encrypted Parquet file from an asynchronous [`AsyncFileReader`] using
+    /// `decryption` properties, decoding its footer and compiling the Arrow schema plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or decrypting the footer fails or the schema is invalid.
+    #[cfg(all(feature = "async", feature = "encryption"))]
+    pub async fn open_async_encrypted(
+        reader: &mut impl AsyncFileReader,
+        limits: Limits,
+        options: ArrowSchemaOptions,
+        decryption: &FileDecryptionProperties,
+    ) -> Result<Self, ArrowError> {
+        let file_size = reader.len();
+        let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
+        let tail = reader.get_bytes(tail_start..file_size).await?;
+        match step_open_tail_encrypted(&tail, file_size, &limits, options, decryption)? {
+            TailStep::Opened(file) => Ok(file),
+            TailStep::RetryFrom(start) => {
+                let full_tail = reader.get_bytes(start..file_size).await?;
+                match step_open_tail_encrypted(&full_tail, file_size, &limits, options, decryption)?
+                {
+                    TailStep::Opened(file) => Ok(file),
+                    TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
+                }
+            }
+        }
     }
 
     /// Opens a Parquet file from an asynchronous [`AsyncFileReader`] using a speculative
@@ -217,7 +297,30 @@ fn step_open_tail(
     limits: &Limits,
     options: ArrowSchemaOptions,
 ) -> Result<TailStep, ArrowError> {
-    match open(tail, file_size, limits, None)? {
+    finish_open_tail(open(tail, file_size, limits, None)?, limits, options)
+}
+
+#[cfg(feature = "encryption")]
+fn step_open_tail_encrypted(
+    tail: &[u8],
+    file_size: u64,
+    limits: &Limits,
+    options: ArrowSchemaOptions,
+    decryption: &FileDecryptionProperties,
+) -> Result<TailStep, ArrowError> {
+    finish_open_tail(
+        open_encrypted(tail, file_size, limits, None, decryption)?,
+        limits,
+        options,
+    )
+}
+
+fn finish_open_tail(
+    opened: Opened,
+    limits: &Limits,
+    options: ArrowSchemaOptions,
+) -> Result<TailStep, ArrowError> {
+    match opened {
         Opened::File {
             metadata,
             schema: Some(schema),

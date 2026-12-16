@@ -13,6 +13,8 @@
 #[cfg(feature = "async")]
 mod async_reader;
 mod dictionary;
+#[cfg(feature = "encryption")]
+mod encryption;
 mod filter;
 mod flat;
 mod geospatial;

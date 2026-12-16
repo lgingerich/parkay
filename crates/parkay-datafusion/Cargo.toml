@@ -17,6 +17,7 @@ gzip = ["parkay-arrow/gzip"]
 brotli = ["parkay-arrow/brotli"]
 lz4 = ["parkay-arrow/lz4"]
 zstd = ["parkay-arrow/zstd"]
+encryption = ["parkay/encryption", "parkay-arrow/encryption"]
 
 [dependencies]
 arrow-array = { workspace = true }

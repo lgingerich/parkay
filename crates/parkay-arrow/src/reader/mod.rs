@@ -229,6 +229,23 @@ impl ParquetRecordBatchReaderBuilder<FileChunkReader> {
     ) -> Result<Self, ArrowError> {
         Self::try_new_with_options(FileChunkReader::open(path)?, limits, options)
     }
+
+    /// Opens an encrypted Parquet file at `path` with explicit `limits`, `options`, and
+    /// `decryption` properties.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening the file, reading or decrypting the footer, or
+    /// resolving the schema fails.
+    #[cfg(feature = "encryption")]
+    pub fn from_path_encrypted(
+        path: impl AsRef<Path>,
+        limits: Limits,
+        options: ArrowSchemaOptions,
+        decryption: &parkay::crypto::FileDecryptionProperties,
+    ) -> Result<Self, ArrowError> {
+        Self::try_new_encrypted(FileChunkReader::open(path)?, limits, options, decryption)
+    }
 }
 
 impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
@@ -253,6 +270,23 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
         options: ArrowSchemaOptions,
     ) -> Result<Self, ArrowError> {
         let file = ParquetFile::open(&reader, limits, options)?;
+        Ok(Self::from_file(reader, file))
+    }
+
+    /// Opens an encrypted Parquet file from `reader` with explicit `limits`, `options`,
+    /// and `decryption` properties.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or decrypting the footer fails or the schema is invalid.
+    #[cfg(feature = "encryption")]
+    pub fn try_new_encrypted(
+        reader: R,
+        limits: Limits,
+        options: ArrowSchemaOptions,
+        decryption: &parkay::crypto::FileDecryptionProperties,
+    ) -> Result<Self, ArrowError> {
+        let file = ParquetFile::open_encrypted(&reader, limits, options, decryption)?;
         Ok(Self::from_file(reader, file))
     }
 
@@ -330,7 +364,13 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
         for range in pending_ranges {
             fetched.push(self.reader.get_bytes(range)?);
         }
-        morsel::finish_morsel_plan(groups, fetched, target_rows, &self.state.limits)
+        morsel::finish_morsel_plan(
+            groups,
+            fetched,
+            target_rows,
+            &self.state.limits,
+            &self.state.metadata,
+        )
     }
 
     /// Restricts reading to the deterministic, non-overlapping sub-row-group morsels whose
@@ -374,6 +414,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             range.start,
             range.end,
             &self.state.limits,
+            &self.state.metadata,
         )?;
         self.state.row_selection = common::RowGroupSelection::Morsels {
             morsels,
@@ -659,8 +700,10 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                     common::decode_projected_offset_indexes(
                         &cols,
                         fetched,
+                        rg_idx,
                         decoder.row_group_rows(),
                         &self.scan.limits,
+                        &self.scan.metadata,
                         &mut offset_indexes,
                     )?;
                 }

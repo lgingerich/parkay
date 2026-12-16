@@ -1,12 +1,18 @@
 //! Configuration options for [`ParkayFormat`](crate::ParkayFormat),
 //! [`ParkaySource`](crate::ParkaySource), and [`ParkayTable`](crate::ParkayTable).
 
+#[cfg(feature = "encryption")]
+use std::sync::Arc;
+
 use parkay::Limits;
+#[cfg(feature = "encryption")]
+use parkay_arrow::FileDecryptionProperties;
 use parkay_arrow::{ArrowSchemaOptions, CoalesceConfig, DictionaryPolicy};
 
 /// Configuration controlling schema resolution, filter pushdown, I/O coalescing,
 /// and safety bounds for `DataFusion` Parquet scans backed by Parkay.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "encryption"), derive(PartialEq, Eq))]
 pub struct ParkayOptions {
     schema_options: ArrowSchemaOptions,
     pushdown_filters: bool,
@@ -14,6 +20,8 @@ pub struct ParkayOptions {
     coalesce_config: CoalesceConfig,
     limits: Limits,
     batch_size: Option<usize>,
+    #[cfg(feature = "encryption")]
+    decryption_properties: Option<Arc<FileDecryptionProperties>>,
 }
 
 impl ParkayOptions {
@@ -34,6 +42,8 @@ impl ParkayOptions {
             coalesce_config: CoalesceConfig::new(),
             limits: Limits::new(),
             batch_size: None,
+            #[cfg(feature = "encryption")]
+            decryption_properties: None,
         }
     }
 
@@ -197,6 +207,22 @@ impl ParkayOptions {
     #[must_use]
     pub const fn batch_size(&self) -> Option<usize> {
         self.batch_size
+    }
+
+    /// Configures Parquet Modular Encryption decryption properties for reading encrypted
+    /// Parquet files.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn with_decryption_properties(mut self, properties: FileDecryptionProperties) -> Self {
+        self.decryption_properties = Some(Arc::new(properties));
+        self
+    }
+
+    /// Returns the configured Parquet Modular Encryption decryption properties, if any.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn decryption_properties(&self) -> Option<&FileDecryptionProperties> {
+        self.decryption_properties.as_deref()
     }
 }
 

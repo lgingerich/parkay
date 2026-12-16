@@ -290,6 +290,7 @@ pub(crate) fn finish_byte_range_plan(
     range_start: u64,
     range_end: u64,
     limits: &Limits,
+    metadata: &Metadata,
 ) -> Result<(Vec<RowGroupMorsel>, HashMap<(u32, u32), OffsetIndex>), ArrowError> {
     let mut fetched_iter = fetched.into_iter();
     let mut morsels = Vec::with_capacity(planned.len());
@@ -313,7 +314,9 @@ pub(crate) fn finish_byte_range_plan(
                     .into());
                 };
                 let mut oi = OffsetIndex::new();
-                oi.decode(&bytes, rg_rows, limits)?;
+                super::common::decode_offset_index(
+                    &mut oi, &bytes, rg_rows, limits, metadata, rg, col,
+                )?;
                 if let Some(morsel) = claim_morsel_from_offset_index(
                     rg,
                     rg_rows,
@@ -337,7 +340,7 @@ pub(crate) fn finish_byte_range_plan(
 pub(crate) enum PlannedMorselGroup {
     Whole(RowGroupMorsel),
     Uniform { rg: u32, rg_rows: u64 },
-    PendingOffsetIndex { rg: u32, rg_rows: u64 },
+    PendingOffsetIndex { rg: u32, col: u32, rg_rows: u64 },
 }
 
 /// Validates the active row-group selection and collects any driving `OffsetIndex` byte
@@ -400,7 +403,7 @@ pub(crate) fn prepare_morsel_plan(
             )));
             continue;
         }
-        if let Some((_, oi_range)) = pick_driving_offset_index(
+        if let Some((col, oi_range)) = pick_driving_offset_index(
             metadata,
             rg,
             candidate_cols,
@@ -409,7 +412,7 @@ pub(crate) fn prepare_morsel_plan(
             &mut driving_facts,
         )? {
             pending_ranges.push(oi_range);
-            groups.push(PlannedMorselGroup::PendingOffsetIndex { rg, rg_rows });
+            groups.push(PlannedMorselGroup::PendingOffsetIndex { rg, col, rg_rows });
         } else {
             groups.push(PlannedMorselGroup::Uniform { rg, rg_rows });
         }
@@ -425,6 +428,7 @@ pub(crate) fn finish_morsel_plan(
     fetched: Vec<Bytes>,
     target_rows: u64,
     limits: &Limits,
+    metadata: &Metadata,
 ) -> Result<Vec<RowGroupMorsel>, ArrowError> {
     let mut fetched_iter = fetched.into_iter();
     let mut oi = OffsetIndex::new();
@@ -436,7 +440,7 @@ pub(crate) fn finish_morsel_plan(
             PlannedMorselGroup::Uniform { rg, rg_rows } => {
                 morsels.extend(plan_row_group_morsels(rg, rg_rows, None, target_rows));
             }
-            PlannedMorselGroup::PendingOffsetIndex { rg, rg_rows } => {
+            PlannedMorselGroup::PendingOffsetIndex { rg, col, rg_rows } => {
                 let Some(bytes) = fetched_iter.next() else {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -444,7 +448,9 @@ pub(crate) fn finish_morsel_plan(
                     )
                     .into());
                 };
-                oi.decode(&bytes, rg_rows, limits)?;
+                super::common::decode_offset_index(
+                    &mut oi, &bytes, rg_rows, limits, metadata, rg, col,
+                )?;
                 morsels.extend(plan_row_group_morsels(rg, rg_rows, Some(&oi), target_rows));
             }
         }

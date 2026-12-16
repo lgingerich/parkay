@@ -385,6 +385,12 @@ impl RowGroupDecoder {
                 _ => (leaf_plan.read_options, LeafDictionary::Materialized),
             };
             let mut reader = ColumnReader::new();
+            #[cfg(feature = "encryption")]
+            {
+                let decryptor = metadata.column_decryptor(row_group, leaf_plan.column_index)?;
+                reader.begin_encrypted(&chunk, limits, read_options, decryptor);
+            }
+            #[cfg(not(feature = "encryption"))]
             reader.begin(&chunk, limits, read_options);
             leaves.push(LeafRuntime {
                 column_index: leaf_plan.column_index,

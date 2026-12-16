@@ -854,4 +854,94 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(feature = "encryption")]
+    #[tokio::test]
+    async fn sql_queries_encrypted_parquet_files_with_pushdown() -> DFResult<()> {
+        use parkay_datafusion::{AesKey, FileDecryptionProperties};
+
+        let props = FileDecryptionProperties::new()
+            .with_footer_key(AesKey::try_from(&b"0123456789012345"[..]).unwrap())
+            .with_column_key(
+                "double_field",
+                AesKey::try_from(&b"1234567890123450"[..]).unwrap(),
+            )
+            .with_column_key(
+                "float_field",
+                AesKey::try_from(&b"1234567890123451"[..]).unwrap(),
+            );
+        let options = ParkayOptions::new().with_decryption_properties(props);
+
+        let ctx = SessionContext::new();
+        let dir = TempDir::new()?;
+        let data_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/parquet-testing/data");
+
+        for (table_name, file_name, expected_rows) in [
+            (
+                "enc_gcm",
+                "encrypt_columns_and_footer.parquet.encrypted",
+                50_i64,
+            ),
+            (
+                "enc_ctr",
+                "encrypt_columns_and_footer_ctr.parquet.encrypted",
+                50_i64,
+            ),
+            (
+                "enc_bloom",
+                "encrypt_columns_and_footer_bloom_filter.parquet.encrypted",
+                2000_i64,
+            ),
+        ] {
+            let dst = dir.path().join(format!("{table_name}.parquet"));
+            std::fs::copy(data_dir.join(file_name), &dst)?;
+            let url = format!("file://{}", dst.display());
+            let table =
+                ParkayTable::try_new_with_options(&ctx.state(), &url, options.clone()).await?;
+            ctx.register_table(table_name, Arc::new(table))?;
+
+            let count_batches = ctx
+                .sql(&format!("SELECT COUNT(*) FROM {table_name}"))
+                .await?
+                .collect()
+                .await?;
+            let count = count_batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0);
+            assert_eq!(count, expected_rows, "{table_name}: row count");
+        }
+
+        // Verify pushed-down filter over encrypted float_field + Bloom-filtered double_field.
+        let filtered = ctx
+            .sql("SELECT COUNT(*) FROM enc_gcm WHERE float_field > 10.0")
+            .await?
+            .collect()
+            .await?;
+        let filtered_count = filtered[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert!(filtered_count > 0 && filtered_count < 50);
+
+        let pruned = ctx
+            .sql("SELECT COUNT(*) FROM enc_bloom WHERE double_field = -999999.5")
+            .await?
+            .collect()
+            .await?;
+        let pruned_count = pruned[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(pruned_count, 0);
+
+        Ok(())
+    }
 }

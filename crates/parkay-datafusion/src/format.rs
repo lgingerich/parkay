@@ -23,7 +23,8 @@ use crate::reader::ObjectStoreReader;
 use crate::source::{ParkaySource, parkay_err_to_df};
 
 /// `DataFusion` [`FileFormat`] for reading Parquet files via Parkay.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(not(feature = "encryption"), derive(PartialEq, Eq))]
 pub struct ParkayFormat {
     options: ParkayOptions,
 }
@@ -39,7 +40,7 @@ impl ParkayFormat {
 
     /// Creates a new [`ParkayFormat`] with explicit [`ParkayOptions`].
     #[must_use]
-    pub const fn with_options(mut self, options: ParkayOptions) -> Self {
+    pub fn with_options(mut self, options: ParkayOptions) -> Self {
         self.options = options;
         self
     }
@@ -88,13 +89,9 @@ impl FileFormat for ParkayFormat {
 
         for object in objects {
             let mut reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
-            let file = ParquetFile::open_async(
-                &mut reader,
-                self.options.limits(),
-                self.options.schema_options(),
-            )
-            .await
-            .map_err(parkay_err_to_df)?;
+            let file = open_parquet_file(&mut reader, &self.options)
+                .await
+                .map_err(parkay_err_to_df)?;
             schemas.push(file.arrow_schema().as_ref().clone());
         }
 
@@ -114,13 +111,9 @@ impl FileFormat for ParkayFormat {
         object: &ObjectMeta,
     ) -> DFResult<Statistics> {
         let mut reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
-        let file = ParquetFile::open_async(
-            &mut reader,
-            self.options.limits(),
-            self.options.schema_options(),
-        )
-        .await
-        .map_err(parkay_err_to_df)?;
+        let file = open_parquet_file(&mut reader, &self.options)
+            .await
+            .map_err(parkay_err_to_df)?;
         let metadata = file.metadata();
 
         let num_rows =
@@ -167,4 +160,21 @@ impl FileFormat for ParkayFormat {
     fn file_source(&self, table_schema: TableSchema) -> Arc<dyn FileSource> {
         Arc::new(ParkaySource::new(table_schema).with_options(self.options.clone()))
     }
+}
+
+async fn open_parquet_file(
+    reader: &mut ObjectStoreReader,
+    options: &ParkayOptions,
+) -> Result<ParquetFile, parkay_arrow::ArrowError> {
+    #[cfg(feature = "encryption")]
+    if let Some(decryption) = options.decryption_properties() {
+        return ParquetFile::open_async_encrypted(
+            reader,
+            options.limits(),
+            options.schema_options(),
+            decryption,
+        )
+        .await;
+    }
+    ParquetFile::open_async(reader, options.limits(), options.schema_options()).await
 }

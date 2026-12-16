@@ -113,7 +113,7 @@ Every core call is a pure step over bytes the caller fetched—no callbacks, no 
 | **6** | **Arrow layer** *(done: `crates/parkay-arrow/`, [`arrow.md`](perf/arrow.md))* | Zero-copy Arrow adapter (`ParquetRecordBatchReaderBuilder`, `async_reader` behind the `async` feature, sans-I/O `RowGroupDecoder`, `ARROW:schema` IPC + Parquet fallback, `Utf8`/`LargeUtf8`/`Utf8View`, preserved dictionaries, nested/repeated containers, and 4-stage pruning + late-materialization `RowFilter` with `BatchPredicate`) |
 | **7** | **Output levels** | Public output-level API (encoded blocks internal, dictionary-preserved, materialized) |
 | **8** | **Remaining format features** | |
-| 8a | Encryption | Footer and column keys, through the page-framing hook (behind an `encryption` feature) |
+| 8a | Encryption *(done)* | Parquet Modular Encryption (`AES_GCM_V1` + `AES_GCM_CTR_V1`, 128/192/256-bit keys, `PARE` encrypted & `PAR1` signed footers, per-column keys & `KeyRetriever`, AAD prefixes, encrypted pages/page indexes/Bloom filters) behind the optional `encryption` feature across `parkay`, `parkay-arrow`, and `parkay-datafusion` |
 | 8b | Small leftovers | LZO (external column chunks `ColumnChunk.file_path` are intentionally out of scope — see Decided Against) |
 | 8c | Variant & geospatial | Geospatial (`GEOMETRY` / `GEOGRAPHY`, CRS, `GeospatialStatistics` / `BoundingBox`, Arrow WKB reading) *(done)*; Variant (including shredding) |
 | **9** | **Fusion experiment** | Measure fused vs. composed block stages on the Step 2 slice |

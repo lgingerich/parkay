@@ -39,6 +39,8 @@ mod table;
 
 pub use format::ParkayFormat;
 pub use options::ParkayOptions;
+#[cfg(feature = "encryption")]
+pub use parkay_arrow::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
 pub use reader::ObjectStoreReader;
 pub use source::ParkaySource;
 pub use table::ParkayTable;

@@ -18,6 +18,8 @@ use parkay::Limits;
 use parkay::column::{
     Chunk, ChunkBytes, Codecs, ColumnReader, ReadOptions, RowSelectionMut, Stopped,
 };
+#[cfg(feature = "encryption")]
+use parkay::crypto::ColumnDecryptor;
 use parkay::errors::IndexError;
 use parkay::metadata::{
     ChunkFacts, ChunkSlot, Columns, Metadata, Request, Schema as ParquetSchema,
@@ -186,6 +188,8 @@ struct ActiveRg {
     selection_bytes: Vec<u8>,
     offset_indexes: HashMap<u32, OffsetIndex>,
     prefetched_chunks: HashMap<u32, (u64, Bytes)>,
+    #[cfg(feature = "encryption")]
+    decryptors: Vec<Option<ColumnDecryptor>>,
 }
 
 /// Sans-I/O 4-stage row-group filter state machine reused across every row group in a file.
@@ -441,6 +445,14 @@ impl RowGroupFilterMachine {
             bytes
         };
 
+        #[cfg(feature = "encryption")]
+        let decryptors = self
+            .compiled
+            .columns
+            .iter()
+            .map(|col| metadata.column_decryptor(row_group_index, col.column_index))
+            .collect::<Result<Vec<_>, _>>()?;
+
         let rg = ActiveRg {
             rg_rows_u32,
             file_len,
@@ -448,6 +460,8 @@ impl RowGroupFilterMachine {
             selection_bytes,
             offset_indexes: HashMap::new(),
             prefetched_chunks: HashMap::new(),
+            #[cfg(feature = "encryption")]
+            decryptors,
         };
         self.begin_bloom_stage(rg, parquet_schema, limits)
     }
@@ -560,13 +574,29 @@ impl RowGroupFilterMachine {
                     ready.push((col_pos, Some(header), bytes));
                 }
                 BloomFetch::Probe { col_pos, offset } => {
-                    let header = BloomFilterHeader::decode(&bytes, limits)?;
-                    let total = header.total_size();
+                    #[cfg(feature = "encryption")]
+                    let (header, header_on_disk, total) =
+                        if let Some(dec) = rg.decryptors[col_pos].as_ref() {
+                            let (header, consumed) =
+                                BloomFilterHeader::decode_encrypted(&bytes, limits, dec)?;
+                            // Encrypted Bloom bitset has 4-byte len + 12-byte nonce + 16-byte GCM tag.
+                            let total = consumed as u64 + u64::from(header.bitset_size()) + 32;
+                            (header, consumed as u64, total)
+                        } else {
+                            let header = BloomFilterHeader::decode(&bytes, limits)?;
+                            (header, u64::from(header.header_size()), header.total_size())
+                        };
+                    #[cfg(not(feature = "encryption"))]
+                    let (header, header_on_disk, total) = {
+                        let header = BloomFilterHeader::decode(&bytes, limits)?;
+                        (header, u64::from(header.header_size()), header.total_size())
+                    };
+
                     if total <= bytes.len() as u64 {
-                        let bitset = bytes.slice(header.header_size() as usize..);
+                        let bitset = bytes.slice(header_on_disk as usize..);
                         ready.push((col_pos, Some(header), bitset));
                     } else {
-                        let bitset_start = offset + u64::from(header.header_size());
+                        let bitset_start = offset + header_on_disk;
                         let end = offset
                             .checked_add(total)
                             .filter(|&end| end <= rg.file_len)
@@ -587,11 +617,18 @@ impl RowGroupFilterMachine {
         }
 
         // Probe every ready Bloom filter immediately so we can short-circuit before follow-ups.
+        #[cfg(feature = "encryption")]
+        let mut decrypted_bitset = Vec::new();
         for (col_pos, header, bytes) in ready {
-            let bloom = match header {
-                Some(header) => header.into_filter(&bytes)?,
-                None => BloomFilter::decode(&bytes, limits)?,
-            };
+            let bloom = decode_bloom_filter(
+                header,
+                &bytes,
+                limits,
+                #[cfg(feature = "encryption")]
+                rg.decryptors[col_pos].as_ref(),
+                #[cfg(feature = "encryption")]
+                &mut decrypted_bitset,
+            )?;
             if !probe_bloom_for_column(&self.compiled, &rg.states, col_pos, &bloom) {
                 return Ok(FilterStep::Skip);
             }
@@ -681,8 +718,21 @@ impl RowGroupFilterMachine {
             };
             let col_idx = self.compiled.columns[col_pos].column_index;
             let mut oi = OffsetIndex::new();
-            oi.decode(&oi_raw, rg_rows, limits)?;
-            self.scratch.column_index.decode(&ci_raw, limits)?;
+            #[cfg(feature = "encryption")]
+            if let Some(dec) = rg.decryptors[col_pos].as_ref() {
+                oi.decode_encrypted(&oi_raw, rg_rows, limits, dec)?;
+                self.scratch
+                    .column_index
+                    .decode_encrypted(&ci_raw, limits, dec)?;
+            } else {
+                oi.decode(&oi_raw, rg_rows, limits)?;
+                self.scratch.column_index.decode(&ci_raw, limits)?;
+            }
+            #[cfg(not(feature = "encryption"))]
+            {
+                oi.decode(&oi_raw, rg_rows, limits)?;
+                self.scratch.column_index.decode(&ci_raw, limits)?;
+            }
             let pruner = &self.compiled.columns[col_pos].pruner;
 
             for (compiled, state) in self.compiled.predicates.iter().zip(rg.states.iter_mut()) {
@@ -787,6 +837,14 @@ impl RowGroupFilterMachine {
             };
             let chunk_bytes = ChunkBytes::new(chunk_bytes_buf.as_ref(), chunk_offset);
 
+            #[cfg(feature = "encryption")]
+            self.scratch.reader.begin_encrypted(
+                &chunk,
+                limits,
+                self.read_options,
+                rg.decryptors[compiled.column_pos].clone(),
+            );
+            #[cfg(not(feature = "encryption"))]
             self.scratch.reader.begin(&chunk, limits, self.read_options);
             eval_one_row_level_predicate(
                 &mut self.scratch,
@@ -923,6 +981,29 @@ fn stage_row_group_stats(
         }
     }
     Some(states)
+}
+
+fn decode_bloom_filter<'a>(
+    header: Option<BloomFilterHeader>,
+    bytes: &'a [u8],
+    limits: &Limits,
+    #[cfg(feature = "encryption")] decryptor: Option<&ColumnDecryptor>,
+    #[cfg(feature = "encryption")] decrypted_bitset: &'a mut Vec<u8>,
+) -> Result<BloomFilter<'a>, ArrowError> {
+    #[cfg(feature = "encryption")]
+    if let Some(dec) = decryptor {
+        return if let Some(hdr) = header {
+            Ok(hdr.into_filter_encrypted(bytes, dec, decrypted_bitset)?)
+        } else {
+            let (hdr, consumed) = BloomFilterHeader::decode_encrypted(bytes, limits, dec)?;
+            Ok(hdr.into_filter_encrypted(&bytes[consumed..], dec, decrypted_bitset)?)
+        };
+    }
+    let bloom = match header {
+        Some(hdr) => hdr.into_filter(bytes)?,
+        None => BloomFilter::decode(bytes, limits)?,
+    };
+    Ok(bloom)
 }
 
 fn probe_bloom_for_column(

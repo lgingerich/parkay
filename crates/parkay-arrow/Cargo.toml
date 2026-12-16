@@ -14,7 +14,7 @@ exclude = [
 ]
 
 [package.metadata.docs.rs]
-features = ["snappy", "gzip", "brotli", "lz4", "zstd", "async"]
+features = ["snappy", "gzip", "brotli", "lz4", "zstd", "async", "encryption"]
 
 [features]
 default = ["snappy", "gzip", "brotli", "lz4", "zstd"]
@@ -24,6 +24,7 @@ gzip = ["parkay/gzip"]
 brotli = ["parkay/brotli"]
 lz4 = ["parkay/lz4"]
 zstd = ["parkay/zstd"]
+encryption = ["parkay/encryption"]
 
 [dependencies]
 arrow-array = { workspace = true }
