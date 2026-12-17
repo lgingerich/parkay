@@ -25,6 +25,40 @@ pub(crate) enum RleChunk {
     },
 }
 
+/// One raw chunk yielded by [`IntRleDecoder::next_raw_chunk`], allowing callers to fuse
+/// bit-unpacking, bounds validation, and emission without staging through `[u32; 512]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RleRawChunk<'a> {
+    /// `count` identical copies of `value` (already validated `< max_exclusive`).
+    Repeated {
+        /// The repeated value.
+        value: u32,
+        /// Number of repetitions (`>= 1`).
+        count: u32,
+    },
+    /// `len` (`1..=7`) already-unpacked values in `values[..len]` (already validated
+    /// `< max_exclusive`).
+    Buffered {
+        /// Values in the low `len` lanes.
+        values: [u32; 8],
+        /// Number of valid lanes (`1..=7`).
+        len: u8,
+    },
+    /// `group_count * 8` tightly bit-packed values (`group_count >= 1`, `bit_width` bits
+    /// each, `bytes.len() == group_count as usize * usize::from(bit_width)`).
+    /// `bounded` is `true` iff every `bit_width`-bit value is guaranteed `< max_exclusive`.
+    PackedGroups {
+        /// Raw packed bytes of `group_count` full 8-value groups.
+        bytes: &'a [u8],
+        /// Bits per value (`1..=32`).
+        bit_width: u8,
+        /// Number of full 8-value groups (`>= 1`).
+        group_count: u32,
+        /// Whether every possible `bit_width`-bit value is `< max_exclusive`.
+        bounded: bool,
+    },
+}
+
 /// Stateful, borrow-free RLE/bit-packed hybrid decoder for bit widths `0..=32`.
 ///
 /// Keeps only positions, the current run, and at most one partial 8-value bit-packed
@@ -277,6 +311,142 @@ impl IntRleDecoder {
                     validate_indices(&buf[..take_index], max_exclusive)?;
                 }
                 Ok(RleChunk::Values { count: take })
+            }
+        }
+    }
+
+    /// Drains up to `max_count` leftover values from `group_buf` into a stack `[u32; 8]`.
+    #[inline]
+    fn drain_buffered_raw(
+        &mut self,
+        max_count: u32,
+        max_exclusive: u32,
+    ) -> Result<RleRawChunk<'static>, RleError> {
+        let take = u8::try_from(max_count)
+            .map_or(self.buffered_count, |count| count.min(self.buffered_count));
+        let take_usize = usize::from(take);
+        let start = 8 - usize::from(self.buffered_count);
+        let mut values = [0_u32; 8];
+        for (dst_slot, &src_val) in values
+            .iter_mut()
+            .zip(&self.group_buf[start..start + take_usize])
+        {
+            *dst_slot = src_val;
+        }
+        if !self.values_bounded_by_bit_width(max_exclusive) {
+            validate_indices(&values[..take_usize], max_exclusive)?;
+        }
+        self.buffered_count -= take;
+        Ok(RleRawChunk::Buffered { values, len: take })
+    }
+
+    /// Decodes the next raw chunk of up to `max_count` values (`max_count > 0`) from
+    /// `input`, returning packed 8-value groups as a borrowed slice when full groups are
+    /// available so callers can fuse unpacking, validation, and emission without staging
+    /// through an intermediate `[u32; 512]` buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is truncated, overflows a run header, or holds a
+    /// repeated/buffered value `>= max_exclusive`. For [`RleRawChunk::PackedGroups`] with
+    /// `bounded == false`, the caller must validate every unpacked value `< max_exclusive`.
+    pub(crate) fn next_raw_chunk<'a>(
+        &mut self,
+        input: &'a [u8],
+        max_count: u32,
+        max_exclusive: u32,
+    ) -> Result<RleRawChunk<'a>, RleError> {
+        debug_assert!(max_count > 0);
+        if self.bit_width == 0 && input.is_empty() {
+            if max_exclusive == 0 {
+                return Err(RleError::ValueOutOfRange { value: 0, max: 0 });
+            }
+            return Ok(RleRawChunk::Repeated {
+                value: 0,
+                count: max_count,
+            });
+        }
+
+        if self.buffered_count > 0 {
+            return self.drain_buffered_raw(max_count, max_exclusive);
+        }
+
+        if self.run_remaining == 0 {
+            self.load_next_run(input)?;
+        }
+
+        match self.kind {
+            RunKind::Repeated => {
+                if self.run_value >= max_exclusive {
+                    return Err(RleError::ValueOutOfRange {
+                        value: self.run_value,
+                        max: max_exclusive.saturating_sub(1),
+                    });
+                }
+                let take = max_count.min(self.run_remaining);
+                self.run_remaining -= take;
+                Ok(RleRawChunk::Repeated {
+                    value: self.run_value,
+                    count: take,
+                })
+            }
+            RunKind::BitPacked => {
+                let take = max_count.min(self.run_remaining);
+                if self.bit_width == 0 {
+                    if max_exclusive == 0 {
+                        return Err(RleError::ValueOutOfRange { value: 0, max: 0 });
+                    }
+                    let total_groups = take.div_ceil(8);
+                    let tail = (take % 8) as u8;
+                    if tail > 0 {
+                        self.group_buf = [0; 8];
+                        self.buffered_count = 8 - tail;
+                    }
+                    self.run_remaining -= total_groups * 8;
+                    return Ok(RleRawChunk::Repeated {
+                        value: 0,
+                        count: take,
+                    });
+                }
+                let full_groups = take / 8;
+                let bw = usize::from(self.bit_width);
+                if full_groups > 0 {
+                    let available_bytes = input.len().saturating_sub(self.pos as usize);
+                    let avail_groups = (available_bytes / bw).min(full_groups as usize) as u32;
+                    if avail_groups > 0 {
+                        let byte_len = avail_groups * u32::from(self.bit_width);
+                        let start = self.pos as usize;
+                        let bytes = &input[start..start + byte_len as usize];
+                        advance_pos(&mut self.pos, u64::from(byte_len))?;
+                        self.run_remaining -= avail_groups * 8;
+                        return Ok(RleRawChunk::PackedGroups {
+                            bytes,
+                            bit_width: self.bit_width,
+                            group_count: avail_groups,
+                            bounded: self.values_bounded_by_bit_width(max_exclusive),
+                        });
+                    }
+                }
+                // Tail of 1..=7 values, or a truncated final group shorter than `bit_width`
+                // bytes (whose remaining bits still cover `take <= 7` or `take == 8`?).
+                // Note: if `take >= 8` and `available_bytes < bw`, then `bit_packed_bytes`
+                // will return `UnexpectedEof` because `needed_size == bw > available_bytes`.
+                let (packed, byte_len) = self.bit_packed_bytes(input, take)?;
+                let take_u8 = u8::try_from(take).unwrap_or(8);
+                let mut values = [0_u32; 8];
+                let consumed = self.unpack_tail_group(packed, take_u8);
+                for (dst_slot, &src_val) in values.iter_mut().zip(consumed) {
+                    *dst_slot = src_val;
+                }
+                advance_pos(&mut self.pos, u64::from(byte_len))?;
+                self.run_remaining -= 8;
+                if !self.values_bounded_by_bit_width(max_exclusive) {
+                    validate_indices(&values[..usize::from(take_u8)], max_exclusive)?;
+                }
+                Ok(RleRawChunk::Buffered {
+                    values,
+                    len: take_u8,
+                })
             }
         }
     }

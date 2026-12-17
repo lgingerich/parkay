@@ -22,9 +22,9 @@ use super::{
     CodesDecode, DenseByteArrays, DictionaryCodeWidth, PageValues, SlotValidity, Step, ValuesTarget,
 };
 use crate::encoding::ValueWidth;
-use crate::encoding::rle::{IntRleDecoder, RleChunk};
-use crate::errors::PageReadError;
-use crate::primitives::count_ones_bits;
+use crate::encoding::rle::{IntRleDecoder, RleChunk, RleRawChunk};
+use crate::errors::{PageReadError, RleError};
+use crate::primitives::{count_ones_bits, unpack_groups_u32};
 
 /// Number of indices unpacked per block during fused RLE + gather loops.
 pub(in crate::column) const INDEX_BLOCK_LEN: usize = 512;
@@ -58,7 +58,9 @@ impl IndexBuf {
     }
 }
 
-/// Decodes `count` dense dictionary indices from `rle` via `emit`, reusing `index_buf`.
+/// Decodes `count` dense dictionary indices from `rle` via `emit`, using
+/// [`IntRleDecoder::next_raw_chunk`] to bypass `index_buf` when `emit.try_emit_packed`
+/// handles the packed bit-width directly.
 fn decode_dense<E: DenseEmit>(
     rle: &mut IntRleDecoder,
     rle_data: &[u8],
@@ -73,18 +75,75 @@ fn decode_dense<E: DenseEmit>(
     let mut done = 0_usize;
     while done < count {
         let remaining = (count - done) as u32;
-        match rle.decode_next_run(rle_data, index_buf, remaining, dict_len)? {
-            RleChunk::Repeated { value, count: n } => {
+        match rle.next_raw_chunk(rle_data, remaining, dict_len)? {
+            RleRawChunk::Repeated { value, count: n } => {
                 let n = n as usize;
                 emit.emit_repeated(value, &mut dst[done * w..(done + n) * w]);
                 done += n;
             }
-            RleChunk::Values { count: n } => {
-                let n = n as usize;
-                emit.emit_values(&index_buf[..n], &mut dst[done * w..(done + n) * w]);
+            RleRawChunk::Buffered { values, len } => {
+                let n = usize::from(len);
+                emit.emit_values(&values[..n], &mut dst[done * w..(done + n) * w]);
                 done += n;
             }
+            RleRawChunk::PackedGroups {
+                bytes,
+                bit_width,
+                group_count,
+                bounded,
+            } => {
+                let n = group_count as usize * 8;
+                let out_slice = &mut dst[done * w..(done + n) * w];
+                if emit.try_emit_packed(bytes, bit_width, bounded, dict_len, out_slice)? {
+                    done += n;
+                } else {
+                    // Fallback for bit widths without a direct fused emitter: unpack in
+                    // `INDEX_BLOCK_LEN` chunks through `index_buf`.
+                    let bw = usize::from(bit_width);
+                    let mut group_done = 0_usize;
+                    let total_groups = group_count as usize;
+                    let max_groups_per_chunk = INDEX_BLOCK_LEN / 8;
+                    while group_done < total_groups {
+                        let chunk_groups = (total_groups - group_done).min(max_groups_per_chunk);
+                        let chunk_vals = chunk_groups * 8;
+                        let packed_slice =
+                            &bytes[group_done * bw..(group_done + chunk_groups) * bw];
+                        unpack_groups_u32(packed_slice, &mut index_buf[..chunk_vals], bit_width);
+                        if !bounded {
+                            validate_u32_indices(&index_buf[..chunk_vals], dict_len)?;
+                        }
+                        let dst_start = (done + group_done * 8) * w;
+                        emit.emit_values(
+                            &index_buf[..chunk_vals],
+                            &mut dst[dst_start..dst_start + chunk_vals * w],
+                        );
+                        group_done += chunk_groups;
+                    }
+                    done += n;
+                }
+            }
         }
+    }
+    Ok(())
+}
+
+/// Validates that every `u32` index in `values` is strictly less than `max_exclusive`.
+fn validate_u32_indices(values: &[u32], max_exclusive: u32) -> Result<(), RleError> {
+    if max_exclusive == 0 {
+        if let Some(&first) = values.first() {
+            return Err(RleError::ValueOutOfRange {
+                value: first,
+                max: 0,
+            });
+        }
+        return Ok(());
+    }
+    let max_val = values.iter().copied().fold(0_u32, u32::max);
+    if max_val >= max_exclusive {
+        return Err(RleError::ValueOutOfRange {
+            value: max_val,
+            max: max_exclusive - 1,
+        });
     }
     Ok(())
 }
