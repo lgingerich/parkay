@@ -30,6 +30,10 @@ cargo xtask bench --bench column --save column-base   # parkay column reads
 
 Pruning and filtered scans use `crates/parkay/benches/pruning.rs` (Step 5a index/Bloom decoding, Step 5b `read_selected`/`filter`, and 5-column E2E filtered scan): `cargo xtask bench --bench pruning`. End-to-end Arrow reads use `crates/parkay-arrow/benches/arrow_read.rs`.
 
+## End-to-end analytical benchmarks (`../columnar-bench`)
+
+Large multi-GB analytical benchmarks (**ClickBench**, **TPC-H SF=10**, **SearchBench**, and **Blockchain** on Apache DataFusion) live in the sibling `../columnar-bench` repository rather than in this repo. Parkay vs. `arrow-rs` DataFusion runs are driven by `../columnar-bench/experiments/parquet-encodings/` (whose `runner/` links `parkay`, `parkay-arrow`, and `parkay-datafusion` by local path and writes results under `../columnar-bench/results/experiments/parquet-encodings/`). Use `columnar-bench` (locally or via `spotbench`) for all large-scale end-to-end validation.
+
 ## Time per case in paired rounds (2026-11-29)
 
 `--against` rounds warm up for 1 s and measure for 3 s per case, not Criterion's default 3 s and 5 s. A paired verdict comes from the median `b/a` over the rounds and a sign test, so precision within one round buys little, and the shorter times halve a run.
