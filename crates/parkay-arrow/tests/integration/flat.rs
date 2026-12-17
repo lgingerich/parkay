@@ -641,20 +641,19 @@ fn zero_copy_plain_utf8_and_binary_view_multi_page_and_mixed_dict() {
         // - batch_size = 128: straddles dict -> PLAIN fallback boundary in one batch
         // - batch_size = 320: multiple pages (and both dict + PLAIN fallback) in one batch
         for batch_size in [11, 128, 320] {
-            let options = ArrowSchemaOptions::new()
-                .with_use_arrow_schema(false)
-                .with_binary_layout(BinaryLayout::View);
-            let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
-                bytes.clone(),
-                Limits::new(),
-                options,
-            )
-            .unwrap()
-            .with_batch_size(batch_size)
-            .build()
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+            let options = parkay_arrow::ArrowReaderOptions::new().with_schema_options(
+                ArrowSchemaOptions::new()
+                    .with_use_arrow_schema(false)
+                    .with_binary_layout(BinaryLayout::View),
+            );
+            let batches: Vec<RecordBatch> =
+                ParquetRecordBatchReaderBuilder::try_new_with_options(bytes.clone(), options)
+                    .unwrap()
+                    .with_batch_size(batch_size)
+                    .build()
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
 
             assert_ne!(batches.len(), 0);
             for batch in &batches {
@@ -1117,8 +1116,7 @@ fn ergonomic_builders_projections_sources_and_validation() {
 
     let from_path_opts = ParquetRecordBatchReaderBuilder::from_path_with_options(
         &tmp_path,
-        Limits::new(),
-        ArrowSchemaOptions::new(),
+        parkay_arrow::ArrowReaderOptions::new(),
     )
     .unwrap()
     .with_row_groups([0_u32])
@@ -1276,8 +1274,8 @@ fn flba_1gib_8192_rows_returns_err_instead_of_oom() {
 
         let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
             Bytes::from(file),
-            Limits::new().with_page_size_max(1024 * 1024),
-            ArrowSchemaOptions::new(),
+            parkay_arrow::ArrowReaderOptions::new()
+                .with_limits(Limits::new().with_page_size_max(1024 * 1024)),
         )
         .unwrap()
         .with_batch_size(row_count)

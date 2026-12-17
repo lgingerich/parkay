@@ -170,20 +170,19 @@ fn build_multi_rg_fixture(num_rgs: usize, rows_per_rg: usize) -> Bytes {
 #[tokio::test]
 async fn async_stream_matches_sync_reader_across_row_groups_and_prefetch_modes() {
     let file_bytes = build_multi_rg_fixture(4, 120);
-    let opts = ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve);
+    let opts = parkay_arrow::ArrowReaderOptions::new().with_schema_options(
+        ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve),
+    );
     let projection = Projection::Names(vec!["id".into(), "opt_val".into(), "category".into()]);
 
-    let sync_reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
-        file_bytes.clone(),
-        Limits::new(),
-        opts,
-    )
-    .unwrap()
-    .with_projection(&projection)
-    .unwrap()
-    .with_batch_size(47)
-    .build()
-    .unwrap();
+    let sync_reader =
+        ParquetRecordBatchReaderBuilder::try_new_with_options(file_bytes.clone(), opts.clone())
+            .unwrap()
+            .with_projection(&projection)
+            .unwrap()
+            .with_batch_size(47)
+            .build()
+            .unwrap();
     let expected_schema = Arc::clone(sync_reader.arrow_schema());
     let sync_batches: Vec<RecordBatch> = sync_reader.collect::<Result<_, _>>().unwrap();
     let sync_combined = concat_batches(&expected_schema, &sync_batches);
@@ -194,19 +193,16 @@ async fn async_stream_matches_sync_reader_across_row_groups_and_prefetch_modes()
     ));
 
     for prefetch in [true, false] {
-        let stream = ParquetRecordBatchStreamBuilder::try_new_with_options(
-            file_bytes.clone(),
-            Limits::new(),
-            opts,
-        )
-        .await
-        .unwrap()
-        .with_projection(&projection)
-        .unwrap()
-        .with_batch_size(47)
-        .with_prefetch_row_groups(prefetch)
-        .build()
-        .unwrap();
+        let stream =
+            ParquetRecordBatchStreamBuilder::try_new_with_options(file_bytes.clone(), opts.clone())
+                .await
+                .unwrap()
+                .with_projection(&projection)
+                .unwrap()
+                .with_batch_size(47)
+                .with_prefetch_row_groups(prefetch)
+                .build()
+                .unwrap();
         assert_eq!(stream.arrow_schema(), &expected_schema);
 
         let async_batches = collect_stream(stream).await.unwrap();
@@ -310,16 +306,17 @@ async fn async_stream_coalesces_ranges_and_skips_pruned_pages_via_offset_index()
 
     let filter = RowFilter::single(ColumnFilter::is_in("id", [105_i32, 1855_i32]));
     let (counting, bytes_read, range_calls) = CountingAsyncReader::new(file_bytes.clone(), false);
-    let opts = ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve);
-    let stream =
-        ParquetRecordBatchStreamBuilder::try_new_with_options(counting, Limits::new(), opts)
-            .await
-            .unwrap()
-            .with_filter(&filter)
-            .unwrap()
-            .with_batch_size(64)
-            .build()
-            .unwrap();
+    let opts = parkay_arrow::ArrowReaderOptions::new().with_schema_options(
+        ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve),
+    );
+    let stream = ParquetRecordBatchStreamBuilder::try_new_with_options(counting, opts)
+        .await
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .with_batch_size(64)
+        .build()
+        .unwrap();
     let out_schema = Arc::clone(stream.arrow_schema());
     bytes_read.store(0, Ordering::Relaxed);
     range_calls.store(0, Ordering::Relaxed);
@@ -1403,7 +1400,7 @@ async fn parquet_file_open_async_and_from_file_avoids_duplicate_footer_reads() {
 
     // Open footer once via `ParquetFile::open_async`.
     let (mut open_reader, open_bytes, _) = CountingAsyncReader::new(file_bytes.clone(), false);
-    let file = ParquetFile::open_async(&mut open_reader, Limits::new(), ArrowSchemaOptions::new())
+    let file = ParquetFile::open_async(&mut open_reader, &parkay_arrow::ArrowReaderOptions::new())
         .await
         .unwrap();
     assert!(open_bytes.load(Ordering::Relaxed) > 0);
@@ -1456,7 +1453,7 @@ async fn parquet_file_open_async_and_from_file_avoids_duplicate_footer_reads() {
 async fn async_with_byte_range_caches_driving_offset_index_and_partitions_cleanly() {
     let (schema, file_bytes) = build_multi_page_async_fixture();
     let file_size = file_bytes.len() as u64;
-    let file = ParquetFile::open(&file_bytes, Limits::new(), ArrowSchemaOptions::new()).unwrap();
+    let file = ParquetFile::open(&file_bytes, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
 
     let expected = concat_batches(
         &schema,

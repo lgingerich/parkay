@@ -9,7 +9,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::DataType;
 use bytes::Bytes;
-use parkay::Limits;
 use parkay::column::BinaryLayout;
 use parkay_arrow::{ArrowSchemaOptions, ParquetRecordBatchReaderBuilder};
 
@@ -36,9 +35,10 @@ fn fixture_bytes(name: &str) -> Bytes {
 }
 
 fn read_parkay_with_layout(bytes: Bytes, layout: BinaryLayout) -> RecordBatch {
-    let opts = ArrowSchemaOptions::new().with_binary_layout(layout);
+    let opts = parkay_arrow::ArrowReaderOptions::new()
+        .with_schema_options(ArrowSchemaOptions::new().with_binary_layout(layout));
     let batches: Vec<RecordBatch> =
-        ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, Limits::default(), opts)
+        ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, opts)
             .unwrap()
             .with_batch_size(16)
             .build()

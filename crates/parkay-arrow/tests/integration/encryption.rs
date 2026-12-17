@@ -8,9 +8,8 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use bytes::Bytes;
-use parkay::Limits;
 use parkay_arrow::{
-    AesKey, ArrowSchemaOptions, ColumnFilter, CryptoError, FileDecryptionProperties,
+    AesKey, ArrowReaderOptions, ColumnFilter, CryptoError, FileDecryptionProperties,
     FilterPredicate, FilterValue, KeyRetriever, ParquetRecordBatchReaderBuilder, RowFilter,
 };
 
@@ -91,13 +90,11 @@ impl KeyRetriever for Aes128Retriever {
 
 fn read_all_batches(name: &str, props: &FileDecryptionProperties) -> Vec<RecordBatch> {
     let bytes = parquet_testing_bytes(name);
-    let reader = ParquetRecordBatchReaderBuilder::try_new_encrypted(
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
         bytes,
-        Limits::default(),
-        ArrowSchemaOptions::new(),
-        props,
+        ArrowReaderOptions::new().with_decryption_properties(props.clone()),
     )
-    .unwrap_or_else(|err| panic!("{name}: try_new_encrypted failed: {err}"))
+    .unwrap_or_else(|err| panic!("{name}: try_new_with_options failed: {err}"))
     .build()
     .unwrap_or_else(|err| panic!("{name}: build failed: {err}"));
     reader
@@ -116,12 +113,10 @@ fn sync_reads_all_official_aes128_and_aes256_encrypted_fixtures() {
     let total_rows_128: usize = baseline_128.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(total_rows_128, 50);
 
-    // Also verify `from_path_encrypted`.
-    let from_path: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::from_path_encrypted(
+    // Also verify `from_path_with_options` with decryption properties.
+    let from_path: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::from_path_with_options(
         parquet_testing_path("encrypt_columns_and_footer.parquet.encrypted"),
-        Limits::default(),
-        ArrowSchemaOptions::new(),
-        &p128,
+        ArrowReaderOptions::new().with_decryption_properties(p128.clone()),
     )
     .unwrap()
     .build()
@@ -219,11 +214,9 @@ fn filter_pushdown_over_encrypted_page_indexes_and_bloom_filters() {
         "double_field",
         FilterPredicate::Eq(FilterValue::Double(target)),
     )]);
-    let hit_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_encrypted(
+    let hit_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
         bytes.clone(),
-        Limits::default(),
-        ArrowSchemaOptions::new(),
-        &p128,
+        ArrowReaderOptions::new().with_decryption_properties(p128.clone()),
     )
     .unwrap()
     .with_filter(&filter_hit)
@@ -240,11 +233,9 @@ fn filter_pushdown_over_encrypted_page_indexes_and_bloom_filters() {
         "double_field",
         FilterPredicate::Eq(FilterValue::Double(-999_999.5)),
     )]);
-    let miss_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_encrypted(
+    let miss_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
         bytes,
-        Limits::default(),
-        ArrowSchemaOptions::new(),
-        &p128,
+        ArrowReaderOptions::new().with_decryption_properties(p128.clone()),
     )
     .unwrap()
     .with_filter(&filter_miss)
@@ -262,11 +253,9 @@ fn filter_pushdown_over_encrypted_page_indexes_and_bloom_filters() {
         "float_field",
         FilterPredicate::Gt(FilterValue::Float(10.0)),
     )]);
-    let filtered: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_encrypted(
+    let filtered: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
         bytes_50,
-        Limits::default(),
-        ArrowSchemaOptions::new(),
-        &p128,
+        ArrowReaderOptions::new().with_decryption_properties(p128),
     )
     .unwrap()
     .with_filter(&filter_range)
@@ -309,11 +298,9 @@ async fn async_stream_reads_encrypted_fixtures_identically_to_sync() {
     ] {
         let sync_batches = read_all_batches(name, &p128);
         let bytes = parquet_testing_bytes(name);
-        let mut stream = ParquetRecordBatchStreamBuilder::try_new_encrypted(
+        let mut stream = ParquetRecordBatchStreamBuilder::try_new_with_options(
             BytesAsyncReader(bytes),
-            Limits::default(),
-            ArrowSchemaOptions::new(),
-            &p128,
+            ArrowReaderOptions::new().with_decryption_properties(p128.clone()),
         )
         .await
         .unwrap()

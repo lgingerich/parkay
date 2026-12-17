@@ -70,6 +70,7 @@ pub trait DynamicRowFilter: Send + Sync {
 
 /// Owned typed literal value for a [`FilterPredicate`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum FilterValue {
     /// A `BOOLEAN` literal.
     Boolean(bool),

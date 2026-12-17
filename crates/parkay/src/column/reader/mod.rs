@@ -2673,6 +2673,10 @@ mod tests {
     }
 
     #[cfg(feature = "snappy")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end empty dictionary resume test"
+    )]
     #[test]
     fn empty_compressed_dictionary_reports_missing_bytes_and_resumes_cleanly() {
         // Snappy-compressed empty dictionary body (`[0x00]` = 0 uncompressed bytes).

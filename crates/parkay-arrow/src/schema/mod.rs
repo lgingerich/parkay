@@ -26,6 +26,7 @@ use crate::ArrowError;
 /// Controls whether dictionary-encoded Parquet columns are preserved as Arrow
 /// [`DataType::Dictionary`] arrays or materialized.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DictionaryPolicy {
     /// Preserve dictionary encoding whenever `"ARROW:schema"` declares
     /// `DataType::Dictionary`; materialize otherwise.
@@ -40,11 +41,7 @@ pub enum DictionaryPolicy {
     Materialize,
 }
 
-/// Configuration governing Parquet-to-Arrow schema resolution and leaf read options.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "public schema options bag with independent boolean flags"
-)]
+/// Configuration governing Parquet-to-Arrow schema resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArrowSchemaOptions {
     use_arrow_schema: bool,
@@ -53,8 +50,6 @@ pub struct ArrowSchemaOptions {
     dictionary_policy: DictionaryPolicy,
     int96_time_unit: TimeUnit,
     preserve_narrow_decimals: bool,
-    verify_checksums: bool,
-    encoded_pushdown: bool,
 }
 
 impl ArrowSchemaOptions {
@@ -64,7 +59,6 @@ impl ArrowSchemaOptions {
     /// - `DictionaryPolicy::FollowSchema`.
     /// - `INT96` timestamps map to `Timestamp(Nanosecond, None)`.
     /// - `INT32`/`INT64` decimals without `"ARROW:schema"` map to `Decimal128` (matching `arrow-rs`).
-    /// - Page CRC-32 checksums verified when present.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -74,8 +68,6 @@ impl ArrowSchemaOptions {
             dictionary_policy: DictionaryPolicy::FollowSchema,
             int96_time_unit: TimeUnit::Nanosecond,
             preserve_narrow_decimals: false,
-            verify_checksums: true,
-            encoded_pushdown: true,
         }
     }
 
@@ -163,34 +155,6 @@ impl ArrowSchemaOptions {
     pub const fn preserve_narrow_decimals(&self) -> bool {
         self.preserve_narrow_decimals
     }
-
-    /// Sets whether page CRC-32 checksums are verified while decoding chunks.
-    #[must_use]
-    pub const fn with_verify_checksums(mut self, verify: bool) -> Self {
-        self.verify_checksums = verify;
-        self
-    }
-
-    /// Whether page CRC-32 checksums are verified while decoding chunks.
-    #[must_use]
-    pub const fn verify_checksums(&self) -> bool {
-        self.verify_checksums
-    }
-
-    /// Sets whether encoded pushdown is enabled during filtering and selective reads.
-    ///
-    /// On by default.
-    #[must_use]
-    pub const fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
-        self.encoded_pushdown = encoded_pushdown;
-        self
-    }
-
-    /// Whether encoded pushdown is enabled during filtering and selective reads.
-    #[must_use]
-    pub const fn encoded_pushdown(&self) -> bool {
-        self.encoded_pushdown
-    }
 }
 
 impl Default for ArrowSchemaOptions {
@@ -201,6 +165,7 @@ impl Default for ArrowSchemaOptions {
 
 /// Which columns to project from an [`ArrowSchemaPlan`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Projection {
     /// Read every column in the schema.
     #[default]

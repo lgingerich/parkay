@@ -100,8 +100,9 @@ fn dictionary_preserved_all_key_widths_match_arrow_rs() {
     // Verify DictionaryPolicy::Materialize decodes the same data as flat Utf8.
     let mat_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
         bytes,
-        Limits::new(),
-        ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Materialize),
+        parkay_arrow::ArrowReaderOptions::new().with_schema_options(
+            ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Materialize),
+        ),
     )
     .unwrap()
     .build()
@@ -152,10 +153,11 @@ fn dictionary_policy_preserve_on_plain_parquet_without_arrow_schema() {
     // Open with DictionaryPolicy::Preserve + BinaryLayout::View -> Dictionary(Int32, Utf8View)!
     let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
         Bytes::from(buf),
-        Limits::new(),
-        ArrowSchemaOptions::new()
-            .with_dictionary_policy(DictionaryPolicy::Preserve)
-            .with_binary_layout(BinaryLayout::View),
+        parkay_arrow::ArrowReaderOptions::new().with_schema_options(
+            ArrowSchemaOptions::new()
+                .with_dictionary_policy(DictionaryPolicy::Preserve)
+                .with_binary_layout(BinaryLayout::View),
+        ),
     )
     .unwrap()
     .with_batch_size(32)
@@ -491,8 +493,11 @@ fn flba_1gib_dictionary_does_not_oom_before_header_validation() {
     // all-null Dictionary<Int32, FixedSizeBinary(1 GiB)> with 0 dictionary values.
     let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
         Bytes::from(file),
-        Limits::new().with_page_size_max(1024 * 1024),
-        ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve),
+        parkay_arrow::ArrowReaderOptions::new()
+            .with_limits(Limits::new().with_page_size_max(1024 * 1024))
+            .with_schema_options(
+                ArrowSchemaOptions::new().with_dictionary_policy(DictionaryPolicy::Preserve),
+            ),
     )
     .unwrap()
     .build()

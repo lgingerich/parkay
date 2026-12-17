@@ -238,9 +238,7 @@ impl<'a> PlanCompiler<'a> {
                 column_index: col_idx,
                 data_type: DataType::Null,
                 nullable: true,
-                read_options: ReadOptions::new()
-                    .with_verify_checksums(self.options.verify_checksums())
-                    .with_encoded_pushdown(self.options.encoded_pushdown()),
+                read_options: ReadOptions::new(),
                 conversion: LeafConversion::NullOnly,
                 ancestors: Vec::new(),
             });
@@ -551,8 +549,6 @@ impl<'a> PlanCompiler<'a> {
             resolve_leaf_mapping(node, &value_type, arrow_field.name())?;
 
         let read_options = ReadOptions::new()
-            .with_verify_checksums(self.options.verify_checksums())
-            .with_encoded_pushdown(self.options.encoded_pushdown())
             .with_validate_utf8(validate_utf8)
             .with_binary_layout(binary_layout);
 

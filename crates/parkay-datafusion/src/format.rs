@@ -167,17 +167,7 @@ async fn open_parquet_file(
     reader: &mut ObjectStoreReader,
     options: &ParkayOptions,
 ) -> Result<ParquetFile, parkay_arrow::ArrowError> {
-    #[cfg(feature = "encryption")]
-    if let Some(decryption) = options.decryption_properties() {
-        return ParquetFile::open_async_encrypted(
-            reader,
-            options.limits(),
-            options.schema_options(),
-            decryption,
-        )
-        .await;
-    }
-    ParquetFile::open_async(reader, options.limits(), options.schema_options()).await
+    ParquetFile::open_async(reader, options.reader_options()).await
 }
 
 /// Reconciles per-file Arrow schemas before [`Schema::try_merge`]:

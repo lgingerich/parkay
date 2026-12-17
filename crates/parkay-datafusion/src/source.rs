@@ -257,37 +257,17 @@ impl FileOpener for ParkayOpener {
         Ok(async move {
             let reader =
                 ObjectStoreReader::from_meta(Arc::clone(&store), &partitioned_file.object_meta);
-            let mut schema_options = options.schema_options();
+            let mut reader_options = options.reader_options().clone();
             // When `infer_schema` unified mixed dictionary/plain files into plain value
             // types, materializing directly during Parquet decode avoids per-batch casts.
             if options.preserve_dictionary() && !schema_contains_dictionary(&file_schema) {
-                schema_options =
-                    schema_options.with_dictionary_policy(DictionaryPolicy::Materialize);
+                let schema_options = reader_options
+                    .schema_options()
+                    .with_dictionary_policy(DictionaryPolicy::Materialize);
+                reader_options = reader_options.with_schema_options(schema_options);
             }
-            #[cfg(feature = "encryption")]
-            let builder = if let Some(decryption) = options.decryption_properties() {
-                ParquetRecordBatchStreamBuilder::try_new_encrypted(
-                    reader,
-                    options.limits(),
-                    schema_options,
-                    decryption,
-                )
-                .await
-            } else {
-                ParquetRecordBatchStreamBuilder::try_new_with_options(
-                    reader,
-                    options.limits(),
-                    schema_options,
-                )
-                .await
-            };
-            #[cfg(not(feature = "encryption"))]
-            let builder = ParquetRecordBatchStreamBuilder::try_new_with_options(
-                reader,
-                options.limits(),
-                schema_options,
-            )
-            .await;
+            let builder =
+                ParquetRecordBatchStreamBuilder::try_new_with_options(reader, reader_options).await;
             let builder = builder
                 .map_err(parkay_err_to_df)?
                 .with_batch_size(batch_size)

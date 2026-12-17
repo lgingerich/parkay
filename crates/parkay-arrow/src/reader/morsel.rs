@@ -1365,7 +1365,7 @@ mod tests {
 
         use parkay::crypto::{AesKey, FileDecryptionProperties};
 
-        use crate::{ArrowSchemaOptions, ParquetRecordBatchReaderBuilder, Projection};
+        use crate::{ParquetRecordBatchReaderBuilder, Projection};
 
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../testdata/parquet-testing/data/aes256/encrypt_columns_and_footer.parquet.encrypted");
@@ -1388,11 +1388,9 @@ mod tests {
         // Projected query on column 1: `with_byte_range` + `plan_morsels` must not touch column 0.
         let mut total_rows = 0_u64;
         for range in [0..half, half..file_size] {
-            let builder = ParquetRecordBatchReaderBuilder::try_new_encrypted(
+            let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
                 bytes.clone(),
-                Limits::default(),
-                ArrowSchemaOptions::new(),
-                &props,
+                crate::ArrowReaderOptions::new().with_decryption_properties(props.clone()),
             )
             .unwrap()
             .with_projection(&col1_projection)
@@ -1417,11 +1415,9 @@ mod tests {
         // inaccessible column 0 and fall back cleanly to an accessible column.
         let mut count_rows = 0_u64;
         for range in [0..half, half..file_size] {
-            let builder = ParquetRecordBatchReaderBuilder::try_new_encrypted(
+            let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
                 bytes.clone(),
-                Limits::default(),
-                ArrowSchemaOptions::new(),
-                &props,
+                crate::ArrowReaderOptions::new().with_decryption_properties(props.clone()),
             )
             .unwrap()
             .with_projection(&empty_projection)
@@ -1438,11 +1434,9 @@ mod tests {
         // Footer-only key (NO column keys granted at all): empty projection still succeeds.
         let footer_only = FileDecryptionProperties::new()
             .with_footer_key(AesKey::try_from(&b"01234567890123456789012345678901"[..]).unwrap());
-        let builder = ParquetRecordBatchReaderBuilder::try_new_encrypted(
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
             bytes,
-            Limits::default(),
-            ArrowSchemaOptions::new(),
-            &footer_only,
+            crate::ArrowReaderOptions::new().with_decryption_properties(footer_only),
         )
         .unwrap()
         .with_projection(&empty_projection)

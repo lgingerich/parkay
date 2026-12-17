@@ -369,9 +369,10 @@ fn nested_repeated_dictionary_list_matches_arrow_rs() {
     // both in the resolved schema and in the decoded arrays!
     let mat_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
         bytes.clone(),
-        parkay::Limits::new(),
-        parkay_arrow::ArrowSchemaOptions::new()
-            .with_dictionary_policy(parkay_arrow::DictionaryPolicy::Materialize),
+        parkay_arrow::ArrowReaderOptions::new().with_schema_options(
+            parkay_arrow::ArrowSchemaOptions::new()
+                .with_dictionary_policy(parkay_arrow::DictionaryPolicy::Materialize),
+        ),
     )
     .unwrap()
     .build()

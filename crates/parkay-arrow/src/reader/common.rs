@@ -124,6 +124,7 @@ impl ReaderBuilderState {
             plan: self.plan,
             limits: self.limits,
             batch_size: self.batch_size,
+            read_options: self.read_options,
             morsels,
             next_morsel_pos: 0,
             preloaded_offset_indexes,
@@ -153,6 +154,7 @@ pub(crate) struct RowGroupScanState {
     pub(crate) plan: Arc<ArrowSchemaPlan>,
     pub(crate) limits: Limits,
     pub(crate) batch_size: usize,
+    pub(crate) read_options: ReadOptions,
     pub(crate) morsels: Vec<ResolvedMorsel>,
     pub(crate) next_morsel_pos: usize,
     pub(crate) preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
@@ -221,6 +223,7 @@ impl RowGroupScanState {
                 selection,
                 deferred_filters,
                 batch_predicates: &self.batch_predicates,
+                read_options: self.read_options,
             },
         )
     }
@@ -512,6 +515,7 @@ pub(crate) struct RowGroupDecodeConfig<'a> {
     pub(crate) selection: Option<Vec<u8>>,
     pub(crate) deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
     pub(crate) batch_predicates: &'a [CompiledBatchPredicate],
+    pub(crate) read_options: ReadOptions,
 }
 
 /// Constructs a [`RowGroupDecoder`] for `rg_idx` and attaches any Stage 4a selection
@@ -524,7 +528,14 @@ pub(crate) fn prepare_row_group_decoder(
     limits: &Limits,
     config: RowGroupDecodeConfig<'_>,
 ) -> Result<RowGroupDecoder, ArrowError> {
-    let mut decoder = RowGroupDecoder::try_new(plan, parquet_schema, metadata, rg_idx, limits)?;
+    let mut decoder = RowGroupDecoder::try_new_with_read_options(
+        plan,
+        parquet_schema,
+        metadata,
+        rg_idx,
+        limits,
+        config.read_options,
+    )?;
     if let Some(bitmask) = config.selection {
         decoder = decoder.with_row_selection(bitmask)?;
     }

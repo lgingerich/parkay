@@ -4,9 +4,11 @@
 pub(crate) mod common;
 mod file;
 pub(crate) mod morsel;
+mod options;
 
 pub use self::file::ParquetFile;
 pub use self::morsel::{RowGroupMorsel, plan_row_group_morsels};
+pub use self::options::ArrowReaderOptions;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -19,7 +21,6 @@ use std::sync::{Arc, OnceLock};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
-use parkay::Limits;
 use parkay::column::ChunkBytes;
 use parkay::metadata::{Metadata, Schema as ParquetSchema};
 
@@ -27,7 +28,7 @@ use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, DynamicRowFilter, RowFilter};
-use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
+use crate::schema::{ArrowSchemaPlan, Projection};
 
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
 pub(crate) const DEFAULT_BATCH_SIZE: usize = 8192;
@@ -242,8 +243,7 @@ impl<R> std::fmt::Debug for ParquetRecordBatchReaderBuilder<R> {
 }
 
 impl ParquetRecordBatchReaderBuilder<FileChunkReader> {
-    /// Opens a Parquet file at `path` with default [`Limits`] and
-    /// [`ArrowSchemaOptions`].
+    /// Opens a Parquet file at `path` with default [`ArrowReaderOptions`].
     ///
     /// # Errors
     ///
@@ -253,77 +253,44 @@ impl ParquetRecordBatchReaderBuilder<FileChunkReader> {
         Self::try_new(FileChunkReader::open(path)?)
     }
 
-    /// Opens a Parquet file at `path` with explicit `limits` and `options`.
+    /// Opens a Parquet file at `path` with explicit [`ArrowReaderOptions`].
     ///
     /// # Errors
     ///
-    /// Returns an error if opening the file, reading the footer, or resolving the schema
-    /// fails.
+    /// Returns an error if opening the file, reading or decrypting the footer, or resolving
+    /// the schema fails.
     pub fn from_path_with_options(
         path: impl AsRef<Path>,
-        limits: Limits,
-        options: ArrowSchemaOptions,
+        options: ArrowReaderOptions,
     ) -> Result<Self, ArrowError> {
-        Self::try_new_with_options(FileChunkReader::open(path)?, limits, options)
-    }
-
-    /// Opens an encrypted Parquet file at `path` with explicit `limits`, `options`, and
-    /// `decryption` properties.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if opening the file, reading or decrypting the footer, or
-    /// resolving the schema fails.
-    #[cfg(feature = "encryption")]
-    pub fn from_path_encrypted(
-        path: impl AsRef<Path>,
-        limits: Limits,
-        options: ArrowSchemaOptions,
-        decryption: &parkay::crypto::FileDecryptionProperties,
-    ) -> Result<Self, ArrowError> {
-        Self::try_new_encrypted(FileChunkReader::open(path)?, limits, options, decryption)
+        Self::try_new_with_options(FileChunkReader::open(path)?, options)
     }
 }
 
 impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
-    /// Opens a Parquet file from `reader` with default [`Limits`] and
-    /// [`ArrowSchemaOptions`].
+    /// Opens a Parquet file from `reader` with default [`ArrowReaderOptions`].
     ///
     /// # Errors
     ///
     /// Returns an error if reading the footer fails or the schema is invalid.
     pub fn try_new(reader: R) -> Result<Self, ArrowError> {
-        Self::try_new_with_options(reader, Limits::new(), ArrowSchemaOptions::new())
+        Self::try_new_with_options(reader, ArrowReaderOptions::new())
     }
 
-    /// Opens a Parquet file from `reader` with explicit `limits` and `options`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if reading the footer fails or the schema is invalid.
-    pub fn try_new_with_options(
-        reader: R,
-        limits: Limits,
-        options: ArrowSchemaOptions,
-    ) -> Result<Self, ArrowError> {
-        let file = ParquetFile::open(&reader, limits, options)?;
-        Ok(Self::from_file(reader, file))
-    }
-
-    /// Opens an encrypted Parquet file from `reader` with explicit `limits`, `options`,
-    /// and `decryption` properties.
+    /// Opens a Parquet file from `reader` with explicit [`ArrowReaderOptions`].
     ///
     /// # Errors
     ///
     /// Returns an error if reading or decrypting the footer fails or the schema is invalid.
-    #[cfg(feature = "encryption")]
-    pub fn try_new_encrypted(
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "builder constructor takes ArrowReaderOptions by value for inline ergonomics"
+    )]
+    pub fn try_new_with_options(
         reader: R,
-        limits: Limits,
-        options: ArrowSchemaOptions,
-        decryption: &parkay::crypto::FileDecryptionProperties,
+        options: ArrowReaderOptions,
     ) -> Result<Self, ArrowError> {
-        let file = ParquetFile::open_encrypted(&reader, limits, options, decryption)?;
+        let file = ParquetFile::open(&reader, &options)?;
         Ok(Self::from_file(reader, file))
     }
 
@@ -344,6 +311,23 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
     #[must_use]
     pub const fn with_batch_size(mut self, batch_size: usize) -> Self {
         self.state.batch_size = batch_size;
+        self
+    }
+
+    /// Overrides whether Parquet page CRC-32 checksums are verified when present.
+    #[must_use]
+    pub const fn with_verify_checksums(mut self, verify: bool) -> Self {
+        self.state.read_options = self.state.read_options.with_verify_checksums(verify);
+        self
+    }
+
+    /// Overrides whether encoded pushdown is enabled during filtering and selective reads.
+    #[must_use]
+    pub const fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
+        self.state.read_options = self
+            .state
+            .read_options
+            .with_encoded_pushdown(encoded_pushdown);
         self
     }
 

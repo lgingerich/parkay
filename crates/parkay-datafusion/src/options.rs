@@ -1,63 +1,66 @@
 //! Configuration options for [`ParkayFormat`](crate::ParkayFormat),
 //! [`ParkaySource`](crate::ParkaySource), and [`ParkayTable`](crate::ParkayTable).
 
-#[cfg(feature = "encryption")]
-use std::sync::Arc;
-
 use parkay::Limits;
 #[cfg(feature = "encryption")]
 use parkay_arrow::FileDecryptionProperties;
-use parkay_arrow::{ArrowSchemaOptions, CoalesceConfig, DictionaryPolicy};
+use parkay_arrow::{ArrowReaderOptions, ArrowSchemaOptions, CoalesceConfig, DictionaryPolicy};
 
 /// Configuration controlling schema resolution, filter pushdown, I/O coalescing,
 /// and safety bounds for `DataFusion` Parquet scans backed by Parkay.
 #[derive(Debug, Clone)]
 pub struct ParkayOptions {
-    schema_options: ArrowSchemaOptions,
+    reader_options: ArrowReaderOptions,
     pushdown_filters: bool,
     prefetch_row_groups: bool,
     coalesce_config: CoalesceConfig,
-    limits: Limits,
     batch_size: Option<usize>,
-    #[cfg(feature = "encryption")]
-    decryption_properties: Option<Arc<FileDecryptionProperties>>,
 }
 
 impl ParkayOptions {
     /// Creates default options:
-    /// - `schema_options`: [`ArrowSchemaOptions::new()`] (`DictionaryPolicy::FollowSchema`,
-    ///   `force_view_types = false`, `verify_checksums = true`)
+    /// - `reader_options`: [`ArrowReaderOptions::new()`] (`DictionaryPolicy::FollowSchema`,
+    ///   `force_view_types = false`, `verify_checksums = true`, `encoded_pushdown = true`,
+    ///   `Limits::new()`)
     /// - `pushdown_filters`: `true`
     /// - `prefetch_row_groups`: `true`
     /// - `coalesce_config`: [`CoalesceConfig::new()`]
-    /// - `limits`: [`Limits::new()`]
     /// - `batch_size`: `None` (uses `DataFusion`'s configured batch size)
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            schema_options: ArrowSchemaOptions::new(),
+            reader_options: ArrowReaderOptions::new(),
             pushdown_filters: true,
             prefetch_row_groups: true,
             coalesce_config: CoalesceConfig::new(),
-            limits: Limits::new(),
             batch_size: None,
-            #[cfg(feature = "encryption")]
-            decryption_properties: None,
         }
     }
 
-    /// Replaces the full [`ArrowSchemaOptions`] controlling Parquet-to-Arrow schema
-    /// resolution and page checksum verification.
+    /// Replaces the underlying [`ArrowReaderOptions`].
     #[must_use]
-    pub const fn with_schema_options(mut self, schema_options: ArrowSchemaOptions) -> Self {
-        self.schema_options = schema_options;
+    pub fn with_reader_options(mut self, reader_options: ArrowReaderOptions) -> Self {
+        self.reader_options = reader_options;
+        self
+    }
+
+    /// Returns the underlying [`ArrowReaderOptions`].
+    #[must_use]
+    pub const fn reader_options(&self) -> &ArrowReaderOptions {
+        &self.reader_options
+    }
+
+    /// Replaces the [`ArrowSchemaOptions`] controlling Parquet-to-Arrow schema resolution.
+    #[must_use]
+    pub fn with_schema_options(mut self, schema_options: ArrowSchemaOptions) -> Self {
+        self.reader_options = self.reader_options.with_schema_options(schema_options);
         self
     }
 
     /// Returns the configured [`ArrowSchemaOptions`].
     #[must_use]
     pub const fn schema_options(&self) -> ArrowSchemaOptions {
-        self.schema_options
+        self.reader_options.schema_options()
     }
 
     /// When `true`, preserves dictionary encoding as Arrow `DataType::Dictionary` for any
@@ -66,13 +69,17 @@ impl ParkayOptions {
     /// Shorthand for updating [`ArrowSchemaOptions::with_dictionary_policy`] on
     /// [`Self::schema_options`].
     #[must_use]
-    pub const fn with_preserve_dictionary(mut self, preserve: bool) -> Self {
+    pub fn with_preserve_dictionary(mut self, preserve: bool) -> Self {
         let policy = if preserve {
             DictionaryPolicy::Preserve
         } else {
             DictionaryPolicy::FollowSchema
         };
-        self.schema_options = self.schema_options.with_dictionary_policy(policy);
+        let schema_options = self
+            .reader_options
+            .schema_options()
+            .with_dictionary_policy(policy);
+        self.reader_options = self.reader_options.with_schema_options(schema_options);
         self
     }
 
@@ -80,7 +87,7 @@ impl ParkayOptions {
     #[must_use]
     pub const fn preserve_dictionary(&self) -> bool {
         matches!(
-            self.schema_options.dictionary_policy(),
+            self.reader_options.schema_options().dictionary_policy(),
             DictionaryPolicy::Preserve
         )
     }
@@ -91,47 +98,45 @@ impl ParkayOptions {
     /// Shorthand for updating [`ArrowSchemaOptions::with_force_view_types`] on
     /// [`Self::schema_options`].
     #[must_use]
-    pub const fn with_force_view_types(mut self, force: bool) -> Self {
-        self.schema_options = self.schema_options.with_force_view_types(force);
+    pub fn with_force_view_types(mut self, force: bool) -> Self {
+        let schema_options = self
+            .reader_options
+            .schema_options()
+            .with_force_view_types(force);
+        self.reader_options = self.reader_options.with_schema_options(schema_options);
         self
     }
 
     /// Whether string and binary columns are forced to `Utf8View` / `BinaryView`.
     #[must_use]
     pub const fn force_view_types(&self) -> bool {
-        self.schema_options.force_view_types()
+        self.reader_options.schema_options().force_view_types()
     }
 
     /// Sets whether Parquet page CRC-32 checksums are verified when present.
-    ///
-    /// Shorthand for updating [`ArrowSchemaOptions::with_verify_checksums`] on
-    /// [`Self::schema_options`].
     #[must_use]
-    pub const fn with_verify_checksums(mut self, verify: bool) -> Self {
-        self.schema_options = self.schema_options.with_verify_checksums(verify);
+    pub fn with_verify_checksums(mut self, verify: bool) -> Self {
+        self.reader_options = self.reader_options.with_verify_checksums(verify);
         self
     }
 
     /// Whether Parquet page CRC-32 checksums are verified when present.
     #[must_use]
     pub const fn verify_checksums(&self) -> bool {
-        self.schema_options.verify_checksums()
+        self.reader_options.verify_checksums()
     }
 
     /// Sets whether encoded pushdown is enabled during Parquet filtering and selective reads.
-    ///
-    /// Shorthand for updating [`ArrowSchemaOptions::with_encoded_pushdown`] on
-    /// [`Self::schema_options`].
     #[must_use]
-    pub const fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
-        self.schema_options = self.schema_options.with_encoded_pushdown(encoded_pushdown);
+    pub fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
+        self.reader_options = self.reader_options.with_encoded_pushdown(encoded_pushdown);
         self
     }
 
     /// Whether encoded pushdown is enabled during Parquet filtering and selective reads.
     #[must_use]
     pub const fn encoded_pushdown(&self) -> bool {
-        self.schema_options.encoded_pushdown()
+        self.reader_options.encoded_pushdown()
     }
 
     /// Sets whether `DataFusion` filters are pushed down into Parkay's pruning and
@@ -180,15 +185,15 @@ impl ParkayOptions {
 
     /// Sets Parquet footer, page, and index size [`Limits`].
     #[must_use]
-    pub const fn with_limits(mut self, limits: Limits) -> Self {
-        self.limits = limits;
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.reader_options = self.reader_options.with_limits(limits);
         self
     }
 
     /// The Parquet footer, page, and index size [`Limits`].
     #[must_use]
     pub const fn limits(&self) -> Limits {
-        self.limits
+        self.reader_options.limits()
     }
 
     /// Overrides the maximum number of rows per emitted Arrow `RecordBatch`.
@@ -213,7 +218,7 @@ impl ParkayOptions {
     #[cfg(feature = "encryption")]
     #[must_use]
     pub fn with_decryption_properties(mut self, properties: FileDecryptionProperties) -> Self {
-        self.decryption_properties = Some(Arc::new(properties));
+        self.reader_options = self.reader_options.with_decryption_properties(properties);
         self
     }
 
@@ -221,7 +226,7 @@ impl ParkayOptions {
     #[cfg(feature = "encryption")]
     #[must_use]
     pub fn decryption_properties(&self) -> Option<&FileDecryptionProperties> {
-        self.decryption_properties.as_deref()
+        self.reader_options.decryption_properties()
     }
 }
 

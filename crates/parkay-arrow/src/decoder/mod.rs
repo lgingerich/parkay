@@ -321,6 +321,24 @@ impl RowGroupDecoder {
         row_group: u32,
         limits: &Limits,
     ) -> Result<Self, ArrowError> {
+        Self::try_new_with_read_options(
+            plan,
+            parquet_schema,
+            metadata,
+            row_group,
+            limits,
+            parkay::column::ReadOptions::new(),
+        )
+    }
+
+    pub(crate) fn try_new_with_read_options(
+        plan: Arc<ArrowSchemaPlan>,
+        parquet_schema: Arc<ParquetSchema>,
+        metadata: &Metadata,
+        row_group: u32,
+        limits: &Limits,
+        runtime_read_options: parkay::column::ReadOptions,
+    ) -> Result<Self, ArrowError> {
         let rg_count = metadata.row_group_count();
         let Some(row_group_rows) = metadata.row_group_row_count(row_group) else {
             return Err(ArrowError::InvalidRowGroup {
@@ -363,26 +381,27 @@ impl RowGroupDecoder {
                 });
             };
             let chunk = Chunk::new(col_node, location)?;
+            let leaf_read_options = leaf_plan
+                .read_options
+                .with_verify_checksums(runtime_read_options.verify_checksums())
+                .with_encoded_pushdown(runtime_read_options.encoded_pushdown());
             let (read_options, dictionary) = match &leaf_plan.data_type {
                 DataType::Dictionary(key_type, _) => {
                     let key_type =
                         DictKeyType::try_from_data_type(key_type, leaf_plan.column_index)?;
                     if chunk.is_dictionary_encoded() {
                         (
-                            leaf_plan.read_options.with_dictionary_codes(true),
+                            leaf_read_options.with_dictionary_codes(true),
                             LeafDictionary::Preserved {
                                 key_type,
                                 loaded: None,
                             },
                         )
                     } else {
-                        (
-                            leaf_plan.read_options,
-                            LeafDictionary::Fallback { key_type },
-                        )
+                        (leaf_read_options, LeafDictionary::Fallback { key_type })
                     }
                 }
-                _ => (leaf_plan.read_options, LeafDictionary::Materialized),
+                _ => (leaf_read_options, LeafDictionary::Materialized),
             };
             let mut reader = ColumnReader::new();
             #[cfg(feature = "encryption")]

@@ -20,7 +20,6 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use futures_core::Stream;
-use parkay::Limits;
 use parkay::column::ChunkBytes;
 use parkay::metadata::{Metadata, Schema as ParquetSchema};
 use parkay::pruning::OffsetIndex;
@@ -31,8 +30,8 @@ use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, DeferredSpan, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterPlan};
 use crate::filter::{BatchPredicate, DynamicRowFilter, RowFilter};
-use crate::reader::{ChunkReader, ParquetFile, RowGroupMorsel, common, morsel};
-use crate::schema::{ArrowSchemaOptions, ArrowSchemaPlan, Projection};
+use crate::reader::{ArrowReaderOptions, ChunkReader, ParquetFile, RowGroupMorsel, common, morsel};
+use crate::schema::{ArrowSchemaPlan, Projection};
 
 /// Heap-allocated, `Send` future returned by [`AsyncFileReader`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -149,45 +148,25 @@ impl<R> std::fmt::Debug for ParquetRecordBatchStreamBuilder<R> {
 }
 
 impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
-    /// Opens a Parquet file from `reader` with default [`Limits`] and
-    /// [`ArrowSchemaOptions`].
+    /// Opens a Parquet file from `reader` with default [`ArrowReaderOptions`].
     ///
     /// # Errors
     ///
     /// Returns an error if reading the footer fails or the schema is invalid.
     pub async fn try_new(reader: R) -> Result<Self, ArrowError> {
-        Self::try_new_with_options(reader, Limits::new(), ArrowSchemaOptions::new()).await
+        Self::try_new_with_options(reader, ArrowReaderOptions::new()).await
     }
 
-    /// Opens a Parquet file from `reader` with explicit `limits` and `options`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if reading the footer fails or the schema is invalid.
-    pub async fn try_new_with_options(
-        mut reader: R,
-        limits: Limits,
-        options: ArrowSchemaOptions,
-    ) -> Result<Self, ArrowError> {
-        let file = ParquetFile::open_async(&mut reader, limits, options).await?;
-        Ok(Self::from_file(reader, file))
-    }
-
-    /// Opens an encrypted Parquet file from `reader` with explicit `limits`, `options`,
-    /// and `decryption` properties.
+    /// Opens a Parquet file from `reader` with explicit [`ArrowReaderOptions`].
     ///
     /// # Errors
     ///
     /// Returns an error if reading or decrypting the footer fails or the schema is invalid.
-    #[cfg(feature = "encryption")]
-    pub async fn try_new_encrypted(
+    pub async fn try_new_with_options(
         mut reader: R,
-        limits: Limits,
-        options: ArrowSchemaOptions,
-        decryption: &parkay::crypto::FileDecryptionProperties,
+        options: ArrowReaderOptions,
     ) -> Result<Self, ArrowError> {
-        let file =
-            ParquetFile::open_async_encrypted(&mut reader, limits, options, decryption).await?;
+        let file = ParquetFile::open_async(&mut reader, &options).await?;
         Ok(Self::from_file(reader, file))
     }
 
@@ -210,6 +189,23 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
     #[must_use]
     pub const fn with_batch_size(mut self, batch_size: usize) -> Self {
         self.state.batch_size = batch_size;
+        self
+    }
+
+    /// Overrides whether Parquet page CRC-32 checksums are verified when present.
+    #[must_use]
+    pub const fn with_verify_checksums(mut self, verify: bool) -> Self {
+        self.state.read_options = self.state.read_options.with_verify_checksums(verify);
+        self
+    }
+
+    /// Overrides whether encoded pushdown is enabled during filtering and selective reads.
+    #[must_use]
+    pub const fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
+        self.state.read_options = self
+            .state
+            .read_options
+            .with_encoded_pushdown(encoded_pushdown);
         self
     }
 

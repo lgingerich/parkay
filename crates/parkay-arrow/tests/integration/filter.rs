@@ -453,8 +453,7 @@ fn row_filter_stage4_honors_verify_checksums_false() {
     // that forces Stage 4 row-level filtering to decode the corrupt page.
     let unverified: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
         file_bytes.clone(),
-        parkay::Limits::new(),
-        parkay_arrow::ArrowSchemaOptions::new().with_verify_checksums(false),
+        parkay_arrow::ArrowReaderOptions::new().with_verify_checksums(false),
     )
     .unwrap()
     .build()
@@ -498,8 +497,7 @@ fn row_filter_stage4_honors_verify_checksums_false() {
     // With `verify_checksums(false)`, Stage 4 filtering must succeed too.
     let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
         file_bytes,
-        parkay::Limits::new(),
-        parkay_arrow::ArrowSchemaOptions::new().with_verify_checksums(false),
+        parkay_arrow::ArrowReaderOptions::new().with_verify_checksums(false),
     )
     .unwrap()
     .with_filter(&filter)
@@ -579,36 +577,32 @@ fn hybrid_projected_and_non_projected_filters_with_empty_windows_and_dict() {
     let keep_mask = BooleanArray::from_iter((0..n).map(|i| Some(row_matches(i))));
 
     for preserve_dict in [false, true] {
-        let mut opts = parkay_arrow::ArrowSchemaOptions::new();
+        let mut schema_opts = parkay_arrow::ArrowSchemaOptions::new();
         if preserve_dict {
-            opts = opts.with_dictionary_policy(parkay_arrow::DictionaryPolicy::Preserve);
+            schema_opts =
+                schema_opts.with_dictionary_policy(parkay_arrow::DictionaryPolicy::Preserve);
         }
-        let filtered: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
-            bytes.clone(),
-            parkay::Limits::new(),
-            opts,
-        )
-        .unwrap()
-        .with_projection(&proj)
-        .unwrap()
-        .with_filter(&filter)
-        .unwrap()
-        .with_batch_size(128)
-        .build()
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-        let full_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new_with_options(
-            bytes.clone(),
-            parkay::Limits::new(),
-            opts,
-        )
-        .unwrap()
-        .with_batch_size(n)
-        .build()
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
+        let opts = parkay_arrow::ArrowReaderOptions::new().with_schema_options(schema_opts);
+        let filtered: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new_with_options(bytes.clone(), opts.clone())
+                .unwrap()
+                .with_projection(&proj)
+                .unwrap()
+                .with_filter(&filter)
+                .unwrap()
+                .with_batch_size(128)
+                .build()
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        let full_batches: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new_with_options(bytes.clone(), opts)
+                .unwrap()
+                .with_batch_size(n)
+                .build()
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
         let full = concat_batches(&full_batches[0].schema(), &full_batches);
         let projected_full = full.project(&[1, 2, 3]).unwrap();
         let expected =
@@ -724,10 +718,12 @@ fn deferred_empty_leading_windows_skip_repeated_v1_dict_payload() {
     let bytes = write_batches(&[batch], props);
 
     let filter = RowFilter::single(ColumnFilter::gt_eq("id", 1_000_i32));
-    let opts = parkay_arrow::ArrowSchemaOptions::new()
-        .with_dictionary_policy(parkay_arrow::DictionaryPolicy::Preserve);
+    let opts = parkay_arrow::ArrowReaderOptions::new().with_schema_options(
+        parkay_arrow::ArrowSchemaOptions::new()
+            .with_dictionary_policy(parkay_arrow::DictionaryPolicy::Preserve),
+    );
     let batches: Vec<RecordBatch> =
-        ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, parkay::Limits::new(), opts)
+        ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, opts)
             .unwrap()
             .with_filter(&filter)
             .unwrap()
@@ -890,16 +886,17 @@ fn sparse_page_range_fetching_skips_pruned_page_io() {
         inner: bytes.clone(),
         bytes_read: Arc::clone(&bytes_read),
     };
-    let opts = parkay_arrow::ArrowSchemaOptions::new()
-        .with_dictionary_policy(parkay_arrow::DictionaryPolicy::Preserve);
-    let batch_reader =
-        ParquetRecordBatchReaderBuilder::try_new_with_options(reader, parkay::Limits::new(), opts)
-            .unwrap()
-            .with_filter(&filter)
-            .unwrap()
-            .with_batch_size(64)
-            .build()
-            .unwrap();
+    let opts = parkay_arrow::ArrowReaderOptions::new().with_schema_options(
+        parkay_arrow::ArrowSchemaOptions::new()
+            .with_dictionary_policy(parkay_arrow::DictionaryPolicy::Preserve),
+    );
+    let batch_reader = ParquetRecordBatchReaderBuilder::try_new_with_options(reader, opts)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .with_batch_size(64)
+        .build()
+        .unwrap();
     // Reset counter after the 64 KiB speculative footer read to measure row-group I/O only.
     bytes_read.store(0, Ordering::Relaxed);
     let batches: Vec<RecordBatch> = batch_reader.collect::<Result<_, _>>().unwrap();
@@ -1962,12 +1959,7 @@ fn parquet_file_open_and_from_file_avoids_duplicate_footer_reads() {
 
     // Open footer once via `ParquetFile::open`.
     let (open_reader, open_bytes, open_calls) = CountingReader::new(file_bytes.clone());
-    let file = ParquetFile::open(
-        &open_reader,
-        parkay::Limits::new(),
-        parkay_arrow::ArrowSchemaOptions::new(),
-    )
-    .unwrap();
+    let file = ParquetFile::open(&open_reader, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
     assert_eq!(open_calls.load(Ordering::Relaxed), 1);
     assert!(open_bytes.load(Ordering::Relaxed) > 0);
     assert_eq!(file.row_group_count(), 1);
@@ -2014,12 +2006,7 @@ fn parquet_file_open_and_from_file_avoids_duplicate_footer_reads() {
 fn sync_with_byte_range_caches_driving_offset_index_and_partitions_cleanly() {
     let (schema, file_bytes) = build_morsel_rich_fixture(true);
     let file_size = file_bytes.len() as u64;
-    let file = ParquetFile::open(
-        &file_bytes,
-        parkay::Limits::new(),
-        parkay_arrow::ArrowSchemaOptions::new(),
-    )
-    .unwrap();
+    let file = ParquetFile::open(&file_bytes, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
 
     let expected = concat_batches(
         &schema,
@@ -2071,12 +2058,7 @@ fn sync_with_byte_range_caches_driving_offset_index_and_partitions_cleanly() {
 #[test]
 fn row_group_decoder_try_new_morsel_and_with_row_range() {
     let (schema, file_bytes) = build_morsel_rich_fixture(true);
-    let file = ParquetFile::open(
-        &file_bytes,
-        parkay::Limits::new(),
-        parkay_arrow::ArrowSchemaOptions::new(),
-    )
-    .unwrap();
+    let file = ParquetFile::open(&file_bytes, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
     let rg_rows = file.metadata().row_group_row_count(0).unwrap();
 
     // `with_row_range(0..rg_rows)` is a zero-cost no-op without allocating a selection bitmask.
@@ -2256,8 +2238,7 @@ fn row_filter_encoded_pushdown_disabled_matches_enabled() {
 
     let file_no_pushdown = ParquetFile::open(
         &file_bytes,
-        parkay::Limits::new(),
-        parkay_arrow::ArrowSchemaOptions::new().with_encoded_pushdown(false),
+        &parkay_arrow::ArrowReaderOptions::new().with_encoded_pushdown(false),
     )
     .unwrap();
     assert!(!file_no_pushdown.encoded_pushdown());
@@ -2628,8 +2609,7 @@ fn filter_rejects_huge_declared_row_group_without_bitmask_amplification() {
     let tight_limits = parkay::Limits::new().with_page_size_max(64 * 1024);
     let mut tight_reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
         smaller_crafted,
-        tight_limits,
-        parkay_arrow::ArrowSchemaOptions::new(),
+        parkay_arrow::ArrowReaderOptions::new().with_limits(tight_limits),
     )
     .unwrap()
     .with_filter(&filter)
