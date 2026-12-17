@@ -36,29 +36,30 @@ use crate::primitives::BitMaskSlice;
 
 /// Narrow unsigned integer width for dictionary codes (`u8`, `u16`, or `u32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CodeWidth {
+pub enum DictionaryCodeWidth {
     /// 1-byte unsigned code (`u8`), for dictionaries with at most 256 entries.
-    One = 1,
+    U8 = 1,
     /// 2-byte little-endian unsigned code (`u16`), for dictionaries with up to 65,536 entries.
-    Two = 2,
+    U16 = 2,
     /// 4-byte little-endian unsigned code (`u32`), for larger dictionaries.
-    Four = 4,
+    U32 = 4,
 }
 
-impl CodeWidth {
+impl DictionaryCodeWidth {
     /// Narrowest code width that represents every index `0..dict_len`.
     pub(super) const fn for_dict_len(dict_len: u32) -> Self {
         if dict_len <= 256 {
-            Self::One
+            Self::U8
         } else if dict_len <= 65_536 {
-            Self::Two
+            Self::U16
         } else {
-            Self::Four
+            Self::U32
         }
     }
 
-    /// Width in bytes as a `u32`.
-    pub(super) const fn bytes(self) -> u32 {
+    /// Width in bytes (`1`, `2`, or `4`).
+    #[must_use]
+    pub const fn bytes(self) -> u32 {
         self as u32
     }
 }
@@ -228,7 +229,7 @@ pub(super) enum ValuesDecode {
 pub(super) struct CodesDecode {
     /// Entries in the chunk's dictionary: every code must be below it.
     pub(super) dictionary_value_count: u32,
-    pub(super) code_width: CodeWidth,
+    pub(super) code_width: DictionaryCodeWidth,
 }
 
 /// The caller's value buffers for the slots of one decode step.
@@ -543,16 +544,20 @@ mod tests {
     #[test]
     fn dictionary_codes_take_the_narrowest_width_that_holds_every_index() {
         for (dict_len, code_width) in [
-            (0, CodeWidth::One),
-            (256, CodeWidth::One),
-            (257, CodeWidth::Two),
-            (65_536, CodeWidth::Two),
-            (65_537, CodeWidth::Four),
-            (u32::MAX, CodeWidth::Four),
+            (0, DictionaryCodeWidth::U8),
+            (256, DictionaryCodeWidth::U8),
+            (257, DictionaryCodeWidth::U16),
+            (65_536, DictionaryCodeWidth::U16),
+            (65_537, DictionaryCodeWidth::U32),
+            (u32::MAX, DictionaryCodeWidth::U32),
         ] {
-            assert_eq!(CodeWidth::for_dict_len(dict_len), code_width, "{dict_len}");
+            assert_eq!(
+                DictionaryCodeWidth::for_dict_len(dict_len),
+                code_width,
+                "{dict_len}"
+            );
         }
-        assert_eq!(CodeWidth::Two.bytes(), 2);
+        assert_eq!(DictionaryCodeWidth::U16.bytes(), 2);
     }
 
     #[test]

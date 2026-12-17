@@ -22,7 +22,7 @@ use arrow_array::{
 };
 use arrow_buffer::{Buffer, MutableBuffer, NullBuffer, ScalarBuffer};
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
-use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, ValuesLayout};
+use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, DictionaryCodeWidth, ValuesLayout};
 use parkay::metadata::Schema as ParquetSchema;
 
 use super::leaf::{BatchWindow, DecodedLeaf, LeafBuffers, LeafInput, decode_leaf_batch_with_nulls};
@@ -30,37 +30,6 @@ use crate::ArrowError;
 use crate::decoder::ChunkDataSource;
 use crate::schema::LeafPlan;
 use crate::unchecked;
-
-/// Narrow unsigned integer code width emitted by `parkay` in dictionary-codes mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DictCodeWidth {
-    U8,
-    U16,
-    U32,
-}
-
-impl DictCodeWidth {
-    fn from_byte_size(bytes: u32, column: u32) -> Result<Self, ArrowError> {
-        match bytes {
-            1 => Ok(Self::U8),
-            2 => Ok(Self::U16),
-            4 => Ok(Self::U32),
-            other => Err(ArrowError::IncompatibleSchema {
-                field: format!("column {column}"),
-                arrow_type: DataType::UInt32,
-                reason: format!("unsupported dictionary code width {other}"),
-            }),
-        }
-    }
-
-    pub(crate) const fn bytes(self) -> u32 {
-        match self {
-            Self::U8 => 1,
-            Self::U16 => 2,
-            Self::U32 => 4,
-        }
-    }
-}
 
 /// Validated Arrow dictionary key integer type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,11 +71,11 @@ impl DictKeyType {
 #[derive(Debug)]
 pub(crate) struct LoadedDictionary {
     pub(crate) values: ArrayRef,
-    pub(crate) code_width: DictCodeWidth,
+    pub(crate) code_width: DictionaryCodeWidth,
 }
 
 /// Decodes a chunk's dictionary page once into an Arrow [`ArrayRef`] and returns it
-/// alongside `parkay`'s narrow code width ([`DictCodeWidth`]).
+/// alongside `parkay`'s narrow code width ([`DictionaryCodeWidth`]).
 pub(crate) fn load_dictionary<'a, S: ChunkDataSource>(
     reader: &mut ColumnReader,
     chunk: &Chunk,
@@ -115,14 +84,13 @@ pub(crate) fn load_dictionary<'a, S: ChunkDataSource>(
     codecs: &mut Codecs,
     plan: &LeafPlan,
 ) -> Result<LoadedDictionary, ArrowError> {
-    let layout = chunk.values_layout_for(plan.read_options);
+    let layout = chunk.values_layout(plan.read_options);
     let mut bufs = LeafBuffers::allocate_dictionary(layout)?;
     bufs.read_dictionary(reader, bytes, source, codecs, plan.column_index)?;
 
-    let code_width = DictCodeWidth::from_byte_size(
-        reader.dictionary_code_size().unwrap_or(1),
-        plan.column_index,
-    )?;
+    let code_width = reader
+        .dictionary_code_width()
+        .unwrap_or(DictionaryCodeWidth::U8);
     let value_type = plan.value_type();
     let decoded = bufs.finish(value_type, plan.conversion, false, &[])?;
     Ok(LoadedDictionary {
@@ -209,7 +177,7 @@ pub(crate) fn decode_fallback_dictionary_batch<S: ChunkDataSource>(
 
 fn build_dictionary_from_codes(
     raw_codes: MutableBuffer,
-    code_width: DictCodeWidth,
+    code_width: DictionaryCodeWidth,
     slot_count: usize,
     nulls: Option<NullBuffer>,
     values: ArrayRef,
@@ -330,7 +298,7 @@ fn check_key_range(
 
 fn cast_codes_1byte(
     raw: MutableBuffer,
-    code_width: DictCodeWidth,
+    code_width: DictionaryCodeWidth,
     count: usize,
     dict_len: usize,
     max_entries: usize,
@@ -339,15 +307,15 @@ fn cast_codes_1byte(
 ) -> Result<Buffer, ArrowError> {
     check_key_range(dict_len, max_entries, key_type, column)?;
     let out: Vec<u8> = match code_width {
-        DictCodeWidth::U8 => return Ok(Buffer::from(raw)),
-        DictCodeWidth::U16 => {
+        DictionaryCodeWidth::U8 => return Ok(Buffer::from(raw)),
+        DictionaryCodeWidth::U16 => {
             let (in_chunks, _) = raw.as_slice()[..count * 2].as_chunks::<2>();
             in_chunks
                 .iter()
                 .map(|chunk| u16::from_le_bytes(*chunk) as u8)
                 .collect()
         }
-        DictCodeWidth::U32 => {
+        DictionaryCodeWidth::U32 => {
             let (in_chunks, _) = raw.as_slice()[..count * 4].as_chunks::<4>();
             in_chunks
                 .iter()
@@ -360,7 +328,7 @@ fn cast_codes_1byte(
 
 fn cast_codes_2byte(
     raw: MutableBuffer,
-    code_width: DictCodeWidth,
+    code_width: DictionaryCodeWidth,
     count: usize,
     dict_len: usize,
     max_entries: usize,
@@ -369,12 +337,12 @@ fn cast_codes_2byte(
 ) -> Result<Buffer, ArrowError> {
     check_key_range(dict_len, max_entries, key_type, column)?;
     let out: Vec<u16> = match code_width {
-        DictCodeWidth::U16 => return Ok(Buffer::from(raw)),
-        DictCodeWidth::U8 => raw.as_slice()[..count]
+        DictionaryCodeWidth::U16 => return Ok(Buffer::from(raw)),
+        DictionaryCodeWidth::U8 => raw.as_slice()[..count]
             .iter()
             .map(|&byte| u16::from(byte))
             .collect(),
-        DictCodeWidth::U32 => {
+        DictionaryCodeWidth::U32 => {
             let (in_chunks, _) = raw.as_slice()[..count * 4].as_chunks::<4>();
             in_chunks
                 .iter()
@@ -385,14 +353,14 @@ fn cast_codes_2byte(
     Ok(Buffer::from_vec(out))
 }
 
-fn cast_codes_u32(raw: MutableBuffer, code_width: DictCodeWidth, count: usize) -> Buffer {
+fn cast_codes_u32(raw: MutableBuffer, code_width: DictionaryCodeWidth, count: usize) -> Buffer {
     let out: Vec<u32> = match code_width {
-        DictCodeWidth::U32 => return Buffer::from(raw),
-        DictCodeWidth::U8 => raw.as_slice()[..count]
+        DictionaryCodeWidth::U32 => return Buffer::from(raw),
+        DictionaryCodeWidth::U8 => raw.as_slice()[..count]
             .iter()
             .map(|&byte| u32::from(byte))
             .collect(),
-        DictCodeWidth::U16 => {
+        DictionaryCodeWidth::U16 => {
             let (in_chunks, _) = raw.as_slice()[..count * 2].as_chunks::<2>();
             in_chunks
                 .iter()
@@ -405,7 +373,7 @@ fn cast_codes_u32(raw: MutableBuffer, code_width: DictCodeWidth, count: usize) -
 
 fn cast_codes_i32(
     raw: MutableBuffer,
-    code_width: DictCodeWidth,
+    code_width: DictionaryCodeWidth,
     count: usize,
     dict_len: usize,
     column: u32,
@@ -414,18 +382,18 @@ fn cast_codes_i32(
     Ok(cast_codes_u32(raw, code_width, count))
 }
 
-fn cast_codes_u64(raw: &MutableBuffer, code_width: DictCodeWidth, count: usize) -> Buffer {
+fn cast_codes_u64(raw: &MutableBuffer, code_width: DictionaryCodeWidth, count: usize) -> Buffer {
     let src = raw.as_slice();
     let out: Vec<u64> = match code_width {
-        DictCodeWidth::U8 => src[..count].iter().map(|&byte| u64::from(byte)).collect(),
-        DictCodeWidth::U16 => {
+        DictionaryCodeWidth::U8 => src[..count].iter().map(|&byte| u64::from(byte)).collect(),
+        DictionaryCodeWidth::U16 => {
             let (in_chunks, _) = src[..count * 2].as_chunks::<2>();
             in_chunks
                 .iter()
                 .map(|chunk| u64::from(u16::from_le_bytes(*chunk)))
                 .collect()
         }
-        DictCodeWidth::U32 => {
+        DictionaryCodeWidth::U32 => {
             let (in_chunks, _) = src[..count * 4].as_chunks::<4>();
             in_chunks
                 .iter()
@@ -500,7 +468,7 @@ fn encode_array_as_dictionary(
     let raw_u32 = MutableBuffer::from(codes);
     build_dictionary_from_codes(
         raw_u32,
-        DictCodeWidth::U32,
+        DictionaryCodeWidth::U32,
         len,
         nulls,
         values,

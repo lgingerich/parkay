@@ -691,13 +691,13 @@ fn alloc_output_buffers(
     anc_metas: &[AncestorMeta],
     max_rows: usize,
 ) -> ReadBuffers {
-    let values = match chunk.values_layout() {
+    let values = match chunk.values_layout(ReadOptions::new()) {
         ValuesLayout::Fixed { value_size } => vec![0xCD_u8; max_slots * value_size as usize],
         ValuesLayout::Bitmap => vec![0xCD_u8; max_slots.div_ceil(8)],
         ValuesLayout::Variable => vec![0xCD_u8; (max_slots * MAX_VAR_LEN).max(64)],
         _ => panic!("unknown layout"),
     };
-    let offsets = if matches!(chunk.values_layout(), ValuesLayout::Variable) {
+    let offsets = if matches!(chunk.values_layout(ReadOptions::new()), ValuesLayout::Variable) {
         vec![0xCD_u8; (max_slots + 1) * 4]
     } else {
         Vec::new()
@@ -728,7 +728,7 @@ fn build_read_result(
     anc_metas: &[AncestorMeta],
     anc_states: &[AncestorState],
 ) -> ReadResult {
-    let layout = chunk.values_layout();
+    let layout = chunk.values_layout(ReadOptions::new());
     let slot_count = state.slot_count();
     let used_values = usize::try_from(state.values_size()).unwrap();
     bufs.values.truncate(used_values);

@@ -706,7 +706,10 @@ fn skip_before_read_dictionary_in_dictionary_codes_mode_on_compressed_v1_repeate
     assert_eq!(dict_progress.row_count(), 3);
     assert_eq!(dict_progress.stopped(), Stopped::Done);
     assert_eq!(dict_out_buf, dict_plain);
-    assert_eq!(reader.dictionary_code_size(), Some(1));
+    assert_eq!(
+        reader.dictionary_code_width(),
+        Some(parkay::column::DictionaryCodeWidth::U8)
+    );
 
     // Now skipping Row 0 and reading Row 1 yields code 2 cleanly.
     let skipped = reader.skip(raw.bytes(), &mut codecs, 1).unwrap();

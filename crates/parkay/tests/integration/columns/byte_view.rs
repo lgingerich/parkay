@@ -419,8 +419,9 @@ fn byte_view_read_dictionary_all_inline_with_empty_data_buffer() {
     assert_eq!(dict_out.row_count(), dict_values.len() as u32);
     assert_eq!(dict_out.values_size(), 0);
     let code_size = reader
-        .dictionary_code_size()
-        .expect("dictionary_code_size must be set after read_dictionary completes");
+        .dictionary_code_width()
+        .expect("dictionary_code_width must be set after read_dictionary completes")
+        .bytes();
 
     let mut dict_codes = vec![0_u8; rows.len() * code_size as usize];
     let mut codes_out = ColumnOutput::new(&mut dict_codes);

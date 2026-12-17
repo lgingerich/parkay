@@ -123,7 +123,7 @@ impl ReadOptions {
     /// returns `true`: the caller decodes the dictionary page once via
     /// [`ColumnReader::read_dictionary`](super::ColumnReader::read_dictionary), then
     /// reads narrow unsigned integer codes (`u8`, `u16`, or `u32`, reported by
-    /// [`ColumnReader::dictionary_code_size`](super::ColumnReader::dictionary_code_size))
+    /// [`ColumnReader::dictionary_code_width`](super::ColumnReader::dictionary_code_width))
     /// from [`ColumnReader::read`](super::ColumnReader::read). If the chunk is not
     /// proven all-dictionary-encoded, the reader falls back to materialized values.
     #[must_use]

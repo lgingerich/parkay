@@ -1525,7 +1525,7 @@ fn run_e2e_parkay(fix: &E2eFixture, scratch: &mut E2eParkayScratch) -> u32 {
     )
     .unwrap();
     debug_assert_eq!(
-        id_chunk.values_layout(),
+        id_chunk.values_layout(ReadOptions::new()),
         ValuesLayout::Fixed { value_size: 8 }
     );
     scratch.reader.begin(&id_chunk, &limits, ReadOptions::new());

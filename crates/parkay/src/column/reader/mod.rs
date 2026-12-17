@@ -18,7 +18,7 @@ use indexed::{IndexedPages, PageAdvance, V1RowCountCheck};
 use super::batch::{BatchTarget, LeafSlotLimit};
 use super::chunk::{Chunk, ChunkPlan, ValuesLayout};
 use super::layout::dictionary::{DictionaryBuffer, IndexBuf};
-use super::layout::{CodeWidth, CodesDecode, Step, ValuesTarget};
+use super::layout::{CodesDecode, DictionaryCodeWidth, Step, ValuesTarget};
 use super::levels::LevelsTarget;
 use super::options::ReadOptions;
 use super::output::{
@@ -628,16 +628,16 @@ impl ColumnReader {
         }
     }
 
-    /// Width in bytes (`1`, `2`, or `4`) of each unsigned integer code written by
+    /// Width (`U8`, `U16`, or `U32`) of each unsigned integer code written by
     /// [`read`](Self::read) in dictionary-codes mode once
     /// [`read_dictionary`](Self::read_dictionary) has completed, or `None` otherwise.
     #[must_use]
-    pub const fn dictionary_code_size(&self) -> Option<u32> {
+    pub const fn dictionary_code_width(&self) -> Option<DictionaryCodeWidth> {
         let Some(active) = &self.active else {
             return None;
         };
         match active.dictionary {
-            ChunkDictionary::Codes(CodesDict::Ready(codes)) => Some(codes.code_width.bytes()),
+            ChunkDictionary::Codes(CodesDict::Ready(codes)) => Some(codes.code_width),
             _ => None,
         }
     }
@@ -666,7 +666,7 @@ impl ColumnReader {
     /// `output.offsets` must hold `(entries + 1) * 4` bytes and `output.values` streams
     /// cleanly via [`Stopped::OutputFull`].
     ///
-    /// Once this returns [`Stopped::Done`], [`dictionary_code_size`](Self::dictionary_code_size)
+    /// Once this returns [`Stopped::Done`], [`dictionary_code_width`](Self::dictionary_code_width)
     /// reports the narrowest unsigned integer code width (`1`, `2`, or `4` bytes) and
     /// [`read`](Self::read) emits codes into `output.values`.
     ///
@@ -758,7 +758,7 @@ impl ColumnReader {
                 let total_entries = dict.entry_count();
                 CodesDict::Ready(CodesDecode {
                     dictionary_value_count: total_entries,
-                    code_width: CodeWidth::for_dict_len(total_entries),
+                    code_width: DictionaryCodeWidth::for_dict_len(total_entries),
                 })
             } else {
                 CodesDict::Pending(dict)
@@ -2767,7 +2767,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(stop.stopped(), expected_stop);
-            assert_eq!(codes_reader.dictionary_code_size(), None);
+            assert_eq!(codes_reader.dictionary_code_width(), None);
             let done = codes_reader
                 .read_dictionary(
                     ChunkBytes::new(&chunk, 0),
@@ -2776,7 +2776,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(done.stopped(), Stopped::Done);
-            assert_eq!(codes_reader.dictionary_code_size(), Some(1));
+            assert_eq!(
+                codes_reader.dictionary_code_width(),
+                Some(DictionaryCodeWidth::U8)
+            );
         }
     }
 

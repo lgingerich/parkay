@@ -225,7 +225,7 @@ impl<'a> Case<'a> {
             schema.column(0).unwrap().logical_type(),
             Some(LogicalType::Decimal { .. })
         );
-        let layout = chunks[0].values_layout();
+        let layout = chunks[0].values_layout(ReadOptions::new());
         let is_nullable = chunks[0].definition_level_max() > 0;
         let is_repeated = chunks[0].repetition_level_max() > 0;
         let total_rows: u64 = chunks.iter().map(Chunk::value_count).sum();

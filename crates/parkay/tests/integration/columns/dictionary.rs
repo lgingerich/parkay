@@ -163,7 +163,7 @@ pub(super) fn read_as_dictionary_codes(
 
     let dict_entries =
         decode_dictionary_entries(&mut reader, &mut codecs, file, chunk, dict_values_cap)?;
-    let code_size = reader.dictionary_code_size().unwrap();
+    let code_size = reader.dictionary_code_width().unwrap().bytes();
     assert_eq!(
         reader.dictionary_value_count().unwrap() as usize,
         dict_entries.len()
@@ -539,7 +539,12 @@ fn assert_zero_copy_string_dict(distinct: usize, expected_width: u32, codecs: &m
         .read_dictionary(ChunkBytes::new(&file, 0), codecs, &mut dict_out)
         .unwrap();
     assert_eq!(dict_step.stopped(), Stopped::Done);
-    assert_eq!(reader.dictionary_code_size(), Some(expected_width));
+    assert_eq!(
+        reader
+            .dictionary_code_width()
+            .map(parkay::column::DictionaryCodeWidth::bytes),
+        Some(expected_width)
+    );
     let dict_bytes = usize::try_from(dict_out.values_size()).unwrap();
     dict_vals.truncate(dict_bytes);
     dict_offs.truncate((dict_step.row_count() as usize + 1) * 4);
@@ -632,7 +637,10 @@ fn dictionary_codes_u32_and_zero_copy_arrow_dictionary_array() {
         (dict_stepress.row_count(), dict_stepress.stopped()),
         (65_600, Stopped::Done)
     );
-    assert_eq!(reader.dictionary_code_size(), Some(4));
+    assert_eq!(
+        reader.dictionary_code_width(),
+        Some(parkay::column::DictionaryCodeWidth::U32)
+    );
 
     let row_count = usize::try_from(chunk.value_count()).unwrap();
     let mut code_buf = vec![0_u8; row_count * 4];
@@ -925,7 +933,7 @@ fn parquet_testing_all_supported_columns_match_arrow_rs() {
                 }
                 let nullable = chunk.definition_level_max() > 0;
                 let phys = node.physical_type().unwrap();
-                if chunk.values_layout() == ValuesLayout::Bitmap {
+                if chunk.values_layout(ReadOptions::new()) == ValuesLayout::Bitmap {
                     let label = format!("{name}: rg {rg} col {col}");
                     let slot = (rg as usize, col as usize);
                     tally.boolean +=
@@ -1020,7 +1028,7 @@ fn read_required_codes_to_end(
     file: &[u8],
     dictionary_entries: &[Vec<u8>],
 ) -> Vec<Vec<u8>> {
-    let code_size = reader.dictionary_code_size().unwrap() as usize;
+    let code_size = reader.dictionary_code_width().unwrap().bytes() as usize;
     let batch_rows = 97_u32;
     let mut code_buffer = vec![0_u8; batch_rows as usize * code_size];
     let mut rows = Vec::new();

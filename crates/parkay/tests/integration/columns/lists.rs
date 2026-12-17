@@ -432,7 +432,7 @@ fn parkay_read_repeated(
         assert_eq!(skipped.row_count(), skip_rows);
     }
 
-    let layout = chunk.values_layout();
+    let layout = chunk.values_layout(ReadOptions::new());
     let leaf_nullable = chunk.definition_level_max() > repeated_def_level(leaf);
 
     let mut total_rows = 0_u32;
@@ -1042,7 +1042,10 @@ fn list_of_dictionary_codes() {
         .read_dictionary(ChunkBytes::new(&file, 0), &mut codecs, &mut dict_out)
         .unwrap();
     assert_eq!(dp.stopped(), Stopped::Done);
-    assert_eq!(reader.dictionary_code_size(), Some(1));
+    assert_eq!(
+        reader.dictionary_code_width(),
+        Some(parkay::column::DictionaryCodeWidth::U8)
+    );
     let dict_count = dp.row_count() as usize;
     let dict_strings: Vec<&str> = (0..dict_count)
         .map(|i| {

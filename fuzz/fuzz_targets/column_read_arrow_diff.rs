@@ -92,7 +92,7 @@ fn ancestor_thresholds(def_max: u8) -> Vec<u8> {
 
 /// The bytes one row of `chunk` takes, or `None` for variable-width values.
 fn value_size(chunk: &Chunk) -> Option<usize> {
-    match chunk.values_layout() {
+    match chunk.values_layout(ReadOptions::new()) {
         ValuesLayout::Fixed { value_size } => usize::try_from(value_size).ok(),
         _ => None,
     }
@@ -496,7 +496,7 @@ fn parkay_read_materialized(
     skip_count: u32,
     ancestor_nodes: &[Node<'_>],
 ) -> ReadOutcome {
-    match chunk.values_layout() {
+    match chunk.values_layout(ReadOptions::new()) {
         ValuesLayout::Fixed { .. } => parkay_read_fixed(
             bytes,
             chunk,
@@ -673,7 +673,7 @@ fn parkay_read_dictionary_codes(
     }
     let (dict_values, dict_offsets, dict_count) =
         read_dictionary_buffer(bytes, chunk, reader, codecs)?;
-    let code_size = reader.dictionary_code_size()? as usize;
+    let code_size = reader.dictionary_code_width()?.bytes() as usize;
     let nullable = chunk.definition_level_max() > 0;
 
     let mut codes_buf = vec![0_u8; BATCH_ROWS as usize * code_size];
@@ -1286,7 +1286,7 @@ fn fuzz_repeated_chunk(
     codecs: &mut Codecs,
 ) {
     let anc_nodes = collect_repeated_ancestors(leaf);
-    let layout = chunk.values_layout();
+    let layout = chunk.values_layout(ReadOptions::new());
     reader.begin(chunk, limits, ReadOptions::new());
     let (mut values, mut offsets, mut validity) = (vec![0_u8; 64], vec![0_u8; 64], vec![0_u8; 16]);
     let mut anc_bufs: Vec<Vec<u8>> = anc_nodes

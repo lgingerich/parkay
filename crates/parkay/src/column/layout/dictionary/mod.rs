@@ -19,7 +19,7 @@ use super::byte_array::{
     ByteArrayOutput, byte_array_output_value_count, decode_byte_array_slots, spread_views_in_place,
 };
 use super::{
-    CodeWidth, CodesDecode, DenseByteArrays, PageValues, SlotValidity, Step, ValuesTarget,
+    CodesDecode, DenseByteArrays, DictionaryCodeWidth, PageValues, SlotValidity, Step, ValuesTarget,
 };
 use crate::encoding::ValueWidth;
 use crate::encoding::rle::{IntRleDecoder, RleChunk};
@@ -326,15 +326,21 @@ fn decode_dict_fixed_slots(
 /// which holds exactly `row_count` rows.
 fn decode_dict_code_slots(
     ctx: &mut DictDecodeCtx<'_>,
-    code_width: CodeWidth,
+    code_width: DictionaryCodeWidth,
     slot_validity: SlotValidity<'_>,
     dst: &mut [u8],
     row_count: usize,
 ) -> Result<(), PageReadError> {
     match code_width {
-        CodeWidth::One => decode_dict_emit(ctx, slot_validity, dst, row_count, &Codes::<1>),
-        CodeWidth::Two => decode_dict_emit(ctx, slot_validity, dst, row_count, &Codes::<2>),
-        CodeWidth::Four => decode_dict_emit(ctx, slot_validity, dst, row_count, &Codes::<4>),
+        DictionaryCodeWidth::U8 => {
+            decode_dict_emit(ctx, slot_validity, dst, row_count, &Codes::<1>)
+        }
+        DictionaryCodeWidth::U16 => {
+            decode_dict_emit(ctx, slot_validity, dst, row_count, &Codes::<2>)
+        }
+        DictionaryCodeWidth::U32 => {
+            decode_dict_emit(ctx, slot_validity, dst, row_count, &Codes::<4>)
+        }
     }
 }
 

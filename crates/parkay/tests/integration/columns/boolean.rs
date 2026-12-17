@@ -114,7 +114,10 @@ fn assert_round_trip<R: WriteRows>(
     for (index, want) in expected.iter().enumerate() {
         let chunk = chunk_of(&opened, u32::try_from(index).unwrap()).unwrap();
         assert_eq!(chunk.physical_type(), PhysicalType::Boolean);
-        assert_eq!(chunk.values_layout(), ValuesLayout::Bitmap);
+        assert_eq!(
+            chunk.values_layout(ReadOptions::new()),
+            ValuesLayout::Bitmap
+        );
         assert_eq!(chunk.value_count(), want.len() as u64);
         let nullable = chunk.definition_level_max() > 0;
         let want = bit_rows(want);

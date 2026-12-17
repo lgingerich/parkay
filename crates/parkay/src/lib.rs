@@ -71,6 +71,7 @@ const _: () = {
     movable_and_shareable::<metadata::SizeStatistics>();
     movable_and_shareable::<column::Chunk>();
     movable_and_shareable::<column::BinaryLayout>();
+    movable_and_shareable::<column::DictionaryCodeWidth>();
     movable_and_shareable::<column::OwnedViewBuffer>();
     movable_and_shareable::<column::ViewBuffer>();
     movable_and_shareable::<column::ReadOptions>();

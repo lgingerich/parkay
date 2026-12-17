@@ -54,7 +54,7 @@ impl<T: ParquetScalar> ColumnCase<T> {
     ) -> (Vec<u8>, Chunk) {
         let (file, chunk) = written_chunk(&(self.declaration)(repetition), rows, properties);
         assert_eq!(chunk.physical_type(), self.physical_type);
-        assert_eq!(chunk.values_layout(), self.values_layout);
+        assert_eq!(chunk.values_layout(ReadOptions::new()), self.values_layout);
         (file, chunk)
     }
 

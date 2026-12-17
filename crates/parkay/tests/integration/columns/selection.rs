@@ -154,7 +154,10 @@ fn read_unfiltered(file: &[u8], options: ReadOptions) -> ReadResult {
     let effective_layout = if reader.is_dictionary_codes() {
         let mut dict_vals = vec![0_u8; 1 << 20];
         let mut dict_offs = vec![0_u8; 1 << 16];
-        let mut out = if matches!(chunk.values_layout(), ValuesLayout::Variable) {
+        let mut out = if matches!(
+            chunk.values_layout(ReadOptions::new()),
+            ValuesLayout::Variable
+        ) {
             ColumnOutput::new(&mut dict_vals).with_offsets(&mut dict_offs)
         } else {
             ColumnOutput::new(&mut dict_vals)
@@ -164,10 +167,10 @@ fn read_unfiltered(file: &[u8], options: ReadOptions) -> ReadResult {
             .unwrap();
         assert_eq!(p.stopped(), Stopped::Done);
         ValuesLayout::Fixed {
-            value_size: reader.dictionary_code_size().unwrap(),
+            value_size: reader.dictionary_code_width().unwrap().bytes(),
         }
     } else {
-        chunk.values_layout()
+        chunk.values_layout(ReadOptions::new())
     };
 
     let mut values = match effective_layout {
@@ -474,7 +477,10 @@ fn read_selected_driver(
     let effective_layout = if reader.is_dictionary_codes() {
         let mut dict_vals = vec![0_u8; 1 << 20];
         let mut dict_offs = vec![0_u8; 1 << 16];
-        let mut out = if matches!(chunk.values_layout(), ValuesLayout::Variable) {
+        let mut out = if matches!(
+            chunk.values_layout(ReadOptions::new()),
+            ValuesLayout::Variable
+        ) {
             ColumnOutput::new(&mut dict_vals).with_offsets(&mut dict_offs)
         } else {
             ColumnOutput::new(&mut dict_vals)
@@ -488,10 +494,10 @@ fn read_selected_driver(
             .unwrap();
         assert_eq!(p.stopped(), Stopped::Done);
         ValuesLayout::Fixed {
-            value_size: reader.dictionary_code_size().unwrap(),
+            value_size: reader.dictionary_code_width().unwrap().bytes(),
         }
     } else {
-        chunk.values_layout()
+        chunk.values_layout(ReadOptions::new())
     };
 
     let nullable = chunk.definition_level_max() > 0;
@@ -1599,7 +1605,7 @@ fn read_repeated_unfiltered(file: &[u8], col_idx: u32, options: ReadOptions) -> 
     let total_rows = u32::try_from(opened.metadata.row_group_row_count(0).unwrap()).unwrap();
     let range = chunk.byte_range();
     let chunk_bytes = ChunkBytes::new(&file[range.start as usize..range.end as usize], range.start);
-    let layout = chunk.values_layout();
+    let layout = chunk.values_layout(ReadOptions::new());
     let nullable = leaf_is_nullable(leaf);
 
     let mut reader = ColumnReader::new();
@@ -1911,7 +1917,7 @@ fn read_repeated_selected_driver(
     let anc_nodes = collect_repeated_ancestors(leaf);
     let range = chunk.byte_range();
     let full_chunk = &file[range.start as usize..range.end as usize];
-    let layout = chunk.values_layout();
+    let layout = chunk.values_layout(ReadOptions::new());
     let nullable = leaf_is_nullable(leaf);
     let total_selected = selection.selected_count();
 
@@ -3148,7 +3154,7 @@ fn read_unfiltered_at(
     let total_rows = u32::try_from(chunk.value_count()).unwrap();
     let thresholds = optional_ancestor_thresholds(opened, &chunk);
     let nullable = chunk.definition_level_max() > 0;
-    let layout = chunk.values_layout();
+    let layout = chunk.values_layout(ReadOptions::new());
 
     let mut reader = ColumnReader::new();
     let mut codecs = Codecs::new();
@@ -3243,7 +3249,7 @@ fn read_selected_indexed_driver(
     let chunk = chunk_at(opened, row_group, column).unwrap();
     let thresholds = optional_ancestor_thresholds(opened, &chunk);
     let nullable = chunk.definition_level_max() > 0;
-    let layout = chunk.values_layout();
+    let layout = chunk.values_layout(ReadOptions::new());
     let total_selected = selection.selected_count();
 
     let mut reader = ColumnReader::new();
@@ -3723,7 +3729,7 @@ fn selection_indexed_arrow_rs_flat_dict_struct_and_repeated_with_sparse_buffer_p
             val_buf.truncate(slots_written as usize * 4);
             val_valid.truncate((slots_written as usize).div_ceil(8));
             let actual = RepeatedReadResult {
-                layout: chunk.values_layout(),
+                layout: chunk.values_layout(ReadOptions::new()),
                 row_count: rows_written,
                 slot_count: slots_written,
                 values: val_buf,

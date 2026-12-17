@@ -1067,7 +1067,7 @@ pub(crate) fn decode_leaf_batch_with_nulls<S: ChunkDataSource>(
         selection,
         sizing: _,
     } = window;
-    let layout = input.chunk.values_layout_for(plan.read_options);
+    let layout = input.chunk.values_layout(plan.read_options);
 
     // Fast path for flat `DataType::Null` with no ancestors: skip values directly unless
     // a sparse `OffsetIndex` selection is active (in which case `read_selected_indexed`

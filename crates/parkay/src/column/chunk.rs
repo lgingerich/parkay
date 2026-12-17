@@ -237,7 +237,7 @@ pub(super) enum TypeEncodings {
 ///
 /// When reading dictionary codes, this is the layout of the dictionary
 /// ([`ColumnReader::read_dictionary`](super::ColumnReader::read_dictionary)), and the rows
-/// are codes of [`ColumnReader::dictionary_code_size`](super::ColumnReader::dictionary_code_size)
+/// are codes of [`ColumnReader::dictionary_code_width`](super::ColumnReader::dictionary_code_width)
 /// bytes instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -427,21 +427,12 @@ impl Chunk {
         self.physical_type
     }
 
-    /// How a read lays out this chunk's values with default
-    /// [`ReadOptions`](super::ReadOptions): the size of a row's bytes, a bit a row, or bytes
-    /// with 32-bit offsets. Size the buffers of a [`ColumnOutput`](super::ColumnOutput) by it
-    /// (or use [`values_layout_for`](Self::values_layout_for) when passing a non-default
-    /// [`BinaryLayout`]).
+    /// How a read lays out this chunk's values under `options`: the size of a row's bytes,
+    /// a bit a row, or variable-width bytes laid out according to
+    /// [`ReadOptions::binary_layout`](super::ReadOptions::binary_layout). Size the buffers
+    /// of a [`ColumnOutput`](super::ColumnOutput) by it.
     #[must_use]
-    pub const fn values_layout(&self) -> ValuesLayout {
-        self.plan(false, BinaryLayout::Offsets32).values_layout()
-    }
-
-    /// How a read lays out this chunk's values under `options` (reflecting
-    /// [`ReadOptions::binary_layout`](super::ReadOptions::binary_layout) for `BYTE_ARRAY`
-    /// columns).
-    #[must_use]
-    pub const fn values_layout_for(&self, options: super::ReadOptions) -> ValuesLayout {
+    pub const fn values_layout(&self, options: super::ReadOptions) -> ValuesLayout {
         self.plan(false, options.binary_layout()).values_layout()
     }
 
@@ -765,7 +756,10 @@ mod tests {
     #[test]
     fn values_are_converted_by_physical_and_logical_type() {
         let int96 = only_chunk(&minimal_file(3, 0, &[]));
-        assert_eq!(int96.values_layout(), ValuesLayout::Fixed { value_size: 8 });
+        assert_eq!(
+            int96.values_layout(super::super::ReadOptions::new()),
+            ValuesLayout::Fixed { value_size: 8 }
+        );
         assert_eq!(
             int96.plan(false, BinaryLayout::Offsets32).stored_form,
             StoredForm::Fixed(WIDTH_TWELVE)
@@ -806,7 +800,10 @@ mod tests {
             (fixed, 76, 32),
         ] {
             let chunk = decimal(type_code, Some(precision)).unwrap();
-            assert_eq!(chunk.values_layout(), ValuesLayout::Fixed { value_size });
+            assert_eq!(
+                chunk.values_layout(super::super::ReadOptions::new()),
+                ValuesLayout::Fixed { value_size }
+            );
         }
         for (type_code, precision) in [(byte_array, None), (fixed, Some(0)), (byte_array, Some(77))]
         {
@@ -967,7 +964,10 @@ mod tests {
         assert!(int32.is_dictionary_encoded());
         let boolean = only_chunk(&minimal_file(0, 0, &[(rle_dictionary, 1)]));
         assert_eq!(boolean.physical_type(), PhysicalType::Boolean);
-        assert_eq!(boolean.values_layout(), ValuesLayout::Bitmap);
+        assert_eq!(
+            boolean.values_layout(super::super::ReadOptions::new()),
+            ValuesLayout::Bitmap
+        );
         assert!(!boolean.is_dictionary_encoded());
     }
 

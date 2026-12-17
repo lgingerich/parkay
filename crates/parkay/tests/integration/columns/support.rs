@@ -621,7 +621,7 @@ pub(super) fn ancestor_at(leaf: Node<'_>, threshold: u8) -> Node<'_> {
 /// The bytes one row of `chunk` takes in the output, or `None` for byte arrays, whose
 /// rows vary.
 pub(super) fn value_size(chunk: &Chunk) -> Option<usize> {
-    match chunk.values_layout() {
+    match chunk.values_layout(ReadOptions::new()) {
         ValuesLayout::Fixed { value_size } => Some(value_size as usize),
         ValuesLayout::Variable => None,
         other => panic!("a layout these tests do not read: {other:?}"),
@@ -707,7 +707,7 @@ impl OutputBuffers {
     /// Room for `row_count` rows of `chunk`: the bytes the rows take, or, for byte arrays,
     /// whose rows vary, `values_capacity` bytes.
     pub(super) fn new(chunk: &Chunk, row_count: usize, values_capacity: usize) -> Self {
-        let layout = chunk.values_layout();
+        let layout = chunk.values_layout(ReadOptions::new());
         let nullable = chunk.definition_level_max() > 0;
         let (values_size, offsets_size) = match layout {
             ValuesLayout::Fixed { value_size } => (row_count * value_size as usize, 0),

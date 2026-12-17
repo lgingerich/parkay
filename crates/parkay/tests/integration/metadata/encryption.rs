@@ -383,7 +383,7 @@ fn read_all_encrypted_columns(
             reader.begin_encrypted(&chunk, &limits, ReadOptions::new(), decryptor);
 
             let capacity = (usize::try_from(loc.value_count()).unwrap()).max(rg_rows as usize) + 8;
-            let layout = chunk.values_layout();
+            let layout = chunk.values_layout(ReadOptions::new());
             let nullable = chunk.definition_level_max() > 0;
             let (mut values, mut offsets) = match layout {
                 ValuesLayout::Fixed { value_size } => {
@@ -576,7 +576,7 @@ fn encrypted_page_indexes_and_indexed_reads() {
             let loc = facts.location(slot).unwrap();
             let chunk = Chunk::new(schema.column(col).unwrap(), loc).unwrap();
             reader.begin_encrypted(&chunk, &limits, ReadOptions::new(), Some(decryptor));
-            let ValuesLayout::Fixed { value_size } = chunk.values_layout() else {
+            let ValuesLayout::Fixed { value_size } = chunk.values_layout(ReadOptions::new()) else {
                 continue;
             };
             let mut values = vec![0_u8; 10 * value_size as usize];
@@ -662,10 +662,12 @@ fn encrypted_bloom_filter_decodes_probes_and_rejects_tampering() {
         let decoded = &decoded_cols[col as usize];
         let loc = facts.location(slot).unwrap();
         let chunk = Chunk::new(schema.column(col).unwrap(), loc).unwrap();
-        if let ValuesLayout::Fixed { value_size: 8 } = chunk.values_layout() {
+        if let ValuesLayout::Fixed { value_size: 8 } = chunk.values_layout(ReadOptions::new()) {
             let val = f64::from_le_bytes(decoded.values[..8].try_into().unwrap());
             assert!(filter.might_contain_f64(val), "col {col} missing {val}");
-        } else if let ValuesLayout::Fixed { value_size: 4 } = chunk.values_layout() {
+        } else if let ValuesLayout::Fixed { value_size: 4 } =
+            chunk.values_layout(ReadOptions::new())
+        {
             let val = f32::from_le_bytes(decoded.values[..4].try_into().unwrap());
             assert!(filter.might_contain_f32(val), "col {col} missing {val}");
         }

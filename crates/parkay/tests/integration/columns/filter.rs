@@ -52,7 +52,7 @@ struct UnfilteredColumn {
 
 fn read_unfiltered(file: &[u8], chunk: &Chunk) -> UnfilteredColumn {
     let row_count = u32::try_from(chunk.value_count()).unwrap();
-    let layout = chunk.values_layout();
+    let layout = chunk.values_layout(ReadOptions::new());
     let mut values = match layout {
         ValuesLayout::Fixed { value_size } => vec![0_u8; row_count as usize * value_size as usize],
         ValuesLayout::Bitmap => vec![0_u8; (row_count as usize).div_ceil(8)],

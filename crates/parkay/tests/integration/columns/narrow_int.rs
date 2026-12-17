@@ -188,7 +188,7 @@ fn narrow_int_all_types_and_encodings() {
                 let file = write_narrow_file(kind, &rows, nullable, dict, encoding);
                 let chunk = first_chunk(&file);
                 assert_eq!(
-                    chunk.values_layout(),
+                    chunk.values_layout(ReadOptions::new()),
                     ValuesLayout::Fixed { value_size: width }
                 );
 

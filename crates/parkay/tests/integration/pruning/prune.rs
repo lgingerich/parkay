@@ -69,7 +69,7 @@ fn read_column_rows(
     let options = ReadOptions::default().with_validate_utf8(false);
     reader.begin(&chunk, &limits, options);
 
-    let layout = chunk.values_layout();
+    let layout = chunk.values_layout(ReadOptions::new());
     let nullable = node.definition_level_max() > 0;
     let validity_len = if nullable {
         row_count_usize.div_ceil(8).max(1)

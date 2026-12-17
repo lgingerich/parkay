@@ -213,7 +213,10 @@ fn read_rows_with_ancestors(
             }
             Stopped::MissingBytes { .. } => panic!("full file provided"),
             Stopped::OutputFull { needed, .. } => {
-                assert_eq!(chunk.values_layout(), ValuesLayout::Variable);
+                assert_eq!(
+                    chunk.values_layout(ReadOptions::new()),
+                    ValuesLayout::Variable
+                );
                 if rows == 0 {
                     buffers = OutputBuffers::new(chunk, batch_row_count as usize, needed as usize);
                 }
@@ -777,7 +780,10 @@ fn optional_struct_dictionary_codes_mode_with_ancestors() {
         &dict_offs,
         dict_step.row_count() as usize,
     );
-    assert_eq!(reader.dictionary_code_size(), Some(1));
+    assert_eq!(
+        reader.dictionary_code_width(),
+        Some(parkay::column::DictionaryCodeWidth::U8)
+    );
 
     let mut code_buf = vec![0xDE_u8; 520];
     let mut leaf_validity = vec![0x55_u8; 520_usize.div_ceil(8)];
