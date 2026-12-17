@@ -1012,7 +1012,16 @@ fn arrow_read_column(
     let output_size = value_size(chunk);
     match (chunk.physical_type(), column.is_decimal) {
         (PhysicalType::Boolean, _) => arrow_read_bits(col_reader, def_max, rows),
-        (PhysicalType::Int32, _) => arrow_read_fixed::<Int32Type>(col_reader, def_max, 4, rows),
+        (PhysicalType::Int32, _) => {
+            let (stored, defs) = arrow_read_fixed::<Int32Type>(col_reader, def_max, 4, rows)?;
+            let width = output_size?;
+            if width == 4 {
+                Some((stored, defs))
+            } else {
+                let converted = convert_rows(stored, width, |value| Some(value[..width].to_vec()))?;
+                Some((converted, defs))
+            }
+        }
         (PhysicalType::Int64, _) => arrow_read_fixed::<Int64Type>(col_reader, def_max, 8, rows),
         (PhysicalType::Float, _) => arrow_read_fixed::<FloatType>(col_reader, def_max, 4, rows),
         (PhysicalType::Double, _) => arrow_read_fixed::<DoubleType>(col_reader, def_max, 8, rows),

@@ -516,12 +516,25 @@ fuzz_target!(|data: &[u8]| {
                     loc.uncompressed_size(),
                     u64::try_from(arrow_col.uncompressed_size()).expect("non-negative")
                 );
-                assert_eq!(
-                    loc.dictionary_page_offset(),
-                    arrow_col
-                        .dictionary_page_offset()
-                        .map(|o| u64::try_from(o).expect("non-negative"))
-                );
+                // Deliberate ceiling in `column_chunk.rs`: non-dictionary chunks clear
+                // `DICTIONARY_PAGE_OFFSET_FIELD` after reading `encodings` so location-only
+                // extraction skips trailing `statistics` without scanning past field 9.
+                let has_dict_encoding = loc
+                    .encodings()
+                    .contains(parkay::types::Encoding::RleDictionary)
+                    || loc
+                        .encodings()
+                        .contains(parkay::types::Encoding::PlainDictionary);
+                if has_dict_encoding {
+                    assert_eq!(
+                        loc.dictionary_page_offset(),
+                        arrow_col
+                            .dictionary_page_offset()
+                            .map(|o| u64::try_from(o).expect("non-negative"))
+                    );
+                } else {
+                    assert_eq!(loc.dictionary_page_offset(), None);
+                }
             }
         }
     }

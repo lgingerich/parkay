@@ -312,7 +312,10 @@ fn column_metadata_decode(
                 seen.mark(9, reader, |off| duplicate_field(STRUCTURE, 9, off))?;
                 location.data_page_offset = read_u64(reader, STRUCTURE, 9)?;
             }
-            (11, FieldType::I64) if let Some(location) = targets.location.as_deref_mut() => {
+            (11, FieldType::I64)
+                if (wanted_fields & DICTIONARY_PAGE_OFFSET_FIELD) != 0
+                    && let Some(location) = targets.location.as_deref_mut() =>
+            {
                 seen.mark(11, reader, |off| duplicate_field(STRUCTURE, 11, off))?;
                 location.dictionary_page_offset = read_u64(reader, STRUCTURE, 11)?;
                 location.has_dictionary_page_offset = true;

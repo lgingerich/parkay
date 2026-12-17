@@ -10,6 +10,9 @@ license.workspace = true
 keywords = ["parquet", "arrow", "datafusion", "columnar", "analytics"]
 categories = ["encoding", "data-structures", "database"]
 
+[package.metadata.docs.rs]
+features = ["snappy", "gzip", "brotli", "lz4", "zstd", "lzo", "encryption"]
+
 [features]
 default = ["snappy", "gzip", "brotli", "lz4", "zstd", "lzo"]
 snappy = ["parkay-arrow/snappy"]

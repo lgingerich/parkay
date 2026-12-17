@@ -249,7 +249,9 @@ fn check_open(selector: u8, footer: &[u8], tail: &[u8]) {
     assert_eq!(metadata.column_count(), schema.column_count());
     assert_eq!(metadata.file_size(), file_size);
     assert_eq!(metadata.footer_offset(), file_size - tail.len() as u64);
-    assert!(metadata.memory_size() >= footer.len() as u64);
+    // `FooterBuffer` trims away bytes outside the row-group span, so `memory_size()` may
+    // be smaller than `footer.len()`, but `Metadata` itself always has a non-zero footprint.
+    assert!(metadata.memory_size() > 0);
     assert!(schema.memory_size() > 0);
     for rg in 0..metadata.row_group_count() {
         assert!(metadata.row_group_row_count(rg).is_some());

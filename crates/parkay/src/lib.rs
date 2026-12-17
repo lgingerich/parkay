@@ -1,10 +1,36 @@
-//! A high-performance Parquet reader and writer.
+//! A high-performance, sans-I/O Parquet reader (with writer planned).
 //!
-//! So far Parkay opens files and reads their metadata (see [`metadata`]), reads column
-//! chunks—flat, inside optional structs, and repeated lists/maps (see [`mod@column`]),
-//! and decodes page indexes and Bloom filters for single-column pruning (see
-//! [`pruning`]). See `docs/design.md` for the design and `ARCHITECTURE.md` for module
-//! boundaries.
+//! Parkay decodes Parquet footers and metadata lazily (see [`metadata`]), reads column
+//! chunks—flat, inside optional structs, and repeated lists/maps—directly into
+//! caller-owned Arrow-layout buffers (see [`mod@column`]), evaluates single-column
+//! predicates against statistics, page indexes, Bloom filters, and encoded pages (see
+//! [`pruning`]), decodes binary Parquet `VARIANT` values (see [`variant`]), and supports
+//! Parquet Modular Encryption behind the `encryption` feature.
+//!
+//! # Quick Start (Sans-I/O)
+//!
+//! ```no_run
+//! use parkay::Limits;
+//! use parkay::metadata::{ChunkFacts, Columns, Opened, Request, open};
+//!
+//! # fn example(tail: &[u8], file_size: u64) -> Result<(), Box<dyn std::error::Error>> {
+//! let Opened::File { metadata, schema: Some(schema) } =
+//!     open(tail, file_size, &Limits::new(), None)?
+//! else {
+//!     return Ok(()); // fetch the requested byte range and retry
+//! };
+//!
+//! let mut facts = ChunkFacts::new();
+//! let request = Request::new(Columns::All, 0..metadata.row_group_count())
+//!     .with_location()
+//!     .with_data_page_encodings();
+//! metadata.extract(&request, &mut facts)?;
+//! # let _ = (schema, facts);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! See `docs/design.md` for the design and `ARCHITECTURE.md` for module boundaries.
 
 #![warn(
     missing_debug_implementations,

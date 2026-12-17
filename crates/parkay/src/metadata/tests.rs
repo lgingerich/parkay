@@ -1249,6 +1249,7 @@ fn the_chunk_starts_at_its_dictionary_page_when_it_has_one() {
     let start = |data: i64, dictionary: Option<i64>| {
         let mut fields = column_metadata(data, 100);
         if let Some(dictionary) = dictionary {
+            fields[1] = (2, Value::List(ElementType::I32, vec![Value::I32(8)]));
             fields.push((11, Value::I64(dictionary)));
         }
         let metadata = one_chunk(fields);
@@ -1337,6 +1338,31 @@ fn location_only_stops_before_trailing_metadata_fields() {
     let reversed_location = facts.location(slot(0, 0)).unwrap();
     assert_eq!(reversed_location.start(), 500);
     assert_eq!(reversed_location.dictionary_page_offset(), None);
+
+    // A non-dictionary chunk that still carries a spurious field 11 (`dictionary_page_offset`)
+    // must produce the exact same `Location` regardless of whether trailing `statistics`
+    // (field 12) is also requested.
+    let mut spurious_dict = column_metadata(500, 100);
+    spurious_dict.push((11, Value::I64(400)));
+    spurious_dict.push((12, Value::Struct(vec![(3, Value::I64(0))])));
+    let spurious_meta = make_file(spurious_dict);
+    let mut loc_only_facts = ChunkFacts::new();
+    spurious_meta
+        .extract(&location_only, &mut loc_only_facts)
+        .unwrap();
+    let mut loc_and_stats_facts = ChunkFacts::new();
+    spurious_meta
+        .extract(
+            &Request::new(Columns::All, 0..1)
+                .with_location()
+                .with_statistics(),
+            &mut loc_and_stats_facts,
+        )
+        .unwrap();
+    assert_eq!(
+        loc_only_facts.location(slot(0, 0)),
+        loc_and_stats_facts.location(slot(0, 0))
+    );
 }
 
 #[test]

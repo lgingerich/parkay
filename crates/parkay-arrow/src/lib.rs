@@ -3,6 +3,33 @@
 //! `parkay-arrow` builds Apache Arrow [`RecordBatch`](arrow_array::RecordBatch) values
 //! directly on top of [`parkay`]'s sans-I/O column reader without copying decoded value,
 //! offset, view, or validity buffers.
+//!
+//! # Quick Start
+//!
+//! ```no_run
+//! use parkay_arrow::{
+//!     ArrowReaderOptions, ColumnFilter, ParquetRecordBatchReaderBuilder, Projection, RowFilter,
+//! };
+//!
+//! # fn example(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+//! let filter = RowFilter::single(ColumnFilter::gt("id", 100_i64));
+//! let reader = ParquetRecordBatchReaderBuilder::from_path_with_options(
+//!     path,
+//!     ArrowReaderOptions::new(),
+//! )?
+//! .with_projection(&Projection::names(["id", "name"]))?
+//! .with_filter(&filter)?
+//! .with_batch_size(8192)
+//! .with_limit(1000)
+//! .build()?;
+//!
+//! for batch in reader {
+//!     let batch = batch?;
+//!     let _rows = batch.num_rows();
+//! }
+//! # Ok(())
+//! # }
+//! ```
 
 #![warn(
     missing_debug_implementations,

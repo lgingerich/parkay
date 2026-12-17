@@ -140,10 +140,26 @@ fn map_logical_type(logical: &ArrowLogicalType) -> LogicalType {
         ArrowLogicalType::Uuid => LogicalType::Uuid,
         ArrowLogicalType::Float16 => LogicalType::Float16,
         ArrowLogicalType::File => LogicalType::File,
-        ArrowLogicalType::Variant(_)
-        | ArrowLogicalType::Geometry(_)
-        | ArrowLogicalType::Geography(_)
-        | ArrowLogicalType::_Unknown { .. } => LogicalType::Unrecognized,
+        ArrowLogicalType::Variant(v) => LogicalType::Variant {
+            specification_version: v.specification_version,
+        },
+        ArrowLogicalType::Geometry(_) => LogicalType::Geometry,
+        ArrowLogicalType::Geography(g) => {
+            use parkay::types::EdgeInterpolationAlgorithm as ParkayAlgo;
+            use parquet::basic::EdgeInterpolationAlgorithm as ArrowAlgo;
+            let algorithm = match g.algorithm {
+                None | Some(ArrowAlgo::SPHERICAL) => ParkayAlgo::Spherical,
+                Some(ArrowAlgo::VINCENTY) => ParkayAlgo::Vincenty,
+                Some(ArrowAlgo::THOMAS) => ParkayAlgo::Thomas,
+                Some(ArrowAlgo::ANDOYER) => ParkayAlgo::Andoyer,
+                Some(ArrowAlgo::KARNEY) => ParkayAlgo::Karney,
+                Some(ArrowAlgo::_Unknown(_)) => {
+                    unreachable!("parkay rejected unknown edge interpolation algorithm")
+                }
+            };
+            LogicalType::Geography { algorithm }
+        }
+        ArrowLogicalType::_Unknown { .. } => LogicalType::Unrecognized,
     }
 }
 
@@ -376,12 +392,22 @@ fn assert_location_eq(ours: &Location, theirs: &ColumnChunkMetaData, slot: Chunk
         ours_values, theirs_values,
         "row group {row_group}, column {column}"
     );
-    assert_eq!(
-        ours.dictionary_page_offset()
-            .map(|offset| i64::try_from(offset).ok()),
-        theirs.dictionary_page_offset().map(Some),
-        "row group {row_group}, column {column} dictionary_page_offset"
-    );
+    let has_dict_encoding = ours.encodings().contains(Encoding::RleDictionary)
+        || ours.encodings().contains(Encoding::PlainDictionary);
+    if has_dict_encoding {
+        assert_eq!(
+            ours.dictionary_page_offset()
+                .map(|offset| i64::try_from(offset).ok()),
+            theirs.dictionary_page_offset().map(Some),
+            "row group {row_group}, column {column} dictionary_page_offset"
+        );
+    } else {
+        assert_eq!(
+            ours.dictionary_page_offset(),
+            None,
+            "row group {row_group}, column {column} non-dict dictionary_page_offset"
+        );
+    }
     assert_eq!(
         arrow_codec(ours.codec()),
         theirs.compression_codec(),

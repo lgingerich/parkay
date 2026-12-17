@@ -19,6 +19,24 @@
 //! - [`ObjectStoreReader`][]: [`AsyncFileReader`](parkay_arrow::AsyncFileReader) adapter
 //!   backed by [`object_store::ObjectStore`].
 //! - [`ParkayOptions`][]: Reader, schema, pruning, and I/O coalescing options.
+//!
+//! # Quick Start
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use datafusion::prelude::SessionContext;
+//! use parkay_datafusion::{ParkayOptions, ParkayTable};
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let ctx = SessionContext::new();
+//! let options = ParkayOptions::new().with_force_view_types(true);
+//! let table = ParkayTable::try_from_path_with_options(&ctx.state(), "data.parquet", options).await?;
+//! ctx.register_table("events", Arc::new(table))?;
+//! let batches = ctx.sql("SELECT COUNT(*) FROM events").await?.collect().await?;
+//! # let _ = batches;
+//! # Ok(())
+//! # }
+//! ```
 
 #![warn(
     missing_debug_implementations,
