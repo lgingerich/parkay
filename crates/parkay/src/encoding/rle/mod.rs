@@ -21,7 +21,7 @@ pub(crate) use bit::BitRleDecoder;
 pub(crate) use bit_packed_msb::BitPackedMsb;
 pub(crate) use byte::{BitPackedRun, ByteRleDecoder, ByteRun, ByteRunSink, compact_plane};
 pub(crate) use core::RepeatedRun;
-pub(crate) use int::{IntRleDecoder, RleChunk};
+pub(crate) use int::{IntRleDecoder, RleChunk, RleRawChunk};
 
 /// Minimum bit width (`0..=8`) needed to represent `0..=max_value`.
 #[must_use]

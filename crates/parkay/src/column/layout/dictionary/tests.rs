@@ -1096,3 +1096,183 @@ fn byte_array_dict_view_templates_budget_fallback_decodes_exact_views() {
     assert!(view_fast.byte_array_view_backing().is_some());
     assert!(view_fast.allocated_bytes() <= view_limit);
 }
+
+/// Composed reference oracle using `decode_next_run` + `index_buf` (no `next_raw_chunk`
+/// or `try_emit_packed`).
+fn decode_dense_composed_oracle<E: DenseEmit>(
+    rle: &mut IntRleDecoder,
+    rle_data: &[u8],
+    dict_len: u32,
+    dst: &mut [u8],
+    count: usize,
+    emit: &E,
+) -> Result<(), PageReadError> {
+    let w = emit.width();
+    let mut index_buf = [0_u32; INDEX_BLOCK_LEN];
+    let mut done = 0_usize;
+    while done < count {
+        let remaining = (count - done) as u32;
+        match rle.decode_next_run(rle_data, &mut index_buf, remaining, dict_len)? {
+            RleChunk::Repeated { value, count: n } => {
+                let n = n as usize;
+                emit.emit_repeated(value, &mut dst[done * w..(done + n) * w]);
+                done += n;
+            }
+            RleChunk::Values { count: n } => {
+                let n = n as usize;
+                emit.emit_values(&index_buf[..n], &mut dst[done * w..(done + n) * w]);
+                done += n;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_emit_matches_oracle<E: DenseEmit>(
+    bit_width: u8,
+    encoded: &[u8],
+    dict_len: u32,
+    steps: &[usize],
+    emit: &E,
+) {
+    let w = emit.width();
+    let mut rle_ref = IntRleDecoder::new(bit_width).unwrap();
+    let mut rle_fused = IntRleDecoder::new(bit_width).unwrap();
+    let mut index_buf = [0_u32; INDEX_BLOCK_LEN];
+    for &step in steps {
+        let mut ref_dst = vec![0xAA_u8; step * w];
+        let mut fused_dst = vec![0xAA_u8; step * w];
+        decode_dense_composed_oracle(&mut rle_ref, encoded, dict_len, &mut ref_dst, step, emit)
+            .unwrap();
+        decode_dense(
+            &mut rle_fused,
+            encoded,
+            dict_len,
+            &mut fused_dst,
+            step,
+            emit,
+            &mut index_buf,
+        )
+        .unwrap();
+        assert_eq!(fused_dst, ref_dst, "bw={bit_width} dict_len={dict_len}");
+        assert_eq!(rle_fused, rle_ref);
+    }
+}
+
+#[test]
+fn fused_dict_packed_emit_matches_composed_oracle() {
+    use crate::encoding::rle::tests::{GeneralTestRun, serialize_general_runs};
+
+    for (bit_width, dict_len, cap) in [
+        (0_u8, 1_u32, 1_usize),
+        (5, 20, 32),
+        (7, 100, 128),
+        (8, 256, 256),
+        (8, 200, 256),
+        (12, 3000, 4096),
+        (16, 65_536, 65_536),
+        (16, 50_000, 65_536),
+    ] {
+        let runs = vec![
+            GeneralTestRun::Repeated {
+                value: dict_len - 1,
+                count: 13,
+            },
+            GeneralTestRun::BitPacked {
+                values: (0..72).map(|i| (i * 17 + 3) % dict_len).collect(),
+            },
+            GeneralTestRun::Repeated { value: 0, count: 5 },
+            GeneralTestRun::BitPacked {
+                values: (0..24).map(|i| (i * 31 + 1) % dict_len).collect(),
+            },
+        ];
+        let (encoded, values) = serialize_general_runs(&runs, bit_width);
+        let total = values.len();
+        let steps = [7_usize, 19, 1, 33, total - 60];
+
+        let dict4 = dictionary(cap, 4);
+        let emit4 = FixedGather::<4>(&dict4);
+        assert_emit_matches_oracle(bit_width, &encoded, dict_len, &steps, &emit4);
+        if dict_len <= 256 {
+            assert_emit_matches_oracle(bit_width, &encoded, dict_len, &steps, &Codes::<1>);
+        }
+        if dict_len <= 65_536 {
+            assert_emit_matches_oracle(bit_width, &encoded, dict_len, &steps, &Codes::<2>);
+        }
+
+        // Out-of-range index must error on both paths (for non-pow2).
+        if bit_width > 0 && dict_len < (1_u32 << bit_width) {
+            let bad_runs = vec![GeneralTestRun::BitPacked {
+                values: vec![0, 1, 2, dict_len, 0, 1, 2, 3],
+            }];
+            let (bad_enc, _) = serialize_general_runs(&bad_runs, bit_width);
+            let mut bad_ref = IntRleDecoder::new(bit_width).unwrap();
+            let mut bad_fused = IntRleDecoder::new(bit_width).unwrap();
+            let mut index_buf = [0_u32; INDEX_BLOCK_LEN];
+            let mut ref_dst = vec![0_u8; 8 * 4];
+            let mut fused_dst = vec![0_u8; 8 * 4];
+            assert!(
+                decode_dense_composed_oracle(
+                    &mut bad_ref,
+                    &bad_enc,
+                    dict_len,
+                    &mut ref_dst,
+                    8,
+                    &emit4
+                )
+                .is_err()
+            );
+            assert!(
+                decode_dense(
+                    &mut bad_fused,
+                    &bad_enc,
+                    dict_len,
+                    &mut fused_dst,
+                    8,
+                    &emit4,
+                    &mut index_buf
+                )
+                .is_err()
+            );
+        }
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn fused_dict_packed_emit_matches_composed_proptest(
+        bit_width in proptest::sample::select(vec![1_u8, 3, 5, 7, 8, 9, 12, 16]),
+        non_pow2 in proptest::bool::ANY,
+        split_frac in 0_usize..100,
+    ) {
+        use crate::encoding::rle::tests::{GeneralTestRun, serialize_general_runs};
+
+        let cap = 1_usize << bit_width;
+        let dict_len = if non_pow2 && cap > 2 {
+            u32::try_from(cap - (cap / 5).max(1)).unwrap()
+        } else {
+            u32::try_from(cap).unwrap()
+        };
+        let runs = vec![
+            GeneralTestRun::Repeated { value: 0, count: 5 },
+            GeneralTestRun::BitPacked {
+                values: (0..40).map(|i| (i * 19 + 7) % dict_len).collect(),
+            },
+            GeneralTestRun::Repeated { value: dict_len - 1, count: 9 },
+            GeneralTestRun::BitPacked {
+                values: (0..24).map(|i| (i * 11 + 3) % dict_len).collect(),
+            },
+        ];
+        let (encoded, values) = serialize_general_runs(&runs, bit_width);
+        let total = values.len();
+        let first = (split_frac % total).max(1);
+        let steps = if first == total { vec![total] } else { vec![first, total - first] };
+
+        let dict4 = dictionary(cap, 4);
+        assert_emit_matches_oracle(bit_width, &encoded, dict_len, &steps, &FixedGather::<4>(&dict4));
+        if dict_len <= 256 {
+            assert_emit_matches_oracle(bit_width, &encoded, dict_len, &steps, &Codes::<1>);
+        }
+        assert_emit_matches_oracle(bit_width, &encoded, dict_len, &steps, &Codes::<2>);
+    }
+}

@@ -270,7 +270,9 @@ fn spread_branchless<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
             // `rem <= 7`: copy into a 15-element stack buffer padded with `src_vals[0]`
             // so `tail[tail_idx..tail_idx + 8]` stays in bounds for every remaining byte.
             let mut tail = [src_vals[0]; 15];
-            tail[..rem].copy_from_slice(&src_vals[src_idx..]);
+            for (dst_slot, &src_val) in tail.iter_mut().zip(&src_vals[src_idx..]) {
+                *dst_slot = src_val;
+            }
             let mut tail_idx = 0_usize;
             for (&byte, dst_8) in validity_bytes[byte_idx..]
                 .iter()

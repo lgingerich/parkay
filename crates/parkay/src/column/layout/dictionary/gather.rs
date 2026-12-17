@@ -4,8 +4,10 @@ use super::INDEX_BLOCK_LEN;
 use super::buffer::SHORT_DICT_SLOT_SIZE;
 use crate::column::layout::blocks::{DENSE_BLOCK_SIZE, ensure_dense_staging};
 use crate::column::layout::byte_array::{ByteArrayOutput, byte_array_output_value_count};
+use crate::errors::RleError;
 use crate::primitives::{
     BitMaskSlice, copy_bytes_slack, for_each_set_run, spread_mapped, spread_values,
+    unpack_groups_u8,
 };
 
 /// What decoded dictionary indices are written out as: the fixed-width values they index
@@ -16,6 +18,19 @@ pub(super) trait DenseEmit {
     fn width(&self) -> usize;
     fn emit_repeated(&self, value: u32, dst: &mut [u8]);
     fn emit_values(&self, indices: &[u32], dst: &mut [u8]);
+    /// Attempts to emit `group_count * 8` tightly bit-packed values (`bit_width` bits
+    /// each) directly from `packed` into `dst`, validating `< dict_len` when `!bounded`.
+    /// Returns `Ok(true)` if handled directly without staging through `[u32; 512]`.
+    fn try_emit_packed(
+        &self,
+        _packed: &[u8],
+        _bit_width: u8,
+        _bounded: bool,
+        _dict_len: u32,
+        _dst: &mut [u8],
+    ) -> Result<bool, RleError> {
+        Ok(false)
+    }
     /// Spreads `indices` (length = valid count in `row_count`, at most
     /// [`INDEX_BLOCK_LEN`]) into `dst` according to `validity`, staging in
     /// `dense_staging` where that avoids gathering dictionary values for null rows.
@@ -42,6 +57,32 @@ impl<const W: usize> DenseEmit for FixedGather<'_, W> {
     }
     fn emit_values(&self, indices: &[u32], dst: &mut [u8]) {
         gather_fixed::<W>(self.0, indices, dst);
+    }
+    fn try_emit_packed(
+        &self,
+        packed: &[u8],
+        bit_width: u8,
+        bounded: bool,
+        dict_len: u32,
+        dst: &mut [u8],
+    ) -> Result<bool, RleError> {
+        match bit_width {
+            8 => {
+                if !bounded {
+                    validate_packed_u8(packed, dict_len)?;
+                }
+                gather_fixed_u8::<W>(self.0, packed, dst);
+                Ok(true)
+            }
+            16 => {
+                if !bounded {
+                    validate_packed_u16(packed, dict_len)?;
+                }
+                gather_fixed_u16::<W>(self.0, packed, dst);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
     fn spread_indices(
         &self,
@@ -131,6 +172,46 @@ impl<const W: usize> DenseEmit for Codes<W> {
     fn emit_values(&self, indices: &[u32], dst: &mut [u8]) {
         write_codes::<W>(indices, dst);
     }
+    fn try_emit_packed(
+        &self,
+        packed: &[u8],
+        bit_width: u8,
+        bounded: bool,
+        dict_len: u32,
+        dst: &mut [u8],
+    ) -> Result<bool, RleError> {
+        match (W, bit_width) {
+            (1, 8) => {
+                if !bounded {
+                    validate_packed_u8(packed, dict_len)?;
+                }
+                dst.copy_from_slice(packed);
+                Ok(true)
+            }
+            (1, 1..=7) => {
+                unpack_groups_u8(packed, dst, bit_width);
+                if !bounded {
+                    validate_packed_u8(dst, dict_len)?;
+                }
+                Ok(true)
+            }
+            (2, 16) => {
+                if !bounded {
+                    validate_packed_u16(packed, dict_len)?;
+                }
+                dst.copy_from_slice(packed);
+                Ok(true)
+            }
+            (4, 32) => {
+                if !bounded {
+                    validate_packed_u32_le(packed, dict_len)?;
+                }
+                dst.copy_from_slice(packed);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
     fn spread_indices(
         &self,
         indices: &[u32],
@@ -169,6 +250,126 @@ fn gather_fixed<const W: usize>(dict: &[u8], indices: &[u32], dst: &mut [u8]) {
     }
     for (&idx, out) in idx_tail.iter().zip(dst_tail.iter_mut()) {
         *out = dict_vals[(idx as usize) & mask];
+    }
+}
+
+/// Validates that every `u8` index in `values` is strictly less than `max_exclusive`.
+fn validate_packed_u8(values: &[u8], max_exclusive: u32) -> Result<(), RleError> {
+    if max_exclusive == 0 {
+        if let Some(&first) = values.first() {
+            return Err(RleError::ValueOutOfRange {
+                value: u32::from(first),
+                max: 0,
+            });
+        }
+        return Ok(());
+    }
+    let max_val = u32::from(values.iter().copied().fold(0_u8, u8::max));
+    if max_val >= max_exclusive {
+        return Err(RleError::ValueOutOfRange {
+            value: max_val,
+            max: max_exclusive - 1,
+        });
+    }
+    Ok(())
+}
+
+/// Validates that every little-endian `u16` index in `values` is `< max_exclusive`.
+fn validate_packed_u16(values: &[u8], max_exclusive: u32) -> Result<(), RleError> {
+    let (pairs, _) = values.as_chunks::<2>();
+    if max_exclusive == 0 {
+        if let Some(&first) = pairs.first() {
+            return Err(RleError::ValueOutOfRange {
+                value: u32::from(u16::from_le_bytes(first)),
+                max: 0,
+            });
+        }
+        return Ok(());
+    }
+    let max_val = u32::from(
+        pairs
+            .iter()
+            .map(|&b| u16::from_le_bytes(b))
+            .fold(0_u16, u16::max),
+    );
+    if max_val >= max_exclusive {
+        return Err(RleError::ValueOutOfRange {
+            value: max_val,
+            max: max_exclusive - 1,
+        });
+    }
+    Ok(())
+}
+
+/// Validates that every little-endian `u32` index in `values` is `< max_exclusive`.
+fn validate_packed_u32_le(values: &[u8], max_exclusive: u32) -> Result<(), RleError> {
+    let (quads, _) = values.as_chunks::<4>();
+    if max_exclusive == 0 {
+        if let Some(&first) = quads.first() {
+            return Err(RleError::ValueOutOfRange {
+                value: u32::from_le_bytes(first),
+                max: 0,
+            });
+        }
+        return Ok(());
+    }
+    let max_val = quads
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
+        .fold(0_u32, u32::max);
+    if max_val >= max_exclusive {
+        return Err(RleError::ValueOutOfRange {
+            value: max_val,
+            max: max_exclusive - 1,
+        });
+    }
+    Ok(())
+}
+
+/// Gathers `indices.len()` fixed-width `W`-byte values from a power-of-two `dict` buffer
+/// directly from packed 8-bit `u8` indices, bypassing `[u32; 512]` staging.
+fn gather_fixed_u8<const W: usize>(dict: &[u8], indices: &[u8], dst: &mut [u8]) {
+    let (dict_vals, dict_rem) = dict.as_chunks::<W>();
+    assert_eq!(dict_rem.len(), 0);
+    assert!(dict_vals.len().is_power_of_two());
+    assert_eq!(dst.len(), indices.len() * W);
+
+    let mask = dict_vals.len() - 1;
+    let (dst_vals, _) = dst.as_chunks_mut::<W>();
+    let (idx_chunks, idx_tail) = indices.as_chunks::<8>();
+    let (dst_chunks, dst_tail) = dst_vals.as_chunks_mut::<8>();
+
+    for (idxs, out) in idx_chunks.iter().zip(dst_chunks.iter_mut()) {
+        *out = std::array::from_fn(|lane| dict_vals[usize::from(idxs[lane]) & mask]);
+    }
+    for (&idx, out) in idx_tail.iter().zip(dst_tail.iter_mut()) {
+        *out = dict_vals[usize::from(idx) & mask];
+    }
+}
+
+/// Gathers `indices.len() / 2` fixed-width `W`-byte values from a power-of-two `dict`
+/// buffer directly from packed little-endian 16-bit indices, bypassing `[u32; 512]`
+/// staging.
+fn gather_fixed_u16<const W: usize>(dict: &[u8], indices: &[u8], dst: &mut [u8]) {
+    let (dict_vals, dict_rem) = dict.as_chunks::<W>();
+    assert_eq!(dict_rem.len(), 0);
+    assert!(dict_vals.len().is_power_of_two());
+    let (pairs, rem) = indices.as_chunks::<2>();
+    assert_eq!(rem.len(), 0);
+    assert_eq!(dst.len(), pairs.len() * W);
+
+    let mask = dict_vals.len() - 1;
+    let (dst_vals, _) = dst.as_chunks_mut::<W>();
+    let (idx_chunks, idx_tail) = pairs.as_chunks::<8>();
+    let (dst_chunks, dst_tail) = dst_vals.as_chunks_mut::<8>();
+
+    for (idxs, out) in idx_chunks.iter().zip(dst_chunks.iter_mut()) {
+        *out = std::array::from_fn(|lane| {
+            dict_vals[usize::from(u16::from_le_bytes(idxs[lane])) & mask]
+        });
+    }
+    for (&idx, out) in idx_tail.iter().zip(dst_tail.iter_mut()) {
+        *out = dict_vals[usize::from(u16::from_le_bytes(idx)) & mask];
     }
 }
 
