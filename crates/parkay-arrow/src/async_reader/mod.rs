@@ -209,6 +209,27 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         self
     }
 
+    /// Skips the first `offset` output rows (after any attached filters).
+    ///
+    /// For unfiltered scans, leading row groups and pages before `offset` are skipped
+    /// without reading or decoding their column chunks.
+    #[must_use]
+    pub const fn with_offset(mut self, offset: usize) -> Self {
+        self.state.offset = offset;
+        self
+    }
+
+    /// Stops after emitting at most `limit` output rows (after any [`Self::with_offset`]
+    /// and attached filters).
+    ///
+    /// Trailing row groups past `limit` are never fetched or decoded. Passing `0` yields
+    /// an empty stream without performing any row-group I/O.
+    #[must_use]
+    pub const fn with_limit(mut self, limit: usize) -> Self {
+        self.state.limit = Some(limit);
+        self
+    }
+
     /// Applies a column [`Projection`], updating [`Self::arrow_schema`] immediately.
     ///
     /// # Errors
@@ -436,17 +457,23 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
         let scan = self.state.into_scan_state()?;
         let plan = Arc::clone(&scan.plan);
         let batch_size = scan.batch_size;
-        let fetcher = Box::new(RgFetcher {
-            reader: self.reader,
-            scan,
-            coalesce: self.coalesce,
-        });
+        let window = scan.window;
+        let fetch_state = if window.is_exhausted() {
+            FetchState::Done
+        } else {
+            FetchState::Idle(Box::new(RgFetcher {
+                reader: self.reader,
+                scan,
+                coalesce: self.coalesce,
+            }))
+        };
         Ok(ParquetRecordBatchStream {
             plan,
             batch_size,
+            window,
             prefetch_row_groups: self.prefetch_row_groups,
             active: None,
-            fetch_state: FetchState::Idle(fetcher),
+            fetch_state,
         })
     }
 }
@@ -543,6 +570,7 @@ enum FetchState<R> {
 pub struct ParquetRecordBatchStream<R: AsyncFileReader + 'static> {
     plan: Arc<ArrowSchemaPlan>,
     batch_size: usize,
+    window: common::RowWindow,
     prefetch_row_groups: bool,
     active: Option<Box<ActiveRowGroup>>,
     fetch_state: FetchState<R>,
@@ -633,13 +661,26 @@ impl<R: AsyncFileReader + 'static> Stream for ParquetRecordBatchStream<R> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         loop {
+            if this.window.is_exhausted() {
+                this.fail();
+                return Poll::Ready(None);
+            }
             if this.active.is_some() && this.prefetch_row_groups {
                 this.drive_prefetch_nonblocking(cx);
             }
 
             if let Some(ref mut active) = this.active {
-                match active.next_batch(this.batch_size) {
-                    Ok(Some(batch)) => return Poll::Ready(Some(Ok(batch))),
+                let max_rows = this.window.next_batch_size(this.batch_size);
+                match active.next_batch(max_rows) {
+                    Ok(Some(batch)) => {
+                        if let Some(out) = this.window.apply(batch) {
+                            if this.window.is_exhausted() {
+                                this.fail();
+                            }
+                            return Poll::Ready(Some(Ok(out)));
+                        }
+                        continue;
+                    }
                     Ok(None) => {
                         this.active = None;
                     }

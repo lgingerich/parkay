@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use parkay::Limits;
@@ -25,6 +26,66 @@ use crate::schema::{ArrowSchemaPlan, Projection};
 
 use crate::filter::pipeline::check_page_index_limit;
 
+/// Runtime row-offset and row-limit state applied to emitted [`RecordBatch`]es.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RowWindow {
+    remaining_offset: usize,
+    remaining_limit: Option<usize>,
+}
+
+impl RowWindow {
+    pub(crate) const fn new(offset: usize, limit: Option<usize>) -> Self {
+        Self {
+            remaining_offset: offset,
+            remaining_limit: limit,
+        }
+    }
+
+    pub(crate) const fn is_exhausted(self) -> bool {
+        matches!(self.remaining_limit, Some(0))
+    }
+
+    /// Maximum rows to request from the underlying decoder for the next batch.
+    pub(crate) fn next_batch_size(self, batch_size: usize) -> usize {
+        if self.remaining_offset > 0 {
+            return batch_size;
+        }
+        match self.remaining_limit {
+            Some(limit) => batch_size.min(limit).max(1),
+            None => batch_size,
+        }
+    }
+
+    /// Applies `offset` and `limit` to `batch`, returning `None` when the entire batch is
+    /// skipped by `remaining_offset` or `remaining_limit` is `0`.
+    pub(crate) fn apply(&mut self, batch: RecordBatch) -> Option<RecordBatch> {
+        let row_count = batch.num_rows();
+        if self.remaining_offset >= row_count {
+            self.remaining_offset -= row_count;
+            return None;
+        }
+        let start = self.remaining_offset;
+        self.remaining_offset = 0;
+        let available = row_count - start;
+        let take = match &mut self.remaining_limit {
+            Some(limit) => {
+                let take = available.min(*limit);
+                *limit -= take;
+                take
+            }
+            None => available,
+        };
+        if take == 0 {
+            return None;
+        }
+        if start == 0 && take == row_count {
+            Some(batch)
+        } else {
+            Some(batch.slice(start, take))
+        }
+    }
+}
+
 /// Shared builder configuration for synchronous [`ParquetRecordBatchReaderBuilder`] and
 /// asynchronous `ParquetRecordBatchStreamBuilder`.
 pub(crate) struct ReaderBuilderState {
@@ -33,6 +94,8 @@ pub(crate) struct ReaderBuilderState {
     pub(crate) plan: Arc<ArrowSchemaPlan>,
     pub(crate) limits: Limits,
     pub(crate) batch_size: usize,
+    pub(crate) offset: usize,
+    pub(crate) limit: Option<usize>,
     pub(crate) row_selection: RowGroupSelection,
     pub(crate) filter: Option<(RowFilter, CompiledFilter)>,
     pub(crate) dynamic_filter: Option<Arc<dyn DynamicRowFilter>>,
@@ -49,6 +112,8 @@ impl ReaderBuilderState {
             plan,
             limits,
             batch_size: DEFAULT_BATCH_SIZE,
+            offset: 0,
+            limit: None,
             row_selection: RowGroupSelection::All,
             filter: None,
             dynamic_filter: None,
@@ -89,6 +154,8 @@ impl ReaderBuilderState {
 
     pub(crate) fn fmt_debug_fields(&self, ds: &mut std::fmt::DebugStruct<'_, '_>) {
         ds.field("batch_size", &self.batch_size)
+            .field("offset", &self.offset)
+            .field("limit", &self.limit)
             .field("row_selection", &self.row_selection)
             .field("has_filter", &self.filter.is_some())
             .field("has_dynamic_filter", &self.dynamic_filter.is_some())
@@ -109,8 +176,20 @@ impl ReaderBuilderState {
                 CompiledBatchPredicate::try_new(&self.plan, &self.parquet_schema, predicate)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (morsels, preloaded_offset_indexes) =
+        let (mut morsels, preloaded_offset_indexes) =
             resolve_morsels(self.row_selection, &self.metadata)?;
+        let is_unfiltered =
+            self.filter.is_none() && self.dynamic_filter.is_none() && batch_predicates.is_empty();
+        let window = if self.limit == Some(0) {
+            morsels.clear();
+            RowWindow::new(0, Some(0))
+        } else if is_unfiltered && (self.offset > 0 || self.limit.is_some()) {
+            let remaining_offset =
+                trim_unfiltered_morsels(&mut morsels, &self.metadata, self.offset, self.limit);
+            RowWindow::new(remaining_offset, self.limit)
+        } else {
+            RowWindow::new(self.offset, self.limit)
+        };
         let filter = RowGroupFilterController::new(
             self.filter,
             self.dynamic_filter,
@@ -125,6 +204,7 @@ impl ReaderBuilderState {
             limits: self.limits,
             batch_size: self.batch_size,
             read_options: self.read_options,
+            window,
             morsels,
             next_morsel_pos: 0,
             preloaded_offset_indexes,
@@ -155,6 +235,7 @@ pub(crate) struct RowGroupScanState {
     pub(crate) limits: Limits,
     pub(crate) batch_size: usize,
     pub(crate) read_options: ReadOptions,
+    pub(crate) window: RowWindow,
     pub(crate) morsels: Vec<ResolvedMorsel>,
     pub(crate) next_morsel_pos: usize,
     pub(crate) preloaded_offset_indexes: HashMap<(u32, u32), OffsetIndex>,
@@ -346,6 +427,84 @@ pub(crate) enum RowGroupSelection {
 pub(crate) struct ResolvedMorsel {
     pub(crate) row_group: u32,
     pub(crate) sub_range: Option<Range<u32>>,
+}
+
+/// Trims an unfiltered list of resolved morsels against `offset` and `limit`, skipping
+/// whole leading/trailing morsels and narrowing partially overlapping morsels into
+/// `sub_range`s so skipped row groups and pages incur zero I/O.
+///
+/// Returns any residual offset that could not be represented as a `u32` sub-range (only
+/// possible for row groups exceeding `u32::MAX` rows).
+fn trim_unfiltered_morsels(
+    morsels: &mut Vec<ResolvedMorsel>,
+    metadata: &Metadata,
+    offset: usize,
+    limit: Option<usize>,
+) -> usize {
+    let mut remaining_offset = offset as u64;
+    let mut remaining_limit = limit.map(|l| l as u64);
+    let mut trimmed = Vec::with_capacity(morsels.len());
+    let mut iter = std::mem::take(morsels).into_iter();
+
+    while let Some(morsel) = iter.next() {
+        if remaining_limit == Some(0) {
+            break;
+        }
+        let rg_rows = metadata.row_group_row_count(morsel.row_group).unwrap_or(0);
+        let (base_start, base_end) = match &morsel.sub_range {
+            Some(range) => (u64::from(range.start), u64::from(range.end)),
+            None => (0, rg_rows),
+        };
+        let morsel_rows = base_end.saturating_sub(base_start);
+        if morsel_rows == 0 {
+            continue;
+        }
+        if remaining_offset >= morsel_rows {
+            remaining_offset -= morsel_rows;
+            continue;
+        }
+
+        // Row groups above `u32::MAX` rows fall back to runtime `RowWindow` slicing.
+        if base_end > u64::from(u32::MAX) {
+            trimmed.push(morsel);
+            trimmed.extend(iter);
+            *morsels = trimmed;
+            return usize::try_from(remaining_offset).unwrap_or(usize::MAX);
+        }
+
+        let new_start = base_start + remaining_offset;
+        remaining_offset = 0;
+        let available = base_end - new_start;
+        let new_end = match &mut remaining_limit {
+            Some(rem) => {
+                let take = available.min(*rem);
+                *rem -= take;
+                new_start + take
+            }
+            None => base_end,
+        };
+        if new_start == new_end {
+            continue;
+        }
+        let sub_range = if new_start == 0 && new_end == rg_rows {
+            None
+        } else {
+            let Ok(start_u32) = u32::try_from(new_start) else {
+                unreachable!("new_start <= base_end <= u32::MAX")
+            };
+            let Ok(end_u32) = u32::try_from(new_end) else {
+                unreachable!("new_end <= base_end <= u32::MAX")
+            };
+            Some(start_u32..end_u32)
+        };
+        trimmed.push(ResolvedMorsel {
+            row_group: morsel.row_group,
+            sub_range,
+        });
+    }
+
+    *morsels = trimmed;
+    0
 }
 
 /// Validates and resolves caller-supplied row-group or morsel selection against `metadata`.

@@ -697,7 +697,10 @@ fn alloc_output_buffers(
         ValuesLayout::Variable => vec![0xCD_u8; (max_slots * MAX_VAR_LEN).max(64)],
         _ => panic!("unknown layout"),
     };
-    let offsets = if matches!(chunk.values_layout(ReadOptions::new()), ValuesLayout::Variable) {
+    let offsets = if matches!(
+        chunk.values_layout(ReadOptions::new()),
+        ValuesLayout::Variable
+    ) {
         vec![0xCD_u8; (max_slots + 1) * 4]
     } else {
         Vec::new()

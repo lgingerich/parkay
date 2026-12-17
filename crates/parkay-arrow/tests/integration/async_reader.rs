@@ -1645,3 +1645,65 @@ async fn async_stream_skips_empty_row_groups_without_empty_byte_ranges() {
         );
     }
 }
+
+#[tokio::test]
+async fn async_with_offset_and_limit_matches_sync_and_skips_io_on_zero_limit() {
+    let file_bytes = build_multi_rg_fixture(4, 50);
+    let filter = RowFilter::single(ColumnFilter::gt_eq("id", 30_i32));
+
+    for (offset, limit, use_filter) in [
+        (0, Some(0), false),
+        (0, Some(0), true),
+        (65, Some(70), false),
+        (175, None, false),
+        (250, Some(10), false),
+        (15, Some(40), true),
+        (160, Some(20), true),
+    ] {
+        let mut sync_builder = ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
+            .unwrap()
+            .with_batch_size(19)
+            .with_offset(offset);
+        if let Some(lim) = limit {
+            sync_builder = sync_builder.with_limit(lim);
+        }
+        if use_filter {
+            sync_builder = sync_builder.with_filter(&filter).unwrap();
+        }
+        let schema = Arc::clone(sync_builder.arrow_schema());
+        let sync_batches: Vec<RecordBatch> = sync_builder
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected = concat_batches(&schema, &sync_batches);
+
+        for prefetch in [true, false] {
+            let (counting, _bytes_read, range_calls) =
+                CountingAsyncReader::new(file_bytes.clone(), false);
+            let mut async_builder = ParquetRecordBatchStreamBuilder::try_new(counting)
+                .await
+                .unwrap()
+                .with_batch_size(19)
+                .with_prefetch_row_groups(prefetch)
+                .with_offset(offset);
+            if let Some(lim) = limit {
+                async_builder = async_builder.with_limit(lim);
+            }
+            if use_filter {
+                async_builder = async_builder.with_filter(&filter).unwrap();
+            }
+            range_calls.store(0, Ordering::Relaxed);
+            let stream = async_builder.build().unwrap();
+            let async_batches = collect_stream(stream).await.unwrap();
+            let got = concat_batches(&schema, &async_batches);
+            assert_eq!(
+                got, expected,
+                "async/sync mismatch for offset={offset} limit={limit:?} filter={use_filter} prefetch={prefetch}"
+            );
+            if limit == Some(0) {
+                assert_eq!(range_calls.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+}

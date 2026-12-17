@@ -331,6 +331,27 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
         self
     }
 
+    /// Skips the first `offset` output rows (after any attached filters).
+    ///
+    /// For unfiltered scans, leading row groups and pages before `offset` are skipped
+    /// without reading or decoding their column chunks.
+    #[must_use]
+    pub const fn with_offset(mut self, offset: usize) -> Self {
+        self.state.offset = offset;
+        self
+    }
+
+    /// Stops after emitting at most `limit` output rows (after any [`Self::with_offset`]
+    /// and attached filters).
+    ///
+    /// Trailing row groups past `limit` are never fetched or decoded. Passing `0` yields
+    /// an empty iterator without performing any row-group I/O.
+    #[must_use]
+    pub const fn with_limit(mut self, limit: usize) -> Self {
+        self.state.limit = Some(limit);
+        self
+    }
+
     /// Applies a column [`Projection`], updating [`Self::arrow_schema`] immediately.
     ///
     /// # Errors
@@ -762,18 +783,31 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
 
     fn next_batch_inner(&mut self) -> Result<Option<RecordBatch>, ArrowError> {
         loop {
+            if self.scan.window.is_exhausted() {
+                self.active = None;
+                self.scan.exhaust();
+                return Ok(None);
+            }
             if let Some(ref mut active) = self.active {
                 let source = LazyRowGroupSource {
                     reader: &self.reader,
                     columns: &active.columns,
                     error: Cell::new(None),
                 };
-                let result = active.decoder.next_batch(&source, self.scan.batch_size);
+                let max_rows = self.scan.window.next_batch_size(self.scan.batch_size);
+                let result = active.decoder.next_batch(&source, max_rows);
                 if let Some(io_err) = source.error.take() {
                     return Err(io_err);
                 }
                 if let Some(batch) = result? {
-                    return Ok(Some(batch));
+                    if let Some(out) = self.scan.window.apply(batch) {
+                        if self.scan.window.is_exhausted() {
+                            self.active = None;
+                            self.scan.exhaust();
+                        }
+                        return Ok(Some(out));
+                    }
+                    continue;
                 }
                 self.active = None;
             }

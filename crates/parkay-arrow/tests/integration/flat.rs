@@ -1365,3 +1365,109 @@ fn flba_progressive_chunking_decodes_wide_batch_accurately() {
         }
     }
 }
+
+#[test]
+fn sync_with_offset_and_limit_unfiltered_and_filtered() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use parkay_arrow::{ChunkReader, ColumnFilter, RowFilter};
+
+    struct CountingBytesReader {
+        inner: Bytes,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl ChunkReader for CountingBytesReader {
+        fn len(&self) -> u64 {
+            self.inner.len() as u64
+        }
+
+        fn get_bytes(
+            &self,
+            range: std::ops::Range<u64>,
+        ) -> Result<Bytes, parkay_arrow::ArrowError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_bytes(range)
+        }
+    }
+
+    // 4 row groups x 50 rows = 200 rows (`id = 0..200`).
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("parity", DataType::Int32, false),
+    ]));
+    let batches_in: Vec<RecordBatch> = (0..4)
+        .map(|rg| {
+            let start = rg * 50;
+            let ids = Int32Array::from_iter_values(start..start + 50);
+            let parity = Int32Array::from_iter_values((start..start + 50).map(|v| v % 2));
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(parity)])
+                .unwrap()
+        })
+        .collect();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(50))
+        .build();
+    let mut buf = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props)).unwrap();
+    for b in &batches_in {
+        writer.write(b).unwrap();
+    }
+    writer.close().unwrap();
+    let bytes = Bytes::from(buf);
+
+    let read_ids = |offset: usize, limit: Option<usize>, filter: Option<&RowFilter>| -> Vec<i32> {
+        let mut builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+            .unwrap()
+            .with_batch_size(17)
+            .with_offset(offset);
+        if let Some(lim) = limit {
+            builder = builder.with_limit(lim);
+        }
+        if let Some(f) = filter {
+            builder = builder.with_filter(f).unwrap();
+        }
+        let mut out = Vec::new();
+        for batch in builder.build().unwrap() {
+            let batch = batch.unwrap();
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            out.extend(col.values().iter().copied());
+        }
+        out
+    };
+
+    // Unfiltered: cross-RG offset + limit, offset-only, limit-only, limit=0, offset >= len.
+    assert_eq!(read_ids(0, Some(0), None), Vec::<i32>::new());
+    assert_eq!(read_ids(0, Some(25), None), (0..25).collect::<Vec<_>>());
+    assert_eq!(read_ids(60, Some(75), None), (60..135).collect::<Vec<_>>());
+    assert_eq!(read_ids(170, None, None), (170..200).collect::<Vec<_>>());
+    assert_eq!(read_ids(200, Some(10), None), Vec::<i32>::new());
+    assert_eq!(read_ids(250, None, None), Vec::<i32>::new());
+
+    // Filtered: offset and limit apply post-filter (`parity == 0` -> even ids 0, 2, ..., 198).
+    let evens = RowFilter::single(ColumnFilter::eq("parity", 0_i32));
+    let expected_evens: Vec<i32> = (0..200).filter(|v| v % 2 == 0).collect();
+    assert_eq!(read_ids(0, Some(0), Some(&evens)), Vec::<i32>::new());
+    assert_eq!(read_ids(10, Some(30), Some(&evens)), expected_evens[10..40]);
+    assert_eq!(read_ids(90, Some(50), Some(&evens)), expected_evens[90..]);
+    assert_eq!(read_ids(100, Some(5), Some(&evens)), Vec::<i32>::new());
+
+    // `with_limit(0)` performs zero row-group reads after footer open.
+    let reads = Arc::new(AtomicU64::new(0));
+    let counting = CountingBytesReader {
+        inner: bytes,
+        reads: Arc::clone(&reads),
+    };
+    let builder = ParquetRecordBatchReaderBuilder::try_new(counting)
+        .unwrap()
+        .with_limit(0);
+    reads.store(0, Ordering::Relaxed);
+    let empty: Vec<RecordBatch> = builder.build().unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(empty.len(), 0);
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+}
