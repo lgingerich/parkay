@@ -6,7 +6,9 @@ use super::gather::{
     ByteArrayGatherResult, fill_repeated_byte_array, fill_repeated_byte_view, gather_byte_arrays,
     gather_byte_arrays_short_slots, gather_byte_views,
 };
-use crate::column::layout::byte_array::{ByteArrayOutput, validate_utf8_dict_entries};
+use crate::column::layout::byte_array::{
+    ByteArrayOutput, pack_byte_view, validate_utf8_dict_entries,
+};
 use crate::column::layout::{check_values_read, truncated_byte_arrays};
 use crate::column::options::BinaryLayout;
 use crate::encoding::plain::next_plain_value;
@@ -31,32 +33,6 @@ const VIEW_TEMPLATE_BYTES: usize = size_of::<[u8; 16]>();
 
 /// Bytes per power-of-two capacity slot for short-string slots and lengths.
 const SHORT_SLOT_BYTES: usize = size_of::<[u8; SHORT_DICT_SLOT_SIZE]>() + size_of::<u8>();
-
-/// Populates power-of-two 16-byte Arrow `ByteView` templates from decoded dictionary
-/// `entries` and concatenated `values_buf`.
-fn populate_view_templates(
-    view_templates: &mut Vec<[u8; 16]>,
-    values_buf: &[u8],
-    entries: &[[u32; 2]],
-    capacity: usize,
-) {
-    ensure_len(view_templates, capacity, [0_u8; 16]);
-    for (index, &[entry_start, len]) in entries.iter().enumerate() {
-        let len_usize = len as usize;
-        let start = entry_start as usize;
-        let bytes = &values_buf[start..start + len_usize];
-        let mut view = [0_u8; 16];
-        view[..4].copy_from_slice(&len.to_le_bytes());
-        if len_usize <= 12 {
-            view[4..4 + len_usize].copy_from_slice(bytes);
-        } else {
-            view[4..8].copy_from_slice(&bytes[..4]);
-            view[12..16].copy_from_slice(&entry_start.to_le_bytes());
-        }
-        view_templates[index] = view;
-    }
-    view_templates[entries.len()..capacity].fill([0_u8; 16]);
-}
 
 /// Populates power-of-two fixed 32-byte short-string slots from decoded dictionary
 /// `entries` and concatenated `values_buf`.
@@ -448,23 +424,52 @@ impl DictionaryBuffer {
         // the `4 * entry_count` over-allocation and a second resize for slack padding.
         let values_buf = ensure_scratch_arc(&mut self.values, max_values_bytes + DICT_VALUE_PAD);
         ensure_len(&mut self.entries, capacity, [0, 0]);
+        let build_view_templates =
+            matches!(layout, BinaryLayout::View) && side_table_fits(&sizes, VIEW_TEMPLATE_BYTES);
+        if build_view_templates {
+            ensure_len(&mut self.view_templates, capacity, [0_u8; 16]);
+        }
         let mut src_pos = 0_usize;
         let mut dst_pos = 0_usize;
         let mut len_max = 0_u32;
-        for entry in &mut self.entries[..count] {
-            let (len_u32, data_start, data_end) = next_plain_value(src, src_pos)
-                .map_err(|ByteArrayTruncated| truncated_byte_arrays(entry_count, values_size))?;
-            let len = len_u32 as usize;
-            if len > max_values_bytes - dst_pos {
-                // More string bytes than `src.len() - 4 * count` means the remaining
-                // entries cannot even fit their 4-byte length prefixes in `src`.
-                return Err(truncated_byte_arrays(entry_count, values_size));
+        if build_view_templates {
+            for (entry, view_dst) in self.entries[..count]
+                .iter_mut()
+                .zip(&mut self.view_templates[..count])
+            {
+                let (len_u32, data_start, data_end) =
+                    next_plain_value(src, src_pos).map_err(|ByteArrayTruncated| {
+                        truncated_byte_arrays(entry_count, values_size)
+                    })?;
+                let len = len_u32 as usize;
+                if len > max_values_bytes - dst_pos {
+                    return Err(truncated_byte_arrays(entry_count, values_size));
+                }
+                copy_bytes_slack(src, data_start, values_buf, dst_pos, len);
+                *entry = [dst_pos as u32, len_u32];
+                *view_dst = pack_byte_view(values_buf, dst_pos, len_u32, 0, dst_pos as u32);
+                len_max = len_max.max(len_u32);
+                src_pos = data_end;
+                dst_pos += len;
             }
-            copy_bytes_slack(src, data_start, values_buf, dst_pos, len);
-            *entry = [dst_pos as u32, len_u32];
-            len_max = len_max.max(len_u32);
-            src_pos = data_end;
-            dst_pos += len;
+        } else {
+            for entry in &mut self.entries[..count] {
+                let (len_u32, data_start, data_end) =
+                    next_plain_value(src, src_pos).map_err(|ByteArrayTruncated| {
+                        truncated_byte_arrays(entry_count, values_size)
+                    })?;
+                let len = len_u32 as usize;
+                if len > max_values_bytes - dst_pos {
+                    // More string bytes than `src.len() - 4 * count` means the remaining
+                    // entries cannot even fit their 4-byte length prefixes in `src`.
+                    return Err(truncated_byte_arrays(entry_count, values_size));
+                }
+                copy_bytes_slack(src, data_start, values_buf, dst_pos, len);
+                *entry = [dst_pos as u32, len_u32];
+                len_max = len_max.max(len_u32);
+                src_pos = data_end;
+                dst_pos += len;
+            }
         }
 
         if validate_utf8
@@ -479,23 +484,16 @@ impl DictionaryBuffer {
         let values_data_len = u32::try_from(dst_pos).unwrap_or(u32::MAX);
         self.entries[count..capacity].fill([0, 0]);
 
-        let accel = if matches!(layout, BinaryLayout::View) {
-            if side_table_fits(&sizes, VIEW_TEMPLATE_BYTES) {
-                populate_view_templates(
-                    &mut self.view_templates,
-                    values_buf,
-                    &self.entries[..count],
-                    capacity,
-                );
-                ByteArrayDictAccel::ViewTemplates {
-                    has_out_of_line: len_max > 12,
-                }
-            } else {
-                // Skip optional view templates when they would push total dictionary
-                // storage past `max_bytes`; `BinaryLayout::View` falls back to gathering
-                // from `entries` and `values`.
-                ByteArrayDictAccel::Standard
+        let accel = if build_view_templates {
+            self.view_templates[count..capacity].fill([0_u8; 16]);
+            ByteArrayDictAccel::ViewTemplates {
+                has_out_of_line: len_max > 12,
             }
+        } else if matches!(layout, BinaryLayout::View) {
+            // Skip optional view templates when they would push total dictionary
+            // storage past `max_bytes`; `BinaryLayout::View` falls back to gathering
+            // from `entries` and `values`.
+            ByteArrayDictAccel::Standard
         } else if (len_max as usize) <= SHORT_DICT_SLOT_SIZE
             && count <= SHORT_DICT_MAX_ENTRIES
             && side_table_fits(&sizes, SHORT_SLOT_BYTES)
