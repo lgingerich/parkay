@@ -21,9 +21,10 @@ use thiserror::Error;
 use crate::encoding::delta_binary_packed::DeltaDecoder;
 use crate::errors::{DeltaByteArrayError, DeltaError};
 
-/// Lengths decoded onto the stack at a time: 2 KiB for one stream, 4 KiB for a prefix +
-/// suffix pair, amortizing per-call decoder setup while staying in L1.
-pub(crate) const LENGTH_BLOCK_COUNT: usize = 512;
+/// Lengths decoded onto the stack at a time: 512 B for one stream, 1 KiB for a prefix +
+/// suffix pair, matching `DELTA_BINARY_PACKED` miniblock size (128) while keeping stack
+/// zero-init minimal and hot in L1D.
+pub(crate) const LENGTH_BLOCK_COUNT: usize = 128;
 
 /// The byte width of one fixed-width value, stored or written: 4 for `INT32` and `FLOAT`,
 /// 8 for `INT64` and `DOUBLE`, 12 for a stored `INT96`, the column's `type_length` for

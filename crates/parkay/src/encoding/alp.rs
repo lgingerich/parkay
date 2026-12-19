@@ -440,7 +440,7 @@ impl AlpDecoder {
             bit_offset: sel_bit_offset,
         } = selection;
         let sel_base = sel_bit_offset as u32;
-        let mut tile = [T::Int::default(); TILE_VALUE_COUNT];
+        let mut cached_rule: Option<(u64, u8, u8, u8, Option<VectorDeltaRule>)> = None;
         let mut done = 0_u32;
 
         // Bounded: every iteration advances `done` by at least 1 (`take >= 1`).
@@ -470,7 +470,22 @@ impl AlpDecoder {
                 continue;
             }
 
-            let rule = resolve_delta_rule::<T, W>(active, op);
+            let rule_key = (
+                active.frame_of_reference,
+                active.exponent,
+                active.factor,
+                active.bit_width,
+            );
+            let rule = match cached_rule {
+                Some((for_bits, exp, fac, bw, cached)) if (for_bits, exp, fac, bw) == rule_key => {
+                    cached
+                }
+                Some(_) | None => {
+                    let resolved = resolve_delta_rule::<T, W>(active, op);
+                    cached_rule = Some((rule_key.0, rule_key.1, rule_key.2, rule_key.3, resolved));
+                    resolved
+                }
+            };
 
             // Vector-level O(1) pruning when no exceptions exist in this vector.
             if active.num_exceptions == 0 {
@@ -500,37 +515,112 @@ impl AlpDecoder {
                 }
             }
 
-            let mut sub_done = 0_u32;
-            while sub_done < take {
-                let sub_count = (take - sub_done).min(EVAL_BLOCK_ROWS);
-                let sub_sel_offset = done + sub_done;
-                if !any_bit_set(sel_bytes, sel_base + sub_sel_offset, sub_count) {
-                    self.skip(stream, sub_count)?;
-                    sub_done += sub_count;
-                    continue;
-                }
-                let match_mask = self.eval_active_subblock::<T, W>(
+            self.eval_active_vector::<T, W>(
+                stream,
+                BitsMut {
+                    bytes: sel_bytes,
+                    bit_offset: sel_bit_offset + done as usize,
+                },
+                take,
+                op,
+                rule,
+                unsorted_scratch,
+            )?;
+            done += take;
+        }
+        Ok(())
+    }
+
+    /// Evaluates `take` elements of the active vector in [`EVAL_BLOCK_ROWS`]-element
+    /// sub-blocks, allocating a stack delta tile only for `InRange`/`OutsideRange` rules.
+    fn eval_active_vector<T: AlpFloat<W>, const W: usize>(
+        &mut self,
+        stream: &[u8],
+        selection: BitsMut<'_>,
+        take: u32,
+        op: ScalarCompareOp<T>,
+        rule: Option<VectorDeltaRule>,
+        unsorted_scratch: &mut Vec<u32>,
+    ) -> Result<(), AlpError> {
+        match rule {
+            Some(
+                delta_rule @ (VectorDeltaRule::InRange { .. }
+                | VectorDeltaRule::OutsideRange { .. }),
+            ) => {
+                let mut tile = [T::Int::default(); TILE_VALUE_COUNT];
+                self.eval_active_vector_blocks::<T, W>(
                     stream,
-                    sub_count as u16,
+                    selection,
+                    take,
+                    op,
+                    Some(delta_rule),
+                    Some(&mut tile),
+                    unsorted_scratch,
+                )
+            }
+            Some(VectorDeltaRule::AllFalse | VectorDeltaRule::AllTrue) | None => self
+                .eval_active_vector_blocks::<T, W>(
+                    stream,
+                    selection,
+                    take,
                     op,
                     rule,
-                    &mut tile,
+                    None,
                     unsorted_scratch,
-                )?;
-                and_bits_in_place(
-                    BitsMut {
-                        bytes: sel_bytes,
-                        bit_offset: sel_bit_offset + sub_sel_offset as usize,
-                    },
-                    Bits {
-                        bytes: &match_mask,
-                        bit_offset: 0,
-                    },
-                    sub_count,
-                );
+                ),
+        }
+    }
+
+    /// Walks `take` elements of the active vector in [`EVAL_BLOCK_ROWS`]-element
+    /// sub-blocks, skipping all-zero selection sub-blocks and combining match masks into
+    /// `selection` with bitwise AND.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal ALP sub-block loop sharing caller selection, rule, and scratch"
+    )]
+    fn eval_active_vector_blocks<T: AlpFloat<W>, const W: usize>(
+        &mut self,
+        stream: &[u8],
+        selection: BitsMut<'_>,
+        take: u32,
+        op: ScalarCompareOp<T>,
+        rule: Option<VectorDeltaRule>,
+        mut tile: Option<&mut [T::Int; TILE_VALUE_COUNT]>,
+        unsorted_scratch: &mut Vec<u32>,
+    ) -> Result<(), AlpError> {
+        let BitsMut {
+            bytes: sel_bytes,
+            bit_offset: sel_bit_offset,
+        } = selection;
+        let sel_base = sel_bit_offset as u32;
+        let mut sub_done = 0_u32;
+        while sub_done < take {
+            let sub_count = (take - sub_done).min(EVAL_BLOCK_ROWS);
+            if !any_bit_set(sel_bytes, sel_base + sub_done, sub_count) {
+                self.skip(stream, sub_count)?;
                 sub_done += sub_count;
+                continue;
             }
-            done += take;
+            let match_mask = self.eval_active_subblock::<T, W>(
+                stream,
+                sub_count as u16,
+                op,
+                rule,
+                tile.as_deref_mut(),
+                unsorted_scratch,
+            )?;
+            and_bits_in_place(
+                BitsMut {
+                    bytes: sel_bytes,
+                    bit_offset: sel_bit_offset + sub_done as usize,
+                },
+                Bits {
+                    bytes: &match_mask,
+                    bit_offset: 0,
+                },
+                sub_count,
+            );
+            sub_done += sub_count;
         }
         Ok(())
     }
@@ -543,7 +633,7 @@ impl AlpDecoder {
         sub_count: u16,
         op: ScalarCompareOp<T>,
         rule: Option<VectorDeltaRule>,
-        tile: &mut [T::Int; TILE_VALUE_COUNT],
+        tile: Option<&mut [T::Int; TILE_VALUE_COUNT]>,
         unsorted_scratch: &mut Vec<u32>,
     ) -> Result<[u8; 32], AlpError> {
         let count_usize = usize::from(sub_count);
@@ -577,56 +667,47 @@ impl AlpDecoder {
                 match_mask[..byte_count].fill(0xFF);
             }
             VectorDeltaRule::InRange { low, high } => {
-                eval_delta_tiles::<T, W>(
-                    packed,
-                    bit_width,
-                    in_vector,
-                    count_usize,
-                    tile,
-                    low,
-                    high,
-                    false,
-                    &mut match_mask,
-                );
+                if let Some(tile) = tile {
+                    eval_delta_tiles::<T, W>(
+                        packed,
+                        bit_width,
+                        in_vector,
+                        count_usize,
+                        tile,
+                        low,
+                        high,
+                        false,
+                        &mut match_mask,
+                    );
+                }
             }
             VectorDeltaRule::OutsideRange { low, high } => {
-                eval_delta_tiles::<T, W>(
-                    packed,
-                    bit_width,
-                    in_vector,
-                    count_usize,
-                    tile,
-                    low,
-                    high,
-                    true,
-                    &mut match_mask,
-                );
+                if let Some(tile) = tile {
+                    eval_delta_tiles::<T, W>(
+                        packed,
+                        bit_width,
+                        in_vector,
+                        count_usize,
+                        tile,
+                        low,
+                        high,
+                        true,
+                        &mut match_mask,
+                    );
+                }
             }
         }
 
         if active.num_exceptions > 0 {
-            let val_start = active.exceptions_val_start as usize;
-            let val_end = val_start + usize::from(active.num_exceptions) * W;
-            if val_end > stream.len() || pos_start > val_start {
-                return Err(AlpError::UnexpectedEof);
-            }
-            visit_exceptions::<W>(
-                &stream[pos_start..val_start],
-                &stream[val_start..val_end],
+            eval_patch_exceptions::<T, W>(
+                stream,
                 in_vector,
                 count_usize,
+                op,
                 active,
                 unsorted_scratch,
-                |rel, raw_bytes| {
-                    let matched = op.eval(T::from_le_bytes(raw_bytes));
-                    let bit = 1_u8 << (rel & 7);
-                    if matched {
-                        match_mask[rel >> 3] |= bit;
-                    } else {
-                        match_mask[rel >> 3] &= !bit;
-                    }
-                },
-            );
+                &mut match_mask,
+            )?;
         }
 
         self.consume_active(sub_count);
@@ -636,6 +717,7 @@ impl AlpDecoder {
     /// Cold fallback for the rare wrapping-FOR case where signed FOR addition wraps
     /// across `0..=max_delta`: decodes just this sub-block and evaluates in float space.
     #[cold]
+    #[inline(never)]
     fn eval_wrapping_for_subblock<T: AlpFloat<W>, const W: usize>(
         &mut self,
         stream: &[u8],
@@ -1095,7 +1177,10 @@ trait AlpFloat<const W: usize>: Copy + PartialOrd {
 
 /// Evaluates `low <= delta <= high` (optionally inverted) across a delta slice into an
 /// LSB-first bitmask byte slice.
-#[inline]
+///
+/// Kept out of line as a pure leaf SIMD loop so `eval_delta_tiles` holds no vector
+/// constants live across `unpack_groups` calls.
+#[inline(never)]
 fn eval_delta_range_impl<I: Copy + Ord>(
     deltas: &[I],
     lo: I,
@@ -1322,6 +1407,7 @@ impl AlpFloat<8> for f64 {
 
 /// Resolves `op` over a vector's non-exception deltas `0..=max_delta` into a
 /// [`VectorDeltaRule`], or `None` when signed FOR addition can wrap across `0..=max_delta`.
+#[inline(never)]
 fn resolve_delta_rule<T: AlpFloat<W>, const W: usize>(
     active: ActiveVector,
     op: ScalarCompareOp<T>,
@@ -1548,6 +1634,23 @@ fn eval_delta_tiles<T: AlpFloat<W>, const W: usize>(
     }
 }
 
+/// Unpacks one partial 8-value group (`1..=7` elements starting at `lane_start`) into
+/// `dst`. Kept cold and out of line so aligned full-group unpacking has no stack staging
+/// or `zero_padded_group` calls in the hot loop.
+#[cold]
+#[inline(never)]
+fn unpack_partial_group<T: AlpFloat<W>, const W: usize>(
+    packed: &[u8],
+    bit_width: u8,
+    group_index: usize,
+    lane_start: usize,
+    dst: &mut [T::Int],
+) {
+    let byte_start = group_index * usize::from(bit_width);
+    let group = T::unpack_group_padded(packed.get(byte_start..).unwrap_or_default(), bit_width);
+    dst.copy_from_slice(&group[lane_start..lane_start + dst.len()]);
+}
+
 /// Unpacks `dst.len()` raw unsigned deltas starting at vector-local index `in_vector`
 /// from `packed` into `dst`.
 fn unpack_deltas_range<T: AlpFloat<W>, const W: usize>(
@@ -1568,10 +1671,8 @@ fn unpack_deltas_range<T: AlpFloat<W>, const W: usize>(
     // Leading partial 8-value group when starting inside a group.
     let lane_start = idx & 7;
     if lane_start != 0 {
-        let byte_start = (idx / 8) * bw;
-        let group = T::unpack_group_padded(packed.get(byte_start..).unwrap_or_default(), bit_width);
         let take = (GROUP_VALUE_COUNT - lane_start).min(count);
-        dst[..take].copy_from_slice(&group[lane_start..lane_start + take]);
+        unpack_partial_group::<T, W>(packed, bit_width, idx / 8, lane_start, &mut dst[..take]);
         idx += take;
         written += take;
     }
@@ -1592,10 +1693,57 @@ fn unpack_deltas_range<T: AlpFloat<W>, const W: usize>(
 
     // Trailing partial 8-value group (1..=7 values).
     if written < count {
-        let rem = count - written;
-        let byte_start = (idx / 8) * bw;
-        let group = T::unpack_group_padded(packed.get(byte_start..).unwrap_or_default(), bit_width);
-        dst[written..count].copy_from_slice(&group[..rem]);
+        unpack_partial_group::<T, W>(packed, bit_width, idx / 8, 0, &mut dst[written..count]);
+    }
+}
+
+/// Decodes one partial 8-value group (`1..=7` elements starting at `lane_start`) directly
+/// into `dst`. Kept cold and out of line so aligned tile decoding has no extra
+/// `unpack_groups` / `zero_padded_group` call sites or vector register spills.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold partial-group ALP decode helper carrying precomputed vector scales"
+)]
+fn decode_partial_group<T: AlpFloat<W>, const W: usize>(
+    packed: &[u8],
+    bit_width: u8,
+    group_index: usize,
+    lane_start: usize,
+    dst: &mut [[u8; W]],
+    for_bits: T::Int,
+    scale0: T,
+    scale1: T,
+) {
+    let byte_start = group_index * usize::from(bit_width);
+    let group = T::unpack_group_padded(packed.get(byte_start..).unwrap_or_default(), bit_width);
+    for (lane, slot) in dst.iter_mut().enumerate() {
+        *slot = T::decode_scalar(group[lane_start + lane], for_bits, scale0, scale1);
+    }
+}
+
+/// Converts a tile of unpacked unsigned deltas into little-endian IEEE-754 float bytes.
+///
+/// Kept out of line as a pure leaf SIMD loop so `decode_typed` holds no vector scale
+/// registers live across `unpack_groups` calls.
+#[inline(never)]
+fn convert_deltas_tile<T: AlpFloat<W>, const W: usize>(
+    deltas: &[T::Int],
+    out_slice: &mut [[u8; W]],
+    for_bits: T::Int,
+    scale0: T,
+    scale1: T,
+    has_factor: bool,
+) {
+    if has_factor {
+        for (slot, &delta) in out_slice.iter_mut().zip(deltas.iter()) {
+            *slot = T::decode_scalar(delta, for_bits, scale0, scale1);
+        }
+    } else {
+        for (slot, &delta) in out_slice.iter_mut().zip(deltas.iter()) {
+            *slot = T::decode_scalar_no_factor(delta, for_bits, scale1);
+        }
     }
 }
 
@@ -1619,6 +1767,7 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
     }
 
     let bw = usize::from(bit_width);
+    let has_factor = vector.factor != 0;
     let mut idx = usize::from(in_vector);
     let mut written = 0_usize;
     let count = dst.len();
@@ -1626,12 +1775,17 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
     // Leading partial 8-value group when starting inside a group.
     let lane_start = idx & 7;
     if lane_start != 0 {
-        let byte_start = (idx / 8) * bw;
-        let group = T::unpack_group_padded(packed.get(byte_start..).unwrap_or_default(), bit_width);
         let take = (GROUP_VALUE_COUNT - lane_start).min(count);
-        for lane in 0..take {
-            dst[lane] = T::decode_scalar(group[lane_start + lane], for_bits, scale0, scale1);
-        }
+        decode_partial_group::<T, W>(
+            packed,
+            bit_width,
+            idx / 8,
+            lane_start,
+            &mut dst[..take],
+            for_bits,
+            scale0,
+            scale1,
+        );
         idx += take;
         written += take;
     }
@@ -1652,15 +1806,7 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
                 bit_width,
             );
             let out_slice = &mut dst[written + done..written + done + chunk_len];
-            if vector.factor == 0 {
-                for (slot, &delta) in out_slice.iter_mut().zip(deltas.iter()) {
-                    *slot = T::decode_scalar_no_factor(delta, for_bits, scale1);
-                }
-            } else {
-                for (slot, &delta) in out_slice.iter_mut().zip(deltas.iter()) {
-                    *slot = T::decode_scalar(delta, for_bits, scale0, scale1);
-                }
-            }
+            convert_deltas_tile::<T, W>(deltas, out_slice, for_bits, scale0, scale1, has_factor);
             done += chunk_len;
         }
         idx += full_count;
@@ -1669,12 +1815,16 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
 
     // Trailing partial 8-value group (1..=7 values).
     if written < count {
-        let rem = count - written;
-        let byte_start = (idx / 8) * bw;
-        let group = T::unpack_group_padded(packed.get(byte_start..).unwrap_or_default(), bit_width);
-        for lane in 0..rem {
-            dst[written + lane] = T::decode_scalar(group[lane], for_bits, scale0, scale1);
-        }
+        decode_partial_group::<T, W>(
+            packed,
+            bit_width,
+            idx / 8,
+            0,
+            &mut dst[written..count],
+            for_bits,
+            scale0,
+            scale1,
+        );
     }
 }
 
@@ -1722,6 +1872,9 @@ fn first_oob_exception(pos_chunks: &[[u8; 2]], vector_len: u16) -> AlpError {
 
 /// Overwrites decoded slots in `dst` (covering vector-local indices `lo..lo + dst.len()`),
 /// with the exact raw IEEE-754 bytes of any exceptions landing in that range.
+///
+/// Kept out of line so `decode_typed` carries no exception-patching or sort state.
+#[inline(never)]
 fn patch_exceptions<const W: usize>(
     exc_positions: &[u8],
     exc_values: &[u8],
@@ -1743,6 +1896,44 @@ fn patch_exceptions<const W: usize>(
             }
         },
     );
+}
+
+/// Evaluates `op` over exceptions landing in `in_vector..in_vector + count` and patches
+/// their bits in `match_mask`. Kept out of line so `eval_active_subblock` stays compact.
+#[inline(never)]
+fn eval_patch_exceptions<T: AlpFloat<W>, const W: usize>(
+    stream: &[u8],
+    in_vector: u16,
+    count: usize,
+    op: ScalarCompareOp<T>,
+    active: &mut ActiveVector,
+    unsorted_scratch: &mut Vec<u32>,
+    match_mask: &mut [u8; 32],
+) -> Result<(), AlpError> {
+    let pos_start = active.exceptions_pos_start as usize;
+    let val_start = active.exceptions_val_start as usize;
+    let val_end = val_start + usize::from(active.num_exceptions) * W;
+    if val_end > stream.len() || pos_start > val_start {
+        return Err(AlpError::UnexpectedEof);
+    }
+    visit_exceptions::<W>(
+        &stream[pos_start..val_start],
+        &stream[val_start..val_end],
+        in_vector,
+        count,
+        active,
+        unsorted_scratch,
+        |rel, raw_bytes| {
+            let matched = op.eval(T::from_le_bytes(raw_bytes));
+            let bit = 1_u8 << (rel & 7);
+            if matched {
+                match_mask[rel >> 3] |= bit;
+            } else {
+                match_mask[rel >> 3] &= !bit;
+            }
+        },
+    );
+    Ok(())
 }
 
 /// Visits every exception landing in vector-local indices `lo..lo + count` in
@@ -1795,29 +1986,58 @@ fn visit_exceptions<const W: usize>(
             }
             vector.exceptions =
                 ExceptionState::SortedAt(u16::try_from(start + advanced).unwrap_or(u16::MAX));
-            return;
         }
-        ExceptionState::UnsortedCachedAt(_) | ExceptionState::UnsortedCachedNeedsSearch
-            if unsorted_scratch.len() == pos_chunks.len() => {}
         ExceptionState::UnsortedPending
         | ExceptionState::UnsortedCachedAt(_)
         | ExceptionState::UnsortedCachedNeedsSearch => {
-            // Rare unsorted path: sort `(position << 16) | wire_index` once per vector in
-            // the caller's reusable scratch so partial-vector reads stay O(E log E + V).
-            // Breaking ties by `wire_index` preserves last-write-wins for duplicates.
-            unsorted_scratch.clear();
-            unsorted_scratch.reserve(pos_chunks.len());
-            for (idx, &pos_bytes) in pos_chunks.iter().enumerate() {
-                let pos = u32::from(u16::from_le_bytes(pos_bytes));
-                unsorted_scratch.push((pos << 16) | (idx as u32));
-            }
-            unsorted_scratch.sort_unstable();
-            vector.exceptions = if lo == 0 {
-                ExceptionState::UnsortedCachedAt(0)
-            } else {
-                ExceptionState::UnsortedCachedNeedsSearch
-            };
+            visit_unsorted_exceptions::<W>(
+                pos_chunks,
+                val_chunks,
+                lo,
+                hi,
+                vector,
+                unsorted_scratch,
+                on_exception,
+            );
         }
+    }
+}
+
+/// Cold path for partial-vector reads over unsorted exception positions: sorts
+/// `(position << 16) | wire_index` once per vector into `unsorted_scratch` so repeated
+/// partial reads stay O(E log E + V), preserving last-write-wins order on duplicates.
+#[cold]
+#[inline(never)]
+fn visit_unsorted_exceptions<const W: usize>(
+    pos_chunks: &[[u8; 2]],
+    val_chunks: &[[u8; W]],
+    lo: usize,
+    hi: usize,
+    vector: &mut ActiveVector,
+    unsorted_scratch: &mut Vec<u32>,
+    mut on_exception: impl FnMut(usize, [u8; W]),
+) {
+    let needs_sort = match vector.exceptions {
+        ExceptionState::UnsortedCachedAt(_) | ExceptionState::UnsortedCachedNeedsSearch => {
+            unsorted_scratch.len() != pos_chunks.len()
+        }
+        ExceptionState::UnsortedPending
+        | ExceptionState::SortedAt(_)
+        | ExceptionState::SortedNeedsSearch => true,
+    };
+    if needs_sort {
+        unsorted_scratch.clear();
+        unsorted_scratch.reserve(pos_chunks.len());
+        for (idx, &pos_bytes) in pos_chunks.iter().enumerate() {
+            let pos = u32::from(u16::from_le_bytes(pos_bytes));
+            unsorted_scratch.push((pos << 16) | (idx as u32));
+        }
+        unsorted_scratch.sort_unstable();
+        vector.exceptions = if lo == 0 {
+            ExceptionState::UnsortedCachedAt(0)
+        } else {
+            ExceptionState::UnsortedCachedNeedsSearch
+        };
     }
 
     let start = if let ExceptionState::UnsortedCachedAt(idx) = vector.exceptions {

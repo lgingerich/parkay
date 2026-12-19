@@ -930,7 +930,7 @@ fn pack_matches<T>(
 
 /// Evaluates `op` over `count` fixed-width `N`-byte values in `values`, packing results
 /// into `out_words`.
-#[inline]
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "generic fixed-width evaluation kernel parameterized by decode/order callbacks"
@@ -1004,7 +1004,7 @@ fn prepare_ord_op<'a, T: Copy + Ord>(
 }
 
 /// Shorthand for [`eval_fixed_chunks`] on totally ordered (`Ord`) non-float types.
-#[inline]
+#[inline(never)]
 fn eval_ord_chunks<const N: usize, T: Copy + Ord>(
     values: &[u8],
     count: u32,
@@ -1247,6 +1247,7 @@ mod simd_eval {
 
     macro_rules! define_dispatch {
         ($fn_name:ident, $elem:ty, $vec_ty:ident, $width:literal) => {
+            #[inline(never)]
             pub(super) fn $fn_name(
                 values: &[u8],
                 full_words: usize,
@@ -1519,7 +1520,7 @@ fn eval_with_simd_fallback<const N: usize, T: Copy>(
     eval_scalar(values, count, out_words)
 }
 
-#[inline]
+#[inline(never)]
 fn eval_f32_scalar(
     values: &[u8],
     count: u32,
@@ -1540,7 +1541,7 @@ fn eval_f32_scalar(
     )
 }
 
-#[inline]
+#[inline(never)]
 fn eval_f64_scalar(
     values: &[u8],
     count: u32,
@@ -1669,6 +1670,7 @@ fn eval_fixed_kind_to_words(
 }
 
 /// Evaluates `Float16` scalar comparisons over `count` 2-byte values in `values`.
+#[inline(never)]
 fn eval_f16_scalar(
     values: &[u8],
     count: u32,

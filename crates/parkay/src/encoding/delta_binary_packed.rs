@@ -425,7 +425,7 @@ impl DeltaDecoder {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn eval_typed<V: DeltaEvalInt>(
         &mut self,
         input: &[u8],
@@ -957,21 +957,22 @@ impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
     }
 
     /// Pushes `bit_count` (`1..=8`) LSB-first match bits into `pending`, flushing whole
-    /// bytes once byte-aligned.
+    /// bytes once `pending` cannot fit another 8-bit push (`pending_bits > 56`).
     #[inline(always)]
     fn push_bits(&mut self, bits: u8, bit_count: u32) {
         debug_assert!(bit_count > 0 && bit_count <= 8);
         debug_assert!(bit_count == 8 || (bits >> bit_count) == 0);
+        debug_assert!(self.pending_bits <= 56);
         self.pending |= u64::from(bits) << self.pending_bits;
         self.pending_bits += bit_count;
-        if self.pending_bits >= 56 {
+        if self.pending_bits > 56 {
             self.flush_aligned();
         }
     }
 
     /// Aligns to a byte boundary once, then ANDs all complete bytes in `pending` directly
-    /// into `sel_bytes`.
-    #[inline]
+    /// into `sel_bytes`, using a 64-bit word AND when a full 8-byte word is ready.
+    #[inline(never)]
     fn flush_aligned(&mut self) {
         if self.pending_bits == 0 {
             return;
@@ -986,11 +987,24 @@ impl<'a, V: DeltaEvalInt> EvalSink<'a, V> {
             self.flushed += align;
         }
         let full_bytes = (self.pending_bits >> 3) as usize;
-        if full_bytes > 0 {
+        if full_bytes == 8 {
+            let byte_pos = (self.sel_bit_offset + self.flushed as usize) >> 3;
+            let dst = &mut self.sel_bytes[byte_pos..byte_pos + 8];
+            let word = u64::from_le_bytes([
+                dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7],
+            ]);
+            dst.copy_from_slice(&(word & self.pending).to_le_bytes());
+            self.pending = 0;
+            self.pending_bits = 0;
+            self.flushed += 64;
+        } else if full_bytes > 0 {
             let byte_pos = (self.sel_bit_offset + self.flushed as usize) >> 3;
             let mask_bytes = self.pending.to_le_bytes();
-            for i in 0..full_bytes {
-                self.sel_bytes[byte_pos + i] &= mask_bytes[i];
+            for (dst, &mask) in self.sel_bytes[byte_pos..byte_pos + full_bytes]
+                .iter_mut()
+                .zip(&mask_bytes[..full_bytes])
+            {
+                *dst &= mask;
             }
             let bits_flushed = (full_bytes * 8) as u32;
             debug_assert!(bits_flushed < 64);
@@ -1044,39 +1058,41 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
         self.push_bits(u8::from(self.op.eval(V::from_wire(value))), 1);
     }
 
-    #[inline]
+    #[inline(never)]
     fn deltas(&mut self, deltas: &[V::Wire], min_delta: V::Wire, last: V::Wire) -> V::Wire {
         let count_u32 = u32::try_from(deltas.len()).unwrap_or(u32::MAX);
         if !self.any_selected(count_u32) {
             self.skip_selection(count_u32);
             return SumValues.deltas(deltas, min_delta, last);
         }
+        let op = self.op;
         let (groups, rest) = deltas.as_chunks::<GROUP_VALUE_COUNT>();
         let mut last = last;
         for &group in groups {
             let partials = delta_group_partials(group, min_delta);
             let vals = partials.map(|p| V::from_wire(last.wrapping_add(p)));
-            self.push_bits(eval_ord_octet(vals, self.op), 8);
+            self.push_bits(eval_ord_octet(vals, op), 8);
             last = last.wrapping_add(partials[7]);
         }
         if !rest.is_empty() {
             let mut tail_byte = 0_u8;
             for (bit, &delta) in rest.iter().enumerate() {
                 last = last.wrapping_add(min_delta.wrapping_add(delta));
-                tail_byte |= u8::from(self.op.eval(V::from_wire(last))) << bit;
+                tail_byte |= u8::from(op.eval(V::from_wire(last))) << bit;
             }
             self.push_bits(tail_byte, rest.len() as u32);
         }
         last
     }
 
-    #[inline]
+    #[inline(never)]
     fn full_width_groups(
         &mut self,
         groups: &[[<V::Wire as DeltaInt>::Bytes; GROUP_VALUE_COUNT]],
         min_delta: V::Wire,
         last: V::Wire,
     ) -> V::Wire {
+        let op = self.op;
         let mut last = last;
         for chunk in groups.chunks(UNPACK_VALUE_COUNT / GROUP_VALUE_COUNT) {
             let chunk_vals = u32::try_from(chunk.len() * GROUP_VALUE_COUNT).unwrap_or(u32::MAX);
@@ -1089,14 +1105,14 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
                 let group = raw_group.map(V::Wire::from_le);
                 let partials = delta_group_partials(group, min_delta);
                 let vals = partials.map(|p| V::from_wire(last.wrapping_add(p)));
-                self.push_bits(eval_ord_octet(vals, self.op), 8);
+                self.push_bits(eval_ord_octet(vals, op), 8);
                 last = last.wrapping_add(partials[7]);
             }
         }
         last
     }
 
-    #[inline]
+    #[inline(never)]
     fn constant(&mut self, count: usize, min_delta: V::Wire, last: V::Wire) -> V::Wire {
         let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
         let end_last = last.wrapping_add(min_delta.wrapping_mul_count(count));
@@ -1104,9 +1120,10 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
             self.skip_selection(count_u32);
             return end_last;
         }
+        let op = self.op;
         // O(1) constant run or monotonic arithmetic-progression miniblock pruning.
         if let Some((lo, hi)) = V::progression_bounds(last, min_delta, count) {
-            match eval_closed_range(lo, hi, self.op) {
+            match eval_closed_range(lo, hi, op) {
                 Some(true) => {
                     self.skip_selection(count_u32);
                     return end_last;
@@ -1135,7 +1152,7 @@ impl<V: DeltaEvalInt> DeltaSink<V::Wire> for EvalSink<'_, V> {
                 let mut byte = 0_u8;
                 for bit in 0..octet {
                     cur = cur.wrapping_add(min_delta);
-                    byte |= u8::from(self.op.eval(V::from_wire(cur))) << bit;
+                    byte |= u8::from(op.eval(V::from_wire(cur))) << bit;
                 }
                 self.push_bits(byte, octet as u32);
                 idx += octet;
@@ -1232,6 +1249,7 @@ fn check_bit_width<T: DeltaInt>(bit_width: u8) -> Result<(), DeltaError> {
 /// Unpacks the group at `position` of `input`, of which the first `value_count` (`1..=8`)
 /// values are needed, padding it with zeros when `input` ends inside it after those
 /// values' bits.
+#[inline(never)]
 fn unpack_group<T: DeltaInt>(
     input: &[u8],
     position: usize,
