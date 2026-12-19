@@ -7,7 +7,7 @@ use super::core::{RunHeader, RunKind, advance_pos, checked_span, next_non_empty_
 use crate::errors::RleError;
 use crate::primitives::{
     BitsMut, and_bits_word, any_bit_set, fill_bits_preserving, unpack_group_padded,
-    unpack_groups_u32,
+    unpack_groups_checked_u32, unpack_groups_u32,
 };
 
 /// One decoded chunk yielded by [`IntRleDecoder::decode_next_run`].
@@ -198,13 +198,15 @@ impl IntRleDecoder {
     }
 
     /// Advances the current bit-packed run by `take` values (`<= run_remaining`),
-    /// unpacking into `dst` when `Some` and buffering any unread tail values of the final
+    /// unpacking into `dst` when `Some` (fusing `< max_exclusive` bounds validation when
+    /// `max_exclusive` is `Some`) and buffering any unread tail values of the final
     /// partial 8-value group in `group_buf`.
     fn step_bit_packed(
         &mut self,
         input: &[u8],
         take: u32,
         dst: Option<&mut [u32]>,
+        max_exclusive: Option<u32>,
     ) -> Result<(), RleError> {
         let full_groups = take / 8;
         let tail = (take % 8) as u8;
@@ -214,15 +216,32 @@ impl IntRleDecoder {
         let full_bytes = full_groups as usize * usize::from(self.bit_width);
         if let Some(buf) = dst {
             if full_groups > 0 {
-                unpack_groups_u32(
-                    &packed[..full_bytes],
-                    &mut buf[..full_values],
-                    self.bit_width,
-                );
+                if let Some(limit) = max_exclusive {
+                    unpack_groups_checked_u32(
+                        &packed[..full_bytes],
+                        &mut buf[..full_values],
+                        self.bit_width,
+                        limit,
+                    )
+                    .map_err(|value| RleError::ValueOutOfRange {
+                        value,
+                        max: limit.saturating_sub(1),
+                    })?;
+                } else {
+                    unpack_groups_u32(
+                        &packed[..full_bytes],
+                        &mut buf[..full_values],
+                        self.bit_width,
+                    );
+                }
             }
             if tail > 0 {
                 let consumed = self.unpack_tail_group(&packed[full_bytes..], tail);
-                buf[full_values..full_values + usize::from(tail)].copy_from_slice(consumed);
+                let tail_dst = &mut buf[full_values..full_values + usize::from(tail)];
+                tail_dst.copy_from_slice(consumed);
+                if let Some(limit) = max_exclusive {
+                    validate_indices(tail_dst, limit)?;
+                }
             }
         } else if tail > 0 {
             self.unpack_tail_group(&packed[full_bytes..], tail);
@@ -308,10 +327,9 @@ impl IntRleDecoder {
             RunKind::BitPacked => {
                 let take = unpack_count_max.min(self.run_remaining);
                 let take_index = take as usize;
-                self.step_bit_packed(input, take, Some(&mut buf[..take_index]))?;
-                if !self.values_bounded_by_bit_width(max_exclusive) {
-                    validate_indices(&buf[..take_index], max_exclusive)?;
-                }
+                let limit =
+                    (!self.values_bounded_by_bit_width(max_exclusive)).then_some(max_exclusive);
+                self.step_bit_packed(input, take, Some(&mut buf[..take_index]), limit)?;
                 Ok(RleChunk::Values { count: take })
             }
         }
@@ -482,7 +500,7 @@ impl IntRleDecoder {
                     self.run_remaining -= take;
                 }
                 RunKind::BitPacked => {
-                    self.step_bit_packed(input, take, None)?;
+                    self.step_bit_packed(input, take, None, None)?;
                 }
             }
             remaining -= take;

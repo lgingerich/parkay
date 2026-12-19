@@ -21,8 +21,15 @@ pub(crate) use bitmap::{
 #[cfg(test)]
 pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};
 pub(crate) use bitpack::{
-    unpack_group_padded, unpack_groups_u8, unpack_groups_u32, unpack_groups_u64,
+    unpack_group_padded, unpack_groups_checked_le_bytes_u16, unpack_groups_checked_le_bytes_u32,
+    unpack_groups_checked_u8, unpack_groups_checked_u32, unpack_groups_le_bytes_u16,
+    unpack_groups_le_bytes_u32, unpack_groups_u8, unpack_groups_u32, unpack_groups_u64,
 };
+#[expect(
+    unused_imports,
+    reason = "Phase 1 u16 lane API re-exported for upcoming phases"
+)]
+pub(crate) use bitpack::{unpack_groups_checked_u16, unpack_groups_u16};
 pub(crate) use bytes::{FIXED_COPY_LEN, copy_bytes_slack, copy_prefix_within};
 pub(crate) use spread::{
     SPREAD_PACKED, for_each_set_run, spread_bits, spread_mapped, spread_values,

@@ -7,6 +7,8 @@ use crate::column::layout::byte_array::{ByteArrayOutput, byte_array_output_value
 use crate::errors::RleError;
 use crate::primitives::{
     BitMaskSlice, copy_bytes_slack, for_each_set_run, spread_mapped, spread_values,
+    unpack_groups_checked_le_bytes_u16, unpack_groups_checked_le_bytes_u32,
+    unpack_groups_checked_u8, unpack_groups_le_bytes_u16, unpack_groups_le_bytes_u32,
     unpack_groups_u8,
 };
 
@@ -180,65 +182,36 @@ impl<const W: usize> DenseEmit for Codes<W> {
         dict_len: u32,
         dst: &mut [u8],
     ) -> Result<bool, RleError> {
-        match (W, bit_width) {
-            (1, 8) => {
-                if !bounded {
-                    validate_packed_u8(packed, dict_len)?;
-                }
-                dst.copy_from_slice(packed);
-                Ok(true)
-            }
-            (1, 1..=7) => {
-                unpack_groups_u8(packed, dst, bit_width);
-                if !bounded {
-                    validate_packed_u8(dst, dict_len)?;
-                }
-                Ok(true)
-            }
-            (2 | 4, 8) => {
-                if !bounded {
-                    validate_packed_u8(packed, dict_len)?;
-                }
-                widen_packed_u8::<W>(packed, dst);
-                Ok(true)
-            }
-            (2 | 4, 1..=7 | 9..=15) => {
-                unpack_codes_le::<W>(packed, dst, bit_width);
-                if !bounded {
-                    if W == 2 {
-                        validate_packed_u16(dst, dict_len)?;
-                    } else {
-                        validate_packed_u32_le(dst, dict_len)?;
-                    }
+        let out_of_range = |value| RleError::ValueOutOfRange {
+            value,
+            max: dict_len.saturating_sub(1),
+        };
+        match W {
+            1 if bit_width <= 8 => {
+                if bounded {
+                    unpack_groups_u8(packed, dst, bit_width);
+                } else {
+                    unpack_groups_checked_u8(packed, dst, bit_width, dict_len)
+                        .map_err(out_of_range)?;
                 }
                 Ok(true)
             }
-            (2, 16) => {
-                if !bounded {
-                    validate_packed_u16(packed, dict_len)?;
-                }
-                dst.copy_from_slice(packed);
-                Ok(true)
-            }
-            (4, 16) => {
-                if !bounded {
-                    validate_packed_u16(packed, dict_len)?;
-                }
-                let (src_pairs, src_rem) = packed.as_chunks::<2>();
-                let (dst_quads, dst_rem) = dst.as_chunks_mut::<4>();
-                assert_eq!(src_rem.len(), 0);
-                assert_eq!(dst_rem.len(), 0);
-                assert_eq!(src_pairs.len(), dst_quads.len());
-                for (&pair, out) in src_pairs.iter().zip(dst_quads.iter_mut()) {
-                    *out = [pair[0], pair[1], 0, 0];
+            2 if bit_width <= 16 => {
+                if bounded {
+                    unpack_groups_le_bytes_u16(packed, dst, bit_width);
+                } else {
+                    unpack_groups_checked_le_bytes_u16(packed, dst, bit_width, dict_len)
+                        .map_err(out_of_range)?;
                 }
                 Ok(true)
             }
-            (4, 32) => {
-                if !bounded {
-                    validate_packed_u32_le(packed, dict_len)?;
+            4 if bit_width <= 32 => {
+                if bounded {
+                    unpack_groups_le_bytes_u32(packed, dst, bit_width);
+                } else {
+                    unpack_groups_checked_le_bytes_u32(packed, dst, bit_width, dict_len)
+                        .map_err(out_of_range)?;
                 }
-                dst.copy_from_slice(packed);
                 Ok(true)
             }
             _ => Ok(false),
@@ -324,31 +297,6 @@ fn validate_packed_u16(values: &[u8], max_exclusive: u32) -> Result<(), RleError
             .map(|&b| u16::from_le_bytes(b))
             .fold(0_u16, u16::max),
     );
-    if max_val >= max_exclusive {
-        return Err(RleError::ValueOutOfRange {
-            value: max_val,
-            max: max_exclusive - 1,
-        });
-    }
-    Ok(())
-}
-
-/// Validates that every little-endian `u32` index in `values` is `< max_exclusive`.
-fn validate_packed_u32_le(values: &[u8], max_exclusive: u32) -> Result<(), RleError> {
-    let (quads, _) = values.as_chunks::<4>();
-    if max_exclusive == 0 {
-        if let Some(&first) = quads.first() {
-            return Err(RleError::ValueOutOfRange {
-                value: u32::from_le_bytes(first),
-                max: 0,
-            });
-        }
-        return Ok(());
-    }
-    let max_val = quads
-        .iter()
-        .map(|&b| u32::from_le_bytes(b))
-        .fold(0_u32, u32::max);
     if max_val >= max_exclusive {
         return Err(RleError::ValueOutOfRange {
             value: max_val,
@@ -572,73 +520,6 @@ fn code_bytes<const W: usize>(index: u32) -> [u8; W] {
     let mut out = [0_u8; W];
     out.copy_from_slice(&bytes[..W]);
     out
-}
-
-/// Widens byte-packed `u8` codes directly into `OUT_W`-byte little-endian codes in `dst`.
-fn widen_packed_u8<const OUT_W: usize>(packed: &[u8], dst: &mut [u8]) {
-    let (dst_lanes, rem) = dst.as_chunks_mut::<OUT_W>();
-    assert_eq!(rem.len(), 0);
-    assert_eq!(packed.len(), dst_lanes.len());
-    for (&byte, out) in packed.iter().zip(dst_lanes.iter_mut()) {
-        *out = code_bytes::<OUT_W>(u32::from(byte));
-    }
-}
-
-/// Unpacks 8-value bit-packed groups of `BW` bits (`1..=7` or `9..=15`) directly into
-/// `OUT_W`-byte little-endian codes in `dst`, bypassing `[u32; 512]` staging.
-fn unpack_codes_bw<const BW: usize, const OUT_W: usize>(src: &[u8], dst: &mut [u8]) {
-    const { assert!(BW >= 1 && BW <= 15 && BW != 8) };
-    const { assert!(OUT_W <= 4) };
-    let (src_chunks, src_rem) = src.as_chunks::<BW>();
-    let (dst_lanes, dst_rem) = dst.as_chunks_mut::<OUT_W>();
-    let (dst_groups, group_rem) = dst_lanes.as_chunks_mut::<8>();
-    assert_eq!(src_rem.len(), 0);
-    assert_eq!(dst_rem.len(), 0);
-    assert_eq!(group_rem.len(), 0);
-    assert_eq!(src_chunks.len(), dst_groups.len());
-    if BW <= 7 {
-        let mask = (1_u64 << BW) - 1;
-        for (in_group, out_group) in src_chunks.iter().zip(dst_groups.iter_mut()) {
-            let mut bytes = [0_u8; 8];
-            bytes[..BW].copy_from_slice(in_group);
-            let word = u64::from_le_bytes(bytes);
-            for (i, slot) in out_group.iter_mut().enumerate() {
-                *slot = code_bytes::<OUT_W>(((word >> (i * BW)) & mask) as u32);
-            }
-        }
-    } else {
-        let mask = (1_u128 << BW) - 1;
-        for (in_group, out_group) in src_chunks.iter().zip(dst_groups.iter_mut()) {
-            let mut bytes = [0_u8; 16];
-            bytes[..BW].copy_from_slice(in_group);
-            let word = u128::from_le_bytes(bytes);
-            for (i, slot) in out_group.iter_mut().enumerate() {
-                *slot = code_bytes::<OUT_W>(((word >> (i * BW)) & mask) as u32);
-            }
-        }
-    }
-}
-
-/// Dispatches non-byte-aligned packed bit widths (`1..=7` and `9..=15`) directly into
-/// `OUT_W`-byte little-endian codes in `dst`.
-fn unpack_codes_le<const OUT_W: usize>(src: &[u8], dst: &mut [u8], bit_width: u8) {
-    match bit_width {
-        1 => unpack_codes_bw::<1, OUT_W>(src, dst),
-        2 => unpack_codes_bw::<2, OUT_W>(src, dst),
-        3 => unpack_codes_bw::<3, OUT_W>(src, dst),
-        4 => unpack_codes_bw::<4, OUT_W>(src, dst),
-        5 => unpack_codes_bw::<5, OUT_W>(src, dst),
-        6 => unpack_codes_bw::<6, OUT_W>(src, dst),
-        7 => unpack_codes_bw::<7, OUT_W>(src, dst),
-        9 => unpack_codes_bw::<9, OUT_W>(src, dst),
-        10 => unpack_codes_bw::<10, OUT_W>(src, dst),
-        11 => unpack_codes_bw::<11, OUT_W>(src, dst),
-        12 => unpack_codes_bw::<12, OUT_W>(src, dst),
-        13 => unpack_codes_bw::<13, OUT_W>(src, dst),
-        14 => unpack_codes_bw::<14, OUT_W>(src, dst),
-        15 => unpack_codes_bw::<15, OUT_W>(src, dst),
-        other => panic!("unexpected bit_width {other} for unpack_codes_le"),
-    }
 }
 
 /// Writes validated `indices` (`< 256^W`) as `W`-byte little-endian unsigned codes into
