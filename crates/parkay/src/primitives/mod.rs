@@ -18,14 +18,15 @@ pub(crate) use bitmap::{
     keep_first_n_ones, next_bit_run, not_bits_in_place, or_bits_in_place, select_bit,
     select_nth_one, selection_stats, write_word_bits,
 };
-#[cfg(test)]
-pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};
 pub(crate) use bitpack::{
+    eval_packed_bitset128_u32, eval_packed_eq_u32, unpack_alp_f32, unpack_alp_f64,
     unpack_delta_prefix_sum_u32, unpack_delta_prefix_sum_u64, unpack_group_padded,
     unpack_groups_checked_le_bytes_u16, unpack_groups_checked_le_bytes_u32,
     unpack_groups_checked_u8, unpack_groups_checked_u32, unpack_groups_le_bytes_u16,
     unpack_groups_le_bytes_u32, unpack_groups_u8, unpack_groups_u32, unpack_groups_u64,
 };
+#[cfg(test)]
+pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};
 #[expect(
     unused_imports,
     reason = "Phase 1 u16 lane API re-exported for upcoming phases"

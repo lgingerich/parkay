@@ -76,7 +76,7 @@ impl U32GroupSink for [u8; 32] {
 
 /// Decodes 8 `u32` lanes from one or two 16-byte loads via [`UnpackPlanU32`].
 #[inline(always)]
-fn decode_u32_lanes<S: Simd>(
+pub(super) fn decode_u32_lanes<S: Simd>(
     raw_lo: u8x16<S>,
     raw_hi: u8x16<S>,
     shuf_lo: u8x16<S>,
@@ -95,17 +95,17 @@ fn decode_u32_lanes<S: Simd>(
 
 /// Live NEON/AVX2 register set for [`UnpackPlanU32`] (`1..=25` bits).
 #[derive(Clone, Copy)]
-struct PlanU32Regs<S: Simd> {
-    shuf_lo: u8x16<S>,
-    shift_lo: u32x4<S>,
-    shuf_hi: u8x16<S>,
-    shift_hi: u32x4<S>,
-    mask: u32x4<S>,
+pub(super) struct PlanU32Regs<S: Simd> {
+    pub(super) shuf_lo: u8x16<S>,
+    pub(super) shift_lo: u32x4<S>,
+    pub(super) shuf_hi: u8x16<S>,
+    pub(super) shift_hi: u32x4<S>,
+    pub(super) mask: u32x4<S>,
 }
 
 impl<S: Simd> PlanU32Regs<S> {
     #[inline(always)]
-    fn load(simd: S, plan: &UnpackPlanU32) -> Self {
+    pub(super) fn load(simd: S, plan: &UnpackPlanU32) -> Self {
         Self {
             shuf_lo: u8x16::load_array_ref(simd, &plan.shuf_lo),
             shift_lo: u32x4::load_array_ref(simd, &plan.shift_lo),
@@ -116,7 +116,7 @@ impl<S: Simd> PlanU32Regs<S> {
     }
 
     #[inline(always)]
-    fn decode(self, raw_lo: u8x16<S>, raw_hi: u8x16<S>) -> (u32x4<S>, u32x4<S>) {
+    pub(super) fn decode(self, raw_lo: u8x16<S>, raw_hi: u8x16<S>) -> (u32x4<S>, u32x4<S>) {
         decode_u32_lanes(
             raw_lo,
             raw_hi,
@@ -351,7 +351,7 @@ fn unpack_table_checked_le_bytes_u32(
     clippy::too_many_arguments,
     reason = "keeps all 4 pair shuffle/shift constants live in SIMD registers across the hot loop"
 )]
-fn decode_u64_pairs<S: Simd>(
+pub(super) fn decode_u64_pairs<S: Simd>(
     simd: S,
     win: &[u8],
     b0: usize,

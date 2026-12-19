@@ -560,6 +560,249 @@ proptest! {
         prop_assert_eq!(got, expected_bytes);
         prop_assert_eq!(got_last, expected_last);
     }
+
+    #[test]
+    fn proptest_unpack_alp_f32(
+        bit_width in 0_u8..=32,
+        groups in 0_usize..=20,
+        base in any::<i32>(),
+        exp_idx in 0_usize..=10,
+        fac_offset in 0_usize..=10,
+        slack in 0_usize..=32,
+        seed in any::<u64>(),
+    ) {
+        let fac_idx = fac_offset % (exp_idx + 1);
+        let scale0 = POW10_F32_TEST[fac_idx];
+        let scale1 = NEG_POW10_F32_TEST[exp_idx];
+        let mask = max_value_for_width(bit_width) as u32;
+        let count = groups * 8;
+        let mut state = seed;
+        let deltas: Vec<u32> = (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                ((state >> 32) as u32) & mask
+            })
+            .collect();
+        let mut packed = pack_lsb_u32(&deltas, bit_width);
+        packed.resize(packed.len() + slack, 0xFF);
+
+        let expected = scalar_alp_f32(&deltas, base, scale0, scale1);
+        let mut got = vec![0xA5_u8; count * 4];
+        unpack_alp_f32(&packed, &mut got, bit_width, base, scale0, scale1);
+        prop_assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn proptest_unpack_alp_f64(
+        bit_width in 0_u8..=64,
+        groups in 0_usize..=20,
+        base in any::<i64>(),
+        exp_idx in 0_usize..=18,
+        fac_offset in 0_usize..=18,
+        slack in 0_usize..=32,
+        seed in any::<u64>(),
+    ) {
+        let fac_idx = fac_offset % (exp_idx + 1);
+        let scale0 = POW10_F64_TEST[fac_idx];
+        let scale1 = NEG_POW10_F64_TEST[exp_idx];
+        let mask = max_value_for_width(bit_width);
+        let count = groups * 8;
+        let mut state = seed;
+        let deltas: Vec<u64> = (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                state & mask
+            })
+            .collect();
+        let mut packed = pack_lsb_u64(&deltas, bit_width);
+        packed.resize(packed.len() + slack, 0xFF);
+
+        let expected = scalar_alp_f64(&deltas, base, scale0, scale1);
+        let mut got = vec![0xA5_u8; count * 8];
+        unpack_alp_f64(&packed, &mut got, bit_width, base, scale0, scale1);
+        prop_assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn proptest_eval_packed_eq_u32(
+        bit_width in 0_u8..=32,
+        groups in 0_usize..=24,
+        bit_offset in 0_usize..=15,
+        slack in 0_usize..=24,
+        seed in any::<u64>(),
+    ) {
+        let mask = max_value_for_width(bit_width) as u32;
+        let count = groups * 8;
+        let mut state = seed;
+        let values: Vec<u32> = (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                ((state >> 32) as u32) & mask
+            })
+            .collect();
+        let target = if count > 0 && (state & 1) == 0 {
+            values[(state as usize >> 8) % count]
+        } else {
+            (state >> 32) as u32
+        };
+        let mut packed = pack_lsb_u32(&values, bit_width);
+        packed.resize(packed.len() + slack, 0xFF);
+
+        let total_bits = bit_offset + count + 13;
+        let initial: Vec<u8> = (0..total_bits.div_ceil(8))
+            .map(|i| ((seed.wrapping_add(i as u64 * 0x51)) & 0xFF) as u8)
+            .collect();
+        let limit = if (state & 2) == 0 {
+            values.iter().copied().max().unwrap_or(0).saturating_add(1)
+        } else {
+            ((state >> 16) as u32) & mask
+        };
+        let bounded = bit_width < 32 && (1_u64 << bit_width) <= u64::from(limit);
+
+        let expected_err = if bounded {
+            None
+        } else {
+            values.iter().copied().find(|&v| v >= limit)
+        };
+        let mut sel = initial.clone();
+        let res = eval_packed_eq_u32(
+            &packed,
+            bit_width,
+            groups,
+            target,
+            limit,
+            bounded,
+            &mut sel,
+            bit_offset,
+        );
+        if let Some(first) = expected_err {
+            prop_assert_eq!(res, Err(first));
+        } else {
+            prop_assert_eq!(res, Ok(()));
+            let expected_sel =
+                scalar_apply_mask(&initial, bit_offset, &values, |v| v == target);
+            prop_assert_eq!(sel, expected_sel);
+        }
+    }
+
+    #[test]
+    fn proptest_eval_packed_bitset128_u32(
+        bit_width in 0_u8..=32,
+        groups in 0_usize..=24,
+        bit_offset in 0_usize..=15,
+        words in any::<[u64; 2]>(),
+        max_exclusive in 0_u32..=128,
+        in_range in any::<bool>(),
+        slack in 0_usize..=24,
+        seed in any::<u64>(),
+    ) {
+        let mask = max_value_for_width(bit_width) as u32;
+        let count = groups * 8;
+        let mut state = seed;
+        let values: Vec<u32> = (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let raw = ((state >> 32) as u32) & mask;
+                if in_range && max_exclusive > 0 {
+                    raw % max_exclusive
+                } else {
+                    raw
+                }
+            })
+            .collect();
+        let mut packed = pack_lsb_u32(&values, bit_width);
+        packed.resize(packed.len() + slack, 0xFF);
+
+        let total_bits = bit_offset + count + 13;
+        let initial: Vec<u8> = (0..total_bits.div_ceil(8))
+            .map(|i| ((seed.wrapping_add(i as u64 * 0x73)) & 0xFF) as u8)
+            .collect();
+        let bounded = bit_width < 32 && (1_u64 << bit_width) <= u64::from(max_exclusive);
+        let expected_err = if bounded {
+            None
+        } else {
+            values.iter().copied().find(|&v| v >= max_exclusive)
+        };
+        let mut sel = initial.clone();
+        let res = eval_packed_bitset128_u32(
+            &packed,
+            bit_width,
+            groups,
+            words,
+            max_exclusive,
+            bounded,
+            &mut sel,
+            bit_offset,
+        );
+        if let Some(first) = expected_err {
+            prop_assert_eq!(res, Err(first));
+        } else {
+            prop_assert_eq!(res, Ok(()));
+            let expected_sel = scalar_apply_mask(&initial, bit_offset, &values, |v| {
+                v < 128 && ((words[(v as usize) >> 6] >> (v & 63)) & 1) != 0
+            });
+            prop_assert_eq!(sel, expected_sel);
+        }
+    }
+}
+
+const POW10_F32_TEST: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+const NEG_POW10_F32_TEST: [f32; 11] = [
+    1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10,
+];
+const POW10_F64_TEST: [f64; 19] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18,
+];
+const NEG_POW10_F64_TEST: [f64; 19] = [
+    1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14,
+    1e-15, 1e-16, 1e-17, 1e-18,
+];
+
+fn scalar_alp_f32(deltas: &[u32], base: i32, scale0: f32, scale1: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(deltas.len() * 4);
+    let base_u32 = base.cast_unsigned();
+    for &d in deltas {
+        let encoded = d.wrapping_add(base_u32).cast_signed();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "ALP normative decode converts signed integer to IEEE-754 float"
+        )]
+        let value = ((encoded as f32) * scale0) * scale1;
+        out.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    out
+}
+
+fn scalar_alp_f64(deltas: &[u64], base: i64, scale0: f64, scale1: f64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(deltas.len() * 8);
+    let base_u64 = base.cast_unsigned();
+    for &d in deltas {
+        let encoded = d.wrapping_add(base_u64).cast_signed();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "ALP normative decode converts signed integer to IEEE-754 float"
+        )]
+        let value = ((encoded as f64) * scale0) * scale1;
+        out.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    out
+}
+
+fn scalar_apply_mask(
+    initial: &[u8],
+    bit_offset: usize,
+    values: &[u32],
+    matches: impl Fn(u32) -> bool,
+) -> Vec<u8> {
+    let mut out = initial.to_vec();
+    for (row, &v) in values.iter().enumerate() {
+        if !matches(v) {
+            let pos = bit_offset + row;
+            out[pos >> 3] &= !(1_u8 << (pos & 7));
+        }
+    }
+    out
 }
 
 fn scalar_delta_prefix_sum_u32(deltas: &[u32], min_delta: u32, prev: u32) -> (Vec<u8>, u32) {
@@ -691,6 +934,351 @@ fn unpack_delta_prefix_sum_u64_all_widths_groups_and_wraps() {
                 assert_eq!(
                     got_slack_last, expected_last,
                     "u64 delta slack last bw={bit_width} groups={groups}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unpack_alp_f32_all_widths_groups_bases_and_scales() {
+    let bases: &[i32] = &[0, -1000, 1_000_000, i32::MIN, i32::MAX - 5];
+    let scales: &[(f32, f32)] = &[
+        (1e0, 1e0),
+        (1e0, 1e-2),
+        (1e0, 1e-10),
+        (1e1, 1e-3),
+        (1e4, 1e-10),
+        (1e10, 1e-10),
+    ];
+
+    for bit_width in 0_u8..=32 {
+        for &groups in GROUP_COUNTS {
+            let count = groups * 8;
+            let deltas: Vec<u32> = pattern_values(count, bit_width)
+                .into_iter()
+                .map(|v| v as u32)
+                .collect();
+            let packed = pack_lsb_u32(&deltas, bit_width);
+            let mut packed_slack = packed.clone();
+            packed_slack.extend_from_slice(&[0xFF; 19]);
+
+            for &base in bases {
+                for &(scale0, scale1) in scales {
+                    let expected = scalar_alp_f32(&deltas, base, scale0, scale1);
+
+                    let mut got = vec![0x5A_u8; count * 4];
+                    unpack_alp_f32(&packed, &mut got, bit_width, base, scale0, scale1);
+                    assert_eq!(
+                        got, expected,
+                        "alp f32 exact bw={bit_width} groups={groups} base={base} s=({scale0},{scale1})"
+                    );
+
+                    let mut got_slack = vec![0x5A_u8; count * 4];
+                    unpack_alp_f32(
+                        &packed_slack,
+                        &mut got_slack,
+                        bit_width,
+                        base,
+                        scale0,
+                        scale1,
+                    );
+                    assert_eq!(
+                        got_slack, expected,
+                        "alp f32 slack bw={bit_width} groups={groups} base={base} s=({scale0},{scale1})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unpack_alp_f64_all_widths_groups_bases_and_scales() {
+    let bases: &[i64] = &[0, -1_000_000_000, 1_000_000_000_000, i64::MIN, i64::MAX - 5];
+    let scales: &[(f64, f64)] = &[
+        (1e0, 1e0),
+        (1e0, 1e-2),
+        (1e0, 1e-18),
+        (1e3, 1e-6),
+        (1e9, 1e-18),
+        (1e18, 1e-18),
+    ];
+
+    for bit_width in 0_u8..=64 {
+        for &groups in GROUP_COUNTS {
+            let count = groups * 8;
+            let deltas = pattern_values(count, bit_width);
+            let packed = pack_lsb_u64(&deltas, bit_width);
+            let mut packed_slack = packed.clone();
+            packed_slack.extend_from_slice(&[0xFF; 23]);
+
+            for &base in bases {
+                for &(scale0, scale1) in scales {
+                    let expected = scalar_alp_f64(&deltas, base, scale0, scale1);
+
+                    let mut got = vec![0x5A_u8; count * 8];
+                    unpack_alp_f64(&packed, &mut got, bit_width, base, scale0, scale1);
+                    assert_eq!(
+                        got, expected,
+                        "alp f64 exact bw={bit_width} groups={groups} base={base} s=({scale0},{scale1})"
+                    );
+
+                    let mut got_slack = vec![0x5A_u8; count * 8];
+                    unpack_alp_f64(
+                        &packed_slack,
+                        &mut got_slack,
+                        bit_width,
+                        base,
+                        scale0,
+                        scale1,
+                    );
+                    assert_eq!(
+                        got_slack, expected,
+                        "alp f64 slack bw={bit_width} groups={groups} base={base} s=({scale0},{scale1})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn eval_packed_eq_u32_all_widths_groups_offsets_and_errors() {
+    for bit_width in 0_u8..=32 {
+        assert_eq!(
+            eval_packed_eq_u32(&[], bit_width, 0, 0, 0, false, &mut [], 0),
+            Ok(())
+        );
+    }
+    let mut zero_sel = [0xFF_u8; 4];
+    assert_eq!(
+        eval_packed_eq_u32(&[], 0, 2, 0, 0, false, &mut zero_sel, 0),
+        Err(0)
+    );
+
+    for bit_width in 0_u8..=32 {
+        let max_val = max_value_for_width(bit_width) as u32;
+        for &groups in GROUP_COUNTS {
+            let count = groups * 8;
+            let values: Vec<u32> = pattern_values(count, bit_width)
+                .into_iter()
+                .map(|v| v as u32)
+                .collect();
+            let packed = pack_lsb_u32(&values, bit_width);
+            let mut packed_slack = packed.clone();
+            packed_slack.extend_from_slice(&[0xFF; 19]);
+
+            let targets: Vec<u32> = if count == 0 {
+                vec![0]
+            } else {
+                vec![0, values[count / 2], max_val, max_val.saturating_add(1)]
+            };
+            let max_present = values.iter().copied().max().unwrap_or(0);
+            let exact_limit = max_present.saturating_add(1);
+            let can_be_bounded = bit_width < 32 && (1_u64 << bit_width) <= u64::from(exact_limit);
+
+            for &bit_offset in &[0_usize, 3, 8] {
+                let total_bytes = (bit_offset + count + 11).div_ceil(8);
+                let mut initial = vec![0xFF_u8; total_bytes];
+                for row in (0..count).step_by(11) {
+                    let pos = bit_offset + row;
+                    initial[pos >> 3] &= !(1_u8 << (pos & 7));
+                }
+
+                for &target in &targets {
+                    let expected =
+                        scalar_apply_mask(&initial, bit_offset, &values, |v| v == target);
+                    for bounded in [false, true] {
+                        if bounded && !can_be_bounded {
+                            continue;
+                        }
+                        if !bounded && max_present == u32::MAX {
+                            continue;
+                        }
+                        for (label, src) in [("exact", &packed[..]), ("slack", &packed_slack[..])] {
+                            let mut sel = initial.clone();
+                            assert_eq!(
+                                eval_packed_eq_u32(
+                                    src,
+                                    bit_width,
+                                    groups,
+                                    target,
+                                    exact_limit,
+                                    bounded,
+                                    &mut sel,
+                                    bit_offset,
+                                ),
+                                Ok(()),
+                                "eq {label} bw={bit_width} groups={groups} off={bit_offset} target={target} bounded={bounded}"
+                            );
+                            assert_eq!(
+                                sel, expected,
+                                "eq mask {label} bw={bit_width} groups={groups} off={bit_offset} target={target} bounded={bounded}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn eval_packed_eq_u32_first_offender_all_widths() {
+    for bit_width in 1_u8..=32 {
+        let max_val = max_value_for_width(bit_width) as u32;
+        let groups = 29_usize;
+        let count = groups * 8;
+        let base: Vec<u32> = (0..count)
+            .map(|i| {
+                if max_val <= 1 {
+                    0
+                } else {
+                    (i as u32).wrapping_mul(0x9E37_79B9) % max_val
+                }
+            })
+            .collect();
+        for bad_pos in [0_usize, 67, 191, count - 1] {
+            let mut vals = base.clone();
+            let (expected_err, strict_limit) = if max_val > 2 && bad_pos + 2 < count {
+                vals[bad_pos] = max_val - 1;
+                vals[bad_pos + 2] = max_val;
+                (max_val - 1, max_val - 1)
+            } else {
+                vals[bad_pos] = max_val;
+                (max_val, max_val)
+            };
+            let packed_bad = pack_lsb_u32(&vals, bit_width);
+            for &bit_offset in &[0_usize, 3] {
+                let mut sel = vec![0xFF_u8; (bit_offset + count).div_ceil(8)];
+                assert_eq!(
+                    eval_packed_eq_u32(
+                        &packed_bad,
+                        bit_width,
+                        groups,
+                        0,
+                        strict_limit,
+                        false,
+                        &mut sel,
+                        bit_offset,
+                    ),
+                    Err(expected_err),
+                    "eq offender bw={bit_width} pos={bad_pos} off={bit_offset}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn eval_packed_bitset128_u32_all_widths_groups_offsets_and_errors() {
+    let bitsets: &[([u64; 2], u32)] = &[
+        ([0xA55A_0F0F_1234_5678, 0], 64),
+        ([0x0000_0000_0000_0001, 0x8000_0000_0000_0001], 128),
+        ([0xAAAA_5555_CCCC_3333, 0xF00F_5AA5_8765_4321], 100),
+    ];
+
+    for bit_width in 0_u8..=32 {
+        assert_eq!(
+            eval_packed_bitset128_u32(&[], bit_width, 0, [0, 0], 0, false, &mut [], 0),
+            Ok(())
+        );
+    }
+    let mut zero_sel = [0xFF_u8; 4];
+    assert_eq!(
+        eval_packed_bitset128_u32(&[], 0, 2, [1, 0], 0, false, &mut zero_sel, 0),
+        Err(0)
+    );
+
+    for bit_width in 0_u8..=32 {
+        for &(words, max_exclusive) in bitsets {
+            let can_be_bounded = bit_width < 32 && (1_u64 << bit_width) <= u64::from(max_exclusive);
+            for &groups in GROUP_COUNTS {
+                let count = groups * 8;
+                let values: Vec<u32> = pattern_values(count, bit_width)
+                    .into_iter()
+                    .map(|v| (v as u32) % max_exclusive)
+                    .collect();
+                let packed = pack_lsb_u32(&values, bit_width);
+                let mut packed_slack = packed.clone();
+                packed_slack.extend_from_slice(&[0xFF; 19]);
+
+                for &bit_offset in &[0_usize, 3, 8] {
+                    let total_bytes = (bit_offset + count + 11).div_ceil(8);
+                    let mut initial = vec![0xFF_u8; total_bytes];
+                    for row in (0..count).step_by(13) {
+                        let pos = bit_offset + row;
+                        initial[pos >> 3] &= !(1_u8 << (pos & 7));
+                    }
+                    let expected = scalar_apply_mask(&initial, bit_offset, &values, |v| {
+                        ((words[(v as usize) >> 6] >> (v & 63)) & 1) != 0
+                    });
+
+                    for bounded in [false, true] {
+                        if bounded && !can_be_bounded {
+                            continue;
+                        }
+                        for (label, src) in [("exact", &packed[..]), ("slack", &packed_slack[..])] {
+                            let mut sel = initial.clone();
+                            assert_eq!(
+                                eval_packed_bitset128_u32(
+                                    src,
+                                    bit_width,
+                                    groups,
+                                    words,
+                                    max_exclusive,
+                                    bounded,
+                                    &mut sel,
+                                    bit_offset,
+                                ),
+                                Ok(()),
+                                "bitset {label} bw={bit_width} groups={groups} off={bit_offset} limit={max_exclusive} bounded={bounded}"
+                            );
+                            assert_eq!(
+                                sel, expected,
+                                "bitset mask {label} bw={bit_width} groups={groups} off={bit_offset} limit={max_exclusive} bounded={bounded}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn eval_packed_bitset128_u32_first_offender_all_widths() {
+    for bit_width in 1_u8..=32 {
+        let max_val = max_value_for_width(bit_width) as u32;
+        let groups = 29_usize;
+        let count = groups * 8;
+        let limit = max_val.clamp(1, 100);
+        let base: Vec<u32> = (0..count).map(|i| (i as u32 * 17) % limit).collect();
+        let offender_lo = if bit_width >= 9 { 256 } else { limit };
+        let offender_hi = max_val.max(offender_lo);
+        for bad_pos in [0_usize, 67, 191, count - 1] {
+            let mut vals = base.clone();
+            vals[bad_pos] = offender_lo;
+            if bad_pos + 2 < count {
+                vals[bad_pos + 2] = offender_hi;
+            }
+            let packed_bad = pack_lsb_u32(&vals, bit_width);
+            for &bit_offset in &[0_usize, 3] {
+                let mut sel = vec![0xFF_u8; (bit_offset + count).div_ceil(8)];
+                assert_eq!(
+                    eval_packed_bitset128_u32(
+                        &packed_bad,
+                        bit_width,
+                        groups,
+                        [u64::MAX, u64::MAX],
+                        limit,
+                        false,
+                        &mut sel,
+                        bit_offset,
+                    ),
+                    Err(offender_lo),
+                    "bitset offender bw={bit_width} pos={bad_pos} off={bit_offset}"
                 );
             }
         }

@@ -21,8 +21,8 @@ use std::num::{NonZeroU8, NonZeroU16};
 use crate::encoding::ScalarCompareOp;
 use crate::errors::AlpError;
 use crate::primitives::{
-    Bits, BitsMut, and_bits_in_place, any_bit_set, fill_bits_preserving, unpack_group_padded,
-    unpack_groups_u32, unpack_groups_u64,
+    Bits, BitsMut, and_bits_in_place, any_bit_set, fill_bits_preserving, unpack_alp_f32,
+    unpack_alp_f64, unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
 };
 
 /// Byte length of the ALP page-level header.
@@ -850,8 +850,6 @@ impl AlpDecoder {
             }
         };
 
-        // Zeroed once per `decode` call rather than once per ALP vector.
-        let mut tile = [T::Int::default(); TILE_VALUE_COUNT];
         let mut written_values = 0_u32;
         // Bounded: every iteration decodes at least 1 value and advances `written_values`.
         while written_values < count {
@@ -870,7 +868,6 @@ impl AlpDecoder {
                 in_vector,
                 take,
                 out,
-                &mut tile,
                 unsorted_scratch,
             )?;
 
@@ -1059,7 +1056,6 @@ impl AlpDecoder {
         in_vector: u16,
         count: u16,
         dst: &mut [[u8; W]],
-        tile: &mut [T::Int; TILE_VALUE_COUNT],
         unsorted_scratch: &mut Vec<u32>,
     ) -> Result<(), AlpError> {
         let Some(active) = self.active.as_mut() else {
@@ -1079,7 +1075,7 @@ impl AlpDecoder {
         let exc_values = &stream[val_start..val_end];
 
         debug_assert_eq!(dst.len(), usize::from(count));
-        decode_range::<T, W>(packed, active, in_vector, dst, tile);
+        decode_range::<T, W>(packed, active, in_vector, dst);
         if active.num_exceptions > 0 {
             patch_exceptions::<W>(
                 exc_positions,
@@ -1231,7 +1227,14 @@ trait AlpFloat<const W: usize>: Copy + PartialOrd {
     fn approx_delta(target: Self, active: ActiveVector, max_delta: u64) -> Option<u64>;
     fn eval_delta_range(deltas: &[Self::Int], low: u64, high: u64, invert: bool, out: &mut [u8]);
     fn decode_scalar(delta: Self::Int, for_bits: Self::Int, scale0: Self, scale1: Self) -> [u8; W];
-    fn decode_scalar_no_factor(delta: Self::Int, for_bits: Self::Int, scale1: Self) -> [u8; W];
+    fn unpack_alp_groups(
+        src: &[u8],
+        dst: &mut [u8],
+        bit_width: u8,
+        for_bits: Self::Int,
+        scale0: Self,
+        scale1: Self,
+    );
     fn unpack_groups(src: &[u8], dst: &mut [Self::Int], bit_width: u8);
     fn unpack_group_padded(src: &[u8], bit_width: u8) -> [Self::Int; GROUP_VALUE_COUNT];
 }
@@ -1333,17 +1336,6 @@ macro_rules! impl_alp_float_scalar_methods {
         }
 
         #[inline]
-        fn decode_scalar_no_factor(delta: $int, for_bits: $int, scale1: Self) -> [u8; $width] {
-            let encoded = delta.wrapping_add(for_bits).cast_signed();
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "ALP normative decode converts signed integer to IEEE-754 float"
-            )]
-            let value = (encoded as Self) * scale1;
-            value.to_le_bytes()
-        }
-
-        #[inline]
         fn unpack_group_padded(src: &[u8], bit_width: u8) -> [$int; GROUP_VALUE_COUNT] {
             unpack_group_padded(src, bit_width)
         }
@@ -1399,6 +1391,18 @@ impl AlpFloat<4> for f32 {
             reason = "clamped into 0..=max_delta (<= u32::MAX)"
         )]
         Some(diff as u64)
+    }
+
+    #[inline]
+    fn unpack_alp_groups(
+        src: &[u8],
+        dst: &mut [u8],
+        bit_width: u8,
+        for_bits: u32,
+        scale0: Self,
+        scale1: Self,
+    ) {
+        unpack_alp_f32(src, dst, bit_width, for_bits.cast_signed(), scale0, scale1);
     }
 
     #[inline]
@@ -1461,6 +1465,18 @@ impl AlpFloat<8> for f64 {
         )]
         let diff = (approx.round() - (for_signed as Self)).clamp(0.0, max_delta as Self) as u64;
         Some(diff.min(max_delta))
+    }
+
+    #[inline]
+    fn unpack_alp_groups(
+        src: &[u8],
+        dst: &mut [u8],
+        bit_width: u8,
+        for_bits: u64,
+        scale0: Self,
+        scale1: Self,
+    ) {
+        unpack_alp_f64(src, dst, bit_width, for_bits.cast_signed(), scale0, scale1);
     }
 
     #[inline]
@@ -1843,30 +1859,6 @@ fn decode_partial_group<T: AlpFloat<W>, const W: usize>(
     }
 }
 
-/// Converts a tile of unpacked unsigned deltas into little-endian IEEE-754 float bytes.
-///
-/// Kept out of line as a pure leaf SIMD loop so `decode_typed` holds no vector scale
-/// registers live across `unpack_groups` calls.
-#[inline(never)]
-fn convert_deltas_tile<T: AlpFloat<W>, const W: usize>(
-    deltas: &[T::Int],
-    out_slice: &mut [[u8; W]],
-    for_bits: T::Int,
-    scale0: T,
-    scale1: T,
-    has_factor: bool,
-) {
-    if has_factor {
-        for (slot, &delta) in out_slice.iter_mut().zip(deltas.iter()) {
-            *slot = T::decode_scalar(delta, for_bits, scale0, scale1);
-        }
-    } else {
-        for (slot, &delta) in out_slice.iter_mut().zip(deltas.iter()) {
-            *slot = T::decode_scalar_no_factor(delta, for_bits, scale1);
-        }
-    }
-}
-
 /// Decodes `dst.len()` values of type `T` starting at vector-local index `in_vector` from
 /// `packed` into `dst`.
 fn decode_range<T: AlpFloat<W>, const W: usize>(
@@ -1874,7 +1866,6 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
     vector: &ActiveVector,
     in_vector: u16,
     dst: &mut [[u8; W]],
-    tile: &mut [T::Int; TILE_VALUE_COUNT],
 ) {
     let bit_width = vector.bit_width;
     let for_bits = T::for_bits_from_u64(vector.frame_of_reference);
@@ -1887,7 +1878,6 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
     }
 
     let bw = usize::from(bit_width);
-    let has_factor = vector.factor != 0;
     let mut idx = usize::from(in_vector);
     let mut written = 0_usize;
     let count = dst.len();
@@ -1910,25 +1900,19 @@ fn decode_range<T: AlpFloat<W>, const W: usize>(
         written += take;
     }
 
-    // Aligned full 8-value groups, unpacked in caller-owned L1-resident stack tiles.
+    // Aligned full 8-value groups: fused register-level unpack + FOR + int-to-float + scale.
     let full_count = (count - written) & !7;
     if full_count > 0 {
-        let mut done = 0_usize;
-        // Bounded: every iteration decodes at least 8 values.
-        while done < full_count {
-            let chunk_len = (full_count - done).min(TILE_VALUE_COUNT);
-            let byte_start = ((idx + done) / 8) * bw;
-            let byte_len = (chunk_len / 8) * bw;
-            let deltas = &mut tile[..chunk_len];
-            T::unpack_groups(
-                &packed[byte_start..byte_start + byte_len],
-                deltas,
-                bit_width,
-            );
-            let out_slice = &mut dst[written + done..written + done + chunk_len];
-            convert_deltas_tile::<T, W>(deltas, out_slice, for_bits, scale0, scale1, has_factor);
-            done += chunk_len;
-        }
+        let byte_start = (idx / 8) * bw;
+        let out_slice = &mut dst[written..written + full_count];
+        T::unpack_alp_groups(
+            &packed[byte_start..],
+            out_slice.as_flattened_mut(),
+            bit_width,
+            for_bits,
+            scale0,
+            scale1,
+        );
         idx += full_count;
         written += full_count;
     }

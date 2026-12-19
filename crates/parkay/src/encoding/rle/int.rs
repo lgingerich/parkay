@@ -1,13 +1,11 @@
 //! The general `0..=32`-bit front end: dictionary indices (`RLE_DICTIONARY` /
 //! `PLAIN_DICTIONARY`).
 
-use fearless_simd::{Level, dispatch, mask8x16, mask8x32, prelude::*, u8x16, u32x4, u32x8, u64x2};
-
 use super::core::{RunHeader, RunKind, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
 use crate::primitives::{
-    BitsMut, and_bits_word, any_bit_set, fill_bits_preserving, unpack_group_padded,
-    unpack_groups_checked_u32, unpack_groups_u32,
+    BitsMut, and_bits_word, any_bit_set, eval_packed_bitset128_u32, eval_packed_eq_u32,
+    fill_bits_preserving, unpack_group_padded, unpack_groups_checked_u32, unpack_groups_u32,
 };
 
 /// One decoded chunk yielded by [`IntRleDecoder::decode_next_run`].
@@ -531,20 +529,6 @@ fn validate_indices(values: &[u32], max_exclusive: u32) -> Result<(), RleError> 
     Ok(())
 }
 
-/// Returns `true` when `level` supports a hardware 16-byte shuffle (`vqtbl1q_u8` on NEON,
-/// `pshufb` on SSE4.2/AVX2/AVX-512, `i8x16.swizzle` on WASM SIMD128).
-#[inline]
-fn has_hardware_swizzle(level: Level) -> bool {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        !level.is_fallback() && level.as_sse2().is_none()
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        !level.is_fallback()
-    }
-}
-
 /// Applies a 64-lane match-word producer across every full 64-value chunk, combining
 /// directly into `u64` words with bitwise AND on the common byte-aligned path (zero
 /// per-chunk bounds checks) and falling back to [`and_bits_word`] for unaligned bit offsets.
@@ -579,122 +563,6 @@ fn apply_chunk_words(
     }
 }
 
-/// Compares 32 `u32` dictionary indices against `target` and narrows the match mask to
-/// `mask8x32` (native 256-bit `vpcmpeqd` on AVX2, 8 × `cmeq.4s` on NEON).
-#[inline(always)]
-fn eval_eq_32<S: Simd>(simd: S, lanes: &[u32; 32], target: u32x8<S>) -> mask8x32<S> {
-    let m0 = u32x8::from_slice(simd, &lanes[0..8]).simd_eq(target);
-    let m1 = u32x8::from_slice(simd, &lanes[8..16]).simd_eq(target);
-    let m2 = u32x8::from_slice(simd, &lanes[16..24]).simd_eq(target);
-    let m3 = u32x8::from_slice(simd, &lanes[24..32]).simd_eq(target);
-    m0.narrow(m1).narrow(m2.narrow(m3))
-}
-
-/// Compares 64 `u32` dictionary indices against `target`, packing all 64 match bits into
-/// one LSB-first `u64` via `mask8x64::to_bitmask` (`uzp1`/`uzp2`/`sri` on NEON, two
-/// `vpmovmskb` on AVX2).
-#[inline(always)]
-fn eval_eq_64<S: Simd>(simd: S, chunk: &[u32; 64], target: u32x8<S>) -> u64 {
-    let (halves, _) = chunk.as_chunks::<32>();
-    let lo = eval_eq_32(simd, &halves[0], target);
-    let hi = eval_eq_32(simd, &halves[1], target);
-    simd.combine_mask8x32(lo, hi).to_bitmask()
-}
-
-/// Out-of-line SIMD kernel evaluating `index == code` across full 64-value chunks.
-///
-/// Kept `#[inline(never)]` so the SIMD register set stays isolated from `eval_predicate`
-/// and avoids spilling vector registers across the outer RLE decode loop.
-#[inline(never)]
-fn eval_single_code_chunks(
-    level: Level,
-    chunks: &[[u32; 64]],
-    code: u32,
-    sel_bytes: &mut [u8],
-    bit_offset: usize,
-) {
-    #[inline(always)]
-    fn run<S: Simd>(
-        simd: S,
-        chunks: &[[u32; 64]],
-        code: u32,
-        sel_bytes: &mut [u8],
-        bit_offset: usize,
-    ) {
-        let target = u32x8::splat(simd, code);
-        apply_chunk_words(chunks, sel_bytes, bit_offset, |chunk| {
-            eval_eq_64(simd, chunk, target)
-        });
-    }
-
-    dispatch!(level, simd => run(simd, chunks, code, sel_bytes, bit_offset));
-}
-
-/// Evaluates membership of 16 validated dictionary indices (`< 128`) in a 128-bit bitset
-/// via two 16-byte hardware shuffles (`tbl` on NEON, `pshufb` on x86).
-#[inline(always)]
-fn eval_small_bitset_16<S: Simd>(
-    simd: S,
-    lanes: &[u32; 16],
-    byte_table: u8x16<S>,
-    bit_mask_table: u8x16<S>,
-    seven: u8x16<S>,
-    zero: u8x16<S>,
-) -> mask8x16<S> {
-    let v0 = u32x4::from_slice(simd, &lanes[0..4]);
-    let v1 = u32x4::from_slice(simd, &lanes[4..8]);
-    let v2 = u32x4::from_slice(simd, &lanes[8..12]);
-    let v3 = u32x4::from_slice(simd, &lanes[12..16]);
-    // Every decoded index is already validated `< max_exclusive <= 128`, so narrowing to
-    // `u8` is exact and `idx >> 3` stays in `0..16`.
-    let idx: u8x16<S> = v0.narrow(v1).narrow(v2.narrow(v3));
-    let byte_val = byte_table.swizzle_dyn(idx >> 3);
-    let bit_mask = bit_mask_table.swizzle_dyn(idx & seven);
-    (byte_val & bit_mask).simd_ne(zero)
-}
-
-/// Out-of-line SIMD kernel evaluating membership in a `<= 128`-bit dictionary bitset
-/// across full 64-value chunks.
-#[inline(never)]
-fn eval_small_bitset_chunks(
-    level: Level,
-    chunks: &[[u32; 64]],
-    words: [u64; 2],
-    sel_bytes: &mut [u8],
-    bit_offset: usize,
-) {
-    #[inline(always)]
-    fn run<S: Simd>(
-        simd: S,
-        chunks: &[[u32; 64]],
-        words: [u64; 2],
-        sel_bytes: &mut [u8],
-        bit_offset: usize,
-    ) {
-        let words_le = [words[0].to_le(), words[1].to_le()];
-        let byte_table: u8x16<S> = u64x2::from_slice(simd, &words_le).bitcast();
-        let bit_mask_table =
-            u8x16::from_slice(simd, &[1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let seven = u8x16::splat(simd, 7);
-        let zero = u8x16::splat(simd, 0);
-        apply_chunk_words(chunks, sel_bytes, bit_offset, |chunk| {
-            let (groups, _) = chunk.as_chunks::<16>();
-            let g0 =
-                eval_small_bitset_16(simd, &groups[0], byte_table, bit_mask_table, seven, zero);
-            let g1 =
-                eval_small_bitset_16(simd, &groups[1], byte_table, bit_mask_table, seven, zero);
-            let g2 =
-                eval_small_bitset_16(simd, &groups[2], byte_table, bit_mask_table, seven, zero);
-            let g3 =
-                eval_small_bitset_16(simd, &groups[3], byte_table, bit_mask_table, seven, zero);
-            simd.combine_mask8x32(simd.combine_mask8x16(g0, g1), simd.combine_mask8x16(g2, g3))
-                .to_bitmask()
-        });
-    }
-
-    dispatch!(level, simd => run(simd, chunks, words, sel_bytes, bit_offset));
-}
-
 /// Strategy for evaluating decoded dictionary indices on repeated runs, `< 64`-value
 /// tails, and full 64-value blocks while sharing one outer RLE decode/skip loop.
 trait IndexMatcher {
@@ -710,11 +578,31 @@ trait IndexMatcher {
             word
         });
     }
+
+    /// Optional register-fused evaluation directly over full bit-packed 8-value groups
+    /// (`group_count >= 8`), returning `Some` when handled or `None` to fall back to
+    /// staged decoding into `buf`.
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal RLE matcher hook forwarding packed slice, width, group count, bounds, and selection"
+    )]
+    fn eval_packed_groups(
+        &self,
+        _src: &[u8],
+        _bit_width: u8,
+        _group_count: usize,
+        _max_exclusive: u32,
+        _bounded: bool,
+        _sel_bytes: &mut [u8],
+        _sel_bit_offset: usize,
+    ) -> Option<Result<(), u32>> {
+        None
+    }
 }
 
 struct SingleCodeMatcher {
     code: u32,
-    level: Level,
 }
 
 impl IndexMatcher for SingleCodeMatcher {
@@ -724,14 +612,31 @@ impl IndexMatcher for SingleCodeMatcher {
     }
 
     #[inline]
-    fn eval_chunks(&self, chunks: &[[u32; 64]], sel_bytes: &mut [u8], bit_offset: usize) {
-        eval_single_code_chunks(self.level, chunks, self.code, sel_bytes, bit_offset);
+    fn eval_packed_groups(
+        &self,
+        src: &[u8],
+        bit_width: u8,
+        group_count: usize,
+        max_exclusive: u32,
+        bounded: bool,
+        sel_bytes: &mut [u8],
+        sel_bit_offset: usize,
+    ) -> Option<Result<(), u32>> {
+        Some(eval_packed_eq_u32(
+            src,
+            bit_width,
+            group_count,
+            self.code,
+            max_exclusive,
+            bounded,
+            sel_bytes,
+            sel_bit_offset,
+        ))
     }
 }
 
 struct SmallBitsetMatcher {
     words: [u64; 2],
-    simd_level: Option<Level>,
 }
 
 impl IndexMatcher for SmallBitsetMatcher {
@@ -742,18 +647,26 @@ impl IndexMatcher for SmallBitsetMatcher {
     }
 
     #[inline]
-    fn eval_chunks(&self, chunks: &[[u32; 64]], sel_bytes: &mut [u8], bit_offset: usize) {
-        if let Some(level) = self.simd_level {
-            eval_small_bitset_chunks(level, chunks, self.words, sel_bytes, bit_offset);
-        } else {
-            apply_chunk_words(chunks, sel_bytes, bit_offset, |chunk| {
-                let mut word = 0_u64;
-                for (bit, &idx) in chunk.iter().enumerate() {
-                    word |= u64::from(self.matches(idx)) << bit;
-                }
-                word
-            });
-        }
+    fn eval_packed_groups(
+        &self,
+        src: &[u8],
+        bit_width: u8,
+        group_count: usize,
+        max_exclusive: u32,
+        bounded: bool,
+        sel_bytes: &mut [u8],
+        sel_bit_offset: usize,
+    ) -> Option<Result<(), u32>> {
+        Some(eval_packed_bitset128_u32(
+            src,
+            bit_width,
+            group_count,
+            self.words,
+            max_exclusive,
+            bounded,
+            sel_bytes,
+            sel_bit_offset,
+        ))
     }
 }
 
@@ -787,11 +700,7 @@ impl IntRleDecoder {
         code: u32,
         selection: BitsMut<'_>,
     ) -> Result<(), RleError> {
-        // Hoist SIMD feature detection once per page, outside the RLE run loop.
-        let matcher = SingleCodeMatcher {
-            code,
-            level: Level::new(),
-        };
+        let matcher = SingleCodeMatcher { code };
         self.eval_indices(input, buf, count, max_exclusive, selection, &matcher)
     }
 
@@ -820,18 +729,88 @@ impl IntRleDecoder {
         assert!(match_bits.len() >= word_count);
         let match_bits = &match_bits[..word_count];
         if word_count == 1 || word_count == 2 {
-            let level = Level::new();
             let matcher = SmallBitsetMatcher {
                 words: [
                     match_bits[0],
                     if word_count == 2 { match_bits[1] } else { 0 },
                 ],
-                simd_level: has_hardware_swizzle(level).then_some(level),
             };
             return self.eval_indices(input, buf, count, max_exclusive, selection, &matcher);
         }
         let matcher = MultiWordBitsetMatcher { match_bits };
         self.eval_indices(input, buf, count, max_exclusive, selection, &matcher)
+    }
+
+    /// Attempts to evaluate `>= 8` full bit-packed groups (`>= 64` values) directly from
+    /// `input` via `matcher.eval_packed_groups` without staging through `buf`. Returns
+    /// `Ok(Some(consumed))` when handled, or `Ok(None)` to fall through to `decode_next_run`.
+    fn try_eval_packed_run(
+        &mut self,
+        input: &[u8],
+        remaining: u32,
+        max_exclusive: u32,
+        sel_bytes: &mut [u8],
+        sel_bit_offset: usize,
+        matcher: &impl IndexMatcher,
+    ) -> Result<Option<u32>, RleError> {
+        // Match the staged 512-value chunk bound so sparse selections re-check
+        // `SKIP_BLOCK_ROWS` between blocks instead of unpacking long unselected runs.
+        const FUSED_BLOCK_MAX: u32 = 512;
+
+        if self.buffered_count > 0 || (self.bit_width == 0 && input.is_empty()) {
+            return Ok(None);
+        }
+        if self.run_remaining == 0 {
+            self.load_next_run(input)?;
+        }
+        if self.kind != RunKind::BitPacked {
+            return Ok(None);
+        }
+
+        let take = remaining.min(self.run_remaining).min(FUSED_BLOCK_MAX);
+        let full_groups = take / 8;
+        if full_groups < 8 {
+            return Ok(None);
+        }
+
+        let bw = usize::from(self.bit_width);
+        let start = self.pos as usize;
+        let available_bytes = input.len().saturating_sub(start);
+        let (src, avail_groups, byte_len) =
+            if let Some(groups_in_input) = available_bytes.checked_div(bw) {
+                let avail_groups = groups_in_input.min(full_groups as usize) as u32;
+                if avail_groups < 8 {
+                    return Ok(None);
+                }
+                let byte_len = u64::from(avail_groups) * u64::from(self.bit_width);
+                (&input[start..], avail_groups, byte_len)
+            } else {
+                (&[][..], full_groups, 0_u64)
+            };
+
+        let bounded = self.values_bounded_by_bit_width(max_exclusive);
+        let Some(result) = matcher.eval_packed_groups(
+            src,
+            self.bit_width,
+            avail_groups as usize,
+            max_exclusive,
+            bounded,
+            sel_bytes,
+            sel_bit_offset,
+        ) else {
+            return Ok(None);
+        };
+        result.map_err(|value| RleError::ValueOutOfRange {
+            value,
+            max: max_exclusive.saturating_sub(1),
+        })?;
+
+        if byte_len > 0 {
+            advance_pos(&mut self.pos, byte_len)?;
+        }
+        let consumed = avail_groups * 8;
+        self.run_remaining -= consumed;
+        Ok(Some(consumed))
     }
 
     /// Evaluates `matcher` over `count` values of `input`, handling repeated runs in
@@ -858,6 +837,17 @@ impl IntRleDecoder {
             if !any_bit_set(sel_bytes, sel_base + done, block) {
                 self.skip(input, block)?;
                 done += block;
+                continue;
+            }
+            if let Some(consumed) = self.try_eval_packed_run(
+                input,
+                remaining,
+                max_exclusive,
+                sel_bytes,
+                sel_bit_offset + done as usize,
+                matcher,
+            )? {
+                done += consumed;
                 continue;
             }
             match self.decode_next_run(input, buf, remaining, max_exclusive)? {

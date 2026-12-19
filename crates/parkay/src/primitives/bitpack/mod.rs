@@ -269,6 +269,136 @@ pub(crate) fn unpack_delta_prefix_sum_u64(
     fused::unpack_delta_prefix_sum_u64_impl(src, dst, bit_width, min_delta, prev)
 }
 
+/// Unpacks `dst.len() / 4` unsigned `ALP` deltas (`dst.len()` must be a multiple of 32)
+/// packed at `bit_width` (`0..=32`) bits per value from `src`, wrapping-adds `base`,
+/// converts signed `i32` to IEEE-754 `f32`, applies exact two-step scaling
+/// `((encoded as f32) * scale0) * scale1`, and stores little-endian `f32` bytes into
+/// `dst`.
+///
+/// # Panics
+///
+/// Panics if `bit_width > 32`, `dst.len()` is not a multiple of 32, or `src` holds fewer
+/// than `(dst.len() / 32) * usize::from(bit_width)` bytes.
+#[inline]
+pub(crate) fn unpack_alp_f32(
+    src: &[u8],
+    dst: &mut [u8],
+    bit_width: u8,
+    base: i32,
+    scale0: f32,
+    scale1: f32,
+) {
+    fused::unpack_alp_f32_impl(src, dst, bit_width, base, scale0, scale1);
+}
+
+/// Unpacks `dst.len() / 8` unsigned `ALP` deltas (`dst.len()` must be a multiple of 64)
+/// packed at `bit_width` (`0..=64`) bits per value from `src`, wrapping-adds `base`,
+/// converts signed `i64` to IEEE-754 `f64`, applies exact two-step scaling
+/// `((encoded as f64) * scale0) * scale1`, and stores little-endian `f64` bytes into
+/// `dst`.
+///
+/// # Panics
+///
+/// Panics if `bit_width > 64`, `dst.len()` is not a multiple of 64, or `src` holds fewer
+/// than `(dst.len() / 64) * usize::from(bit_width)` bytes.
+#[inline]
+pub(crate) fn unpack_alp_f64(
+    src: &[u8],
+    dst: &mut [u8],
+    bit_width: u8,
+    base: i64,
+    scale0: f64,
+    scale1: f64,
+) {
+    fused::unpack_alp_f64_impl(src, dst, bit_width, base, scale0, scale1);
+}
+
+/// Evaluates `value == target` directly over `group_count` full 8-value bit-packed `u32`
+/// groups (`bit_width ∈ 0..=32`) in `src` without staging unpacked integers to memory,
+/// combining match bits into `sel_bytes` at `sel_bit_offset` via bitwise AND.
+///
+/// When `bounded` is `false`, validates every unpacked value `< max_exclusive`.
+///
+/// # Errors
+///
+/// Returns `Err(first_offending_value)` if `!bounded` and any unpacked value is
+/// `>= max_exclusive`.
+///
+/// # Panics
+///
+/// Panics if `bit_width > 32`, `src.len() < group_count * usize::from(bit_width)`, or
+/// `sel_bytes` does not hold `(sel_bit_offset + group_count * 8).div_ceil(8)` bytes.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Layer 1 fused kernel taking packed slice, width, group count, target, bounds, and selection"
+)]
+pub(crate) fn eval_packed_eq_u32(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    target: u32,
+    max_exclusive: u32,
+    bounded: bool,
+    sel_bytes: &mut [u8],
+    sel_bit_offset: usize,
+) -> Result<(), u32> {
+    fused::eval_packed_eq_u32_impl(
+        src,
+        bit_width,
+        group_count,
+        target,
+        max_exclusive,
+        bounded,
+        sel_bytes,
+        sel_bit_offset,
+    )
+}
+
+/// Evaluates membership in the 128-bit LSB-first bitset `words` directly over
+/// `group_count` full 8-value bit-packed `u32` groups (`bit_width ∈ 0..=32`,
+/// `max_exclusive <= 128`) in `src` without staging unpacked integers to memory,
+/// combining match bits into `sel_bytes` at `sel_bit_offset` via bitwise AND.
+///
+/// When `bounded` is `false`, validates every unpacked value `< max_exclusive`.
+///
+/// # Errors
+///
+/// Returns `Err(first_offending_value)` if `!bounded` and any unpacked value is
+/// `>= max_exclusive`.
+///
+/// # Panics
+///
+/// Panics if `bit_width > 32`, `max_exclusive > 128`,
+/// `src.len() < group_count * usize::from(bit_width)`, or `sel_bytes` does not hold
+/// `(sel_bit_offset + group_count * 8).div_ceil(8)` bytes.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Layer 1 fused kernel taking packed slice, width, group count, 128-bit bitset, bounds, and selection"
+)]
+pub(crate) fn eval_packed_bitset128_u32(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    words: [u64; 2],
+    max_exclusive: u32,
+    bounded: bool,
+    sel_bytes: &mut [u8],
+    sel_bit_offset: usize,
+) -> Result<(), u32> {
+    fused::eval_packed_bitset128_u32_impl(
+        src,
+        bit_width,
+        group_count,
+        words,
+        max_exclusive,
+        bounded,
+        sel_bytes,
+        sel_bit_offset,
+    )
+}
+
 #[cfg(test)]
 fn pack_lsb<T: Copy + Into<u64>>(values: &[T], bit_width: u8) -> Vec<u8> {
     let width = usize::from(bit_width);
