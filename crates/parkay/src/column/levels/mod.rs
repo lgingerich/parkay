@@ -545,15 +545,35 @@ impl PageLevels {
                     bit_offset,
                 ))
             }
-            Self::Nested { decoder, max_level } => decode_nested(
-                decoder,
-                *max_level,
-                levels,
-                validity,
-                ancestors,
-                bit_offset,
-                entry_count,
-            ),
+            Self::Nested { decoder, max_level } => {
+                if ancestors.is_empty() && decoder.bit_width() >= 3 {
+                    let max_level = *max_level;
+                    let value_count = decoder.decode_ge_bits(
+                        levels,
+                        validity,
+                        bit_offset,
+                        entry_count,
+                        max_level,
+                        max_level,
+                    )?;
+                    Ok(SlotValidity::from_counts(
+                        entry_count,
+                        value_count,
+                        validity,
+                        bit_offset,
+                    ))
+                } else {
+                    decode_nested(
+                        decoder,
+                        *max_level,
+                        levels,
+                        validity,
+                        ancestors,
+                        bit_offset,
+                        entry_count,
+                    )
+                }
+            }
             Self::BitPackedMsb { decoder, max_level } => decode_nested(
                 decoder,
                 *max_level,
@@ -623,7 +643,12 @@ impl PageLevels {
         match self {
             Self::Flat(decoder) => Ok(decoder.skip_bits(levels, entry_count)?),
             Self::Nested { decoder, max_level } => {
-                Ok(skip_nested(decoder, *max_level, levels, entry_count)?)
+                if decoder.bit_width() >= 3 {
+                    let max_level = *max_level;
+                    Ok(decoder.skip_ge_count(levels, entry_count, max_level, max_level)?)
+                } else {
+                    Ok(skip_nested(decoder, *max_level, levels, entry_count)?)
+                }
             }
             Self::BitPackedMsb { decoder, max_level } => {
                 Ok(skip_nested(decoder, *max_level, levels, entry_count)?)

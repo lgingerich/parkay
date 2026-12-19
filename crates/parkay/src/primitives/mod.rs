@@ -19,11 +19,12 @@ pub(crate) use bitmap::{
     select_nth_one, selection_stats, write_word_bits,
 };
 pub(crate) use bitpack::{
-    eval_packed_bitset128_u32, eval_packed_eq_u32, unpack_alp_f32, unpack_alp_f64,
-    unpack_delta_prefix_sum_u32, unpack_delta_prefix_sum_u64, unpack_group_padded,
+    eval_packed_bitset128_u32, eval_packed_eq_u32, gather_packed_small_dict, unpack_alp_f32,
+    unpack_alp_f64, unpack_delta_prefix_sum_u32, unpack_delta_prefix_sum_u64, unpack_group_padded,
     unpack_groups_checked_le_bytes_u16, unpack_groups_checked_le_bytes_u32,
     unpack_groups_checked_u8, unpack_groups_checked_u32, unpack_groups_le_bytes_u16,
     unpack_groups_le_bytes_u32, unpack_groups_u8, unpack_groups_u32, unpack_groups_u64,
+    unpack_u8_ge_mask, unpack_u8_ge_mask_checked,
 };
 #[cfg(test)]
 pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};

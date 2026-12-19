@@ -857,7 +857,10 @@ impl ColumnReader {
                 let total_entries = dict.entry_count();
                 CodesDict::Ready(CodesDecode {
                     dictionary_value_count: total_entries,
-                    code_width: DictionaryCodeWidth::for_dict_len(total_entries),
+                    code_width: DictionaryCodeWidth::for_dict_len_with_min(
+                        total_entries,
+                        active.options.min_dictionary_code_width(),
+                    ),
                 })
             } else {
                 CodesDict::Pending(dict)

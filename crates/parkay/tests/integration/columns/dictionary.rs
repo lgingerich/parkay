@@ -1262,3 +1262,262 @@ fn dictionary_byte_array_output_full_reports_remaining_chunk_bytes() {
         assert_eq!(collected, expected, "{label}");
     }
 }
+
+fn check_min_code_width_case(
+    label: &str,
+    file: &[u8],
+    dict_entries: usize,
+    expected_rows: &[Option<i32>],
+    width_matrix: &[(
+        parkay::column::DictionaryCodeWidth,
+        parkay::column::DictionaryCodeWidth,
+    )],
+    codecs: &mut Codecs,
+) {
+    use parkay::column::DictionaryCodeWidth;
+
+    let chunk = chunk_of(&open_file(file), 0).unwrap();
+    assert!(chunk.is_dictionary_encoded(), "{label}");
+    let row_count = usize::try_from(chunk.value_count()).unwrap();
+
+    for &(min_width, expected_width) in width_matrix {
+        let mut reader = ColumnReader::new();
+        let opts = ReadOptions::new()
+            .with_dictionary_codes(true)
+            .with_min_dictionary_code_width(min_width);
+        assert_eq!(opts.min_dictionary_code_width(), min_width);
+        reader.begin(&chunk, &Limits::new(), opts);
+
+        let mut dict_buf = vec![0_u8; dict_entries * 4];
+        let mut dict_out = ColumnOutput::new(&mut dict_buf);
+        let dp = reader
+            .read_dictionary(ChunkBytes::new(file, 0), codecs, &mut dict_out)
+            .unwrap();
+        assert_eq!(dp.stopped(), Stopped::Done, "{label} {min_width:?}");
+        assert_eq!(
+            reader.dictionary_code_width(),
+            Some(expected_width),
+            "{label} min={min_width:?}"
+        );
+
+        let code_size = expected_width.bytes() as usize;
+        let mut code_buf = vec![0_u8; row_count * code_size];
+        let mut validity = vec![0_u8; row_count.div_ceil(8)];
+        let mut out = if chunk.is_leaf_nullable() {
+            ColumnOutput::new(&mut code_buf).with_validity(&mut validity)
+        } else {
+            ColumnOutput::new(&mut code_buf)
+        };
+        let rp = reader
+            .read(
+                ChunkBytes::new(file, 0),
+                codecs,
+                &mut out,
+                u32::try_from(row_count).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(rp.row_count() as usize, row_count, "{label} {min_width:?}");
+
+        let dict_vals: Vec<i32> = dict_buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        let indices: Vec<usize> = match expected_width {
+            DictionaryCodeWidth::U8 => code_buf.iter().map(|&b| usize::from(b)).collect(),
+            DictionaryCodeWidth::U16 => code_buf
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| usize::from(u16::from_le_bytes(*c)))
+                .collect(),
+            DictionaryCodeWidth::U32 => code_buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| usize::try_from(u32::from_le_bytes(*c)).unwrap())
+                .collect(),
+        };
+
+        for (i, want) in expected_rows.iter().enumerate() {
+            if chunk.is_leaf_nullable() {
+                let valid = (validity[i >> 3] >> (i & 7)) & 1 != 0;
+                assert_eq!(valid, want.is_some(), "{label} {min_width:?} row {i}");
+            }
+            if let Some(v) = want {
+                assert_eq!(dict_vals[indices[i]], *v, "{label} {min_width:?} row {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn min_dictionary_code_width_widens_without_truncating() {
+    use parkay::column::DictionaryCodeWidth;
+
+    let small: Vec<i32> = (0..600_i32).map(|i| i % 40).collect();
+    let medium: Vec<i32> = (0..1_200_i32).map(|i| i % 400).collect();
+    let mut large: Vec<i32> = (0..65_600_i32).collect();
+    large.extend(0..200_i32);
+    let small_nullable: Vec<Option<i32>> = (0..600_i32)
+        .map(|i| (i % 5 != 0).then_some(i % 40))
+        .collect();
+
+    let props = || {
+        WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(true)
+            .set_dictionary_page_size_limit(4 * 1024 * 1024)
+            .set_compression(Compression::LZ4_RAW)
+    };
+
+    let mut codecs = Codecs::new();
+    let small_opt: Vec<Option<i32>> = small.iter().copied().map(Some).collect();
+    let medium_opt: Vec<Option<i32>> = medium.iter().copied().map(Some).collect();
+    let large_opt: Vec<Option<i32>> = large.iter().copied().map(Some).collect();
+
+    check_min_code_width_case(
+        "small_required",
+        &write_file("required int32 a", std::slice::from_ref(&small), props()),
+        40,
+        &small_opt,
+        &[
+            (DictionaryCodeWidth::U8, DictionaryCodeWidth::U8),
+            (DictionaryCodeWidth::U16, DictionaryCodeWidth::U16),
+            (DictionaryCodeWidth::U32, DictionaryCodeWidth::U32),
+        ],
+        &mut codecs,
+    );
+    check_min_code_width_case(
+        "medium_required",
+        &write_file("required int32 a", std::slice::from_ref(&medium), props()),
+        400,
+        &medium_opt,
+        &[
+            (DictionaryCodeWidth::U8, DictionaryCodeWidth::U16),
+            (DictionaryCodeWidth::U16, DictionaryCodeWidth::U16),
+            (DictionaryCodeWidth::U32, DictionaryCodeWidth::U32),
+        ],
+        &mut codecs,
+    );
+    check_min_code_width_case(
+        "large_required",
+        &write_file("required int32 a", std::slice::from_ref(&large), props()),
+        65_600,
+        &large_opt,
+        &[
+            (DictionaryCodeWidth::U8, DictionaryCodeWidth::U32),
+            (DictionaryCodeWidth::U16, DictionaryCodeWidth::U32),
+            (DictionaryCodeWidth::U32, DictionaryCodeWidth::U32),
+        ],
+        &mut codecs,
+    );
+    check_min_code_width_case(
+        "small_nullable",
+        &write_file(
+            "optional int32 a",
+            std::slice::from_ref(&small_nullable),
+            props(),
+        ),
+        40,
+        &small_nullable,
+        &[
+            (DictionaryCodeWidth::U8, DictionaryCodeWidth::U8),
+            (DictionaryCodeWidth::U16, DictionaryCodeWidth::U16),
+            (DictionaryCodeWidth::U32, DictionaryCodeWidth::U32),
+        ],
+        &mut codecs,
+    );
+}
+
+fn read_all_fixed(file: &[u8], row_count: usize, width: usize, codecs: &mut Codecs) -> Vec<u8> {
+    let chunk = chunk_of(&open_file(file), 0).unwrap();
+    let mut reader = ColumnReader::new();
+    reader.begin(&chunk, &Limits::new(), ReadOptions::new());
+    let mut dst = vec![0_u8; row_count * width];
+    let mut out = ColumnOutput::new(&mut dst);
+    reader
+        .read(
+            ChunkBytes::new(file, 0),
+            codecs,
+            &mut out,
+            u32::try_from(row_count).unwrap(),
+        )
+        .unwrap();
+    dst
+}
+
+#[test]
+fn small_dictionary_fixed_width_gather_matches_all_widths() {
+    // Exercises FixedGather::try_emit_packed in-register SIMD gather for W = 1, 2, 4, 8
+    // across Table16 (<= 16 bytes) and Table64 (17..=64 bytes) dictionary sizes.
+    let props = || {
+        WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(true)
+            .set_compression(Compression::UNCOMPRESSED)
+    };
+    let mut codecs = Codecs::new();
+
+    for card in [3_i32, 12, 60] {
+        let vals: Vec<i32> = (0..1_000_i32).map(|i| ((i * 13) % card) - 30).collect();
+        let file = write_file(
+            "required int32 a (INT_8)",
+            std::slice::from_ref(&vals),
+            props(),
+        );
+        let dst = read_all_fixed(&file, vals.len(), 1, &mut codecs);
+        let got: Vec<i32> = dst.iter().map(|&b| i32::from(b.cast_signed())).collect();
+        assert_eq!(got, vals, "INT_8 card={card}");
+    }
+
+    for card in [6_i32, 28] {
+        let vals: Vec<i32> = (0..1_000_i32)
+            .map(|i| ((i * 29) % card) * 100 - 1000)
+            .collect();
+        let file = write_file(
+            "required int32 a (INT_16)",
+            std::slice::from_ref(&vals),
+            props(),
+        );
+        let dst = read_all_fixed(&file, vals.len(), 2, &mut codecs);
+        let got: Vec<i32> = dst
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i32::from(i16::from_le_bytes(*c)))
+            .collect();
+        assert_eq!(got, vals, "INT_16 card={card}");
+    }
+
+    for card in [4_i32, 15] {
+        let vals: Vec<i32> = (0..1_000_i32)
+            .map(|i| ((i * 7) % card) * 100_000 - 500_000)
+            .collect();
+        let file = write_file("required int32 a", std::slice::from_ref(&vals), props());
+        let dst = read_all_fixed(&file, vals.len(), 4, &mut codecs);
+        let got: Vec<i32> = dst
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(got, vals, "INT32 card={card}");
+    }
+
+    for card in [2_i64, 7] {
+        let vals: Vec<i64> = (0..1_000_i64)
+            .map(|i| ((i * 11) % card) * 1_000_000_000_000 - 3_000_000_000_000)
+            .collect();
+        let file = write_file("required int64 a", std::slice::from_ref(&vals), props());
+        let dst = read_all_fixed(&file, vals.len(), 8, &mut codecs);
+        let got: Vec<i64> = dst
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
+            .collect();
+        assert_eq!(got, vals, "INT64 card={card}");
+    }
+}

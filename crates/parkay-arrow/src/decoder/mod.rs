@@ -392,7 +392,9 @@ impl RowGroupDecoder {
                         DictKeyType::try_from_data_type(key_type, leaf_plan.column_index)?;
                     if chunk.is_dictionary_encoded() {
                         (
-                            leaf_read_options.with_dictionary_codes(true),
+                            leaf_read_options
+                                .with_dictionary_codes(true)
+                                .with_min_dictionary_code_width(key_type.min_code_width()),
                             LeafDictionary::Preserved {
                                 key_type,
                                 loaded: None,

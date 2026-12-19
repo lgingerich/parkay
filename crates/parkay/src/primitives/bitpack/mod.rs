@@ -399,6 +399,89 @@ pub(crate) fn eval_packed_bitset128_u32(
     )
 }
 
+/// Unpacks `group_count` full 8-value bit-packed `u8` groups (`bit_width ∈ 0..=8`) from
+/// `src` and writes `value >= threshold` bits directly into `out_words` (64 values per
+/// `u64` word, with bits above `(group_count % 8) * 8` zeroed in any partial final word),
+/// without staging unpacked bytes to memory.
+///
+/// # Panics
+///
+/// Panics if `bit_width > 8`, `src.len() < group_count * usize::from(bit_width)`, or
+/// `out_words.len() < group_count.div_ceil(8)`.
+#[inline]
+pub(crate) fn unpack_u8_ge_mask(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    threshold: u8,
+    out_words: &mut [u64],
+) {
+    fused::unpack_u8_ge_mask_impl(src, bit_width, group_count, threshold, out_words);
+}
+
+/// Unpacks `group_count` full 8-value bit-packed `u8` groups (`bit_width ∈ 0..=8`) from
+/// `src`, validates every unpacked value is `<= max_level`, and writes `value >= threshold`
+/// bits directly into `out_words` without staging unpacked bytes to memory.
+///
+/// # Errors
+///
+/// Returns `Err(observed_max)` if any unpacked value exceeds `max_level`.
+///
+/// # Panics
+///
+/// Panics if `bit_width > 8`, `src.len() < group_count * usize::from(bit_width)`, or
+/// `out_words.len() < group_count.div_ceil(8)`.
+#[inline]
+pub(crate) fn unpack_u8_ge_mask_checked(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    threshold: u8,
+    max_level: u8,
+    out_words: &mut [u64],
+) -> Result<(), u8> {
+    fused::unpack_u8_ge_mask_checked_impl(
+        src,
+        bit_width,
+        group_count,
+        threshold,
+        max_level,
+        out_words,
+    )
+}
+
+/// Attempts to unpack `dst.len() / W` tightly bit-packed indices (`bit_width ∈ 0..=8`,
+/// a multiple of 8 values) from `src` and gather their `W`-byte (`W ∈ {1, 2, 4, 8}`)
+/// entries from `dict[..dict_len * W]` (`dict_len > 0`, `dict_len * W <= 64`) directly
+/// into `dst` via in-register SIMD table lookups (`u8x16`/`u8x64::swizzle_dyn`).
+///
+/// When `bounded` is `false`, validates every unpacked index `< dict_len`.
+///
+/// Returns `Ok(true)` if handled by the SIMD kernel, or `Ok(false)` when the target lacks
+/// hardware SIMD swizzle support or `W` / `dict_len` / `bit_width` fall outside the
+/// small-dictionary register-table bounds.
+///
+/// # Errors
+///
+/// Returns `Err(first_offending_value)` if `!bounded` and any unpacked index is
+/// `>= dict_len`.
+///
+/// # Panics
+///
+/// Panics if `dst.len()` is not a multiple of `8 * W`, `src` holds fewer than
+/// `(dst.len() / (8 * W)) * usize::from(bit_width)` bytes, or `dict.len() < dict_len * W`.
+#[inline]
+pub(crate) fn gather_packed_small_dict<const W: usize>(
+    src: &[u8],
+    bit_width: u8,
+    dict: &[u8],
+    dict_len: u32,
+    bounded: bool,
+    dst: &mut [u8],
+) -> Result<bool, u32> {
+    fused::gather_packed_small_dict_impl::<W>(src, bit_width, dict, dict_len, bounded, dst)
+}
+
 #[cfg(test)]
 fn pack_lsb<T: Copy + Into<u64>>(values: &[T], bit_width: u8) -> Vec<u8> {
     let width = usize::from(bit_width);

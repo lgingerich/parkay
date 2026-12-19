@@ -1284,3 +1284,226 @@ fn eval_packed_bitset128_u32_first_offender_all_widths() {
         }
     }
 }
+
+fn scalar_ge_mask_words(values: &[u8], threshold: u8) -> Vec<u64> {
+    let mut out = vec![0_u64; values.len().div_ceil(64)];
+    for (i, &v) in values.iter().enumerate() {
+        if v >= threshold {
+            out[i >> 6] |= 1_u64 << (i & 63);
+        }
+    }
+    out
+}
+
+fn scalar_gather_bytes<const W: usize>(dict: &[u8], indices: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(indices.len() * W);
+    for &idx in indices {
+        let start = usize::from(idx) * W;
+        out.extend_from_slice(&dict[start..start + W]);
+    }
+    out
+}
+
+#[test]
+fn unpack_u8_ge_mask_all_widths_thresholds_and_groups() {
+    for bit_width in 0_u8..=8 {
+        let max_val = max_value_for_width(bit_width) as u8;
+        for &groups in GROUP_COUNTS {
+            let count = groups * 8;
+            let values: Vec<u8> = pattern_values(count, bit_width)
+                .into_iter()
+                .map(|v| v as u8)
+                .collect();
+            let values_u32: Vec<u32> = values.iter().map(|&v| u32::from(v)).collect();
+            let packed = pack_lsb_u32(&values_u32, bit_width);
+            let mut packed_slack = packed.clone();
+            packed_slack.extend_from_slice(&[0xFF; 19]);
+
+            let thresholds: Vec<u8> = if groups == 17 || groups == 8 || groups == 1 {
+                (0_u8..=255).collect()
+            } else {
+                vec![
+                    0,
+                    1,
+                    2,
+                    max_val / 2,
+                    max_val.saturating_sub(1),
+                    max_val,
+                    max_val.saturating_add(1),
+                    255,
+                ]
+            };
+
+            let word_count = groups.div_ceil(8);
+            for threshold in thresholds {
+                let expected = scalar_ge_mask_words(&values, threshold);
+                for (label, src) in [("exact", &packed[..]), ("slack", &packed_slack[..])] {
+                    let mut out = vec![0xDEAD_BEEF_CAFE_BABE_u64; word_count];
+                    unpack_u8_ge_mask(src, bit_width, groups, threshold, &mut out);
+                    assert_eq!(
+                        out, expected,
+                        "ge_mask {label} bw={bit_width} groups={groups} threshold={threshold}"
+                    );
+
+                    let mut out_checked = vec![0xDEAD_BEEF_CAFE_BABE_u64; word_count];
+                    assert_eq!(
+                        unpack_u8_ge_mask_checked(
+                            src,
+                            bit_width,
+                            groups,
+                            threshold,
+                            max_val,
+                            &mut out_checked,
+                        ),
+                        Ok(()),
+                        "ge_mask_checked ok {label} bw={bit_width} groups={groups} threshold={threshold}"
+                    );
+                    assert_eq!(out_checked, expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unpack_u8_ge_mask_checked_rejects_out_of_range_all_widths() {
+    for bit_width in 1_u8..=8 {
+        let max_possible = max_value_for_width(bit_width) as u8;
+        let max_level = max_possible - 1;
+        for &groups in &[1_usize, 7, 8, 9, 17, 25] {
+            let count = groups * 8;
+            let base: Vec<u8> = (0..count)
+                .map(|i| ((i * 5) % (usize::from(max_level) + 1)) as u8)
+                .collect();
+            for bad_pos in [0_usize, count / 2, count - 1] {
+                let mut vals = base.clone();
+                vals[bad_pos] = max_possible;
+                let vals_u32: Vec<u32> = vals.iter().map(|&v| u32::from(v)).collect();
+                let packed = pack_lsb_u32(&vals_u32, bit_width);
+                let mut out = vec![0_u64; groups.div_ceil(8)];
+                assert_eq!(
+                    unpack_u8_ge_mask_checked(
+                        &packed, bit_width, groups, max_level, max_level, &mut out,
+                    ),
+                    Err(max_possible),
+                    "ge_mask_checked err bw={bit_width} groups={groups} bad_pos={bad_pos}"
+                );
+            }
+        }
+    }
+}
+
+fn check_small_dict_gather<const W: usize>() {
+    let max_dict_len = 64 / W;
+    let dict: Vec<u8> = (0_u8..64)
+        .map(|b| b.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    let group_counts = [0_usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 33];
+
+    for bit_width in 0_u8..=8 {
+        let max_for_bw = max_value_for_width(bit_width) as usize;
+        for dict_len in 1..=max_dict_len {
+            let can_be_bounded = bit_width < 8 && (1_usize << bit_width) <= dict_len;
+            for &groups in &group_counts {
+                if dict_len > 4 && dict_len < max_dict_len && !matches!(groups, 0 | 2 | 9 | 17) {
+                    continue;
+                }
+                let count = groups * 8;
+                let indices: Vec<u8> = pattern_values(count, bit_width)
+                    .into_iter()
+                    .map(|v| ((v as usize) % dict_len) as u8)
+                    .collect();
+                let indices_u32: Vec<u32> = indices.iter().map(|&v| u32::from(v)).collect();
+                let packed = pack_lsb_u32(&indices_u32, bit_width);
+                let mut packed_slack = packed.clone();
+                packed_slack.extend_from_slice(&[0xFF; 19]);
+                let expected = scalar_gather_bytes::<W>(&dict, &indices);
+
+                for bounded in [false, true] {
+                    if bounded && !can_be_bounded {
+                        continue;
+                    }
+                    for (label, src) in [("exact", &packed[..]), ("slack", &packed_slack[..])] {
+                        let mut dst = vec![0xA5_u8; count * W];
+                        let handled = gather_packed_small_dict::<W>(
+                            src,
+                            bit_width,
+                            &dict,
+                            dict_len as u32,
+                            bounded,
+                            &mut dst,
+                        );
+                        assert_eq!(
+                            handled,
+                            Ok(true),
+                            "small_dict W={W} bw={bit_width} dict_len={dict_len} groups={groups} bounded={bounded} {label}"
+                        );
+                        assert_eq!(
+                            dst, expected,
+                            "small_dict data W={W} bw={bit_width} dict_len={dict_len} groups={groups} bounded={bounded} {label}"
+                        );
+                    }
+                }
+            }
+
+            if bit_width > 0 && max_for_bw >= dict_len {
+                let groups = 19_usize;
+                let count = groups * 8;
+                let base: Vec<u8> = (0..count).map(|i| (i % dict_len) as u8).collect();
+                let offender_lo = dict_len as u8;
+                let offender_hi = max_for_bw as u8;
+                for bad_pos in [0_usize, 15, 32, 64, count - 1] {
+                    let mut vals = base.clone();
+                    vals[bad_pos] = offender_lo;
+                    if bad_pos + 1 < count {
+                        vals[bad_pos + 1] = offender_hi;
+                    }
+                    let vals_u32: Vec<u32> = vals.iter().map(|&v| u32::from(v)).collect();
+                    let packed = pack_lsb_u32(&vals_u32, bit_width);
+                    let mut dst = vec![0_u8; count * W];
+                    assert_eq!(
+                        gather_packed_small_dict::<W>(
+                            &packed,
+                            bit_width,
+                            &dict,
+                            dict_len as u32,
+                            false,
+                            &mut dst,
+                        ),
+                        Err(u32::from(offender_lo)),
+                        "small_dict err W={W} bw={bit_width} dict_len={dict_len} bad_pos={bad_pos}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gather_packed_small_dict_all_widths_and_dict_lens() {
+    check_small_dict_gather::<1>();
+    check_small_dict_gather::<2>();
+    check_small_dict_gather::<4>();
+    check_small_dict_gather::<8>();
+
+    let dict = [0_u8; 128];
+    let src = [0_u8; 32];
+    let mut dst = [0_u8; 128];
+    assert_eq!(
+        gather_packed_small_dict::<4>(&src, 4, &dict, 0, false, &mut dst),
+        Ok(false)
+    );
+    assert_eq!(
+        gather_packed_small_dict::<4>(&src, 4, &dict, 17, false, &mut dst),
+        Ok(false)
+    );
+    assert_eq!(
+        gather_packed_small_dict::<4>(&src, 9, &dict, 16, false, &mut dst),
+        Ok(false)
+    );
+    let mut dst12 = [0_u8; 96];
+    assert_eq!(
+        gather_packed_small_dict::<12>(&src, 4, &dict, 2, false, &mut dst12),
+        Ok(false)
+    );
+}

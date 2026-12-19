@@ -1,5 +1,6 @@
 //! Explicit options for reading one column chunk.
 
+use super::layout::DictionaryCodeWidth;
 use crate::pruning::FloatOrder;
 
 /// Output buffer layout for variable-width `BYTE_ARRAY` columns (`Binary` / `Utf8`).
@@ -61,6 +62,7 @@ pub struct ReadOptions {
     verify_checksums: bool,
     validate_utf8: bool,
     dictionary_codes: bool,
+    min_dictionary_code_width: DictionaryCodeWidth,
     encoded_pushdown: bool,
     binary_layout: BinaryLayout,
     float_order: FloatOrder,
@@ -78,6 +80,7 @@ impl ReadOptions {
             verify_checksums: true,
             validate_utf8: false,
             dictionary_codes: false,
+            min_dictionary_code_width: DictionaryCodeWidth::U8,
             encoded_pushdown: true,
             binary_layout: BinaryLayout::Offsets32,
             float_order: FloatOrder::Sql,
@@ -141,6 +144,32 @@ impl ReadOptions {
     #[must_use]
     pub const fn dictionary_codes(&self) -> bool {
         self.dictionary_codes
+    }
+
+    /// Sets the minimum unsigned integer width (`U8`, `U16`, or `U32`) emitted for
+    /// dictionary codes when [`with_dictionary_codes`](Self::with_dictionary_codes) is
+    /// active.
+    ///
+    /// Defaults to [`DictionaryCodeWidth::U8`], which selects the narrowest width that
+    /// fits every dictionary index. Setting a wider minimum (such as
+    /// [`DictionaryCodeWidth::U16`] or [`DictionaryCodeWidth::U32`]) lets callers
+    /// targeting a wider integer key type unpack directly into that width in one SIMD
+    /// pass without a separate widening copy. When the dictionary has more entries than
+    /// `min_dictionary_code_width` can represent, the reader widens automatically to the
+    /// narrowest width that fits the dictionary rather than truncating.
+    #[must_use]
+    pub const fn with_min_dictionary_code_width(
+        mut self,
+        min_dictionary_code_width: DictionaryCodeWidth,
+    ) -> Self {
+        self.min_dictionary_code_width = min_dictionary_code_width;
+        self
+    }
+
+    /// Minimum unsigned integer code width selected for dictionary-codes reads.
+    #[must_use]
+    pub const fn min_dictionary_code_width(&self) -> DictionaryCodeWidth {
+        self.min_dictionary_code_width
     }
 
     /// Sets the output buffer layout for `BYTE_ARRAY` columns (other than decimals).

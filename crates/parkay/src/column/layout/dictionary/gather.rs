@@ -6,8 +6,8 @@ use crate::column::layout::blocks::{DENSE_BLOCK_SIZE, ensure_dense_staging};
 use crate::column::layout::byte_array::{ByteArrayOutput, byte_array_output_value_count};
 use crate::errors::RleError;
 use crate::primitives::{
-    BitMaskSlice, copy_bytes_slack, for_each_set_run, spread_mapped, spread_values,
-    unpack_groups_checked_le_bytes_u16, unpack_groups_checked_le_bytes_u32,
+    BitMaskSlice, copy_bytes_slack, for_each_set_run, gather_packed_small_dict, spread_mapped,
+    spread_values, unpack_groups_checked_le_bytes_u16, unpack_groups_checked_le_bytes_u32,
     unpack_groups_checked_u8, unpack_groups_le_bytes_u16, unpack_groups_le_bytes_u32,
     unpack_groups_u8,
 };
@@ -68,6 +68,18 @@ impl<const W: usize> DenseEmit for FixedGather<'_, W> {
         dict_len: u32,
         dst: &mut [u8],
     ) -> Result<bool, RleError> {
+        if matches!(W, 1 | 2 | 4 | 8)
+            && bit_width <= 8
+            && dict_len > 0
+            && (dict_len as usize) * W <= 64
+            && gather_packed_small_dict::<W>(packed, bit_width, self.0, dict_len, bounded, dst)
+                .map_err(|value| RleError::ValueOutOfRange {
+                    value,
+                    max: dict_len.saturating_sub(1),
+                })?
+        {
+            return Ok(true);
+        }
         match bit_width {
             8 => {
                 if !bounded {

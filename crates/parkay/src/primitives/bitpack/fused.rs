@@ -5,14 +5,19 @@
 //!   conversion + exact two-step IEEE-754 scaling)
 //! - `RLE_DICTIONARY` predicate evaluation (unpack + optional bounds check + equality or
 //!   128-bit bitset membership directly into an LSB-first selection bitmap)
+//! - Multi-bit `u8` level validity bitmaps (unpack `0..=8`-bit groups + `>= threshold`
+//!   comparison + optional upper-bound check directly into `u64` words)
+//! - Small-dictionary in-register gather (`W ∈ {1, 2, 4, 8}`, `dict_len * W <= 64`,
+//!   `bit_width ∈ 0..=8`) via `u8x16::swizzle_dyn` / `u8x64::swizzle_dyn`
 
 use fearless_simd::{
-    Level, dispatch, f32x4, f64x2, i32x4, i64x2, mask8x16, prelude::*, u8x16, u16x8, u32x4, u64x2,
+    Level, dispatch, f32x4, f64x2, i32x4, i64x2, mask8x16, prelude::*, u8x16, u8x64, u16x8, u32x4,
+    u64x2,
 };
 
 use super::super::bitmap::{BitsMut, and_bits_word, fill_bits_preserving};
-use super::scalar::{unpack_group_u32_scalar, unpack_group_u64_scalar};
-use super::tables::{PLANS_U32, PLANS_U64, UnpackPlanU32, UnpackPlanU64};
+use super::scalar::{unpack_group_u8_scalar, unpack_group_u32_scalar, unpack_group_u64_scalar};
+use super::tables::{DUP_1BIT_SHUFFLES, PLANS_U32, PLANS_U64, UnpackPlanU32, UnpackPlanU64};
 use super::unpack::{
     PlanU32Regs, U32GroupSink, bounded_by_bit_width, decode_u32_lanes, decode_u64_pairs,
     has_simd_bitpack, unpack_plan_u32_loop, unpack_plan_u64_loop,
@@ -3005,4 +3010,1167 @@ pub(super) fn eval_packed_bitset128_u32_impl(
             sel_bit_offset,
         )
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Fused multi-bit u8 level validity bitmap kernels (`bit_width ∈ 0..=8`)
+
+#[inline(always)]
+fn ge_mask_w2_core<S: Simd, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    out_words: &mut [u64],
+    threshold: u8,
+) -> u8 {
+    let (src_16, _) = src[..out_words.len() * 16].as_chunks::<16>();
+    let mask = u8x16::splat(simd, 0x03);
+    let thresh_v = u8x16::splat(simd, threshold);
+    let mut max_v = u8x16::splat(simd, 0);
+
+    for (in_chunk, dst_word) in src_16.iter().zip(out_words.iter_mut()) {
+        let raw = u8x16::load_array_ref(simd, in_chunk);
+        let b0 = raw & mask;
+        let b1 = (raw >> 2) & mask;
+        let b2 = (raw >> 4) & mask;
+        let b3 = raw >> 6;
+        let z02_lo = b0.zip_low(b2);
+        let z13_lo = b1.zip_low(b3);
+        let z02_hi = b0.zip_high(b2);
+        let z13_hi = b1.zip_high(b3);
+        let o0 = z02_lo.zip_low(z13_lo);
+        let o1 = z02_lo.zip_high(z13_lo);
+        let o2 = z02_hi.zip_low(z13_hi);
+        let o3 = z02_hi.zip_high(z13_hi);
+        if CHECKED {
+            max_v = max_v.max(o0).max(o1).max(o2).max(o3);
+        }
+        *dst_word = pack_mask8x16_quad(
+            simd,
+            o0.simd_ge(thresh_v),
+            o1.simd_ge(thresh_v),
+            o2.simd_ge(thresh_v),
+            o3.simd_ge(thresh_v),
+        );
+    }
+
+    if CHECKED { max_v.reduce_max() } else { 0 }
+}
+
+#[inline(always)]
+fn ge_mask_w4_core<S: Simd, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    out_words: &mut [u64],
+    threshold: u8,
+) -> u8 {
+    let (src_32, _) = src[..out_words.len() * 32].as_chunks::<32>();
+    let mask = u8x16::splat(simd, 0x0F);
+    let thresh_v = u8x16::splat(simd, threshold);
+    let mut max_v = u8x16::splat(simd, 0);
+
+    for (in_chunk, dst_word) in src_32.iter().zip(out_words.iter_mut()) {
+        let r0 = u8x16::from_slice(simd, &in_chunk[0..16]);
+        let r1 = u8x16::from_slice(simd, &in_chunk[16..32]);
+        let lo0 = r0 & mask;
+        let hi0 = r0 >> 4;
+        let b0 = lo0.zip_low(hi0);
+        let b1 = lo0.zip_high(hi0);
+        let lo1 = r1 & mask;
+        let hi1 = r1 >> 4;
+        let b2 = lo1.zip_low(hi1);
+        let b3 = lo1.zip_high(hi1);
+        if CHECKED {
+            max_v = max_v.max(b0).max(b1).max(b2).max(b3);
+        }
+        *dst_word = pack_mask8x16_quad(
+            simd,
+            b0.simd_ge(thresh_v),
+            b1.simd_ge(thresh_v),
+            b2.simd_ge(thresh_v),
+            b3.simd_ge(thresh_v),
+        );
+    }
+
+    if CHECKED { max_v.reduce_max() } else { 0 }
+}
+
+#[inline(always)]
+fn ge_mask_w8_core<S: Simd, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    out_words: &mut [u64],
+    threshold: u8,
+) -> u8 {
+    let (src_64, _) = src[..out_words.len() * 64].as_chunks::<64>();
+    let thresh_v = u8x16::splat(simd, threshold);
+    let mut max_v = u8x16::splat(simd, 0);
+
+    for (in_chunk, dst_word) in src_64.iter().zip(out_words.iter_mut()) {
+        let b0 = u8x16::from_slice(simd, &in_chunk[0..16]);
+        let b1 = u8x16::from_slice(simd, &in_chunk[16..32]);
+        let b2 = u8x16::from_slice(simd, &in_chunk[32..48]);
+        let b3 = u8x16::from_slice(simd, &in_chunk[48..64]);
+        if CHECKED {
+            max_v = max_v.max(b0).max(b1).max(b2).max(b3);
+        }
+        *dst_word = pack_mask8x16_quad(
+            simd,
+            b0.simd_ge(thresh_v),
+            b1.simd_ge(thresh_v),
+            b2.simd_ge(thresh_v),
+            b3.simd_ge(thresh_v),
+        );
+    }
+
+    if CHECKED { max_v.reduce_max() } else { 0 }
+}
+
+/// Decodes 8 groups (64 `u8` values) per iteration for `bit_width ∈ {3, 5, 6, 7}` directly
+/// into `u64` validity words (`value >= threshold`) with zero intermediate RAM staging, plus
+/// an end-aligned SIMD tail when `src.len() >= 16`.
+#[inline(always)]
+fn ge_mask_table_u8_core<S: Simd, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    out_words: &mut [u64],
+    plan: &UnpackPlanU32,
+    threshold: u8,
+) -> (usize, u8) {
+    let width = usize::from(plan.width);
+    assert!((1..=7).contains(&width));
+    debug_assert_eq!(plan.mid_byte, 0);
+    let step = width * 8;
+    let window = width * 7 + 16;
+    assert!(step <= window);
+
+    let regs = PlanU32Regs::load(simd, plan);
+    let thresh_v = u8x16::splat(simd, threshold);
+    let mut max_v = u8x16::splat(simd, 0);
+    let mut s = src;
+    let mut done = 0_usize;
+
+    for dst_word in &mut *out_words {
+        if s.len() < window {
+            break;
+        }
+        let mut decode_pair = |base: usize| -> mask8x16<S> {
+            let r0 = u8x16::from_slice(simd, &s[base..base + 16]);
+            let r1 = u8x16::from_slice(simd, &s[base + width..base + width + 16]);
+            let (lo0, hi0) = regs.decode(r0, r0);
+            let (lo1, hi1) = regs.decode(r1, r1);
+            let b = lo0.narrow(hi0).narrow(lo1.narrow(hi1));
+            if CHECKED {
+                max_v = max_v.max(b);
+            }
+            b.simd_ge(thresh_v)
+        };
+        let q0 = decode_pair(0);
+        let q1 = decode_pair(width * 2);
+        let q2 = decode_pair(width * 4);
+        let q3 = decode_pair(width * 6);
+        *dst_word = pack_mask8x16_quad(simd, q0, q1, q2, q3);
+        s = &s[step..];
+        done += 1;
+    }
+
+    if done < out_words.len()
+        && let Some(end_bytes) = src.last_chunk::<16>()
+    {
+        let end_raw = u8x16::load_array_ref(simd, end_bytes);
+        for dst_word in &mut out_words[done..] {
+            let decode_group = |g: usize| -> (u32x4<S>, u32x4<S>) {
+                let off = g * width;
+                if let Some(chunk) = s.get(off..off + 16) {
+                    let raw = u8x16::from_slice(simd, chunk);
+                    regs.decode(raw, raw)
+                } else {
+                    let delta = u8x16::splat(simd, (off + 16 - s.len()) as u8);
+                    decode_u32_lanes(
+                        end_raw,
+                        end_raw,
+                        regs.shuf_lo + delta,
+                        regs.shift_lo,
+                        regs.shuf_hi + delta,
+                        regs.shift_hi,
+                        regs.mask,
+                    )
+                }
+            };
+            let mut decode_tail_pair = |g: usize| -> mask8x16<S> {
+                let (lo0, hi0) = decode_group(g);
+                let (lo1, hi1) = decode_group(g + 1);
+                let b = lo0.narrow(hi0).narrow(lo1.narrow(hi1));
+                if CHECKED {
+                    max_v = max_v.max(b);
+                }
+                b.simd_ge(thresh_v)
+            };
+            let q0 = decode_tail_pair(0);
+            let q1 = decode_tail_pair(2);
+            let q2 = decode_tail_pair(4);
+            let q3 = decode_tail_pair(6);
+            *dst_word = pack_mask8x16_quad(simd, q0, q1, q2, q3);
+            s = &s[step..];
+        }
+        done = out_words.len();
+    }
+
+    let observed_max = if CHECKED { max_v.reduce_max() } else { 0 };
+    (done, observed_max)
+}
+
+#[inline(never)]
+fn ge_mask_w2<const CHECKED: bool>(
+    level: Level,
+    src: &[u8],
+    out_words: &mut [u64],
+    threshold: u8,
+) -> u8 {
+    dispatch!(level, simd => ge_mask_w2_core::<_, CHECKED>(simd, src, out_words, threshold))
+}
+
+#[inline(never)]
+fn ge_mask_w4<const CHECKED: bool>(
+    level: Level,
+    src: &[u8],
+    out_words: &mut [u64],
+    threshold: u8,
+) -> u8 {
+    dispatch!(level, simd => ge_mask_w4_core::<_, CHECKED>(simd, src, out_words, threshold))
+}
+
+#[inline(never)]
+fn ge_mask_w8<const CHECKED: bool>(
+    level: Level,
+    src: &[u8],
+    out_words: &mut [u64],
+    threshold: u8,
+) -> u8 {
+    dispatch!(level, simd => ge_mask_w8_core::<_, CHECKED>(simd, src, out_words, threshold))
+}
+
+#[inline(never)]
+fn ge_mask_table_u8<const CHECKED: bool>(
+    level: Level,
+    src: &[u8],
+    out_words: &mut [u64],
+    plan: &UnpackPlanU32,
+    threshold: u8,
+) -> (usize, u8) {
+    dispatch!(level, simd => ge_mask_table_u8_core::<_, CHECKED>(simd, src, out_words, plan, threshold))
+}
+
+/// Fast path for 1-bit packed levels (`bit_width == 1`): the packed bytes are already the
+/// `threshold == 1` bitmask.
+fn ge_mask_w1<const CHECKED: bool>(
+    src: &[u8],
+    group_count: usize,
+    threshold: u8,
+    out_words: &mut [u64],
+) -> u8 {
+    let bytes = &src[..group_count];
+    let (full_8, rem) = bytes.as_chunks::<8>();
+    if threshold == 1 {
+        let mut any = 0_u64;
+        for (in_chunk, out_w) in full_8.iter().zip(out_words.iter_mut()) {
+            let w = u64::from_le_bytes(*in_chunk);
+            *out_w = w;
+            any |= w;
+        }
+        if !rem.is_empty() {
+            let mut tail = [0_u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            let w = u64::from_le_bytes(tail);
+            out_words[full_8.len()] = w;
+            any |= w;
+        }
+        return u8::from(CHECKED && any != 0);
+    }
+
+    let fill = if threshold == 0 { u64::MAX } else { 0 };
+    out_words[..full_8.len()].fill(fill);
+    if !rem.is_empty() {
+        out_words[full_8.len()] = fill & ((1_u64 << (rem.len() * 8)) - 1);
+    }
+    if CHECKED {
+        u8::from(bytes.iter().any(|&b| b != 0))
+    } else {
+        0
+    }
+}
+
+/// Scalar tail for `unpack_u8_ge_mask`: handles `< 8` remaining groups, `src.len() < 16`,
+/// and non-SIMD targets, returning the observed maximum `u8` value.
+fn ge_mask_tail_u8(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    threshold: u8,
+    out_words: &mut [u64],
+) -> u8 {
+    let w = usize::from(bit_width);
+    debug_assert!((1..=8).contains(&w));
+    let needed = group_count * w;
+    assert!(src.len() >= needed);
+    let mut max_val = 0_u8;
+    let mut groups_left = group_count;
+    let mut src_pos = 0_usize;
+
+    for dst_word in out_words.iter_mut().take(group_count.div_ceil(8)) {
+        let chunk_groups = groups_left.min(8);
+        let mut word = 0_u64;
+        for g in 0..chunk_groups {
+            let group_src = &src[src_pos..src_pos + w];
+            src_pos += w;
+            let vals: [u8; 8] = if bit_width == 8 {
+                std::array::from_fn(|i| group_src[i])
+            } else {
+                unpack_group_u8_scalar(group_src, bit_width)
+            };
+            let base_bit = g * 8;
+            for (lane, v) in vals.into_iter().enumerate() {
+                max_val = max_val.max(v);
+                word |= u64::from(v >= threshold) << (base_bit + lane);
+            }
+        }
+        *dst_word = word;
+        groups_left -= chunk_groups;
+    }
+    max_val
+}
+
+fn unpack_u8_ge_mask_dispatch<const CHECKED: bool>(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    threshold: u8,
+    out_words: &mut [u64],
+) -> u8 {
+    assert!(bit_width <= 8, "bit_width {bit_width} exceeds 8");
+    let width = usize::from(bit_width);
+    assert!(src.len() >= group_count * width);
+    let total_words = group_count.div_ceil(8);
+    assert!(out_words.len() >= total_words);
+    if group_count == 0 {
+        return 0;
+    }
+
+    if bit_width == 0 {
+        let full_words = group_count / 8;
+        let rem_groups = group_count % 8;
+        let fill = if threshold == 0 { u64::MAX } else { 0 };
+        out_words[..full_words].fill(fill);
+        if rem_groups > 0 {
+            out_words[full_words] = fill & ((1_u64 << (rem_groups * 8)) - 1);
+        }
+        return 0;
+    }
+    if bit_width == 1 {
+        return ge_mask_w1::<CHECKED>(src, group_count, threshold, out_words);
+    }
+
+    let level = Level::new();
+    let full_words = group_count / 8;
+    let (done_words, mut observed_max) = if !has_simd_bitpack(level) || full_words == 0 {
+        (0, 0)
+    } else {
+        let full_out = &mut out_words[..full_words];
+        match bit_width {
+            2 => (
+                full_words,
+                ge_mask_w2::<CHECKED>(level, src, full_out, threshold),
+            ),
+            4 => (
+                full_words,
+                ge_mask_w4::<CHECKED>(level, src, full_out, threshold),
+            ),
+            8 => (
+                full_words,
+                ge_mask_w8::<CHECKED>(level, src, full_out, threshold),
+            ),
+            3 | 5 | 6 | 7 => {
+                ge_mask_table_u8::<CHECKED>(level, src, full_out, &PLANS_U32[width - 1], threshold)
+            }
+            _ => unreachable!("bit_width validated in 2..=8"),
+        }
+    };
+
+    let done_groups = done_words * 8;
+    if done_groups < group_count {
+        let tail_max = ge_mask_tail_u8(
+            &src[done_groups * width..],
+            bit_width,
+            group_count - done_groups,
+            threshold,
+            &mut out_words[done_words..total_words],
+        );
+        if CHECKED {
+            observed_max = observed_max.max(tail_max);
+        }
+    }
+    observed_max
+}
+
+#[inline]
+pub(super) fn unpack_u8_ge_mask_impl(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    threshold: u8,
+    out_words: &mut [u64],
+) {
+    let _ = unpack_u8_ge_mask_dispatch::<false>(src, bit_width, group_count, threshold, out_words);
+}
+
+#[inline]
+pub(super) fn unpack_u8_ge_mask_checked_impl(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    threshold: u8,
+    max_level: u8,
+    out_words: &mut [u64],
+) -> Result<(), u8> {
+    if max_level == u8::MAX || bounded_by_bit_width(bit_width, u32::from(max_level) + 1) {
+        unpack_u8_ge_mask_impl(src, bit_width, group_count, threshold, out_words);
+        return Ok(());
+    }
+    let observed_max =
+        unpack_u8_ge_mask_dispatch::<true>(src, bit_width, group_count, threshold, out_words);
+    if observed_max > max_level {
+        return Err(observed_max);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Small-dictionary in-register gather via `u8x16::swizzle_dyn` / `u8x64::swizzle_dyn`
+
+/// In-register lookup table holding `<= 16` or `<= 64` dictionary bytes.
+trait SmallDictTable<S: Simd>: Copy {
+    fn load(simd: S, buf: &[u8; 64]) -> Self;
+    fn lookup_quad_store(
+        self,
+        simd: S,
+        i0: u8x16<S>,
+        i1: u8x16<S>,
+        i2: u8x16<S>,
+        i3: u8x16<S>,
+        dst: &mut [u8; 64],
+    );
+}
+
+#[derive(Clone, Copy)]
+struct Table16<S: Simd>(u8x16<S>);
+
+impl<S: Simd> SmallDictTable<S> for Table16<S> {
+    #[inline(always)]
+    fn load(simd: S, buf: &[u8; 64]) -> Self {
+        Self(u8x16::from_slice(simd, &buf[..16]))
+    }
+
+    #[inline(always)]
+    fn lookup_quad_store(
+        self,
+        _simd: S,
+        i0: u8x16<S>,
+        i1: u8x16<S>,
+        i2: u8x16<S>,
+        i3: u8x16<S>,
+        dst: &mut [u8; 64],
+    ) {
+        self.0.swizzle_dyn(i0).store_slice(&mut dst[0..16]);
+        self.0.swizzle_dyn(i1).store_slice(&mut dst[16..32]);
+        self.0.swizzle_dyn(i2).store_slice(&mut dst[32..48]);
+        self.0.swizzle_dyn(i3).store_slice(&mut dst[48..64]);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Table64<S: Simd>(u8x64<S>);
+
+impl<S: Simd> SmallDictTable<S> for Table64<S> {
+    #[inline(always)]
+    fn load(simd: S, buf: &[u8; 64]) -> Self {
+        Self(u8x64::load_array_ref(simd, buf))
+    }
+
+    #[inline(always)]
+    fn lookup_quad_store(
+        self,
+        simd: S,
+        i0: u8x16<S>,
+        i1: u8x16<S>,
+        i2: u8x16<S>,
+        i3: u8x16<S>,
+        dst: &mut [u8; 64],
+    ) {
+        let idx = simd.combine_u8x32(simd.combine_u8x16(i0, i1), simd.combine_u8x16(i2, i3));
+        self.0.swizzle_dyn(idx).store_slice(dst);
+    }
+}
+
+/// Loads the single byte-offset constant register for `W` (`1` for `W=2`, `[0,1,2,3]×4`
+/// for `W=4`, `[0..8]×2` for `W=8`, unused for `W=1`).
+#[inline(always)]
+fn small_dict_lane_offs<S: Simd, const W: usize>(simd: S) -> u8x16<S> {
+    match W {
+        2 => u8x16::splat(simd, 1),
+        4 => u8x16::load_array_ref(simd, &[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]),
+        8 => u8x16::load_array_ref(simd, &[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]),
+        _ => u8x16::splat(simd, 0),
+    }
+}
+
+/// Gathers 32 two-byte entries (`64` output bytes) from `table` for `(b0, b1)`.
+#[inline(always)]
+fn emit_small_dict_32_w2<S: Simd, T: SmallDictTable<S>>(
+    simd: S,
+    table: T,
+    one: u8x16<S>,
+    b0: u8x16<S>,
+    b1: u8x16<S>,
+    dst: &mut [u8; 64],
+) {
+    let base0 = b0 + b0;
+    let i0 = base0.zip_low(base0 | one);
+    let i1 = base0.zip_high(base0 | one);
+    let base1 = b1 + b1;
+    let i2 = base1.zip_low(base1 | one);
+    let i3 = base1.zip_high(base1 | one);
+    table.lookup_quad_store(simd, i0, i1, i2, i3, dst);
+}
+
+/// Gathers 16 four-byte entries (`64` output bytes) from `table` for `idx`.
+#[inline(always)]
+fn emit_small_dict_16_w4<S: Simd, T: SmallDictTable<S>>(
+    simd: S,
+    table: T,
+    offs4: u8x16<S>,
+    idx: u8x16<S>,
+    dst: &mut [u8; 64],
+) {
+    let base = idx << 2;
+    let d0 = base.zip_low(base);
+    let d1 = base.zip_high(base);
+    table.lookup_quad_store(
+        simd,
+        d0.zip_low(d0) | offs4,
+        d0.zip_high(d0) | offs4,
+        d1.zip_low(d1) | offs4,
+        d1.zip_high(d1) | offs4,
+        dst,
+    );
+}
+
+/// Gathers 16 eight-byte entries (`128` output bytes) from `table` for `idx`.
+#[inline(always)]
+fn emit_small_dict_16_w8<S: Simd, T: SmallDictTable<S>>(
+    simd: S,
+    table: T,
+    offs8: u8x16<S>,
+    idx: u8x16<S>,
+    dst: &mut [u8; 128],
+) {
+    let base = idx << 3;
+    let (halves, _) = dst.as_chunks_mut::<64>();
+    let d0 = base.zip_low(base);
+    let q0 = d0.zip_low(d0);
+    let q1 = d0.zip_high(d0);
+    table.lookup_quad_store(
+        simd,
+        q0.zip_low(q0) | offs8,
+        q0.zip_high(q0) | offs8,
+        q1.zip_low(q1) | offs8,
+        q1.zip_high(q1) | offs8,
+        &mut halves[0],
+    );
+    let d1 = base.zip_high(base);
+    let q2 = d1.zip_low(d1);
+    let q3 = d1.zip_high(d1);
+    table.lookup_quad_store(
+        simd,
+        q2.zip_low(q2) | offs8,
+        q2.zip_high(q2) | offs8,
+        q3.zip_low(q3) | offs8,
+        q3.zip_high(q3) | offs8,
+        &mut halves[1],
+    );
+}
+
+/// Gathers 64 `W`-byte entries (`64 * W` output bytes) from `table` for `(b0, b1, b2, b3)`.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps all 4 unpacked u8x16 index vectors and table constants in SIMD registers"
+)]
+fn emit_small_dict_64<S: Simd, T: SmallDictTable<S>, const W: usize>(
+    simd: S,
+    table: T,
+    offs: u8x16<S>,
+    b0: u8x16<S>,
+    b1: u8x16<S>,
+    b2: u8x16<S>,
+    b3: u8x16<S>,
+    dst: &mut [u8],
+) {
+    match W {
+        1 => {
+            let (chunks, _) = dst.as_chunks_mut::<64>();
+            table.lookup_quad_store(simd, b0, b1, b2, b3, &mut chunks[0]);
+        }
+        2 => {
+            let (chunks, _) = dst.as_chunks_mut::<64>();
+            emit_small_dict_32_w2(simd, table, offs, b0, b1, &mut chunks[0]);
+            emit_small_dict_32_w2(simd, table, offs, b2, b3, &mut chunks[1]);
+        }
+        4 => {
+            let (chunks, _) = dst.as_chunks_mut::<64>();
+            emit_small_dict_16_w4(simd, table, offs, b0, &mut chunks[0]);
+            emit_small_dict_16_w4(simd, table, offs, b1, &mut chunks[1]);
+            emit_small_dict_16_w4(simd, table, offs, b2, &mut chunks[2]);
+            emit_small_dict_16_w4(simd, table, offs, b3, &mut chunks[3]);
+        }
+        8 => {
+            let (chunks, _) = dst.as_chunks_mut::<128>();
+            emit_small_dict_16_w8(simd, table, offs, b0, &mut chunks[0]);
+            emit_small_dict_16_w8(simd, table, offs, b1, &mut chunks[1]);
+            emit_small_dict_16_w8(simd, table, offs, b2, &mut chunks[2]);
+            emit_small_dict_16_w8(simd, table, offs, b3, &mut chunks[3]);
+        }
+        _ => unreachable!("W validated in {{1, 2, 4, 8}}"),
+    }
+}
+
+#[inline(always)]
+fn gather_small_w1_core<S: Simd, T: SmallDictTable<S>, const W: usize, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    table: T,
+    dst: &mut [u8],
+) -> (usize, u8) {
+    let out_stride = 128 * W;
+    let chunks = dst.len() / out_stride;
+    let (src_16, _) = src[..chunks * 16].as_chunks::<16>();
+    let bit_masks = u8x16::load_array_ref(
+        simd,
+        &[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128],
+    );
+    let one = u8x16::splat(simd, 1);
+    let offs = small_dict_lane_offs::<S, W>(simd);
+    let mut max_v = u8x16::splat(simd, 0);
+
+    for (chunk_idx, in_chunk) in src_16.iter().enumerate() {
+        let raw = u8x16::load_array_ref(simd, in_chunk);
+        let mut unpack_16 = |k: usize| -> u8x16<S> {
+            let idx = u8x16::load_array_ref(simd, &DUP_1BIT_SHUFFLES[k]);
+            let vals = (raw.swizzle_dyn(idx) & bit_masks).min(one);
+            if CHECKED {
+                max_v = max_v.max(vals);
+            }
+            vals
+        };
+        let base = chunk_idx * out_stride;
+        let (a0, a1, a2, a3) = (unpack_16(0), unpack_16(1), unpack_16(2), unpack_16(3));
+        emit_small_dict_64::<S, T, W>(
+            simd,
+            table,
+            offs,
+            a0,
+            a1,
+            a2,
+            a3,
+            &mut dst[base..base + 64 * W],
+        );
+        let (b0, b1, b2, b3) = (unpack_16(4), unpack_16(5), unpack_16(6), unpack_16(7));
+        emit_small_dict_64::<S, T, W>(
+            simd,
+            table,
+            offs,
+            b0,
+            b1,
+            b2,
+            b3,
+            &mut dst[base + 64 * W..base + out_stride],
+        );
+    }
+
+    (chunks * 16, if CHECKED { max_v.reduce_max() } else { 0 })
+}
+
+#[inline(always)]
+fn gather_small_w2_core<S: Simd, T: SmallDictTable<S>, const W: usize, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    table: T,
+    dst: &mut [u8],
+) -> (usize, u8) {
+    let out_stride = 64 * W;
+    let chunks = dst.len() / out_stride;
+    let (src_16, _) = src[..chunks * 16].as_chunks::<16>();
+    let mask = u8x16::splat(simd, 0x03);
+    let offs = small_dict_lane_offs::<S, W>(simd);
+    let mut max_v = u8x16::splat(simd, 0);
+
+    for (chunk_idx, in_chunk) in src_16.iter().enumerate() {
+        let raw = u8x16::load_array_ref(simd, in_chunk);
+        let b0 = raw & mask;
+        let b1 = (raw >> 2) & mask;
+        let b2 = (raw >> 4) & mask;
+        let b3 = raw >> 6;
+        let z02_lo = b0.zip_low(b2);
+        let z13_lo = b1.zip_low(b3);
+        let z02_hi = b0.zip_high(b2);
+        let z13_hi = b1.zip_high(b3);
+        let o0 = z02_lo.zip_low(z13_lo);
+        let o1 = z02_lo.zip_high(z13_lo);
+        let o2 = z02_hi.zip_low(z13_hi);
+        let o3 = z02_hi.zip_high(z13_hi);
+        if CHECKED {
+            max_v = max_v.max(o0).max(o1).max(o2).max(o3);
+        }
+        let base = chunk_idx * out_stride;
+        emit_small_dict_64::<S, T, W>(
+            simd,
+            table,
+            offs,
+            o0,
+            o1,
+            o2,
+            o3,
+            &mut dst[base..base + out_stride],
+        );
+    }
+
+    (chunks * 8, if CHECKED { max_v.reduce_max() } else { 0 })
+}
+
+#[inline(always)]
+fn gather_small_w4_core<S: Simd, T: SmallDictTable<S>, const W: usize, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    table: T,
+    dst: &mut [u8],
+) -> (usize, u8) {
+    let mask = u8x16::splat(simd, 0x0F);
+    let offs = small_dict_lane_offs::<S, W>(simd);
+    let mut max_v = u8x16::splat(simd, 0);
+
+    if W == 1 {
+        let chunks = dst.len() / 64;
+        let (src_32, _) = src[..chunks * 32].as_chunks::<32>();
+        let (dst_64, _) = dst[..chunks * 64].as_chunks_mut::<64>();
+        for (in_chunk, out_chunk) in src_32.iter().zip(dst_64.iter_mut()) {
+            let r0 = u8x16::from_slice(simd, &in_chunk[0..16]);
+            let r1 = u8x16::from_slice(simd, &in_chunk[16..32]);
+            let (lo0, hi0) = (r0 & mask, r0 >> 4);
+            let (b0, b1) = (lo0.zip_low(hi0), lo0.zip_high(hi0));
+            let (lo1, hi1) = (r1 & mask, r1 >> 4);
+            let (b2, b3) = (lo1.zip_low(hi1), lo1.zip_high(hi1));
+            if CHECKED {
+                max_v = max_v.max(b0).max(b1).max(b2).max(b3);
+            }
+            table.lookup_quad_store(simd, b0, b1, b2, b3, out_chunk);
+        }
+        return (chunks * 8, if CHECKED { max_v.reduce_max() } else { 0 });
+    }
+
+    let out_stride = 32 * W;
+    let chunks = dst.len() / out_stride;
+    let (src_16, _) = src[..chunks * 16].as_chunks::<16>();
+    for (chunk_idx, in_chunk) in src_16.iter().enumerate() {
+        let raw = u8x16::load_array_ref(simd, in_chunk);
+        let lo = raw & mask;
+        let hi = raw >> 4;
+        let b0 = lo.zip_low(hi);
+        let b1 = lo.zip_high(hi);
+        if CHECKED {
+            max_v = max_v.max(b0).max(b1);
+        }
+        let out = &mut dst[chunk_idx * out_stride..(chunk_idx + 1) * out_stride];
+        match W {
+            2 => {
+                let (out_64, _) = out.as_chunks_mut::<64>();
+                emit_small_dict_32_w2(simd, table, offs, b0, b1, &mut out_64[0]);
+            }
+            4 => {
+                let (out_64, _) = out.as_chunks_mut::<64>();
+                emit_small_dict_16_w4(simd, table, offs, b0, &mut out_64[0]);
+                emit_small_dict_16_w4(simd, table, offs, b1, &mut out_64[1]);
+            }
+            8 => {
+                let (out_128, _) = out.as_chunks_mut::<128>();
+                emit_small_dict_16_w8(simd, table, offs, b0, &mut out_128[0]);
+                emit_small_dict_16_w8(simd, table, offs, b1, &mut out_128[1]);
+            }
+            _ => unreachable!("W validated in {{2, 4, 8}}"),
+        }
+    }
+    (chunks * 4, if CHECKED { max_v.reduce_max() } else { 0 })
+}
+
+#[inline(always)]
+fn gather_small_w8_core<S: Simd, T: SmallDictTable<S>, const W: usize, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    table: T,
+    dst: &mut [u8],
+) -> (usize, u8) {
+    let offs = small_dict_lane_offs::<S, W>(simd);
+    let mut max_v = u8x16::splat(simd, 0);
+
+    match W {
+        1 => {
+            let chunks = dst.len() / 64;
+            let (src_64, _) = src[..chunks * 64].as_chunks::<64>();
+            let (dst_64, _) = dst[..chunks * 64].as_chunks_mut::<64>();
+            for (in_chunk, out_chunk) in src_64.iter().zip(dst_64.iter_mut()) {
+                let b0 = u8x16::from_slice(simd, &in_chunk[0..16]);
+                let b1 = u8x16::from_slice(simd, &in_chunk[16..32]);
+                let b2 = u8x16::from_slice(simd, &in_chunk[32..48]);
+                let b3 = u8x16::from_slice(simd, &in_chunk[48..64]);
+                if CHECKED {
+                    max_v = max_v.max(b0).max(b1).max(b2).max(b3);
+                }
+                table.lookup_quad_store(simd, b0, b1, b2, b3, out_chunk);
+            }
+            (chunks * 8, if CHECKED { max_v.reduce_max() } else { 0 })
+        }
+        2 => {
+            let chunks = dst.len() / 64;
+            let (src_32, _) = src[..chunks * 32].as_chunks::<32>();
+            let (dst_64, _) = dst[..chunks * 64].as_chunks_mut::<64>();
+            for (in_chunk, out_chunk) in src_32.iter().zip(dst_64.iter_mut()) {
+                let b0 = u8x16::from_slice(simd, &in_chunk[0..16]);
+                let b1 = u8x16::from_slice(simd, &in_chunk[16..32]);
+                if CHECKED {
+                    max_v = max_v.max(b0).max(b1);
+                }
+                emit_small_dict_32_w2(simd, table, offs, b0, b1, out_chunk);
+            }
+            (chunks * 4, if CHECKED { max_v.reduce_max() } else { 0 })
+        }
+        4 => {
+            let chunks = dst.len() / 64;
+            let (src_16, _) = src[..chunks * 16].as_chunks::<16>();
+            let (dst_64, _) = dst[..chunks * 64].as_chunks_mut::<64>();
+            for (in_chunk, out_chunk) in src_16.iter().zip(dst_64.iter_mut()) {
+                let b0 = u8x16::load_array_ref(simd, in_chunk);
+                if CHECKED {
+                    max_v = max_v.max(b0);
+                }
+                emit_small_dict_16_w4(simd, table, offs, b0, out_chunk);
+            }
+            (chunks * 2, if CHECKED { max_v.reduce_max() } else { 0 })
+        }
+        8 => {
+            let chunks = dst.len() / 128;
+            let (src_16, _) = src[..chunks * 16].as_chunks::<16>();
+            let (dst_128, _) = dst[..chunks * 128].as_chunks_mut::<128>();
+            for (in_chunk, out_chunk) in src_16.iter().zip(dst_128.iter_mut()) {
+                let b0 = u8x16::load_array_ref(simd, in_chunk);
+                if CHECKED {
+                    max_v = max_v.max(b0);
+                }
+                emit_small_dict_16_w8(simd, table, offs, b0, out_chunk);
+            }
+            (chunks * 2, if CHECKED { max_v.reduce_max() } else { 0 })
+        }
+        _ => unreachable!("W validated in {{1, 2, 4, 8}}"),
+    }
+}
+
+/// Decodes 16 indices (2 groups of `width ∈ {3, 5, 6, 7}`) from `s[base..base + width + 16]`.
+#[inline(always)]
+fn decode_u8x16_pair<S: Simd>(
+    simd: S,
+    s: &[u8],
+    base: usize,
+    width: usize,
+    regs: PlanU32Regs<S>,
+) -> u8x16<S> {
+    let r0 = u8x16::from_slice(simd, &s[base..base + 16]);
+    let r1 = u8x16::from_slice(simd, &s[base + width..base + width + 16]);
+    let (lo0, hi0) = regs.decode(r0, r0);
+    let (lo1, hi1) = regs.decode(r1, r1);
+    lo0.narrow(hi0).narrow(lo1.narrow(hi1))
+}
+
+#[inline(always)]
+fn gather_small_table_w4_w8<S: Simd, T: SmallDictTable<S>, const W: usize, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    table: T,
+    dst: &mut [u8],
+    plan: &UnpackPlanU32,
+) -> (usize, u8) {
+    let width = usize::from(plan.width);
+    let step = width * 2;
+    let window = width + 16;
+    assert!(step <= window);
+
+    let regs = PlanU32Regs::load(simd, plan);
+    let offs = small_dict_lane_offs::<S, W>(simd);
+    let mut max_v = u8x16::splat(simd, 0);
+    let out_stride = 16 * W;
+    let total_pairs = dst.len() / out_stride;
+    let mut s = src;
+    let mut done_pairs = 0_usize;
+
+    while done_pairs < total_pairs && s.len() >= window {
+        let idx = decode_u8x16_pair(simd, s, 0, width, regs);
+        if CHECKED {
+            max_v = max_v.max(idx);
+        }
+        let out = &mut dst[done_pairs * out_stride..(done_pairs + 1) * out_stride];
+        if W == 4 {
+            let (chunks, _) = out.as_chunks_mut::<64>();
+            emit_small_dict_16_w4(simd, table, offs, idx, &mut chunks[0]);
+        } else {
+            let (chunks, _) = out.as_chunks_mut::<128>();
+            emit_small_dict_16_w8(simd, table, offs, idx, &mut chunks[0]);
+        }
+        s = &s[step..];
+        done_pairs += 1;
+    }
+
+    (done_pairs * 2, if CHECKED { max_v.reduce_max() } else { 0 })
+}
+
+#[inline(always)]
+fn gather_small_table_w1_w2<S: Simd, T: SmallDictTable<S>, const W: usize, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    table: T,
+    dst: &mut [u8],
+    plan: &UnpackPlanU32,
+) -> (usize, u8) {
+    let width = usize::from(plan.width);
+    let groups_per_iter = if W == 1 { 8 } else { 4 };
+    let step = width * groups_per_iter;
+    let window = width * (groups_per_iter - 1) + 16;
+    assert!(step <= window);
+
+    let regs = PlanU32Regs::load(simd, plan);
+    let offs = small_dict_lane_offs::<S, W>(simd);
+    let mut max_v = u8x16::splat(simd, 0);
+    let (dst_64, _) = dst.as_chunks_mut::<64>();
+    let mut s = src;
+    let mut done_chunks = 0_usize;
+
+    for out_chunk in dst_64 {
+        if s.len() < window {
+            break;
+        }
+        if W == 1 {
+            let b0 = decode_u8x16_pair(simd, s, 0, width, regs);
+            let b1 = decode_u8x16_pair(simd, s, width * 2, width, regs);
+            let b2 = decode_u8x16_pair(simd, s, width * 4, width, regs);
+            let b3 = decode_u8x16_pair(simd, s, width * 6, width, regs);
+            if CHECKED {
+                max_v = max_v.max(b0).max(b1).max(b2).max(b3);
+            }
+            table.lookup_quad_store(simd, b0, b1, b2, b3, out_chunk);
+        } else {
+            let b0 = decode_u8x16_pair(simd, s, 0, width, regs);
+            let b1 = decode_u8x16_pair(simd, s, width * 2, width, regs);
+            if CHECKED {
+                max_v = max_v.max(b0).max(b1);
+            }
+            emit_small_dict_32_w2(simd, table, offs, b0, b1, out_chunk);
+        }
+        s = &s[step..];
+        done_chunks += 1;
+    }
+
+    (
+        done_chunks * groups_per_iter,
+        if CHECKED { max_v.reduce_max() } else { 0 },
+    )
+}
+
+#[inline(always)]
+fn gather_small_dispatch_inner<
+    S: Simd,
+    T: SmallDictTable<S>,
+    const W: usize,
+    const CHECKED: bool,
+>(
+    simd: S,
+    src: &[u8],
+    bit_width: u8,
+    table_buf: &[u8; 64],
+    dst: &mut [u8],
+) -> (usize, u8) {
+    let table = T::load(simd, table_buf);
+    match bit_width {
+        1 => gather_small_w1_core::<S, T, W, CHECKED>(simd, src, table, dst),
+        2 => gather_small_w2_core::<S, T, W, CHECKED>(simd, src, table, dst),
+        4 => gather_small_w4_core::<S, T, W, CHECKED>(simd, src, table, dst),
+        8 => gather_small_w8_core::<S, T, W, CHECKED>(simd, src, table, dst),
+        3 | 5 | 6 | 7 => {
+            let plan = &PLANS_U32[usize::from(bit_width) - 1];
+            if W <= 2 {
+                gather_small_table_w1_w2::<S, T, W, CHECKED>(simd, src, table, dst, plan)
+            } else {
+                gather_small_table_w4_w8::<S, T, W, CHECKED>(simd, src, table, dst, plan)
+            }
+        }
+        _ => unreachable!("bit_width validated in 1..=8"),
+    }
+}
+
+#[inline(never)]
+fn gather_small_t16<const W: usize, const CHECKED: bool>(
+    level: Level,
+    src: &[u8],
+    bit_width: u8,
+    table_buf: &[u8; 64],
+    dst: &mut [u8],
+) -> (usize, u8) {
+    dispatch!(level, simd => gather_small_dispatch_inner::<_, Table16<_>, W, CHECKED>(simd, src, bit_width, table_buf, dst))
+}
+
+#[inline(never)]
+fn gather_small_t64<const W: usize, const CHECKED: bool>(
+    level: Level,
+    src: &[u8],
+    bit_width: u8,
+    table_buf: &[u8; 64],
+    dst: &mut [u8],
+) -> (usize, u8) {
+    dispatch!(level, simd => gather_small_dispatch_inner::<_, Table64<_>, W, CHECKED>(simd, src, bit_width, table_buf, dst))
+}
+
+/// Scalar tail for `gather_packed_small_dict`, clamping out-of-range indices to `max_valid`
+/// so untrusted input never panics before the checked error return.
+fn gather_small_tail<const W: usize>(
+    src: &[u8],
+    bit_width: u8,
+    table_buf: &[u8; 64],
+    dict_len: u32,
+    dst: &mut [u8],
+) -> u8 {
+    let w = usize::from(bit_width);
+    let max_valid = (dict_len as usize) - 1;
+    let (table_entries, _) = table_buf.as_chunks::<W>();
+    let (dst_vals, _) = dst.as_chunks_mut::<W>();
+    let (dst_groups, _) = dst_vals.as_chunks_mut::<8>();
+    let needed = dst_groups.len() * w;
+    assert!(src.len() >= needed);
+
+    let mut max_val = 0_u8;
+    for (src_group, dst_group) in src[..needed].chunks_exact(w).zip(dst_groups.iter_mut()) {
+        let vals: [u8; 8] = if bit_width == 8 {
+            std::array::from_fn(|i| src_group[i])
+        } else {
+            unpack_group_u8_scalar(src_group, bit_width)
+        };
+        for (slot, v) in dst_group.iter_mut().zip(vals) {
+            max_val = max_val.max(v);
+            *slot = table_entries[usize::from(v).min(max_valid)];
+        }
+    }
+    max_val
+}
+
+/// Cold diagnostic scanner: returns the first unpacked `u8` index `>= max_exclusive` in `src`.
+#[cold]
+#[inline(never)]
+fn find_first_ge_packed_u8(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    max_exclusive: u32,
+) -> u32 {
+    let w = usize::from(bit_width);
+    let needed = group_count * w;
+    if bit_width == 8 {
+        for &v in &src[..needed] {
+            if u32::from(v) >= max_exclusive {
+                return u32::from(v);
+            }
+        }
+    } else {
+        for src_group in src[..needed].chunks_exact(w) {
+            for v in unpack_group_u8_scalar(src_group, bit_width) {
+                if u32::from(v) >= max_exclusive {
+                    return u32::from(v);
+                }
+            }
+        }
+    }
+    unreachable!("observed max >= max_exclusive guarantees an offending lane")
+}
+
+pub(super) fn gather_packed_small_dict_impl<const W: usize>(
+    src: &[u8],
+    bit_width: u8,
+    dict: &[u8],
+    dict_len: u32,
+    bounded: bool,
+    dst: &mut [u8],
+) -> Result<bool, u32> {
+    if !matches!(W, 1 | 2 | 4 | 8) || bit_width > 8 || dict_len == 0 {
+        return Ok(false);
+    }
+    let dict_bytes = (dict_len as usize).saturating_mul(W);
+    if dict_bytes > 64 {
+        return Ok(false);
+    }
+    assert!(dst.len().is_multiple_of(8 * W));
+    let total_groups = dst.len() / (8 * W);
+    let width = usize::from(bit_width);
+    assert!(src.len() >= total_groups * width);
+    assert!(dict.len() >= dict_bytes);
+    if total_groups == 0 {
+        return Ok(true);
+    }
+    if bit_width == 0 {
+        let entry: [u8; W] = std::array::from_fn(|i| dict[i]);
+        let (dst_vals, _) = dst.as_chunks_mut::<W>();
+        dst_vals.fill(entry);
+        return Ok(true);
+    }
+
+    let level = Level::new();
+    if !has_simd_bitpack(level) {
+        return Ok(false);
+    }
+
+    let mut table_buf = [0_u8; 64];
+    table_buf[..dict_bytes].copy_from_slice(&dict[..dict_bytes]);
+    let effective_bytes = dict_bytes.min((1_usize << width) * W);
+    let use_t16 = effective_bytes <= 16;
+    let checked = !bounded && !bounded_by_bit_width(bit_width, dict_len);
+
+    let (done_groups, mut observed_max) = match (use_t16, checked) {
+        (true, false) => gather_small_t16::<W, false>(level, src, bit_width, &table_buf, dst),
+        (true, true) => gather_small_t16::<W, true>(level, src, bit_width, &table_buf, dst),
+        (false, false) => gather_small_t64::<W, false>(level, src, bit_width, &table_buf, dst),
+        (false, true) => gather_small_t64::<W, true>(level, src, bit_width, &table_buf, dst),
+    };
+
+    if done_groups < total_groups {
+        let tail_max = gather_small_tail::<W>(
+            &src[done_groups * width..],
+            bit_width,
+            &table_buf,
+            dict_len,
+            &mut dst[done_groups * 8 * W..],
+        );
+        if checked {
+            observed_max = observed_max.max(tail_max);
+        }
+    }
+
+    if checked && u32::from(observed_max) >= dict_len {
+        return Err(find_first_ge_packed_u8(
+            src,
+            bit_width,
+            total_groups,
+            dict_len,
+        ));
+    }
+    Ok(true)
 }

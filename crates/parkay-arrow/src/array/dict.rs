@@ -60,6 +60,16 @@ impl DictKeyType {
             }),
         }
     }
+
+    /// Minimum `parkay` dictionary code width enabling zero-copy key handoff for this
+    /// Arrow key type (`U16` for 16-bit keys, `U32` for 32-bit keys, `U8` otherwise).
+    pub(crate) const fn min_code_width(self) -> DictionaryCodeWidth {
+        match self {
+            Self::Int8 | Self::UInt8 | Self::Int64 | Self::UInt64 => DictionaryCodeWidth::U8,
+            Self::Int16 | Self::UInt16 => DictionaryCodeWidth::U16,
+            Self::Int32 | Self::UInt32 => DictionaryCodeWidth::U32,
+        }
+    }
 }
 
 /// Decoded dictionary state cached once per row group for a dictionary-encoded leaf.
@@ -704,4 +714,89 @@ fn encode_primitive_fallback(
         .add_buffer(unique_buf)
         .build()?;
     Ok((codes, make_array(dict_data)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn min_code_width_matches_zero_copy_key_types() {
+        assert_eq!(DictKeyType::Int8.min_code_width(), DictionaryCodeWidth::U8);
+        assert_eq!(DictKeyType::UInt8.min_code_width(), DictionaryCodeWidth::U8);
+        assert_eq!(
+            DictKeyType::Int16.min_code_width(),
+            DictionaryCodeWidth::U16
+        );
+        assert_eq!(
+            DictKeyType::UInt16.min_code_width(),
+            DictionaryCodeWidth::U16
+        );
+        assert_eq!(
+            DictKeyType::Int32.min_code_width(),
+            DictionaryCodeWidth::U32
+        );
+        assert_eq!(
+            DictKeyType::UInt32.min_code_width(),
+            DictionaryCodeWidth::U32
+        );
+        assert_eq!(DictKeyType::Int64.min_code_width(), DictionaryCodeWidth::U8);
+        assert_eq!(
+            DictKeyType::UInt64.min_code_width(),
+            DictionaryCodeWidth::U8
+        );
+    }
+
+    #[test]
+    fn cast_codes_is_zero_copy_when_widths_match_and_keeps_signed_bounds() {
+        // U32 -> Int32 / UInt32: zero-copy pointer identity.
+        let raw_signed32 = MutableBuffer::from_iter([0_u32, 1, 2, 3]);
+        let ptr_signed32 = raw_signed32.as_ptr();
+        let signed32_buf = cast_codes_i32(raw_signed32, DictionaryCodeWidth::U32, 4, 4, 0).unwrap();
+        assert_eq!(signed32_buf.as_ptr(), ptr_signed32);
+
+        let raw_unsigned32 = MutableBuffer::from_iter([0_u32, 1, 2, 3]);
+        let ptr_unsigned32 = raw_unsigned32.as_ptr();
+        let unsigned32_buf = cast_codes_u32(raw_unsigned32, DictionaryCodeWidth::U32, 4);
+        assert_eq!(unsigned32_buf.as_ptr(), ptr_unsigned32);
+
+        // U16 -> Int16 / UInt16: zero-copy pointer identity.
+        let raw_signed16 = MutableBuffer::from_iter([0_u16, 1, 2, 3]);
+        let ptr_signed16 = raw_signed16.as_ptr();
+        let signed16_buf = cast_codes_2byte(
+            raw_signed16,
+            DictionaryCodeWidth::U16,
+            4,
+            4,
+            i16::MAX as usize + 1,
+            DataType::Int16,
+            0,
+        )
+        .unwrap();
+        assert_eq!(signed16_buf.as_ptr(), ptr_signed16);
+
+        // Signed overflow bounds still enforced on Int8 and Int16.
+        let raw_over_i8 = MutableBuffer::from_iter([0_u8; 4]);
+        cast_codes_1byte(
+            raw_over_i8,
+            DictionaryCodeWidth::U8,
+            4,
+            129,
+            i8::MAX as usize + 1,
+            DataType::Int8,
+            0,
+        )
+        .unwrap_err();
+        let raw_over_i16 = MutableBuffer::from_iter([0_u16; 4]);
+        cast_codes_2byte(
+            raw_over_i16,
+            DictionaryCodeWidth::U16,
+            4,
+            32_769,
+            i16::MAX as usize + 1,
+            DataType::Int16,
+            0,
+        )
+        .unwrap_err();
+    }
 }

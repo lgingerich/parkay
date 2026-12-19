@@ -3,7 +3,10 @@
 
 use super::core::{RunHeader, RunKind, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
-use crate::primitives::{unpack_group_padded, unpack_groups_u8};
+use crate::primitives::{
+    BitCursor, unpack_group_padded, unpack_groups_checked_u8, unpack_groups_u8, unpack_u8_ge_mask,
+    unpack_u8_ge_mask_checked,
+};
 
 /// One stretch of symbols from [`ByteRleDecoder::walk_runs`], exactly as the stream holds
 /// them: nothing is checked against a maximum.
@@ -459,6 +462,296 @@ impl ByteRleDecoder {
         }
         Ok(())
     }
+
+    /// Fast path for full 64-symbol group-aligned bit-packed blocks (`bit_width >= 3`):
+    /// unpacks 8 groups directly into `dst` with fused SIMD bounds validation (`<= max_value`)
+    /// and returns `Ok(true)`, avoiding intermediate stack staging.
+    ///
+    /// Returns `Ok(false)` without consuming input if the stream is not currently
+    /// group-aligned inside a bit-packed run with at least 64 symbols remaining.
+    #[inline]
+    pub(crate) fn try_decode_full_block_bytes(
+        &mut self,
+        input: &[u8],
+        dst: &mut [u8; 64],
+        max_value: u8,
+    ) -> Result<bool, RleError> {
+        if !matches!(self.kind, RunKind::BitPacked) || self.lane != 0 || self.run_remaining < 64 {
+            return Ok(false);
+        }
+        let bit_width = self.bit_width;
+        let packed_size = 8 * u64::from(bit_width);
+        let packed = checked_span(input, self.pos, packed_size)?;
+        let bounded = (1_u16 << bit_width) <= u16::from(max_value) + 1;
+        if bounded {
+            unpack_groups_u8(packed, dst, bit_width);
+        } else {
+            unpack_groups_checked_u8(packed, dst, bit_width, u32::from(max_value) + 1).map_err(
+                |value| RleError::ValueOutOfRange {
+                    value,
+                    max: u32::from(max_value),
+                },
+            )?;
+        }
+        advance_pos(&mut self.pos, packed_size)?;
+        self.run_remaining -= 64;
+        Ok(true)
+    }
+
+    /// Consumes `full_groups` whole 8-symbol groups (`lane == 0`) via fused SIMD
+    /// `unpack_u8_ge_mask` / `unpack_u8_ge_mask_checked`, pushing mask bits into `dst` (when
+    /// present) and returning the number of `1` bits.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "borrows caller-hoisted stack words buffer to avoid per-run zeroing"
+    )]
+    fn walk_ge_full_groups(
+        &mut self,
+        input: &[u8],
+        mut dst: Option<(&mut [u8], &mut BitCursor)>,
+        full_groups: usize,
+        threshold: u8,
+        max_value: u8,
+        bounded: bool,
+        words: &mut [u64; 32],
+    ) -> Result<u32, RleError> {
+        let bit_width = self.bit_width;
+        let group_size = usize::from(bit_width);
+        let packed_size = (full_groups as u64) * u64::from(bit_width);
+        let packed = checked_span(input, self.pos, packed_size)?;
+        let max_groups_per_batch = words.len() * 8;
+        let mut ones = 0_u32;
+        let mut group_done = 0_usize;
+
+        while group_done < full_groups {
+            let batch_groups = (full_groups - group_done).min(max_groups_per_batch);
+            let batch_words = batch_groups.div_ceil(8);
+            let batch_src =
+                &packed[group_done * group_size..(group_done + batch_groups) * group_size];
+            if bounded {
+                unpack_u8_ge_mask(
+                    batch_src,
+                    bit_width,
+                    batch_groups,
+                    threshold,
+                    &mut words[..batch_words],
+                );
+            } else {
+                unpack_u8_ge_mask_checked(
+                    batch_src,
+                    bit_width,
+                    batch_groups,
+                    threshold,
+                    max_value,
+                    &mut words[..batch_words],
+                )
+                .map_err(|value| RleError::ValueOutOfRange {
+                    value: u32::from(value),
+                    max: u32::from(max_value),
+                })?;
+            }
+            let full_w = batch_groups / 8;
+            for &word in &words[..full_w] {
+                if let Some((buf, cursor)) = dst.as_mut() {
+                    cursor.push_word(buf, word, 64);
+                }
+                ones += word.count_ones();
+            }
+            let rem_groups = batch_groups % 8;
+            if rem_groups > 0 {
+                let last_word = words[full_w];
+                if let Some((buf, cursor)) = dst.as_mut() {
+                    cursor.push_word(buf, last_word, (rem_groups * 8) as u32);
+                }
+                ones += last_word.count_ones();
+            }
+            group_done += batch_groups;
+        }
+        advance_pos(&mut self.pos, packed_size)?;
+        self.run_remaining -= (full_groups * 8) as u32;
+        Ok(ones)
+    }
+
+    /// Consumes up to `take` symbols from a partial 8-symbol bit-packed group, returning
+    /// `(step_count, ones_count)`.
+    #[inline]
+    fn walk_ge_partial_group(
+        &mut self,
+        input: &[u8],
+        dst: Option<(&mut [u8], &mut BitCursor)>,
+        take: u32,
+        threshold: u8,
+        max_value: u8,
+        bounded: bool,
+    ) -> Result<(u32, u32), RleError> {
+        let bit_width = self.bit_width;
+        let group_size = usize::from(bit_width);
+        let lanes_left = 8 - self.lane;
+        let step = u8::try_from(take).map_or(lanes_left, |t| t.min(lanes_left));
+        let end_lane = self.lane + step;
+        let lane_index = usize::from(self.lane);
+        let end_lane_index = usize::from(end_lane);
+        let needed = (end_lane_index * group_size).div_ceil(8);
+        let _ = checked_span(input, self.pos, needed as u64)?;
+        let available = &input[self.pos as usize..];
+        let packed = &available[..available.len().min(group_size)];
+        let group = unpack_group_padded::<u8>(packed, bit_width);
+        let slice = &group[lane_index..end_lane_index];
+        if !bounded {
+            let max_seen = slice.iter().copied().fold(0_u8, u8::max);
+            if max_seen > max_value {
+                return Err(RleError::ValueOutOfRange {
+                    value: u32::from(max_seen),
+                    max: u32::from(max_value),
+                });
+            }
+        }
+        let mut mask = 0_u64;
+        for (bit, &v) in slice.iter().enumerate() {
+            mask |= u64::from(v >= threshold) << bit;
+        }
+        let step_u32 = u32::from(step);
+        if let Some((buf, cursor)) = dst {
+            cursor.push_word(buf, mask, step_u32);
+        }
+        if end_lane == 8 {
+            advance_pos(&mut self.pos, u64::from(bit_width))?;
+            self.lane = 0;
+        } else {
+            self.lane = end_lane;
+        }
+        self.run_remaining -= step_u32;
+        Ok((step_u32, mask.count_ones()))
+    }
+
+    /// Walks `count` symbols from `input`, validating every symbol is `<= max_value` and
+    /// optionally writing `symbol >= threshold` bits into `dst`, returning the number of
+    /// symbols `>= threshold`.
+    ///
+    /// Full 8-symbol bit-packed groups run through [`unpack_u8_ge_mask`] /
+    /// [`unpack_u8_ge_mask_checked`] directly into `u64` words with zero intermediate
+    /// `[u8; 64]` byte-buffer staging.
+    #[inline(always)]
+    fn walk_ge_bits(
+        &mut self,
+        input: &[u8],
+        mut dst: Option<(&mut [u8], &mut BitCursor)>,
+        count: u32,
+        threshold: u8,
+        max_value: u8,
+    ) -> Result<u32, RleError> {
+        let bounded = (1_u16 << self.bit_width) <= u16::from(max_value) + 1;
+        let mut words = [0_u64; 32];
+        let mut ones = 0_u32;
+        let mut done = 0_u32;
+
+        // Bounded: every iteration advances `done` by >= 1 up to `count`, and
+        // `load_next_run` consumes >= 1 byte per run header.
+        while done < count {
+            if self.run_remaining == 0 {
+                self.load_next_run(input)?;
+            }
+            let take = (count - done).min(self.run_remaining);
+            match self.kind {
+                RunKind::Repeated => {
+                    let value = self.run_value;
+                    if value > max_value {
+                        return Err(RleError::ValueOutOfRange {
+                            value: u32::from(value),
+                            max: u32::from(max_value),
+                        });
+                    }
+                    let bit = value >= threshold;
+                    if let Some((buf, cursor)) = dst.as_mut() {
+                        cursor.push_repeated(buf, bit, take);
+                    }
+                    if bit {
+                        ones += take;
+                    }
+                    self.run_remaining -= take;
+                    done += take;
+                }
+                RunKind::BitPacked if self.lane == 0 && take >= 8 => {
+                    let full_groups = (take / 8) as usize;
+                    let sub_dst = dst
+                        .as_mut()
+                        .map(|(buf, cursor)| (&mut **buf, &mut **cursor));
+                    ones += self.walk_ge_full_groups(
+                        input,
+                        sub_dst,
+                        full_groups,
+                        threshold,
+                        max_value,
+                        bounded,
+                        &mut words,
+                    )?;
+                    done += (full_groups * 8) as u32;
+                }
+                RunKind::BitPacked => {
+                    let sub_dst = dst
+                        .as_mut()
+                        .map(|(buf, cursor)| (&mut **buf, &mut **cursor));
+                    let (step, step_ones) = self.walk_ge_partial_group(
+                        input, sub_dst, take, threshold, max_value, bounded,
+                    )?;
+                    ones += step_ones;
+                    done += step;
+                }
+            }
+        }
+        Ok(ones)
+    }
+
+    /// Decodes `count` symbols from `input`, validating every symbol is `<= max_value` and
+    /// writing `symbol >= threshold` bits into `dst` from `bit_offset`, returning the number
+    /// of `1` bits written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is truncated, overflows a run header, or holds a
+    /// symbol above `max_value`.
+    #[inline(never)]
+    pub(crate) fn decode_ge_bits(
+        &mut self,
+        input: &[u8],
+        dst: &mut [u8],
+        bit_offset: usize,
+        count: u32,
+        threshold: u8,
+        max_value: u8,
+    ) -> Result<u32, RleError> {
+        if count == 0 {
+            return Ok(0);
+        }
+        assert!((bit_offset + count as usize).div_ceil(8) <= dst.len());
+        let mut cursor = BitCursor::new(dst, bit_offset);
+        let ones =
+            self.walk_ge_bits(input, Some((dst, &mut cursor)), count, threshold, max_value)?;
+        cursor.finish(dst);
+        Ok(ones)
+    }
+
+    /// Passes over `count` symbols from `input`, validating every symbol is `<= max_value`
+    /// and returning how many are `>= threshold`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RleError`] if `input` is truncated, overflows a run header, or holds a
+    /// symbol above `max_value`.
+    #[inline(never)]
+    pub(crate) fn skip_ge_count(
+        &mut self,
+        input: &[u8],
+        count: u32,
+        threshold: u8,
+        max_value: u8,
+    ) -> Result<u32, RleError> {
+        if count == 0 {
+            return Ok(0);
+        }
+        self.walk_ge_bits(input, None, count, threshold, max_value)
+    }
 }
 
 #[cfg(test)]
@@ -683,5 +976,103 @@ mod tests {
             rep_dec.decode_word_2bit(&truncated_rep, 2),
             Err(RleError::UnexpectedEof)
         );
+    }
+
+    #[test]
+    fn decode_ge_bits_and_skip_ge_count_match_walk_runs_across_widths() {
+        use crate::encoding::rle::tests::{GeneralTestRun, serialize_general_runs};
+
+        for bit_width in 2_u8..=8 {
+            let max_possible = ((1_u16 << bit_width) - 1) as u8;
+            let max_value = max_possible.saturating_sub(1).max(2);
+            let vals_a: Vec<u32> = (0_u32..160)
+                .map(|i| (i * 7 + 3) % (u32::from(max_value) + 1))
+                .collect();
+            let vals_b: Vec<u32> = (0_u32..24)
+                .map(|i| (i * 5 + 1) % (u32::from(max_value) + 1))
+                .collect();
+            let (stream, all_values) = serialize_general_runs(
+                &[
+                    GeneralTestRun::Repeated {
+                        value: u32::from(max_value),
+                        count: 11,
+                    },
+                    GeneralTestRun::BitPacked { values: vals_a },
+                    GeneralTestRun::Repeated { value: 0, count: 9 },
+                    GeneralTestRun::BitPacked { values: vals_b },
+                ],
+                bit_width,
+            );
+            let levels: Vec<u8> = all_values.iter().map(|&v| v as u8).collect();
+            let total = levels.len();
+
+            for threshold in [0_u8, 1, max_value / 2, max_value] {
+                for bit_offset in [0_usize, 3, 7] {
+                    let mut dst = vec![0xA5_u8; (bit_offset + total).div_ceil(8)];
+                    let mut dec = ByteRleDecoder::new(bit_width);
+                    let mut skip_dec = ByteRleDecoder::new(bit_width);
+                    let steps = [5_usize, 71, 3, 64, 17, total];
+                    let mut done = 0_usize;
+                    let mut total_ones = 0_u32;
+                    for step in steps {
+                        if done >= total {
+                            break;
+                        }
+                        let take = (total - done).min(step);
+                        let take_u32 = u32::try_from(take).unwrap();
+                        let ones = dec
+                            .decode_ge_bits(
+                                &stream,
+                                &mut dst,
+                                bit_offset + done,
+                                take_u32,
+                                threshold,
+                                max_value,
+                            )
+                            .unwrap();
+                        let skipped = skip_dec
+                            .skip_ge_count(&stream, take_u32, threshold, max_value)
+                            .unwrap();
+                        assert_eq!(ones, skipped);
+                        total_ones += ones;
+                        done += take;
+                    }
+                    let expected_ones: u32 =
+                        levels.iter().map(|&v| u32::from(v >= threshold)).sum();
+                    assert_eq!(
+                        total_ones, expected_ones,
+                        "bw={bit_width} thresh={threshold} off={bit_offset}"
+                    );
+                    for (i, &lvl) in levels.iter().enumerate() {
+                        let bit_pos = bit_offset + i;
+                        let got = (dst[bit_pos >> 3] >> (bit_pos & 7)) & 1 != 0;
+                        assert_eq!(
+                            got,
+                            lvl >= threshold,
+                            "bw={bit_width} thresh={threshold} off={bit_offset} i={i}"
+                        );
+                    }
+                }
+            }
+
+            // Out-of-range check in bit-packed run for `decode_ge_bits` and `try_decode_full_block_bytes`.
+            if max_value < max_possible {
+                let mut bad_vals = vec![0_u32; 72];
+                bad_vals[65] = u32::from(max_possible);
+                let (bad_stream, _) = serialize_general_runs(
+                    &[GeneralTestRun::BitPacked { values: bad_vals }],
+                    bit_width,
+                );
+                let mut dst = [0_u8; 9];
+                let mut dec = ByteRleDecoder::new(bit_width);
+                assert_eq!(
+                    dec.decode_ge_bits(&bad_stream, &mut dst, 0, 72, max_value, max_value),
+                    Err(RleError::ValueOutOfRange {
+                        value: u32::from(max_possible),
+                        max: u32::from(max_value),
+                    })
+                );
+            }
+        }
     }
 }
