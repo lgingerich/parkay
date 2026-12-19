@@ -875,84 +875,15 @@ fn extract_bytes_for_form(
     }
 }
 
-/// Evaluates `pred` over an 8-element group of fixed-width `N`-byte values, packing the
-/// results into an LSB-first `u8` bitmask so LLVM can auto-vectorize numeric comparisons.
+/// Packs the results of `pred` over at most 64 values into an LSB-first `u64` bitmask.
 #[inline(always)]
-fn pack_octet<const N: usize, T>(
-    octet: &[[u8; N]; 8],
-    decode: &impl Fn([u8; N]) -> T,
-    pred: &impl Fn(T) -> bool,
-) -> u8 {
-    u8::from(pred(decode(octet[0])))
-        | (u8::from(pred(decode(octet[1]))) << 1)
-        | (u8::from(pred(decode(octet[2]))) << 2)
-        | (u8::from(pred(decode(octet[3]))) << 3)
-        | (u8::from(pred(decode(octet[4]))) << 4)
-        | (u8::from(pred(decode(octet[5]))) << 5)
-        | (u8::from(pred(decode(octet[6]))) << 6)
-        | (u8::from(pred(decode(octet[7]))) << 7)
-}
-
-/// Evaluates `pred` over `chunks`, packing 64 elements per word via 8-element groups into
-/// `out_words` and returning the number of matching items.
-#[inline(always)]
-fn pack_chunk_matches<const N: usize, T>(
-    chunks: &[[u8; N]],
-    decode: impl Fn([u8; N]) -> T,
-    pred: impl Fn(T) -> bool,
-    out_words: &mut [u64],
-) -> u32 {
-    let (blocks, tail) = chunks.as_chunks::<64>();
-    let mut matched = 0_u32;
-    for (word_out, block) in out_words.iter_mut().zip(blocks) {
-        let (octets, _) = block.as_chunks::<8>();
-        let mut bytes = [0_u8; 8];
-        for (byte_out, octet) in bytes.iter_mut().zip(octets) {
-            *byte_out = pack_octet(octet, &decode, &pred);
-        }
-        let word = u64::from_le_bytes(bytes);
-        *word_out = word;
-        matched += word.count_ones();
+fn pack_word<T: Copy>(values: &[T], mut pred: impl FnMut(T) -> bool) -> u64 {
+    debug_assert!(values.len() <= 64);
+    let mut word = 0_u64;
+    for (bit, &v) in values.iter().enumerate() {
+        word |= u64::from(pred(v)) << bit;
     }
-    if !tail.is_empty() {
-        let mut word = 0_u64;
-        for (bit, &raw) in tail.iter().enumerate() {
-            word |= u64::from(pred(decode(raw))) << bit;
-        }
-        out_words[blocks.len()] = word;
-        matched += word.count_ones();
-    }
-    matched
-}
-
-/// Scalar bit-packing loop for non-vectorizable predicates (`CompareOp::In`) to avoid
-/// 8-way unrolling code bloat around binary search.
-#[inline]
-fn pack_chunk_matches_scalar<const N: usize, T>(
-    chunks: &[[u8; N]],
-    decode: impl Fn([u8; N]) -> T,
-    pred: impl Fn(T) -> bool,
-    out_words: &mut [u64],
-) -> u32 {
-    let (blocks, tail) = chunks.as_chunks::<64>();
-    let mut matched = 0_u32;
-    for (word_out, block) in out_words.iter_mut().zip(blocks) {
-        let mut word = 0_u64;
-        for (bit, &raw) in block.iter().enumerate() {
-            word |= u64::from(pred(decode(raw))) << bit;
-        }
-        *word_out = word;
-        matched += word.count_ones();
-    }
-    if !tail.is_empty() {
-        let mut word = 0_u64;
-        for (bit, &raw) in tail.iter().enumerate() {
-            word |= u64::from(pred(decode(raw))) << bit;
-        }
-        out_words[blocks.len()] = word;
-        matched += word.count_ones();
-    }
-    matched
+    word
 }
 
 /// Evaluates a single [`BytesCompare`] against a byte slice `value`, using sorted
@@ -1049,65 +980,108 @@ fn pack_matches<T>(
     matched
 }
 
-/// Evaluates `op` over `count` fixed-width `N`-byte values in `values`, packing results
-/// into `out_words`.
+/// Evaluates `op` over at most 64 totally ordered (`Ord`) values, returning an LSB-first
+/// `u64` match bitmask.
+#[inline(never)]
+fn eval_ord_word<T: Copy + Ord>(values: &[T], op: CompareOp<T>, in_values: &[T]) -> u64 {
+    match op {
+        CompareOp::Eq(lit) => pack_word(values, |v| v == lit),
+        CompareOp::NotEq(lit) => pack_word(values, |v| v != lit),
+        CompareOp::Lt(lit) => pack_word(values, |v| v < lit),
+        CompareOp::LtEq(lit) => pack_word(values, |v| v <= lit),
+        CompareOp::Gt(lit) => pack_word(values, |v| v > lit),
+        CompareOp::GtEq(lit) => pack_word(values, |v| v >= lit),
+        CompareOp::Between { low, high } => pack_word(values, |v| v >= low && v <= high),
+        CompareOp::In => {
+            if in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
+                let min = in_values[0];
+                let max = in_values[in_values.len() - 1];
+                pack_word(values, |v| {
+                    v >= min && v <= max && in_values.binary_search(&v).is_ok()
+                })
+            } else {
+                pack_word(values, |v| in_values.contains(&v))
+            }
+        }
+    }
+}
+
+/// Evaluates `op` over at most 64 IEEE 754 floating-point values under SQL partial order,
+/// returning an LSB-first `u64` match bitmask.
+#[inline(never)]
+fn eval_float_word<T: Copy + PartialOrd>(
+    values: &[T],
+    op: CompareOp<T>,
+    in_values: &[T],
+    is_nan: fn(T) -> bool,
+    normalize: fn(T) -> T,
+    cmp: fn(T, T) -> Ordering,
+) -> u64 {
+    match op {
+        CompareOp::Eq(lit) => pack_word(values, |v| v == lit),
+        CompareOp::NotEq(lit) => pack_word(values, |v| v != lit),
+        CompareOp::Lt(lit) => pack_word(values, |v| v < lit),
+        CompareOp::LtEq(lit) => pack_word(values, |v| v <= lit),
+        CompareOp::Gt(lit) => pack_word(values, |v| v > lit),
+        CompareOp::GtEq(lit) => pack_word(values, |v| v >= lit),
+        CompareOp::Between { low, high } => pack_word(values, |v| v >= low && v <= high),
+        CompareOp::In => {
+            if in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
+                let min = in_values[0];
+                let max = in_values[in_values.len() - 1];
+                pack_word(values, |v| {
+                    if is_nan(v) {
+                        return false;
+                    }
+                    let nv = normalize(v);
+                    cmp(nv, min) != Ordering::Less
+                        && cmp(nv, max) != Ordering::Greater
+                        && in_values.binary_search_by(|&x| cmp(x, nv)).is_ok()
+                })
+            } else {
+                pack_word(values, |v| !is_nan(v) && in_values.contains(&normalize(v)))
+            }
+        }
+    }
+}
+
+/// Decodes `count` fixed-width `N`-byte floating-point values in 64-element stack blocks
+/// and evaluates `op` under SQL partial order via [`eval_float_word`].
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "generic fixed-width evaluation kernel parameterized by decode/order callbacks"
+    reason = "generic floating-point evaluation driver parameterized by decode and SQL order callbacks"
 )]
-fn eval_fixed_chunks<const N: usize, T: Copy + PartialOrd>(
+fn eval_float_chunks<const N: usize, T: Copy + PartialOrd>(
     values: &[u8],
     count: u32,
     op: CompareOp<T>,
     in_values: &[T],
     decode: impl Fn([u8; N]) -> T,
-    is_nan: impl Fn(T) -> bool,
-    normalize: impl Fn(T) -> T,
-    cmp: impl Fn(&T, &T) -> Ordering,
+    is_nan: fn(T) -> bool,
+    normalize: fn(T) -> T,
+    cmp: fn(T, T) -> Ordering,
     out_words: &mut [u64],
 ) -> u32 {
     let (chunks, _) = values.as_chunks::<N>();
     debug_assert!(chunks.len() >= count as usize);
     let chunks = &chunks[..count as usize];
-    match op {
-        CompareOp::Eq(lit) => pack_chunk_matches(chunks, decode, |v| v == lit, out_words),
-        CompareOp::NotEq(lit) => pack_chunk_matches(chunks, decode, |v| v != lit, out_words),
-        CompareOp::Lt(lit) => pack_chunk_matches(chunks, decode, |v| v < lit, out_words),
-        CompareOp::LtEq(lit) => pack_chunk_matches(chunks, decode, |v| v <= lit, out_words),
-        CompareOp::Gt(lit) => pack_chunk_matches(chunks, decode, |v| v > lit, out_words),
-        CompareOp::GtEq(lit) => pack_chunk_matches(chunks, decode, |v| v >= lit, out_words),
-        CompareOp::Between { low, high } => {
-            pack_chunk_matches(chunks, decode, |v| v >= low && v <= high, out_words)
+    let Some(&first) = chunks.first() else {
+        return 0;
+    };
+    debug_assert!(out_words.len() >= (count as usize).div_ceil(64));
+    let mut buf = [decode(first); 64];
+    let mut matched = 0_u32;
+    for (word_out, block) in out_words.iter_mut().zip(chunks.chunks(64)) {
+        let len = block.len();
+        for (dst, &raw) in buf[..len].iter_mut().zip(block) {
+            *dst = decode(raw);
         }
-        CompareOp::In => {
-            if in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
-                let min = in_values[0];
-                let max = in_values[in_values.len() - 1];
-                pack_chunk_matches_scalar(
-                    chunks,
-                    decode,
-                    |v| {
-                        if is_nan(v) {
-                            return false;
-                        }
-                        let nv = normalize(v);
-                        cmp(&nv, &min) != Ordering::Less
-                            && cmp(&nv, &max) != Ordering::Greater
-                            && in_values.binary_search_by(|x| cmp(x, &nv)).is_ok()
-                    },
-                    out_words,
-                )
-            } else {
-                pack_chunk_matches_scalar(
-                    chunks,
-                    decode,
-                    |v| !is_nan(v) && in_values.contains(&normalize(v)),
-                    out_words,
-                )
-            }
-        }
+        let word = eval_float_word(&buf[..len], op, in_values, is_nan, normalize, cmp);
+        *word_out = word;
+        matched += word.count_ones();
     }
+    matched
 }
 
 /// Shorthand for [`prepare_fixed_op`] on totally ordered (`Ord`) non-float types.
@@ -1129,7 +1103,8 @@ fn prepare_ord_op<'a, T: Copy + Ord>(
     )
 }
 
-/// Shorthand for [`eval_fixed_chunks`] on totally ordered (`Ord`) non-float types.
+/// Decodes `count` fixed-width `N`-byte values in 64-element stack blocks and evaluates
+/// `op` via the shared [`eval_ord_word`] kernel for `T`.
 #[inline(never)]
 fn eval_ord_chunks<const N: usize, T: Copy + Ord>(
     values: &[u8],
@@ -1139,17 +1114,25 @@ fn eval_ord_chunks<const N: usize, T: Copy + Ord>(
     decode: impl Fn([u8; N]) -> T,
     out_words: &mut [u64],
 ) -> u32 {
-    eval_fixed_chunks(
-        values,
-        count,
-        op,
-        in_values,
-        decode,
-        never_nan,
-        identity,
-        Ord::cmp,
-        out_words,
-    )
+    let (chunks, _) = values.as_chunks::<N>();
+    debug_assert!(chunks.len() >= count as usize);
+    let chunks = &chunks[..count as usize];
+    let Some(&first) = chunks.first() else {
+        return 0;
+    };
+    debug_assert!(out_words.len() >= (count as usize).div_ceil(64));
+    let mut buf = [decode(first); 64];
+    let mut matched = 0_u32;
+    for (word_out, block) in out_words.iter_mut().zip(chunks.chunks(64)) {
+        let len = block.len();
+        for (dst, &raw) in buf[..len].iter_mut().zip(block) {
+            *dst = decode(raw);
+        }
+        let word = eval_ord_word(&buf[..len], op, in_values);
+        *word_out = word;
+        matched += word.count_ones();
+    }
+    matched
 }
 
 #[cfg(target_endian = "little")]
@@ -1827,6 +1810,16 @@ fn eval_with_simd_fallback<const N: usize, T: Copy>(
     eval_scalar(values, count, out_words)
 }
 
+#[inline]
+fn cmp_f32(a: f32, b: f32) -> Ordering {
+    a.total_cmp(&b)
+}
+
+#[inline]
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    a.total_cmp(&b)
+}
+
 #[inline(never)]
 fn eval_f32_scalar(
     values: &[u8],
@@ -1835,7 +1828,7 @@ fn eval_f32_scalar(
     in_values: &[f32],
     out_words: &mut [u64],
 ) -> u32 {
-    eval_fixed_chunks::<4, _>(
+    eval_float_chunks::<4, _>(
         values,
         count,
         op,
@@ -1843,7 +1836,7 @@ fn eval_f32_scalar(
         f32::from_le_bytes,
         f32::is_nan,
         normalize_f32,
-        f32::total_cmp,
+        cmp_f32,
         out_words,
     )
 }
@@ -1856,7 +1849,7 @@ fn eval_f64_scalar(
     in_values: &[f64],
     out_words: &mut [u64],
 ) -> u32 {
-    eval_fixed_chunks::<8, _>(
+    eval_float_chunks::<8, _>(
         values,
         count,
         op,
@@ -1864,7 +1857,7 @@ fn eval_f64_scalar(
         f64::from_le_bytes,
         f64::is_nan,
         normalize_f64,
-        f64::total_cmp,
+        cmp_f64,
         out_words,
     )
 }
@@ -2076,7 +2069,7 @@ fn eval_f16_scalar(
     in_values: &[Float16],
     out_words: &mut [u64],
 ) -> u32 {
-    eval_fixed_chunks::<2, _>(
+    eval_float_chunks::<2, _>(
         values,
         count,
         op,
@@ -2084,7 +2077,7 @@ fn eval_f16_scalar(
         Float16::from_le_bytes,
         Float16::is_nan,
         Float16::normalize_zero,
-        |a, b| a.total_cmp(*b),
+        Float16::total_cmp,
         out_words,
     )
 }
@@ -2670,7 +2663,7 @@ mod tests {
                     &scratch,
                     &mut simd_words,
                 );
-                let scalar_n = eval_fixed_chunks::<8, _>(
+                let scalar_n = eval_float_chunks::<8, _>(
                     &f64_bytes,
                     count,
                     op,
@@ -2678,7 +2671,7 @@ mod tests {
                     f64::from_le_bytes,
                     f64::is_nan,
                     normalize_f64,
-                    f64::total_cmp,
+                    cmp_f64,
                     &mut scalar_words,
                 );
                 assert_eq!(simd_n, scalar_n, "f64 count={count} op={op:?}");

@@ -18,11 +18,14 @@
 use std::cmp::Ordering;
 use std::num::{NonZeroU8, NonZeroU16};
 
+use fearless_simd::{f32x4, f64x2, i32x4, i64x2, prelude::*, u8x16, u32x4, u64x2};
+
 use crate::encoding::ScalarCompareOp;
 use crate::errors::AlpError;
 use crate::primitives::{
-    Bits, BitsMut, and_bits_in_place, any_bit_set, fill_bits_preserving, unpack_alp_f32,
-    unpack_alp_f64, unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
+    Bits, BitsMut, PackedU32Sink, PackedU32SinkFactory, PackedU64Sink, PackedU64SinkFactory,
+    and_bits_in_place, any_bit_set, drive_packed_u32, drive_packed_u64, fill_bits_preserving,
+    unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
 };
 
 /// Byte length of the ALP page-level header.
@@ -1402,7 +1405,7 @@ impl AlpFloat<4> for f32 {
         scale0: Self,
         scale1: Self,
     ) {
-        unpack_alp_f32(src, dst, bit_width, for_bits.cast_signed(), scale0, scale1);
+        unpack_alp_f32_groups(src, dst, bit_width, for_bits, scale0, scale1);
     }
 
     #[inline]
@@ -1476,7 +1479,7 @@ impl AlpFloat<8> for f64 {
         scale0: Self,
         scale1: Self,
     ) {
-        unpack_alp_f64(src, dst, bit_width, for_bits.cast_signed(), scale0, scale1);
+        unpack_alp_f64_groups(src, dst, bit_width, for_bits, scale0, scale1);
     }
 
     #[inline]
@@ -1485,6 +1488,250 @@ impl AlpFloat<8> for f64 {
     }
 
     impl_alp_float_scalar_methods!(u64, 8);
+}
+
+// ---------------------------------------------------------------------------------------
+// Layer 2 SIMD ALP sinks over Layer 1 `drive_packed_u32` / `drive_packed_u64`
+
+struct AlpF32Factory<const HAS_FACTOR: bool> {
+    base: u32,
+    scale0: f32,
+    scale1: f32,
+}
+
+struct AlpF32Sink<S: Simd, const HAS_FACTOR: bool> {
+    base: u32x4<S>,
+    scale0: f32x4<S>,
+    scale1: f32x4<S>,
+}
+
+impl<S: Simd, const HAS_FACTOR: bool> PackedU32Sink<S> for AlpF32Sink<S, HAS_FACTOR> {
+    type Group = [u8; 32];
+    type State = ();
+
+    #[inline(always)]
+    fn emit_u32x4_pair(&mut self, simd: S, dst: &mut [u8; 32], lo: u32x4<S>, hi: u32x4<S>) {
+        let f_lo = simd.cvt_f32_i32x4((lo + self.base).bitcast::<i32x4<S>>());
+        let f_hi = simd.cvt_f32_i32x4((hi + self.base).bitcast::<i32x4<S>>());
+        let (out_lo, out_hi) = if HAS_FACTOR {
+            (
+                (f_lo * self.scale0) * self.scale1,
+                (f_hi * self.scale0) * self.scale1,
+            )
+        } else {
+            (f_lo * self.scale1, f_hi * self.scale1)
+        };
+        out_lo.bitcast::<u8x16<S>>().store_slice(&mut dst[0..16]);
+        out_hi.bitcast::<u8x16<S>>().store_slice(&mut dst[16..32]);
+    }
+
+    #[inline(always)]
+    fn finish_simd(self, _simd: S) {}
+}
+
+impl<const HAS_FACTOR: bool> PackedU32SinkFactory for AlpF32Factory<HAS_FACTOR> {
+    type Group = [u8; 32];
+    type State = ();
+    type Sink<S: Simd> = AlpF32Sink<S, HAS_FACTOR>;
+    type Output = ();
+
+    #[inline(always)]
+    fn create<S: Simd>(&self, simd: S) -> Self::Sink<S> {
+        AlpF32Sink {
+            base: u32x4::splat(simd, self.base),
+            scale0: f32x4::splat(simd, self.scale0),
+            scale1: f32x4::splat(simd, self.scale1),
+        }
+    }
+
+    #[inline(always)]
+    fn apply_simd(&mut self, (): ()) {}
+
+    #[inline(always)]
+    fn emit_scalar_group(&mut self, dst: &mut [u8; 32], values: [u32; 8]) {
+        let (lanes, _) = dst.as_chunks_mut::<4>();
+        for (slot, delta) in lanes.iter_mut().zip(values) {
+            let encoded = delta.wrapping_add(self.base).cast_signed();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "ALP normative decode converts signed integer to IEEE-754 float"
+            )]
+            let value = if HAS_FACTOR {
+                ((encoded as f32) * self.scale0) * self.scale1
+            } else {
+                (encoded as f32) * self.scale1
+            };
+            *slot = value.to_le_bytes();
+        }
+    }
+
+    #[inline(always)]
+    fn finish(self) {}
+}
+
+fn unpack_alp_f32_groups(
+    src: &[u8],
+    dst: &mut [u8],
+    bit_width: u8,
+    base: u32,
+    scale0: f32,
+    scale1: f32,
+) {
+    assert!(dst.len().is_multiple_of(32));
+    let (dst_groups, _) = dst.as_chunks_mut::<32>();
+    if scale0.to_bits() == 1.0_f32.to_bits() {
+        drive_packed_u32(
+            src,
+            dst_groups,
+            bit_width,
+            AlpF32Factory::<false> {
+                base,
+                scale0,
+                scale1,
+            },
+        );
+    } else {
+        drive_packed_u32(
+            src,
+            dst_groups,
+            bit_width,
+            AlpF32Factory::<true> {
+                base,
+                scale0,
+                scale1,
+            },
+        );
+    }
+}
+
+struct AlpF64Factory<const HAS_FACTOR: bool> {
+    base: u64,
+    scale0: f64,
+    scale1: f64,
+}
+
+struct AlpF64Sink<S: Simd, const HAS_FACTOR: bool> {
+    base: u64x2<S>,
+    scale0: f64x2<S>,
+    scale1: f64x2<S>,
+}
+
+impl<S: Simd, const HAS_FACTOR: bool> PackedU64Sink<S> for AlpF64Sink<S, HAS_FACTOR> {
+    type Group = [u8; 64];
+    type State = ();
+
+    #[inline(always)]
+    fn emit_u64x2_quad(
+        &mut self,
+        simd: S,
+        dst: &mut [u8; 64],
+        p0: u64x2<S>,
+        p1: u64x2<S>,
+        p2: u64x2<S>,
+        p3: u64x2<S>,
+    ) {
+        let f0 = simd.cvt_f64_i64x2((p0 + self.base).bitcast::<i64x2<S>>());
+        let f1 = simd.cvt_f64_i64x2((p1 + self.base).bitcast::<i64x2<S>>());
+        let f2 = simd.cvt_f64_i64x2((p2 + self.base).bitcast::<i64x2<S>>());
+        let f3 = simd.cvt_f64_i64x2((p3 + self.base).bitcast::<i64x2<S>>());
+        let (o0, o1, o2, o3) = if HAS_FACTOR {
+            (
+                (f0 * self.scale0) * self.scale1,
+                (f1 * self.scale0) * self.scale1,
+                (f2 * self.scale0) * self.scale1,
+                (f3 * self.scale0) * self.scale1,
+            )
+        } else {
+            (
+                f0 * self.scale1,
+                f1 * self.scale1,
+                f2 * self.scale1,
+                f3 * self.scale1,
+            )
+        };
+        o0.bitcast::<u8x16<S>>().store_slice(&mut dst[0..16]);
+        o1.bitcast::<u8x16<S>>().store_slice(&mut dst[16..32]);
+        o2.bitcast::<u8x16<S>>().store_slice(&mut dst[32..48]);
+        o3.bitcast::<u8x16<S>>().store_slice(&mut dst[48..64]);
+    }
+
+    #[inline(always)]
+    fn finish_simd(self, _simd: S) {}
+}
+
+impl<const HAS_FACTOR: bool> PackedU64SinkFactory for AlpF64Factory<HAS_FACTOR> {
+    type Group = [u8; 64];
+    type State = ();
+    type Sink<S: Simd> = AlpF64Sink<S, HAS_FACTOR>;
+    type Output = ();
+
+    #[inline(always)]
+    fn create<S: Simd>(&self, simd: S) -> Self::Sink<S> {
+        AlpF64Sink {
+            base: u64x2::splat(simd, self.base),
+            scale0: f64x2::splat(simd, self.scale0),
+            scale1: f64x2::splat(simd, self.scale1),
+        }
+    }
+
+    #[inline(always)]
+    fn apply_simd(&mut self, (): ()) {}
+
+    #[inline(always)]
+    fn emit_scalar_group(&mut self, dst: &mut [u8; 64], values: [u64; 8]) {
+        let (lanes, _) = dst.as_chunks_mut::<8>();
+        for (slot, delta) in lanes.iter_mut().zip(values) {
+            let encoded = delta.wrapping_add(self.base).cast_signed();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "ALP normative decode converts signed integer to IEEE-754 float"
+            )]
+            let value = if HAS_FACTOR {
+                ((encoded as f64) * self.scale0) * self.scale1
+            } else {
+                (encoded as f64) * self.scale1
+            };
+            *slot = value.to_le_bytes();
+        }
+    }
+
+    #[inline(always)]
+    fn finish(self) {}
+}
+
+fn unpack_alp_f64_groups(
+    src: &[u8],
+    dst: &mut [u8],
+    bit_width: u8,
+    base: u64,
+    scale0: f64,
+    scale1: f64,
+) {
+    assert!(dst.len().is_multiple_of(64));
+    let (dst_groups, _) = dst.as_chunks_mut::<64>();
+    if scale0.to_bits() == 1.0_f64.to_bits() {
+        drive_packed_u64(
+            src,
+            dst_groups,
+            bit_width,
+            AlpF64Factory::<false> {
+                base,
+                scale0,
+                scale1,
+            },
+        );
+    } else {
+        drive_packed_u64(
+            src,
+            dst_groups,
+            bit_width,
+            AlpF64Factory::<true> {
+                base,
+                scale0,
+                scale1,
+            },
+        );
+    }
 }
 
 #[inline]

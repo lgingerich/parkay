@@ -2,7 +2,7 @@
 //! byte copies, and validity-guided spreading.
 //!
 //! Nothing in this module knows about Parquet pages, Thrift, metadata, or encodings;
-//! it depends only on `std`.
+//! it depends only on `std` and `fearless_simd`.
 
 pub(crate) mod bitmap;
 pub(crate) mod bitpack;
@@ -19,20 +19,14 @@ pub(crate) use bitmap::{
     select_nth_one, selection_stats, write_word_bits,
 };
 pub(crate) use bitpack::{
-    eval_packed_bitset128_u32, eval_packed_eq_u32, gather_packed_small_dict, unpack_alp_f32,
-    unpack_alp_f64, unpack_delta_prefix_sum_u32, unpack_delta_prefix_sum_u64, unpack_group_padded,
-    unpack_groups_checked_le_bytes_u16, unpack_groups_checked_le_bytes_u32,
-    unpack_groups_checked_u8, unpack_groups_checked_u32, unpack_groups_le_bytes_u16,
-    unpack_groups_le_bytes_u32, unpack_groups_u8, unpack_groups_u32, unpack_groups_u64,
-    unpack_u8_ge_mask, unpack_u8_ge_mask_checked,
+    PackedU32Sink, PackedU32SinkFactory, PackedU64Sink, PackedU64SinkFactory, drive_packed_u32,
+    drive_packed_u64, unpack_group_padded, unpack_groups_checked_le_bytes_u16,
+    unpack_groups_checked_le_bytes_u32, unpack_groups_checked_u8, unpack_groups_checked_u32,
+    unpack_groups_le_bytes_u16, unpack_groups_le_bytes_u32, unpack_groups_u8, unpack_groups_u32,
+    unpack_groups_u64,
 };
 #[cfg(test)]
 pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};
-#[expect(
-    unused_imports,
-    reason = "Phase 1 u16 lane API re-exported for upcoming phases"
-)]
-pub(crate) use bitpack::{unpack_groups_checked_u16, unpack_groups_u16};
 pub(crate) use bytes::{FIXED_COPY_LEN, copy_bytes_slack, copy_prefix_within};
 pub(crate) use spread::{
     SPREAD_PACKED, for_each_set_run, spread_bits, spread_mapped, spread_values,

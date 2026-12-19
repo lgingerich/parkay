@@ -1,19 +1,17 @@
-//! Zero-`unsafe` `fearless_simd` bit-unpacking kernels for `u8`, `u16`, `u32`, and `u64`
-//! lanes, with fused register-level bounds validation (`unpack_groups_checked_*`).
+//! Zero-`unsafe` `fearless_simd` bit-unpacking drivers (`u32`, `u64`) and slice unpackers
+//! (`u8`, LE-byte `u16`, `u32`, LE-byte `u32`, `u64`) with fused register-level bounds
+//! validation (`unpack_groups_checked_*`).
 
 use fearless_simd::{Level, dispatch, prelude::*, u8x16, u16x8, u32x4, u64x2};
 
-use super::scalar::{
-    unpack_tail_le_bytes_u16, unpack_tail_le_bytes_u32, unpack_tail_u8, unpack_tail_u16,
-    unpack_tail_u32, unpack_tail_u64,
-};
+use super::scalar::{unpack_group_u32_scalar, unpack_group_u64_scalar, unpack_tail_u8};
 use super::tables::{DUP_1BIT_SHUFFLES, PLANS_U32, PLANS_U64, UnpackPlanU32, UnpackPlanU64};
 
 /// Returns `true` when the runtime target is little-endian and supports both hardware
 /// 16-byte shuffles (`tbl` / `vpshufb`) and per-lane variable shifts (`ushl` / `vpsrlvd`
 /// / `vpsrlvq`).
 #[inline]
-pub(super) fn has_simd_bitpack(level: Level) -> bool {
+fn has_simd_bitpack(level: Level) -> bool {
     if !cfg!(target_endian = "little") {
         return false;
     }
@@ -30,53 +28,133 @@ pub(super) fn has_simd_bitpack(level: Level) -> bool {
 /// Returns `true` when every `bit_width`-bit unsigned integer is strictly less than
 /// `max_exclusive`, making per-value bounds validation unnecessary.
 #[inline]
-pub(super) const fn bounded_by_bit_width(bit_width: u8, max_exclusive: u32) -> bool {
+const fn bounded_by_bit_width(bit_width: u8, max_exclusive: u32) -> bool {
     bit_width < 32 && (1_u64 << bit_width) <= (max_exclusive as u64)
 }
 
-/// Sink for one unpacked 8-value `u16` group (either `[u16; 8]` or little-endian `[u8; 16]`).
-trait U16GroupSink {
-    fn store_u16x8<S: Simd>(&mut self, values: u16x8<S>);
-}
+// ---------------------------------------------------------------------------------------
+// Format-agnostic Layer 1 register-yielding SIMD drivers (`u32` and `u64`)
 
-impl U16GroupSink for [u16; 8] {
+/// Register-level consumer of 8-value bit-packed `u32` groups produced by
+/// [`drive_packed_u32`].
+pub(crate) trait PackedU32Sink<S: Simd> {
+    /// Output slot for one 8-value decoded group.
+    type Group;
+    /// Summary state returned by [`finish_simd`](Self::finish_simd) (for example, a
+    /// running carry or observed maximum).
+    type State;
+
+    /// Consumes one 8-value group decoded as two `u32x4` vectors into `dst`.
+    fn emit_u32x4_pair(&mut self, simd: S, dst: &mut Self::Group, lo: u32x4<S>, hi: u32x4<S>);
+
+    /// Consumes two consecutive 8-value groups (16 values) decoded as four `u32x4`
+    /// vectors into `dst`. Defaults to two [`emit_u32x4_pair`](Self::emit_u32x4_pair) calls.
     #[inline(always)]
-    fn store_u16x8<S: Simd>(&mut self, values: u16x8<S>) {
-        values.store_slice(self);
+    fn emit_u32x4_quad(
+        &mut self,
+        simd: S,
+        dst: &mut [Self::Group; 2],
+        lo0: u32x4<S>,
+        hi0: u32x4<S>,
+        lo1: u32x4<S>,
+        hi1: u32x4<S>,
+    ) {
+        self.emit_u32x4_pair(simd, &mut dst[0], lo0, hi0);
+        self.emit_u32x4_pair(simd, &mut dst[1], lo1, hi1);
     }
-}
 
-impl U16GroupSink for [u8; 16] {
+    /// Consumes one 8-value group decoded as a `u16x8` vector (`bit_width == 16`).
+    /// Defaults to widening to `(u32x4, u32x4)`.
     #[inline(always)]
-    fn store_u16x8<S: Simd>(&mut self, values: u16x8<S>) {
-        values.bitcast::<u8x16<S>>().store_slice(self);
+    fn emit_u16x8(&mut self, simd: S, dst: &mut Self::Group, v: u16x8<S>) {
+        let (lo, hi) = v.widen();
+        self.emit_u32x4_pair(simd, dst, lo, hi);
     }
-}
 
-/// Sink for one unpacked 8-value `u32` group (either `[u32; 8]` or little-endian `[u8; 32]`).
-pub(super) trait U32GroupSink {
-    fn store_u32x4_pair<S: Simd>(&mut self, lo: u32x4<S>, hi: u32x4<S>);
-}
-
-impl U32GroupSink for [u32; 8] {
+    /// Consumes two consecutive 8-value groups (16 values) decoded as a `u8x16` vector
+    /// (`bit_width` in `{4, 8}`). Defaults to widening to two `u16x8` calls.
     #[inline(always)]
-    fn store_u32x4_pair<S: Simd>(&mut self, lo: u32x4<S>, hi: u32x4<S>) {
-        lo.store_slice(&mut self[0..4]);
-        hi.store_slice(&mut self[4..8]);
+    fn emit_u8x16(&mut self, simd: S, dst: &mut [Self::Group; 2], v: u8x16<S>) {
+        let (w0, w1) = v.widen();
+        self.emit_u16x8(simd, &mut dst[0], w0);
+        self.emit_u16x8(simd, &mut dst[1], w1);
     }
+
+    /// Finalizes SIMD state after the driver loop completes.
+    fn finish_simd(self, simd: S) -> Self::State;
 }
 
-impl U32GroupSink for [u8; 32] {
+/// Factory that constructs a [`PackedU32Sink`] inside `fearless_simd::dispatch!` and
+/// consumes any remaining scalar groups outside SIMD.
+pub(crate) trait PackedU32SinkFactory {
+    /// Highest bit width (`<= 32`) handled by the SIMD driver. Widths above this are
+    /// pruned at compile time from the SIMD kernel and fall through to scalar.
+    const MAX_BIT_WIDTH: u8 = 32;
+    type Group;
+    type State;
+    type Sink<S: Simd>: PackedU32Sink<S, Group = Self::Group, State = Self::State>;
+    type Output;
+
+    fn create<S: Simd>(&self, simd: S) -> Self::Sink<S>;
+    fn apply_simd(&mut self, state: Self::State);
+    fn emit_scalar_group(&mut self, dst: &mut Self::Group, values: [u32; 8]);
+    fn finish(self) -> Self::Output;
+}
+
+/// Register-level consumer of 8-value bit-packed `u64` groups produced by
+/// [`drive_packed_u64`].
+pub(crate) trait PackedU64Sink<S: Simd> {
+    /// Output slot for one 8-value decoded group.
+    type Group;
+    /// Summary state returned by [`finish_simd`](Self::finish_simd).
+    type State;
+
+    /// Consumes one 8-value group decoded as four `u64x2` vectors into `dst`.
+    fn emit_u64x2_quad(
+        &mut self,
+        simd: S,
+        dst: &mut Self::Group,
+        p0: u64x2<S>,
+        p1: u64x2<S>,
+        p2: u64x2<S>,
+        p3: u64x2<S>,
+    );
+
+    /// Consumes one 8-value group decoded as two `u32x4` vectors (`bit_width` in `1..=25`
+    /// or `32`). Defaults to widening `(lo, hi)` into four `u64x2` vectors.
     #[inline(always)]
-    fn store_u32x4_pair<S: Simd>(&mut self, lo: u32x4<S>, hi: u32x4<S>) {
-        lo.bitcast::<u8x16<S>>().store_slice(&mut self[0..16]);
-        hi.bitcast::<u8x16<S>>().store_slice(&mut self[16..32]);
+    fn emit_u32x4_pair(&mut self, simd: S, dst: &mut Self::Group, lo: u32x4<S>, hi: u32x4<S>) {
+        let (p0, p1) = lo.widen();
+        let (p2, p3) = hi.widen();
+        self.emit_u64x2_quad(simd, dst, p0, p1, p2, p3);
     }
+
+    /// Finalizes SIMD state after the driver loop completes.
+    fn finish_simd(self, simd: S) -> Self::State;
 }
 
-/// Decodes 8 `u32` lanes from one or two 16-byte loads via [`UnpackPlanU32`].
+/// Factory that constructs a [`PackedU64Sink`] inside `fearless_simd::dispatch!` and
+/// consumes any remaining scalar groups outside SIMD.
+pub(crate) trait PackedU64SinkFactory {
+    /// Highest bit width (`<= 64`) handled by the SIMD driver. Widths above this are
+    /// pruned at compile time from the SIMD kernel and fall through to scalar.
+    const MAX_BIT_WIDTH: u8 = 64;
+    type Group;
+    type State;
+    type Sink<S: Simd>: PackedU64Sink<S, Group = Self::Group, State = Self::State>;
+    type Output;
+
+    fn create<S: Simd>(&self, simd: S) -> Self::Sink<S>;
+    fn apply_simd(&mut self, state: Self::State);
+    fn emit_scalar_group(&mut self, dst: &mut Self::Group, values: [u64; 8]);
+    fn finish(self) -> Self::Output;
+}
+
+// ---------------------------------------------------------------------------------------
+// Shared horizontal table-driven decode loops (`1..=25` via u32x4, `26..=57` via u64x2)
+
 #[inline(always)]
-pub(super) fn decode_u32_lanes<S: Simd>(
+fn decode_u32_lanes<S: Simd>(
     raw_lo: u8x16<S>,
     raw_hi: u8x16<S>,
     shuf_lo: u8x16<S>,
@@ -90,22 +168,18 @@ pub(super) fn decode_u32_lanes<S: Simd>(
     (lo, hi)
 }
 
-// ---------------------------------------------------------------------------------------
-// Universal table-driven kernels: u32 (widths 1..=25 and 26..=31)
-
-/// Live NEON/AVX2 register set for [`UnpackPlanU32`] (`1..=25` bits).
 #[derive(Clone, Copy)]
-pub(super) struct PlanU32Regs<S: Simd> {
-    pub(super) shuf_lo: u8x16<S>,
-    pub(super) shift_lo: u32x4<S>,
-    pub(super) shuf_hi: u8x16<S>,
-    pub(super) shift_hi: u32x4<S>,
-    pub(super) mask: u32x4<S>,
+struct PlanU32Regs<S: Simd> {
+    shuf_lo: u8x16<S>,
+    shift_lo: u32x4<S>,
+    shuf_hi: u8x16<S>,
+    shift_hi: u32x4<S>,
+    mask: u32x4<S>,
 }
 
 impl<S: Simd> PlanU32Regs<S> {
     #[inline(always)]
-    pub(super) fn load(simd: S, plan: &UnpackPlanU32) -> Self {
+    fn load(simd: S, plan: &UnpackPlanU32) -> Self {
         Self {
             shuf_lo: u8x16::load_array_ref(simd, &plan.shuf_lo),
             shift_lo: u32x4::load_array_ref(simd, &plan.shift_lo),
@@ -116,7 +190,7 @@ impl<S: Simd> PlanU32Regs<S> {
     }
 
     #[inline(always)]
-    pub(super) fn decode(self, raw_lo: u8x16<S>, raw_hi: u8x16<S>) -> (u32x4<S>, u32x4<S>) {
+    fn decode(self, raw_lo: u8x16<S>, raw_hi: u8x16<S>) -> (u32x4<S>, u32x4<S>) {
         decode_u32_lanes(
             raw_lo,
             raw_hi,
@@ -129,26 +203,25 @@ impl<S: Simd> PlanU32Regs<S> {
     }
 }
 
-/// Unpacks groups of width `1..=14` (`mid_byte == 0`) with 2× unrolling plus an
-/// end-aligned SIMD tail when `src.len() >= 16` (zero scalar fallback for `>= 16`-byte
-/// inputs, including 4-group `DELTA_BINARY_PACKED` miniblocks at `W >= 4`).
+/// Drives groups of width `1..=14` (`mid_byte == 0`) with 2× unrolling plus an
+/// end-aligned SIMD tail when `src.len() >= 16`.
 #[inline(always)]
-fn unpack_plan_u32_one_load<S: Simd, G>(
+fn drive_plan_u32_one_load<S: Simd, K: PackedU32Sink<S>>(
     simd: S,
     src: &[u8],
-    dst_groups: &mut [G],
+    dst: &mut [K::Group],
     plan: &UnpackPlanU32,
-    regs: PlanU32Regs<S>,
-    mut emit: impl FnMut(&mut G, u32x4<S>, u32x4<S>),
-) -> usize {
+    mut sink: K,
+) -> (usize, K) {
     let width = usize::from(plan.width);
     assert!((1..=14).contains(&width));
     let window2 = width + 16;
     assert!(width * 2 <= window2);
+    let regs = PlanU32Regs::load(simd, plan);
+
     let mut s = src;
     let mut done = 0_usize;
-
-    let (dst_pairs, _) = dst_groups.as_chunks_mut::<2>();
+    let (dst_pairs, _) = dst.as_chunks_mut::<2>();
     for dst_pair in dst_pairs {
         if s.len() < window2 {
             break;
@@ -157,16 +230,15 @@ fn unpack_plan_u32_one_load<S: Simd, G>(
         let raw1 = u8x16::from_slice(simd, &s[width..window2]);
         let (lo0, hi0) = regs.decode(raw0, raw0);
         let (lo1, hi1) = regs.decode(raw1, raw1);
-        emit(&mut dst_pair[0], lo0, hi0);
-        emit(&mut dst_pair[1], lo1, hi1);
+        sink.emit_u32x4_quad(simd, dst_pair, lo0, hi0, lo1, hi1);
         s = &s[width * 2..];
         done += 2;
     }
 
-    if done < dst_groups.len() && s.len() > 16 {
+    if done < dst.len() && s.len() > 16 {
         let raw = u8x16::from_slice(simd, &s[..16]);
         let (lo, hi) = regs.decode(raw, raw);
-        emit(&mut dst_groups[done], lo, hi);
+        sink.emit_u32x4_pair(simd, &mut dst[done], lo, hi);
         s = &s[width..];
         done += 1;
     }
@@ -174,7 +246,7 @@ fn unpack_plan_u32_one_load<S: Simd, G>(
     // End-aligned SIMD tail: when `src.len() >= 16` and `s.len() <= 16`, every remaining
     // group sits inside `src[src.len() - 16..]`, shifted by `16 - s.len()`. Any shuffle
     // byte `>= 16` lies past `W` bytes and is masked out by `& mask`.
-    if done < dst_groups.len()
+    if done < dst.len()
         && let Some(end_bytes) = src.last_chunk::<16>()
         && s.len() <= 16
     {
@@ -183,7 +255,7 @@ fn unpack_plan_u32_one_load<S: Simd, G>(
         let step = u8x16::splat(simd, plan.width);
         let mut cur_lo = regs.shuf_lo + delta;
         let mut cur_hi = regs.shuf_hi + delta;
-        for dst_group in &mut dst_groups[done..] {
+        for dst_group in &mut dst[done..] {
             let (lo, hi) = decode_u32_lanes(
                 end_raw,
                 end_raw,
@@ -193,49 +265,49 @@ fn unpack_plan_u32_one_load<S: Simd, G>(
                 regs.shift_hi,
                 regs.mask,
             );
-            emit(dst_group, lo, hi);
+            sink.emit_u32x4_pair(simd, dst_group, lo, hi);
             cur_lo += step;
             cur_hi += step;
         }
-        done = dst_groups.len();
+        done = dst.len();
     }
 
-    done
+    (done, sink)
 }
 
-/// Unpacks groups of width `15..=25` (`mid_byte > 0`) with two 16-byte loads per group
+/// Drives groups of width `15..=25` (`mid_byte > 0`) with two 16-byte loads per group
 /// plus an end-aligned SIMD tail for the final group when `src.len() >= 16`.
 #[inline(always)]
-fn unpack_plan_u32_two_loads<S: Simd, G>(
+fn drive_plan_u32_two_loads<S: Simd, K: PackedU32Sink<S>>(
     simd: S,
     src: &[u8],
-    dst_groups: &mut [G],
+    dst: &mut [K::Group],
     plan: &UnpackPlanU32,
-    regs: PlanU32Regs<S>,
-    mut emit: impl FnMut(&mut G, u32x4<S>, u32x4<S>),
-) -> usize {
+    mut sink: K,
+) -> (usize, K) {
     let width = usize::from(plan.width);
     let mid_byte = usize::from(plan.mid_byte);
     assert!((15..=25).contains(&width));
     assert!((1..=12).contains(&mid_byte));
     let window = mid_byte + 16;
     assert!(width <= window);
+    let regs = PlanU32Regs::load(simd, plan);
 
     let mut s = src;
     let mut done = 0_usize;
-    for dst_group in &mut *dst_groups {
+    for dst_group in &mut *dst {
         if s.len() < window {
             break;
         }
         let raw_lo = u8x16::from_slice(simd, &s[..16]);
         let raw_hi = u8x16::from_slice(simd, &s[mid_byte..window]);
         let (lo, hi) = regs.decode(raw_lo, raw_hi);
-        emit(dst_group, lo, hi);
+        sink.emit_u32x4_pair(simd, dst_group, lo, hi);
         s = &s[width..];
         done += 1;
     }
 
-    if done + 1 == dst_groups.len()
+    if done + 1 == dst.len()
         && let Some(end_bytes) = src.last_chunk::<16>()
         && s.len() < window
     {
@@ -258,150 +330,23 @@ fn unpack_plan_u32_two_loads<S: Simd, G>(
             regs.shift_hi,
             regs.mask,
         );
-        emit(&mut dst_groups[done], lo, hi);
+        sink.emit_u32x4_pair(simd, &mut dst[done], lo, hi);
         done += 1;
     }
 
-    done
+    (done, sink)
 }
 
+/// Drives groups of width `26..=57` into four `u64x2` pairs per group via
+/// [`UnpackPlanU64`], plus an end-aligned SIMD tail for the final group.
 #[inline(always)]
-pub(super) fn unpack_plan_u32_loop<S: Simd, G>(
+fn drive_plan_u64<S: Simd, K: PackedU64Sink<S>>(
     simd: S,
     src: &[u8],
-    dst_groups: &mut [G],
-    plan: &UnpackPlanU32,
-    emit: impl FnMut(&mut G, u32x4<S>, u32x4<S>),
-) -> usize {
-    let regs = PlanU32Regs::load(simd, plan);
-    if plan.mid_byte == 0 {
-        unpack_plan_u32_one_load(simd, src, dst_groups, plan, regs, emit)
-    } else {
-        unpack_plan_u32_two_loads(simd, src, dst_groups, plan, regs, emit)
-    }
-}
-
-#[inline(always)]
-fn unpack_table_u32_core<S: Simd, G: U32GroupSink, const CHECKED: bool>(
-    simd: S,
-    src: &[u8],
-    dst_groups: &mut [G],
-    plan: &UnpackPlanU32,
-) -> (usize, u32) {
-    let mut max_lo = u32x4::splat(simd, 0);
-    let mut max_hi = u32x4::splat(simd, 0);
-    let done = unpack_plan_u32_loop(simd, src, dst_groups, plan, |dst_group, lo, hi| {
-        if CHECKED {
-            max_lo = max_lo.max(lo);
-            max_hi = max_hi.max(hi);
-        }
-        dst_group.store_u32x4_pair(lo, hi);
-    });
-    let observed_max = if CHECKED {
-        max_lo.max(max_hi).reduce_max()
-    } else {
-        0
-    };
-    (done, observed_max)
-}
-
-#[inline(never)]
-fn unpack_table_u32(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u32; 8]],
-    plan: &UnpackPlanU32,
-) -> usize {
-    dispatch!(level, simd => unpack_table_u32_core::<_, _, false>(simd, src, dst_groups, plan).0)
-}
-
-#[inline(never)]
-fn unpack_table_checked_u32(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u32; 8]],
-    plan: &UnpackPlanU32,
-) -> (usize, u32) {
-    dispatch!(level, simd => unpack_table_u32_core::<_, _, true>(simd, src, dst_groups, plan))
-}
-
-#[inline(never)]
-fn unpack_table_le_bytes_u32(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u8; 32]],
-    plan: &UnpackPlanU32,
-) -> usize {
-    dispatch!(level, simd => unpack_table_u32_core::<_, _, false>(simd, src, dst_groups, plan).0)
-}
-
-#[inline(never)]
-fn unpack_table_checked_le_bytes_u32(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u8; 32]],
-    plan: &UnpackPlanU32,
-) -> (usize, u32) {
-    dispatch!(level, simd => unpack_table_u32_core::<_, _, true>(simd, src, dst_groups, plan))
-}
-
-/// Decodes 8 lanes at width `26..=57` into four `u64x2` vectors via [`UnpackPlanU64`].
-#[inline(always)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "keeps all 4 pair shuffle/shift constants live in SIMD registers across the hot loop"
-)]
-pub(super) fn decode_u64_pairs<S: Simd>(
-    simd: S,
-    win: &[u8],
-    b0: usize,
-    b1: usize,
-    b2: usize,
-    b3: usize,
-    shuf0: u8x16<S>,
-    shift0: u64x2<S>,
-    shuf1: u8x16<S>,
-    shift1: u64x2<S>,
-    shuf2: u8x16<S>,
-    shift2: u64x2<S>,
-    shuf3: u8x16<S>,
-    shift3: u64x2<S>,
-    mask: u64x2<S>,
-) -> (u64x2<S>, u64x2<S>, u64x2<S>, u64x2<S>) {
-    let p0 = (u8x16::from_slice(simd, &win[b0..b0 + 16])
-        .swizzle_dyn(shuf0)
-        .bitcast::<u64x2<S>>()
-        >> shift0)
-        & mask;
-    let p1 = (u8x16::from_slice(simd, &win[b1..b1 + 16])
-        .swizzle_dyn(shuf1)
-        .bitcast::<u64x2<S>>()
-        >> shift1)
-        & mask;
-    let p2 = (u8x16::from_slice(simd, &win[b2..b2 + 16])
-        .swizzle_dyn(shuf2)
-        .bitcast::<u64x2<S>>()
-        >> shift2)
-        & mask;
-    let p3 = (u8x16::from_slice(simd, &win[b3..b3 + 16])
-        .swizzle_dyn(shuf3)
-        .bitcast::<u64x2<S>>()
-        >> shift3)
-        & mask;
-    (p0, p1, p2, p3)
-}
-
-/// Unpacks groups of width `26..=57` into four `u64x2` pairs per group via
-/// [`UnpackPlanU64`], plus an end-aligned SIMD tail for the final group when
-/// `s.len() >= 16` (always true for `width >= 26` and `dst_groups.len() >= 1`).
-#[inline(always)]
-pub(super) fn unpack_plan_u64_loop<S: Simd, G>(
-    simd: S,
-    src: &[u8],
-    dst_groups: &mut [G],
+    dst: &mut [K::Group],
     plan: &UnpackPlanU64,
-    mut emit: impl FnMut(&mut G, u64x2<S>, u64x2<S>, u64x2<S>, u64x2<S>),
-) -> usize {
+    mut sink: K,
+) -> (usize, K) {
     let width = usize::from(plan.width);
     let max_base = usize::from(plan.max_base_byte);
     assert!((26..=57).contains(&width));
@@ -429,20 +374,36 @@ pub(super) fn unpack_plan_u64_loop<S: Simd, G>(
 
     let mut s = src;
     let mut done = 0_usize;
-    for dst_group in &mut *dst_groups {
+    for dst_group in &mut *dst {
         if s.len() < window {
             break;
         }
-        let (p0, p1, p2, p3) = decode_u64_pairs(
-            simd, s, b0, b1, b2, b3, shuf0, shift0, shuf1, shift1, shuf2, shift2, shuf3, shift3,
-            mask,
-        );
-        emit(dst_group, p0, p1, p2, p3);
+        let p0 = (u8x16::from_slice(simd, &s[b0..b0 + 16])
+            .swizzle_dyn(shuf0)
+            .bitcast::<u64x2<S>>()
+            >> shift0)
+            & mask;
+        let p1 = (u8x16::from_slice(simd, &s[b1..b1 + 16])
+            .swizzle_dyn(shuf1)
+            .bitcast::<u64x2<S>>()
+            >> shift1)
+            & mask;
+        let p2 = (u8x16::from_slice(simd, &s[b2..b2 + 16])
+            .swizzle_dyn(shuf2)
+            .bitcast::<u64x2<S>>()
+            >> shift2)
+            & mask;
+        let p3 = (u8x16::from_slice(simd, &s[b3..b3 + 16])
+            .swizzle_dyn(shuf3)
+            .bitcast::<u64x2<S>>()
+            >> shift3)
+            & mask;
+        sink.emit_u64x2_quad(simd, dst_group, p0, p1, p2, p3);
         s = &s[width..];
         done += 1;
     }
 
-    if done + 1 == dst_groups.len()
+    if done + 1 == dst.len()
         && let Some(end_bytes) = s.last_chunk::<16>()
         && s.len() < window
     {
@@ -460,161 +421,363 @@ pub(super) fn unpack_plan_u64_loop<S: Simd, G>(
         let p1 = decode_tail_pair(b1, shuf1, shift1);
         let p2 = decode_tail_pair(b2, shuf2, shift2);
         let p3 = decode_tail_pair(b3, shuf3, shift3);
-        emit(&mut dst_groups[done], p0, p1, p2, p3);
+        sink.emit_u64x2_quad(simd, &mut dst[done], p0, p1, p2, p3);
         done += 1;
     }
 
-    done
+    (done, sink)
 }
 
-#[inline(always)]
-fn unpack_table_u32_wide_core<S: Simd, G: U32GroupSink, const CHECKED: bool>(
-    simd: S,
-    src: &[u8],
-    dst_groups: &mut [G],
-    plan: &UnpackPlanU64,
-) -> (usize, u32) {
-    let mut max_lo = u32x4::splat(simd, 0);
-    let mut max_hi = u32x4::splat(simd, 0);
-    let done = unpack_plan_u64_loop(simd, src, dst_groups, plan, |dst_group, p0, p1, p2, p3| {
-        let lo = p0.narrow(p1);
-        let hi = p2.narrow(p3);
-        if CHECKED {
-            max_lo = max_lo.max(lo);
-            max_hi = max_hi.max(hi);
-        }
-        dst_group.store_u32x4_pair(lo, hi);
-    });
-    let observed_max = if CHECKED {
-        max_lo.max(max_hi).reduce_max()
-    } else {
-        0
-    };
-    (done, observed_max)
-}
+/// Adapts a [`PackedU32Sink`] into a [`PackedU64Sink`] for wide `26..=31`-bit decoding
+/// without taking a `&mut` reference to the sink across a closure boundary.
+struct NarrowToU32<T>(T);
 
-#[inline(never)]
-fn unpack_table_u32_wide(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u32; 8]],
-    plan: &UnpackPlanU64,
-) -> usize {
-    dispatch!(level, simd => unpack_table_u32_wide_core::<_, _, false>(simd, src, dst_groups, plan).0)
-}
+impl<S: Simd, T: PackedU32Sink<S>> PackedU64Sink<S> for NarrowToU32<T> {
+    type Group = T::Group;
+    type State = T::State;
 
-#[inline(never)]
-fn unpack_table_checked_u32_wide(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u32; 8]],
-    plan: &UnpackPlanU64,
-) -> (usize, u32) {
-    dispatch!(level, simd => unpack_table_u32_wide_core::<_, _, true>(simd, src, dst_groups, plan))
-}
+    #[inline(always)]
+    fn emit_u64x2_quad(
+        &mut self,
+        simd: S,
+        dst: &mut Self::Group,
+        p0: u64x2<S>,
+        p1: u64x2<S>,
+        p2: u64x2<S>,
+        p3: u64x2<S>,
+    ) {
+        self.0
+            .emit_u32x4_pair(simd, dst, p0.narrow(p1), p2.narrow(p3));
+    }
 
-#[inline(never)]
-fn unpack_table_le_bytes_u32_wide(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u8; 32]],
-    plan: &UnpackPlanU64,
-) -> usize {
-    dispatch!(level, simd => unpack_table_u32_wide_core::<_, _, false>(simd, src, dst_groups, plan).0)
-}
-
-#[inline(never)]
-fn unpack_table_checked_le_bytes_u32_wide(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u8; 32]],
-    plan: &UnpackPlanU64,
-) -> (usize, u32) {
-    dispatch!(level, simd => unpack_table_u32_wide_core::<_, _, true>(simd, src, dst_groups, plan))
+    #[inline(always)]
+    fn finish_simd(self, simd: S) -> Self::State {
+        self.0.finish_simd(simd)
+    }
 }
 
 // ---------------------------------------------------------------------------------------
-// Universal table-driven kernels: u16 (widths 1..=15)
+// Single-entry SIMD driver entry points (`drive_packed_u32` and `drive_packed_u64`)
 
 #[inline(always)]
-fn unpack_table_u16_core<S: Simd, G: U16GroupSink, const CHECKED: bool>(
+fn run_packed_u32_simd<S: Simd, F: PackedU32SinkFactory>(
     simd: S,
     src: &[u8],
-    dst_groups: &mut [G],
-    plan: &UnpackPlanU32,
-) -> (usize, u32) {
-    let mut max_v = u16x8::splat(simd, 0);
-    let done = unpack_plan_u32_loop(simd, src, dst_groups, plan, |dst_group, lo, hi| {
-        let out = lo.narrow(hi);
-        if CHECKED {
-            max_v = max_v.max(out);
+    dst: &mut [F::Group],
+    bit_width: u8,
+    factory: &F,
+) -> (usize, F::State) {
+    let max_w = F::MAX_BIT_WIDTH;
+    if bit_width == 4 && max_w >= 4 {
+        let mut sink = factory.create(simd);
+        let (dst_quads, _) = dst.as_chunks_mut::<4>();
+        let (src_16, _) = src[..dst_quads.len() * 16].as_chunks::<16>();
+        let mask = u8x16::splat(simd, 0x0F);
+        for (in_chunk, out_quad) in src_16.iter().zip(dst_quads.iter_mut()) {
+            let raw = u8x16::load_array_ref(simd, in_chunk);
+            let lo_nib = raw & mask;
+            let hi_nib = raw >> 4;
+            let (out_pairs, _) = out_quad.as_chunks_mut::<2>();
+            sink.emit_u8x16(simd, &mut out_pairs[0], lo_nib.zip_low(hi_nib));
+            sink.emit_u8x16(simd, &mut out_pairs[1], lo_nib.zip_high(hi_nib));
         }
-        dst_group.store_u16x8(out);
+        return (dst_quads.len() * 4, sink.finish_simd(simd));
+    }
+    if bit_width == 8 && max_w >= 8 {
+        let mut sink = factory.create(simd);
+        let (dst_pairs, _) = dst.as_chunks_mut::<2>();
+        let (src_16, _) = src[..dst_pairs.len() * 16].as_chunks::<16>();
+        for (in_chunk, out_pair) in src_16.iter().zip(dst_pairs.iter_mut()) {
+            sink.emit_u8x16(simd, out_pair, u8x16::load_array_ref(simd, in_chunk));
+        }
+        return (dst_pairs.len() * 2, sink.finish_simd(simd));
+    }
+    if bit_width == 16 && max_w >= 16 {
+        let mut sink = factory.create(simd);
+        let (src_16, _) = src[..dst.len() * 16].as_chunks::<16>();
+        for (in_chunk, out) in src_16.iter().zip(dst.iter_mut()) {
+            sink.emit_u16x8(simd, out, u8x16::load_array_ref(simd, in_chunk).bitcast());
+        }
+        return (dst.len(), sink.finish_simd(simd));
+    }
+    if bit_width == 32 && max_w >= 32 {
+        let mut sink = factory.create(simd);
+        let (src_32, _) = src[..dst.len() * 32].as_chunks::<32>();
+        for (in_chunk, out) in src_32.iter().zip(dst.iter_mut()) {
+            let lo: u32x4<S> = u8x16::from_slice(simd, &in_chunk[0..16]).bitcast();
+            let hi: u32x4<S> = u8x16::from_slice(simd, &in_chunk[16..32]).bitcast();
+            sink.emit_u32x4_pair(simd, out, lo, hi);
+        }
+        return (dst.len(), sink.finish_simd(simd));
+    }
+    if bit_width <= 14 {
+        let sink = factory.create(simd);
+        let plan = &PLANS_U32[usize::from(bit_width) - 1];
+        let (done, sink) = drive_plan_u32_one_load(simd, src, dst, plan, sink);
+        return (done, sink.finish_simd(simd));
+    }
+    if bit_width <= 25 && max_w >= 15 {
+        let sink = factory.create(simd);
+        let plan = &PLANS_U32[usize::from(bit_width) - 1];
+        let (done, sink) = drive_plan_u32_two_loads(simd, src, dst, plan, sink);
+        return (done, sink.finish_simd(simd));
+    }
+    if bit_width <= 31 && max_w >= 26 {
+        let sink = factory.create(simd);
+        let plan = &PLANS_U64[usize::from(bit_width) - 26];
+        let (done, wrapped) = drive_plan_u64(simd, src, dst, plan, NarrowToU32(sink));
+        return (done, wrapped.0.finish_simd(simd));
+    }
+    (0, factory.create(simd).finish_simd(simd))
+}
+
+#[inline(never)]
+fn drive_packed_u32_simd<F: PackedU32SinkFactory>(
+    level: Level,
+    src: &[u8],
+    dst: &mut [F::Group],
+    bit_width: u8,
+    mut factory: F,
+) -> (usize, F) {
+    let (done, state) = dispatch!(level, simd => {
+        run_packed_u32_simd(simd, src, dst, bit_width, &factory)
     });
-    let observed_max = if CHECKED {
-        u32::from(max_v.reduce_max())
+    factory.apply_simd(state);
+    (done, factory)
+}
+
+/// Unpacks `dst.len()` 8-value bit-packed `u32` groups (`bit_width` in `0..=32`) from
+/// `src` directly into `dst` via `factory`, running hardware SIMD where supported and
+/// finishing any remaining tail groups via scalar extraction.
+///
+/// # Panics
+///
+/// Panics if `bit_width > 32` or `src.len() < dst.len() * usize::from(bit_width)`.
+pub(crate) fn drive_packed_u32<F: PackedU32SinkFactory>(
+    src: &[u8],
+    dst: &mut [F::Group],
+    bit_width: u8,
+    mut factory: F,
+) -> F::Output {
+    assert!(bit_width <= 32, "bit_width {bit_width} exceeds 32");
+    let group_count = dst.len();
+    let width = usize::from(bit_width);
+    assert!(src.len() >= group_count * width);
+    if group_count == 0 {
+        return factory.finish();
+    }
+    if bit_width == 0 {
+        for out in dst {
+            factory.emit_scalar_group(out, [0; 8]);
+        }
+        return factory.finish();
+    }
+
+    let level = Level::new();
+    let done_groups = if bit_width <= F::MAX_BIT_WIDTH && has_simd_bitpack(level) {
+        let (done, updated) = drive_packed_u32_simd(level, src, dst, bit_width, factory);
+        factory = updated;
+        done
     } else {
         0
     };
-    (done, observed_max)
+
+    if done_groups < group_count {
+        for (src_group, out) in src[done_groups * width..group_count * width]
+            .chunks_exact(width)
+            .zip(&mut dst[done_groups..])
+        {
+            let vals = if bit_width == 32 {
+                let (quads, _) = src_group.as_chunks::<4>();
+                std::array::from_fn(|i| u32::from_le_bytes(quads[i]))
+            } else {
+                unpack_group_u32_scalar(src_group, bit_width)
+            };
+            factory.emit_scalar_group(out, vals);
+        }
+    }
+    factory.finish()
+}
+
+/// Adapts a [`PackedU64Sink`] into a [`PackedU32Sink`] so `drive_packed_u64` reuses the
+/// `1..=25`-bit horizontal `u32x4` decode loops verbatim.
+struct WidenToU64<T>(T);
+
+impl<S: Simd, T: PackedU64Sink<S>> PackedU32Sink<S> for WidenToU64<T> {
+    type Group = T::Group;
+    type State = T::State;
+
+    #[inline(always)]
+    fn emit_u32x4_pair(&mut self, simd: S, dst: &mut Self::Group, lo: u32x4<S>, hi: u32x4<S>) {
+        self.0.emit_u32x4_pair(simd, dst, lo, hi);
+    }
+
+    #[inline(always)]
+    fn finish_simd(self, simd: S) -> Self::State {
+        self.0.finish_simd(simd)
+    }
+}
+
+#[inline(always)]
+fn run_packed_u64_simd<S: Simd, F: PackedU64SinkFactory>(
+    simd: S,
+    src: &[u8],
+    dst: &mut [F::Group],
+    bit_width: u8,
+    factory: &F,
+) -> (usize, F::State) {
+    let max_w = F::MAX_BIT_WIDTH;
+    if bit_width == 8 && max_w >= 8 {
+        let mut sink = factory.create(simd);
+        let (dst_pairs, _) = dst.as_chunks_mut::<2>();
+        let (src_16, _) = src[..dst_pairs.len() * 16].as_chunks::<16>();
+        for (in_chunk, out_pair) in src_16.iter().zip(dst_pairs.iter_mut()) {
+            let (w0, w1) = u8x16::load_array_ref(simd, in_chunk).widen();
+            let (q0, q1) = w0.widen();
+            let (q2, q3) = w1.widen();
+            sink.emit_u32x4_pair(simd, &mut out_pair[0], q0, q1);
+            sink.emit_u32x4_pair(simd, &mut out_pair[1], q2, q3);
+        }
+        return (dst_pairs.len() * 2, sink.finish_simd(simd));
+    }
+    if bit_width == 16 && max_w >= 16 {
+        let mut sink = factory.create(simd);
+        let (src_16, _) = src[..dst.len() * 16].as_chunks::<16>();
+        for (in_chunk, out) in src_16.iter().zip(dst.iter_mut()) {
+            let raw: u16x8<S> = u8x16::load_array_ref(simd, in_chunk).bitcast();
+            let (lo, hi) = raw.widen();
+            sink.emit_u32x4_pair(simd, out, lo, hi);
+        }
+        return (dst.len(), sink.finish_simd(simd));
+    }
+    if bit_width == 32 && max_w >= 32 {
+        let mut sink = factory.create(simd);
+        let (src_32, _) = src[..dst.len() * 32].as_chunks::<32>();
+        for (in_chunk, out) in src_32.iter().zip(dst.iter_mut()) {
+            let lo: u32x4<S> = u8x16::from_slice(simd, &in_chunk[0..16]).bitcast();
+            let hi: u32x4<S> = u8x16::from_slice(simd, &in_chunk[16..32]).bitcast();
+            sink.emit_u32x4_pair(simd, out, lo, hi);
+        }
+        return (dst.len(), sink.finish_simd(simd));
+    }
+    if bit_width == 64 && max_w >= 64 {
+        let mut sink = factory.create(simd);
+        let (src_64, _) = src[..dst.len() * 64].as_chunks::<64>();
+        for (in_chunk, out) in src_64.iter().zip(dst.iter_mut()) {
+            let p0: u64x2<S> = u8x16::from_slice(simd, &in_chunk[0..16]).bitcast();
+            let p1: u64x2<S> = u8x16::from_slice(simd, &in_chunk[16..32]).bitcast();
+            let p2: u64x2<S> = u8x16::from_slice(simd, &in_chunk[32..48]).bitcast();
+            let p3: u64x2<S> = u8x16::from_slice(simd, &in_chunk[48..64]).bitcast();
+            sink.emit_u64x2_quad(simd, out, p0, p1, p2, p3);
+        }
+        return (dst.len(), sink.finish_simd(simd));
+    }
+    if bit_width <= 14 {
+        let sink = factory.create(simd);
+        let plan = &PLANS_U32[usize::from(bit_width) - 1];
+        let (done, wrapped) = drive_plan_u32_one_load(simd, src, dst, plan, WidenToU64(sink));
+        return (done, wrapped.0.finish_simd(simd));
+    }
+    if bit_width <= 25 && max_w >= 15 {
+        let sink = factory.create(simd);
+        let plan = &PLANS_U32[usize::from(bit_width) - 1];
+        let (done, wrapped) = drive_plan_u32_two_loads(simd, src, dst, plan, WidenToU64(sink));
+        return (done, wrapped.0.finish_simd(simd));
+    }
+    if bit_width <= 57 && max_w >= 26 {
+        let sink = factory.create(simd);
+        let plan = &PLANS_U64[usize::from(bit_width) - 26];
+        let (done, sink) = drive_plan_u64(simd, src, dst, plan, sink);
+        return (done, sink.finish_simd(simd));
+    }
+    (0, factory.create(simd).finish_simd(simd))
 }
 
 #[inline(never)]
-fn unpack_table_u16(
+fn drive_packed_u64_simd<F: PackedU64SinkFactory>(
     level: Level,
     src: &[u8],
-    dst_groups: &mut [[u16; 8]],
-    plan: &UnpackPlanU32,
-) -> usize {
-    dispatch!(level, simd => unpack_table_u16_core::<_, _, false>(simd, src, dst_groups, plan).0)
+    dst: &mut [F::Group],
+    bit_width: u8,
+    mut factory: F,
+) -> (usize, F) {
+    let (done, state) = dispatch!(level, simd => {
+        run_packed_u64_simd(simd, src, dst, bit_width, &factory)
+    });
+    factory.apply_simd(state);
+    (done, factory)
 }
 
-#[inline(never)]
-fn unpack_table_checked_u16(
-    level: Level,
+/// Unpacks `dst.len()` 8-value bit-packed `u64` groups (`bit_width` in `0..=64`) from
+/// `src` directly into `dst` via `factory`, running hardware SIMD where supported and
+/// finishing any remaining tail groups (including widths `58..=63`) via scalar extraction.
+///
+/// # Panics
+///
+/// Panics if `bit_width > 64` or `src.len() < dst.len() * usize::from(bit_width)`.
+pub(crate) fn drive_packed_u64<F: PackedU64SinkFactory>(
     src: &[u8],
-    dst_groups: &mut [[u16; 8]],
-    plan: &UnpackPlanU32,
-) -> (usize, u32) {
-    dispatch!(level, simd => unpack_table_u16_core::<_, _, true>(simd, src, dst_groups, plan))
-}
+    dst: &mut [F::Group],
+    bit_width: u8,
+    mut factory: F,
+) -> F::Output {
+    assert!(bit_width <= 64, "bit_width {bit_width} exceeds 64");
+    let group_count = dst.len();
+    let width = usize::from(bit_width);
+    assert!(src.len() >= group_count * width);
+    if group_count == 0 {
+        return factory.finish();
+    }
+    if bit_width == 0 {
+        for out in dst {
+            factory.emit_scalar_group(out, [0; 8]);
+        }
+        return factory.finish();
+    }
 
-#[inline(never)]
-fn unpack_table_le_bytes_u16(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u8; 16]],
-    plan: &UnpackPlanU32,
-) -> usize {
-    dispatch!(level, simd => unpack_table_u16_core::<_, _, false>(simd, src, dst_groups, plan).0)
-}
+    let level = Level::new();
+    let done_groups = if bit_width <= F::MAX_BIT_WIDTH && has_simd_bitpack(level) {
+        let (done, updated) = drive_packed_u64_simd(level, src, dst, bit_width, factory);
+        factory = updated;
+        done
+    } else {
+        0
+    };
 
-#[inline(never)]
-fn unpack_table_checked_le_bytes_u16(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u8; 16]],
-    plan: &UnpackPlanU32,
-) -> (usize, u32) {
-    dispatch!(level, simd => unpack_table_u16_core::<_, _, true>(simd, src, dst_groups, plan))
+    if done_groups < group_count {
+        for (src_group, out) in src[done_groups * width..group_count * width]
+            .chunks_exact(width)
+            .zip(&mut dst[done_groups..])
+        {
+            let vals = if bit_width == 64 {
+                let (words, _) = src_group.as_chunks::<8>();
+                std::array::from_fn(|i| u64::from_le_bytes(words[i]))
+            } else {
+                unpack_group_u64_scalar(src_group, bit_width)
+            };
+            factory.emit_scalar_group(out, vals);
+        }
+    }
+    factory.finish()
 }
 
 // ---------------------------------------------------------------------------------------
-// Direct register and table-driven kernels: u8 (widths 1..=8)
+// Slice unpacker: `u8` (widths `0..=8`, single `#[inline(never)]` per `CHECKED`)
 
 #[inline(always)]
 fn unpack_u8_w1_core<S: Simd, const CHECKED: bool>(
     simd: S,
-    src_16: &[[u8; 16]],
-    dst_128: &mut [[u8; 128]],
-) -> u32 {
+    src: &[u8],
+    dst: &mut [u8],
+    max_v: &mut u8x16<S>,
+) -> usize {
+    let (dst_128, _) = dst.as_chunks_mut::<128>();
+    let (src_16, _) = src[..dst_128.len() * 16].as_chunks::<16>();
     let bit_masks = u8x16::load_array_ref(
         simd,
         &[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128],
     );
     let one = u8x16::splat(simd, 1);
-    let mut max_v = u8x16::splat(simd, 0);
-
     for (in_chunk, out_chunk) in src_16.iter().zip(dst_128.iter_mut()) {
         let raw = u8x16::load_array_ref(simd, in_chunk);
         let (out_blocks, _) = out_chunk.as_chunks_mut::<16>();
@@ -622,28 +785,24 @@ fn unpack_u8_w1_core<S: Simd, const CHECKED: bool>(
             let idx = u8x16::load_array_ref(simd, dup);
             let vals = (raw.swizzle_dyn(idx) & bit_masks).min(one);
             if CHECKED {
-                max_v = max_v.max(vals);
+                *max_v = max_v.max(vals);
             }
             vals.store_slice(out_block);
         }
     }
-
-    if CHECKED {
-        u32::from(max_v.reduce_max())
-    } else {
-        0
-    }
+    dst_128.len() * 16
 }
 
 #[inline(always)]
 fn unpack_u8_w2_core<S: Simd, const CHECKED: bool>(
     simd: S,
-    src_16: &[[u8; 16]],
-    dst_64: &mut [[u8; 64]],
-) -> u32 {
+    src: &[u8],
+    dst: &mut [u8],
+    max_v: &mut u8x16<S>,
+) -> usize {
+    let (dst_64, _) = dst.as_chunks_mut::<64>();
+    let (src_16, _) = src[..dst_64.len() * 16].as_chunks::<16>();
     let mask = u8x16::splat(simd, 0x03);
-    let mut max_v = u8x16::splat(simd, 0);
-
     for (in_chunk, out_chunk) in src_16.iter().zip(dst_64.iter_mut()) {
         let raw = u8x16::load_array_ref(simd, in_chunk);
         let b0 = raw & mask;
@@ -659,71 +818,29 @@ fn unpack_u8_w2_core<S: Simd, const CHECKED: bool>(
         let o2 = z02_hi.zip_low(z13_hi);
         let o3 = z02_hi.zip_high(z13_hi);
         if CHECKED {
-            max_v = max_v.max(o0).max(o1).max(o2).max(o3);
+            *max_v = max_v.max(o0).max(o1).max(o2).max(o3);
         }
         o0.store_slice(&mut out_chunk[0..16]);
         o1.store_slice(&mut out_chunk[16..32]);
         o2.store_slice(&mut out_chunk[32..48]);
         o3.store_slice(&mut out_chunk[48..64]);
     }
-
-    if CHECKED {
-        u32::from(max_v.reduce_max())
-    } else {
-        0
-    }
+    dst_64.len() * 8
 }
 
 #[inline(always)]
-fn unpack_u8_w4_core<S: Simd, const CHECKED: bool>(
-    simd: S,
-    src_16: &[[u8; 16]],
-    dst_32: &mut [[u8; 32]],
-) -> u32 {
-    let mask = u8x16::splat(simd, 0x0F);
-    let mut max_v = u8x16::splat(simd, 0);
-
-    for (in_chunk, out_chunk) in src_16.iter().zip(dst_32.iter_mut()) {
-        let raw = u8x16::load_array_ref(simd, in_chunk);
-        let lo_nib = raw & mask;
-        let hi_nib = raw >> 4;
-        let o0 = lo_nib.zip_low(hi_nib);
-        let o1 = lo_nib.zip_high(hi_nib);
-        if CHECKED {
-            max_v = max_v.max(o0).max(o1);
-        }
-        o0.store_slice(&mut out_chunk[0..16]);
-        o1.store_slice(&mut out_chunk[16..32]);
-    }
-
-    if CHECKED {
-        u32::from(max_v.reduce_max())
-    } else {
-        0
-    }
-}
-
-#[inline(always)]
-fn unpack_table_u8_core<S: Simd, const CHECKED: bool>(
+fn unpack_u8_table_core<S: Simd, const CHECKED: bool>(
     simd: S,
     src: &[u8],
-    dst_pairs: &mut [[u8; 16]],
-    plan: &UnpackPlanU32,
-) -> (usize, u32) {
+    dst: &mut [u8],
+    bit_width: u8,
+    max_v: &mut u8x16<S>,
+) -> usize {
+    let plan = &PLANS_U32[usize::from(bit_width) - 1];
     let width = usize::from(plan.width);
-    assert!((1..=7).contains(&width));
-    debug_assert_eq!(plan.mid_byte, 0);
-    // Each iteration unpacks 2 groups (`2 * width < width + 16`), so one length check
-    // proves both 16-byte loads and advancing `s` by `2 * width`.
     let window = width + 16;
-
-    let shuf_lo = u8x16::load_array_ref(simd, &plan.shuf_lo);
-    let shift_lo = u32x4::load_array_ref(simd, &plan.shift_lo);
-    let shuf_hi = u8x16::load_array_ref(simd, &plan.shuf_hi);
-    let shift_hi = u32x4::load_array_ref(simd, &plan.shift_hi);
-    let mask = u32x4::splat(simd, plan.mask);
-    let mut max_v = u8x16::splat(simd, 0);
-
+    let regs = PlanU32Regs::load(simd, plan);
+    let (dst_pairs, _) = dst.as_chunks_mut::<16>();
     let mut s = src;
     let mut done_pairs = 0_usize;
     for dst_pair in dst_pairs {
@@ -732,464 +849,90 @@ fn unpack_table_u8_core<S: Simd, const CHECKED: bool>(
         }
         let raw0 = u8x16::from_slice(simd, &s[..16]);
         let raw1 = u8x16::from_slice(simd, &s[width..window]);
-        let (lo0, hi0) = decode_u32_lanes(raw0, raw0, shuf_lo, shift_lo, shuf_hi, shift_hi, mask);
-        let (lo1, hi1) = decode_u32_lanes(raw1, raw1, shuf_lo, shift_lo, shuf_hi, shift_hi, mask);
+        let (lo0, hi0) = regs.decode(raw0, raw0);
+        let (lo1, hi1) = regs.decode(raw1, raw1);
         let out = lo0.narrow(hi0).narrow(lo1.narrow(hi1));
         if CHECKED {
-            max_v = max_v.max(out);
+            *max_v = max_v.max(out);
         }
         out.store_slice(dst_pair);
         s = &s[width * 2..];
         done_pairs += 1;
     }
-
-    let observed_max = if CHECKED {
-        u32::from(max_v.reduce_max())
-    } else {
-        0
-    };
-    (done_pairs * 2, observed_max)
+    done_pairs * 2
 }
 
 #[inline(never)]
-fn unpack_u8_pow2<const W: usize, const CHECKED: bool>(
+fn unpack_u8_simd<const CHECKED: bool>(
     level: Level,
     src: &[u8],
     dst: &mut [u8],
+    bit_width: u8,
 ) -> (usize, u32) {
-    match W {
-        1 => {
-            let (dst_128, _) = dst.as_chunks_mut::<128>();
-            let chunks = dst_128.len();
-            let (src_16, _) = src[..chunks * 16].as_chunks::<16>();
-            let max =
-                dispatch!(level, simd => unpack_u8_w1_core::<_, CHECKED>(simd, src_16, dst_128));
-            (chunks * 16, max)
-        }
-        2 => {
-            let (dst_64, _) = dst.as_chunks_mut::<64>();
-            let chunks = dst_64.len();
-            let (src_16, _) = src[..chunks * 16].as_chunks::<16>();
-            let max =
-                dispatch!(level, simd => unpack_u8_w2_core::<_, CHECKED>(simd, src_16, dst_64));
-            (chunks * 8, max)
-        }
-        4 => {
-            let (dst_32, _) = dst.as_chunks_mut::<32>();
-            let chunks = dst_32.len();
-            let (src_16, _) = src[..chunks * 16].as_chunks::<16>();
-            let max =
-                dispatch!(level, simd => unpack_u8_w4_core::<_, CHECKED>(simd, src_16, dst_32));
-            (chunks * 4, max)
-        }
-        _ => (0, 0),
-    }
-}
-
-#[inline(never)]
-fn unpack_table_u8(
-    level: Level,
-    src: &[u8],
-    dst_pairs: &mut [[u8; 16]],
-    plan: &UnpackPlanU32,
-) -> usize {
-    dispatch!(level, simd => unpack_table_u8_core::<_, false>(simd, src, dst_pairs, plan).0)
-}
-
-#[inline(never)]
-fn unpack_table_checked_u8(
-    level: Level,
-    src: &[u8],
-    dst_pairs: &mut [[u8; 16]],
-    plan: &UnpackPlanU32,
-) -> (usize, u32) {
-    dispatch!(level, simd => unpack_table_u8_core::<_, true>(simd, src, dst_pairs, plan))
-}
-
-#[inline(never)]
-fn copy_checked_u8_simd(level: Level, src: &[u8], dst: &mut [u8]) -> u32 {
     #[inline(always)]
-    fn run<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) -> u32 {
-        let (src_16, src_tail) = src[..dst.len()].as_chunks::<16>();
-        let (dst_16, dst_tail) = dst.as_chunks_mut::<16>();
+    fn run<S: Simd, const CHECKED: bool>(
+        simd: S,
+        src: &[u8],
+        dst: &mut [u8],
+        bit_width: u8,
+    ) -> (usize, u32) {
         let mut max_v = u8x16::splat(simd, 0);
-        for (in_chunk, out_chunk) in src_16.iter().zip(dst_16.iter_mut()) {
-            let v = u8x16::load_array_ref(simd, in_chunk);
-            max_v = max_v.max(v);
-            v.store_slice(out_chunk);
-        }
-        let mut max_val = max_v.reduce_max();
-        for (&b, out) in src_tail.iter().zip(dst_tail.iter_mut()) {
-            *out = b;
-            max_val = max_val.max(b);
-        }
-        u32::from(max_val)
-    }
-
-    dispatch!(level, simd => run(simd, src, dst))
-}
-
-// ---------------------------------------------------------------------------------------
-// Byte-aligned direct widening / checked copy kernels (W = 8, 16, 32)
-
-#[inline(always)]
-fn widen_u8_to_u16_core<S: Simd, G: U16GroupSink, const CHECKED: bool>(
-    simd: S,
-    src: &[u8],
-    dst_groups: &mut [G],
-) -> u32 {
-    let total_groups = dst_groups.len();
-    let (dst_pairs, dst_rem) = dst_groups.as_chunks_mut::<2>();
-    let (src_16, _) = src[..dst_pairs.len() * 16].as_chunks::<16>();
-    let mut max_v = u8x16::splat(simd, 0);
-
-    for (in_chunk, out_pair) in src_16.iter().zip(dst_pairs.iter_mut()) {
-        let raw = u8x16::load_array_ref(simd, in_chunk);
-        if CHECKED {
-            max_v = max_v.max(raw);
-        }
-        let (lo, hi) = raw.widen();
-        out_pair[0].store_u16x8(lo);
-        out_pair[1].store_u16x8(hi);
-    }
-
-    let mut max_val = if CHECKED { max_v.reduce_max() } else { 0 };
-    if let Some(last_dst) = dst_rem.first_mut() {
-        let tail_src = &src[(total_groups - 1) * 8..total_groups * 8];
-        let mut lanes = [0_u16; 8];
-        for (slot, &b) in lanes.iter_mut().zip(tail_src) {
-            *slot = u16::from(b);
-            if CHECKED {
-                max_val = max_val.max(b);
+        let done_groups = match bit_width {
+            1 => unpack_u8_w1_core::<_, CHECKED>(simd, src, dst, &mut max_v),
+            2 => unpack_u8_w2_core::<_, CHECKED>(simd, src, dst, &mut max_v),
+            4 => {
+                let (dst_32, _) = dst.as_chunks_mut::<32>();
+                let (src_16, _) = src[..dst_32.len() * 16].as_chunks::<16>();
+                let mask = u8x16::splat(simd, 0x0F);
+                for (in_chunk, out_chunk) in src_16.iter().zip(dst_32.iter_mut()) {
+                    let raw = u8x16::load_array_ref(simd, in_chunk);
+                    let lo_nib = raw & mask;
+                    let hi_nib = raw >> 4;
+                    let o0 = lo_nib.zip_low(hi_nib);
+                    let o1 = lo_nib.zip_high(hi_nib);
+                    if CHECKED {
+                        max_v = max_v.max(o0).max(o1);
+                    }
+                    o0.store_slice(&mut out_chunk[0..16]);
+                    o1.store_slice(&mut out_chunk[16..32]);
+                }
+                dst_32.len() * 4
             }
-        }
-        last_dst.store_u16x8(u16x8::load_array_ref(simd, &lanes));
-    }
-    u32::from(max_val)
-}
-
-#[inline(never)]
-fn widen_u8_to_u16<G: U16GroupSink, const CHECKED: bool>(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [G],
-) -> u32 {
-    dispatch!(level, simd => widen_u8_to_u16_core::<_, G, CHECKED>(simd, src, dst_groups))
-}
-
-#[inline(never)]
-fn copy_checked_u16_sink<G: U16GroupSink>(level: Level, src: &[u8], dst_groups: &mut [G]) -> u32 {
-    #[inline(always)]
-    fn run<S: Simd, G: U16GroupSink>(simd: S, src: &[u8], dst_groups: &mut [G]) -> u32 {
-        let (src_16, _) = src[..dst_groups.len() * 16].as_chunks::<16>();
-        let mut max_v = u16x8::splat(simd, 0);
-        for (in_chunk, out_group) in src_16.iter().zip(dst_groups.iter_mut()) {
-            let v: u16x8<S> = u8x16::load_array_ref(simd, in_chunk).bitcast();
-            max_v = max_v.max(v);
-            out_group.store_u16x8(v);
-        }
-        u32::from(max_v.reduce_max())
-    }
-
-    dispatch!(level, simd => run(simd, src, dst_groups))
-}
-
-#[inline(always)]
-fn unpack_u32_w4_core<S: Simd, G: U32GroupSink, const CHECKED: bool>(
-    simd: S,
-    src: &[u8],
-    dst_groups: &mut [G],
-) -> (usize, u32) {
-    let (dst_quads, _) = dst_groups.as_chunks_mut::<4>();
-    let (src_16, _) = src[..dst_quads.len() * 16].as_chunks::<16>();
-    let mask = u8x16::splat(simd, 0x0F);
-    let mut max_v = u8x16::splat(simd, 0);
-
-    for (in_chunk, out_quad) in src_16.iter().zip(dst_quads.iter_mut()) {
-        let raw = u8x16::load_array_ref(simd, in_chunk);
-        let lo_nib = raw & mask;
-        let hi_nib = raw >> 4;
-        let b0 = lo_nib.zip_low(hi_nib);
-        let b1 = lo_nib.zip_high(hi_nib);
-        if CHECKED {
-            max_v = max_v.max(b0).max(b1);
-        }
-        let (h0, h1) = b0.widen();
-        let (h2, h3) = b1.widen();
-        let (q0, q1) = h0.widen();
-        let (q2, q3) = h1.widen();
-        let (q4, q5) = h2.widen();
-        let (q6, q7) = h3.widen();
-        out_quad[0].store_u32x4_pair(q0, q1);
-        out_quad[1].store_u32x4_pair(q2, q3);
-        out_quad[2].store_u32x4_pair(q4, q5);
-        out_quad[3].store_u32x4_pair(q6, q7);
-    }
-
-    let observed_max = if CHECKED {
-        u32::from(max_v.reduce_max())
-    } else {
-        0
-    };
-    (dst_quads.len() * 4, observed_max)
-}
-
-#[inline(never)]
-fn unpack_u32_w4<G: U32GroupSink, const CHECKED: bool>(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [G],
-) -> (usize, u32) {
-    dispatch!(level, simd => unpack_u32_w4_core::<_, G, CHECKED>(simd, src, dst_groups))
-}
-
-#[inline(always)]
-fn widen_u8_to_u32_core<S: Simd, G: U32GroupSink, const CHECKED: bool>(
-    simd: S,
-    src: &[u8],
-    dst_groups: &mut [G],
-) -> u32 {
-    let total_groups = dst_groups.len();
-    let (dst_pairs, dst_rem) = dst_groups.as_chunks_mut::<2>();
-    let (src_16, _) = src[..dst_pairs.len() * 16].as_chunks::<16>();
-    let mut max_v = u8x16::splat(simd, 0);
-
-    for (in_chunk, out_pair) in src_16.iter().zip(dst_pairs.iter_mut()) {
-        let raw = u8x16::load_array_ref(simd, in_chunk);
-        if CHECKED {
-            max_v = max_v.max(raw);
-        }
-        let (w0, w1) = raw.widen();
-        let (q0, q1) = w0.widen();
-        let (q2, q3) = w1.widen();
-        out_pair[0].store_u32x4_pair(q0, q1);
-        out_pair[1].store_u32x4_pair(q2, q3);
-    }
-
-    let mut max_val = if CHECKED { max_v.reduce_max() } else { 0 };
-    if let Some(last_dst) = dst_rem.first_mut() {
-        let tail_src = &src[(total_groups - 1) * 8..total_groups * 8];
-        let mut lanes = [0_u32; 8];
-        for (slot, &b) in lanes.iter_mut().zip(tail_src) {
-            *slot = u32::from(b);
-            if CHECKED {
-                max_val = max_val.max(b);
+            8 => {
+                let (src_16, src_tail) = src[..dst.len()].as_chunks::<16>();
+                let (dst_16, dst_tail) = dst.as_chunks_mut::<16>();
+                for (in_chunk, out_chunk) in src_16.iter().zip(dst_16.iter_mut()) {
+                    let v = u8x16::load_array_ref(simd, in_chunk);
+                    if CHECKED {
+                        max_v = max_v.max(v);
+                    }
+                    v.store_slice(out_chunk);
+                }
+                let mut tail_max = if CHECKED { max_v.reduce_max() } else { 0 };
+                for (&b, out) in src_tail.iter().zip(dst_tail.iter_mut()) {
+                    *out = b;
+                    if CHECKED {
+                        tail_max = tail_max.max(b);
+                    }
+                }
+                return (dst.len() / 8, u32::from(tail_max));
             }
-        }
-        last_dst.store_u32x4_pair(
-            u32x4::from_slice(simd, &lanes[0..4]),
-            u32x4::from_slice(simd, &lanes[4..8]),
-        );
-    }
-    u32::from(max_val)
-}
-
-#[inline(never)]
-fn widen_u8_to_u32<G: U32GroupSink, const CHECKED: bool>(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [G],
-) -> u32 {
-    dispatch!(level, simd => widen_u8_to_u32_core::<_, G, CHECKED>(simd, src, dst_groups))
-}
-
-#[inline(always)]
-fn widen_u16_to_u32_core<S: Simd, G: U32GroupSink, const CHECKED: bool>(
-    simd: S,
-    src: &[u8],
-    dst_groups: &mut [G],
-) -> u32 {
-    let (src_16, _) = src[..dst_groups.len() * 16].as_chunks::<16>();
-    let mut max_v = u16x8::splat(simd, 0);
-    for (in_chunk, out_group) in src_16.iter().zip(dst_groups.iter_mut()) {
-        let raw: u16x8<S> = u8x16::load_array_ref(simd, in_chunk).bitcast();
-        if CHECKED {
-            max_v = max_v.max(raw);
-        }
-        let (lo, hi) = raw.widen();
-        out_group.store_u32x4_pair(lo, hi);
-    }
-    if CHECKED {
-        u32::from(max_v.reduce_max())
-    } else {
-        0
-    }
-}
-
-#[inline(never)]
-fn widen_u16_to_u32<G: U32GroupSink, const CHECKED: bool>(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [G],
-) -> u32 {
-    dispatch!(level, simd => widen_u16_to_u32_core::<_, G, CHECKED>(simd, src, dst_groups))
-}
-
-#[inline(never)]
-fn copy_checked_u32_sink<G: U32GroupSink>(level: Level, src: &[u8], dst_groups: &mut [G]) -> u32 {
-    #[inline(always)]
-    fn run<S: Simd, G: U32GroupSink>(simd: S, src: &[u8], dst_groups: &mut [G]) -> u32 {
-        let (src_32, _) = src[..dst_groups.len() * 32].as_chunks::<32>();
-        let mut max_lo = u32x4::splat(simd, 0);
-        let mut max_hi = u32x4::splat(simd, 0);
-        for (in_chunk, out_group) in src_32.iter().zip(dst_groups.iter_mut()) {
-            let lo: u32x4<S> = u8x16::from_slice(simd, &in_chunk[0..16]).bitcast();
-            let hi: u32x4<S> = u8x16::from_slice(simd, &in_chunk[16..32]).bitcast();
-            max_lo = max_lo.max(lo);
-            max_hi = max_hi.max(hi);
-            out_group.store_u32x4_pair(lo, hi);
-        }
-        max_lo.max(max_hi).reduce_max()
+            3 | 5 | 6 | 7 => {
+                unpack_u8_table_core::<_, CHECKED>(simd, src, dst, bit_width, &mut max_v)
+            }
+            _ => 0,
+        };
+        let observed_max = if CHECKED {
+            u32::from(max_v.reduce_max())
+        } else {
+            0
+        };
+        (done_groups, observed_max)
     }
 
-    dispatch!(level, simd => run(simd, src, dst_groups))
+    dispatch!(level, simd => run::<_, CHECKED>(simd, src, dst, bit_width))
 }
 
-// ---------------------------------------------------------------------------------------
-// Universal table-driven & widening kernels: u64 (widths 1..=57)
-
-#[inline(always)]
-fn store_widened_u64_group<S: Simd>(dst_group: &mut [u64; 8], lo: u32x4<S>, hi: u32x4<S>) {
-    let (p0, p1) = lo.widen();
-    let (p2, p3) = hi.widen();
-    p0.store_slice(&mut dst_group[0..2]);
-    p1.store_slice(&mut dst_group[2..4]);
-    p2.store_slice(&mut dst_group[4..6]);
-    p3.store_slice(&mut dst_group[6..8]);
-}
-
-#[inline(never)]
-fn unpack_table_u64_narrow(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u64; 8]],
-    plan: &UnpackPlanU32,
-) -> usize {
-    #[inline(always)]
-    fn run<S: Simd>(
-        simd: S,
-        src: &[u8],
-        dst_groups: &mut [[u64; 8]],
-        plan: &UnpackPlanU32,
-    ) -> usize {
-        unpack_plan_u32_loop(simd, src, dst_groups, plan, store_widened_u64_group)
-    }
-
-    dispatch!(level, simd => run(simd, src, dst_groups, plan))
-}
-
-#[inline(never)]
-fn unpack_table_u64_wide(
-    level: Level,
-    src: &[u8],
-    dst_groups: &mut [[u64; 8]],
-    plan: &UnpackPlanU64,
-) -> usize {
-    #[inline(always)]
-    fn run<S: Simd>(
-        simd: S,
-        src: &[u8],
-        dst_groups: &mut [[u64; 8]],
-        plan: &UnpackPlanU64,
-    ) -> usize {
-        unpack_plan_u64_loop(simd, src, dst_groups, plan, |dst_group, p0, p1, p2, p3| {
-            p0.store_slice(&mut dst_group[0..2]);
-            p1.store_slice(&mut dst_group[2..4]);
-            p2.store_slice(&mut dst_group[4..6]);
-            p3.store_slice(&mut dst_group[6..8]);
-        })
-    }
-
-    dispatch!(level, simd => run(simd, src, dst_groups, plan))
-}
-
-#[inline(never)]
-fn widen_u32_to_u64_simd(level: Level, src: &[u8], dst_groups: &mut [[u64; 8]]) {
-    #[inline(always)]
-    fn run<S: Simd>(simd: S, src: &[u8], dst_groups: &mut [[u64; 8]]) {
-        let (src_32, _) = src[..dst_groups.len() * 32].as_chunks::<32>();
-        for (in_chunk, out_group) in src_32.iter().zip(dst_groups.iter_mut()) {
-            let lo: u32x4<S> = u8x16::from_slice(simd, &in_chunk[0..16]).bitcast();
-            let hi: u32x4<S> = u8x16::from_slice(simd, &in_chunk[16..32]).bitcast();
-            let (p0, p1) = lo.widen();
-            let (p2, p3) = hi.widen();
-            p0.store_slice(&mut out_group[0..2]);
-            p1.store_slice(&mut out_group[2..4]);
-            p2.store_slice(&mut out_group[4..6]);
-            p3.store_slice(&mut out_group[6..8]);
-        }
-    }
-
-    dispatch!(level, simd => run(simd, src, dst_groups));
-}
-
-// ---------------------------------------------------------------------------------------
-// Cold first-offending-value scanners for checked entry points
-
-#[cold]
-#[inline(never)]
-fn find_first_ge_u8(dst: &[u8], max_exclusive: u32) -> u32 {
-    for &v in dst {
-        if u32::from(v) >= max_exclusive {
-            return u32::from(v);
-        }
-    }
-    unreachable!("observed max >= max_exclusive guarantees an offending lane")
-}
-
-#[cold]
-#[inline(never)]
-fn find_first_ge_u16(dst: &[u16], max_exclusive: u32) -> u32 {
-    for &v in dst {
-        if u32::from(v) >= max_exclusive {
-            return u32::from(v);
-        }
-    }
-    unreachable!("observed max >= max_exclusive guarantees an offending lane")
-}
-
-#[cold]
-#[inline(never)]
-fn find_first_ge_le_bytes_u16(dst: &[u8], max_exclusive: u32) -> u32 {
-    let (pairs, _) = dst.as_chunks::<2>();
-    for &pair in pairs {
-        let v = u32::from(u16::from_le_bytes(pair));
-        if v >= max_exclusive {
-            return v;
-        }
-    }
-    unreachable!("observed max >= max_exclusive guarantees an offending lane")
-}
-
-#[cold]
-#[inline(never)]
-fn find_first_ge_u32(dst: &[u32], max_exclusive: u32) -> u32 {
-    for &v in dst {
-        if v >= max_exclusive {
-            return v;
-        }
-    }
-    unreachable!("observed max >= max_exclusive guarantees an offending lane")
-}
-
-#[cold]
-#[inline(never)]
-fn find_first_ge_le_bytes_u32(dst: &[u8], max_exclusive: u32) -> u32 {
-    let (quads, _) = dst.as_chunks::<4>();
-    for &quad in quads {
-        let v = u32::from_le_bytes(quad);
-        if v >= max_exclusive {
-            return v;
-        }
-    }
-    unreachable!("observed max >= max_exclusive guarantees an offending lane")
-}
-
-// ---------------------------------------------------------------------------------------
-// Dispatch entry points
-
-/// Unpacks `dst.len()` (`% 8 == 0`) values at `bit_width` (`0..=8`) into `u8`, optionally
-/// returning the observed maximum when `CHECKED` is `true`.
 fn dispatch_u8<const CHECKED: bool>(src: &[u8], dst: &mut [u8], bit_width: u8) -> u32 {
     assert!(dst.len().is_multiple_of(8));
     assert!(bit_width <= 8, "bit_width {bit_width} exceeds 8");
@@ -1203,42 +946,21 @@ fn dispatch_u8<const CHECKED: bool>(src: &[u8], dst: &mut [u8], bit_width: u8) -
         dst.fill(0);
         return 0;
     }
-
-    let level = Level::new();
-    let use_simd = has_simd_bitpack(level);
-    if bit_width == 8 {
-        if CHECKED {
-            return if use_simd {
-                copy_checked_u8_simd(level, src, dst)
-            } else {
-                let mut max_val = 0_u8;
-                for (&b, out) in src[..dst.len()].iter().zip(dst.iter_mut()) {
-                    *out = b;
-                    max_val = max_val.max(b);
-                }
-                u32::from(max_val)
-            };
-        }
+    if bit_width == 8 && !CHECKED {
         dst.copy_from_slice(&src[..dst.len()]);
         return 0;
     }
 
-    let (done_groups, mut observed_max) = if use_simd {
-        match bit_width {
-            1 => unpack_u8_pow2::<1, CHECKED>(level, src, dst),
-            2 => unpack_u8_pow2::<2, CHECKED>(level, src, dst),
-            4 => unpack_u8_pow2::<4, CHECKED>(level, src, dst),
-            3 | 5 | 6 | 7 => {
-                let plan = &PLANS_U32[width - 1];
-                let (dst_pairs, _) = dst.as_chunks_mut::<16>();
-                if CHECKED {
-                    unpack_table_checked_u8(level, src, dst_pairs, plan)
-                } else {
-                    (unpack_table_u8(level, src, dst_pairs, plan), 0)
-                }
-            }
-            _ => unreachable!("bit_width validated in 1..=7"),
+    let level = Level::new();
+    let (done_groups, mut observed_max) = if has_simd_bitpack(level) {
+        unpack_u8_simd::<CHECKED>(level, src, dst, bit_width)
+    } else if bit_width == 8 {
+        let mut max_val = 0_u8;
+        for (&b, out) in src[..dst.len()].iter().zip(dst.iter_mut()) {
+            *out = b;
+            max_val = max_val.max(b);
         }
+        return u32::from(max_val);
     } else {
         (0, 0)
     };
@@ -1254,6 +976,17 @@ fn dispatch_u8<const CHECKED: bool>(src: &[u8], dst: &mut [u8], bit_width: u8) -
         }
     }
     observed_max
+}
+
+#[cold]
+#[inline(never)]
+fn find_first_ge_u8(dst: &[u8], max_exclusive: u32) -> u32 {
+    for &v in dst {
+        if u32::from(v) >= max_exclusive {
+            return u32::from(v);
+        }
+    }
+    unreachable!("observed max >= max_exclusive guarantees an offending lane")
 }
 
 pub(super) fn unpack_u8_impl(src: &[u8], dst: &mut [u8], bit_width: u8) {
@@ -1277,112 +1010,87 @@ pub(super) fn unpack_checked_u8_impl(
     Ok(())
 }
 
-fn dispatch_u16<const CHECKED: bool>(src: &[u8], dst: &mut [u16], bit_width: u8) -> u32 {
-    assert!(dst.len().is_multiple_of(8));
-    assert!(bit_width <= 16, "bit_width {bit_width} exceeds 16");
-    let total_groups = dst.len() / 8;
-    let width = usize::from(bit_width);
-    assert!(src.len() >= total_groups * width);
-    if total_groups == 0 {
-        return 0;
-    }
-    if bit_width == 0 {
-        dst.fill(0);
-        return 0;
-    }
+// ---------------------------------------------------------------------------------------
+// Slice unpacker: LE-byte `u16` (`bit_width` in `0..=16`, built on `drive_packed_u32`)
 
-    let (dst_groups, _) = dst.as_chunks_mut::<8>();
-    if bit_width == 16 && !CHECKED {
-        let (src_groups, _) = src[..total_groups * 16].as_chunks::<16>();
-        for (src_group, dst_group) in src_groups.iter().zip(dst_groups.iter_mut()) {
-            let (pairs, _) = src_group.as_chunks::<2>();
-            *dst_group = std::array::from_fn(|i| u16::from_le_bytes(pairs[i]));
+struct LeBytesU16Factory<const CHECKED: bool> {
+    observed_max: u32,
+}
+
+struct LeBytesU16Sink<S: Simd, const CHECKED: bool> {
+    max_v: u16x8<S>,
+}
+
+impl<S: Simd, const CHECKED: bool> PackedU32Sink<S> for LeBytesU16Sink<S, CHECKED> {
+    type Group = [u8; 16];
+    type State = u32;
+
+    #[inline(always)]
+    fn emit_u16x8(&mut self, _simd: S, dst: &mut [u8; 16], v: u16x8<S>) {
+        if CHECKED {
+            self.max_v = self.max_v.max(v);
         }
-        return 0;
+        v.bitcast::<u8x16<S>>().store_slice(dst);
     }
 
-    let level = Level::new();
-    let use_simd = has_simd_bitpack(level);
+    #[inline(always)]
+    fn emit_u32x4_pair(&mut self, simd: S, dst: &mut [u8; 16], lo: u32x4<S>, hi: u32x4<S>) {
+        self.emit_u16x8(simd, dst, lo.narrow(hi));
+    }
 
-    if bit_width == 8 {
-        if use_simd {
-            return widen_u8_to_u16::<[u16; 8], CHECKED>(level, src, dst_groups);
+    #[inline(always)]
+    fn finish_simd(self, _simd: S) -> u32 {
+        if CHECKED {
+            u32::from(self.max_v.reduce_max())
+        } else {
+            0
         }
-        let mut max_val = 0_u8;
-        for (&b, out) in src[..dst.len()].iter().zip(dst.iter_mut()) {
-            *out = u16::from(b);
+    }
+}
+
+impl<const CHECKED: bool> PackedU32SinkFactory for LeBytesU16Factory<CHECKED> {
+    const MAX_BIT_WIDTH: u8 = 16;
+    type Group = [u8; 16];
+    type State = u32;
+    type Sink<S: Simd> = LeBytesU16Sink<S, CHECKED>;
+    type Output = u32;
+
+    #[inline(always)]
+    fn create<S: Simd>(&self, simd: S) -> Self::Sink<S> {
+        LeBytesU16Sink {
+            max_v: u16x8::splat(simd, 0),
+        }
+    }
+
+    #[inline(always)]
+    fn apply_simd(&mut self, state: u32) {
+        if CHECKED {
+            self.observed_max = self.observed_max.max(state);
+        }
+    }
+
+    #[inline(always)]
+    fn emit_scalar_group(&mut self, dst: &mut [u8; 16], values: [u32; 8]) {
+        let (lanes, _) = dst.as_chunks_mut::<2>();
+        for (slot, v) in lanes.iter_mut().zip(values) {
+            *slot = (v as u16).to_le_bytes();
             if CHECKED {
-                max_val = max_val.max(b);
+                self.observed_max = self.observed_max.max(v);
             }
         }
-        return u32::from(max_val);
     }
 
-    if bit_width == 16 {
-        if use_simd {
-            return copy_checked_u16_sink(level, src, dst_groups);
-        }
-        let (pairs, _) = src[..dst.len() * 2].as_chunks::<2>();
-        let mut max_val = 0_u16;
-        for (&pair, out) in pairs.iter().zip(dst.iter_mut()) {
-            let v = u16::from_le_bytes(pair);
-            *out = v;
-            max_val = max_val.max(v);
-        }
-        return u32::from(max_val);
+    #[inline(always)]
+    fn finish(self) -> u32 {
+        self.observed_max
     }
-
-    let (done_groups, mut observed_max) = if use_simd {
-        let plan = &PLANS_U32[width - 1];
-        if CHECKED {
-            unpack_table_checked_u16(level, src, dst_groups, plan)
-        } else {
-            (unpack_table_u16(level, src, dst_groups, plan), 0)
-        }
-    } else {
-        (0, 0)
-    };
-
-    if done_groups < total_groups {
-        let tail_max = unpack_tail_u16(
-            &src[done_groups * width..],
-            &mut dst[done_groups * 8..],
-            bit_width,
-        );
-        if CHECKED {
-            observed_max = observed_max.max(tail_max);
-        }
-    }
-    observed_max
-}
-
-pub(super) fn unpack_u16_impl(src: &[u8], dst: &mut [u16], bit_width: u8) {
-    let _ = dispatch_u16::<false>(src, dst, bit_width);
-}
-
-pub(super) fn unpack_checked_u16_impl(
-    src: &[u8],
-    dst: &mut [u16],
-    bit_width: u8,
-    max_exclusive: u32,
-) -> Result<(), u32> {
-    if bounded_by_bit_width(bit_width, max_exclusive) {
-        let _ = dispatch_u16::<false>(src, dst, bit_width);
-        return Ok(());
-    }
-    let observed_max = dispatch_u16::<true>(src, dst, bit_width);
-    if !dst.is_empty() && observed_max >= max_exclusive {
-        return Err(find_first_ge_u16(dst, max_exclusive));
-    }
-    Ok(())
 }
 
 fn dispatch_le_bytes_u16<const CHECKED: bool>(src: &[u8], dst: &mut [u8], bit_width: u8) -> u32 {
     assert!(dst.len().is_multiple_of(16));
     assert!(bit_width <= 16, "bit_width {bit_width} exceeds 16");
     let total_groups = dst.len() / 16;
-    let width = usize::from(bit_width);
-    assert!(src.len() >= total_groups * width);
+    assert!(src.len() >= total_groups * usize::from(bit_width));
     if total_groups == 0 {
         return 0;
     }
@@ -1390,66 +1098,30 @@ fn dispatch_le_bytes_u16<const CHECKED: bool>(src: &[u8], dst: &mut [u8], bit_wi
         dst.fill(0);
         return 0;
     }
-
-    let level = Level::new();
-    let use_simd = has_simd_bitpack(level);
-    let (dst_groups, _) = dst.as_chunks_mut::<16>();
-
-    if bit_width == 8 {
-        if use_simd {
-            return widen_u8_to_u16::<[u8; 16], CHECKED>(level, src, dst_groups);
-        }
-        let (lanes, _) = dst.as_chunks_mut::<2>();
-        let mut max_val = 0_u8;
-        for (&b, out) in src[..lanes.len()].iter().zip(lanes.iter_mut()) {
-            *out = [b, 0];
-            if CHECKED {
-                max_val = max_val.max(b);
-            }
-        }
-        return u32::from(max_val);
-    }
-
-    if bit_width == 16 {
-        if CHECKED {
-            if use_simd {
-                return copy_checked_u16_sink(level, src, dst_groups);
-            }
-            let (pairs, _) = src[..dst.len()].as_chunks::<2>();
-            let (dst_pairs, _) = dst.as_chunks_mut::<2>();
-            let mut max_val = 0_u16;
-            for (&pair, out) in pairs.iter().zip(dst_pairs.iter_mut()) {
-                *out = pair;
-                max_val = max_val.max(u16::from_le_bytes(pair));
-            }
-            return u32::from(max_val);
-        }
+    if bit_width == 16 && !CHECKED {
         dst.copy_from_slice(&src[..dst.len()]);
         return 0;
     }
+    let (dst_groups, _) = dst.as_chunks_mut::<16>();
+    drive_packed_u32(
+        src,
+        dst_groups,
+        bit_width,
+        LeBytesU16Factory::<CHECKED> { observed_max: 0 },
+    )
+}
 
-    let (done_groups, mut observed_max) = if use_simd {
-        let plan = &PLANS_U32[width - 1];
-        if CHECKED {
-            unpack_table_checked_le_bytes_u16(level, src, dst_groups, plan)
-        } else {
-            (unpack_table_le_bytes_u16(level, src, dst_groups, plan), 0)
-        }
-    } else {
-        (0, 0)
-    };
-
-    if done_groups < total_groups {
-        let tail_max = unpack_tail_le_bytes_u16(
-            &src[done_groups * width..],
-            &mut dst[done_groups * 16..],
-            bit_width,
-        );
-        if CHECKED {
-            observed_max = observed_max.max(tail_max);
+#[cold]
+#[inline(never)]
+fn find_first_ge_le_bytes_u16(dst: &[u8], max_exclusive: u32) -> u32 {
+    let (pairs, _) = dst.as_chunks::<2>();
+    for &pair in pairs {
+        let v = u32::from(u16::from_le_bytes(pair));
+        if v >= max_exclusive {
+            return v;
         }
     }
-    observed_max
+    unreachable!("observed max >= max_exclusive guarantees an offending lane")
 }
 
 pub(super) fn unpack_le_bytes_u16_impl(src: &[u8], dst: &mut [u8], bit_width: u8) {
@@ -1473,112 +1145,220 @@ pub(super) fn unpack_checked_le_bytes_u16_impl(
     Ok(())
 }
 
-fn dispatch_u32<const CHECKED: bool>(src: &[u8], dst: &mut [u32], bit_width: u8) -> u32 {
-    assert!(dst.len().is_multiple_of(8));
+// ---------------------------------------------------------------------------------------
+// Unified slice unpacker: `u32` and LE-byte `u32` (`bit_width` in `0..=32`)
+
+trait U32GroupSlot: Sized {
+    fn fill_zero(groups: &mut [Self]);
+    fn copy_w32_unchecked(src: &[u8], groups: &mut [Self]);
+    fn store_u32x4_pair<S: Simd>(&mut self, lo: u32x4<S>, hi: u32x4<S>);
+    fn store_scalar(&mut self, values: [u32; 8]);
+    fn find_first_ge(groups: &[Self], max_exclusive: u32) -> u32;
+}
+
+impl U32GroupSlot for [u32; 8] {
+    #[inline]
+    fn fill_zero(groups: &mut [Self]) {
+        groups.as_flattened_mut().fill(0);
+    }
+
+    #[inline]
+    fn copy_w32_unchecked(src: &[u8], groups: &mut [Self]) {
+        let (src_groups, _) = src[..groups.len() * 32].as_chunks::<32>();
+        for (src_group, dst_group) in src_groups.iter().zip(groups.iter_mut()) {
+            let (quads, _) = src_group.as_chunks::<4>();
+            *dst_group = std::array::from_fn(|i| u32::from_le_bytes(quads[i]));
+        }
+    }
+
+    #[inline(always)]
+    fn store_u32x4_pair<S: Simd>(&mut self, lo: u32x4<S>, hi: u32x4<S>) {
+        lo.store_slice(&mut self[0..4]);
+        hi.store_slice(&mut self[4..8]);
+    }
+
+    #[inline(always)]
+    fn store_scalar(&mut self, values: [u32; 8]) {
+        *self = values;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_first_ge(groups: &[Self], max_exclusive: u32) -> u32 {
+        for &v in groups.as_flattened() {
+            if v >= max_exclusive {
+                return v;
+            }
+        }
+        unreachable!("observed max >= max_exclusive guarantees an offending lane")
+    }
+}
+
+impl U32GroupSlot for [u8; 32] {
+    #[inline]
+    fn fill_zero(groups: &mut [Self]) {
+        groups.as_flattened_mut().fill(0);
+    }
+
+    #[inline]
+    fn copy_w32_unchecked(src: &[u8], groups: &mut [Self]) {
+        let flat = groups.as_flattened_mut();
+        flat.copy_from_slice(&src[..flat.len()]);
+    }
+
+    #[inline(always)]
+    fn store_u32x4_pair<S: Simd>(&mut self, lo: u32x4<S>, hi: u32x4<S>) {
+        lo.bitcast::<u8x16<S>>().store_slice(&mut self[0..16]);
+        hi.bitcast::<u8x16<S>>().store_slice(&mut self[16..32]);
+    }
+
+    #[inline(always)]
+    fn store_scalar(&mut self, values: [u32; 8]) {
+        let (lanes, _) = self.as_chunks_mut::<4>();
+        for (slot, v) in lanes.iter_mut().zip(values) {
+            *slot = v.to_le_bytes();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_first_ge(groups: &[Self], max_exclusive: u32) -> u32 {
+        let (quads, _) = groups.as_flattened().as_chunks::<4>();
+        for &quad in quads {
+            let v = u32::from_le_bytes(quad);
+            if v >= max_exclusive {
+                return v;
+            }
+        }
+        unreachable!("observed max >= max_exclusive guarantees an offending lane")
+    }
+}
+
+struct U32StoreFactory<G, const CHECKED: bool> {
+    observed_max: u32,
+    _marker: std::marker::PhantomData<G>,
+}
+
+struct U32StoreSink<S: Simd, G, const CHECKED: bool> {
+    max_lo: u32x4<S>,
+    max_hi: u32x4<S>,
+    _marker: std::marker::PhantomData<G>,
+}
+
+impl<S: Simd, G: U32GroupSlot, const CHECKED: bool> PackedU32Sink<S>
+    for U32StoreSink<S, G, CHECKED>
+{
+    type Group = G;
+    type State = u32;
+
+    #[inline(always)]
+    fn emit_u32x4_pair(&mut self, _simd: S, dst: &mut G, lo: u32x4<S>, hi: u32x4<S>) {
+        if CHECKED {
+            self.max_lo = self.max_lo.max(lo);
+            self.max_hi = self.max_hi.max(hi);
+        }
+        dst.store_u32x4_pair(lo, hi);
+    }
+
+    #[inline(always)]
+    fn finish_simd(self, _simd: S) -> u32 {
+        if CHECKED {
+            self.max_lo.max(self.max_hi).reduce_max()
+        } else {
+            0
+        }
+    }
+}
+
+impl<G: U32GroupSlot, const CHECKED: bool> PackedU32SinkFactory for U32StoreFactory<G, CHECKED> {
+    type Group = G;
+    type State = u32;
+    type Sink<S: Simd> = U32StoreSink<S, G, CHECKED>;
+    type Output = u32;
+
+    #[inline(always)]
+    fn create<S: Simd>(&self, simd: S) -> Self::Sink<S> {
+        U32StoreSink {
+            max_lo: u32x4::splat(simd, 0),
+            max_hi: u32x4::splat(simd, 0),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn apply_simd(&mut self, state: u32) {
+        if CHECKED {
+            self.observed_max = self.observed_max.max(state);
+        }
+    }
+
+    #[inline(always)]
+    fn emit_scalar_group(&mut self, dst: &mut G, values: [u32; 8]) {
+        dst.store_scalar(values);
+        if CHECKED {
+            for v in values {
+                self.observed_max = self.observed_max.max(v);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn finish(self) -> u32 {
+        self.observed_max
+    }
+}
+
+fn dispatch_u32_slot<G: U32GroupSlot, const CHECKED: bool>(
+    src: &[u8],
+    dst_groups: &mut [G],
+    bit_width: u8,
+) -> u32 {
     assert!(bit_width <= 32, "bit_width {bit_width} exceeds 32");
-    let total_groups = dst.len() / 8;
-    let width = usize::from(bit_width);
-    assert!(src.len() >= total_groups * width);
+    let total_groups = dst_groups.len();
+    assert!(src.len() >= total_groups * usize::from(bit_width));
     if total_groups == 0 {
         return 0;
     }
     if bit_width == 0 {
-        dst.fill(0);
+        G::fill_zero(dst_groups);
         return 0;
     }
-
-    let (dst_groups, _) = dst.as_chunks_mut::<8>();
     if bit_width == 32 && !CHECKED {
-        let (src_groups, _) = src[..total_groups * 32].as_chunks::<32>();
-        for (src_group, dst_group) in src_groups.iter().zip(dst_groups.iter_mut()) {
-            let (quads, _) = src_group.as_chunks::<4>();
-            *dst_group = std::array::from_fn(|i| u32::from_le_bytes(quads[i]));
-        }
+        G::copy_w32_unchecked(src, dst_groups);
         return 0;
     }
+    drive_packed_u32(
+        src,
+        dst_groups,
+        bit_width,
+        U32StoreFactory::<G, CHECKED> {
+            observed_max: 0,
+            _marker: std::marker::PhantomData,
+        },
+    )
+}
 
-    let level = Level::new();
-    let use_simd = has_simd_bitpack(level);
-
-    if bit_width == 8 {
-        if use_simd {
-            return widen_u8_to_u32::<[u32; 8], CHECKED>(level, src, dst_groups);
-        }
-        let mut max_val = 0_u8;
-        for (&b, out) in src[..dst.len()].iter().zip(dst.iter_mut()) {
-            *out = u32::from(b);
-            if CHECKED {
-                max_val = max_val.max(b);
-            }
-        }
-        return u32::from(max_val);
+fn unpack_checked_u32_slot<G: U32GroupSlot>(
+    src: &[u8],
+    dst_groups: &mut [G],
+    bit_width: u8,
+    max_exclusive: u32,
+) -> Result<(), u32> {
+    if bounded_by_bit_width(bit_width, max_exclusive) {
+        let _ = dispatch_u32_slot::<G, false>(src, dst_groups, bit_width);
+        return Ok(());
     }
-
-    if bit_width == 16 {
-        if use_simd {
-            return widen_u16_to_u32::<[u32; 8], CHECKED>(level, src, dst_groups);
-        }
-        let (pairs, _) = src[..dst.len() * 2].as_chunks::<2>();
-        let mut max_val = 0_u16;
-        for (&pair, out) in pairs.iter().zip(dst.iter_mut()) {
-            let v = u16::from_le_bytes(pair);
-            *out = u32::from(v);
-            if CHECKED {
-                max_val = max_val.max(v);
-            }
-        }
-        return u32::from(max_val);
+    let observed_max = dispatch_u32_slot::<G, true>(src, dst_groups, bit_width);
+    if !dst_groups.is_empty() && observed_max >= max_exclusive {
+        return Err(G::find_first_ge(dst_groups, max_exclusive));
     }
-
-    if bit_width == 32 {
-        if use_simd {
-            return copy_checked_u32_sink(level, src, dst_groups);
-        }
-        let (quads, _) = src[..dst.len() * 4].as_chunks::<4>();
-        let mut max_val = 0_u32;
-        for (&quad, out) in quads.iter().zip(dst.iter_mut()) {
-            let v = u32::from_le_bytes(quad);
-            *out = v;
-            max_val = max_val.max(v);
-        }
-        return max_val;
-    }
-
-    let (done_groups, mut observed_max) = if !use_simd {
-        (0, 0)
-    } else if bit_width == 4 {
-        unpack_u32_w4::<[u32; 8], CHECKED>(level, src, dst_groups)
-    } else if bit_width <= 25 {
-        let plan = &PLANS_U32[width - 1];
-        if CHECKED {
-            unpack_table_checked_u32(level, src, dst_groups, plan)
-        } else {
-            (unpack_table_u32(level, src, dst_groups, plan), 0)
-        }
-    } else {
-        let plan = &PLANS_U64[width - 26];
-        if CHECKED {
-            unpack_table_checked_u32_wide(level, src, dst_groups, plan)
-        } else {
-            (unpack_table_u32_wide(level, src, dst_groups, plan), 0)
-        }
-    };
-
-    if done_groups < total_groups {
-        let tail_max = unpack_tail_u32(
-            &src[done_groups * width..],
-            &mut dst[done_groups * 8..],
-            bit_width,
-        );
-        if CHECKED {
-            observed_max = observed_max.max(tail_max);
-        }
-    }
-    observed_max
+    Ok(())
 }
 
 pub(super) fn unpack_u32_impl(src: &[u8], dst: &mut [u32], bit_width: u8) {
-    let _ = dispatch_u32::<false>(src, dst, bit_width);
+    assert!(dst.len().is_multiple_of(8));
+    let (dst_groups, _) = dst.as_chunks_mut::<8>();
+    let _ = dispatch_u32_slot::<[u32; 8], false>(src, dst_groups, bit_width);
 }
 
 pub(super) fn unpack_checked_u32_impl(
@@ -1587,122 +1367,15 @@ pub(super) fn unpack_checked_u32_impl(
     bit_width: u8,
     max_exclusive: u32,
 ) -> Result<(), u32> {
-    if bounded_by_bit_width(bit_width, max_exclusive) {
-        let _ = dispatch_u32::<false>(src, dst, bit_width);
-        return Ok(());
-    }
-    let observed_max = dispatch_u32::<true>(src, dst, bit_width);
-    if !dst.is_empty() && observed_max >= max_exclusive {
-        return Err(find_first_ge_u32(dst, max_exclusive));
-    }
-    Ok(())
-}
-
-fn dispatch_le_bytes_u32<const CHECKED: bool>(src: &[u8], dst: &mut [u8], bit_width: u8) -> u32 {
-    assert!(dst.len().is_multiple_of(32));
-    assert!(bit_width <= 32, "bit_width {bit_width} exceeds 32");
-    let total_groups = dst.len() / 32;
-    let width = usize::from(bit_width);
-    assert!(src.len() >= total_groups * width);
-    if total_groups == 0 {
-        return 0;
-    }
-    if bit_width == 0 {
-        dst.fill(0);
-        return 0;
-    }
-
-    let level = Level::new();
-    let use_simd = has_simd_bitpack(level);
-    let (dst_groups, _) = dst.as_chunks_mut::<32>();
-
-    if bit_width == 8 {
-        if use_simd {
-            return widen_u8_to_u32::<[u8; 32], CHECKED>(level, src, dst_groups);
-        }
-        let (lanes, _) = dst.as_chunks_mut::<4>();
-        let mut max_val = 0_u8;
-        for (&b, out) in src[..lanes.len()].iter().zip(lanes.iter_mut()) {
-            *out = [b, 0, 0, 0];
-            if CHECKED {
-                max_val = max_val.max(b);
-            }
-        }
-        return u32::from(max_val);
-    }
-
-    if bit_width == 16 {
-        if use_simd {
-            return widen_u16_to_u32::<[u8; 32], CHECKED>(level, src, dst_groups);
-        }
-        let (pairs, _) = src[..total_groups * 16].as_chunks::<2>();
-        let (lanes, _) = dst.as_chunks_mut::<4>();
-        let mut max_val = 0_u16;
-        for (&pair, out) in pairs.iter().zip(lanes.iter_mut()) {
-            *out = [pair[0], pair[1], 0, 0];
-            if CHECKED {
-                max_val = max_val.max(u16::from_le_bytes(pair));
-            }
-        }
-        return u32::from(max_val);
-    }
-
-    if bit_width == 32 {
-        if CHECKED {
-            if use_simd {
-                return copy_checked_u32_sink(level, src, dst_groups);
-            }
-            let (quads, _) = src[..dst.len()].as_chunks::<4>();
-            let (lanes, _) = dst.as_chunks_mut::<4>();
-            let mut max_val = 0_u32;
-            for (&quad, out) in quads.iter().zip(lanes.iter_mut()) {
-                *out = quad;
-                max_val = max_val.max(u32::from_le_bytes(quad));
-            }
-            return max_val;
-        }
-        dst.copy_from_slice(&src[..dst.len()]);
-        return 0;
-    }
-
-    let (done_groups, mut observed_max) = if !use_simd {
-        (0, 0)
-    } else if bit_width == 4 {
-        unpack_u32_w4::<[u8; 32], CHECKED>(level, src, dst_groups)
-    } else if bit_width <= 25 {
-        let plan = &PLANS_U32[width - 1];
-        if CHECKED {
-            unpack_table_checked_le_bytes_u32(level, src, dst_groups, plan)
-        } else {
-            (unpack_table_le_bytes_u32(level, src, dst_groups, plan), 0)
-        }
-    } else {
-        let plan = &PLANS_U64[width - 26];
-        if CHECKED {
-            unpack_table_checked_le_bytes_u32_wide(level, src, dst_groups, plan)
-        } else {
-            (
-                unpack_table_le_bytes_u32_wide(level, src, dst_groups, plan),
-                0,
-            )
-        }
-    };
-
-    if done_groups < total_groups {
-        let tail_max = unpack_tail_le_bytes_u32(
-            &src[done_groups * width..],
-            &mut dst[done_groups * 32..],
-            bit_width,
-        );
-        if CHECKED {
-            observed_max = observed_max.max(tail_max);
-        }
-    }
-    observed_max
+    assert!(dst.len().is_multiple_of(8));
+    let (dst_groups, _) = dst.as_chunks_mut::<8>();
+    unpack_checked_u32_slot(src, dst_groups, bit_width, max_exclusive)
 }
 
 pub(super) fn unpack_le_bytes_u32_impl(src: &[u8], dst: &mut [u8], bit_width: u8) {
-    let _ = dispatch_le_bytes_u32::<false>(src, dst, bit_width);
+    assert!(dst.len().is_multiple_of(32));
+    let (dst_groups, _) = dst.as_chunks_mut::<32>();
+    let _ = dispatch_u32_slot::<[u8; 32], false>(src, dst_groups, bit_width);
 }
 
 pub(super) fn unpack_checked_le_bytes_u32_impl(
@@ -1711,23 +1384,71 @@ pub(super) fn unpack_checked_le_bytes_u32_impl(
     bit_width: u8,
     max_exclusive: u32,
 ) -> Result<(), u32> {
-    if bounded_by_bit_width(bit_width, max_exclusive) {
-        let _ = dispatch_le_bytes_u32::<false>(src, dst, bit_width);
-        return Ok(());
+    assert!(dst.len().is_multiple_of(32));
+    let (dst_groups, _) = dst.as_chunks_mut::<32>();
+    unpack_checked_u32_slot(src, dst_groups, bit_width, max_exclusive)
+}
+
+// ---------------------------------------------------------------------------------------
+// Slice unpacker: `u64` (`bit_width` in `0..=64`, built on `drive_packed_u64`)
+
+struct U64StoreFactory;
+
+struct U64StoreSink;
+
+impl<S: Simd> PackedU64Sink<S> for U64StoreSink {
+    type Group = [u64; 8];
+    type State = ();
+
+    #[inline(always)]
+    fn emit_u64x2_quad(
+        &mut self,
+        _simd: S,
+        dst: &mut [u64; 8],
+        p0: u64x2<S>,
+        p1: u64x2<S>,
+        p2: u64x2<S>,
+        p3: u64x2<S>,
+    ) {
+        p0.store_slice(&mut dst[0..2]);
+        p1.store_slice(&mut dst[2..4]);
+        p2.store_slice(&mut dst[4..6]);
+        p3.store_slice(&mut dst[6..8]);
     }
-    let observed_max = dispatch_le_bytes_u32::<true>(src, dst, bit_width);
-    if !dst.is_empty() && observed_max >= max_exclusive {
-        return Err(find_first_ge_le_bytes_u32(dst, max_exclusive));
+
+    #[inline(always)]
+    fn finish_simd(self, _simd: S) {}
+}
+
+impl PackedU64SinkFactory for U64StoreFactory {
+    const MAX_BIT_WIDTH: u8 = 57;
+    type Group = [u64; 8];
+    type State = ();
+    type Sink<S: Simd> = U64StoreSink;
+    type Output = ();
+
+    #[inline(always)]
+    fn create<S: Simd>(&self, _simd: S) -> Self::Sink<S> {
+        U64StoreSink
     }
-    Ok(())
+
+    #[inline(always)]
+    fn apply_simd(&mut self, (): ()) {}
+
+    #[inline(always)]
+    fn emit_scalar_group(&mut self, dst: &mut [u64; 8], values: [u64; 8]) {
+        *dst = values;
+    }
+
+    #[inline(always)]
+    fn finish(self) {}
 }
 
 pub(super) fn unpack_u64_impl(src: &[u8], dst: &mut [u64], bit_width: u8) {
     assert!(dst.len().is_multiple_of(8));
     assert!(bit_width <= 64, "bit_width {bit_width} exceeds 64");
     let total_groups = dst.len() / 8;
-    let width = usize::from(bit_width);
-    assert!(src.len() >= total_groups * width);
+    assert!(src.len() >= total_groups * usize::from(bit_width));
     if total_groups == 0 {
         return;
     }
@@ -1744,29 +1465,6 @@ pub(super) fn unpack_u64_impl(src: &[u8], dst: &mut [u64], bit_width: u8) {
         }
         return;
     }
-
-    let level = Level::new();
-    let use_simd = has_simd_bitpack(level);
     let (dst_groups, _) = dst.as_chunks_mut::<8>();
-
-    if bit_width == 32 && use_simd {
-        widen_u32_to_u64_simd(level, src, dst_groups);
-        return;
-    }
-
-    let done_groups = if !use_simd || bit_width >= 58 {
-        0
-    } else if bit_width <= 25 {
-        unpack_table_u64_narrow(level, src, dst_groups, &PLANS_U32[width - 1])
-    } else {
-        unpack_table_u64_wide(level, src, dst_groups, &PLANS_U64[width - 26])
-    };
-
-    if done_groups < total_groups {
-        unpack_tail_u64(
-            &src[done_groups * width..],
-            &mut dst[done_groups * 8..],
-            bit_width,
-        );
-    }
+    drive_packed_u64(src, dst_groups, bit_width, U64StoreFactory);
 }

@@ -2,8 +2,8 @@
 //! filtering of projected filter columns (avoiding double decompression).
 
 use arrow_array::types::{
-    ArrowDictionaryKeyType, ArrowPrimitiveType, Date32Type, Date64Type, Decimal32Type,
-    Decimal64Type, Decimal128Type, DurationMicrosecondType, DurationMillisecondType,
+    ArrowDictionaryKeyType, ArrowPrimitiveType, ByteArrayType, Date32Type, Date64Type,
+    Decimal32Type, Decimal64Type, Decimal128Type, DurationMicrosecondType, DurationMillisecondType,
     DurationNanosecondType, DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type,
     Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
     Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
@@ -11,8 +11,8 @@ use arrow_array::types::{
     UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
-    LargeBinaryArray, LargeStringArray, PrimitiveArray, StringArray, StringViewArray,
+    Array, BinaryViewArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray, GenericByteArray,
+    OffsetSizeTrait, PrimitiveArray, StringViewArray,
 };
 use arrow_buffer::{ArrowNativeType as _, NullBuffer};
 use arrow_schema::{DataType, TimeUnit};
@@ -232,9 +232,16 @@ fn eval_one_flat(
     let float_order = deferred.float_order;
 
     macro_rules! prim {
-        ($ty:ty, $parse:expr) => {
-            eval_prim::<$ty, _>(array, pred, out, $parse)
-        };
+        ($ty:ty, $parse:expr) => {{
+            let (vals, nulls) = downcast_prim::<$ty>(array)?;
+            eval_ord_slice(vals, nulls, pred, $parse, out)
+        }};
+    }
+    macro_rules! prim_mapped {
+        ($ty:ty, $map:expr, $parse:expr) => {{
+            let (vals, nulls) = downcast_prim::<$ty>(array)?;
+            eval_ord_mapped(vals, nulls, pred, $map, $parse, out)
+        }};
     }
     macro_rules! bytes {
         ($arr:ty, $get:expr) => {
@@ -243,21 +250,15 @@ fn eval_one_flat(
     }
     match array.data_type() {
         DataType::Boolean => eval_bool(array, pred, out),
-        DataType::Int8 => eval_prim_as::<Int8Type, i32, _>(array, pred, out, i32::from, parse_i32),
-        DataType::Int16 => {
-            eval_prim_as::<Int16Type, i32, _>(array, pred, out, i32::from, parse_i32)
-        }
+        DataType::Int8 => prim_mapped!(Int8Type, i32::from, parse_i32),
+        DataType::Int16 => prim_mapped!(Int16Type, i32::from, parse_i32),
         DataType::Int32 => prim!(Int32Type, parse_i32),
         DataType::Date32 => prim!(Date32Type, parse_i32),
         DataType::Time32(TimeUnit::Second) => prim!(Time32SecondType, parse_i32),
         DataType::Time32(TimeUnit::Millisecond) => prim!(Time32MillisecondType, parse_i32),
         DataType::Decimal32(_, _) => prim!(Decimal32Type, parse_i32),
-        DataType::UInt8 => {
-            eval_prim_as::<UInt8Type, u32, _>(array, pred, out, u32::from, parse_u32)
-        }
-        DataType::UInt16 => {
-            eval_prim_as::<UInt16Type, u32, _>(array, pred, out, u32::from, parse_u32)
-        }
+        DataType::UInt8 => prim_mapped!(UInt8Type, u32::from, parse_u32),
+        DataType::UInt16 => prim_mapped!(UInt16Type, u32::from, parse_u32),
         DataType::UInt32 => prim!(UInt32Type, parse_u32),
         DataType::Int64 => prim!(Int64Type, parse_i64),
         DataType::Date64 => prim!(Date64Type, parse_i64),
@@ -289,11 +290,15 @@ fn eval_one_flat(
         DataType::Float16 | DataType::Float32 | DataType::Float64 => {
             eval_float_typed(array, pred, float_order, out)
         }
-        DataType::Utf8 => bytes!(StringArray, |s, i| s.value(i).as_bytes()),
-        DataType::LargeUtf8 => bytes!(LargeStringArray, |s, i| s.value(i).as_bytes()),
+        DataType::Utf8 => eval_generic_bytes::<arrow_array::types::Utf8Type>(array, pred, out),
+        DataType::LargeUtf8 => {
+            eval_generic_bytes::<arrow_array::types::LargeUtf8Type>(array, pred, out)
+        }
         DataType::Utf8View => bytes!(StringViewArray, |s, i| s.value(i).as_bytes()),
-        DataType::Binary => bytes!(BinaryArray, BinaryArray::value),
-        DataType::LargeBinary => bytes!(LargeBinaryArray, LargeBinaryArray::value),
+        DataType::Binary => eval_generic_bytes::<arrow_array::types::BinaryType>(array, pred, out),
+        DataType::LargeBinary => {
+            eval_generic_bytes::<arrow_array::types::LargeBinaryType>(array, pred, out)
+        }
         DataType::BinaryView => bytes!(BinaryViewArray, BinaryViewArray::value),
         DataType::FixedSizeBinary(width) => {
             let expected_len = usize::try_from(*width).unwrap_or(0);
@@ -339,66 +344,188 @@ fn eval_bool(
     )
 }
 
-fn eval_prim<T, F>(
+fn downcast_prim<T: ArrowPrimitiveType>(
     array: &dyn Array,
-    pred: &FilterPredicate,
-    out: &mut [bool],
-    parse: F,
-) -> Result<(), ArrowError>
-where
-    T: ArrowPrimitiveType,
-    T::Native: Ord + Copy,
-    F: Fn(&FilterValue) -> Result<T::Native, ArrowError>,
-{
-    eval_prim_as::<T, T::Native, _>(array, pred, out, |v| v, parse)
-}
-
-fn eval_prim_as<T, W, F>(
-    array: &dyn Array,
-    pred: &FilterPredicate,
-    out: &mut [bool],
-    widen: impl Fn(T::Native) -> W + Copy,
-    parse: F,
-) -> Result<(), ArrowError>
-where
-    T: ArrowPrimitiveType,
-    W: Ord + Copy,
-    F: Fn(&FilterValue) -> Result<W, ArrowError>,
-{
+) -> Result<(&[T::Native], Option<&NullBuffer>), ArrowError> {
     let Some(arr) = array.as_any().downcast_ref::<PrimitiveArray<T>>() else {
         return Err(ArrowError::InvalidFilter {
             reason: format!("unexpected primitive array type {}", array.data_type()),
         });
     };
-    let vals = arr.values().as_ref();
-    let out = &mut out[..arr.len()];
-    eval_slice_cmp(
-        vals,
-        widen,
-        pred,
-        parse,
-        |mut set, out| {
-            if set.len() <= 8 {
-                apply_slice_mask(vals, out, |v| {
-                    let x = widen(v);
-                    let mut hit = false;
-                    for &t in &set {
-                        hit |= x == t;
-                    }
-                    hit
-                });
+    Ok((arr.values().as_ref(), arr.nulls()))
+}
+
+enum ParsedOrdPred<V> {
+    Eq(V),
+    NotEq(V),
+    Lt(V),
+    LtEq(V),
+    Gt(V),
+    GtEq(V),
+    Between { low: V, high: V },
+    InSmall(Vec<V>),
+    InSorted(Vec<V>),
+}
+
+fn parse_ord_pred<V: Ord + Copy>(
+    pred: &FilterPredicate,
+    parse: fn(&FilterValue) -> Result<V, ArrowError>,
+) -> Result<Option<ParsedOrdPred<V>>, ArrowError> {
+    Ok(match pred {
+        FilterPredicate::Eq(v) => Some(ParsedOrdPred::Eq(parse(v)?)),
+        FilterPredicate::NotEq(v) => Some(ParsedOrdPred::NotEq(parse(v)?)),
+        FilterPredicate::Lt(v) => Some(ParsedOrdPred::Lt(parse(v)?)),
+        FilterPredicate::LtEq(v) => Some(ParsedOrdPred::LtEq(parse(v)?)),
+        FilterPredicate::Gt(v) => Some(ParsedOrdPred::Gt(parse(v)?)),
+        FilterPredicate::GtEq(v) => Some(ParsedOrdPred::GtEq(parse(v)?)),
+        FilterPredicate::Between { low, high } => Some(ParsedOrdPred::Between {
+            low: parse(low)?,
+            high: parse(high)?,
+        }),
+        FilterPredicate::In(list) => {
+            let mut targets: Vec<V> = list.iter().map(parse).collect::<Result<_, _>>()?;
+            if targets.len() <= 8 {
+                Some(ParsedOrdPred::InSmall(targets))
             } else {
-                set.sort_unstable();
-                set.dedup();
-                apply_slice_mask(vals, out, |v| set.binary_search(&widen(v)).is_ok());
+                targets.sort_unstable();
+                targets.dedup();
+                Some(ParsedOrdPred::InSorted(targets))
             }
-        },
-        out,
-    )?;
-    if let Some(nulls) = arr.nulls().filter(|n| n.null_count() > 0) {
+        }
+        FilterPredicate::IsNull | FilterPredicate::IsNotNull => None,
+        FilterPredicate::StartsWith { .. }
+        | FilterPredicate::EndsWith { .. }
+        | FilterPredicate::Contains { .. }
+        | FilterPredicate::Like { .. }
+        | FilterPredicate::EqIgnoreAsciiCase(_)
+        | FilterPredicate::NotEqIgnoreAsciiCase(_)
+        | FilterPredicate::InIgnoreAsciiCase(_) => {
+            return Err(ArrowError::InvalidFilter {
+                reason:
+                    "string pattern / ASCII case-insensitive predicate requires a byte/string column"
+                        .to_owned(),
+            });
+        }
+    })
+}
+
+#[inline(never)]
+fn eval_ord_slice_op<V: Ord + Copy>(vals: &[V], op: &ParsedOrdPred<V>, out: &mut [bool]) {
+    match op {
+        ParsedOrdPred::Eq(t) => apply_slice_mask(vals, out, |x| x == *t),
+        ParsedOrdPred::NotEq(t) => apply_slice_mask(vals, out, |x| x != *t),
+        ParsedOrdPred::Lt(t) => apply_slice_mask(vals, out, |x| x < *t),
+        ParsedOrdPred::LtEq(t) => apply_slice_mask(vals, out, |x| x <= *t),
+        ParsedOrdPred::Gt(t) => apply_slice_mask(vals, out, |x| x > *t),
+        ParsedOrdPred::GtEq(t) => apply_slice_mask(vals, out, |x| x >= *t),
+        ParsedOrdPred::Between { low, high } => {
+            let lo = *low;
+            let hi = *high;
+            apply_slice_mask(vals, out, |x| x >= lo && x <= hi);
+        }
+        ParsedOrdPred::InSmall(set) => {
+            apply_slice_mask(vals, out, |x| {
+                let mut hit = false;
+                for &t in set {
+                    hit |= x == t;
+                }
+                hit
+            });
+        }
+        ParsedOrdPred::InSorted(set) => {
+            apply_slice_mask(vals, out, |x| set.binary_search(&x).is_ok());
+        }
+    }
+}
+
+#[inline(never)]
+fn eval_ord_slice<V: Ord + Copy>(
+    vals: &[V],
+    nulls: Option<&NullBuffer>,
+    pred: &FilterPredicate,
+    parse: fn(&FilterValue) -> Result<V, ArrowError>,
+    out: &mut [bool],
+) -> Result<(), ArrowError> {
+    let out = &mut out[..vals.len()];
+    let Some(parsed) = parse_ord_pred(pred, parse)? else {
+        return Ok(());
+    };
+    eval_ord_slice_op(vals, &parsed, out);
+    if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
         clear_nulls(nulls, out);
     }
     Ok(())
+}
+
+#[inline(never)]
+fn eval_ord_mapped<T: Copy, W: Ord + Copy + Default>(
+    vals: &[T],
+    nulls: Option<&NullBuffer>,
+    pred: &FilterPredicate,
+    map: impl Fn(T) -> W,
+    parse: fn(&FilterValue) -> Result<W, ArrowError>,
+    out: &mut [bool],
+) -> Result<(), ArrowError> {
+    const CHUNK: usize = 256;
+    let out = &mut out[..vals.len()];
+    let Some(parsed) = parse_ord_pred(pred, parse)? else {
+        return Ok(());
+    };
+    let mut buf = [W::default(); CHUNK];
+    for (val_chunk, out_chunk) in vals.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
+        let len = val_chunk.len();
+        for (dst, &src) in buf[..len].iter_mut().zip(val_chunk) {
+            *dst = map(src);
+        }
+        eval_ord_slice_op(&buf[..len], &parsed, out_chunk);
+    }
+    if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
+        clear_nulls(nulls, out);
+    }
+    Ok(())
+}
+
+fn eval_generic_bytes<T: ByteArrayType>(
+    array: &dyn Array,
+    pred: &FilterPredicate,
+    out: &mut [bool],
+) -> Result<(), ArrowError> {
+    let Some(arr) = array.as_any().downcast_ref::<GenericByteArray<T>>() else {
+        return Err(ArrowError::InvalidFilter {
+            reason: format!("unexpected byte array type {}", array.data_type()),
+        });
+    };
+    eval_byte_offsets(
+        arr.len(),
+        arr.offsets().as_ref(),
+        arr.values().as_slice(),
+        arr.nulls(),
+        pred,
+        out,
+    )
+}
+
+#[inline(never)]
+fn eval_byte_offsets<'a, O: OffsetSizeTrait>(
+    len: usize,
+    offsets: &'a [O],
+    data: &'a [u8],
+    nulls: Option<&'a NullBuffer>,
+    pred: &'a FilterPredicate,
+    out: &mut [bool],
+) -> Result<(), ArrowError> {
+    eval_bytes_core(
+        len,
+        nulls,
+        |i| {
+            let start = offsets[i].as_usize();
+            let end = offsets[i + 1].as_usize();
+            &data[start..end]
+        },
+        pred,
+        parse_byte_array,
+        out,
+    )
 }
 
 fn eval_bytes_array<'a, A: Array + 'static>(
@@ -413,55 +540,45 @@ fn eval_bytes_array<'a, A: Array + 'static>(
             reason: format!("unexpected byte array type {}", array.data_type()),
         });
     };
-    let len = arr.len();
-    let has_nulls = arr.null_count() > 0;
+    eval_bytes_core(arr.len(), arr.nulls(), |i| get(arr, i), pred, parse, out)
+}
+
+fn eval_bytes_core<'a>(
+    len: usize,
+    nulls: Option<&'a NullBuffer>,
+    get: impl Fn(usize) -> &'a [u8],
+    pred: &'a FilterPredicate,
+    parse: impl Fn(&'a FilterValue) -> Result<&'a [u8], ArrowError>,
+    out: &mut [bool],
+) -> Result<(), ArrowError> {
+    let has_nulls = nulls.is_some_and(|n| n.null_count() > 0);
+    let is_null = |i| nulls.is_some_and(|n| n.is_null(i));
     // Avoid per-row libc `memcmp(..., 0)` calls on empty-string / empty-binary predicates.
     match pred {
         FilterPredicate::Eq(v) if parse(v)?.is_empty() => {
-            apply_mask(
-                len,
-                has_nulls,
-                |i| arr.is_null(i),
-                |i| get(arr, i).is_empty(),
-                out,
-            );
+            apply_mask(len, has_nulls, is_null, |i| get(i).is_empty(), out);
             return Ok(());
         }
         FilterPredicate::NotEq(v) if parse(v)?.is_empty() => {
-            apply_mask(
-                len,
-                has_nulls,
-                |i| arr.is_null(i),
-                |i| !get(arr, i).is_empty(),
-                out,
-            );
+            apply_mask(len, has_nulls, is_null, |i| !get(i).is_empty(), out);
             return Ok(());
         }
         _ => {}
     }
-    if eval_bytes_pattern(arr, len, has_nulls, pred, &get, out) {
+    if eval_bytes_pattern(len, has_nulls, is_null, pred, &get, out) {
         return Ok(());
     }
-    eval_ord_loop(
-        len,
-        has_nulls,
-        |i| arr.is_null(i),
-        |i| get(arr, i),
-        pred,
-        parse,
-        out,
-    )
+    eval_ord_loop(len, has_nulls, is_null, get, pred, parse, out)
 }
 
-fn eval_bytes_pattern<'a, A: Array + 'static>(
-    arr: &'a A,
+fn eval_bytes_pattern<'a>(
     len: usize,
     has_nulls: bool,
+    is_null: impl Fn(usize) -> bool,
     pred: &'a FilterPredicate,
-    get: &impl Fn(&'a A, usize) -> &'a [u8],
+    get: &impl Fn(usize) -> &'a [u8],
     out: &mut [bool],
 ) -> bool {
-    let is_null = |i| arr.is_null(i);
     match pred {
         FilterPredicate::StartsWith {
             prefix,
@@ -471,7 +588,7 @@ fn eval_bytes_pattern<'a, A: Array + 'static>(
             has_nulls,
             is_null,
             |i| {
-                let v = get(arr, i);
+                let v = get(i);
                 if *ignore_ascii_case {
                     v.len() >= prefix.len() && v[..prefix.len()].eq_ignore_ascii_case(prefix)
                 } else {
@@ -488,7 +605,7 @@ fn eval_bytes_pattern<'a, A: Array + 'static>(
             has_nulls,
             is_null,
             |i| {
-                let v = get(arr, i);
+                let v = get(i);
                 if *ignore_ascii_case {
                     v.len() >= suffix.len()
                         && v[v.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
@@ -505,7 +622,7 @@ fn eval_bytes_pattern<'a, A: Array + 'static>(
             len,
             has_nulls,
             is_null,
-            |i| bytes_contains(get(arr, i), needle, *ignore_ascii_case),
+            |i| bytes_contains(get(i), needle, *ignore_ascii_case),
             out,
         ),
         FilterPredicate::Like {
@@ -515,7 +632,7 @@ fn eval_bytes_pattern<'a, A: Array + 'static>(
             len,
             has_nulls,
             is_null,
-            |i| bytes_like_match(get(arr, i), pattern, *ignore_ascii_case),
+            |i| bytes_like_match(get(i), pattern, *ignore_ascii_case),
             out,
         ),
         FilterPredicate::EqIgnoreAsciiCase(lit) => {
@@ -523,7 +640,7 @@ fn eval_bytes_pattern<'a, A: Array + 'static>(
                 len,
                 has_nulls,
                 is_null,
-                |i| get(arr, i).eq_ignore_ascii_case(lit),
+                |i| get(i).eq_ignore_ascii_case(lit),
                 out,
             );
         }
@@ -532,7 +649,7 @@ fn eval_bytes_pattern<'a, A: Array + 'static>(
                 len,
                 has_nulls,
                 is_null,
-                |i| !get(arr, i).eq_ignore_ascii_case(lit),
+                |i| !get(i).eq_ignore_ascii_case(lit),
                 out,
             );
         }
@@ -540,7 +657,7 @@ fn eval_bytes_pattern<'a, A: Array + 'static>(
             len,
             has_nulls,
             is_null,
-            |i| list.iter().any(|lit| get(arr, i).eq_ignore_ascii_case(lit)),
+            |i| list.iter().any(|lit| get(i).eq_ignore_ascii_case(lit)),
             out,
         ),
         _ => return false,
@@ -596,75 +713,6 @@ fn apply_slice_mask<T: Copy>(vals: &[T], out: &mut [bool], keep: impl Fn(T) -> b
     for (slot, &v) in out.iter_mut().zip(vals.iter()) {
         *slot &= keep(v);
     }
-}
-
-fn eval_slice_cmp<'p, T, V, F, In>(
-    vals: &[T],
-    widen: impl Fn(T) -> V + Copy,
-    pred: &'p FilterPredicate,
-    parse: F,
-    eval_in: In,
-    out: &mut [bool],
-) -> Result<(), ArrowError>
-where
-    T: Copy,
-    V: PartialOrd + Copy,
-    F: Fn(&'p FilterValue) -> Result<V, ArrowError>,
-    In: FnOnce(Vec<V>, &mut [bool]),
-{
-    match pred {
-        FilterPredicate::Eq(v) => {
-            let t = parse(v)?;
-            apply_slice_mask(vals, out, |x| widen(x) == t);
-        }
-        FilterPredicate::NotEq(v) => {
-            let t = parse(v)?;
-            apply_slice_mask(vals, out, |x| widen(x) != t);
-        }
-        FilterPredicate::Lt(v) => {
-            let t = parse(v)?;
-            apply_slice_mask(vals, out, |x| widen(x) < t);
-        }
-        FilterPredicate::LtEq(v) => {
-            let t = parse(v)?;
-            apply_slice_mask(vals, out, |x| widen(x) <= t);
-        }
-        FilterPredicate::Gt(v) => {
-            let t = parse(v)?;
-            apply_slice_mask(vals, out, |x| widen(x) > t);
-        }
-        FilterPredicate::GtEq(v) => {
-            let t = parse(v)?;
-            apply_slice_mask(vals, out, |x| widen(x) >= t);
-        }
-        FilterPredicate::Between { low, high } => {
-            let lo = parse(low)?;
-            let hi = parse(high)?;
-            apply_slice_mask(vals, out, |x| {
-                let w = widen(x);
-                w >= lo && w <= hi
-            });
-        }
-        FilterPredicate::In(list) => {
-            let targets: Vec<V> = list.iter().map(parse).collect::<Result<_, _>>()?;
-            eval_in(targets, out);
-        }
-        FilterPredicate::IsNull | FilterPredicate::IsNotNull => {}
-        FilterPredicate::StartsWith { .. }
-        | FilterPredicate::EndsWith { .. }
-        | FilterPredicate::Contains { .. }
-        | FilterPredicate::Like { .. }
-        | FilterPredicate::EqIgnoreAsciiCase(_)
-        | FilterPredicate::NotEqIgnoreAsciiCase(_)
-        | FilterPredicate::InIgnoreAsciiCase(_) => {
-            return Err(ArrowError::InvalidFilter {
-                reason:
-                    "string pattern / ASCII case-insensitive predicate requires a byte/string column"
-                        .to_owned(),
-            });
-        }
-    }
-    Ok(())
 }
 
 #[inline]
@@ -836,28 +884,49 @@ fn eval_float_typed(
 ) -> Result<(), ArrowError> {
     match (array.data_type(), float_order) {
         (DataType::Float16, FloatOrder::Sql) => {
-            eval_float::<Float16Type, _>(array, pred, out, parse_f16)
+            let (vals, nulls) = downcast_prim::<Float16Type>(array)?;
+            eval_float_sql(vals, nulls, pred, parse_f16, out)
         }
         (DataType::Float16, FloatOrder::Total) => {
-            eval_prim_as::<Float16Type, u16, _>(array, pred, out, f16_total_order_key, |v| {
-                parse_f16(v).map(f16_total_order_key)
-            })
+            let (vals, nulls) = downcast_prim::<Float16Type>(array)?;
+            eval_ord_mapped(
+                vals,
+                nulls,
+                pred,
+                |v| u32::from(f16_total_order_key(v)),
+                parse_f16_total_key,
+                out,
+            )
         }
         (DataType::Float32, FloatOrder::Sql) => {
-            eval_float::<Float32Type, _>(array, pred, out, parse_f32)
+            let (vals, nulls) = downcast_prim::<Float32Type>(array)?;
+            eval_float_sql(vals, nulls, pred, parse_f32, out)
         }
         (DataType::Float32, FloatOrder::Total) => {
-            eval_prim_as::<Float32Type, u32, _>(array, pred, out, f32_total_order_key, |v| {
-                parse_f32(v).map(f32_total_order_key)
-            })
+            let (vals, nulls) = downcast_prim::<Float32Type>(array)?;
+            eval_ord_mapped(
+                vals,
+                nulls,
+                pred,
+                f32_total_order_key,
+                parse_f32_total_key,
+                out,
+            )
         }
         (DataType::Float64, FloatOrder::Sql) => {
-            eval_float::<Float64Type, _>(array, pred, out, parse_f64)
+            let (vals, nulls) = downcast_prim::<Float64Type>(array)?;
+            eval_float_sql(vals, nulls, pred, parse_f64, out)
         }
         (DataType::Float64, FloatOrder::Total) => {
-            eval_prim_as::<Float64Type, u64, _>(array, pred, out, f64_total_order_key, |v| {
-                parse_f64(v).map(f64_total_order_key)
-            })
+            let (vals, nulls) = downcast_prim::<Float64Type>(array)?;
+            eval_ord_mapped(
+                vals,
+                nulls,
+                pred,
+                f64_total_order_key,
+                parse_f64_total_key,
+                out,
+            )
         }
         (other, _) => Err(ArrowError::InvalidFilter {
             reason: format!("unexpected float array type {other}"),
@@ -865,30 +934,47 @@ fn eval_float_typed(
     }
 }
 
-fn eval_float<T, F>(
-    array: &dyn Array,
+#[inline(never)]
+fn eval_float_sql<V: PartialOrd + Copy>(
+    vals: &[V],
+    nulls: Option<&NullBuffer>,
     pred: &FilterPredicate,
+    parse: fn(&FilterValue) -> Result<V, ArrowError>,
     out: &mut [bool],
-    parse: F,
-) -> Result<(), ArrowError>
-where
-    T: ArrowPrimitiveType,
-    T::Native: PartialOrd + Copy,
-    F: Fn(&FilterValue) -> Result<T::Native, ArrowError>,
-{
-    let Some(arr) = array.as_any().downcast_ref::<PrimitiveArray<T>>() else {
-        return Err(ArrowError::InvalidFilter {
-            reason: format!("unexpected float array type {}", array.data_type()),
-        });
-    };
-    let vals = arr.values().as_ref();
-    let out = &mut out[..arr.len()];
-    eval_slice_cmp(
-        vals,
-        |v| v,
-        pred,
-        parse,
-        |targets, out| {
+) -> Result<(), ArrowError> {
+    let out = &mut out[..vals.len()];
+    match pred {
+        FilterPredicate::Eq(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| x == t);
+        }
+        FilterPredicate::NotEq(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| x != t);
+        }
+        FilterPredicate::Lt(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| x < t);
+        }
+        FilterPredicate::LtEq(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| x <= t);
+        }
+        FilterPredicate::Gt(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| x > t);
+        }
+        FilterPredicate::GtEq(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| x >= t);
+        }
+        FilterPredicate::Between { low, high } => {
+            let lo = parse(low)?;
+            let hi = parse(high)?;
+            apply_slice_mask(vals, out, |x| x >= lo && x <= hi);
+        }
+        FilterPredicate::In(list) => {
+            let targets: Vec<V> = list.iter().map(parse).collect::<Result<_, _>>()?;
             if targets.len() <= 8 {
                 apply_slice_mask(vals, out, |v| {
                     let mut hit = false;
@@ -900,13 +986,38 @@ where
             } else {
                 apply_slice_mask(vals, out, |v| targets.contains(&v));
             }
-        },
-        out,
-    )?;
-    if let Some(nulls) = arr.nulls().filter(|n| n.null_count() > 0) {
+        }
+        FilterPredicate::IsNull | FilterPredicate::IsNotNull => {}
+        FilterPredicate::StartsWith { .. }
+        | FilterPredicate::EndsWith { .. }
+        | FilterPredicate::Contains { .. }
+        | FilterPredicate::Like { .. }
+        | FilterPredicate::EqIgnoreAsciiCase(_)
+        | FilterPredicate::NotEqIgnoreAsciiCase(_)
+        | FilterPredicate::InIgnoreAsciiCase(_) => {
+            return Err(ArrowError::InvalidFilter {
+                reason:
+                    "string pattern / ASCII case-insensitive predicate requires a byte/string column"
+                        .to_owned(),
+            });
+        }
+    }
+    if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
         clear_nulls(nulls, out);
     }
     Ok(())
+}
+
+fn parse_f16_total_key(v: &FilterValue) -> Result<u32, ArrowError> {
+    parse_f16(v).map(|f| u32::from(f16_total_order_key(f)))
+}
+
+fn parse_f32_total_key(v: &FilterValue) -> Result<u32, ArrowError> {
+    parse_f32(v).map(f32_total_order_key)
+}
+
+fn parse_f64_total_key(v: &FilterValue) -> Result<u64, ArrowError> {
+    parse_f64(v).map(f64_total_order_key)
 }
 
 fn parse_byte_array(v: &FilterValue) -> Result<&[u8], ArrowError> {

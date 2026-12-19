@@ -49,7 +49,7 @@ pub(super) fn unpack_group_u8_scalar(group_src: &[u8], bit_width: u8) -> [u8; 8]
 /// Groups of width `<= 7` fit in one `u64`; widths `8..=15` assemble one `u128` from an
 /// 8-byte load plus the remaining `1..=7` high bytes with zero stack zeroing or `memcpy`.
 #[inline]
-pub(super) fn unpack_group_u16_scalar(group_src: &[u8], bit_width: u8) -> [u16; 8] {
+fn unpack_group_u16_scalar(group_src: &[u8], bit_width: u8) -> [u16; 8] {
     let w = usize::from(bit_width);
     debug_assert!((1..=15).contains(&w));
     debug_assert!(group_src.len() >= w);
@@ -138,91 +138,6 @@ pub(super) fn unpack_tail_u8(src: &[u8], dst: &mut [u8], bit_width: u8) -> u32 {
         }
     }
     u32::from(max_val)
-}
-
-/// Scalar loop unpacking `dst.len() / 8` full groups of `bit_width` (`1..=15`) into `u16`,
-/// returning the maximum unpacked value.
-pub(super) fn unpack_tail_u16(src: &[u8], dst: &mut [u16], bit_width: u8) -> u32 {
-    let w = usize::from(bit_width);
-    let (dst_groups, _) = dst.as_chunks_mut::<8>();
-    let needed = dst_groups.len() * w;
-    assert!(src.len() >= needed);
-    let mut max_val = 0_u16;
-    for (src_group, dst_group) in src[..needed].chunks_exact(w).zip(dst_groups.iter_mut()) {
-        let vals = unpack_group_u16_scalar(src_group, bit_width);
-        *dst_group = vals;
-        for v in vals {
-            max_val = max_val.max(v);
-        }
-    }
-    u32::from(max_val)
-}
-
-/// Scalar loop unpacking `dst.len() / 16` full 8-value groups of `bit_width` (`1..=15`)
-/// into little-endian `u16` byte slots in `dst`, returning the maximum unpacked value.
-pub(super) fn unpack_tail_le_bytes_u16(src: &[u8], dst: &mut [u8], bit_width: u8) -> u32 {
-    let w = usize::from(bit_width);
-    let (dst_groups, _) = dst.as_chunks_mut::<16>();
-    let needed = dst_groups.len() * w;
-    assert!(src.len() >= needed);
-    let mut max_val = 0_u16;
-    for (src_group, dst_group) in src[..needed].chunks_exact(w).zip(dst_groups.iter_mut()) {
-        let vals = unpack_group_u16_scalar(src_group, bit_width);
-        let (lanes, _) = dst_group.as_chunks_mut::<2>();
-        for (slot, v) in lanes.iter_mut().zip(vals) {
-            *slot = v.to_le_bytes();
-            max_val = max_val.max(v);
-        }
-    }
-    u32::from(max_val)
-}
-
-/// Scalar loop unpacking `dst.len() / 8` full groups of `bit_width` (`1..=31`) into `u32`,
-/// returning the maximum unpacked value.
-pub(super) fn unpack_tail_u32(src: &[u8], dst: &mut [u32], bit_width: u8) -> u32 {
-    let w = usize::from(bit_width);
-    let (dst_groups, _) = dst.as_chunks_mut::<8>();
-    let needed = dst_groups.len() * w;
-    assert!(src.len() >= needed);
-    let mut max_val = 0_u32;
-    for (src_group, dst_group) in src[..needed].chunks_exact(w).zip(dst_groups.iter_mut()) {
-        let vals = unpack_group_u32_scalar(src_group, bit_width);
-        *dst_group = vals;
-        for v in vals {
-            max_val = max_val.max(v);
-        }
-    }
-    max_val
-}
-
-/// Scalar loop unpacking `dst.len() / 32` full 8-value groups of `bit_width` (`1..=31`)
-/// into little-endian `u32` byte slots in `dst`, returning the maximum unpacked value.
-pub(super) fn unpack_tail_le_bytes_u32(src: &[u8], dst: &mut [u8], bit_width: u8) -> u32 {
-    let w = usize::from(bit_width);
-    let (dst_groups, _) = dst.as_chunks_mut::<32>();
-    let needed = dst_groups.len() * w;
-    assert!(src.len() >= needed);
-    let mut max_val = 0_u32;
-    for (src_group, dst_group) in src[..needed].chunks_exact(w).zip(dst_groups.iter_mut()) {
-        let vals = unpack_group_u32_scalar(src_group, bit_width);
-        let (lanes, _) = dst_group.as_chunks_mut::<4>();
-        for (slot, v) in lanes.iter_mut().zip(vals) {
-            *slot = v.to_le_bytes();
-            max_val = max_val.max(v);
-        }
-    }
-    max_val
-}
-
-/// Scalar loop unpacking `dst.len() / 8` full groups of `bit_width` (`1..=63`) into `u64`.
-pub(super) fn unpack_tail_u64(src: &[u8], dst: &mut [u64], bit_width: u8) {
-    let w = usize::from(bit_width);
-    let (dst_groups, _) = dst.as_chunks_mut::<8>();
-    let needed = dst_groups.len() * w;
-    assert!(src.len() >= needed);
-    for (src_group, dst_group) in src[..needed].chunks_exact(w).zip(dst_groups.iter_mut()) {
-        *dst_group = unpack_group_u64_scalar(src_group, bit_width);
-    }
 }
 
 /// Unpacks one 8-value group of `bit_width`-bit integers from `src`, zero-padding a copy

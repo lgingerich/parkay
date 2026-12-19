@@ -1,10 +1,12 @@
 //! The general `0..=32`-bit front end: dictionary indices (`RLE_DICTIONARY` /
 //! `PLAIN_DICTIONARY`).
 
+use fearless_simd::{mask8x16, prelude::*, u8x16, u16x8, u32x4, u64x2};
+
 use super::core::{RunHeader, RunKind, advance_pos, checked_span, next_non_empty_run};
 use crate::errors::RleError;
 use crate::primitives::{
-    BitsMut, and_bits_word, any_bit_set, eval_packed_bitset128_u32, eval_packed_eq_u32,
+    BitsMut, PackedU32Sink, PackedU32SinkFactory, and_bits_word, any_bit_set, drive_packed_u32,
     fill_bits_preserving, unpack_group_padded, unpack_groups_checked_u32, unpack_groups_u32,
 };
 
@@ -579,9 +581,8 @@ trait IndexMatcher {
         });
     }
 
-    /// Optional register-fused evaluation directly over full bit-packed 8-value groups
-    /// (`group_count >= 8`), returning `Some` when handled or `None` to fall back to
-    /// staged decoding into `buf`.
+    /// Optional register-fused evaluation directly over full bit-packed 8-value groups,
+    /// returning `Some` when handled or `None` to fall back to staged decoding into `buf`.
     #[inline]
     #[expect(
         clippy::too_many_arguments,
@@ -598,6 +599,351 @@ trait IndexMatcher {
         _sel_bit_offset: usize,
     ) -> Option<Result<(), u32>> {
         None
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Layer 2 SIMD RLE dictionary predicate sinks over Layer 1 `drive_packed_u32`
+
+/// Runs a byte-aligned mask-AND evaluator directly on `sel_bytes` when `sel_bit_offset`
+/// is byte-aligned, or through a 64-byte stack scratch buffer + [`and_bits_word`] when
+/// unaligned. Returns the observed maximum unpacked value across all groups.
+#[inline]
+fn run_aligned_mask_eval(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    sel_bytes: &mut [u8],
+    sel_bit_offset: usize,
+    mut run: impl FnMut(&[u8], &mut [u8]) -> u32,
+) -> u32 {
+    if sel_bit_offset.is_multiple_of(8) {
+        let byte_start = sel_bit_offset >> 3;
+        return run(src, &mut sel_bytes[byte_start..byte_start + group_count]);
+    }
+    let width = usize::from(bit_width);
+    let mut scratch = [0xFF_u8; 64];
+    let mut done = 0_usize;
+    let mut observed_max = 0_u32;
+    while done < group_count {
+        let batch = (group_count - done).min(scratch.len());
+        scratch[..batch].fill(0xFF);
+        let batch_max = run(&src[done * width..], &mut scratch[..batch]);
+        observed_max = observed_max.max(batch_max);
+        let (words, tail) = scratch[..batch].as_chunks::<8>();
+        let base_bit = sel_bit_offset + done * 8;
+        for (i, w) in words.iter().enumerate() {
+            and_bits_word(sel_bytes, base_bit + i * 64, u64::from_le_bytes(*w), 64);
+        }
+        if !tail.is_empty() {
+            let mut last = [0_u8; 8];
+            last[..tail.len()].copy_from_slice(tail);
+            and_bits_word(
+                sel_bytes,
+                base_bit + words.len() * 64,
+                u64::from_le_bytes(last),
+                (tail.len() * 8) as u32,
+            );
+        }
+        done += batch;
+    }
+    observed_max
+}
+
+#[inline(always)]
+fn and_pair_slot(dst: &mut [u8; 2], bits: u16) {
+    *dst = (u16::from_le_bytes(*dst) & bits).to_le_bytes();
+}
+
+#[cold]
+#[inline(never)]
+fn find_first_ge_packed_u32(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    max_exclusive: u32,
+) -> u32 {
+    let width = usize::from(bit_width);
+    let mut tmp = [0_u32; 8];
+    for group in src[..group_count * width].chunks_exact(width) {
+        unpack_groups_u32(group, &mut tmp, bit_width);
+        for v in tmp {
+            if v >= max_exclusive {
+                return v;
+            }
+        }
+    }
+    unreachable!("observed max >= max_exclusive guarantees an offending lane")
+}
+
+#[cold]
+#[inline(never)]
+fn validate_packed_u32_range(
+    src: &[u8],
+    bit_width: u8,
+    group_count: usize,
+    max_exclusive: u32,
+) -> Result<(), u32> {
+    let width = usize::from(bit_width);
+    let mut tmp = [0_u32; 64];
+    let mut done = 0_usize;
+    while done < group_count {
+        let batch = (group_count - done).min(8);
+        unpack_groups_checked_u32(
+            &src[done * width..(done + batch) * width],
+            &mut tmp[..batch * 8],
+            bit_width,
+            max_exclusive,
+        )?;
+        done += batch;
+    }
+    Ok(())
+}
+
+struct EqMaskFactory<const CHECKED: bool> {
+    target: u32,
+    observed_max: u32,
+}
+
+struct EqMaskSink<S: Simd, const CHECKED: bool> {
+    bytes: u8x16<S>,
+    halves: u16x8<S>,
+    words: u32x4<S>,
+    max_u8: u8x16<S>,
+    max_u16: u16x8<S>,
+    max_lo: u32x4<S>,
+    max_hi: u32x4<S>,
+}
+
+impl<S: Simd, const CHECKED: bool> PackedU32Sink<S> for EqMaskSink<S, CHECKED> {
+    type Group = u8;
+    type State = u32;
+
+    #[inline(always)]
+    fn emit_u8x16(&mut self, _simd: S, dst: &mut [u8; 2], v: u8x16<S>) {
+        if CHECKED {
+            self.max_u8 = self.max_u8.max(v);
+        }
+        and_pair_slot(dst, v.simd_eq(self.bytes).to_bitmask() as u16);
+    }
+
+    #[inline(always)]
+    fn emit_u16x8(&mut self, _simd: S, dst: &mut u8, v: u16x8<S>) {
+        if CHECKED {
+            self.max_u16 = self.max_u16.max(v);
+        }
+        *dst &= v.simd_eq(self.halves).to_bitmask() as u8;
+    }
+
+    #[inline(always)]
+    fn emit_u32x4_pair(&mut self, _simd: S, dst: &mut u8, lo: u32x4<S>, hi: u32x4<S>) {
+        if CHECKED {
+            self.max_lo = self.max_lo.max(lo);
+            self.max_hi = self.max_hi.max(hi);
+        }
+        let m = lo.simd_eq(self.words).narrow(hi.simd_eq(self.words));
+        *dst &= m.to_bitmask() as u8;
+    }
+
+    #[inline(always)]
+    fn emit_u32x4_quad(
+        &mut self,
+        _simd: S,
+        dst: &mut [u8; 2],
+        lo0: u32x4<S>,
+        hi0: u32x4<S>,
+        lo1: u32x4<S>,
+        hi1: u32x4<S>,
+    ) {
+        if CHECKED {
+            self.max_lo = self.max_lo.max(lo0).max(lo1);
+            self.max_hi = self.max_hi.max(hi0).max(hi1);
+        }
+        let m01 = lo0.simd_eq(self.words).narrow(hi0.simd_eq(self.words));
+        let m23 = lo1.simd_eq(self.words).narrow(hi1.simd_eq(self.words));
+        and_pair_slot(dst, m01.narrow(m23).to_bitmask() as u16);
+    }
+
+    #[inline(always)]
+    fn finish_simd(self, _simd: S) -> u32 {
+        if CHECKED {
+            u32::from(self.max_u8.reduce_max())
+                .max(u32::from(self.max_u16.reduce_max()))
+                .max(self.max_lo.max(self.max_hi).reduce_max())
+        } else {
+            0
+        }
+    }
+}
+
+impl<const CHECKED: bool> PackedU32SinkFactory for EqMaskFactory<CHECKED> {
+    type Group = u8;
+    type State = u32;
+    type Sink<S: Simd> = EqMaskSink<S, CHECKED>;
+    type Output = u32;
+
+    #[inline(always)]
+    fn create<S: Simd>(&self, simd: S) -> Self::Sink<S> {
+        EqMaskSink {
+            bytes: u8x16::splat(simd, (self.target & 0xFF) as u8),
+            halves: u16x8::splat(simd, (self.target & 0xFFFF) as u16),
+            words: u32x4::splat(simd, self.target),
+            max_u8: u8x16::splat(simd, 0),
+            max_u16: u16x8::splat(simd, 0),
+            max_lo: u32x4::splat(simd, 0),
+            max_hi: u32x4::splat(simd, 0),
+        }
+    }
+
+    #[inline(always)]
+    fn apply_simd(&mut self, state: u32) {
+        if CHECKED {
+            self.observed_max = self.observed_max.max(state);
+        }
+    }
+
+    #[inline(always)]
+    fn emit_scalar_group(&mut self, dst: &mut u8, values: [u32; 8]) {
+        let mut mask = 0_u8;
+        for (bit, v) in values.into_iter().enumerate() {
+            if CHECKED {
+                self.observed_max = self.observed_max.max(v);
+            }
+            mask |= u8::from(v == self.target) << bit;
+        }
+        *dst &= mask;
+    }
+
+    #[inline(always)]
+    fn finish(self) -> u32 {
+        self.observed_max
+    }
+}
+
+struct Bitset128MaskFactory<const CHECKED: bool> {
+    words: [u64; 2],
+    observed_max: u32,
+}
+
+struct Bitset128MaskSink<S: Simd, const CHECKED: bool> {
+    byte_table: u8x16<S>,
+    bit_mask_table: u8x16<S>,
+    seven: u8x16<S>,
+    zero: u8x16<S>,
+    max_u8: u8x16<S>,
+    max_lo: u32x4<S>,
+    max_hi: u32x4<S>,
+}
+
+impl<S: Simd, const CHECKED: bool> Bitset128MaskSink<S, CHECKED> {
+    #[inline(always)]
+    fn eval_u8x16(&self, v: u8x16<S>) -> mask8x16<S> {
+        let byte_val = self.byte_table.swizzle_dyn(v >> 3);
+        let bit_mask = self.bit_mask_table.swizzle_dyn(v & self.seven);
+        (byte_val & bit_mask).simd_ne(self.zero)
+    }
+}
+
+impl<S: Simd, const CHECKED: bool> PackedU32Sink<S> for Bitset128MaskSink<S, CHECKED> {
+    type Group = u8;
+    type State = u32;
+
+    #[inline(always)]
+    fn emit_u8x16(&mut self, _simd: S, dst: &mut [u8; 2], v: u8x16<S>) {
+        if CHECKED {
+            self.max_u8 = self.max_u8.max(v);
+        }
+        and_pair_slot(dst, self.eval_u8x16(v).to_bitmask() as u16);
+    }
+
+    #[inline(always)]
+    fn emit_u32x4_pair(&mut self, _simd: S, dst: &mut u8, lo: u32x4<S>, hi: u32x4<S>) {
+        if CHECKED {
+            self.max_lo = self.max_lo.max(lo);
+            self.max_hi = self.max_hi.max(hi);
+        }
+        let v16 = lo.narrow(hi);
+        let v8 = v16.narrow(v16);
+        *dst &= self.eval_u8x16(v8).to_bitmask() as u8;
+    }
+
+    #[inline(always)]
+    fn emit_u32x4_quad(
+        &mut self,
+        _simd: S,
+        dst: &mut [u8; 2],
+        lo0: u32x4<S>,
+        hi0: u32x4<S>,
+        lo1: u32x4<S>,
+        hi1: u32x4<S>,
+    ) {
+        if CHECKED {
+            self.max_lo = self.max_lo.max(lo0).max(lo1);
+            self.max_hi = self.max_hi.max(hi0).max(hi1);
+        }
+        let v8 = lo0.narrow(hi0).narrow(lo1.narrow(hi1));
+        and_pair_slot(dst, self.eval_u8x16(v8).to_bitmask() as u16);
+    }
+
+    #[inline(always)]
+    fn finish_simd(self, _simd: S) -> u32 {
+        if CHECKED {
+            u32::from(self.max_u8.reduce_max()).max(self.max_lo.max(self.max_hi).reduce_max())
+        } else {
+            0
+        }
+    }
+}
+
+impl<const CHECKED: bool> PackedU32SinkFactory for Bitset128MaskFactory<CHECKED> {
+    // Valid indices are `< max_exclusive <= 128`, so SIMD only covers `bit_width <= 8`;
+    // wider bit widths fall straight through to scalar without compiling dead SIMD loops.
+    const MAX_BIT_WIDTH: u8 = 8;
+    type Group = u8;
+    type State = u32;
+    type Sink<S: Simd> = Bitset128MaskSink<S, CHECKED>;
+    type Output = u32;
+
+    #[inline(always)]
+    fn create<S: Simd>(&self, simd: S) -> Self::Sink<S> {
+        let words_le = [self.words[0].to_le(), self.words[1].to_le()];
+        Bitset128MaskSink {
+            byte_table: u64x2::from_slice(simd, &words_le).bitcast(),
+            bit_mask_table: u8x16::load_array_ref(
+                simd,
+                &[1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            seven: u8x16::splat(simd, 7),
+            zero: u8x16::splat(simd, 0),
+            max_u8: u8x16::splat(simd, 0),
+            max_lo: u32x4::splat(simd, 0),
+            max_hi: u32x4::splat(simd, 0),
+        }
+    }
+
+    #[inline(always)]
+    fn apply_simd(&mut self, state: u32) {
+        if CHECKED {
+            self.observed_max = self.observed_max.max(state);
+        }
+    }
+
+    #[inline(always)]
+    fn emit_scalar_group(&mut self, dst: &mut u8, values: [u32; 8]) {
+        let mut mask = 0_u8;
+        for (bit, v) in values.into_iter().enumerate() {
+            if CHECKED {
+                self.observed_max = self.observed_max.max(v);
+            }
+            let matched = v < 128 && ((self.words[(v as usize) >> 6] >> (v & 63)) & 1) != 0;
+            mask |= u8::from(matched) << bit;
+        }
+        *dst &= mask;
+    }
+
+    #[inline(always)]
+    fn finish(self) -> u32 {
+        self.observed_max
     }
 }
 
@@ -622,16 +968,78 @@ impl IndexMatcher for SingleCodeMatcher {
         sel_bytes: &mut [u8],
         sel_bit_offset: usize,
     ) -> Option<Result<(), u32>> {
-        Some(eval_packed_eq_u32(
-            src,
-            bit_width,
-            group_count,
-            self.code,
-            max_exclusive,
-            bounded,
-            sel_bytes,
-            sel_bit_offset,
-        ))
+        debug_assert!((1..=32).contains(&bit_width));
+        let max_possible = if bit_width == 32 {
+            u32::MAX
+        } else {
+            (1_u32 << bit_width) - 1
+        };
+        if self.code > max_possible {
+            if !bounded
+                && let Err(bad) =
+                    validate_packed_u32_range(src, bit_width, group_count, max_exclusive)
+            {
+                return Some(Err(bad));
+            }
+            fill_bits_preserving(
+                BitsMut {
+                    bytes: sel_bytes,
+                    bit_offset: sel_bit_offset,
+                },
+                (group_count * 8) as u32,
+                false,
+            );
+            return Some(Ok(()));
+        }
+        let target = self.code;
+        let observed_max = if bounded {
+            run_aligned_mask_eval(
+                src,
+                bit_width,
+                group_count,
+                sel_bytes,
+                sel_bit_offset,
+                |s, dst| {
+                    drive_packed_u32(
+                        s,
+                        dst,
+                        bit_width,
+                        EqMaskFactory::<false> {
+                            target,
+                            observed_max: 0,
+                        },
+                    )
+                },
+            )
+        } else {
+            run_aligned_mask_eval(
+                src,
+                bit_width,
+                group_count,
+                sel_bytes,
+                sel_bit_offset,
+                |s, dst| {
+                    drive_packed_u32(
+                        s,
+                        dst,
+                        bit_width,
+                        EqMaskFactory::<true> {
+                            target,
+                            observed_max: 0,
+                        },
+                    )
+                },
+            )
+        };
+        if !bounded && observed_max >= max_exclusive {
+            return Some(Err(find_first_ge_packed_u32(
+                src,
+                bit_width,
+                group_count,
+                max_exclusive,
+            )));
+        }
+        Some(Ok(()))
     }
 }
 
@@ -657,16 +1065,57 @@ impl IndexMatcher for SmallBitsetMatcher {
         sel_bytes: &mut [u8],
         sel_bit_offset: usize,
     ) -> Option<Result<(), u32>> {
-        Some(eval_packed_bitset128_u32(
-            src,
-            bit_width,
-            group_count,
-            self.words,
-            max_exclusive,
-            bounded,
-            sel_bytes,
-            sel_bit_offset,
-        ))
+        debug_assert!((1..=32).contains(&bit_width));
+        debug_assert!(max_exclusive <= 128);
+        let words = self.words;
+        let observed_max = if bounded {
+            run_aligned_mask_eval(
+                src,
+                bit_width,
+                group_count,
+                sel_bytes,
+                sel_bit_offset,
+                |s, dst| {
+                    drive_packed_u32(
+                        s,
+                        dst,
+                        bit_width,
+                        Bitset128MaskFactory::<false> {
+                            words,
+                            observed_max: 0,
+                        },
+                    )
+                },
+            )
+        } else {
+            run_aligned_mask_eval(
+                src,
+                bit_width,
+                group_count,
+                sel_bytes,
+                sel_bit_offset,
+                |s, dst| {
+                    drive_packed_u32(
+                        s,
+                        dst,
+                        bit_width,
+                        Bitset128MaskFactory::<true> {
+                            words,
+                            observed_max: 0,
+                        },
+                    )
+                },
+            )
+        };
+        if !bounded && observed_max >= max_exclusive {
+            return Some(Err(find_first_ge_packed_u32(
+                src,
+                bit_width,
+                group_count,
+                max_exclusive,
+            )));
+        }
+        Some(Ok(()))
     }
 }
 
@@ -741,79 +1190,8 @@ impl IntRleDecoder {
         self.eval_indices(input, buf, count, max_exclusive, selection, &matcher)
     }
 
-    /// Attempts to evaluate `>= 8` full bit-packed groups (`>= 64` values) directly from
-    /// `input` via `matcher.eval_packed_groups` without staging through `buf`. Returns
-    /// `Ok(Some(consumed))` when handled, or `Ok(None)` to fall through to `decode_next_run`.
-    fn try_eval_packed_run(
-        &mut self,
-        input: &[u8],
-        remaining: u32,
-        max_exclusive: u32,
-        sel_bytes: &mut [u8],
-        sel_bit_offset: usize,
-        matcher: &impl IndexMatcher,
-    ) -> Result<Option<u32>, RleError> {
-        // Match the staged 512-value chunk bound so sparse selections re-check
-        // `SKIP_BLOCK_ROWS` between blocks instead of unpacking long unselected runs.
-        const FUSED_BLOCK_MAX: u32 = 512;
-
-        if self.buffered_count > 0 || (self.bit_width == 0 && input.is_empty()) {
-            return Ok(None);
-        }
-        if self.run_remaining == 0 {
-            self.load_next_run(input)?;
-        }
-        if self.kind != RunKind::BitPacked {
-            return Ok(None);
-        }
-
-        let take = remaining.min(self.run_remaining).min(FUSED_BLOCK_MAX);
-        let full_groups = take / 8;
-        if full_groups < 8 {
-            return Ok(None);
-        }
-
-        let bw = usize::from(self.bit_width);
-        let start = self.pos as usize;
-        let available_bytes = input.len().saturating_sub(start);
-        let (src, avail_groups, byte_len) =
-            if let Some(groups_in_input) = available_bytes.checked_div(bw) {
-                let avail_groups = groups_in_input.min(full_groups as usize) as u32;
-                if avail_groups < 8 {
-                    return Ok(None);
-                }
-                let byte_len = u64::from(avail_groups) * u64::from(self.bit_width);
-                (&input[start..], avail_groups, byte_len)
-            } else {
-                (&[][..], full_groups, 0_u64)
-            };
-
-        let bounded = self.values_bounded_by_bit_width(max_exclusive);
-        let Some(result) = matcher.eval_packed_groups(
-            src,
-            self.bit_width,
-            avail_groups as usize,
-            max_exclusive,
-            bounded,
-            sel_bytes,
-            sel_bit_offset,
-        ) else {
-            return Ok(None);
-        };
-        result.map_err(|value| RleError::ValueOutOfRange {
-            value,
-            max: max_exclusive.saturating_sub(1),
-        })?;
-
-        if byte_len > 0 {
-            advance_pos(&mut self.pos, byte_len)?;
-        }
-        let consumed = avail_groups * 8;
-        self.run_remaining -= consumed;
-        Ok(Some(consumed))
-    }
-
-    /// Evaluates `matcher` over `count` values of `input`, handling repeated runs in
+    /// Evaluates `matcher` over `count` values of `input` through the single canonical
+    /// [`next_raw_chunk`](Self::next_raw_chunk) state machine, handling repeated runs in
     /// `O(1)` and skipping all-zero incoming selection blocks.
     fn eval_indices(
         &mut self,
@@ -825,6 +1203,7 @@ impl IntRleDecoder {
         matcher: &impl IndexMatcher,
     ) -> Result<(), RleError> {
         const SKIP_BLOCK_ROWS: u32 = 256;
+        const FUSED_BLOCK_MAX: u32 = 512;
         let BitsMut {
             bytes: sel_bytes,
             bit_offset: sel_bit_offset,
@@ -839,24 +1218,14 @@ impl IntRleDecoder {
                 done += block;
                 continue;
             }
-            if let Some(consumed) = self.try_eval_packed_run(
-                input,
-                remaining,
-                max_exclusive,
-                sel_bytes,
-                sel_bit_offset + done as usize,
-                matcher,
-            )? {
-                done += consumed;
-                continue;
-            }
-            match self.decode_next_run(input, buf, remaining, max_exclusive)? {
-                RleChunk::Repeated { value, count: n } => {
+            let start_bit = sel_bit_offset + done as usize;
+            match self.next_raw_chunk(input, remaining.min(FUSED_BLOCK_MAX), max_exclusive)? {
+                RleRawChunk::Repeated { value, count: n } => {
                     if !matcher.matches(value) {
                         fill_bits_preserving(
                             BitsMut {
                                 bytes: sel_bytes,
-                                bit_offset: sel_bit_offset + done as usize,
+                                bit_offset: start_bit,
                             },
                             n,
                             false,
@@ -864,30 +1233,116 @@ impl IntRleDecoder {
                     }
                     done += n;
                 }
-                RleChunk::Values { count: n } => {
-                    let (chunks, tail) = buf[..n as usize].as_chunks::<64>();
-                    let start_bit = sel_bit_offset + done as usize;
-                    if !chunks.is_empty() {
-                        matcher.eval_chunks(chunks, sel_bytes, start_bit);
+                RleRawChunk::Buffered { values, len } => {
+                    let mut word = 0_u64;
+                    for (bit, &idx) in values[..usize::from(len)].iter().enumerate() {
+                        word |= u64::from(matcher.matches(idx)) << bit;
                     }
-                    if !tail.is_empty() {
-                        let mut word = 0_u64;
-                        for (bit, &idx) in tail.iter().enumerate() {
-                            word |= u64::from(matcher.matches(idx)) << bit;
-                        }
-                        and_bits_word(
+                    and_bits_word(sel_bytes, start_bit, word, u32::from(len));
+                    done += u32::from(len);
+                }
+                RleRawChunk::PackedGroups {
+                    bytes,
+                    bit_width,
+                    group_count,
+                    bounded,
+                } => {
+                    let groups = group_count as usize;
+                    if let Some(result) = matcher.eval_packed_groups(
+                        bytes,
+                        bit_width,
+                        groups,
+                        max_exclusive,
+                        bounded,
+                        sel_bytes,
+                        start_bit,
+                    ) {
+                        result.map_err(|value| RleError::ValueOutOfRange {
+                            value,
+                            max: max_exclusive.saturating_sub(1),
+                        })?;
+                    } else {
+                        eval_packed_groups_staged(
+                            bytes,
+                            bit_width,
+                            groups,
+                            max_exclusive,
+                            bounded,
+                            buf,
                             sel_bytes,
-                            start_bit + chunks.len() * 64,
-                            word,
-                            tail.len() as u32,
-                        );
+                            start_bit,
+                            matcher,
+                        )?;
                     }
-                    done += n;
+                    done += group_count * 8;
                 }
             }
         }
         Ok(())
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal staged fallback for multi-word dictionary bitsets"
+)]
+fn eval_packed_groups_staged(
+    bytes: &[u8],
+    bit_width: u8,
+    groups: usize,
+    max_exclusive: u32,
+    bounded: bool,
+    buf: &mut [u32],
+    sel_bytes: &mut [u8],
+    start_bit: usize,
+    matcher: &impl IndexMatcher,
+) -> Result<(), RleError> {
+    let bw = usize::from(bit_width);
+    let cap_groups = buf.len() / 8;
+    let mut g_done = 0_usize;
+    while g_done < groups {
+        let batch_groups = if cap_groups > 0 {
+            (groups - g_done).min(cap_groups)
+        } else {
+            1
+        };
+        let batch_src = &bytes[g_done * bw..(g_done + batch_groups) * bw];
+        let mut one_group = [0_u32; 8];
+        let slice = if cap_groups > 0 {
+            &mut buf[..batch_groups * 8]
+        } else {
+            &mut one_group[..]
+        };
+        if bounded {
+            unpack_groups_u32(batch_src, slice, bit_width);
+        } else {
+            unpack_groups_checked_u32(batch_src, slice, bit_width, max_exclusive).map_err(
+                |value| RleError::ValueOutOfRange {
+                    value,
+                    max: max_exclusive.saturating_sub(1),
+                },
+            )?;
+        }
+        let batch_bit = start_bit + g_done * 8;
+        let (chunks, tail) = slice.as_chunks::<64>();
+        if !chunks.is_empty() {
+            matcher.eval_chunks(chunks, sel_bytes, batch_bit);
+        }
+        if !tail.is_empty() {
+            let mut word = 0_u64;
+            for (bit, &idx) in tail.iter().enumerate() {
+                word |= u64::from(matcher.matches(idx)) << bit;
+            }
+            and_bits_word(
+                sel_bytes,
+                batch_bit + chunks.len() * 64,
+                word,
+                tail.len() as u32,
+            );
+        }
+        g_done += batch_groups;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1074,6 +1529,153 @@ mod tests {
                     got,
                     was_set && val == target_code,
                     "bit_offset={bit_offset} row={row} val={val}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_packed_eq_all_widths_and_first_offender() {
+        use crate::encoding::rle::tests::{GeneralTestRun, serialize_general_runs};
+
+        // Exercise EqMaskSink across every bit width 1..=32 (w4, w8, w16, w32, one_load,
+        // two_loads, wide) including out-of-range first-offender detection.
+        for bit_width in 1_u8..=32 {
+            let max_possible = if bit_width == 32 {
+                u32::MAX
+            } else {
+                (1_u32 << bit_width) - 1
+            };
+            let limit = max_possible.clamp(1, 1000);
+            let mut vals: Vec<u32> = (0_u32..144).map(|i| (i * 19 + 3) % limit).collect();
+            let target = vals[37];
+            let (encoded, _) = serialize_general_runs(
+                &[GeneralTestRun::BitPacked {
+                    values: vals.clone(),
+                }],
+                bit_width,
+            );
+            let mut sel = vec![0xFF_u8; vals.len().div_ceil(8)];
+            let mut dec = IntRleDecoder::new(bit_width).unwrap();
+            let mut buf = [0_u32; 64];
+            dec.eval_single_code(
+                &encoded,
+                &mut buf,
+                u32::try_from(vals.len()).unwrap(),
+                limit,
+                target,
+                BitsMut {
+                    bytes: &mut sel,
+                    bit_offset: 0,
+                },
+            )
+            .unwrap();
+            for (row, &v) in vals.iter().enumerate() {
+                assert_eq!(
+                    (sel[row >> 3] >> (row & 7)) & 1 != 0,
+                    v == target,
+                    "eq bw={bit_width} row={row}"
+                );
+            }
+
+            if limit < max_possible {
+                vals[51] = limit;
+                vals[55] = max_possible;
+                let (bad_encoded, _) = serialize_general_runs(
+                    &[GeneralTestRun::BitPacked { values: vals }],
+                    bit_width,
+                );
+                let mut bad_sel = vec![0xFF_u8; 18];
+                let mut bad_dec = IntRleDecoder::new(bit_width).unwrap();
+                assert_eq!(
+                    bad_dec.eval_single_code(
+                        &bad_encoded,
+                        &mut buf,
+                        144,
+                        limit,
+                        target,
+                        BitsMut {
+                            bytes: &mut bad_sel,
+                            bit_offset: 0,
+                        },
+                    ),
+                    Err(RleError::ValueOutOfRange {
+                        value: limit,
+                        max: limit - 1,
+                    }),
+                    "eq offender bw={bit_width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_packed_bitset128_all_widths_and_first_offender() {
+        use crate::encoding::rle::tests::{GeneralTestRun, serialize_general_runs};
+
+        // Exercise Bitset128MaskSink for widths 1..=8 (SIMD) and 9..=10 (scalar fallback).
+        let bitset = [0xA5A5_5A5A_1234_5678_u64, 0x0F0F_F0F0_8001_0003_u64];
+        for bit_width in 1_u8..=10 {
+            let max_possible = (1_u32 << bit_width) - 1;
+            let limit = max_possible.clamp(1, 120);
+            let mut vals: Vec<u32> = (0_u32..144).map(|i| (i * 11 + 1) % limit).collect();
+            let (encoded, _) = serialize_general_runs(
+                &[GeneralTestRun::BitPacked {
+                    values: vals.clone(),
+                }],
+                bit_width,
+            );
+            let mut sel = vec![0xFF_u8; 19];
+            let mut dec = IntRleDecoder::new(bit_width).unwrap();
+            let mut buf = [0_u32; 64];
+            dec.eval_bitset(
+                &encoded,
+                &mut buf,
+                144,
+                limit,
+                &bitset,
+                BitsMut {
+                    bytes: &mut sel,
+                    bit_offset: 3,
+                },
+            )
+            .unwrap();
+            for (row, &v) in vals.iter().enumerate() {
+                let pos = row + 3;
+                let expected = ((bitset[(v as usize) >> 6] >> (v & 63)) & 1) != 0;
+                assert_eq!(
+                    (sel[pos >> 3] >> (pos & 7)) & 1 != 0,
+                    expected,
+                    "bitset128 bw={bit_width} row={row}"
+                );
+            }
+
+            if limit < max_possible {
+                vals[42] = limit;
+                vals[47] = max_possible;
+                let (bad_encoded, _) = serialize_general_runs(
+                    &[GeneralTestRun::BitPacked { values: vals }],
+                    bit_width,
+                );
+                let mut bad_sel = vec![0xFF_u8; 18];
+                let mut bad_dec = IntRleDecoder::new(bit_width).unwrap();
+                assert_eq!(
+                    bad_dec.eval_bitset(
+                        &bad_encoded,
+                        &mut buf,
+                        144,
+                        limit,
+                        &bitset,
+                        BitsMut {
+                            bytes: &mut bad_sel,
+                            bit_offset: 0,
+                        },
+                    ),
+                    Err(RleError::ValueOutOfRange {
+                        value: limit,
+                        max: limit - 1,
+                    }),
+                    "bitset128 offender bw={bit_width}"
                 );
             }
         }
