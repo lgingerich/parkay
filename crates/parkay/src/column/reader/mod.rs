@@ -37,6 +37,7 @@ use crate::crypto::{ColumnDecryptor, PageAad};
 use crate::errors::CryptoError;
 use crate::errors::{PageError, PageReadError, ReadError};
 use crate::limits::Limits;
+use crate::page::body::rotate_scratch_arc;
 #[cfg(feature = "encryption")]
 use crate::page::page_frame_encrypted;
 use crate::page::{Codecs, page_frame};
@@ -54,6 +55,32 @@ pub(super) const COMPACT_BITMAP_BYTES: usize = (COMPACT_BLOCK_ROWS as usize).div
 
 /// Maximum staging value buffer size in bytes for `DecodeThenCompact` blocks.
 const COMPACT_VARIABLE_BYTES_MAX: usize = 64 * 1024;
+
+/// High-water retention cap (in bytes) for decompressed page scratch buffers on `begin()`.
+/// Buffers exceeding `2 * SCRATCH_RETENTION_CAP_BYTES` are shrunk back to this cap so an
+/// oversized page does not permanently pin memory across wide tables.
+const SCRATCH_RETENTION_CAP_BYTES: usize = 2 * 1024 * 1024;
+
+/// High-water retention cap (in bytes) for per-reader staging scratch buffers on `begin()`.
+const STAGING_RETENTION_CAP_BYTES: usize = 128 * 1024;
+
+#[inline]
+fn trim_vec_bytes<T>(vec: &mut Vec<T>, cap_bytes: usize) {
+    let cap_elems = cap_bytes / size_of::<T>();
+    if vec.capacity() > cap_elems.saturating_mul(2) {
+        vec.truncate(cap_elems);
+        vec.shrink_to(cap_elems);
+    }
+}
+
+#[inline]
+fn trim_arc_bytes(arc: &mut Arc<Vec<u8>>, cap_bytes: usize) {
+    if let Some(vec) = Arc::get_mut(arc) {
+        trim_vec_bytes(vec, cap_bytes);
+    } else if arc.capacity() > cap_bytes.saturating_mul(2) {
+        *arc = Arc::new(Vec::new());
+    }
+}
 
 /// Whether a top-level row of a repeated column is open across pages or calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -340,6 +367,10 @@ struct PageScratch {
     /// not reallocate or zero-fill unless a live [`ViewBuffer`](super::ViewBuffer) still
     /// shares the previous page's buffer.
     scratch: Arc<Vec<u8>>,
+    /// Second slot for alternating `Arc<Vec<u8>>` page-scratch reuse when a live
+    /// [`ViewBuffer`](super::ViewBuffer) holds the previous page's `scratch`. Lazily
+    /// populated only when `scratch` is observed with `strong_count > 1`.
+    scratch_spare: Option<Arc<Vec<u8>>>,
     /// Reusable storage for the decoded entries of a materialized dictionary.
     dictionary: DictionaryBuffer,
     /// The decoder of a `DELTA_BYTE_ARRAY` page, and reusable storage for the value before
@@ -363,6 +394,13 @@ struct PageScratch {
 }
 
 impl PageScratch {
+    /// Rotates `scratch` with `scratch_spare` when a live `ViewBuffer` still shares
+    /// `scratch`, so the next page reuses a uniquely-owned spare allocation in place.
+    #[inline]
+    fn rotate_scratch_if_shared(&mut self) {
+        rotate_scratch_arc(&mut self.scratch, &mut self.scratch_spare);
+    }
+
     /// Lends the page-decode storage, with the caller's `codecs`, to a page for one call.
     #[inline]
     fn buffers<'a>(&'a mut self, codecs: &'a mut Codecs) -> ReaderBuffers<'a> {
@@ -434,6 +472,41 @@ fn compact_staging_sizes(
 }
 
 impl ReaderStorage {
+    /// Resets per-chunk dictionary state and trims oversized retained buffers when starting
+    /// a new chunk via [`ColumnReader::begin`].
+    fn trim_on_begin(&mut self) {
+        self.page.dictionary.clear();
+        trim_arc_bytes(&mut self.page.scratch, SCRATCH_RETENTION_CAP_BYTES);
+        if let Some(spare) = &mut self.page.scratch_spare {
+            if let Some(vec) = Arc::get_mut(spare) {
+                trim_vec_bytes(vec, SCRATCH_RETENTION_CAP_BYTES);
+            } else if spare.capacity() > SCRATCH_RETENTION_CAP_BYTES.saturating_mul(2) {
+                self.page.scratch_spare = None;
+            }
+        }
+        self.page.rotate_scratch_if_shared();
+        trim_vec_bytes(&mut self.page.dense_staging, STAGING_RETENTION_CAP_BYTES);
+        trim_vec_bytes(
+            &mut self.page.alp_unsorted_scratch,
+            STAGING_RETENTION_CAP_BYTES,
+        );
+        trim_vec_bytes(
+            &mut self.compact_scratch.values,
+            STAGING_RETENTION_CAP_BYTES,
+        );
+        trim_vec_bytes(
+            &mut self.compact_scratch.offsets,
+            STAGING_RETENTION_CAP_BYTES,
+        );
+        trim_vec_bytes(
+            &mut self.compact_scratch.ancestor_bitmaps,
+            STAGING_RETENTION_CAP_BYTES,
+        );
+        trim_vec_bytes(&mut self.dict_match_bits, STAGING_RETENTION_CAP_BYTES);
+        #[cfg(feature = "encryption")]
+        trim_vec_bytes(&mut self.page.decrypt_buf, SCRATCH_RETENTION_CAP_BYTES);
+    }
+
     /// Decodes up to `budget.rows` entries of `page` into `self.compact_scratch`.
     ///
     /// For variable-width (`BYTE_ARRAY`) columns, the staging values slice is capped at
@@ -582,6 +655,7 @@ impl ColumnReader {
         options: ReadOptions,
         #[cfg(feature = "encryption")] decryptor: Option<ColumnDecryptor>,
     ) {
+        self.storage.trim_on_begin();
         let range = chunk.byte_range();
         let value_count = chunk.value_count();
         let dictionary = if options.dictionary_codes() && chunk.is_dictionary_encoded() {
@@ -1322,6 +1396,7 @@ impl ActiveChunk {
         // their output form and gathered as they are. It is taken out of the reader while
         // it loads, and its page, which looks nothing up, is handed the empty one left.
         let mut dictionary = std::mem::take(&mut ctx.storage.page.dictionary);
+        ctx.storage.page.rotate_scratch_if_shared();
         let mut buffers = ctx.storage.page.buffers(ctx.codecs);
         let loaded = dict.load_dictionary(
             &mut dictionary,
@@ -1456,6 +1531,7 @@ impl ActiveChunk {
                 }
                 self.remaining_entries.consume(u64::from(entry_count));
                 if entry_count > 0 {
+                    page_scratch.rotate_scratch_if_shared();
                     self.page = Some(CurrentPage::new(ActivePage::new(
                         entry_count,
                         v2_row_count,
@@ -2893,5 +2969,44 @@ mod tests {
                 "codes (byte_array={is_byte_array}): expected Crypto error, got {codes_err:?}"
             );
         }
+    }
+
+    #[test]
+    fn trim_on_begin_caps_oversized_buffers_and_preserves_steady_state() {
+        let mut storage = ReaderStorage::default();
+        // Steady-state allocations within 2x cap are preserved untouched.
+        Arc::get_mut(&mut storage.page.scratch)
+            .unwrap()
+            .resize(SCRATCH_RETENTION_CAP_BYTES, 0);
+        storage
+            .page
+            .dense_staging
+            .resize(STAGING_RETENTION_CAP_BYTES, 0);
+        let steady_scratch_cap = storage.page.scratch.capacity();
+        let steady_staging_cap = storage.page.dense_staging.capacity();
+        storage.trim_on_begin();
+        assert_eq!(storage.page.scratch.capacity(), steady_scratch_cap);
+        assert_eq!(storage.page.dense_staging.capacity(), steady_staging_cap);
+
+        // Oversized allocations (> 2x cap) are trimmed back down to the cap.
+        let huge_scratch = SCRATCH_RETENTION_CAP_BYTES * 2 + 1024;
+        let huge_staging = STAGING_RETENTION_CAP_BYTES * 2 + 1024;
+        Arc::get_mut(&mut storage.page.scratch)
+            .unwrap()
+            .resize(huge_scratch, 0);
+        storage.page.dense_staging.resize(huge_staging, 0);
+        storage.compact_scratch.values.resize(huge_staging, 0);
+        storage
+            .page
+            .alp_unsorted_scratch
+            .resize(huge_staging / size_of::<u32>(), 0);
+        storage.trim_on_begin();
+        assert!(storage.page.scratch.capacity() <= SCRATCH_RETENTION_CAP_BYTES * 2);
+        assert!(storage.page.dense_staging.capacity() <= STAGING_RETENTION_CAP_BYTES * 2);
+        assert!(storage.compact_scratch.values.capacity() <= STAGING_RETENTION_CAP_BYTES * 2);
+        assert!(
+            storage.page.alp_unsorted_scratch.capacity() * size_of::<u32>()
+                <= STAGING_RETENTION_CAP_BYTES * 2
+        );
     }
 }

@@ -694,16 +694,37 @@ pub(in crate::column) fn int96_nanoseconds(value: &[u8; INT96_SIZE]) -> i64 {
 /// number of values.
 fn convert_decimals_to_128(src: &[u8], value_size: usize, dst: &mut [u8]) {
     assert!((1..=DECIMAL128_SIZE).contains(&value_size));
-    if value_size <= 8 {
-        let shift = ((8 - value_size) * 8) as u32;
-        convert_decimals::<DECIMAL128_SIZE>(src, value_size, dst, |word| {
-            decimal128_small_from_word(word, shift)
-        });
-    } else {
-        let shift = ((DECIMAL128_SIZE - value_size) * 8) as u32;
-        convert_decimals::<DECIMAL128_SIZE>(src, value_size, dst, |word| {
-            decimal128_large_from_word(word, shift)
-        });
+    match value_size {
+        4 => convert_decimals_fixed::<4, DECIMAL128_SIZE>(src, dst, |bytes| {
+            let val = i64::from(i32::from_be_bytes(*bytes));
+            pack_decimal128(val.cast_unsigned(), val >> 63)
+        }),
+        8 => convert_decimals_fixed::<8, DECIMAL128_SIZE>(src, dst, |bytes| {
+            let val = i64::from_be_bytes(*bytes);
+            pack_decimal128(val.cast_unsigned(), val >> 63)
+        }),
+        12 => convert_decimals_fixed::<12, DECIMAL128_SIZE>(src, dst, |bytes| {
+            let hi = i64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            let lo = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            pack_decimal128((hi.cast_unsigned() << 32) | u64::from(lo), hi >> 32)
+        }),
+        16 => convert_decimals_fixed::<16, DECIMAL128_SIZE>(src, dst, |bytes| {
+            u128::from_be_bytes(*bytes).to_le_bytes()
+        }),
+        _ if value_size <= 8 => {
+            let shift = ((8 - value_size) * 8) as u32;
+            convert_decimals::<DECIMAL128_SIZE>(src, value_size, dst, |word| {
+                decimal128_small_from_word(word, shift)
+            });
+        }
+        _ => {
+            let shift = ((DECIMAL128_SIZE - value_size) * 8) as u32;
+            convert_decimals::<DECIMAL128_SIZE>(src, value_size, dst, |word| {
+                decimal128_large_from_word(word, shift)
+            });
+        }
     }
 }
 
@@ -716,16 +737,62 @@ fn convert_decimals_to_128(src: &[u8], value_size: usize, dst: &mut [u8]) {
 /// number of values.
 fn convert_decimals_to_256(src: &[u8], value_size: usize, dst: &mut [u8]) {
     assert!((1..=DECIMAL256_SIZE).contains(&value_size));
-    if value_size <= 16 {
-        let shift = ((16 - value_size) * 8) as u32;
-        convert_decimals::<DECIMAL256_SIZE>(src, value_size, dst, |word| {
-            decimal256_small_from_word(word, shift)
-        });
-    } else {
-        let shift = ((DECIMAL256_SIZE - value_size) * 8) as u32;
-        convert_decimals::<DECIMAL256_SIZE>(src, value_size, dst, |word| {
-            decimal256_large_from_word(word, shift)
-        });
+    match value_size {
+        4 => convert_decimals_fixed::<4, DECIMAL256_SIZE>(src, dst, |bytes| {
+            let val = i64::from(i32::from_be_bytes(*bytes));
+            let sign = (val >> 63).cast_unsigned();
+            pack_decimal256_limbs(val.cast_unsigned(), sign, sign, sign)
+        }),
+        8 => convert_decimals_fixed::<8, DECIMAL256_SIZE>(src, dst, |bytes| {
+            let val = i64::from_be_bytes(*bytes);
+            let sign = (val >> 63).cast_unsigned();
+            pack_decimal256_limbs(val.cast_unsigned(), sign, sign, sign)
+        }),
+        12 => convert_decimals_fixed::<12, DECIMAL256_SIZE>(src, dst, |bytes| {
+            let hi = i64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            let lo = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            let sign = (hi >> 63).cast_unsigned();
+            pack_decimal256_limbs(
+                (hi.cast_unsigned() << 32) | u64::from(lo),
+                (hi >> 32).cast_unsigned(),
+                sign,
+                sign,
+            )
+        }),
+        16 => convert_decimals_fixed::<16, DECIMAL256_SIZE>(src, dst, |bytes| {
+            let hi = i64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            let lo = u64::from_be_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            let sign = (hi >> 63).cast_unsigned();
+            pack_decimal256_limbs(lo, hi.cast_unsigned(), sign, sign)
+        }),
+        32 => convert_decimals_fixed::<32, DECIMAL256_SIZE>(src, dst, |bytes| {
+            let (words, _) = bytes.as_chunks::<8>();
+            pack_decimal256_limbs(
+                u64::from_be_bytes(words[3]),
+                u64::from_be_bytes(words[2]),
+                u64::from_be_bytes(words[1]),
+                u64::from_be_bytes(words[0]),
+            )
+        }),
+        _ if value_size <= 16 => {
+            let shift = ((16 - value_size) * 8) as u32;
+            convert_decimals::<DECIMAL256_SIZE>(src, value_size, dst, |word| {
+                decimal256_small_from_word(word, shift)
+            });
+        }
+        _ => {
+            let shift = ((DECIMAL256_SIZE - value_size) * 8) as u32;
+            convert_decimals::<DECIMAL256_SIZE>(src, value_size, dst, |word| {
+                decimal256_large_from_word(word, shift)
+            });
+        }
     }
 }
 
@@ -830,6 +897,25 @@ fn convert_decimal_at<const SIZE: usize>(
     }
 }
 
+/// Converts back-to-back `W`-byte big-endian decimals in `src` into `SIZE`-byte
+/// little-endian integers in `dst`, with compile-time stride so LLVM drops per-element
+/// bounds checks and auto-vectorizes.
+#[inline]
+fn convert_decimals_fixed<const W: usize, const SIZE: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    convert: impl Fn(&[u8; W]) -> [u8; SIZE],
+) {
+    let (inputs, src_rest) = src.as_chunks::<W>();
+    let (outputs, dst_rest) = dst.as_chunks_mut::<SIZE>();
+    assert_eq!(src_rest.len(), 0);
+    assert_eq!(dst_rest.len(), 0);
+    assert_eq!(inputs.len(), outputs.len());
+    for (input, output) in inputs.iter().zip(outputs) {
+        *output = convert(input);
+    }
+}
+
 /// Converts the `value_size`-byte decimals of `src` into `SIZE`-byte integers in `dst`
 /// with `from_word`, splitting the outputs into a bulk prefix where a `SIZE`-byte load
 /// stays in bounds and a short tail copied into a stack word.
@@ -853,8 +939,8 @@ fn convert_decimals<const SIZE: usize>(
     let (bulk, tail) = outputs.split_at_mut(bulk_count);
     let mut start = 0_usize;
     for output in bulk {
-        let chunk = &src[start..start + SIZE];
-        let word: [u8; SIZE] = std::array::from_fn(|index| chunk[index]);
+        let mut word = [0_u8; SIZE];
+        word.copy_from_slice(&src[start..start + SIZE]);
         *output = from_word(&word);
         start += value_size;
     }
@@ -909,25 +995,10 @@ fn decimal_tail_word<const SIZE: usize>(value: &[u8]) -> [u8; SIZE] {
 /// Packs `(out_lo, out_hi)` into a 16-byte little-endian `Decimal128`.
 #[inline(always)]
 fn pack_decimal128(out_lo: u64, out_hi: i64) -> [u8; 16] {
-    let (lo_bytes, hi_bytes) = (out_lo.to_le_bytes(), out_hi.to_le_bytes());
-    [
-        lo_bytes[0],
-        lo_bytes[1],
-        lo_bytes[2],
-        lo_bytes[3],
-        lo_bytes[4],
-        lo_bytes[5],
-        lo_bytes[6],
-        lo_bytes[7],
-        hi_bytes[0],
-        hi_bytes[1],
-        hi_bytes[2],
-        hi_bytes[3],
-        hi_bytes[4],
-        hi_bytes[5],
-        hi_bytes[6],
-        hi_bytes[7],
-    ]
+    let mut out = [0_u8; 16];
+    out[..8].copy_from_slice(&out_lo.to_le_bytes());
+    out[8..].copy_from_slice(&out_hi.to_le_bytes());
+    out
 }
 
 /// Fixed-width `Decimal128` conversion for `value_size <= 8`, with `shift = (8 - value_size) * 8`.
@@ -980,24 +1051,34 @@ fn decimal128_from_word(word: &[u8; DECIMAL128_SIZE], value_size: usize) -> [u8;
     pack_decimal128(out_lo, out_hi)
 }
 
+/// Packs four little-endian 64-bit limbs into a 32-byte `Decimal256`, letting LLVM emit
+/// two paired 64-bit stores instead of scalar byte-by-byte lane inserts.
+#[inline(always)]
+fn pack_decimal256_limbs(l0: u64, l1: u64, l2: u64, l3: u64) -> [u8; 32] {
+    let mut out = [0_u8; 32];
+    out[0..8].copy_from_slice(&l0.to_le_bytes());
+    out[8..16].copy_from_slice(&l1.to_le_bytes());
+    out[16..24].copy_from_slice(&l2.to_le_bytes());
+    out[24..32].copy_from_slice(&l3.to_le_bytes());
+    out
+}
+
 /// Packs `(low, high)` into a 32-byte little-endian `Decimal256`.
 #[inline(always)]
 fn pack_decimal256(low: u128, high: i128) -> [u8; 32] {
-    let (low, high) = (low.to_le_bytes(), high.to_le_bytes());
-    std::array::from_fn(|index| {
-        if index < 16 {
-            low[index]
-        } else {
-            high[index - 16]
-        }
-    })
+    let mut out = [0_u8; 32];
+    out[..16].copy_from_slice(&low.to_le_bytes());
+    out[16..].copy_from_slice(&high.to_le_bytes());
+    out
 }
 
 /// Fixed-width `Decimal256` conversion for `value_size <= 16`, with
 /// `shift = (16 - value_size) * 8`.
 #[inline(always)]
 fn decimal256_small_from_word(word: &[u8; DECIMAL256_SIZE], shift: u32) -> [u8; 32] {
-    let high = i128::from_be_bytes(std::array::from_fn(|index| word[index]));
+    let mut hi_bytes = [0_u8; 16];
+    hi_bytes.copy_from_slice(&word[..16]);
+    let high = i128::from_be_bytes(hi_bytes);
     pack_decimal256((high >> shift).cast_unsigned(), high >> 127)
 }
 
@@ -1005,8 +1086,12 @@ fn decimal256_small_from_word(word: &[u8; DECIMAL256_SIZE], shift: u32) -> [u8; 
 /// `shift = (32 - value_size) * 8`.
 #[inline(always)]
 fn decimal256_large_from_word(word: &[u8; DECIMAL256_SIZE], shift: u32) -> [u8; 32] {
-    let high = i128::from_be_bytes(std::array::from_fn(|index| word[index]));
-    let low = u128::from_be_bytes(std::array::from_fn(|index| word[16 + index]));
+    let mut hi_bytes = [0_u8; 16];
+    let mut lo_bytes = [0_u8; 16];
+    hi_bytes.copy_from_slice(&word[..16]);
+    lo_bytes.copy_from_slice(&word[16..]);
+    let high = i128::from_be_bytes(hi_bytes);
+    let low = u128::from_be_bytes(lo_bytes);
     let carried = (high.cast_unsigned() << 1) << (127 - shift);
     pack_decimal256((low >> shift) | carried, high >> shift)
 }

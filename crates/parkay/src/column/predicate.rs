@@ -29,11 +29,89 @@ use crate::types::PhysicalType;
 /// binary search instead of scanning the pre-decoded slice linearly.
 const IN_BINARY_SEARCH_THRESHOLD: usize = 8;
 
+/// Number of `u64` words in [`InBloomFilter`] (32 words = 2,048 bits = 256 bytes = 4 cache
+/// lines).
+const IN_BLOOM_WORDS: usize = 32;
+
+/// Maximum deduplicated `Predicate::In` set size for which [`InBloomFilter`] is enabled;
+/// larger sets saturate a 2,048-bit 2-bit blocked filter and skip straight from SIMD
+/// `[min, max]` range filtering to `binary_search`.
+const IN_BLOOM_MAX_LEN: usize = 1_536;
+
+/// Golden-ratio odd constant used for multiplicative mixing in [`InBloomFilter`].
+const BLOOM_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
 /// Maximum `Predicate::In` literal count evaluated via branchless SIMD linear-OR before
 /// falling back to `O(log K)` binary search. Matches [`IN_BINARY_SEARCH_THRESHOLD`] so SIMD
 /// only replaces the scalar linear scan and never competes with binary search on 64-bit lanes.
 #[cfg(target_endian = "little")]
 const SIMD_IN_MAX_LEN: usize = IN_BINARY_SEARCH_THRESHOLD;
+
+/// 2,048-bit (256-byte) single-word 2-bit blocked bloom filter prebuilt once per
+/// [`PreparedPredicate::new`] call for large numeric `Predicate::In` sets.
+///
+/// Both probe bits live in one `u64` word (`word_index` is 5 bits, `0..32`, so lookups
+/// need no bounds check and issue at most one L1D load). At 100 distinct literals, ~99.1%
+/// of in-range misses reject before `binary_search`; every positive is verified by exact
+/// `binary_search` so false positives never affect results.
+#[derive(Debug, Clone)]
+struct InBloomFilter {
+    active: bool,
+    words: [u64; IN_BLOOM_WORDS],
+}
+
+impl Default for InBloomFilter {
+    fn default() -> Self {
+        Self {
+            active: false,
+            words: [0; IN_BLOOM_WORDS],
+        }
+    }
+}
+
+impl InBloomFilter {
+    #[inline(always)]
+    const fn slot(hash: u64) -> (usize, u64) {
+        let word_index = (hash >> 59) as usize;
+        let bit1 = (hash >> 53) & 63;
+        let bit2 = (hash >> 47) & 63;
+        (word_index, (1_u64 << bit1) | (1_u64 << bit2))
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.active = false;
+    }
+
+    fn build<T: Copy>(&mut self, values: &[T], to_hash: impl Fn(T) -> u64) {
+        if values.len() <= IN_BINARY_SEARCH_THRESHOLD || values.len() > IN_BLOOM_MAX_LEN {
+            self.active = false;
+            return;
+        }
+        self.words.fill(0);
+        for &value in values {
+            let (word_index, mask) = Self::slot(to_hash(value));
+            self.words[word_index] |= mask;
+        }
+        self.active = true;
+    }
+
+    #[inline(always)]
+    const fn might_contain(&self, hash: u64) -> bool {
+        let (word_index, mask) = Self::slot(hash);
+        (self.words[word_index] & mask) == mask
+    }
+}
+
+#[inline(always)]
+fn hash_u32(v: u32) -> u64 {
+    u64::from(v).wrapping_mul(BLOOM_MIX)
+}
+
+#[inline(always)]
+const fn hash_u64(v: u64) -> u64 {
+    (v ^ (v >> 32)).wrapping_mul(BLOOM_MIX)
+}
 
 /// Maximum number of `u64` bitmask words evaluated per [`PreparedPredicate::eval_staged_block`]
 /// call (32 words = 2,048 rows = 256 bytes on the stack).
@@ -84,6 +162,7 @@ pub(super) struct InScratch {
     i128s: Vec<i128>,
     d256s: Vec<Decimal256Key>,
     byte_indices: Vec<usize>,
+    bloom: InBloomFilter,
 }
 
 /// Summary of evaluating a [`PreparedPredicate`] across all entries of a loaded
@@ -961,14 +1040,19 @@ fn eval_fixed_chunks<const N: usize, T: Copy + PartialOrd>(
         }
         CompareOp::In => {
             if in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
+                let min = in_values[0];
+                let max = in_values[in_values.len() - 1];
                 pack_chunk_matches_scalar(
                     chunks,
                     decode,
                     |v| {
-                        !is_nan(v)
-                            && in_values
-                                .binary_search_by(|x| cmp(x, &normalize(v)))
-                                .is_ok()
+                        if is_nan(v) {
+                            return false;
+                        }
+                        let nv = normalize(v);
+                        cmp(&nv, &min) != Ordering::Less
+                            && cmp(&nv, &max) != Ordering::Greater
+                            && in_values.binary_search_by(|x| cmp(x, &nv)).is_ok()
                     },
                     out_words,
                 )
@@ -1287,75 +1371,91 @@ mod simd_eval {
     define_dispatch!(eval_f64_blocks, f64, f64s, 8);
 }
 
-/// Prepares a value predicate for `order` and `stored_form` into a [`PreparedKind`],
-/// populating `in_scratch` for `Predicate::In`.
-fn prepare_value_kind<'a>(
+/// Prepares a totally ordered predicate and populates `bloom` when the result is a large
+/// `CompareOp::In` set.
+fn prepare_ord_with_bloom<'a, T: Copy + Ord>(
+    predicate: &Predicate<'a>,
+    in_scratch: &mut Vec<T>,
+    bloom: &mut InBloomFilter,
+    extract: impl Fn(Value<'a>) -> Option<T>,
+    on_mismatch: impl Fn(Value<'a>) -> ReadError,
+    to_hash: impl Fn(T) -> u64,
+    wrap: impl FnOnce(CompareOp<T>) -> FixedCompare,
+) -> Result<PreparedKind<'a>, ReadError> {
+    let op = prepare_ord_op(predicate, in_scratch, extract, on_mismatch)?;
+    if matches!(op, PreparedOp::Op(CompareOp::In)) {
+        bloom.build(in_scratch, to_hash);
+    }
+    Ok(wrap_fixed_op(op, wrap))
+}
+
+/// Prepares a floating-point predicate and populates `bloom` when the result is a large
+/// `CompareOp::In` set.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper pairing float predicate preparation with bloom filter build"
+)]
+fn prepare_float_with_bloom<'a, T: Copy + PartialOrd>(
+    predicate: &Predicate<'a>,
+    in_scratch: &mut Vec<T>,
+    bloom: &mut InBloomFilter,
+    extract: impl Fn(Value<'a>) -> Option<T>,
+    on_mismatch: impl Fn(Value<'a>) -> ReadError,
+    is_nan: impl Fn(T) -> bool,
+    normalize: impl Fn(T) -> T,
+    cmp: impl Fn(&T, &T) -> Ordering,
+    to_hash: impl Fn(T) -> u64,
+    wrap: impl FnOnce(CompareOp<T>) -> FixedCompare,
+) -> Result<PreparedKind<'a>, ReadError> {
+    let op = prepare_fixed_op(
+        predicate,
+        in_scratch,
+        extract,
+        on_mismatch,
+        is_nan,
+        normalize,
+        cmp,
+    )?;
+    if matches!(op, PreparedOp::Op(CompareOp::In)) {
+        bloom.build(in_scratch, to_hash);
+    }
+    Ok(wrap_fixed_op(op, wrap))
+}
+
+/// Prepares non-integer value predicates (`Float`, `Double`, `Float16`, `Bytes`, `Decimal*`).
+fn prepare_non_int_kind<'a>(
     predicate: &Predicate<'a>,
     order: CompareOrder,
     stored_form: StoredForm,
     in_scratch: &mut InScratch,
 ) -> Result<PreparedKind<'a>, ReadError> {
     let err = |v| type_mismatch(order, stored_form, v);
+    let bloom = &mut in_scratch.bloom;
     Ok(match order {
-        CompareOrder::Boolean => prepare_boolean_kind(predicate, err)?,
-        CompareOrder::SignedInt8 | CompareOrder::SignedInt16 | CompareOrder::SignedInt32 => {
-            let wrap = match order {
-                CompareOrder::SignedInt8 => FixedCompare::SignedInt8,
-                CompareOrder::SignedInt16 => FixedCompare::SignedInt16,
-                _ => FixedCompare::SignedInt32,
-            };
-            wrap_fixed_op(
-                prepare_ord_op(predicate, &mut in_scratch.i32s, extract_i32, err)?,
-                wrap,
-            )
-        }
-        CompareOrder::UnsignedInt8 | CompareOrder::UnsignedInt16 | CompareOrder::UnsignedInt32 => {
-            let wrap = match order {
-                CompareOrder::UnsignedInt8 => FixedCompare::UnsignedInt8,
-                CompareOrder::UnsignedInt16 => FixedCompare::UnsignedInt16,
-                _ => FixedCompare::UnsignedInt32,
-            };
-            wrap_fixed_op(
-                prepare_ord_op(predicate, &mut in_scratch.u32s, extract_u32, err)?,
-                wrap,
-            )
-        }
-        CompareOrder::SignedInt64 => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.i64s, extract_i64, err)?,
-            FixedCompare::SignedInt64,
-        ),
-        CompareOrder::UnsignedInt64 => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.u64s, extract_u64, err)?,
-            FixedCompare::UnsignedInt64,
-        ),
-        CompareOrder::Float => wrap_fixed_op(
-            prepare_fixed_op(
-                predicate,
-                &mut in_scratch.f32s,
-                extract_f32,
-                err,
-                f32::is_nan,
-                normalize_f32,
-                f32::total_cmp,
-            )?,
+        CompareOrder::Float => prepare_float_with_bloom(
+            predicate,
+            &mut in_scratch.f32s,
+            bloom,
+            extract_f32,
+            err,
+            f32::is_nan,
+            normalize_f32,
+            f32::total_cmp,
+            |v| hash_u32(v.to_bits()),
             FixedCompare::Float,
-        ),
-        CompareOrder::Double => wrap_fixed_op(
-            prepare_fixed_op(
-                predicate,
-                &mut in_scratch.f64s,
-                extract_f64,
-                err,
-                f64::is_nan,
-                normalize_f64,
-                f64::total_cmp,
-            )?,
+        )?,
+        CompareOrder::Double => prepare_float_with_bloom(
+            predicate,
+            &mut in_scratch.f64s,
+            bloom,
+            extract_f64,
+            err,
+            f64::is_nan,
+            normalize_f64,
+            f64::total_cmp,
+            |v| hash_u64(v.to_bits()),
             FixedCompare::Double,
-        ),
-        CompareOrder::Int96Nanos => wrap_fixed_op(
-            prepare_ord_op(predicate, &mut in_scratch.i64s, extract_int96_nanos, err)?,
-            FixedCompare::Int96Nanos,
-        ),
+        )?,
         CompareOrder::Float16 => wrap_fixed_op(
             prepare_fixed_op(
                 predicate,
@@ -1389,6 +1489,101 @@ fn prepare_value_kind<'a>(
             )?,
             FixedCompare::Decimal256,
         ),
+        CompareOrder::Boolean
+        | CompareOrder::SignedInt8
+        | CompareOrder::SignedInt16
+        | CompareOrder::SignedInt32
+        | CompareOrder::UnsignedInt8
+        | CompareOrder::UnsignedInt16
+        | CompareOrder::UnsignedInt32
+        | CompareOrder::SignedInt64
+        | CompareOrder::UnsignedInt64
+        | CompareOrder::Int96Nanos => {
+            unreachable!("integer/boolean orders are handled by prepare_value_kind")
+        }
+    })
+}
+
+/// Prepares a value predicate for `order` and `stored_form` into a [`PreparedKind`],
+/// populating `in_scratch` for `Predicate::In`.
+fn prepare_value_kind<'a>(
+    predicate: &Predicate<'a>,
+    order: CompareOrder,
+    stored_form: StoredForm,
+    in_scratch: &mut InScratch,
+) -> Result<PreparedKind<'a>, ReadError> {
+    in_scratch.bloom.clear();
+    let err = |v| type_mismatch(order, stored_form, v);
+    let bloom = &mut in_scratch.bloom;
+    Ok(match order {
+        CompareOrder::Boolean => prepare_boolean_kind(predicate, err)?,
+        CompareOrder::SignedInt8 | CompareOrder::SignedInt16 | CompareOrder::SignedInt32 => {
+            let wrap = match order {
+                CompareOrder::SignedInt8 => FixedCompare::SignedInt8,
+                CompareOrder::SignedInt16 => FixedCompare::SignedInt16,
+                _ => FixedCompare::SignedInt32,
+            };
+            prepare_ord_with_bloom(
+                predicate,
+                &mut in_scratch.i32s,
+                bloom,
+                extract_i32,
+                err,
+                |v| hash_u32(v.cast_unsigned()),
+                wrap,
+            )?
+        }
+        CompareOrder::UnsignedInt8 | CompareOrder::UnsignedInt16 | CompareOrder::UnsignedInt32 => {
+            let wrap = match order {
+                CompareOrder::UnsignedInt8 => FixedCompare::UnsignedInt8,
+                CompareOrder::UnsignedInt16 => FixedCompare::UnsignedInt16,
+                _ => FixedCompare::UnsignedInt32,
+            };
+            prepare_ord_with_bloom(
+                predicate,
+                &mut in_scratch.u32s,
+                bloom,
+                extract_u32,
+                err,
+                hash_u32,
+                wrap,
+            )?
+        }
+        CompareOrder::SignedInt64 => prepare_ord_with_bloom(
+            predicate,
+            &mut in_scratch.i64s,
+            bloom,
+            extract_i64,
+            err,
+            |v| hash_u64(v.cast_unsigned()),
+            FixedCompare::SignedInt64,
+        )?,
+        CompareOrder::UnsignedInt64 => prepare_ord_with_bloom(
+            predicate,
+            &mut in_scratch.u64s,
+            bloom,
+            extract_u64,
+            err,
+            hash_u64,
+            FixedCompare::UnsignedInt64,
+        )?,
+        CompareOrder::Int96Nanos => prepare_ord_with_bloom(
+            predicate,
+            &mut in_scratch.i64s,
+            bloom,
+            extract_int96_nanos,
+            err,
+            |v| hash_u64(v.cast_unsigned()),
+            FixedCompare::Int96Nanos,
+        )?,
+        CompareOrder::Float
+        | CompareOrder::Double
+        | CompareOrder::Float16
+        | CompareOrder::Bytes
+        | CompareOrder::Decimal128
+        | CompareOrder::Decimal256 => {
+            prepare_non_int_kind(predicate, order, stored_form, in_scratch)?
+        }
     })
 }
 
@@ -1562,6 +1757,56 @@ fn eval_f64_scalar(
     )
 }
 
+#[inline(never)]
+fn eval_f32_kind(
+    values: &[u8],
+    count: u32,
+    op: CompareOp<f32>,
+    in_scratch: &InScratch,
+    out_words: &mut [u64],
+) -> u32 {
+    eval_float_simd::<4, _>(
+        values,
+        count,
+        op,
+        &in_scratch.f32s,
+        &in_scratch.bloom,
+        out_words,
+        simd_eval::eval_f32_blocks,
+        eval_f32_scalar,
+        f32::from_le_bytes,
+        f32::is_nan,
+        normalize_f32,
+        f32::total_cmp,
+        |v| hash_u32(v.to_bits()),
+    )
+}
+
+#[inline(never)]
+fn eval_f64_kind(
+    values: &[u8],
+    count: u32,
+    op: CompareOp<f64>,
+    in_scratch: &InScratch,
+    out_words: &mut [u64],
+) -> u32 {
+    eval_float_simd::<8, _>(
+        values,
+        count,
+        op,
+        &in_scratch.f64s,
+        &in_scratch.bloom,
+        out_words,
+        simd_eval::eval_f64_blocks,
+        eval_f64_scalar,
+        f64::from_le_bytes,
+        f64::is_nan,
+        normalize_f64,
+        f64::total_cmp,
+        |v| hash_u64(v.to_bits()),
+    )
+}
+
 /// Evaluates any fixed-width numeric / decimal / `INT96` [`FixedCompare`] over `count`
 /// decoded values in `values`, packing LSB-first match bits into `out_words`.
 fn eval_fixed_kind_to_words(
@@ -1571,10 +1816,7 @@ fn eval_fixed_kind_to_words(
     in_scratch: &InScratch,
     out_words: &mut [u64],
 ) -> u32 {
-    use simd_eval::{
-        eval_f32_blocks, eval_f64_blocks, eval_i32_blocks, eval_i64_blocks, eval_u32_blocks,
-        eval_u64_blocks,
-    };
+    use simd_eval::{eval_i32_blocks, eval_i64_blocks, eval_u32_blocks, eval_u64_blocks};
     let s = in_scratch;
     let w = out_words;
     match fixed {
@@ -1610,55 +1852,47 @@ fn eval_fixed_kind_to_words(
             count,
             op,
             &s.i32s,
+            &s.bloom,
             w,
             eval_i32_blocks,
             i32::from_le_bytes,
+            |v| hash_u32(v.cast_unsigned()),
         ),
         FixedCompare::UnsignedInt32(op) => eval_ord_simd::<4, _>(
             values,
             count,
             op,
             &s.u32s,
+            &s.bloom,
             w,
             eval_u32_blocks,
             u32::from_le_bytes,
+            hash_u32,
         ),
         FixedCompare::SignedInt64(op) | FixedCompare::Int96Nanos(op) => eval_ord_simd::<8, _>(
             values,
             count,
             op,
             &s.i64s,
+            &s.bloom,
             w,
             eval_i64_blocks,
             i64::from_le_bytes,
+            |v| hash_u64(v.cast_unsigned()),
         ),
         FixedCompare::UnsignedInt64(op) => eval_ord_simd::<8, _>(
             values,
             count,
             op,
             &s.u64s,
+            &s.bloom,
             w,
             eval_u64_blocks,
             u64::from_le_bytes,
+            hash_u64,
         ),
-        FixedCompare::Float(op) => eval_with_simd_fallback::<4, _>(
-            values,
-            count,
-            op,
-            &s.f32s,
-            w,
-            eval_f32_blocks,
-            |v, n, out| eval_f32_scalar(v, n, op, &s.f32s, out),
-        ),
-        FixedCompare::Double(op) => eval_with_simd_fallback::<8, _>(
-            values,
-            count,
-            op,
-            &s.f64s,
-            w,
-            eval_f64_blocks,
-            |v, n, out| eval_f64_scalar(v, n, op, &s.f64s, out),
-        ),
+        FixedCompare::Float(op) => eval_f32_kind(values, count, op, s, w),
+        FixedCompare::Double(op) => eval_f64_kind(values, count, op, s, w),
         FixedCompare::Float16(op) => eval_f16_scalar(values, count, op, &s.f16s, w),
         FixedCompare::Decimal128(op) => {
             eval_ord_chunks::<16, _>(values, count, op, &s.i128s, i128::from_le_bytes, w)
@@ -1691,16 +1925,212 @@ fn eval_f16_scalar(
     )
 }
 
+/// Evaluates `CompareOp::In` with `in_values.len() > IN_BINARY_SEARCH_THRESHOLD` using a
+/// SIMD `[min, max]` pre-filter over 64-element blocks, followed by the L1-resident blocked
+/// bloom filter and exact `binary_search` verification.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic large-In kernel combining SIMD range pre-filter, bloom filter, and exact binary search"
+)]
+fn eval_in_large_simd<const N: usize, T: Copy + PartialOrd>(
+    values: &[u8],
+    count: u32,
+    in_values: &[T],
+    bloom: &InBloomFilter,
+    out_words: &mut [u64],
+    #[cfg_attr(not(target_endian = "little"), expect(unused_variables))] simd_eval_fn: fn(
+        &[u8],
+        usize,
+        CompareOp<T>,
+        &[T],
+        &mut [u64],
+    )
+        -> u32,
+    decode: impl Fn([u8; N]) -> T,
+    is_nan: impl Fn(T) -> bool,
+    normalize: impl Fn(T) -> T,
+    cmp: impl Fn(&T, &T) -> Ordering,
+    to_hash: impl Fn(T) -> u64,
+) -> u32 {
+    debug_assert!(in_values.len() > IN_BINARY_SEARCH_THRESHOLD);
+    let min = in_values[0];
+    let max = in_values[in_values.len() - 1];
+    let (chunks, _) = values.as_chunks::<N>();
+    debug_assert!(chunks.len() >= count as usize);
+    let chunks = &chunks[..count as usize];
+    let (blocks, tail) = chunks.as_chunks::<64>();
+    let full_words = blocks.len();
+    let use_bloom = bloom.active;
+    let mut matched = 0_u32;
+
+    #[cfg(target_endian = "little")]
+    if full_words > 0 {
+        let in_range = simd_eval_fn(
+            values,
+            full_words,
+            CompareOp::Between {
+                low: min,
+                high: max,
+            },
+            &[],
+            out_words,
+        );
+        if in_range > 0 {
+            for (word_out, block) in out_words[..full_words].iter_mut().zip(blocks) {
+                let range_mask = *word_out;
+                if range_mask == 0 {
+                    continue;
+                }
+                let mut word = 0_u64;
+                if range_mask == u64::MAX {
+                    for (bit, &raw) in block.iter().enumerate() {
+                        let nv = normalize(decode(raw));
+                        if (!use_bloom || bloom.might_contain(to_hash(nv)))
+                            && in_values.binary_search_by(|x| cmp(x, &nv)).is_ok()
+                        {
+                            word |= 1_u64 << bit;
+                        }
+                    }
+                } else {
+                    let mut rem = range_mask;
+                    // Bounded: every pass clears one set bit of `rem`.
+                    while rem != 0 {
+                        let bit = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let nv = normalize(decode(block[bit]));
+                        if (!use_bloom || bloom.might_contain(to_hash(nv)))
+                            && in_values.binary_search_by(|x| cmp(x, &nv)).is_ok()
+                        {
+                            word |= 1_u64 << bit;
+                        }
+                    }
+                }
+                *word_out = word;
+                matched += word.count_ones();
+            }
+        }
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    for (word_out, block) in out_words[..full_words].iter_mut().zip(blocks) {
+        let mut word = 0_u64;
+        for (bit, &raw) in block.iter().enumerate() {
+            let v = decode(raw);
+            if !is_nan(v) {
+                let nv = normalize(v);
+                if cmp(&nv, &min) != Ordering::Less
+                    && cmp(&nv, &max) != Ordering::Greater
+                    && (!use_bloom || bloom.might_contain(to_hash(nv)))
+                    && in_values.binary_search_by(|x| cmp(x, &nv)).is_ok()
+                {
+                    word |= 1_u64 << bit;
+                }
+            }
+        }
+        *word_out = word;
+        matched += word.count_ones();
+    }
+
+    if !tail.is_empty() {
+        let mut word = 0_u64;
+        for (bit, &raw) in tail.iter().enumerate() {
+            let v = decode(raw);
+            if !is_nan(v) {
+                let nv = normalize(v);
+                if cmp(&nv, &min) != Ordering::Less
+                    && cmp(&nv, &max) != Ordering::Greater
+                    && (!use_bloom || bloom.might_contain(to_hash(nv)))
+                    && in_values.binary_search_by(|x| cmp(x, &nv)).is_ok()
+                {
+                    word |= 1_u64 << bit;
+                }
+            }
+        }
+        out_words[full_words] = word;
+        matched += word.count_ones();
+    }
+
+    matched
+}
+
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dispatch helper forwarding SIMD/scalar/order/hash callbacks for floating-point types"
+)]
+fn eval_float_simd<const W: usize, T: Copy + PartialOrd>(
+    values: &[u8],
+    count: u32,
+    op: CompareOp<T>,
+    in_values: &[T],
+    bloom: &InBloomFilter,
+    out_words: &mut [u64],
+    simd_eval_fn: fn(&[u8], usize, CompareOp<T>, &[T], &mut [u64]) -> u32,
+    scalar_eval_fn: fn(&[u8], u32, CompareOp<T>, &[T], &mut [u64]) -> u32,
+    decode: impl Fn([u8; W]) -> T,
+    is_nan: impl Fn(T) -> bool,
+    normalize: impl Fn(T) -> T,
+    cmp: impl Fn(&T, &T) -> Ordering,
+    to_hash: impl Fn(T) -> u64,
+) -> u32 {
+    if matches!(op, CompareOp::In) && in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
+        return eval_in_large_simd::<W, _>(
+            values,
+            count,
+            in_values,
+            bloom,
+            out_words,
+            simd_eval_fn,
+            decode,
+            is_nan,
+            normalize,
+            cmp,
+            to_hash,
+        );
+    }
+    eval_with_simd_fallback::<W, _>(
+        values,
+        count,
+        op,
+        in_values,
+        out_words,
+        simd_eval_fn,
+        |v, n, out| scalar_eval_fn(v, n, op, in_values, out),
+    )
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dispatch helper forwarding SIMD/scalar/hash callbacks for Ord fixed-width types"
+)]
 fn eval_ord_simd<const W: usize, T: Copy + Ord>(
     values: &[u8],
     count: u32,
     op: CompareOp<T>,
     in_values: &[T],
+    bloom: &InBloomFilter,
     out_words: &mut [u64],
     simd_eval_fn: fn(&[u8], usize, CompareOp<T>, &[T], &mut [u64]) -> u32,
     decode: impl Fn([u8; W]) -> T,
+    to_hash: impl Fn(T) -> u64,
 ) -> u32 {
+    if matches!(op, CompareOp::In) && in_values.len() > IN_BINARY_SEARCH_THRESHOLD {
+        return eval_in_large_simd::<W, _>(
+            values,
+            count,
+            in_values,
+            bloom,
+            out_words,
+            simd_eval_fn,
+            decode,
+            never_nan,
+            identity,
+            Ord::cmp,
+            to_hash,
+        );
+    }
     eval_with_simd_fallback::<W, _>(
         values,
         count,
@@ -2082,6 +2512,281 @@ mod tests {
                 assert_eq!(simd_n, scalar_n, "f64 count={count} op={op:?}");
                 assert_eq!(simd_words, scalar_words, "f64 count={count} op={op:?}");
             }
+        }
+    }
+
+    fn test_bit_at(mask: &[u8], i: usize) -> bool {
+        (mask[i >> 3] >> (i & 7)) & 1 != 0
+    }
+
+    #[test]
+    fn large_in_i32_and_u32_match_reference() {
+        for set_len in [9_i32, 100, 1_000, 1_600] {
+            let mut lits: Vec<Value<'_>> =
+                (0..set_len).map(|i| Value::Int32(i * 19 - 500)).collect();
+            lits.extend([
+                Value::Int32(i32::MIN),
+                Value::Int32(i32::MAX),
+                Value::Int32(-500),
+                Value::Int32(0),
+            ]);
+            let mut scratch = InScratch::default();
+            let pred = PreparedPredicate::new(
+                &Predicate::In(&lits),
+                CompareOrder::SignedInt32,
+                StoredForm::Fixed(WIDTH_FOUR),
+                false,
+                &mut scratch,
+            )
+            .unwrap();
+            let expected_set: std::collections::HashSet<i32> = lits
+                .iter()
+                .map(|v| match *v {
+                    Value::Int32(n) => n,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let mut rows = vec![
+                i32::MIN,
+                i32::MIN + 1,
+                -501,
+                -500,
+                -1,
+                0,
+                1,
+                i32::MAX - 1,
+                i32::MAX,
+            ];
+            rows.extend((0_i32..64).map(|i| 1_000_000 + i));
+            for i in 0_i32..256 {
+                rows.push(i * 19 - 500);
+                rows.push(i * 19 - 499);
+            }
+            rows.extend((0_i32..131).map(|i| i - 600));
+            let raw: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut mask = vec![0_u8; rows.len().div_ceil(64) * 8];
+            pred.eval_staged_block(
+                &raw,
+                &[],
+                u32::try_from(rows.len()).unwrap(),
+                StoredForm::Fixed(WIDTH_FOUR),
+                &scratch,
+                &mut mask,
+            );
+            for (i, &val) in rows.iter().enumerate() {
+                assert_eq!(
+                    test_bit_at(&mask, i),
+                    expected_set.contains(&val),
+                    "i32 set_len={set_len} row={i} val={val}"
+                );
+            }
+        }
+
+        let mut u32_lits: Vec<Value<'_>> = (0..100_u32)
+            .map(|i| Value::Int32((i * 1_009).cast_signed()))
+            .collect();
+        u32_lits.extend([Value::Int32(u32::MAX.cast_signed()), Value::Int32(0)]);
+        let mut scratch = InScratch::default();
+        let pred = PreparedPredicate::new(
+            &Predicate::In(&u32_lits),
+            CompareOrder::UnsignedInt32,
+            StoredForm::Fixed(WIDTH_FOUR),
+            false,
+            &mut scratch,
+        )
+        .unwrap();
+        let expected_set: std::collections::HashSet<u32> = u32_lits
+            .iter()
+            .map(|v| match *v {
+                Value::Int32(n) => n.cast_unsigned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        let mut rows: Vec<u32> = (0..200_u32).map(|i| i * 504).collect();
+        rows.extend([0, 1, u32::MAX - 1, u32::MAX, 1_009, 1_010]);
+        let raw: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut mask = vec![0_u8; rows.len().div_ceil(64) * 8];
+        pred.eval_staged_block(
+            &raw,
+            &[],
+            u32::try_from(rows.len()).unwrap(),
+            StoredForm::Fixed(WIDTH_FOUR),
+            &scratch,
+            &mut mask,
+        );
+        for (i, &val) in rows.iter().enumerate() {
+            assert_eq!(
+                test_bit_at(&mask, i),
+                expected_set.contains(&val),
+                "u32 row={i}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_in_i64_and_u64_match_reference() {
+        for set_len in [9_i64, 100, 1_000] {
+            let mut lits: Vec<Value<'_>> = (0..set_len)
+                .map(|i| Value::Int64(i * 9_731 - 10_000))
+                .collect();
+            lits.extend([
+                Value::Int64(i64::MIN),
+                Value::Int64(i64::MAX),
+                Value::Int64(-10_000),
+            ]);
+            let mut scratch = InScratch::default();
+            let pred = PreparedPredicate::new(
+                &Predicate::In(&lits),
+                CompareOrder::SignedInt64,
+                StoredForm::Fixed(WIDTH_EIGHT),
+                false,
+                &mut scratch,
+            )
+            .unwrap();
+            let expected_set: std::collections::HashSet<i64> = lits
+                .iter()
+                .map(|v| match *v {
+                    Value::Int64(n) => n,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let mut rows = vec![
+                i64::MIN,
+                i64::MIN + 1,
+                -10_001,
+                -10_000,
+                0,
+                i64::MAX - 1,
+                i64::MAX,
+            ];
+            for i in 0_i64..200 {
+                rows.push(i * 9_731 - 10_000);
+                rows.push(i * 9_731 - 9_999);
+            }
+            let raw: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut mask = vec![0_u8; rows.len().div_ceil(64) * 8];
+            pred.eval_staged_block(
+                &raw,
+                &[],
+                u32::try_from(rows.len()).unwrap(),
+                StoredForm::Fixed(WIDTH_EIGHT),
+                &scratch,
+                &mut mask,
+            );
+            for (i, &val) in rows.iter().enumerate() {
+                assert_eq!(
+                    test_bit_at(&mask, i),
+                    expected_set.contains(&val),
+                    "i64 set_len={set_len} row={i} val={val}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_in_f32_handles_signed_zero_and_nan() {
+        let mut f32_lits: Vec<Value<'_>> = (0..100_u16)
+            .map(|i| Value::Float(f32::from(i) * 0.5 - 25.0))
+            .collect();
+        f32_lits.extend([
+            Value::Float(-0.0),
+            Value::Float(f32::NAN),
+            Value::Float(f32::NEG_INFINITY),
+            Value::Float(f32::INFINITY),
+        ]);
+        let mut scratch = InScratch::default();
+        let pred = PreparedPredicate::new(
+            &Predicate::In(&f32_lits),
+            CompareOrder::Float,
+            StoredForm::Fixed(WIDTH_FOUR),
+            false,
+            &mut scratch,
+        )
+        .unwrap();
+        let mut rows = vec![
+            f32::NAN,
+            f32::from_bits(0x7FC0_0001),
+            -0.0_f32,
+            0.0_f32,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -100.0,
+            100.0,
+        ];
+        rows.extend((0..200_u16).map(|i| f32::from(i) * 0.25 - 30.0));
+        let raw: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut mask = vec![0_u8; rows.len().div_ceil(64) * 8];
+        pred.eval_staged_block(
+            &raw,
+            &[],
+            u32::try_from(rows.len()).unwrap(),
+            StoredForm::Fixed(WIDTH_FOUR),
+            &scratch,
+            &mut mask,
+        );
+        for (i, &val) in rows.iter().enumerate() {
+            let want = !val.is_nan()
+                && f32_lits.iter().any(|v| match *v {
+                    Value::Float(lit) => {
+                        !lit.is_nan()
+                            && normalize_f32(val).to_bits() == normalize_f32(lit).to_bits()
+                    }
+                    _ => false,
+                });
+            assert_eq!(test_bit_at(&mask, i), want, "f32 row={i} val={val}");
+        }
+    }
+
+    #[test]
+    fn large_in_f64_handles_signed_zero_and_nan() {
+        let mut f64_lits: Vec<Value<'_>> = (0..100_u16)
+            .map(|i| Value::Double(f64::from(i) * 0.5 - 25.0))
+            .collect();
+        f64_lits.extend([
+            Value::Double(-0.0),
+            Value::Double(f64::NAN),
+            Value::Double(f64::NEG_INFINITY),
+            Value::Double(f64::INFINITY),
+        ]);
+        let mut scratch = InScratch::default();
+        let pred = PreparedPredicate::new(
+            &Predicate::In(&f64_lits),
+            CompareOrder::Double,
+            StoredForm::Fixed(WIDTH_EIGHT),
+            false,
+            &mut scratch,
+        )
+        .unwrap();
+        let mut rows = vec![
+            f64::NAN,
+            -0.0_f64,
+            0.0_f64,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            -100.0,
+            100.0,
+        ];
+        rows.extend((0..200_u16).map(|i| f64::from(i) * 0.25 - 30.0));
+        let raw: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut mask = vec![0_u8; rows.len().div_ceil(64) * 8];
+        pred.eval_staged_block(
+            &raw,
+            &[],
+            u32::try_from(rows.len()).unwrap(),
+            StoredForm::Fixed(WIDTH_EIGHT),
+            &scratch,
+            &mut mask,
+        );
+        for (i, &val) in rows.iter().enumerate() {
+            let want = !val.is_nan()
+                && f64_lits.iter().any(|v| match *v {
+                    Value::Double(lit) => {
+                        !lit.is_nan()
+                            && normalize_f64(val).to_bits() == normalize_f64(lit).to_bits()
+                    }
+                    _ => false,
+                });
+            assert_eq!(test_bit_at(&mask, i), want, "f64 row={i} val={val}");
         }
     }
 }

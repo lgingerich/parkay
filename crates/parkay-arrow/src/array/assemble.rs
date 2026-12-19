@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, NullArray, OffsetSizeTrait, make_array};
-use arrow_buffer::{ArrowNativeType, Buffer, NullBuffer, ScalarBuffer};
+use arrow_buffer::{ArrowNativeType, Buffer, MutableBuffer, NullBuffer, ScalarBuffer};
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::{DataType, FieldRef, IntervalUnit, UnionMode};
 
@@ -328,20 +328,38 @@ impl AssemblyState {
         let effective_nulls = nulls.as_ref().or(enclosing_nulls);
         let size_usize = usize::try_from(size).unwrap_or(0);
         let mut needs_padding = false;
-        for i in 0..parent_slots {
-            let len_i = (offs_scalar[i + 1] - offs_scalar[i]).as_usize();
-            let is_valid = effective_nulls.is_none_or(|n| n.is_valid(i));
-            if is_valid || size_usize == 0 {
-                if len_i != size_usize {
-                    return Err(ArrowError::InvalidFixedSizeListLength {
-                        field: field.name().clone(),
-                        row: i,
-                        found: len_i,
-                        expected: size_usize,
-                    });
+        if let Some(null_buf) = effective_nulls.filter(|n| n.null_count() > 0) {
+            for i in 0..parent_slots {
+                let len_i = (offs_scalar[i + 1] - offs_scalar[i]).as_usize();
+                if null_buf.is_valid(i) || size_usize == 0 {
+                    if len_i != size_usize {
+                        return Err(ArrowError::InvalidFixedSizeListLength {
+                            field: field.name().clone(),
+                            row: i,
+                            found: len_i,
+                            expected: size_usize,
+                        });
+                    }
+                } else if len_i != size_usize {
+                    needs_padding = true;
                 }
-            } else if len_i != size_usize {
-                needs_padding = true;
+            }
+        } else {
+            let all_match = offs_scalar[..=parent_slots]
+                .windows(2)
+                .fold(true, |acc, w| acc & (w[1].wrapping_sub(w[0]) == size));
+            if !all_match
+                && let Some((row, w)) = offs_scalar[..=parent_slots]
+                    .windows(2)
+                    .enumerate()
+                    .find(|(_, w)| (w[1] - w[0]).as_usize() != size_usize)
+            {
+                return Err(ArrowError::InvalidFixedSizeListLength {
+                    field: field.name().clone(),
+                    row,
+                    found: (w[1] - w[0]).as_usize(),
+                    expected: size_usize,
+                });
             }
         }
 
@@ -781,11 +799,8 @@ fn offsets_to_view_buffers<O: OffsetSizeTrait>(
     slot_count: usize,
 ) -> (ScalarBuffer<O>, ScalarBuffer<O>) {
     let full = ScalarBuffer::<O>::new(buffer.clone(), 0, slot_count + 1);
-    let mut sizes_vec = Vec::with_capacity(slot_count);
-    for i in 0..slot_count {
-        sizes_vec.push(full[i + 1] - full[i]);
-    }
+    let sizes_buf = MutableBuffer::from_iter((0..slot_count).map(|i| full[i + 1] - full[i]));
     let offsets = full.slice(0, slot_count);
-    let sizes = ScalarBuffer::<O>::from(sizes_vec);
+    let sizes = ScalarBuffer::<O>::new(Buffer::from(sizes_buf), 0, slot_count);
     (offsets, sizes)
 }

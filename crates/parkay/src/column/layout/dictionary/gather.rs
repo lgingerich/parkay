@@ -195,11 +195,43 @@ impl<const W: usize> DenseEmit for Codes<W> {
                 }
                 Ok(true)
             }
+            (2 | 4, 8) => {
+                if !bounded {
+                    validate_packed_u8(packed, dict_len)?;
+                }
+                widen_packed_u8::<W>(packed, dst);
+                Ok(true)
+            }
+            (2 | 4, 1..=7 | 9..=15) => {
+                unpack_codes_le::<W>(packed, dst, bit_width);
+                if !bounded {
+                    if W == 2 {
+                        validate_packed_u16(dst, dict_len)?;
+                    } else {
+                        validate_packed_u32_le(dst, dict_len)?;
+                    }
+                }
+                Ok(true)
+            }
             (2, 16) => {
                 if !bounded {
                     validate_packed_u16(packed, dict_len)?;
                 }
                 dst.copy_from_slice(packed);
+                Ok(true)
+            }
+            (4, 16) => {
+                if !bounded {
+                    validate_packed_u16(packed, dict_len)?;
+                }
+                let (src_pairs, src_rem) = packed.as_chunks::<2>();
+                let (dst_quads, dst_rem) = dst.as_chunks_mut::<4>();
+                assert_eq!(src_rem.len(), 0);
+                assert_eq!(dst_rem.len(), 0);
+                assert_eq!(src_pairs.len(), dst_quads.len());
+                for (&pair, out) in src_pairs.iter().zip(dst_quads.iter_mut()) {
+                    *out = [pair[0], pair[1], 0, 0];
+                }
                 Ok(true)
             }
             (4, 32) => {
@@ -537,7 +569,76 @@ pub(super) fn spread_gather_fixed_width(
 fn code_bytes<const W: usize>(index: u32) -> [u8; W] {
     const { assert!(W <= 4) };
     let bytes = index.to_le_bytes();
-    std::array::from_fn(|lane| bytes[lane])
+    let mut out = [0_u8; W];
+    out.copy_from_slice(&bytes[..W]);
+    out
+}
+
+/// Widens byte-packed `u8` codes directly into `OUT_W`-byte little-endian codes in `dst`.
+fn widen_packed_u8<const OUT_W: usize>(packed: &[u8], dst: &mut [u8]) {
+    let (dst_lanes, rem) = dst.as_chunks_mut::<OUT_W>();
+    assert_eq!(rem.len(), 0);
+    assert_eq!(packed.len(), dst_lanes.len());
+    for (&byte, out) in packed.iter().zip(dst_lanes.iter_mut()) {
+        *out = code_bytes::<OUT_W>(u32::from(byte));
+    }
+}
+
+/// Unpacks 8-value bit-packed groups of `BW` bits (`1..=7` or `9..=15`) directly into
+/// `OUT_W`-byte little-endian codes in `dst`, bypassing `[u32; 512]` staging.
+fn unpack_codes_bw<const BW: usize, const OUT_W: usize>(src: &[u8], dst: &mut [u8]) {
+    const { assert!(BW >= 1 && BW <= 15 && BW != 8) };
+    const { assert!(OUT_W <= 4) };
+    let (src_chunks, src_rem) = src.as_chunks::<BW>();
+    let (dst_lanes, dst_rem) = dst.as_chunks_mut::<OUT_W>();
+    let (dst_groups, group_rem) = dst_lanes.as_chunks_mut::<8>();
+    assert_eq!(src_rem.len(), 0);
+    assert_eq!(dst_rem.len(), 0);
+    assert_eq!(group_rem.len(), 0);
+    assert_eq!(src_chunks.len(), dst_groups.len());
+    if BW <= 7 {
+        let mask = (1_u64 << BW) - 1;
+        for (in_group, out_group) in src_chunks.iter().zip(dst_groups.iter_mut()) {
+            let mut bytes = [0_u8; 8];
+            bytes[..BW].copy_from_slice(in_group);
+            let word = u64::from_le_bytes(bytes);
+            for (i, slot) in out_group.iter_mut().enumerate() {
+                *slot = code_bytes::<OUT_W>(((word >> (i * BW)) & mask) as u32);
+            }
+        }
+    } else {
+        let mask = (1_u128 << BW) - 1;
+        for (in_group, out_group) in src_chunks.iter().zip(dst_groups.iter_mut()) {
+            let mut bytes = [0_u8; 16];
+            bytes[..BW].copy_from_slice(in_group);
+            let word = u128::from_le_bytes(bytes);
+            for (i, slot) in out_group.iter_mut().enumerate() {
+                *slot = code_bytes::<OUT_W>(((word >> (i * BW)) & mask) as u32);
+            }
+        }
+    }
+}
+
+/// Dispatches non-byte-aligned packed bit widths (`1..=7` and `9..=15`) directly into
+/// `OUT_W`-byte little-endian codes in `dst`.
+fn unpack_codes_le<const OUT_W: usize>(src: &[u8], dst: &mut [u8], bit_width: u8) {
+    match bit_width {
+        1 => unpack_codes_bw::<1, OUT_W>(src, dst),
+        2 => unpack_codes_bw::<2, OUT_W>(src, dst),
+        3 => unpack_codes_bw::<3, OUT_W>(src, dst),
+        4 => unpack_codes_bw::<4, OUT_W>(src, dst),
+        5 => unpack_codes_bw::<5, OUT_W>(src, dst),
+        6 => unpack_codes_bw::<6, OUT_W>(src, dst),
+        7 => unpack_codes_bw::<7, OUT_W>(src, dst),
+        9 => unpack_codes_bw::<9, OUT_W>(src, dst),
+        10 => unpack_codes_bw::<10, OUT_W>(src, dst),
+        11 => unpack_codes_bw::<11, OUT_W>(src, dst),
+        12 => unpack_codes_bw::<12, OUT_W>(src, dst),
+        13 => unpack_codes_bw::<13, OUT_W>(src, dst),
+        14 => unpack_codes_bw::<14, OUT_W>(src, dst),
+        15 => unpack_codes_bw::<15, OUT_W>(src, dst),
+        other => panic!("unexpected bit_width {other} for unpack_codes_le"),
+    }
 }
 
 /// Writes validated `indices` (`< 256^W`) as `W`-byte little-endian unsigned codes into
@@ -784,14 +885,14 @@ pub(super) fn gather_byte_arrays_short_slots(
     }
 }
 
-/// Resolves a single 16-byte view template, patching `buf_idx_bytes` into bytes `8..12`
-/// when the entry is out-of-line (`len > 12`).
+/// Resolves a single 16-byte view template, patching `buf_idx` into bytes `8..12`
+/// branchlessly when the entry is out-of-line (`len > 12`).
 #[inline]
-fn materialize_view(mut view: [u8; 16], buf_idx_bytes: [u8; 4]) -> [u8; 16] {
+fn materialize_view(mut view: [u8; 16], buf_idx: u32) -> [u8; 16] {
     let len = u32::from_le_bytes([view[0], view[1], view[2], view[3]]);
-    if len > 12 {
-        view[8..12].copy_from_slice(&buf_idx_bytes);
-    }
+    let cur = u32::from_le_bytes([view[8], view[9], view[10], view[11]]);
+    let word2 = if len > 12 { buf_idx } else { cur };
+    view[8..12].copy_from_slice(&word2.to_le_bytes());
     view
 }
 
@@ -812,18 +913,32 @@ pub(super) fn gather_byte_views(
     assert!(view_templates.len().is_power_of_two());
     assert_eq!(dst_views.len(), indices.len() * 16);
     let mask = view_templates.len() - 1;
-    let buf_idx_bytes = buf_idx.to_le_bytes();
     let (dst_slots, _) = dst_views.as_chunks_mut::<16>();
     let (idx_chunks, idx_tail) = indices.as_chunks::<8>();
     let (dst_chunks, dst_tail) = dst_slots.as_chunks_mut::<8>();
 
+    // Templates are pre-packed with `buf_idx == 0` (which also covers inline-only
+    // dictionaries, where callers pass `buf_idx == 0`), so copy 16-byte views directly
+    // with no per-row length check or patching.
+    if buf_idx == 0 {
+        for (idxs, out) in idx_chunks.iter().zip(dst_chunks.iter_mut()) {
+            for (&idx, dst_slot) in idxs.iter().zip(out.iter_mut()) {
+                *dst_slot = view_templates[(idx as usize) & mask];
+            }
+        }
+        for (&idx, out) in idx_tail.iter().zip(dst_tail.iter_mut()) {
+            *out = view_templates[(idx as usize) & mask];
+        }
+        return;
+    }
+
     for (idxs, out) in idx_chunks.iter().zip(dst_chunks.iter_mut()) {
-        *out = std::array::from_fn(|lane| {
-            materialize_view(view_templates[(idxs[lane] as usize) & mask], buf_idx_bytes)
-        });
+        for (&idx, dst_slot) in idxs.iter().zip(out.iter_mut()) {
+            *dst_slot = materialize_view(view_templates[(idx as usize) & mask], buf_idx);
+        }
     }
     for (&idx, out) in idx_tail.iter().zip(dst_tail.iter_mut()) {
-        *out = materialize_view(view_templates[(idx as usize) & mask], buf_idx_bytes);
+        *out = materialize_view(view_templates[(idx as usize) & mask], buf_idx);
     }
 }
 
@@ -843,9 +958,122 @@ pub(super) fn fill_repeated_byte_view(
     assert!(view_templates.len().is_power_of_two());
     let (dst_slots, rem) = dst_views.as_chunks_mut::<16>();
     assert_eq!(rem.len(), 0);
-    let view = materialize_view(
-        view_templates[(index as usize) & (view_templates.len() - 1)],
-        buf_idx.to_le_bytes(),
-    );
+    let template = view_templates[(index as usize) & (view_templates.len() - 1)];
+    let view = if buf_idx == 0 {
+        template
+    } else {
+        materialize_view(template, buf_idx)
+    };
     dst_slots.fill(view);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::{pack_lsb_u32, unpack_groups_u32};
+
+    #[test]
+    fn codes_try_emit_packed_covers_bw_1_to_16_for_u16_and_u32() {
+        for bit_width in 1_u8..=16 {
+            let max_code = (1_u32 << bit_width) - 1;
+            let dict_len = if bit_width == 1 { 2 } else { max_code };
+            let values: Vec<u32> = (0..24)
+                .map(|i| ((i * 37 + 11) % dict_len) & max_code)
+                .collect();
+            let packed = pack_lsb_u32(&values, bit_width);
+            let mut expected_u32 = vec![0_u32; values.len()];
+            unpack_groups_u32(&packed, &mut expected_u32, bit_width);
+
+            let mut expected_2 = vec![0_u8; values.len() * 2];
+            write_codes::<2>(&expected_u32, &mut expected_2);
+            let mut expected_4 = vec![0_u8; values.len() * 4];
+            write_codes::<4>(&expected_u32, &mut expected_4);
+
+            for bounded in [true, false] {
+                let mut dst_2 = vec![0xA5_u8; values.len() * 2];
+                assert!(
+                    Codes::<2>
+                        .try_emit_packed(&packed, bit_width, bounded, dict_len, &mut dst_2)
+                        .unwrap()
+                );
+                assert_eq!(
+                    dst_2, expected_2,
+                    "Codes<2> bw={bit_width} bounded={bounded}"
+                );
+
+                let mut dst_4 = vec![0xA5_u8; values.len() * 4];
+                assert!(
+                    Codes::<4>
+                        .try_emit_packed(&packed, bit_width, bounded, dict_len, &mut dst_4)
+                        .unwrap()
+                );
+                assert_eq!(
+                    dst_4, expected_4,
+                    "Codes<4> bw={bit_width} bounded={bounded}"
+                );
+            }
+
+            if dict_len <= max_code {
+                let bad_group = [0, 1, 2, dict_len, 0, 1, 2, 3];
+                let bad_packed = pack_lsb_u32(&bad_group, bit_width);
+                let mut dst_2 = vec![0_u8; 8 * 2];
+                assert!(matches!(
+                    Codes::<2>.try_emit_packed(&bad_packed, bit_width, false, dict_len, &mut dst_2),
+                    Err(RleError::ValueOutOfRange { value, .. }) if value == dict_len
+                ));
+                let mut dst_4 = vec![0_u8; 8 * 4];
+                assert!(matches!(
+                    Codes::<4>.try_emit_packed(&bad_packed, bit_width, false, dict_len, &mut dst_4),
+                    Err(RleError::ValueOutOfRange { value, .. }) if value == dict_len
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn gather_byte_views_fast_and_patched_paths() {
+        let mut inline_view = [0_u8; 16];
+        inline_view[0..4].copy_from_slice(&5_u32.to_le_bytes());
+        inline_view[4..9].copy_from_slice(b"hello");
+        inline_view[8..12].copy_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
+
+        let mut outline_view = [0_u8; 16];
+        outline_view[0..4].copy_from_slice(&20_u32.to_le_bytes());
+        outline_view[4..8].copy_from_slice(b"long");
+        outline_view[8..12].copy_from_slice(&0_u32.to_le_bytes());
+        outline_view[12..16].copy_from_slice(&128_u32.to_le_bytes());
+
+        let templates = [inline_view, outline_view, inline_view, outline_view];
+        let indices: Vec<u32> = (0..19).map(|i| i % 4).collect();
+
+        let mut dst_zero = vec![0xAA_u8; indices.len() * 16];
+        gather_byte_views(&templates, &indices, 0, &mut dst_zero);
+        for (i, &idx) in indices.iter().enumerate() {
+            assert_eq!(&dst_zero[i * 16..(i + 1) * 16], &templates[idx as usize]);
+        }
+
+        let mut dst_patched = vec![0xAA_u8; indices.len() * 16];
+        gather_byte_views(&templates, &indices, 7, &mut dst_patched);
+        for (i, &idx) in indices.iter().enumerate() {
+            let mut expected = templates[idx as usize];
+            if idx % 2 == 1 {
+                expected[8..12].copy_from_slice(&7_u32.to_le_bytes());
+            }
+            assert_eq!(&dst_patched[i * 16..(i + 1) * 16], &expected);
+        }
+
+        let mut rep_zero = vec![0xAA_u8; 3 * 16];
+        fill_repeated_byte_view(&templates, 1, 0, &mut rep_zero);
+        for chunk in rep_zero.as_chunks::<16>().0 {
+            assert_eq!(chunk, &outline_view);
+        }
+
+        let mut rep_patched = vec![0xAA_u8; 3 * 16];
+        fill_repeated_byte_view(&templates, 1, 9, &mut rep_patched);
+        let mut expected_rep = outline_view;
+        expected_rep[8..12].copy_from_slice(&9_u32.to_le_bytes());
+        for chunk in rep_patched.as_chunks::<16>().0 {
+            assert_eq!(chunk, &expected_rep);
+        }
+    }
 }

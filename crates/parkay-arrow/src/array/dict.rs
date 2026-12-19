@@ -7,20 +7,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::types::{
-    ArrowDictionaryKeyType, Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type,
-    Decimal256Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
-    DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, IntervalDayTimeType, IntervalMonthDayNanoType, IntervalYearMonthType,
-    Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BinaryViewArray, BooleanArray,
-    FixedSizeBinaryArray, LargeBinaryArray, LargeStringArray, PrimitiveArray, StringArray,
-    StringViewArray,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeBinaryArray,
+    LargeBinaryArray, LargeStringArray, PrimitiveArray, StringArray, StringViewArray, make_array,
 };
 use arrow_buffer::{Buffer, MutableBuffer, NullBuffer, ScalarBuffer};
+use arrow_data::ArrayDataBuilder;
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use parkay::column::{Chunk, ChunkBytes, Codecs, ColumnReader, DictionaryCodeWidth, ValuesLayout};
 use parkay::metadata::Schema as ParquetSchema;
@@ -148,6 +143,8 @@ pub(crate) fn decode_dictionary_batch<S: ChunkDataSource>(
 /// Decodes a non-dictionary (or dictionary-fallback) chunk as materialized values, then
 /// dictionary-encodes the batch so it conforms to a schema requiring
 /// `DataType::Dictionary(key_type, value_type)`.
+#[cold]
+#[inline(never)]
 pub(crate) fn decode_fallback_dictionary_batch<S: ChunkDataSource>(
     input: LeafInput<'_, S>,
     codecs: &mut Codecs,
@@ -306,24 +303,26 @@ fn cast_codes_1byte(
     column: u32,
 ) -> Result<Buffer, ArrowError> {
     check_key_range(dict_len, max_entries, key_type, column)?;
-    let out: Vec<u8> = match code_width {
+    let out = match code_width {
         DictionaryCodeWidth::U8 => return Ok(Buffer::from(raw)),
         DictionaryCodeWidth::U16 => {
             let (in_chunks, _) = raw.as_slice()[..count * 2].as_chunks::<2>();
-            in_chunks
-                .iter()
-                .map(|chunk| u16::from_le_bytes(*chunk) as u8)
-                .collect()
+            MutableBuffer::from_iter(
+                in_chunks
+                    .iter()
+                    .map(|chunk| u16::from_le_bytes(*chunk) as u8),
+            )
         }
         DictionaryCodeWidth::U32 => {
             let (in_chunks, _) = raw.as_slice()[..count * 4].as_chunks::<4>();
-            in_chunks
-                .iter()
-                .map(|chunk| u32::from_le_bytes(*chunk) as u8)
-                .collect()
+            MutableBuffer::from_iter(
+                in_chunks
+                    .iter()
+                    .map(|chunk| u32::from_le_bytes(*chunk) as u8),
+            )
         }
     };
-    Ok(Buffer::from_vec(out))
+    Ok(Buffer::from(out))
 }
 
 fn cast_codes_2byte(
@@ -336,39 +335,39 @@ fn cast_codes_2byte(
     column: u32,
 ) -> Result<Buffer, ArrowError> {
     check_key_range(dict_len, max_entries, key_type, column)?;
-    let out: Vec<u16> = match code_width {
+    let out = match code_width {
         DictionaryCodeWidth::U16 => return Ok(Buffer::from(raw)),
-        DictionaryCodeWidth::U8 => raw.as_slice()[..count]
-            .iter()
-            .map(|&byte| u16::from(byte))
-            .collect(),
+        DictionaryCodeWidth::U8 => {
+            MutableBuffer::from_iter(raw.as_slice()[..count].iter().map(|&byte| u16::from(byte)))
+        }
         DictionaryCodeWidth::U32 => {
             let (in_chunks, _) = raw.as_slice()[..count * 4].as_chunks::<4>();
-            in_chunks
-                .iter()
-                .map(|chunk| u32::from_le_bytes(*chunk) as u16)
-                .collect()
+            MutableBuffer::from_iter(
+                in_chunks
+                    .iter()
+                    .map(|chunk| u32::from_le_bytes(*chunk) as u16),
+            )
         }
     };
-    Ok(Buffer::from_vec(out))
+    Ok(Buffer::from(out))
 }
 
 fn cast_codes_u32(raw: MutableBuffer, code_width: DictionaryCodeWidth, count: usize) -> Buffer {
-    let out: Vec<u32> = match code_width {
+    let out = match code_width {
         DictionaryCodeWidth::U32 => return Buffer::from(raw),
-        DictionaryCodeWidth::U8 => raw.as_slice()[..count]
-            .iter()
-            .map(|&byte| u32::from(byte))
-            .collect(),
+        DictionaryCodeWidth::U8 => {
+            MutableBuffer::from_iter(raw.as_slice()[..count].iter().map(|&byte| u32::from(byte)))
+        }
         DictionaryCodeWidth::U16 => {
             let (in_chunks, _) = raw.as_slice()[..count * 2].as_chunks::<2>();
-            in_chunks
-                .iter()
-                .map(|chunk| u32::from(u16::from_le_bytes(*chunk)))
-                .collect()
+            MutableBuffer::from_iter(
+                in_chunks
+                    .iter()
+                    .map(|chunk| u32::from(u16::from_le_bytes(*chunk))),
+            )
         }
     };
-    Buffer::from_vec(out)
+    Buffer::from(out)
 }
 
 fn cast_codes_i32(
@@ -384,28 +383,34 @@ fn cast_codes_i32(
 
 fn cast_codes_u64(raw: &MutableBuffer, code_width: DictionaryCodeWidth, count: usize) -> Buffer {
     let src = raw.as_slice();
-    let out: Vec<u64> = match code_width {
-        DictionaryCodeWidth::U8 => src[..count].iter().map(|&byte| u64::from(byte)).collect(),
+    let out = match code_width {
+        DictionaryCodeWidth::U8 => {
+            MutableBuffer::from_iter(src[..count].iter().map(|&byte| u64::from(byte)))
+        }
         DictionaryCodeWidth::U16 => {
             let (in_chunks, _) = src[..count * 2].as_chunks::<2>();
-            in_chunks
-                .iter()
-                .map(|chunk| u64::from(u16::from_le_bytes(*chunk)))
-                .collect()
+            MutableBuffer::from_iter(
+                in_chunks
+                    .iter()
+                    .map(|chunk| u64::from(u16::from_le_bytes(*chunk))),
+            )
         }
         DictionaryCodeWidth::U32 => {
             let (in_chunks, _) = src[..count * 4].as_chunks::<4>();
-            in_chunks
-                .iter()
-                .map(|chunk| u64::from(u32::from_le_bytes(*chunk)))
-                .collect()
+            MutableBuffer::from_iter(
+                in_chunks
+                    .iter()
+                    .map(|chunk| u64::from(u32::from_le_bytes(*chunk))),
+            )
         }
     };
-    Buffer::from_vec(out)
+    Buffer::from(out)
 }
 
 /// Fallback per-batch dictionary encoder for chunks whose Parquet pages fell back from
 /// dictionary encoding to PLAIN/DELTA while `"ARROW:schema"` requires `Dictionary(K, V)`.
+#[cold]
+#[inline(never)]
 fn encode_array_as_dictionary(
     array: &ArrayRef,
     key_type: DictKeyType,
@@ -416,21 +421,15 @@ fn encode_array_as_dictionary(
     let (codes, values) = match array.data_type() {
         DataType::Utf8 => {
             let a = downcast::<StringArray>(array)?;
-            encode_utf8_fallback::<StringArray>(len, |i| {
-                (!a.is_null(i)).then(|| a.value(i).as_bytes())
-            })
+            encode_utf8_fallback::<StringArray>(len, |i| (!a.is_null(i)).then(|| a.value(i)))
         }
         DataType::LargeUtf8 => {
             let a = downcast::<LargeStringArray>(array)?;
-            encode_utf8_fallback::<LargeStringArray>(len, |i| {
-                (!a.is_null(i)).then(|| a.value(i).as_bytes())
-            })
+            encode_utf8_fallback::<LargeStringArray>(len, |i| (!a.is_null(i)).then(|| a.value(i)))
         }
         DataType::Utf8View => {
             let a = downcast::<StringViewArray>(array)?;
-            encode_utf8_fallback::<StringViewArray>(len, |i| {
-                (!a.is_null(i)).then(|| a.value(i).as_bytes())
-            })
+            encode_utf8_fallback::<StringViewArray>(len, |i| (!a.is_null(i)).then(|| a.value(i)))
         }
         DataType::Binary => {
             let a = downcast::<BinaryArray>(array)?;
@@ -446,7 +445,8 @@ fn encode_array_as_dictionary(
         }
         DataType::FixedSizeBinary(size) => {
             let a = downcast::<FixedSizeBinaryArray>(array)?;
-            let (codes, uniq) = deduplicate_bytes(len, |i| (!a.is_null(i)).then(|| a.value(i)));
+            let mut get = |i| (!a.is_null(i)).then(|| a.value(i));
+            let (codes, uniq) = deduplicate_bytes(len, &mut get);
             let dict = if uniq.is_empty() {
                 FixedSizeBinaryArray::try_new(*size, Buffer::from(&[]), None)?
             } else {
@@ -465,7 +465,7 @@ fn encode_array_as_dictionary(
     let keep_nulls = arrow_nullable || values.is_empty();
     let nulls = keep_nulls.then(|| array.nulls().cloned()).flatten();
 
-    let raw_u32 = MutableBuffer::from(codes);
+    let raw_u32 = MutableBuffer::from_iter(codes);
     build_dictionary_from_codes(
         raw_u32,
         DictionaryCodeWidth::U32,
@@ -487,12 +487,36 @@ fn downcast<A: Array + 'static>(array: &ArrayRef) -> Result<&A, ArrowError> {
         })
 }
 
+fn deduplicate_str<'a>(
+    len: usize,
+    get: &mut dyn FnMut(usize) -> Option<&'a str>,
+) -> (Vec<u32>, Vec<&'a str>) {
+    let cap = len.min(256);
+    let mut map: HashMap<&'a str, u32> = HashMap::with_capacity(cap);
+    let mut unique: Vec<&'a str> = Vec::with_capacity(cap);
+    let mut codes = Vec::with_capacity(len);
+    for i in 0..len {
+        if let Some(val) = get(i) {
+            let next_id = unique.len() as u32;
+            let code = *map.entry(val).or_insert_with(|| {
+                unique.push(val);
+                next_id
+            });
+            codes.push(code);
+        } else {
+            codes.push(0);
+        }
+    }
+    (codes, unique)
+}
+
 fn deduplicate_bytes<'a>(
     len: usize,
-    mut get: impl FnMut(usize) -> Option<&'a [u8]>,
+    get: &mut dyn FnMut(usize) -> Option<&'a [u8]>,
 ) -> (Vec<u32>, Vec<&'a [u8]>) {
-    let mut map: HashMap<&'a [u8], u32> = HashMap::new();
-    let mut unique: Vec<&'a [u8]> = Vec::new();
+    let cap = len.min(256);
+    let mut map: HashMap<&'a [u8], u32> = HashMap::with_capacity(cap);
+    let mut unique: Vec<&'a [u8]> = Vec::with_capacity(cap);
     let mut codes = Vec::with_capacity(len);
     for i in 0..len {
         if let Some(val) = get(i) {
@@ -511,27 +535,24 @@ fn deduplicate_bytes<'a>(
 
 fn encode_utf8_fallback<'a, D>(
     len: usize,
-    get: impl FnMut(usize) -> Option<&'a [u8]>,
+    mut get: impl FnMut(usize) -> Option<&'a str>,
 ) -> (Vec<u32>, ArrayRef)
 where
     D: Array + FromIterator<Option<&'a str>> + 'static,
 {
-    let (codes, uniq) = deduplicate_bytes(len, get);
-    let dict: D = uniq
-        .into_iter()
-        .map(|b| std::str::from_utf8(b).ok())
-        .collect();
+    let (codes, uniq) = deduplicate_str(len, &mut get);
+    let dict: D = uniq.into_iter().map(Some).collect();
     (codes, unchecked::into_ref(dict))
 }
 
 fn encode_binary_fallback<'a, D>(
     len: usize,
-    get: impl FnMut(usize) -> Option<&'a [u8]>,
+    mut get: impl FnMut(usize) -> Option<&'a [u8]>,
 ) -> (Vec<u32>, ArrayRef)
 where
     D: Array + FromIterator<Option<&'a [u8]>> + 'static,
 {
-    let (codes, uniq) = deduplicate_bytes(len, get);
+    let (codes, uniq) = deduplicate_bytes(len, &mut get);
     let dict: D = uniq.into_iter().map(Some).collect();
     (codes, unchecked::into_ref(dict))
 }
@@ -565,124 +586,122 @@ fn encode_boolean_fallback(array: &ArrayRef) -> Result<(Vec<u32>, ArrayRef), Arr
     Ok((codes, unchecked::into_ref(dict)))
 }
 
-fn dedup_primitive<T, K>(
-    array: &ArrayRef,
-    to_key: impl Fn(T::Native) -> K,
-) -> Result<(Vec<u32>, PrimitiveArray<T>), ArrowError>
-where
-    T: ArrowPrimitiveType,
-    K: Eq + std::hash::Hash,
-{
-    let a = downcast::<PrimitiveArray<T>>(array)?;
-    let mut map: HashMap<K, u32> = HashMap::new();
-    let mut unique: Vec<T::Native> = Vec::new();
-    let mut codes = Vec::with_capacity(a.len());
-    for i in 0..a.len() {
-        if a.is_null(i) {
-            codes.push(0);
-        } else {
-            let v = a.value(i);
-            let key = to_key(v);
-            let next_id = unique.len() as u32;
-            let code = *map.entry(key).or_insert_with(|| {
-                unique.push(v);
+fn dedup_fixed_width<const W: usize>(
+    raw_bytes: &[u8],
+    nulls: Option<&NullBuffer>,
+    len: usize,
+) -> (Vec<u32>, Buffer, usize) {
+    let (chunks, _) = raw_bytes.as_chunks::<W>();
+    debug_assert_eq!(chunks.len(), len);
+    let cap = len.min(256);
+    let mut map: HashMap<[u8; W], u32> = HashMap::with_capacity(cap);
+    let mut unique = MutableBuffer::with_capacity(cap * W);
+    let mut unique_count = 0_usize;
+    let mut codes = Vec::with_capacity(len);
+    if let Some(nulls) = nulls {
+        for (i, &val) in chunks.iter().enumerate() {
+            if nulls.is_null(i) {
+                codes.push(0);
+            } else {
+                let next_id = unique_count as u32;
+                let code = *map.entry(val).or_insert_with(|| {
+                    unique.extend_from_slice(&val);
+                    unique_count += 1;
+                    next_id
+                });
+                codes.push(code);
+            }
+        }
+    } else {
+        for &val in chunks {
+            let next_id = unique_count as u32;
+            let code = *map.entry(val).or_insert_with(|| {
+                unique.extend_from_slice(&val);
+                unique_count += 1;
                 next_id
             });
             codes.push(code);
         }
     }
-    Ok((
-        codes,
-        PrimitiveArray::<T>::new(ScalarBuffer::from(unique), None),
-    ))
+    (codes, Buffer::from(unique), unique_count)
 }
 
+/// Deduplicates any fixed-width Arrow primitive array by raw byte width (`1..=32`) and
+/// wraps the unique bytes directly into the target `DataType`, avoiding 26 monomorphized
+/// `HashMap` instantiations on this cold fallback path.
+#[cold]
+#[inline(never)]
 fn encode_primitive_fallback(
     array: &ArrayRef,
     column: u32,
 ) -> Result<(Vec<u32>, ArrayRef), ArrowError> {
-    macro_rules! prim_dedup {
-        ($ty:ty) => {
-            prim_dedup!($ty, |v| v)
-        };
-        ($ty:ty, $key:expr) => {{
-            let (codes, dict) = dedup_primitive::<$ty, _>(array, $key)?;
-            Ok((codes, unchecked::into_ref(dict)))
-        }};
-        (ts $ty:ty, $tz:expr) => {{
-            let (codes, dict) = dedup_primitive::<$ty, _>(array, |v| v)?;
-            Ok((
-                codes,
-                unchecked::into_ref(dict.with_timezone_opt($tz.clone())),
-            ))
-        }};
-        (dec $ty:ty, $p:expr, $s:expr) => {
-            prim_dedup!(dec $ty, |v| v, $p, $s)
-        };
-        (dec $ty:ty, $key:expr, $p:expr, $s:expr) => {{
-            let (codes, dict) = dedup_primitive::<$ty, _>(array, $key)?;
-            Ok((
-                codes,
-                unchecked::into_ref(dict.with_precision_and_scale(*$p, *$s)?),
-            ))
-        }};
-    }
+    let width = match array.data_type() {
+        DataType::Int8 | DataType::UInt8 => 1_usize,
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => 2,
+        DataType::Int32
+        | DataType::UInt32
+        | DataType::Float32
+        | DataType::Date32
+        | DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+        | DataType::Interval(IntervalUnit::YearMonth)
+        | DataType::Decimal32(_, _) => 4,
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date64
+        | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+        | DataType::Timestamp(
+            TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond | TimeUnit::Nanosecond,
+            _,
+        )
+        | DataType::Duration(
+            TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond | TimeUnit::Nanosecond,
+        )
+        | DataType::Interval(IntervalUnit::DayTime)
+        | DataType::Decimal64(_, _) => 8,
+        DataType::Interval(IntervalUnit::MonthDayNano) | DataType::Decimal128(_, _) => 16,
+        DataType::Decimal256(_, _) => 32,
+        other => {
+            return Err(ArrowError::UnsupportedType {
+                field: format!("column {column}"),
+                reason: format!("dictionary fallback not supported for value type {other}"),
+            });
+        }
+    };
 
-    match array.data_type() {
-        DataType::Int8 => prim_dedup!(Int8Type),
-        DataType::UInt8 => prim_dedup!(UInt8Type),
-        DataType::Int16 => prim_dedup!(Int16Type),
-        DataType::UInt16 => prim_dedup!(UInt16Type),
-        DataType::Int32 => prim_dedup!(Int32Type),
-        DataType::UInt32 => prim_dedup!(UInt32Type),
-        DataType::Int64 => prim_dedup!(Int64Type),
-        DataType::UInt64 => prim_dedup!(UInt64Type),
-        DataType::Float16 => prim_dedup!(
-            Float16Type,
-            <Float16Type as ArrowPrimitiveType>::Native::to_bits
-        ),
-        DataType::Float32 => prim_dedup!(Float32Type, f32::to_bits),
-        DataType::Float64 => prim_dedup!(Float64Type, f64::to_bits),
-        DataType::Date32 => prim_dedup!(Date32Type),
-        DataType::Date64 => prim_dedup!(Date64Type),
-        DataType::Time32(TimeUnit::Second) => prim_dedup!(Time32SecondType),
-        DataType::Time32(TimeUnit::Millisecond) => prim_dedup!(Time32MillisecondType),
-        DataType::Time64(TimeUnit::Microsecond) => prim_dedup!(Time64MicrosecondType),
-        DataType::Time64(TimeUnit::Nanosecond) => prim_dedup!(Time64NanosecondType),
-        DataType::Timestamp(TimeUnit::Second, tz) => prim_dedup!(ts TimestampSecondType, tz),
-        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
-            prim_dedup!(ts TimestampMillisecondType, tz)
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
-            prim_dedup!(ts TimestampMicrosecondType, tz)
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
-            prim_dedup!(ts TimestampNanosecondType, tz)
-        }
-        DataType::Duration(TimeUnit::Second) => prim_dedup!(DurationSecondType),
-        DataType::Duration(TimeUnit::Millisecond) => prim_dedup!(DurationMillisecondType),
-        DataType::Duration(TimeUnit::Microsecond) => prim_dedup!(DurationMicrosecondType),
-        DataType::Duration(TimeUnit::Nanosecond) => prim_dedup!(DurationNanosecondType),
-        DataType::Interval(IntervalUnit::YearMonth) => prim_dedup!(IntervalYearMonthType),
-        DataType::Interval(IntervalUnit::DayTime) => {
-            prim_dedup!(IntervalDayTimeType, |v| (v.days, v.milliseconds))
-        }
-        DataType::Interval(IntervalUnit::MonthDayNano) => {
-            prim_dedup!(IntervalMonthDayNanoType, |v| (
-                v.months,
-                v.days,
-                v.nanoseconds
-            ))
-        }
-        DataType::Decimal32(p, s) => prim_dedup!(dec Decimal32Type, p, s),
-        DataType::Decimal64(p, s) => prim_dedup!(dec Decimal64Type, p, s),
-        DataType::Decimal128(p, s) => prim_dedup!(dec Decimal128Type, p, s),
-        DataType::Decimal256(p, s) => {
-            prim_dedup!(dec Decimal256Type, arrow_buffer::i256::to_le_bytes, p, s)
-        }
-        other => Err(ArrowError::UnsupportedType {
+    let data = array.to_data();
+    let len = data.len();
+    let byte_start = data.offset() * width;
+    let byte_end = byte_start + len * width;
+    let Some(raw_bytes) = data
+        .buffers()
+        .first()
+        .and_then(|buf| buf.as_slice().get(byte_start..byte_end))
+    else {
+        return Err(ArrowError::UnsupportedType {
             field: format!("column {column}"),
-            reason: format!("dictionary fallback not supported for value type {other}"),
-        }),
-    }
+            reason: format!("unexpected buffer layout for {}", array.data_type()),
+        });
+    };
+    let nulls = array.nulls().filter(|n| n.null_count() > 0);
+    let (codes, unique_buf, unique_count) = match width {
+        1 => dedup_fixed_width::<1>(raw_bytes, nulls, len),
+        2 => dedup_fixed_width::<2>(raw_bytes, nulls, len),
+        4 => dedup_fixed_width::<4>(raw_bytes, nulls, len),
+        8 => dedup_fixed_width::<8>(raw_bytes, nulls, len),
+        16 => dedup_fixed_width::<16>(raw_bytes, nulls, len),
+        32 => dedup_fixed_width::<32>(raw_bytes, nulls, len),
+        _ => {
+            debug_assert!(false, "unexpected primitive byte width {width}");
+            return Err(ArrowError::UnsupportedType {
+                field: format!("column {column}"),
+                reason: format!("unsupported primitive byte width {width}"),
+            });
+        }
+    };
+    let dict_data = ArrayDataBuilder::new(array.data_type().clone())
+        .len(unique_count)
+        .add_buffer(unique_buf)
+        .build()?;
+    Ok((codes, make_array(dict_data)))
 }

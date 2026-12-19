@@ -108,30 +108,53 @@ pub(crate) fn copy_bits(src: Bits<'_>, dst: BitsMut<'_>, bit_count: usize) {
 #[inline]
 #[must_use]
 pub(crate) fn select_bit(mask: u64, rank: u32) -> u32 {
-    if rank >= mask.count_ones() {
+    const ONES_STEP_8: u64 = 0x0101_0101_0101_0101;
+    const MSBS_STEP_8: u64 = 0x8080_8080_8080_8080;
+
+    if rank >= 64 {
         return 64;
     }
-    // A binary search on the set bits of the low half of a window that halves each pass:
-    // six passes whatever the mask, where clearing the lowest set bit `rank` times would
-    // loop up to 63 times on a dense mask.
-    // Note: under a profile, try BMI2 `pdep(1 << rank, mask).trailing_zeros()` where the
-    // target has a fast `pdep`, or a byte-wise popcount prefix (a multiply) followed by a
-    // select inside one byte.
-    let mut rank_left = rank;
-    let mut position = 0_u32;
-    let mut width = 32_u32;
-    // Bounded: `width` halves from 32 to 1, six passes. The window `position..position +
-    // 2 * width` always holds the bit sought and stays inside the word.
-    while width > 0 {
-        let low_count = ((mask >> position) & ((1_u64 << width) - 1)).count_ones();
-        if rank_left >= low_count {
-            rank_left -= low_count;
-            position += width;
-        }
-        width >>= 1;
+
+    // Parallel SWAR popcount tree (`s2`: 2-bit pairs, `s4`: 4-bit nibbles, `s8`: bytes)
+    // and inclusive byte-wise prefix sum. Keeping all popcount math in GP registers avoids
+    // the six sequential GP-to-SIMD crossings of a `.count_ones()` binary search on
+    // aarch64.
+    let s2 = mask - ((mask >> 1) & 0x5555_5555_5555_5555);
+    let s4 = (s2 & 0x3333_3333_3333_3333) + ((s2 >> 2) & 0x3333_3333_3333_3333);
+    let s8 = (s4 + (s4 >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+    let prefix = s8.wrapping_mul(ONES_STEP_8);
+
+    // Every byte of `prefix` is in `0..=64` and `rank` is in `0..=63`, so
+    // `(rank + 128) - prefix_byte` stays in `64..=191` (no cross-byte borrows) and has
+    // bit 7 set iff `prefix_byte <= rank`. Shifting bit 7 down by 4 puts `8` in each such
+    // byte, so summing across all 8 bytes yields `byte_index * 8` (`0, 8, ..., 64`).
+    let rank_splat = u64::from(rank).wrapping_mul(ONES_STEP_8);
+    let diff = (rank_splat | MSBS_STEP_8).wrapping_sub(prefix);
+    let byte_shift = ((((diff & MSBS_STEP_8) >> 4).wrapping_mul(ONES_STEP_8)) >> 56) as u32;
+    if byte_shift >= 64 {
+        return 64;
     }
-    debug_assert_eq!(rank_left, 0);
+
+    // Reuse `s4`, `s2`, and `mask` for a branchless 3-step binary search inside the
+    // winning byte (`csel`/`cinc` on aarch64).
+    let mut rank_left = rank - (((prefix << 8) >> byte_shift) as u32 & 0xFF);
+    let mut position = byte_shift;
+
+    let low4 = ((s4 >> position) & 0x0F) as u32;
+    if rank_left >= low4 {
+        rank_left -= low4;
+        position += 4;
+    }
+    let low2 = ((s2 >> position) & 0x03) as u32;
+    if rank_left >= low2 {
+        rank_left -= low2;
+        position += 2;
+    }
+    let low1 = ((mask >> position) & 1) as u32;
+    position += u32::from(rank_left >= low1);
+
     debug_assert!(position < 64);
+    debug_assert_eq!((mask >> position) & 1, 1);
     position
 }
 
@@ -203,59 +226,32 @@ pub(crate) fn compress_bits(bits: u64, mut mask: u64) -> u64 {
     x
 }
 
-/// Packs 8 unsigned comparisons `chunk[i] >= threshold` into one LSB-first mask byte.
+/// Packs 16 unsigned comparisons `chunk[i] >= threshold` into an LSB-first `u16` mask.
 ///
-/// `low_threshold` must be `u64::from(threshold & 0x7F) * 0x0101_0101_0101_0101`, and
-/// `THRESHOLD_HIGH` must equal `threshold >= 128`.
-///
-/// Subtracting `threshold & 0x7F` from `(word | 0x80..80)` stays in `[1, 255]` per lane
-/// (so borrows never cross lanes) and leaves bit 7 set iff `(byte & 0x7F) >= (threshold &
-/// 0x7F)`. Combining with bit 7 of `word` (`|` for `threshold < 128`, `&` for `>= 128`)
-/// resolves the full `0..=255` unsigned comparison, and multiplying by `GATHER_MUL` packs
-/// bits `7, 15, ..., 63` into bits `56..64` with zero bit collisions.
-#[inline]
-fn bytes_ge_mask_8<const THRESHOLD_HIGH: bool>(chunk: [u8; 8], low_threshold: u64) -> u8 {
-    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-    const GATHER_MUL: u64 = 0x0002_0408_1020_4081;
-
-    let word = u64::from_le_bytes(chunk);
-    let diff = (word | HIGH_BITS).wrapping_sub(low_threshold);
-    let ge_high = if THRESHOLD_HIGH {
-        (word & diff) & HIGH_BITS
-    } else {
-        (word | diff) & HIGH_BITS
-    };
-    (ge_high.wrapping_mul(GATHER_MUL) >> 56) as u8
-}
-
-/// Packs `chunks.len()` 8-byte comparisons `chunk[i] >= threshold` into the leading bytes
-/// of `out` (one LSB-first mask byte per chunk).
+/// Fixed 16-byte chunks lower directly to a single 128-bit vector compare (`cmhs.16b` +
+/// pairwise `addp` on aarch64 NEON; `pminub`/`pcmpeqb`/`pmovmskb` on `x86_64`) with zero
+/// branches and zero `unsafe`.
 #[inline(always)]
-fn bytes_ge_mask_chunks(chunks: &[[u8; 8]], threshold: u8, out: &mut [u8]) {
-    const LANE_ONES: u64 = 0x0101_0101_0101_0101;
-
-    let low_threshold = u64::from(threshold & 0x7F) * LANE_ONES;
-    if threshold < 128 {
-        for (chunk, out_byte) in chunks.iter().zip(out.iter_mut()) {
-            *out_byte = bytes_ge_mask_8::<false>(*chunk, low_threshold);
-        }
-    } else {
-        for (chunk, out_byte) in chunks.iter().zip(out.iter_mut()) {
-            *out_byte = bytes_ge_mask_8::<true>(*chunk, low_threshold);
-        }
+fn bytes_ge_mask_16(chunk: &[u8; 16], threshold: u8) -> u16 {
+    let mut mask = 0_u16;
+    for (bit, &value) in chunk.iter().enumerate() {
+        mask |= u16::from(value >= threshold) << bit;
     }
+    mask
 }
 
 /// Packs 64 comparisons `values[i] >= threshold` into an LSB-first `u64` mask.
 ///
 /// Always inlined: called per 64 levels in the nested-level loops, which LLVM otherwise
-/// leaves calling it.
+/// leaves calling it, and inlining lets LLVM hoist the splatted `threshold` vector and
+/// bit-weight constant out of the caller's loop.
 #[inline(always)]
 pub(crate) fn bytes_ge_mask_64(values: &[u8; 64], threshold: u8) -> u64 {
-    let mut mask_bytes = [0_u8; 8];
-    let (chunks, _) = values.as_chunks::<8>();
-    bytes_ge_mask_chunks(chunks, threshold, &mut mask_bytes);
-    u64::from_le_bytes(mask_bytes)
+    let (chunks, _) = values.as_chunks::<16>();
+    u64::from(bytes_ge_mask_16(&chunks[0], threshold))
+        | (u64::from(bytes_ge_mask_16(&chunks[1], threshold)) << 16)
+        | (u64::from(bytes_ge_mask_16(&chunks[2], threshold)) << 32)
+        | (u64::from(bytes_ge_mask_16(&chunks[3], threshold)) << 48)
 }
 
 /// Packs `values.len()` (`<= 64`) comparisons `values[i] >= threshold` into the low bits
@@ -263,17 +259,133 @@ pub(crate) fn bytes_ge_mask_64(values: &[u8; 64], threshold: u8) -> u64 {
 #[inline]
 pub(crate) fn bytes_ge_mask_tail(values: &[u8], threshold: u8) -> u64 {
     debug_assert!(values.len() <= 64);
-    let (chunks, remainder) = values.as_chunks::<8>();
-    let mut mask_bytes = [0_u8; 8];
-    if !chunks.is_empty() {
-        bytes_ge_mask_chunks(chunks, threshold, &mut mask_bytes);
+    let (chunks, remainder) = values.as_chunks::<16>();
+    let mut mask = 0_u64;
+    for (index, chunk) in chunks.iter().enumerate() {
+        mask |= u64::from(bytes_ge_mask_16(chunk, threshold)) << (index * 16);
     }
     if !remainder.is_empty() {
-        let mut last = 0_u8;
+        let mut last = 0_u16;
         for (bit, &value) in remainder.iter().enumerate() {
-            last |= u8::from(value >= threshold) << bit;
+            last |= u16::from(value >= threshold) << bit;
         }
-        mask_bytes[chunks.len()] = last;
+        mask |= u64::from(last) << (chunks.len() * 16);
     }
-    u64::from_le_bytes(mask_bytes)
+    mask
+}
+
+#[cfg(test)]
+mod swar_tests {
+    use super::*;
+
+    fn select_bit_reference(mask: u64, rank: u32) -> u32 {
+        let mut seen = 0_u32;
+        for bit in 0_u32..64 {
+            if (mask >> bit) & 1 != 0 {
+                if seen == rank {
+                    return bit;
+                }
+                seen += 1;
+            }
+        }
+        64
+    }
+
+    #[test]
+    fn select_bit_exhaustive_edge_cases_and_random_masks() {
+        // Every single-bit mask `1 << b` across ranks 0, 1, 63, 64, MAX.
+        for bit in 0_u32..64 {
+            let mask = 1_u64 << bit;
+            assert_eq!(select_bit(mask, 0), bit);
+            for rank in [1_u32, 2, 63, 64, u32::MAX] {
+                assert_eq!(select_bit(mask, rank), 64);
+            }
+        }
+
+        // All-zeros, all-ones, alternating, and byte-boundary masks across all ranks 0..=65.
+        let special_masks = [
+            0_u64,
+            u64::MAX,
+            1_u64 << 63,
+            1_u64 | (1_u64 << 63),
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x0101_0101_0101_0101,
+            0x8080_8080_8080_8080,
+            0x00FF_00FF_00FF_00FF,
+            0xFF00_FF00_FF00_FF00,
+            0x0000_0000_FFFF_FFFF,
+            0xFFFF_FFFF_0000_0000,
+        ];
+        for mask in special_masks {
+            for rank in (0_u32..=65).chain([u32::MAX]) {
+                assert_eq!(
+                    select_bit(mask, rank),
+                    select_bit_reference(mask, rank),
+                    "mask={mask:#018x} rank={rank}"
+                );
+            }
+        }
+
+        // Deterministic pseudo-random masks across every valid rank plus boundary rank.
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        for _ in 0..2_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let ones = state.count_ones();
+            for rank in 0..=ones.min(64) {
+                assert_eq!(
+                    select_bit(state, rank),
+                    select_bit_reference(state, rank),
+                    "mask={state:#018x} rank={rank}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_ge_mask_64_and_tail_match_scalar_for_all_thresholds() {
+        let mut ramp = [0_u8; 64];
+        for (i, slot) in ramp.iter_mut().enumerate() {
+            *slot = u8::try_from((i * 4 + (i & 3)) & 0xFF).unwrap();
+        }
+        let mut boundaries = [0_u8; 64];
+        for (i, slot) in boundaries.iter_mut().enumerate() {
+            *slot = [0_u8, 1, 126, 127, 128, 129, 254, 255][i & 7];
+        }
+        for values in [
+            &ramp,
+            &boundaries,
+            &[0_u8; 64],
+            &[128_u8; 64],
+            &[255_u8; 64],
+        ] {
+            for threshold in 0_u8..=255 {
+                let mut expected = 0_u64;
+                for (bit, &v) in values.iter().enumerate() {
+                    expected |= u64::from(v >= threshold) << bit;
+                }
+                assert_eq!(
+                    bytes_ge_mask_64(values, threshold),
+                    expected,
+                    "threshold={threshold}"
+                );
+            }
+        }
+        for len in 0_usize..=64 {
+            let slice = &ramp[..len];
+            for threshold in [0_u8, 1, 64, 127, 128, 200, 255] {
+                let mut expected = 0_u64;
+                for (bit, &v) in slice.iter().enumerate() {
+                    expected |= u64::from(v >= threshold) << bit;
+                }
+                assert_eq!(
+                    bytes_ge_mask_tail(slice, threshold),
+                    expected,
+                    "len={len} threshold={threshold}"
+                );
+            }
+        }
+    }
 }

@@ -34,6 +34,23 @@ const VIEW_TEMPLATE_BYTES: usize = size_of::<[u8; 16]>();
 /// Bytes per power-of-two capacity slot for short-string slots and lengths.
 const SHORT_SLOT_BYTES: usize = size_of::<[u8; SHORT_DICT_SLOT_SIZE]>() + size_of::<u8>();
 
+/// High-water retention cap (in bytes) per backing buffer in [`DictionaryBuffer`].
+///
+/// Backing allocations exceeding `2 * DICT_RETENTION_CAP_BYTES` are shrunk back to the
+/// cap on [`DictionaryBuffer::clear`] so an oversized dictionary chunk cannot permanently
+/// pin memory across wide tables, while steady-state chunks stay allocation-free.
+const DICT_RETENTION_CAP_BYTES: usize = 2 * 1024 * 1024;
+
+/// Shrinks `vec` back to `cap_bytes` only when its capacity exceeds `2 * cap_bytes`.
+#[inline]
+fn shrink_vec_bytes<T>(vec: &mut Vec<T>, cap_bytes: usize) {
+    let cap_elems = cap_bytes / size_of::<T>();
+    if vec.capacity() > cap_elems.saturating_mul(2) {
+        vec.truncate(cap_elems);
+        vec.shrink_to(cap_elems);
+    }
+}
+
 /// Populates power-of-two fixed 32-byte short-string slots from decoded dictionary
 /// `entries` and concatenated `values_buf`.
 fn populate_short_slots(
@@ -287,10 +304,19 @@ fn fixed_dictionary_sizes(
 
 impl DictionaryBuffer {
     /// Resets the active dictionary state to empty while retaining backing allocations
-    /// for high-water reuse across chunks.
+    /// up to [`DICT_RETENTION_CAP_BYTES`] for high-water reuse across chunks.
     #[inline]
-    pub(super) fn clear(&mut self) {
+    pub(in crate::column) fn clear(&mut self) {
         self.loaded = LoadedDictionary::Empty;
+        if let Some(values) = Arc::get_mut(&mut self.values) {
+            shrink_vec_bytes(values, DICT_RETENTION_CAP_BYTES);
+        } else if self.values.capacity() > DICT_RETENTION_CAP_BYTES.saturating_mul(2) {
+            self.values = Arc::new(Vec::new());
+        }
+        shrink_vec_bytes(&mut self.entries, DICT_RETENTION_CAP_BYTES);
+        shrink_vec_bytes(&mut self.short_slots, DICT_RETENTION_CAP_BYTES);
+        shrink_vec_bytes(&mut self.short_lens, DICT_RETENTION_CAP_BYTES);
+        shrink_vec_bytes(&mut self.view_templates, DICT_RETENTION_CAP_BYTES);
     }
 
     /// Number of entries in the currently loaded dictionary.

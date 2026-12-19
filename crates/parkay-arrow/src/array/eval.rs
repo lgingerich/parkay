@@ -13,7 +13,7 @@ use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
     LargeBinaryArray, LargeStringArray, PrimitiveArray, StringArray, StringViewArray,
 };
-use arrow_buffer::ArrowNativeType as _;
+use arrow_buffer::{ArrowNativeType as _, NullBuffer};
 use arrow_schema::{DataType, TimeUnit};
 use parkay::metadata::Node;
 use parkay::pruning::{bytes_contains, bytes_like_match};
@@ -182,26 +182,15 @@ fn eval_dict<K: ArrowDictionaryKeyType>(
         return Ok(());
     }
     let raw_keys = keys.values();
-    if keys.null_count() == 0 {
-        for (slot, &key) in out.iter_mut().zip(raw_keys.iter()) {
-            *slot = dict_matches.get(key.as_usize()).copied().unwrap_or(false);
-        }
-    } else {
-        for (i, (slot, &key)) in out.iter_mut().zip(raw_keys.iter()).enumerate() {
-            if keys.is_null(i) {
-                *slot = false;
-            } else {
-                *slot = dict_matches.get(key.as_usize()).copied().unwrap_or(false);
-            }
-        }
+    for (slot, &key) in out.iter_mut().zip(raw_keys.iter()) {
+        *slot = dict_matches.get(key.as_usize()).copied().unwrap_or(false);
+    }
+    if let Some(nulls) = keys.nulls().filter(|n| n.null_count() > 0) {
+        clear_nulls(nulls, out);
     }
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "flat exhaustive DataType dispatch table across Arrow primitive and byte types"
-)]
 fn eval_one_flat(
     array: &dyn Array,
     conversion: LeafConversion,
@@ -222,12 +211,8 @@ fn eval_one_flat(
             return Ok(());
         }
         FilterPredicate::IsNotNull => {
-            if array.null_count() > 0 {
-                for (i, slot) in out.iter_mut().enumerate() {
-                    if *slot && array.is_null(i) {
-                        *slot = false;
-                    }
-                }
+            if let Some(nulls) = array.nulls().filter(|n| n.null_count() > 0) {
+                clear_nulls(nulls, out);
             }
             return Ok(());
         }
@@ -359,7 +344,7 @@ fn eval_prim_as<T, W, F>(
     array: &dyn Array,
     pred: &FilterPredicate,
     out: &mut [bool],
-    widen: impl Fn(T::Native) -> W,
+    widen: impl Fn(T::Native) -> W + Copy,
     parse: F,
 ) -> Result<(), ArrowError>
 where
@@ -372,17 +357,35 @@ where
             reason: format!("unexpected primitive array type {}", array.data_type()),
         });
     };
-    let vals = arr.values();
-    let has_nulls = arr.null_count() > 0;
-    eval_ord_loop(
-        arr.len(),
-        has_nulls,
-        |i| arr.is_null(i),
-        |i| widen(vals[i]),
+    let vals = arr.values().as_ref();
+    let out = &mut out[..arr.len()];
+    eval_slice_cmp(
+        vals,
+        widen,
         pred,
         parse,
+        |mut set, out| {
+            if set.len() <= 8 {
+                apply_slice_mask(vals, out, |v| {
+                    let x = widen(v);
+                    let mut hit = false;
+                    for &t in &set {
+                        hit |= x == t;
+                    }
+                    hit
+                });
+            } else {
+                set.sort_unstable();
+                set.dedup();
+                apply_slice_mask(vals, out, |v| set.binary_search(&widen(v)).is_ok());
+            }
+        },
         out,
-    )
+    )?;
+    if let Some(nulls) = arr.nulls().filter(|n| n.null_count() > 0) {
+        clear_nulls(nulls, out);
+    }
+    Ok(())
 }
 
 fn eval_bytes_array<'a, A: Array + 'static>(
@@ -530,6 +533,125 @@ fn eval_bytes_pattern<'a, A: Array + 'static>(
         _ => return false,
     }
     true
+}
+
+/// Clears `out[i]` wherever `nulls` marks row `i` as null, preserving SQL null semantics
+/// without polluting value-comparison loops with per-row null checks.
+fn clear_nulls(nulls: &NullBuffer, out: &mut [bool]) {
+    let len = out.len();
+    let null_count = nulls.null_count();
+    if null_count == 0 {
+        return;
+    }
+    if null_count == len {
+        out.fill(false);
+        return;
+    }
+    let validity = nulls.inner();
+    if validity.offset().is_multiple_of(8) {
+        let byte_off = validity.offset() / 8;
+        let bytes = &validity.values()[byte_off..];
+        let (out_chunks, out_rem) = out.as_chunks_mut::<8>();
+        for (dst, &valid_byte) in out_chunks.iter_mut().zip(bytes) {
+            if valid_byte == 0xFF {
+                continue;
+            }
+            if valid_byte == 0 {
+                *dst = [false; 8];
+                continue;
+            }
+            for (bit, slot) in dst.iter_mut().enumerate() {
+                *slot &= ((valid_byte >> bit) & 1) != 0;
+            }
+        }
+        if !out_rem.is_empty() {
+            let valid_byte = bytes[out_chunks.len()];
+            for (bit, slot) in out_rem.iter_mut().enumerate() {
+                *slot &= ((valid_byte >> bit) & 1) != 0;
+            }
+        }
+    } else {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot &= nulls.is_valid(i);
+        }
+    }
+}
+
+#[inline]
+fn apply_slice_mask<T: Copy>(vals: &[T], out: &mut [bool], keep: impl Fn(T) -> bool) {
+    debug_assert_eq!(vals.len(), out.len());
+    for (slot, &v) in out.iter_mut().zip(vals.iter()) {
+        *slot &= keep(v);
+    }
+}
+
+fn eval_slice_cmp<'p, T, V, F, In>(
+    vals: &[T],
+    widen: impl Fn(T) -> V + Copy,
+    pred: &'p FilterPredicate,
+    parse: F,
+    eval_in: In,
+    out: &mut [bool],
+) -> Result<(), ArrowError>
+where
+    T: Copy,
+    V: PartialOrd + Copy,
+    F: Fn(&'p FilterValue) -> Result<V, ArrowError>,
+    In: FnOnce(Vec<V>, &mut [bool]),
+{
+    match pred {
+        FilterPredicate::Eq(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| widen(x) == t);
+        }
+        FilterPredicate::NotEq(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| widen(x) != t);
+        }
+        FilterPredicate::Lt(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| widen(x) < t);
+        }
+        FilterPredicate::LtEq(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| widen(x) <= t);
+        }
+        FilterPredicate::Gt(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| widen(x) > t);
+        }
+        FilterPredicate::GtEq(v) => {
+            let t = parse(v)?;
+            apply_slice_mask(vals, out, |x| widen(x) >= t);
+        }
+        FilterPredicate::Between { low, high } => {
+            let lo = parse(low)?;
+            let hi = parse(high)?;
+            apply_slice_mask(vals, out, |x| {
+                let w = widen(x);
+                w >= lo && w <= hi
+            });
+        }
+        FilterPredicate::In(list) => {
+            let targets: Vec<V> = list.iter().map(parse).collect::<Result<_, _>>()?;
+            eval_in(targets, out);
+        }
+        FilterPredicate::IsNull | FilterPredicate::IsNotNull => {}
+        FilterPredicate::StartsWith { .. }
+        | FilterPredicate::EndsWith { .. }
+        | FilterPredicate::Contains { .. }
+        | FilterPredicate::Like { .. }
+        | FilterPredicate::EqIgnoreAsciiCase(_)
+        | FilterPredicate::NotEqIgnoreAsciiCase(_)
+        | FilterPredicate::InIgnoreAsciiCase(_) => {
+            return Err(ArrowError::InvalidFilter {
+                reason:
+                    "string pattern / ASCII case-insensitive predicate requires a byte/string column"
+                        .to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -683,27 +805,32 @@ where
             reason: format!("unexpected float array type {}", array.data_type()),
         });
     };
-    let vals = arr.values();
-    let len = arr.len();
-    let has_nulls = arr.null_count() > 0;
-    let is_null = |i| arr.is_null(i);
-    eval_cmp_loop(
-        has_nulls,
-        is_null,
-        |i| vals[i],
+    let vals = arr.values().as_ref();
+    let out = &mut out[..arr.len()];
+    eval_slice_cmp(
+        vals,
+        |v| v,
         pred,
         parse,
         |targets, out| {
-            apply_mask(
-                len,
-                has_nulls,
-                is_null,
-                |i| targets.iter().any(|&t| vals[i] == t),
-                out,
-            );
+            if targets.len() <= 8 {
+                apply_slice_mask(vals, out, |v| {
+                    let mut hit = false;
+                    for &t in &targets {
+                        hit |= v == t;
+                    }
+                    hit
+                });
+            } else {
+                apply_slice_mask(vals, out, |v| targets.contains(&v));
+            }
         },
-        &mut out[..len],
-    )
+        out,
+    )?;
+    if let Some(nulls) = arr.nulls().filter(|n| n.null_count() > 0) {
+        clear_nulls(nulls, out);
+    }
+    Ok(())
 }
 
 fn parse_byte_array(v: &FilterValue) -> Result<&[u8], ArrowError> {

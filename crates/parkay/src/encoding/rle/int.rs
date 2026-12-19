@@ -538,6 +538,10 @@ impl IntRleDecoder {
     /// values of `input` (each validated `< max_exclusive`), combining the result into
     /// `selection` in place with bitwise AND.
     ///
+    /// # Panics
+    ///
+    /// Panics if `match_bits` has fewer than `max_exclusive.div_ceil(64)` words.
+    ///
     /// # Errors
     ///
     /// Returns [`RleError`] if `input` is truncated, overflows a run header, or contains
@@ -551,12 +555,18 @@ impl IntRleDecoder {
         match_bits: &[u64],
         selection: BitsMut<'_>,
     ) -> Result<(), RleError> {
+        let word_count = (max_exclusive as usize).div_ceil(64);
+        assert!(match_bits.len() >= word_count);
+        let match_bits = &match_bits[..word_count];
+        if word_count == 1 {
+            let bits = match_bits[0];
+            return self.eval_indices(input, buf, count, max_exclusive, selection, |index| {
+                ((bits >> (index & 63)) & 1) != 0
+            });
+        }
         self.eval_indices(input, buf, count, max_exclusive, selection, |index| {
             let word = (index as usize) >> 6;
-            let bit = index & 63;
-            match_bits
-                .get(word)
-                .is_some_and(|w| (*w & (1_u64 << bit)) != 0)
+            ((match_bits[word] >> (index & 63)) & 1) != 0
         })
     }
 
@@ -601,23 +611,27 @@ impl IntRleDecoder {
                     done += n;
                 }
                 RleChunk::Values { count: n } => {
-                    let n_usize = n as usize;
+                    let (chunks, tail) = buf[..n as usize].as_chunks::<64>();
                     let mut offset = 0_usize;
-                    while offset < n_usize {
-                        let take = (n_usize - offset).min(64);
+                    for chunk in chunks {
                         let mut word = 0_u64;
-                        for bit in 0..take {
-                            if matches(buf[offset + bit]) {
-                                word |= 1_u64 << bit;
-                            }
+                        for (bit, &idx) in chunk.iter().enumerate() {
+                            word |= u64::from(matches(idx)) << bit;
+                        }
+                        and_bits_word(sel_bytes, sel_bit_offset + done as usize + offset, word, 64);
+                        offset += 64;
+                    }
+                    if !tail.is_empty() {
+                        let mut word = 0_u64;
+                        for (bit, &idx) in tail.iter().enumerate() {
+                            word |= u64::from(matches(idx)) << bit;
                         }
                         and_bits_word(
                             sel_bytes,
                             sel_bit_offset + done as usize + offset,
                             word,
-                            take as u32,
+                            tail.len() as u32,
                         );
-                        offset += take;
                     }
                     done += n;
                 }
@@ -663,5 +677,77 @@ mod tests {
 
         let third = decoder.decode_next_run(&stream, &mut buf, 8, 16).unwrap();
         assert_eq!(third, RleChunk::Repeated { value: 9, count: 3 });
+    }
+
+    #[test]
+    fn eval_bitset_single_word_and_multi_word_match_oracle() {
+        use crate::encoding::rle::tests::{GeneralTestRun, serialize_general_runs};
+
+        for (bit_width, max_exclusive, bitset) in [
+            (6_u8, 40_u32, vec![0xA55A_0F0F_1234_5678_u64]),
+            (
+                8_u8,
+                200_u32,
+                vec![
+                    0x1111_2222_3333_4444_u64,
+                    0xAAAA_5555_CCCC_3333,
+                    0xF0F0_0F0F_8001_0001,
+                    0x00FF_u64,
+                ],
+            ),
+        ] {
+            let runs = vec![
+                GeneralTestRun::BitPacked {
+                    values: (0..136).map(|i| (i * 13 + 5) % max_exclusive).collect(),
+                },
+                GeneralTestRun::Repeated {
+                    value: 7 % max_exclusive,
+                    count: 11,
+                },
+                GeneralTestRun::BitPacked {
+                    values: (0..16).map(|i| (i * 7 + 2) % max_exclusive).collect(),
+                },
+            ];
+            let (encoded, values) = serialize_general_runs(&runs, bit_width);
+            let total = values.len();
+
+            for bit_offset in [0_usize, 3] {
+                let mut sel = vec![0xFF_u8; (bit_offset + total).div_ceil(8)];
+                // Clear a few initial selection bits to confirm AND preserves zeros.
+                for row in (0..total).step_by(11) {
+                    let pos = bit_offset + row;
+                    sel[pos >> 3] &= !(1_u8 << (pos & 7));
+                }
+                let before = sel.clone();
+
+                let mut decoder = IntRleDecoder::new(bit_width).unwrap();
+                let mut buf = [0_u32; 512];
+                decoder
+                    .eval_bitset(
+                        &encoded,
+                        &mut buf,
+                        u32::try_from(total).unwrap(),
+                        max_exclusive,
+                        &bitset,
+                        BitsMut {
+                            bytes: &mut sel,
+                            bit_offset,
+                        },
+                    )
+                    .unwrap();
+
+                for (row, &val) in values.iter().enumerate() {
+                    let pos = bit_offset + row;
+                    let was_set = (before[pos >> 3] >> (pos & 7)) & 1 != 0;
+                    let matches = ((bitset[(val as usize) >> 6] >> (val & 63)) & 1) != 0;
+                    let got = (sel[pos >> 3] >> (pos & 7)) & 1 != 0;
+                    assert_eq!(
+                        got,
+                        was_set && matches,
+                        "bw={bit_width} bit_offset={bit_offset} row={row} val={val}"
+                    );
+                }
+            }
+        }
     }
 }
