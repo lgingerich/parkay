@@ -101,32 +101,56 @@ impl AlpCursor {
     }
 
     /// Evaluates a `FLOAT` comparison operator over `selection.row_count()` dense
-    /// (non-null) `ALP` values via [`AlpDecoder::eval_f32`].
+    /// (non-null) `ALP` values via [`AlpDecoder::eval_f32`] or
+    /// [`AlpDecoder::eval_f32_total`].
     pub(super) fn eval_f32(
         &mut self,
         stream: &[u8],
         op: ScalarCompareOp<f32>,
+        total_order: bool,
         unsorted_scratch: &mut Vec<u32>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
         let count = selection.row_count();
-        self.decoder
-            .eval_f32(stream, op, selection.bits_mut(), count, unsorted_scratch)?;
+        if total_order {
+            self.decoder.eval_f32_total(
+                stream,
+                op,
+                selection.bits_mut(),
+                count,
+                unsorted_scratch,
+            )?;
+        } else {
+            self.decoder
+                .eval_f32(stream, op, selection.bits_mut(), count, unsorted_scratch)?;
+        }
         Ok(())
     }
 
     /// Evaluates a `DOUBLE` comparison operator over `selection.row_count()` dense
-    /// (non-null) `ALP` values via [`AlpDecoder::eval_f64`].
+    /// (non-null) `ALP` values via [`AlpDecoder::eval_f64`] or
+    /// [`AlpDecoder::eval_f64_total`].
     pub(super) fn eval_f64(
         &mut self,
         stream: &[u8],
         op: ScalarCompareOp<f64>,
+        total_order: bool,
         unsorted_scratch: &mut Vec<u32>,
         selection: &mut RowSelectionMut<'_>,
     ) -> Result<(), PageReadError> {
         let count = selection.row_count();
-        self.decoder
-            .eval_f64(stream, op, selection.bits_mut(), count, unsorted_scratch)?;
+        if total_order {
+            self.decoder.eval_f64_total(
+                stream,
+                op,
+                selection.bits_mut(),
+                count,
+                unsorted_scratch,
+            )?;
+        } else {
+            self.decoder
+                .eval_f64(stream, op, selection.bits_mut(), count, unsorted_scratch)?;
+        }
         Ok(())
     }
 }

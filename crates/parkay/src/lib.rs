@@ -114,6 +114,7 @@ const _: () = {
     movable_and_shareable::<pruning::BloomFilterHeader>();
     movable_and_shareable::<pruning::BloomFilter<'static>>();
     movable_and_shareable::<pruning::Value<'static>>();
+    movable_and_shareable::<pruning::FloatOrder>();
     movable_and_shareable::<pruning::Predicate<'static>>();
     movable_and_shareable::<pruning::PruneResult>();
     movable_and_shareable::<pruning::ColumnPruner>();

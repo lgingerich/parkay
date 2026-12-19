@@ -14,6 +14,7 @@ pub(crate) mod delta_length_byte_array;
 pub(crate) mod plain;
 pub(crate) mod rle;
 
+use std::cmp::Ordering;
 use std::num::NonZeroU32;
 
 use thiserror::Error;
@@ -106,6 +107,41 @@ impl<T: Copy + PartialOrd> ScalarCompareOp<T> {
     }
 }
 
+impl<T: Copy> ScalarCompareOp<T> {
+    /// Evaluates this comparison operator against `value` using total ordering `cmp`.
+    #[inline]
+    pub(crate) fn eval_by(self, value: T, cmp: impl Fn(T, T) -> Ordering) -> bool {
+        match self {
+            Self::Eq(lit) => cmp(value, lit) == Ordering::Equal,
+            Self::NotEq(lit) => cmp(value, lit) != Ordering::Equal,
+            Self::Lt(lit) => cmp(value, lit) == Ordering::Less,
+            Self::LtEq(lit) => cmp(value, lit) != Ordering::Greater,
+            Self::Gt(lit) => cmp(value, lit) == Ordering::Greater,
+            Self::GtEq(lit) => cmp(value, lit) != Ordering::Less,
+            Self::Between { low, high } => {
+                cmp(value, low) != Ordering::Less && cmp(value, high) != Ordering::Greater
+            }
+        }
+    }
+
+    /// Maps this comparison operator's literal(s) through `map`.
+    #[inline]
+    pub(crate) fn map<U>(self, mut map: impl FnMut(T) -> U) -> ScalarCompareOp<U> {
+        match self {
+            Self::Eq(v) => ScalarCompareOp::Eq(map(v)),
+            Self::NotEq(v) => ScalarCompareOp::NotEq(map(v)),
+            Self::Lt(v) => ScalarCompareOp::Lt(map(v)),
+            Self::LtEq(v) => ScalarCompareOp::LtEq(map(v)),
+            Self::Gt(v) => ScalarCompareOp::Gt(map(v)),
+            Self::GtEq(v) => ScalarCompareOp::GtEq(map(v)),
+            Self::Between { low, high } => ScalarCompareOp::Between {
+                low: map(low),
+                high: map(high),
+            },
+        }
+    }
+}
+
 /// Typed non-`In` numeric comparison operator shared across Layer 2 (`BYTE_STREAM_SPLIT`)
 /// and Layer 3 (`PreparedPredicate::as_numeric_compare_op`, `resolve_non_dictionary_filter`).
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +152,8 @@ pub(crate) enum NumericCompareOp {
     UInt64(ScalarCompareOp<u64>),
     Float(ScalarCompareOp<f32>),
     Double(ScalarCompareOp<f64>),
+    FloatTotal(ScalarCompareOp<f32>),
+    DoubleTotal(ScalarCompareOp<f64>),
 }
 
 /// The PLAIN `BYTE_ARRAY` input ended inside a 4-byte length prefix or before a value

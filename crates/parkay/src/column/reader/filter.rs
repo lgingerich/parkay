@@ -197,6 +197,7 @@ impl ColumnReader {
             plan.compare_order,
             plan.stored_form,
             plan.leaf_nullable(),
+            active.options.float_order(),
             &mut self.storage.in_scratch,
         )?;
         let mut chunk_filter = ChunkFilter::new(&prepared, plan, active.options);
@@ -602,11 +603,25 @@ fn resolve_non_dictionary_filter<'a>(
             _ => None,
         },
         PageEncoding::Alp(AlpValueType::Float) => match prepared.as_numeric_compare_op() {
-            Some(NumericCompareOp::Float(op)) => Some(EncodedFilter::AlpFloat(op)),
+            Some(NumericCompareOp::Float(op)) => Some(EncodedFilter::AlpFloat {
+                op,
+                total_order: false,
+            }),
+            Some(NumericCompareOp::FloatTotal(op)) => Some(EncodedFilter::AlpFloat {
+                op,
+                total_order: true,
+            }),
             _ => None,
         },
         PageEncoding::Alp(AlpValueType::Double) => match prepared.as_numeric_compare_op() {
-            Some(NumericCompareOp::Double(op)) => Some(EncodedFilter::AlpDouble(op)),
+            Some(NumericCompareOp::Double(op)) => Some(EncodedFilter::AlpDouble {
+                op,
+                total_order: false,
+            }),
+            Some(NumericCompareOp::DoubleTotal(op)) => Some(EncodedFilter::AlpDouble {
+                op,
+                total_order: true,
+            }),
             _ => None,
         },
         PageEncoding::Plain => match plan.values_decode {
@@ -646,6 +661,7 @@ fn resolve_non_dictionary_filter<'a>(
                 SplitValues::AsStored(WIDTH_FOUR),
                 Some(
                     op @ (NumericCompareOp::Float(_)
+                    | NumericCompareOp::FloatTotal(_)
                     | NumericCompareOp::Int32(_)
                     | NumericCompareOp::UInt32(_)),
                 ),
@@ -654,6 +670,7 @@ fn resolve_non_dictionary_filter<'a>(
                 SplitValues::AsStored(WIDTH_EIGHT),
                 Some(
                     op @ (NumericCompareOp::Double(_)
+                    | NumericCompareOp::DoubleTotal(_)
                     | NumericCompareOp::Int64(_)
                     | NumericCompareOp::UInt64(_)),
                 ),

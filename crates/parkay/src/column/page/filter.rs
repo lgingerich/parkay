@@ -61,9 +61,15 @@ pub(in crate::column) enum EncodedFilter<'a> {
     /// `RLE` `BOOLEAN` page matching `value == target`.
     RleBoolean(bool),
     /// `ALP` `FLOAT` page evaluated against a single-precision comparison operator.
-    AlpFloat(ScalarCompareOp<f32>),
+    AlpFloat {
+        op: ScalarCompareOp<f32>,
+        total_order: bool,
+    },
     /// `ALP` `DOUBLE` page evaluated against a double-precision comparison operator.
-    AlpDouble(ScalarCompareOp<f64>),
+    AlpDouble {
+        op: ScalarCompareOp<f64>,
+        total_order: bool,
+    },
     /// Unconverted fixed-width `PLAIN` page evaluated directly on raw page bytes.
     PlainFixed(ValueWidth),
     /// `PLAIN` `BOOLEAN` page matching `bit == target`.

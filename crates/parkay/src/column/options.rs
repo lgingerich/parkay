@@ -1,5 +1,7 @@
 //! Explicit options for reading one column chunk.
 
+use crate::pruning::FloatOrder;
+
 /// Output buffer layout for variable-width `BYTE_ARRAY` columns (`Binary` / `Utf8`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -61,13 +63,15 @@ pub struct ReadOptions {
     dictionary_codes: bool,
     encoded_pushdown: bool,
     binary_layout: BinaryLayout,
+    float_order: FloatOrder,
 }
 
 impl ReadOptions {
     /// The default options: page CRC-32 checksums are verified whenever a page header
     /// carries one, `BYTE_ARRAY` values are read as raw bytes with 32-bit offsets without
-    /// UTF-8 validation, dictionary-encoded pages are materialized into values, and
-    /// encoded predicate pushdown is enabled.
+    /// UTF-8 validation, dictionary-encoded pages are materialized into values, encoded
+    /// predicate pushdown is enabled, and floating-point predicates use
+    /// [`FloatOrder::Sql`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -76,6 +80,7 @@ impl ReadOptions {
             dictionary_codes: false,
             encoded_pushdown: true,
             binary_layout: BinaryLayout::Offsets32,
+            float_order: FloatOrder::Sql,
         }
     }
 
@@ -169,6 +174,23 @@ impl ReadOptions {
     #[must_use]
     pub const fn encoded_pushdown(&self) -> bool {
         self.encoded_pushdown
+    }
+
+    /// Sets the floating-point comparison semantics (`FLOAT`, `DOUBLE`, `FLOAT16`) used
+    /// by [`ColumnReader::filter`](super::ColumnReader::filter) and
+    /// [`ColumnReader::filter_indexed`](super::ColumnReader::filter_indexed).
+    ///
+    /// Defaults to [`FloatOrder::Sql`].
+    #[must_use]
+    pub const fn with_float_order(mut self, float_order: FloatOrder) -> Self {
+        self.float_order = float_order;
+        self
+    }
+
+    /// Floating-point comparison semantics selected for predicate filtering.
+    #[must_use]
+    pub const fn float_order(&self) -> FloatOrder {
+        self.float_order
     }
 }
 

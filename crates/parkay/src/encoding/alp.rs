@@ -15,6 +15,7 @@
 //! jump across whole vectors in O(1) via the offset table and seek within a vector in
 //! O(1) without unpacking.
 
+use std::cmp::Ordering;
 use std::num::{NonZeroU8, NonZeroU16};
 
 use crate::encoding::ScalarCompareOp;
@@ -385,7 +386,27 @@ impl AlpDecoder {
         unsorted_scratch: &mut Vec<u32>,
     ) -> Result<(), AlpError> {
         debug_assert_eq!(self.value_type, AlpValueType::Float);
-        self.eval_typed::<f32, 4>(stream, op, selection, count, unsorted_scratch)
+        self.eval_typed::<f32, 4>(stream, op, false, selection, count, unsorted_scratch)
+    }
+
+    /// Evaluates a `FLOAT` comparison operator under IEEE 754 `totalOrder` directly on
+    /// ALP's compressed vectors over `count` dense values, combining the result into
+    /// `selection` in place with bitwise AND.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlpError`] if fewer than `count` values remain or a touched vector is
+    /// malformed.
+    pub(crate) fn eval_f32_total(
+        &mut self,
+        stream: &[u8],
+        op: ScalarCompareOp<f32>,
+        selection: BitsMut<'_>,
+        count: u32,
+        unsorted_scratch: &mut Vec<u32>,
+    ) -> Result<(), AlpError> {
+        debug_assert_eq!(self.value_type, AlpValueType::Float);
+        self.eval_typed::<f32, 4>(stream, op, true, selection, count, unsorted_scratch)
     }
 
     /// Evaluates a `DOUBLE` comparison operator directly on ALP's compressed vectors over
@@ -405,7 +426,27 @@ impl AlpDecoder {
         unsorted_scratch: &mut Vec<u32>,
     ) -> Result<(), AlpError> {
         debug_assert_eq!(self.value_type, AlpValueType::Double);
-        self.eval_typed::<f64, 8>(stream, op, selection, count, unsorted_scratch)
+        self.eval_typed::<f64, 8>(stream, op, false, selection, count, unsorted_scratch)
+    }
+
+    /// Evaluates a `DOUBLE` comparison operator under IEEE 754 `totalOrder` directly on
+    /// ALP's compressed vectors over `count` dense values, combining the result into
+    /// `selection` in place with bitwise AND.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlpError`] if fewer than `count` values remain or a touched vector is
+    /// malformed.
+    pub(crate) fn eval_f64_total(
+        &mut self,
+        stream: &[u8],
+        op: ScalarCompareOp<f64>,
+        selection: BitsMut<'_>,
+        count: u32,
+        unsorted_scratch: &mut Vec<u32>,
+    ) -> Result<(), AlpError> {
+        debug_assert_eq!(self.value_type, AlpValueType::Double);
+        self.eval_typed::<f64, 8>(stream, op, true, selection, count, unsorted_scratch)
     }
 
     /// Type-specialized compressed-domain evaluation loop for `f32` (`W = 4`) or `f64`
@@ -421,6 +462,7 @@ impl AlpDecoder {
         &mut self,
         stream: &[u8],
         op: ScalarCompareOp<T>,
+        total_order: bool,
         selection: BitsMut<'_>,
         count: u32,
         unsorted_scratch: &mut Vec<u32>,
@@ -481,7 +523,7 @@ impl AlpDecoder {
                     cached
                 }
                 Some(_) | None => {
-                    let resolved = resolve_delta_rule::<T, W>(active, op);
+                    let resolved = resolve_delta_rule::<T, W>(active, op, total_order);
                     cached_rule = Some((rule_key.0, rule_key.1, rule_key.2, rule_key.3, resolved));
                     resolved
                 }
@@ -523,6 +565,7 @@ impl AlpDecoder {
                 },
                 take,
                 op,
+                total_order,
                 rule,
                 unsorted_scratch,
             )?;
@@ -533,12 +576,17 @@ impl AlpDecoder {
 
     /// Evaluates `take` elements of the active vector in [`EVAL_BLOCK_ROWS`]-element
     /// sub-blocks, allocating a stack delta tile only for `InRange`/`OutsideRange` rules.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal ALP vector loop forwarding operator, order mode, rule, and scratch"
+    )]
     fn eval_active_vector<T: AlpFloat<W>, const W: usize>(
         &mut self,
         stream: &[u8],
         selection: BitsMut<'_>,
         take: u32,
         op: ScalarCompareOp<T>,
+        total_order: bool,
         rule: Option<VectorDeltaRule>,
         unsorted_scratch: &mut Vec<u32>,
     ) -> Result<(), AlpError> {
@@ -553,6 +601,7 @@ impl AlpDecoder {
                     selection,
                     take,
                     op,
+                    total_order,
                     Some(delta_rule),
                     Some(&mut tile),
                     unsorted_scratch,
@@ -564,6 +613,7 @@ impl AlpDecoder {
                     selection,
                     take,
                     op,
+                    total_order,
                     rule,
                     None,
                     unsorted_scratch,
@@ -584,6 +634,7 @@ impl AlpDecoder {
         selection: BitsMut<'_>,
         take: u32,
         op: ScalarCompareOp<T>,
+        total_order: bool,
         rule: Option<VectorDeltaRule>,
         mut tile: Option<&mut [T::Int; TILE_VALUE_COUNT]>,
         unsorted_scratch: &mut Vec<u32>,
@@ -605,6 +656,7 @@ impl AlpDecoder {
                 stream,
                 sub_count as u16,
                 op,
+                total_order,
                 rule,
                 tile.as_deref_mut(),
                 unsorted_scratch,
@@ -627,11 +679,16 @@ impl AlpDecoder {
 
     /// Evaluates `sub_count` (`1..=256`) elements within the currently loaded ALP vector,
     /// returning a 32-byte LSB-first match mask and advancing the cursor by `sub_count`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal ALP sub-block evaluator forwarding operator, order mode, rule, and scratch"
+    )]
     fn eval_active_subblock<T: AlpFloat<W>, const W: usize>(
         &mut self,
         stream: &[u8],
         sub_count: u16,
         op: ScalarCompareOp<T>,
+        total_order: bool,
         rule: Option<VectorDeltaRule>,
         tile: Option<&mut [T::Int; TILE_VALUE_COUNT]>,
         unsorted_scratch: &mut Vec<u32>,
@@ -645,6 +702,7 @@ impl AlpDecoder {
                 stream,
                 count_usize,
                 op,
+                total_order,
                 unsorted_scratch,
             );
         };
@@ -704,6 +762,7 @@ impl AlpDecoder {
                 in_vector,
                 count_usize,
                 op,
+                total_order,
                 active,
                 unsorted_scratch,
                 &mut match_mask,
@@ -723,6 +782,7 @@ impl AlpDecoder {
         stream: &[u8],
         count_usize: usize,
         op: ScalarCompareOp<T>,
+        total_order: bool,
         unsorted_scratch: &mut Vec<u32>,
     ) -> Result<[u8; 32], AlpError> {
         let mut decoded_buf = [[0_u8; W]; EVAL_BLOCK_ROWS as usize];
@@ -735,7 +795,7 @@ impl AlpDecoder {
             let mut byte = 0_u8;
             for bit in 0..octet {
                 let value = T::from_le_bytes(decoded_buf[offset + bit]);
-                byte |= u8::from(op.eval(value)) << bit;
+                byte |= u8::from(eval_alp_op(op, value, total_order)) << bit;
             }
             match_mask[offset >> 3] = byte;
             offset += octet;
@@ -1167,6 +1227,7 @@ trait AlpFloat<const W: usize>: Copy + PartialOrd {
     fn decode_value(delta: u64, active: ActiveVector) -> Self;
     fn from_le_bytes(bytes: [u8; W]) -> Self;
     fn is_nan(self) -> bool;
+    fn cmp_total(self, other: Self) -> Ordering;
     fn approx_delta(target: Self, active: ActiveVector, max_delta: u64) -> Option<u64>;
     fn eval_delta_range(deltas: &[Self::Int], low: u64, high: u64, invert: bool, out: &mut [u8]);
     fn decode_scalar(delta: Self::Int, for_bits: Self::Int, scale0: Self, scale1: Self) -> [u8; W];
@@ -1241,6 +1302,11 @@ macro_rules! impl_alp_float_scalar_methods {
         #[inline]
         fn is_nan(self) -> bool {
             Self::is_nan(self)
+        }
+
+        #[inline]
+        fn cmp_total(self, other: Self) -> Ordering {
+            Self::total_cmp(&self, &other)
         }
 
         #[inline]
@@ -1405,36 +1471,52 @@ impl AlpFloat<8> for f64 {
     impl_alp_float_scalar_methods!(u64, 8);
 }
 
+#[inline]
+fn eval_alp_op<T: AlpFloat<W>, const W: usize>(
+    op: ScalarCompareOp<T>,
+    value: T,
+    total_order: bool,
+) -> bool {
+    if total_order {
+        op.eval_by(value, T::cmp_total)
+    } else {
+        op.eval(value)
+    }
+}
+
 /// Resolves `op` over a vector's non-exception deltas `0..=max_delta` into a
 /// [`VectorDeltaRule`], or `None` when signed FOR addition can wrap across `0..=max_delta`.
 #[inline(never)]
 fn resolve_delta_rule<T: AlpFloat<W>, const W: usize>(
     active: ActiveVector,
     op: ScalarCompareOp<T>,
+    total_order: bool,
 ) -> Option<VectorDeltaRule> {
-    // IEEE-754 NaN targets: `!= NaN` is always true for every finite delta; all other
-    // comparisons with a NaN bound are always false.
-    match op {
-        ScalarCompareOp::NotEq(target) if target.is_nan() => {
-            return Some(VectorDeltaRule::AllTrue);
+    if !total_order {
+        // IEEE-754 / SQL NaN targets: `!= NaN` is always true for every finite delta;
+        // all other comparisons with a NaN bound are always false.
+        match op {
+            ScalarCompareOp::NotEq(target) if target.is_nan() => {
+                return Some(VectorDeltaRule::AllTrue);
+            }
+            ScalarCompareOp::Eq(target)
+            | ScalarCompareOp::Lt(target)
+            | ScalarCompareOp::LtEq(target)
+            | ScalarCompareOp::Gt(target)
+            | ScalarCompareOp::GtEq(target)
+                if target.is_nan() =>
+            {
+                return Some(VectorDeltaRule::AllFalse);
+            }
+            ScalarCompareOp::Between { low, high } if low.is_nan() || high.is_nan() => {
+                return Some(VectorDeltaRule::AllFalse);
+            }
+            _ => {}
         }
-        ScalarCompareOp::Eq(target)
-        | ScalarCompareOp::Lt(target)
-        | ScalarCompareOp::LtEq(target)
-        | ScalarCompareOp::Gt(target)
-        | ScalarCompareOp::GtEq(target)
-            if target.is_nan() =>
-        {
-            return Some(VectorDeltaRule::AllFalse);
-        }
-        ScalarCompareOp::Between { low, high } if low.is_nan() || high.is_nan() => {
-            return Some(VectorDeltaRule::AllFalse);
-        }
-        _ => {}
     }
     if active.bit_width == 0 {
         let value = T::decode_value(0, active);
-        return Some(if op.eval(value) {
+        return Some(if eval_alp_op(op, value, total_order) {
             VectorDeltaRule::AllTrue
         } else {
             VectorDeltaRule::AllFalse
@@ -1444,7 +1526,12 @@ fn resolve_delta_rule<T: AlpFloat<W>, const W: usize>(
     if !T::is_monotonic(active.frame_of_reference, max_delta) {
         return None;
     }
-    Some(resolve_monotonic_rule::<T, W>(active, max_delta, op))
+    Some(resolve_monotonic_rule::<T, W>(
+        active,
+        max_delta,
+        op,
+        total_order,
+    ))
 }
 
 /// Finds the smallest `delta` in `0..=max_delta` for which `predicate(delta)` holds,
@@ -1489,22 +1576,61 @@ fn first_delta_near(
     Some(hi)
 }
 
+#[inline]
+fn alp_ge<T: AlpFloat<W>, const W: usize>(a: T, b: T, total_order: bool) -> bool {
+    if total_order {
+        T::cmp_total(a, b) != Ordering::Less
+    } else {
+        a >= b
+    }
+}
+
+#[inline]
+fn alp_gt<T: AlpFloat<W>, const W: usize>(a: T, b: T, total_order: bool) -> bool {
+    if total_order {
+        T::cmp_total(a, b) == Ordering::Greater
+    } else {
+        a > b
+    }
+}
+
+#[inline]
+fn alp_eq<T: AlpFloat<W>, const W: usize>(a: T, b: T, total_order: bool) -> bool {
+    if total_order {
+        T::cmp_total(a, b) == Ordering::Equal
+    } else {
+        a == b
+    }
+}
+
+#[inline]
+const fn delta_range_rule(low: u64, high: u64, max_delta: u64) -> VectorDeltaRule {
+    if low > high {
+        VectorDeltaRule::AllFalse
+    } else if low == 0 && high == max_delta {
+        VectorDeltaRule::AllTrue
+    } else {
+        VectorDeltaRule::InRange { low, high }
+    }
+}
+
 /// Resolves a [`ScalarCompareOp`] over a monotonic ALP vector (`0..=max_delta`) into an
 /// exact integer-space [`VectorDeltaRule`].
 fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
     active: ActiveVector,
     max_delta: u64,
     op: ScalarCompareOp<T>,
+    total_order: bool,
 ) -> VectorDeltaRule {
     let decode = |d: u64| T::decode_value(d, active);
     let lower_bound = |t: T| {
         first_delta_near(max_delta, T::approx_delta(t, active, max_delta), |d| {
-            decode(d) >= t
+            alp_ge(decode(d), t, total_order)
         })
     };
     let upper_bound = |t: T| {
         first_delta_near(max_delta, T::approx_delta(t, active, max_delta), |d| {
-            decode(d) > t
+            alp_gt(decode(d), t, total_order)
         })
     };
     match op {
@@ -1512,25 +1638,22 @@ fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
             let Some(low) = lower_bound(target) else {
                 return VectorDeltaRule::AllFalse;
             };
-            if decode(low) != target {
+            if !alp_eq(decode(low), target, total_order) {
                 return VectorDeltaRule::AllFalse;
             }
-            let high = match first_delta_near(max_delta, Some(low.saturating_add(1)), |d| {
-                decode(d) > target
-            }) {
-                Some(h) => h - 1,
-                None => max_delta,
-            };
-            if low > high {
-                VectorDeltaRule::AllFalse
-            } else if low == 0 && high == max_delta {
-                VectorDeltaRule::AllTrue
-            } else {
-                VectorDeltaRule::InRange { low, high }
-            }
+            let high = first_delta_near(max_delta, Some(low.saturating_add(1)), |d| {
+                alp_gt(decode(d), target, total_order)
+            })
+            .map_or(max_delta, |h| h - 1);
+            delta_range_rule(low, high, max_delta)
         }
         ScalarCompareOp::NotEq(target) => {
-            match resolve_monotonic_rule::<T, W>(active, max_delta, ScalarCompareOp::Eq(target)) {
+            match resolve_monotonic_rule::<T, W>(
+                active,
+                max_delta,
+                ScalarCompareOp::Eq(target),
+                total_order,
+            ) {
                 VectorDeltaRule::AllFalse => VectorDeltaRule::AllTrue,
                 VectorDeltaRule::AllTrue => VectorDeltaRule::AllFalse,
                 VectorDeltaRule::InRange { low, high } => {
@@ -1577,6 +1700,9 @@ fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
             low: lo_f,
             high: hi_f,
         } => {
+            if alp_gt(lo_f, hi_f, total_order) {
+                return VectorDeltaRule::AllFalse;
+            }
             let Some(low) = lower_bound(lo_f) else {
                 return VectorDeltaRule::AllFalse;
             };
@@ -1585,13 +1711,7 @@ fn resolve_monotonic_rule<T: AlpFloat<W>, const W: usize>(
                 Some(h) => h - 1,
                 None => max_delta,
             };
-            if low > high {
-                VectorDeltaRule::AllFalse
-            } else if low == 0 && high == max_delta {
-                VectorDeltaRule::AllTrue
-            } else {
-                VectorDeltaRule::InRange { low, high }
-            }
+            delta_range_rule(low, high, max_delta)
         }
     }
 }
@@ -1901,11 +2021,16 @@ fn patch_exceptions<const W: usize>(
 /// Evaluates `op` over exceptions landing in `in_vector..in_vector + count` and patches
 /// their bits in `match_mask`. Kept out of line so `eval_active_subblock` stays compact.
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal ALP exception patcher forwarding stream, operator, order mode, and scratch"
+)]
 fn eval_patch_exceptions<T: AlpFloat<W>, const W: usize>(
     stream: &[u8],
     in_vector: u16,
     count: usize,
     op: ScalarCompareOp<T>,
+    total_order: bool,
     active: &mut ActiveVector,
     unsorted_scratch: &mut Vec<u32>,
     match_mask: &mut [u8; 32],
@@ -1924,7 +2049,7 @@ fn eval_patch_exceptions<T: AlpFloat<W>, const W: usize>(
         active,
         unsorted_scratch,
         |rel, raw_bytes| {
-            let matched = op.eval(T::from_le_bytes(raw_bytes));
+            let matched = eval_alp_op(op, T::from_le_bytes(raw_bytes), total_order);
             let bit = 1_u8 << (rel & 7);
             if matched {
                 match_mask[rel >> 3] |= bit;
@@ -3086,21 +3211,128 @@ mod tests {
             },
         ] {
             assert_eq!(
-                resolve_delta_rule::<f32, 4>(active, op),
+                resolve_delta_rule::<f32, 4>(active, op, false),
                 Some(VectorDeltaRule::AllFalse)
             );
         }
         assert_eq!(
-            resolve_delta_rule::<f32, 4>(active, ScalarCompareOp::NotEq(f32::NAN)),
+            resolve_delta_rule::<f32, 4>(active, ScalarCompareOp::NotEq(f32::NAN), false),
             Some(VectorDeltaRule::AllTrue)
         );
         assert_eq!(
-            resolve_delta_rule::<f64, 8>(active, ScalarCompareOp::Lt(f64::NAN)),
+            resolve_delta_rule::<f64, 8>(active, ScalarCompareOp::Lt(f64::NAN), false),
             Some(VectorDeltaRule::AllFalse)
         );
         assert_eq!(
-            resolve_delta_rule::<f64, 8>(active, ScalarCompareOp::NotEq(f64::NAN)),
+            resolve_delta_rule::<f64, 8>(active, ScalarCompareOp::NotEq(f64::NAN), false),
             Some(VectorDeltaRule::AllTrue)
         );
+    }
+
+    #[test]
+    fn eval_alp_total_order_matches_total_cmp_with_exceptions() {
+        use super::ScalarCompareOp;
+        use crate::primitives::BitsMut;
+
+        let exc_f32: Vec<(u16, u64)> = vec![
+            (0, u64::from(0xFFFF_FFFF_u32)),
+            (3, u64::from((-f32::NAN).to_bits())),
+            (7, u64::from((-0.0_f32).to_bits())),
+            (11, u64::from(0.0_f32.to_bits())),
+            (15, u64::from(f32::NEG_INFINITY.to_bits())),
+            (19, u64::from(f32::INFINITY.to_bits())),
+            (23, u64::from(f32::NAN.to_bits())),
+            (27, u64::from(0x7FFF_FFFF_u32)),
+        ];
+        // Vector 0: monotonic bit_width=4 covering [-5.0..=10.0] with NaN / ±0.0 exceptions.
+        // Vector 1: constant bit_width=0 holding +0.0 with -0.0 and -NaN exceptions.
+        let page = AlpPageSpec {
+            value_type: AlpValueType::Float,
+            log_vector_size: 5,
+            vectors: vec![
+                AlpVectorSpec {
+                    exponent: 0,
+                    factor: 0,
+                    frame_of_reference: (-5_i32).cast_unsigned().into(),
+                    bit_width: 4,
+                    deltas: (0..32_u64).map(|i| i % 16).collect(),
+                    exceptions: exc_f32,
+                },
+                AlpVectorSpec {
+                    exponent: 0,
+                    factor: 0,
+                    frame_of_reference: 0,
+                    bit_width: 0,
+                    deltas: vec![0; 32],
+                    exceptions: vec![
+                        (2, u64::from((-0.0_f32).to_bits())),
+                        (5, u64::from((-f32::NAN).to_bits())),
+                        (9, u64::from(f32::NAN.to_bits())),
+                    ],
+                },
+            ],
+        };
+        let stream = page.encode();
+        let expected_bytes = page.expected_bytes();
+        let expected: Vec<f32> = expected_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+
+        let ops: Vec<ScalarCompareOp<f32>> = [-f32::NAN, -0.0_f32, 0.0_f32, 3.0_f32, f32::NAN]
+            .into_iter()
+            .flat_map(|t| {
+                [
+                    ScalarCompareOp::Eq(t),
+                    ScalarCompareOp::NotEq(t),
+                    ScalarCompareOp::Lt(t),
+                    ScalarCompareOp::LtEq(t),
+                    ScalarCompareOp::Gt(t),
+                    ScalarCompareOp::GtEq(t),
+                ]
+            })
+            .chain([
+                ScalarCompareOp::Between {
+                    low: -f32::NAN,
+                    high: -0.0_f32,
+                },
+                ScalarCompareOp::Between {
+                    low: -0.0_f32,
+                    high: -0.0_f32,
+                },
+                ScalarCompareOp::Between {
+                    low: 0.0_f32,
+                    high: -0.0_f32,
+                },
+                ScalarCompareOp::Between {
+                    low: -0.0_f32,
+                    high: f32::NAN,
+                },
+            ])
+            .collect();
+
+        for op in ops {
+            let mut dec = AlpDecoder::new(&stream, AlpValueType::Float).unwrap();
+            let mut sel = vec![0xFF_u8; expected.len().div_ceil(8)];
+            let mut scratch = Vec::new();
+            dec.eval_f32_total(
+                &stream,
+                op,
+                BitsMut {
+                    bytes: &mut sel,
+                    bit_offset: 0,
+                },
+                u32::try_from(expected.len()).unwrap(),
+                &mut scratch,
+            )
+            .unwrap();
+            for (i, &val) in expected.iter().enumerate() {
+                let got = (sel[i >> 3] >> (i & 7)) & 1 != 0;
+                let want = op.eval_by(val, |a, b| a.total_cmp(&b));
+                assert_eq!(got, want, "alp f32 total op={op:?} row={i} val={val:?}");
+            }
+        }
     }
 }

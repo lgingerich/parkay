@@ -6,7 +6,7 @@ use std::ops::Range;
 use super::bloom::BloomFilter;
 use super::column_index::ColumnIndex;
 use super::offset_index::OffsetIndex;
-use super::predicate::{Predicate, PruneResult, Value};
+use super::predicate::{FloatOrder, Predicate, PruneResult, Value};
 use super::trust::{
     ValueOrder, is_buggy_deprecated_writer, resolve_deprecated_order, resolve_modern_order,
 };
@@ -136,6 +136,7 @@ pub struct ColumnPruner {
     physical_type: Option<PhysicalType>,
     type_length: Option<u32>,
     flags: u8,
+    float_order: FloatOrder,
     modern_order: Option<ValueOrder>,
     deprecated_order: Option<ValueOrder>,
 }
@@ -197,9 +198,27 @@ impl ColumnPruner {
             physical_type,
             type_length,
             flags,
+            float_order: FloatOrder::Sql,
             modern_order,
             deprecated_order,
         }
+    }
+
+    /// Configures floating-point comparison semantics (`FLOAT`, `DOUBLE`, `FLOAT16`) for
+    /// statistics, page-index, and Bloom-filter pruning.
+    ///
+    /// Defaults to [`FloatOrder::Sql`]. Set to [`FloatOrder::Total`] for exact IEEE 754
+    /// `totalOrder` semantics (`-NaN < -∞ < ... < -0.0 < +0.0 < ... < +∞ < +NaN`).
+    #[must_use]
+    pub const fn with_float_order(mut self, float_order: FloatOrder) -> Self {
+        self.float_order = float_order;
+        self
+    }
+
+    /// Floating-point comparison semantics active on this pruner.
+    #[must_use]
+    pub const fn float_order(&self) -> FloatOrder {
+        self.float_order
     }
 
     const fn is_repeated(&self) -> bool {
@@ -483,10 +502,14 @@ impl ColumnPruner {
             return false;
         };
 
-        let is_float = matches!(
-            order,
-            ValueOrder::Float { .. } | ValueOrder::Double { .. } | ValueOrder::Float16 { .. }
-        );
+        let needs_nan_check = match order {
+            ValueOrder::Float { ieee_total }
+            | ValueOrder::Double { ieee_total }
+            | ValueOrder::Float16 { ieee_total } => {
+                !(self.float_order == FloatOrder::Total && ieee_total)
+            }
+            _ => false,
+        };
         out.push_n(plan.excl_prefix_end, PruneResult::Exclude);
         self.prune_page_range_linear(
             view,
@@ -496,7 +519,7 @@ impl ColumnPruner {
             true,
             out,
         );
-        self.fill_all_match_band(view, plan.all_start..plan.all_end, is_float, out);
+        self.fill_all_match_band(view, plan.all_start..plan.all_end, needs_nan_check, out);
         self.prune_page_range_linear(
             view,
             plan.all_end..plan.excl_suffix_start,
@@ -539,7 +562,13 @@ impl ColumnPruner {
                 Ord::cmp,
             ),
             float: |F, ieee_total| {
-                plan_sorted_float::<F>(column_index, ascending, ieee_total, predicate)
+                plan_sorted_float::<F>(
+                    column_index,
+                    ascending,
+                    ieee_total,
+                    self.float_order,
+                    predicate,
+                )
             },
         )
     }
@@ -629,6 +658,7 @@ impl ColumnPruner {
             Value::Int64(v) => Some(bloom.might_contain_i64(v)),
             Value::Float(v) => Some(bloom_probe_float(
                 bloom,
+                self.float_order,
                 v.is_nan(),
                 v == 0.0,
                 &v.to_le_bytes(),
@@ -637,6 +667,7 @@ impl ColumnPruner {
             )),
             Value::Double(v) => Some(bloom_probe_float(
                 bloom,
+                self.float_order,
                 v.is_nan(),
                 v == 0.0,
                 &v.to_le_bytes(),
@@ -660,6 +691,7 @@ impl ColumnPruner {
                     let f16 = decode_le(bytes, Float16::from_le_bytes)?;
                     return Some(bloom_probe_float(
                         bloom,
+                        self.float_order,
                         f16.is_nan(),
                         f16.is_zero(),
                         bytes,
@@ -784,7 +816,14 @@ impl ColumnPruner {
                 }
             },
             float: |F, ieee_total| {
-                prune_float::<F>(unit, non_null_count, exact, ieee_total, predicate)
+                prune_float::<F>(
+                    unit,
+                    non_null_count,
+                    exact,
+                    ieee_total,
+                    self.float_order,
+                    predicate,
+                )
             },
         )
     }
@@ -894,18 +933,24 @@ fn decode_le<const N: usize, T>(bytes: &[u8], from_le: fn([u8; N]) -> T) -> Opti
 
 fn bloom_probe_float(
     bloom: &BloomFilter<'_>,
+    float_order: FloatOrder,
     is_nan: bool,
     is_zero: bool,
     bytes: &[u8],
     pos_zero: &[u8],
     neg_zero: &[u8],
 ) -> bool {
-    if is_nan {
-        false
-    } else if is_zero {
-        bloom.might_contain_bytes(pos_zero) || bloom.might_contain_bytes(neg_zero)
-    } else {
-        bloom.might_contain_bytes(bytes)
+    match float_order {
+        FloatOrder::Sql => {
+            if is_nan {
+                false
+            } else if is_zero {
+                bloom.might_contain_bytes(pos_zero) || bloom.might_contain_bytes(neg_zero)
+            } else {
+                bloom.might_contain_bytes(bytes)
+            }
+        }
+        FloatOrder::Total => bloom.might_contain_bytes(bytes),
     }
 }
 
@@ -1399,6 +1444,9 @@ trait FloatBound: Copy {
     fn decode_bound(bytes: &[u8]) -> Option<Self>;
     fn extract_value(value: Value<'_>) -> Option<Self>;
     fn is_nan(self) -> bool;
+    fn is_zero(self) -> bool;
+    fn neg_zero() -> Self;
+    fn pos_zero() -> Self;
     fn is_sign_negative(self) -> bool;
     fn total_cmp(self, other: Self) -> Ordering;
     fn partial_cmp(self, other: Self) -> Option<Ordering>;
@@ -1423,6 +1471,21 @@ macro_rules! impl_std_float_bound {
             #[inline]
             fn is_nan(self) -> bool {
                 self.is_nan()
+            }
+
+            #[inline]
+            fn is_zero(self) -> bool {
+                self == 0.0
+            }
+
+            #[inline]
+            fn neg_zero() -> Self {
+                -0.0
+            }
+
+            #[inline]
+            fn pos_zero() -> Self {
+                0.0
             }
 
             #[inline]
@@ -1466,6 +1529,21 @@ impl FloatBound for Float16 {
     }
 
     #[inline]
+    fn is_zero(self) -> bool {
+        self.is_zero()
+    }
+
+    #[inline]
+    fn neg_zero() -> Self {
+        Self::from_bits(0x8000)
+    }
+
+    #[inline]
+    fn pos_zero() -> Self {
+        Self::from_bits(0x0000)
+    }
+
+    #[inline]
     fn is_sign_negative(self) -> bool {
         self.is_sign_negative()
     }
@@ -1482,6 +1560,32 @@ impl FloatBound for Float16 {
 }
 
 fn prune_float<F: FloatBound>(
+    unit: &UnitStats<'_>,
+    non_null_count: Option<u64>,
+    bounds_can_prove_singleton: bool,
+    is_ieee_total_order: bool,
+    float_order: FloatOrder,
+    predicate: &Predicate<'_>,
+) -> PruneResult {
+    match float_order {
+        FloatOrder::Sql => prune_float_sql::<F>(
+            unit,
+            non_null_count,
+            bounds_can_prove_singleton,
+            is_ieee_total_order,
+            predicate,
+        ),
+        FloatOrder::Total => prune_float_total::<F>(
+            unit,
+            non_null_count,
+            bounds_can_prove_singleton,
+            is_ieee_total_order,
+            predicate,
+        ),
+    }
+}
+
+fn prune_float_sql<F: FloatBound>(
     unit: &UnitStats<'_>,
     non_null_count: Option<u64>,
     bounds_can_prove_singleton: bool,
@@ -1616,6 +1720,230 @@ fn prune_float<F: FloatBound>(
     }
 }
 
+fn prune_float_total<F: FloatBound>(
+    unit: &UnitStats<'_>,
+    non_null_count: Option<u64>,
+    bounds_can_prove_singleton: bool,
+    is_ieee_total_order: bool,
+    predicate: &Predicate<'_>,
+) -> PruneResult {
+    let Ok(min_raw) = decode_opt_bound(unit.min_bytes, F::decode_bound) else {
+        return PruneResult::MayMatch;
+    };
+    let Ok(max_raw) = decode_opt_bound(unit.max_bytes, F::decode_bound) else {
+        return PruneResult::MayMatch;
+    };
+
+    let min_is_nan = min_raw.is_some_and(F::is_nan);
+    let max_is_nan = max_raw.is_some_and(F::is_nan);
+    if unit.nan_count == Some(0) && (min_is_nan || max_is_nan) {
+        return PruneResult::MayMatch;
+    }
+
+    let all_nans_by_count = unit
+        .nan_count
+        .is_some_and(|nans| non_null_count.is_some_and(|nn| nn > 0 && nans == nn));
+
+    if is_ieee_total_order {
+        if let (Some(lo), Some(hi)) = (min_raw, max_raw) {
+            if lo.total_cmp(hi) == Ordering::Greater {
+                return PruneResult::MayMatch;
+            }
+            let same_sign_nan_bounds =
+                lo.is_nan() && hi.is_nan() && lo.is_sign_negative() == hi.is_sign_negative();
+            if same_sign_nan_bounds
+                && unit
+                    .nan_count
+                    .zip(non_null_count)
+                    .is_some_and(|(nans, nn)| nans != nn)
+            {
+                return PruneResult::MayMatch;
+            }
+        }
+        if all_nans_by_count
+            && (min_raw.is_some_and(|v| !v.is_nan()) || max_raw.is_some_and(|v| !v.is_nan()))
+        {
+            return PruneResult::MayMatch;
+        }
+        let result = eval_interval_predicate(
+            min_raw,
+            max_raw,
+            bounds_can_prove_singleton,
+            predicate,
+            &F::extract_value,
+            &|_| false,
+            &F::total_cmp,
+        );
+        if result == PruneResult::MayMatch && all_nans_by_count {
+            return prune_all_nans_total::<F>(predicate);
+        }
+        return result;
+    }
+
+    if all_nans_by_count {
+        return prune_all_nans_total::<F>(predicate);
+    }
+
+    // Under `TypeDefined` order, a NaN bound proves the writer did not follow spec NaN
+    // exclusion rules, so drop both bounds.
+    let (lo, hi) = if min_is_nan || max_is_nan {
+        (None, None)
+    } else {
+        (min_raw, max_raw)
+    };
+
+    if let (Some(a), Some(b)) = (lo, hi)
+        && a.partial_cmp(b) == Some(Ordering::Greater)
+    {
+        return PruneResult::MayMatch;
+    }
+
+    // Conservatively widen zero bounds under `TypeDefined` order (`min = +0.0` -> `-0.0`,
+    // `max = -0.0` -> `+0.0`) so non-normative writers never cause false exclusions or
+    // false `AllMatch` under IEEE 754 `totalOrder`.
+    let lo_adj = lo.map(|v| if v.is_zero() { F::neg_zero() } else { v });
+    let hi_adj = hi.map(|v| if v.is_zero() { F::pos_zero() } else { v });
+
+    let non_nan_result = eval_interval_predicate(
+        lo_adj,
+        hi_adj,
+        bounds_can_prove_singleton,
+        predicate,
+        &F::extract_value,
+        &|_| false,
+        &F::total_cmp,
+    );
+
+    if unit.nan_count == Some(0) {
+        return non_nan_result;
+    }
+
+    combine_with_possible_nans_total::<F>(predicate, non_nan_result)
+}
+
+/// Evaluates a predicate under [`FloatOrder::Total`] when every non-null value in the
+/// unit is known to be `NaN` (with unknown sign/payload).
+fn prune_all_nans_total<F: FloatBound>(predicate: &Predicate<'_>) -> PruneResult {
+    if !predicate_all_values(predicate, |v| F::extract_value(v).is_some()) {
+        return PruneResult::MayMatch;
+    }
+    match predicate {
+        Predicate::Eq(v) => match F::extract_value(*v) {
+            Some(x) if !x.is_nan() => PruneResult::Exclude,
+            _ => PruneResult::MayMatch,
+        },
+        Predicate::NotEq(v) => match F::extract_value(*v) {
+            Some(x) if !x.is_nan() => PruneResult::AllMatch,
+            _ => PruneResult::MayMatch,
+        },
+        Predicate::Between { low, high } => match (F::extract_value(*low), F::extract_value(*high))
+        {
+            (Some(lo), Some(hi))
+                if lo.total_cmp(hi) == Ordering::Greater || (!lo.is_nan() && !hi.is_nan()) =>
+            {
+                PruneResult::Exclude
+            }
+            _ => PruneResult::MayMatch,
+        },
+        Predicate::In(values) => {
+            if values
+                .iter()
+                .all(|&v| F::extract_value(v).is_some_and(|x| !x.is_nan()))
+            {
+                PruneResult::Exclude
+            } else {
+                PruneResult::MayMatch
+            }
+        }
+        Predicate::Lt(_)
+        | Predicate::LtEq(_)
+        | Predicate::Gt(_)
+        | Predicate::GtEq(_)
+        | Predicate::IsNull
+        | Predicate::IsNotNull
+        | Predicate::StartsWith { .. }
+        | Predicate::EndsWith { .. }
+        | Predicate::Contains { .. }
+        | Predicate::Like { .. }
+        | Predicate::EqIgnoreAsciiCase(_)
+        | Predicate::NotEqIgnoreAsciiCase(_)
+        | Predicate::InIgnoreAsciiCase(_) => PruneResult::MayMatch,
+    }
+}
+
+/// Combines a `TypeDefined` non-NaN interval outcome with the possible presence of `-NaN`
+/// (`<` every non-NaN) and `+NaN` (`>` every non-NaN) under [`FloatOrder::Total`].
+fn combine_with_possible_nans_total<F: FloatBound>(
+    predicate: &Predicate<'_>,
+    non_nan_result: PruneResult,
+) -> PruneResult {
+    match predicate {
+        Predicate::Eq(v) => match F::extract_value(*v) {
+            Some(x) if !x.is_nan() => match non_nan_result {
+                PruneResult::Exclude => PruneResult::Exclude,
+                PruneResult::AllMatch | PruneResult::MayMatch => PruneResult::MayMatch,
+            },
+            _ => PruneResult::MayMatch,
+        },
+        Predicate::NotEq(v) => match F::extract_value(*v) {
+            Some(x) if !x.is_nan() => match non_nan_result {
+                PruneResult::AllMatch => PruneResult::AllMatch,
+                PruneResult::Exclude | PruneResult::MayMatch => PruneResult::MayMatch,
+            },
+            _ => PruneResult::MayMatch,
+        },
+        Predicate::Between { low, high } => {
+            let (Some(lo), Some(hi)) = (F::extract_value(*low), F::extract_value(*high)) else {
+                return PruneResult::MayMatch;
+            };
+            if lo.total_cmp(hi) == Ordering::Greater {
+                return PruneResult::Exclude;
+            }
+            if lo.is_nan() || hi.is_nan() {
+                return PruneResult::MayMatch;
+            }
+            match non_nan_result {
+                PruneResult::Exclude => PruneResult::Exclude,
+                PruneResult::AllMatch | PruneResult::MayMatch => PruneResult::MayMatch,
+            }
+        }
+        Predicate::In(values) => {
+            if values.is_empty() {
+                return PruneResult::Exclude;
+            }
+            let mut all_non_nan = true;
+            for &v in *values {
+                let Some(x) = F::extract_value(v) else {
+                    return PruneResult::MayMatch;
+                };
+                if x.is_nan() {
+                    all_non_nan = false;
+                }
+            }
+            if !all_non_nan {
+                return PruneResult::MayMatch;
+            }
+            match non_nan_result {
+                PruneResult::Exclude => PruneResult::Exclude,
+                PruneResult::AllMatch | PruneResult::MayMatch => PruneResult::MayMatch,
+            }
+        }
+        Predicate::Lt(_)
+        | Predicate::LtEq(_)
+        | Predicate::Gt(_)
+        | Predicate::GtEq(_)
+        | Predicate::IsNull
+        | Predicate::IsNotNull
+        | Predicate::StartsWith { .. }
+        | Predicate::EndsWith { .. }
+        | Predicate::Contains { .. }
+        | Predicate::Like { .. }
+        | Predicate::EqIgnoreAsciiCase(_)
+        | Predicate::NotEqIgnoreAsciiCase(_)
+        | Predicate::InIgnoreAsciiCase(_) => PruneResult::MayMatch,
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Physical value comparison helpers (INT96, signed big-endian DECIMAL).
 
@@ -1723,8 +2051,32 @@ fn plan_sorted_float<F: FloatBound>(
     column_index: &ColumnIndex,
     ascending: bool,
     ieee_total: bool,
+    float_order: FloatOrder,
     predicate: &Predicate<'_>,
 ) -> Option<SortedPlan> {
+    if float_order == FloatOrder::Total {
+        if !ieee_total {
+            // Under `TypeDefined` order, NaNs are excluded from page min/max bounds, so
+            // an interior page can hide `-NaN` or `+NaN`; fall back to linear per-page
+            // pruning which checks each page's `nan_count` and widens zero bounds.
+            return None;
+        }
+        return compute_sorted_plan(
+            column_index.page_count(),
+            ascending,
+            predicate,
+            |page| {
+                let lo = F::decode_bound(column_index.min_value(page)?)?;
+                let hi = F::decode_bound(column_index.max_value(page)?)?;
+                if column_index.nan_count(page) == Some(0) && (lo.is_nan() || hi.is_nan()) {
+                    return None;
+                }
+                (lo.total_cmp(hi) != Ordering::Greater).then_some((lo, hi))
+            },
+            F::extract_value,
+            F::total_cmp,
+        );
+    }
     let cmp_non_nan = |a: F, b: F| {
         debug_assert!(!a.is_nan() && !b.is_nan());
         a.partial_cmp(b).unwrap_or(Ordering::Equal)
@@ -2203,6 +2555,7 @@ mod tests {
                 Some(10),
                 true,
                 true,
+                FloatOrder::Sql,
                 &Predicate::Eq(Value::Float(5.0)),
             ),
             PruneResult::MayMatch
@@ -2222,6 +2575,7 @@ mod tests {
                 Some(10),
                 true,
                 false,
+                FloatOrder::Sql,
                 &Predicate::Eq(Value::Float(5.0)),
             ),
             PruneResult::MayMatch
@@ -2243,6 +2597,7 @@ mod tests {
                 Some(4),
                 true,
                 true,
+                FloatOrder::Sql,
                 &Predicate::Eq(Value::Float(1.0)),
             ),
             PruneResult::MayMatch
@@ -2253,6 +2608,7 @@ mod tests {
                 Some(4),
                 true,
                 true,
+                FloatOrder::Sql,
                 &Predicate::NotEq(Value::Float(1.0)),
             ),
             PruneResult::MayMatch
@@ -2266,6 +2622,7 @@ mod tests {
                 Some(4),
                 true,
                 true,
+                FloatOrder::Sql,
                 &Predicate::Eq(Value::Float(1.0)),
             ),
             PruneResult::MayMatch
@@ -2279,6 +2636,7 @@ mod tests {
                 Some(4),
                 true,
                 true,
+                FloatOrder::Sql,
                 &Predicate::Eq(Value::Float(1.0)),
             ),
             PruneResult::MayMatch
@@ -2289,6 +2647,7 @@ mod tests {
                 Some(4),
                 true,
                 true,
+                FloatOrder::Sql,
                 &Predicate::Gt(Value::Float(2.0)),
             ),
             PruneResult::MayMatch
@@ -2311,6 +2670,7 @@ mod tests {
                 Some(4),
                 true,
                 false,
+                FloatOrder::Sql,
                 &Predicate::Eq(Value::FixedLenByteArray(&[1, 2, 3])),
             ),
             PruneResult::MayMatch
@@ -2321,6 +2681,7 @@ mod tests {
                 Some(4),
                 true,
                 false,
+                FloatOrder::Sql,
                 &Predicate::NotEq(Value::FixedLenByteArray(&[1, 2, 3])),
             ),
             PruneResult::MayMatch
@@ -2342,6 +2703,7 @@ mod tests {
                 Some(3),
                 true,
                 false,
+                FloatOrder::Sql,
                 &Predicate::Eq(Value::Float(-5.0)),
             ),
             PruneResult::MayMatch
@@ -2352,6 +2714,7 @@ mod tests {
                 Some(3),
                 true,
                 false,
+                FloatOrder::Sql,
                 &Predicate::Lt(Value::Float(1.0)),
             ),
             PruneResult::MayMatch
@@ -2365,6 +2728,7 @@ mod tests {
                 Some(3),
                 true,
                 false,
+                FloatOrder::Sql,
                 &Predicate::Gt(Value::Float(1.0)),
             ),
             PruneResult::MayMatch
@@ -2462,6 +2826,7 @@ mod tests {
             physical_type: Some(physical_type),
             type_length,
             flags,
+            float_order: FloatOrder::Sql,
             modern_order: Some(order),
             deprecated_order: None,
         }
@@ -3132,5 +3497,475 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn prune_total<F: FloatBound>(
+        unit: &UnitStats<'_>,
+        nn: u64,
+        ieee_total: bool,
+        pred: &Predicate<'_>,
+    ) -> PruneResult {
+        prune_float::<F>(unit, Some(nn), true, ieee_total, FloatOrder::Total, pred)
+    }
+
+    #[test]
+    fn float_total_order_ieee_total_prunes_nans_and_signed_zeros() {
+        let neg_nan_lo = f32::from_bits(0xFFFF_FFFF).to_le_bytes();
+        let neg_nan = (-f32::NAN).to_le_bytes();
+        let neg_zero = (-0.0_f32).to_le_bytes();
+        let pos_zero = 0.0_f32.to_le_bytes();
+        let one = 1.0_f32.to_le_bytes();
+        let pos_nan = f32::NAN.to_le_bytes();
+        let total = ValueOrder::Float { ieee_total: true };
+
+        // Mixed [-NaN, 1.0] under Ieee754Total: exact totalOrder bounds!
+        let mixed = float_unit(4, None, Some(&neg_nan), Some(&one), total);
+        assert_eq!(
+            prune_total::<f32>(&mixed, 4, true, &Predicate::Gt(Value::Float(1.0))),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            prune_total::<f32>(&mixed, 4, true, &Predicate::LtEq(Value::Float(1.0))),
+            PruneResult::AllMatch
+        );
+        assert_eq!(
+            prune_total::<f32>(&mixed, 4, true, &Predicate::Eq(Value::Float(f32::NAN))),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            prune_total::<f32>(&mixed, 4, true, &Predicate::Eq(Value::Float(-f32::NAN))),
+            PruneResult::MayMatch
+        );
+        assert_eq!(
+            prune_total::<f32>(
+                &mixed,
+                4,
+                true,
+                &Predicate::Eq(Value::Float(f32::from_bits(0xFFFF_FFFF)))
+            ),
+            PruneResult::Exclude
+        );
+
+        // Singleton [-0.0, -0.0]: distinguishes -0.0 from +0.0.
+        let only_neg_zero = float_unit(4, Some(0), Some(&neg_zero), Some(&neg_zero), total);
+        assert_eq!(
+            prune_total::<f32>(&only_neg_zero, 4, true, &Predicate::Eq(Value::Float(-0.0))),
+            PruneResult::AllMatch
+        );
+        assert_eq!(
+            prune_total::<f32>(&only_neg_zero, 4, true, &Predicate::Eq(Value::Float(0.0))),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            prune_total::<f32>(&only_neg_zero, 4, true, &Predicate::Lt(Value::Float(0.0))),
+            PruneResult::AllMatch
+        );
+
+        // Singleton [+NaN, +NaN] and same-sign NaN bounds.
+        let only_pos_nan = float_unit(4, Some(4), Some(&pos_nan), Some(&pos_nan), total);
+        assert_eq!(
+            prune_total::<f32>(
+                &only_pos_nan,
+                4,
+                true,
+                &Predicate::Eq(Value::Float(f32::NAN))
+            ),
+            PruneResult::AllMatch
+        );
+        assert_eq!(
+            prune_total::<f32>(
+                &only_pos_nan,
+                4,
+                true,
+                &Predicate::Eq(Value::Float(-f32::NAN))
+            ),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            prune_total::<f32>(
+                &only_pos_nan,
+                4,
+                true,
+                &Predicate::Gt(Value::Float(f32::INFINITY))
+            ),
+            PruneResult::AllMatch
+        );
+
+        // Contradictory metadata fails closed.
+        let contra = float_unit(4, Some(4), Some(&pos_zero), Some(&one), total);
+        assert_eq!(
+            prune_total::<f32>(&contra, 4, true, &Predicate::Eq(Value::Float(5.0))),
+            PruneResult::MayMatch
+        );
+        let contra_zero = float_unit(4, Some(0), Some(&neg_nan_lo), Some(&one), total);
+        assert_eq!(
+            prune_total::<f32>(&contra_zero, 4, true, &Predicate::Gt(Value::Float(5.0))),
+            PruneResult::MayMatch
+        );
+    }
+
+    #[test]
+    fn float_total_order_type_defined_respects_nan_count_and_zero_widening() {
+        let zero_p = 0.0_f64.to_le_bytes();
+        let five = 5.0_f64.to_le_bytes();
+        let td = ValueOrder::Double { ieee_total: false };
+
+        for nan_count in [None, Some(1)] {
+            let unit = float_unit(10, nan_count, Some(&zero_p), Some(&five), td);
+            assert_eq!(
+                prune_total::<f64>(&unit, 10, false, &Predicate::Eq(Value::Double(10.0))),
+                PruneResult::Exclude
+            );
+            assert_eq!(
+                prune_total::<f64>(
+                    &unit,
+                    10,
+                    false,
+                    &Predicate::Between {
+                        low: Value::Double(6.0),
+                        high: Value::Double(9.0)
+                    }
+                ),
+                PruneResult::Exclude
+            );
+            assert_eq!(
+                prune_total::<f64>(
+                    &unit,
+                    10,
+                    false,
+                    &Predicate::Between {
+                        low: Value::Double(-1.0),
+                        high: Value::Double(10.0)
+                    }
+                ),
+                PruneResult::MayMatch
+            );
+            assert_eq!(
+                prune_total::<f64>(
+                    &unit,
+                    10,
+                    false,
+                    &Predicate::In(&[Value::Double(7.0), Value::Double(8.0)])
+                ),
+                PruneResult::Exclude
+            );
+            assert_eq!(
+                prune_total::<f64>(
+                    &unit,
+                    10,
+                    false,
+                    &Predicate::In(&[Value::Double(7.0), Value::Double(f64::NAN)])
+                ),
+                PruneResult::MayMatch
+            );
+            assert_eq!(
+                prune_total::<f64>(&unit, 10, false, &Predicate::Lt(Value::Double(-10.0))),
+                PruneResult::MayMatch
+            );
+            assert_eq!(
+                prune_total::<f64>(&unit, 10, false, &Predicate::Gt(Value::Double(10.0))),
+                PruneResult::MayMatch
+            );
+            assert_eq!(
+                prune_total::<f64>(&unit, 10, false, &Predicate::NotEq(Value::Double(10.0))),
+                PruneResult::AllMatch
+            );
+            assert_eq!(
+                prune_total::<f64>(&unit, 10, false, &Predicate::Eq(Value::Double(-0.0))),
+                PruneResult::MayMatch
+            );
+        }
+
+        let no_nans = float_unit(10, Some(0), Some(&zero_p), Some(&five), td);
+        assert_eq!(
+            prune_total::<f64>(&no_nans, 10, false, &Predicate::Lt(Value::Double(-0.0))),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            prune_total::<f64>(&no_nans, 10, false, &Predicate::Lt(Value::Double(0.0))),
+            PruneResult::MayMatch
+        );
+        assert_eq!(
+            prune_total::<f64>(&no_nans, 10, false, &Predicate::Gt(Value::Double(5.0))),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            prune_total::<f64>(&no_nans, 10, false, &Predicate::Eq(Value::Double(f64::NAN))),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            prune_total::<f64>(&no_nans, 10, false, &Predicate::Lt(Value::Double(f64::NAN))),
+            PruneResult::AllMatch
+        );
+    }
+
+    #[test]
+    fn float_total_order_sorted_pages() {
+        let bounds: [f32; 8] = [
+            -f32::NAN,
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let preds = [
+            Predicate::Eq(Value::Float(-0.0)),
+            Predicate::Eq(Value::Float(0.0)),
+            Predicate::Eq(Value::Float(-f32::NAN)),
+            Predicate::Eq(Value::Float(f32::NAN)),
+            Predicate::Lt(Value::Float(0.0)),
+            Predicate::LtEq(Value::Float(-0.0)),
+            Predicate::Gt(Value::Float(-0.0)),
+            Predicate::GtEq(Value::Float(f32::NAN)),
+            Predicate::Between {
+                low: Value::Float(-0.0),
+                high: Value::Float(0.0),
+            },
+            Predicate::Between {
+                low: Value::Float(-f32::NAN),
+                high: Value::Float(1.0),
+            },
+        ];
+        for ascending in [true, false] {
+            let mut mins: Vec<Vec<u8>> = bounds.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+            let mut maxs = mins.clone();
+            if !ascending {
+                mins.reverse();
+                maxs.reverse();
+            }
+            let (ci, oi, total_rows) =
+                build_page_indexes(&mins, &maxs, ascending, Some(&[0; 8]), None, 4);
+            let pruner = test_pruner(
+                PhysicalType::Float,
+                None,
+                ColumnPruner::FLAG_NON_NULLABLE,
+                ValueOrder::Float { ieee_total: true },
+            )
+            .with_float_order(FloatOrder::Total);
+            assert_prune_pages_matches_linear(pruner, &ci, &oi, total_rows, &preds);
+        }
+
+        let td_mins: Vec<Vec<u8>> = [1.0_f32, 3.0, 5.0]
+            .iter()
+            .map(|v| v.to_le_bytes().to_vec())
+            .collect();
+        let td_maxs: Vec<Vec<u8>> = [2.0_f32, 4.0, 6.0]
+            .iter()
+            .map(|v| v.to_le_bytes().to_vec())
+            .collect();
+        let (ci, oi, total_rows) =
+            build_page_indexes(&td_mins, &td_maxs, true, Some(&[0; 3]), None, 4);
+        let td_pruner = test_pruner(
+            PhysicalType::Float,
+            None,
+            ColumnPruner::FLAG_NON_NULLABLE,
+            ValueOrder::Float { ieee_total: false },
+        )
+        .with_float_order(FloatOrder::Total);
+        assert_prune_pages_matches_linear(td_pruner, &ci, &oi, total_rows, &preds);
+        let mut sel = PageSelection::new();
+        td_pruner
+            .prune_pages(
+                &ci,
+                &oi,
+                total_rows,
+                &Predicate::Lt(Value::Float(0.0)),
+                &mut sel,
+            )
+            .unwrap();
+        assert_eq!(sel.results(), &[PruneResult::MayMatch; 3]);
+    }
+
+    #[test]
+    fn float_total_order_bloom_probe() {
+        let mut bloom_bytes = encode_bloom_header(256);
+        let bitset_start = bloom_bytes.len();
+        bloom_bytes.resize(bitset_start + 256, 0);
+        insert_sbbf(&mut bloom_bytes[bitset_start..], &(-0.0_f32).to_le_bytes());
+        insert_sbbf(&mut bloom_bytes[bitset_start..], &f32::NAN.to_le_bytes());
+        let bloom = BloomFilter::decode(&bloom_bytes, &crate::Limits::default()).unwrap();
+        let sql_pruner = test_pruner(
+            PhysicalType::Float,
+            None,
+            0,
+            ValueOrder::Float { ieee_total: false },
+        );
+        let total_pruner = sql_pruner.with_float_order(FloatOrder::Total);
+        assert_eq!(
+            sql_pruner.prune_bloom(&bloom, &Predicate::Eq(Value::Float(0.0))),
+            PruneResult::MayMatch
+        );
+        assert_eq!(
+            total_pruner.prune_bloom(&bloom, &Predicate::Eq(Value::Float(0.0))),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            total_pruner.prune_bloom(&bloom, &Predicate::Eq(Value::Float(-0.0))),
+            PruneResult::MayMatch
+        );
+        assert_eq!(
+            sql_pruner.prune_bloom(&bloom, &Predicate::Eq(Value::Float(f32::NAN))),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            total_pruner.prune_bloom(&bloom, &Predicate::Eq(Value::Float(f32::NAN))),
+            PruneResult::MayMatch
+        );
+        assert_eq!(
+            total_pruner.prune_bloom(&bloom, &Predicate::Eq(Value::Float(-f32::NAN))),
+            PruneResult::Exclude
+        );
+    }
+
+    /// Minimal Thrift `BloomFilterHeader` encoder (`SPLIT_BLOCK` + `XXHASH` + `UNCOMPRESSED`).
+    fn encode_bloom_header(num_bytes: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        // Field 1: i32 numBytes (zigzag varint).
+        out.push(0x15);
+        let mut zz = ((num_bytes << 1) ^ (num_bytes >> 31)).cast_unsigned();
+        while zz >= 0x80 {
+            out.push((zz as u8) | 0x80);
+            zz >>= 7;
+        }
+        out.push(zz as u8);
+        // Fields 2, 3, 4: union structs `{ field 1: empty struct }`.
+        for _ in 0..3 {
+            out.extend_from_slice(&[0x1C, 0x1C, 0x00, 0x00]);
+        }
+        out.push(0x00);
+        out
+    }
+
+    /// Minimal Parquet SBBF insertion helper for unit-testing `BloomFilter` probing.
+    fn insert_sbbf(bitset: &mut [u8], value: &[u8]) {
+        const SALT: [u32; 8] = [
+            0x47b6_137b,
+            0x4497_4d91,
+            0x8824_ad5b,
+            0xa2b7_289d,
+            0x7054_95c7,
+            0x2df1_424b,
+            0x9efc_4947,
+            0x5c6b_fb31,
+        ];
+        let hash = xxhash_rust::xxh64::xxh64(value, 0);
+        let num_blocks = (bitset.len() / 32) as u64;
+        let block_idx = (((hash >> 32) * num_blocks) >> 32) as usize;
+        let key = hash as u32;
+        for (word_idx, &salt) in SALT.iter().enumerate() {
+            let bit = key.wrapping_mul(salt) >> 27;
+            let off = block_idx * 32 + word_idx * 4;
+            let mut word = u32::from_le_bytes(bitset[off..off + 4].try_into().unwrap());
+            word |= 1_u32 << bit;
+            bitset[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn float16_total_order_pruning_soundness() {
+        let neg_nan = 0xFE00_u16.to_le_bytes();
+        let neg_zero = 0x8000_u16.to_le_bytes();
+        let pos_zero = 0x0000_u16.to_le_bytes();
+        let pos_one = 0x3C00_u16.to_le_bytes();
+        let pos_nan = 0x7E00_u16.to_le_bytes();
+
+        let total_unit = float_unit(
+            4,
+            Some(0),
+            Some(&neg_zero),
+            Some(&neg_zero),
+            ValueOrder::Float16 { ieee_total: true },
+        );
+        assert_eq!(
+            prune_total::<Float16>(
+                &total_unit,
+                4,
+                true,
+                &Predicate::Eq(Value::FixedLenByteArray(&neg_zero))
+            ),
+            PruneResult::AllMatch
+        );
+        assert_eq!(
+            prune_total::<Float16>(
+                &total_unit,
+                4,
+                true,
+                &Predicate::Eq(Value::FixedLenByteArray(&pos_zero))
+            ),
+            PruneResult::Exclude
+        );
+
+        let td_unit = float_unit(
+            4,
+            None,
+            Some(&pos_zero),
+            Some(&pos_one),
+            ValueOrder::Float16 { ieee_total: false },
+        );
+        assert_eq!(
+            prune_total::<Float16>(
+                &td_unit,
+                4,
+                false,
+                &Predicate::Eq(Value::FixedLenByteArray(&neg_zero))
+            ),
+            PruneResult::MayMatch
+        );
+        assert_eq!(
+            prune_total::<Float16>(
+                &td_unit,
+                4,
+                false,
+                &Predicate::Lt(Value::FixedLenByteArray(&neg_zero))
+            ),
+            PruneResult::MayMatch
+        );
+
+        let all_nan = float_unit(
+            4,
+            Some(4),
+            None,
+            None,
+            ValueOrder::Float16 { ieee_total: false },
+        );
+        assert_eq!(
+            prune_total::<Float16>(
+                &all_nan,
+                4,
+                false,
+                &Predicate::Eq(Value::FixedLenByteArray(&pos_one))
+            ),
+            PruneResult::Exclude
+        );
+        assert_eq!(
+            prune_total::<Float16>(
+                &all_nan,
+                4,
+                false,
+                &Predicate::NotEq(Value::FixedLenByteArray(&pos_one))
+            ),
+            PruneResult::AllMatch
+        );
+        assert_eq!(
+            prune_total::<Float16>(
+                &all_nan,
+                4,
+                false,
+                &Predicate::Eq(Value::FixedLenByteArray(&neg_nan))
+            ),
+            PruneResult::MayMatch
+        );
+        assert_eq!(
+            prune_total::<Float16>(
+                &all_nan,
+                4,
+                false,
+                &Predicate::Lt(Value::FixedLenByteArray(&pos_nan))
+            ),
+            PruneResult::MayMatch
+        );
     }
 }

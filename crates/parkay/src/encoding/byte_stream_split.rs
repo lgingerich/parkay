@@ -11,6 +11,8 @@
 //! directly on MSB-first byte planes via [`eval_byte_stream_split`] using `fearless_simd`
 //! `u8x16` without interleaving values.
 
+use std::cmp::Ordering;
+
 use fearless_simd::{Level, dispatch, mask8x16, prelude::*, u8x16};
 
 use super::{NumericCompareOp, ScalarCompareOp};
@@ -343,6 +345,28 @@ pub(crate) fn eval_byte_stream_split(
                 count,
             );
         }
+        NumericCompareOp::FloatTotal(op) => {
+            let op = op.map(TotalF32);
+            eval_split::<4, TotalF32, FloatTotalPlane>(
+                streams,
+                start,
+                op,
+                int_key_outcome(op, |v| v.0.order_key()),
+                selection,
+                count,
+            );
+        }
+        NumericCompareOp::DoubleTotal(op) => {
+            let op = op.map(TotalF64);
+            eval_split::<8, TotalF64, FloatTotalPlane>(
+                streams,
+                start,
+                op,
+                int_key_outcome(op, |v| v.0.order_key()),
+                selection,
+                count,
+            );
+        }
     }
 }
 
@@ -572,6 +596,76 @@ impl SplitScalar<8> for f64 {
     }
 }
 
+/// `f32` wrapper ordered by exact IEEE 754 `totalOrder` (`f32::total_cmp`) for
+/// `BYTE_STREAM_SPLIT` scalar prefix/tail evaluation and `int_key_outcome` planning.
+#[derive(Clone, Copy)]
+struct TotalF32(f32);
+
+impl PartialEq for TotalF32 {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for TotalF32 {}
+
+impl PartialOrd for TotalF32 {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TotalF32 {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl SplitScalar<4> for TotalF32 {
+    #[inline(always)]
+    fn from_le_bytes(bytes: [u8; 4]) -> Self {
+        Self(f32::from_le_bytes(bytes))
+    }
+}
+
+/// `f64` wrapper ordered by exact IEEE 754 `totalOrder` (`f64::total_cmp`) for
+/// `BYTE_STREAM_SPLIT` scalar prefix/tail evaluation and `int_key_outcome` planning.
+#[derive(Clone, Copy)]
+struct TotalF64(f64);
+
+impl PartialEq for TotalF64 {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for TotalF64 {}
+
+impl PartialOrd for TotalF64 {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TotalF64 {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl SplitScalar<8> for TotalF64 {
+    #[inline(always)]
+    fn from_le_bytes(bytes: [u8; 8]) -> Self {
+        Self(f64::from_le_bytes(bytes))
+    }
+}
+
 /// Compile-time MSB and lower-plane byte transformation for `BYTE_STREAM_SPLIT` pushdown
 /// (`UnsignedPlane`, `SignedPlane`, `FloatPlane`).
 trait SplitPlane {
@@ -647,6 +741,26 @@ impl SplitPlane for FloatPlane {
     #[inline(always)]
     fn load_lower<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block, context: B) -> B {
         B::load(simd, block).xor(context)
+    }
+}
+
+/// Float byte-plane transform under IEEE 754 `totalOrder`: uses the exact same bijective
+/// MSB/lower-plane order-key mapping as [`FloatPlane`], with `IS_FLOAT = false` so
+/// `find_nan_lanes` is skipped completely.
+struct FloatTotalPlane;
+
+impl SplitPlane for FloatTotalPlane {
+    type Context<S: Simd, B: PlaneBatch<S>> = B;
+    const IS_FLOAT: bool = false;
+
+    #[inline(always)]
+    fn load_msb<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block) -> (B, B, B) {
+        FloatPlane::load_msb(simd, block)
+    }
+
+    #[inline(always)]
+    fn load_lower<S: Simd, B: PlaneBatch<S>>(simd: S, block: &B::Block, context: B) -> B {
+        FloatPlane::load_lower(simd, block, context)
     }
 }
 
@@ -2050,5 +2164,86 @@ mod tests {
             }
         }
         assert_eq!(find_nan_lanes::<4>(&lanes32, 0, suspect32), expected_nan32);
+    }
+
+    #[test]
+    fn eval_float_total_order_matches_total_cmp() {
+        let f32_vals: Vec<f32> = (0..153)
+            .map(|i| F32_IEEE754_EDGES[i % F32_IEEE754_EDGES.len()])
+            .collect();
+        let f32_targets = [
+            f32::from_bits(0xFFFF_FFFF),
+            -f32::NAN,
+            f32::NEG_INFINITY,
+            -0.0_f32,
+            0.0_f32,
+            1.0_f32,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        for &target in &f32_targets {
+            for op in [
+                ScalarCompareOp::Eq(target),
+                ScalarCompareOp::NotEq(target),
+                ScalarCompareOp::Lt(target),
+                ScalarCompareOp::LtEq(target),
+                ScalarCompareOp::Gt(target),
+                ScalarCompareOp::GtEq(target),
+            ] {
+                for bit_offset in [0, 5] {
+                    eval_reference(
+                        &f32_vals.iter().copied().map(TotalF32).collect::<Vec<_>>(),
+                        |v| v.0.to_le_bytes(),
+                        op.map(TotalF32),
+                        NumericCompareOp::FloatTotal(op),
+                        bit_offset,
+                        0,
+                        f32_vals.len(),
+                    );
+                }
+            }
+        }
+        for &(low, high) in &[
+            (-f32::NAN, f32::NAN),
+            (f32::NAN, -f32::NAN),
+            (-0.0_f32, -0.0_f32),
+            (-0.0_f32, 0.0_f32),
+            (0.0_f32, -0.0_f32),
+        ] {
+            let op = ScalarCompareOp::Between { low, high };
+            eval_reference(
+                &f32_vals.iter().copied().map(TotalF32).collect::<Vec<_>>(),
+                |v| v.0.to_le_bytes(),
+                op.map(TotalF32),
+                NumericCompareOp::FloatTotal(op),
+                3,
+                0,
+                f32_vals.len(),
+            );
+        }
+
+        let f64_vals: Vec<f64> = (0..153)
+            .map(|i| F64_IEEE754_EDGES[i % F64_IEEE754_EDGES.len()])
+            .collect();
+        for &target in &[-f64::NAN, -0.0_f64, 0.0_f64, f64::NAN] {
+            for op in [
+                ScalarCompareOp::Eq(target),
+                ScalarCompareOp::NotEq(target),
+                ScalarCompareOp::Lt(target),
+                ScalarCompareOp::LtEq(target),
+                ScalarCompareOp::Gt(target),
+                ScalarCompareOp::GtEq(target),
+            ] {
+                eval_reference(
+                    &f64_vals.iter().copied().map(TotalF64).collect::<Vec<_>>(),
+                    |v| v.0.to_le_bytes(),
+                    op.map(TotalF64),
+                    NumericCompareOp::DoubleTotal(op),
+                    5,
+                    0,
+                    f64_vals.len(),
+                );
+            }
+        }
     }
 }

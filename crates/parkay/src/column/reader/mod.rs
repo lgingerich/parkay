@@ -41,6 +41,7 @@ use crate::page::body::rotate_scratch_arc;
 #[cfg(feature = "encryption")]
 use crate::page::page_frame_encrypted;
 use crate::page::{Codecs, page_frame};
+use crate::pruning::FloatOrder;
 
 /// The fewest bytes asked for when a page header is not in the bytes passed. Each
 /// further request for the same header doubles what was passed.
@@ -340,6 +341,10 @@ pub struct ColumnReader {
     /// Per-chunk reading state, populated by [`begin`](Self::begin) and `None` before it
     /// is called.
     active: Option<ActiveChunk>,
+    /// Floating-point predicate comparison semantics active on this reader. Initialized
+    /// from [`ReadOptions::float_order`] on [`begin`](Self::begin) and overridable via
+    /// [`set_float_order`](Self::set_float_order).
+    float_order: FloatOrder,
     /// What outlives a page: the scratch, the dictionary, and a `DELTA_BYTE_ARRAY`
     /// page's state, lent to the page being read on each call.
     storage: ReaderStorage,
@@ -674,6 +679,7 @@ impl ColumnReader {
         {
             self.storage.page.decryptor = decryptor;
         }
+        self.float_order = options.float_order();
         self.active = Some(ActiveChunk {
             position: range.start,
             chunk_start: range.start,
@@ -689,6 +695,25 @@ impl ColumnReader {
             #[cfg(feature = "encryption")]
             encryption,
         });
+    }
+
+    /// Floating-point predicate comparison semantics active on this reader
+    /// ([`FloatOrder::Sql`] by default).
+    #[must_use]
+    pub const fn float_order(&self) -> FloatOrder {
+        self.float_order
+    }
+
+    /// Sets the floating-point predicate comparison semantics for subsequent
+    /// [`filter`](Self::filter) and [`filter_indexed`](Self::filter_indexed) calls.
+    ///
+    /// Note that [`begin`](Self::begin) initializes this setting from
+    /// [`ReadOptions::float_order`].
+    pub fn set_float_order(&mut self, float_order: FloatOrder) {
+        self.float_order = float_order;
+        if let Some(active) = &mut self.active {
+            active.options = active.options.with_float_order(float_order);
+        }
     }
 
     /// Whether the current chunk is being read as compact dictionary codes (`true` when
@@ -1802,6 +1827,7 @@ mod tests {
         codec: Option<Codec>,
     ) -> ColumnReader {
         ColumnReader {
+            float_order: FloatOrder::Sql,
             active: Some(ActiveChunk {
                 position: 0,
                 chunk_start: 0,

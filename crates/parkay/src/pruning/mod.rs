@@ -21,7 +21,7 @@ pub use crate::types::BoundaryOrder;
 pub use bloom::{BloomFilter, BloomFilterHeader};
 pub use column_index::ColumnIndex;
 pub use offset_index::{OffsetIndex, PageLocation};
-pub use predicate::{Predicate, PruneResult, Value, bytes_contains, bytes_like_match};
+pub use predicate::{FloatOrder, Predicate, PruneResult, Value, bytes_contains, bytes_like_match};
 pub use stats::{ColumnPruner, PageSelection};
 
 /// Ceiling on upfront element reservations before decoding a Thrift list.

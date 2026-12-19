@@ -19,7 +19,7 @@ use parkay::column::{
     Stopped, Unsupported, ValuesLayout,
 };
 use parkay::metadata::PhysicalType;
-use parkay::pruning::{OffsetIndex, Predicate, Value};
+use parkay::pruning::{FloatOrder, OffsetIndex, Predicate, Value};
 use parquet::basic::{Compression, Encoding};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
@@ -3353,4 +3353,301 @@ fn filter_encoded_pushdown_toggle_matches_materialized_delta_byte_array_flba16()
         &vec![0xFF_u8; 512_usize.div_ceil(8)],
         "DELTA_BYTE_ARRAY FLBA16",
     );
+}
+
+fn eval_total_predicate<T: Copy>(
+    val: T,
+    predicate: &Predicate<'_>,
+    extract: fn(Value<'_>) -> T,
+    cmp: fn(T, T) -> Ordering,
+) -> bool {
+    match *predicate {
+        Predicate::Eq(v) => cmp(val, extract(v)) == Ordering::Equal,
+        Predicate::NotEq(v) => cmp(val, extract(v)) != Ordering::Equal,
+        Predicate::Lt(v) => cmp(val, extract(v)) == Ordering::Less,
+        Predicate::LtEq(v) => cmp(val, extract(v)) != Ordering::Greater,
+        Predicate::Gt(v) => cmp(val, extract(v)) == Ordering::Greater,
+        Predicate::GtEq(v) => cmp(val, extract(v)) != Ordering::Less,
+        Predicate::Between { low, high } => {
+            cmp(val, extract(low)) != Ordering::Less && cmp(val, extract(high)) != Ordering::Greater
+        }
+        Predicate::In(vs) => vs.iter().any(|&v| cmp(val, extract(v)) == Ordering::Equal),
+        _ => unreachable!(),
+    }
+}
+
+fn f16_total_cmp_bits(a: u16, b: u16) -> Ordering {
+    let key = |raw: u16| {
+        let mask = (raw.cast_signed() >> 15).cast_unsigned() | 0x8000;
+        raw ^ mask
+    };
+    key(a).cmp(&key(b))
+}
+
+fn assert_total_order_filter_matches_oracle(
+    file: &[u8],
+    chunk: &Chunk,
+    col: &UnfilteredColumn,
+    predicates: &[Predicate<'_>],
+    eval_value: impl Fn(&UnfilteredColumn, usize, &Predicate<'_>) -> bool,
+) {
+    let limits = Limits::default();
+    let row_count = col.row_count;
+    let mut reader = ColumnReader::new();
+    let mut codecs = Codecs::new();
+    let range = chunk.byte_range();
+    let chunk_bytes = ChunkBytes::new(&file[range.start as usize..range.end as usize], range.start);
+
+    let initial_mask = vec![0xFF_u8; (row_count as usize).div_ceil(8)];
+    for (idx, predicate) in predicates.iter().enumerate() {
+        let (expected_mask, expected_matched) =
+            eval_oracle_mask(col, &initial_mask, predicate, &eval_value);
+        for encoded_pushdown in [true, false] {
+            let mut sel_buf = initial_mask.clone();
+            // Exercise both `ReadOptions::with_float_order` and `ColumnReader::set_float_order`.
+            if idx % 2 == 0 {
+                let opts = ReadOptions::new()
+                    .with_encoded_pushdown(encoded_pushdown)
+                    .with_float_order(FloatOrder::Total);
+                reader.begin(chunk, &limits, opts);
+                assert_eq!(reader.float_order(), FloatOrder::Total);
+            } else {
+                let opts = ReadOptions::new().with_encoded_pushdown(encoded_pushdown);
+                reader.begin(chunk, &limits, opts);
+                assert_eq!(reader.float_order(), FloatOrder::Sql);
+                reader.set_float_order(FloatOrder::Total);
+                assert_eq!(reader.float_order(), FloatOrder::Total);
+            }
+            let mut sel = RowSelectionMut::new(&mut sel_buf, row_count).unwrap();
+            let progress = reader
+                .filter(chunk_bytes, &mut codecs, predicate, &mut sel)
+                .unwrap();
+            assert_eq!(progress.rows_consumed(), row_count);
+            assert_eq!(progress.rows_matched(), expected_matched);
+            assert_eq!(progress.stopped(), None);
+            for row in 0..row_count as usize {
+                assert_eq!(
+                    bit_at(&sel_buf, row),
+                    bit_at(&expected_mask, row),
+                    "pushdown={encoded_pushdown} pred={predicate:?} row={row}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn filter_float_total_order_across_encodings() {
+    let f32_specials = [
+        f32::from_bits(0xFFFF_FFFF),
+        -f32::NAN,
+        f32::NEG_INFINITY,
+        -1.5_f32,
+        -0.0_f32,
+        0.0_f32,
+        1.5_f32,
+        f32::INFINITY,
+        f32::NAN,
+        f32::from_bits(0x7FFF_FFFF),
+    ];
+    let floats: Vec<f32> = (0..1_030)
+        .map(|i| {
+            if i % 13 < f32_specials.len() {
+                f32_specials[i % 13]
+            } else {
+                f32::from(i16::try_from(i % 24).unwrap() - 12) * 0.25
+            }
+        })
+        .collect();
+    let small_in = [
+        Value::Float(-0.0),
+        Value::Float(f32::NAN),
+        Value::Float(-f32::NAN),
+    ];
+    let mut large_in: Vec<Value<'_>> = (0..16_u16)
+        .map(|i| Value::Float(f32::from(i) * 0.25 - 2.0))
+        .collect();
+    large_in.extend([
+        Value::Float(-0.0),
+        Value::Float(f32::NAN),
+        Value::Float(f32::from_bits(0xFFFF_FFFF)),
+    ]);
+    let f32_preds = [
+        Predicate::Eq(Value::Float(-0.0)),
+        Predicate::Eq(Value::Float(0.0)),
+        Predicate::Eq(Value::Float(f32::NAN)),
+        Predicate::Eq(Value::Float(-f32::NAN)),
+        Predicate::NotEq(Value::Float(-0.0)),
+        Predicate::NotEq(Value::Float(f32::NAN)),
+        Predicate::Lt(Value::Float(0.0)),
+        Predicate::LtEq(Value::Float(-0.0)),
+        Predicate::Gt(Value::Float(-0.0)),
+        Predicate::GtEq(Value::Float(f32::NAN)),
+        Predicate::Between {
+            low: Value::Float(-f32::NAN),
+            high: Value::Float(-0.0),
+        },
+        Predicate::Between {
+            low: Value::Float(0.0),
+            high: Value::Float(-0.0),
+        },
+        Predicate::In(&small_in),
+        Predicate::In(&large_in),
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+    ];
+
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::BYTE_STREAM_SPLIT),
+        properties(Compression::SNAPPY)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::ALP),
+    ] {
+        let file = write_file("optional float a", &[nullable_rows(&floats, 701)], props);
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_total_order_filter_matches_oracle(&file, &chunk, &col, &f32_preds, |c, r, p| {
+            let val = f32::from_le_bytes(c.values[r * 4..r * 4 + 4].try_into().unwrap());
+            eval_total_predicate(
+                val,
+                p,
+                |v| match v {
+                    Value::Float(f) => f,
+                    _ => unreachable!(),
+                },
+                |a, b| a.total_cmp(&b),
+            )
+        });
+    }
+}
+
+#[test]
+fn filter_double_total_order_across_encodings() {
+    let f64_specials = [
+        f64::from_bits(0xFFFF_FFFF_FFFF_FFFF),
+        -f64::NAN,
+        f64::NEG_INFINITY,
+        -1.5_f64,
+        -0.0_f64,
+        0.0_f64,
+        1.5_f64,
+        f64::INFINITY,
+        f64::NAN,
+        f64::from_bits(0x7FFF_FFFF_FFFF_FFFF),
+    ];
+    let doubles: Vec<f64> = (0..1_030)
+        .map(|i| {
+            if i % 13 < f64_specials.len() {
+                f64_specials[i % 13]
+            } else {
+                f64::from(i16::try_from(i % 24).unwrap() - 12) * 0.25
+            }
+        })
+        .collect();
+    let d_in = [Value::Double(-0.0), Value::Double(f64::NAN)];
+    let mut large_in: Vec<Value<'_>> = (0..14_u16)
+        .map(|i| Value::Double(f64::from(i) * 0.25 - 2.0))
+        .collect();
+    large_in.extend([Value::Double(-0.0), Value::Double(f64::NAN)]);
+    let f64_preds = [
+        Predicate::Eq(Value::Double(-0.0)),
+        Predicate::Eq(Value::Double(f64::NAN)),
+        Predicate::NotEq(Value::Double(-f64::NAN)),
+        Predicate::Lt(Value::Double(0.0)),
+        Predicate::Gt(Value::Double(-0.0)),
+        Predicate::Between {
+            low: Value::Double(-0.0),
+            high: Value::Double(f64::NAN),
+        },
+        Predicate::In(&d_in),
+        Predicate::In(&large_in),
+    ];
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_1_0),
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::BYTE_STREAM_SPLIT),
+        properties(Compression::SNAPPY)
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::ALP),
+    ] {
+        let file = write_file("optional double a", &[nullable_rows(&doubles, 709)], props);
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_total_order_filter_matches_oracle(&file, &chunk, &col, &f64_preds, |c, r, p| {
+            let val = f64::from_le_bytes(c.values[r * 8..r * 8 + 8].try_into().unwrap());
+            eval_total_predicate(
+                val,
+                p,
+                |v| match v {
+                    Value::Double(f) => f,
+                    _ => unreachable!(),
+                },
+                |a, b| a.total_cmp(&b),
+            )
+        });
+    }
+}
+
+#[test]
+fn filter_float16_total_order_across_encodings() {
+    const NEG_NAN: [u8; 2] = 0xFE00_u16.to_le_bytes();
+    const NEG_INF: [u8; 2] = 0xFC00_u16.to_le_bytes();
+    const NEG_ONE: [u8; 2] = 0xBC00_u16.to_le_bytes();
+    const NEG_ZERO: [u8; 2] = 0x8000_u16.to_le_bytes();
+    const POS_ZERO: [u8; 2] = 0x0000_u16.to_le_bytes();
+    const ONE: [u8; 2] = 0x3C00_u16.to_le_bytes();
+    const POS_INF: [u8; 2] = 0x7C00_u16.to_le_bytes();
+    const POS_NAN: [u8; 2] = 0x7E00_u16.to_le_bytes();
+
+    let palette = [
+        NEG_NAN, NEG_INF, NEG_ONE, NEG_ZERO, POS_ZERO, ONE, POS_INF, POS_NAN,
+    ];
+    let rows: Vec<FixedLenByteArray> = (0..700)
+        .map(|i| FixedLenByteArray::from(palette[i % palette.len()].to_vec()))
+        .collect();
+    let in_vals = [
+        Value::FixedLenByteArray(&NEG_ZERO),
+        Value::FixedLenByteArray(&POS_NAN),
+    ];
+    let preds = [
+        Predicate::Eq(Value::FixedLenByteArray(&NEG_ZERO)),
+        Predicate::Eq(Value::FixedLenByteArray(&POS_ZERO)),
+        Predicate::Eq(Value::FixedLenByteArray(&POS_NAN)),
+        Predicate::NotEq(Value::FixedLenByteArray(&NEG_NAN)),
+        Predicate::Lt(Value::FixedLenByteArray(&POS_ZERO)),
+        Predicate::LtEq(Value::FixedLenByteArray(&NEG_ZERO)),
+        Predicate::Gt(Value::FixedLenByteArray(&NEG_ZERO)),
+        Predicate::Between {
+            low: Value::FixedLenByteArray(&NEG_NAN),
+            high: Value::FixedLenByteArray(&NEG_ZERO),
+        },
+        Predicate::In(&in_vals),
+    ];
+
+    for props in [
+        properties(Compression::UNCOMPRESSED).set_encoding(Encoding::PLAIN),
+        dict_props(Compression::SNAPPY, WriterVersion::PARQUET_2_0),
+    ] {
+        let file = write_file(
+            "optional fixed_len_byte_array(2) a (FLOAT16)",
+            &[nullable_rows(&rows, 719)],
+            props,
+        );
+        let chunk = first_chunk(&file);
+        let col = read_unfiltered(&file, &chunk);
+        assert_total_order_filter_matches_oracle(&file, &chunk, &col, &preds, |c, r, p| {
+            let bits = u16::from_le_bytes([c.values[r * 2], c.values[r * 2 + 1]]);
+            eval_total_predicate(
+                bits,
+                p,
+                |v| match v {
+                    Value::FixedLenByteArray(b) => u16::from_le_bytes(b.try_into().unwrap()),
+                    _ => unreachable!(),
+                },
+                f16_total_cmp_bits,
+            )
+        });
+    }
 }

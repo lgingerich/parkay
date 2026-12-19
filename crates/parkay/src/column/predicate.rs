@@ -22,7 +22,7 @@ use crate::encoding::{
 };
 use crate::errors::ReadError;
 use crate::primitives::float16::Float16;
-use crate::pruning::{Predicate, Value, bytes_contains, bytes_like_match};
+use crate::pruning::{FloatOrder, Predicate, Value, bytes_contains, bytes_like_match};
 use crate::types::PhysicalType;
 
 /// Element count above which `Predicate::In` sorts, deduplicates, and evaluates via
@@ -146,6 +146,45 @@ fn normalize_f32(v: f32) -> f32 {
 #[inline]
 fn normalize_f64(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
+}
+
+/// Bijective order-preserving bit transform matching `f32::total_cmp` (`-NaN < -∞ < ...
+/// < -0.0 < +0.0 < ... < +∞ < +NaN`).
+#[inline(always)]
+const fn f32_total_order_key(v: f32) -> u32 {
+    let b = v.to_bits();
+    let mask = (b.cast_signed() >> 31).cast_unsigned() | 0x8000_0000;
+    b ^ mask
+}
+
+/// Inverse of [`f32_total_order_key`], recovering the exact IEEE 754 `f32` bit pattern.
+#[inline(always)]
+const fn f32_from_total_order_key(key: u32) -> f32 {
+    let mask = ((!key).cast_signed() >> 31).cast_unsigned() | 0x8000_0000;
+    f32::from_bits(key ^ mask)
+}
+
+/// Bijective order-preserving bit transform matching `f64::total_cmp`.
+#[inline(always)]
+const fn f64_total_order_key(v: f64) -> u64 {
+    let b = v.to_bits();
+    let mask = (b.cast_signed() >> 63).cast_unsigned() | 0x8000_0000_0000_0000;
+    b ^ mask
+}
+
+/// Inverse of [`f64_total_order_key`], recovering the exact IEEE 754 `f64` bit pattern.
+#[inline(always)]
+const fn f64_from_total_order_key(key: u64) -> f64 {
+    let mask = ((!key).cast_signed() >> 63).cast_unsigned() | 0x8000_0000_0000_0000;
+    f64::from_bits(key ^ mask)
+}
+
+/// Bijective order-preserving bit transform matching `Float16::total_cmp`.
+#[inline(always)]
+const fn f16_total_order_key(v: Float16) -> u16 {
+    let b = v.to_bits();
+    let mask = (b.cast_signed() >> 15).cast_unsigned() | 0x8000;
+    b ^ mask
 }
 
 /// Reusable `'static` storage for pre-decoded `Predicate::In` value sets, kept in
@@ -316,6 +355,9 @@ enum FixedCompare {
     Float(CompareOp<f32>),
     Double(CompareOp<f64>),
     Float16(CompareOp<Float16>),
+    FloatTotal(CompareOp<u32>),
+    DoubleTotal(CompareOp<u64>),
+    Float16Total(CompareOp<u32>),
     Decimal128(CompareOp<i128>),
     Decimal256(CompareOp<Decimal256Key>),
     Int96Nanos(CompareOp<i64>),
@@ -1127,13 +1169,15 @@ mod simd_eval {
     }
 
     /// Evaluates `eval_4` across `full_words` 64-element blocks of little-endian `N`-byte
-    /// values in `values`, writing one `u64` match word per block into `out_words`.
+    /// values in `values` after transforming each vector with `map`, writing one `u64`
+    /// match word per block into `out_words`.
     #[inline(always)]
     fn eval_blocks<S, V, const N: usize>(
         simd: S,
         values: &[u8],
         full_words: usize,
         out_words: &mut [u64],
+        mut map: impl FnMut(V) -> V,
         mut eval_4: impl FnMut(V, V, V, V) -> (V::Mask, V::Mask, V::Mask, V::Mask),
     ) -> u32
     where
@@ -1162,10 +1206,10 @@ mod simd_eval {
                 let (b0, rest) = group.split_at(vec_bytes);
                 let (b1, rest) = rest.split_at(vec_bytes);
                 let (b2, b3) = rest.split_at(vec_bytes);
-                let v0: V = V::ByteVector::from_slice(simd, b0).bitcast();
-                let v1: V = V::ByteVector::from_slice(simd, b1).bitcast();
-                let v2: V = V::ByteVector::from_slice(simd, b2).bitcast();
-                let v3: V = V::ByteVector::from_slice(simd, b3).bitcast();
+                let v0: V = map(V::ByteVector::from_slice(simd, b0).bitcast());
+                let v1: V = map(V::ByteVector::from_slice(simd, b1).bitcast());
+                let v2: V = map(V::ByteVector::from_slice(simd, b2).bitcast());
+                let v3: V = map(V::ByteVector::from_slice(simd, b3).bitcast());
                 let (m0, m1, m2, m3) = eval_4(v0, v1, v2, v3);
                 word |= pack_4_masks(m0, m1, m2, m3) << shift;
                 shift += group_lanes;
@@ -1185,6 +1229,7 @@ mod simd_eval {
         full_words: usize,
         in_values: &[V::Element],
         out_words: &mut [u64],
+        map: impl FnMut(V) -> V,
     ) -> u32
     where
         S: Simd,
@@ -1206,23 +1251,31 @@ mod simd_eval {
             target_count += 1;
         }
         let rest_targets = &targets[1..target_count];
-        eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
-            let mut m0 = v0.simd_eq(first_target);
-            let mut m1 = v1.simd_eq(first_target);
-            let mut m2 = v2.simd_eq(first_target);
-            let mut m3 = v3.simd_eq(first_target);
-            for &target in rest_targets {
-                m0 |= v0.simd_eq(target);
-                m1 |= v1.simd_eq(target);
-                m2 |= v2.simd_eq(target);
-                m3 |= v3.simd_eq(target);
-            }
-            (m0, m1, m2, m3)
-        })
+        eval_blocks::<S, V, N>(
+            simd,
+            values,
+            full_words,
+            out_words,
+            map,
+            |v0, v1, v2, v3| {
+                let mut m0 = v0.simd_eq(first_target);
+                let mut m1 = v1.simd_eq(first_target);
+                let mut m2 = v2.simd_eq(first_target);
+                let mut m3 = v3.simd_eq(first_target);
+                for &target in rest_targets {
+                    m0 |= v0.simd_eq(target);
+                    m1 |= v1.simd_eq(target);
+                    m2 |= v2.simd_eq(target);
+                    m3 |= v3.simd_eq(target);
+                }
+                (m0, m1, m2, m3)
+            },
+        )
     }
 
     /// Evaluates `op` over `full_words * 64` little-endian `N`-byte elements using native
-    /// SIMD vectors `V`, returning the total number of matched elements.
+    /// SIMD vectors `V` (transformed via `map`), returning the total number of matched
+    /// elements.
     #[inline(always)]
     fn eval_op_blocks<S, V, const N: usize>(
         simd: S,
@@ -1231,6 +1284,7 @@ mod simd_eval {
         op: CompareOp<V::Element>,
         in_values: &[V::Element],
         out_words: &mut [u64],
+        map: impl FnMut(V) -> V,
     ) -> u32
     where
         S: Simd,
@@ -1239,87 +1293,54 @@ mod simd_eval {
         V::Mask: MaskNarrow<S>,
         <V::Mask as MaskNarrow<S>>::Narrowed: MaskNarrow<S>,
     {
+        macro_rules! cmp_single {
+            ($lit:expr, $method:ident) => {{
+                let target = V::splat(simd, $lit);
+                eval_blocks::<S, V, N>(
+                    simd,
+                    values,
+                    full_words,
+                    out_words,
+                    map,
+                    |v0, v1, v2, v3| {
+                        (
+                            v0.$method(target),
+                            v1.$method(target),
+                            v2.$method(target),
+                            v3.$method(target),
+                        )
+                    },
+                )
+            }};
+        }
         match op {
-            CompareOp::Eq(lit) => {
-                let target = V::splat(simd, lit);
-                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
-                    (
-                        v0.simd_eq(target),
-                        v1.simd_eq(target),
-                        v2.simd_eq(target),
-                        v3.simd_eq(target),
-                    )
-                })
-            }
-            CompareOp::NotEq(lit) => {
-                let target = V::splat(simd, lit);
-                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
-                    (
-                        v0.simd_ne(target),
-                        v1.simd_ne(target),
-                        v2.simd_ne(target),
-                        v3.simd_ne(target),
-                    )
-                })
-            }
-            CompareOp::Lt(lit) => {
-                let target = V::splat(simd, lit);
-                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
-                    (
-                        v0.simd_lt(target),
-                        v1.simd_lt(target),
-                        v2.simd_lt(target),
-                        v3.simd_lt(target),
-                    )
-                })
-            }
-            CompareOp::LtEq(lit) => {
-                let target = V::splat(simd, lit);
-                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
-                    (
-                        v0.simd_le(target),
-                        v1.simd_le(target),
-                        v2.simd_le(target),
-                        v3.simd_le(target),
-                    )
-                })
-            }
-            CompareOp::Gt(lit) => {
-                let target = V::splat(simd, lit);
-                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
-                    (
-                        v0.simd_gt(target),
-                        v1.simd_gt(target),
-                        v2.simd_gt(target),
-                        v3.simd_gt(target),
-                    )
-                })
-            }
-            CompareOp::GtEq(lit) => {
-                let target = V::splat(simd, lit);
-                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
-                    (
-                        v0.simd_ge(target),
-                        v1.simd_ge(target),
-                        v2.simd_ge(target),
-                        v3.simd_ge(target),
-                    )
-                })
-            }
+            CompareOp::Eq(lit) => cmp_single!(lit, simd_eq),
+            CompareOp::NotEq(lit) => cmp_single!(lit, simd_ne),
+            CompareOp::Lt(lit) => cmp_single!(lit, simd_lt),
+            CompareOp::LtEq(lit) => cmp_single!(lit, simd_le),
+            CompareOp::Gt(lit) => cmp_single!(lit, simd_gt),
+            CompareOp::GtEq(lit) => cmp_single!(lit, simd_ge),
             CompareOp::Between { low, high } => {
                 let lo = V::splat(simd, low);
                 let hi = V::splat(simd, high);
-                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
-                    (
-                        v0.simd_ge(lo) & v0.simd_le(hi),
-                        v1.simd_ge(lo) & v1.simd_le(hi),
-                        v2.simd_ge(lo) & v2.simd_le(hi),
-                        v3.simd_ge(lo) & v3.simd_le(hi),
-                    )
-                })
+                eval_blocks::<S, V, N>(
+                    simd,
+                    values,
+                    full_words,
+                    out_words,
+                    map,
+                    |v0, v1, v2, v3| {
+                        (
+                            v0.simd_ge(lo) & v0.simd_le(hi),
+                            v1.simd_ge(lo) & v1.simd_le(hi),
+                            v2.simd_ge(lo) & v2.simd_le(hi),
+                            v3.simd_ge(lo) & v3.simd_le(hi),
+                        )
+                    },
+                )
             }
             CompareOp::In => {
-                eval_in_blocks::<S, V, N>(simd, values, full_words, in_values, out_words)
+                eval_in_blocks::<S, V, N>(simd, values, full_words, in_values, out_words, map)
             }
         }
     }
@@ -1355,6 +1376,44 @@ mod simd_eval {
                         op,
                         in_values,
                         out_words,
+                        |v| v,
+                    )
+                }
+
+                dispatch!(Level::new(), simd => run(simd, values, full_words, op, in_values, out_words))
+            }
+        };
+    }
+
+    macro_rules! define_float_total_dispatch {
+        ($fn_name:ident, $elem:ty, $vec_ty:ident, $width:literal, $sign_bit:expr) => {
+            #[inline(never)]
+            pub(super) fn $fn_name(
+                values: &[u8],
+                full_words: usize,
+                op: CompareOp<$elem>,
+                in_values: &[$elem],
+                out_words: &mut [u64],
+            ) -> u32 {
+                #[inline(always)]
+                fn run<S: Simd>(
+                    simd: S,
+                    values: &[u8],
+                    full_words: usize,
+                    op: CompareOp<$elem>,
+                    in_values: &[$elem],
+                    out_words: &mut [u64],
+                ) -> u32 {
+                    let sign_bit = S::$vec_ty::splat(simd, $sign_bit);
+                    let all_ones = S::$vec_ty::splat(simd, <$elem>::MAX);
+                    eval_op_blocks::<S, S::$vec_ty, $width>(
+                        simd,
+                        values,
+                        full_words,
+                        op,
+                        in_values,
+                        out_words,
+                        |v| v ^ v.simd_ge(sign_bit).select(all_ones, sign_bit),
                     )
                 }
 
@@ -1369,6 +1428,14 @@ mod simd_eval {
     define_dispatch!(eval_u64_blocks, u64, u64s, 8);
     define_dispatch!(eval_f32_blocks, f32, f32s, 4);
     define_dispatch!(eval_f64_blocks, f64, f64s, 8);
+    define_float_total_dispatch!(eval_f32_total_blocks, u32, u32s, 4, 0x8000_0000_u32);
+    define_float_total_dispatch!(
+        eval_f64_total_blocks,
+        u64,
+        u64s,
+        8,
+        0x8000_0000_0000_0000_u64
+    );
 }
 
 /// Prepares a totally ordered predicate and populates `bloom` when the result is a large
@@ -1422,17 +1489,17 @@ fn prepare_float_with_bloom<'a, T: Copy + PartialOrd>(
     Ok(wrap_fixed_op(op, wrap))
 }
 
-/// Prepares non-integer value predicates (`Float`, `Double`, `Float16`, `Bytes`, `Decimal*`).
-fn prepare_non_int_kind<'a>(
+/// Prepares floating-point predicates (`Float`, `Double`, `Float16`) under `float_order`.
+fn prepare_float_kind<'a>(
     predicate: &Predicate<'a>,
     order: CompareOrder,
-    stored_form: StoredForm,
+    float_order: FloatOrder,
     in_scratch: &mut InScratch,
+    err: impl Fn(Value<'a>) -> ReadError,
 ) -> Result<PreparedKind<'a>, ReadError> {
-    let err = |v| type_mismatch(order, stored_form, v);
     let bloom = &mut in_scratch.bloom;
-    Ok(match order {
-        CompareOrder::Float => prepare_float_with_bloom(
+    Ok(match (order, float_order) {
+        (CompareOrder::Float, FloatOrder::Sql) => prepare_float_with_bloom(
             predicate,
             &mut in_scratch.f32s,
             bloom,
@@ -1444,7 +1511,16 @@ fn prepare_non_int_kind<'a>(
             |v| hash_u32(v.to_bits()),
             FixedCompare::Float,
         )?,
-        CompareOrder::Double => prepare_float_with_bloom(
+        (CompareOrder::Float, FloatOrder::Total) => prepare_ord_with_bloom(
+            predicate,
+            &mut in_scratch.u32s,
+            bloom,
+            |v| extract_f32(v).map(f32_total_order_key),
+            err,
+            hash_u32,
+            FixedCompare::FloatTotal,
+        )?,
+        (CompareOrder::Double, FloatOrder::Sql) => prepare_float_with_bloom(
             predicate,
             &mut in_scratch.f64s,
             bloom,
@@ -1456,7 +1532,16 @@ fn prepare_non_int_kind<'a>(
             |v| hash_u64(v.to_bits()),
             FixedCompare::Double,
         )?,
-        CompareOrder::Float16 => wrap_fixed_op(
+        (CompareOrder::Double, FloatOrder::Total) => prepare_ord_with_bloom(
+            predicate,
+            &mut in_scratch.u64s,
+            bloom,
+            |v| extract_f64(v).map(f64_total_order_key),
+            err,
+            hash_u64,
+            FixedCompare::DoubleTotal,
+        )?,
+        (CompareOrder::Float16, FloatOrder::Sql) => wrap_fixed_op(
             prepare_fixed_op(
                 predicate,
                 &mut in_scratch.f16s,
@@ -1468,6 +1553,32 @@ fn prepare_non_int_kind<'a>(
             )?,
             FixedCompare::Float16,
         ),
+        (CompareOrder::Float16, FloatOrder::Total) => wrap_fixed_op(
+            prepare_ord_op(
+                predicate,
+                &mut in_scratch.u32s,
+                |v| extract_f16(v).map(|f| u32::from(f16_total_order_key(f))),
+                err,
+            )?,
+            FixedCompare::Float16Total,
+        ),
+        _ => unreachable!("non-float order passed to prepare_float_kind"),
+    })
+}
+
+/// Prepares non-integer value predicates (`Float`, `Double`, `Float16`, `Bytes`, `Decimal*`).
+fn prepare_non_int_kind<'a>(
+    predicate: &Predicate<'a>,
+    order: CompareOrder,
+    stored_form: StoredForm,
+    float_order: FloatOrder,
+    in_scratch: &mut InScratch,
+) -> Result<PreparedKind<'a>, ReadError> {
+    let err = |v| type_mismatch(order, stored_form, v);
+    Ok(match order {
+        CompareOrder::Float | CompareOrder::Double | CompareOrder::Float16 => {
+            prepare_float_kind(predicate, order, float_order, in_scratch, err)?
+        }
         CompareOrder::Bytes => {
             prepare_bytes_kind(predicate, stored_form, &mut in_scratch.byte_indices, err)?
         }
@@ -1510,6 +1621,7 @@ fn prepare_value_kind<'a>(
     predicate: &Predicate<'a>,
     order: CompareOrder,
     stored_form: StoredForm,
+    float_order: FloatOrder,
     in_scratch: &mut InScratch,
 ) -> Result<PreparedKind<'a>, ReadError> {
     in_scratch.bloom.clear();
@@ -1582,7 +1694,7 @@ fn prepare_value_kind<'a>(
         | CompareOrder::Bytes
         | CompareOrder::Decimal128
         | CompareOrder::Decimal256 => {
-            prepare_non_int_kind(predicate, order, stored_form, in_scratch)?
+            prepare_non_int_kind(predicate, order, stored_form, float_order, in_scratch)?
         }
     })
 }
@@ -1807,6 +1919,48 @@ fn eval_f64_kind(
     )
 }
 
+#[inline(never)]
+fn eval_f32_total_kind(
+    values: &[u8],
+    count: u32,
+    op: CompareOp<u32>,
+    in_scratch: &InScratch,
+    out_words: &mut [u64],
+) -> u32 {
+    eval_ord_simd::<4, _>(
+        values,
+        count,
+        op,
+        &in_scratch.u32s,
+        &in_scratch.bloom,
+        out_words,
+        simd_eval::eval_f32_total_blocks,
+        |b| f32_total_order_key(f32::from_le_bytes(b)),
+        hash_u32,
+    )
+}
+
+#[inline(never)]
+fn eval_f64_total_kind(
+    values: &[u8],
+    count: u32,
+    op: CompareOp<u64>,
+    in_scratch: &InScratch,
+    out_words: &mut [u64],
+) -> u32 {
+    eval_ord_simd::<8, _>(
+        values,
+        count,
+        op,
+        &in_scratch.u64s,
+        &in_scratch.bloom,
+        out_words,
+        simd_eval::eval_f64_total_blocks,
+        |b| f64_total_order_key(f64::from_le_bytes(b)),
+        hash_u64,
+    )
+}
+
 /// Evaluates any fixed-width numeric / decimal / `INT96` [`FixedCompare`] over `count`
 /// decoded values in `values`, packing LSB-first match bits into `out_words`.
 fn eval_fixed_kind_to_words(
@@ -1894,6 +2048,16 @@ fn eval_fixed_kind_to_words(
         FixedCompare::Float(op) => eval_f32_kind(values, count, op, s, w),
         FixedCompare::Double(op) => eval_f64_kind(values, count, op, s, w),
         FixedCompare::Float16(op) => eval_f16_scalar(values, count, op, &s.f16s, w),
+        FixedCompare::FloatTotal(op) => eval_f32_total_kind(values, count, op, s, w),
+        FixedCompare::DoubleTotal(op) => eval_f64_total_kind(values, count, op, s, w),
+        FixedCompare::Float16Total(op) => eval_ord_chunks::<2, _>(
+            values,
+            count,
+            op,
+            &s.u32s,
+            |b| u32::from(f16_total_order_key(Float16::from_le_bytes(b))),
+            w,
+        ),
         FixedCompare::Decimal128(op) => {
             eval_ord_chunks::<16, _>(values, count, op, &s.i128s, i128::from_le_bytes, w)
         }
@@ -2148,13 +2312,16 @@ const fn fixed_kind_width(fixed: FixedCompare) -> ValueWidth {
         FixedCompare::SignedInt8(_) | FixedCompare::UnsignedInt8(_) => WIDTH_ONE,
         FixedCompare::SignedInt16(_)
         | FixedCompare::UnsignedInt16(_)
-        | FixedCompare::Float16(_) => WIDTH_TWO,
-        FixedCompare::SignedInt32(_) | FixedCompare::UnsignedInt32(_) | FixedCompare::Float(_) => {
-            WIDTH_FOUR
-        }
+        | FixedCompare::Float16(_)
+        | FixedCompare::Float16Total(_) => WIDTH_TWO,
+        FixedCompare::SignedInt32(_)
+        | FixedCompare::UnsignedInt32(_)
+        | FixedCompare::Float(_)
+        | FixedCompare::FloatTotal(_) => WIDTH_FOUR,
         FixedCompare::SignedInt64(_)
         | FixedCompare::UnsignedInt64(_)
         | FixedCompare::Double(_)
+        | FixedCompare::DoubleTotal(_)
         | FixedCompare::Int96Nanos(_) => WIDTH_EIGHT,
         FixedCompare::Decimal128(_) => WIDTH_SIXTEEN,
         FixedCompare::Decimal256(_) => WIDTH_THIRTY_TWO,
@@ -2163,12 +2330,13 @@ const fn fixed_kind_width(fixed: FixedCompare) -> ValueWidth {
 
 impl<'a> PreparedPredicate<'a> {
     /// Validates and prepares `predicate` once for a column with `order`, `stored_form`,
-    /// and `leaf_nullable`, populating `in_scratch` for `Predicate::In`.
+    /// `leaf_nullable`, and `float_order`, populating `in_scratch` for `Predicate::In`.
     pub(super) fn new(
         predicate: &Predicate<'a>,
         order: CompareOrder,
         stored_form: StoredForm,
         leaf_nullable: bool,
+        float_order: FloatOrder,
         in_scratch: &mut InScratch,
     ) -> Result<Self, ReadError> {
         let kind = match *predicate {
@@ -2195,7 +2363,7 @@ impl<'a> PreparedPredicate<'a> {
             | Predicate::EqIgnoreAsciiCase(_)
             | Predicate::NotEqIgnoreAsciiCase(_)
             | Predicate::InIgnoreAsciiCase(_) => {
-                prepare_value_kind(predicate, order, stored_form, in_scratch)?
+                prepare_value_kind(predicate, order, stored_form, float_order, in_scratch)?
             }
         };
         Ok(Self(kind))
@@ -2219,6 +2387,10 @@ impl<'a> PreparedPredicate<'a> {
             }
             FixedCompare::Float(op) => to_scalar_compare_op(op).map(NumericCompareOp::Float),
             FixedCompare::Double(op) => to_scalar_compare_op(op).map(NumericCompareOp::Double),
+            FixedCompare::FloatTotal(op) => to_scalar_compare_op(op)
+                .map(|op| NumericCompareOp::FloatTotal(op.map(f32_from_total_order_key))),
+            FixedCompare::DoubleTotal(op) => to_scalar_compare_op(op)
+                .map(|op| NumericCompareOp::DoubleTotal(op.map(f64_from_total_order_key))),
             _ => None,
         }
     }
@@ -2536,6 +2708,7 @@ mod tests {
                 CompareOrder::SignedInt32,
                 StoredForm::Fixed(WIDTH_FOUR),
                 false,
+                FloatOrder::Sql,
                 &mut scratch,
             )
             .unwrap();
@@ -2558,10 +2731,7 @@ mod tests {
                 i32::MAX,
             ];
             rows.extend((0_i32..64).map(|i| 1_000_000 + i));
-            for i in 0_i32..256 {
-                rows.push(i * 19 - 500);
-                rows.push(i * 19 - 499);
-            }
+            rows.extend((0_i32..256).flat_map(|i| [i * 19 - 500, i * 19 - 499]));
             rows.extend((0_i32..131).map(|i| i - 600));
             let raw: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
             let mut mask = vec![0_u8; rows.len().div_ceil(64) * 8];
@@ -2592,6 +2762,7 @@ mod tests {
             CompareOrder::UnsignedInt32,
             StoredForm::Fixed(WIDTH_FOUR),
             false,
+            FloatOrder::Sql,
             &mut scratch,
         )
         .unwrap();
@@ -2640,6 +2811,7 @@ mod tests {
                 CompareOrder::SignedInt64,
                 StoredForm::Fixed(WIDTH_EIGHT),
                 false,
+                FloatOrder::Sql,
                 &mut scratch,
             )
             .unwrap();
@@ -2700,6 +2872,7 @@ mod tests {
             CompareOrder::Float,
             StoredForm::Fixed(WIDTH_FOUR),
             false,
+            FloatOrder::Sql,
             &mut scratch,
         )
         .unwrap();
@@ -2754,6 +2927,7 @@ mod tests {
             CompareOrder::Double,
             StoredForm::Fixed(WIDTH_EIGHT),
             false,
+            FloatOrder::Sql,
             &mut scratch,
         )
         .unwrap();
@@ -2787,6 +2961,327 @@ mod tests {
                     _ => false,
                 });
             assert_eq!(test_bit_at(&mask, i), want, "f64 row={i} val={val}");
+        }
+    }
+
+    #[test]
+    fn total_order_key_round_trip_and_monotonicity() {
+        let f32_edges = [
+            f32::from_bits(0xFFFF_FFFF),
+            -f32::NAN,
+            f32::from_bits(0xFF80_0001),
+            f32::NEG_INFINITY,
+            -f32::MAX,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(0x8000_0001),
+            -0.0_f32,
+            0.0_f32,
+            f32::from_bits(0x0000_0001),
+            f32::MIN_POSITIVE,
+            1.0,
+            f32::MAX,
+            f32::INFINITY,
+            f32::from_bits(0x7F80_0001),
+            f32::NAN,
+            f32::from_bits(0x7FFF_FFFF),
+        ];
+        for (i, &a) in f32_edges.iter().enumerate() {
+            let ka = f32_total_order_key(a);
+            assert_eq!(f32_from_total_order_key(ka).to_bits(), a.to_bits());
+            for (j, &b) in f32_edges.iter().enumerate() {
+                let kb = f32_total_order_key(b);
+                assert_eq!(ka.cmp(&kb), a.total_cmp(&b), "f32 i={i} j={j}");
+                assert_eq!(ka.cmp(&kb), i.cmp(&j), "f32 order i={i} j={j}");
+            }
+        }
+
+        let f64_edges = [
+            f64::from_bits(0xFFFF_FFFF_FFFF_FFFF),
+            -f64::NAN,
+            f64::from_bits(0xFFF0_0000_0000_0001),
+            f64::NEG_INFINITY,
+            -f64::MAX,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(0x8000_0000_0000_0001),
+            -0.0_f64,
+            0.0_f64,
+            f64::from_bits(0x0000_0000_0000_0001),
+            f64::MIN_POSITIVE,
+            1.0,
+            f64::MAX,
+            f64::INFINITY,
+            f64::from_bits(0x7FF0_0000_0000_0001),
+            f64::NAN,
+            f64::from_bits(0x7FFF_FFFF_FFFF_FFFF),
+        ];
+        for (i, &a) in f64_edges.iter().enumerate() {
+            let ka = f64_total_order_key(a);
+            assert_eq!(f64_from_total_order_key(ka).to_bits(), a.to_bits());
+            for (j, &b) in f64_edges.iter().enumerate() {
+                let kb = f64_total_order_key(b);
+                assert_eq!(ka.cmp(&kb), a.total_cmp(&b), "f64 i={i} j={j}");
+                assert_eq!(ka.cmp(&kb), i.cmp(&j), "f64 order i={i} j={j}");
+            }
+        }
+
+        let f16_edges = [
+            0xFFFF_u16, 0xFE00, 0xFC01, 0xFC00, 0xBC00, 0x8001, 0x8000, 0x0000, 0x0001, 0x3C00,
+            0x7C00, 0x7C01, 0x7E00, 0x7FFF,
+        ];
+        for (i, &a) in f16_edges.iter().enumerate() {
+            let fa = Float16::from_bits(a);
+            let ka = f16_total_order_key(fa);
+            for (j, &b) in f16_edges.iter().enumerate() {
+                let fb = Float16::from_bits(b);
+                let kb = f16_total_order_key(fb);
+                assert_eq!(ka.cmp(&kb), fa.total_cmp(fb), "f16 i={i} j={j}");
+                assert_eq!(ka.cmp(&kb), i.cmp(&j), "f16 order i={i} j={j}");
+            }
+        }
+    }
+
+    fn eval_total_ref<T: Copy>(
+        val: T,
+        pred: &Predicate<'_>,
+        extract: fn(Value<'_>) -> T,
+        cmp: fn(T, T) -> Ordering,
+    ) -> bool {
+        match *pred {
+            Predicate::Eq(v) => cmp(val, extract(v)) == Ordering::Equal,
+            Predicate::NotEq(v) => cmp(val, extract(v)) != Ordering::Equal,
+            Predicate::Lt(v) => cmp(val, extract(v)) == Ordering::Less,
+            Predicate::LtEq(v) => cmp(val, extract(v)) != Ordering::Greater,
+            Predicate::Gt(v) => cmp(val, extract(v)) == Ordering::Greater,
+            Predicate::GtEq(v) => cmp(val, extract(v)) != Ordering::Less,
+            Predicate::Between { low, high } => {
+                cmp(val, extract(low)) != Ordering::Less
+                    && cmp(val, extract(high)) != Ordering::Greater
+            }
+            Predicate::In(vs) => vs.iter().any(|&v| cmp(val, extract(v)) == Ordering::Equal),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn float_total_order_simd_and_large_in_match_total_cmp() {
+        let f32_palette = [
+            f32::from_bits(0xFFFF_FFFF),
+            -f32::NAN,
+            f32::NEG_INFINITY,
+            -2.5,
+            -0.0_f32,
+            0.0_f32,
+            2.5,
+            f32::INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7FFF_FFFF),
+        ];
+        let mut f32_rows: Vec<f32> = (0..131)
+            .map(|i| f32_palette[i % f32_palette.len()])
+            .collect();
+        f32_rows.extend((0..32_u16).map(|i| f32::from(i) * 0.5 - 8.0));
+        let f32_raw: Vec<u8> = f32_rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let small_in = [
+            Value::Float(-0.0),
+            Value::Float(f32::NAN),
+            Value::Float(-f32::NAN),
+        ];
+        let mut large_in: Vec<Value<'_>> = (0..20_u16)
+            .map(|i| Value::Float(f32::from(i) - 5.0))
+            .collect();
+        large_in.extend([
+            Value::Float(-0.0),
+            Value::Float(f32::NAN),
+            Value::Float(f32::from_bits(0xFFFF_FFFF)),
+        ]);
+        let preds = [
+            Predicate::Eq(Value::Float(-0.0)),
+            Predicate::Eq(Value::Float(0.0)),
+            Predicate::Eq(Value::Float(f32::NAN)),
+            Predicate::NotEq(Value::Float(-f32::NAN)),
+            Predicate::Lt(Value::Float(0.0)),
+            Predicate::LtEq(Value::Float(-0.0)),
+            Predicate::Gt(Value::Float(-0.0)),
+            Predicate::GtEq(Value::Float(f32::NAN)),
+            Predicate::Between {
+                low: Value::Float(-f32::NAN),
+                high: Value::Float(-0.0),
+            },
+            Predicate::Between {
+                low: Value::Float(f32::NAN),
+                high: Value::Float(-f32::NAN),
+            },
+            Predicate::In(&small_in),
+            Predicate::In(&large_in),
+        ];
+        let mut scratch = InScratch::default();
+        for pred in &preds {
+            let prepared = PreparedPredicate::new(
+                pred,
+                CompareOrder::Float,
+                StoredForm::Fixed(WIDTH_FOUR),
+                false,
+                FloatOrder::Total,
+                &mut scratch,
+            )
+            .unwrap();
+            let mut mask = vec![0_u8; f32_rows.len().div_ceil(64) * 8];
+            prepared.eval_staged_block(
+                &f32_raw,
+                &[],
+                u32::try_from(f32_rows.len()).unwrap(),
+                StoredForm::Fixed(WIDTH_FOUR),
+                &scratch,
+                &mut mask,
+            );
+            for (i, &val) in f32_rows.iter().enumerate() {
+                let want = eval_total_ref(
+                    val,
+                    pred,
+                    |v| match v {
+                        Value::Float(f) => f,
+                        _ => unreachable!(),
+                    },
+                    |a, b| a.total_cmp(&b),
+                );
+                assert_eq!(
+                    test_bit_at(&mask, i),
+                    want,
+                    "f32 total pred={pred:?} row={i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn double_total_order_match_total_cmp() {
+        let f64_palette = [
+            f64::from_bits(0xFFFF_FFFF_FFFF_FFFF),
+            -f64::NAN,
+            f64::NEG_INFINITY,
+            -1.0,
+            -0.0_f64,
+            0.0_f64,
+            1.0,
+            f64::INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7FFF_FFFF_FFFF_FFFF),
+        ];
+        let f64_rows: Vec<f64> = (0..135)
+            .map(|i| f64_palette[i % f64_palette.len()])
+            .collect();
+        let f64_raw: Vec<u8> = f64_rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut large_in: Vec<Value<'_>> = (0..15_u16)
+            .map(|i| Value::Double(f64::from(i) - 5.0))
+            .collect();
+        large_in.extend([Value::Double(-0.0), Value::Double(f64::NAN)]);
+        let f64_preds = [
+            Predicate::Eq(Value::Double(-0.0)),
+            Predicate::Eq(Value::Double(f64::NAN)),
+            Predicate::Lt(Value::Double(0.0)),
+            Predicate::Gt(Value::Double(-0.0)),
+            Predicate::Between {
+                low: Value::Double(-0.0),
+                high: Value::Double(f64::NAN),
+            },
+            Predicate::In(&large_in),
+        ];
+        let mut scratch = InScratch::default();
+        for pred in &f64_preds {
+            let prepared = PreparedPredicate::new(
+                pred,
+                CompareOrder::Double,
+                StoredForm::Fixed(WIDTH_EIGHT),
+                false,
+                FloatOrder::Total,
+                &mut scratch,
+            )
+            .unwrap();
+            let mut mask = vec![0_u8; f64_rows.len().div_ceil(64) * 8];
+            prepared.eval_staged_block(
+                &f64_raw,
+                &[],
+                u32::try_from(f64_rows.len()).unwrap(),
+                StoredForm::Fixed(WIDTH_EIGHT),
+                &scratch,
+                &mut mask,
+            );
+            for (i, &val) in f64_rows.iter().enumerate() {
+                let want = eval_total_ref(
+                    val,
+                    pred,
+                    |v| match v {
+                        Value::Double(f) => f,
+                        _ => unreachable!(),
+                    },
+                    |a, b| a.total_cmp(&b),
+                );
+                assert_eq!(
+                    test_bit_at(&mask, i),
+                    want,
+                    "f64 total pred={pred:?} row={i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn float16_total_order_match_total_cmp() {
+        let f16_palette: [u16; 8] = [
+            0xFE00, 0xFC00, 0xBC00, 0x8000, 0x0000, 0x3C00, 0x7C00, 0x7E00,
+        ];
+        let f16_rows: Vec<u16> = (0..75)
+            .map(|i| f16_palette[i % f16_palette.len()])
+            .collect();
+        let f16_raw: Vec<u8> = f16_rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let neg_zero = 0x8000_u16.to_le_bytes();
+        let pos_zero = 0x0000_u16.to_le_bytes();
+        let pos_nan = 0x7E00_u16.to_le_bytes();
+        let f16_preds = [
+            Predicate::Eq(Value::FixedLenByteArray(&neg_zero)),
+            Predicate::Eq(Value::FixedLenByteArray(&pos_nan)),
+            Predicate::Lt(Value::FixedLenByteArray(&pos_zero)),
+            Predicate::Gt(Value::FixedLenByteArray(&neg_zero)),
+            Predicate::Between {
+                low: Value::FixedLenByteArray(&neg_zero),
+                high: Value::FixedLenByteArray(&pos_nan),
+            },
+        ];
+        let mut scratch = InScratch::default();
+        for pred in &f16_preds {
+            let prepared = PreparedPredicate::new(
+                pred,
+                CompareOrder::Float16,
+                StoredForm::Fixed(WIDTH_TWO),
+                false,
+                FloatOrder::Total,
+                &mut scratch,
+            )
+            .unwrap();
+            let mut mask = vec![0_u8; f16_rows.len().div_ceil(64) * 8];
+            prepared.eval_staged_block(
+                &f16_raw,
+                &[],
+                u32::try_from(f16_rows.len()).unwrap(),
+                StoredForm::Fixed(WIDTH_TWO),
+                &scratch,
+                &mut mask,
+            );
+            for (i, &bits) in f16_rows.iter().enumerate() {
+                let want = eval_total_ref(
+                    Float16::from_bits(bits),
+                    pred,
+                    |v| extract_f16(v).unwrap(),
+                    Float16::total_cmp,
+                );
+                assert_eq!(
+                    test_bit_at(&mask, i),
+                    want,
+                    "f16 total pred={pred:?} row={i}"
+                );
+            }
         }
     }
 }

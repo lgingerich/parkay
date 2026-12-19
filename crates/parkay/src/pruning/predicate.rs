@@ -146,14 +146,29 @@ impl From<[u8; 12]> for Value<'_> {
     }
 }
 
+/// Comparison semantics for floating-point predicates (`FLOAT`, `DOUBLE`, `FLOAT16`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FloatOrder {
+    /// IEEE 754 / SQL partial order: `-0.0 == +0.0`, and `NaN` evaluates to false for
+    /// `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, and `IN`, and true for `!=`.
+    #[default]
+    Sql,
+    /// IEEE 754 `totalOrder` (`-NaN < -∞ < ... < -0.0 < +0.0 < ... < +∞ < +NaN`),
+    /// matching Arrow (`arrow-ord`) and `DataFusion` floating-point comparison semantics.
+    Total,
+}
+
 /// A single-column filter predicate evaluated against row-group statistics, page indexes,
-/// or Bloom filters.
+/// Bloom filters, or encoded column pages.
 ///
-/// Floating-point comparisons follow IEEE 754 / SQL semantics: `-0.0 == +0.0`, and `NaN`
-/// evaluates to false for [`Eq`](Self::Eq), [`Lt`](Self::Lt), [`LtEq`](Self::LtEq),
-/// [`Gt`](Self::Gt), [`GtEq`](Self::GtEq), [`Between`](Self::Between), and
-/// [`In`](Self::In), and to true for [`NotEq`](Self::NotEq). Null values never match any
-/// value comparison and match only [`IsNull`](Self::IsNull).
+/// Floating-point comparisons default to [`FloatOrder::Sql`] (IEEE 754 / SQL partial
+/// order: `-0.0 == +0.0`, `NaN` evaluates to false for [`Eq`](Self::Eq), [`Lt`](Self::Lt),
+/// [`LtEq`](Self::LtEq), [`Gt`](Self::Gt), [`GtEq`](Self::GtEq),
+/// [`Between`](Self::Between), and [`In`](Self::In), and to true for
+/// [`NotEq`](Self::NotEq)), and may be switched to [`FloatOrder::Total`] on
+/// [`ColumnPruner`](super::ColumnPruner), [`ReadOptions`](crate::column::ReadOptions), or
+/// [`ColumnReader`](crate::column::ColumnReader). Null values never match any value
+/// comparison and match only [`IsNull`](Self::IsNull).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Predicate<'a> {
