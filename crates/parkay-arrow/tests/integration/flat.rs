@@ -1471,3 +1471,119 @@ fn sync_with_offset_and_limit_unfiltered_and_filtered() {
     assert_eq!(empty.len(), 0);
     assert_eq!(reads.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn delta_utf8_view_all_inline_batch_then_out_of_line_batch() {
+    // Regression test for F-01: when Batch 0 of a non-zero-copy `Utf8View` column
+    // (`DELTA_BYTE_ARRAY` / `DELTA_LENGTH_BYTE_ARRAY`) contains only inline (`<= 12` B)
+    // strings, Batch 1+ must retain a non-zero scratch/data buffer floor instead of
+    // passing `&mut []` into `decode_byte_view_slots`, and seamlessly decode subsequent
+    // inline and out-of-line batches.
+    let batch_size = 512_usize;
+    let total_rows = batch_size * 3;
+    let values: Vec<Option<String>> = (0..total_rows)
+        .map(|i| {
+            if i % 17 == 0 {
+                return None;
+            }
+            if i < batch_size {
+                // Batch 0: strictly inline (0..=12 UTF-8 bytes), no out-of-line bytes.
+                match i % 4 {
+                    0 => Some(String::new()),
+                    1 => Some(format!("s{i:03}")),
+                    2 => Some(format!("héllo-{i:03}")),
+                    _ => Some(format!("exact12b_{i:03}")),
+                }
+            } else if i < batch_size * 2 {
+                // Batch 1: still strictly inline, exercising post-inline-batch sizing.
+                Some(format!("b1-{i:04}"))
+            } else {
+                // Batch 2: mixed out-of-line (> 12 B) with shared prefixes and inline strings.
+                if i % 5 == 0 {
+                    Some(format!("in-{i:04}"))
+                } else {
+                    Some(format!("prefix/shared/out-of-line-utf8-view-row-{i:06}-é"))
+                }
+            }
+        })
+        .collect();
+
+    // Sanity-check test data invariant: Batches 0 & 1 are strictly <= 12 bytes.
+    for (idx, val) in values[..batch_size * 2].iter().enumerate() {
+        if let Some(s) = val {
+            assert!(
+                s.len() <= 12,
+                "row {idx} unexpectedly exceeds inline limit: {s:?} ({} B)",
+                s.len()
+            );
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, true)]));
+    let input = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(StringViewArray::from_iter(
+            values.iter().map(|s| s.as_deref()),
+        ))],
+    )
+    .unwrap();
+
+    for encoding in [
+        Encoding::DELTA_BYTE_ARRAY,
+        Encoding::DELTA_LENGTH_BYTE_ARRAY,
+    ] {
+        let props = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false)
+            .set_encoding(encoding)
+            .build();
+        let bytes = write_batch(&input, Some(props));
+        let expected = read_arrow_rs(bytes.clone(), batch_size);
+
+        let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .with_batch_size(batch_size)
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            batches.len(),
+            3,
+            "expected 3 batches for {encoding:?}, got {}",
+            batches.len()
+        );
+        for (batch_idx, batch) in batches.iter().enumerate() {
+            batch.column(0).to_data().validate_full().unwrap();
+            let view_col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            if batch_idx < 2 {
+                assert!(
+                    view_col.data_buffers().is_empty(),
+                    "batch {batch_idx} ({encoding:?}) should have zero out-of-line data buffers"
+                );
+            } else {
+                assert!(
+                    !view_col.data_buffers().is_empty(),
+                    "batch {batch_idx} ({encoding:?}) should have out-of-line data buffers"
+                );
+            }
+        }
+
+        let actual = concat_batches(&batches);
+        assert_eq!(actual.num_rows(), total_rows);
+        assert_eq!(
+            actual.column(0).as_ref(),
+            input.column(0).as_ref(),
+            "round-trip mismatch against input for {encoding:?}"
+        );
+        assert_eq!(
+            actual.column(0).as_ref(),
+            expected.column(0).as_ref(),
+            "round-trip mismatch against arrow-rs for {encoding:?}"
+        );
+    }
+}

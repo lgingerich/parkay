@@ -257,7 +257,33 @@ pub(crate) fn selection_stats(bitmap: &[u8], bit_offset: u32, bit_count: u32) ->
 
     let full_bytes = remaining >> 3;
     let (chunks, remainder) = bitmap[byte_pos..byte_pos + full_bytes].as_chunks::<8>();
-    for chunk in chunks {
+    let (quads, tail_chunks) = chunks.as_chunks::<4>();
+    let mut sel = [0_u32; 4];
+    let mut runs = [0_u32; 4];
+    for &[c0, c1, c2, c3] in quads {
+        let w0 = u64::from_le_bytes(c0);
+        let w1 = u64::from_le_bytes(c1);
+        let w2 = u64::from_le_bytes(c2);
+        let w3 = u64::from_le_bytes(c3);
+
+        let r0 = w0 & !((w0 << 1) | prev_msb);
+        let r1 = w1 & !((w1 << 1) | (w0 >> 63));
+        let r2 = w2 & !((w2 << 1) | (w1 >> 63));
+        let r3 = w3 & !((w3 << 1) | (w2 >> 63));
+        prev_msb = w3 >> 63;
+
+        sel[0] += w0.count_ones();
+        sel[1] += w1.count_ones();
+        sel[2] += w2.count_ones();
+        sel[3] += w3.count_ones();
+        runs[0] += r0.count_ones();
+        runs[1] += r1.count_ones();
+        runs[2] += r2.count_ones();
+        runs[3] += r3.count_ones();
+    }
+    selected_count += sel[0] + sel[1] + sel[2] + sel[3];
+    run_count += runs[0] + runs[1] + runs[2] + runs[3];
+    for chunk in tail_chunks {
         let word = u64::from_le_bytes(*chunk);
         selected_count += word.count_ones();
         run_count += (word & !((word << 1) | prev_msb)).count_ones();
@@ -448,6 +474,45 @@ pub(crate) fn compact_bits(
     (written, ones_written)
 }
 
+/// Applies bitwise OR (`IS_OR = true`) or AND (`IS_OR = false`) to a single 64-bit word.
+#[inline(always)]
+const fn combine_word<const IS_OR: bool>(lhs: u64, rhs: u64) -> u64 {
+    if IS_OR { lhs | rhs } else { lhs & rhs }
+}
+
+/// Combines `dst_chunks` with unaligned `rhs_bytes` starting at `rhs_bit` (`rhs_bit & 7 != 0`)
+/// using a rolling `(prev, cur)` 64-bit word window.
+#[inline]
+fn combine_unaligned_chunks<const IS_OR: bool>(
+    dst_chunks: &mut [[u8; 8]],
+    rhs_bytes: &[u8],
+    rhs_bit: usize,
+) {
+    let Some((last_dst, init_dst)) = dst_chunks.split_last_mut() else {
+        return;
+    };
+    let rhs_sub = rhs_bit & 7;
+    let inv_shift = 64 - rhs_sub;
+    let chunk_count = init_dst.len() + 1;
+    let rhs_start = rhs_bit >> 3;
+    let rhs_end = rhs_start + chunk_count * 8;
+    // `rhs_sub > 0` and `chunk_count * 64` bits remain, so `rhs_end < rhs_bytes.len()`.
+    let (rhs_chunks, _) = rhs_bytes[rhs_start..rhs_end].as_chunks::<8>();
+    let tail_byte = rhs_bytes[rhs_end];
+    let Some((first_rhs, rest_rhs)) = rhs_chunks.split_first() else {
+        return;
+    };
+    let mut prev = u64::from_le_bytes(*first_rhs);
+    for (dst_chunk, next_rhs) in init_dst.iter_mut().zip(rest_rhs) {
+        let cur = u64::from_le_bytes(*next_rhs);
+        let rhs_word = (prev >> rhs_sub) | (cur << inv_shift);
+        *dst_chunk = combine_word::<IS_OR>(u64::from_le_bytes(*dst_chunk), rhs_word).to_le_bytes();
+        prev = cur;
+    }
+    let rhs_word = (prev >> rhs_sub) | (u64::from(tail_byte) << inv_shift);
+    *last_dst = combine_word::<IS_OR>(u64::from_le_bytes(*last_dst), rhs_word).to_le_bytes();
+}
+
 /// Shared implementation for [`and_bits_in_place`] (`IS_OR = false`) and
 /// [`or_bits_in_place`] (`IS_OR = true`).
 fn combine_bits_in_place<const IS_OR: bool>(dst: BitsMut<'_>, rhs: Bits<'_>, bit_count: u32) {
@@ -496,12 +561,7 @@ fn combine_bits_in_place<const IS_OR: bool>(dst: BitsMut<'_>, rhs: Bits<'_>, bit
         for (dst_chunk, rhs_chunk) in dst_chunks.iter_mut().zip(rhs_chunks.iter()) {
             let lhs_word = u64::from_le_bytes(*dst_chunk);
             let rhs_word = u64::from_le_bytes(*rhs_chunk);
-            let word = if IS_OR {
-                lhs_word | rhs_word
-            } else {
-                lhs_word & rhs_word
-            };
-            *dst_chunk = word.to_le_bytes();
+            *dst_chunk = combine_word::<IS_OR>(lhs_word, rhs_word).to_le_bytes();
         }
         for (dst_b, &rhs_b) in dst_rem.iter_mut().zip(rhs_rem.iter()) {
             if IS_OR {
@@ -512,26 +572,8 @@ fn combine_bits_in_place<const IS_OR: bool>(dst: BitsMut<'_>, rhs: Bits<'_>, bit
         }
         rhs_bit += full_bytes * 8;
     } else {
-        let inv_shift = 64 - rhs_sub;
-        for dst_chunk in dst_chunks {
-            let rhs_byte = rhs_bit >> 3;
-            // `rhs_sub > 0` and 64 bits remain, so `rhs_byte + 9 <= rhs.bytes.len()`.
-            if let Some(&[b0, b1, b2, b3, b4, b5, b6, b7, b8]) =
-                rhs.bytes[rhs_byte..].first_chunk::<9>()
-            {
-                let low = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-                let high = u64::from(b8);
-                let rhs_word = (low >> rhs_sub) | (high << inv_shift);
-                let lhs_word = u64::from_le_bytes(*dst_chunk);
-                let word = if IS_OR {
-                    lhs_word | rhs_word
-                } else {
-                    lhs_word & rhs_word
-                };
-                *dst_chunk = word.to_le_bytes();
-            }
-            rhs_bit += 64;
-        }
+        combine_unaligned_chunks::<IS_OR>(dst_chunks, rhs.bytes, rhs_bit);
+        rhs_bit += dst_chunks.len() * 64;
         for dst_b in dst_rem {
             let rhs_b = bits_at(rhs.bytes, rhs_bit) as u8;
             if IS_OR {
@@ -571,6 +613,17 @@ pub(crate) fn and_bits_in_place(dst: BitsMut<'_>, rhs: Bits<'_>, bit_count: u32)
 #[inline(always)]
 pub(crate) fn and_bits_word(bytes: &mut [u8], bit_offset: usize, word: u64, bit_count: u32) {
     debug_assert!(bit_count <= 64);
+    if bit_count == 64 && bit_offset.is_multiple_of(8) {
+        let byte_start = bit_offset >> 3;
+        if let Some(dst_chunk) = bytes
+            .get_mut(byte_start..)
+            .and_then(<[u8]>::first_chunk_mut::<8>)
+        {
+            let updated = u64::from_le_bytes(*dst_chunk) & word;
+            *dst_chunk = updated.to_le_bytes();
+            return;
+        }
+    }
     and_bits_in_place(
         BitsMut { bytes, bit_offset },
         Bits {

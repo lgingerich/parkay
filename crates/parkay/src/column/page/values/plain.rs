@@ -19,6 +19,14 @@ use crate::primitives::{
     Bits, BitsMut, copy_bits, spread_bits, spread_values, spread_values_width,
 };
 
+/// Rows evaluated per contiguous PLAIN fixed-width block (32 `u64` words = 256-byte stack mask).
+const PLAIN_EVAL_BLOCK_ROWS: u32 = 2_048;
+
+/// Stack bitmask buffer size in bytes for [`PLAIN_EVAL_BLOCK_ROWS`].
+const PLAIN_EVAL_BLOCK_BYTES: usize = 256;
+
+const _: () = assert!(PLAIN_EVAL_BLOCK_BYTES * 8 == PLAIN_EVAL_BLOCK_ROWS as usize);
+
 /// Where a PLAIN page's reads are in its values section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::column::page) struct PlainCursor {
@@ -158,7 +166,7 @@ impl PlainCursor {
         )
     }
 
-    /// Evaluates a fixed-width PLAIN slice directly in 256-row blocks without copying into
+    /// Evaluates a fixed-width PLAIN slice directly in 2,048-row blocks without copying into
     /// staging buffers, skipping unselected blocks in `O(1)`.
     pub(super) fn eval_fixed(
         &mut self,
@@ -173,7 +181,7 @@ impl PlainCursor {
         let row_count = selection.row_count();
         let mut done = 0_u32;
         while done < row_count {
-            let block = (row_count - done).min(256);
+            let block = (row_count - done).min(PLAIN_EVAL_BLOCK_ROWS);
             let range = advance_plain_fixed_values(
                 &mut self.cursor,
                 values,
@@ -182,7 +190,7 @@ impl PlainCursor {
                 page_entry_count,
             )?;
             if selection.any_selected_in(done, block) {
-                let mut match_mask = [0_u8; 32];
+                let mut match_mask = [0_u8; PLAIN_EVAL_BLOCK_BYTES];
                 predicate.eval_staged_block(
                     &values[range],
                     &[],

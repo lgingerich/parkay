@@ -224,16 +224,29 @@ fn spread_sparse_valid<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
     src_idx
 }
 
-/// Applies the packed 8-lane LUT for `byte` to `window` and stores 8 output values.
+/// Applies the packed 8-lane LUT for `byte` to `window` and writes 8 output values
+/// directly into `dst_8`.
+///
+/// Writing each lane straight into `dst_8` (rather than building an intermediate `[T; 8]`
+/// via `std::array::from_fn`) lets LLVM stream loads to stores without stack spills on
+/// wide elements (`W = 16`, `W = 32`).
 #[inline(always)]
 fn spread_byte_window<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
-    window: &[S; 8],
+    window: &[S],
     byte: u8,
     dst_8: &mut [[u8; W]; 8],
     map: &F,
 ) -> usize {
+    debug_assert!(window.len() >= 8);
     let packed = SPREAD_PACKED[usize::from(byte)];
-    *dst_8 = std::array::from_fn(|lane| map(window[valid_below(packed, lane) as usize]));
+    dst_8[0] = map(window[0]);
+    dst_8[1] = map(window[valid_below(packed, 1) as usize]);
+    dst_8[2] = map(window[valid_below(packed, 2) as usize]);
+    dst_8[3] = map(window[valid_below(packed, 3) as usize]);
+    dst_8[4] = map(window[valid_below(packed, 4) as usize]);
+    dst_8[5] = map(window[valid_below(packed, 5) as usize]);
+    dst_8[6] = map(window[valid_below(packed, 6) as usize]);
+    dst_8[7] = map(window[valid_below(packed, 7) as usize]);
     valid_in_byte(packed) as usize
 }
 
@@ -256,12 +269,15 @@ fn spread_branchless<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
     let (dst_8s, _) = dst.as_chunks_mut::<8>();
     let mut byte_idx = 0_usize;
 
-    for (&byte, dst_8) in validity_bytes.iter().zip(dst_8s.iter_mut()) {
-        let Some(window) = src_vals.get(src_idx..).and_then(<[S]>::first_chunk::<8>) else {
-            break;
-        };
-        src_idx += spread_byte_window(window, byte, dst_8, map);
-        byte_idx += 1;
+    if let Some(src_limit) = src_vals.len().checked_sub(8) {
+        for (&byte, dst_8) in validity_bytes.iter().zip(dst_8s.iter_mut()) {
+            if src_idx > src_limit {
+                break;
+            }
+            let window = &src_vals[src_idx..src_idx + 8];
+            src_idx += spread_byte_window(window, byte, dst_8, map);
+            byte_idx += 1;
+        }
     }
 
     if byte_idx < validity_bytes.len() {
@@ -281,9 +297,10 @@ fn spread_branchless<const W: usize, S: Copy, F: Fn(S) -> [u8; W]>(
                 if byte == 0 {
                     continue;
                 }
-                let Some(window) = tail.get(tail_idx..).and_then(<[S]>::first_chunk::<8>) else {
+                if tail_idx > 7 {
                     break;
-                };
+                }
+                let window = &tail[tail_idx..tail_idx + 8];
                 tail_idx += spread_byte_window(window, byte, dst_8, map);
             }
             src_idx += tail_idx;

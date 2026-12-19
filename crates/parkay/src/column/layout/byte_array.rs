@@ -14,7 +14,7 @@ use crate::encoding::{ByteArrayTruncated, LENGTH_BLOCK_COUNT, sum_lengths};
 use crate::errors::DeltaByteArrayError;
 use crate::errors::PageReadError;
 use crate::primitives::{
-    BitMaskSlice, FIXED_COPY_LEN, SPREAD_PACKED, bits_at, copy_bytes_slack, copy_prefix_within,
+    BitMaskSlice, FIXED_COPY_LEN, SPREAD_PACKED, copy_bytes_slack, copy_prefix_within,
     select_nth_one, valid_below, valid_in_byte,
 };
 
@@ -381,51 +381,117 @@ fn pack_views_in_place(
     }
     // Pass 1 (backwards, zero overlap): stash `(start, len)` in bytes `8..16` of each
     // 16-byte view slot so pass 2 can walk forward without overwriting unread offsets.
-    for i in (0..dense_count).rev() {
-        let end = u32::from_le_bytes([
-            dst_views[i * 4],
-            dst_views[i * 4 + 1],
-            dst_views[i * 4 + 2],
-            dst_views[i * 4 + 3],
+    let last_off = (dense_count - 1) * 4;
+    let mut end = u32::from_le_bytes([
+        dst_views[last_off],
+        dst_views[last_off + 1],
+        dst_views[last_off + 2],
+        dst_views[last_off + 3],
+    ]);
+    for i in (1..dense_count).rev() {
+        let prev_base = (i - 1) * 4;
+        let start = u32::from_le_bytes([
+            dst_views[prev_base],
+            dst_views[prev_base + 1],
+            dst_views[prev_base + 2],
+            dst_views[prev_base + 3],
         ]);
-        let start = if i == 0 {
-            0
-        } else {
-            u32::from_le_bytes([
-                dst_views[(i - 1) * 4],
-                dst_views[(i - 1) * 4 + 1],
-                dst_views[(i - 1) * 4 + 2],
-                dst_views[(i - 1) * 4 + 3],
-            ])
-        };
         let len = end - start;
         let slot_base = i * 16;
         dst_views[slot_base + 8..slot_base + 12].copy_from_slice(&start.to_le_bytes());
         dst_views[slot_base + 12..slot_base + 16].copy_from_slice(&len.to_le_bytes());
+        end = start;
     }
+    dst_views[8..12].copy_from_slice(&0_u32.to_le_bytes());
+    dst_views[12..16].copy_from_slice(&end.to_le_bytes());
 
-    // Pass 2 (forwards): inline `<= 12`-byte strings, compact `> 12`-byte strings in place.
-    let buf_idx_bytes = buffer_index.to_le_bytes();
+    // Pass 2 (forwards): inline `<= 12`-byte strings via branch-free `pack_byte_view` and
+    // compact `> 12`-byte strings in place.
     let mut out_pos = 0_usize;
     for slot in dst_views[..dense_count * 16].as_chunks_mut::<16>().0 {
         let start = u32::from_le_bytes([slot[8], slot[9], slot[10], slot[11]]) as usize;
-        let len = u32::from_le_bytes([slot[12], slot[13], slot[14], slot[15]]) as usize;
-        let mut view = [0_u8; 16];
-        view[..4].copy_from_slice(&(len as u32).to_le_bytes());
+        let len_u32 = u32::from_le_bytes([slot[12], slot[13], slot[14], slot[15]]);
+        let len = len_u32 as usize;
         if len <= 12 {
-            view[4..4 + len].copy_from_slice(&dst_values[start..start + len]);
+            *slot = pack_byte_view(dst_values, start, len_u32, buffer_index, 0);
         } else {
             if out_pos != start {
                 dst_values.copy_within(start..start + len, out_pos);
             }
-            view[4..8].copy_from_slice(&dst_values[out_pos..out_pos + 4]);
-            view[8..12].copy_from_slice(&buf_idx_bytes);
-            view[12..16].copy_from_slice(&(base_offset + out_pos as u32).to_le_bytes());
+            *slot = pack_byte_view(
+                dst_values,
+                out_pos,
+                len_u32,
+                buffer_index,
+                base_offset + out_pos as u32,
+            );
             out_pos += len;
         }
-        *slot = view;
     }
     out_pos
+}
+
+/// Spreads `count` trailing views backward from `slots[..*src]` into
+/// `slots[*dst_end - count..*dst_end]`, writing `[0; 16]` for null rows.
+#[inline]
+fn spread_views_scalar_rev(
+    slots: &mut [[u8; 16]],
+    validity: &[u8],
+    bit_offset: usize,
+    src: &mut usize,
+    dst_end: &mut usize,
+    count: usize,
+) {
+    let start = *dst_end - count;
+    for dst in (start..*dst_end).rev() {
+        let bit_idx = bit_offset + dst;
+        let is_valid = (validity[bit_idx >> 3] >> (bit_idx & 7)) & 1 != 0;
+        if is_valid {
+            *src -= 1;
+            slots[dst] = slots[*src];
+        } else {
+            slots[dst] = [0_u8; 16];
+        }
+    }
+    *dst_end = start;
+}
+
+/// Spreads one byte (8 rows) of views backward into `slots[*dst_end - 8..*dst_end]`.
+#[inline(always)]
+fn spread_views_byte(slots: &mut [[u8; 16]], src: &mut usize, dst_end: &mut usize, byte: u8) {
+    let chunk_start = *dst_end - 8;
+    if byte == 0xFF {
+        *src -= 8;
+        slots.copy_within(*src..*src + 8, chunk_start);
+    } else if byte == 0x00 {
+        slots[chunk_start..*dst_end].fill([0_u8; 16]);
+    } else {
+        let packed = SPREAD_PACKED[usize::from(byte)];
+        let ones = valid_in_byte(packed) as usize;
+        let base_src = *src - ones;
+        let max_off = ones - 1;
+        if *src <= chunk_start {
+            // Source and destination are disjoint: splitting removes aliasing stalls so
+            // LLVM can pipeline loads, branchless `u128` masks, and stores across all 8 lanes.
+            let (src_half, dst_half) = slots.split_at_mut(chunk_start);
+            let src_slice = &src_half[base_src..*src];
+            let dst_8 = &mut dst_half[..8];
+            for (lane, dst_slot) in dst_8.iter_mut().enumerate() {
+                let off = (valid_below(packed, lane) as usize).min(max_off);
+                let keep = 0_u128.wrapping_sub(u128::from((byte >> lane) & 1));
+                *dst_slot = (u128::from_ne_bytes(src_slice[off]) & keep).to_ne_bytes();
+            }
+        } else {
+            for lane in (0..8).rev() {
+                let off = (valid_below(packed, lane) as usize).min(max_off);
+                let keep = 0_u128.wrapping_sub(u128::from((byte >> lane) & 1));
+                slots[chunk_start + lane] =
+                    (u128::from_ne_bytes(slots[base_src + off]) & keep).to_ne_bytes();
+            }
+        }
+        *src = base_src;
+    }
+    *dst_end = chunk_start;
 }
 
 /// Spreads `dense_count` 16-byte views at the front of `views` across the covered slots of
@@ -449,40 +515,86 @@ pub(super) fn spread_views_in_place(
         slots[..covered].fill([0_u8; 16]);
         return covered as u32;
     }
+    if dense_count == covered {
+        return covered as u32;
+    }
+
     let mut src = dense_count;
     let mut dst_end = covered;
-    while dst_end >= 8 {
-        let chunk_start = dst_end - 8;
-        let mask = (bits_at(validity.bytes, validity.bit_offset + chunk_start) & 0xFF) as usize;
-        if mask == 0xFF {
-            src -= 8;
-            slots.copy_within(src..src + 8, chunk_start);
-        } else if mask == 0x00 {
-            slots[chunk_start..dst_end].fill([0_u8; 16]);
-        } else {
-            let packed = SPREAD_PACKED[mask];
-            let ones = valid_in_byte(packed) as usize;
-            let base_src = src - ones;
-            let max_off = ones - 1;
-            for lane in (0..8).rev() {
-                let is_valid = (mask >> lane) & 1 != 0;
-                let off = (valid_below(packed, lane) as usize).min(max_off);
-                let val = slots[base_src + off];
-                slots[chunk_start + lane] = if is_valid { val } else { [0_u8; 16] };
-            }
-            src = base_src;
-        }
-        dst_end = chunk_start;
+
+    // Align `validity.bit_offset + dst_end` down to a byte boundary (0..7 rows) so the
+    // main loop reads byte-aligned 64-bit validity words directly.
+    let end_sub = (validity.bit_offset + dst_end) & 7;
+    if end_sub != 0 {
+        let suffix = end_sub.min(dst_end);
+        spread_views_scalar_rev(
+            slots,
+            validity.bytes,
+            validity.bit_offset,
+            &mut src,
+            &mut dst_end,
+            suffix,
+        );
     }
-    for dst in (0..dst_end).rev() {
-        let bit_idx = validity.bit_offset + dst;
-        let is_valid = (validity.bytes[bit_idx >> 3] >> (bit_idx & 7)) & 1 != 0;
-        if is_valid {
-            src -= 1;
-            slots[dst] = slots[src];
-        } else {
-            slots[dst] = [0_u8; 16];
+
+    let full_bytes = dst_end >> 3;
+    let byte_end = (validity.bit_offset + dst_end) >> 3;
+    let byte_start = byte_end - full_bytes;
+    let valid_bytes = &validity.bytes[byte_start..byte_end];
+    let (rem_bytes, words) = valid_bytes.as_rchunks::<8>();
+
+    for word_bytes in words.iter().rev() {
+        if src == dst_end {
+            return covered as u32;
         }
+        if src == 0 {
+            slots[..dst_end].fill([0_u8; 16]);
+            return covered as u32;
+        }
+        let word = u64::from_le_bytes(*word_bytes);
+        if word == u64::MAX {
+            src -= 64;
+            let chunk_start = dst_end - 64;
+            slots.copy_within(src..src + 64, chunk_start);
+            dst_end = chunk_start;
+        } else if word == 0 {
+            let chunk_start = dst_end - 64;
+            slots[chunk_start..dst_end].fill([0_u8; 16]);
+            dst_end = chunk_start;
+        } else {
+            for &byte in word_bytes.iter().rev() {
+                if src == dst_end {
+                    return covered as u32;
+                }
+                spread_views_byte(slots, &mut src, &mut dst_end, byte);
+            }
+        }
+    }
+
+    for &byte in rem_bytes.iter().rev() {
+        if src == dst_end {
+            return covered as u32;
+        }
+        if src == 0 {
+            slots[..dst_end].fill([0_u8; 16]);
+            return covered as u32;
+        }
+        spread_views_byte(slots, &mut src, &mut dst_end, byte);
+    }
+
+    if src == dst_end {
+        return covered as u32;
+    }
+    if dst_end != 0 {
+        let prefix = dst_end;
+        spread_views_scalar_rev(
+            slots,
+            validity.bytes,
+            validity.bit_offset,
+            &mut src,
+            &mut dst_end,
+            prefix,
+        );
     }
     debug_assert_eq!(src, 0);
     covered as u32
@@ -1098,6 +1210,62 @@ fn spread_offsets_in_place(
     u32::try_from(covered).unwrap_or(u32::MAX)
 }
 
+/// Spreads one byte (8 rows) of offsets forward into `slots[*dst_idx..*dst_idx + 8]`.
+/// Returns `true` when `*dst_idx == *src_idx` and all remaining rows already sit in place.
+#[inline(always)]
+fn spread_offsets_byte(
+    slots: &mut [[u8; 4]],
+    src_idx: &mut usize,
+    src_end: usize,
+    dst_idx: &mut usize,
+    cur: &mut [u8; 4],
+    window: &mut [[u8; 4]; 16],
+    byte: u8,
+) -> bool {
+    if *dst_idx == *src_idx {
+        return true;
+    }
+    if byte == 0x00 {
+        slots[*dst_idx..*dst_idx + 8].fill(*cur);
+        *dst_idx += 8;
+        return false;
+    }
+    if byte == 0xFF {
+        slots.copy_within(*src_idx..*src_idx + 8, *dst_idx);
+        *cur = slots[*dst_idx + 7];
+        *src_idx += 8;
+        *dst_idx += 8;
+        return false;
+    }
+    window[0] = *cur;
+    if *src_idx + 8 <= src_end {
+        window[1..9].copy_from_slice(&slots[*src_idx..*src_idx + 8]);
+    } else {
+        let avail = src_end - *src_idx;
+        window[1..=avail].copy_from_slice(&slots[*src_idx..*src_idx + avail]);
+    }
+    let packed = SPREAD_PACKED[usize::from(byte)];
+    let ones = valid_in_byte(packed) as usize;
+    let b = u32::from(byte);
+    // A row takes the offset of the last valid row up to and including it: the offset
+    // before the byte (`window[0]`) when there is none. Write directly into `slots`
+    // without an intermediate `[T; 8]` array copy.
+    let dst_8 = &mut slots[*dst_idx..*dst_idx + 8];
+    dst_8[0] = window[(b & 1) as usize];
+    dst_8[1] = window[(valid_below(packed, 1) + ((b >> 1) & 1)) as usize];
+    dst_8[2] = window[(valid_below(packed, 2) + ((b >> 2) & 1)) as usize];
+    dst_8[3] = window[(valid_below(packed, 3) + ((b >> 3) & 1)) as usize];
+    dst_8[4] = window[(valid_below(packed, 4) + ((b >> 4) & 1)) as usize];
+    dst_8[5] = window[(valid_below(packed, 5) + ((b >> 5) & 1)) as usize];
+    dst_8[6] = window[(valid_below(packed, 6) + ((b >> 6) & 1)) as usize];
+    let last = window[ones & 15];
+    dst_8[7] = last;
+    *src_idx += ones;
+    *cur = last;
+    *dst_idx += 8;
+    false
+}
+
 /// Spreads `dense_count` dense offsets at `slots[dense_start..dense_start + dense_count]`
 /// across `slots[..covered]`.
 ///
@@ -1118,6 +1286,13 @@ fn spread_offsets(
     let src_end = dense_start + dense_count;
     debug_assert!(covered <= src_end);
     debug_assert!(src_end <= slots.len());
+    if dense_count == covered {
+        if dense_start > 0 {
+            slots.copy_within(dense_start..dense_start + covered, 0);
+        }
+        return;
+    }
+
     let mut src_idx = dense_start;
     let mut dst_idx = 0_usize;
     let mut cur = base_offset.to_le_bytes();
@@ -1136,38 +1311,54 @@ fn spread_offsets(
     let full_bytes = remaining >> 3;
     let tail_bits = remaining & 7;
     let byte_start = (bit_offset + dst_idx) >> 3;
+    let (words, rem_bytes) = validity[byte_start..byte_start + full_bytes].as_chunks::<8>();
 
     // 16-entry scratch window: a lane's index is at most `7 + 1`, so every lookup is
     // branch-free and bounds-check-free while staging `slots[src_idx..+avail]` before
     // writing `slots[dst_idx..+8]` (safe even when source and dest overlap).
     let mut window = [[0_u8; 4]; 16];
-    for &byte in &validity[byte_start..byte_start + full_bytes] {
+    for word_bytes in words {
         if dst_idx == src_idx {
             return;
         }
-        if byte == 0 {
-            slots[dst_idx..dst_idx + 8].fill(cur);
-            dst_idx += 8;
-            continue;
-        }
-        window[0] = cur;
-        if src_idx + 8 <= src_end {
-            window[1..9].copy_from_slice(&slots[src_idx..src_idx + 8]);
+        let word = u64::from_le_bytes(*word_bytes);
+        if word == u64::MAX {
+            slots.copy_within(src_idx..src_idx + 64, dst_idx);
+            cur = slots[dst_idx + 63];
+            src_idx += 64;
+            dst_idx += 64;
+        } else if word == 0 {
+            slots[dst_idx..dst_idx + 64].fill(cur);
+            dst_idx += 64;
         } else {
-            let avail = src_end - src_idx;
-            window[1..=avail].copy_from_slice(&slots[src_idx..src_idx + avail]);
+            for &byte in word_bytes {
+                if spread_offsets_byte(
+                    slots,
+                    &mut src_idx,
+                    src_end,
+                    &mut dst_idx,
+                    &mut cur,
+                    &mut window,
+                    byte,
+                ) {
+                    return;
+                }
+            }
         }
-        let packed = SPREAD_PACKED[usize::from(byte)];
-        // A row takes the offset of the last valid row up to and including it: the
-        // offset before the byte (`window[0]`) when there is none.
-        let out: [[u8; 4]; 8] = std::array::from_fn(|lane| {
-            let valid_through = valid_below(packed, lane) + ((u32::from(byte) >> lane) & 1);
-            window[valid_through as usize]
-        });
-        slots[dst_idx..dst_idx + 8].copy_from_slice(&out);
-        src_idx += valid_in_byte(packed) as usize;
-        cur = out[7];
-        dst_idx += 8;
+    }
+
+    for &byte in rem_bytes {
+        if spread_offsets_byte(
+            slots,
+            &mut src_idx,
+            src_end,
+            &mut dst_idx,
+            &mut cur,
+            &mut window,
+            byte,
+        ) {
+            return;
+        }
     }
 
     if tail_bits != 0 {
@@ -1192,25 +1383,51 @@ fn fill_offsets(dst_offsets: &mut [u8], offset: u32) {
     chunks.fill(offset.to_le_bytes());
 }
 
-/// Returns the index of the first non-ASCII byte (`>= 0x80`) in `bytes`, or `None` if all
-/// bytes are ASCII.
+/// Returns the index of the first non-ASCII byte (`>= 0x80`) in a short slice (`<= 64`
+/// bytes), or `bytes.len()` if every byte is ASCII.
 #[inline]
-fn first_non_ascii(bytes: &[u8]) -> Option<usize> {
+fn first_non_ascii_short(bytes: &[u8]) -> usize {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
     let (chunks, remainder) = bytes.as_chunks::<8>();
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
         let high = u64::from_le_bytes(*chunk) & HIGH_BITS;
         if high != 0 {
-            return Some(chunk_idx * 8 + (high.trailing_zeros() as usize >> 3));
+            return chunk_idx * 8 + (high.trailing_zeros() as usize >> 3);
         }
     }
     let base = chunks.len() * 8;
     for (i, &byte) in remainder.iter().enumerate() {
         if byte >= 0x80 {
-            return Some(base + i);
+            return base + i;
         }
     }
-    None
+    bytes.len()
+}
+
+/// Returns the index of the first non-ASCII byte (`>= 0x80`) in `bytes`, or `None` if all
+/// bytes are ASCII.
+///
+/// Scans 64-byte chunks with a branchless bitwise-OR reduction so LLVM auto-vectorizes
+/// the common pure-ASCII loop (4× 16-byte SIMD `orr` + one high-bit check per 64 bytes),
+/// and falls back to 8-byte SWAR only inside the matching chunk or final remainder.
+#[inline]
+fn first_non_ascii(bytes: &[u8]) -> Option<usize> {
+    let (chunks, remainder) = bytes.as_chunks::<64>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let mut acc = 0_u8;
+        for &byte in chunk {
+            acc |= byte;
+        }
+        if (acc & 0x80) != 0 {
+            return Some(chunk_idx * 64 + first_non_ascii_short(chunk));
+        }
+    }
+    let local = first_non_ascii_short(remainder);
+    if local < remainder.len() {
+        Some(chunks.len() * 64 + local)
+    } else {
+        None
+    }
 }
 
 /// Validates `values` as UTF-8, fast-pathing pure-ASCII buffers in one pass.
@@ -1404,9 +1621,12 @@ mod tests {
     #[test]
     fn first_non_ascii_finds_exact_index_across_chunk_boundaries() {
         assert_eq!(first_non_ascii(&[]), None);
-        for len in 0..=33 {
-            let ascii = vec![b'a'; len];
-            assert_eq!(first_non_ascii(&ascii), None);
+        let lengths: Vec<usize> = (0..=66)
+            .chain([71, 72, 127, 128, 129, 191, 192, 193])
+            .collect();
+        for len in lengths {
+            let ascii = vec![0x7F_u8; len];
+            assert_eq!(first_non_ascii(&ascii), None, "all-ascii len={len}");
             for pos in 0..len {
                 for marker in [0x80_u8, 0xBF, 0xC2, 0xF4, 0xFF] {
                     let mut buf = vec![0x7F_u8; len];
@@ -1834,6 +2054,23 @@ mod tests {
                 check(&sparse, bit_offset, row_count, dense_count);
             }
         }
+
+        // 3. Multi-word (> 256 rows) exercising 64-bit all-ones, all-zeros, mixed words,
+        // `byte == 0xFF`, and early exit across unaligned bit offsets.
+        let mut multi_word = Vec::new();
+        multi_word.extend_from_slice(&[0xFF; 8]); // 64 valid
+        multi_word.extend_from_slice(&[0x00; 8]); // 64 null
+        multi_word.extend_from_slice(&[0xAA, 0x55, 0xFF, 0x00, 0x01, 0x80, 0xF0, 0x0F]); // mixed
+        multi_word.extend_from_slice(&[0xFF; 10]); // 80 valid (triggers `dst_idx == src_idx`)
+        for bit_offset in 0_usize..8 {
+            let row_count = multi_word.len() * 8 - bit_offset;
+            let valid_count = count_ones_bits(&multi_word, bit_offset, row_count) as usize;
+            for dense_count in [0, 1, 32, 64, 70, valid_count / 2, valid_count] {
+                if dense_count <= valid_count {
+                    check(&multi_word, bit_offset, row_count, dense_count);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1976,46 +2213,70 @@ mod tests {
 
     #[test]
     fn spread_views_in_place_matches_scalar_across_masks_and_bit_offsets() {
+        let mut multi_word = Vec::new();
+        multi_word.extend_from_slice(&[0xFF; 8]); // 64 valid (triggers `src == dst_end`)
+        multi_word.extend_from_slice(&[0x00; 8]); // 64 null
+        multi_word.extend_from_slice(&[0xAA, 0x55, 0xFF, 0x00, 0x01, 0x80, 0xF0, 0x0F]); // mixed
+        multi_word.extend_from_slice(&[0xFF; 9]); // 72 valid
+        multi_word.extend_from_slice(&[0x00; 9]); // 72 null
         let patterns: &[&[u8]] = &[
             &[0xFF, 0xFF, 0xFF],
             &[0x00, 0x00, 0x00],
             &[0xFF, 0x00, 0xAA, 0x55, 0x01, 0x80],
+            &multi_word,
         ];
         for &bytes in patterns {
             for bit_offset in 0_usize..8 {
                 let max_rows = bytes.len() * 8 - bit_offset;
-                for row_count in [0_usize, 1, 7, 8, 9, 16, max_rows.min(35)] {
+                for row_count in [0_usize, 1, 7, 8, 9, 16, 64, 71, 135, max_rows] {
                     if row_count > max_rows {
                         continue;
                     }
                     let ones = count_ones_bits(bytes, bit_offset, row_count);
-                    let mut dense = vec![0_u8; row_count * 16];
-                    for i in 0..ones as usize {
-                        let slot = &mut dense[i * 16..(i + 1) * 16];
-                        slot[..4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
-                        slot[4..16].fill((i as u8).wrapping_add(1));
-                    }
-                    let mut expected = vec![0_u8; row_count * 16];
-                    let mut src = 0_usize;
-                    for dst in 0..row_count {
-                        let b = bit_offset + dst;
-                        if (bytes[b >> 3] >> (b & 7)) & 1 != 0 {
-                            expected[dst * 16..(dst + 1) * 16]
-                                .copy_from_slice(&dense[src * 16..(src + 1) * 16]);
-                            src += 1;
+                    for dense_count in [0, ones / 2, ones] {
+                        let expected_covered = if dense_count == ones {
+                            row_count
+                        } else {
+                            (0..row_count)
+                                .filter(|&r| {
+                                    let b = bit_offset + r;
+                                    (bytes[b >> 3] >> (b & 7)) & 1 != 0
+                                })
+                                .nth(dense_count as usize)
+                                .unwrap_or(row_count)
+                        };
+                        let mut dense = vec![0xEE_u8; row_count * 16];
+                        for i in 0..dense_count as usize {
+                            let slot = &mut dense[i * 16..(i + 1) * 16];
+                            slot[..4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+                            slot[4..16].fill((i as u8).wrapping_add(1));
                         }
+                        let mut expected = vec![0_u8; expected_covered * 16];
+                        let mut src = 0_usize;
+                        for dst in 0..expected_covered {
+                            let b = bit_offset + dst;
+                            if (bytes[b >> 3] >> (b & 7)) & 1 != 0 {
+                                expected[dst * 16..(dst + 1) * 16]
+                                    .copy_from_slice(&dense[src * 16..(src + 1) * 16]);
+                                src += 1;
+                            }
+                        }
+                        let covered = spread_views_in_place(
+                            &mut dense,
+                            BitMaskSlice {
+                                bytes,
+                                bit_offset,
+                                ones_count: ones,
+                            },
+                            dense_count,
+                        ) as usize;
+                        assert_eq!(covered, expected_covered);
+                        assert_eq!(
+                            &dense[..covered * 16],
+                            expected.as_slice(),
+                            "bit_offset={bit_offset} rows={row_count} dense={dense_count}"
+                        );
                     }
-                    let covered = spread_views_in_place(
-                        &mut dense,
-                        BitMaskSlice {
-                            bytes,
-                            bit_offset,
-                            ones_count: ones,
-                        },
-                        ones,
-                    );
-                    assert_eq!(covered as usize, row_count);
-                    assert_eq!(dense, expected, "bit_offset={bit_offset} rows={row_count}");
                 }
             }
         }

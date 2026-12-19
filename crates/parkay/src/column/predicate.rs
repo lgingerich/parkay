@@ -6,7 +6,7 @@
 //! inverted `Between`, boolean truth tables) before any page or row loop runs.
 //!
 //! Evaluation runs directly on Parkay's decoded Arrow-layout buffers (dictionary entries
-//! or 256-row staged blocks) with zero heap allocations and `#![deny(unsafe_code)]`.
+//! or staged blocks of up to 2,048 rows) with zero heap allocations and `#![deny(unsafe_code)]`.
 
 #![deny(unsafe_code)]
 
@@ -34,6 +34,15 @@ const IN_BINARY_SEARCH_THRESHOLD: usize = 8;
 /// only replaces the scalar linear scan and never competes with binary search on 64-bit lanes.
 #[cfg(target_endian = "little")]
 const SIMD_IN_MAX_LEN: usize = IN_BINARY_SEARCH_THRESHOLD;
+
+/// Maximum number of `u64` bitmask words evaluated per [`PreparedPredicate::eval_staged_block`]
+/// call (32 words = 2,048 rows = 256 bytes on the stack).
+const EVAL_BLOCK_MAX_WORDS: usize = 32;
+
+/// Maximum number of rows evaluated per [`PreparedPredicate::eval_staged_block`] call.
+const EVAL_BLOCK_MAX_ROWS: u32 = 2_048;
+
+const _: () = assert!(EVAL_BLOCK_MAX_WORDS * 64 == EVAL_BLOCK_MAX_ROWS as usize);
 
 /// `is_nan` callback for non-floating-point types.
 #[inline]
@@ -1054,41 +1063,78 @@ mod simd_eval {
         let group_lanes = V::LEN * 4;
         let group_bytes = vec_bytes * 4;
         let word_bytes = 64 * N;
-        debug_assert!(full_words * word_bytes <= values.len());
-        debug_assert!(full_words <= out_words.len());
         debug_assert!(64_usize.is_multiple_of(group_lanes));
+        debug_assert!(word_bytes.is_multiple_of(group_bytes));
+
+        let values = &values[..full_words * word_bytes];
+        let out_words = &mut out_words[..full_words];
 
         let mut matched = 0_u32;
-        for (word_idx, word_out) in out_words[..full_words].iter_mut().enumerate() {
-            let mut off = word_idx * word_bytes;
+        for (word_slice, word_out) in values.chunks_exact(word_bytes).zip(out_words.iter_mut()) {
             let mut word = 0_u64;
             let mut shift = 0_usize;
             // Bounded: `group_lanes` is 8, 16, 32, or 64 (divides 64).
-            while shift < 64 {
-                let v0: V =
-                    V::ByteVector::from_slice(simd, &values[off..off + vec_bytes]).bitcast();
-                let v1: V =
-                    V::ByteVector::from_slice(simd, &values[off + vec_bytes..off + 2 * vec_bytes])
-                        .bitcast();
-                let v2: V = V::ByteVector::from_slice(
-                    simd,
-                    &values[off + 2 * vec_bytes..off + 3 * vec_bytes],
-                )
-                .bitcast();
-                let v3: V = V::ByteVector::from_slice(
-                    simd,
-                    &values[off + 3 * vec_bytes..off + group_bytes],
-                )
-                .bitcast();
+            for group in word_slice.chunks_exact(group_bytes) {
+                let (b0, rest) = group.split_at(vec_bytes);
+                let (b1, rest) = rest.split_at(vec_bytes);
+                let (b2, b3) = rest.split_at(vec_bytes);
+                let v0: V = V::ByteVector::from_slice(simd, b0).bitcast();
+                let v1: V = V::ByteVector::from_slice(simd, b1).bitcast();
+                let v2: V = V::ByteVector::from_slice(simd, b2).bitcast();
+                let v3: V = V::ByteVector::from_slice(simd, b3).bitcast();
                 let (m0, m1, m2, m3) = eval_4(v0, v1, v2, v3);
                 word |= pack_4_masks(m0, m1, m2, m3) << shift;
                 shift += group_lanes;
-                off += group_bytes;
             }
             *word_out = word;
             matched += word.count_ones();
         }
         matched
+    }
+
+    /// Evaluates `CompareOp::In` over `full_words * 64` elements by pre-splatting up to
+    /// [`SIMD_IN_MAX_LEN`] literals once outside the inner block loop.
+    #[inline(always)]
+    fn eval_in_blocks<S, V, const N: usize>(
+        simd: S,
+        values: &[u8],
+        full_words: usize,
+        in_values: &[V::Element],
+        out_words: &mut [u64],
+    ) -> u32
+    where
+        S: Simd,
+        V: SimdBase<S>,
+        V::ByteVector: SimdBase<S, Element = u8>,
+        V::Mask: MaskNarrow<S>,
+        <V::Mask as MaskNarrow<S>>::Narrowed: MaskNarrow<S>,
+    {
+        debug_assert!(in_values.len() <= SIMD_IN_MAX_LEN);
+        let Some((&first_lit, rest_lits)) = in_values.split_first() else {
+            out_words[..full_words].fill(0);
+            return 0;
+        };
+        let first_target = V::splat(simd, first_lit);
+        let mut targets = [first_target; SIMD_IN_MAX_LEN];
+        let mut target_count = 1_usize;
+        for &lit in rest_lits.iter().take(SIMD_IN_MAX_LEN - 1) {
+            targets[target_count] = V::splat(simd, lit);
+            target_count += 1;
+        }
+        let rest_targets = &targets[1..target_count];
+        eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
+            let mut m0 = v0.simd_eq(first_target);
+            let mut m1 = v1.simd_eq(first_target);
+            let mut m2 = v2.simd_eq(first_target);
+            let mut m3 = v3.simd_eq(first_target);
+            for &target in rest_targets {
+                m0 |= v0.simd_eq(target);
+                m1 |= v1.simd_eq(target);
+                m2 |= v2.simd_eq(target);
+                m3 |= v3.simd_eq(target);
+            }
+            (m0, m1, m2, m3)
+        })
     }
 
     /// Evaluates `op` over `full_words * 64` little-endian `N`-byte elements using native
@@ -1189,20 +1235,7 @@ mod simd_eval {
                 })
             }
             CompareOp::In => {
-                eval_blocks::<S, V, N>(simd, values, full_words, out_words, |v0, v1, v2, v3| {
-                    let mut m0 = V::Mask::splat(simd, false);
-                    let mut m1 = V::Mask::splat(simd, false);
-                    let mut m2 = V::Mask::splat(simd, false);
-                    let mut m3 = V::Mask::splat(simd, false);
-                    for &lit in in_values {
-                        let target = V::splat(simd, lit);
-                        m0 |= v0.simd_eq(target);
-                        m1 |= v1.simd_eq(target);
-                        m2 |= v2.simd_eq(target);
-                        m3 |= v3.simd_eq(target);
-                    }
-                    (m0, m1, m2, m3)
-                })
+                eval_in_blocks::<S, V, N>(simd, values, full_words, in_values, out_words)
             }
         }
     }
@@ -1861,8 +1894,10 @@ impl<'a> PreparedPredicate<'a> {
         }
     }
 
-    /// Evaluates this value predicate over `row_count` (`<= 256`) staged rows in
+    /// Evaluates this value predicate over `row_count` (`<= 2_048`) staged rows in
     /// `values` (and `offsets` for `BYTE_ARRAY`) into `out_mask`.
+    ///
+    /// `out_mask` must hold at least `row_count.div_ceil(64) * 8` bytes.
     pub(in crate::column) fn eval_staged_block(
         &self,
         values: &[u8],
@@ -1870,12 +1905,13 @@ impl<'a> PreparedPredicate<'a> {
         row_count: u32,
         stored_form: StoredForm,
         in_scratch: &InScratch,
-        out_mask: &mut [u8; 32],
+        out_mask: &mut [u8],
     ) {
-        debug_assert!(row_count <= 256);
+        debug_assert!(row_count <= EVAL_BLOCK_MAX_ROWS);
         let byte_count = (row_count as usize).div_ceil(8);
         let word_count = (row_count as usize).div_ceil(64);
-        let mut words = [0_u64; 4];
+        debug_assert!(out_mask.len() >= word_count * 8);
+        let mut words = [0_u64; EVAL_BLOCK_MAX_WORDS];
         match self.0 {
             PreparedKind::AlwaysFalse | PreparedKind::IsNull => {
                 out_mask[..byte_count].fill(0);
@@ -1932,7 +1968,12 @@ impl<'a> PreparedPredicate<'a> {
                 );
             }
         }
-        for (dst, word) in out_mask.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        for (dst, &word) in out_mask[..word_count * 8]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(&words[..word_count])
+        {
             *dst = word.to_le_bytes();
         }
     }
@@ -1944,7 +1985,7 @@ mod tests {
 
     #[test]
     fn simd_fixed_matches_scalar_all_ops_and_tails() {
-        for count in [0_u32, 1, 7, 63, 64, 65, 127, 128, 129, 256] {
+        for count in [0_u32, 1, 7, 63, 64, 65, 127, 128, 129, 256, 2_048, 2_049] {
             let word_count = (count as usize).div_ceil(64);
 
             // Signed i32: all ops + small/boundary/large In.
