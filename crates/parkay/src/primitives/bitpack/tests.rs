@@ -504,4 +504,195 @@ proptest! {
         unpack_groups_u64(&packed, &mut got, bit_width);
         prop_assert_eq!(got, values);
     }
+
+    #[test]
+    fn proptest_unpack_delta_prefix_sum_u32(
+        bit_width in 0_u8..=32,
+        groups in 0_usize..=20,
+        min_delta in any::<u32>(),
+        prev in any::<u32>(),
+        slack in 0_usize..=32,
+        seed in any::<u64>(),
+    ) {
+        let mask = max_value_for_width(bit_width) as u32;
+        let count = groups * 8;
+        let mut state = seed;
+        let deltas: Vec<u32> = (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                ((state >> 32) as u32) & mask
+            })
+            .collect();
+        let mut packed = pack_lsb_u32(&deltas, bit_width);
+        packed.resize(packed.len() + slack, 0xFF);
+
+        let (expected_bytes, expected_last) = scalar_delta_prefix_sum_u32(&deltas, min_delta, prev);
+        let mut got = vec![0xA5_u8; count * 4];
+        let got_last = unpack_delta_prefix_sum_u32(&packed, &mut got, bit_width, min_delta, prev);
+        prop_assert_eq!(got, expected_bytes);
+        prop_assert_eq!(got_last, expected_last);
+    }
+
+    #[test]
+    fn proptest_unpack_delta_prefix_sum_u64(
+        bit_width in 0_u8..=64,
+        groups in 0_usize..=20,
+        min_delta in any::<u64>(),
+        prev in any::<u64>(),
+        slack in 0_usize..=32,
+        seed in any::<u64>(),
+    ) {
+        let mask = max_value_for_width(bit_width);
+        let count = groups * 8;
+        let mut state = seed;
+        let deltas: Vec<u64> = (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                state & mask
+            })
+            .collect();
+        let mut packed = pack_lsb_u64(&deltas, bit_width);
+        packed.resize(packed.len() + slack, 0xFF);
+
+        let (expected_bytes, expected_last) = scalar_delta_prefix_sum_u64(&deltas, min_delta, prev);
+        let mut got = vec![0xA5_u8; count * 8];
+        let got_last = unpack_delta_prefix_sum_u64(&packed, &mut got, bit_width, min_delta, prev);
+        prop_assert_eq!(got, expected_bytes);
+        prop_assert_eq!(got_last, expected_last);
+    }
+}
+
+fn scalar_delta_prefix_sum_u32(deltas: &[u32], min_delta: u32, prev: u32) -> (Vec<u8>, u32) {
+    let mut out = Vec::with_capacity(deltas.len() * 4);
+    let mut acc = prev;
+    for &d in deltas {
+        acc = acc.wrapping_add(min_delta.wrapping_add(d));
+        out.extend_from_slice(&acc.to_le_bytes());
+    }
+    (out, acc)
+}
+
+fn scalar_delta_prefix_sum_u64(deltas: &[u64], min_delta: u64, prev: u64) -> (Vec<u8>, u64) {
+    let mut out = Vec::with_capacity(deltas.len() * 8);
+    let mut acc = prev;
+    for &d in deltas {
+        acc = acc.wrapping_add(min_delta.wrapping_add(d));
+        out.extend_from_slice(&acc.to_le_bytes());
+    }
+    (out, acc)
+}
+
+#[test]
+fn unpack_delta_prefix_sum_u32_all_widths_groups_and_wraps() {
+    let cases: &[(u32, u32)] = &[
+        (0, 0),
+        (0, 0xDEAD_BEEF),
+        (1, 0),
+        (17, 1000),
+        (u32::MAX - 5, u32::MAX - 3),
+        (i32::MIN.cast_unsigned(), i32::MAX.cast_unsigned()),
+    ];
+
+    for bit_width in 0_u8..=32 {
+        for &groups in GROUP_COUNTS {
+            let count = groups * 8;
+            let deltas: Vec<u32> = pattern_values(count, bit_width)
+                .into_iter()
+                .map(|v| v as u32)
+                .collect();
+            let packed = pack_lsb_u32(&deltas, bit_width);
+            let mut packed_slack = packed.clone();
+            packed_slack.extend_from_slice(&[0xFF; 19]);
+
+            for &(min_delta, prev) in cases {
+                let (expected_bytes, expected_last) =
+                    scalar_delta_prefix_sum_u32(&deltas, min_delta, prev);
+
+                let mut got = vec![0x5A_u8; count * 4];
+                let got_last =
+                    unpack_delta_prefix_sum_u32(&packed, &mut got, bit_width, min_delta, prev);
+                assert_eq!(
+                    got, expected_bytes,
+                    "u32 delta exact bw={bit_width} groups={groups} min={min_delta:#x} prev={prev:#x}"
+                );
+                assert_eq!(
+                    got_last, expected_last,
+                    "u32 delta exact last bw={bit_width} groups={groups}"
+                );
+
+                let mut got_slack = vec![0x5A_u8; count * 4];
+                let got_slack_last = unpack_delta_prefix_sum_u32(
+                    &packed_slack,
+                    &mut got_slack,
+                    bit_width,
+                    min_delta,
+                    prev,
+                );
+                assert_eq!(
+                    got_slack, expected_bytes,
+                    "u32 delta slack bw={bit_width} groups={groups} min={min_delta:#x} prev={prev:#x}"
+                );
+                assert_eq!(
+                    got_slack_last, expected_last,
+                    "u32 delta slack last bw={bit_width} groups={groups}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unpack_delta_prefix_sum_u64_all_widths_groups_and_wraps() {
+    let cases: &[(u64, u64)] = &[
+        (0, 0),
+        (0, 0x0123_4567_89AB_CDEF),
+        (1, 0),
+        (17, 1000),
+        (u64::MAX - 5, u64::MAX - 3),
+        (i64::MIN.cast_unsigned(), i64::MAX.cast_unsigned()),
+    ];
+
+    for bit_width in 0_u8..=64 {
+        for &groups in GROUP_COUNTS {
+            let count = groups * 8;
+            let deltas = pattern_values(count, bit_width);
+            let packed = pack_lsb_u64(&deltas, bit_width);
+            let mut packed_slack = packed.clone();
+            packed_slack.extend_from_slice(&[0xFF; 23]);
+
+            for &(min_delta, prev) in cases {
+                let (expected_bytes, expected_last) =
+                    scalar_delta_prefix_sum_u64(&deltas, min_delta, prev);
+
+                let mut got = vec![0x5A_u8; count * 8];
+                let got_last =
+                    unpack_delta_prefix_sum_u64(&packed, &mut got, bit_width, min_delta, prev);
+                assert_eq!(
+                    got, expected_bytes,
+                    "u64 delta exact bw={bit_width} groups={groups} min={min_delta:#x} prev={prev:#x}"
+                );
+                assert_eq!(
+                    got_last, expected_last,
+                    "u64 delta exact last bw={bit_width} groups={groups}"
+                );
+
+                let mut got_slack = vec![0x5A_u8; count * 8];
+                let got_slack_last = unpack_delta_prefix_sum_u64(
+                    &packed_slack,
+                    &mut got_slack,
+                    bit_width,
+                    min_delta,
+                    prev,
+                );
+                assert_eq!(
+                    got_slack, expected_bytes,
+                    "u64 delta slack bw={bit_width} groups={groups} min={min_delta:#x} prev={prev:#x}"
+                );
+                assert_eq!(
+                    got_slack_last, expected_last,
+                    "u64 delta slack last bw={bit_width} groups={groups}"
+                );
+            }
+        }
+    }
 }

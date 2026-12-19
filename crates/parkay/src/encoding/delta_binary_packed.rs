@@ -18,8 +18,8 @@ use crate::encoding::ScalarCompareOp;
 use crate::errors::DeltaError;
 use crate::primitives::varint::{Uleb128, VarintError, read_uleb128};
 use crate::primitives::{
-    BitsMut, and_bits_word, any_bit_set, fill_bits_preserving, unpack_group_padded,
-    unpack_groups_u32, unpack_groups_u64,
+    BitsMut, and_bits_word, any_bit_set, fill_bits_preserving, unpack_delta_prefix_sum_u32,
+    unpack_delta_prefix_sum_u64, unpack_group_padded, unpack_groups_u32, unpack_groups_u64,
 };
 
 /// Values in a bit-packed group: 8, so a group of any bit width ends on a byte.
@@ -536,8 +536,20 @@ impl DeltaDecoder {
                     0
                 };
                 if group_count > 0 {
-                    if self.bit_width == T::BIT_WIDTH_MAX {
-                        let total_size = group_count * bit_width;
+                    let total_size = group_count * bit_width;
+                    // Pass `&input[position..]` (at least `total_size` bytes) so SIMD
+                    // kernels have a full 16-byte load window even on narrow 4-group
+                    // miniblocks (`bit_width <= 3`).
+                    if let Some(next_last) = sink.packed_groups(
+                        &input[position..],
+                        group_count,
+                        self.bit_width,
+                        min_delta,
+                        last,
+                    ) {
+                        last = next_last;
+                        position += total_size;
+                    } else if self.bit_width == T::BIT_WIDTH_MAX {
                         let groups = T::as_byte_groups(&input[position..position + total_size]);
                         last = sink.full_width_groups(groups, min_delta, last);
                         position += total_size;
@@ -598,6 +610,20 @@ trait DeltaSink<T: DeltaInt> {
     /// Takes the next `deltas` (each less the min delta), and returns the last value
     /// after them.
     fn deltas(&mut self, deltas: &[T], min_delta: T, last: T) -> T;
+    /// Unpacks and consumes `group_count` whole 8-value groups directly from `packed`
+    /// (`packed.len() >= group_count * usize::from(bit_width)`), returning `Some(last)`
+    /// when handled in a fused pass or `None` to fall back to staged unpacking.
+    #[inline]
+    fn packed_groups(
+        &mut self,
+        _packed: &[u8],
+        _group_count: usize,
+        _bit_width: u8,
+        _min_delta: T,
+        _last: T,
+    ) -> Option<T> {
+        None
+    }
     /// Takes whole 8-value groups of full-width little-endian raw deltas directly from
     /// the input slice, and returns the last value after them.
     fn full_width_groups(
@@ -617,6 +643,27 @@ trait DeltaSink<T: DeltaInt> {
 /// Encodes a decoded `DeltaInt` into an output little-endian slot (`[u8; W]`).
 trait DeltaSlot<T: DeltaInt>: Copy {
     fn encode(value: T) -> Self;
+
+    /// Fused bit-unpack + `min_delta` + inclusive prefix-sum directly into `dst` (a
+    /// multiple of 8 slots), returning `Some(last)` when this slot matches `T`'s native
+    /// little-endian width.
+    #[inline]
+    fn unpack_delta_groups(
+        _packed: &[u8],
+        _dst: &mut [Self],
+        _bit_width: u8,
+        _min_delta: T,
+        _last: T,
+    ) -> Option<T> {
+        None
+    }
+
+    /// Constant-stride (`bit_width == 0`) SIMD prefix sum over whole 8-value groups,
+    /// returning `Some(last)` when supported natively.
+    #[inline]
+    fn fill_constant_groups(_dst: &mut [Self], _min_delta: T, _last: T) -> Option<T> {
+        None
+    }
 }
 
 impl DeltaSlot<u32> for [u8; 4] {
@@ -624,12 +671,68 @@ impl DeltaSlot<u32> for [u8; 4] {
     fn encode(value: u32) -> Self {
         value.to_le_bytes()
     }
+
+    #[inline]
+    fn unpack_delta_groups(
+        packed: &[u8],
+        dst: &mut [Self],
+        bit_width: u8,
+        min_delta: u32,
+        last: u32,
+    ) -> Option<u32> {
+        Some(unpack_delta_prefix_sum_u32(
+            packed,
+            dst.as_flattened_mut(),
+            bit_width,
+            min_delta,
+            last,
+        ))
+    }
+
+    #[inline]
+    fn fill_constant_groups(dst: &mut [Self], min_delta: u32, last: u32) -> Option<u32> {
+        Some(unpack_delta_prefix_sum_u32(
+            &[],
+            dst.as_flattened_mut(),
+            0,
+            min_delta,
+            last,
+        ))
+    }
 }
 
 impl DeltaSlot<u64> for [u8; 8] {
     #[inline]
     fn encode(value: u64) -> Self {
         value.to_le_bytes()
+    }
+
+    #[inline]
+    fn unpack_delta_groups(
+        packed: &[u8],
+        dst: &mut [Self],
+        bit_width: u8,
+        min_delta: u64,
+        last: u64,
+    ) -> Option<u64> {
+        Some(unpack_delta_prefix_sum_u64(
+            packed,
+            dst.as_flattened_mut(),
+            bit_width,
+            min_delta,
+            last,
+        ))
+    }
+
+    #[inline]
+    fn fill_constant_groups(dst: &mut [Self], min_delta: u64, last: u64) -> Option<u64> {
+        Some(unpack_delta_prefix_sum_u64(
+            &[],
+            dst.as_flattened_mut(),
+            0,
+            min_delta,
+            last,
+        ))
     }
 }
 
@@ -689,6 +792,27 @@ impl<T: DeltaInt, S: DeltaSlot<T>> DeltaSink<T> for WriteValues<'_, S> {
     }
 
     #[inline]
+    fn packed_groups(
+        &mut self,
+        packed: &[u8],
+        group_count: usize,
+        bit_width: u8,
+        min_delta: T,
+        last: T,
+    ) -> Option<T> {
+        let value_count = group_count * GROUP_VALUE_COUNT;
+        let next = S::unpack_delta_groups(
+            packed,
+            &mut self.dst[..value_count],
+            bit_width,
+            min_delta,
+            last,
+        )?;
+        let _ = self.next(value_count);
+        Some(next)
+    }
+
+    #[inline]
     fn full_width_groups(
         &mut self,
         groups: &[[T::Bytes; GROUP_VALUE_COUNT]],
@@ -708,12 +832,22 @@ impl<T: DeltaInt, S: DeltaSlot<T>> DeltaSink<T> for WriteValues<'_, S> {
 
     #[inline]
     fn constant(&mut self, count: usize, min_delta: T, last: T) -> T {
+        let dst = self.next(count);
         if min_delta == T::default() {
-            self.next(count).fill(S::encode(last));
+            dst.fill(S::encode(last));
             return last;
         }
+        let whole = count - (count % GROUP_VALUE_COUNT);
         let mut last = last;
-        for value in self.next(count) {
+        let tail = if whole > 0
+            && let Some(next_last) = S::fill_constant_groups(&mut dst[..whole], min_delta, last)
+        {
+            last = next_last;
+            &mut dst[whole..]
+        } else {
+            dst
+        };
+        for value in tail {
             last = last.wrapping_add(min_delta);
             *value = S::encode(last);
         }

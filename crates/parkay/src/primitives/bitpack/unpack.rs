@@ -13,7 +13,7 @@ use super::tables::{DUP_1BIT_SHUFFLES, PLANS_U32, PLANS_U64, UnpackPlanU32, Unpa
 /// 16-byte shuffles (`tbl` / `vpshufb`) and per-lane variable shifts (`ushl` / `vpsrlvd`
 /// / `vpsrlvq`).
 #[inline]
-fn has_simd_bitpack(level: Level) -> bool {
+pub(super) fn has_simd_bitpack(level: Level) -> bool {
     if !cfg!(target_endian = "little") {
         return false;
     }
@@ -54,7 +54,7 @@ impl U16GroupSink for [u8; 16] {
 }
 
 /// Sink for one unpacked 8-value `u32` group (either `[u32; 8]` or little-endian `[u8; 32]`).
-trait U32GroupSink {
+pub(super) trait U32GroupSink {
     fn store_u32x4_pair<S: Simd>(&mut self, lo: u32x4<S>, hi: u32x4<S>);
 }
 
@@ -144,6 +144,7 @@ fn unpack_plan_u32_one_load<S: Simd, G>(
     let width = usize::from(plan.width);
     assert!((1..=14).contains(&width));
     let window2 = width + 16;
+    assert!(width * 2 <= window2);
     let mut s = src;
     let mut done = 0_usize;
 
@@ -265,7 +266,7 @@ fn unpack_plan_u32_two_loads<S: Simd, G>(
 }
 
 #[inline(always)]
-fn unpack_plan_u32_loop<S: Simd, G>(
+pub(super) fn unpack_plan_u32_loop<S: Simd, G>(
     simd: S,
     src: &[u8],
     dst_groups: &mut [G],
@@ -390,13 +391,17 @@ fn decode_u64_pairs<S: Simd>(
     (p0, p1, p2, p3)
 }
 
+/// Unpacks groups of width `26..=57` into four `u64x2` pairs per group via
+/// [`UnpackPlanU64`], plus an end-aligned SIMD tail for the final group when
+/// `s.len() >= 16` (always true for `width >= 26` and `dst_groups.len() >= 1`).
 #[inline(always)]
-fn unpack_table_u32_wide_core<S: Simd, G: U32GroupSink, const CHECKED: bool>(
+pub(super) fn unpack_plan_u64_loop<S: Simd, G>(
     simd: S,
     src: &[u8],
     dst_groups: &mut [G],
     plan: &UnpackPlanU64,
-) -> (usize, u32) {
+    mut emit: impl FnMut(&mut G, u64x2<S>, u64x2<S>, u64x2<S>, u64x2<S>),
+) -> usize {
     let width = usize::from(plan.width);
     let max_base = usize::from(plan.max_base_byte);
     assert!((26..=57).contains(&width));
@@ -421,12 +426,10 @@ fn unpack_table_u32_wide_core<S: Simd, G: U32GroupSink, const CHECKED: bool>(
     let shuf3 = u8x16::load_array_ref(simd, &pp3.shuf);
     let shift3 = u64x2::load_array_ref(simd, &pp3.shift);
     let mask = u64x2::splat(simd, plan.mask);
-    let mut max_lo = u32x4::splat(simd, 0);
-    let mut max_hi = u32x4::splat(simd, 0);
 
     let mut s = src;
     let mut done = 0_usize;
-    for dst_group in dst_groups {
+    for dst_group in &mut *dst_groups {
         if s.len() < window {
             break;
         }
@@ -434,6 +437,46 @@ fn unpack_table_u32_wide_core<S: Simd, G: U32GroupSink, const CHECKED: bool>(
             simd, s, b0, b1, b2, b3, shuf0, shift0, shuf1, shift1, shuf2, shift2, shuf3, shift3,
             mask,
         );
+        emit(dst_group, p0, p1, p2, p3);
+        s = &s[width..];
+        done += 1;
+    }
+
+    if done + 1 == dst_groups.len()
+        && let Some(end_bytes) = s.last_chunk::<16>()
+        && s.len() < window
+    {
+        let end_raw = u8x16::load_array_ref(simd, end_bytes);
+        let decode_tail_pair = |base: usize, shuf: u8x16<S>, shift: u64x2<S>| -> u64x2<S> {
+            let (raw, cur_shuf) = if let Some(chunk) = s.get(base..base + 16) {
+                (u8x16::from_slice(simd, chunk), shuf)
+            } else {
+                let delta = u8x16::splat(simd, (base + 16 - s.len()) as u8);
+                (end_raw, shuf + delta)
+            };
+            (raw.swizzle_dyn(cur_shuf).bitcast::<u64x2<S>>() >> shift) & mask
+        };
+        let p0 = decode_tail_pair(b0, shuf0, shift0);
+        let p1 = decode_tail_pair(b1, shuf1, shift1);
+        let p2 = decode_tail_pair(b2, shuf2, shift2);
+        let p3 = decode_tail_pair(b3, shuf3, shift3);
+        emit(&mut dst_groups[done], p0, p1, p2, p3);
+        done += 1;
+    }
+
+    done
+}
+
+#[inline(always)]
+fn unpack_table_u32_wide_core<S: Simd, G: U32GroupSink, const CHECKED: bool>(
+    simd: S,
+    src: &[u8],
+    dst_groups: &mut [G],
+    plan: &UnpackPlanU64,
+) -> (usize, u32) {
+    let mut max_lo = u32x4::splat(simd, 0);
+    let mut max_hi = u32x4::splat(simd, 0);
+    let done = unpack_plan_u64_loop(simd, src, dst_groups, plan, |dst_group, p0, p1, p2, p3| {
         let lo = p0.narrow(p1);
         let hi = p2.narrow(p3);
         if CHECKED {
@@ -441,10 +484,7 @@ fn unpack_table_u32_wide_core<S: Simd, G: U32GroupSink, const CHECKED: bool>(
             max_hi = max_hi.max(hi);
         }
         dst_group.store_u32x4_pair(lo, hi);
-        s = &s[width..];
-        done += 1;
-    }
-
+    });
     let observed_max = if CHECKED {
         max_lo.max(max_hi).reduce_max()
     } else {
@@ -1052,48 +1092,12 @@ fn unpack_table_u64_wide(
         dst_groups: &mut [[u64; 8]],
         plan: &UnpackPlanU64,
     ) -> usize {
-        let width = usize::from(plan.width);
-        let max_base = usize::from(plan.max_base_byte);
-        assert!((26..=57).contains(&width));
-        assert!(max_base <= 42);
-        let window = max_base + 16;
-        assert!(width <= window);
-        let [pp0, pp1, pp2, pp3] = plan.pairs;
-        let (b0, b1, b2, b3) = (
-            usize::from(pp0.base_byte),
-            usize::from(pp1.base_byte),
-            usize::from(pp2.base_byte),
-            usize::from(pp3.base_byte),
-        );
-        assert!(b0 <= max_base && b1 <= max_base && b2 <= max_base && b3 <= max_base);
-        let shuf0 = u8x16::load_array_ref(simd, &pp0.shuf);
-        let shift0 = u64x2::load_array_ref(simd, &pp0.shift);
-        let shuf1 = u8x16::load_array_ref(simd, &pp1.shuf);
-        let shift1 = u64x2::load_array_ref(simd, &pp1.shift);
-        let shuf2 = u8x16::load_array_ref(simd, &pp2.shuf);
-        let shift2 = u64x2::load_array_ref(simd, &pp2.shift);
-        let shuf3 = u8x16::load_array_ref(simd, &pp3.shuf);
-        let shift3 = u64x2::load_array_ref(simd, &pp3.shift);
-        let mask = u64x2::splat(simd, plan.mask);
-
-        let mut s = src;
-        let mut done = 0_usize;
-        for dst_group in dst_groups {
-            if s.len() < window {
-                break;
-            }
-            let (p0, p1, p2, p3) = decode_u64_pairs(
-                simd, s, b0, b1, b2, b3, shuf0, shift0, shuf1, shift1, shuf2, shift2, shuf3,
-                shift3, mask,
-            );
+        unpack_plan_u64_loop(simd, src, dst_groups, plan, |dst_group, p0, p1, p2, p3| {
             p0.store_slice(&mut dst_group[0..2]);
             p1.store_slice(&mut dst_group[2..4]);
             p2.store_slice(&mut dst_group[4..6]);
             p3.store_slice(&mut dst_group[6..8]);
-            s = &s[width..];
-            done += 1;
-        }
-        done
+        })
     }
 
     dispatch!(level, simd => run(simd, src, dst_groups, plan))

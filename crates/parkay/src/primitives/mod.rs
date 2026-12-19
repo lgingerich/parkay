@@ -21,7 +21,8 @@ pub(crate) use bitmap::{
 #[cfg(test)]
 pub(crate) use bitpack::{pack_lsb_u32, pack_lsb_u64};
 pub(crate) use bitpack::{
-    unpack_group_padded, unpack_groups_checked_le_bytes_u16, unpack_groups_checked_le_bytes_u32,
+    unpack_delta_prefix_sum_u32, unpack_delta_prefix_sum_u64, unpack_group_padded,
+    unpack_groups_checked_le_bytes_u16, unpack_groups_checked_le_bytes_u32,
     unpack_groups_checked_u8, unpack_groups_checked_u32, unpack_groups_le_bytes_u16,
     unpack_groups_le_bytes_u32, unpack_groups_u8, unpack_groups_u32, unpack_groups_u64,
 };
