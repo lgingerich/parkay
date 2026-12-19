@@ -29,7 +29,7 @@ use crate::array::dict::{
     load_dictionary,
 };
 use crate::array::leaf::{BatchSizing, BatchWindow, DecodedLeaf, LeafInput, decode_leaf_batch};
-use crate::filter::{BatchPredicate, FilterPredicate};
+use crate::filter::{BatchPredicate, DeferredPredicate};
 use crate::reader::{RowGroupMorsel, common};
 use crate::schema::{ArrowSchemaPlan, FieldPlan, LeafPlan};
 use crate::unchecked;
@@ -140,7 +140,7 @@ pub(super) struct LeafRuntime {
 pub(super) struct DeferredLeafFilter {
     pub(super) leaf_pos: usize,
     pub(super) slot_idx: usize,
-    pub(super) predicates: Vec<FilterPredicate>,
+    pub(super) predicates: Vec<DeferredPredicate>,
 }
 
 /// Precompiled arbitrary callback predicate evaluated during late-materialization filtering.
@@ -258,7 +258,7 @@ impl DeferredFilterPlan {
     pub(super) fn add_deferred_filter(
         &mut self,
         leaf_pos: usize,
-        predicates: Vec<FilterPredicate>,
+        predicates: Vec<DeferredPredicate>,
     ) {
         let slot_idx = self.intern_leaf(leaf_pos);
         self.deferred_filters.push(DeferredLeafFilter {
@@ -542,7 +542,7 @@ impl RowGroupDecoder {
     /// of projected filter columns.
     pub(crate) fn with_deferred_filters(
         mut self,
-        filters: Vec<(u32, Vec<FilterPredicate>)>,
+        filters: Vec<(u32, Vec<DeferredPredicate>)>,
     ) -> Self {
         for (col_idx, predicates) in filters {
             let leaf_pos = self.leaves.iter().position(|l| l.column_index == col_idx);

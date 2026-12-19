@@ -4,10 +4,11 @@
 use arrow_array::types::{
     ArrowDictionaryKeyType, ArrowPrimitiveType, Date32Type, Date64Type, Decimal32Type,
     Decimal64Type, Decimal128Type, DurationMicrosecondType, DurationMillisecondType,
-    DurationNanosecondType, DurationSecondType, Float32Type, Float64Type, Int8Type, Int16Type,
-    Int32Type, Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
-    Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    DurationNanosecondType, DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
+    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
@@ -16,11 +17,11 @@ use arrow_array::{
 use arrow_buffer::{ArrowNativeType as _, NullBuffer};
 use arrow_schema::{DataType, TimeUnit};
 use parkay::metadata::Node;
-use parkay::pruning::{bytes_contains, bytes_like_match};
+use parkay::pruning::{FloatOrder, bytes_contains, bytes_like_match};
 use parkay::types::{LogicalType, PhysicalType};
 
 use crate::ArrowError;
-use crate::filter::{FilterPredicate, FilterValue};
+use crate::filter::{DeferredPredicate, FilterPredicate, FilterValue};
 use crate::schema::{LeafConversion, LeafPlan};
 
 /// Returns `true` when `leaf` can be decoded once per batch and evaluated directly on its
@@ -88,6 +89,9 @@ pub(crate) fn supports_arrow_eval(leaf: &LeafPlan, node: Node<'_>) -> bool {
         | (PhysicalType::Int64, DataType::Decimal128(_, _), LeafConversion::Int64ToDecimal128)
         | (PhysicalType::Float, DataType::Float32, LeafConversion::Identity)
         | (PhysicalType::Double, DataType::Float64, LeafConversion::Identity) => true,
+        (PhysicalType::FixedLenByteArray, DataType::Float16, LeafConversion::Identity) => {
+            node.logical_type() == Some(LogicalType::Float16) && node.type_length() == Some(2)
+        }
         (
             PhysicalType::ByteArray,
             DataType::Utf8
@@ -115,7 +119,7 @@ pub(crate) fn supports_arrow_eval(leaf: &LeafPlan, node: Node<'_>) -> bool {
 pub(crate) fn eval_predicates_on_array(
     array: &dyn Array,
     conversion: LeafConversion,
-    predicates: &[FilterPredicate],
+    predicates: &[DeferredPredicate],
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     debug_assert_eq!(out.len(), array.len());
@@ -148,7 +152,7 @@ pub(crate) fn eval_predicates_on_array(
 fn eval_dict<K: ArrowDictionaryKeyType>(
     array: &dyn Array,
     conversion: LeafConversion,
-    predicates: &[FilterPredicate],
+    predicates: &[DeferredPredicate],
     out: &mut [bool],
 ) -> Result<(), ArrowError> {
     let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<K>>() else {
@@ -160,13 +164,13 @@ fn eval_dict<K: ArrowDictionaryKeyType>(
     let mut dict_matches = vec![true; values.len()];
     let mut need_null = false;
     let mut need_non_null = false;
-    for pred in predicates {
-        match pred {
+    for deferred in predicates {
+        match &deferred.predicate {
             FilterPredicate::IsNull => need_null = true,
             FilterPredicate::IsNotNull => need_non_null = true,
-            value_pred => {
+            _ => {
                 need_non_null = true;
-                eval_one_flat(values.as_ref(), conversion, value_pred, &mut dict_matches)?;
+                eval_one_flat(values.as_ref(), conversion, deferred, &mut dict_matches)?;
             }
         }
     }
@@ -191,12 +195,7 @@ fn eval_dict<K: ArrowDictionaryKeyType>(
     Ok(())
 }
 
-fn eval_one_flat(
-    array: &dyn Array,
-    conversion: LeafConversion,
-    pred: &FilterPredicate,
-    out: &mut [bool],
-) -> Result<(), ArrowError> {
+fn eval_null_predicate(array: &dyn Array, pred: &FilterPredicate, out: &mut [bool]) -> bool {
     match pred {
         FilterPredicate::IsNull => {
             if array.null_count() == 0 {
@@ -208,16 +207,29 @@ fn eval_one_flat(
                     }
                 }
             }
-            return Ok(());
+            true
         }
         FilterPredicate::IsNotNull => {
             if let Some(nulls) = array.nulls().filter(|n| n.null_count() > 0) {
                 clear_nulls(nulls, out);
             }
-            return Ok(());
+            true
         }
-        _ => {}
+        _ => false,
     }
+}
+
+fn eval_one_flat(
+    array: &dyn Array,
+    conversion: LeafConversion,
+    deferred: &DeferredPredicate,
+    out: &mut [bool],
+) -> Result<(), ArrowError> {
+    let pred = &deferred.predicate;
+    if eval_null_predicate(array, pred, out) {
+        return Ok(());
+    }
+    let float_order = deferred.float_order;
 
     macro_rules! prim {
         ($ty:ty, $parse:expr) => {
@@ -274,8 +286,9 @@ fn eval_one_flat(
                 prim!(Decimal128Type, parse_i64_as_i128)
             }
         }
-        DataType::Float32 => eval_float::<Float32Type, _>(array, pred, out, parse_f32),
-        DataType::Float64 => eval_float::<Float64Type, _>(array, pred, out, parse_f64),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+            eval_float_typed(array, pred, float_order, out)
+        }
         DataType::Utf8 => bytes!(StringArray, |s, i| s.value(i).as_bytes()),
         DataType::LargeUtf8 => bytes!(LargeStringArray, |s, i| s.value(i).as_bytes()),
         DataType::Utf8View => bytes!(StringViewArray, |s, i| s.value(i).as_bytes()),
@@ -789,6 +802,69 @@ where
     )
 }
 
+type ArrowF16 = <Float16Type as ArrowPrimitiveType>::Native;
+
+/// Bijective order-preserving bit transform matching `f16::total_cmp`.
+#[inline]
+const fn f16_total_order_key(value: ArrowF16) -> u16 {
+    let bits = value.to_bits();
+    let mask = (bits.cast_signed() >> 15).cast_unsigned() | 0x8000;
+    bits ^ mask
+}
+
+/// Bijective order-preserving bit transform matching `f32::total_cmp`.
+#[inline]
+const fn f32_total_order_key(value: f32) -> u32 {
+    let bits = value.to_bits();
+    let mask = (bits.cast_signed() >> 31).cast_unsigned() | 0x8000_0000;
+    bits ^ mask
+}
+
+/// Bijective order-preserving bit transform matching `f64::total_cmp`.
+#[inline]
+const fn f64_total_order_key(value: f64) -> u64 {
+    let bits = value.to_bits();
+    let mask = (bits.cast_signed() >> 63).cast_unsigned() | 0x8000_0000_0000_0000;
+    bits ^ mask
+}
+
+fn eval_float_typed(
+    array: &dyn Array,
+    pred: &FilterPredicate,
+    float_order: FloatOrder,
+    out: &mut [bool],
+) -> Result<(), ArrowError> {
+    match (array.data_type(), float_order) {
+        (DataType::Float16, FloatOrder::Sql) => {
+            eval_float::<Float16Type, _>(array, pred, out, parse_f16)
+        }
+        (DataType::Float16, FloatOrder::Total) => {
+            eval_prim_as::<Float16Type, u16, _>(array, pred, out, f16_total_order_key, |v| {
+                parse_f16(v).map(f16_total_order_key)
+            })
+        }
+        (DataType::Float32, FloatOrder::Sql) => {
+            eval_float::<Float32Type, _>(array, pred, out, parse_f32)
+        }
+        (DataType::Float32, FloatOrder::Total) => {
+            eval_prim_as::<Float32Type, u32, _>(array, pred, out, f32_total_order_key, |v| {
+                parse_f32(v).map(f32_total_order_key)
+            })
+        }
+        (DataType::Float64, FloatOrder::Sql) => {
+            eval_float::<Float64Type, _>(array, pred, out, parse_f64)
+        }
+        (DataType::Float64, FloatOrder::Total) => {
+            eval_prim_as::<Float64Type, u64, _>(array, pred, out, f64_total_order_key, |v| {
+                parse_f64(v).map(f64_total_order_key)
+            })
+        }
+        (other, _) => Err(ArrowError::InvalidFilter {
+            reason: format!("unexpected float array type {other}"),
+        }),
+    }
+}
+
 fn eval_float<T, F>(
     array: &dyn Array,
     pred: &FilterPredicate,
@@ -908,6 +984,23 @@ fn parse_i64_as_i128(v: &FilterValue) -> Result<i128, ArrowError> {
     }
 }
 
+fn parse_f16(v: &FilterValue) -> Result<ArrowF16, ArrowError> {
+    match v {
+        FilterValue::FixedLenByteArray(bytes) => {
+            let Ok(raw) = <[u8; 2]>::try_from(bytes.as_slice()) else {
+                return Err(ArrowError::InvalidFilter {
+                    reason: format!(
+                        "filter literal FixedLenByteArray length {} does not match Float16 width 2",
+                        bytes.len()
+                    ),
+                });
+            };
+            Ok(ArrowF16::from_le_bytes(raw))
+        }
+        other => Err(type_mismatch("Float16", other)),
+    }
+}
+
 fn parse_f32(v: &FilterValue) -> Result<f32, ArrowError> {
     match v {
         FilterValue::Float(n) => Ok(*n),
@@ -919,5 +1012,202 @@ fn parse_f64(v: &FilterValue) -> Result<f64, ArrowError> {
     match v {
         FilterValue::Double(n) => Ok(*n),
         other => Err(type_mismatch("Float64", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{Float16Array, Float32Array, Float64Array, Int32Array};
+
+    use super::*;
+
+    fn eval_single(
+        array: &dyn Array,
+        predicate: FilterPredicate,
+        float_order: FloatOrder,
+    ) -> Vec<bool> {
+        let mut out = vec![false; array.len()];
+        eval_predicates_on_array(
+            array,
+            LeafConversion::Identity,
+            &[DeferredPredicate {
+                predicate,
+                float_order,
+            }],
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn f16_total_order_key_matches_total_cmp_exhaustively() {
+        let mut sorted: Vec<ArrowF16> = (0..=u16::MAX).map(ArrowF16::from_bits).collect();
+        sorted.sort_by_key(|&v| f16_total_order_key(v));
+        for pair in sorted.windows(2) {
+            assert_eq!(
+                pair[0].total_cmp(&pair[1]),
+                std::cmp::Ordering::Less,
+                "order mismatch between 0x{:04x} and 0x{:04x}",
+                pair[0].to_bits(),
+                pair[1].to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn float_total_order_and_sql_eval_on_flat_and_dict_arrays() {
+        let neg_nan_64 = f64::from_bits(f64::NAN.to_bits() | (1_u64 << 63));
+        let pos_nan_64 = f64::from_bits(f64::NAN.to_bits() & !(1_u64 << 63));
+        let f64_arr = Float64Array::from(vec![
+            Some(neg_nan_64),
+            Some(f64::NEG_INFINITY),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.5),
+            Some(f64::INFINITY),
+            Some(pos_nan_64),
+            None,
+        ]);
+        assert_eq!(
+            eval_single(
+                &f64_arr,
+                FilterPredicate::Eq(FilterValue::Double(-0.0)),
+                FloatOrder::Total
+            ),
+            vec![false, false, true, false, false, false, false, false]
+        );
+        assert_eq!(
+            eval_single(
+                &f64_arr,
+                FilterPredicate::Eq(FilterValue::Double(-0.0)),
+                FloatOrder::Sql
+            ),
+            vec![false, false, true, true, false, false, false, false]
+        );
+        assert_eq!(
+            eval_single(
+                &f64_arr,
+                FilterPredicate::Lt(FilterValue::Double(0.0)),
+                FloatOrder::Total
+            ),
+            vec![true, true, true, false, false, false, false, false]
+        );
+        assert_eq!(
+            eval_single(
+                &f64_arr,
+                FilterPredicate::Gt(FilterValue::Double(1.5)),
+                FloatOrder::Total
+            ),
+            vec![false, false, false, false, false, true, true, false]
+        );
+        assert_eq!(
+            eval_single(
+                &f64_arr,
+                FilterPredicate::Eq(FilterValue::Double(pos_nan_64)),
+                FloatOrder::Total,
+            ),
+            vec![false, false, false, false, false, false, true, false]
+        );
+        assert_eq!(
+            eval_single(
+                &f64_arr,
+                FilterPredicate::Between {
+                    low: FilterValue::Double(-0.0),
+                    high: FilterValue::Double(1.5),
+                },
+                FloatOrder::Total,
+            ),
+            vec![false, false, true, true, true, false, false, false]
+        );
+        assert_eq!(
+            eval_single(
+                &f64_arr,
+                FilterPredicate::In(vec![
+                    FilterValue::Double(neg_nan_64),
+                    FilterValue::Double(0.0),
+                ]),
+                FloatOrder::Total,
+            ),
+            vec![true, false, false, true, false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn float_total_order_and_sql_eval_on_dict_and_f16_arrays() {
+        // DictionaryArray with Float32 values.
+        let neg_nan_32 = f32::from_bits(f32::NAN.to_bits() | (1_u32 << 31));
+        let dict_vals = Arc::new(Float32Array::from(vec![
+            neg_nan_32,
+            -0.0_f32,
+            0.0_f32,
+            f32::NAN,
+        ]));
+        let keys = Int32Array::from(vec![Some(0), Some(1), Some(2), Some(3), None]);
+        let dict = DictionaryArray::try_new(keys, dict_vals).unwrap();
+        assert_eq!(
+            eval_single(
+                &dict,
+                FilterPredicate::Eq(FilterValue::Float(-0.0)),
+                FloatOrder::Total
+            ),
+            vec![false, true, false, false, false]
+        );
+        assert_eq!(
+            eval_single(
+                &dict,
+                FilterPredicate::Gt(FilterValue::Float(-0.0)),
+                FloatOrder::Total
+            ),
+            vec![false, false, true, true, false]
+        );
+
+        // Float16 array.
+        let f16_neg_nan = ArrowF16::from_bits(0xFE00);
+        let f16_neg_zero = ArrowF16::from_bits(0x8000);
+        let f16_pos_zero = ArrowF16::from_bits(0x0000);
+        let f16_pos_nan = ArrowF16::from_bits(0x7E00);
+        let f16_arr = Float16Array::from(vec![
+            Some(f16_neg_nan),
+            Some(f16_neg_zero),
+            Some(f16_pos_zero),
+            Some(f16_pos_nan),
+            None,
+        ]);
+        let f16_val = |v: ArrowF16| FilterValue::FixedLenByteArray(v.to_le_bytes().to_vec());
+        assert_eq!(
+            eval_single(
+                &f16_arr,
+                FilterPredicate::Eq(f16_val(f16_neg_zero)),
+                FloatOrder::Total
+            ),
+            vec![false, true, false, false, false]
+        );
+        assert_eq!(
+            eval_single(
+                &f16_arr,
+                FilterPredicate::Eq(f16_val(f16_neg_zero)),
+                FloatOrder::Sql
+            ),
+            vec![false, true, true, false, false]
+        );
+        assert_eq!(
+            eval_single(
+                &f16_arr,
+                FilterPredicate::Lt(f16_val(f16_pos_zero)),
+                FloatOrder::Total
+            ),
+            vec![true, true, false, false, false]
+        );
+        assert_eq!(
+            eval_single(
+                &f16_arr,
+                FilterPredicate::Eq(f16_val(f16_pos_nan)),
+                FloatOrder::Total
+            ),
+            vec![false, false, false, true, false]
+        );
     }
 }

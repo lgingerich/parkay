@@ -28,7 +28,7 @@ use parkay::pruning::{
     BloomFilter, BloomFilterHeader, ColumnIndex, OffsetIndex, PageSelection, PruneResult,
 };
 
-use super::{CompiledFilter, DynamicRowFilter, FilterPredicate, RowFilter};
+use super::{CompiledFilter, DeferredPredicate, DynamicRowFilter, FilterPredicate, RowFilter};
 use crate::ArrowError;
 use crate::array::eval::supports_arrow_eval;
 use crate::reader::common::build_range_bitmask;
@@ -73,7 +73,7 @@ pub(crate) struct RowGroupFilterPlan {
     pub(crate) selection: Option<Vec<u8>>,
     pub(crate) prefetched_chunks: HashMap<u32, (u64, Bytes)>,
     pub(crate) offset_indexes: HashMap<u32, OffsetIndex>,
-    pub(crate) deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
+    pub(crate) deferred_filters: Vec<(u32, Vec<DeferredPredicate>)>,
 }
 
 /// Linear handle representing an in-flight sans-I/O filter step waiting for byte ranges.
@@ -749,12 +749,13 @@ impl RowGroupFilterMachine {
                 oi.decode(&oi_raw, rg_rows, limits)?;
                 self.scratch.column_index.decode(&ci_raw, limits)?;
             }
-            let pruner = &self.compiled.columns[col_pos].pruner;
+            let base_pruner = self.compiled.columns[col_pos].pruner;
 
             for (compiled, state) in self.compiled.predicates.iter().zip(rg.states.iter_mut()) {
                 if compiled.column_pos != col_pos || !state.needs_eval() {
                     continue;
                 }
+                let pruner = base_pruner.with_float_order(compiled.float_order);
                 compiled.predicate.with_borrowed(|pred| {
                     pruner.prune_pages(
                         &self.scratch.column_index,
@@ -853,15 +854,16 @@ impl RowGroupFilterMachine {
             };
             let chunk_bytes = ChunkBytes::new(chunk_bytes_buf.as_ref(), chunk_offset);
 
+            let read_options = self.read_options.with_float_order(compiled.float_order);
             #[cfg(feature = "encryption")]
             self.scratch.reader.begin_encrypted(
                 &chunk,
                 limits,
-                self.read_options,
+                read_options,
                 rg.decryptors[compiled.column_pos].clone(),
             );
             #[cfg(not(feature = "encryption"))]
-            self.scratch.reader.begin(&chunk, limits, self.read_options);
+            self.scratch.reader.begin(&chunk, limits, read_options);
             eval_one_row_level_predicate(
                 &mut self.scratch,
                 chunk_bytes,
@@ -952,17 +954,21 @@ fn collect_deferred_filters(
     filter: &CompiledFilter,
     deferred: &[bool],
     states: &[PredicateState],
-) -> Vec<(u32, Vec<FilterPredicate>)> {
-    let mut grouped: Vec<(u32, Vec<FilterPredicate>)> = Vec::new();
+) -> Vec<(u32, Vec<DeferredPredicate>)> {
+    let mut grouped: Vec<(u32, Vec<DeferredPredicate>)> = Vec::new();
     for (compiled, state) in filter.predicates.iter().zip(states) {
         if !state.needs_eval() || !deferred[compiled.column_pos] {
             continue;
         }
         let col_idx = filter.columns[compiled.column_pos].column_index;
+        let deferred_pred = DeferredPredicate {
+            predicate: compiled.predicate.clone(),
+            float_order: compiled.float_order,
+        };
         if let Some((_, preds)) = grouped.iter_mut().find(|(c, _)| *c == col_idx) {
-            preds.push(compiled.predicate.clone());
+            preds.push(deferred_pred);
         } else {
-            grouped.push((col_idx, vec![compiled.predicate.clone()]));
+            grouped.push((col_idx, vec![deferred_pred]));
         }
     }
     grouped
@@ -982,7 +988,9 @@ fn stage_row_group_stats(
             row_group: 0,
             column: compiled.column_pos as u32,
         };
-        let pruner = &filter.columns[compiled.column_pos].pruner;
+        let pruner = filter.columns[compiled.column_pos]
+            .pruner
+            .with_float_order(compiled.float_order);
         let outcome = if let Some(stats) = facts.statistics(slot) {
             compiled
                 .predicate
@@ -1028,7 +1036,7 @@ fn probe_bloom_for_column(
     col_pos: usize,
     bloom: &BloomFilter<'_>,
 ) -> bool {
-    let pruner = &filter.columns[col_pos].pruner;
+    let base_pruner = filter.columns[col_pos].pruner;
     for (compiled, state) in filter.predicates.iter().zip(states) {
         if compiled.column_pos != col_pos
             || !state.needs_eval()
@@ -1036,6 +1044,7 @@ fn probe_bloom_for_column(
         {
             continue;
         }
+        let pruner = base_pruner.with_float_order(compiled.float_order);
         let outcome = compiled
             .predicate
             .with_borrowed(|pred| pruner.prune_bloom(bloom, pred));

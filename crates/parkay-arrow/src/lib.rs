@@ -60,7 +60,8 @@ pub use async_reader::{
 pub use decoder::{ChunkDataSource, RowGroupDecoder};
 pub use error::ArrowError;
 pub use filter::{
-    BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate, FilterValue, RowFilter,
+    BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate, FilterValue, FloatOrder,
+    RowFilter,
 };
 #[cfg(feature = "encryption")]
 pub use parkay::crypto::{AesKey, CryptoError, FileDecryptionProperties, KeyRetriever};
@@ -82,6 +83,7 @@ const _: () = {
     movable_and_shareable::<DictionaryPolicy>();
     movable_and_shareable::<FilterPredicate>();
     movable_and_shareable::<FilterValue>();
+    movable_and_shareable::<FloatOrder>();
     movable_and_shareable::<Projection>();
     movable_and_shareable::<RowFilter>();
     movable_and_shareable::<RowGroupMorsel>();

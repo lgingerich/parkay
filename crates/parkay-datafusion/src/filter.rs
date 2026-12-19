@@ -19,7 +19,7 @@ use parkay::metadata::Schema as ParquetSchema;
 use parkay::types::{LogicalType, PhysicalType, TimeUnit};
 use parkay_arrow::{
     ArrowError, ArrowSchemaPlan, BatchPredicate, ColumnFilter, DynamicRowFilter, FilterPredicate,
-    FilterValue, RowFilter,
+    FilterValue, FloatOrder, RowFilter,
 };
 
 fn is_pushdown_column_type(data_type: &DataType) -> bool {
@@ -55,29 +55,32 @@ pub(crate) fn can_pushdown_filter(expr: &Arc<dyn PhysicalExpr>, file_schema: &Sc
 /// Returns `true` when a Parquet leaf uses IEEE 754 floating-point semantics.
 ///
 /// `DataFusion` evaluates floating-point comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`)
-/// under IEEE 754 `totalOrder` (`-NaN < -∞ < ... < -0.0 < +0.0 < ... < +∞ < +NaN`),
-/// whereas Parkay's [`FilterPredicate`] uses IEEE 754 `PartialOrd`/`PartialEq`
-/// (`-0.0 == +0.0`, `NaN < x == false`, `NaN > x == false`).
+/// under IEEE 754 `totalOrder` (`-NaN < -∞ < ... < -0.0 < +0.0 < ... < +∞ < +NaN`), which
+/// matches Parkay's [`FloatOrder::Total`].
 const fn is_floating_point_leaf(phys: PhysicalType, logical: Option<LogicalType>) -> bool {
     matches!(phys, PhysicalType::Float | PhysicalType::Double)
         || matches!(logical, Some(LogicalType::Float16))
 }
 
+const fn float_order_for_leaf(phys: PhysicalType, logical: Option<LogicalType>) -> FloatOrder {
+    if is_floating_point_leaf(phys, logical) {
+        FloatOrder::Total
+    } else {
+        FloatOrder::Sql
+    }
+}
+
 /// Converts a `DataFusion` [`ScalarValue`] to a Parkay [`FilterValue`] matching the target
 /// Parquet leaf column's physical and logical types.
 ///
-/// Returns `None` when the scalar is null, targets a floating-point column (which requires
-/// `DataFusion` total-order evaluation), or cannot be safely represented without loss of
+/// Returns `None` when the scalar is null or cannot be safely represented without loss of
 /// precision or unit mismatch.
 fn scalar_to_filter_value(
     mut scalar: &ScalarValue,
     phys: PhysicalType,
     logical: Option<LogicalType>,
+    type_length: Option<u32>,
 ) -> Option<FilterValue> {
-    if is_floating_point_leaf(phys, logical) {
-        return None;
-    }
-
     while let ScalarValue::Dictionary(_, inner) = scalar {
         scalar = inner.as_ref();
     }
@@ -89,7 +92,15 @@ fn scalar_to_filter_value(
         },
         PhysicalType::Int32 => scalar_to_int32(scalar, logical),
         PhysicalType::Int64 => scalar_to_int64(scalar, logical),
-        PhysicalType::Float | PhysicalType::Double | PhysicalType::Int96 => None,
+        PhysicalType::Float => match scalar {
+            ScalarValue::Float32(Some(value)) => Some(FilterValue::Float(*value)),
+            _ => None,
+        },
+        PhysicalType::Double => match scalar {
+            ScalarValue::Float64(Some(value)) => Some(FilterValue::Double(*value)),
+            _ => None,
+        },
+        PhysicalType::Int96 => None,
         PhysicalType::ByteArray => match scalar {
             ScalarValue::Utf8(Some(text))
             | ScalarValue::LargeUtf8(Some(text))
@@ -100,7 +111,14 @@ fn scalar_to_filter_value(
             _ => None,
         },
         PhysicalType::FixedLenByteArray => match scalar {
-            ScalarValue::FixedSizeBinary(_, Some(bytes)) => {
+            ScalarValue::Float16(Some(value))
+                if logical == Some(LogicalType::Float16) && type_length == Some(2) =>
+            {
+                Some(FilterValue::FixedLenByteArray(value.to_le_bytes().to_vec()))
+            }
+            ScalarValue::FixedSizeBinary(_, Some(bytes))
+                if logical != Some(LogicalType::Float16) =>
+            {
                 Some(FilterValue::FixedLenByteArray(bytes.clone()))
             }
             _ => None,
@@ -235,13 +253,21 @@ impl LeafResolver {
         }
     }
 
-    fn resolve(&self, col_name: &str) -> Option<(u32, PhysicalType, Option<LogicalType>)> {
+    fn resolve(
+        &self,
+        col_name: &str,
+    ) -> Option<(u32, PhysicalType, Option<LogicalType>, Option<u32>)> {
         let &leaf_idx = self.arrow_name_to_leaf.get(col_name)?;
         let node = self.parquet_schema.column(leaf_idx)?;
         if node.repetition_level_max() != 0 {
             return None;
         }
-        Some((leaf_idx, node.physical_type()?, node.logical_type()))
+        Some((
+            leaf_idx,
+            node.physical_type()?,
+            node.logical_type(),
+            node.type_length(),
+        ))
     }
 }
 
@@ -301,7 +327,7 @@ pub(crate) fn translate_phys_expr_to_column_filters(
 
         if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
             if let Some(col) = is_null.arg().downcast_ref::<Column>()
-                && let Some((leaf_idx, _, _)) = leaf_resolver.resolve(col.name())
+                && let Some((leaf_idx, _, _, _)) = leaf_resolver.resolve(col.name())
             {
                 out.push(ColumnFilter::by_leaf(leaf_idx, FilterPredicate::IsNull));
             } else {
@@ -312,7 +338,7 @@ pub(crate) fn translate_phys_expr_to_column_filters(
 
         if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
             if let Some(col) = is_not_null.arg().downcast_ref::<Column>()
-                && let Some((leaf_idx, _, _)) = leaf_resolver.resolve(col.name())
+                && let Some((leaf_idx, _, _, _)) = leaf_resolver.resolve(col.name())
             {
                 out.push(ColumnFilter::by_leaf(leaf_idx, FilterPredicate::IsNotNull));
             } else {
@@ -332,6 +358,36 @@ pub(crate) fn translate_phys_expr_to_column_filters(
     }
 
     all_exact
+}
+
+/// If `val` is a floating-point zero (`-0.0` or `+0.0`) for `FLOAT`, `DOUBLE`, or
+/// `FLOAT16`, returns `Some((neg_zero, pos_zero))`.
+///
+/// `DataFusion` (via `arrow-ord`) orders floats under IEEE 754 `totalOrder` except that
+/// `-0.0 == +0.0`. Because `-0.0` and `+0.0` are adjacent in IEEE 754 `totalOrder`, every
+/// comparison against `±0.0` lowers losslessly into exact [`FloatOrder::Total`] predicates.
+fn float_zero_pair(
+    val: &FilterValue,
+    phys: PhysicalType,
+    logical: Option<LogicalType>,
+) -> Option<(FilterValue, FilterValue)> {
+    match (phys, logical, val) {
+        (PhysicalType::Float, _, FilterValue::Float(v)) if *v == 0.0 => {
+            Some((FilterValue::Float(-0.0), FilterValue::Float(0.0)))
+        }
+        (PhysicalType::Double, _, FilterValue::Double(v)) if *v == 0.0 => {
+            Some((FilterValue::Double(-0.0), FilterValue::Double(0.0)))
+        }
+        (
+            PhysicalType::FixedLenByteArray,
+            Some(LogicalType::Float16),
+            FilterValue::FixedLenByteArray(bytes),
+        ) if bytes.as_slice() == [0x00, 0x00] || bytes.as_slice() == [0x00, 0x80] => Some((
+            FilterValue::FixedLenByteArray(vec![0x00, 0x80]),
+            FilterValue::FixedLenByteArray(vec![0x00, 0x00]),
+        )),
+        _ => None,
+    }
 }
 
 fn translate_binary_comparison(
@@ -356,20 +412,51 @@ fn translate_binary_comparison(
     let Some((col_name, op, scalar)) = pair else {
         return false;
     };
-    let Some((leaf_idx, phys, logical)) = leaf_resolver.resolve(col_name) else {
+    let Some((leaf_idx, phys, logical, type_length)) = leaf_resolver.resolve(col_name) else {
         return false;
     };
-    // DataFusion evaluates all float comparisons under IEEE 754 `totalOrder`
-    // (`-NaN < -∞ < ... < -0.0 < +0.0 < ... < +∞ < +NaN`), whereas Parkay's
-    // `FilterPredicate` uses IEEE 754 `PartialOrd`/`PartialEq` (`-0.0 == +0.0`,
-    // `NaN < x == false`, `NaN > x == false`). Always fall back to `DataFusionBatchPredicate`
-    // (or `DynamicBatchPredicate`) for float value comparisons to preserve exact semantics.
-    if is_floating_point_leaf(phys, logical) {
+    let Some(val) = scalar_to_filter_value(scalar, phys, logical, type_length) else {
         return false;
+    };
+    let float_order = float_order_for_leaf(phys, logical);
+
+    if let Some((neg_zero, pos_zero)) = float_zero_pair(&val, phys, logical) {
+        match op {
+            Operator::Eq => out.push(
+                ColumnFilter::by_leaf(leaf_idx, FilterPredicate::In(vec![neg_zero, pos_zero]))
+                    .with_float_order(FloatOrder::Total),
+            ),
+            Operator::NotEq => {
+                out.push(
+                    ColumnFilter::by_leaf(leaf_idx, FilterPredicate::NotEq(neg_zero))
+                        .with_float_order(FloatOrder::Total),
+                );
+                out.push(
+                    ColumnFilter::by_leaf(leaf_idx, FilterPredicate::NotEq(pos_zero))
+                        .with_float_order(FloatOrder::Total),
+                );
+            }
+            Operator::Lt => out.push(
+                ColumnFilter::by_leaf(leaf_idx, FilterPredicate::Lt(neg_zero))
+                    .with_float_order(FloatOrder::Total),
+            ),
+            Operator::LtEq => out.push(
+                ColumnFilter::by_leaf(leaf_idx, FilterPredicate::LtEq(pos_zero))
+                    .with_float_order(FloatOrder::Total),
+            ),
+            Operator::Gt => out.push(
+                ColumnFilter::by_leaf(leaf_idx, FilterPredicate::Gt(pos_zero))
+                    .with_float_order(FloatOrder::Total),
+            ),
+            Operator::GtEq => out.push(
+                ColumnFilter::by_leaf(leaf_idx, FilterPredicate::GtEq(neg_zero))
+                    .with_float_order(FloatOrder::Total),
+            ),
+            _ => return false,
+        }
+        return true;
     }
-    let Some(val) = scalar_to_filter_value(scalar, phys, logical) else {
-        return false;
-    };
+
     let pred = match op {
         Operator::Eq => FilterPredicate::Eq(val),
         Operator::NotEq => FilterPredicate::NotEq(val),
@@ -379,7 +466,7 @@ fn translate_binary_comparison(
         Operator::GtEq => FilterPredicate::GtEq(val),
         _ => return false,
     };
-    out.push(ColumnFilter::by_leaf(leaf_idx, pred));
+    out.push(ColumnFilter::by_leaf(leaf_idx, pred).with_float_order(float_order));
     true
 }
 
@@ -394,25 +481,28 @@ fn translate_in_list(
     let Some(col) = in_list.expr().downcast_ref::<Column>() else {
         return false;
     };
-    let Some((leaf_idx, phys, logical)) = leaf_resolver.resolve(col.name()) else {
+    let Some((leaf_idx, phys, logical, type_length)) = leaf_resolver.resolve(col.name()) else {
         return false;
     };
-    // DataFusion evaluates float `IN` lists under total order (`-0.0 != +0.0`, `NaN == NaN`);
-    // fall back to `DataFusionBatchPredicate` to preserve exact semantics.
-    if is_floating_point_leaf(phys, logical) {
-        return false;
-    }
     let mut values = Vec::with_capacity(in_list.list().len());
     for item in in_list.list() {
         let Some(lit) = item.downcast_ref::<Literal>() else {
             return false;
         };
-        let Some(val) = scalar_to_filter_value(lit.value(), phys, logical) else {
+        let Some(val) = scalar_to_filter_value(lit.value(), phys, logical, type_length) else {
             return false;
         };
-        values.push(val);
+        if let Some((neg_zero, pos_zero)) = float_zero_pair(&val, phys, logical) {
+            values.push(neg_zero);
+            values.push(pos_zero);
+        } else {
+            values.push(val);
+        }
     }
-    out.push(ColumnFilter::by_leaf(leaf_idx, FilterPredicate::In(values)));
+    out.push(
+        ColumnFilter::by_leaf(leaf_idx, FilterPredicate::In(values))
+            .with_float_order(float_order_for_leaf(phys, logical)),
+    );
     true
 }
 
@@ -432,13 +522,14 @@ fn translate_like(
     let Some(lit) = like.pattern().downcast_ref::<Literal>() else {
         return false;
     };
-    let Some((leaf_idx, phys, logical)) = leaf_resolver.resolve(col.name()) else {
+    let Some((leaf_idx, phys, logical, type_length)) = leaf_resolver.resolve(col.name()) else {
         return false;
     };
     if phys != PhysicalType::ByteArray {
         return false;
     }
-    let Some(FilterValue::ByteArray(pattern)) = scalar_to_filter_value(lit.value(), phys, logical)
+    let Some(FilterValue::ByteArray(pattern)) =
+        scalar_to_filter_value(lit.value(), phys, logical, type_length)
     else {
         return false;
     };
@@ -815,4 +906,236 @@ fn evaluate_boolean_expr(
                 array.data_type()
             ),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::types::{ArrowPrimitiveType, Float16Type};
+    use arrow_array::{Float16Array, Float32Array, Float64Array, Int64Array};
+    use arrow_schema::Field;
+    use bytes::Bytes;
+    use datafusion_physical_expr::expressions::in_list;
+    use parkay_arrow::{ArrowReaderOptions, ParquetFile};
+    use parquet::arrow::ArrowWriter;
+
+    use super::*;
+
+    type F16 = <Float16Type as ArrowPrimitiveType>::Native;
+
+    fn make_test_leaf_resolver() -> (Arc<Schema>, LeafResolver) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f32", DataType::Float32, true),
+            Field::new("f64", DataType::Float64, true),
+            Field::new("f16", DataType::Float16, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Float32Array::from(vec![Some(1.0_f32)])),
+                Arc::new(Float64Array::from(vec![Some(1.0_f64)])),
+                Arc::new(Float16Array::from(vec![Some(F16::from_f32(1.0))])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let bytes = Bytes::from(buf);
+        let file = ParquetFile::open(&bytes, &ArrowReaderOptions::new()).unwrap();
+        let plan = file.plan().clone();
+        let resolver = LeafResolver::from_plan(Arc::clone(file.parquet_schema_arc()), &plan);
+        (schema, resolver)
+    }
+
+    #[test]
+    fn float_binary_and_in_list_translate_exact_with_total_order() {
+        let (schema, resolver) = make_test_leaf_resolver();
+        let ops = [
+            Operator::Eq,
+            Operator::NotEq,
+            Operator::Lt,
+            Operator::LtEq,
+            Operator::Gt,
+            Operator::GtEq,
+        ];
+        let float_cols = [
+            ("f32", 1, ScalarValue::Float32(Some(1.5))),
+            ("f64", 2, ScalarValue::Float64(Some(2.5))),
+            ("f16", 3, ScalarValue::Float16(Some(F16::from_f32(3.5)))),
+        ];
+
+        for (name, idx, lit) in &float_cols {
+            for op in ops {
+                let expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new(name, *idx)),
+                    op,
+                    Arc::new(Literal::new(lit.clone())),
+                ));
+                let mut out = Vec::new();
+                assert!(
+                    translate_phys_expr_to_column_filters(&expr, &resolver, &mut out),
+                    "expected exact pushdown for {name} {op:?}"
+                );
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].float_order(), FloatOrder::Total);
+            }
+
+            let in_expr = in_list(
+                Arc::new(Column::new(name, *idx)),
+                vec![Arc::new(Literal::new(lit.clone()))],
+                &false,
+                &schema,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            assert!(translate_phys_expr_to_column_filters(
+                &in_expr, &resolver, &mut out
+            ));
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].float_order(), FloatOrder::Total);
+        }
+
+        // Dictionary-wrapped float scalar unwraps cleanly.
+        let dict_lit = ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::Float64(Some(f64::NAN))),
+        );
+        let dict_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("f64", 2)),
+            Operator::Eq,
+            Arc::new(Literal::new(dict_lit)),
+        ));
+        let mut out = Vec::new();
+        assert!(translate_phys_expr_to_column_filters(
+            &dict_expr, &resolver, &mut out
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].float_order(), FloatOrder::Total);
+
+        // Non-float column retains default `FloatOrder::Sql`.
+        let int_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("id", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(5)))),
+        ));
+        let mut int_out = Vec::new();
+        assert!(translate_phys_expr_to_column_filters(
+            &int_expr,
+            &resolver,
+            &mut int_out
+        ));
+        assert_eq!(int_out.len(), 1);
+        assert_eq!(int_out[0].float_order(), FloatOrder::Sql);
+    }
+
+    #[test]
+    fn float_zero_and_dynamic_filter_translation() {
+        let (schema, resolver) = make_test_leaf_resolver();
+
+        // `f64 = 0.0` lowers to `In([-0.0, +0.0])` with `FloatOrder::Total`.
+        let eq_zero: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("f64", 2)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+        ));
+        let mut out = Vec::new();
+        assert!(translate_phys_expr_to_column_filters(
+            &eq_zero, &resolver, &mut out
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].float_order(), FloatOrder::Total);
+        assert_eq!(
+            out[0].predicate(),
+            &FilterPredicate::In(vec![FilterValue::Double(-0.0), FilterValue::Double(0.0)])
+        );
+
+        // `f32 != -0.0` lowers to `NotEq(-0.0) AND NotEq(+0.0)`.
+        let neq_zero: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("f32", 1)),
+            Operator::NotEq,
+            Arc::new(Literal::new(ScalarValue::Float32(Some(-0.0)))),
+        ));
+        out.clear();
+        assert!(translate_phys_expr_to_column_filters(
+            &neq_zero, &resolver, &mut out
+        ));
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|f| f.float_order() == FloatOrder::Total));
+
+        // `f16 <= -0.0` lowers to `LtEq(+0.0_f16)`.
+        let le_zero_f16: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("f16", 3)),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::Float16(Some(F16::from_bits(
+                0x8000,
+            ))))),
+        ));
+        out.clear();
+        assert!(translate_phys_expr_to_column_filters(
+            &le_zero_f16,
+            &resolver,
+            &mut out
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].float_order(), FloatOrder::Total);
+        assert_eq!(
+            out[0].predicate(),
+            &FilterPredicate::LtEq(FilterValue::FixedLenByteArray(vec![0x00, 0x00]))
+        );
+
+        // `f64 IN (0.0, 1.0)` expands zero into both signs.
+        let in_zero = in_list(
+            Arc::new(Column::new("f64", 2)),
+            vec![
+                Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            ],
+            &false,
+            &schema,
+        )
+        .unwrap();
+        out.clear();
+        assert!(translate_phys_expr_to_column_filters(
+            &in_zero, &resolver, &mut out
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].predicate(),
+            &FilterPredicate::In(vec![
+                FilterValue::Double(-0.0),
+                FilterValue::Double(0.0),
+                FilterValue::Double(1.0),
+            ])
+        );
+
+        // Dynamic filter (TopK-style) on a float column translates cleanly with `FloatOrder::Total`.
+        let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new("f64", 2));
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&col_expr)],
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        let tightened: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col_expr,
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Float64(Some(4.25)))),
+        ));
+        dyn_filter.update(tightened).unwrap();
+        let dyn_as_phys: Arc<dyn PhysicalExpr> = dyn_filter;
+        out.clear();
+        assert!(translate_phys_expr_to_column_filters(
+            &dyn_as_phys,
+            &resolver,
+            &mut out
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].float_order(), FloatOrder::Total);
+        assert_eq!(
+            out[0].predicate(),
+            &FilterPredicate::Lt(FilterValue::Double(4.25))
+        );
+    }
 }

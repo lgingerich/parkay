@@ -1749,4 +1749,379 @@ mod tests {
 
         Ok(())
     }
+
+    fn make_comprehensive_float_batch() -> DFResult<RecordBatch> {
+        use arrow_array::Float16Array;
+        use arrow_array::types::{ArrowPrimitiveType, Float16Type};
+
+        type F16 = <Float16Type as ArrowPrimitiveType>::Native;
+
+        let neg_nan_64 = f64::from_bits(f64::NAN.to_bits() | (1_u64 << 63));
+        let pos_nan_64 = f64::from_bits(f64::NAN.to_bits() & !(1_u64 << 63));
+        let payload_nan_64 = f64::from_bits(0x7ff8_0000_0000_0001);
+        let neg_nan_32 = f32::from_bits(f32::NAN.to_bits() | (1_u32 << 31));
+        let pos_nan_32 = f32::from_bits(f32::NAN.to_bits() & !(1_u32 << 31));
+        let payload_nan_32 = f32::from_bits(0x7fc0_0001);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f64", DataType::Float64, true),
+            Field::new("f32", DataType::Float32, true),
+            Field::new("f16", DataType::Float16, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(-2.0),
+                    Some(-0.0),
+                    Some(pos_nan_64),
+                    Some(0.0),
+                    Some(1.0),
+                    Some(2.5),
+                    Some(neg_nan_64),
+                    Some(f64::NEG_INFINITY),
+                    Some(f64::INFINITY),
+                    Some(payload_nan_64),
+                    None,
+                    Some(-0.5),
+                ])),
+                Arc::new(Float32Array::from(vec![
+                    Some(-2.0),
+                    Some(-0.0),
+                    Some(pos_nan_32),
+                    Some(0.0),
+                    Some(1.0),
+                    Some(2.5),
+                    Some(neg_nan_32),
+                    Some(f32::NEG_INFINITY),
+                    Some(f32::INFINITY),
+                    Some(payload_nan_32),
+                    None,
+                    Some(-0.5),
+                ])),
+                Arc::new(Float16Array::from(vec![
+                    Some(F16::from_f32(-2.0)),
+                    Some(F16::from_bits(0x8000)),
+                    Some(F16::from_bits(0x7E00)),
+                    Some(F16::from_bits(0x0000)),
+                    Some(F16::from_f32(1.0)),
+                    Some(F16::from_f32(2.5)),
+                    Some(F16::from_bits(0xFE00)),
+                    Some(F16::from_bits(0xFC00)),
+                    Some(F16::from_bits(0x7C00)),
+                    Some(F16::from_bits(0x7E01)),
+                    None,
+                    Some(F16::from_f32(-0.5)),
+                ])),
+            ],
+        )
+        .map_err(DataFusionError::from)
+    }
+
+    fn collect_f16_bits(batches: &[RecordBatch]) -> DFResult<Vec<(i64, Option<u16>)>> {
+        use arrow_array::Float16Array;
+
+        let mut out = Vec::new();
+        for batch in batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?;
+            let fs = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float16Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Float16Array".to_owned()))?;
+            for row in 0..batch.num_rows() {
+                let bits = (!fs.is_null(row)).then(|| fs.value(row).to_bits());
+                out.push((ids.value(row), bits));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn assert_float_queries_match_native(
+        ctx: &SessionContext,
+        file_name: &str,
+    ) -> DFResult<()> {
+        let f64_queries = [
+            "SELECT id, f64 FROM {t} WHERE f64 = 0.0 ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 = -0.0 ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 != 0.0 ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 < 0.0 ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 <= -0.0 ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 > -0.0 ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 >= 0.0 ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 = CAST('NaN' AS DOUBLE) ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 != CAST('NaN' AS DOUBLE) ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 < CAST('NaN' AS DOUBLE) ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 > 1.0 ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 BETWEEN -0.0 AND 1.0 ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 IN (-0.0, 1.0) ORDER BY id",
+            "SELECT id, f64 FROM {t} WHERE f64 IN (0.0, CAST('NaN' AS DOUBLE)) ORDER BY id",
+        ];
+        for tmpl in f64_queries {
+            let p = collect_f64_bits(
+                &ctx.sql(&tmpl.replace("{t}", "parkay_t"))
+                    .await?
+                    .collect()
+                    .await?,
+            )?;
+            let n = collect_f64_bits(
+                &ctx.sql(&tmpl.replace("{t}", "native_t"))
+                    .await?
+                    .collect()
+                    .await?,
+            )?;
+            assert_eq!(p, n, "{file_name} f64 mismatch for: {tmpl}");
+
+            let eager_tmpl = tmpl.replace("SELECT id, f64", "SELECT id");
+            let pe = collect_i64_col(
+                &ctx.sql(&eager_tmpl.replace("{t}", "parkay_t"))
+                    .await?
+                    .collect()
+                    .await?,
+                0,
+            )?;
+            let ne = collect_i64_col(
+                &ctx.sql(&eager_tmpl.replace("{t}", "native_t"))
+                    .await?
+                    .collect()
+                    .await?,
+                0,
+            )?;
+            assert_eq!(pe, ne, "{file_name} eager f64 mismatch for: {eager_tmpl}");
+        }
+
+        let f32_queries = [
+            "SELECT id, f32 FROM {t} WHERE f32 = CAST(0.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 != CAST(-0.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 = CAST('NaN' AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 > CAST(1.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 BETWEEN CAST(-0.0 AS FLOAT) AND CAST(1.0 AS FLOAT) ORDER BY id",
+            "SELECT id, f32 FROM {t} WHERE f32 IN (CAST(-0.0 AS FLOAT), CAST(1.0 AS FLOAT)) ORDER BY id",
+        ];
+        for tmpl in f32_queries {
+            let p = collect_f32_bits(
+                &ctx.sql(&tmpl.replace("{t}", "parkay_t"))
+                    .await?
+                    .collect()
+                    .await?,
+            )?;
+            let n = collect_f32_bits(
+                &ctx.sql(&tmpl.replace("{t}", "native_t"))
+                    .await?
+                    .collect()
+                    .await?,
+            )?;
+            assert_eq!(p, n, "{file_name} f32 mismatch for: {tmpl}");
+        }
+
+        let f16_queries = [
+            "SELECT id, f16 FROM {t} WHERE f16 = arrow_cast(0.0, 'Float16') ORDER BY id",
+            "SELECT id, f16 FROM {t} WHERE f16 = arrow_cast(-0.0, 'Float16') ORDER BY id",
+            "SELECT id, f16 FROM {t} WHERE f16 != arrow_cast(0.0, 'Float16') ORDER BY id",
+            "SELECT id, f16 FROM {t} WHERE f16 < arrow_cast(0.0, 'Float16') ORDER BY id",
+            "SELECT id, f16 FROM {t} WHERE f16 <= arrow_cast(-0.0, 'Float16') ORDER BY id",
+            "SELECT id, f16 FROM {t} WHERE f16 > arrow_cast(1.0, 'Float16') ORDER BY id",
+            "SELECT id, f16 FROM {t} WHERE f16 = arrow_cast(CAST('NaN' AS FLOAT), 'Float16') ORDER BY id",
+            "SELECT id, f16 FROM {t} WHERE f16 BETWEEN arrow_cast(-0.0, 'Float16') AND arrow_cast(1.0, 'Float16') ORDER BY id",
+            "SELECT id, f16 FROM {t} WHERE f16 IN (arrow_cast(-0.0, 'Float16'), arrow_cast(1.0, 'Float16')) ORDER BY id",
+        ];
+        for tmpl in f16_queries {
+            let p = collect_f16_bits(
+                &ctx.sql(&tmpl.replace("{t}", "parkay_t"))
+                    .await?
+                    .collect()
+                    .await?,
+            )?;
+            let n = collect_f16_bits(
+                &ctx.sql(&tmpl.replace("{t}", "native_t"))
+                    .await?
+                    .collect()
+                    .await?,
+            )?;
+            assert_eq!(p, n, "{file_name} f16 mismatch for: {tmpl}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn float_exact_pushdown_encodings_f64_f32_f16_match_native() -> DFResult<()> {
+        use parquet::basic::Encoding;
+        use parquet::schema::types::ColumnPath;
+
+        let dir = TempDir::new()?;
+        let batch = make_comprehensive_float_batch()?;
+        let configs = [
+            (
+                "plain.parquet",
+                WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(3))
+                    .set_dictionary_enabled(false)
+                    .set_encoding(Encoding::PLAIN)
+                    .set_statistics_enabled(EnabledStatistics::Page)
+                    .build(),
+            ),
+            (
+                "bss.parquet",
+                WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(3))
+                    .set_dictionary_enabled(false)
+                    .set_column_encoding(ColumnPath::from("f64"), Encoding::BYTE_STREAM_SPLIT)
+                    .set_column_encoding(ColumnPath::from("f32"), Encoding::BYTE_STREAM_SPLIT)
+                    .set_statistics_enabled(EnabledStatistics::Page)
+                    .build(),
+            ),
+            (
+                "dict.parquet",
+                WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(3))
+                    .set_dictionary_enabled(true)
+                    .set_statistics_enabled(EnabledStatistics::Page)
+                    .build(),
+            ),
+        ];
+
+        for (file_name, props) in configs {
+            let path = dir.path().join(file_name);
+            write_parquet_file_with_props(&path, std::slice::from_ref(&batch), props)?;
+
+            let ctx = SessionContext::new();
+            let table = ParkayTable::try_from_path(&ctx.state(), &path).await?;
+            ctx.register_table("parkay_t", Arc::new(table))?;
+            ctx.register_batch("native_t", batch.clone())?;
+            assert_float_queries_match_native(&ctx, file_name).await?;
+        }
+
+        Ok(())
+    }
+
+    struct CountingBytes {
+        inner: bytes::Bytes,
+        read: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl parkay_arrow::ChunkReader for CountingBytes {
+        fn len(&self) -> u64 {
+            self.inner.len() as u64
+        }
+
+        fn get_bytes(
+            &self,
+            range: std::ops::Range<u64>,
+        ) -> Result<bytes::Bytes, parkay_arrow::ArrowError> {
+            self.read.fetch_add(
+                range.end - range.start,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.inner.get_bytes(range)
+        }
+    }
+
+    #[tokio::test]
+    async fn float_pushdown_eliminates_filter_exec_and_prunes_row_groups() -> DFResult<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("float_rg_prune.parquet");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f", DataType::Float64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let mut batches = Vec::new();
+        for rg in 0..4_i32 {
+            let ids_i32: Vec<i32> = (rg * 100..(rg + 1) * 100).collect();
+            let ids: Vec<i64> = ids_i32.iter().map(|&i| i64::from(i)).collect();
+            let fs: Vec<f64> = ids_i32.iter().map(|&i| f64::from(i)).collect();
+            let payloads: Vec<String> = ids
+                .iter()
+                .map(|i| format!("payload-record-{i:06}-padding-xxxxxxxxxxxx"))
+                .collect();
+            batches.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(Float64Array::from(fs)),
+                    Arc::new(StringArray::from(payloads)),
+                ],
+            )?);
+        }
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(100))
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        write_parquet_file_with_props(&path, &batches, props)?;
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), &path).await?;
+        ctx.register_table("parkay_rg", Arc::new(table))?;
+
+        // Verify EXPLAIN eliminates FilterExec (exact pushdown into ParkaySource).
+        for sql in [
+            "EXPLAIN SELECT id FROM parkay_rg WHERE f >= 250.0 AND f < 260.0",
+            "EXPLAIN SELECT id FROM parkay_rg WHERE f = 0.0",
+            "EXPLAIN SELECT id FROM parkay_rg WHERE f IN (-0.0, 250.0)",
+        ] {
+            let plan_batches = ctx.sql(sql).await?.collect().await?;
+            let plan_text: String = plan_batches
+                .iter()
+                .flat_map(|b| {
+                    let col = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+                    (0..col.len())
+                        .map(|i| col.value(i).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !plan_text.contains("FilterExec"),
+                "expected exact pushdown without FilterExec for `{sql}`, got:\n{plan_text}"
+            );
+        }
+
+        let rows = collect_i64_col(
+            &ctx.sql("SELECT id FROM parkay_rg WHERE f >= 250.0 AND f < 260.0 ORDER BY id")
+                .await?
+                .collect()
+                .await?,
+            0,
+        )?;
+        assert_eq!(rows, (250..260).collect::<Vec<i64>>());
+
+        // Verify NaN-free float row-group pruning skips 3 of 4 row groups with minimal I/O.
+        let raw = bytes::Bytes::from(std::fs::read(&path)?);
+        let total_len = raw.len() as u64;
+        let bytes_read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let filter = parkay_arrow::RowFilter::single(
+            parkay_arrow::ColumnFilter::gt_eq("f", 250.0_f64)
+                .with_float_order(parkay_arrow::FloatOrder::Total),
+        )
+        .and(
+            parkay_arrow::ColumnFilter::lt("f", 260.0_f64)
+                .with_float_order(parkay_arrow::FloatOrder::Total),
+        );
+        let reader = parkay_arrow::ParquetRecordBatchReaderBuilder::try_new(CountingBytes {
+            inner: raw,
+            read: Arc::clone(&bytes_read),
+        })
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap();
+        let after_open = bytes_read.load(std::sync::atomic::Ordering::Relaxed);
+        let out: Vec<RecordBatch> = reader.build().unwrap().collect::<Result<_, _>>().unwrap();
+        let data_bytes = bytes_read.load(std::sync::atomic::Ordering::Relaxed) - after_open;
+        assert_eq!(collect_i64_col(&out, 0)?, (250..260).collect::<Vec<i64>>());
+        assert!(
+            data_bytes < total_len / 2,
+            "expected <50% of file read due to FloatOrder::Total RG pruning, got {data_bytes} / {total_len}"
+        );
+
+        Ok(())
+    }
 }

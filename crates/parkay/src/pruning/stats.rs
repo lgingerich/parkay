@@ -1774,8 +1774,20 @@ fn prune_float_total<F: FloatBound>(
             &|_| false,
             &F::total_cmp,
         );
-        if result == PruneResult::MayMatch && all_nans_by_count {
-            return prune_all_nans_total::<F>(predicate);
+        if all_nans_by_count {
+            return if result == PruneResult::MayMatch {
+                prune_all_nans_total::<F>(predicate)
+            } else {
+                result
+            };
+        }
+        // Under PARQUET-2249 (`IEEE_754_TOTAL_ORDER`), writers (including `parquet-rs`)
+        // exclude NaN values from `min_value`/`max_value` whenever non-NaN values exist
+        // and record them in `nan_count`. Unless `nan_count == Some(0)` proves zero NaNs
+        // or a NaN bound itself proves the writer included NaNs in min/max, combine the
+        // exact non-NaN `totalOrder` interval with possible `-NaN` / `+NaN` values.
+        if unit.nan_count != Some(0) && !min_is_nan && !max_is_nan {
+            return combine_with_possible_nans_total::<F>(predicate, result);
         }
         return result;
     }
@@ -2055,10 +2067,11 @@ fn plan_sorted_float<F: FloatBound>(
     predicate: &Predicate<'_>,
 ) -> Option<SortedPlan> {
     if float_order == FloatOrder::Total {
-        if !ieee_total {
-            // Under `TypeDefined` order, NaNs are excluded from page min/max bounds, so
-            // an interior page can hide `-NaN` or `+NaN`; fall back to linear per-page
-            // pruning which checks each page's `nan_count` and widens zero bounds.
+        if !ieee_total || !column_index.all_pages_nan_free() {
+            // Under `TypeDefined` order, or under `IEEE_754_TOTAL_ORDER` when `nan_counts`
+            // is absent or any page has NaNs (PARQUET-2249 writers exclude NaNs from page
+            // `min_values`/`max_values`), an unvisited page can hide `-NaN` or `+NaN`;
+            // fall back to linear per-page pruning which checks each page's `nan_count`.
             return None;
         }
         return compute_sorted_plan(
@@ -3966,6 +3979,120 @@ mod tests {
                 &Predicate::Lt(Value::FixedLenByteArray(&pos_nan))
             ),
             PruneResult::MayMatch
+        );
+    }
+
+    #[test]
+    fn float_total_order_ieee_total_parquet_2249_nan_excluded_bounds() {
+        let neg_2_5 = (-2.5_f64).to_le_bytes();
+        let pos_zero = 0.0_f64.to_le_bytes();
+        let pos_five = 5.0_f64.to_le_bytes();
+        let total = ValueOrder::Double { ieee_total: true };
+
+        // PARQUET-2249 / parquet-rs: `Ieee754Total` excludes NaNs from `min_value`/`max_value`
+        // when finite values exist and records them in `nan_count`.
+        for nan_count in [Some(1), None] {
+            let unit = float_unit(4, nan_count, Some(&neg_2_5), Some(&pos_zero), total);
+            // Possible `+NaN` / `-NaN` outside `[-2.5, +0.0]` must prevent false `Exclude`.
+            assert_eq!(
+                prune_total::<f64>(&unit, 4, true, &Predicate::Gt(Value::Double(1.0))),
+                PruneResult::MayMatch
+            );
+            assert_eq!(
+                prune_total::<f64>(&unit, 4, true, &Predicate::Lt(Value::Double(-5.0))),
+                PruneResult::MayMatch
+            );
+            // Non-NaN point/range/in predicates still prune soundly.
+            assert_eq!(
+                prune_total::<f64>(&unit, 4, true, &Predicate::Eq(Value::Double(1.0))),
+                PruneResult::Exclude
+            );
+            assert_eq!(
+                prune_total::<f64>(
+                    &unit,
+                    4,
+                    true,
+                    &Predicate::Between {
+                        low: Value::Double(1.0),
+                        high: Value::Double(5.0),
+                    }
+                ),
+                PruneResult::Exclude
+            );
+            assert_eq!(
+                prune_total::<f64>(
+                    &unit,
+                    4,
+                    true,
+                    &Predicate::In(&[Value::Double(1.0), Value::Double(2.0)])
+                ),
+                PruneResult::Exclude
+            );
+            assert_eq!(
+                prune_total::<f64>(&unit, 4, true, &Predicate::NotEq(Value::Double(1.0))),
+                PruneResult::AllMatch
+            );
+
+            // Exact `-0.0 < +0.0` still holds under `Ieee754Total` even when NaNs exist.
+            let pos_unit = float_unit(4, nan_count, Some(&pos_zero), Some(&pos_five), total);
+            assert_eq!(
+                prune_total::<f64>(&pos_unit, 4, true, &Predicate::Eq(Value::Double(-0.0))),
+                PruneResult::Exclude
+            );
+        }
+
+        // Sorted `ColumnIndex` under `Ieee754Total`: binary search runs when every page has
+        // `nan_count == 0`, and falls back when a page records `nan_count > 0`.
+        let (ci_with_nan, oi_with_nan, total_rows) = build_page_indexes(
+            &[neg_2_5.to_vec(), pos_zero.to_vec()],
+            &[pos_zero.to_vec(), pos_five.to_vec()],
+            true,
+            Some(&[0, 0]),
+            Some(&[1, 0]),
+            4,
+        );
+        let pruner = test_pruner(
+            PhysicalType::Double,
+            None,
+            ColumnPruner::FLAG_NON_NULLABLE,
+            total,
+        )
+        .with_float_order(FloatOrder::Total);
+        let mut sel = PageSelection::new();
+        pruner
+            .prune_pages(
+                &ci_with_nan,
+                &oi_with_nan,
+                total_rows,
+                &Predicate::Gt(Value::Double(1.0)),
+                &mut sel,
+            )
+            .unwrap();
+        assert_eq!(
+            sel.results(),
+            &[PruneResult::MayMatch, PruneResult::MayMatch]
+        );
+
+        let (ci_clean, oi_clean, total_rows_clean) = build_page_indexes(
+            &[neg_2_5.to_vec(), pos_zero.to_vec()],
+            &[pos_zero.to_vec(), pos_five.to_vec()],
+            true,
+            Some(&[0, 0]),
+            Some(&[0, 0]),
+            4,
+        );
+        pruner
+            .prune_pages(
+                &ci_clean,
+                &oi_clean,
+                total_rows_clean,
+                &Predicate::Gt(Value::Double(1.0)),
+                &mut sel,
+            )
+            .unwrap();
+        assert_eq!(
+            sel.results(),
+            &[PruneResult::Exclude, PruneResult::MayMatch]
         );
     }
 }

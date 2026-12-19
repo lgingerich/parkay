@@ -28,7 +28,7 @@ use parkay::pruning::OffsetIndex;
 use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterPlan};
-use crate::filter::{BatchPredicate, DynamicRowFilter, FilterPredicate, RowFilter};
+use crate::filter::{BatchPredicate, DeferredPredicate, DynamicRowFilter, RowFilter};
 use crate::schema::{ArrowSchemaPlan, Projection};
 
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
@@ -640,7 +640,7 @@ fn prepare_row_group_decoder(
     scan: &mut common::RowGroupScanState,
     rg_idx: u32,
     selection: Option<Vec<u8>>,
-    deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
+    deferred_filters: Vec<(u32, Vec<DeferredPredicate>)>,
     offset_indexes: &mut HashMap<u32, OffsetIndex>,
 ) -> Result<RowGroupDecoder, ArrowError> {
     scan.prepare_decoder(rg_idx, selection, deferred_filters, offset_indexes)

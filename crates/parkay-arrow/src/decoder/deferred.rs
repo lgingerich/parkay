@@ -23,7 +23,7 @@ use super::{
 use crate::ArrowError;
 use crate::array::eval::eval_predicates_on_array;
 use crate::array::leaf::{DecodedLeaf, resolve_missing_bytes};
-use crate::filter::FilterPredicate;
+use crate::filter::DeferredPredicate;
 use crate::schema::{LeafConversion, LeafPlan};
 use crate::unchecked;
 
@@ -658,7 +658,7 @@ impl RowGroupDecoder {
 fn apply_typed_filter(
     array: &dyn Array,
     conversion: LeafConversion,
-    predicates: &[FilterPredicate],
+    predicates: &[DeferredPredicate],
     eval_buf: &mut Vec<bool>,
     selection: &mut WindowSelection,
     window_rows: u32,
