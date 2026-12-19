@@ -219,6 +219,9 @@ const fn width_block_value_count(width: usize, max_bytes: usize) -> usize {
 /// Decodes the `dst.len() / width` values from value `start` of `streams`, each stream
 /// `stream_size` bytes, into `dst`, a block of values at a time and one stream at a time
 /// within a block: a contiguous read and a strided write per stream.
+///
+/// Width `12` (12-byte `FIXED_LEN_BYTE_ARRAY` / `INTERVAL` / `DECIMAL`) routes through
+/// the vectorized two-stage word-interleaving kernel [`decode_byte_stream_split`].
 fn decode_width_values(
     streams: &[u8],
     stream_size: usize,
@@ -226,6 +229,12 @@ fn decode_width_values(
     start: usize,
     dst: &mut [u8],
 ) {
+    if width == 12 {
+        debug_assert_eq!(dst.len() % 12, 0);
+        let (values, _) = dst.as_chunks_mut::<12>();
+        decode_byte_stream_split::<12>(streams, start, values);
+        return;
+    }
     let values_per_block = width_block_value_count(width, usize::MAX);
     decode_width_values_blocked(streams, stream_size, width, start, values_per_block, dst);
 }
@@ -1416,6 +1425,7 @@ mod tests {
             2 => decode_byte_stream_split::<2>(streams, start, dst.as_chunks_mut().0),
             4 => decode_byte_stream_split::<4>(streams, start, dst.as_chunks_mut().0),
             8 => decode_byte_stream_split::<8>(streams, start, dst.as_chunks_mut().0),
+            12 => decode_byte_stream_split::<12>(streams, start, dst.as_chunks_mut().0),
             16 => decode_byte_stream_split::<16>(streams, start, dst.as_chunks_mut().0),
             _ => decode_byte_stream_split_width(streams, width, start, dst),
         }

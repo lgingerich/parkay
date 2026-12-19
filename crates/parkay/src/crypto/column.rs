@@ -1,9 +1,10 @@
 //! Per-column-chunk decryption context for pages, page indexes, and Bloom filters.
 
+use std::sync::Arc;
+
 use super::aad::{FileAad, ModuleType};
 use super::cipher::{
-    AesKey, CipherMode, NONCE_SIZE, SIZE_PREFIX_LEN, TAG_SIZE, decrypt_ctr_framed,
-    decrypt_gcm_framed,
+    AesCtrCipher, AesGcmCipher, AesKey, CipherMode, NONCE_SIZE, SIZE_PREFIX_LEN, TAG_SIZE,
 };
 use crate::errors::CryptoError;
 
@@ -24,6 +25,14 @@ pub enum PageAad {
     },
 }
 
+/// Pre-expanded cipher schedule(s) for one column chunk, stored behind [`Arc`] inside
+/// [`ColumnDecryptor`] so stack structs stay compact and clones avoid re-expanding keys.
+#[derive(Debug)]
+struct ColumnCiphers {
+    gcm: AesGcmCipher,
+    ctr: Option<Box<AesCtrCipher>>,
+}
+
 /// Decryption context for one encrypted column chunk in a Parquet file.
 ///
 /// Obtained from [`Metadata::column_decryptor`](crate::metadata::Metadata::column_decryptor)
@@ -31,7 +40,7 @@ pub enum PageAad {
 /// and the encrypted decoders in [`crate::pruning`].
 #[derive(Debug, Clone)]
 pub struct ColumnDecryptor {
-    key: AesKey,
+    ciphers: Arc<ColumnCiphers>,
     cipher_mode: CipherMode,
     file_aad: FileAad,
     row_group_ordinal: i16,
@@ -39,17 +48,23 @@ pub struct ColumnDecryptor {
 }
 
 impl ColumnDecryptor {
-    /// Creates a decryption context for one column chunk.
+    /// Creates a decryption context for one column chunk, expanding the AES key schedule
+    /// and GHASH table once for reuse across all page headers and bodies in the chunk.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         key: AesKey,
         cipher_mode: CipherMode,
         file_aad: FileAad,
         row_group_ordinal: i16,
         column_ordinal: i16,
     ) -> Self {
+        let ctr = match cipher_mode {
+            CipherMode::AesGcmV1 => None,
+            CipherMode::AesGcmCtrV1 => Some(Box::new(AesCtrCipher::new(&key))),
+        };
+        let gcm = AesGcmCipher::from(key);
         Self {
-            key,
+            ciphers: Arc::new(ColumnCiphers { gcm, ctr }),
             cipher_mode,
             file_aad,
             row_group_ordinal,
@@ -106,7 +121,7 @@ impl ColumnDecryptor {
                 );
             }
         }
-        decrypt_gcm_framed(&self.key, aad_buf, input, out)
+        self.ciphers.gcm.decrypt_framed(aad_buf, input, out)
     }
 
     /// Decrypts a length-prefixed page payload (GCM under `AesGcmV1`, CTR under
@@ -123,30 +138,29 @@ impl ColumnDecryptor {
         aad_buf: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<(), CryptoError> {
-        let consumed = match self.cipher_mode {
-            CipherMode::AesGcmV1 => {
-                match page {
-                    PageAad::Dictionary => {
-                        self.file_aad.write_column_module_aad(
-                            ModuleType::DictionaryPage,
-                            self.row_group_ordinal,
-                            self.column_ordinal,
-                            aad_buf,
-                        );
-                    }
-                    PageAad::Data { ordinal } => {
-                        self.file_aad.write_data_page_aad(
-                            ModuleType::DataPage,
-                            self.row_group_ordinal,
-                            self.column_ordinal,
-                            ordinal,
-                            aad_buf,
-                        );
-                    }
+        let consumed = if let Some(ctr) = self.ciphers.ctr.as_deref() {
+            ctr.decrypt_framed(input, out)?
+        } else {
+            match page {
+                PageAad::Dictionary => {
+                    self.file_aad.write_column_module_aad(
+                        ModuleType::DictionaryPage,
+                        self.row_group_ordinal,
+                        self.column_ordinal,
+                        aad_buf,
+                    );
                 }
-                decrypt_gcm_framed(&self.key, aad_buf, input, out)?
+                PageAad::Data { ordinal } => {
+                    self.file_aad.write_data_page_aad(
+                        ModuleType::DataPage,
+                        self.row_group_ordinal,
+                        self.column_ordinal,
+                        ordinal,
+                        aad_buf,
+                    );
+                }
             }
-            CipherMode::AesGcmCtrV1 => decrypt_ctr_framed(&self.key, input, out)?,
+            self.ciphers.gcm.decrypt_framed(aad_buf, input, out)?
         };
         if consumed != input.len() {
             return Err(CryptoError::FrameLengthMismatch);
@@ -244,6 +258,30 @@ impl ColumnDecryptor {
             self.column_ordinal,
             aad_buf,
         );
-        decrypt_gcm_framed(&self.key, aad_buf, input, out)
+        self.ciphers.gcm.decrypt_framed(aad_buf, input, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_decryptor_stays_compact_and_redacts_debug() {
+        // Pre-expanded cipher schedules live behind `Arc` so `Option<ColumnDecryptor>`
+        // does not bloat `ColumnReader` on the stack.
+        assert!(size_of::<ColumnDecryptor>() <= 64);
+
+        let key = AesKey::try_from(&b"0123456789012345"[..]).unwrap();
+        let dec = ColumnDecryptor::new(
+            key,
+            CipherMode::AesGcmCtrV1,
+            FileAad::new(Some(b"prefix"), b"unique"),
+            0,
+            0,
+        );
+        let dbg = format!("{dec:?}");
+        assert!(dbg.contains("REDACTED"));
+        assert!(!dbg.contains("0123"));
     }
 }

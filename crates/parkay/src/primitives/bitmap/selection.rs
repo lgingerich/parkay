@@ -336,9 +336,11 @@ pub(crate) fn next_bit_run(bitmap: &[u8], bit_offset: u32, bit_count: u32) -> (b
     next_bit_run_long(bitmap, start, bit_count, is_set)
 }
 
-/// Slow path of [`next_bit_run`] when the first [`BITS_AT_WINDOW`] (56) bits all match
-/// `is_set` and more bits remain. Starts byte-aligned at `(start >> 3) + 7`.
-#[cold]
+/// Long-run continuation of [`next_bit_run`] when the first [`BITS_AT_WINDOW`] (56) bits
+/// all match `is_set` and more bits remain. Starts byte-aligned at `(start >> 3) + 7`.
+///
+/// Kept out of line without `#[cold]` because sparse and dense selections routinely hit
+/// runs exceeding 56 bits (for example, ~90-row zero gaps at 10% selectivity).
 #[inline(never)]
 fn next_bit_run_long(bitmap: &[u8], start: usize, bit_count: u32, is_set: bool) -> (bool, u32) {
     let start_byte = start >> 3;
@@ -349,12 +351,12 @@ fn next_bit_run_long(bitmap: &[u8], start: usize, bit_count: u32, is_set: bool) 
     let mut run_len = u32::try_from(checked).unwrap_or(0);
     let byte_pos = start_byte + 7;
     let remaining = (bit_count as usize) - checked;
+    let xor_mask = if is_set { u64::MAX } else { 0 };
 
     let full_bytes = remaining >> 3;
     let (chunks, remainder) = bitmap[byte_pos..byte_pos + full_bytes].as_chunks::<8>();
     for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        let diff = if is_set { !word } else { word };
+        let diff = u64::from_le_bytes(*chunk) ^ xor_mask;
         if diff != 0 {
             return (is_set, run_len + diff.trailing_zeros());
         }
@@ -369,7 +371,7 @@ fn next_bit_run_long(bitmap: &[u8], start: usize, bit_count: u32, is_set: bool) 
     };
     let (tail, tail_bits) = pack_tail_word(remainder, partial);
     if tail_bits > 0 {
-        let diff = if is_set { !tail } else { tail };
+        let diff = tail ^ xor_mask;
         run_len += diff.trailing_zeros().min(tail_bits);
     }
 

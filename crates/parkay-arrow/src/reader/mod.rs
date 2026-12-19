@@ -23,11 +23,12 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use parkay::column::ChunkBytes;
 use parkay::metadata::{Metadata, Schema as ParquetSchema};
+use parkay::pruning::OffsetIndex;
 
 use crate::ArrowError;
 use crate::decoder::{ChunkDataSource, RowGroupDecoder};
 use crate::filter::pipeline::{FilterStep, RowGroupFilterPlan};
-use crate::filter::{BatchPredicate, DynamicRowFilter, RowFilter};
+use crate::filter::{BatchPredicate, DynamicRowFilter, FilterPredicate, RowFilter};
 use crate::schema::{ArrowSchemaPlan, Projection};
 
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
@@ -596,6 +597,7 @@ impl LazyColumn {
         }
     }
 
+    #[inline]
     fn get_or_load<R: ChunkReader>(
         &self,
         reader: &R,
@@ -604,6 +606,16 @@ impl LazyColumn {
         if let Some(slices) = self.loaded.get() {
             return Some(slices.as_slice());
         }
+        self.load_slow(reader, error_slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_slow<R: ChunkReader>(
+        &self,
+        reader: &R,
+        error_slot: &Cell<Option<ArrowError>>,
+    ) -> Option<&[(u64, Bytes)]> {
         let mut slices = Vec::with_capacity(self.ranges.len());
         for range in &self.ranges {
             match reader.get_bytes(range.clone()) {
@@ -618,6 +630,44 @@ impl LazyColumn {
         drop(self.loaded.set(slices));
         self.loaded.get().map(Vec::as_slice)
     }
+}
+
+/// Non-generic outlined wrapper around [`common::RowGroupScanState::prepare_decoder`] so
+/// row-group decoder setup is not monomorphized per [`ChunkReader`] or inlined into
+/// [`ParquetRecordBatchReader::advance_row_group`].
+#[inline(never)]
+fn prepare_row_group_decoder(
+    scan: &mut common::RowGroupScanState,
+    rg_idx: u32,
+    selection: Option<Vec<u8>>,
+    deferred_filters: Vec<(u32, Vec<FilterPredicate>)>,
+    offset_indexes: &mut HashMap<u32, OffsetIndex>,
+) -> Result<RowGroupDecoder, ArrowError> {
+    scan.prepare_decoder(rg_idx, selection, deferred_filters, offset_indexes)
+}
+
+/// Partitions `decoder`'s required byte ranges against already-prefetched chunks into a
+/// per-column [`LazyColumn`] map. Non-generic and outlined so row-group setup stays out
+/// of the per-batch hot path.
+#[inline(never)]
+fn build_lazy_columns(
+    decoder: &RowGroupDecoder,
+    prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
+) -> Result<HashMap<u32, LazyColumn>, ArrowError> {
+    let (prefetched, to_fetch) =
+        common::partition_required_ranges(decoder.required_byte_ranges()?, prefetched_chunks);
+    let mut columns: HashMap<u32, LazyColumn> = prefetched
+        .into_iter()
+        .map(|(col, slices)| (col, LazyColumn::from_prefetched(slices)))
+        .collect();
+    let mut pending: HashMap<u32, Vec<Range<u64>>> = HashMap::new();
+    for (col, range) in to_fetch {
+        pending.entry(col).or_default().push(range);
+    }
+    for (col, ranges) in pending {
+        columns.insert(col, LazyColumn::from_ranges(ranges));
+    }
+    Ok(columns)
 }
 
 struct SyncActiveRowGroup {
@@ -675,6 +725,7 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
         self.scan.plan.arrow_schema()
     }
 
+    #[inline(never)]
     fn run_filter_machine(
         &mut self,
         rg_idx: u32,
@@ -707,6 +758,44 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
         }
     }
 
+    #[inline(never)]
+    fn load_projected_offset_indexes(
+        &self,
+        rg_idx: u32,
+        mut decoder: RowGroupDecoder,
+        mut offset_indexes: HashMap<u32, OffsetIndex>,
+    ) -> Result<RowGroupDecoder, ArrowError> {
+        let to_fetch = common::plan_offset_index_fetches(
+            &self.scan.metadata,
+            self.scan.plan.leaf_columns(),
+            rg_idx,
+            &self.scan.limits,
+            &offset_indexes,
+        )?;
+        if !to_fetch.is_empty() {
+            let mut cols = Vec::with_capacity(to_fetch.len());
+            let mut fetched = Vec::with_capacity(to_fetch.len());
+            for (col_idx, range) in to_fetch {
+                cols.push(col_idx);
+                fetched.push(self.reader.get_bytes(range)?);
+            }
+            common::decode_projected_offset_indexes(
+                &cols,
+                fetched,
+                rg_idx,
+                decoder.row_group_rows(),
+                &self.scan.limits,
+                &self.scan.metadata,
+                &mut offset_indexes,
+            )?;
+        }
+        if !offset_indexes.is_empty() {
+            decoder = decoder.with_offset_indexes(offset_indexes);
+        }
+        Ok(decoder)
+    }
+
+    #[inline(never)]
     fn advance_row_group(&mut self) -> Result<bool, ArrowError> {
         'rg: loop {
             let Some(morsel) = self.scan.next_morsel() else {
@@ -725,67 +814,40 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 continue 'rg;
             };
 
-            let mut decoder = self.scan.prepare_decoder(
+            let mut decoder = prepare_row_group_decoder(
+                &mut self.scan,
                 rg_idx,
                 selection,
                 deferred_filters,
                 &mut offset_indexes,
             )?;
             if decoder.has_selection_or_deferred() {
-                let to_fetch = common::plan_offset_index_fetches(
-                    &self.scan.metadata,
-                    self.scan.plan.leaf_columns(),
-                    rg_idx,
-                    &self.scan.limits,
-                    &offset_indexes,
-                )?;
-                if !to_fetch.is_empty() {
-                    let mut cols = Vec::with_capacity(to_fetch.len());
-                    let mut fetched = Vec::with_capacity(to_fetch.len());
-                    for (col_idx, range) in to_fetch {
-                        cols.push(col_idx);
-                        fetched.push(self.reader.get_bytes(range)?);
-                    }
-                    common::decode_projected_offset_indexes(
-                        &cols,
-                        fetched,
-                        rg_idx,
-                        decoder.row_group_rows(),
-                        &self.scan.limits,
-                        &self.scan.metadata,
-                        &mut offset_indexes,
-                    )?;
-                }
-                if !offset_indexes.is_empty() {
-                    decoder = decoder.with_offset_indexes(offset_indexes);
-                }
+                decoder = self.load_projected_offset_indexes(rg_idx, decoder, offset_indexes)?;
             }
 
-            let (prefetched, to_fetch) = common::partition_required_ranges(
-                decoder.required_byte_ranges()?,
-                &prefetched_chunks,
-            );
-            let mut columns: HashMap<u32, LazyColumn> = prefetched
-                .into_iter()
-                .map(|(col, slices)| (col, LazyColumn::from_prefetched(slices)))
-                .collect();
-            let mut pending: HashMap<u32, Vec<Range<u64>>> = HashMap::new();
-            for (col, range) in to_fetch {
-                pending.entry(col).or_default().push(range);
-            }
-            for (col, ranges) in pending {
-                columns.insert(col, LazyColumn::from_ranges(ranges));
-            }
+            let columns = build_lazy_columns(&decoder, &prefetched_chunks)?;
             self.active = Some(SyncActiveRowGroup { decoder, columns });
             return Ok(true);
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn finish_scan(&mut self) {
+        self.active = None;
+        self.scan.exhaust();
+    }
+
+    #[inline(never)]
+    fn clear_active(&mut self) {
+        self.active = None;
+    }
+
+    #[inline(never)]
     fn next_batch_inner(&mut self) -> Result<Option<RecordBatch>, ArrowError> {
         loop {
             if self.scan.window.is_exhausted() {
-                self.active = None;
-                self.scan.exhaust();
+                self.finish_scan();
                 return Ok(None);
             }
             if let Some(ref mut active) = self.active {
@@ -802,14 +864,13 @@ impl<R: ChunkReader> ParquetRecordBatchReader<R> {
                 if let Some(batch) = result? {
                     if let Some(out) = self.scan.window.apply(batch) {
                         if self.scan.window.is_exhausted() {
-                            self.active = None;
-                            self.scan.exhaust();
+                            self.finish_scan();
                         }
                         return Ok(Some(out));
                     }
                     continue;
                 }
-                self.active = None;
+                self.clear_active();
             }
             if !self.advance_row_group()? {
                 return Ok(None);
@@ -827,8 +888,7 @@ impl<R: ChunkReader> Iterator for ParquetRecordBatchReader<R> {
             Ok(None) => None,
             Err(err) => {
                 // Stop iteration on error so callers don't spin on a broken reader.
-                self.active = None;
-                self.scan.exhaust();
+                self.finish_scan();
                 Some(Err(err.into()))
             }
         }

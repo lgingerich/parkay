@@ -41,6 +41,20 @@ pub(crate) fn copy_bytes_slack(
     );
 }
 
+/// Cold fallback for [`copy_prefix_within`] when `size > FIXED_COPY_LEN` or `dst` lacks
+/// 32 bytes of slack at either offset. Kept out-of-line so LLVM does not bloat callers
+/// or tail-merge the 32-byte fixed-block copy into a `memmove` call.
+#[cold]
+#[inline(never)]
+fn copy_prefix_within_cold(
+    dst: &mut [u8],
+    source_start: usize,
+    destination_start: usize,
+    size: usize,
+) {
+    dst.copy_within(source_start..source_start + size, destination_start);
+}
+
 /// Copies the `size` bytes at `dst[source_start..]` to `dst[destination_start..]`
 /// (`source_start + size <= destination_start`): a value's prefix, from the value before
 /// it in the same output. A fixed 32-byte block when `size <= 32` and both have the room,
@@ -65,5 +79,5 @@ pub(crate) fn copy_prefix_within(
         *target = block;
         return;
     }
-    dst.copy_within(source_start..source_start + size, destination_start);
+    copy_prefix_within_cold(dst, source_start, destination_start, size);
 }
