@@ -1023,19 +1023,18 @@ fn push_coalesced_range(out: &mut Vec<(u32, Range<u64>)>, col: u32, range: Range
     }
 }
 
-/// Emits the required byte ranges for `leaf`: when an [`OffsetIndex`] is present and
-/// non-empty, emits the dictionary page prefix (if any) followed by coalesced ranges for
-/// data pages where `page_selected(page_rows)` returns `Ok(true)`. Otherwise emits the
-/// full column chunk range.
-pub(super) fn collect_selected_page_ranges(
-    leaf: &LeafRuntime,
+/// Emits the required byte ranges for a column chunk (`col`, `chunk_range`): when an
+/// [`OffsetIndex`] is present and non-empty, emits the dictionary page prefix (if any)
+/// followed by coalesced ranges for data pages where `page_selected(page_rows)` returns
+/// `Ok(true)`. Otherwise emits the full `chunk_range`.
+pub(crate) fn collect_chunk_page_ranges(
+    col: u32,
+    chunk_range: Range<u64>,
     offset_index: Option<&OffsetIndex>,
     row_group_rows: u64,
     out: &mut Vec<(u32, Range<u64>)>,
     mut page_selected: impl FnMut(Range<u64>) -> Result<bool, ArrowError>,
 ) -> Result<(), ArrowError> {
-    let col = leaf.column_index;
-    let chunk_range = leaf.chunk.byte_range();
     let Some(oi) = offset_index else {
         out.push((col, chunk_range));
         return Ok(());
@@ -1063,6 +1062,24 @@ pub(super) fn collect_selected_page_ranges(
         push_coalesced_range(out, col, page_start..page_end);
     }
     Ok(())
+}
+
+/// Emits the required byte ranges for `leaf` using [`collect_chunk_page_ranges`].
+pub(super) fn collect_selected_page_ranges(
+    leaf: &LeafRuntime,
+    offset_index: Option<&OffsetIndex>,
+    row_group_rows: u64,
+    out: &mut Vec<(u32, Range<u64>)>,
+    page_selected: impl FnMut(Range<u64>) -> Result<bool, ArrowError>,
+) -> Result<(), ArrowError> {
+    collect_chunk_page_ranges(
+        leaf.column_index,
+        leaf.chunk.byte_range(),
+        offset_index,
+        row_group_rows,
+        out,
+        page_selected,
+    )
 }
 
 fn leaf_required_byte_ranges(

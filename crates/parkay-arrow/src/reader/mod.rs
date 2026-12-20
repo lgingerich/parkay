@@ -446,6 +446,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
             range.end,
             self.reader.len(),
             &self.state.limits,
+            self.state.filter.as_ref().map(|(_, compiled)| compiled),
         )?;
         let mut fetched = Vec::with_capacity(pending_ranges.len());
         for oi_range in pending_ranges {
@@ -568,6 +569,7 @@ impl<R: ChunkReader> ParquetRecordBatchReaderBuilder<R> {
 /// from [`ChunkReader`] on first access so Stage 4b deferred filters and dynamic `TopK`
 /// predicates skip I/O entirely for unreferenced filter and payload columns.
 struct LazyColumn {
+    prefetched: Vec<(u64, Bytes)>,
     ranges: Vec<Range<u64>>,
     loaded: OnceLock<Vec<(u64, Bytes)>>,
 }
@@ -581,17 +583,19 @@ impl LazyColumn {
         let loaded = OnceLock::new();
         drop(loaded.set(slices));
         Self {
+            prefetched: Vec::new(),
             ranges: Vec::new(),
             loaded,
         }
     }
 
-    fn from_ranges(ranges: Vec<Range<u64>>) -> Self {
+    fn from_parts(prefetched: Vec<(u64, Bytes)>, ranges: Vec<Range<u64>>) -> Self {
         debug_assert!(
             ranges.windows(2).all(|w| w[0].start <= w[1].start),
             "LazyColumn ranges must be sorted by ascending start offset"
         );
         Self {
+            prefetched,
             ranges,
             loaded: OnceLock::new(),
         }
@@ -616,7 +620,8 @@ impl LazyColumn {
         reader: &R,
         error_slot: &Cell<Option<ArrowError>>,
     ) -> Option<&[(u64, Bytes)]> {
-        let mut slices = Vec::with_capacity(self.ranges.len());
+        let mut slices = Vec::with_capacity(self.prefetched.len() + self.ranges.len());
+        slices.extend(self.prefetched.iter().cloned());
         for range in &self.ranges {
             match reader.get_bytes(range.clone()) {
                 Ok(bytes) => slices.push((range.start, bytes)),
@@ -626,6 +631,9 @@ impl LazyColumn {
                     return None;
                 }
             }
+        }
+        if !self.prefetched.is_empty() {
+            slices.sort_by_key(|(start, _)| *start);
         }
         drop(self.loaded.set(slices));
         self.loaded.get().map(Vec::as_slice)
@@ -652,20 +660,22 @@ fn prepare_row_group_decoder(
 #[inline(never)]
 fn build_lazy_columns(
     decoder: &RowGroupDecoder,
-    prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
+    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
 ) -> Result<HashMap<u32, LazyColumn>, ArrowError> {
-    let (prefetched, to_fetch) =
+    let (mut prefetched, to_fetch) =
         common::partition_required_ranges(decoder.required_byte_ranges()?, prefetched_chunks);
-    let mut columns: HashMap<u32, LazyColumn> = prefetched
-        .into_iter()
-        .map(|(col, slices)| (col, LazyColumn::from_prefetched(slices)))
-        .collect();
     let mut pending: HashMap<u32, Vec<Range<u64>>> = HashMap::new();
     for (col, range) in to_fetch {
         pending.entry(col).or_default().push(range);
     }
+    let mut columns: HashMap<u32, LazyColumn> =
+        HashMap::with_capacity(prefetched.len() + pending.len());
     for (col, ranges) in pending {
-        columns.insert(col, LazyColumn::from_ranges(ranges));
+        let pre = prefetched.remove(&col).unwrap_or_default();
+        columns.insert(col, LazyColumn::from_parts(pre, ranges));
+    }
+    for (col, slices) in prefetched {
+        columns.insert(col, LazyColumn::from_prefetched(slices));
     }
     Ok(columns)
 }

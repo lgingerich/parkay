@@ -1834,3 +1834,227 @@ async fn multi_rg_zstd_reuse_across_mixed_dict_and_filters() {
         }
     }
 }
+
+#[tokio::test]
+async fn stage4a_fetches_page_pruned_ranges_and_reorders_cheaper_filters_first() {
+    let rows = 16_000_usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("status", DataType::Utf8, false),
+        Field::new("payload", DataType::Int64, false),
+    ]));
+    let key = Int64Array::from_iter_values((0..rows).map(|i| i64::try_from(i).unwrap()));
+    let status = StringArray::from_iter_values((0..rows).map(|i| {
+        if i % 4 == 0 {
+            format!("hot-status-record-padding-{i:08}-0123456789abcdef")
+        } else {
+            format!("cold-status-record-padding-{i:08}-0123456789abcdef")
+        }
+    }));
+    let payload = Int64Array::from_iter_values((0..rows).map(|i| i64::try_from(i * 3).unwrap()));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(key), Arc::new(status), Arc::new(payload)],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows))
+        .set_data_page_size_limit(4 * 1024)
+        .set_data_page_row_count_limit(500)
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+    let file = ParquetFile::open(&file_bytes, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
+
+    // Non-projected `status` registered BEFORE `key`; Stage 3 prunes ~97% of pages via `key`,
+    // and Stage 4a must fetch only the surviving pages of `status` instead of its full chunk.
+    let filter = RowFilter::single(ColumnFilter::starts_with("status", b"hot-".to_vec()))
+        .and(ColumnFilter::gt_eq("key", 15_500_i64));
+    let proj = Projection::names(["payload"]);
+
+    let (counting, bytes_read, _calls) = CountingAsyncReader::new(file_bytes.clone(), false);
+    let builder = ParquetRecordBatchStreamBuilder::from_file(counting, file.clone())
+        .with_coalesce_config(parkay_arrow::CoalesceConfig::new().with_max_gap_bytes(0))
+        .with_projection(&proj)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap();
+    let out_schema = Arc::clone(builder.arrow_schema());
+    let async_batches = collect_stream(builder.build().unwrap()).await.unwrap();
+    let async_concat = concat_batches(&out_schema, &async_batches);
+    assert_eq!(async_concat.num_rows(), 125); // 500 rows (15500..16000) / 4
+
+    // Sync reader must produce identical results.
+    let sync_batches: Vec<RecordBatch> =
+        ParquetRecordBatchReaderBuilder::from_file(file_bytes.clone(), file)
+            .with_projection(&proj)
+            .unwrap()
+            .with_filter(&filter)
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    assert_eq!(concat_batches(&out_schema, &sync_batches), async_concat);
+
+    let fetched = bytes_read.load(Ordering::Relaxed);
+    let total_file = file_bytes.len() as u64;
+    assert!(
+        fetched < total_file / 4,
+        "Stage 4a page-pruned fetch read {fetched} bytes out of {total_file} (expected < {})",
+        total_file / 4
+    );
+}
+
+#[tokio::test]
+async fn stage4a_reordering_skips_expensive_string_column_when_cheap_int_eliminates_rg() {
+    let rows = 8_000_usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("big_text", DataType::Utf8, false),
+        Field::new("gate", DataType::Int64, false),
+        Field::new("out", DataType::Int64, false),
+    ]));
+    let big_text = StringArray::from_iter_values((0..rows).map(|i| {
+        format!("large-unprojected-text-row-{i:08}-padding-0123456789abcdef-0123456789abcdef")
+    }));
+    // All even numbers in 0..16000: `gate == 5001` passes Stage 1 stats (0 <= 5001 <= 15998)
+    // but matches zero rows at Stage 4a!
+    let gate = Int64Array::from_iter_values((0..rows).map(|i| i64::try_from(i * 2).unwrap()));
+    let out = Int64Array::from_iter_values((0..rows).map(|i| i64::try_from(i).unwrap()));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(big_text), Arc::new(gate), Arc::new(out)],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows))
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+    let file = ParquetFile::open(&file_bytes, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
+
+    // Register expensive `big_text LIKE` FIRST and cheap `gate = 5001` SECOND.
+    let filter = RowFilter::single(ColumnFilter::like("big_text", b"%needle%".to_vec()))
+        .and(ColumnFilter::eq("gate", 5_001_i64));
+    let proj = Projection::names(["out"]);
+
+    let (counting, bytes_read, _calls) = CountingAsyncReader::new(file_bytes.clone(), false);
+    let stream = ParquetRecordBatchStreamBuilder::from_file(counting, file)
+        .with_projection(&proj)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap()
+        .build()
+        .unwrap();
+    let batches = collect_stream(stream).await.unwrap();
+    assert_eq!(batches.len(), 0);
+
+    // `big_text` dominates the file size; evaluating `gate` first skips fetching `big_text`.
+    let fetched = bytes_read.load(Ordering::Relaxed);
+    let total_file = file_bytes.len() as u64;
+    assert!(
+        fetched < total_file / 4,
+        "reordered Stage 4a should skip big_text; fetched {fetched} of {total_file} bytes"
+    );
+}
+
+#[tokio::test]
+async fn with_byte_range_skips_driving_offset_index_on_stage1_pruned_row_group() {
+    let (_schema, file_bytes) = build_multi_page_async_fixture();
+    let file_size = file_bytes.len() as u64;
+    let file = ParquetFile::open(&file_bytes, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
+
+    // Predicate strictly outside the file's `id` (`Int32`) range: Stage 1 stats prune every RG.
+    let filter = RowFilter::single(ColumnFilter::gt("id", 999_999_i32));
+
+    let (rec_reader, recorded, batch_calls) = RangeRecordingAsyncReader::new(file_bytes.clone());
+    let builder = ParquetRecordBatchStreamBuilder::from_file(rec_reader, file)
+        .with_filter(&filter)
+        .unwrap()
+        .with_byte_range(0..(file_size / 2))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        batch_calls.load(Ordering::Relaxed),
+        0,
+        "Stage 1 pruned boundary RG must not fetch driving OffsetIndex"
+    );
+    assert!(
+        recorded.lock().unwrap().is_empty(),
+        "expected zero ranges recorded during with_byte_range on pruned RG"
+    );
+    let batches = collect_stream(builder.build().unwrap()).await.unwrap();
+    assert_eq!(batches.len(), 0);
+    assert!(
+        recorded.lock().unwrap().is_empty(),
+        "expected zero ranges recorded during scan of pruned RG"
+    );
+}
+
+#[tokio::test]
+async fn stage4a_dict_encoded_page_pruned_fetches_dict_prefix_and_surviving_pages_only() {
+    let rows = 16_000_usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("cat", DataType::Utf8, false),
+        Field::new("payload", DataType::Int64, false),
+    ]));
+    let key = Int64Array::from_iter_values((0..rows).map(|i| i64::try_from(i).unwrap()));
+    let cats = ["alpha", "beta", "gamma", "delta"];
+    let cat = StringArray::from_iter_values((0..rows).map(|i| cats[i % cats.len()]));
+    let payload = Int64Array::from_iter_values((0..rows).map(|i| i64::try_from(i).unwrap()));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(key), Arc::new(cat), Arc::new(payload)],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows))
+        .set_data_page_size_limit(512)
+        .set_data_page_row_count_limit(256)
+        .set_write_batch_size(128)
+        .set_dictionary_enabled(false)
+        .set_column_dictionary_enabled("cat".into(), true)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let file_bytes = write_batches(&[batch], props);
+    let file = ParquetFile::open(&file_bytes, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
+
+    // Select a narrow tail slice via `key` + dictionary-encoded `cat = 'gamma'` (non-projected).
+    let filter = RowFilter::single(ColumnFilter::eq("cat", "gamma"))
+        .and(ColumnFilter::gt_eq("key", 15_600_i64));
+    let proj = Projection::names(["payload"]);
+
+    let (counting, bytes_read, _calls) = CountingAsyncReader::new(file_bytes.clone(), false);
+    let builder = ParquetRecordBatchStreamBuilder::from_file(counting, file.clone())
+        .with_coalesce_config(parkay_arrow::CoalesceConfig::new().with_max_gap_bytes(0))
+        .with_projection(&proj)
+        .unwrap()
+        .with_filter(&filter)
+        .unwrap();
+    let out_schema = Arc::clone(builder.arrow_schema());
+    let async_batches = collect_stream(builder.build().unwrap()).await.unwrap();
+    let async_concat = concat_batches(&out_schema, &async_batches);
+    assert_eq!(async_concat.num_rows(), 100); // 400 rows / 4
+
+    let sync_batches: Vec<RecordBatch> =
+        ParquetRecordBatchReaderBuilder::from_file(file_bytes.clone(), file)
+            .with_projection(&proj)
+            .unwrap()
+            .with_filter(&filter)
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    assert_eq!(concat_batches(&out_schema, &sync_batches), async_concat);
+    assert!(
+        bytes_read.load(Ordering::Relaxed) < file_bytes.len() as u64 / 4,
+        "bytes_read={} file_len={}",
+        bytes_read.load(Ordering::Relaxed),
+        file_bytes.len()
+    );
+}

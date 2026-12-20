@@ -776,23 +776,56 @@ pub(crate) fn prepare_row_group_decoder(
     Ok(decoder)
 }
 
-/// Partitions `ranges` into already-prefetched column chunks and remaining
+/// Returns `Some((start, bytes))` from `slices` (sorted by ascending start offset) if a
+/// single slice completely covers `range`.
+#[inline]
+pub(crate) fn find_covering_slice<'a>(
+    slices: &'a [(u64, Bytes)],
+    range: &Range<u64>,
+) -> Option<&'a (u64, Bytes)> {
+    let idx = slices.partition_point(|(start, _)| *start <= range.start);
+    let entry = slices.get(idx.checked_sub(1)?)?;
+    let end = entry.0.saturating_add(entry.1.len() as u64);
+    (range.end <= end).then_some(entry)
+}
+
+/// Inserts `(start, bytes)` slices into `target` while maintaining ascending `start` order.
+pub(crate) fn insert_sorted_slices(
+    target: &mut Vec<(u64, Bytes)>,
+    new_slices: impl IntoIterator<Item = (u64, Bytes)>,
+) {
+    target.extend(new_slices);
+    target.sort_by_key(|(start, _)| *start);
+}
+
+/// Partitions `ranges` into already-prefetched column slices and remaining
 /// `(column_index, byte_range)` pairs to fetch from I/O.
 pub(crate) fn partition_required_ranges(
     ranges: Vec<(u32, Range<u64>)>,
-    prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
+    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
 ) -> (HashMap<u32, Vec<(u64, Bytes)>>, Vec<(u32, Range<u64>)>) {
     let mut chunks: HashMap<u32, Vec<(u64, Bytes)>> = HashMap::new();
     let mut to_fetch: Vec<(u32, Range<u64>)> = Vec::new();
 
     for (col, range) in ranges {
-        if let Some(existing) = prefetched_chunks.get(&col) {
-            chunks
-                .entry(col)
-                .or_insert_with(|| vec![(existing.0, existing.1.clone())]);
+        if let Some(existing) = prefetched_chunks
+            .get(&col)
+            .and_then(|slices| find_covering_slice(slices, &range))
+        {
+            let col_slices = chunks.entry(col).or_default();
+            if !col_slices
+                .iter()
+                .any(|(s, b)| *s == existing.0 && b.len() == existing.1.len())
+            {
+                col_slices.push((existing.0, existing.1.clone()));
+            }
         } else {
             to_fetch.push((col, range));
         }
+    }
+
+    for slices in chunks.values_mut() {
+        slices.sort_by_key(|(start, _)| *start);
     }
 
     (chunks, to_fetch)

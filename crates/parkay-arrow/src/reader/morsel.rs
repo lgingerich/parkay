@@ -16,6 +16,8 @@ use parkay::pruning::{OffsetIndex, PageLocation};
 
 use super::common::RowGroupSelection;
 use crate::ArrowError;
+use crate::filter::CompiledFilter;
+use crate::filter::pipeline::row_group_pruned_by_stats;
 
 /// Maximum uniform morsels emitted for a single row group (~1.5 MiB ceiling).
 ///
@@ -205,9 +207,10 @@ pub(crate) enum PlannedRowGroup {
 /// Classifies row groups in `metadata` against the half-open byte range
 /// `[range_start, range_end)`.
 ///
-/// Row groups disjoint from the range or fully contained in it incur zero `OffsetIndex`
-/// I/O. Row groups partially overlapping the range collect the driving column's
-/// `OffsetIndex` byte range so the caller can fetch all pending indexes in one batch.
+/// Row groups disjoint from the range, pruned by `filter`'s Stage 1 row-group statistics,
+/// or fully contained in the range incur zero `OffsetIndex` I/O. Row groups partially
+/// overlapping the range collect the driving column's `OffsetIndex` byte range so the caller
+/// can fetch all pending indexes in one batch.
 pub(crate) fn classify_row_groups_in_range(
     metadata: &Metadata,
     projected_leaf_cols: &[u32],
@@ -215,6 +218,7 @@ pub(crate) fn classify_row_groups_in_range(
     range_end: u64,
     file_size: u64,
     limits: &Limits,
+    filter: Option<&CompiledFilter>,
 ) -> Result<(Vec<PlannedRowGroup>, Vec<Range<u64>>), ArrowError> {
     let rg_count = metadata.row_group_count();
     if rg_count == 0 || range_end <= range_start {
@@ -252,6 +256,7 @@ pub(crate) fn classify_row_groups_in_range(
     };
 
     let mut driving_facts = ChunkFacts::new();
+    let mut filter_stats_facts = ChunkFacts::new();
     let mut planned = Vec::new();
     let mut pending_ranges = Vec::new();
 
@@ -261,26 +266,8 @@ pub(crate) fn classify_row_groups_in_range(
             continue;
         }
 
-        let rg_start = metadata
-            .row_group_file_offset(rg)
-            .or_else(|| {
-                fallback_start_facts
-                    .as_ref()
-                    .and_then(|facts| {
-                        facts.location(ChunkSlot {
-                            row_group: rg,
-                            column: 0,
-                        })
-                    })
-                    .map(parkay::metadata::Location::start)
-            })
-            .unwrap_or(0);
-        let raw_size = metadata
-            .row_group_compressed_size(rg)
-            .or_else(|| metadata.row_group_byte_size(rg))
-            .unwrap_or(0);
-        let rg_end = rg_start.saturating_add(raw_size).min(file_size);
-        let rg_bytes = rg_end.saturating_sub(rg_start);
+        let (rg_start, rg_end, rg_bytes) =
+            row_group_byte_span(metadata, rg, fallback_start_facts.as_ref(), file_size);
 
         // Case 1: zero-byte span or row count exceeding `u32::MAX` -> midpoint fallback.
         if rg_bytes == 0 || rg_rows > u64::from(u32::MAX) {
@@ -292,6 +279,14 @@ pub(crate) fn classify_row_groups_in_range(
 
         // Case 2: disjoint -> skip with zero I/O.
         if rg_end <= range_start || rg_start >= range_end {
+            continue;
+        }
+
+        // Skip row groups already proven empty by an attached static filter's Stage 1
+        // statistics before issuing any driving `OffsetIndex` I/O.
+        if let Some(compiled) = filter
+            && row_group_pruned_by_stats(compiled, metadata, rg, rg_rows, &mut filter_stats_facts)?
+        {
             continue;
         }
 
@@ -326,6 +321,34 @@ pub(crate) fn classify_row_groups_in_range(
     }
 
     Ok((planned, pending_ranges))
+}
+
+fn row_group_byte_span(
+    metadata: &Metadata,
+    rg: u32,
+    fallback_start_facts: Option<&ChunkFacts>,
+    file_size: u64,
+) -> (u64, u64, u64) {
+    let rg_start = metadata
+        .row_group_file_offset(rg)
+        .or_else(|| {
+            fallback_start_facts
+                .and_then(|facts| {
+                    facts.location(ChunkSlot {
+                        row_group: rg,
+                        column: 0,
+                    })
+                })
+                .map(parkay::metadata::Location::start)
+        })
+        .unwrap_or(0);
+    let raw_size = metadata
+        .row_group_compressed_size(rg)
+        .or_else(|| metadata.row_group_byte_size(rg))
+        .unwrap_or(0);
+    let rg_end = rg_start.saturating_add(raw_size).min(file_size);
+    let rg_bytes = rg_end.saturating_sub(rg_start);
+    (rg_start, rg_end, rg_bytes)
 }
 
 /// Decodes fetched driving `OffsetIndex` buffers for partially overlapping row groups,

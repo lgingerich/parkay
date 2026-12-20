@@ -334,6 +334,7 @@ impl<R: AsyncFileReader> ParquetRecordBatchStreamBuilder<R> {
             range.end,
             self.reader.len(),
             &self.state.limits,
+            self.state.filter.as_ref().map(|(_, compiled)| compiled),
         )?;
         let fetched = fetch_coalesced(&mut self.reader, &pending_ranges, self.coalesce).await?;
         let (morsels, preloaded_offset_indexes) = morsel::finish_byte_range_plan(
@@ -889,7 +890,7 @@ async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
     rg_idx: u32,
     mut decoder: RowGroupDecoder,
     mut offset_indexes: HashMap<u32, OffsetIndex>,
-    prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
+    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
     row_budget: Option<usize>,
 ) -> Result<Option<Box<ActiveRowGroup>>, ArrowError> {
     // Phase 1: fetch Stage 4b filter columns only (and their OffsetIndexes if Stage 4a
@@ -1035,7 +1036,7 @@ async fn load_offset_indexes_async<R: AsyncFileReader>(
 async fn fetch_ranges_async<R: AsyncFileReader>(
     fetcher: &mut RgFetcher<R>,
     ranges: Vec<(u32, Range<u64>)>,
-    prefetched_chunks: &HashMap<u32, (u64, Bytes)>,
+    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
 ) -> Result<FetchedRowGroup, ArrowError> {
     let (mut chunks, to_fetch) = common::partition_required_ranges(ranges, prefetched_chunks);
 
@@ -1045,6 +1046,9 @@ async fn fetch_ranges_async<R: AsyncFileReader>(
         let buffers = fetch_coalesced(&mut fetcher.reader, &fetch_ranges, fetcher.coalesce).await?;
         for ((col, range), bytes) in to_fetch.into_iter().zip(buffers) {
             chunks.entry(col).or_default().push((range.start, bytes));
+        }
+        for slices in chunks.values_mut() {
+            slices.sort_by_key(|(start, _)| *start);
         }
     }
 

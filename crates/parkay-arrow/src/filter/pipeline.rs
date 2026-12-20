@@ -16,22 +16,26 @@ use std::sync::Arc;
 use bytes::Bytes;
 use parkay::Limits;
 use parkay::column::{
-    Chunk, ChunkBytes, Codecs, ColumnReader, ReadOptions, RowSelectionMut, Stopped,
+    Chunk, Codecs, ColumnReader, ReadOptions, RowSelection, RowSelectionMut, Stopped,
 };
 #[cfg(feature = "encryption")]
 use parkay::crypto::{ColumnDecryptor, GCM_FRAME_OVERHEAD};
 use parkay::errors::IndexError;
 use parkay::metadata::{
-    ChunkFacts, ChunkSlot, Columns, Metadata, Request, Schema as ParquetSchema,
+    ChunkFacts, ChunkSlot, Columns, Location, Metadata, Request, Schema as ParquetSchema,
 };
 use parkay::pruning::{
     BloomFilter, BloomFilterHeader, ColumnIndex, OffsetIndex, PageSelection, PruneResult,
 };
+use parkay::types::PhysicalType;
 
 use super::{CompiledFilter, DeferredPredicate, DynamicRowFilter, FilterPredicate, RowFilter};
 use crate::ArrowError;
 use crate::array::eval::supports_arrow_eval;
-use crate::reader::common::build_range_bitmask;
+use crate::decoder::collect_chunk_page_ranges;
+use crate::reader::common::{
+    build_range_bitmask, find_covering_slice, insert_sorted_slices, slice_at, slice_first,
+};
 use crate::schema::ArrowSchemaPlan;
 
 /// Initial prefix bytes fetched when probing a pre-Parquet-2.10 Bloom filter that omits
@@ -72,7 +76,7 @@ impl FilterScratch {
 #[derive(Default)]
 pub(crate) struct RowGroupFilterPlan {
     pub(crate) selection: Option<Vec<u8>>,
-    pub(crate) prefetched_chunks: HashMap<u32, (u64, Bytes)>,
+    pub(crate) prefetched_chunks: HashMap<u32, Vec<(u64, Bytes)>>,
     pub(crate) offset_indexes: HashMap<u32, OffsetIndex>,
     pub(crate) deferred_filters: Vec<(u32, Vec<DeferredPredicate>)>,
 }
@@ -118,20 +122,24 @@ impl<'a> PendingFilter<'a> {
                 machine.finish_page_index_stage(rg, cols, fetched, parquet_schema, limits, codecs)
             }
             FilterPhase::RowLevel {
-                pred_idx,
+                order_pos,
                 col_idx,
-                chunk_start,
+                starts,
             } => {
-                let got = fetched.len();
-                let Ok([bytes]) = <[Bytes; 1]>::try_from(fetched) else {
+                if fetched.len() != starts.len() {
                     return Err(ArrowError::InvalidFilter {
                         reason: format!(
-                            "row-level filter feed count mismatch for column {col_idx}: expected 1, got {got}"
+                            "row-level filter feed count mismatch for column {col_idx}: expected {}, got {}",
+                            starts.len(),
+                            fetched.len()
                         ),
                     });
-                };
-                rg.prefetched_chunks.insert(col_idx, (chunk_start, bytes));
-                machine.advance_row_level(rg, pred_idx, parquet_schema, limits, codecs)
+                }
+                insert_sorted_slices(
+                    rg.prefetched_chunks.entry(col_idx).or_default(),
+                    starts.into_iter().zip(fetched),
+                );
+                machine.advance_row_level(rg, order_pos, parquet_schema, limits, codecs)
             }
         }
     }
@@ -182,11 +190,11 @@ enum FilterPhase {
     Bloom(Vec<BloomFetch>),
     /// Each entry corresponds to 2 ranges in `NeedBytes`: `[offset_index, column_index]`.
     PageIndexes(Vec<usize>),
-    /// Waiting for one non-deferred filter column chunk's bytes.
+    /// Waiting for one or more page-pruned byte ranges of a non-deferred filter column chunk.
     RowLevel {
-        pred_idx: usize,
+        order_pos: usize,
         col_idx: u32,
-        chunk_start: u64,
+        starts: Vec<u64>,
     },
 }
 
@@ -195,9 +203,10 @@ struct ActiveRg {
     rg_rows_u32: u32,
     file_len: u64,
     states: Vec<PredicateState>,
+    row_level_order: Vec<usize>,
     selection_bytes: Vec<u8>,
     offset_indexes: HashMap<u32, OffsetIndex>,
-    prefetched_chunks: HashMap<u32, (u64, Bytes)>,
+    prefetched_chunks: HashMap<u32, Vec<(u64, Bytes)>>,
     #[cfg(feature = "encryption")]
     decryptors: Vec<Option<ColumnDecryptor>>,
 }
@@ -475,6 +484,7 @@ impl RowGroupFilterMachine {
             rg_rows_u32,
             file_len,
             states,
+            row_level_order: Vec::new(),
             selection_bytes,
             offset_indexes: HashMap::new(),
             prefetched_chunks: HashMap::new(),
@@ -708,7 +718,7 @@ impl RowGroupFilterMachine {
         }
 
         if ranges.is_empty() {
-            return self.advance_row_level(rg, 0, parquet_schema, limits, codecs);
+            return self.begin_row_level(rg, parquet_schema, limits, codecs);
         }
         Ok(FilterStep::NeedBytes(PendingFilter {
             machine: self,
@@ -811,21 +821,65 @@ impl RowGroupFilterMachine {
             rg.offset_indexes.insert(col_idx, oi);
         }
 
+        self.begin_row_level(rg, parquet_schema, limits, codecs)
+    }
+
+    fn begin_row_level(
+        &mut self,
+        mut rg: ActiveRg,
+        parquet_schema: &ParquetSchema,
+        limits: &Limits,
+        codecs: &mut Codecs,
+    ) -> Result<FilterStep<'_>, ArrowError> {
+        let mut order: Vec<usize> = self
+            .compiled
+            .predicates
+            .iter()
+            .enumerate()
+            .filter_map(|(pred_idx, compiled)| {
+                (rg.states[pred_idx].needs_eval() && !self.deferred[compiled.column_pos])
+                    .then_some(pred_idx)
+            })
+            .collect();
+        order.sort_by_key(|&pred_idx| {
+            let compiled = &self.compiled.predicates[pred_idx];
+            let col_pos = compiled.column_pos;
+            let col_idx = self.compiled.columns[col_pos].column_index;
+            let is_variable = parquet_schema
+                .column(col_idx)
+                .is_some_and(|node| matches!(node.physical_type(), Some(PhysicalType::ByteArray)));
+            let slot = ChunkSlot {
+                row_group: 0,
+                column: col_pos as u32,
+            };
+            let compressed_size = self
+                .scratch
+                .facts
+                .location(slot)
+                .map_or(u64::MAX, Location::compressed_size);
+            (
+                row_level_predicate_cost(&compiled.predicate, is_variable),
+                compressed_size,
+                pred_idx,
+            )
+        });
+        rg.row_level_order = order;
         self.advance_row_level(rg, 0, parquet_schema, limits, codecs)
     }
 
     fn advance_row_level(
         &mut self,
         mut rg: ActiveRg,
-        mut pred_idx: usize,
+        mut order_pos: usize,
         parquet_schema: &ParquetSchema,
         limits: &Limits,
         codecs: &mut Codecs,
     ) -> Result<FilterStep<'_>, ArrowError> {
-        while pred_idx < self.compiled.predicates.len() {
+        while order_pos < rg.row_level_order.len() {
+            let pred_idx = rg.row_level_order[order_pos];
             let compiled = &self.compiled.predicates[pred_idx];
             if !rg.states[pred_idx].needs_eval() || self.deferred[compiled.column_pos] {
-                pred_idx += 1;
+                order_pos += 1;
                 continue;
             }
             let col_pos = compiled.column_pos;
@@ -846,25 +900,39 @@ impl RowGroupFilterMachine {
             };
             let chunk = Chunk::new(col_node, location)?;
 
-            let Some((chunk_offset, chunk_bytes_buf)) = rg
-                .prefetched_chunks
-                .get(&col_idx)
-                .map(|(off, buf)| (*off, buf.clone()))
-            else {
-                let range = chunk.byte_range();
-                let chunk_start = range.start;
+            // Build the exact mask of rows that still need evaluation for this predicate.
+            // If an earlier filter eliminated every `MayMatch` row, skip without any I/O.
+            let masked_eval_bytes = match prepare_row_level_mask(&rg, pred_idx)? {
+                RowLevelMask::Skip => {
+                    order_pos += 1;
+                    continue;
+                }
+                RowLevelMask::AllSelected => None,
+                RowLevelMask::Subset(mask) => Some(mask),
+            };
+
+            let eval_mask_slice = masked_eval_bytes.as_deref().unwrap_or(&rg.selection_bytes);
+            let missing_ranges = plan_row_level_missing_ranges(
+                col_idx,
+                chunk.byte_range(),
+                rg.offset_indexes.get(&col_idx),
+                eval_mask_slice,
+                rg.rg_rows_u32,
+                rg.prefetched_chunks.get(&col_idx).map(Vec::as_slice),
+            )?;
+            if !missing_ranges.is_empty() {
+                let starts: Vec<u64> = missing_ranges.iter().map(|r| r.start).collect();
                 return Ok(FilterStep::NeedBytes(PendingFilter {
                     machine: self,
                     rg,
                     phase: FilterPhase::RowLevel {
-                        pred_idx,
+                        order_pos,
                         col_idx,
-                        chunk_start,
+                        starts,
                     },
-                    ranges: vec![range],
+                    ranges: missing_ranges,
                 }));
-            };
-            let chunk_bytes = ChunkBytes::new(chunk_bytes_buf.as_ref(), chunk_offset);
+            }
 
             let read_options = self.read_options.with_float_order(compiled.float_order);
             #[cfg(feature = "encryption")]
@@ -879,10 +947,10 @@ impl RowGroupFilterMachine {
             eval_one_row_level_predicate(
                 &mut self.scratch,
                 codecs,
-                chunk_bytes,
                 col_idx,
                 &compiled.predicate,
                 pred_idx,
+                masked_eval_bytes,
                 &mut rg,
             )?;
 
@@ -890,7 +958,7 @@ impl RowGroupFilterMachine {
             if !sel_check.any_selected() {
                 return Ok(FilterStep::Skip);
             }
-            pred_idx += 1;
+            order_pos += 1;
         }
 
         let deferred_filters = collect_deferred_filters(&self.compiled, &self.deferred, &rg.states);
@@ -909,45 +977,152 @@ impl RowGroupFilterMachine {
     }
 }
 
-fn eval_one_row_level_predicate(
-    scratch: &mut FilterScratch,
-    codecs: &mut Codecs,
-    chunk_bytes: ChunkBytes<'_>,
-    col_idx: u32,
-    predicate: &FilterPredicate,
-    pred_idx: usize,
-    rg: &mut ActiveRg,
-) -> Result<(), ArrowError> {
-    let oi = rg.offset_indexes.get(&col_idx);
+enum RowLevelMask {
+    Skip,
+    AllSelected,
+    Subset(Vec<u8>),
+}
+
+/// Determines which rows need Stage 4a evaluation for `pred_idx` in `rg`.
+fn prepare_row_level_mask(rg: &ActiveRg, pred_idx: usize) -> Result<RowLevelMask, ArrowError> {
     match &rg.states[pred_idx] {
-        PredicateState::Resolved => Ok(()),
+        PredicateState::Resolved => Ok(RowLevelMask::Skip),
+        PredicateState::EvalAllSelected => Ok(RowLevelMask::AllSelected),
         PredicateState::EvalMasked(may_mask) => {
-            let mut eval_bytes: Vec<u8> = rg
+            let eval_bytes: Vec<u8> = rg
                 .selection_bytes
                 .iter()
                 .zip(may_mask)
                 .map(|(&s, &m)| s & m)
                 .collect();
-            let any_to_eval = {
-                let check = RowSelectionMut::new(&mut eval_bytes, rg.rg_rows_u32)?;
-                check.any_selected()
+            let check = RowSelection::new(&eval_bytes, rg.rg_rows_u32)?;
+            if check.any_selected() {
+                Ok(RowLevelMask::Subset(eval_bytes))
+            } else {
+                Ok(RowLevelMask::Skip)
+            }
+        }
+    }
+}
+
+/// Computes the page-pruned byte ranges still needed from I/O for Stage 4a evaluation of
+/// `col_idx` under `eval_mask_slice`, excluding ranges already present in `existing`.
+fn plan_row_level_missing_ranges(
+    col_idx: u32,
+    chunk_range: Range<u64>,
+    offset_index: Option<&OffsetIndex>,
+    eval_mask_slice: &[u8],
+    rg_rows_u32: u32,
+    existing: Option<&[(u64, Bytes)]>,
+) -> Result<Vec<Range<u64>>, ArrowError> {
+    let eval_sel = RowSelection::new(eval_mask_slice, rg_rows_u32)?;
+    let mut required: Vec<(u32, Range<u64>)> = Vec::new();
+    collect_chunk_page_ranges(
+        col_idx,
+        chunk_range,
+        offset_index,
+        u64::from(rg_rows_u32),
+        &mut required,
+        |page_rows| {
+            let start = page_rows.start as u32;
+            let len = (page_rows.end - page_rows.start) as u32;
+            Ok(eval_sel.slice(start, len).is_some_and(|s| s.any_selected()))
+        },
+    )?;
+    Ok(required
+        .into_iter()
+        .filter_map(|(_, range)| {
+            let covered =
+                existing.is_some_and(|slices| find_covering_slice(slices, &range).is_some());
+            (!covered).then_some(range)
+        })
+        .collect())
+}
+
+/// Relative evaluation cost for Stage 4a predicate reordering: levels-only checks first,
+/// then fixed-width comparisons, then variable-width / `IN` checks, then pattern matching.
+fn row_level_predicate_cost(predicate: &FilterPredicate, is_variable: bool) -> u8 {
+    match predicate {
+        FilterPredicate::IsNull | FilterPredicate::IsNotNull => 0,
+        FilterPredicate::Eq(_)
+        | FilterPredicate::NotEq(_)
+        | FilterPredicate::Lt(_)
+        | FilterPredicate::LtEq(_)
+        | FilterPredicate::Gt(_)
+        | FilterPredicate::GtEq(_)
+        | FilterPredicate::Between { .. } => 1 + u8::from(is_variable),
+        FilterPredicate::In(list) => {
+            if !is_variable && list.len() <= 8 {
+                1
+            } else {
+                2
+            }
+        }
+        FilterPredicate::StartsWith { .. } | FilterPredicate::EndsWith { .. } => 3,
+        FilterPredicate::Contains { .. }
+        | FilterPredicate::Like { .. }
+        | FilterPredicate::EqIgnoreAsciiCase(_)
+        | FilterPredicate::NotEqIgnoreAsciiCase(_)
+        | FilterPredicate::InIgnoreAsciiCase(_) => 4,
+    }
+}
+
+/// Evaluates Stage 1 row-group statistics pruning (zero I/O) for a single row group,
+/// returning `Ok(true)` when `compiled` proves zero rows in `row_group_index` can match.
+pub(crate) fn row_group_pruned_by_stats(
+    compiled: &CompiledFilter,
+    metadata: &Metadata,
+    row_group_index: u32,
+    row_group_rows: u64,
+    facts: &mut ChunkFacts,
+) -> Result<bool, ArrowError> {
+    if row_group_rows == 0 {
+        return Ok(true);
+    }
+    let request = Request::new(
+        Columns::Indices(&compiled.column_indices),
+        row_group_index..row_group_index + 1,
+    )
+    .with_statistics();
+    metadata.extract(&request, facts)?;
+    Ok(stage_row_group_stats(compiled, metadata, row_group_rows, facts).is_none())
+}
+
+fn eval_one_row_level_predicate(
+    scratch: &mut FilterScratch,
+    codecs: &mut Codecs,
+    col_idx: u32,
+    predicate: &FilterPredicate,
+    pred_idx: usize,
+    masked_eval_bytes: Option<Vec<u8>>,
+    rg: &mut ActiveRg,
+) -> Result<(), ArrowError> {
+    let Some(slices) = rg.prefetched_chunks.get(&col_idx) else {
+        return Err(ArrowError::InvalidFilter {
+            reason: format!("missing prefetched bytes for filter column {col_idx}"),
+        });
+    };
+    let oi = rg.offset_indexes.get(&col_idx);
+    match &rg.states[pred_idx] {
+        PredicateState::Resolved => Ok(()),
+        PredicateState::EvalMasked(may_mask) => {
+            let Some(mut eval_bytes) = masked_eval_bytes else {
+                return Ok(());
             };
-            if any_to_eval {
-                let mut eval_sel = RowSelectionMut::new(&mut eval_bytes, rg.rg_rows_u32)?;
-                run_column_filter(
-                    &mut scratch.reader,
-                    codecs,
-                    chunk_bytes,
-                    oi,
-                    predicate,
-                    &mut eval_sel,
-                    col_idx,
-                )?;
-                for ((sel_byte, &may_byte), &eval_byte) in
-                    rg.selection_bytes.iter_mut().zip(may_mask).zip(&eval_bytes)
-                {
-                    *sel_byte = (*sel_byte & !may_byte) | eval_byte;
-                }
+            let mut eval_sel = RowSelectionMut::new(&mut eval_bytes, rg.rg_rows_u32)?;
+            run_column_filter(
+                &mut scratch.reader,
+                codecs,
+                slices,
+                oi,
+                predicate,
+                &mut eval_sel,
+                col_idx,
+            )?;
+            for ((sel_byte, &may_byte), &eval_byte) in
+                rg.selection_bytes.iter_mut().zip(may_mask).zip(&eval_bytes)
+            {
+                *sel_byte = (*sel_byte & !may_byte) | eval_byte;
             }
             Ok(())
         }
@@ -956,7 +1131,7 @@ fn eval_one_row_level_predicate(
             run_column_filter(
                 &mut scratch.reader,
                 codecs,
-                chunk_bytes,
+                slices,
                 oi,
                 predicate,
                 &mut sel,
@@ -1142,32 +1317,68 @@ fn build_may_match_mask(
 fn run_column_filter(
     reader: &mut ColumnReader,
     codecs: &mut Codecs,
-    bytes: ChunkBytes<'_>,
+    slices: &[(u64, Bytes)],
     offset_index: Option<&OffsetIndex>,
     predicate: &FilterPredicate,
     sel: &mut RowSelectionMut<'_>,
     column_index: u32,
 ) -> Result<(), ArrowError> {
-    let rg_rows_u32 = sel.row_count();
-    let progress = predicate.with_borrowed(|pred| {
-        if let Some(oi) = offset_index {
-            reader.filter_indexed(bytes, codecs, oi, u64::from(rg_rows_u32), pred, sel)
-        } else {
-            reader.filter(bytes, codecs, pred, sel)
-        }
-    })?;
-    if let Some(Stopped::MissingBytes { start, end }) = progress.stopped() {
-        return Err(ArrowError::MissingBytes {
-            column: column_index,
-            start,
-            end,
+    let total_rows = sel.row_count();
+    let Some(mut current_bytes) = slice_first(slices) else {
+        return Err(ArrowError::InvalidFilter {
+            reason: format!("empty prefetched slice list for filter column {column_index}"),
         });
+    };
+    let mut consumed = 0_u32;
+    let mut last_missing: Option<(u64, u64)> = None;
+
+    // Bounded: every iteration consumes >= 1 row or switches to a strictly distinct slice.
+    while consumed < total_rows {
+        let Some(mut rem_sel) = sel.slice_mut(consumed, total_rows - consumed) else {
+            break;
+        };
+        let progress = predicate.with_borrowed(|pred| {
+            if let Some(oi) = offset_index {
+                reader.filter_indexed(
+                    current_bytes,
+                    codecs,
+                    oi,
+                    u64::from(total_rows),
+                    pred,
+                    &mut rem_sel,
+                )
+            } else {
+                reader.filter(current_bytes, codecs, pred, &mut rem_sel)
+            }
+        })?;
+        consumed = consumed.saturating_add(progress.rows_consumed());
+        if progress.rows_consumed() > 0 {
+            last_missing = None;
+        }
+        match progress.stopped() {
+            None | Some(Stopped::Done | Stopped::ChunkEnd | Stopped::OutputFull { .. }) => break,
+            Some(Stopped::MissingBytes { start, end }) => {
+                if last_missing == Some((start, end)) {
+                    return Err(ArrowError::MissingBytes {
+                        column: column_index,
+                        start,
+                        end,
+                    });
+                }
+                last_missing = Some((start, end));
+                current_bytes = slice_at(slices, start).ok_or(ArrowError::MissingBytes {
+                    column: column_index,
+                    start,
+                    end,
+                })?;
+            }
+        }
     }
-    if progress.rows_consumed() != rg_rows_u32 {
+
+    if consumed != total_rows {
         return Err(ArrowError::InvalidFilter {
             reason: format!(
-                "filter column {column_index} ended early after {} rows (expected {rg_rows_u32})",
-                progress.rows_consumed()
+                "filter column {column_index} ended early after {consumed} rows (expected {total_rows})"
             ),
         });
     }
