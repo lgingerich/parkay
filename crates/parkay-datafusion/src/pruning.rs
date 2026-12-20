@@ -12,6 +12,7 @@ use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::stats::Precision;
 use datafusion_common::{Column as DFColumn, Result as DFResult, ScalarValue, Statistics};
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_plan::metrics::Count;
 use datafusion_pruning::{FilePruner, PruningPredicateBuilder};
 use futures_util::{Stream, StreamExt, ready};
 use parkay::metadata::{ChunkFacts, ChunkSlot, Columns, Request};
@@ -125,6 +126,7 @@ pub(crate) fn prune_row_groups_with_pruning_predicate(
     predicate: &Arc<dyn PhysicalExpr>,
     physical_file_schema: &SchemaRef,
     parquet_file: &ParquetFile,
+    error_counter: &Count,
 ) -> Option<Vec<u32>> {
     let rg_count = parquet_file.row_group_count();
     if rg_count == 0 {
@@ -132,6 +134,7 @@ pub(crate) fn prune_row_groups_with_pruning_predicate(
     }
     let pruning_pred = PruningPredicateBuilder::new()
         .with_file_schema(Arc::clone(physical_file_schema))
+        .with_error_counter(error_counter)
         .build(Arc::clone(predicate))?;
     let stats = ParkayRowGroupPruningStats::new(parquet_file, physical_file_schema);
     let keep = pruning_pred.prune(&stats).ok()?;

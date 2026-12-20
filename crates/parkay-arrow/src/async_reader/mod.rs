@@ -74,6 +74,26 @@ pub trait AsyncFileReader: Send {
     }
 }
 
+impl AsyncFileReader for Box<dyn AsyncFileReader> {
+    #[inline]
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+
+    #[inline]
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes, ArrowError>> {
+        (**self).get_bytes(range)
+    }
+
+    #[inline]
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>, ArrowError>> {
+        (**self).get_byte_ranges(ranges)
+    }
+}
+
 fn ready_get_bytes<R: ChunkReader>(
     reader: &R,
     range: Range<u64>,

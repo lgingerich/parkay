@@ -31,10 +31,12 @@ use futures_util::stream::{self, StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectMeta, ObjectStore};
 use parkay::metadata::{Metadata, Schema as ParquetSchema};
-use parkay_arrow::{ArrowError, ArrowReaderOptions, ParquetFile};
+use parkay_arrow::{ArrowError, ArrowReaderOptions, AsyncFileReader, ParquetFile};
 
 use crate::options::ParkayOptions;
 use crate::reader::ObjectStoreReader;
+#[cfg(feature = "encryption")]
+use crate::reader::ParkayEncryptionFactory;
 use crate::source::{ParkaySource, parkay_err_to_df};
 use crate::stats::{
     ordering_from_parquet_file, statistics_from_parquet_file, unwrap_dictionary_type,
@@ -121,8 +123,8 @@ pub(crate) fn try_get_cached_parquet_file(
 
 /// Opens a [`ParquetFile`] using `DataFusion`'s shared [`FileMetadataCache`] when present,
 /// returning `(file, cache_hit)`.
-pub(crate) async fn open_parquet_file_cached(
-    reader: &mut ObjectStoreReader,
+pub(crate) async fn open_parquet_file_cached<R: AsyncFileReader>(
+    reader: &mut R,
     meta: &ObjectMeta,
     options: &ArrowReaderOptions,
     cache: Option<&Arc<FileMetadataCache>>,
@@ -243,6 +245,8 @@ impl GetExt for ParkayFormatFactory {
 #[derive(Debug, Clone)]
 pub struct ParkayFormat {
     options: ParkayOptions,
+    #[cfg(feature = "encryption")]
+    encryption_factory: Option<Arc<dyn ParkayEncryptionFactory>>,
 }
 
 impl Default for ParkayFormat {
@@ -257,6 +261,8 @@ impl ParkayFormat {
     pub fn new() -> Self {
         Self {
             options: ParkayOptions::new(),
+            #[cfg(feature = "encryption")]
+            encryption_factory: None,
         }
     }
 
@@ -265,6 +271,8 @@ impl ParkayFormat {
     pub fn from_table_parquet_options(options: &TableParquetOptions) -> Self {
         Self {
             options: ParkayOptions::from_table_parquet_options(options),
+            #[cfg(feature = "encryption")]
+            encryption_factory: None,
         }
     }
 
@@ -275,10 +283,32 @@ impl ParkayFormat {
         self
     }
 
+    /// Configures a per-file [`ParkayEncryptionFactory`] for Parquet Modular Encryption.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn ParkayEncryptionFactory>,
+    ) -> Self {
+        self.encryption_factory = Some(encryption_factory);
+        self
+    }
+
     /// The configured [`ParkayOptions`].
     #[must_use]
     pub const fn options(&self) -> &ParkayOptions {
         &self.options
+    }
+
+    #[cfg(feature = "encryption")]
+    async fn reader_options_for_file(&self, location: &ObjectPath) -> DFResult<ArrowReaderOptions> {
+        let mut opts = self.options.reader_options().clone();
+        if let Some(factory) = &self.encryption_factory
+            && let Some(props) = factory.get_file_decryption_properties(location).await?
+        {
+            opts = opts.with_decryption_properties(props);
+        }
+        Ok(opts)
     }
 }
 
@@ -339,13 +369,27 @@ impl FileFormat for ParkayFormat {
         let concurrency = usize::from(state.config_options().execution.meta_fetch_concurrency);
         let reader_options = self.options.reader_options().clone();
         let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        #[cfg(feature = "encryption")]
+        let encryption_factory = self.encryption_factory.clone();
 
         let mut located_schemas: Vec<(ObjectPath, Schema)> = stream::iter(objects.iter().cloned())
             .map(|object| {
                 let store = Arc::clone(store);
                 let reader_options = reader_options.clone();
                 let cache = Arc::clone(&file_metadata_cache);
+                #[cfg(feature = "encryption")]
+                let encryption_factory = encryption_factory.clone();
                 async move {
+                    #[cfg(feature = "encryption")]
+                    let reader_options = if let Some(factory) = &encryption_factory
+                        && let Some(props) = factory
+                            .get_file_decryption_properties(&object.location)
+                            .await?
+                    {
+                        reader_options.with_decryption_properties(props)
+                    } else {
+                        reader_options
+                    };
                     let mut reader = ObjectStoreReader::from_meta(store, &object);
                     let (file, _) = open_parquet_file_cached(
                         &mut reader,
@@ -405,14 +449,14 @@ impl FileFormat for ParkayFormat {
     ) -> DFResult<Statistics> {
         let mut reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
         let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
-        let (file, _) = open_parquet_file_cached(
-            &mut reader,
-            object,
-            self.options.reader_options(),
-            Some(&cache),
-        )
-        .await
-        .map_err(parkay_err_to_df)?;
+        #[cfg(feature = "encryption")]
+        let reader_options = self.reader_options_for_file(&object.location).await?;
+        #[cfg(not(feature = "encryption"))]
+        let reader_options = self.options.reader_options().clone();
+        let (file, _) =
+            open_parquet_file_cached(&mut reader, object, &reader_options, Some(&cache))
+                .await
+                .map_err(parkay_err_to_df)?;
         Ok(statistics_from_parquet_file(&file, &table_schema))
     }
 
@@ -425,14 +469,14 @@ impl FileFormat for ParkayFormat {
     ) -> DFResult<Option<LexOrdering>> {
         let mut reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
         let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
-        let (file, _) = open_parquet_file_cached(
-            &mut reader,
-            object,
-            self.options.reader_options(),
-            Some(&cache),
-        )
-        .await
-        .map_err(parkay_err_to_df)?;
+        #[cfg(feature = "encryption")]
+        let reader_options = self.reader_options_for_file(&object.location).await?;
+        #[cfg(not(feature = "encryption"))]
+        let reader_options = self.options.reader_options().clone();
+        let (file, _) =
+            open_parquet_file_cached(&mut reader, object, &reader_options, Some(&cache))
+                .await
+                .map_err(parkay_err_to_df)?;
         Ok(ordering_from_parquet_file(&file, &table_schema))
     }
 
@@ -445,6 +489,9 @@ impl FileFormat for ParkayFormat {
     ) -> DFResult<FileMeta> {
         let store = Arc::clone(store);
         let object = object.clone();
+        #[cfg(feature = "encryption")]
+        let reader_options = self.reader_options_for_file(&object.location).await?;
+        #[cfg(not(feature = "encryption"))]
         let reader_options = self.options.reader_options().clone();
         let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
@@ -484,11 +531,24 @@ impl FileFormat for ParkayFormat {
             if !updated.has_file_metadata_cache() {
                 updated = updated.with_file_metadata_cache(file_metadata_cache);
             }
+            #[cfg(feature = "encryption")]
+            if !updated.has_encryption_factory()
+                && let Some(factory) = &self.encryption_factory
+            {
+                updated = updated.with_encryption_factory(Arc::clone(factory));
+            }
             updated
         } else {
-            ParkaySource::new(conf.file_source().table_schema().clone())
+            let source = ParkaySource::new(conf.file_source().table_schema().clone())
                 .with_options(self.options.clone())
-                .with_file_metadata_cache(file_metadata_cache)
+                .with_file_metadata_cache(file_metadata_cache);
+            #[cfg(feature = "encryption")]
+            let source = if let Some(factory) = &self.encryption_factory {
+                source.with_encryption_factory(Arc::clone(factory))
+            } else {
+                source
+            };
+            source
         };
         let conf = FileScanConfigBuilder::from(conf)
             .with_source(Arc::new(source))
@@ -497,7 +557,14 @@ impl FileFormat for ParkayFormat {
     }
 
     fn file_source(&self, table_schema: TableSchema) -> Arc<dyn FileSource> {
-        Arc::new(ParkaySource::new(table_schema).with_options(self.options.clone()))
+        let source = ParkaySource::new(table_schema).with_options(self.options.clone());
+        #[cfg(feature = "encryption")]
+        let source = if let Some(factory) = &self.encryption_factory {
+            source.with_encryption_factory(Arc::clone(factory))
+        } else {
+            source
+        };
+        Arc::new(source)
     }
 }
 

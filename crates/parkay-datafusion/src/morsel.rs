@@ -1,6 +1,6 @@
 //! Native `DataFusion` [`Morselizer`], [`MorselPlanner`], and [`Morsel`] implementation
 //! backed by Parkay's asynchronous reader, `PhysicalExprAdapter`, decode-time schema
-//! coercion, and nested leaf projection pruning.
+//! coercion, nested leaf projection pruning, virtual columns, and per-file metrics.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -22,15 +22,16 @@ use datafusion_physical_expr_adapter::rewrite::rewrite_input_file_name_in_projec
 use datafusion_physical_expr_adapter::{
     PhysicalExprAdapterFactory, replace_columns_with_literals_keeping_metadata,
 };
-use datafusion_physical_plan::metrics::Count;
+use datafusion_physical_plan::metrics::{Count, ExecutionPlanMetricsSet};
 use datafusion_pruning::FilePruner;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use object_store::ObjectStore;
 use parkay_arrow::{
-    BatchPredicate, ColumnFilter, ParquetFile, ParquetRecordBatchStreamBuilder, RowFilter,
+    ArrowReaderMetrics, AsyncFileReader, BatchPredicate, ColumnFilter, ParquetFile,
+    ParquetRecordBatchStreamBuilder, RowFilter,
 };
 
+use crate::access_plan::ParkayAccessPlan;
 use crate::coercion::apply_file_schema_type_coercions;
 use crate::filter::{
     DataFusionBatchPredicate, DataFusionDynamicRowFilter, DynamicBatchPredicate, LeafResolver,
@@ -38,20 +39,28 @@ use crate::filter::{
     translate_phys_expr_to_column_filters,
 };
 use crate::format::{open_parquet_file_cached, try_get_cached_parquet_file};
+use crate::metrics::{ByteProgress, MetricsReportingStream, ParkayFileMetrics};
 use crate::options::ParkayOptions;
 use crate::projection::{DecoderProjection, plan_parquet_projection};
 use crate::pruning::{
     EarlyStoppingStream, constant_columns_from_stats, prune_row_groups_with_pruning_predicate,
 };
-use crate::reader::ObjectStoreReader;
-use crate::source::{ParkayScanMetrics, compare_optional_scalars, parkay_err_to_df};
+#[cfg(feature = "encryption")]
+use crate::reader::ParkayEncryptionFactory;
+use crate::reader::{ParkayFileReaderFactory, ParkayFileSchemaProvider};
+use crate::source::{compare_optional_scalars, parkay_err_to_df};
 use crate::stats::row_group_sort_keys;
+use crate::virtual_column::{ParkayVirtualColumn, VirtualColumnsState};
 
 /// Stateless `DataFusion` [`Morselizer`] creating per-file [`ParkayMorselPlanner`] state
 /// machines.
 #[derive(Debug, Clone)]
 pub(crate) struct ParkayMorselizer {
-    pub(crate) object_store: Arc<dyn ObjectStore>,
+    pub(crate) partition_index: usize,
+    pub(crate) file_reader_factory: Arc<dyn ParkayFileReaderFactory>,
+    pub(crate) schema_provider: Option<Arc<dyn ParkayFileSchemaProvider>>,
+    #[cfg(feature = "encryption")]
+    pub(crate) encryption_factory: Option<Arc<dyn ParkayEncryptionFactory>>,
     pub(crate) table_schema: TableSchema,
     pub(crate) projection: ProjectionExprs,
     pub(crate) output_schema: SchemaRef,
@@ -60,9 +69,11 @@ pub(crate) struct ParkayMorselizer {
     pub(crate) limit: Option<usize>,
     pub(crate) predicate: Option<Arc<dyn PhysicalExpr>>,
     pub(crate) sort_order: Option<LexOrdering>,
+    pub(crate) reverse_row_groups: bool,
     pub(crate) file_metadata_cache: Option<Arc<FileMetadataCache>>,
     pub(crate) expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
-    pub(crate) metrics: ParkayScanMetrics,
+    pub(crate) virtual_state: Option<Arc<VirtualColumnsState>>,
+    pub(crate) metrics: ExecutionPlanMetricsSet,
 }
 
 impl Morselizer for ParkayMorselizer {
@@ -78,18 +89,20 @@ impl Morselizer for ParkayMorselizer {
 
 struct PlanScanState {
     file: PartitionedFile,
-    reader: ObjectStoreReader,
+    reader: Box<dyn AsyncFileReader>,
     parquet_file: ParquetFile,
     file_pruner: Option<FilePruner>,
+    file_metrics: ParkayFileMetrics,
+    byte_progress: ByteProgress,
 }
 
 enum PlannerState {
     /// Initial phase: file-level statistics/partition pruning (zero I/O), then check
     /// `FileMetadataCache` (zero I/O) or fetch footer asynchronously.
     OpenFooter { file: Box<PartitionedFile> },
-    /// Pure-CPU phase: decode-time coercion, `PhysicalExprAdapter`, predicate simplification,
-    /// nested leaf projection, filter translation, general `PruningPredicate` RG pruning,
-    /// and stream builder configuration.
+    /// Pure-CPU phase: optional schema provider, decode-time coercion, `PhysicalExprAdapter`,
+    /// predicate simplification, nested leaf projection, filter translation, general
+    /// `PruningPredicate` RG pruning, access-plan morsels, and stream builder configuration.
     PlanScan(Box<PlanScanState>),
     /// Ready stream (emitted after optional async byte-range `OffsetIndex` resolution).
     ReadyStream {
@@ -120,13 +133,7 @@ impl MorselPlanner for ParkayMorselPlanner {
         let Self { ctx, state } = *self;
         match state {
             PlannerState::OpenFooter { file } => plan_open_footer(ctx, *file),
-            PlannerState::PlanScan(scan) => plan_scan(
-                ctx,
-                &scan.file,
-                scan.reader,
-                scan.parquet_file,
-                scan.file_pruner,
-            ),
+            PlannerState::PlanScan(scan) => plan_scan(ctx, *scan),
             PlannerState::ReadyStream { stream } => Ok(Some(
                 MorselPlan::new().with_morsels(vec![Box::new(ParkayStreamMorsel { stream })]),
             )),
@@ -153,6 +160,7 @@ impl Morsel for ParkayStreamMorsel {
 fn build_file_pruner(
     ctx: &ParkayMorselizer,
     file: &PartitionedFile,
+    error_counter: &Count,
 ) -> DFResult<Option<FilePruner>> {
     if !ctx.options.pruning() {
         return Ok(None);
@@ -178,7 +186,7 @@ fn build_file_pruner(
         folded,
         ctx.table_schema.file_schema(),
         file,
-        Count::new(),
+        error_counter.clone(),
     ))
 }
 
@@ -186,44 +194,91 @@ fn plan_open_footer(
     ctx: Arc<ParkayMorselizer>,
     file: PartitionedFile,
 ) -> DFResult<Option<MorselPlan>> {
+    let filename = file.object_meta.location.as_ref();
+    let file_metrics = ParkayFileMetrics::new(ctx.partition_index, filename, &ctx.metrics);
+    let byte_progress = ByteProgress::new(
+        file.effective_size(),
+        ParkayFileMetrics::bytes_processed_counter(&ctx.metrics, ctx.partition_index, filename),
+    );
+
     // Prune the entire file from `PartitionedFile.statistics` and partition values BEFORE
     // touching `FileMetadataCache` or issuing any footer I/O.
-    let mut file_pruner = build_file_pruner(&ctx, &file)?;
-    if let Some(pruner) = file_pruner.as_mut()
-        && pruner.should_prune()?
-    {
-        return Ok(None);
+    let mut file_pruner =
+        build_file_pruner(&ctx, &file, &file_metrics.num_predicate_creation_errors)?;
+    if let Some(pruner) = file_pruner.as_mut() {
+        if pruner.should_prune()? {
+            file_metrics.files_ranges_pruned_statistics.add_pruned(1);
+            return Ok(None);
+        }
+        file_metrics.files_ranges_pruned_statistics.add_matched(1);
     }
 
-    ctx.metrics.files_opened.add(1);
-    let reader_options = ctx.options.reader_options();
-    if let Some(parquet_file) = try_get_cached_parquet_file(
-        &file.object_meta,
-        reader_options,
-        ctx.file_metadata_cache.as_ref(),
-    )
-    .map_err(parkay_err_to_df)?
-    {
-        ctx.metrics.metadata_cache_hits.add(1);
-        let reader = ObjectStoreReader::from_meta(Arc::clone(&ctx.object_store), &file.object_meta);
-        return plan_scan(ctx, &file, reader, parquet_file, file_pruner);
-    }
+    let hint_usize = ctx.options.metadata_size_hint();
+    let mut reader = ctx.file_reader_factory.create_reader(
+        ctx.partition_index,
+        &file,
+        hint_usize,
+        &ctx.metrics,
+    )?;
 
-    let io_future = async move {
-        let mut reader =
-            ObjectStoreReader::from_meta(Arc::clone(&ctx.object_store), &file.object_meta);
-        let (parquet_file, cache_hit) = open_parquet_file_cached(
-            &mut reader,
+    #[cfg(feature = "encryption")]
+    let needs_async_decryption = ctx.encryption_factory.is_some();
+    #[cfg(not(feature = "encryption"))]
+    let needs_async_decryption = false;
+
+    if !needs_async_decryption {
+        let timer = file_metrics.metadata_load_time.timer();
+        let cached = try_get_cached_parquet_file(
             &file.object_meta,
             ctx.options.reader_options(),
             ctx.file_metadata_cache.as_ref(),
         )
+        .map_err(parkay_err_to_df)?;
+        timer.done();
+        if let Some(parquet_file) = cached {
+            file_metrics.metadata_cache_hits.add(1);
+            return plan_scan(
+                ctx,
+                PlanScanState {
+                    file,
+                    reader,
+                    parquet_file,
+                    file_pruner,
+                    file_metrics,
+                    byte_progress,
+                },
+            );
+        }
+    }
+
+    let io_future = async move {
+        let reader_options = ctx.options.reader_options().clone();
+        #[cfg(feature = "encryption")]
+        let reader_options = if let Some(factory) = &ctx.encryption_factory
+            && let Some(props) = factory
+                .get_file_decryption_properties(&file.object_meta.location)
+                .await?
+        {
+            reader_options.with_decryption_properties(props)
+        } else {
+            reader_options
+        };
+
+        let timer = file_metrics.metadata_load_time.timer();
+        let (parquet_file, cache_hit) = open_parquet_file_cached(
+            &mut reader,
+            &file.object_meta,
+            &reader_options,
+            ctx.file_metadata_cache.as_ref(),
+        )
         .await
         .map_err(parkay_err_to_df)?;
+        timer.done();
+
         if cache_hit {
-            ctx.metrics.metadata_cache_hits.add(1);
+            file_metrics.metadata_cache_hits.add(1);
         } else {
-            ctx.metrics.metadata_cache_misses.add(1);
+            file_metrics.metadata_cache_misses.add(1);
         }
         let next: Box<dyn MorselPlanner> = Box::new(ParkayMorselPlanner {
             ctx,
@@ -232,6 +287,8 @@ fn plan_open_footer(
                 reader,
                 parquet_file,
                 file_pruner,
+                file_metrics,
+                byte_progress,
             })),
         });
         Ok(next)
@@ -239,14 +296,32 @@ fn plan_open_footer(
     Ok(Some(MorselPlan::new().with_pending_planner(io_future)))
 }
 
+fn apply_schema_provider(
+    ctx: &ParkayMorselizer,
+    parquet_file: ParquetFile,
+) -> DFResult<ParquetFile> {
+    let Some(provider) = &ctx.schema_provider else {
+        return Ok(parquet_file);
+    };
+    let provided_schema = provider.schema(parquet_file.parquet_schema())?;
+    let options = ctx
+        .options
+        .reader_options()
+        .clone()
+        .with_schema(provided_schema);
+    ParquetFile::from_parts(
+        Arc::clone(parquet_file.metadata_arc()),
+        Arc::clone(parquet_file.parquet_schema_arc()),
+        &options,
+    )
+    .map_err(parkay_err_to_df)
+}
+
 fn apply_decode_time_coercion(
     ctx: &ParkayMorselizer,
     parquet_file: ParquetFile,
 ) -> DFResult<ParquetFile> {
     let logical_file_schema = ctx.table_schema.file_schema();
-    // Skip full-schema inspection when `DictionaryPolicy::Preserve` is active and the
-    // logical schema has no view/string/binary/dictionary differences we need to coerce at
-    // open time; otherwise inspect the base schema cleanly.
     let physical_schema = parquet_file.arrow_schema();
     let Some(coerced) = apply_file_schema_type_coercions(
         logical_file_schema,
@@ -312,7 +387,7 @@ fn adapt_and_simplify_predicate(
     partition_replacements: &HashMap<String, ScalarValue>,
     table_schema: &TableSchema,
     adapter: &dyn datafusion_physical_expr_adapter::PhysicalExprAdapter,
-    physical_file_schema: &SchemaRef,
+    physical_schema_for_rewrite: &SchemaRef,
 ) -> DFResult<SimplifiedPredicate> {
     let Some(pred) = predicate else {
         return Ok(SimplifiedPredicate::AlwaysTrue);
@@ -323,7 +398,7 @@ fn adapt_and_simplify_predicate(
         table_schema,
         adapter,
     )?;
-    let expr = PhysicalExprSimplifier::new(physical_file_schema).simplify(rewritten)?;
+    let expr = PhysicalExprSimplifier::new(physical_schema_for_rewrite).simplify(rewritten)?;
     if let Some(lit) = expr.downcast_ref::<Literal>() {
         return match lit.value() {
             ScalarValue::Boolean(Some(true)) => Ok(SimplifiedPredicate::AlwaysTrue),
@@ -334,33 +409,71 @@ fn adapt_and_simplify_predicate(
     Ok(SimplifiedPredicate::Expr(expr))
 }
 
-fn plan_scan(
-    ctx: Arc<ParkayMorselizer>,
+fn build_file_literals(
+    table_schema: &TableSchema,
     file: &PartitionedFile,
-    reader: ObjectStoreReader,
-    parquet_file: ParquetFile,
-    file_pruner: Option<FilePruner>,
-) -> DFResult<Option<MorselPlan>> {
-    let parquet_file = apply_decode_time_coercion(&ctx, parquet_file)?;
-    let physical_file_schema = Arc::clone(parquet_file.arrow_schema());
-    let adapter = ctx.expr_adapter_factory.create(
-        Arc::clone(ctx.table_schema.file_schema()),
-        Arc::clone(&physical_file_schema),
-    )?;
-    let mut literal_replacements = build_partition_replacements(&ctx.table_schema, file);
-    literal_replacements.extend(constant_columns_from_stats(
+) -> HashMap<String, ScalarValue> {
+    let mut literals = build_partition_replacements(table_schema, file);
+    literals.extend(constant_columns_from_stats(
         file.statistics.as_deref(),
-        ctx.table_schema.file_schema(),
+        table_schema.file_schema(),
     ));
+    literals
+}
 
-    // 1. Adapt and simplify predicate; short-circuit the entire file on `false`/`null`.
+fn is_watching_dynamic(predicate: Option<&Arc<dyn PhysicalExpr>>) -> bool {
+    predicate.is_some_and(|pred| {
+        matches!(
+            DynamicFilterTracking::classify(pred),
+            DynamicFilterTracking::Watching(_)
+        )
+    })
+}
+
+fn rewrite_schemas_for_file(
+    ctx: &ParkayMorselizer,
+    physical_file_schema: &SchemaRef,
+) -> (SchemaRef, SchemaRef) {
+    match &ctx.virtual_state {
+        Some(vstate) => (
+            Arc::clone(vstate.logical_schema_with_virtual()),
+            vstate.physical_schema_with_virtual(physical_file_schema),
+        ),
+        None => (
+            Arc::clone(ctx.table_schema.file_schema()),
+            Arc::clone(physical_file_schema),
+        ),
+    }
+}
+
+fn plan_scan(ctx: Arc<ParkayMorselizer>, scan: PlanScanState) -> DFResult<Option<MorselPlan>> {
+    let PlanScanState {
+        file,
+        reader,
+        parquet_file,
+        file_pruner,
+        file_metrics,
+        byte_progress,
+    } = scan;
+
+    let parquet_file =
+        apply_decode_time_coercion(&ctx, apply_schema_provider(&ctx, parquet_file)?)?;
+    let physical_file_schema = Arc::clone(parquet_file.arrow_schema());
+    let (logical_for_rewrite, physical_for_rewrite) =
+        rewrite_schemas_for_file(&ctx, &physical_file_schema);
+    let adapter = ctx
+        .expr_adapter_factory
+        .create(logical_for_rewrite, Arc::clone(&physical_for_rewrite))?;
+
+    let literal_replacements = build_file_literals(&ctx.table_schema, &file);
+
     let active_predicate = if ctx.options.pushdown_filters() || ctx.options.pruning() {
         match adapt_and_simplify_predicate(
             ctx.predicate.as_ref(),
             &literal_replacements,
             &ctx.table_schema,
             adapter.as_ref(),
-            &physical_file_schema,
+            &physical_for_rewrite,
         )? {
             SimplifiedPredicate::AlwaysFalse => return Ok(None),
             SimplifiedPredicate::AlwaysTrue => None,
@@ -370,17 +483,9 @@ fn plan_scan(
         None
     };
 
-    // Keep `EarlyStoppingStream` and disable prefetch only when at least one dynamic filter
-    // is still active (`Watching`); static or `AllComplete` predicates need zero re-checks.
-    let watching_dynamic = active_predicate.as_ref().is_some_and(|pred| {
-        matches!(
-            DynamicFilterTracking::classify(pred),
-            DynamicFilterTracking::Watching(_)
-        )
-    });
+    let watching_dynamic = is_watching_dynamic(active_predicate.as_ref());
     let active_early_pruner = watching_dynamic.then_some(file_pruner).flatten();
 
-    // 2. Rewrite `input_file_name()` and adapt projection expressions onto `physical_file_schema`.
     let projection = rewrite_input_file_name_in_projection(
         ctx.projection.clone(),
         file.object_meta.location.as_ref(),
@@ -394,8 +499,9 @@ fn plan_scan(
         )
     })?;
 
-    // 3. Configure stream builder with nested leaf projection, filters, and sort reordering.
+    let access_plan = file.extension::<ParkayAccessPlan>();
     let sort_leaf = resolve_sort_leaf(&ctx, &parquet_file, &physical_file_schema);
+    let arrow_metrics = Arc::new(ArrowReaderMetrics::new());
     let Some((mut builder, post_filters, decoder_projection)) = configure_stream_builder(
         reader,
         parquet_file,
@@ -404,6 +510,9 @@ fn plan_scan(
         active_predicate.as_ref(),
         watching_dynamic,
         file.range.is_some(),
+        access_plan,
+        &arrow_metrics,
+        &file_metrics,
         &ctx,
     )?
     else {
@@ -417,38 +526,50 @@ fn plan_scan(
         builder = builder.with_prefetch_row_groups(false);
     }
 
-    if let Some((leaf_idx, field_idx, descending)) = sort_leaf {
-        builder = apply_sort_order_reordering(
-            builder,
-            &physical_file_schema,
-            leaf_idx,
-            field_idx,
-            descending,
-        );
-    }
+    builder = apply_sort_or_reverse(
+        builder,
+        &physical_file_schema,
+        sort_leaf,
+        ctx.reverse_row_groups,
+    );
 
+    let effective_range = access_plan
+        .is_none()
+        .then_some(file.range.as_ref())
+        .flatten();
     finalize_scan_plan(
         ctx,
-        file.range.as_ref(),
+        effective_range,
+        file.object_meta.size,
         builder,
         post_filters,
         decoder_projection,
         active_early_pruner,
+        arrow_metrics,
+        file_metrics,
+        byte_progress,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal finalizer forwarding stream builder, filters, and metrics handles"
+)]
 fn finalize_scan_plan(
     ctx: Arc<ParkayMorselizer>,
     range: Option<&datafusion_datasource::FileRange>,
-    builder: ParquetRecordBatchStreamBuilder<ObjectStoreReader>,
+    file_size_bytes: u64,
+    builder: ParquetRecordBatchStreamBuilder<Box<dyn AsyncFileReader>>,
     post_filters: Vec<PostFilter>,
     decoder_projection: DecoderProjection,
     active_early_pruner: Option<FilePruner>,
+    arrow_metrics: Arc<ArrowReaderMetrics>,
+    file_metrics: ParkayFileMetrics,
+    byte_progress: ByteProgress,
 ) -> DFResult<Option<MorselPlan>> {
     if let Some(range) = range {
         let start = u64::try_from(range.start).unwrap_or(0);
         let end = u64::try_from(range.end).unwrap_or(0);
-        let metrics = ctx.metrics.clone();
         let io_future = async move {
             let builder = builder
                 .with_byte_range(start..end)
@@ -459,7 +580,10 @@ fn finalize_scan_plan(
                 post_filters,
                 decoder_projection,
                 active_early_pruner,
-                metrics,
+                arrow_metrics,
+                file_metrics,
+                file_size_bytes,
+                byte_progress,
             )?;
             let next: Box<dyn MorselPlanner> = Box::new(ParkayMorselPlanner {
                 ctx,
@@ -475,7 +599,10 @@ fn finalize_scan_plan(
         post_filters,
         decoder_projection,
         active_early_pruner,
-        ctx.metrics.clone(),
+        arrow_metrics,
+        file_metrics,
+        file_size_bytes,
+        byte_progress,
     )?;
     Ok(Some(MorselPlan::new().with_morsels(vec![Box::new(
         ParkayStreamMorsel { stream },
@@ -491,54 +618,53 @@ fn resolve_sort_leaf(
     let col = lex.first().expr.downcast_ref::<Column>()?;
     let field_idx = physical_file_schema.index_of(col.name()).ok()?;
     let leaf_idx = parquet_file.flat_leaf_column(col.name())?;
-    Some((leaf_idx, field_idx, lex.first().options.descending))
+    Some((leaf_idx, field_idx, ctx.reverse_row_groups))
 }
 
-fn apply_sort_order_reordering(
-    builder: ParquetRecordBatchStreamBuilder<ObjectStoreReader>,
+fn apply_sort_or_reverse(
+    builder: ParquetRecordBatchStreamBuilder<Box<dyn AsyncFileReader>>,
     physical_file_schema: &SchemaRef,
-    leaf_idx: u32,
-    field_idx: usize,
-    descending: bool,
-) -> ParquetRecordBatchStreamBuilder<ObjectStoreReader> {
-    let arrow_type = physical_file_schema.field(field_idx).data_type();
-    if let Some(keys) = row_group_sort_keys(
-        builder.metadata(),
-        builder.parquet_schema(),
-        leaf_idx,
-        arrow_type,
-        descending,
-    ) {
-        builder.reorder_row_groups_by(move |rg_a, rg_b| {
-            let ka = keys.get(rg_a as usize).and_then(Option::as_ref);
-            let kb = keys.get(rg_b as usize).and_then(Option::as_ref);
-            compare_optional_scalars(ka, kb, descending)
-        })
+    sort_leaf: Option<(u32, usize, bool)>,
+    reverse_row_groups: bool,
+) -> ParquetRecordBatchStreamBuilder<Box<dyn AsyncFileReader>> {
+    if let Some((leaf_idx, field_idx, descending)) = sort_leaf {
+        let arrow_type = physical_file_schema.field(field_idx).data_type();
+        if let Some(keys) = row_group_sort_keys(
+            builder.metadata(),
+            builder.parquet_schema(),
+            leaf_idx,
+            arrow_type,
+            descending,
+        ) {
+            return builder.reorder_row_groups_by(move |rg_a, rg_b| {
+                let ka = keys.get(rg_a as usize).and_then(Option::as_ref);
+                let kb = keys.get(rg_b as usize).and_then(Option::as_ref);
+                compare_optional_scalars(ka, kb, descending)
+            });
+        }
+    }
+    if reverse_row_groups {
+        builder.reorder_row_groups_by(|rg_a, rg_b| rg_b.cmp(&rg_a))
     } else {
         builder
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal stream-builder configurator combining projection, filters, and pruning state"
-)]
-fn configure_stream_builder(
-    reader: ObjectStoreReader,
-    parquet_file: ParquetFile,
+struct PreparedFilters {
+    leaf_resolver: LeafResolver,
+    static_row_filters: Vec<ColumnFilter>,
+    dynamic_filters: Vec<Arc<datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr>>,
+    residual_static: Vec<Arc<dyn PhysicalExpr>>,
+    pruned_rgs: Option<Vec<u32>>,
+}
+
+fn prepare_file_filters(
+    parquet_file: &ParquetFile,
     physical_file_schema: &SchemaRef,
-    adapted_projection: &ProjectionExprs,
     predicate: Option<&Arc<dyn PhysicalExpr>>,
-    watching_dynamic: bool,
-    has_byte_range: bool,
+    file_metrics: &ParkayFileMetrics,
     ctx: &ParkayMorselizer,
-) -> DFResult<
-    Option<(
-        ParquetRecordBatchStreamBuilder<ObjectStoreReader>,
-        Vec<PostFilter>,
-        DecoderProjection,
-    )>,
-> {
+) -> Option<PreparedFilters> {
     let exact_pushdown = ctx.options.pushdown_filters();
     let pred_cols = predicate.map_or_default(collect_columns);
     let leaf_resolver = LeafResolver::from_columns(
@@ -576,24 +702,87 @@ fn configure_stream_builder(
 
     coalesce_between_filters(&mut static_row_filters);
 
-    // Run DataFusion's general `PruningPredicate` for expressions beyond simple `ColumnFilter`s
-    // (for example `a + 1 > 100`, `a = 1 OR b = 2`, `CAST(...)`, `NOT (...)`).
+    let total_rgs = parquet_file.row_group_count() as usize;
     let pruned_rgs = if ctx.options.pruning() && !pruning_fallback_exprs.is_empty() {
         let combined = conjunction(pruning_fallback_exprs);
-        prune_row_groups_with_pruning_predicate(&combined, physical_file_schema, &parquet_file)
+        prune_row_groups_with_pruning_predicate(
+            &combined,
+            physical_file_schema,
+            parquet_file,
+            &file_metrics.num_predicate_creation_errors,
+        )
     } else {
         None
     };
-    if let Some(ref surviving) = pruned_rgs
-        && surviving.is_empty()
-    {
-        return Ok(None);
+    if let Some(ref surviving) = pruned_rgs {
+        let pruned_count = total_rgs.saturating_sub(surviving.len());
+        file_metrics
+            .row_groups_pruned_statistics
+            .add_pruned(pruned_count);
+        if surviving.is_empty() {
+            return None;
+        }
     }
 
+    Some(PreparedFilters {
+        leaf_resolver,
+        static_row_filters,
+        dynamic_filters,
+        residual_static,
+        pruned_rgs,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal stream-builder configurator combining projection, virtual columns, filters, and metrics"
+)]
+fn configure_stream_builder(
+    reader: Box<dyn AsyncFileReader>,
+    parquet_file: ParquetFile,
+    physical_file_schema: &SchemaRef,
+    adapted_projection: &ProjectionExprs,
+    predicate: Option<&Arc<dyn PhysicalExpr>>,
+    watching_dynamic: bool,
+    has_byte_range: bool,
+    access_plan: Option<&ParkayAccessPlan>,
+    arrow_metrics: &Arc<ArrowReaderMetrics>,
+    file_metrics: &ParkayFileMetrics,
+    ctx: &ParkayMorselizer,
+) -> DFResult<
+    Option<(
+        ParquetRecordBatchStreamBuilder<Box<dyn AsyncFileReader>>,
+        Vec<PostFilter>,
+        DecoderProjection,
+    )>,
+> {
+    let Some(prepared) = prepare_file_filters(
+        &parquet_file,
+        physical_file_schema,
+        predicate,
+        file_metrics,
+        ctx,
+    ) else {
+        return Ok(None);
+    };
+
+    let access_morsels = match access_plan {
+        Some(plan) => {
+            let morsels =
+                plan.to_morsels(parquet_file.metadata(), prepared.pruned_rgs.as_deref())?;
+            if morsels.is_empty() {
+                return Ok(None);
+            }
+            Some(morsels)
+        }
+        None => None,
+    };
+
+    let exact_pushdown = ctx.options.pushdown_filters();
     let mut extra_filter_exprs: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
     if exact_pushdown {
-        extra_filter_exprs.extend(residual_static.iter().cloned());
-        for dyn_expr in &dynamic_filters {
+        extra_filter_exprs.extend(prepared.residual_static.iter().cloned());
+        for dyn_expr in &prepared.dynamic_filters {
             let cloned = Arc::clone(dyn_expr);
             extra_filter_exprs.push(cloned);
         }
@@ -611,10 +800,26 @@ fn configure_stream_builder(
         .with_batch_size(ctx.batch_size)
         .with_coalesce_config(ctx.options.coalesce_config())
         .with_prefetch_row_groups(prefetch)
+        .with_metrics(Arc::clone(arrow_metrics))
         .with_projection(&proj_plan.projection)
         .map_err(parkay_err_to_df)?;
 
-    if !has_byte_range && let Some(surviving) = pruned_rgs {
+    if let Some(vstate) = &ctx.virtual_state {
+        for vcol in vstate.columns() {
+            builder = match vcol {
+                ParkayVirtualColumn::RowNumber(field) => builder
+                    .with_row_index_column(field.name().clone())
+                    .map_err(parkay_err_to_df)?,
+                ParkayVirtualColumn::RowGroupIndex(field) => builder
+                    .with_row_group_index_column(field.name().clone())
+                    .map_err(parkay_err_to_df)?,
+            };
+        }
+    }
+
+    if let Some(morsels) = access_morsels {
+        builder = builder.with_morsels(morsels);
+    } else if !has_byte_range && let Some(surviving) = prepared.pruned_rgs {
         builder = builder.with_row_groups(surviving);
     }
 
@@ -624,10 +829,10 @@ fn configure_stream_builder(
 
     let (builder, post_filters) = attach_stream_filters(
         builder,
-        static_row_filters,
-        dynamic_filters,
-        residual_static,
-        leaf_resolver,
+        prepared.static_row_filters,
+        prepared.dynamic_filters,
+        prepared.residual_static,
+        prepared.leaf_resolver,
         &stream_schema,
         exact_pushdown,
     )?;
@@ -636,7 +841,7 @@ fn configure_stream_builder(
 }
 
 fn attach_stream_filters(
-    mut builder: ParquetRecordBatchStreamBuilder<ObjectStoreReader>,
+    mut builder: ParquetRecordBatchStreamBuilder<Box<dyn AsyncFileReader>>,
     static_row_filters: Vec<ColumnFilter>,
     dynamic_filters: Vec<Arc<datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr>>,
     residual_static: Vec<Arc<dyn PhysicalExpr>>,
@@ -644,7 +849,7 @@ fn attach_stream_filters(
     stream_schema: &SchemaRef,
     exact_pushdown: bool,
 ) -> DFResult<(
-    ParquetRecordBatchStreamBuilder<ObjectStoreReader>,
+    ParquetRecordBatchStreamBuilder<Box<dyn AsyncFileReader>>,
     Vec<PostFilter>,
 )> {
     if !static_row_filters.is_empty() {
@@ -684,12 +889,19 @@ fn attach_stream_filters(
     Ok((builder, post_filters))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal stream assembler combining decoder, post-filters, projection, and metrics"
+)]
 fn build_output_stream(
-    builder: ParquetRecordBatchStreamBuilder<ObjectStoreReader>,
+    builder: ParquetRecordBatchStreamBuilder<Box<dyn AsyncFileReader>>,
     post_filters: Vec<PostFilter>,
     decoder_projection: DecoderProjection,
     early_pruner: Option<FilePruner>,
-    metrics: ParkayScanMetrics,
+    arrow_metrics: Arc<ArrowReaderMetrics>,
+    file_metrics: ParkayFileMetrics,
+    file_size_bytes: u64,
+    byte_progress: ByteProgress,
 ) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
     let stream = builder.build().map_err(parkay_err_to_df)?;
     let mapped = stream.map(move |item| {
@@ -702,14 +914,18 @@ fn build_output_stream(
                 batch = filter_record_batch(&batch, &mask)?;
             }
         }
-        let out = decoder_projection.map(&batch)?;
-        metrics.batches_emitted.add(1);
-        metrics.rows_emitted.add(out.num_rows());
-        Ok(out)
+        decoder_projection.map(&batch)
     });
+    let metered = MetricsReportingStream::new(
+        mapped,
+        arrow_metrics,
+        file_metrics,
+        file_size_bytes,
+        byte_progress,
+    );
     if let Some(pruner) = early_pruner {
-        Ok(EarlyStoppingStream::new(mapped, pruner).boxed())
+        Ok(EarlyStoppingStream::new(metered, pruner).boxed())
     } else {
-        Ok(mapped.boxed())
+        Ok(metered.boxed())
     }
 }

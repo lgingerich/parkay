@@ -13,8 +13,9 @@ use datafusion_datasource::file_stream::FileOpener;
 use datafusion_datasource::morsel::Morselizer;
 use datafusion_datasource::{PartitionedFile, TableSchema};
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
 use datafusion_physical_expr::projection::ProjectionExprs;
+use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr, conjunction,
 };
@@ -22,25 +23,35 @@ use datafusion_physical_expr_adapter::{
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory,
 };
 use datafusion_physical_plan::filter_pushdown::{FilterPushdownPropagation, PushedDown};
-use datafusion_physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
+use datafusion_physical_plan::metrics::{Count, ExecutionPlanMetricsSet};
 use datafusion_physical_plan::{
     DisplayFormatType, SortOrderPushdownResult, apply_expression_roots,
 };
+use datafusion_pruning::PruningPredicateBuilder;
 use object_store::ObjectStore;
 use parkay_arrow::ArrowError;
 
 use crate::filter::can_pushdown_filter;
 use crate::morsel::ParkayMorselizer;
 use crate::options::ParkayOptions;
+#[cfg(feature = "encryption")]
+use crate::reader::ParkayEncryptionFactory;
+use crate::reader::{
+    DefaultParkayFileReaderFactory, ParkayFileReaderFactory, ParkayFileSchemaProvider,
+};
+use crate::virtual_column::{build_virtual_columns_state, try_rewrite_file_row_index_projection};
 
 const DEFAULT_BATCH_SIZE: usize = 8192;
 
 /// `DataFusion` [`FileSource`] for scanning Parquet files with Parkay.
 ///
 /// Supports native `DataFusion` 56 morsel-driven I/O ([`FileSource::create_morselizer`]),
-/// nested struct subfield projection pruning, decode-time schema coercion, static & dynamic
-/// (`TopK` / hash-join) filter pushdown, sub-row-group byte-range repartitioning, and
-/// two-phase lazy column fetching.
+/// nested struct subfield projection pruning, decode-time schema coercion, virtual
+/// `file_row_index()` / `row_group_index` columns, static & dynamic (`TopK` / hash-join)
+/// filter pushdown, reverse row-group sort pushdown, sub-row-group byte-range
+/// repartitioning, external [`ParkayAccessPlan`](crate::ParkayAccessPlan)s, custom
+/// [`ParkayFileReaderFactory`] / [`ParkayFileSchemaProvider`] hooks, and two-phase lazy
+/// column fetching.
 #[derive(Debug, Clone)]
 pub struct ParkaySource {
     table_schema: TableSchema,
@@ -49,8 +60,13 @@ pub struct ParkaySource {
     predicate: Option<Arc<dyn PhysicalExpr>>,
     projection: ProjectionExprs,
     sort_order: Option<LexOrdering>,
+    reverse_row_groups: bool,
     file_metadata_cache: Option<Arc<FileMetadataCache>>,
     expr_adapter_factory: Option<Arc<dyn PhysicalExprAdapterFactory>>,
+    file_reader_factory: Option<Arc<dyn ParkayFileReaderFactory>>,
+    schema_provider: Option<Arc<dyn ParkayFileSchemaProvider>>,
+    #[cfg(feature = "encryption")]
+    encryption_factory: Option<Arc<dyn ParkayEncryptionFactory>>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -68,8 +84,13 @@ impl ParkaySource {
             predicate: None,
             projection,
             sort_order: None,
+            reverse_row_groups: false,
             file_metadata_cache: None,
             expr_adapter_factory: None,
+            file_reader_factory: None,
+            schema_provider: None,
+            #[cfg(feature = "encryption")]
+            encryption_factory: None,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
@@ -99,14 +120,60 @@ impl ParkaySource {
         self
     }
 
+    /// Configures a custom [`ParkayFileReaderFactory`] for storage I/O customization.
+    #[must_use]
+    pub fn with_file_reader_factory(mut self, factory: Arc<dyn ParkayFileReaderFactory>) -> Self {
+        self.file_reader_factory = Some(factory);
+        self
+    }
+
+    /// Returns the configured custom [`ParkayFileReaderFactory`], if any.
+    #[must_use]
+    pub const fn file_reader_factory(&self) -> Option<&Arc<dyn ParkayFileReaderFactory>> {
+        self.file_reader_factory.as_ref()
+    }
+
+    /// Configures a custom [`ParkayFileSchemaProvider`] deriving each file's Arrow schema
+    /// from its physical Parquet schema during lazy opening.
+    #[must_use]
+    pub fn with_schema_provider(
+        mut self,
+        schema_provider: Arc<dyn ParkayFileSchemaProvider>,
+    ) -> Self {
+        self.schema_provider = Some(schema_provider);
+        self
+    }
+
+    /// Configures a per-file [`ParkayEncryptionFactory`] for Parquet Modular Encryption.
+    #[cfg(feature = "encryption")]
+    #[must_use]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn ParkayEncryptionFactory>,
+    ) -> Self {
+        self.encryption_factory = Some(encryption_factory);
+        self
+    }
+
     pub(crate) const fn has_file_metadata_cache(&self) -> bool {
         self.file_metadata_cache.is_some()
+    }
+
+    #[cfg(feature = "encryption")]
+    pub(crate) const fn has_encryption_factory(&self) -> bool {
+        self.encryption_factory.is_some()
     }
 
     /// The configured [`ParkayOptions`].
     #[must_use]
     pub const fn options(&self) -> &ParkayOptions {
         &self.options
+    }
+
+    /// Whether sort pushdown requested reverse row-group iteration order.
+    #[must_use]
+    pub const fn reverse_row_groups(&self) -> bool {
+        self.reverse_row_groups
     }
 
     /// Attaches a filter predicate in terms of the unprojected table schema.
@@ -150,10 +217,24 @@ impl FileSource for ParkaySource {
             .clone()
             .or_else(|| base_config.expr_adapter_factory.clone())
             .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory));
-        let metrics = ParkayScanMetrics::new(&self.metrics, partition);
+        let file_reader_factory = self.file_reader_factory.clone().unwrap_or_else(|| {
+            let default_factory: Arc<dyn ParkayFileReaderFactory> =
+                Arc::new(DefaultParkayFileReaderFactory::new(object_store));
+            default_factory
+        });
+        let virtual_state = build_virtual_columns_state(
+            self.table_schema.virtual_columns(),
+            self.table_schema.file_schema(),
+            self.predicate.as_ref(),
+            self.options.pushdown_filters(),
+        )?;
 
         Ok(Box::new(ParkayMorselizer {
-            object_store,
+            partition_index: partition,
+            file_reader_factory,
+            schema_provider: self.schema_provider.clone(),
+            #[cfg(feature = "encryption")]
+            encryption_factory: self.encryption_factory.clone(),
             table_schema: self.table_schema.clone(),
             projection: self.projection.clone(),
             output_schema,
@@ -162,9 +243,11 @@ impl FileSource for ParkaySource {
             limit: base_config.limit,
             predicate: self.predicate.clone(),
             sort_order: self.sort_order.clone(),
+            reverse_row_groups: self.reverse_row_groups,
             file_metadata_cache: self.file_metadata_cache.clone(),
             expr_adapter_factory,
-            metrics,
+            virtual_state,
+            metrics: self.metrics.clone(),
         }))
     }
 
@@ -183,11 +266,17 @@ impl FileSource for ParkaySource {
     }
 
     fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
-        if self.options.pushdown_filters() {
-            self.predicate.clone()
-        } else {
-            None
+        if !self.options.pushdown_filters() {
+            return None;
         }
+        let predicate = self.predicate.as_ref()?;
+        let file_schema = self.table_schema.file_schema();
+        let exact: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(predicate)
+            .into_iter()
+            .filter(|expr| can_pushdown_filter(expr, file_schema))
+            .cloned()
+            .collect();
+        (!exact.is_empty()).then(|| conjunction(exact))
     }
 
     fn projection(&self) -> Option<&ProjectionExprs> {
@@ -211,9 +300,43 @@ impl FileSource for ParkaySource {
                 if let Some(sort_order) = &self.sort_order {
                     write!(f, ", sort_order=[{sort_order}]")?;
                 }
+                if self.reverse_row_groups {
+                    write!(f, ", reverse_row_groups=true")?;
+                }
+                if let Some(predicate) = &self.predicate {
+                    if DynamicFilterTracking::classify(predicate).contains_dynamic_filter() {
+                        write!(f, ", dynamic_rg_pruning=eligible")?;
+                    }
+                    let error_counter = Count::new();
+                    if let Some(pruning_pred) = PruningPredicateBuilder::new()
+                        .with_file_schema(Arc::clone(self.table_schema.table_schema()))
+                        .with_error_counter(&error_counter)
+                        .build(Arc::clone(predicate))
+                    {
+                        let mut guarantees: Vec<String> = pruning_pred
+                            .literal_guarantees()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect();
+                        guarantees.sort();
+                        write!(
+                            f,
+                            ", pruning_predicate={}, required_guarantees=[{}]",
+                            pruning_pred.predicate_expr(),
+                            guarantees.join(", ")
+                        )?;
+                    }
+                }
                 Ok(())
             }
-            DisplayFormatType::TreeRender => Ok(()),
+            DisplayFormatType::TreeRender => {
+                if let Some(predicate) = &self.predicate {
+                    write!(f, "predicate=")?;
+                    predicate.fmt_sql(f)?;
+                    writeln!(f)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -222,7 +345,14 @@ impl FileSource for ParkaySource {
         projection: &ProjectionExprs,
     ) -> DFResult<Option<Arc<dyn FileSource>>> {
         let mut updated = self.clone();
-        updated.projection = self.projection.try_merge(projection)?;
+        if let Some((updated_schema, merged)) =
+            try_rewrite_file_row_index_projection(&self.table_schema, &self.projection, projection)?
+        {
+            updated.table_schema = updated_schema;
+            updated.projection = merged;
+        } else {
+            updated.projection = self.projection.try_merge(projection)?;
+        }
         Ok(Some(Arc::new(updated)))
     }
 
@@ -286,7 +416,7 @@ impl FileSource for ParkaySource {
         let Ok(col_idx) = self.table_schema.table_schema().index_of(col.name()) else {
             return files;
         };
-        let descending = first.options.descending;
+        let descending = self.reverse_row_groups;
         files.sort_by(|a, b| {
             let key_a = file_sort_key(a, col_idx, descending);
             let key_b = file_sort_key(b, col_idx, descending);
@@ -314,22 +444,41 @@ impl FileSource for ParkaySource {
                 return Ok(SortOrderPushdownResult::Unsupported);
             }
         }
-        let Some(col) = order[0].expr.downcast_ref::<Column>() else {
-            return Ok(SortOrderPushdownResult::Unsupported);
+
+        let reversed_satisfies = {
+            let mut reversed_eq = eq_properties.clone();
+            reversed_eq.clear_orderings();
+            let reversed_orderings: Vec<Vec<PhysicalSortExpr>> = eq_properties
+                .oeq_class()
+                .iter()
+                .map(|ordering| ordering.iter().map(PhysicalSortExpr::reverse).collect())
+                .collect();
+            reversed_eq.add_orderings(reversed_orderings);
+            reversed_eq.ordering_satisfy(order.iter().cloned())?
         };
-        if self
-            .table_schema
-            .file_schema()
-            .index_of(col.name())
-            .is_err()
-        {
+
+        let sort_order = LexOrdering::new(order.to_vec());
+        let column_in_file_schema = sort_order.as_ref().is_some_and(|s| {
+            s.first()
+                .expr
+                .downcast_ref::<Column>()
+                .is_some_and(|col| self.table_schema.file_schema().index_of(col.name()).is_ok())
+        });
+
+        if !column_in_file_schema && !reversed_satisfies {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
-        let Some(lex) = LexOrdering::new(order.to_vec()) else {
-            return Ok(SortOrderPushdownResult::Unsupported);
-        };
+
+        let is_descending = sort_order
+            .as_ref()
+            .is_some_and(|s| s.first().options.descending);
         let mut updated = self.clone();
-        updated.sort_order = Some(lex);
+        updated.sort_order = sort_order;
+        updated.reverse_row_groups = if column_in_file_schema {
+            is_descending
+        } else {
+            true
+        };
         let inner: Arc<dyn FileSource> = Arc::new(updated);
         Ok(SortOrderPushdownResult::Inexact { inner })
     }
@@ -344,29 +493,6 @@ impl FileSource for ParkaySource {
                 .chain(self.projection.iter().map(|expr| &expr.expr)),
             f,
         )
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ParkayScanMetrics {
-    pub(crate) files_opened: Count,
-    pub(crate) metadata_cache_hits: Count,
-    pub(crate) metadata_cache_misses: Count,
-    pub(crate) batches_emitted: Count,
-    pub(crate) rows_emitted: Count,
-}
-
-impl ParkayScanMetrics {
-    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
-        Self {
-            files_opened: MetricBuilder::new(metrics).counter("files_opened", partition),
-            metadata_cache_hits: MetricBuilder::new(metrics)
-                .counter("metadata_cache_hits", partition),
-            metadata_cache_misses: MetricBuilder::new(metrics)
-                .counter("metadata_cache_misses", partition),
-            batches_emitted: MetricBuilder::new(metrics).counter("batches_emitted", partition),
-            rows_emitted: MetricBuilder::new(metrics).counter("rows_emitted", partition),
-        }
     }
 }
 
