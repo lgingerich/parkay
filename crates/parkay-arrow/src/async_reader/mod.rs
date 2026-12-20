@@ -524,6 +524,33 @@ impl ChunkDataSource for FetchedRowGroup {
     }
 }
 
+/// Target number of batches evaluated per streaming chunk in async two-phase deferred
+/// filtering. Caps peak in-flight filter arrays and payload page buffers per chunk while
+/// still coalescing multiple batches of surviving payload pages into a single I/O round trip.
+const DEFERRED_CHUNK_BATCHES: usize = 4;
+
+/// Hard upper bound on selected rows buffered per streaming chunk in async two-phase
+/// deferred filtering.
+const DEFERRED_CHUNK_ROWS_MAX: usize = 65_536;
+
+fn deferred_chunk_row_budget(batch_size: usize, row_budget: Option<usize>) -> usize {
+    let default_chunk = batch_size
+        .max(1)
+        .saturating_mul(DEFERRED_CHUNK_BATCHES)
+        .min(DEFERRED_CHUNK_ROWS_MAX);
+    match row_budget {
+        Some(limit) => limit.max(1).min(default_chunk),
+        None => default_chunk,
+    }
+}
+
+/// Filter bytes and Stage 4a prefetched chunks retained while a large deferred row group
+/// streams across multiple bounded payload chunks.
+struct DeferredContinuation {
+    filter_fetched: FetchedRowGroup,
+    prefetched_chunks: HashMap<u32, Vec<(u64, Bytes)>>,
+}
+
 /// Active row-group decoder paired with its fetched column chunk bytes.
 enum ActiveRowGroup {
     Direct {
@@ -534,10 +561,21 @@ enum ActiveRowGroup {
         decoder: RowGroupDecoder,
         fetched: FetchedRowGroup,
         spans: VecDeque<DeferredSpan>,
+        continuation: Option<DeferredContinuation>,
     },
 }
 
 impl ActiveRowGroup {
+    const fn has_continuation(&self) -> bool {
+        matches!(
+            self,
+            Self::Deferred {
+                continuation: Some(_),
+                ..
+            }
+        )
+    }
+
     fn into_decoder(self) -> RowGroupDecoder {
         match self {
             Self::Direct { decoder, .. } | Self::Deferred { decoder, .. } => decoder,
@@ -551,6 +589,7 @@ impl ActiveRowGroup {
                 decoder,
                 fetched,
                 spans,
+                ..
             } => {
                 let Some(span) = spans.pop_front() else {
                     return Ok(None);
@@ -688,7 +727,13 @@ impl<R: AsyncFileReader + 'static> Stream for ParquetRecordBatchStream<R> {
                 return Poll::Ready(None);
             }
             let row_budget = this.window.remaining_rows_needed();
-            if this.active.is_some() && this.prefetch_row_groups && row_budget.is_none() {
+            if this
+                .active
+                .as_ref()
+                .is_some_and(|active| !active.has_continuation())
+                && this.prefetch_row_groups
+                && row_budget.is_none()
+            {
                 this.drive_prefetch_nonblocking(cx);
             }
 
@@ -706,7 +751,35 @@ impl<R: AsyncFileReader + 'static> Stream for ParquetRecordBatchStream<R> {
                     }
                     Ok(None) => {
                         if let Some(finished) = this.active.take() {
-                            this.recycled_decoder = Some(finished.into_decoder().into_reuse());
+                            match *finished {
+                                ActiveRowGroup::Deferred {
+                                    decoder,
+                                    fetched,
+                                    continuation: Some(cont),
+                                    ..
+                                } => {
+                                    match std::mem::replace(&mut this.fetch_state, FetchState::Done)
+                                    {
+                                        FetchState::Idle(fetcher) => {
+                                            this.fetch_state = FetchState::InFlight(Box::pin(
+                                                continue_deferred_row_group(
+                                                    fetcher, decoder, fetched, cont, row_budget,
+                                                ),
+                                            ));
+                                        }
+                                        other => {
+                                            debug_assert!(
+                                                false,
+                                                "deferred continuation requires Idle fetch_state"
+                                            );
+                                            this.fetch_state = other;
+                                        }
+                                    }
+                                }
+                                other => {
+                                    this.recycled_decoder = Some(other.into_decoder().into_reuse());
+                                }
+                            }
                         }
                     }
                     Err(err) => {
@@ -848,7 +921,7 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
                 rg_idx,
                 decoder,
                 offset_indexes,
-                &prefetched_chunks,
+                prefetched_chunks,
                 row_budget,
             )
             .await?
@@ -885,16 +958,51 @@ async fn fetch_next_row_group<R: AsyncFileReader>(
     }
 }
 
+struct DeferredChunk {
+    spans: Vec<DeferredSpan>,
+    exhausted: bool,
+}
+
+fn collect_deferred_chunk(
+    decoder: &mut RowGroupDecoder,
+    filter_fetched: &FetchedRowGroup,
+    batch_size: usize,
+    row_budget: Option<usize>,
+) -> Result<DeferredChunk, ArrowError> {
+    let chunk_budget = deferred_chunk_row_budget(batch_size, row_budget);
+    let mut spans = Vec::new();
+    let mut total_selected = 0_usize;
+    let mut exhausted = false;
+    while total_selected < chunk_budget {
+        let remaining_limit = row_budget.map(|budget| budget.saturating_sub(total_selected));
+        if remaining_limit == Some(0) {
+            break;
+        }
+        let Some(span) = decoder.next_deferred_span(filter_fetched, batch_size, remaining_limit)?
+        else {
+            exhausted = true;
+            break;
+        };
+        total_selected = total_selected.saturating_add(span.selected());
+        spans.push(span);
+    }
+    if decoder.remaining_rows() == 0 {
+        exhausted = true;
+    }
+    Ok(DeferredChunk { spans, exhausted })
+}
+
 async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
     fetcher: &mut RgFetcher<R>,
     rg_idx: u32,
     mut decoder: RowGroupDecoder,
     mut offset_indexes: HashMap<u32, OffsetIndex>,
-    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
+    prefetched_chunks: HashMap<u32, Vec<(u64, Bytes)>>,
     row_budget: Option<usize>,
 ) -> Result<Option<Box<ActiveRowGroup>>, ArrowError> {
     // Phase 1: fetch Stage 4b filter columns only (and their OffsetIndexes if Stage 4a
-    // produced a selection bitmask), evaluate deferred windows, and drop filter buffers.
+    // produced a selection bitmask), then evaluate the first bounded chunk of deferred
+    // windows so large row groups start yielding batches without buffering the full RG.
     let filter_cols = decoder.filter_columns();
     if decoder.has_selection() {
         load_offset_indexes_async(
@@ -917,40 +1025,22 @@ async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
     }
 
     let filter_ranges = decoder.required_byte_ranges_for_columns(&filter_cols)?;
-    let filter_fetched = fetch_ranges_async(fetcher, filter_ranges, prefetched_chunks).await?;
+    let filter_fetched = fetch_ranges_async(fetcher, filter_ranges, &prefetched_chunks).await?;
 
-    let mut spans = Vec::new();
-    let mut total_selected = 0_usize;
-    loop {
-        let remaining_budget = row_budget.map(|budget| budget.saturating_sub(total_selected));
-        if remaining_budget == Some(0) {
-            break;
-        }
-        let Some(span) = decoder.next_deferred_span(
-            &filter_fetched,
-            fetcher.scan.batch_size,
-            remaining_budget,
-        )?
-        else {
-            break;
-        };
-        total_selected = total_selected.saturating_add(span.selected());
-        spans.push(span);
-        if let Some(budget) = row_budget
-            && total_selected >= budget
-        {
-            break;
-        }
-    }
-    drop(filter_fetched);
+    let chunk = collect_deferred_chunk(
+        &mut decoder,
+        &filter_fetched,
+        fetcher.scan.batch_size,
+        row_budget,
+    )?;
 
-    if spans.is_empty() {
+    if chunk.spans.is_empty() {
         fetcher.scan.recycle_decoder(decoder);
         return Ok(None);
     }
 
-    // Phase 2: fetch payload OffsetIndexes and only the surviving payload pages in one
-    // coalesced `get_byte_ranges` call.
+    // Phase 2: fetch payload OffsetIndexes once per row group and only the payload pages
+    // needed by this chunk in one coalesced `get_byte_ranges` call.
     let payload_cols = decoder.payload_columns();
     load_offset_indexes_async(
         fetcher,
@@ -964,13 +1054,59 @@ async fn fetch_two_phase_deferred_row_group<R: AsyncFileReader>(
         decoder.extend_offset_indexes(offset_indexes);
     }
 
-    let payload_ranges = decoder.required_payload_byte_ranges(&spans)?;
-    let payload_fetched = fetch_ranges_async(fetcher, payload_ranges, prefetched_chunks).await?;
+    let payload_ranges = decoder.required_payload_byte_ranges(&chunk.spans)?;
+    let payload_fetched = fetch_ranges_async(fetcher, payload_ranges, &prefetched_chunks).await?;
+    let continuation = (!chunk.exhausted).then_some(DeferredContinuation {
+        filter_fetched,
+        prefetched_chunks,
+    });
     Ok(Some(Box::new(ActiveRowGroup::Deferred {
         decoder,
         fetched: payload_fetched,
-        spans: VecDeque::from(spans),
+        spans: VecDeque::from(chunk.spans),
+        continuation,
     })))
+}
+
+async fn continue_deferred_row_group<R: AsyncFileReader>(
+    mut fetcher: Box<RgFetcher<R>>,
+    mut decoder: RowGroupDecoder,
+    prev_payload: FetchedRowGroup,
+    cont: DeferredContinuation,
+    row_budget: Option<usize>,
+) -> FetchOutput<R> {
+    let chunk = collect_deferred_chunk(
+        &mut decoder,
+        &cont.filter_fetched,
+        fetcher.scan.batch_size,
+        row_budget,
+    )?;
+    if chunk.spans.is_empty() {
+        drop(prev_payload);
+        drop(cont);
+        fetcher.scan.recycle_decoder(decoder);
+        return fetch_next_row_group(fetcher, row_budget).await;
+    }
+
+    let payload_ranges = decoder.required_payload_byte_ranges(&chunk.spans)?;
+    let payload_fetched = fetch_ranges_with_cache_async(
+        &mut fetcher,
+        payload_ranges,
+        &cont.prefetched_chunks,
+        Some(&prev_payload),
+    )
+    .await?;
+    drop(prev_payload);
+    let continuation = (!chunk.exhausted).then_some(cont);
+    Ok((
+        fetcher,
+        Some(Box::new(ActiveRowGroup::Deferred {
+            decoder,
+            fetched: payload_fetched,
+            spans: VecDeque::from(chunk.spans),
+            continuation,
+        })),
+    ))
 }
 
 async fn run_filter_machine<R: AsyncFileReader>(
@@ -1038,7 +1174,20 @@ async fn fetch_ranges_async<R: AsyncFileReader>(
     ranges: Vec<(u32, Range<u64>)>,
     prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
 ) -> Result<FetchedRowGroup, ArrowError> {
-    let (mut chunks, to_fetch) = common::partition_required_ranges(ranges, prefetched_chunks);
+    fetch_ranges_with_cache_async(fetcher, ranges, prefetched_chunks, None).await
+}
+
+async fn fetch_ranges_with_cache_async<R: AsyncFileReader>(
+    fetcher: &mut RgFetcher<R>,
+    ranges: Vec<(u32, Range<u64>)>,
+    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
+    prev_payload: Option<&FetchedRowGroup>,
+) -> Result<FetchedRowGroup, ArrowError> {
+    let (mut chunks, to_fetch) = common::partition_required_ranges_with_cache(
+        ranges,
+        prefetched_chunks,
+        prev_payload.map(|prev| &prev.chunks),
+    );
 
     if !to_fetch.is_empty() {
         let fetch_ranges: Vec<Range<u64>> =

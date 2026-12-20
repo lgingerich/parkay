@@ -24,6 +24,7 @@ pub struct ArrowReaderOptions {
     schema_options: ArrowSchemaOptions,
     verify_checksums: bool,
     encoded_pushdown: bool,
+    metadata_size_hint: Option<u64>,
     #[cfg(feature = "encryption")]
     decryption_properties: Option<Arc<FileDecryptionProperties>>,
 }
@@ -34,6 +35,7 @@ impl ArrowReaderOptions {
     /// - `schema_options`: [`ArrowSchemaOptions::new()`]
     /// - `verify_checksums`: `true`
     /// - `encoded_pushdown`: `true`
+    /// - `metadata_size_hint`: `None` (uses the 512 KiB default speculative tail read)
     /// - `decryption_properties` (`encryption` feature): `None`
     #[must_use]
     pub const fn new() -> Self {
@@ -42,6 +44,7 @@ impl ArrowReaderOptions {
             schema_options: ArrowSchemaOptions::new(),
             verify_checksums: true,
             encoded_pushdown: true,
+            metadata_size_hint: None,
             #[cfg(feature = "encryption")]
             decryption_properties: None,
         }
@@ -102,6 +105,34 @@ impl ArrowReaderOptions {
     #[must_use]
     pub const fn encoded_pushdown(&self) -> bool {
         self.encoded_pushdown
+    }
+
+    /// Sets the speculative initial tail size (in bytes) fetched when opening a Parquet
+    /// footer.
+    ///
+    /// When `None` (the default), opening fetches up to 512 KiB from the end of the file.
+    /// If the footer exceeds the initial tail read, only the missing prefix bytes before
+    /// the initial read are fetched on retry.
+    #[must_use]
+    pub const fn with_metadata_size_hint(mut self, hint_bytes: Option<u64>) -> Self {
+        self.metadata_size_hint = hint_bytes;
+        self
+    }
+
+    /// Returns the configured speculative footer tail size hint in bytes, if any.
+    #[must_use]
+    pub const fn metadata_size_hint(&self) -> Option<u64> {
+        self.metadata_size_hint
+    }
+
+    /// Returns the effective speculative tail read size in bytes (at least the 8-byte
+    /// Parquet trailer).
+    pub(crate) const fn initial_tail_size(&self) -> u64 {
+        match self.metadata_size_hint {
+            Some(hint) if hint >= 8 => hint,
+            Some(_) => 8,
+            None => super::SPECULATIVE_TAIL_BYTES,
+        }
     }
 
     /// Sets the [`FileDecryptionProperties`] used to decrypt Parquet Modular Encryption

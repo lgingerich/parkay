@@ -783,10 +783,36 @@ pub(crate) fn find_covering_slice<'a>(
     slices: &'a [(u64, Bytes)],
     range: &Range<u64>,
 ) -> Option<&'a (u64, Bytes)> {
-    let idx = slices.partition_point(|(start, _)| *start <= range.start);
-    let entry = slices.get(idx.checked_sub(1)?)?;
+    let entry = find_prefix_slice(slices, range.start)?;
     let end = entry.0.saturating_add(entry.1.len() as u64);
     (range.end <= end).then_some(entry)
+}
+
+/// Returns `Some((start, bytes))` from `slices` (sorted by ascending start offset) if a
+/// slice covers `offset` (`start <= offset < start + bytes.len()`).
+#[inline]
+fn find_prefix_slice(slices: &[(u64, Bytes)], offset: u64) -> Option<&(u64, Bytes)> {
+    let idx = slices.partition_point(|(start, _)| *start <= offset);
+    let entry = slices.get(idx.checked_sub(1)?)?;
+    let end = entry.0.saturating_add(entry.1.len() as u64);
+    (offset < end).then_some(entry)
+}
+
+/// Extracts `start..end` from `entry`, detaching small slices when they would otherwise pin
+/// a much larger backing buffer in memory across streaming chunks.
+fn take_cached_slice(entry: &(u64, Bytes), start: u64, end: u64) -> Option<Bytes> {
+    const DETACH_WASTE_BYTES: usize = 64 * 1024;
+    let rel_start = usize::try_from(start.checked_sub(entry.0)?).ok()?;
+    let rel_end = usize::try_from(end.checked_sub(entry.0)?).ok()?;
+    if rel_end > entry.1.len() || rel_start >= rel_end {
+        return None;
+    }
+    let take_len = rel_end - rel_start;
+    if entry.1.len().saturating_sub(take_len) >= DETACH_WASTE_BYTES {
+        Some(Bytes::copy_from_slice(&entry.1[rel_start..rel_end]))
+    } else {
+        Some(entry.1.slice(rel_start..rel_end))
+    }
 }
 
 /// Inserts `(start, bytes)` slices into `target` while maintaining ascending `start` order.
@@ -798,29 +824,56 @@ pub(crate) fn insert_sorted_slices(
     target.sort_by_key(|(start, _)| *start);
 }
 
-/// Partitions `ranges` into already-prefetched column slices and remaining
-/// `(column_index, byte_range)` pairs to fetch from I/O.
-pub(crate) fn partition_required_ranges(
+/// Partitions `ranges` into already-cached column slices (from `prefetched_chunks` and an
+/// optional `secondary_cache`) and remaining `(column_index, byte_range)` pairs to fetch.
+///
+/// Supports prefix reuse along page boundaries so streaming deferred chunks never re-fetch
+/// dictionary pages, straddling boundary pages, or full unindexed column chunks.
+pub(crate) fn partition_required_ranges_with_cache(
     ranges: Vec<(u32, Range<u64>)>,
     prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
+    secondary_cache: Option<&HashMap<u32, Vec<(u64, Bytes)>>>,
 ) -> (HashMap<u32, Vec<(u64, Bytes)>>, Vec<(u32, Range<u64>)>) {
     let mut chunks: HashMap<u32, Vec<(u64, Bytes)>> = HashMap::new();
     let mut to_fetch: Vec<(u32, Range<u64>)> = Vec::new();
 
-    for (col, range) in ranges {
-        if let Some(existing) = prefetched_chunks
-            .get(&col)
-            .and_then(|slices| find_covering_slice(slices, &range))
-        {
+    for (col, mut remaining) in ranges {
+        if remaining.start == remaining.end {
+            chunks
+                .entry(col)
+                .or_default()
+                .push((remaining.start, Bytes::new()));
+            continue;
+        }
+        while remaining.start < remaining.end {
+            let cached = prefetched_chunks
+                .get(&col)
+                .and_then(|slices| find_prefix_slice(slices, remaining.start))
+                .or_else(|| {
+                    secondary_cache
+                        .and_then(|cache| cache.get(&col))
+                        .and_then(|slices| find_prefix_slice(slices, remaining.start))
+                });
+            let Some(entry) = cached else {
+                break;
+            };
+            let entry_end = entry.0.saturating_add(entry.1.len() as u64);
+            let take_end = remaining.end.min(entry_end);
+            debug_assert!(take_end > remaining.start);
+            let Some(bytes) = take_cached_slice(entry, remaining.start, take_end) else {
+                break;
+            };
             let col_slices = chunks.entry(col).or_default();
             if !col_slices
                 .iter()
-                .any(|(s, b)| *s == existing.0 && b.len() == existing.1.len())
+                .any(|(s, b)| *s == remaining.start && b.len() == bytes.len())
             {
-                col_slices.push((existing.0, existing.1.clone()));
+                col_slices.push((remaining.start, bytes));
             }
-        } else {
-            to_fetch.push((col, range));
+            remaining.start = take_end;
+        }
+        if remaining.start < remaining.end {
+            to_fetch.push((col, remaining));
         }
     }
 
@@ -829,6 +882,15 @@ pub(crate) fn partition_required_ranges(
     }
 
     (chunks, to_fetch)
+}
+
+/// Partitions `ranges` into already-prefetched column slices and remaining
+/// `(column_index, byte_range)` pairs to fetch from I/O.
+pub(crate) fn partition_required_ranges(
+    ranges: Vec<(u32, Range<u64>)>,
+    prefetched_chunks: &HashMap<u32, Vec<(u64, Bytes)>>,
+) -> (HashMap<u32, Vec<(u64, Bytes)>>, Vec<(u32, Range<u64>)>) {
+    partition_required_ranges_with_cache(ranges, prefetched_chunks, None)
 }
 
 #[inline]

@@ -34,8 +34,9 @@ use crate::schema::{ArrowSchemaPlan, Projection};
 /// Default rows per emitted [`RecordBatch`] (matches `arrow-rs`).
 pub(crate) const DEFAULT_BATCH_SIZE: usize = 8192;
 
-/// Initial speculative tail read when opening a Parquet footer (64 KiB).
-pub(crate) const SPECULATIVE_TAIL_BYTES: u64 = 64 * 1024;
+/// Default speculative tail read when opening a Parquet footer (512 KiB, matching
+/// `DataFusion` 56's default so wide and multi-row-group footers open in a single RTT).
+pub(crate) const SPECULATIVE_TAIL_BYTES: u64 = 512 * 1024;
 
 /// Synchronous random-access byte source for [`ParquetRecordBatchReaderBuilder`].
 ///

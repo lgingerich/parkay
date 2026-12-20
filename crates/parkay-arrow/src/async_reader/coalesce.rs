@@ -7,11 +7,19 @@ use bytes::Bytes;
 
 use crate::ArrowError;
 
-/// Default maximum gap between two byte ranges to coalesce them into one read (64 KiB).
+/// Default maximum gap between two byte ranges to coalesce them into one read (64 KiB,
+/// tuned for local disks and in-memory readers).
 const DEFAULT_MAX_GAP_BYTES: u64 = 64 * 1024;
 
-/// Default maximum size of a single coalesced byte range (8 MiB).
+/// Default maximum size of a single coalesced byte range for local storage (8 MiB).
 const DEFAULT_MAX_RANGE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum gap bridged for remote object stores such as S3/GCS/Azure (1 MiB, matching
+/// `object_store::coalesce_ranges`).
+const OBJECT_STORE_MAX_GAP_BYTES: u64 = 1024 * 1024;
+
+/// Maximum coalesced range length for remote object stores (16 MiB).
+const OBJECT_STORE_MAX_RANGE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Configuration controlling how nearby byte ranges are merged into fewer I/O requests.
 ///
@@ -30,9 +38,26 @@ impl CoalesceConfig {
     /// `8 MiB` max coalesced range).
     #[must_use]
     pub const fn new() -> Self {
+        Self::local()
+    }
+
+    /// Preset tuned for local filesystems and low-latency NVMe/SSD storage (`64 KiB` max
+    /// gap, `8 MiB` max coalesced range).
+    #[must_use]
+    pub const fn local() -> Self {
         Self {
             max_gap_bytes: DEFAULT_MAX_GAP_BYTES,
             max_range_bytes: DEFAULT_MAX_RANGE_BYTES,
+        }
+    }
+
+    /// Preset tuned for high-latency remote object stores such as S3, GCS, or Azure Blob
+    /// Storage (`1 MiB` max gap, `16 MiB` max coalesced range).
+    #[must_use]
+    pub const fn object_store() -> Self {
+        Self {
+            max_gap_bytes: OBJECT_STORE_MAX_GAP_BYTES,
+            max_range_bytes: OBJECT_STORE_MAX_RANGE_BYTES,
         }
     }
 
@@ -345,5 +370,17 @@ mod tests {
             coalesced.scatter(&[Bytes::from_static(b"short")]),
             Err(ArrowError::Io(_))
         ));
+    }
+
+    #[test]
+    fn storage_presets_match_expected_thresholds() {
+        let local = CoalesceConfig::local();
+        assert_eq!(local, CoalesceConfig::default());
+        assert_eq!(local.max_gap_bytes(), 64 * 1024);
+        assert_eq!(local.max_range_bytes(), 8 * 1024 * 1024);
+
+        let remote = CoalesceConfig::object_store();
+        assert_eq!(remote.max_gap_bytes(), 1024 * 1024);
+        assert_eq!(remote.max_range_bytes(), 16 * 1024 * 1024);
     }
 }

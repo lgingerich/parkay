@@ -12,7 +12,7 @@ use parkay::column::ReadOptions;
 use parkay::metadata::open_encrypted;
 use parkay::metadata::{Metadata, Opened, Schema as ParquetSchema, open};
 
-use super::{ArrowReaderOptions, ChunkReader, FileChunkReader, SPECULATIVE_TAIL_BYTES};
+use super::{ArrowReaderOptions, ChunkReader, FileChunkReader};
 use crate::ArrowError;
 #[cfg(feature = "async")]
 use crate::async_reader::AsyncFileReader;
@@ -55,12 +55,16 @@ impl ParquetFile {
                 file_size,
             }));
         }
-        let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
+        let tail_start = file_size - file_size.min(options.initial_tail_size());
         let tail = reader.get_bytes(tail_start..file_size)?;
         match step_open_tail(&tail, file_size, options)? {
             TailStep::Opened(file) => Ok(file),
             TailStep::RetryFrom(start) => {
-                let full_tail = reader.get_bytes(start..file_size)?;
+                if start >= tail_start {
+                    return Err(incomplete_footer_error());
+                }
+                let prefix = reader.get_bytes(start..tail_start)?;
+                let full_tail = concat_footer_prefix_and_tail(&prefix, &tail, file_size - start)?;
                 match step_open_tail(&full_tail, file_size, options)? {
                     TailStep::Opened(file) => Ok(file),
                     TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
@@ -100,12 +104,16 @@ impl ParquetFile {
                 file_size,
             }));
         }
-        let tail_start = file_size - file_size.min(SPECULATIVE_TAIL_BYTES);
+        let tail_start = file_size - file_size.min(options.initial_tail_size());
         let tail = reader.get_bytes(tail_start..file_size).await?;
         match step_open_tail(&tail, file_size, options)? {
             TailStep::Opened(file) => Ok(file),
             TailStep::RetryFrom(start) => {
-                let full_tail = reader.get_bytes(start..file_size).await?;
+                if start >= tail_start {
+                    return Err(incomplete_footer_error());
+                }
+                let prefix = reader.get_bytes(start..tail_start).await?;
+                let full_tail = concat_footer_prefix_and_tail(&prefix, &tail, file_size - start)?;
                 match step_open_tail(&full_tail, file_size, options)? {
                     TailStep::Opened(file) => Ok(file),
                     TailStep::RetryFrom(_) => Err(incomplete_footer_error()),
@@ -251,6 +259,21 @@ fn step_open_tail(
         Opened::File { schema: None, .. } => Err(incomplete_footer_error()),
         Opened::MissingBytes { start, .. } => Ok(TailStep::RetryFrom(start)),
     }
+}
+
+fn concat_footer_prefix_and_tail(
+    prefix: &[u8],
+    tail: &[u8],
+    expected_len: u64,
+) -> Result<Vec<u8>, ArrowError> {
+    let total = prefix.len().saturating_add(tail.len());
+    if total as u64 != expected_len {
+        return Err(incomplete_footer_error());
+    }
+    let mut combined = Vec::with_capacity(total);
+    combined.extend_from_slice(prefix);
+    combined.extend_from_slice(tail);
+    Ok(combined)
 }
 
 fn incomplete_footer_error() -> ArrowError {

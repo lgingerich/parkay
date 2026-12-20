@@ -2058,3 +2058,224 @@ async fn stage4a_dict_encoded_page_pruned_fetches_dict_prefix_and_surviving_page
         file_bytes.len()
     );
 }
+
+struct RecordingChunkReader {
+    data: Bytes,
+    ranges: Mutex<Vec<Range<u64>>>,
+}
+
+impl RecordingChunkReader {
+    fn new(data: Bytes) -> Self {
+        Self {
+            data,
+            ranges: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_ranges(&self) -> Vec<Range<u64>> {
+        std::mem::take(&mut *self.ranges.lock().unwrap())
+    }
+}
+
+impl parkay_arrow::ChunkReader for RecordingChunkReader {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn get_bytes(&self, range: Range<u64>) -> Result<Bytes, ArrowError> {
+        self.ranges.lock().unwrap().push(range.clone());
+        Ok(self.data.slice(range.start as usize..range.end as usize))
+    }
+}
+
+fn build_large_footer_fixture() -> Bytes {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
+    )
+    .unwrap();
+    // Embed >64 KiB of key-value metadata so the footer exceeds 64 KiB but fits in 512 KiB.
+    let big_value = "x".repeat(96 * 1024);
+    let props = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
+            "large_meta".to_string(),
+            big_value,
+        )]))
+        .build();
+    write_batches(&[batch], props)
+}
+
+#[tokio::test]
+async fn footer_prefix_only_retry_has_zero_overlap_and_default_512k_opens_in_one_read() {
+    let file_bytes = build_large_footer_fixture();
+    let file_len = file_bytes.len() as u64;
+    assert!(
+        file_len > 96 * 1024 && file_len < 512 * 1024,
+        "fixture should be between 96 KiB and 512 KiB, got {file_len}"
+    );
+
+    // 1. Default 512 KiB speculative tail opens a >64 KiB footer in a single read (sync + async).
+    let sync_default = RecordingChunkReader::new(file_bytes.clone());
+    assert_eq!(
+        ParquetFile::open(&sync_default, &parkay_arrow::ArrowReaderOptions::new())
+            .unwrap()
+            .metadata()
+            .row_group_count(),
+        1
+    );
+    assert_eq!(sync_default.take_ranges().len(), 1);
+
+    let (mut async_default, async_default_ranges, _) =
+        RangeRecordingAsyncReader::new(file_bytes.clone());
+    assert_eq!(
+        ParquetFile::open_async(&mut async_default, &parkay_arrow::ArrowReaderOptions::new())
+            .await
+            .unwrap()
+            .metadata()
+            .row_group_count(),
+        1
+    );
+    assert_eq!(async_default_ranges.lock().unwrap().len(), 1);
+
+    // 2. Small metadata_size_hint triggers exactly 2 reads with zero overlap:
+    //    read 1 = (file_len - 16)..file_len, read 2 = footer_start..(file_len - 16).
+    let small_opts = parkay_arrow::ArrowReaderOptions::new().with_metadata_size_hint(Some(16));
+    assert_eq!(small_opts.metadata_size_hint(), Some(16));
+
+    let sync_small = RecordingChunkReader::new(file_bytes.clone());
+    let sync_file = ParquetFile::open(&sync_small, &small_opts).unwrap();
+    assert_eq!(sync_file.metadata().row_group_count(), 1);
+    let sync_reads = sync_small.take_ranges();
+    assert_eq!(sync_reads.len(), 2, "expected 2 reads: {sync_reads:?}");
+    assert_eq!(sync_reads[0], (file_len - 16)..file_len);
+    assert_eq!(
+        sync_reads[1].end, sync_reads[0].start,
+        "retry must fetch only the non-overlapping prefix: {sync_reads:?}"
+    );
+
+    let (mut async_small, async_small_ranges, _) =
+        RangeRecordingAsyncReader::new(file_bytes.clone());
+    let async_file = ParquetFile::open_async(&mut async_small, &small_opts)
+        .await
+        .unwrap();
+    assert_eq!(async_file.metadata().row_group_count(), 1);
+    let async_reads = async_small_ranges.lock().unwrap().clone();
+    assert_eq!(async_reads, sync_reads);
+}
+
+fn build_streaming_deferred_fixture(num_rgs: usize, rows_per_rg: usize) -> Bytes {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("dict_payload", DataType::Utf8, false),
+    ]));
+    let cats = ["alpha-cat", "beta-cat", "gamma-cat", "delta-cat"];
+    let mut batches = Vec::with_capacity(num_rgs);
+    for rg in 0..num_rgs {
+        let base = rg * rows_per_rg;
+        let k =
+            Int32Array::from_iter_values((0..rows_per_rg).map(|i| i32::try_from(i % 20).unwrap()));
+        let payload = StringArray::from_iter_values(
+            (0..rows_per_rg).map(|i| format!("rg{rg}-row{:06}-{}", base + i, "p".repeat(64))),
+        );
+        let dict_payload =
+            StringArray::from_iter_values((0..rows_per_rg).map(|i| cats[(base + i) % cats.len()]));
+        batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(k), Arc::new(payload), Arc::new(dict_payload)],
+            )
+            .unwrap(),
+        );
+    }
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .set_data_page_size_limit(2048)
+        .set_data_page_row_count_limit(128)
+        .set_write_batch_size(64)
+        .set_dictionary_enabled(false)
+        .set_column_dictionary_enabled("dict_payload".into(), true)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    write_batches(&batches, props)
+}
+
+#[tokio::test]
+async fn streaming_deferred_async_fetches_bounded_chunks_and_matches_sync() {
+    let file_bytes = build_streaming_deferred_fixture(2, 2_000);
+    let file = ParquetFile::open(&file_bytes, &parkay_arrow::ArrowReaderOptions::new()).unwrap();
+    // Projected filter column `k` has values `0..20` in every page, so `k >= 10` matches 50%
+    // of every page, cannot be resolved by RG/page stats, and exercises Stage 4b streaming.
+    let filter = RowFilter::single(ColumnFilter::gt_eq("k", 10_i32));
+    let batch_size = 64_usize;
+
+    let sync_batches: Vec<RecordBatch> =
+        ParquetRecordBatchReaderBuilder::from_file(file_bytes.clone(), file.clone())
+            .with_batch_size(batch_size)
+            .with_filter(&filter)
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let schema = Arc::clone(file.arrow_schema());
+    let expected = concat_batches(&schema, &sync_batches);
+    assert_eq!(expected.num_rows(), 2_000);
+
+    // 1. Full stream matches sync for both prefetch=true and prefetch=false, with zero
+    //    duplicate byte ranges fetched across streaming chunks.
+    let mut full_bytes_read = 0_u64;
+    for prefetch in [false, true] {
+        let (rec_reader, recorded, _calls) = RangeRecordingAsyncReader::new(file_bytes.clone());
+        let stream = ParquetRecordBatchStreamBuilder::from_file(rec_reader, file.clone())
+            .with_coalesce_config(parkay_arrow::CoalesceConfig::new().with_max_gap_bytes(0))
+            .with_batch_size(batch_size)
+            .with_prefetch_row_groups(prefetch)
+            .with_filter(&filter)
+            .unwrap()
+            .build()
+            .unwrap();
+        let got = concat_batches(&schema, &collect_stream(stream).await.unwrap());
+        assert_eq!(got, expected, "mismatch for prefetch={prefetch}");
+
+        let ranges = recorded.lock().unwrap().clone();
+        let total: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+        if !prefetch {
+            full_bytes_read = total;
+        }
+        // Check no exact range was fetched twice (zero dict or straddling-page re-fetch).
+        let mut sorted = ranges;
+        sorted.sort_by_key(|r| (r.start, r.end));
+        for pair in sorted.windows(2) {
+            assert!(
+                pair[0].end <= pair[1].start,
+                "overlapping re-fetch across deferred chunks (prefetch={prefetch}): {pair:?}"
+            );
+        }
+    }
+
+    // 2. Pulling only the first batch of RG 0 fetches strictly less than half the RG's payload,
+    //    proving Chunk 2+ payload pages are NOT fetched until consumed.
+    let (counting, first_batch_bytes, _calls) = CountingAsyncReader::new(file_bytes.clone(), false);
+    let mut stream = ParquetRecordBatchStreamBuilder::from_file(counting, file)
+        .with_coalesce_config(parkay_arrow::CoalesceConfig::new().with_max_gap_bytes(0))
+        .with_batch_size(batch_size)
+        .with_prefetch_row_groups(false)
+        .with_filter(&filter)
+        .unwrap()
+        .build()
+        .unwrap();
+    let first = next_item(&mut stream).await.unwrap().unwrap();
+    assert!(
+        first.num_rows() > 0 && first.num_rows() <= batch_size,
+        "unexpected first batch size: {}",
+        first.num_rows()
+    );
+    let bytes_after_first = first_batch_bytes.load(Ordering::Relaxed);
+    assert!(
+        bytes_after_first < full_bytes_read / 4,
+        "expected streaming deferred first batch to fetch < 1/4 of full scan bytes: \
+         first={bytes_after_first}, full={full_bytes_read}"
+    );
+}
