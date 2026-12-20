@@ -10,7 +10,9 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use arrow_array::types::{ArrowPrimitiveType, Float16Type};
 use arrow_schema::{DataType, Schema, SortOptions, TimeUnit as ArrowTimeUnit};
+use datafusion_common::arrow::datatypes::i256;
 use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
 use datafusion_physical_expr::expressions::Column;
@@ -88,18 +90,26 @@ impl BoundAccumulator {
                 }
             }
             BoundState::Exact(cur) => match scalar.partial_cmp(&cur) {
-                Some(ord) => {
-                    let chosen = if ord == wanted { scalar } else { cur };
+                Some(ord) if ord == wanted => {
                     if rg_exact {
-                        BoundState::Exact(chosen)
+                        BoundState::Exact(scalar)
                     } else {
-                        BoundState::Inexact(chosen)
+                        BoundState::Inexact(scalar)
                     }
                 }
+                Some(_) => BoundState::Exact(cur),
                 None => BoundState::Invalid,
             },
             BoundState::Inexact(cur) => match scalar.partial_cmp(&cur) {
-                Some(ord) => BoundState::Inexact(if ord == wanted { scalar } else { cur }),
+                Some(ord) if ord == wanted => {
+                    if rg_exact {
+                        BoundState::Exact(scalar)
+                    } else {
+                        BoundState::Inexact(scalar)
+                    }
+                }
+                Some(Ordering::Equal) if rg_exact => BoundState::Exact(scalar),
+                Some(_) => BoundState::Inexact(cur),
                 None => BoundState::Invalid,
             },
             BoundState::Invalid => BoundState::Invalid,
@@ -126,8 +136,55 @@ fn total_uncompressed_byte_size(metadata: &Metadata) -> Precision<usize> {
     usize::try_from(total_bytes).map_or(Precision::Absent, Precision::Inexact)
 }
 
+fn empty_file_statistics(
+    table_schema: &Schema,
+    num_rows: Precision<usize>,
+    total_byte_size: Precision<usize>,
+) -> Statistics {
+    let column_statistics = table_schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let byte_size = if field.data_type().primitive_width().is_some() {
+                Precision::Exact(0)
+            } else {
+                Precision::Absent
+            };
+            ColumnStatistics {
+                null_count: Precision::Exact(0),
+                byte_size,
+                ..ColumnStatistics::new_unknown()
+            }
+        })
+        .collect();
+    Statistics {
+        num_rows,
+        total_byte_size,
+        column_statistics,
+    }
+}
+
+fn missing_column_statistics(
+    data_type: &DataType,
+    num_rows: Precision<usize>,
+    num_rows_usize: Option<usize>,
+) -> ColumnStatistics {
+    let null_bound = ScalarValue::try_from(data_type)
+        .ok()
+        .map_or(Precision::Absent, Precision::Exact);
+    let byte_size = fixed_column_byte_size(data_type, num_rows_usize);
+    ColumnStatistics {
+        null_count: num_rows,
+        min_value: null_bound.clone(),
+        max_value: null_bound,
+        byte_size,
+        ..ColumnStatistics::new_unknown()
+    }
+}
+
 /// Builds `DataFusion` file-level [`Statistics`] (row count, total byte size, and
-/// per-column `null_count`, `min_value`, `max_value`) from an opened [`ParquetFile`].
+/// per-column `null_count`, `min_value`, `max_value`, `distinct_count`, `byte_size`)
+/// from an opened [`ParquetFile`].
 pub(crate) fn statistics_from_parquet_file(
     file: &ParquetFile,
     table_schema: &Schema,
@@ -136,23 +193,14 @@ pub(crate) fn statistics_from_parquet_file(
     let parquet_schema = file.parquet_schema();
 
     let total_rows_u64 = metadata.row_count();
-    let num_rows = usize::try_from(total_rows_u64).map_or(Precision::Absent, Precision::Exact);
+    let num_rows_usize = usize::try_from(total_rows_u64).ok();
+    let num_rows = num_rows_usize.map_or(Precision::Absent, Precision::Exact);
     let total_byte_size = total_uncompressed_byte_size(metadata);
     let rg_count = metadata.row_group_count();
     let field_count = table_schema.fields().len();
 
     if rg_count == 0 || total_rows_u64 == 0 {
-        let column_statistics = (0..field_count)
-            .map(|_| ColumnStatistics {
-                null_count: Precision::Exact(0),
-                ..ColumnStatistics::new_unknown()
-            })
-            .collect();
-        return Statistics {
-            num_rows,
-            total_byte_size,
-            column_statistics,
-        };
+        return empty_file_statistics(table_schema, num_rows, total_byte_size);
     }
 
     let mut field_leaf_indices: Vec<Option<u32>> = Vec::with_capacity(field_count);
@@ -179,7 +227,9 @@ pub(crate) fn statistics_from_parquet_file(
     let extracted_ok = !extract_cols.is_empty()
         && metadata
             .extract(
-                &Request::new(Columns::Indices(&extract_cols), 0..rg_count).with_statistics(),
+                &Request::new(Columns::Indices(&extract_cols), 0..rg_count)
+                    .with_location()
+                    .with_statistics(),
                 &mut facts,
             )
             .is_ok();
@@ -190,42 +240,148 @@ pub(crate) fn statistics_from_parquet_file(
         .flatten()
         .and_then(|orders| orders.collect::<Result<Vec<_>, _>>().ok());
 
-    let mut column_statistics = Vec::with_capacity(field_count);
-    for (field_idx, field) in table_schema.fields().iter().enumerate() {
-        if !present_in_file[field_idx] {
-            column_statistics.push(ColumnStatistics {
-                null_count: num_rows,
-                ..ColumnStatistics::new_unknown()
-            });
-            continue;
-        }
-        let col_stats = field_leaf_indices[field_idx]
-            .filter(|_| extracted_ok)
-            .and_then(|leaf_idx| {
-                let col_pos = extract_cols.binary_search(&leaf_idx).ok()?;
-                let col_slot_idx = u32::try_from(col_pos).ok()?;
-                let col_order = column_orders
-                    .as_ref()
-                    .and_then(|orders| orders.get(leaf_idx as usize).copied());
-                Some(summarize_leaf_column(
-                    metadata,
-                    parquet_schema,
-                    &facts,
-                    rg_count,
-                    leaf_idx,
-                    col_slot_idx,
-                    col_order,
-                    field.data_type(),
-                ))
-            })
-            .unwrap_or_else(ColumnStatistics::new_unknown);
-        column_statistics.push(col_stats);
-    }
+    let column_statistics = table_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(field_idx, field)| {
+            if !present_in_file[field_idx] {
+                return missing_column_statistics(field.data_type(), num_rows, num_rows_usize);
+            }
+            field_leaf_indices[field_idx]
+                .filter(|_| extracted_ok)
+                .and_then(|leaf_idx| {
+                    let col_pos = extract_cols.binary_search(&leaf_idx).ok()?;
+                    let col_slot_idx = u32::try_from(col_pos).ok()?;
+                    let col_order = column_orders
+                        .as_ref()
+                        .and_then(|orders| orders.get(leaf_idx as usize).copied());
+                    Some(summarize_leaf_column(
+                        metadata,
+                        parquet_schema,
+                        &facts,
+                        rg_count,
+                        num_rows_usize,
+                        leaf_idx,
+                        col_slot_idx,
+                        col_order,
+                        field.data_type(),
+                    ))
+                })
+                .unwrap_or_else(|| {
+                    ColumnStatistics::new_unknown()
+                        .with_byte_size(fixed_column_byte_size(field.data_type(), num_rows_usize))
+                })
+        })
+        .collect();
 
     Statistics {
         num_rows,
         total_byte_size,
         column_statistics,
+    }
+}
+
+/// Computes the exact in-memory byte size for fixed-width primitive Arrow types.
+fn fixed_column_byte_size(data_type: &DataType, num_rows: Option<usize>) -> Precision<usize> {
+    let (Some(width), Some(rows)) = (data_type.primitive_width(), num_rows) else {
+        return Precision::Absent;
+    };
+    width
+        .checked_mul(rows)
+        .map_or(Precision::Absent, Precision::Exact)
+}
+
+/// Accumulates null counts, distinct counts, uncompressed byte sizes, and min/max bounds
+/// across all row groups of a single flat leaf column.
+struct LeafStatsSummary {
+    total_nulls: u64,
+    null_count_known: bool,
+    any_null_count: bool,
+    total_uncompressed: u64,
+    has_all_locations: bool,
+    non_empty_rgs: u32,
+    ndv_rgs: u32,
+    max_distinct: Option<u64>,
+    min_acc: BoundAccumulator,
+    max_acc: BoundAccumulator,
+}
+
+impl LeafStatsSummary {
+    const fn new() -> Self {
+        Self {
+            total_nulls: 0,
+            null_count_known: true,
+            any_null_count: false,
+            total_uncompressed: 0,
+            has_all_locations: true,
+            non_empty_rgs: 0,
+            ndv_rgs: 0,
+            max_distinct: None,
+            min_acc: BoundAccumulator::new(BoundKind::Min),
+            max_acc: BoundAccumulator::new(BoundKind::Max),
+        }
+    }
+
+    fn record_null_count(&mut self, rg_nulls: Option<u64>, rg_rows: u64) -> bool {
+        match rg_nulls {
+            Some(nc) if nc <= rg_rows => {
+                self.any_null_count = true;
+                match self.total_nulls.checked_add(nc) {
+                    Some(sum) => self.total_nulls = sum,
+                    None => self.null_count_known = false,
+                }
+                true
+            }
+            Some(_) => {
+                self.null_count_known = false;
+                self.min_acc.invalidate();
+                self.max_acc.invalidate();
+                false
+            }
+            None => {
+                self.null_count_known = false;
+                true
+            }
+        }
+    }
+
+    fn finish(self, arrow_type: &DataType, num_rows: Option<usize>) -> ColumnStatistics {
+        let null_count = if self.null_count_known {
+            usize::try_from(self.total_nulls).map_or(Precision::Absent, Precision::Exact)
+        } else if self.any_null_count {
+            usize::try_from(self.total_nulls).map_or(Precision::Absent, Precision::Inexact)
+        } else {
+            Precision::Absent
+        };
+
+        // Match DataFusion's 75% partial NDV threshold (`PARTIAL_NDV_THRESHOLD = 0.75`) using
+        // exact integer arithmetic: report `Inexact(max_distinct)` when at least 3/4 of
+        // non-empty row groups carry `distinct_count`.
+        let required_ndv_rgs = self.non_empty_rgs.saturating_mul(3).div_ceil(4);
+        let distinct_count = if self.non_empty_rgs > 0 && self.ndv_rgs >= required_ndv_rgs {
+            self.max_distinct
+                .and_then(|dc| usize::try_from(dc).ok())
+                .map_or(Precision::Absent, Precision::Inexact)
+        } else {
+            Precision::Absent
+        };
+
+        let byte_size = match fixed_column_byte_size(arrow_type, num_rows) {
+            exact @ Precision::Exact(_) => exact,
+            _ if self.has_all_locations => usize::try_from(self.total_uncompressed)
+                .map_or(Precision::Absent, Precision::Inexact),
+            _ => Precision::Absent,
+        };
+
+        ColumnStatistics {
+            null_count,
+            max_value: self.max_acc.finish(),
+            min_value: self.min_acc.finish(),
+            sum_value: Precision::Absent,
+            distinct_count,
+            byte_size,
+        }
     }
 }
 
@@ -238,16 +394,19 @@ fn summarize_leaf_column(
     parquet_schema: &parkay::metadata::Schema,
     facts: &ChunkFacts,
     rg_count: u32,
+    num_rows: Option<usize>,
     leaf_idx: u32,
     col_slot_idx: u32,
     column_order: Option<ColumnOrder>,
     arrow_type: &DataType,
 ) -> ColumnStatistics {
     let Some(node) = parquet_schema.column(leaf_idx) else {
-        return ColumnStatistics::new_unknown();
+        return ColumnStatistics::new_unknown()
+            .with_byte_size(fixed_column_byte_size(arrow_type, num_rows));
     };
     let Some(phys) = node.physical_type() else {
-        return ColumnStatistics::new_unknown();
+        return ColumnStatistics::new_unknown()
+            .with_byte_size(fixed_column_byte_size(arrow_type, num_rows));
     };
     let logical = node.logical_type();
     let type_length = node.type_length();
@@ -261,46 +420,49 @@ fn summarize_leaf_column(
         Some(LogicalType::Decimal { .. } | LogicalType::Float16)
     );
 
-    let mut total_nulls: u64 = 0;
-    let mut null_count_known = true;
-    let mut min_acc = BoundAccumulator::new(BoundKind::Min);
-    let mut max_acc = BoundAccumulator::new(BoundKind::Max);
+    let mut summary = LeafStatsSummary::new();
     let created_by = metadata.created_by().unwrap_or(Some("parquet-mr"));
 
     for rg in 0..rg_count {
+        let slot = ChunkSlot {
+            row_group: rg,
+            column: col_slot_idx,
+        };
+        if let Some(loc) = facts.location(slot) {
+            summary.total_uncompressed = summary
+                .total_uncompressed
+                .saturating_add(loc.uncompressed_size());
+        } else {
+            summary.has_all_locations = false;
+        }
+
         let rg_rows = metadata.row_group_row_count(rg).unwrap_or(0);
         if rg_rows == 0 {
             continue;
         }
-        let Some(stats) = facts.statistics(ChunkSlot {
-            row_group: rg,
-            column: col_slot_idx,
-        }) else {
-            null_count_known &= is_required;
-            min_acc.invalidate();
-            max_acc.invalidate();
-            break;
+        summary.non_empty_rgs += 1;
+
+        let Some(stats) = facts.statistics(slot) else {
+            summary.null_count_known &= is_required;
+            summary.min_acc.invalidate();
+            summary.max_acc.invalidate();
+            continue;
         };
+
+        if let Some(dc) = stats.distinct_count() {
+            summary.ndv_rgs += 1;
+            summary.max_distinct = Some(summary.max_distinct.map_or(dc, |cur| cur.max(dc)));
+        }
 
         let rg_nulls = if is_required {
             Some(0)
         } else {
             stats.null_count()
         };
-        match rg_nulls {
-            Some(nc) if nc <= rg_rows => match total_nulls.checked_add(nc) {
-                Some(sum) => total_nulls = sum,
-                None => null_count_known = false,
-            },
-            Some(_) => {
-                null_count_known = false;
-                min_acc.invalidate();
-                max_acc.invalidate();
-                break;
-            }
-            None => null_count_known = false,
-        }
-        if rg_nulls == Some(rg_rows) || (min_acc.is_invalid() && max_acc.is_invalid()) {
+        if !summary.record_null_count(rg_nulls, rg_rows)
+            || rg_nulls == Some(rg_rows)
+            || (summary.min_acc.is_invalid() && summary.max_acc.is_invalid())
+        {
             continue;
         }
 
@@ -313,8 +475,8 @@ fn summarize_leaf_column(
             stats.bounds_are_deprecated(),
             stats.nan_count(),
         ) {
-            min_acc.invalidate();
-            max_acc.invalidate();
+            summary.min_acc.invalidate();
+            summary.max_acc.invalidate();
             continue;
         }
 
@@ -322,13 +484,13 @@ fn summarize_leaf_column(
             decode_bound_scalar(bytes, phys, logical, type_length, target_type)
                 .map(|scalar| wrap_dictionary_scalar(scalar, arrow_type))
         };
-        min_acc.update(
+        summary.min_acc.update(
             stats.min(metadata, facts),
             stats.min_is_exact(),
             is_byte_array,
             decode,
         );
-        max_acc.update(
+        summary.max_acc.update(
             stats.max(metadata, facts),
             stats.max_is_exact(),
             is_byte_array,
@@ -336,20 +498,7 @@ fn summarize_leaf_column(
         );
     }
 
-    let null_count = if null_count_known {
-        usize::try_from(total_nulls).map_or(Precision::Absent, Precision::Exact)
-    } else {
-        Precision::Absent
-    };
-
-    ColumnStatistics {
-        null_count,
-        max_value: max_acc.finish(),
-        min_value: min_acc.finish(),
-        sum_value: Precision::Absent,
-        distinct_count: Precision::Absent,
-        byte_size: Precision::Absent,
-    }
+    summary.finish(arrow_type, num_rows)
 }
 
 pub(crate) fn unwrap_dictionary_type(mut dt: &DataType) -> &DataType {
@@ -443,6 +592,17 @@ fn decode_bound_scalar(
                     }
                     Some(ScalarValue::FixedSizeBinary(*size, Some(bytes.to_vec())))
                 }
+                DataType::Float16 => {
+                    if !matches!(logical, Some(LogicalType::Float16)) {
+                        return None;
+                    }
+                    let arr: [u8; 2] = bytes.try_into().ok()?;
+                    let v = <Float16Type as ArrowPrimitiveType>::Native::from_le_bytes(arr);
+                    if v.is_nan() {
+                        return None;
+                    }
+                    Some(ScalarValue::Float16(Some(v)))
+                }
                 DataType::Decimal128(precision, scale) => {
                     if !matches!(
                         logical,
@@ -452,6 +612,16 @@ fn decode_bound_scalar(
                     }
                     let val = decode_be_signed_i128(bytes)?;
                     Some(ScalarValue::Decimal128(Some(val), *precision, *scale))
+                }
+                DataType::Decimal256(precision, scale) => {
+                    if !matches!(
+                        logical,
+                        Some(LogicalType::Decimal { scale: s, .. }) if s == i32::from(*scale)
+                    ) {
+                        return None;
+                    }
+                    let val = decode_be_signed_i256(bytes)?;
+                    Some(ScalarValue::Decimal256(Some(val), *precision, *scale))
                 }
                 _ => None,
             }
@@ -719,6 +889,17 @@ fn decode_be_signed_i128(bytes: &[u8]) -> Option<i128> {
     let start = 16 - bytes.len();
     buf[start..].copy_from_slice(bytes);
     Some(i128::from_be_bytes(buf))
+}
+
+fn decode_be_signed_i256(bytes: &[u8]) -> Option<i256> {
+    if bytes.is_empty() || bytes.len() > 32 {
+        return None;
+    }
+    let fill = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+    let mut buf = [fill; 32];
+    let start = 32 - bytes.len();
+    buf[start..].copy_from_slice(bytes);
+    Some(i256::from_be_bytes(buf))
 }
 
 /// Extracts a file-level [`LexOrdering`] from an opened [`ParquetFile`]'s row-group
@@ -1230,5 +1411,76 @@ mod tests {
         let stats = statistics_from_parquet_file(&file, &schema);
         assert_eq!(stats.column_statistics[0].null_count, Precision::Exact(0));
         assert_eq!(stats.column_statistics[1].null_count, Precision::Absent);
+        // Column byte sizes are still computed even when Parquet statistics are disabled.
+        assert_eq!(stats.column_statistics[0].byte_size, Precision::Exact(12));
+        assert_eq!(stats.column_statistics[1].byte_size, Precision::Exact(12));
+    }
+
+    #[test]
+    fn statistics_report_column_byte_sizes_mixed_exactness_and_missing_null_bounds() {
+        use arrow_array::{Int64Array, StringArray};
+
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        let short_min = "aaa";
+        let long_mid = format!("mmm_{}", "x".repeat(120));
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&file_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![Some(short_min), Some("bbb")])),
+            ],
+        )
+        .expect("b1");
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&file_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![3, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some(long_mid.as_str()),
+                    Some("zzz"),
+                ])),
+            ],
+        )
+        .expect("b2");
+
+        let props = WriterProperties::builder()
+            .set_statistics_truncate_length(Some(16))
+            .build();
+        let file = write_parquet_batches(&file_schema, &[b1, b2], props);
+
+        let table_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8View, true),
+            Field::new("absent_col", DataType::Int32, true),
+        ]);
+        let stats = statistics_from_parquet_file(&file, &table_schema);
+        assert_eq!(stats.num_rows, Precision::Exact(4));
+        // Fixed-width primitive: 4 * 8 = 32 bytes exact.
+        assert_eq!(stats.column_statistics[0].byte_size, Precision::Exact(32));
+        // Variable-width string: inexact uncompressed Parquet size (> 0).
+        assert!(matches!(
+            stats.column_statistics[1].byte_size,
+            Precision::Inexact(n) if n > 0
+        ));
+        // Global min "aaa" came from RG 0 where min_is_exact = true, so RG 1's truncated
+        // larger min ("mmm_...") must NOT downgrade global min to Inexact!
+        assert_eq!(
+            stats.column_statistics[1].min_value,
+            Precision::Exact(ScalarValue::Utf8View(Some("aaa".to_owned())))
+        );
+        // Missing column reports exact NULL bounds, exact num_rows nulls, and exact byte_size.
+        assert_eq!(stats.column_statistics[2].null_count, Precision::Exact(4));
+        assert_eq!(
+            stats.column_statistics[2].min_value,
+            Precision::Exact(ScalarValue::Int32(None))
+        );
+        assert_eq!(
+            stats.column_statistics[2].max_value,
+            Precision::Exact(ScalarValue::Int32(None))
+        );
+        assert_eq!(stats.column_statistics[2].byte_size, Precision::Exact(16));
     }
 }

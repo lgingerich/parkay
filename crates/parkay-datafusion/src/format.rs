@@ -12,6 +12,7 @@ use datafusion_common::{
     DEFAULT_PARQUET_EXTENSION, DataFusionError, GetExt, HashMap as DFHashMap, Result as DFResult,
     Statistics,
 };
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_compression_type::FileCompressionType;
@@ -27,6 +28,7 @@ use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_session::Session;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
+use object_store::path::Path as ObjectPath;
 use object_store::{ObjectMeta, ObjectStore};
 use parkay::metadata::{Metadata, Schema as ParquetSchema};
 use parkay_arrow::{ArrowError, ArrowReaderOptions, ParquetFile};
@@ -322,14 +324,11 @@ impl FileFormat for ParkayFormat {
             return Ok(Arc::new(Schema::empty()));
         }
 
-        let mut sorted: Vec<ObjectMeta> = objects.to_vec();
-        sorted.sort_by(|a, b| a.location.cmp(&b.location));
-
         let concurrency = usize::from(state.config_options().execution.meta_fetch_concurrency);
         let reader_options = self.options.reader_options().clone();
         let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
-        let mut schemas: Vec<Schema> = stream::iter(sorted)
+        let mut located_schemas: Vec<(ObjectPath, Schema)> = stream::iter(objects.iter().cloned())
             .map(|object| {
                 let store = Arc::clone(store);
                 let reader_options = reader_options.clone();
@@ -344,26 +343,45 @@ impl FileFormat for ParkayFormat {
                     )
                     .await
                     .map_err(parkay_err_to_df)?;
-                    Ok::<Schema, DataFusionError>(file.arrow_schema().as_ref().clone())
+                    Ok::<(ObjectPath, Schema), DataFusionError>((
+                        object.location,
+                        file.arrow_schema().as_ref().clone(),
+                    ))
                 }
             })
-            .buffered(concurrency)
+            .buffer_unordered(concurrency)
             .try_collect()
             .await?;
 
+        // Sort deterministically by object path so merged field order never depends on
+        // unordered network/filesystem completion order.
+        located_schemas.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+
         let mut seen = HashSet::new();
-        for schema in &schemas {
-            ensure_unique_field_names(schema, &mut seen)?;
+        for (location, schema) in &located_schemas {
+            ensure_unique_field_names(schema, &mut seen).map_err(|err| {
+                DataFusionError::Context(
+                    format!("Error when processing Parquet file {location}"),
+                    Box::new(err),
+                )
+            })?;
         }
+        drop(seen);
 
-        reconcile_schemas_for_merge(&mut schemas);
+        let mut schemas: Vec<Schema> = located_schemas
+            .into_iter()
+            .map(|(_, schema)| schema)
+            .collect();
+        reconcile_dictionary_schemas(&mut schemas);
 
+        let source_schemas = schemas.clone();
         let merged = if self.options.skip_metadata() {
             Schema::try_merge(schemas.iter().map(clear_non_extension_metadata))?
         } else {
             Schema::try_merge(schemas)?
         };
-        Ok(Arc::new(merged))
+        let widened = mark_partially_present_fields_nullable(merged, &source_schemas);
+        Ok(Arc::new(widened))
     }
 
     async fn infer_stats(
@@ -413,19 +431,34 @@ impl FileFormat for ParkayFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> DFResult<FileMeta> {
-        let mut reader = ObjectStoreReader::from_meta(Arc::clone(store), object);
+        let store = Arc::clone(store);
+        let object = object.clone();
+        let reader_options = self.options.reader_options().clone();
         let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
-        let (file, _) = open_parquet_file_cached(
-            &mut reader,
-            object,
-            self.options.reader_options(),
-            Some(&cache),
-        )
-        .await
-        .map_err(parkay_err_to_df)?;
-        let statistics = statistics_from_parquet_file(&file, &table_schema);
-        let ordering = ordering_from_parquet_file(&file, &table_schema);
-        Ok(FileMeta::new(statistics).with_ordering(ordering))
+
+        // Offload CPU-bound footer decoding and statistics conversion onto the tokio worker
+        // pool when running on a multi-threaded runtime so multi-file planning scales across
+        // cores rather than serializing on the planner task.
+        let fetch = async move {
+            let mut reader = ObjectStoreReader::from_meta(store, &object);
+            let (file, _) =
+                open_parquet_file_cached(&mut reader, &object, &reader_options, Some(&cache))
+                    .await
+                    .map_err(parkay_err_to_df)?;
+            let statistics = statistics_from_parquet_file(&file, &table_schema);
+            let ordering = ordering_from_parquet_file(&file, &table_schema);
+            Ok(FileMeta::new(statistics).with_ordering(ordering))
+        };
+
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                SpawnedTask::spawn(fetch)
+                    .join_unwind()
+                    .await
+                    .map_err(|err| DataFusionError::ExecutionJoin(Box::new(err)))?
+            }
+            _ => fetch.await,
+        }
     }
 
     async fn create_physical_plan(
@@ -456,45 +489,116 @@ impl FileFormat for ParkayFormat {
     }
 }
 
-/// Reconciles per-file Arrow schemas before [`Schema::try_merge`]:
-///
-/// 1. Any column absent from at least one file is marked nullable so scans of files missing
-///    that column can synthesize `NULL` arrays without violating schema nullability.
-/// 2. Any column whose files disagree only on `DataType::Dictionary` wrapping around the
-///    same underlying value type (for example, `Dictionary(Int32, Utf8)` in one file and
-///    plain `Utf8` in another under `with_preserve_dictionary(true)`) is unified to the
-///    unwrapped value type so `Schema::try_merge` succeeds.
-struct FieldSummary {
-    count: usize,
+/// Maximum nested Arrow schema depth traversed during recursive nullability widening.
+const SCHEMA_WIDEN_DEPTH_MAX: u16 = 256;
+
+struct DictFieldSummary {
+    all_dictionary: bool,
+    common_key: Option<DataType>,
     first_type: DataType,
     exact_match: bool,
     unwrapped_value_type: DataType,
     unwrapped_match: bool,
 }
 
-fn reconcile_schemas_for_merge(schemas: &mut [Schema]) {
+/// Returns the smallest Arrow dictionary index type that can represent both `a` and `b`.
+fn widen_dictionary_key(a: &DataType, b: &DataType) -> Option<DataType> {
+    if a == b {
+        return Some(a.clone());
+    }
+    let rank = |dt: &DataType| -> Option<(bool, u8)> {
+        match dt {
+            DataType::Int8 => Some((true, 8)),
+            DataType::Int16 => Some((true, 16)),
+            DataType::Int32 => Some((true, 32)),
+            DataType::Int64 => Some((true, 64)),
+            DataType::UInt8 => Some((false, 8)),
+            DataType::UInt16 => Some((false, 16)),
+            DataType::UInt32 => Some((false, 32)),
+            DataType::UInt64 => Some((false, 64)),
+            _ => None,
+        }
+    };
+    let (a_signed, a_bits) = rank(a)?;
+    let (b_signed, b_bits) = rank(b)?;
+    if a_signed == b_signed {
+        let bits = a_bits.max(b_bits);
+        return Some(match (a_signed, bits) {
+            (true, 8) => DataType::Int8,
+            (true, 16) => DataType::Int16,
+            (true, 32) => DataType::Int32,
+            (true, 64) => DataType::Int64,
+            (false, 8) => DataType::UInt8,
+            (false, 16) => DataType::UInt16,
+            (false, 32) => DataType::UInt32,
+            _ => DataType::UInt64,
+        });
+    }
+    let (signed_bits, unsigned_bits) = if a_signed {
+        (a_bits, b_bits)
+    } else {
+        (b_bits, a_bits)
+    };
+    if signed_bits > unsigned_bits {
+        return Some(match signed_bits {
+            16 => DataType::Int16,
+            32 => DataType::Int32,
+            _ => DataType::Int64,
+        });
+    }
+    Some(match unsigned_bits {
+        8 => DataType::Int16,
+        16 => DataType::Int32,
+        32 => DataType::Int64,
+        _ => DataType::UInt64,
+    })
+}
+
+/// Reconciles per-file dictionary types before [`Schema::try_merge`]:
+///
+/// - When every file carrying a column uses `DataType::Dictionary(k_i, v)` with the same
+///   value type `v` but differing key widths, widens all occurrences to the smallest common
+///   dictionary key type.
+/// - When some files use `Dictionary(_, v)` and others use plain `v`, unwraps the
+///   dictionary to `v` so `Schema::try_merge` succeeds without re-encoding plain files.
+fn reconcile_dictionary_schemas(schemas: &mut [Schema]) {
     if schemas.len() <= 1 {
         return;
     }
 
-    let mut summaries: HashMap<String, FieldSummary> = HashMap::new();
+    let mut summaries: HashMap<String, DictFieldSummary> = HashMap::new();
     for schema in schemas.iter() {
         for field in schema.fields() {
             let dt = field.data_type();
             let unwrapped = unwrap_dictionary_type(dt);
+            let dict_key = match dt {
+                DataType::Dictionary(k, _) => Some(k.as_ref()),
+                _ => None,
+            };
             summaries
                 .entry(field.name().clone())
                 .and_modify(|summary| {
-                    summary.count += 1;
                     if summary.first_type != *dt {
                         summary.exact_match = false;
                     }
                     if summary.unwrapped_value_type != *unwrapped {
                         summary.unwrapped_match = false;
                     }
+                    if let (true, Some(cur_key), Some(next_key)) =
+                        (summary.all_dictionary, &summary.common_key, dict_key)
+                    {
+                        summary.common_key = widen_dictionary_key(cur_key, next_key);
+                        if summary.common_key.is_none() {
+                            summary.all_dictionary = false;
+                        }
+                    } else {
+                        summary.all_dictionary = false;
+                        summary.common_key = None;
+                    }
                 })
-                .or_insert_with(|| FieldSummary {
-                    count: 1,
+                .or_insert_with(|| DictFieldSummary {
+                    all_dictionary: dict_key.is_some(),
+                    common_key: dict_key.cloned(),
                     first_type: dt.clone(),
                     exact_match: true,
                     unwrapped_value_type: unwrapped.clone(),
@@ -503,7 +607,6 @@ fn reconcile_schemas_for_merge(schemas: &mut [Schema]) {
         }
     }
 
-    let file_count = schemas.len();
     for schema in schemas.iter_mut() {
         let mut changed = false;
         let new_fields: Vec<FieldRef> = schema
@@ -513,25 +616,264 @@ fn reconcile_schemas_for_merge(schemas: &mut [Schema]) {
                 let Some(summary) = summaries.get(field.name()) else {
                     return Arc::clone(field);
                 };
-                let needs_nullable = summary.count < file_count && !field.is_nullable();
-                let needs_unwrap = !summary.exact_match && summary.unwrapped_match;
-                if !needs_nullable && !needs_unwrap {
+                if summary.exact_match || !summary.unwrapped_match {
+                    return Arc::clone(field);
+                }
+                let target_type = if summary.all_dictionary
+                    && let Some(ref key_type) = summary.common_key
+                {
+                    DataType::Dictionary(
+                        Box::new(key_type.clone()),
+                        Box::new(summary.unwrapped_value_type.clone()),
+                    )
+                } else {
+                    summary.unwrapped_value_type.clone()
+                };
+                if *field.data_type() == target_type {
                     return Arc::clone(field);
                 }
                 changed = true;
-                let mut updated = field.as_ref().clone();
-                if needs_nullable {
-                    updated = updated.with_nullable(true);
-                }
-                if needs_unwrap {
-                    updated = updated.with_data_type(summary.unwrapped_value_type.clone());
-                }
-                Arc::new(updated)
+                Arc::new(field.as_ref().clone().with_data_type(target_type))
             })
             .collect();
 
         if changed {
             *schema = Schema::new_with_metadata(new_fields, schema.metadata().clone());
         }
+    }
+}
+
+/// Recursively widens top-level and nested (`Struct`, `List`, `LargeList`) fields that are
+/// absent from one or more source schemas to `nullable = true`.
+///
+/// An absent parent struct produces a null parent rather than null values for every required
+/// child, so child fields are compared only across files where their parent struct exists.
+fn mark_partially_present_fields_nullable(schema: Schema, sources: &[Schema]) -> Schema {
+    if sources.len() <= 1
+        || sources[1..]
+            .iter()
+            .all(|source| source.fields() == sources[0].fields())
+    {
+        return schema;
+    }
+    let source_fields: Vec<&Fields> = sources.iter().map(Schema::fields).collect();
+    let fields = widen_fields(schema.fields(), &source_fields, 0);
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+fn widen_fields(fields: &Fields, sources: &[&Fields], depth: u16) -> Fields {
+    if depth >= SCHEMA_WIDEN_DEPTH_MAX {
+        return fields.clone();
+    }
+    if !sources.is_empty()
+        && fields == sources[0]
+        && sources[1..].iter().all(|source| *source == sources[0])
+    {
+        return fields.clone();
+    }
+
+    let mut present: HashMap<&str, Vec<&FieldRef>> = HashMap::new();
+    for source in sources {
+        for field in *source {
+            present
+                .entry(field.name().as_str())
+                .or_default()
+                .push(field);
+        }
+    }
+    fields
+        .iter()
+        .map(|field| {
+            let occurrences = present
+                .get(field.name().as_str())
+                .map_or(&[][..], Vec::as_slice);
+            let missing = occurrences.is_empty() || occurrences.len() < sources.len();
+            widen_field(field, occurrences, missing, depth)
+        })
+        .collect()
+}
+
+fn widen_field(field: &FieldRef, sources: &[&FieldRef], missing: bool, depth: u16) -> FieldRef {
+    let source_types: Vec<&DataType> = sources.iter().map(|f| f.data_type()).collect();
+    let data_type = widen_nested_type(field.data_type(), &source_types, depth);
+    let nullable = field.is_nullable() || missing;
+    if &data_type == field.data_type() && nullable == field.is_nullable() {
+        Arc::clone(field)
+    } else {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(data_type)
+                .with_nullable(nullable),
+        )
+    }
+}
+
+fn widen_nested_type(data_type: &DataType, sources: &[&DataType], depth: u16) -> DataType {
+    if depth >= SCHEMA_WIDEN_DEPTH_MAX {
+        return data_type.clone();
+    }
+    match data_type {
+        DataType::Struct(fields) => {
+            let child_sources: Vec<&Fields> = sources
+                .iter()
+                .filter_map(|dt| match dt {
+                    DataType::Struct(child) => Some(child),
+                    _ => None,
+                })
+                .collect();
+            DataType::Struct(widen_fields(fields, &child_sources, depth + 1))
+        }
+        DataType::List(field) | DataType::LargeList(field) => {
+            let elem_sources: Vec<&FieldRef> = sources
+                .iter()
+                .filter_map(|dt| match dt {
+                    DataType::List(child) | DataType::LargeList(child) => Some(child),
+                    _ => None,
+                })
+                .collect();
+            let widened = widen_field(field, &elem_sources, false, depth + 1);
+            if matches!(data_type, DataType::List(_)) {
+                DataType::List(widened)
+            } else {
+                DataType::LargeList(widened)
+            }
+        }
+        _ => data_type.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_schema::{DataType, Field, Fields, Schema};
+
+    use super::{mark_partially_present_fields_nullable, reconcile_dictionary_schemas};
+
+    #[test]
+    fn recursive_nested_schema_widening_marks_partially_present_struct_and_list_fields() {
+        let s1 = Schema::new(vec![
+            Field::new(
+                "user",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("email", DataType::Utf8, false),
+                ])),
+                false,
+            ),
+            Field::new(
+                "items",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(Fields::from(vec![Field::new("sku", DataType::Utf8, false)])),
+                    false,
+                ))),
+                false,
+            ),
+        ]);
+        let s2 = Schema::new(vec![
+            Field::new(
+                "user",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("phone", DataType::Utf8, false),
+                ])),
+                false,
+            ),
+            Field::new(
+                "items",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(Fields::from(vec![
+                        Field::new("sku", DataType::Utf8, false),
+                        Field::new("qty", DataType::Int32, false),
+                    ])),
+                    false,
+                ))),
+                false,
+            ),
+            Field::new(
+                "extra_parent",
+                DataType::Struct(Fields::from(vec![Field::new(
+                    "required_child",
+                    DataType::Int32,
+                    false,
+                )])),
+                false,
+            ),
+        ]);
+
+        let sources = vec![s1.clone(), s2.clone()];
+        let merged = Schema::try_merge(vec![s1, s2]).expect("merge nested schemas");
+        let widened = mark_partially_present_fields_nullable(merged, &sources);
+
+        // `user.id` is present in both files -> stays non-null; `email` and `phone` are each
+        // present in only one file -> marked nullable.
+        let DataType::Struct(user_fields) = widened.field_with_name("user").unwrap().data_type()
+        else {
+            panic!("expected struct user");
+        };
+        assert!(!user_fields.find("id").unwrap().1.is_nullable());
+        assert!(user_fields.find("email").unwrap().1.is_nullable());
+        assert!(user_fields.find("phone").unwrap().1.is_nullable());
+
+        // `items[].sku` is present in both -> non-null; `items[].qty` is missing in s1 -> nullable.
+        let DataType::List(item_field) = widened.field_with_name("items").unwrap().data_type()
+        else {
+            panic!("expected list items");
+        };
+        let DataType::Struct(item_fields) = item_field.data_type() else {
+            panic!("expected struct list element");
+        };
+        assert!(!item_fields.find("sku").unwrap().1.is_nullable());
+        assert!(item_fields.find("qty").unwrap().1.is_nullable());
+
+        // Absent parent struct becomes nullable, while its child (present in every file where
+        // the parent exists) stays non-null!
+        let extra = widened.field_with_name("extra_parent").unwrap();
+        assert!(extra.is_nullable());
+        let DataType::Struct(extra_fields) = extra.data_type() else {
+            panic!("expected struct extra_parent");
+        };
+        assert!(!extra_fields.find("required_child").unwrap().1.is_nullable());
+    }
+
+    #[test]
+    fn reconcile_dictionary_schemas_widens_keys_and_unwraps_mixed_plain() {
+        let mut schemas = vec![
+            Schema::new(vec![
+                Field::new(
+                    "k",
+                    DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                    false,
+                ),
+                Field::new(
+                    "m",
+                    DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Utf8)),
+                    false,
+                ),
+            ]),
+            Schema::new(vec![
+                Field::new(
+                    "k",
+                    DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                    false,
+                ),
+                Field::new("m", DataType::Utf8, false),
+            ]),
+        ];
+
+        reconcile_dictionary_schemas(&mut schemas);
+        let merged = Schema::try_merge(schemas).expect("merge reconciled schemas");
+        assert_eq!(
+            merged.field_with_name("k").unwrap().data_type(),
+            &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+        );
+        assert_eq!(
+            merged.field_with_name("m").unwrap().data_type(),
+            &DataType::Utf8
+        );
     }
 }

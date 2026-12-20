@@ -2598,4 +2598,71 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn multi_file_nested_struct_schema_evolution_marks_missing_subfields_nullable()
+    -> DFResult<()> {
+        use arrow_array::StructArray;
+        use arrow_schema::Fields;
+        use datafusion::datasource::TableProvider;
+
+        let dir = TempDir::new()?;
+        let file_a = dir.path().join("a.parquet");
+        let file_b = dir.path().join("b.parquet");
+
+        let fields_a = Fields::from(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("only_a", DataType::Int64, false),
+        ]);
+        let schema_a = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(fields_a.clone()),
+            false,
+        )]));
+        let struct_a = StructArray::try_new(
+            fields_a,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+            ],
+            None,
+        )?;
+        let batch_a = RecordBatch::try_new(schema_a, vec![Arc::new(struct_a)])?;
+
+        let fields_b = Fields::from(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("only_b", DataType::Int64, false),
+        ]);
+        let schema_b = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(fields_b.clone()),
+            false,
+        )]));
+        let struct_b = StructArray::try_new(
+            fields_b,
+            vec![
+                Arc::new(Int64Array::from(vec![3, 4])),
+                Arc::new(Int64Array::from(vec![30, 40])),
+            ],
+            None,
+        )?;
+        let batch_b = RecordBatch::try_new(schema_b, vec![Arc::new(struct_b)])?;
+
+        write_parquet_file(&file_a, &[batch_a], 2)?;
+        write_parquet_file(&file_b, &[batch_b], 2)?;
+
+        let ctx = SessionContext::new();
+        let table = ParkayTable::try_from_path(&ctx.state(), dir.path()).await?;
+        let table_schema = table.schema();
+        let DataType::Struct(merged_fields) = table_schema.field_with_name("s")?.data_type() else {
+            return Err(DataFusionError::Internal(
+                "expected struct field s".to_owned(),
+            ));
+        };
+        assert!(!merged_fields.find("x").unwrap().1.is_nullable());
+        assert!(merged_fields.find("only_a").unwrap().1.is_nullable());
+        assert!(merged_fields.find("only_b").unwrap().1.is_nullable());
+
+        Ok(())
+    }
 }
